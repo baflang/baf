@@ -1,0 +1,191 @@
+name: Release Baf Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LLVM_VERSION: "23.1.6"
+
+jobs:
+  build:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            llvm_target: X86
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            llvm_target: AArch64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify tag matches CMake project version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          cmake_ver="$(sed -nE 's/^project\(baf_lang VERSION ([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt)"
+          tag_ver="${GITHUB_REF_NAME#v}"
+          if [ "$cmake_ver" != "$tag_ver" ]; then
+            echo "Error: tag '${GITHUB_REF_NAME}' does not match CMakeLists.txt version '${cmake_ver}'." >&2
+            exit 1
+          fi
+
+      - name: Cache static LLVM+LLD toolchain
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/llvm-static
+          key: llvm-static-${{ env.LLVM_VERSION }}-alpine3.25-${{ matrix.arch }}-${{ matrix.llvm_target }}-v1
+
+      - name: Build static baf tarball in Alpine (musl)
+        run: |
+          mkdir -p "${{ runner.temp }}/llvm-static" "$PWD/dist"
+          docker run --rm \
+            -e LLVM_VERSION="${{ env.LLVM_VERSION }}" \
+            -e LLVM_TARGET="${{ matrix.llvm_target }}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$PWD:/work" \
+            -v "${{ runner.temp }}/llvm-static:/opt/llvm-static" \
+            -w /work \
+            alpine:3.25 \
+            sh -eu -c '
+              apk add --no-cache \
+                bash build-base cmake samurai clang23 go python3 tomlplusplus-dev curl tar xz
+              exec bash -euo pipefail -c '\''
+              if [ ! -f /opt/llvm-static/lib/cmake/llvm/LLVMConfig.cmake ]; then
+                echo "Building static LLVM+LLD ${LLVM_VERSION} (${LLVM_TARGET})..."
+                mkdir -p /tmp/llvm-src /tmp/llvm-build
+                curl -fsSL "https://github.com/llvm/llvm-project/archive/refs/tags/llvmorg-${LLVM_VERSION}.tar.gz" \
+                  | tar -xz -C /tmp/llvm-src --strip-components=1
+
+                cmake -G Ninja -S /tmp/llvm-src/llvm -B /tmp/llvm-build \
+                  -DCMAKE_BUILD_TYPE=Release \
+                  -DCMAKE_INSTALL_PREFIX=/opt/llvm-static \
+                  -DLLVM_ENABLE_PROJECTS="lld" \
+                  -DLLVM_TARGETS_TO_BUILD="${LLVM_TARGET}" \
+                  -DBUILD_SHARED_LIBS=OFF \
+                  -DLLVM_BUILD_LLVM_DYLIB=OFF \
+                  -DLLVM_LINK_LLVM_DYLIB=OFF \
+                  -DLLVM_ENABLE_ZLIB=OFF \
+                  -DLLVM_ENABLE_ZSTD=OFF \
+                  -DLLVM_ENABLE_LIBXML2=OFF \
+                  -DLLVM_ENABLE_TERMINFO=OFF \
+                  -DLLVM_ENABLE_LIBEDIT=OFF \
+                  -DLLVM_ENABLE_CURL=OFF \
+                  -DLLVM_ENABLE_HTTPLIB=OFF \
+                  -DLLVM_INCLUDE_TESTS=OFF \
+                  -DLLVM_INCLUDE_EXAMPLES=OFF \
+                  -DLLVM_INCLUDE_BENCHMARKS=OFF \
+                  -DLLVM_INCLUDE_DOCS=OFF \
+                  -DLLVM_ENABLE_OCAMLDOC=OFF \
+                  -DLLVM_ENABLE_BINDINGS=OFF
+
+                cmake --build /tmp/llvm-build --parallel
+                cmake --install /tmp/llvm-build
+                rm -rf /tmp/llvm-src /tmp/llvm-build
+              fi
+
+              BAF_STATIC_LLVM=ON \
+              BAF_STATIC_EXE=ON \
+              LLVM_DIR=/opt/llvm-static/lib/cmake/llvm \
+              LLD_DIR=/opt/llvm-static/lib/cmake/lld \
+              BUILD_DIR=/tmp/baf-build \
+              OUT_DIR=/work/dist \
+              ./compiler/package.sh
+              chown -R "${HOST_UID}:${HOST_GID}" /opt/llvm-static /work/dist
+            '\''
+            '
+
+      - name: Verify static binary and relocatable stdlib on Ubuntu host
+        run: |
+          tarball="$(ls -1 dist/baf-*-linux-${{ matrix.arch }}.tar.gz | head -n 1)"
+          [ -n "$tarball" ]
+          extract_dir="${{ runner.temp }}/extracted"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+          tar -xzf "$tarball" -C "$extract_dir" --strip-components=1
+
+          baf_bin="$extract_dir/bin/baf"
+          ls -lh "$baf_bin" "$tarball"
+          file "$baf_bin"
+
+          if readelf -d "$baf_bin" 2>&1 | grep -q "NEEDED"; then
+            echo "Error: baf binary has unexpected dynamic library dependencies:" >&2
+            readelf -d "$baf_bin" >&2
+            exit 1
+          fi
+          if readelf -l "$baf_bin" 2>&1 | grep -q "INTERP"; then
+            echo "Error: baf binary has unexpected PT_INTERP:" >&2
+            readelf -l "$baf_bin" >&2
+            exit 1
+          fi
+
+          "$baf_bin" version
+
+          smoke_dir="${{ runner.temp }}/smoke"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir"
+          printf 'name = "smoke"\n' > "$smoke_dir/baf.toml"
+          cat > "$smoke_dir/main.baf" <<'EOF'
+          import "fmt"
+          fn main() void {
+              fmt.println("release smoke ok")
+          }
+          EOF
+          (
+            cd "$smoke_dir"
+            env -u BAF_STD_DIR "$baf_bin" build main.baf -o "$smoke_dir/hello"
+            [ "$("$smoke_dir/hello")" = "release smoke ok" ]
+            [ "$(env -u BAF_STD_DIR "$baf_bin" run main.baf)" = "release smoke ok" ]
+          )
+
+          ./tests/run_e2e.sh "$baf_bin" ./tests/e2e
+
+      - name: Upload release tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baf-linux-${{ matrix.arch }}
+          path: dist/baf-*-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum baf-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release-assets/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release-assets/* \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi

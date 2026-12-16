@@ -82,5 +82,11 @@ add_executable(baf
 )
 target_link_libraries(baf PRIVATE baf_compiler)
 target_compile_options(baf PRIVATE -Wall -Wextra)
+if (BAF_STATIC_EXE)
+    if (NOT BAF_STATIC_LLVM)
+        message(FATAL_ERROR "BAF_STATIC_EXE=ON requires BAF_STATIC_LLVM=ON.")
+    endif()
+    target_link_options(baf PRIVATE -static)
+endif()
 
 add_subdirectory(tests)

@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(BAF_STATIC_LLVM "Force static linking against LLVM component libraries" OFF)
+option(BAF_STATIC_EXE "Statically link the baf compiler executable (-static)" OFF)
 
 enable_testing()
 
@@ -33,6 +34,7 @@ set(CPACK_PACKAGE_NAME "baf")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_FILE_NAME "baf-${PROJECT_VERSION}-${BAF_OS_LOWER}-${CMAKE_SYSTEM_PROCESSOR}")
 set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
+set(CPACK_STRIP_FILES ON)
 include(CPack)
 
 add_test(

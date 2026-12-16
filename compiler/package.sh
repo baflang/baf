@@ -8,6 +8,7 @@ BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build}"
 OUT_DIR="${OUT_DIR:-$BUILD_DIR}"
 BUILD_TYPE="${BUILD_TYPE:-Release}"
 BAF_STATIC_LLVM="${BAF_STATIC_LLVM:-OFF}"
+BAF_STATIC_EXE="${BAF_STATIC_EXE:-OFF}"
 
 for cmd in cmake cpack; do
     if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -16,7 +17,7 @@ for cmd in cmake cpack; do
     fi
 done
 
-CMAKE_ARGS=(-S "$REPO_ROOT" -B "$BUILD_DIR" "-DCMAKE_BUILD_TYPE=${BUILD_TYPE}" "-DBAF_STATIC_LLVM=${BAF_STATIC_LLVM}")
+CMAKE_ARGS=(-S "$REPO_ROOT" -B "$BUILD_DIR" "-DCMAKE_BUILD_TYPE=${BUILD_TYPE}" "-DBAF_STATIC_LLVM=${BAF_STATIC_LLVM}" "-DBAF_STATIC_EXE=${BAF_STATIC_EXE}")
 if [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]] && command -v ninja >/dev/null 2>&1; then
     CMAKE_ARGS+=(-G Ninja)
 fi
@@ -27,7 +28,7 @@ if [[ -n "${LLD_DIR:-}" ]]; then
     CMAKE_ARGS+=("-DLLD_DIR=${LLD_DIR}")
 fi
 
-echo "Configuring CMake in ${BUILD_DIR} (${BUILD_TYPE}, BAF_STATIC_LLVM=${BAF_STATIC_LLVM})..."
+echo "Configuring CMake in ${BUILD_DIR} (${BUILD_TYPE}, BAF_STATIC_LLVM=${BAF_STATIC_LLVM}, BAF_STATIC_EXE=${BAF_STATIC_EXE})..."
 cmake "${CMAKE_ARGS[@]}"
 
 echo "Building baf..."
