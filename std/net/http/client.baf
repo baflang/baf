@@ -1,0 +1,287 @@
+import (
+    "errors"
+    "io"
+    "net"
+    "net/url"
+    "strconv"
+    "strings"
+    "task"
+    "time"
+)
+
+pub type ClientRequest struct {
+    pub method str
+    pub url url.URL
+    pub header Header
+    pub body []u8
+}
+
+pub type ClientResponse struct {
+    pub status_code i64
+    pub status str
+    pub proto str
+    pub header Header
+    pub content_length i64
+    pub body io.ReadCloser
+}
+
+pub type Client struct {
+    pub timeout time.Duration
+    pub tls_config net.TLSConfig
+}
+
+var default_client Client
+
+pub fn new_request(method str, address str, body []u8) (*ClientRequest, error) {
+    target := try url.parse(address)
+    if method == "" {
+        method = method_get
+    }
+    req := new(ClientRequest)
+    *req = ClientRequest{method: method, url: target, body: body}
+    return req, nil
+}
+
+pub fn get(address str) (*ClientResponse, error) {
+    return default_client.get(address)
+}
+
+pub fn post(address str, content_type str, body []u8) (*ClientResponse, error) {
+    return default_client.post(address, content_type, body)
+}
+
+pub fn (c *Client) get(address str) (*ClientResponse, error) {
+    req := try new_request(method_get, address, nil)
+    return c.do(req)
+}
+
+pub fn (c *Client) post(address str, content_type str, body []u8) (*ClientResponse, error) {
+    req := try new_request(method_post, address, body)
+    if content_type != "" {
+        req.header.set("Content-Type", content_type)
+    }
+    return c.do(req)
+}
+
+pub fn (c *Client) do(req *ClientRequest) (*ClientResponse, error) {
+    if req == nil {
+        return nil, errors.new("http: nil client request")
+    }
+    timeout := c.timeout
+    if timeout.ns == 0 {
+        timeout = time.seconds(30)
+    }
+    if timeout.ns < 0 {
+        return c.send(req, time.Time{})
+    }
+    deadline := time.now().add(timeout)
+    var response *ClientResponse
+    err := task.with_deadline(deadline, (scope task.Scope) error => {
+        var send_err error
+        response, send_err = c.send(req, deadline)
+        return send_err
+    })
+    if err != nil && response != nil {
+        _ = response.body.close()
+        return nil, err
+    }
+    return response, err
+}
+
+fn (c *Client) send(req *ClientRequest, deadline time.Time) (*ClientResponse, error) {
+    u := req.url
+    method := req.method
+    if method == "" {
+        method = method_get
+    }
+    target := u.request_uri()
+    if !valid_token(method) || method == "CONNECT" || !valid_target(target) {
+        return nil, errors.new("http: invalid client method or request target")
+    }
+    if u.scheme != "http" && u.scheme != "https" {
+        return nil, errors.new("http: expected an http or https URL")
+    }
+    host := u.hostname()
+    if host == "" || !valid_field_value(u.host) || strings.contains(u.host, " ") {
+        return nil, errors.new("http: invalid URL host")
+    }
+    port := u.port()
+    if strings.contains(host, ":") {
+        host = "[" + strings.join(strings.split(host, "%25"), "%") + "]"
+    }
+    if port == "" {
+        port = "80"
+        if u.scheme == "https" {
+            port = "443"
+        }
+    }
+    addr := host + ":" + port
+    head := try build_client_head(req, method, target)
+    var conn net.Conn
+    if u.scheme == "https" {
+        conn = try net.dial_tls(addr, c.tls_config)
+    } else {
+        conn = try net.dial("tcp", addr)
+    }
+    response, err := exchange(conn, method, head, req.body, deadline)
+    if err != nil {
+        _ = conn.close()
+    }
+    return response, err
+}
+
+fn build_client_head(req *ClientRequest, method str, target str) (str, error) {
+    var head strings.Builder
+    _, _ = head.write_string(method + " " + target + " HTTP/1.1\r\nHost: " + req.url.host + "\r\n")
+    _, _ = head.write_string("Connection: close\r\n")
+    for i := 0; i < req.header.len(); i++ {
+        h := req.header.entry(i)
+        if h.name == "host" || h.name == "connection" || h.name == "content-length" {
+            continue
+        }
+        if !valid_token(h.name) || !valid_field_value(h.value) ||
+           h.name == "transfer-encoding" || h.name == "expect" || h.name == "upgrade" {
+            return "", errors.new("http: invalid or unsupported request header")
+        }
+        _, _ = head.write_string(h.name + ": " + h.value + "\r\n")
+    }
+    if len(req.body) > 0 || method == method_post || method == method_put || method == method_patch {
+        _, _ = head.write_string("Content-Length: " + strconv.itoa(len(req.body)) + "\r\n")
+    }
+    _, _ = head.write_string("\r\n")
+    return head.string(), nil
+}
+
+fn exchange(conn net.Conn, method str, head str, data []u8, deadline time.Time) (*ClientResponse, error) {
+    _ = try io.write_string(conn, head)
+    if len(data) > 0 {
+        _ = try conn.write(data)
+    }
+    reader := new(ConnReader)
+    *reader = new_conn_reader(conn)
+    var result *ClientResponse
+    var chunked bool
+    for interim := 0; interim < 16; interim++ {
+        raw, eof, read_status := reader.read_request_head()
+        if eof || read_status != 0 {
+            if reader.err != nil && !io.is_eof(reader.err) {
+                return nil, reader.err
+            }
+            return nil, errors.new("http: invalid or incomplete response headers")
+        }
+        result, chunked = try parse_response_head(raw)
+        if result.status_code == 101 {
+            return nil, errors.new("http: protocol upgrades are unsupported")
+        }
+        if result.status_code >= 200 {
+            body := new(ClientBody)
+            body.reader = reader
+            body.deadline = deadline
+            if method == method_head || result.status_code == 204 || result.status_code == 304 {
+                body.empty = true
+            } else if chunked || result.content_length >= 0 {
+                incoming := new(IncomingBody)
+                incoming.reader = reader
+                incoming.chunked = chunked
+                incoming.remaining = result.content_length
+                incoming.limit = 9223372036854775807
+                incoming.done = !chunked && incoming.remaining == 0
+                if chunked {
+                    incoming.remaining = 0
+                }
+                body.framed = incoming
+            }
+            result.body = body
+            return result, nil
+        }
+    }
+    return nil, errors.new("http: too many informational responses")
+}
+
+fn parse_response_head(raw str) (*ClientResponse, bool, error) {
+    line, rest, _ := strings.cut(raw, "\r\n")
+    proto, status, ok := strings.cut(line, " ")
+    if !ok || (proto != "HTTP/1.1" && proto != "HTTP/1.0") || len(status) < 4 ||
+       status[3] != ' ' || !valid_field_value(status) {
+        return nil, false, errors.new("http: invalid response status line")
+    }
+    code, err := strconv.parse_u64(status[:3], 10)
+    if err != nil || code < 100 || code > 599 {
+        return nil, false, errors.new("http: invalid response status code")
+    }
+    result := new(ClientResponse)
+    *result = ClientResponse{proto: proto, status: status, status_code: i64(code), content_length: -1}
+    for rest != "" {
+        var field str
+        field, rest, _ = strings.cut(rest, "\r\n")
+        name, value, ok := strings.cut(field, ":")
+        if !ok || !valid_token(name) || !valid_field_value(value) {
+            return nil, false, errors.new("http: invalid response header")
+        }
+        result.header.add(name, trim_ows(value))
+    }
+    lengths := result.header.values("content-length")
+    transfer := result.header.values("transfer-encoding")
+    if len(transfer) > 0 {
+        if len(transfer) != 1 || len(lengths) > 0 || proto != "HTTP/1.1" ||
+           !strings.equal_fold(transfer[0], "chunked") {
+            return nil, false, errors.new("http: unsupported or ambiguous response framing")
+        }
+        return result, true, nil
+    }
+    if len(lengths) > 0 {
+        size, size_err := strconv.parse_u64(lengths[0], 10)
+        if len(lengths) != 1 || size_err != nil || size > u64(9223372036854775807) {
+            return nil, false, errors.new("http: invalid response content length")
+        }
+        result.content_length = i64(size)
+    }
+    return result, false, nil
+}
+
+type ClientBody struct {
+    reader *ConnReader
+    framed *IncomingBody
+    deadline time.Time
+    empty bool
+    closed bool
+}
+
+pub fn (b *ClientBody) read(dst []u8) (i64, error) {
+    if len(dst) == 0 {
+        return 0, nil
+    }
+    if b.closed || b.empty {
+        return 0, io.eof()
+    }
+    var n i64
+    var err error
+    if b.deadline.is_zero() {
+        n, err = b.read_body(dst)
+    } else {
+        err = task.with_deadline(b.deadline, (scope task.Scope) error => {
+            var read_err error
+            n, read_err = b.read_body(dst)
+            return read_err
+        })
+    }
+    if err != nil {
+        _ = b.close()
+    }
+    return n, err
+}
+
+fn (b *ClientBody) read_body(dst []u8) (i64, error) {
+    if b.framed != nil {
+        return b.framed.read(dst)
+    }
+    return b.reader.read(dst)
+}
+
+pub fn (b *ClientBody) close() error {
+    if b.closed {
+        return nil
+    }
+    b.closed = true
+    return b.reader.conn.close()
+}

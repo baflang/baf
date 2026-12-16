@@ -1,0 +1,615 @@
+import (
+    "bench"
+    "bytes"
+    "errors"
+    "io"
+    "strings"
+    "testing"
+)
+
+type User struct {
+    @Field{name: "type"}
+    pub kind str
+
+    pub name str
+
+    @Field{omit_empty: true}
+    pub age i64
+
+    @Field{skip: true}
+    pub transient str
+
+    secret str
+}
+
+type Node struct {
+    pub val  i64
+    pub next *Node
+}
+
+type Envelope struct {
+    pub tags  []str
+    pub meta  map[str]i64
+    pub extra Value
+}
+
+type RawTag struct {
+    pub inner str
+}
+
+pub fn (r *RawTag) marshal_json() ([]u8, error) {
+    return []u8("\"tag:" + r.inner + "\""), nil
+}
+
+pub fn (r *RawTag) unmarshal_json(data []u8) error {
+    var s str
+    if err := unmarshal(data, &s); err != nil {
+        return err
+    }
+    r.inner = s
+    return nil
+}
+
+type CustomHolder struct {
+    pub tag RawTag
+}
+
+fn test_struct_marshal_and_attrs(t *testing.T) void {
+    u := User{
+        kind:      "admin",
+        name:      "Alice \"A\"\n",
+        age:       0,
+        transient: "ignore_me",
+        secret:    "hidden",
+    }
+    s, err := marshal_string(&u)
+    t.assert(err == nil, "marshal User ok")
+    t.assert(s == "{\"type\":\"admin\",\"name\":\"Alice \\\"A\\\"\\n\"}", "marshal User output: " + s)
+
+    var out User
+    out.transient = "keep"
+    out.secret = "private"
+    uerr := unmarshal_string("{\"type\":\"mod\",\"name\":\"Bob\",\"age\":30,\"transient\":\"x\",\"unknown\":[1,2,{\"a\":true}]}", &out)
+    t.assert(uerr == nil, "unmarshal User ok")
+    t.assert(out.kind == "mod", "out.kind")
+    t.assert(out.name == "Bob", "out.name")
+    t.assert(out.age == 30, "out.age")
+    t.assert(out.transient == "keep", "skip field preserved")
+    t.assert(out.secret == "private", "private field preserved")
+}
+
+fn test_recursive_and_containers(t *testing.T) void {
+    n2 := new(Node)
+    n2.val = 2
+    n2.next = nil
+
+    n1 := Node{val: 1, next: n2}
+    s, err := marshal_string(&n1)
+    t.assert(err == nil, "marshal recursive Node ok")
+    t.assert(s == "{\"val\":1,\"next\":{\"val\":2,\"next\":null}}", "recursive JSON")
+
+    decoded, derr := decode<Node>([]u8(s))
+    t.assert(derr == nil, "decode Node ok")
+    t.assert(decoded.val == 1 && decoded.next != nil && decoded.next.val == 2 && decoded.next.next == nil, "decoded Node")
+
+    m := map[str]i64{"b": 2, "a": 1}
+    env := Envelope{
+        tags:  []str{"x", "y"},
+        meta:  m,
+        extra: object_val(map[str]Value{"ok": bool_val(true)}),
+    }
+    es, eerr := marshal_string(&env)
+    t.assert(eerr == nil, "marshal Envelope ok")
+    t.assert(es == "{\"tags\":[\"x\",\"y\"],\"meta\":{\"a\":1,\"b\":2},\"extra\":{\"ok\":true}}", "envelope JSON: " + es)
+
+    var env2 Envelope
+    euerr := unmarshal_string(es, &env2)
+    t.assert(euerr == nil, "unmarshal Envelope ok")
+    t.assert(len(env2.tags) == 2 && env2.tags[1] == "y", "tags roundtrip")
+    t.assert(env2.meta["a"] == 1 && env2.meta["b"] == 2, "meta roundtrip")
+    t.assert(env2.extra.kind == kind_object && env2.extra.obj["ok"].b == true, "Value roundtrip")
+}
+
+fn test_marshal_non_finite_numbers(t *testing.T) void {
+    var zero f64 = 0.0
+    nan := zero / zero
+    _, nan_err := marshal(&nan)
+    t.assert(nan_err != nil && nan_err.error() == "json: unsupported NaN value", "marshal rejects typed NaN")
+
+    inf := number_val(-1.0 / zero)
+    _, inf_err := marshal(&inf)
+    t.assert(inf_err != nil && inf_err.error() == "json: unsupported Inf value", "marshal rejects dynamic infinity")
+}
+
+fn test_encode_any(t *testing.T) void {
+    var buf bytes.Buffer
+    enc := new_encoder(&buf)
+    err := enc.encode(map[str]any{"msg": "foo", "code": 4})
+    t.assert(err == nil && buf.string() == "{\"code\":4,\"msg\":\"foo\"}\n", "mixed JSON object")
+
+    nested := map[str]any{
+        "a": []any{true, nil, u64(18446744073709551615), f32(1.5)},
+        "b": map[str]any{"s": "nested"},
+    }
+    s, err := marshal_string(&nested)
+    t.assert(err == nil && s == "{\"a\":[true,null,18446744073709551615,1.5],\"b\":{\"s\":\"nested\"}}",
+        "nested mixed JSON and exact integer encoding")
+
+    unsupported := map[str]any{"value": () => 1}
+    _, err = marshal_string(&unsupported)
+    t.assert(err != nil && err.error() == "json: unsupported value stored in any", "unsupported boxed JSON type")
+
+    cyclic := make(map[str]any)
+    cyclic["self"] = cyclic
+    _, err = marshal_string(&cyclic)
+    t.assert(err != nil && err.error() == "json: maximum any nesting depth exceeded", "cyclic boxed JSON")
+}
+
+fn test_marshal_float_lossless(t *testing.T) void {
+    v1 := 123456789.0
+    s1, err1 := marshal_string(&v1)
+    t.assert(err1 == nil && s1 == "1.23456789e+08", "marshal 123456789.0: " + s1)
+    var out1 f64
+    t.assert(unmarshal_string(s1, &out1) == nil && out1 == v1, "unmarshal 123456789.0")
+
+    v2 := 3.141592653589793
+    s2, err2 := marshal_string(&v2)
+    t.assert(err2 == nil && s2 == "3.141592653589793", "marshal pi: " + s2)
+
+    v3 := 9007199254740992.0
+    s3, err3 := marshal_string(&v3)
+    t.assert(err3 == nil && s3 == "9.007199254740992e+15", "marshal 2^53: " + s3)
+    var out3 f64
+    t.assert(unmarshal_string(s3, &out3) == nil && out3 == v3, "unmarshal 2^53")
+
+    v4 := -1.7976931348623157e+308
+    s4, err4 := marshal_string(&v4)
+    t.assert(err4 == nil && s4 == "-1.7976931348623157e+308", "marshal -DBL_MAX: " + s4)
+
+    v5 := 5e-324
+    s5, err5 := marshal_string(&v5)
+    t.assert(err5 == nil && s5 == "5e-324", "marshal DBL_MIN: " + s5)
+
+    v6 := 0.0001
+    s6, err6 := marshal_string(&v6)
+    t.assert(err6 == nil && s6 == "0.0001", "marshal 1e-4: " + s6)
+
+    v7 := 0.00001
+    s7, err7 := marshal_string(&v7)
+    t.assert(err7 == nil && s7 == "1e-05", "marshal 1e-5: " + s7)
+
+    v8 := -0.0
+    s8, err8 := marshal_string(&v8)
+    t.assert(err8 == nil && s8 == "-0", "marshal -0.0: " + s8)
+
+    dyn := number_val(123456789.0)
+    sd, errd := marshal_string(&dyn)
+    t.assert(errd == nil && sd == "1.23456789e+08", "marshal dynamic number: " + sd)
+}
+
+fn test_unicode_and_custom_marshaler(t *testing.T) void {
+    var s str
+    err := unmarshal_string("\"\\u0041\\u03a9\\ud83d\\ude00\"", &s)
+    t.assert(err == nil, "unicode unescape ok")
+    t.assert(len(s) == 7 && s[0] == 'A', "utf8 length")
+
+    ch := CustomHolder{tag: RawTag{inner: "baf"}}
+    js, merr := marshal_string(&ch)
+    t.assert(merr == nil && js == "{\"tag\":\"tag:baf\"}", "custom Marshaler")
+
+    var ch2 CustomHolder
+    uerr := unmarshal_string(js, &ch2)
+    t.assert(uerr == nil && ch2.tag.inner == "tag:baf", "custom Unmarshaler")
+}
+
+fn test_valid_and_errors(t *testing.T) void {
+    t.assert(valid([]u8("{\"a\":[1,2.5,-3e2,true,false,null]}")), "valid JSON")
+    t.assert(!valid([]u8("{bad}")), "invalid JSON")
+    t.assert(!valid([]u8("123 trailing")), "trailing garbage")
+    t.assert(!valid([]u8("01")), "leading zero rejected")
+
+    _, err1 := parse([]u8("[1, 2,]"))
+    t.assert(err1 != nil, "trailing comma rejected")
+
+    var u8val u8
+    err2 := unmarshal_string("300", &u8val)
+    t.assert(err2 != nil, "u8 overflow rejected")
+}
+
+fn test_string_scanning_and_escapes(t *testing.T) void {
+    prefix := "0123456789abcdef"
+    control := str([]u8{1})
+    for _, n := range []i64{0, 1, 15, 16} {
+        plain := prefix[:n] + "Ω"
+        s, err := marshal_string(&plain)
+        t.assert(err == nil && s == "\"" + plain + "\"", "plain string")
+
+        escaped := prefix[:n] + "\"\\\n" + control
+        encoded, err2 := marshal_string(&escaped)
+        t.assert(err2 == nil && encoded == "\"" + prefix[:n] + "\\\"\\\\\\n\\u0001\"", "escaped string")
+        var out str
+        err3 := unmarshal_string(encoded, &out)
+        t.assert(err3 == nil && out == escaped, "escaped string round trip")
+    }
+
+    data := []u8("{\"ty\\u0070e\":\"first\\n\",\"name\":\"second\\t" + prefix + prefix + "\"}")
+    out, err := decode<User>(data)
+    t.assert(err == nil && out.kind == "first\n" && out.name == "second\t" + prefix + prefix,
+             "escaped field and scratch reuse")
+
+    invalid := []u8("\"" + prefix + control + prefix + "\"")
+    _, err2 := decode<str>(invalid)
+    t.assert(err2 != nil && !valid(invalid), "control byte rejected after full block")
+    t.assert(!valid([]u8("\"" + prefix)), "missing closing quote after full block")
+}
+
+type WideRecord struct {
+    pub a i64
+
+    @Field{name: "short_k"}
+    pub b i64
+
+    @Field{name: "very_long_custom_field_name"}
+    pub c i64
+
+    pub f04 i64
+    pub f05 i64
+    pub f06 i64
+    pub f07 i64
+    pub f08 i64
+    pub f09 i64
+    pub f10 i64
+    pub f11 i64
+    pub f12 i64
+    pub f13 i64
+    pub f14 i64
+
+    @Field{skip: true}
+    pub ignored i64
+
+    secret i64
+}
+
+const wide_record_json str = "{\"a\":1,\"short_k\":2,\"very_long_custom_field_name\":3,\"f04\":4,\"f05\":5,\"f06\":6,\"f07\":7,\"f08\":8,\"f09\":9,\"f10\":10,\"f11\":11,\"f12\":12,\"f13\":13,\"f14\":14}"
+
+fn test_wide_struct_and_key_dispatch(t *testing.T) void {
+    rec, err := decode<WideRecord>([]u8(wide_record_json))
+    t.assert(err == nil && rec.a == 1 && rec.b == 2 && rec.c == 3 && rec.f14 == 14, "wide in-order decode")
+
+    // Out-of-order, escaped keys, unknown fields, and skipped/private fields.
+    reordered := "{\"unknown_nested\":{\"k\":[1,2,\"x\"]},\"f14\":140,\"ignored\":999,\"secret\":888,\"very_long_custom_field_\\u006eame\":30,\"\\u0073hort_k\":20,\"a\":10}"
+    var rec2 WideRecord
+    rec2.ignored = 77
+    rec2.secret = 66
+    err2 := unmarshal_string(reordered, &rec2)
+    t.assert(err2 == nil && rec2.a == 10 && rec2.b == 20 && rec2.c == 30 && rec2.f14 == 140,
+             "wide reordered and escaped keys")
+    t.assert(rec2.ignored == 77 && rec2.secret == 66, "wide skip and private preserved")
+}
+
+fn test_integer_edge_cases(t *testing.T) void {
+    var iv i64 = 42
+    t.assert(unmarshal_string("null", &iv) == nil && iv == 42, "i64 null preserves value")
+    t.assert(unmarshal_string("0", &iv) == nil && iv == 0, "i64 zero")
+    iv = 99
+    t.assert(unmarshal_string("-0", &iv) == nil && iv == 0, "i64 negative zero")
+    t.assert(unmarshal_string("-123", &iv) == nil && iv == -123, "i64 negative")
+    t.assert(unmarshal_string("999999999999999999", &iv) == nil && iv == 999999999999999999, "i64 18 digits")
+    t.assert(unmarshal_string("9223372036854775807", &iv) == nil && iv == 9223372036854775807, "i64 max")
+    t.assert(unmarshal_string("-9223372036854775808", &iv) == nil && iv == (-9223372036854775807 - 1), "i64 min")
+
+    t.assert(unmarshal_string("9223372036854775808", &iv) != nil, "i64 max+1 rejected")
+    t.assert(unmarshal_string("-9223372036854775809", &iv) != nil, "i64 min-1 rejected")
+    t.assert(unmarshal_string("01", &iv) != nil, "i64 leading zero rejected")
+    t.assert(unmarshal_string("1.5", &iv) != nil, "i64 float fraction rejected")
+    t.assert(unmarshal_string("1e2", &iv) != nil, "i64 float exponent rejected")
+    t.assert(unmarshal_string("nope", &iv) != nil, "i64 non-number rejected")
+
+    var uv u64 = 7
+    t.assert(unmarshal_string("null", &uv) == nil && uv == u64(7), "u64 null preserves value")
+    t.assert(unmarshal_string("0", &uv) == nil && uv == u64(0), "u64 zero")
+    t.assert(unmarshal_string("9999999999999999999", &uv) == nil && uv == u64(9999999999999999999), "u64 19 digits")
+    t.assert(unmarshal_string("18446744073709551615", &uv) == nil && uv == u64(18446744073709551615), "u64 max")
+    t.assert(unmarshal_string("18446744073709551616", &uv) != nil, "u64 max+1 rejected")
+    t.assert(unmarshal_string("-1", &uv) != nil, "u64 negative rejected")
+    t.assert(unmarshal_string("1.0", &uv) != nil, "u64 float rejected")
+}
+
+type ChunkedReader struct {
+    data       []u8
+    pos        i64
+    chunk_size i64
+    eof_on_end bool
+    read_calls i64
+    fail_after i64
+    fail_err   error
+}
+
+pub fn (r *ChunkedReader) read(dst []u8) (i64, error) {
+    r.read_calls++
+    if r.fail_after > 0 && r.read_calls >= r.fail_after {
+        return 0, r.fail_err
+    }
+    if r.pos >= len(r.data) {
+        if r.fail_err != nil {
+            return 0, r.fail_err
+        }
+        return 0, io.eof()
+    }
+    rem := len(r.data) - r.pos
+    take := r.chunk_size
+    if take <= 0 || take > rem {
+        take = rem
+    }
+    if take > len(dst) {
+        take = len(dst)
+    }
+    n := copy(dst, r.data[r.pos:r.pos+take])
+    r.pos += n
+    if r.pos >= len(r.data) && r.eof_on_end {
+        if r.fail_err != nil {
+            return n, r.fail_err
+        }
+        return n, io.eof()
+    }
+    return n, nil
+}
+
+type PartialWriter struct {
+    buf       []u8
+    max_chunk i64
+    fail_at   i64
+    writes    i64
+    zero_mode bool
+}
+
+pub fn (w *PartialWriter) write(p []u8) (i64, error) {
+    w.writes++
+    if w.zero_mode {
+        return 0, nil
+    }
+    if w.fail_at > 0 && w.writes >= w.fail_at {
+        return 0, errors.new("write failed")
+    }
+    take := len(p)
+    if w.max_chunk > 0 && take > w.max_chunk {
+        take = w.max_chunk
+    }
+    for i := 0; i < take; i++ {
+        w.buf = append(w.buf, p[i])
+    }
+    return take, nil
+}
+
+fn test_new_encoder_basic_and_errors(t *testing.T) void {
+    var buf bytes.Buffer
+    enc := new_encoder(&buf)
+
+    u1 := User{kind: "admin", name: "Alice", age: 30}
+    u2 := User{kind: "guest", name: "Bob \"B\"\n", age: 0}
+    t.assert(enc.encode(&u1) == nil, "encode pointer struct ok")
+    t.assert(enc.encode(u2) == nil, "encode value struct ok")
+    t.assert(enc.encode(42) == nil, "encode int literal ok")
+    t.assert(enc.encode("hi") == nil, "encode string ok")
+
+    var nil_node *Node = nil
+    t.assert(enc.encode(nil_node) == nil, "encode typed nil pointer ok")
+
+    expected := "{\"type\":\"admin\",\"name\":\"Alice\",\"age\":30}\n" +
+                "{\"type\":\"guest\",\"name\":\"Bob \\\"B\\\"\\n\"}\n" +
+                "42\n" +
+                "\"hi\"\n" +
+                "null\n"
+    t.assert(buf.string() == expected, "encoder output mismatch: " + buf.string())
+
+    // Encoding error (NaN) does not write to writer or poison the encoder.
+    var zero f64 = 0.0
+    nan := zero / zero
+    t.assert(enc.encode(nan) != nil, "encode NaN fails")
+    t.assert(buf.string() == expected, "NaN failure wrote nothing")
+    t.assert(enc.encode(true) == nil, "encoder remains usable after encode error")
+    t.assert(buf.string() == expected + "true\n", "subsequent encode ok")
+
+    // Nil writer check.
+    nil_enc := new_encoder(nil)
+    t.assert(nil_enc.encode(1) != nil, "nil writer rejected")
+
+    // Partial writer loops until full buffer written.
+    pw := PartialWriter{max_chunk: 2}
+    penc := new_encoder(&pw)
+    t.assert(penc.encode(&u1) == nil, "partial writer ok")
+    t.assert(str(pw.buf) == "{\"type\":\"admin\",\"name\":\"Alice\",\"age\":30}\n", "partial writer full output")
+
+    // Sticky write error.
+    fw := PartialWriter{fail_at: 1}
+    fenc := new_encoder(&fw)
+    err1 := fenc.encode(123)
+    t.assert(err1 != nil && err1.error() == "write failed", "writer error returned")
+    err2 := fenc.encode(456)
+    t.assert(err2 != nil && err2.error() == "write failed" && fw.writes == 1, "sticky write error skips further writes")
+
+    // Zero-progress writer returns short write.
+    zw := PartialWriter{zero_mode: true}
+    zenc := new_encoder(&zw)
+    zerr := zenc.encode(1)
+    t.assert(zerr != nil && zerr.error() == io.short_write().error(), "zero-progress writer returns short write")
+}
+
+fn test_new_decoder_streaming_and_buffered(t *testing.T) void {
+    // Roundtrip NDJSON via bytes.Buffer.
+    var buf bytes.Buffer
+    enc := new_encoder(&buf)
+    t.assert(enc.encode(User{kind: "a", name: "first", age: 1}) == nil, "encode first")
+    t.assert(enc.encode(User{kind: "b", name: "second", age: 2}) == nil, "encode second")
+
+    dec := new_decoder(&buf)
+    var out1 User
+    var out2 User
+    var out3 User
+    t.assert(dec.decode(&out1) == nil && out1.kind == "a" && out1.name == "first" && out1.age == 1, "decode first")
+    t.assert(dec.decode(&out2) == nil && out2.kind == "b" && out2.name == "second" && out2.age == 2, "decode second")
+    t.assert(io.is_eof(dec.decode(&out3)), "decode third hits EOF")
+
+    // Empty / whitespace-only stream returns EOF.
+    ws_dec := new_decoder(strings.new_reader("  \t\r\n  "))
+    var dummy i64
+    t.assert(io.is_eof(ws_dec.decode(&dummy)), "whitespace-only stream returns EOF")
+
+    // Back-to-back values with no separating whitespace, read 1 byte at a time with EOF on final byte.
+    stream := "{\"val\":1,\"next\":null}[10,20]\"ok\\\"}\\\"\"truefalse123-4.5e2null"
+    cr := ChunkedReader{data: []u8(stream), chunk_size: 1, eof_on_end: true}
+    cdec := new_decoder(&cr)
+
+    var n Node
+    t.assert(cdec.decode(&n) == nil && n.val == 1 && n.next == nil, "chunked Node")
+    var arr []i64
+    t.assert(cdec.decode(&arr) == nil && len(arr) == 2 && arr[0] == 10 && arr[1] == 20, "chunked array")
+    var s str
+    t.assert(cdec.decode(&s) == nil && s == "ok\"}\"", "chunked escaped string with braces")
+    var b1 bool
+    var b2 bool
+    t.assert(cdec.decode(&b1) == nil && b1 == true, "chunked true")
+    t.assert(cdec.decode(&b2) == nil && b2 == false, "chunked false")
+    var iv i64
+    t.assert(cdec.decode(&iv) == nil && iv == 123, "chunked int before negative")
+    var fv f64
+    t.assert(cdec.decode(&fv) == nil && fv == -450.0, "chunked float before null")
+    iv = 77
+    t.assert(cdec.decode(&iv) == nil && iv == 77, "chunked null preserves value")
+    t.assert(io.is_eof(cdec.decode(&iv)), "chunked stream ends at EOF")
+
+    // Buffered reader leaves unread tail intact.
+    bdec := new_decoder(strings.new_reader("{\"val\":9}  tail"))
+    var bn Node
+    t.assert(bdec.decode(&bn) == nil && bn.val == 9, "decode before buffered()")
+    rest, rerr := io.read_all(bdec.buffered())
+    t.assert(rerr == nil && str(rest) == "  tail", "buffered() returns unread tail")
+
+    // Non-blocking: stops immediately at '}' without calling read() a second time.
+    one_shot := ChunkedReader{
+        data:       []u8("{\"val\":5}"),
+        chunk_size: 64,
+        fail_after: 2,
+        fail_err:   errors.new("should not read past closing brace"),
+    }
+    odec := new_decoder(&one_shot)
+    var onode Node
+    t.assert(odec.decode(&onode) == nil && onode.val == 5 && one_shot.read_calls == 1, "does not read past object end")
+}
+
+fn test_new_decoder_large_payload_and_errors(t *testing.T) void {
+    // Large payload (> 4096 bytes) following an initial small value so compaction and growth both run.
+    long_chars := make([]u8, 6000)
+    for i := 0; i < len(long_chars); i++ {
+        long_chars[i] = 'a'
+    }
+    big_str := str(long_chars)
+    payload := "\"head\"\n{\"type\":\"wide\",\"name\":\"" + big_str + "\"}\n99"
+
+    cr := ChunkedReader{data: []u8(payload), chunk_size: 137}
+    dec := new_decoder(&cr)
+    var head str
+    var u User
+    var tail i64
+    t.assert(dec.decode(&head) == nil && head == "head", "small head before large value")
+    t.assert(dec.decode(&u) == nil && u.kind == "wide" && len(u.name) == 6000, "large value across refills")
+    t.assert(dec.decode(&tail) == nil && tail == 99, "tail after large value")
+    t.assert(io.is_eof(dec.decode(&tail)), "EOF after tail")
+
+    // Nil checks.
+    var x i64
+    t.assert(new_decoder(nil).decode(&x) != nil, "nil reader rejected")
+    t.assert(new_decoder(strings.new_reader("1")).decode<i64>(nil) != nil, "nil target rejected")
+
+    // Truncated inputs return unexpected EOF.
+    truncated := []str{"{", "[1, 2", "\"abc", "\"abc\\", "tr", "fals", "nul", "-", "1.", "1e", "1e+"}
+    for _, bad := range truncated {
+        d := new_decoder(strings.new_reader(bad))
+        var v Value
+        err := d.decode(&v)
+        t.assert(err != nil && err.error() == io.unexpected_eof().error(), "truncated input unexpected EOF: " + bad)
+    }
+
+    // Malformed syntax errors.
+    control := str([]u8{1})
+    malformed := []str{"[1, 2}", "01", "-01", "1.x", "trux", "}", "\"a" + control + "\""}
+    for _, bad := range malformed {
+        d := new_decoder(strings.new_reader(bad))
+        var v Value
+        err := d.decode(&v)
+        t.assert(err != nil, "malformed input rejected: " + bad)
+    }
+
+    // Reader error propagation (after buffered valid value).
+    er := ChunkedReader{
+        data:       []u8("123\n"),
+        chunk_size: 4,
+        eof_on_end: true,
+        fail_err:   errors.new("io boom"),
+    }
+    edec := new_decoder(&er)
+    var iv i64
+    t.assert(edec.decode(&iv) == nil && iv == 123, "decodes valid value before reader error")
+    rerr := edec.decode(&iv)
+    t.assert(rerr != nil && rerr.error() == "io boom", "propagates reader error after value")
+
+    // Unterminated bare number ending with a non-EOF read error returns that read error.
+    er2 := ChunkedReader{
+        data:       []u8("123"),
+        chunk_size: 3,
+        eof_on_end: true,
+        fail_err:   errors.new("io boom"),
+    }
+    edec2 := new_decoder(&er2)
+    rerr2 := edec2.decode(&iv)
+    t.assert(rerr2 != nil && rerr2.error() == "io boom", "bare number with read error fails")
+}
+
+fn benchmark_marshal<T>(b *bench.B, value *T) void {
+    b.reset_timer()
+    for i := 0; i < b.n; i++ {
+        marshal(value) catch err { panic(err.error()) }
+    }
+}
+
+fn benchmark_unmarshal<T>(b *bench.B, payload str) void {
+    data := []u8(payload)
+    b.reset_timer()
+    for i := 0; i < b.n; i++ {
+        var value T
+        unmarshal(data, &value) catch err { panic(err.error()) }
+    }
+}
+
+fn bench_ser_skinny(b *bench.B) void {
+    value := User{kind: "admin", name: "Alice", age: 30}
+    benchmark_marshal(b, &value)
+}
+
+fn bench_deser_skinny(b *bench.B) void {
+    benchmark_unmarshal<User>(b, "{\"type\":\"admin\",\"name\":\"Alice\",\"age\":30}")
+}
+
+fn bench_ser_wide(b *bench.B) void {
+    value := WideRecord{
+        a: 1, b: 2, c: 3, f04: 4, f05: 5, f06: 6, f07: 7,
+        f08: 8, f09: 9, f10: 10, f11: 11, f12: 12, f13: 13, f14: 14,
+    }
+    benchmark_marshal(b, &value)
+}
+
+fn bench_deser_wide(b *bench.B) void {
+    benchmark_unmarshal<WideRecord>(b, wide_record_json)
+}
+
+fn bench_ser_nested(b *bench.B) void {
+    tail := Node{val: 4}
+    third := Node{val: 3, next: &tail}
+    second := Node{val: 2, next: &third}
+    value := Node{val: 1, next: &second}
+    benchmark_marshal(b, &value)
+}
+
+fn bench_deser_nested(b *bench.B) void {
+    benchmark_unmarshal<Node>(b, "{\"val\":1,\"next\":{\"val\":2,\"next\":{\"val\":3,\"next\":{\"val\":4,\"next\":null}}}}")
+}

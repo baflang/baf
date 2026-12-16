@@ -1,0 +1,857 @@
+#include "sema/typechecker_internal.hpp"
+#include "ast/ast_clone.hpp"
+
+#include <format>
+#include <type_traits>
+#include <unordered_set>
+#include <utility>
+
+namespace baf_lang {
+
+using sema_detail::is_untyped_float_lit;
+using sema_detail::is_untyped_int_lit;
+
+bool TypeChecker::is_valid_attr_field_type(const Type* ty) const noexcept {
+    if (ty == nullptr) return false;
+    if (ty->is_bool() || ty->is_numeric() || ty->is_string()) {
+        return true;
+    }
+    if (ty->is_struct()) {
+        for (const auto& f : ty->struct_info->fields) {
+            if (!is_valid_attr_field_type(f.type)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+ConstVal TypeChecker::make_zero_const_val(const Type* ty) const {
+    ConstVal cv;
+    cv.type = ty;
+    if (ty != nullptr && ty->is_struct()) {
+        cv.struct_fields.reserve(ty->struct_info->fields.size());
+        for (const auto& f : ty->struct_info->fields) {
+            cv.struct_fields.push_back(make_zero_const_val(f.type));
+        }
+    }
+    return cv;
+}
+
+std::optional<TypeChecker::ComptimeFieldBinding>
+TypeChecker::lookup_comptime_field(std::string_view name) const {
+    for (auto it = comptime_field_scopes_.rbegin(); it != comptime_field_scopes_.rend(); ++it) {
+        if (auto found = it->find(std::string(name)); found != it->end()) {
+            return found->second;
+        }
+    }
+    return std::nullopt;
+}
+
+namespace {
+
+bool is_comptime_predicate_name(std::string_view name) noexcept {
+    return name == "is_bool" || name == "is_signed" || name == "is_unsigned" ||
+           name == "is_int" || name == "is_float" || name == "is_string" ||
+           name == "is_struct" || name == "is_slice" || name == "is_map" ||
+           name == "is_ptr" || name == "is_interface" ||
+           name == "is_same" || name == "implements" ||
+           name == "has_attr" || name == "type_attr";
+}
+
+bool eval_type_predicate(std::string_view name, const Type* t) noexcept {
+    if (name == "is_bool") return t->is_bool();
+    if (name == "is_signed") return t->is_signed();
+    if (name == "is_unsigned") return t->is_unsigned();
+    if (name == "is_int") return t->is_integer();
+    if (name == "is_float") return t->is_float();
+    if (name == "is_string") return t->is_string();
+    if (name == "is_struct") return t->is_struct();
+    if (name == "is_slice") return t->is_slice();
+    if (name == "is_map") return t->is_map();
+    if (name == "is_ptr") return t->is_pointer();
+    if (name == "is_interface") return t->is_interface();
+    return false;
+}
+
+ConstVal make_int_const(const Type* ty, uint64_t raw_val) {
+    ConstVal cv;
+    cv.type = ty;
+    if (ty->is_float()) {
+        cv.f64_val = static_cast<double>(raw_val);
+    } else if (ty->is_signed()) {
+        cv.i64_val = static_cast<int64_t>(raw_val);
+    } else {
+        cv.u64_val = raw_val;
+    }
+    return cv;
+}
+
+bool convert_const_numeric(const ConstVal& src, const Type* dst_ty, ConstVal& out) {
+    if (!src.type || !dst_ty || !src.type->is_numeric() || !dst_ty->is_numeric()) {
+        return false;
+    }
+    out = ConstVal{};
+    out.type = dst_ty;
+    if (dst_ty->is_float()) {
+        if (src.type->is_float()) out.f64_val = src.f64_val;
+        else if (src.type->is_signed()) out.f64_val = static_cast<double>(src.i64_val);
+        else out.f64_val = static_cast<double>(src.u64_val);
+    } else if (dst_ty->is_signed()) {
+        int64_t v = 0;
+        if (src.type->is_float()) v = static_cast<int64_t>(src.f64_val);
+        else if (src.type->is_signed()) v = src.i64_val;
+        else v = static_cast<int64_t>(src.u64_val);
+        switch (dst_ty->bit_width()) {
+        case 8: v = static_cast<int8_t>(v); break;
+        case 16: v = static_cast<int16_t>(v); break;
+        case 32: v = static_cast<int32_t>(v); break;
+        default: break;
+        }
+        out.i64_val = v;
+    } else {
+        uint64_t v = 0;
+        if (src.type->is_float()) v = static_cast<uint64_t>(src.f64_val);
+        else if (src.type->is_signed()) v = static_cast<uint64_t>(src.i64_val);
+        else v = src.u64_val;
+        switch (dst_ty->bit_width()) {
+        case 8: v = static_cast<uint8_t>(v); break;
+        case 16: v = static_cast<uint16_t>(v); break;
+        case 32: v = static_cast<uint32_t>(v); break;
+        default: break;
+        }
+        out.u64_val = v;
+    }
+    return true;
+}
+
+} // namespace
+
+std::optional<ConstVal> TypeChecker::eval_const_expr(
+    const Expr* e, const Type* expected_ty, SemaResult& res, bool report_error) {
+    if (e == nullptr) return std::nullopt;
+    if (expected_ty && expected_ty->is_any()) {
+        if (report_error) diag_.report_error(e->span, "'any' values are only available at runtime");
+        return std::nullopt;
+    }
+
+    if (auto cit = res.comptime_expr_values.find(e); cit != res.comptime_expr_values.end()) {
+        return cit->second;
+    }
+
+    if (const auto* bl = std::get_if<BoolLitExpr>(&e->node)) {
+        ConstVal cv;
+        cv.type = res.types.bool_t();
+        cv.bool_val = bl->value;
+        res.expr_types[e] = res.types.bool_t();
+        return cv;
+    }
+    if (const auto* il = std::get_if<IntLitExpr>(&e->node)) {
+        const Type* ty = (expected_ty && expected_ty->is_numeric())
+                             ? expected_ty
+                             : (il->is_char ? res.types.u8_t() : res.types.i64_t());
+        res.expr_types[e] = ty;
+        return make_int_const(ty, il->value);
+    }
+    if (const auto* fl = std::get_if<FloatLitExpr>(&e->node)) {
+        const Type* ty = (expected_ty && expected_ty->is_float()) ? expected_ty : res.types.f64_t();
+        ConstVal cv;
+        cv.type = ty;
+        cv.f64_val = fl->value;
+        res.expr_types[e] = ty;
+        return cv;
+    }
+    if (const auto* sl = std::get_if<StringLitExpr>(&e->node)) {
+        ConstVal cv;
+        cv.type = res.types.string_t();
+        cv.str_val = sl->value;
+        res.expr_types[e] = res.types.string_t();
+        return cv;
+    }
+    if (const auto* id = std::get_if<IdentExpr>(&e->node)) {
+        for (auto it = local_const_scopes_.rbegin(); it != local_const_scopes_.rend(); ++it) {
+            if (auto found = it->find(id->name); found != it->end()) {
+                res.expr_types[e] = found->second.type;
+                return found->second;
+            }
+        }
+        const PackageSema& cur = res.packages[current_pkg_id_];
+        if (auto found = cur.const_values.find(id->name); found != cur.const_values.end()) {
+            res.expr_types[e] = found->second.type;
+            return found->second;
+        }
+        if (report_error) {
+            diag_.report_error(e->span, std::format("identifier '{}' is not a compile-time constant", id->name));
+        }
+        return std::nullopt;
+    }
+    if (const auto* un = std::get_if<UnaryExpr>(&e->node)) {
+        if (un->op == TokenKind::Bang) {
+            auto op = eval_const_expr(un->operand.get(), res.types.bool_t(), res, report_error);
+            if (!op) return std::nullopt;
+            if (!op->type || !op->type->is_bool()) {
+                if (report_error) {
+                    diag_.report_error(e->span, "operator '!' requires bool operand");
+                }
+                return std::nullopt;
+            }
+            ConstVal cv;
+            cv.type = res.types.bool_t();
+            cv.bool_val = !op->bool_val;
+            res.expr_types[e] = res.types.bool_t();
+            return cv;
+        }
+        if (un->op == TokenKind::Plus || un->op == TokenKind::Minus) {
+            auto op = eval_const_expr(un->operand.get(), expected_ty, res, report_error);
+            if (!op) return std::nullopt;
+            if (!op->type || !op->type->is_numeric()) {
+                if (report_error) {
+                    diag_.report_error(e->span, "unary arithmetic operator requires numeric constant");
+                }
+                return std::nullopt;
+            }
+            ConstVal cv = *op;
+            if (un->op == TokenKind::Minus) {
+                if (cv.type->is_float()) {
+                    cv.f64_val = -cv.f64_val;
+                } else if (cv.type->is_signed()) {
+                    cv.i64_val = -cv.i64_val;
+                } else {
+                    cv.u64_val = -cv.u64_val;
+                }
+            }
+            res.expr_types[e] = cv.type;
+            return cv;
+        }
+        if (report_error) {
+            diag_.report_error(e->span, "expression is not a compile-time constant");
+        }
+        return std::nullopt;
+    }
+    if (const auto* bin = std::get_if<BinaryExpr>(&e->node)) {
+        if (bin->op == TokenKind::AndAnd || bin->op == TokenKind::OrOr) {
+            auto lhs = eval_const_expr(bin->lhs.get(), res.types.bool_t(), res, report_error);
+            if (!lhs) return std::nullopt;
+            if (!lhs->type || !lhs->type->is_bool()) {
+                if (report_error) {
+                    diag_.report_error(e->span, "logical operator requires 'bool' operands");
+                }
+                return std::nullopt;
+            }
+            if (bin->op == TokenKind::AndAnd && !lhs->bool_val) {
+                ConstVal cv;
+                cv.type = res.types.bool_t();
+                cv.bool_val = false;
+                res.expr_types[e] = res.types.bool_t();
+                return cv;
+            }
+            if (bin->op == TokenKind::OrOr && lhs->bool_val) {
+                ConstVal cv;
+                cv.type = res.types.bool_t();
+                cv.bool_val = true;
+                res.expr_types[e] = res.types.bool_t();
+                return cv;
+            }
+            auto rhs = eval_const_expr(bin->rhs.get(), res.types.bool_t(), res, report_error);
+            if (!rhs) return std::nullopt;
+            if (!rhs->type || !rhs->type->is_bool()) {
+                if (report_error) {
+                    diag_.report_error(e->span, "logical operator requires 'bool' operands");
+                }
+                return std::nullopt;
+            }
+            ConstVal cv;
+            cv.type = res.types.bool_t();
+            cv.bool_val = rhs->bool_val;
+            res.expr_types[e] = res.types.bool_t();
+            return cv;
+        }
+
+        const bool lhs_untyped = is_untyped_int_lit(bin->lhs.get()) || is_untyped_float_lit(bin->lhs.get());
+        std::optional<ConstVal> lhs;
+        std::optional<ConstVal> rhs;
+        if (lhs_untyped) {
+            rhs = eval_const_expr(bin->rhs.get(), expected_ty, res, report_error);
+            if (!rhs) return std::nullopt;
+            lhs = eval_const_expr(bin->lhs.get(), rhs->type, res, report_error);
+            if (!lhs) return std::nullopt;
+        } else {
+            const Type* l_hint = (bin->op == TokenKind::Plus || bin->op == TokenKind::Minus ||
+                                  bin->op == TokenKind::Star || bin->op == TokenKind::Slash ||
+                                  bin->op == TokenKind::Percent || bin->op == TokenKind::Amp ||
+                                  bin->op == TokenKind::Pipe || bin->op == TokenKind::Caret ||
+                                  bin->op == TokenKind::Shl || bin->op == TokenKind::Shr)
+                                     ? expected_ty
+                                     : nullptr;
+            lhs = eval_const_expr(bin->lhs.get(), l_hint, res, report_error);
+            if (!lhs) return std::nullopt;
+            rhs = eval_const_expr(bin->rhs.get(), lhs->type, res, report_error);
+            if (!rhs) return std::nullopt;
+        }
+        if (lhs->type != rhs->type) {
+            if (report_error) {
+                diag_.report_error(e->span, std::format("mismatched constant types '{}' and '{}'",
+                                                        lhs->type->name, rhs->type->name));
+            }
+            return std::nullopt;
+        }
+
+        const Type* ty = lhs->type;
+        ConstVal out;
+        if (bin->op == TokenKind::Eq || bin->op == TokenKind::Neq) {
+            bool eq = false;
+            if (ty->is_bool()) eq = (lhs->bool_val == rhs->bool_val);
+            else if (ty->is_string()) eq = (lhs->str_val == rhs->str_val);
+            else if (ty->is_float()) eq = (lhs->f64_val == rhs->f64_val);
+            else if (ty->is_signed()) eq = (lhs->i64_val == rhs->i64_val);
+            else if (ty->is_unsigned()) eq = (lhs->u64_val == rhs->u64_val);
+            else {
+                if (report_error) {
+                    diag_.report_error(e->span, std::format("cannot compare constants of type '{}'", ty->name));
+                }
+                return std::nullopt;
+            }
+            out.type = res.types.bool_t();
+            out.bool_val = (bin->op == TokenKind::Eq) ? eq : !eq;
+            res.expr_types[e] = res.types.bool_t();
+            return out;
+        }
+        if (bin->op == TokenKind::Lt || bin->op == TokenKind::Le ||
+            bin->op == TokenKind::Gt || bin->op == TokenKind::Ge) {
+            if (!ty->is_numeric()) {
+                if (report_error) {
+                    diag_.report_error(e->span, "relational operator requires numeric constants");
+                }
+                return std::nullopt;
+            }
+            bool b = false;
+            if (ty->is_float()) {
+                if (bin->op == TokenKind::Lt) b = lhs->f64_val < rhs->f64_val;
+                else if (bin->op == TokenKind::Le) b = lhs->f64_val <= rhs->f64_val;
+                else if (bin->op == TokenKind::Gt) b = lhs->f64_val > rhs->f64_val;
+                else b = lhs->f64_val >= rhs->f64_val;
+            } else if (ty->is_signed()) {
+                if (bin->op == TokenKind::Lt) b = lhs->i64_val < rhs->i64_val;
+                else if (bin->op == TokenKind::Le) b = lhs->i64_val <= rhs->i64_val;
+                else if (bin->op == TokenKind::Gt) b = lhs->i64_val > rhs->i64_val;
+                else b = lhs->i64_val >= rhs->i64_val;
+            } else {
+                if (bin->op == TokenKind::Lt) b = lhs->u64_val < rhs->u64_val;
+                else if (bin->op == TokenKind::Le) b = lhs->u64_val <= rhs->u64_val;
+                else if (bin->op == TokenKind::Gt) b = lhs->u64_val > rhs->u64_val;
+                else b = lhs->u64_val >= rhs->u64_val;
+            }
+            out.type = res.types.bool_t();
+            out.bool_val = b;
+            res.expr_types[e] = res.types.bool_t();
+            return out;
+        }
+        if (bin->op == TokenKind::Plus && ty->is_string()) {
+            out.type = res.types.string_t();
+            out.str_val = lhs->str_val + rhs->str_val;
+            res.expr_types[e] = res.types.string_t();
+            return out;
+        }
+        if (ty->is_float() && (bin->op == TokenKind::Plus || bin->op == TokenKind::Minus ||
+                               bin->op == TokenKind::Star || bin->op == TokenKind::Slash)) {
+            out.type = ty;
+            if (bin->op == TokenKind::Plus) out.f64_val = lhs->f64_val + rhs->f64_val;
+            else if (bin->op == TokenKind::Minus) out.f64_val = lhs->f64_val - rhs->f64_val;
+            else if (bin->op == TokenKind::Star) out.f64_val = lhs->f64_val * rhs->f64_val;
+            else out.f64_val = lhs->f64_val / rhs->f64_val;
+            res.expr_types[e] = ty;
+            return out;
+        }
+        if (ty->is_integer()) {
+            out.type = ty;
+            if (ty->is_signed()) {
+                int64_t a = lhs->i64_val;
+                int64_t b = rhs->i64_val;
+                switch (bin->op) {
+                case TokenKind::Plus: out.i64_val = a + b; break;
+                case TokenKind::Minus: out.i64_val = a - b; break;
+                case TokenKind::Star: out.i64_val = a * b; break;
+                case TokenKind::Slash:
+                    if (b == 0) {
+                        if (report_error) diag_.report_error(e->span, "division by zero in constant expression");
+                        return std::nullopt;
+                    }
+                    out.i64_val = a / b;
+                    break;
+                case TokenKind::Percent:
+                    if (b == 0) {
+                        if (report_error) diag_.report_error(e->span, "modulo by zero in constant expression");
+                        return std::nullopt;
+                    }
+                    out.i64_val = a % b;
+                    break;
+                case TokenKind::Amp: out.i64_val = a & b; break;
+                case TokenKind::Pipe: out.i64_val = a | b; break;
+                case TokenKind::Caret: out.i64_val = a ^ b; break;
+                case TokenKind::Shl: out.i64_val = a << b; break;
+                case TokenKind::Shr: out.i64_val = a >> b; break;
+                default:
+                    if (report_error) diag_.report_error(e->span, "unsupported operator in constant expression");
+                    return std::nullopt;
+                }
+            } else {
+                uint64_t a = lhs->u64_val;
+                uint64_t b = rhs->u64_val;
+                switch (bin->op) {
+                case TokenKind::Plus: out.u64_val = a + b; break;
+                case TokenKind::Minus: out.u64_val = a - b; break;
+                case TokenKind::Star: out.u64_val = a * b; break;
+                case TokenKind::Slash:
+                    if (b == 0) {
+                        if (report_error) diag_.report_error(e->span, "division by zero in constant expression");
+                        return std::nullopt;
+                    }
+                    out.u64_val = a / b;
+                    break;
+                case TokenKind::Percent:
+                    if (b == 0) {
+                        if (report_error) diag_.report_error(e->span, "modulo by zero in constant expression");
+                        return std::nullopt;
+                    }
+                    out.u64_val = a % b;
+                    break;
+                case TokenKind::Amp: out.u64_val = a & b; break;
+                case TokenKind::Pipe: out.u64_val = a | b; break;
+                case TokenKind::Caret: out.u64_val = a ^ b; break;
+                case TokenKind::Shl: out.u64_val = a << b; break;
+                case TokenKind::Shr: out.u64_val = a >> b; break;
+                default:
+                    if (report_error) diag_.report_error(e->span, "unsupported operator in constant expression");
+                    return std::nullopt;
+                }
+            }
+            res.expr_types[e] = ty;
+            return out;
+        }
+        if (report_error) {
+            diag_.report_error(e->span, "expression is not a compile-time constant");
+        }
+        return std::nullopt;
+    }
+    if (const auto* fe = std::get_if<FieldExpr>(&e->node)) {
+        if (auto cty = try_check_comptime_field(*fe, e, res)) {
+            if (auto cit = res.comptime_expr_values.find(e); cit != res.comptime_expr_values.end()) {
+                res.expr_types[e] = *cty;
+                return cit->second;
+            }
+        }
+        if (const auto* pkg_id = std::get_if<IdentExpr>(&fe->base->node)) {
+            if (!lookup_var(pkg_id->name).has_value() && !lookup_comptime_field(pkg_id->name).has_value()) {
+                if (auto dep_id = lookup_import(pkg_id->name)) {
+                    const PackageSema& dep = res.packages[*dep_id];
+                    auto git = dep.globals.find(fe->field);
+                    auto cvit = dep.const_values.find(fe->field);
+                    if (git != dep.globals.end() && cvit != dep.const_values.end()) {
+                        if (!git->second.is_public) {
+                            if (report_error) {
+                                diag_.report_error(e->span, std::format("cannot access private symbol '{}.{}'",
+                                                                        pkg_id->name, fe->field));
+                            }
+                            return std::nullopt;
+                        }
+                        res.qualified_globals[fe] = git->second;
+                        res.expr_types[e] = cvit->second.type;
+                        return cvit->second;
+                    }
+                }
+            }
+        }
+        auto base_cv = eval_const_expr(fe->base.get(), nullptr, res, report_error);
+        if (!base_cv) return std::nullopt;
+        if (base_cv->type && base_cv->type->is_struct()) {
+            const StructInfo* sinfo = base_cv->type->struct_info;
+            auto fit = sinfo->field_map.find(fe->field);
+            if (fit == sinfo->field_map.end()) {
+                if (report_error) {
+                    diag_.report_error(e->span, std::format("struct '{}' has no field '{}'", sinfo->name, fe->field));
+                }
+                return std::nullopt;
+            }
+            size_t idx = fit->second;
+            if (sinfo->owner_pkg_id != current_pkg_id_ && !sinfo->fields[idx].is_public) {
+                if (report_error) {
+                    diag_.report_error(e->span, std::format("cannot access private field '{}' of struct '{}'",
+                                                            fe->field, sinfo->name));
+                }
+                return std::nullopt;
+            }
+            res.fields[fe] = ResolvedField{base_cv->type, idx, false};
+            res.expr_types[e] = sinfo->fields[idx].type;
+            return base_cv->struct_fields[idx];
+        }
+        if (report_error) {
+            diag_.report_error(e->span, "field access is not a compile-time constant");
+        }
+        return std::nullopt;
+    }
+    if (const auto* slit = std::get_if<StructLitExpr>(&e->node)) {
+        const Type* st_ty = check_struct_lit(*slit, e->span, res);
+        if (!st_ty || !st_ty->is_struct()) return std::nullopt;
+        res.expr_types[e] = st_ty;
+        const StructInfo* sinfo = st_ty->struct_info;
+        ConstVal cv = make_zero_const_val(st_ty);
+        if (!slit->fields.empty()) {
+            bool is_named = slit->fields[0].name.has_value();
+            if (!is_named) {
+                for (size_t i = 0; i < slit->fields.size() && i < sinfo->fields.size(); ++i) {
+                    auto fcv = eval_const_expr(slit->fields[i].value.get(), sinfo->fields[i].type, res, report_error);
+                    if (!fcv) return std::nullopt;
+                    cv.struct_fields[i] = std::move(*fcv);
+                }
+            } else {
+                for (const auto& f : slit->fields) {
+                    auto fit = sinfo->field_map.find(*f.name);
+                    if (fit == sinfo->field_map.end()) continue;
+                    size_t idx = fit->second;
+                    auto fcv = eval_const_expr(f.value.get(), sinfo->fields[idx].type, res, report_error);
+                    if (!fcv) return std::nullopt;
+                    cv.struct_fields[idx] = std::move(*fcv);
+                }
+            }
+        }
+        return cv;
+    }
+    if (const auto* call = std::get_if<CallExpr>(&e->node)) {
+        if (auto cty = try_check_comptime_call(*call, e, res)) {
+            res.expr_types[e] = *cty;
+            if (auto cit = res.comptime_expr_values.find(e); cit != res.comptime_expr_values.end()) {
+                return cit->second;
+            }
+        }
+        if (const auto* id = std::get_if<IdentExpr>(&call->callee->node)) {
+            const Type* conv_target = res.types.lookup_builtin(id->name);
+            if (conv_target != nullptr &&
+                (conv_target->is_void() || conv_target->is_interface() || conv_target->is_any())) {
+                conv_target = nullptr;
+            }
+            if (!conv_target) {
+                for (auto it = type_param_scopes_.rbegin(); it != type_param_scopes_.rend(); ++it) {
+                    if (auto found = it->find(id->name); found != it->end()) {
+                        conv_target = found->second;
+                        break;
+                    }
+                }
+            }
+            if (conv_target != nullptr && conv_target->is_numeric() && call->args.size() == 1) {
+                auto arg_cv = eval_const_expr(call->args[0].get(), conv_target, res, report_error);
+                if (!arg_cv) return std::nullopt;
+                ConstVal out;
+                if (convert_const_numeric(*arg_cv, conv_target, out)) {
+                    res.calls[call] = ResolvedCall{ResolvedCall::Kind::Conversion, nullptr, false, false, conv_target};
+                    res.expr_types[e] = conv_target;
+                    return out;
+                }
+            }
+        }
+    }
+
+    if (report_error) {
+        diag_.report_error(e->span, "expression is not a compile-time constant");
+    }
+    return std::nullopt;
+}
+
+void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out,
+                              SemaResult& res) {
+    out.clear();
+    std::unordered_set<const Type*> seen;
+    for (const auto& spec : specs) {
+        const auto* slit = std::get_if<StructLitExpr>(&spec.literal->node);
+        if (slit == nullptr) {
+            diag_.report_error(spec.span, "expected attribute struct literal");
+            continue;
+        }
+        const Type* attr_ty = check_struct_lit(*slit, spec.span, res);
+        if (attr_ty == nullptr) {
+            continue;
+        }
+        if (!attr_ty->is_struct() || !attr_ty->struct_info->is_attr) {
+            diag_.report_error(spec.span,
+                               std::format("type '{}' is not an 'attr' struct (declare with 'attr type ... struct')",
+                                           attr_ty->name));
+            continue;
+        }
+        if (!seen.insert(attr_ty).second) {
+            diag_.report_error(spec.span,
+                               std::format("duplicate attribute '@{}'", attr_ty->name));
+            continue;
+        }
+        auto cv = eval_const_expr(spec.literal.get(), attr_ty, res, true);
+        if (!cv) {
+            continue;
+        }
+        out.push_back(AttrInstance{attr_ty, std::move(*cv)});
+    }
+}
+
+void TypeChecker::check_comptime_if(const ComptimeIfStmt& cif, const Stmt& stmt, SemaResult& res) {
+    auto cond_cv = eval_const_expr(cif.cond.get(), res.types.bool_t(), res, true);
+    bool taken = false;
+    if (cond_cv) {
+        if (!cond_cv->type || !cond_cv->type->is_bool()) {
+            diag_.report_error(cif.cond->span,
+                               std::format("comptime if condition must be 'bool', got '{}'",
+                                           cond_cv->type ? cond_cv->type->name : "<err>"));
+        } else {
+            taken = cond_cv->bool_val;
+        }
+    }
+    res.comptime_if_taken[&stmt] = taken;
+    if (taken) {
+        check_block(*cif.then_block, res);
+    } else if (cif.else_stmt) {
+        check_stmt(*cif.else_stmt, res);
+    }
+}
+
+void TypeChecker::check_comptime_for(const ComptimeForStmt& cfor, const Stmt& stmt, SemaResult& res) {
+    const Type* target_ty = resolve_type_expr(cfor.target_type.get(), res);
+    if (target_ty == nullptr) {
+        return;
+    }
+    if (!target_ty->is_struct()) {
+        diag_.report_error(cfor.target_type->span,
+                           std::format("fields_of<T>() requires a struct type, got '{}'", target_ty->name));
+        return;
+    }
+    const StructInfo* sinfo = target_ty->struct_info;
+    auto& unrolled = res.comptime_unrolled_blocks[&stmt];
+    unrolled.clear();
+    unrolled.reserve(sinfo->fields.size());
+
+    for (size_t i = 0; i < sinfo->fields.size(); ++i) {
+        auto blk = clone_block(cfor.body.get());
+        comptime_field_scopes_.push_back({{cfor.field_var, ComptimeFieldBinding{target_ty, i}}});
+        check_block(*blk, res);
+        comptime_field_scopes_.pop_back();
+        unrolled.push_back(std::move(blk));
+    }
+}
+
+std::optional<const Type*> TypeChecker::try_check_comptime_field(
+    const FieldExpr& field, const Expr* field_expr, SemaResult& res) {
+    const auto* id = std::get_if<IdentExpr>(&field.base->node);
+    if (id == nullptr) {
+        return std::nullopt;
+    }
+    auto binding = lookup_comptime_field(id->name);
+    if (!binding) {
+        return std::nullopt;
+    }
+    const StructFieldInfo& sf = binding->struct_type->struct_info->fields[binding->field_index];
+    if (field.field == "name") {
+        ConstVal cv;
+        cv.type = res.types.string_t();
+        cv.str_val = sf.name;
+        res.comptime_expr_values[field_expr] = std::move(cv);
+        return res.types.string_t();
+    }
+    if (field.field == "is_pub") {
+        ConstVal cv;
+        cv.type = res.types.bool_t();
+        cv.bool_val = sf.is_public;
+        res.comptime_expr_values[field_expr] = std::move(cv);
+        return res.types.bool_t();
+    }
+    diag_.report_error(field_expr->span,
+                       std::format("compile-time field '{}' has no property '{}'", id->name, field.field));
+    return nullptr;
+}
+
+std::optional<const Type*> TypeChecker::try_check_comptime_call(
+    const CallExpr& call, const Expr* call_expr, SemaResult& res) {
+    if (const auto* gi = std::get_if<GenericInstExpr>(&call.callee->node)) {
+        if (const auto* id = std::get_if<IdentExpr>(&gi->target->node)) {
+            if (!is_comptime_predicate_name(id->name)) {
+                return std::nullopt;
+            }
+            if (!call.args.empty()) {
+                diag_.report_error(call_expr->span,
+                                   std::format("comptime builtin '{}' takes 0 value arguments", id->name));
+                return nullptr;
+            }
+            if (id->name == "is_same" || id->name == "implements" ||
+                id->name == "has_attr" || id->name == "type_attr") {
+                if (gi->type_args.size() != 2) {
+                    diag_.report_error(call_expr->span,
+                                       std::format("comptime builtin '{}' expects 2 type arguments", id->name));
+                    return nullptr;
+                }
+                const Type* t1 = resolve_type_expr(gi->type_args[0].get(), res);
+                const Type* t2 = resolve_type_expr(gi->type_args[1].get(), res);
+                if (!t1 || !t2) return nullptr;
+
+                if (id->name == "is_same") {
+                    ConstVal cv;
+                    cv.type = res.types.bool_t();
+                    cv.bool_val = (t1 == t2);
+                    res.comptime_expr_values[call_expr] = std::move(cv);
+                    return res.types.bool_t();
+                }
+                if (id->name == "implements") {
+                    if (!t2->is_interface()) {
+                        diag_.report_error(gi->type_args[1]->span,
+                                           std::format("implements<T, I> requires an interface as second type argument, got '{}'",
+                                                       t2->name));
+                        return nullptr;
+                    }
+                    ConstVal cv;
+                    cv.type = res.types.bool_t();
+                    cv.bool_val = satisfies_interface(t1, t2, res);
+                    res.comptime_expr_values[call_expr] = std::move(cv);
+                    return res.types.bool_t();
+                }
+                if (!t2->is_struct() || !t2->struct_info->is_attr) {
+                    diag_.report_error(gi->type_args[1]->span,
+                                       std::format("'{}' requires an 'attr' struct type, got '{}'", id->name, t2->name));
+                    return nullptr;
+                }
+                const AttrInstance* found = nullptr;
+                if (t1->is_struct()) {
+                    for (const auto& a : t1->struct_info->attrs) {
+                        if (a.type == t2) {
+                            found = &a;
+                            break;
+                        }
+                    }
+                }
+                if (id->name == "has_attr") {
+                    ConstVal cv;
+                    cv.type = res.types.bool_t();
+                    cv.bool_val = (found != nullptr);
+                    res.comptime_expr_values[call_expr] = std::move(cv);
+                    return res.types.bool_t();
+                }
+                ConstVal cv = found ? found->value : make_zero_const_val(t2);
+                res.comptime_expr_values[call_expr] = std::move(cv);
+                return t2;
+            }
+
+            if (gi->type_args.size() != 1) {
+                diag_.report_error(call_expr->span,
+                                   std::format("comptime builtin '{}' expects 1 type argument", id->name));
+                return nullptr;
+            }
+            const Type* t = resolve_type_expr(gi->type_args[0].get(), res);
+            if (!t) return nullptr;
+            ConstVal cv;
+            cv.type = res.types.bool_t();
+            cv.bool_val = eval_type_predicate(id->name, t);
+            res.comptime_expr_values[call_expr] = std::move(cv);
+            return res.types.bool_t();
+        }
+
+        if (const auto* fe = std::get_if<FieldExpr>(&gi->target->node)) {
+            const auto* base_id = std::get_if<IdentExpr>(&fe->base->node);
+            if (!base_id) return std::nullopt;
+            auto binding = lookup_comptime_field(base_id->name);
+            if (!binding) return std::nullopt;
+            if (fe->field != "has_attr" && fe->field != "attr") {
+                diag_.report_error(call.callee->span,
+                                   std::format("compile-time field '{}' has no generic method '{}'",
+                                               base_id->name, fe->field));
+                return nullptr;
+            }
+            if (!call.args.empty()) {
+                diag_.report_error(call_expr->span,
+                                   std::format("comptime method '{}' takes 0 value arguments", fe->field));
+                return nullptr;
+            }
+            if (gi->type_args.size() != 1) {
+                diag_.report_error(call_expr->span,
+                                   std::format("comptime method '{}' expects 1 type argument", fe->field));
+                return nullptr;
+            }
+            const Type* attr_ty = resolve_type_expr(gi->type_args[0].get(), res);
+            if (!attr_ty) return nullptr;
+            if (!attr_ty->is_struct() || !attr_ty->struct_info->is_attr) {
+                diag_.report_error(gi->type_args[0]->span,
+                                   std::format("'{}' requires an 'attr' struct type, got '{}'",
+                                               fe->field, attr_ty->name));
+                return nullptr;
+            }
+            const StructFieldInfo& sf = binding->struct_type->struct_info->fields[binding->field_index];
+            const AttrInstance* found = nullptr;
+            for (const auto& a : sf.attrs) {
+                if (a.type == attr_ty) {
+                    found = &a;
+                    break;
+                }
+            }
+            if (fe->field == "has_attr") {
+                ConstVal cv;
+                cv.type = res.types.bool_t();
+                cv.bool_val = (found != nullptr);
+                res.comptime_expr_values[call_expr] = std::move(cv);
+                return res.types.bool_t();
+            }
+            ConstVal cv = found ? found->value : make_zero_const_val(attr_ty);
+            res.comptime_expr_values[call_expr] = std::move(cv);
+            return attr_ty;
+        }
+        return std::nullopt;
+    }
+
+    if (const auto* fe = std::get_if<FieldExpr>(&call.callee->node)) {
+        const auto* base_id = std::get_if<IdentExpr>(&fe->base->node);
+        if (!base_id) return std::nullopt;
+        auto binding = lookup_comptime_field(base_id->name);
+        if (!binding) return std::nullopt;
+        if (fe->field != "get" && fe->field != "ptr") {
+            diag_.report_error(call.callee->span,
+                               std::format("compile-time field '{}' has no method '{}'",
+                                           base_id->name, fe->field));
+            return nullptr;
+        }
+        if (call.args.size() != 1) {
+            diag_.report_error(call_expr->span,
+                               std::format("'{}.{}' expects exactly 1 argument", base_id->name, fe->field));
+            return nullptr;
+        }
+        const StructInfo* sinfo = binding->struct_type->struct_info;
+        const StructFieldInfo& sf = sinfo->fields[binding->field_index];
+        if (sinfo->owner_pkg_id != current_pkg_id_ && !sf.is_public) {
+            diag_.report_error(call_expr->span,
+                               std::format("cannot access private field '{}' of struct '{}'",
+                                           sf.name, sinfo->name));
+            return nullptr;
+        }
+        const Type* arg_ty = check_expr(call.args[0].get(), res);
+        if (!arg_ty) return nullptr;
+        const Type* ptr_struct_ty = res.types.ptr_to(binding->struct_type);
+        bool auto_deref = false;
+        if (arg_ty == ptr_struct_ty) {
+            auto_deref = true;
+        } else if (arg_ty == binding->struct_type) {
+            auto_deref = false;
+            if (fe->field == "ptr") {
+                if (!is_addressable(call.args[0].get(), res)) {
+                    diag_.report_error(call.args[0]->span,
+                                       "cannot take address of non-addressable struct value in 'ptr'");
+                    return nullptr;
+                }
+                mark_escaped_from_expr(call.args[0].get(), res);
+            }
+        } else {
+            diag_.report_error(call.args[0]->span,
+                               std::format("'{}.{}' expects '{}' or '{}', got '{}'",
+                                           base_id->name, fe->field,
+                                           binding->struct_type->name, ptr_struct_ty->name, arg_ty->name));
+            return nullptr;
+        }
+        bool is_ptr_access = (fe->field == "ptr");
+        res.comptime_field_access[call_expr] = ComptimeFieldAccess{
+            binding->struct_type, binding->field_index, is_ptr_access, auto_deref};
+        return is_ptr_access ? res.types.ptr_to(sf.type) : sf.type;
+    }
+
+    return std::nullopt;
+}
+
+} // namespace baf_lang

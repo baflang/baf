@@ -1,0 +1,100 @@
+#pragma once
+
+#include "ast/ast.hpp"
+#include "diag/diagnostic.hpp"
+#include "lexer/token.hpp"
+
+#include <expected>
+#include <span>
+#include <string>
+
+namespace baf_lang {
+
+class Parser {
+public:
+    Parser(std::span<const Token> tokens, DiagnosticEngine& diag);
+
+    [[nodiscard]] std::expected<File, std::string> parse_file();
+
+private:
+    const Token& peek(size_t ahead = 0) const noexcept;
+    const Token& prev() const noexcept;
+    bool check(TokenKind k) const noexcept;
+    bool match(TokenKind k) noexcept;
+    bool at_end() const noexcept;
+    const Token& advance() noexcept;
+    bool expect(TokenKind k, std::string_view msg);
+    bool check_gt() const noexcept;
+    bool match_gt() noexcept;
+    bool expect_gt(std::string_view msg);
+    void consume_semicolons() noexcept;
+    bool expect_semicolon_or_rbrace();
+    void synchronize_decl() noexcept;
+
+    // Imports & Declarations
+    void parse_import_decl(std::vector<ImportSpec>& imports);
+    std::optional<ImportSpec> parse_import_spec();
+    std::optional<Decl> parse_top_decl();
+    std::vector<AttrSpec> parse_attrs();
+    std::optional<FuncDecl> parse_func_decl(bool is_public, bool is_extern, bool is_intrinsic, SourceLoc start);
+    std::optional<Decl> parse_type_decl(bool is_public, bool is_attr, std::vector<AttrSpec> attrs, SourceLoc start);
+    std::optional<StructDecl> parse_struct_decl(bool is_public, bool is_attr, std::string name,
+                                                std::vector<TypeParam> type_params,
+                                                std::vector<AttrSpec> attrs, SourceLoc start);
+    std::optional<InterfaceDecl> parse_interface_decl(bool is_public, std::string name,
+                                                      std::vector<TypeParam> type_params, SourceLoc start);
+    std::optional<VarDecl> parse_top_var_decl(bool is_public, SourceLoc start);
+    std::optional<ConstDecl> parse_top_const_decl(bool is_public, SourceLoc start);
+    std::vector<TypeParam> parse_type_param_list();
+    std::vector<std::unique_ptr<TypeExpr>> parse_type_arg_list();
+    std::vector<Param> parse_param_list();
+
+    // Types
+    static bool can_start_type(TokenKind k) noexcept;
+    std::unique_ptr<TypeExpr> parse_type();
+    std::unique_ptr<TypeExpr> parse_return_types();
+    static std::unique_ptr<TypeExpr> clone_type_expr(const TypeExpr* t);
+
+    // Statements
+    std::unique_ptr<BlockStmt> parse_block();
+    std::unique_ptr<Stmt> parse_stmt();
+    std::unique_ptr<Stmt> parse_simple_stmt(bool allow_short_decl);
+    std::unique_ptr<Stmt> parse_if_stmt();
+    std::unique_ptr<Stmt> parse_for_stmt();
+    std::unique_ptr<Stmt> parse_switch_stmt();
+    bool looks_like_comptime_switch_clause(size_t idx) const noexcept;
+    bool parse_switch_clauses(std::vector<SwitchClauseVariant>& out);
+    std::unique_ptr<ComptimeSwitchIf> parse_comptime_switch_if();
+    std::unique_ptr<ComptimeSwitchFor> parse_comptime_switch_for();
+    std::unique_ptr<Stmt> parse_comptime_if_stmt();
+    std::unique_ptr<Stmt> parse_comptime_for_stmt();
+
+    // Expressions (Pratt parser)
+    bool looks_like_generic_args() const noexcept;
+    std::optional<size_t> skip_type_tokens(size_t idx) const noexcept;
+    std::optional<size_t> skip_return_type_tokens(size_t idx) const noexcept;
+    bool looks_like_arrow_closure() const noexcept;
+    std::vector<Param> parse_arrow_param_list();
+    std::unique_ptr<Expr> parse_arrow_closure();
+    std::unique_ptr<Expr> parse_expr(int min_prec = 1);
+    std::unique_ptr<Expr> parse_unary();
+    std::unique_ptr<Expr> parse_postfix();
+    std::unique_ptr<Expr> parse_primary();
+    std::unique_ptr<Expr> parse_struct_lit(std::string pkg_alias, std::string name,
+                                           std::vector<std::unique_ptr<TypeExpr>> type_args, SourceLoc start);
+    std::unique_ptr<Expr> parse_slice_lit(std::unique_ptr<TypeExpr> elem_type, SourceLoc start);
+    std::unique_ptr<Expr> parse_map_lit(std::unique_ptr<TypeExpr> key_type,
+                                        std::unique_ptr<TypeExpr> val_type,
+                                        SourceLoc start);
+
+    static int binary_precedence(TokenKind k) noexcept;
+    static bool is_assign_op(TokenKind k) noexcept;
+
+    std::span<const Token> tokens_;
+    DiagnosticEngine& diag_;
+    size_t pos_ = 0;
+    int pending_gt_ = 0;
+    bool allow_struct_lit_ = true;
+};
+
+} // namespace baf_lang

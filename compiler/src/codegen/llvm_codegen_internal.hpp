@@ -1,0 +1,324 @@
+#pragma once
+
+#include "codegen/llvm_codegen.hpp"
+
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Module.h>
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace llvm {
+class TargetMachine;
+}
+
+namespace baf_lang::codegen_detail {
+
+struct PackageView {
+    size_t id = 0;
+    std::vector<const File*> files;
+};
+
+class CodegenImpl {
+public:
+    CodegenImpl(std::vector<PackageView> packages, EntryMode entry_mode,
+                const SemaResult& sema, BuildProfile profile,
+                DiagnosticEngine& diag, std::string_view module_name);
+    ~CodegenImpl();
+
+    bool compile(bool link_runtime = false);
+    std::string dump_ir() const;
+    bool write_object(const std::string& path);
+
+private:
+    struct VarStorage {
+        const Type* type = nullptr;
+        llvm::Value* ptr = nullptr;
+        bool is_gc_ptr_slot = false;
+        bool is_escaped_box = false;
+        uint64_t struct_root_base = 0;
+        uint64_t struct_root_count = 0;
+        bool is_capture = false;
+    };
+
+    struct LoopTarget {
+        llvm::BasicBlock* break_bb = nullptr;
+        llvm::BasicBlock* continue_bb = nullptr;
+        size_t scope_depth = 0;
+    };
+
+    struct TempRootRange {
+        uint64_t base = 0;
+        uint64_t count = 0;
+    };
+
+    struct LocalRoots {
+        llvm::Value* address;
+        size_t first_slot;
+        size_t count;
+    };
+
+    struct GcFrame {
+        llvm::AllocaInst* storage = nullptr;
+        llvm::StoreInst* prev = nullptr;
+        llvm::StoreInst* count = nullptr;
+        llvm::StoreInst* init = nullptr;
+        llvm::StoreInst* push = nullptr;
+        std::vector<llvm::StoreInst*> pops;
+        std::vector<llvm::GetElementPtrInst*> slots;
+        std::vector<LocalRoots> locals;
+        // Promoted objects that contain references. Each one is placed in the
+        // frame's root array so the collector scans its words while the frame
+        // is live.
+        std::vector<llvm::AllocaInst*> root_objects;
+    };
+
+    struct StackCandidate {
+        llvm::CallInst* allocation;
+        llvm::Type* type;
+        bool has_refs = false;
+    };
+
+    struct FuncCtx {
+        size_t pkg_id = 0;
+        llvm::Function* fn = nullptr;
+        const FuncDecl* decl = nullptr;
+        const Type* return_type = nullptr;
+        uint64_t root_count = 0;
+        uint64_t var_root_count = 0;
+        uint64_t temp_root_count = 0;
+        uint64_t temp_root_cursor = 0;
+        llvm::AllocaInst* gc_frame = nullptr;
+        llvm::Value* gc_top_slot = nullptr;
+        llvm::ArrayType* roots_arr_ty = nullptr;
+        uint64_t next_slot = 0;
+        bool has_defers = false;
+        bool has_delayed_calls = false;
+        llvm::Value* call_env_root = nullptr;
+        llvm::Value* defer_head_ptr = nullptr;
+        llvm::BasicBlock* defer_exit_bb = nullptr;
+        std::optional<VarStorage> ret_storage;
+        std::unordered_map<const Expr*, TempRootRange> temp_root_slots;
+        std::unordered_map<const Expr*, uint64_t> iface_temp_root_slots;
+        std::unordered_map<const Expr*, uint64_t> any_tuple_root_slots;
+        std::vector<uint64_t> active_temp_slots;
+        std::vector<std::unordered_map<std::string, VarStorage>> scopes;
+        std::unordered_map<const void*, VarStorage> decl_storage;
+        std::vector<LoopTarget> loop_stack;
+    };
+
+    bool link_embedded_runtime();
+
+    void init_builtin_types();
+    void declare_runtime_functions();
+    void declare_struct_types();
+    llvm::Type* to_llvm_type(const Type* ty) const;
+    llvm::Constant* create_global_string(std::string_view text, const llvm::Twine& name);
+    std::string mangle_func_name(size_t pkg_id, const FuncDecl& fn) const;
+    void declare_globals();
+    llvm::Constant* try_eval_const_expr(const Expr* e, const Type* ty);
+    llvm::Function* get_or_create_fn_wrapper(const FuncDecl* fn);
+    llvm::Function* get_llvm_func(const FuncDecl* fn);
+
+    void collect_ptr_offsets(const Type* ty, uint64_t base_offset, std::vector<uint64_t>& out);
+    size_t count_gc_ptrs_in_type(const Type* ty);
+    llvm::Constant* create_type_desc_from_offsets(std::string_view label, uint64_t size,
+                                                  const std::vector<uint64_t>& offsets);
+    llvm::Constant* get_defer_node_desc();
+    llvm::Constant* get_or_create_type_desc(const Type* ty);
+    llvm::Constant* get_or_create_itable(const Type* src_ty, const Type* iface_ty);
+    llvm::Value* emit_box_interface(llvm::Value* val, const Type* src_ty, const Type* dst_iface, FuncCtx& fctx);
+    llvm::Value* emit_string_concat(llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx);
+
+    void scan_expr_may_gc(const Expr* e, bool& direct_gc, std::vector<const FuncDecl*>& fn_callees);
+    void scan_stmt_may_gc(const Stmt* s, bool& direct_gc, std::vector<const FuncDecl*>& fn_callees);
+    bool block_may_gc(const BlockStmt& blk);
+    bool expr_may_gc(const Expr& e);
+    void compute_may_gc_funcs();
+    void optimize_gc_storage();
+    void sink_gc_frame_push(llvm::Function* fn, GcFrame& frame,
+                            const std::unordered_map<llvm::BasicBlock*, llvm::Instruction*>& last_call,
+                            const llvm::SmallPtrSet<llvm::BasicBlock*, 32>& can_collect);
+    uint64_t count_var_roots(const void* decl_node, const Type* ty);
+    void add_temp_root_range(FuncCtx& fctx, const Expr* e, const Type* ty);
+    void count_roots_in_expr(const Expr* e, FuncCtx& fctx, bool need_self_root = true);
+    void prescan_expr_var_roots(const Expr* e, FuncCtx& fctx);
+    void prescan_stmt(const Stmt* s, FuncCtx& fctx);
+
+    llvm::Value* get_root_slot_ptr(FuncCtx& fctx, uint64_t slot);
+    void store_temp_roots_rec(FuncCtx& fctx, llvm::Value* val, const Type* ty, uint64_t& slot);
+    void record_temp_root(FuncCtx& fctx, const Expr* e, const Type* ty, llvm::Value* val);
+    void sync_struct_roots(FuncCtx& fctx, const VarStorage& vs);
+    llvm::AllocaInst* create_entry_alloca(FuncCtx& fctx, llvm::Type* ty, const std::string& name);
+    llvm::Value* emit_gc_alloc_size(FuncCtx& fctx, uint64_t sz, llvm::Constant* desc,
+                                    const std::string& name);
+    llvm::Value* emit_gc_alloc_inline(FuncCtx& fctx, const Type* elem_ty, llvm::Constant* desc,
+                                      const std::string& name);
+    llvm::Value* emit_local_gc_alloc(FuncCtx& fctx, const Type* elem_ty, const std::string& name);
+    VarStorage alloc_local_var(FuncCtx& fctx, const std::string& name, const Type* ty, const void* decl_node);
+    llvm::Value* get_var_addr(const VarStorage& vs);
+    const VarStorage* lookup_storage(FuncCtx& fctx, const std::string& name) const;
+    void emit_pop_frame_if_needed(FuncCtx& fctx);
+    void clear_temp_roots(FuncCtx& fctx);
+    void clear_scope_roots(FuncCtx& fctx, const std::unordered_map<std::string, VarStorage>& scope);
+    void setup_gc_frame_and_defers(FuncCtx& fctx, bool has_env_root);
+
+    void emit_function(size_t pkg_id, const FuncDecl& fn);
+    void emit_runtime_init(llvm::Value* init_sp);
+    void emit_start_asm();
+    void emit_start_wrapper();
+    llvm::Value* emit_main(llvm::Function* entry_fn);
+    llvm::Value* emit_tests();
+    void emit_benchmarks();
+    llvm::Value* emit_error_message(llvm::Value* itab, llvm::Value* data);
+    llvm::Value* emit_bound_method(const FieldExpr& fe, const BoundMethodInfo& bm,
+                                   const Expr* expr, FuncCtx& fctx);
+    llvm::Value* emit_func_lit(const FuncLitExpr& lit, const Expr* expr, FuncCtx& fctx);
+
+    void emit_block(const BlockStmt& blk, FuncCtx& fctx);
+    void emit_stmt(const Stmt& stmt, FuncCtx& fctx);
+    void emit_multi_assign(const Stmt& stmt, const MultiAssignStmt& node, FuncCtx& fctx);
+    llvm::Value* emit_map_get(llvm::Value* map, llvm::Value* key, llvm::AllocaInst* value,
+                              const llvm::Twine& name = "");
+    llvm::Value* emit_inc_dec(TokenKind op, const Type* ty, llvm::Value* cur);
+    llvm::Value* emit_compound_op(TokenKind op, const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx);
+
+    llvm::Value* emit_eq_comparison(const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx);
+    void emit_switch_stmt(const Stmt& stmt, const SwitchStmt& node, FuncCtx& fctx);
+    void emit_for_range(const Stmt& stmt, const ForRangeStmt& node, FuncCtx& fctx);
+
+    void emit_defer_exit_block(FuncCtx& fctx);
+    void emit_delayed_call(const Expr& expr, FuncCtx& fctx);
+
+    llvm::Value* to_i64(llvm::Value* v, const Type* ty);
+    void emit_bounds_check(FuncCtx& fctx, llvm::Value* idx, llvm::Value* len);
+    void emit_slice_bounds_check(FuncCtx& fctx, llvm::Value* low, llvm::Value* high, llvm::Value* max_len);
+    llvm::Value* emit_lvalue(const Expr* e, FuncCtx& fctx, const VarStorage** out_root_sync = nullptr);
+    llvm::Constant* emit_const_val(const ConstVal& cv);
+    llvm::Value* emit_expr_raw(const Expr* e, FuncCtx& fctx);
+    llvm::Value* emit_expr(const Expr* e, FuncCtx& fctx);
+
+    struct CallReceiver {
+        const Expr* expr = nullptr;
+        const Type* type = nullptr;
+    };
+    struct CallInputs {
+        llvm::Value* receiver = nullptr;
+        std::vector<llvm::Value*> args;
+    };
+    CallReceiver call_receiver(const CallExpr& call, const ResolvedCall& rc) const;
+    llvm::Value* emit_call_receiver(CallReceiver receiver, const ResolvedCall& rc, FuncCtx& fctx);
+    const std::vector<const Type*>& call_params(const ResolvedCall& rc, CallReceiver receiver) const;
+    llvm::Value* emit_call(const CallExpr& call, const Expr* call_expr, FuncCtx& fctx,
+                           const CallInputs* captured = nullptr);
+
+    std::vector<PackageView> packages_;
+    EntryMode entry_mode_;
+    const SemaResult& sema_;
+    BuildProfile profile_;
+    DiagnosticEngine& diag_;
+
+    std::unique_ptr<llvm::LLVMContext> ctx_;
+    std::unique_ptr<llvm::Module> mod_;
+    llvm::IRBuilder<> builder_;
+    std::unique_ptr<llvm::TargetMachine> tm_;
+
+    llvm::PointerType* ptr_ty_ = nullptr;
+    llvm::Type* i8_ty_ = nullptr;
+    llvm::Type* i16_ty_ = nullptr;
+    llvm::Type* i32_ty_ = nullptr;
+    llvm::Type* i64_ty_ = nullptr;
+    llvm::Type* f32_ty_ = nullptr;
+    llvm::Type* f64_ty_ = nullptr;
+    llvm::Type* bool_ty_ = nullptr;
+    llvm::Type* void_ty_ = nullptr;
+    llvm::StructType* baf_string_ty_ = nullptr;
+    llvm::StructType* baf_slice_ty_ = nullptr;
+    llvm::StructType* baf_map_iter_ty_ = nullptr;
+    llvm::StructType* baf_type_desc_ty_ = nullptr;
+    llvm::StructType* baf_iface_ty_ = nullptr;
+    llvm::StructType* baf_fmt_arg_ty_ = nullptr;
+    llvm::StructType* baf_gc_fast_ty_ = nullptr;
+    llvm::StructType* baf_closure_ty_ = nullptr;
+    llvm::StructType* baf_defer_node_ty_ = nullptr;
+    llvm::Constant* defer_node_desc_ = nullptr;
+    uint64_t closure_counter_ = 0;
+    uint64_t wrapper_counter_ = 0;
+    uint64_t delayed_call_counter_ = 0;
+    uint64_t itable_counter_ = 0;
+
+    llvm::FunctionCallee rt_init_;
+    llvm::FunctionCallee rt_shutdown_;
+    llvm::FunctionCallee os_init_args_;
+    llvm::FunctionCallee task_init_;
+    llvm::FunctionCallee gc_register_globals_;
+    llvm::FunctionCallee task_spawn_scoped_;
+    llvm::FunctionCallee task_spawn_child_;
+    llvm::FunctionCallee task_safepoint_;
+    llvm::FunctionCallee task_drain_;
+    llvm::FunctionCallee task_block_begin_;
+    llvm::FunctionCallee task_block_end_;
+    llvm::FunctionCallee rt_exit_;
+    llvm::FunctionCallee sys_write_;
+    llvm::FunctionCallee rt_memcmp_;
+    llvm::FunctionCallee rt_str_switch_short_;
+    llvm::FunctionCallee rt_str_switch_long_;
+    llvm::FunctionCallee gc_push_frame_;
+    llvm::FunctionCallee gc_pop_frame_;
+    llvm::FunctionCallee gc_alloc_;
+    llvm::FunctionCallee gc_alloc_slow_;
+    llvm::FunctionCallee gc_top_slot_;
+    llvm::GlobalVariable* gc_top_global_ = nullptr;
+    llvm::GlobalVariable* gc_fast_global_ = nullptr;
+    llvm::FunctionCallee slice_make_into_;
+    llvm::FunctionCallee slice_append_into_;
+    llvm::FunctionCallee str_from_bytes_into_;
+    llvm::FunctionCallee bytes_from_str_into_;
+    llvm::FunctionCallee str_concat_into_;
+    llvm::FunctionCallee slice_copy_;
+    llvm::FunctionCallee bounds_check_;
+    llvm::FunctionCallee slice_bounds_check_;
+    llvm::FunctionCallee bounds_panic_;
+    llvm::FunctionCallee slice_bounds_panic_;
+    llvm::FunctionCallee nil_iface_panic_;
+    llvm::FunctionCallee map_make_;
+    llvm::FunctionCallee map_len_;
+    llvm::FunctionCallee map_get_;
+    llvm::FunctionCallee map_set_;
+    llvm::FunctionCallee map_find_or_insert_;
+    llvm::FunctionCallee map_delete_;
+    llvm::FunctionCallee map_iter_init_into_;
+    llvm::FunctionCallee map_iter_next_;
+    llvm::FunctionCallee rt_test_begin_;
+    llvm::FunctionCallee rt_test_start_;
+    llvm::FunctionCallee rt_test_end_;
+    llvm::FunctionCallee rt_test_summary_;
+    llvm::FunctionCallee rt_printf_;
+    llvm::FunctionCallee rt_sprintf_;
+    llvm::FunctionCallee rt_panic_str_;
+    llvm::FunctionCallee rt_panic_arg_;
+
+    llvm::Value* pack_fmt_arg(const Type* aty, llvm::Value* aval);
+
+    std::unordered_map<const Type*, llvm::StructType*> struct_llvm_types_;
+    std::unordered_map<const Type*, llvm::Constant*> type_descs_;
+    std::map<std::pair<const Type*, const Type*>, llvm::Constant*> itables_;
+    std::unordered_map<const FuncDecl*, llvm::Function*> llvm_funcs_;
+    std::vector<std::pair<size_t, const FuncDecl*>> pending_funcs_;
+    std::unordered_map<const FuncDecl*, llvm::Function*> fn_wrappers_;
+    std::unordered_map<const FuncDecl*, llvm::Function*> task_runner_bridges_;
+    std::unordered_map<const FuncDecl*, llvm::Function*> bound_method_thunks_;
+    std::unordered_set<const FuncDecl*> may_gc_funcs_;
+    std::unordered_map<llvm::Function*, GcFrame> gc_frames_;
+    std::vector<StackCandidate> stack_candidates_;
+    std::unordered_map<size_t, std::unordered_map<std::string, VarStorage>> globals_;
+};
+
+} // namespace baf_lang::codegen_detail

@@ -1,0 +1,413 @@
+import (
+    "io"
+    "net"
+    "net/url"
+    "strconv"
+    "strings"
+    "sys"
+)
+
+extern fn baf_rt_index_byte(addr u64, len i64, c u8) i64
+
+pub const method_get = "GET"
+pub const method_head = "HEAD"
+pub const method_post = "POST"
+pub const method_put = "PUT"
+pub const method_patch = "PATCH"
+pub const method_delete = "DELETE"
+pub const method_options = "OPTIONS"
+
+const max_header_bytes = 16 * 1024
+const max_body_bytes = 1024 * 1024
+
+type EmptyBody struct {}
+
+var empty_body EmptyBody
+
+pub fn (b *EmptyBody) read(dst []u8) (i64, error) {
+    if len(dst) == 0 {
+        return 0, nil
+    }
+    return 0, io.eof()
+}
+
+pub type URL struct {
+    pub path str
+    pub raw_query str
+}
+
+pub fn (u URL) query() (url.Values, error) {
+    return url.parse_query(u.raw_query)
+}
+
+type PathValues struct {
+    params []PathParam
+}
+
+type PathParam struct {
+    name  str
+    value str
+}
+
+pub type ServerRequest struct {
+    pub method str
+    pub url URL
+    pub proto str
+    pub header Header
+    pub body io.Reader
+    pub content_length i64
+    pub host str
+    pub request_uri str
+    pub remote_addr str
+    path_values *PathValues
+    connection *ConnReader
+}
+
+pub fn (r *ServerRequest) path_value(name str) str {
+    if r.path_values != nil {
+        for _, param := range r.path_values.params {
+            if param.name == name {
+                return param.value
+            }
+        }
+    }
+    return ""
+}
+
+pub fn (r *ServerRequest) set_path_value(name str, value str) void {
+    if r.path_values == nil {
+        r.path_values = new(PathValues)
+    }
+    for i := 0; i < len(r.path_values.params); i++ {
+        if r.path_values.params[i].name == name {
+            r.path_values.params[i].value = value
+            return
+        }
+    }
+    r.path_values.params = append(r.path_values.params, PathParam{name: name, value: value})
+}
+
+fn valid_target(target str) bool {
+    if len(target) == 0 || target[0] != '/' {
+        return false
+    }
+    for i := 0; i < len(target); i++ {
+        if target[i] <= ' ' || target[i] >= 127 || target[i] == '#' {
+            return false
+        }
+    }
+    return true
+}
+
+fn intern_method(m str) (str, bool) {
+    switch m {
+    case "GET": return method_get, true
+    case "POST": return method_post, true
+    case "HEAD": return method_head, true
+    case "PUT": return method_put, true
+    case "DELETE": return method_delete, true
+    case "PATCH": return method_patch, true
+    case "OPTIONS": return method_options, true
+    }
+    return m, false
+}
+
+type ConnReader struct {
+    conn net.Conn
+    buf  []u8
+    r    i64
+    w    i64
+    err  error
+    response *Response
+}
+
+fn new_conn_reader(conn net.Conn) ConnReader {
+    return ConnReader{
+        conn: conn,
+        buf:  make([]u8, 2032),
+    }
+}
+
+fn (cr *ConnReader) read_request_head() (str, bool, i64) {
+    base := sys.slice_data_addr(cr.buf)
+    checked := 0
+    for {
+        avail := cr.w - cr.r
+        pos := cr.r + checked
+        for pos < cr.w {
+            idx := baf_rt_index_byte(base + u64(pos), cr.w - pos, '\n')
+            if idx < 0 {
+                break
+            }
+            nl := pos + idx
+            if nl + 1 - cr.r > max_header_bytes {
+                return "", false, status_request_header_fields_too_large
+            }
+            if nl - cr.r >= 3 && cr.buf[nl-1] == '\r' && cr.buf[nl-2] == '\n' && cr.buf[nl-3] == '\r' {
+                raw := str(cr.buf[cr.r : nl-3])
+                cr.r = nl + 1
+                return raw, false, 0
+            }
+            pos = nl + 1
+        }
+        if avail >= max_header_bytes {
+            return "", false, status_request_header_fields_too_large
+        }
+        if cr.err != nil {
+            if avail == 0 {
+                return "", true, 0
+            }
+            return "", false, status_bad_request
+        }
+        if cr.r > 0 {
+            if avail > 0 {
+                _ = copy(cr.buf[:avail], cr.buf[cr.r:cr.w])
+            }
+            cr.r = 0
+            cr.w = avail
+        }
+        if cr.w >= len(cr.buf) {
+            new_sz := len(cr.buf) * 2
+            if new_sz > max_header_bytes {
+                new_sz = max_header_bytes
+            }
+            nb := make([]u8, new_sz)
+            _ = copy(nb, cr.buf[:cr.w])
+            cr.buf = nb
+            base = sys.slice_data_addr(cr.buf)
+        }
+        n, rerr := cr.conn.read(cr.buf[cr.w:])
+        if n > 0 {
+            cr.w += n
+        }
+        if rerr != nil {
+            cr.err = rerr
+        } else if n == 0 {
+            cr.err = io.eof()
+        }
+        if avail >= 3 {
+            checked = avail - 3
+        } else {
+            checked = 0
+        }
+    }
+    return "", false, status_bad_request
+}
+
+fn (cr *ConnReader) read_exact(dst []u8) error {
+    off := 0
+    need := len(dst)
+    if cr.r < cr.w {
+        n := copy(dst, cr.buf[cr.r:cr.w])
+        cr.r += n
+        off += n
+    }
+    for off < need {
+        if cr.err != nil {
+            return cr.err
+        }
+        n, rerr := cr.conn.read(dst[off:])
+        if n > 0 {
+            off += n
+        }
+        if rerr != nil {
+            cr.err = rerr
+            if off < need {
+                return rerr
+            }
+        } else if n == 0 {
+            return io.eof()
+        }
+    }
+    return nil
+}
+
+fn parse_request_head(raw str, body_limit i64) (*ServerRequest, bool, i64) {
+    nl := strings.index_byte(raw, '\n')
+    var req_line str
+    var rest_headers str
+    if nl < 0 {
+        req_line = raw
+        rest_headers = ""
+    } else {
+        if nl == 0 || raw[nl-1] != '\r' {
+            return nil, true, status_bad_request
+        }
+        req_line = raw[:nl-1]
+        rest_headers = raw[nl+1:]
+    }
+
+    sp1 := strings.index_byte(req_line, ' ')
+    if sp1 <= 0 {
+        return nil, true, status_bad_request
+    }
+    raw_method := req_line[:sp1]
+    method, known_method := intern_method(raw_method)
+    if !known_method && !valid_token(method) {
+        return nil, true, status_bad_request
+    }
+    rest := req_line[sp1+1:]
+    sp2 := strings.index_byte(rest, ' ')
+    if sp2 <= 0 {
+        return nil, true, status_bad_request
+    }
+    target := rest[:sp2]
+    proto := rest[sp2+1:]
+    if !valid_target(target) {
+        return nil, true, status_bad_request
+    }
+    if proto == "HTTP/1.1" {
+        proto = "HTTP/1.1"
+    } else if proto == "HTTP/1.0" {
+        proto = "HTTP/1.0"
+    } else {
+        if len(proto) == 8 && strings.has_prefix(proto, "HTTP/") && proto[6] == '.' &&
+           proto[5] >= '0' && proto[5] <= '9' && proto[7] >= '0' && proto[7] <= '9' {
+            return nil, true, status_http_version_not_supported
+        }
+        return nil, true, status_bad_request
+    }
+
+    path := target
+    query := ""
+    qidx := strings.index_byte(target, '?')
+    if qidx >= 0 {
+        path = target[:qidx]
+        query = target[qidx+1:]
+    }
+
+    req := new(ServerRequest)
+    req.method = method
+    req.request_uri = target
+    req.url = URL{path: path, raw_query: query}
+    req.proto = proto
+    req.body = &empty_body
+
+    host_count := 0
+    cl_count := 0
+    cl_val := ""
+    te_count := 0
+    te_val := ""
+    expect_count := 0
+    expect_val := ""
+    has_conn_close := false
+    has_conn_keep_alive := false
+
+    for len(rest_headers) > 0 {
+        fnl := strings.index_byte(rest_headers, '\n')
+        var field str
+        if fnl >= 0 {
+            if fnl == 0 || rest_headers[fnl-1] != '\r' {
+                return nil, true, status_bad_request
+            }
+            field = rest_headers[:fnl-1]
+            rest_headers = rest_headers[fnl+1:]
+        } else {
+            field = rest_headers
+            rest_headers = ""
+        }
+        colon := strings.index_byte(field, ':')
+        if colon <= 0 {
+            return nil, true, status_bad_request
+        }
+        raw_name := field[:colon]
+        raw_val := field[colon+1:]
+        key, known_header := canonical_header_name(raw_name)
+        if !known_header && !valid_token(raw_name) {
+            return nil, true, status_bad_request
+        }
+        if !valid_field_value(raw_val) {
+            return nil, true, status_bad_request
+        }
+        val := trim_ows(raw_val)
+        req.header.add_normalized(key, val)
+        if key == "host" {
+            host_count++
+            req.host = val
+        } else if key == "content-length" {
+            cl_count++
+            cl_val = val
+        } else if key == "transfer-encoding" {
+            te_count++
+            te_val = val
+        } else if key == "expect" {
+            expect_count++
+            expect_val = val
+        } else if key == "connection" {
+            if header_value_has_token(val, "close") {
+                has_conn_close = true
+            }
+            if header_value_has_token(val, "keep-alive") {
+                has_conn_keep_alive = true
+            }
+        }
+    }
+
+    if host_count > 1 || (proto == "HTTP/1.1" && host_count == 0) {
+        return nil, true, status_bad_request
+    }
+    if host_count == 1 {
+        if req.host == "" || strings.index_byte(req.host, ',') >= 0 ||
+           strings.index_byte(req.host, ' ') >= 0 || strings.index_byte(req.host, '\t') >= 0 {
+            return nil, true, status_bad_request
+        }
+    }
+    if te_count > 0 {
+        if te_count != 1 || cl_count > 0 || proto != "HTTP/1.1" {
+            return nil, true, status_bad_request
+        }
+        if !strings.equal_fold(te_val, "chunked") {
+            return nil, true, status_not_implemented
+        }
+        req.content_length = -1
+    }
+    if cl_count > 1 {
+        return nil, true, status_bad_request
+    }
+    if expect_count > 0 {
+        if expect_count != 1 || proto != "HTTP/1.1" || !strings.equal_fold(expect_val, "100-continue") {
+            return nil, true, status_expectation_failed
+        }
+    }
+    if cl_count == 1 {
+        if len(cl_val) == 0 {
+            return nil, true, status_bad_request
+        }
+        for i := 0; i < len(cl_val); i++ {
+            if cl_val[i] < '0' || cl_val[i] > '9' {
+                return nil, true, status_bad_request
+            }
+        }
+        size, err := strconv.parse_u64(cl_val, 10)
+        if err != nil || size > u64(body_limit) {
+            return nil, true, status_request_entity_too_large
+        }
+        req.content_length = i64(size)
+    }
+
+    wants_close := has_conn_close || (proto == "HTTP/1.0" && !has_conn_keep_alive)
+    return req, wants_close, 0
+}
+
+fn read_request_conn(cr *ConnReader, body_limit i64) (*ServerRequest, bool, i64) {
+    raw, eof, status := cr.read_request_head()
+    if status != 0 {
+        return nil, true, status
+    }
+    if eof {
+        return nil, true, 0
+    }
+    return parse_request_head(raw, body_limit)
+}
+
+fn trim_ows(s str) str {
+    start := 0
+    end := len(s)
+    for start < end && (s[start] == ' ' || s[start] == '\t') {
+        start++
+    }
+    for end > start && (s[end-1] == ' ' || s[end-1] == '\t') {
+        end--
+    }
+    return s[start:end]
+}

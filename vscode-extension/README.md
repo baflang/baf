@@ -1,0 +1,60 @@
+# Baf Language for Visual Studio Code
+
+Language support for the [Baf programming language](https://baflang.dev) (`.baf` files).
+
+## Features
+
+- **Syntax Highlighting** (`syntaxes/baf.tmLanguage.json`): keywords (`pub`, `extern`, `intrinsic`, `attr`, `fn`, `type`, `struct`, `interface`, `map`, `range`, `switch`, `case`, `default`, `defer`, `baf`, `comptime`, etc.), `@Attr` / `@pkg.Attr` attribute annotations, primitive types & constraints (`void`, `bool`, `str`, `any`, `comparable`, `i8`–`i64`, `u8`–`u64`, `f32`, `f64`), generic `<...>` type parameters/arguments (including nested generics), closures/function types, variadic `...`, builtins and comptime helpers (`len`, `cap`, `make`, `append`, `new`, `delete`, `copy`, `fields_of`, `elem_of`, `key_of`, `val_of`, `is_*`, `is_same`, `implements`, `has_attr`, `type_attr`), numbers, single-quoted character/byte literals (`'a'`, `'\x08'`), strings with escape and `printf` format placeholder highlighting, and comments.
+- **Language Configuration** (`language-configuration.json`): bracket matching, auto-closing pairs, comments, folding markers, and indentation rules (including `case:` / `default:` in `switch` statements).
+- **Snippets** (`snippets/baf.json`): `pkg`, `imp`, `fn`, `pfn`, `fnl`, `gfn`, `pgfn`, `meth`, `pmeth`, `struct`, `pstruct`, `gstruct`, `pgstruct`, `attr`, `iface`, `forr`, `fori`, `if`, `ife`, `cif`, `cfor`, `switch`, `switcht`, `defer`, `test`, `pf`.
+- **Hover & Completion**: Hover over a struct type to see its full declaration, including its fields. Hover over a field, function, or other named item to see its signature and any leading comments. A field's trailing comment also works as documentation. With a compiler that supports `baf check --overlay --hover-info`, hover over a lambda parameter or its use to see its type, or hover over `=>` to see the full signature. Complete local and package declarations, built-ins, and visible members of imported packages and recognized struct or interface types. Use `.` for member suggestions or invoke completion manually.
+- **Diagnostics & Commands**:
+  - Compiler diagnostics update as you edit, including unsaved changes in other open Baf files. Diagnostics also run on open and save. Live diagnostics require a compiler that supports `baf check --overlay`. Older compilers still check saved files.
+  - `Baf: Check Current File` (`baf.check`)
+  - `Baf: Run Current File` (`baf.run`)
+  - `Baf: Run Package Tests` (`baf.test`)
+  - Problem matcher `"baf"` for tasks.
+
+## Settings
+
+- `baf.compilerPath`: Path to the `baf` executable (defaults to `baf`; auto-detects `build/compiler/baf` inside the workspace when left as `baf`).
+- `baf.stdDir`: Path to `std/` (`BAF_STD_DIR`; auto-detected from workspace if empty).
+- `baf.runtimeLib`: Path to `libbaf_runtime.a` (`BAF_RUNTIME_LIB`; auto-detected from workspace if empty).
+- `baf.checkOnSave`: Run `baf check` automatically when opening or saving `.baf` files (default `true`).
+- `baf.checkOnChange`: Check unsaved `.baf` buffers after a short pause in typing (default `true`).
+
+## Running & Installing Locally
+
+Build the `.vsix` package and install it into VS Code:
+
+```bash
+./vscode-extension/install.sh
+```
+
+Package hover and completion use the compiler's `baf resolve-import` command. The extension runs Baf from the open file's directory so that each file uses the nearest `baf.toml`.
+
+Rebuild Baf with `cmake --build build --target baf` if the checkout is already configured. The extension picks up `build/compiler/baf` when this repository is the workspace root. For other workspaces, install the updated compiler with `./compiler/install.sh` or set `baf.compilerPath` to the updated binary.
+
+To install into a different VS Code-compatible CLI (such as `codium` or `cursor`), override `CODE_BIN`:
+
+```bash
+CODE_BIN=codium ./vscode-extension/install.sh
+```
+
+Launch an Extension Development Host directly from this repository:
+
+```bash
+code --extensionDevelopmentPath=./vscode-extension
+```
+
+Or symlink it into your local VS Code extensions directory:
+
+```bash
+ln -s "$(pwd)/vscode-extension" ~/.vscode/extensions/baf-lang
+```
+
+To package a `.vsix` archive:
+
+```bash
+cd vscode-extension && npx @vscode/vsce package
+```

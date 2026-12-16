@@ -1,0 +1,66 @@
+# Benchmarks
+
+Build Baf, then run `benchmarks/run.sh` from the repository root. The runner also needs Go, Cargo, Rust, and Python 3. Set `BAF_BIN` to use a specific Baf compiler. Use `--only` to select individual workloads and `--help` for the full set of options.
+
+Each Baf workload is a standalone `main.baf` program. Run package tests in `*.test.baf` files with `baf test`.
+
+Execution measurements use `baf build --optimized` and Rust's release profile with `-C target-cpu=native`. Development compile timings use `baf build --debug` and Rust's dev profile with Cargo's normal CPU target settings.
+
+`Execution Time per Run` summarizes elapsed times for program benchmarks across `--runs`. `Sample Latency` compares the median and tail for the unit of work shown in the `Sample` column, such as a batch or a JSON round trip. The runner calculates both statistics within each program run and reports the median of each across runs.
+
+Each program benchmark's `tail` column uses nearest-rank p99.9 when each contributing sample set has at least 1,000 observations, or `max` when any set has fewer observations. With the default five runs, the execution-time tail is the slowest run. In `Sample Latency`, `max` is the median of the per-run maxima.
+
+The comparison tables show a `Geomean vs. best` footer. Each measurement is divided by the smallest value for that metric in its row. For `HTTP Requests/s`, the largest value is divided by each language's value. The runner takes the geometric mean separately for each metric, with equal weight for each row and `1.00×` as the best per-row baseline. `n` counts rows with positive measurements in every column for that metric. In color output, the best and worst values appear in green and red. A winner at least twice as good as the runner-up or a loser at least twice as bad as the next-to-last value also appears in bold.
+
+## Task scheduling and allocation
+
+```sh
+benchmarks/run.sh --only task_runtime,gc_alloc
+```
+
+The runner measures each case on one logical CPU and again on up to four, using the same Linux CPU affinity for all three languages. Baf's scheduler takes its CPU budget from that affinity. The runner checks the work count, sample count, and checksum on every run and across CPU counts.
+
+- **`task_runtime` spawn** starts and joins 128 batches of 1,024 short tasks. Each task computes one value for the checksum. The batch latency covers task submission through result collection. Baf uses `spawn` and `sync.WaitGroup`, Go uses goroutines and `sync.WaitGroup`, and Rust uses Tokio tasks and join handles.
+- **`task_runtime` mutex** starts four tasks together and runs them against one counter under a mutex. Each task times 512 batches of 512 lock, update, and unlock operations. The workload stays fixed across CPU counts. Rust uses the standard library mutex inside Tokio tasks.
+- **`gc_alloc`** keeps 16,384 eight-node chains alive across 256 allocation batches. Each batch creates 512 more chains and 32 buffers alternating between 16 and 64 KiB. It writes and reads one byte per 4 KiB of buffer. The live set and batches are divided among one allocation worker per selected logical CPU. Execution timing starts after the live set is built and ends after workers finish, including the final live-set checksum. Baf and Go reclaim memory through garbage collection, while Rust uses `Box` and `Vec` with scoped threads and ownership-based cleanup.
+
+## Map churn and JSON
+
+```sh
+benchmarks/run.sh --only hashmap_churn,json
+```
+
+The runner pins all three languages to one logical CPU on Linux and reports runtime measurements as medians across `--runs`. It verifies each case's checksum, work count, and sample count across languages and runs.
+
+- **`hashmap_churn`** keeps an integer map at 40,000 entries after a prefill outside the timed window. Each of 8,192 batches deletes, inserts, and looks up 128 keys. The `reuse` case reinserts each deleted key, and `rotate` inserts a fresh key on every replacement.
+- **`json`** performs 20,000 round trips on one payload containing nested records with 1, 8, and 64 fields. Each round trip encodes the payload, then decodes those bytes for the next iteration. The payload includes escaped strings, booleans, `f32` and `f64`, every signed and unsigned integer width from 8 to 64 bits, nested objects, and arrays of objects, integers, and strings. Each implementation checks the final payload against the original JSON fixture outside the timed window. Baf uses `json`, Go uses `encoding/json/v2`, and Rust uses `serde_json`.
+
+## Sorting
+
+```sh
+benchmarks/run.sh --only sort
+BAF_STD_DIR=$PWD/std build/compiler/baf bench std/slices
+```
+
+The comparison times in-place comparator sorts on one logical CPU. Baf uses
+`slices.sort_func`, Go uses `slices.SortFunc`, and Rust uses `sort_unstable_by`.
+Cases include 1,024 and 32,768 random `u64` keys, sorted keys, reverse order,
+four adjacent inversions, eight distinct keys, and 24-byte records with unique
+random keys. All three programs generate the same inputs and verify sorted
+order and a result checksum. Input setup and verification are outside each
+timed sample.
+
+The Baf package benchmarks also report allocations. They include restoring the
+input into a reused work buffer in each operation.
+
+## Sustained HTTP
+
+```sh
+benchmarks/run.sh --only http_sustained
+```
+
+The standard suite runs `http_sustained` with 16 and 2,048 concurrent clients. Each language gets one 10-second measurement at each client count, for 60 seconds of measurement plus builds, server startup, connection setup, and draining.
+
+Each case starts a fresh server on IPv4 loopback. The load generator opens one HTTP/1.1 keep-alive connection per client and verifies a JSON `GET /` on every connection before measurement. It also checks the `404` and `405` responses. Each client sends its next request after reading and verifying the previous response. The servers use Baf's `net/http`, Go's `net/http`, and Rust's Hyper with Tokio. On Linux with at least two available logical CPUs, the server and load generator use disjoint sets of up to four logical CPUs each.
+
+The tables report verified responses completed per second, median and nearest-rank p99.9 request latency, and peak server RSS for the whole run. The load generator drains outstanding requests after the window. Throughput and latency count responses verified within the window. A connection or response error fails the case.

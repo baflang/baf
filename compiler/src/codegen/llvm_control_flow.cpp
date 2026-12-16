@@ -1,0 +1,568 @@
+#include "codegen/llvm_codegen_internal.hpp"
+
+#include <cstring>
+#include <unordered_set>
+
+namespace baf_lang::codegen_detail {
+
+namespace {
+
+std::optional<uint64_t> try_get_const_int(const SemaResult& sema, const Expr* e, const Type* ty) {
+    if (!e || !ty || !ty->is_integer()) {
+        return std::nullopt;
+    }
+    if (auto cit = sema.comptime_expr_values.find(e); cit != sema.comptime_expr_values.end()) {
+        const ConstVal& cv = cit->second;
+        if (cv.type && cv.type->is_integer()) {
+            return cv.type->is_signed() ? static_cast<uint64_t>(cv.i64_val) : cv.u64_val;
+        }
+    }
+    if (const auto* il = std::get_if<IntLitExpr>(&e->node)) {
+        return il->value;
+    }
+    if (const auto* un = std::get_if<UnaryExpr>(&e->node)) {
+        if (un->op == TokenKind::Minus || un->op == TokenKind::Plus) {
+            if (auto inner = try_get_const_int(sema, un->operand.get(), ty)) {
+                return (un->op == TokenKind::Minus) ? (0ULL - *inner) : *inner;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string_view> try_get_const_str(const SemaResult& sema, const Expr* e) {
+    if (!e) {
+        return std::nullopt;
+    }
+    if (auto cit = sema.comptime_expr_values.find(e); cit != sema.comptime_expr_values.end()) {
+        if (cit->second.type && cit->second.type->is_string()) {
+            return cit->second.str_val;
+        }
+    }
+    if (const auto* sl = std::get_if<StringLitExpr>(&e->node)) {
+        return sl->value;
+    }
+    return std::nullopt;
+}
+
+uint64_t pack_short_str_key(std::string_view s) {
+    const size_t len = s.size();
+    const char* p = s.data();
+    if (len >= 4) {
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+        std::memcpy(&lo, p, 4);
+        std::memcpy(&hi, p + len - 4, 4);
+        return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+    }
+    if (len >= 2) {
+        uint16_t lo = 0;
+        std::memcpy(&lo, p, 2);
+        const uint8_t hi = static_cast<uint8_t>(p[len - 1]);
+        return (static_cast<uint64_t>(hi) << 16) | static_cast<uint64_t>(lo);
+    }
+    if (len == 1) {
+        return static_cast<uint8_t>(p[0]);
+    }
+    return 0;
+}
+
+uint64_t hash_short_str_key(uint64_t key_bits, uint64_t len) {
+    const uint64_t h = (key_bits ^ (len * 0x9e3779b97f4a7c15ULL)) * 0xbf58476d1ce4e5b9ULL;
+    return h ^ (h >> 32);
+}
+
+uint64_t hash_long_str_key(std::string_view s) {
+    const uint64_t len = s.size();
+    const char* p = s.data();
+    uint64_t a = 0;
+    uint64_t b = 0;
+    if (len >= 8) {
+        std::memcpy(&a, p, 8);
+        std::memcpy(&b, p + len - 8, 8);
+        if (len > 16) {
+            uint64_t mid = 0;
+            std::memcpy(&mid, p + (len >> 1) - 4, 8);
+            b ^= mid * 0xbf58476d1ce4e5b9ULL;
+        }
+    } else if (len >= 4) {
+        uint32_t lo = 0;
+        uint32_t hi = 0;
+        std::memcpy(&lo, p, 4);
+        std::memcpy(&hi, p + len - 4, 4);
+        a = lo;
+        b = hi;
+    } else if (len >= 2) {
+        uint16_t lo = 0;
+        std::memcpy(&lo, p, 2);
+        a = lo;
+        b = static_cast<uint8_t>(p[len - 1]);
+    } else if (len == 1) {
+        a = static_cast<uint8_t>(p[0]);
+    }
+    uint64_t h = (a ^ (len * 0x9e3779b97f4a7c15ULL)) * 0xbf58476d1ce4e5b9ULL;
+    h ^= b * 0x9e3779b97f4a7c15ULL;
+    return h ^ (h >> 32);
+}
+
+} // namespace
+
+llvm::Value* CodegenImpl::emit_eq_comparison(const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx) {
+    if (ty->is_float()) {
+        return builder_.CreateFCmpOEQ(lhs, rhs);
+    }
+    if (ty->is_string()) {
+        llvm::Value* ldata = builder_.CreateExtractValue(lhs, 0);
+        llvm::Value* llen = builder_.CreateExtractValue(lhs, 1);
+        llvm::Value* rdata = builder_.CreateExtractValue(rhs, 0);
+        llvm::Value* rlen = builder_.CreateExtractValue(rhs, 1);
+        llvm::Value* len_eq = builder_.CreateICmpEQ(llen, rlen);
+        auto* cmp_bb = llvm::BasicBlock::Create(*ctx_, "str.cmp", fctx.fn);
+        auto* end_bb = llvm::BasicBlock::Create(*ctx_, "str.cmp.end", fctx.fn);
+        llvm::BasicBlock* entry_bb = builder_.GetInsertBlock();
+        builder_.CreateCondBr(len_eq, cmp_bb, end_bb);
+
+        builder_.SetInsertPoint(cmp_bb);
+        llvm::Value* mc = builder_.CreateCall(rt_memcmp_, {ldata, rdata, llen});
+        llvm::Value* bytes_eq = builder_.CreateICmpEQ(mc, llvm::ConstantInt::get(i32_ty_, 0));
+        builder_.CreateBr(end_bb);
+
+        builder_.SetInsertPoint(end_bb);
+        auto* phi = builder_.CreatePHI(bool_ty_, 2);
+        phi->addIncoming(llvm::ConstantInt::get(bool_ty_, 0), entry_bb);
+        phi->addIncoming(bytes_eq, cmp_bb);
+        return phi;
+    }
+    if (ty->is_slice()) {
+        llvm::Value* ldata = builder_.CreateExtractValue(lhs, 0);
+        llvm::Value* rdata = builder_.CreateExtractValue(rhs, 0);
+        return builder_.CreateICmpEQ(ldata, rdata);
+    }
+    if (ty->is_func()) {
+        llvm::Value* lfn = builder_.CreateExtractValue(lhs, 0);
+        llvm::Value* rfn = builder_.CreateExtractValue(rhs, 0);
+        return builder_.CreateICmpEQ(lfn, rfn);
+    }
+    if (ty->is_interface() || ty->is_any()) {
+        llvm::Value* litab = builder_.CreateExtractValue(lhs, 0);
+        llvm::Value* ldata = builder_.CreateExtractValue(lhs, 1);
+        llvm::Value* ritab = builder_.CreateExtractValue(rhs, 0);
+        llvm::Value* rdata = builder_.CreateExtractValue(rhs, 1);
+        return builder_.CreateAnd(
+            builder_.CreateICmpEQ(litab, ritab),
+            builder_.CreateICmpEQ(ldata, rdata));
+    }
+    return builder_.CreateICmpEQ(lhs, rhs);
+}
+
+void CodegenImpl::emit_switch_stmt(const Stmt& stmt, const SwitchStmt& node, FuncCtx& fctx) {
+    fctx.scopes.emplace_back();
+    if (node.init) {
+        emit_stmt(*node.init, fctx);
+    }
+    const Type* tag_ty = sema_.stmt_types.at(&stmt);
+    const auto& cases = sema_.resolved_switch_cases.at(&stmt).cases;
+
+    auto* end_bb = llvm::BasicBlock::Create(*ctx_, "sw.end", fctx.fn);
+    llvm::BasicBlock* default_bb = end_bb;
+    std::vector<llvm::BasicBlock*> case_bbs;
+    case_bbs.reserve(cases.size());
+    for (size_t i = 0; i < cases.size(); ++i) {
+        auto* cbb = llvm::BasicBlock::Create(*ctx_, cases[i]->is_default ? "sw.default" : "sw.case", fctx.fn);
+        case_bbs.push_back(cbb);
+        if (cases[i]->is_default) {
+            default_bb = cbb;
+        }
+    }
+
+    bool emitted_dispatch = false;
+
+    // Constant integer switch -> LLVM SwitchInst.
+    if (node.tag && tag_ty->is_integer()) {
+        std::vector<std::pair<uint64_t, llvm::BasicBlock*>> int_cases;
+        bool all_const_int = true;
+        for (size_t i = 0; i < cases.size(); ++i) {
+            if (cases[i]->is_default) continue;
+            for (const auto& ce : cases[i]->exprs) {
+                auto val = try_get_const_int(sema_, ce.get(), tag_ty);
+                if (!val) {
+                    all_const_int = false;
+                    break;
+                }
+                int_cases.emplace_back(*val, case_bbs[i]);
+            }
+            if (!all_const_int) break;
+        }
+        if (all_const_int) {
+            llvm::Value* tag_val = emit_expr(node.tag.get(), fctx);
+            auto* int_ty = llvm::cast<llvm::IntegerType>(to_llvm_type(tag_ty));
+            auto* sw = builder_.CreateSwitch(tag_val, default_bb, static_cast<unsigned>(int_cases.size()));
+            std::unordered_set<llvm::ConstantInt*> seen_vals;
+            for (const auto& [v, bb] : int_cases) {
+                auto* ci = llvm::ConstantInt::get(int_ty, v, tag_ty->is_signed());
+                if (seen_vals.insert(ci).second) {
+                    sw->addCase(ci, bb);
+                }
+            }
+            emitted_dispatch = true;
+        }
+    }
+
+    // Constant string switch -> zero-copy tag slice + static open-addressed hash table (K >= 5) or inline checks.
+    if (!emitted_dispatch && node.tag && tag_ty->is_string()) {
+        struct StrCaseEntry {
+            std::string_view key;
+            size_t case_idx;
+        };
+        std::vector<StrCaseEntry> str_cases;
+        std::unordered_set<std::string_view> seen_keys;
+        bool all_const_str = true;
+        size_t max_len = 0;
+        for (size_t i = 0; i < cases.size(); ++i) {
+            if (cases[i]->is_default) continue;
+            for (const auto& ce : cases[i]->exprs) {
+                auto s = try_get_const_str(sema_, ce.get());
+                if (!s) {
+                    all_const_str = false;
+                    break;
+                }
+                if (seen_keys.insert(*s).second) {
+                    max_len = std::max(max_len, s->size());
+                    str_cases.push_back({*s, i});
+                }
+            }
+            if (!all_const_str) break;
+        }
+        if (all_const_str) {
+            llvm::Value* tag_ptr = nullptr;
+            llvm::Value* tag_len = nullptr;
+            bool zero_copy_slice = false;
+            if (const auto* call = std::get_if<CallExpr>(&node.tag->node)) {
+                if (auto cit = sema_.calls.find(call); cit != sema_.calls.end()) {
+                    const ResolvedCall& rc = cit->second;
+                    if (rc.kind == ResolvedCall::Kind::Conversion && rc.conversion_target &&
+                        rc.conversion_target->is_string() && call->args.size() == 1) {
+                        const Type* arg_ty = sema_.expr_types.at(call->args[0].get());
+                        if (arg_ty && arg_ty->is_slice()) {
+                            llvm::Value* slice_val = emit_expr(call->args[0].get(), fctx);
+                            tag_ptr = builder_.CreateExtractValue(slice_val, 0, "sw.sptr");
+                            tag_len = builder_.CreateExtractValue(slice_val, 1, "sw.slen");
+                            zero_copy_slice = true;
+                        }
+                    }
+                }
+            }
+            if (!zero_copy_slice) {
+                llvm::Value* tag_val = emit_expr(node.tag.get(), fctx);
+                tag_ptr = builder_.CreateExtractValue(tag_val, 0, "sw.sptr");
+                tag_len = builder_.CreateExtractValue(tag_val, 1, "sw.slen");
+            }
+
+            if (str_cases.empty()) {
+                builder_.CreateBr(default_bb);
+            } else if (str_cases.size() >= 5) {
+                size_t table_size = 1;
+                const size_t min_size = str_cases.size() * 2;
+                while (table_size < min_size) {
+                    table_size <<= 1;
+                }
+                const uint64_t mask = static_cast<uint64_t>(table_size - 1);
+
+                llvm::Value* case_id = nullptr;
+                if (max_len <= 8) {
+                    auto* entry_ty = llvm::StructType::get(*ctx_, {i64_ty_, i32_ty_, i32_ty_});
+                    struct Slot {
+                        uint64_t key_bits = 0;
+                        uint32_t len = 0;
+                        int32_t case_id = -1;
+                    };
+                    std::vector<Slot> table(table_size);
+                    for (const auto& sc : str_cases) {
+                        const uint64_t kb = pack_short_str_key(sc.key);
+                        uint64_t slot = hash_short_str_key(kb, sc.key.size()) & mask;
+                        while (table[slot].case_id >= 0) {
+                            slot = (slot + 1) & mask;
+                        }
+                        table[slot] = Slot{kb, static_cast<uint32_t>(sc.key.size()), static_cast<int32_t>(sc.case_idx)};
+                    }
+                    std::vector<llvm::Constant*> elems;
+                    elems.reserve(table_size);
+                    for (const auto& s : table) {
+                        elems.push_back(llvm::ConstantStruct::get(
+                            entry_ty, {
+                                          llvm::ConstantInt::get(i64_ty_, s.key_bits),
+                                          llvm::ConstantInt::get(i32_ty_, s.len),
+                                          llvm::ConstantInt::get(i32_ty_, static_cast<uint32_t>(s.case_id)),
+                                      }));
+                    }
+                    auto* arr_ty = llvm::ArrayType::get(entry_ty, table_size);
+                    auto* gv = new llvm::GlobalVariable(
+                        *mod_, arr_ty, true, llvm::GlobalValue::InternalLinkage,
+                        llvm::ConstantArray::get(arr_ty, elems), ".str_sw_short");
+                    gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+                    case_id = builder_.CreateCall(
+                        rt_str_switch_short_,
+                        {tag_ptr, tag_len, gv, llvm::ConstantInt::get(i64_ty_, mask)},
+                        "sw.cid");
+                } else {
+                    auto* entry_ty = llvm::StructType::get(*ctx_, {ptr_ty_, i32_ty_, i32_ty_});
+                    struct Slot {
+                        llvm::Constant* ptr = nullptr;
+                        uint32_t len = 0;
+                        int32_t case_id = -1;
+                    };
+                    std::vector<Slot> table(table_size);
+                    for (const auto& sc : str_cases) {
+                        uint64_t slot = hash_long_str_key(sc.key) & mask;
+                        while (table[slot].case_id >= 0) {
+                            slot = (slot + 1) & mask;
+                        }
+                        llvm::Constant* str_ptr = create_global_string(sc.key, ".str_sw_key");
+                        table[slot] = Slot{str_ptr, static_cast<uint32_t>(sc.key.size()), static_cast<int32_t>(sc.case_idx)};
+                    }
+                    std::vector<llvm::Constant*> elems;
+                    elems.reserve(table_size);
+                    llvm::Constant* null_ptr = llvm::ConstantPointerNull::get(ptr_ty_);
+                    for (const auto& s : table) {
+                        elems.push_back(llvm::ConstantStruct::get(
+                            entry_ty, {
+                                          s.ptr ? s.ptr : null_ptr,
+                                          llvm::ConstantInt::get(i32_ty_, s.len),
+                                          llvm::ConstantInt::get(i32_ty_, static_cast<uint32_t>(s.case_id)),
+                                      }));
+                    }
+                    auto* arr_ty = llvm::ArrayType::get(entry_ty, table_size);
+                    auto* gv = new llvm::GlobalVariable(
+                        *mod_, arr_ty, true, llvm::GlobalValue::InternalLinkage,
+                        llvm::ConstantArray::get(arr_ty, elems), ".str_sw_long");
+                    gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+                    case_id = builder_.CreateCall(
+                        rt_str_switch_long_,
+                        {tag_ptr, tag_len, gv, llvm::ConstantInt::get(i64_ty_, mask)},
+                        "sw.cid");
+                }
+
+                auto* sw = builder_.CreateSwitch(case_id, default_bb, static_cast<unsigned>(cases.size()));
+                for (size_t i = 0; i < cases.size(); ++i) {
+                    if (!cases[i]->is_default) {
+                        sw->addCase(llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(i32_ty_), i), case_bbs[i]);
+                    }
+                }
+            } else {
+                for (const auto& sc : str_cases) {
+                    auto* next_bb = llvm::BasicBlock::Create(*ctx_, "sw.next", fctx.fn);
+                    llvm::Value* len_eq = builder_.CreateICmpEQ(
+                        tag_len, llvm::ConstantInt::get(i64_ty_, static_cast<uint64_t>(sc.key.size())));
+                    if (sc.key.empty()) {
+                        builder_.CreateCondBr(len_eq, case_bbs[sc.case_idx], next_bb);
+                    } else {
+                        auto* cmp_bb = llvm::BasicBlock::Create(*ctx_, "sw.scmp", fctx.fn);
+                        builder_.CreateCondBr(len_eq, cmp_bb, next_bb);
+                        builder_.SetInsertPoint(cmp_bb);
+                        llvm::Constant* kptr = create_global_string(sc.key, ".str_sw_k");
+                        llvm::Value* mc = builder_.CreateCall(
+                            rt_memcmp_, {tag_ptr, kptr, llvm::ConstantInt::get(i64_ty_, sc.key.size())});
+                        llvm::Value* eq = builder_.CreateICmpEQ(mc, llvm::ConstantInt::get(i32_ty_, 0));
+                        builder_.CreateCondBr(eq, case_bbs[sc.case_idx], next_bb);
+                    }
+                    builder_.SetInsertPoint(next_bb);
+                }
+                builder_.CreateBr(default_bb);
+            }
+            emitted_dispatch = true;
+        }
+    }
+
+    if (!emitted_dispatch) {
+        llvm::Value* tag_val = node.tag ? emit_expr(node.tag.get(), fctx) : nullptr;
+        for (size_t i = 0; i < cases.size(); ++i) {
+            if (cases[i]->is_default) continue;
+            auto* next_case_bb = llvm::BasicBlock::Create(*ctx_, "sw.next", fctx.fn);
+            for (size_t j = 0; j < cases[i]->exprs.size(); ++j) {
+                llvm::Value* ce_val = emit_expr(cases[i]->exprs[j].get(), fctx);
+                llvm::Value* cond = node.tag ? emit_eq_comparison(tag_ty, tag_val, ce_val, fctx) : ce_val;
+                bool is_last_expr = (j + 1 == cases[i]->exprs.size());
+                llvm::BasicBlock* false_bb = is_last_expr
+                                                 ? next_case_bb
+                                                 : llvm::BasicBlock::Create(*ctx_, "sw.or", fctx.fn);
+                builder_.CreateCondBr(cond, case_bbs[i], false_bb);
+                if (!is_last_expr) {
+                    builder_.SetInsertPoint(false_bb);
+                }
+            }
+            builder_.SetInsertPoint(next_case_bb);
+        }
+        builder_.CreateBr(default_bb);
+    }
+
+    std::vector<uint64_t> switch_temps;
+    switch_temps.swap(fctx.active_temp_slots);
+    auto clear_switch_temps = [&]() {
+        if (switch_temps.empty()) return;
+        llvm::Value* null_ptr = llvm::ConstantPointerNull::get(ptr_ty_);
+        for (uint64_t slot : switch_temps) {
+            builder_.CreateStore(null_ptr, get_root_slot_ptr(fctx, slot));
+        }
+    };
+
+    fctx.loop_stack.push_back(LoopTarget{end_bb, nullptr, fctx.scopes.size()});
+    for (size_t i = 0; i < cases.size(); ++i) {
+        builder_.SetInsertPoint(case_bbs[i]);
+        clear_switch_temps();
+        fctx.scopes.emplace_back();
+        for (const auto& bs : cases[i]->body) {
+            if (builder_.GetInsertBlock()->hasTerminator()) {
+                break;
+            }
+            emit_stmt(*bs, fctx);
+        }
+        if (!builder_.GetInsertBlock()->hasTerminator()) {
+            clear_scope_roots(fctx, fctx.scopes.back());
+            builder_.CreateBr(end_bb);
+        }
+        fctx.scopes.pop_back();
+    }
+    fctx.loop_stack.pop_back();
+
+    if (!end_bb->use_empty()) {
+        builder_.SetInsertPoint(end_bb);
+        clear_switch_temps();
+        clear_scope_roots(fctx, fctx.scopes.back());
+    } else {
+        end_bb->eraseFromParent();
+    }
+    fctx.scopes.pop_back();
+}
+
+void CodegenImpl::emit_for_range(const Stmt& stmt, const ForRangeStmt& node, FuncCtx& fctx) {
+    const Type* iter_ty = sema_.stmt_types.at(&stmt);
+    llvm::Value* iter_val = emit_expr(node.iterable.get(), fctx);
+    std::vector<uint64_t> saved_range_temps;
+    saved_range_temps.swap(fctx.active_temp_slots);
+
+    fctx.scopes.emplace_back();
+    const Type* k_ty = iter_ty->is_map() ? iter_ty->key : sema_.types.i64_t();
+    const Type* v_ty = iter_ty->is_slice() ? iter_ty->elem
+                                           : (iter_ty->is_map() ? iter_ty->val : sema_.types.u8_t());
+
+    std::optional<VarStorage> key_vs;
+    std::optional<VarStorage> val_vs;
+    if (node.key_name != "_") {
+        key_vs = alloc_local_var(fctx, node.key_name, k_ty, &stmt);
+        fctx.scopes.back().emplace(node.key_name, *key_vs);
+        fctx.decl_storage[&stmt] = *key_vs;
+    }
+    if (node.val_name.has_value() && *node.val_name != "_") {
+        val_vs = alloc_local_var(fctx, *node.val_name, v_ty, &node.val_name);
+        fctx.scopes.back().emplace(*node.val_name, *val_vs);
+        fctx.decl_storage[&node.val_name] = *val_vs;
+    }
+
+    auto* cond_bb = llvm::BasicBlock::Create(*ctx_, "range.cond", fctx.fn);
+    auto* body_bb = llvm::BasicBlock::Create(*ctx_, "range.body", fctx.fn);
+    auto* post_bb = llvm::BasicBlock::Create(*ctx_, "range.post", fctx.fn);
+    auto* end_bb = llvm::BasicBlock::Create(*ctx_, "range.end", fctx.fn);
+
+    if (iter_ty->is_slice() || iter_ty->is_string()) {
+        llvm::Value* data_ptr = builder_.CreateExtractValue(iter_val, 0, "range.data");
+        llvm::Value* len_val = builder_.CreateExtractValue(iter_val, 1, "range.len");
+        llvm::AllocaInst* idx_alloca = create_entry_alloca(fctx, i64_ty_, "range.idx");
+        builder_.CreateStore(llvm::ConstantInt::get(i64_ty_, 0), idx_alloca);
+
+        builder_.CreateBr(cond_bb);
+        builder_.SetInsertPoint(cond_bb);
+        llvm::Value* cur_idx = builder_.CreateLoad(i64_ty_, idx_alloca);
+        llvm::Value* has_more = builder_.CreateICmpSLT(cur_idx, len_val);
+        builder_.CreateCondBr(has_more, body_bb, end_bb);
+
+        builder_.SetInsertPoint(body_bb);
+        if (key_vs.has_value()) {
+            if (key_vs->is_escaped_box) {
+                llvm::Value* box = builder_.CreateCall(gc_alloc_, {get_or_create_type_desc(k_ty)}, "rk.box");
+                builder_.CreateStore(box, key_vs->ptr);
+            }
+            builder_.CreateStore(cur_idx, get_var_addr(*key_vs));
+        }
+        if (val_vs.has_value()) {
+            if (val_vs->is_escaped_box) {
+                llvm::Value* box = builder_.CreateCall(gc_alloc_, {get_or_create_type_desc(v_ty)}, "rv.box");
+                builder_.CreateStore(box, val_vs->ptr);
+            }
+            llvm::Type* elem_llvm = to_llvm_type(v_ty);
+            llvm::Value* elem_ptr = builder_.CreateInBoundsGEP(elem_llvm, data_ptr, cur_idx);
+            llvm::Value* elem_val = builder_.CreateLoad(elem_llvm, elem_ptr);
+            builder_.CreateStore(elem_val, get_var_addr(*val_vs));
+            sync_struct_roots(fctx, *val_vs);
+        }
+
+        fctx.loop_stack.push_back(LoopTarget{end_bb, post_bb, fctx.scopes.size()});
+        emit_block(*node.body, fctx);
+        if (!builder_.GetInsertBlock()->hasTerminator()) {
+            builder_.CreateBr(post_bb);
+        }
+        fctx.loop_stack.pop_back();
+
+        builder_.SetInsertPoint(post_bb);
+        llvm::Value* next_idx = builder_.CreateAdd(
+            builder_.CreateLoad(i64_ty_, idx_alloca), llvm::ConstantInt::get(i64_ty_, 1));
+        builder_.CreateStore(next_idx, idx_alloca);
+        if (sema_.uses_spawn) {
+            builder_.CreateCall(task_safepoint_);
+        }
+        builder_.CreateBr(cond_bb);
+    } else {
+        // Map range loop
+        llvm::AllocaInst* it_alloca = create_entry_alloca(fctx, baf_map_iter_ty_, "range.map_it");
+        builder_.CreateCall(map_iter_init_into_, {iter_val, it_alloca});
+
+        llvm::AllocaInst* k_tmp = create_entry_alloca(fctx, to_llvm_type(k_ty), "range.mk");
+        llvm::AllocaInst* v_tmp = create_entry_alloca(fctx, to_llvm_type(v_ty), "range.mv");
+
+        builder_.CreateBr(cond_bb);
+        builder_.SetInsertPoint(cond_bb);
+        llvm::Value* has_next = builder_.CreateCall(map_iter_next_, {it_alloca, k_tmp, v_tmp});
+        builder_.CreateCondBr(has_next, body_bb, end_bb);
+
+        builder_.SetInsertPoint(body_bb);
+        if (key_vs.has_value()) {
+            if (key_vs->is_escaped_box) {
+                llvm::Value* box = builder_.CreateCall(gc_alloc_, {get_or_create_type_desc(k_ty)}, "rmk.box");
+                builder_.CreateStore(box, key_vs->ptr);
+            }
+            llvm::Value* kv = builder_.CreateLoad(to_llvm_type(k_ty), k_tmp);
+            builder_.CreateStore(kv, get_var_addr(*key_vs));
+            sync_struct_roots(fctx, *key_vs);
+        }
+        if (val_vs.has_value()) {
+            if (val_vs->is_escaped_box) {
+                llvm::Value* box = builder_.CreateCall(gc_alloc_, {get_or_create_type_desc(v_ty)}, "rmv.box");
+                builder_.CreateStore(box, val_vs->ptr);
+            }
+            llvm::Value* vv = builder_.CreateLoad(to_llvm_type(v_ty), v_tmp);
+            builder_.CreateStore(vv, get_var_addr(*val_vs));
+            sync_struct_roots(fctx, *val_vs);
+        }
+
+        fctx.loop_stack.push_back(LoopTarget{end_bb, post_bb, fctx.scopes.size()});
+        emit_block(*node.body, fctx);
+        if (!builder_.GetInsertBlock()->hasTerminator()) {
+            builder_.CreateBr(post_bb);
+        }
+        fctx.loop_stack.pop_back();
+
+        builder_.SetInsertPoint(post_bb);
+        if (sema_.uses_spawn) {
+            builder_.CreateCall(task_safepoint_);
+        }
+        builder_.CreateBr(cond_bb);
+    }
+
+    builder_.SetInsertPoint(end_bb);
+    clear_scope_roots(fctx, fctx.scopes.back());
+    fctx.scopes.pop_back();
+    fctx.active_temp_slots.insert(
+        fctx.active_temp_slots.end(), saved_range_temps.begin(), saved_range_temps.end());
+    clear_temp_roots(fctx);
+}
+
+} // namespace baf_lang::codegen_detail

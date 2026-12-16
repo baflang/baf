@@ -1,0 +1,355 @@
+#include "driver/driver.hpp"
+
+#include "codegen/embedded_runtime.hpp"
+#include "diag/diagnostic.hpp"
+#include "driver/loader.hpp"
+#include "lexer/lexer.hpp"
+#include "parser/parser.hpp"
+#include "sema/typechecker.hpp"
+
+#include <lld/Common/CommonLinkerContext.h>
+#include <lld/Common/Driver.h>
+#include <llvm/Support/JSON.h>
+#include <llvm/Support/raw_ostream.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <set>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <vector>
+
+LLD_HAS_DRIVER(elf)
+
+namespace baf_lang {
+
+namespace {
+
+std::expected<int, std::string> run_process(const std::vector<std::string>& args) {
+    std::vector<char*> c_args;
+    c_args.reserve(args.size() + 1);
+    for (const auto& a : args) {
+        c_args.push_back(const_cast<char*>(a.c_str()));
+    }
+    c_args.push_back(nullptr);
+
+    pid_t pid = ::fork();
+    if (pid < 0) {
+        return std::unexpected("fork() failed");
+    }
+    if (pid == 0) {
+        ::execvp(c_args[0], c_args.data());
+        ::_exit(127);
+    }
+    int status = 0;
+    if (::waitpid(pid, &status, 0) < 0) {
+        return std::unexpected("waitpid() failed");
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 1;
+}
+
+std::string make_temp_path(std::string_view prefix, std::string_view ext) {
+    std::filesystem::path dir = std::filesystem::temp_directory_path();
+    std::string tmpl = (dir / std::format("{}_XXXXXX", prefix)).string();
+    std::vector<char> buf(tmpl.begin(), tmpl.end());
+    buf.push_back('\0');
+    int fd = ::mkstemp(buf.data());
+    if (fd >= 0) {
+        ::close(fd);
+        std::filesystem::remove(buf.data());
+    }
+    return std::string(buf.data()) + std::string(ext);
+}
+
+struct TempFileGuard {
+    std::string path;
+    ~TempFileGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    }
+};
+
+std::string editor_type_name(const Type* type, const SemaResult& sema, size_t pkg_id) {
+    if (!type) return "<unknown>";
+    auto name = [&](const Type* part) { return editor_type_name(part, sema, pkg_id); };
+    auto list = [&](const std::vector<const Type*>& parts) {
+        std::string result;
+        for (const Type* part : parts) {
+            if (!result.empty()) result += ", ";
+            result += name(part);
+        }
+        return result;
+    };
+    auto qualified = [&](const auto& named) {
+        std::string result;
+        if (named.owner_pkg_id != pkg_id && named.owner_pkg_id < sema.packages.size()) {
+            result = sema.packages[named.owner_pkg_id].name + ".";
+        }
+        if (named.generic_type_args.empty()) return result + named.name;
+        return result + named.generic_template_name + "<" + list(named.generic_type_args) + ">";
+    };
+    switch (type->kind) {
+    case TypeKind::Pointer: return "*" + name(type->elem);
+    case TypeKind::Slice: return "[]" + name(type->elem);
+    case TypeKind::Map: return "map[" + name(type->key) + "]" + name(type->val);
+    case TypeKind::Struct: return qualified(*type->struct_info);
+    case TypeKind::Interface: return qualified(*type->interface_info);
+    case TypeKind::Func: {
+        std::string signature = "fn(" + list(type->func_params) + ") " + name(type->func_return);
+        return signature;
+    }
+    case TypeKind::Tuple: return "(" + list(type->tuple_elems) + ")";
+    default: return type->name;
+    }
+}
+
+std::string editor_hover_info(const SemaResult& sema, size_t pkg_id) {
+    // Generic instantiations can give the same token multiple concrete types.
+    std::map<std::pair<uint32_t, uint32_t>, std::set<std::string>> hovers;
+    std::unordered_map<const void*, std::string> parameters;
+    auto add = [&](SourceSpan span, const std::string& signature) {
+        hovers[{span.start.offset, span.end.offset}].insert(signature);
+    };
+    for (const auto* closure : sema.editor_closures) {
+        const Type* type = sema.closure_types.at(closure);
+        add(closure->arrow_span, editor_type_name(type, sema, pkg_id));
+        for (size_t i = 0; i < closure->params.size(); ++i) {
+            const auto& param = closure->params[i];
+            const Type* param_type = type->func_params[i];
+            if (!param_type || param.name == "_") continue;
+            auto signature = param.name + " " + editor_type_name(param_type, sema, pkg_id);
+            add(param.span, signature);
+            parameters.emplace(&param, std::move(signature));
+        }
+    }
+    for (const auto& [expr, decl] : sema.expr_var_decls) {
+        if (auto param = parameters.find(decl); param != parameters.end()) {
+            add(expr->span, param->second);
+        }
+    }
+    llvm::json::Array items;
+    for (const auto& [range, signatures] : hovers) {
+        llvm::json::Array types;
+        for (const auto& signature : signatures) types.push_back(signature);
+        items.push_back(llvm::json::Object{
+            {"start", range.first}, {"end", range.second}, {"signatures", std::move(types)},
+        });
+    }
+    std::string output;
+    llvm::raw_string_ostream stream(output);
+    stream << llvm::json::Value(std::move(items)) << '\n';
+    return output;
+}
+
+} // namespace
+
+std::expected<std::string, std::string> compile_source_to_ir(
+    std::string_view source, std::string_view filename, BuildProfile profile) {
+    DiagnosticEngine diag;
+    Lexer lexer(source, diag);
+    auto tokens = lexer.tokenize();
+    if (diag.has_errors()) {
+        return std::unexpected(diag.format_all(filename));
+    }
+
+    Parser parser(tokens, diag);
+    auto file = parser.parse_file();
+    if (!file) {
+        return std::unexpected(diag.format_all(filename));
+    }
+
+    TypeChecker tc(diag);
+    auto sema = tc.check(*file);
+    if (!sema) {
+        return std::unexpected(diag.format_all(filename));
+    }
+
+    LLVMCodegen codegen(diag, profile);
+    auto ir = codegen.emit_ir(*file, *sema, filename);
+    if (!ir) {
+        return std::unexpected(diag.format_all(filename));
+    }
+    return *ir;
+}
+
+std::expected<void, std::string> compile_file(const CompileOptions& opts) {
+    auto prog = ProgramLoader::load_entry(opts.input_path, opts.entry_mode);
+    if (!prog) {
+        return std::unexpected(prog.error());
+    }
+
+    DiagnosticEngine diag;
+    TypeChecker tc(diag);
+    auto sema = tc.check_program(*prog);
+    if (!sema) {
+        return std::unexpected(diag.format_all(opts.input_path));
+    }
+
+    if (opts.check_only) {
+        return {};
+    }
+
+    LLVMCodegen codegen(diag, opts.profile);
+    if (opts.emit_ir) {
+        auto ir = codegen.emit_ir(*prog, *sema, opts.input_path);
+        if (!ir) {
+            return std::unexpected(diag.format_all(opts.input_path));
+        }
+        if (opts.output_path.empty()) {
+            std::cout << *ir;
+        } else {
+            std::ofstream ofs(opts.output_path);
+            if (!ofs) {
+                return std::unexpected(std::format("cannot write IR to '{}'", opts.output_path));
+            }
+            ofs << *ir;
+        }
+        return {};
+    }
+
+    if (opts.entry_mode == EntryMode::Main && sema->entry_main == nullptr) {
+        return std::unexpected(std::format(
+            "{}:1:1: error: executable requires an entry point 'fn main()' or 'fn main() error'",
+            opts.input_path));
+    }
+
+    TempFileGuard obj_guard{make_temp_path("baf_obj", ".o")};
+    auto obj_res = codegen.emit_object(*prog, *sema, opts.input_path, obj_guard.path);
+    if (!obj_res) {
+        return std::unexpected(diag.format_all(opts.input_path));
+    }
+
+    std::string out_bin = opts.output_path;
+    if (out_bin.empty()) {
+        out_bin = std::filesystem::path(opts.input_path).stem().string();
+        if (out_bin.empty() || out_bin == ".") {
+            out_bin = "a.out";
+        }
+    }
+
+    TempFileGuard rt_archive_guard{make_temp_path("baf_rt", ".a")};
+    {
+        std::ofstream rt_ofs(rt_archive_guard.path, std::ios::binary);
+        if (!rt_ofs) {
+            return std::unexpected(
+                std::format("cannot write runtime archive '{}'", rt_archive_guard.path));
+        }
+        rt_ofs.write(reinterpret_cast<const char*>(kEmbeddedRuntimeArchive),
+                     static_cast<std::streamsize>(kEmbeddedRuntimeArchiveSize));
+        if (!rt_ofs) {
+            return std::unexpected(
+                std::format("failed writing runtime archive '{}'", rt_archive_guard.path));
+        }
+    }
+
+    std::vector<const char*> link_args = {
+        "ld.lld",
+        "-static",
+        "--gc-sections",
+        "-e",
+        "_start",
+        obj_guard.path.c_str(),
+        rt_archive_guard.path.c_str(),
+        "-o",
+        out_bin.c_str(),
+    };
+    std::string lld_stdout;
+    std::string lld_stderr;
+    llvm::raw_string_ostream out_os(lld_stdout);
+    llvm::raw_string_ostream err_os(lld_stderr);
+    bool linked = lld::elf::link(link_args, out_os, err_os, false, false);
+    out_os.flush();
+    err_os.flush();
+    if (lld::hasContext()) {
+        lld::CommonLinkerContext::destroy();
+    }
+    if (!linked) {
+        std::string msg = !lld_stderr.empty() ? lld_stderr : lld_stdout;
+        if (msg.empty()) {
+            msg = "lld::elf::link failed";
+        }
+        return std::unexpected(std::format("linker failed: {}", msg));
+    }
+
+    return {};
+}
+
+std::expected<std::string, std::string> check_editor_file(
+    const std::string& path, std::string_view overlay_json, bool hover_info) {
+    auto json = llvm::json::parse(overlay_json);
+    if (!json) return std::unexpected(llvm::toString(json.takeError()));
+    const auto* object = json->getAsObject();
+    if (!object) return std::unexpected("expected a JSON object mapping .baf paths to source text");
+
+    SourceOverlays overlays;
+    for (const auto& [key, value] : *object) {
+        auto source = value.getAsString();
+        if (!source || key.str().empty()) {
+            return std::unexpected("expected a nonempty file path and a source string");
+        }
+        overlays.emplace(key.str(), *source);
+    }
+
+    auto prog = ProgramLoader::load_entry(path, EntryMode::Main, &overlays);
+    if (!prog) return std::unexpected(prog.error());
+
+    DiagnosticEngine diag;
+    if (hover_info) {
+        const auto file = std::filesystem::weakly_canonical(std::filesystem::absolute(path)).string();
+        TypeChecker tc(diag, file);
+        return editor_hover_info(tc.analyze_program(*prog), prog->root_pkg_id);
+    }
+    TypeChecker tc(diag);
+    auto sema = tc.check_program(*prog);
+    auto messages = diag.format_all(path);
+    if (!sema) return std::unexpected(std::move(messages));
+    return messages;
+}
+
+namespace {
+
+std::expected<int, std::string> run_compiled(
+    const CompileOptions& opts, EntryMode entry_mode, std::string_view temp_prefix) {
+    CompileOptions build_opts = opts;
+    TempFileGuard bin_guard{make_temp_path(temp_prefix, "")};
+    build_opts.output_path = bin_guard.path;
+    build_opts.emit_ir = false;
+    build_opts.check_only = false;
+    build_opts.entry_mode = entry_mode;
+
+    auto compiled = compile_file(build_opts);
+    if (!compiled) {
+        return std::unexpected(compiled.error());
+    }
+
+    return run_process({bin_guard.path});
+}
+
+} // namespace
+
+std::expected<int, std::string> run_file(const CompileOptions& opts) {
+    return run_compiled(opts, EntryMode::Main, "baf_run");
+}
+
+std::expected<int, std::string> test_package(const CompileOptions& opts) {
+    return run_compiled(opts, EntryMode::Test, "baf_test");
+}
+
+std::expected<int, std::string> bench_package(const CompileOptions& opts) {
+    return run_compiled(opts, EntryMode::Benchmark, "baf_bench");
+}
+
+} // namespace baf_lang

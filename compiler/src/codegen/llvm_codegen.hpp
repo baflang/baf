@@ -1,0 +1,42 @@
+#pragma once
+
+#include "ast/ast.hpp"
+#include "diag/diagnostic.hpp"
+#include "driver/loader.hpp"
+#include "sema/typechecker.hpp"
+
+#include <expected>
+#include <string>
+#include <string_view>
+
+namespace baf_lang {
+
+enum class BuildProfile {
+    Debug,
+    Optimized,
+};
+
+class LLVMCodegen {
+public:
+    LLVMCodegen(DiagnosticEngine& diag, BuildProfile profile);
+
+    [[nodiscard]] std::expected<std::string, std::string> emit_ir(
+        const File& file, const SemaResult& sema, std::string_view module_name);
+
+    [[nodiscard]] std::expected<std::string, std::string> emit_ir(
+        const Program& prog, const SemaResult& sema, std::string_view module_name);
+
+    [[nodiscard]] std::expected<void, std::string> emit_object(
+        const File& file, const SemaResult& sema, std::string_view module_name,
+        const std::string& obj_path);
+
+    [[nodiscard]] std::expected<void, std::string> emit_object(
+        const Program& prog, const SemaResult& sema, std::string_view module_name,
+        const std::string& obj_path);
+
+private:
+    DiagnosticEngine& diag_;
+    BuildProfile profile_;
+};
+
+} // namespace baf_lang

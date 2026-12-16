@@ -1,0 +1,727 @@
+import (
+    "crypto/rand"
+    "errors"
+    "io"
+    "slices"
+    "strconv"
+    "strings"
+    "sync"
+    "sys"
+    "time"
+)
+
+pub const o_rdonly i64 = 0
+pub const o_wronly i64 = 1
+pub const o_rdwr   i64 = 2
+pub const o_create i64 = 64
+pub const o_excl   i64 = 128
+pub const o_trunc  i64 = 512
+pub const o_append i64 = 1024
+
+pub const seek_start   i64 = 0
+pub const seek_current i64 = 1
+pub const seek_end     i64 = 2
+
+const err_eperm     i64 = 1
+const err_enoent    i64 = 2
+const err_ebadf     i64 = 9
+const err_eacces    i64 = 13
+const err_eexist    i64 = 17
+const err_eisdir    i64 = 21
+const err_enotempty i64 = 39
+
+// Layout must match BafFileStat in runtime/include/baf_runtime.h.
+type RawStat struct {
+    size         i64
+    mod_time_sec i64
+    mode         u32
+    is_dir       u32
+}
+
+extern fn baf_os_argc() i64
+extern fn baf_os_arg_copy(index i64, dst *u8, cap i64) i64
+extern fn baf_os_envc() i64
+extern fn baf_os_env_copy(index i64, dst *u8, cap i64) i64
+extern fn baf_os_getpid() i64
+extern fn baf_os_getcwd(dst *u8, cap i64) i64
+extern fn baf_os_chdir(path str) i64
+extern fn baf_os_open(path str, flags i64, perm u32) i64
+extern fn baf_os_close(fd i64) i64
+extern fn baf_os_read(fd i64, buf *u8, len i64) i64
+extern fn baf_os_write(fd i64, buf *u8, len i64) i64
+extern fn baf_os_lseek(fd i64, offset i64, whence i64) i64
+extern fn baf_os_fsync(fd i64) i64
+extern fn baf_os_stat(path str, out *RawStat) i64
+extern fn baf_os_fstat(fd i64, out *RawStat) i64
+extern fn baf_os_mkdir(path str, perm u32) i64
+extern fn baf_os_unlink(path str) i64
+extern fn baf_os_rmdir(path str) i64
+extern fn baf_os_rename(oldpath str, newpath str) i64
+extern fn baf_os_getdents64(fd i64, buf *u8, cap i64) i64
+extern fn baf_os_dirent_copy(buf *u8, offset i64, next_off *i64, kind *u8, name_dst *u8, name_cap i64) i64
+
+pub type PathError struct {
+    pub op   str
+    pub path str
+    pub code i64
+}
+
+pub fn (e *PathError) error() str {
+    return e.op + " " + e.path + ": errno " + strconv.itoa(e.code)
+}
+
+fn path_error(op str, path str, errno_pos i64) error {
+    e := new(PathError)
+    e.op = op
+    e.path = path
+    e.code = errno_pos
+    return e
+}
+
+pub fn is_not_exist(err error) bool {
+    if err == nil {
+        return false
+    }
+    return strings.contains(err.error(), ": errno 2")
+}
+
+pub fn is_exist(err error) bool {
+    if err == nil {
+        return false
+    }
+    return strings.contains(err.error(), ": errno 17")
+}
+
+pub fn is_permission(err error) bool {
+    if err == nil {
+        return false
+    }
+    msg := err.error()
+    return strings.contains(msg, ": errno 1") && !strings.contains(msg, ": errno 17") ||
+           strings.contains(msg, ": errno 13")
+}
+
+pub fn args() []str {
+    n := baf_os_argc()
+    out := make([]str, 0, n)
+    for i := 0; i < n; i++ {
+        slen := baf_os_arg_copy(i, nil, 0)
+        if slen <= 0 {
+            out = append(out, "")
+            continue
+        }
+        buf := make([]u8, slen)
+        _ = baf_os_arg_copy(i, &buf[0], slen)
+        out = append(out, str(buf))
+    }
+    return out
+}
+
+var env_mu sync.Mutex
+var env_init bool
+var env_map map[str]str
+var env_order []str
+
+fn ensure_env_locked() void {
+    if env_init {
+        return
+    }
+    env_map = make(map[str]str)
+    n := baf_os_envc()
+    env_order = make([]str, 0, n)
+    for i := 0; i < n; i++ {
+        slen := baf_os_env_copy(i, nil, 0)
+        if slen <= 0 {
+            continue
+        }
+        buf := make([]u8, slen)
+        _ = baf_os_env_copy(i, &buf[0], slen)
+        entry := str(buf)
+        k, v, ok := strings.cut(entry, "=")
+        if !ok {
+            continue
+        }
+        _, exists := env_map[k]
+        if !exists {
+            env_order = append(env_order, k)
+        }
+        env_map[k] = v
+    }
+    env_init = true
+}
+
+pub fn lookup_env(key str) (str, bool) {
+    if key == "" || strings.contains(key, "=") {
+        return "", false
+    }
+    env_mu.lock()
+    defer env_mu.unlock()
+    ensure_env_locked()
+    v, ok := env_map[key]
+    return v, ok
+}
+
+pub fn getenv(key str) str {
+    return lookup_env(key) or ""
+}
+
+pub fn setenv(key str, value str) error {
+    if key == "" || strings.contains(key, "=") {
+        return errors.new("os: invalid environment variable name")
+    }
+    env_mu.lock()
+    defer env_mu.unlock()
+    ensure_env_locked()
+    _, exists := env_map[key]
+    if !exists {
+        env_order = append(env_order, key)
+    }
+    env_map[key] = value
+    return nil
+}
+
+pub fn unsetenv(key str) error {
+    if key == "" || strings.contains(key, "=") {
+        return errors.new("os: invalid environment variable name")
+    }
+    env_mu.lock()
+    defer env_mu.unlock()
+    ensure_env_locked()
+    delete(env_map, key)
+    return nil
+}
+
+pub fn environ() []str {
+    env_mu.lock()
+    defer env_mu.unlock()
+    ensure_env_locked()
+    out := make([]str, 0, len(env_map))
+    for _, k := range env_order {
+        v, ok := env_map[k]
+        if ok {
+            out = append(out, k + "=" + v)
+        }
+    }
+    return out
+}
+
+pub fn exit(code i64) void {
+    sys.exit(code)
+}
+
+pub fn getpid() i64 {
+    return baf_os_getpid()
+}
+
+pub fn getwd() (str, error) {
+    cap_sz := i64(256)
+    for cap_sz <= 65536 {
+        buf := make([]u8, cap_sz)
+        n := baf_os_getcwd(&buf[0], cap_sz)
+        if n >= 0 {
+            return str(buf[:n]), nil
+        }
+        if n != -34 { // ERANGE
+            return "", path_error("getwd", ".", -n)
+        }
+        cap_sz *= 2
+    }
+    return "", path_error("getwd", ".", 36)
+}
+
+pub fn chdir(dir str) error {
+    rc := baf_os_chdir(dir)
+    if rc < 0 {
+        return path_error("chdir", dir, -rc)
+    }
+    return nil
+}
+
+pub fn temp_dir() str {
+    d := getenv("TMPDIR")
+    if d != "" {
+        return d
+    }
+    return "/tmp"
+}
+
+pub type FileInfo struct {
+    pub name     str
+    pub size     i64
+    pub mode     u32
+    pub mod_time time.Time
+    pub is_dir   bool
+}
+
+pub type DirEntry struct {
+    pub name   str
+    pub is_dir bool
+}
+
+pub type File struct {
+    raw_fd i64
+    path   str
+}
+
+var stdin_file = File{raw_fd: 0, path: "/dev/stdin"}
+var stdout_file = File{raw_fd: 1, path: "/dev/stdout"}
+var stderr_file = File{raw_fd: 2, path: "/dev/stderr"}
+
+pub fn stdin() *File {
+    return &stdin_file
+}
+
+pub fn stdout() *File {
+    return &stdout_file
+}
+
+pub fn stderr() *File {
+    return &stderr_file
+}
+
+pub fn (f *File) fd() i64 {
+    if f == nil {
+        return -1
+    }
+    return f.raw_fd
+}
+
+pub fn (f *File) name() str {
+    if f == nil {
+        return ""
+    }
+    return f.path
+}
+
+pub fn (f *File) read(buf []u8) (i64, error) {
+    if f == nil || f.raw_fd < 0 {
+        name := ""
+        if f != nil {
+            name = f.path
+        }
+        return 0, path_error("read", name, err_ebadf)
+    }
+    if len(buf) == 0 {
+        return 0, nil
+    }
+    n := baf_os_read(f.raw_fd, &buf[0], len(buf))
+    if n < 0 {
+        return 0, path_error("read", f.path, -n)
+    }
+    if n == 0 {
+        return 0, io.eof()
+    }
+    return n, nil
+}
+
+pub fn (f *File) write(data []u8) (i64, error) {
+    if f == nil || f.raw_fd < 0 {
+        name := ""
+        if f != nil {
+            name = f.path
+        }
+        return 0, path_error("write", name, err_ebadf)
+    }
+    if len(data) == 0 {
+        return 0, nil
+    }
+    written := 0
+    for written < len(data) {
+        n := baf_os_write(f.raw_fd, &data[written], len(data) - written)
+        if n < 0 {
+            return written, path_error("write", f.path, -n)
+        }
+        if n == 0 {
+            return written, io.short_write()
+        }
+        written += n
+    }
+    return written, nil
+}
+
+pub fn (f *File) write_string(s str) (i64, error) {
+    return f.write([]u8(s))
+}
+
+pub fn (f *File) seek(offset i64, whence i64) (i64, error) {
+    if f == nil || f.raw_fd < 0 {
+        name := ""
+        if f != nil {
+            name = f.path
+        }
+        return 0, path_error("seek", name, err_ebadf)
+    }
+    pos := baf_os_lseek(f.raw_fd, offset, whence)
+    if pos < 0 {
+        return 0, path_error("seek", f.path, -pos)
+    }
+    return pos, nil
+}
+
+pub fn (f *File) sync() error {
+    if f == nil || f.raw_fd < 0 {
+        name := ""
+        if f != nil {
+            name = f.path
+        }
+        return path_error("sync", name, err_ebadf)
+    }
+    rc := baf_os_fsync(f.raw_fd)
+    if rc < 0 {
+        return path_error("sync", f.path, -rc)
+    }
+    return nil
+}
+
+fn last_byte(s str, ch u8) i64 {
+    for i := len(s) - 1; i >= 0; i-- {
+        if s[i] == ch {
+            return i
+        }
+    }
+    return -1
+}
+
+fn base_name(path str) str {
+    if path == "" {
+        return ""
+    }
+    end := len(path)
+    for end > 1 && path[end-1] == '/' {
+        end--
+    }
+    if end == 1 && path[0] == '/' {
+        return "/"
+    }
+    trimmed := path[:end]
+    idx := last_byte(trimmed, '/')
+    if idx < 0 {
+        return trimmed
+    }
+    return trimmed[idx+1:]
+}
+
+fn info_from_raw(path str, st *RawStat) FileInfo {
+    return FileInfo{
+        name: base_name(path),
+        size: st.size,
+        mode: st.mode,
+        mod_time: time.unix(st.mod_time_sec, 0),
+        is_dir: st.is_dir != 0,
+    }
+}
+
+pub fn (f *File) stat() (FileInfo, error) {
+    if f == nil || f.raw_fd < 0 {
+        name := ""
+        if f != nil {
+            name = f.path
+        }
+        return FileInfo{}, path_error("stat", name, err_ebadf)
+    }
+    var raw RawStat
+    rc := baf_os_fstat(f.raw_fd, &raw)
+    if rc < 0 {
+        return FileInfo{}, path_error("stat", f.path, -rc)
+    }
+    return info_from_raw(f.path, &raw), nil
+}
+
+pub fn (f *File) close() error {
+    if f == nil || f.raw_fd < 0 {
+        name := ""
+        if f != nil {
+            name = f.path
+        }
+        return path_error("close", name, err_ebadf)
+    }
+    fd := f.raw_fd
+    f.raw_fd = -1
+    rc := baf_os_close(fd)
+    if rc < 0 {
+        return path_error("close", f.path, -rc)
+    }
+    return nil
+}
+
+pub fn open_file(path str, flags i64, perm u32) (*File, error) {
+    fd := baf_os_open(path, flags, perm)
+    if fd < 0 {
+        return nil, path_error("open", path, -fd)
+    }
+    f := new(File)
+    f.raw_fd = fd
+    f.path = path
+    return f, nil
+}
+
+pub fn open(path str) (*File, error) {
+    return open_file(path, o_rdonly, u32(0))
+}
+
+pub fn create(path str) (*File, error) {
+    return open_file(path, o_rdwr|o_create|o_trunc, u32(0x1b6))
+}
+
+pub fn read_file(path str) ([]u8, error) {
+    f := try open(path)
+    defer f.close()
+    info, serr := f.stat()
+    if serr == nil && !info.is_dir && info.size > 0 && info.size <= 64*1024*1024 {
+        buf := make([]u8, 0, info.size+1)
+        chunk := make([]u8, 4096)
+        for {
+            n, rerr := f.read(chunk)
+            for i := 0; i < n; i++ {
+                buf = append(buf, chunk[i])
+            }
+            if rerr != nil {
+                if io.is_eof(rerr) {
+                    return buf, nil
+                }
+                return buf, rerr
+            }
+        }
+    }
+    return io.read_all(f)
+}
+
+pub fn write_file(path str, data []u8, perm u32) error {
+    f := try open_file(path, o_wronly|o_create|o_trunc, perm)
+    _, werr := f.write(data)
+    cerr := f.close()
+    if werr != nil {
+        return werr
+    }
+    return cerr
+}
+
+pub fn stat(path str) (FileInfo, error) {
+    var raw RawStat
+    rc := baf_os_stat(path, &raw)
+    if rc < 0 {
+        return FileInfo{}, path_error("stat", path, -rc)
+    }
+    return info_from_raw(path, &raw), nil
+}
+
+pub fn exists(path str) bool {
+    _, err := stat(path)
+    return err == nil
+}
+
+pub fn mkdir(path str, perm u32) error {
+    rc := baf_os_mkdir(path, perm)
+    if rc < 0 {
+        return path_error("mkdir", path, -rc)
+    }
+    return nil
+}
+
+pub fn mkdir_all(path str, perm u32) error {
+    if path == "" {
+        return path_error("mkdir", path, err_enoent)
+    }
+    info, err := stat(path)
+    if err == nil {
+        if info.is_dir {
+            return nil
+        }
+        return path_error("mkdir", path, err_eexist)
+    }
+
+    i := len(path)
+    for i > 0 && path[i-1] == '/' {
+        i--
+    }
+    j := i
+    for j > 0 && path[j-1] != '/' {
+        j--
+    }
+    if j > 1 {
+        try mkdir_all(path[:j-1], perm)
+    }
+    merr := mkdir(path, perm)
+    if merr != nil {
+        info2, err2 := stat(path)
+        if err2 == nil && info2.is_dir {
+            return nil
+        }
+        return merr
+    }
+    return nil
+}
+
+pub fn remove(path str) error {
+    rc := baf_os_unlink(path)
+    if rc == 0 {
+        return nil
+    }
+    if rc == -err_eisdir || rc == -err_eperm {
+        rc2 := baf_os_rmdir(path)
+        if rc2 == 0 {
+            return nil
+        }
+        if rc2 != -20 { // ENOTDIR
+            return path_error("remove", path, -rc2)
+        }
+    }
+    return path_error("remove", path, -rc)
+}
+
+fn join_path(dir str, name str) str {
+    if dir == "" {
+        return name
+    }
+    if dir[len(dir)-1] == '/' {
+        return dir + name
+    }
+    return dir + "/" + name
+}
+
+pub fn read_dir(path str) ([]DirEntry, error) {
+    f := try open(path)
+    defer f.close()
+
+    entries := make([]DirEntry, 0, 16)
+    kbuf := make([]u8, 4096)
+    nbuf := make([]u8, 512)
+    for {
+        n := baf_os_getdents64(f.raw_fd, &kbuf[0], len(kbuf))
+        if n < 0 {
+            return nil, path_error("readdir", path, -n)
+        }
+        if n == 0 {
+            break
+        }
+        off := 0
+        for off < n {
+            var next_off i64
+            var kind u8
+            nlen := baf_os_dirent_copy(&kbuf[0], off, &next_off, &kind, &nbuf[0], len(nbuf))
+            if nlen < 0 {
+                return nil, path_error("readdir", path, 22)
+            }
+            var name str
+            if nlen <= len(nbuf) {
+                name = str(nbuf[:nlen])
+            } else {
+                big := make([]u8, nlen)
+                _ = baf_os_dirent_copy(&kbuf[0], off, &next_off, &kind, &big[0], len(big))
+                name = str(big)
+            }
+            off = next_off
+            if name == "." || name == ".." {
+                continue
+            }
+            is_d := kind == 1
+            if kind == 2 {
+                st, serr := stat(join_path(path, name))
+                if serr == nil {
+                    is_d = st.is_dir
+                }
+            }
+            entries = append(entries, DirEntry{name: name, is_dir: is_d})
+        }
+    }
+
+    slices.sort_func(entries, (a DirEntry, b DirEntry) => strings.compare(a.name, b.name))
+    return entries, nil
+}
+
+pub fn remove_all(path str) error {
+    if path == "" {
+        return nil
+    }
+    err := remove(path)
+    if err == nil || is_not_exist(err) {
+        return nil
+    }
+    info, serr := stat(path)
+    if serr != nil {
+        if is_not_exist(serr) {
+            return nil
+        }
+        return serr
+    }
+    if !info.is_dir {
+        return err
+    }
+    entries := try read_dir(path)
+    for _, e := range entries {
+        child := join_path(path, e.name)
+        try remove_all(child)
+    }
+    rc := baf_os_rmdir(path)
+    if rc < 0 && -rc != err_enoent {
+        return path_error("remove", path, -rc)
+    }
+    return nil
+}
+
+pub fn rename(oldpath str, newpath str) error {
+    rc := baf_os_rename(oldpath, newpath)
+    if rc < 0 {
+        return path_error("rename", oldpath, -rc)
+    }
+    return nil
+}
+
+fn random_hex(nbytes i64) (str, error) {
+    raw := make([]u8, nbytes)
+    try rand.fill(raw)
+    const hex = "0123456789abcdef"
+    out := make([]u8, nbytes*2)
+    for i := 0; i < nbytes; i++ {
+        b := raw[i]
+        out[i*2] = hex[b>>4]
+        out[i*2+1] = hex[b&15]
+    }
+    return str(out), nil
+}
+
+fn temp_pattern_parts(dir str, pattern str) (str, str, str) {
+    d := dir
+    if d == "" {
+        d = temp_dir()
+    }
+    idx := last_byte(pattern, '*')
+    if idx < 0 {
+        return d, pattern, ""
+    }
+    return d, pattern[:idx], pattern[idx+1:]
+}
+
+pub fn mkdir_temp(dir str, pattern str) (str, error) {
+    d, prefix, suffix := temp_pattern_parts(dir, pattern)
+    for attempt := 0; attempt < 64; attempt++ {
+        random := try random_hex(6)
+        name := prefix + random + suffix
+        full := join_path(d, name)
+        err := mkdir(full, u32(0x1c0))
+        if err == nil {
+            return full, nil
+        }
+        if !is_exist(err) {
+            return "", err
+        }
+    }
+    return "", path_error("mkdir_temp", d, err_eexist)
+}
+
+pub fn create_temp(dir str, pattern str) (*File, error) {
+    d, prefix, suffix := temp_pattern_parts(dir, pattern)
+    for attempt := 0; attempt < 64; attempt++ {
+        random := try random_hex(6)
+        name := prefix + random + suffix
+        full := join_path(d, name)
+        f, err := open_file(full, o_rdwr|o_create|o_excl, u32(0x180))
+        if err == nil {
+            return f, nil
+        }
+        if !is_exist(err) {
+            return nil, err
+        }
+    }
+    return nil, path_error("create_temp", d, err_eexist)
+}

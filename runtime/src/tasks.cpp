@@ -1,0 +1,2790 @@
+#include "gc_collect_internal.hpp"
+#include "gc_internal.hpp"
+#include "sys_internal.hpp"
+#include "thread_internal.hpp"
+
+#include <cerrno>
+#include <linux/sched.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/syscall.h>
+#include <time.h>
+
+namespace baf_thread_detail {
+
+struct PollDesc {
+    Mutex mutex;
+    uint32_t read_ready;
+    uint32_t write_ready;
+    int32_t write_registered;
+    bool closing;
+    void* read_waiters;
+    void* write_waiters;
+    PollDesc* free_next;
+};
+
+} // namespace baf_thread_detail
+
+namespace {
+
+using namespace baf_thread_detail;
+using baf_sys_detail::syscall;
+
+constexpr uint64_t kTaskStackBytes = 128 * 1024;
+constexpr uint64_t kGuardBytes = 4 * 1024;
+constexpr uint64_t kTaskMappingBytes = kTaskStackBytes + kGuardBytes;
+
+constexpr uint64_t kWorkerStackBytes = 64 * 1024;
+constexpr uint64_t kWorkerMappingBytes = kWorkerStackBytes + kGuardBytes;
+
+constexpr uint64_t kCloneFlags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+                                 CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+
+constexpr uint32_t kLocalQueueCap = 256; // Power of 2.
+constexpr uint32_t kLocalQueueMask = kLocalQueueCap - 1;
+constexpr uint32_t kEpollBatch = 128;
+constexpr uint32_t kWaitBuckets = 251;
+constexpr uint32_t kMaxCachedTasksLocal = 64;
+constexpr uint32_t kTaskCacheBatch = 32;
+constexpr uint32_t kMaxCachedTasksGlobal = 4096;
+constexpr uint32_t kMaxOsWorkers = 128;
+
+constexpr int32_t kWorkerRunning = 0;
+constexpr int32_t kWorkerBlocked = 1;
+
+constexpr int32_t kParkNone = 0;
+constexpr int32_t kParkRegistering = 1;
+constexpr int32_t kParkWaiting = 2;
+constexpr int32_t kParkWokenDuringReg = 3;
+constexpr int32_t kParkWoken = 4;
+
+constexpr uint8_t kWakeNone = 0;
+constexpr uint8_t kWakePoll = 1;
+constexpr uint8_t kWakeOther = 2;
+
+struct Task;
+
+struct CancelNode {
+    Mutex mutex;
+    CancelNode* parent;
+    CancelNode* first_child;
+    CancelNode* prev_sibling;
+    CancelNode* next_sibling;
+    int64_t deadline_ns; // 0 = no deadline
+    int32_t state;       // BAF_CANCEL_NONE / BAF_CANCEL_CANCELED / BAF_CANCEL_DEADLINE
+    bool shielded;
+};
+
+struct Task {
+    BafGcFrame* roots;
+    void* sp;
+    void* stack;
+    BafTaskFn fn;
+    void* env;
+    Task* all_prev;
+    Task* all_next;
+    Task* queue_next;
+    void* wait_addr;
+    int64_t sleep_deadline;
+    bool is_main;
+    bool in_timer_heap;
+    uint32_t timer_index;
+    CancelNode* cancel_node;
+    int32_t park_state;
+    PollDesc* wait_pd;
+    bool wait_is_write;
+    uint8_t wake_kind;
+    Task* poll_prev;
+    Task* poll_next;
+    BafTaskChildFn child_runner;
+    void* scope_state;
+    void* child_fn;
+};
+
+struct Worker {
+    Worker* self; // Offset 0 for %fs:0 / tpidr_el0.
+    Task* current;
+    baf_gc_detail::ThreadGcCache* gc_cache;
+    Worker* next;
+    Worker* idle_next;
+    bool in_idle_list;
+    int32_t parked;
+    void* sched_sp;
+    void* sched_stack;
+    Task* park_task;
+    void (*park_fn)(Task*, void*);
+    void* park_arg;
+    Task* deferred_main;
+    uint32_t deferred_main_ticks;
+    alignas(64) uint32_t q_head;
+    alignas(64) uint32_t q_tail;
+    Task* q_ring[kLocalQueueCap];
+    Task* local_free_head;
+    uint32_t local_free_count;
+    uint32_t sched_tick;
+    uint32_t rng_state;
+    int32_t tid;
+    int32_t id;
+    int32_t last_gc_epoch;
+    bool is_main_worker;
+    alignas(64) int32_t state;
+    alignas(64) int64_t live_delta;
+    baf_gc_detail::ThreadGcCache gc_cache_storage;
+};
+
+static_assert(__builtin_offsetof(Task, roots) == __builtin_offsetof(TaskHeader, roots),
+              "Task::roots offset must match TaskHeader");
+static_assert(__builtin_offsetof(Worker, self) == __builtin_offsetof(WorkerHeader, self),
+              "Worker::self offset must match WorkerHeader");
+static_assert(__builtin_offsetof(Worker, current) == __builtin_offsetof(WorkerHeader, current),
+              "Worker::current offset must match WorkerHeader");
+static_assert(__builtin_offsetof(Worker, gc_cache) == __builtin_offsetof(WorkerHeader, gc_cache),
+              "Worker::gc_cache offset must match WorkerHeader");
+
+struct WaitBucket {
+    Mutex lock;
+    Task* head;
+    Task* tail;
+};
+
+struct PollSlab {
+    PollSlab* next;
+    uint64_t bytes;
+};
+
+// Global scheduler state.
+Worker main_worker{};
+Task main_task{};
+
+Mutex workers_mutex;
+Worker* all_workers = &main_worker;
+Worker* worker_vec[kMaxOsWorkers] = {};
+uint32_t worker_vec_len = 0;
+uint32_t target_workers = 4;
+uint32_t num_workers_created = 1;
+int32_t active_nonblocked_workers = 1;
+
+Mutex tasks_mutex;
+Task* all_tasks = &main_task;
+
+Mutex global_q_mutex;
+Task* global_q_head = nullptr;
+Task* global_q_tail = nullptr;
+uint64_t global_q_len = 0;
+
+Mutex idle_mutex;
+Worker* idle_head = nullptr;
+int32_t idle_count = 0;
+alignas(64) int32_t spinning_workers = 0;
+
+Task* main_ready = nullptr;
+
+Mutex free_tasks_mutex;
+Task* global_free_tasks = nullptr;
+uint32_t global_free_count = 0;
+
+// Stop-the-world GC coordination.
+Mutex world_mutex;
+alignas(64) int32_t world_changed = 0;
+using GcJobFn = void (*)(uint32_t worker_id, void* ctx);
+GcJobFn gc_job_fn = nullptr;
+void* gc_job_ctx = nullptr;
+alignas(64) int32_t gc_job_epoch = 0;
+alignas(64) int32_t gc_job_active = 0;
+alignas(64) int32_t gc_active_helpers = 0;
+void* const* const* global_roots = nullptr;
+uint64_t global_root_count = 0;
+
+// Drain coordination.
+Mutex drain_mutex;
+Task* drain_waiter = nullptr;
+alignas(64) int32_t drain_active = 0;
+
+// Shutdown flag.
+bool shutting_down = false;
+
+// Epoll netpoller.
+int64_t epfd = -1;
+int64_t wake_efd = -1;
+int32_t poller_active = 0;
+Worker* poller_worker = nullptr;
+int32_t poller_wake_pending = 0;
+alignas(64) int64_t netpoll_open_count = 0;
+
+Mutex g_poll_mutex;
+PollDesc* g_poll_free = nullptr;
+PollSlab* g_poll_slabs = nullptr;
+
+// Wait table for task-level futexes.
+WaitBucket wait_buckets[kWaitBuckets] = {};
+
+// Timer min-heap.
+Mutex timer_mutex;
+Task** timer_heap = nullptr;
+uint32_t timer_len = 0;
+uint32_t timer_cap = 0;
+
+inline Worker* current_worker() {
+    Worker* worker;
+#if defined(__x86_64__)
+    asm volatile("mov %%fs:0, %0" : "=r"(worker));
+#elif defined(__aarch64__)
+    asm volatile("mrs %0, tpidr_el0" : "=r"(worker));
+#endif
+    return worker;
+}
+
+inline void cpu_pause_sched() {
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
+inline int64_t total_live_tasks() {
+    int64_t sum = 0;
+    const uint32_t nworkers = __atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < nworkers; ++i) {
+        Worker* w = worker_vec[i];
+        if (w != nullptr) {
+            sum += __atomic_load_n(&w->live_delta, __ATOMIC_ACQUIRE);
+        }
+    }
+    return sum;
+}
+
+inline int64_t monotonic_ns() {
+    return baf_time_monotonic_ns();
+}
+
+inline void notify_world() {
+    __atomic_add_fetch(&world_changed, 1, __ATOMIC_SEQ_CST);
+    futex_wake(&world_changed, INT32_MAX);
+}
+
+void park_gc_loop(Worker* w) {
+    while (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
+        const int32_t gen = __atomic_load_n(&world_changed, __ATOMIC_SEQ_CST);
+        const int32_t epoch = __atomic_load_n(&gc_job_epoch, __ATOMIC_ACQUIRE);
+        const int32_t active = __atomic_load_n(&gc_job_active, __ATOMIC_ACQUIRE);
+        if (active != 0 && epoch != w->last_gc_epoch) {
+            __atomic_add_fetch(&gc_active_helpers, 1, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&gc_job_active, __ATOMIC_SEQ_CST) != 0 &&
+                __atomic_load_n(&gc_job_epoch, __ATOMIC_ACQUIRE) == epoch) {
+                GcJobFn fn = gc_job_fn;
+                void* ctx = gc_job_ctx;
+                if (fn != nullptr) {
+                    fn(static_cast<uint32_t>(w->id), ctx);
+                }
+                w->last_gc_epoch = epoch;
+            }
+            if (__atomic_sub_fetch(&gc_active_helpers, 1, __ATOMIC_SEQ_CST) == 0) {
+                futex_wake(&gc_active_helpers, 1);
+            }
+            continue;
+        }
+        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) == 0) {
+            break;
+        }
+        if (__atomic_load_n(&gc_job_active, __ATOMIC_SEQ_CST) != 0 &&
+            __atomic_load_n(&gc_job_epoch, __ATOMIC_ACQUIRE) != w->last_gc_epoch) {
+            continue;
+        }
+        futex_wait(&world_changed, gen);
+    }
+}
+
+void park_worker_for_gc(Worker* w) {
+    for (;;) {
+        __atomic_store_n(&w->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
+        notify_world();
+        park_gc_loop(w);
+        __atomic_store_n(&w->state, kWorkerRunning, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) == 0) {
+            return;
+        }
+    }
+}
+
+inline void enter_worker_blocked(Worker* w) {
+    __atomic_store_n(&w->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0, 0)) {
+        notify_world();
+    }
+}
+
+inline void leave_worker_blocked(Worker* w) {
+    __atomic_store_n(&w->state, kWorkerRunning, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0, 0)) {
+        park_worker_for_gc(w);
+    }
+}
+
+void wake_poller() {
+    if (wake_efd < 0) {
+        return;
+    }
+    if (__atomic_exchange_n(&poller_wake_pending, 1, __ATOMIC_SEQ_CST) == 0) {
+        const uint64_t one = 1;
+        (void)syscall(SYS_write, static_cast<uint64_t>(wake_efd),
+                      reinterpret_cast<uint64_t>(&one), sizeof(one));
+    }
+}
+
+void drain_wake_efd() {
+    uint64_t val = 0;
+    for (;;) {
+        const int64_t rc = syscall(SYS_read, static_cast<uint64_t>(wake_efd),
+                                   reinterpret_cast<uint64_t>(&val), sizeof(val));
+        if (rc == -EINTR) {
+            continue;
+        }
+        break;
+    }
+    __atomic_store_n(&poller_wake_pending, 0, __ATOMIC_RELEASE);
+}
+
+void worker_thread_entry();
+void worker_sched_loop(Worker* w);
+
+void spawn_os_worker_locked(bool is_spare) {
+    if (worker_vec_len >= kMaxOsWorkers) {
+        return;
+    }
+    if (!is_spare && num_workers_created >= target_workers) {
+        return;
+    }
+    auto* w = static_cast<Worker*>(baf_os_alloc(sizeof(Worker)));
+    if (w == nullptr) {
+        return;
+    }
+    void* stack = map_stack(kWorkerMappingBytes, kGuardBytes);
+    if (stack == nullptr) {
+        baf_os_free(w);
+        return;
+    }
+    w->self = w;
+    w->current = nullptr;
+    w->gc_cache = &w->gc_cache_storage;
+    w->next = all_workers;
+    w->idle_next = nullptr;
+    w->in_idle_list = false;
+    w->parked = 0;
+    w->sched_sp = nullptr;
+    w->sched_stack = stack;
+    w->park_task = nullptr;
+    w->park_fn = nullptr;
+    w->park_arg = nullptr;
+    w->deferred_main = nullptr;
+    w->deferred_main_ticks = 0;
+    w->q_head = 0;
+    w->q_tail = 0;
+    w->local_free_head = nullptr;
+    w->local_free_count = 0;
+    w->sched_tick = 0;
+    w->id = static_cast<int32_t>(worker_vec_len);
+    w->rng_state = 0x9e3779b9u ^ static_cast<uint32_t>(w->id * 2654435761u);
+    if (w->rng_state == 0) {
+        w->rng_state = 1;
+    }
+    w->tid = 0;
+    w->last_gc_epoch = 0;
+    w->is_main_worker = false;
+    w->state = kWorkerBlocked;
+    w->live_delta = 0;
+    w->gc_cache_storage = baf_gc_detail::ThreadGcCache{};
+
+    const int64_t rc = clone_thread(kCloneFlags, static_cast<uint8_t*>(stack) + kWorkerMappingBytes,
+                                    &w->tid, w, worker_thread_entry);
+    if (rc < 0) {
+        baf_sys_munmap(stack, kWorkerMappingBytes);
+        baf_os_free(w);
+        return;
+    }
+    __atomic_store_n(&all_workers, w, __ATOMIC_RELEASE);
+    const uint32_t idx = worker_vec_len;
+    worker_vec[idx] = w;
+    __atomic_store_n(&worker_vec_len, idx + 1, __ATOMIC_RELEASE);
+    ++num_workers_created;
+    __atomic_add_fetch(&active_nonblocked_workers, 1, __ATOMIC_RELAXED);
+}
+
+void wake_one_worker(bool allow_spare = false) {
+    Worker* to_wake = nullptr;
+    {
+        Lock lock(idle_mutex);
+        if (idle_head != nullptr) {
+            to_wake = idle_head;
+            idle_head = to_wake->idle_next;
+            to_wake->idle_next = nullptr;
+            to_wake->in_idle_list = false;
+            __atomic_sub_fetch(&idle_count, 1, __ATOMIC_SEQ_CST);
+            __atomic_store_n(&to_wake->parked, 0, __ATOMIC_RELEASE);
+        }
+    }
+    if (to_wake != nullptr) {
+        futex_wake(&to_wake->parked, 1);
+        return;
+    }
+    {
+        Lock lock(workers_mutex);
+        const bool need_worker = (!shutting_down) &&
+            (num_workers_created < target_workers ||
+             (allow_spare && __atomic_load_n(&active_nonblocked_workers, __ATOMIC_ACQUIRE) <= 0));
+        if (need_worker) {
+            spawn_os_worker_locked(allow_spare && num_workers_created >= target_workers);
+            return;
+        }
+    }
+    if (__atomic_load_n(&poller_active, __ATOMIC_SEQ_CST) != 0) {
+        wake_poller();
+    }
+}
+
+void wake_idle_workers(uint64_t count) {
+    if (count == 0) {
+        return;
+    }
+    Worker* list[kMaxOsWorkers];
+    uint64_t wake_n = 0;
+    {
+        Lock lock(idle_mutex);
+        while (wake_n < count && idle_head != nullptr) {
+            Worker* w = idle_head;
+            idle_head = w->idle_next;
+            w->idle_next = nullptr;
+            w->in_idle_list = false;
+            __atomic_store_n(&w->parked, 0, __ATOMIC_RELEASE);
+            list[wake_n++] = w;
+        }
+        if (wake_n > 0) {
+            __atomic_sub_fetch(&idle_count, static_cast<int32_t>(wake_n), __ATOMIC_SEQ_CST);
+        }
+    }
+    for (uint64_t i = 0; i < wake_n; ++i) {
+        futex_wake(&list[i]->parked, 1);
+    }
+    if (wake_n < count && !shutting_down &&
+        __atomic_load_n(&num_workers_created, __ATOMIC_RELAXED) < target_workers) {
+        Lock lock(workers_mutex);
+        uint64_t spawned = 0;
+        while (wake_n + spawned < count && !shutting_down &&
+               num_workers_created < target_workers) {
+            spawn_os_worker_locked(false);
+            ++spawned;
+        }
+    }
+}
+
+void wake_main_worker() {
+    bool woke_idle = false;
+    {
+        Lock lock(idle_mutex);
+        if (main_worker.in_idle_list) {
+            Worker** link = &idle_head;
+            while (*link != nullptr) {
+                if (*link == &main_worker) {
+                    *link = main_worker.idle_next;
+                    main_worker.idle_next = nullptr;
+                    main_worker.in_idle_list = false;
+                    __atomic_sub_fetch(&idle_count, 1, __ATOMIC_SEQ_CST);
+                    __atomic_store_n(&main_worker.parked, 0, __ATOMIC_RELEASE);
+                    woke_idle = true;
+                    break;
+                }
+                link = &(*link)->idle_next;
+            }
+        }
+    }
+    if (woke_idle) {
+        futex_wake(&main_worker.parked, 1);
+        return;
+    }
+    if (__atomic_load_n(&poller_worker, __ATOMIC_SEQ_CST) == &main_worker) {
+        wake_poller();
+    }
+}
+
+void wake_all_workers() {
+    Worker* head = nullptr;
+    {
+        Lock lock(idle_mutex);
+        head = idle_head;
+        idle_head = nullptr;
+        __atomic_store_n(&idle_count, 0, __ATOMIC_SEQ_CST);
+        for (Worker* w = head; w != nullptr; w = w->idle_next) {
+            w->in_idle_list = false;
+            __atomic_store_n(&w->parked, 0, __ATOMIC_RELEASE);
+        }
+    }
+    while (head != nullptr) {
+        Worker* next = head->idle_next;
+        head->idle_next = nullptr;
+        futex_wake(&head->parked, 1);
+        head = next;
+    }
+    if (__atomic_load_n(&poller_active, __ATOMIC_SEQ_CST) != 0) {
+        wake_poller();
+    }
+}
+
+inline void push_global_q(Task* t) {
+    t->queue_next = nullptr;
+    Lock lock(global_q_mutex);
+    if (global_q_tail != nullptr) {
+        global_q_tail->queue_next = t;
+    } else {
+        global_q_head = t;
+    }
+    global_q_tail = t;
+    ++global_q_len;
+}
+
+inline void push_global_q_list(Task* head, Task* tail, uint64_t count) {
+    if (head == nullptr) {
+        return;
+    }
+    tail->queue_next = nullptr;
+    Lock lock(global_q_mutex);
+    if (global_q_tail != nullptr) {
+        global_q_tail->queue_next = head;
+    } else {
+        global_q_head = head;
+    }
+    global_q_tail = tail;
+    global_q_len += count;
+}
+
+inline bool local_push(Worker* w, Task* t) {
+    const uint32_t tail = __atomic_load_n(&w->q_tail, __ATOMIC_RELAXED);
+    const uint32_t head = __atomic_load_n(&w->q_head, __ATOMIC_ACQUIRE);
+    if (tail - head >= kLocalQueueCap) {
+        return false;
+    }
+    __atomic_store_n(&w->q_ring[tail & kLocalQueueMask], t, __ATOMIC_RELAXED);
+    __atomic_store_n(&w->q_tail, tail + 1, __ATOMIC_RELEASE);
+    return true;
+}
+
+inline Task* local_pop(Worker* w) {
+    uint32_t head = __atomic_load_n(&w->q_head, __ATOMIC_RELAXED);
+    for (;;) {
+        const uint32_t tail = __atomic_load_n(&w->q_tail, __ATOMIC_ACQUIRE);
+        if (head == tail) {
+            return nullptr;
+        }
+        Task* t = __atomic_load_n(&w->q_ring[head & kLocalQueueMask], __ATOMIC_RELAXED);
+        if (__atomic_compare_exchange_n(&w->q_head, &head, head + 1, false,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            return t;
+        }
+    }
+}
+
+Task* steal_from(Worker* self, Worker* victim) {
+    uint32_t head = __atomic_load_n(&victim->q_head, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t tail = __atomic_load_n(&victim->q_tail, __ATOMIC_SEQ_CST);
+        const int32_t avail = static_cast<int32_t>(tail - head);
+        if (avail <= 0) {
+            return nullptr;
+        }
+        uint32_t steal_count = static_cast<uint32_t>(avail) / 2;
+        if (steal_count == 0) {
+            steal_count = 1;
+        }
+        if (steal_count > kLocalQueueCap / 2) {
+            steal_count = kLocalQueueCap / 2;
+        }
+        Task* batch[kLocalQueueCap / 2];
+        for (uint32_t i = 0; i < steal_count; ++i) {
+            batch[i] = __atomic_load_n(&victim->q_ring[(head + i) & kLocalQueueMask], __ATOMIC_RELAXED);
+        }
+        if (__atomic_compare_exchange_n(&victim->q_head, &head, head + steal_count, false,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            Task* first = batch[0];
+            for (uint32_t i = 1; i < steal_count; ++i) {
+                if (!local_push(self, batch[i])) {
+                    push_global_q(batch[i]);
+                }
+            }
+            return first;
+        }
+    }
+}
+
+Task* pop_global_batch(Worker* w) {
+    Lock lock(global_q_mutex);
+    if (global_q_head == nullptr) {
+        return nullptr;
+    }
+    Task* first = global_q_head;
+    global_q_head = first->queue_next;
+    first->queue_next = nullptr;
+    --global_q_len;
+    if (global_q_head == nullptr) {
+        global_q_tail = nullptr;
+        return first;
+    }
+    uint64_t take = (target_workers > 1) ? (global_q_len / target_workers) : 31;
+    if (take > 31) {
+        take = 31;
+    }
+    while (take > 0 && global_q_head != nullptr) {
+        const uint32_t tail = __atomic_load_n(&w->q_tail, __ATOMIC_RELAXED);
+        const uint32_t head = __atomic_load_n(&w->q_head, __ATOMIC_ACQUIRE);
+        if (tail - head >= kLocalQueueCap) {
+            break;
+        }
+        Task* next = global_q_head;
+        global_q_head = next->queue_next;
+        next->queue_next = nullptr;
+        --global_q_len;
+        __atomic_store_n(&w->q_ring[tail & kLocalQueueMask], next, __ATOMIC_RELAXED);
+        __atomic_store_n(&w->q_tail, tail + 1, __ATOMIC_RELEASE);
+        --take;
+    }
+    if (global_q_head == nullptr) {
+        global_q_tail = nullptr;
+    }
+    return first;
+}
+
+inline void local_push_or_overflow(Worker* w, Task* t) {
+    if (local_push(w, t)) {
+        return;
+    }
+    uint32_t head = __atomic_load_n(&w->q_head, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t tail = __atomic_load_n(&w->q_tail, __ATOMIC_RELAXED);
+        if (tail - head < kLocalQueueCap) {
+            __atomic_store_n(&w->q_ring[tail & kLocalQueueMask], t, __ATOMIC_RELAXED);
+            __atomic_store_n(&w->q_tail, tail + 1, __ATOMIC_RELEASE);
+            return;
+        }
+        const uint32_t move = kLocalQueueCap / 2;
+        Task* batch[kLocalQueueCap / 2];
+        for (uint32_t i = 0; i < move; ++i) {
+            batch[i] = __atomic_load_n(&w->q_ring[(head + i) & kLocalQueueMask], __ATOMIC_RELAXED);
+        }
+        if (__atomic_compare_exchange_n(&w->q_head, &head, head + move, false,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            for (uint32_t i = 0; i + 1 < move; ++i) {
+                batch[i]->queue_next = batch[i + 1];
+            }
+            batch[move - 1]->queue_next = t;
+            t->queue_next = nullptr;
+            push_global_q_list(batch[0], t, move + 1);
+            return;
+        }
+    }
+}
+
+void enqueue_task(Task* t) {
+    if (t == nullptr) {
+        return;
+    }
+    if (t->is_main) {
+        __atomic_store_n(&main_ready, t, __ATOMIC_RELEASE);
+        wake_main_worker();
+        return;
+    }
+    Worker* w = current_worker();
+    if (w != nullptr) {
+        local_push_or_overflow(w, t);
+    } else {
+        push_global_q(t);
+    }
+    if (target_workers > 1 &&
+        (__atomic_load_n(&num_workers_created, __ATOMIC_RELAXED) < target_workers ||
+         __atomic_load_n(&idle_count, __ATOMIC_RELAXED) > 0 ||
+         __atomic_load_n(&poller_active, __ATOMIC_RELAXED) != 0)) {
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&num_workers_created, __ATOMIC_RELAXED) < target_workers ||
+            (__atomic_load_n(&spinning_workers, __ATOMIC_SEQ_CST) == 0 &&
+             (__atomic_load_n(&idle_count, __ATOMIC_RELAXED) > 0 ||
+              (__atomic_load_n(&poller_active, __ATOMIC_RELAXED) != 0 &&
+               __atomic_load_n(&poller_wake_pending, __ATOMIC_RELAXED) == 0)))) {
+            wake_one_worker();
+        }
+    }
+}
+
+void enqueue_task_list(Task* list) {
+    if (list == nullptr) {
+        return;
+    }
+    Task* global_head = nullptr;
+    Task* global_tail = nullptr;
+    uint64_t global_cnt = 0;
+    while (list != nullptr) {
+        Task* next = list->queue_next;
+        list->queue_next = nullptr;
+        if (list->is_main) {
+            __atomic_store_n(&main_ready, list, __ATOMIC_RELEASE);
+            wake_main_worker();
+        } else {
+            if (global_tail != nullptr) {
+                global_tail->queue_next = list;
+            } else {
+                global_head = list;
+            }
+            global_tail = list;
+            ++global_cnt;
+        }
+        list = next;
+    }
+    if (global_head != nullptr) {
+        push_global_q_list(global_head, global_tail, global_cnt);
+        uint64_t wakes = global_cnt;
+        if (wakes > target_workers) {
+            wakes = target_workers;
+        }
+        for (uint64_t i = 0; i < wakes; ++i) {
+            wake_one_worker();
+        }
+    }
+}
+
+void park_current(void (*fn)(Task*, void*), void* arg) {
+    Worker* w = current_worker();
+    Task* t = w->current;
+    w->park_task = t;
+    w->park_fn = fn;
+    w->park_arg = arg;
+    ctx_switch(&t->sp, w->sched_sp);
+}
+
+inline void finish_park(Worker* w) {
+    w->current = nullptr;
+    auto fn = w->park_fn;
+    if (fn != nullptr) {
+        Task* t = w->park_task;
+        void* arg = w->park_arg;
+        w->park_fn = nullptr;
+        w->park_task = nullptr;
+        w->park_arg = nullptr;
+        fn(t, arg);
+    }
+}
+
+void destroy_task(Task* t) {
+    {
+        Lock lock(tasks_mutex);
+        if (t->all_prev != nullptr) {
+            t->all_prev->all_next = t->all_next;
+        } else if (all_tasks == t) {
+            all_tasks = t->all_next;
+        }
+        if (t->all_next != nullptr) {
+            t->all_next->all_prev = t->all_prev;
+        }
+        t->all_prev = nullptr;
+        t->all_next = nullptr;
+    }
+    if (t->stack != nullptr) {
+        baf_sys_munmap(t->stack, kTaskMappingBytes);
+    }
+    baf_os_free(t);
+}
+
+Task* alloc_task_and_stack(Worker* w) {
+    Task* t = nullptr;
+    if (w != nullptr && w->local_free_head != nullptr) {
+        t = w->local_free_head;
+        w->local_free_head = t->queue_next;
+        --w->local_free_count;
+    } else {
+        Task* batch_head = nullptr;
+        uint32_t batch_cnt = 0;
+        {
+            Lock lock(free_tasks_mutex);
+            if (global_free_tasks != nullptr) {
+                t = global_free_tasks;
+                global_free_tasks = t->queue_next;
+                --global_free_count;
+                if (w != nullptr) {
+                    while (batch_cnt + 1 < kTaskCacheBatch && global_free_tasks != nullptr) {
+                        Task* next = global_free_tasks;
+                        global_free_tasks = next->queue_next;
+                        --global_free_count;
+                        next->queue_next = batch_head;
+                        batch_head = next;
+                        ++batch_cnt;
+                    }
+                }
+            }
+        }
+        if (w != nullptr && batch_head != nullptr) {
+            w->local_free_head = batch_head;
+            w->local_free_count = batch_cnt;
+        }
+    }
+    if (t != nullptr) {
+        t->queue_next = nullptr;
+        t->roots = nullptr;
+        t->fn = nullptr;
+        t->env = nullptr;
+        t->wait_addr = nullptr;
+        t->sleep_deadline = 0;
+        t->is_main = false;
+        t->in_timer_heap = false;
+        t->timer_index = 0;
+        t->cancel_node = nullptr;
+        t->park_state = kParkNone;
+        t->wait_pd = nullptr;
+        t->wait_is_write = false;
+        t->wake_kind = kWakeNone;
+        t->poll_prev = nullptr;
+        t->poll_next = nullptr;
+        t->child_runner = nullptr;
+        t->scope_state = nullptr;
+        t->child_fn = nullptr;
+        return t;
+    }
+
+    t = static_cast<Task*>(baf_os_alloc(sizeof(Task)));
+    if (t == nullptr) {
+        return nullptr;
+    }
+    void* stack = map_stack(kTaskMappingBytes, kGuardBytes);
+    if (stack == nullptr) {
+        baf_os_free(t);
+        return nullptr;
+    }
+    *t = Task{};
+    t->stack = stack;
+    {
+        Lock lock(tasks_mutex);
+        t->all_prev = nullptr;
+        t->all_next = all_tasks;
+        if (all_tasks != nullptr) {
+            all_tasks->all_prev = t;
+        }
+        all_tasks = t;
+    }
+    return t;
+}
+
+void recycle_task(Worker* w, Task* t) {
+    if (w != nullptr) {
+        if (w->local_free_count < kMaxCachedTasksLocal) {
+            t->queue_next = w->local_free_head;
+            w->local_free_head = t;
+            ++w->local_free_count;
+            return;
+        }
+        Task* move_head = w->local_free_head;
+        Task* move_tail = move_head;
+        uint32_t move_cnt = 1;
+        while (move_cnt < kTaskCacheBatch && move_tail->queue_next != nullptr) {
+            move_tail = move_tail->queue_next;
+            ++move_cnt;
+        }
+        w->local_free_head = move_tail->queue_next;
+        w->local_free_count -= move_cnt;
+        move_tail->queue_next = nullptr;
+
+        t->queue_next = w->local_free_head;
+        w->local_free_head = t;
+        ++w->local_free_count;
+
+        Task* destroy_list = nullptr;
+        {
+            Lock lock(free_tasks_mutex);
+            while (move_head != nullptr) {
+                Task* next = move_head->queue_next;
+                if (global_free_count < kMaxCachedTasksGlobal) {
+                    move_head->queue_next = global_free_tasks;
+                    global_free_tasks = move_head;
+                    ++global_free_count;
+                } else {
+                    move_head->queue_next = destroy_list;
+                    destroy_list = move_head;
+                }
+                move_head = next;
+            }
+        }
+        while (destroy_list != nullptr) {
+            Task* next = destroy_list->queue_next;
+            destroy_task(destroy_list);
+            destroy_list = next;
+        }
+        return;
+    }
+    {
+        Lock lock(free_tasks_mutex);
+        if (global_free_count < kMaxCachedTasksGlobal) {
+            t->queue_next = global_free_tasks;
+            global_free_tasks = t;
+            ++global_free_count;
+            return;
+        }
+    }
+    destroy_task(t);
+}
+
+void task_exit_cb(Task* t, void*) {
+    Worker* w = current_worker();
+    if (w != nullptr) {
+        __atomic_store_n(&w->live_delta, w->live_delta - 1, __ATOMIC_RELEASE);
+    }
+
+    Task* wake_drain = nullptr;
+    if (__builtin_expect(__atomic_load_n(&drain_active, __ATOMIC_ACQUIRE) != 0, 0)) {
+        Lock lock(drain_mutex);
+        if (total_live_tasks() <= 1 && drain_waiter != nullptr) {
+            wake_drain = drain_waiter;
+            drain_waiter = nullptr;
+        }
+    }
+
+    recycle_task(w, t);
+
+    if (wake_drain != nullptr) {
+        enqueue_task(wake_drain);
+    }
+}
+
+[[noreturn]] void task_entry() {
+    Task* t = current_worker()->current;
+    if (t->child_runner != nullptr) {
+        t->child_runner(t->scope_state, t->child_fn, t->env);
+    } else {
+        t->fn(t->env);
+    }
+    t->child_runner = nullptr;
+    t->scope_state = nullptr;
+    t->child_fn = nullptr;
+    t->env = nullptr;
+    t->roots = nullptr;
+    __atomic_store_n(&t->cancel_node, nullptr, __ATOMIC_RELEASE);
+    park_current(task_exit_cb, nullptr);
+    __builtin_trap();
+}
+
+void worker0_sched_entry() {
+    Worker* w = current_worker();
+    finish_park(w);
+    worker_sched_loop(w);
+}
+
+void worker_thread_entry() {
+    Worker* w = current_worker();
+    __atomic_store_n(&w->state, kWorkerRunning, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
+        park_worker_for_gc(w);
+    }
+    worker_sched_loop(w);
+
+    __atomic_store_n(&w->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
+    notify_world();
+    {
+        Lock lock(world_mutex);
+        baf_gc_detail::flush_thread_cache(&w->gc_cache_storage);
+    }
+    exit_thread();
+}
+
+// --- Timer Min-Heap ---
+
+void timer_swap(uint32_t i, uint32_t j) {
+    Task* a = timer_heap[i];
+    Task* b = timer_heap[j];
+    timer_heap[i] = b;
+    timer_heap[j] = a;
+    b->timer_index = i;
+    a->timer_index = j;
+}
+
+void timer_sift_up(uint32_t idx) {
+    while (idx > 0) {
+        const uint32_t parent = (idx - 1) / 2;
+        if (timer_heap[idx]->sleep_deadline >= timer_heap[parent]->sleep_deadline) {
+            break;
+        }
+        timer_swap(idx, parent);
+        idx = parent;
+    }
+}
+
+void timer_sift_down(uint32_t idx) {
+    for (;;) {
+        const uint32_t left = idx * 2 + 1;
+        const uint32_t right = left + 1;
+        uint32_t smallest = idx;
+        if (left < timer_len && timer_heap[left]->sleep_deadline < timer_heap[smallest]->sleep_deadline) {
+            smallest = left;
+        }
+        if (right < timer_len && timer_heap[right]->sleep_deadline < timer_heap[smallest]->sleep_deadline) {
+            smallest = right;
+        }
+        if (smallest == idx) {
+            break;
+        }
+        timer_swap(idx, smallest);
+        idx = smallest;
+    }
+}
+
+void timer_push_locked(Task* t) {
+    if (timer_len == timer_cap) {
+        const uint32_t new_cap = (timer_cap == 0) ? 256 : (timer_cap * 2);
+        auto* next_heap = static_cast<Task**>(baf_sys_mmap(new_cap * sizeof(Task*)));
+        if (next_heap == nullptr) {
+            baf_gc_detail::panic_gc("panic: out of memory growing timer heap", 0, false);
+        }
+        if (timer_heap != nullptr) {
+            baf_rt_memcpy(next_heap, timer_heap, timer_len * sizeof(Task*));
+            baf_sys_munmap(timer_heap, timer_cap * sizeof(Task*));
+        }
+        timer_heap = next_heap;
+        timer_cap = new_cap;
+    }
+    t->in_timer_heap = true;
+    t->timer_index = timer_len;
+    timer_heap[timer_len] = t;
+    __atomic_store_n(&timer_len, timer_len + 1, __ATOMIC_RELEASE);
+    timer_sift_up(t->timer_index);
+}
+
+void timer_remove_locked(uint32_t idx) {
+    if (idx >= timer_len) {
+        return;
+    }
+    Task* removed = timer_heap[idx];
+    removed->in_timer_heap = false;
+    removed->timer_index = 0;
+    const uint32_t new_len = timer_len - 1;
+    __atomic_store_n(&timer_len, new_len, __ATOMIC_RELEASE);
+    if (idx < new_len) {
+        Task* moved = timer_heap[new_len];
+        timer_heap[idx] = moved;
+        moved->timer_index = idx;
+        timer_sift_up(idx);
+        if (moved->timer_index == idx) {
+            timer_sift_down(idx);
+        }
+    }
+}
+
+bool claim_cancellable_wake(Task* t) {
+    int32_t s = __atomic_load_n(&t->park_state, __ATOMIC_SEQ_CST);
+    for (;;) {
+        if (s == kParkRegistering) {
+            if (__atomic_compare_exchange_n(&t->park_state, &s, kParkWokenDuringReg, false,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                return false;
+            }
+        } else if (s == kParkWaiting) {
+            if (__atomic_compare_exchange_n(&t->park_state, &s, kParkWoken, false,
+                                            __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+                return true;
+            }
+        } else {
+            return false;
+        }
+    }
+}
+
+void cancel_subtree_locked(CancelNode* node, int32_t reason) {
+    Lock lock(node->mutex);
+    if (__atomic_load_n(&node->state, __ATOMIC_RELAXED) == BAF_CANCEL_NONE) {
+        __atomic_store_n(&node->state, reason, __ATOMIC_SEQ_CST);
+    }
+    for (CancelNode* child = node->first_child; child != nullptr; child = child->next_sibling) {
+        cancel_subtree_locked(child, reason);
+    }
+}
+
+void cancel_node_trigger(CancelNode* root, int32_t reason) {
+    if (root == nullptr) {
+        return;
+    }
+    cancel_subtree_locked(root, reason);
+    Task* to_wake = nullptr;
+    {
+        Lock lock(tasks_mutex);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        for (Task* t = all_tasks; t != nullptr; t = t->all_next) {
+            CancelNode* cn = __atomic_load_n(&t->cancel_node, __ATOMIC_ACQUIRE);
+            if (cn != nullptr && __atomic_load_n(&cn->state, __ATOMIC_ACQUIRE) != BAF_CANCEL_NONE) {
+                if (claim_cancellable_wake(t)) {
+                    t->wake_kind = kWakeOther;
+                    t->queue_next = to_wake;
+                    to_wake = t;
+                }
+            }
+        }
+    }
+    if (to_wake != nullptr) {
+        enqueue_task_list(to_wake);
+    }
+}
+
+[[gnu::noinline, gnu::cold]] int32_t cancel_node_check_deadline_slow(CancelNode* node) {
+    if (monotonic_ns() >= node->deadline_ns) {
+        cancel_node_trigger(node, BAF_CANCEL_DEADLINE);
+        return __atomic_load_n(&node->state, __ATOMIC_ACQUIRE);
+    }
+    return BAF_CANCEL_NONE;
+}
+
+inline int32_t cancel_node_check_reason(CancelNode* node) {
+    if (node == nullptr) {
+        return BAF_CANCEL_NONE;
+    }
+    const int32_t s = __atomic_load_n(&node->state, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(s != BAF_CANCEL_NONE, 0)) {
+        return s;
+    }
+    if (__builtin_expect(node->deadline_ns != 0, 0)) {
+        return cancel_node_check_deadline_slow(node);
+    }
+    return BAF_CANCEL_NONE;
+}
+
+int64_t poll_expired_timers(Task*& ready_head) {
+    const int64_t now = monotonic_ns();
+    Lock lock(timer_mutex);
+    while (timer_len > 0 && timer_heap[0]->sleep_deadline <= now) {
+        Task* t = timer_heap[0];
+        t->in_timer_heap = false;
+        t->timer_index = 0;
+        const uint32_t new_len = timer_len - 1;
+        __atomic_store_n(&timer_len, new_len, __ATOMIC_RELEASE);
+        if (new_len > 0) {
+            timer_heap[0] = timer_heap[new_len];
+            timer_heap[0]->timer_index = 0;
+            timer_sift_down(0);
+        }
+        if (claim_cancellable_wake(t)) {
+            t->wake_kind = kWakeOther;
+            t->queue_next = ready_head;
+            ready_head = t;
+        }
+    }
+    if (timer_len == 0) {
+        return -1;
+    }
+    const int64_t rem = timer_heap[0]->sleep_deadline - now;
+    return rem > 0 ? rem : 0;
+}
+
+struct CancellableWaitArgs {
+    PollDesc* pd;
+    bool is_write;
+    int64_t deadline_ns; // 0 = no deadline
+    CancelNode* cancel;
+};
+
+void park_cancellable_cb(Task* t, void* raw_arg) {
+    const auto* args = static_cast<const CancellableWaitArgs*>(raw_arg);
+    bool wake_now = false;
+    if (args->cancel != nullptr) {
+        // Order the caller's kParkRegistering store (and prior cancel_node publication)
+        // before reading cancel->state, pairing with cancel_node_trigger().
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        wake_now = (__atomic_load_n(&args->cancel->state, __ATOMIC_ACQUIRE) != BAF_CANCEL_NONE);
+    }
+
+    if (!wake_now && args->pd != nullptr) {
+        Lock lock(args->pd->mutex);
+        if (args->pd->closing) {
+            wake_now = true;
+        } else if (!args->is_write) {
+            if (__atomic_load_n(&args->pd->read_ready, __ATOMIC_RELAXED) != 0) {
+                __atomic_store_n(&args->pd->read_ready, 0, __ATOMIC_RELEASE);
+                wake_now = true;
+            } else {
+                auto* head = static_cast<Task*>(args->pd->read_waiters);
+                t->poll_prev = nullptr;
+                t->poll_next = head;
+                if (head != nullptr) {
+                    head->poll_prev = t;
+                }
+                args->pd->read_waiters = t;
+                t->wait_pd = args->pd;
+                t->wait_is_write = false;
+            }
+        } else {
+            if (__atomic_load_n(&args->pd->write_ready, __ATOMIC_RELAXED) != 0) {
+                __atomic_store_n(&args->pd->write_ready, 0, __ATOMIC_RELEASE);
+                wake_now = true;
+            } else {
+                auto* head = static_cast<Task*>(args->pd->write_waiters);
+                t->poll_prev = nullptr;
+                t->poll_next = head;
+                if (head != nullptr) {
+                    head->poll_prev = t;
+                }
+                args->pd->write_waiters = t;
+                t->wait_pd = args->pd;
+                t->wait_is_write = true;
+            }
+        }
+    }
+
+    if (!wake_now && args->deadline_ns > 0) {
+        if (monotonic_ns() >= args->deadline_ns) {
+            wake_now = true;
+        } else {
+            t->sleep_deadline = args->deadline_ns;
+            bool is_earliest = false;
+            {
+                Lock lock(timer_mutex);
+                timer_push_locked(t);
+                is_earliest = (t->timer_index == 0);
+            }
+            if (is_earliest && __atomic_load_n(&poller_active, __ATOMIC_SEQ_CST) != 0) {
+                wake_poller();
+            }
+        }
+    }
+
+    if (wake_now) {
+        t->wake_kind = kWakeOther;
+        __atomic_store_n(&t->park_state, kParkWoken, __ATOMIC_RELEASE);
+        enqueue_task(t);
+        return;
+    }
+
+    int32_t expected = kParkRegistering;
+    if (!__atomic_compare_exchange_n(&t->park_state, &expected, kParkWaiting, false,
+                                     __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
+        t->wake_kind = kWakeOther;
+        __atomic_store_n(&t->park_state, kParkWoken, __ATOMIC_RELEASE);
+        enqueue_task(t);
+    }
+    // Nothing may access args, cancel, or t once kParkWaiting is published.
+}
+
+[[gnu::noinline, gnu::cold]] void cleanup_cancellable_park_slow(Task* t, const CancellableWaitArgs& args) {
+    if (args.pd != nullptr && t->wake_kind != kWakePoll) {
+        Lock lock(args.pd->mutex);
+        if (t->wait_pd == args.pd) {
+            void** head_ptr = t->wait_is_write ? &args.pd->write_waiters : &args.pd->read_waiters;
+            if (t->poll_prev != nullptr) {
+                t->poll_prev->poll_next = t->poll_next;
+            } else if (*head_ptr == t) {
+                *head_ptr = t->poll_next;
+            }
+            if (t->poll_next != nullptr) {
+                t->poll_next->poll_prev = t->poll_prev;
+            }
+            t->poll_prev = nullptr;
+            t->poll_next = nullptr;
+            t->wait_pd = nullptr;
+        }
+    }
+
+    if (args.deadline_ns > 0) {
+        Lock lock(timer_mutex);
+        if (t->in_timer_heap) {
+            timer_remove_locked(t->timer_index);
+        }
+    }
+
+    t->wake_kind = kWakeNone;
+    __atomic_store_n(&t->park_state, kParkNone, __ATOMIC_RELEASE);
+}
+
+inline void cleanup_cancellable_park(Task* t, const CancellableWaitArgs& args) {
+    if (__builtin_expect(t->wake_kind == kWakePoll && args.deadline_ns == 0, 1)) {
+        t->wake_kind = kWakeNone;
+        __atomic_store_n(&t->park_state, kParkNone, __ATOMIC_RELEASE);
+        return;
+    }
+    cleanup_cancellable_park_slow(t, args);
+}
+
+// --- Netpoller ---
+
+void netpoll_ready(PollDesc* pd, uint32_t events, Task*& ready_head) {
+    Task* to_wake = nullptr;
+    const bool is_err = (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP)) != 0;
+    const bool can_read = (events & EPOLLIN) != 0 || is_err;
+    const bool can_write = (events & EPOLLOUT) != 0 || is_err;
+
+    {
+        Lock lock(pd->mutex);
+        if (can_read) {
+            bool woke_read = false;
+            if (pd->read_waiters != nullptr) {
+                auto* head = static_cast<Task*>(pd->read_waiters);
+                pd->read_waiters = nullptr;
+                while (head != nullptr) {
+                    Task* next = head->poll_next;
+                    head->poll_prev = nullptr;
+                    head->poll_next = nullptr;
+                    head->wait_pd = nullptr;
+                    if (claim_cancellable_wake(head)) {
+                        woke_read = true;
+                        head->wake_kind = kWakePoll;
+                        head->queue_next = to_wake;
+                        to_wake = head;
+                    }
+                    head = next;
+                }
+            }
+            if (!woke_read) {
+                __atomic_store_n(&pd->read_ready, 1, __ATOMIC_RELEASE);
+            }
+        }
+        if (can_write) {
+            bool woke_write = false;
+            if (pd->write_waiters != nullptr) {
+                auto* head = static_cast<Task*>(pd->write_waiters);
+                pd->write_waiters = nullptr;
+                while (head != nullptr) {
+                    Task* next = head->poll_next;
+                    head->poll_prev = nullptr;
+                    head->poll_next = nullptr;
+                    head->wait_pd = nullptr;
+                    if (claim_cancellable_wake(head)) {
+                        woke_write = true;
+                        head->wake_kind = kWakePoll;
+                        head->queue_next = to_wake;
+                        to_wake = head;
+                    }
+                    head = next;
+                }
+            }
+            if (!woke_write) {
+                __atomic_store_n(&pd->write_ready, 1, __ATOMIC_RELEASE);
+            }
+        }
+    }
+
+    while (to_wake != nullptr) {
+        Task* next = to_wake->queue_next;
+        to_wake->queue_next = ready_head;
+        ready_head = to_wake;
+        to_wake = next;
+    }
+}
+
+// --- Scheduler Polling & Idle ---
+
+bool any_stealable_work(Worker* self) {
+    const uint32_t nworkers = __atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < nworkers; ++i) {
+        Worker* peer = worker_vec[i];
+        if (peer == nullptr || peer == self) {
+            continue;
+        }
+        const uint32_t h = __atomic_load_n(&peer->q_head, __ATOMIC_ACQUIRE);
+        const uint32_t t = __atomic_load_n(&peer->q_tail, __ATOMIC_ACQUIRE);
+        if (t != h) {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool has_poll_sources() {
+    return __atomic_load_n(&netpoll_open_count, __ATOMIC_ACQUIRE) > 0 ||
+           __atomic_load_n(&timer_len, __ATOMIC_ACQUIRE) > 0;
+}
+
+Task* dispatch_ready_list(Worker* w, Task* ready_list) {
+    uint64_t total = 0;
+    for (Task* cur = ready_list; cur != nullptr; cur = cur->queue_next) {
+        if (!cur->is_main) {
+            ++total;
+        }
+    }
+    uint64_t local_quota = kLocalQueueCap;
+    if (target_workers > 1) {
+        local_quota = total / target_workers;
+        if (local_quota > 16) {
+            local_quota = 16;
+        }
+    }
+
+    Task* direct = nullptr;
+    Task* global_head = nullptr;
+    Task* global_tail = nullptr;
+    uint64_t local_pushed = 0;
+    uint64_t global_cnt = 0;
+
+    while (ready_list != nullptr) {
+        Task* t = ready_list;
+        ready_list = t->queue_next;
+        t->queue_next = nullptr;
+        if (t->is_main) {
+            if (w->is_main_worker && direct == nullptr) {
+                direct = t;
+            } else {
+                __atomic_store_n(&main_ready, t, __ATOMIC_RELEASE);
+                wake_main_worker();
+            }
+            continue;
+        }
+        if (direct == nullptr) {
+            direct = t;
+            continue;
+        }
+        if (local_pushed < local_quota && local_push(w, t)) {
+            ++local_pushed;
+            continue;
+        }
+        if (global_tail != nullptr) {
+            global_tail->queue_next = t;
+        } else {
+            global_head = t;
+        }
+        global_tail = t;
+        ++global_cnt;
+    }
+
+    if (global_head != nullptr) {
+        push_global_q_list(global_head, global_tail, global_cnt);
+    }
+    const uint64_t extra = local_pushed + global_cnt;
+    if (extra > 0 && target_workers > 1) {
+        uint64_t wakes = extra;
+        if (wakes >= target_workers) {
+            wakes = target_workers - 1;
+        }
+        wake_idle_workers(wakes);
+    }
+    return direct;
+}
+
+Task* poll_net_and_timers_raw(Worker* w, bool blocking) {
+    struct epoll_event events[kEpollBatch];
+    Task* ready_list = nullptr;
+    const int64_t timeout_ns = poll_expired_timers(ready_list);
+    if (ready_list != nullptr) {
+        return ready_list;
+    }
+
+    int64_t n = 0;
+    if (!blocking) {
+        n = syscall(SYS_epoll_pwait, static_cast<uint64_t>(epfd),
+                    reinterpret_cast<uint64_t>(events), kEpollBatch, 0, 0, 0);
+    } else {
+        enter_worker_blocked(w);
+        for (;;) {
+            if (timeout_ns >= 0) {
+                struct timespec ts{};
+                ts.tv_sec = timeout_ns / 1000000000LL;
+                ts.tv_nsec = timeout_ns % 1000000000LL;
+                n = syscall(SYS_epoll_pwait2, static_cast<uint64_t>(epfd),
+                            reinterpret_cast<uint64_t>(events), kEpollBatch,
+                            reinterpret_cast<uint64_t>(&ts), 0, 8);
+                if (n == -ENOSYS) {
+                    int64_t ms = (timeout_ns + 999999LL) / 1000000LL;
+                    if (timeout_ns > 0 && ms == 0) {
+                        ms = 1;
+                    }
+                    n = syscall(SYS_epoll_pwait, static_cast<uint64_t>(epfd),
+                                reinterpret_cast<uint64_t>(events), kEpollBatch,
+                                static_cast<uint64_t>(ms), 0, 0);
+                }
+            } else {
+                n = syscall(SYS_epoll_pwait, static_cast<uint64_t>(epfd),
+                            reinterpret_cast<uint64_t>(events), kEpollBatch,
+                            static_cast<uint64_t>(-1), 0, 0);
+            }
+            if (n == -EINTR) {
+                if (__atomic_load_n(&stop_requested_flag, __ATOMIC_ACQUIRE) != 0) {
+                    leave_worker_blocked(w);
+                    if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE)) {
+                        return nullptr;
+                    }
+                    enter_worker_blocked(w);
+                    continue;
+                }
+                continue;
+            }
+            break;
+        }
+        leave_worker_blocked(w);
+    }
+
+    for (int64_t i = 0; i < n; ++i) {
+        if (events[i].data.u64 == 0) {
+            drain_wake_efd();
+        } else {
+            auto* pd = reinterpret_cast<PollDesc*>(events[i].data.ptr);
+            netpoll_ready(pd, events[i].events, ready_list);
+        }
+    }
+    (void)poll_expired_timers(ready_list);
+    return ready_list;
+}
+
+Task* worker_go_idle(Worker* w) {
+    for (;;) {
+        if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE)) {
+            return nullptr;
+        }
+        if (__builtin_expect(__atomic_load_n(&drain_active, __ATOMIC_SEQ_CST) != 0, 0)) {
+            Task* wake_drain = nullptr;
+            {
+                Lock lock(drain_mutex);
+                if (total_live_tasks() <= 1 && drain_waiter != nullptr) {
+                    wake_drain = drain_waiter;
+                    drain_waiter = nullptr;
+                }
+            }
+            if (wake_drain != nullptr) {
+                enqueue_task(wake_drain);
+            }
+        }
+        int32_t zero = 0;
+        if (__atomic_compare_exchange_n(&poller_active, &zero, 1, false,
+                                          __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&poller_worker, w, __ATOMIC_SEQ_CST);
+            // Dekker re-check after publishing poller_active/poller_worker.
+            if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
+                (w->is_main_worker && __atomic_load_n(&main_ready, __ATOMIC_ACQUIRE) != nullptr) ||
+                __atomic_load_n(&global_q_len, __ATOMIC_ACQUIRE) > 0 ||
+                any_stealable_work(w)) {
+                __atomic_store_n(&poller_worker, nullptr, __ATOMIC_RELEASE);
+                __atomic_store_n(&poller_active, 0, __ATOMIC_RELEASE);
+                return nullptr;
+            }
+            Task* ready = poll_net_and_timers_raw(w, true);
+            __atomic_store_n(&poller_worker, nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&poller_active, 0, __ATOMIC_RELEASE);
+            if (ready != nullptr) {
+                if (Task* direct = dispatch_ready_list(w, ready)) {
+                    return direct;
+                }
+            }
+            continue;
+        }
+
+        // Another worker is already polling epoll; park on our futex.
+        {
+            Lock lock(idle_mutex);
+            if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
+                (w->is_main_worker && __atomic_load_n(&main_ready, __ATOMIC_ACQUIRE) != nullptr) ||
+                __atomic_load_n(&global_q_len, __ATOMIC_ACQUIRE) > 0) {
+                return nullptr;
+            }
+            if (__atomic_load_n(&poller_active, __ATOMIC_SEQ_CST) == 0) {
+                continue;
+            }
+            __atomic_store_n(&w->parked, 1, __ATOMIC_RELAXED);
+            w->idle_next = idle_head;
+            w->in_idle_list = true;
+            idle_head = w;
+            __atomic_add_fetch(&idle_count, 1, __ATOMIC_SEQ_CST);
+        }
+
+        if (any_stealable_work(w)) {
+            bool removed = false;
+            {
+                Lock lock(idle_mutex);
+                if (w->in_idle_list) {
+                    Worker** link = &idle_head;
+                    while (*link != nullptr) {
+                        if (*link == w) {
+                            *link = w->idle_next;
+                            w->idle_next = nullptr;
+                            w->in_idle_list = false;
+                            __atomic_sub_fetch(&idle_count, 1, __ATOMIC_SEQ_CST);
+                            __atomic_store_n(&w->parked, 0, __ATOMIC_RELEASE);
+                            removed = true;
+                            break;
+                        }
+                        link = &(*link)->idle_next;
+                    }
+                }
+            }
+            if (removed) {
+                return nullptr;
+            }
+        }
+
+        enter_worker_blocked(w);
+        while (__atomic_load_n(&w->parked, __ATOMIC_ACQUIRE) != 0) {
+            futex_wait(&w->parked, 1);
+        }
+        leave_worker_blocked(w);
+        return nullptr;
+    }
+}
+
+inline uint32_t next_rand(Worker* w) {
+    uint32_t x = w->rng_state;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    w->rng_state = x;
+    return x;
+}
+
+Task* find_runnable_task(Worker* w) {
+    for (;;) {
+        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_ACQUIRE) != 0) {
+            park_worker_for_gc(w);
+        }
+        if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE)) {
+            if (!w->is_main_worker) {
+                return nullptr;
+            }
+        }
+
+        if (w->is_main_worker) {
+            Task* m = __atomic_exchange_n(&main_ready, nullptr, __ATOMIC_ACQ_REL);
+            if (m != nullptr) {
+                return m;
+            }
+            if (w->deferred_main != nullptr && ++w->deferred_main_ticks >= 256u) {
+                Task* dm = w->deferred_main;
+                w->deferred_main = nullptr;
+                w->deferred_main_ticks = 0;
+                return dm;
+            }
+        }
+
+        ++w->sched_tick;
+        if ((w->sched_tick % 61u) == 0) {
+            if (Task* g = pop_global_batch(w)) {
+                return g;
+            }
+            if (has_poll_sources() && __atomic_load_n(&poller_active, __ATOMIC_RELAXED) == 0) {
+                int32_t zero = 0;
+                if (__atomic_compare_exchange_n(&poller_active, &zero, 1, false,
+                                                  __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    __atomic_store_n(&poller_worker, w, __ATOMIC_SEQ_CST);
+                    Task* polled = poll_net_and_timers_raw(w, false);
+                    __atomic_store_n(&poller_worker, nullptr, __ATOMIC_RELEASE);
+                    __atomic_store_n(&poller_active, 0, __ATOMIC_RELEASE);
+                    if (polled != nullptr) {
+                        if (Task* direct = dispatch_ready_list(w, polled)) {
+                            return direct;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (Task* t = local_pop(w)) {
+            return t;
+        }
+        if (Task* g = pop_global_batch(w)) {
+            return g;
+        }
+        if (w->is_main_worker && w->deferred_main != nullptr) {
+            Task* dm = w->deferred_main;
+            w->deferred_main = nullptr;
+            w->deferred_main_ticks = 0;
+            return dm;
+        }
+
+        // Work stealing from peers.
+        const uint32_t nworkers = __atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE);
+        if (nworkers > 1) {
+            const uint32_t start = next_rand(w) % nworkers;
+            for (uint32_t attempt = 0; attempt < 2; ++attempt) {
+                for (uint32_t i = 0; i < nworkers; ++i) {
+                    Worker* peer = worker_vec[(start + i) % nworkers];
+                    if (peer == nullptr || peer == w) {
+                        continue;
+                    }
+                    if (Task* stolen = steal_from(w, peer)) {
+                        return stolen;
+                    }
+                }
+            }
+        }
+
+        const bool poll_sources = has_poll_sources();
+        if (poll_sources && __atomic_load_n(&poller_active, __ATOMIC_ACQUIRE) == 0) {
+            int32_t zero = 0;
+            if (__atomic_compare_exchange_n(&poller_active, &zero, 1, false,
+                                              __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&poller_worker, w, __ATOMIC_SEQ_CST);
+                Task* polled = poll_net_and_timers_raw(w, false);
+                __atomic_store_n(&poller_worker, nullptr, __ATOMIC_RELEASE);
+                __atomic_store_n(&poller_active, 0, __ATOMIC_RELEASE);
+                if (polled != nullptr) {
+                    if (Task* direct = dispatch_ready_list(w, polled)) {
+                        return direct;
+                    }
+                    continue;
+                }
+                if (Task* polled_blocking = worker_go_idle(w)) {
+                    return polled_blocking;
+                }
+                continue;
+            }
+        }
+
+        if (nworkers > 1) {
+            // Brief userspace spin before parking in epoll/futex to catch bursty spawns.
+            bool is_spinning = false;
+            const int32_t max_spin = static_cast<int32_t>((target_workers + 1) / 2);
+            int32_t cur_spin = __atomic_load_n(&spinning_workers, __ATOMIC_RELAXED);
+            while (cur_spin < max_spin) {
+                if (__atomic_compare_exchange_n(&spinning_workers, &cur_spin, cur_spin + 1, false,
+                                                __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+                    is_spinning = true;
+                    break;
+                }
+            }
+
+            if (is_spinning) {
+                Task* found = nullptr;
+                bool retry_loop = false;
+                const uint32_t spin_iters = poll_sources ? 16u : 64u;
+                const int spin_pauses = poll_sources ? 8 : 16;
+                for (uint32_t spin = 0; spin < spin_iters; ++spin) {
+                    for (int p = 0; p < spin_pauses; ++p) {
+                        cpu_pause_sched();
+                    }
+                    if (__atomic_load_n(&stop_requested_flag, __ATOMIC_ACQUIRE) != 0 ||
+                        __atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
+                        (w->is_main_worker && __atomic_load_n(&main_ready, __ATOMIC_ACQUIRE) != nullptr) ||
+                        (poll_sources && __atomic_load_n(&poller_active, __ATOMIC_RELAXED) == 0)) {
+                        retry_loop = true;
+                        break;
+                    }
+                    if (__atomic_load_n(&global_q_len, __ATOMIC_ACQUIRE) > 0) {
+                        if (Task* g = pop_global_batch(w)) {
+                            found = g;
+                            break;
+                        }
+                    }
+                    const uint32_t nw = __atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE);
+                    const uint32_t spin_start = next_rand(w) % nw;
+                    for (uint32_t i = 0; i < nw; ++i) {
+                        Worker* peer = worker_vec[(spin_start + i) % nw];
+                        if (peer == nullptr || peer == w) {
+                            continue;
+                        }
+                        if (Task* stolen = steal_from(w, peer)) {
+                            found = stolen;
+                            break;
+                        }
+                    }
+                    if (found != nullptr) {
+                        break;
+                    }
+                }
+                const int32_t rem_spin = __atomic_sub_fetch(&spinning_workers, 1, __ATOMIC_SEQ_CST);
+                if (found != nullptr) {
+                    if (rem_spin == 0 &&
+                        __atomic_load_n(&idle_count, __ATOMIC_RELAXED) > 0 &&
+                        (__atomic_load_n(&global_q_len, __ATOMIC_SEQ_CST) > 0 ||
+                         __atomic_load_n(&w->q_tail, __ATOMIC_SEQ_CST) !=
+                             __atomic_load_n(&w->q_head, __ATOMIC_SEQ_CST))) {
+                        wake_one_worker();
+                    }
+                    return found;
+                }
+                if (retry_loop) {
+                    continue;
+                }
+                if (rem_spin == 0 &&
+                    (__atomic_load_n(&global_q_len, __ATOMIC_SEQ_CST) > 0 ||
+                     any_stealable_work(w))) {
+                    continue;
+                }
+            }
+        }
+
+        if (Task* polled = worker_go_idle(w)) {
+            return polled;
+        }
+    }
+}
+
+void worker_sched_loop(Worker* w) {
+    for (;;) {
+        Task* next = find_runnable_task(w);
+        if (next == nullptr) {
+            return;
+        }
+        w->current = next;
+        ctx_switch(&w->sched_sp, next->sp);
+        finish_park(w);
+    }
+}
+
+struct FutexWaitArgs {
+    int32_t* word;
+    int32_t expected;
+    bool requeue;
+};
+
+void park_futex_cb(Task* t, void* raw_arg) {
+    auto* args = static_cast<FutexWaitArgs*>(raw_arg);
+    const uint64_t idx = (reinterpret_cast<uintptr_t>(args->word) >> 2) % kWaitBuckets;
+    WaitBucket& bucket = wait_buckets[idx];
+    bool still_matches = false;
+    {
+        Lock lock(bucket.lock);
+        if (__atomic_load_n(args->word, __ATOMIC_ACQUIRE) == args->expected) {
+            t->wait_addr = args->word;
+            t->queue_next = nullptr;
+            if (bucket.tail != nullptr) {
+                bucket.tail->queue_next = t;
+            } else {
+                bucket.head = t;
+            }
+            bucket.tail = t;
+            still_matches = true;
+        }
+    }
+    if (!still_matches) {
+        enqueue_task(t);
+    }
+}
+
+void park_drain_cb(Task* t, void*) {
+    bool ready = false;
+    {
+        Lock lock(drain_mutex);
+        if (total_live_tasks() <= 1) {
+            ready = true;
+        } else {
+            drain_waiter = t;
+        }
+    }
+    if (ready) {
+        enqueue_task(t);
+    }
+}
+
+struct SemWaitArgs {
+    uint32_t* addr;
+    bool lifo;
+};
+
+inline bool can_sem_acquire(uint32_t* addr) {
+    for (;;) {
+        uint32_t v = __atomic_load_n(addr, __ATOMIC_ACQUIRE);
+        if (v == 0) {
+            return false;
+        }
+        if (__atomic_compare_exchange_n(addr, &v, v - 1, false,
+                                          __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return true;
+        }
+    }
+}
+
+void park_sem_cb(Task* t, void* raw_arg) {
+    auto* args = static_cast<SemWaitArgs*>(raw_arg);
+    const uint64_t idx = (reinterpret_cast<uintptr_t>(args->addr) >> 2) % kWaitBuckets;
+    WaitBucket& bucket = wait_buckets[idx];
+    bool acquired = false;
+    {
+        Lock lock(bucket.lock);
+        if (can_sem_acquire(args->addr)) {
+            acquired = true;
+        } else {
+            t->wait_addr = args->addr;
+            if (args->lifo) {
+                t->queue_next = bucket.head;
+                bucket.head = t;
+                if (bucket.tail == nullptr) {
+                    bucket.tail = t;
+                }
+            } else {
+                t->queue_next = nullptr;
+                if (bucket.tail != nullptr) {
+                    bucket.tail->queue_next = t;
+                } else {
+                    bucket.head = t;
+                }
+                bucket.tail = t;
+            }
+        }
+    }
+    if (acquired) {
+        enqueue_task(t);
+    }
+}
+
+void flush_local_queue(Worker* w) {
+    Task* head = nullptr;
+    Task* tail = nullptr;
+    uint64_t cnt = 0;
+    while (Task* t = local_pop(w)) {
+        t->queue_next = nullptr;
+        if (tail != nullptr) {
+            tail->queue_next = t;
+        } else {
+            head = t;
+        }
+        tail = t;
+        ++cnt;
+    }
+    if (head != nullptr) {
+        push_global_q_list(head, tail, cnt);
+    }
+}
+
+void heap_access_enter_impl() {
+    Worker* self = current_worker();
+    for (;;) {
+        __atomic_store_n(&self->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
+            notify_world();
+            park_gc_loop(self);
+            continue;
+        }
+        world_mutex.lock();
+        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
+            world_mutex.unlock();
+            notify_world();
+            park_gc_loop(self);
+            continue;
+        }
+        __atomic_store_n(&self->state, kWorkerRunning, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
+            world_mutex.unlock();
+            continue;
+        }
+        return;
+    }
+}
+
+void heap_access_exit_impl() {
+    world_mutex.unlock();
+}
+
+void for_each_gc_cache_impl(void (*fn)(baf_gc_detail::ThreadGcCache*)) {
+    for (Worker* w = __atomic_load_n(&all_workers, __ATOMIC_ACQUIRE); w != nullptr; w = w->next) {
+        fn(&w->gc_cache_storage);
+    }
+}
+
+void sum_gc_pending_impl(uint64_t* objs_out, uint64_t* bytes_out) {
+    uint64_t objs = 0;
+    uint64_t bytes = 0;
+    for (Worker* w = __atomic_load_n(&all_workers, __ATOMIC_ACQUIRE); w != nullptr; w = w->next) {
+        objs += __atomic_load_n(&w->gc_cache_storage.pending_objs, __ATOMIC_RELAXED);
+        bytes += __atomic_load_n(&w->gc_cache_storage.pending_bytes, __ATOMIC_RELAXED);
+    }
+    *objs_out = objs;
+    *bytes_out = bytes;
+}
+
+void stop_world_impl() {
+    Worker* self = current_worker();
+    __atomic_store_n(&stop_requested_flag, 1, __ATOMIC_SEQ_CST);
+    for (;;) {
+        const int32_t gen = __atomic_load_n(&world_changed, __ATOMIC_SEQ_CST);
+        auto has_running = [self]() {
+            for (Worker* w = __atomic_load_n(&all_workers, __ATOMIC_ACQUIRE); w != nullptr; w = w->next) {
+                if (w != self && __atomic_load_n(&w->state, __ATOMIC_SEQ_CST) == kWorkerRunning) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        if (!has_running()) {
+            return;
+        }
+        for (int spin = 0; spin < 64; ++spin) {
+            cpu_pause_sched();
+            if (!has_running()) {
+                return;
+            }
+        }
+        if (__atomic_load_n(&world_changed, __ATOMIC_SEQ_CST) == gen) {
+            futex_wait(&world_changed, gen);
+        }
+    }
+}
+
+void resume_world_impl() {
+    __atomic_store_n(&stop_requested_flag, 0, __ATOMIC_SEQ_CST);
+    notify_world();
+}
+
+uint32_t gc_worker_count_impl() {
+    const uint32_t n = __atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE);
+    return (n > 0) ? n : 1U;
+}
+
+void run_gc_parallel_impl(void (*fn)(uint32_t worker_id, void* ctx), void* ctx) {
+    if (__atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE) <= 1) {
+        fn(0, ctx);
+        return;
+    }
+    Worker* self = current_worker();
+    const uint32_t self_id = (self != nullptr) ? static_cast<uint32_t>(self->id) : 0U;
+    gc_job_fn = fn;
+    gc_job_ctx = ctx;
+    __atomic_store_n(&gc_job_active, 1, __ATOMIC_SEQ_CST);
+    __atomic_add_fetch(&gc_job_epoch, 1, __ATOMIC_SEQ_CST);
+    notify_world();
+
+    fn(self_id, ctx);
+
+    __atomic_store_n(&gc_job_active, 0, __ATOMIC_SEQ_CST);
+    for (;;) {
+        if (__atomic_load_n(&gc_active_helpers, __ATOMIC_SEQ_CST) == 0) {
+            break;
+        }
+        for (int spin = 0; spin < 64; ++spin) {
+            cpu_pause_sched();
+            if (__atomic_load_n(&gc_active_helpers, __ATOMIC_SEQ_CST) == 0) {
+                return;
+            }
+        }
+        const int32_t cur = __atomic_load_n(&gc_active_helpers, __ATOMIC_SEQ_CST);
+        if (cur == 0) {
+            break;
+        }
+        futex_wait(&gc_active_helpers, cur);
+    }
+}
+
+void park_for_gc_impl() {
+    park_worker_for_gc(current_worker());
+}
+
+void task_futex_wait_impl(int32_t* word, int32_t expected) {
+    if (__atomic_load_n(word, __ATOMIC_ACQUIRE) != expected) {
+        return;
+    }
+    FutexWaitArgs args{word, expected, false};
+    park_current(park_futex_cb, &args);
+}
+
+void task_futex_wake_impl(int32_t* word, int32_t count) {
+    if (count <= 0) {
+        return;
+    }
+    const uint64_t idx = (reinterpret_cast<uintptr_t>(word) >> 2) % kWaitBuckets;
+    WaitBucket& bucket = wait_buckets[idx];
+    Task* wake_head = nullptr;
+    Task* wake_tail = nullptr;
+    {
+        Lock lock(bucket.lock);
+        Task* prev = nullptr;
+        Task* cur = bucket.head;
+        while (cur != nullptr && count > 0) {
+            Task* next = cur->queue_next;
+            if (cur->wait_addr == word) {
+                if (prev != nullptr) {
+                    prev->queue_next = next;
+                } else {
+                    bucket.head = next;
+                }
+                if (bucket.tail == cur) {
+                    bucket.tail = prev;
+                }
+                cur->wait_addr = nullptr;
+                cur->queue_next = nullptr;
+                if (wake_tail != nullptr) {
+                    wake_tail->queue_next = cur;
+                } else {
+                    wake_head = cur;
+                }
+                wake_tail = cur;
+                --count;
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+    }
+    enqueue_task_list(wake_head);
+}
+
+int32_t task_sleep_cancellable_impl(int64_t ns) {
+    Task* t = current_worker()->current;
+    CancelNode* cancel = t->cancel_node;
+    const int32_t pre = cancel_node_check_reason(cancel);
+    if (pre != BAF_CANCEL_NONE) {
+        return pre;
+    }
+    if (ns <= 0) {
+        return BAF_CANCEL_NONE;
+    }
+    int64_t target = monotonic_ns() + ns;
+    if (cancel != nullptr && cancel->deadline_ns > 0 && cancel->deadline_ns < target) {
+        target = cancel->deadline_ns;
+    }
+    CancellableWaitArgs args{nullptr, false, target, cancel};
+    t->wake_kind = kWakeNone;
+    __atomic_store_n(&t->park_state, kParkRegistering, __ATOMIC_RELEASE);
+    park_current(park_cancellable_cb, &args);
+    cleanup_cancellable_park(t, args);
+    return cancel_node_check_reason(cancel);
+}
+
+void task_sleep_ns_impl(int64_t ns) {
+    (void)task_sleep_cancellable_impl(ns);
+}
+
+bool task_can_spin_impl() {
+    if (target_workers <= 1) {
+        return false;
+    }
+    Worker* w = current_worker();
+    if (w == nullptr) {
+        return false;
+    }
+    return __atomic_load_n(&w->q_head, __ATOMIC_RELAXED) ==
+           __atomic_load_n(&w->q_tail, __ATOMIC_RELAXED);
+}
+
+void task_sem_acquire_impl(uint32_t* addr, bool lifo) {
+    if (can_sem_acquire(addr)) {
+        return;
+    }
+    SemWaitArgs args{addr, lifo};
+    park_current(park_sem_cb, &args);
+}
+
+void task_sem_release_impl(uint32_t* addr) {
+    const uint64_t idx = (reinterpret_cast<uintptr_t>(addr) >> 2) % kWaitBuckets;
+    WaitBucket& bucket = wait_buckets[idx];
+    Task* waiter = nullptr;
+    {
+        Lock lock(bucket.lock);
+        Task* prev = nullptr;
+        Task* cur = bucket.head;
+        while (cur != nullptr) {
+            if (cur->wait_addr == addr) {
+                if (prev != nullptr) {
+                    prev->queue_next = cur->queue_next;
+                } else {
+                    bucket.head = cur->queue_next;
+                }
+                if (bucket.tail == cur) {
+                    bucket.tail = prev;
+                }
+                cur->wait_addr = nullptr;
+                cur->queue_next = nullptr;
+                waiter = cur;
+                break;
+            }
+            prev = cur;
+            cur = cur->queue_next;
+        }
+        if (waiter == nullptr) {
+            __atomic_add_fetch(addr, 1, __ATOMIC_RELEASE);
+        }
+    }
+    if (waiter != nullptr) {
+        enqueue_task(waiter);
+    }
+}
+
+void mark_task_roots_impl(BafGcMarkCb mark, void* ctx) {
+    for (uint64_t i = 0; i < global_root_count; ++i) {
+        mark(*global_roots[i], ctx);
+    }
+    for (Task* t = all_tasks; t != nullptr; t = t->all_next) {
+        if (t->env != nullptr) {
+            mark(t->env, ctx);
+        }
+        if (t->scope_state != nullptr) {
+            mark(t->scope_state, ctx);
+        }
+        for (BafGcFrame* frame = t->roots; frame != nullptr; frame = frame->prev) {
+            for (uint64_t i = 0; i < frame->root_count; ++i) {
+                mark(frame->roots[i], ctx);
+            }
+        }
+    }
+}
+
+void shutdown_task_resources_impl() {
+    __atomic_store_n(&shutting_down, true, __ATOMIC_SEQ_CST);
+    wake_all_workers();
+
+    // Wait for all background OS worker threads to exit.
+    for (uint32_t i = 1; i < worker_vec_len; ++i) {
+        Worker* w = worker_vec[i];
+        if (w != nullptr) {
+            for (int32_t tid = __atomic_load_n(&w->tid, __ATOMIC_ACQUIRE); tid != 0;
+                 tid = __atomic_load_n(&w->tid, __ATOMIC_ACQUIRE)) {
+                futex_wait(&w->tid, tid, false);
+            }
+            if (w->sched_stack != nullptr) {
+                baf_sys_munmap(w->sched_stack, kWorkerMappingBytes);
+            }
+            while (w->local_free_head != nullptr) {
+                Task* t = w->local_free_head;
+                w->local_free_head = t->queue_next;
+                if (t->stack != nullptr) {
+                    baf_sys_munmap(t->stack, kTaskMappingBytes);
+                }
+                baf_os_free(t);
+            }
+            baf_os_free(w);
+            worker_vec[i] = nullptr;
+        }
+    }
+
+    baf_rt_threaded = false;
+    baf_thread_detail::hooks = TaskHooks{};
+    __atomic_store_n(&stop_requested_flag, 0, __ATOMIC_RELAXED);
+    baf_gc_detail::shutdown_parallel_gc();
+
+    if (epfd >= 0) {
+        (void)syscall(SYS_close, static_cast<uint64_t>(epfd));
+        epfd = -1;
+    }
+    if (wake_efd >= 0) {
+        (void)syscall(SYS_close, static_cast<uint64_t>(wake_efd));
+        wake_efd = -1;
+    }
+
+    while (main_worker.local_free_head != nullptr) {
+        Task* t = main_worker.local_free_head;
+        main_worker.local_free_head = t->queue_next;
+        if (t->stack != nullptr) {
+            baf_sys_munmap(t->stack, kTaskMappingBytes);
+        }
+        baf_os_free(t);
+    }
+    while (global_free_tasks != nullptr) {
+        Task* t = global_free_tasks;
+        global_free_tasks = t->queue_next;
+        if (t->stack != nullptr) {
+            baf_sys_munmap(t->stack, kTaskMappingBytes);
+        }
+        baf_os_free(t);
+    }
+    global_free_count = 0;
+
+    if (main_worker.sched_stack != nullptr) {
+        baf_sys_munmap(main_worker.sched_stack, kWorkerMappingBytes);
+        main_worker.sched_stack = nullptr;
+    }
+
+    if (timer_heap != nullptr) {
+        baf_sys_munmap(timer_heap, timer_cap * sizeof(Task*));
+        timer_heap = nullptr;
+    }
+    timer_len = 0;
+    timer_cap = 0;
+
+    while (g_poll_slabs != nullptr) {
+        PollSlab* next = g_poll_slabs->next;
+        baf_sys_munmap(g_poll_slabs, g_poll_slabs->bytes);
+        g_poll_slabs = next;
+    }
+    g_poll_free = nullptr;
+
+    all_workers = &main_worker;
+    worker_vec_len = 0;
+    worker_vec[0] = nullptr;
+    num_workers_created = 1;
+    active_nonblocked_workers = 1;
+    idle_head = nullptr;
+    idle_count = 0;
+    spinning_workers = 0;
+    main_ready = nullptr;
+    global_q_head = nullptr;
+    global_q_tail = nullptr;
+    global_q_len = 0;
+    all_tasks = &main_task;
+    drain_waiter = nullptr;
+    drain_active = 0;
+    poller_active = 0;
+    poller_worker = nullptr;
+    poller_wake_pending = 0;
+    netpoll_open_count = 0;
+    shutting_down = false;
+    gc_job_fn = nullptr;
+    gc_job_ctx = nullptr;
+    gc_job_epoch = 0;
+    gc_job_active = 0;
+    gc_active_helpers = 0;
+    main_worker = Worker{};
+    main_task = Task{};
+    global_roots = nullptr;
+    global_root_count = 0;
+}
+
+} // namespace
+
+namespace baf_thread_detail {
+
+PollDesc* netpoll_open(int64_t fd, bool want_write) {
+    PollDesc* pd = nullptr;
+    {
+        Lock lock(g_poll_mutex);
+        if (g_poll_free == nullptr) {
+            constexpr uint64_t kSlabBytes = 64 * 1024;
+            uint8_t* raw = static_cast<uint8_t*>(baf_sys_mmap(kSlabBytes));
+            if (raw == nullptr) {
+                baf_gc_detail::panic_gc("panic: out of memory allocating netpoller slab", 0, false);
+            }
+            auto* slab = reinterpret_cast<PollSlab*>(raw);
+            slab->next = g_poll_slabs;
+            slab->bytes = kSlabBytes;
+            g_poll_slabs = slab;
+
+            const uint64_t hdr = (sizeof(PollSlab) + 15) & ~uint64_t(15);
+            const uint64_t stride = (sizeof(PollDesc) + 15) & ~uint64_t(15);
+            for (uint64_t off = hdr; off + stride <= kSlabBytes; off += stride) {
+                auto* item = reinterpret_cast<PollDesc*>(raw + off);
+                item->free_next = g_poll_free;
+                g_poll_free = item;
+            }
+        }
+        pd = g_poll_free;
+        g_poll_free = pd->free_next;
+    }
+
+    pd->mutex = Mutex{};
+    pd->read_ready = 0;
+    pd->write_ready = 0;
+    pd->write_registered = want_write ? 1 : 0;
+    pd->closing = false;
+    pd->read_waiters = nullptr;
+    pd->write_waiters = nullptr;
+    pd->free_next = nullptr;
+
+    struct epoll_event ev{};
+    ev.events = static_cast<uint32_t>(EPOLLIN | EPOLLRDHUP | EPOLLET) |
+                (want_write ? static_cast<uint32_t>(EPOLLOUT) : 0U);
+    ev.data.ptr = pd;
+    const int64_t rc = syscall(SYS_epoll_ctl, static_cast<uint64_t>(epfd), EPOLL_CTL_ADD,
+                               static_cast<uint64_t>(fd), reinterpret_cast<uint64_t>(&ev));
+    if (rc < 0) {
+        netpoll_free(pd);
+        return nullptr;
+    }
+    __atomic_add_fetch(&netpoll_open_count, 1, __ATOMIC_RELEASE);
+    return pd;
+}
+
+bool netpoll_enable_write(PollDesc* pd, int64_t fd) {
+    if (pd == nullptr || fd < 0 || epfd < 0) {
+        return false;
+    }
+    if (__atomic_load_n(&pd->write_registered, __ATOMIC_ACQUIRE) != 0) {
+        return false;
+    }
+    Lock lock(pd->mutex);
+    if (pd->write_registered != 0 || pd->closing) {
+        return false;
+    }
+    struct epoll_event ev{};
+    ev.events = EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET;
+    ev.data.ptr = pd;
+    const int64_t rc = syscall(SYS_epoll_ctl, static_cast<uint64_t>(epfd), EPOLL_CTL_MOD,
+                               static_cast<uint64_t>(fd), reinterpret_cast<uint64_t>(&ev));
+    if (rc < 0) {
+        return false;
+    }
+    __atomic_store_n(&pd->write_registered, 1, __ATOMIC_RELEASE);
+    return true;
+}
+
+int32_t netpoll_wait_impl(PollDesc* pd, bool is_write) {
+    Task* t = current_worker()->current;
+    CancelNode* cancel = t->cancel_node;
+    const int32_t pre = cancel_node_check_reason(cancel);
+    if (pre != BAF_CANCEL_NONE) {
+        return pre;
+    }
+    if (pd == nullptr) {
+        return BAF_CANCEL_NONE;
+    }
+    uint32_t* ready_flag = is_write ? &pd->write_ready : &pd->read_ready;
+    if (__atomic_exchange_n(ready_flag, 0, __ATOMIC_ACQ_REL) != 0) {
+        return cancel_node_check_reason(cancel);
+    }
+    const int64_t deadline = (cancel != nullptr) ? cancel->deadline_ns : 0;
+    CancellableWaitArgs args{pd, is_write, deadline, cancel};
+    t->wake_kind = kWakeNone;
+    __atomic_store_n(&t->park_state, kParkRegistering, __ATOMIC_RELEASE);
+    park_current(park_cancellable_cb, &args);
+    const bool woke_by_poll = (t->wake_kind == kWakePoll);
+    cleanup_cancellable_park(t, args);
+    const int32_t reason = cancel_node_check_reason(cancel);
+    if (reason != BAF_CANCEL_NONE && woke_by_poll) {
+        Lock lock(pd->mutex);
+        if (is_write) {
+            __atomic_store_n(&pd->write_ready, 1, __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n(&pd->read_ready, 1, __ATOMIC_RELEASE);
+        }
+    }
+    return reason;
+}
+
+int32_t netpoll_wait_read(PollDesc* pd) {
+    return netpoll_wait_impl(pd, false);
+}
+
+int32_t netpoll_wait_write(PollDesc* pd) {
+    return netpoll_wait_impl(pd, true);
+}
+
+int32_t task_check_cancel() {
+    if (!baf_rt_threaded) {
+        return BAF_CANCEL_NONE;
+    }
+    Worker* w = current_worker();
+    if (w == nullptr || w->current == nullptr) {
+        return BAF_CANCEL_NONE;
+    }
+    return cancel_node_check_reason(w->current->cancel_node);
+}
+
+void netpoll_close(PollDesc* pd, int64_t fd) {
+    if (pd == nullptr) {
+        return;
+    }
+    if (fd >= 0 && epfd >= 0) {
+        (void)syscall(SYS_epoll_ctl, static_cast<uint64_t>(epfd), EPOLL_CTL_DEL,
+                      static_cast<uint64_t>(fd), 0);
+    }
+    Task* to_wake = nullptr;
+    bool did_close = false;
+    {
+        Lock lock(pd->mutex);
+        did_close = !pd->closing;
+        pd->closing = true;
+        auto* r = static_cast<Task*>(pd->read_waiters);
+        pd->read_waiters = nullptr;
+        while (r != nullptr) {
+            Task* next = r->poll_next;
+            r->poll_prev = nullptr;
+            r->poll_next = nullptr;
+            r->wait_pd = nullptr;
+            if (claim_cancellable_wake(r)) {
+                r->wake_kind = kWakePoll;
+                r->queue_next = to_wake;
+                to_wake = r;
+            }
+            r = next;
+        }
+        auto* w = static_cast<Task*>(pd->write_waiters);
+        pd->write_waiters = nullptr;
+        while (w != nullptr) {
+            Task* next = w->poll_next;
+            w->poll_prev = nullptr;
+            w->poll_next = nullptr;
+            w->wait_pd = nullptr;
+            if (claim_cancellable_wake(w)) {
+                w->wake_kind = kWakePoll;
+                w->queue_next = to_wake;
+                to_wake = w;
+            }
+            w = next;
+        }
+    }
+    if (did_close) {
+        __atomic_sub_fetch(&netpoll_open_count, 1, __ATOMIC_RELEASE);
+    }
+    enqueue_task_list(to_wake);
+}
+
+void netpoll_free(PollDesc* pd) {
+    if (pd == nullptr) {
+        return;
+    }
+    {
+        Lock lock(pd->mutex);
+        pd->closing = false;
+        pd->read_ready = 0;
+        pd->write_ready = 0;
+        pd->write_registered = 0;
+        pd->read_waiters = nullptr;
+        pd->write_waiters = nullptr;
+    }
+    Lock lock(g_poll_mutex);
+    pd->free_next = g_poll_free;
+    g_poll_free = pd;
+}
+
+} // namespace baf_thread_detail
+
+extern "C" {
+
+void baf_task_init(void* const* const* roots, uint64_t count) {
+    main_task = Task{};
+    main_task.is_main = true;
+
+    main_worker = Worker{};
+    main_worker.self = &main_worker;
+    main_worker.current = &main_task;
+    main_worker.gc_cache = &main_worker.gc_cache_storage;
+    main_worker.sched_stack = map_stack(kWorkerMappingBytes, kGuardBytes);
+    if (main_worker.sched_stack == nullptr) {
+        baf_gc_detail::panic_gc("panic: out of memory allocating scheduler stack", 0, false);
+    }
+    main_worker.sched_sp = init_context(
+        static_cast<uint8_t*>(main_worker.sched_stack) + kWorkerMappingBytes,
+        worker0_sched_entry);
+    main_worker.rng_state = 0x12345678u;
+    main_worker.id = 0;
+    main_worker.is_main_worker = true;
+    main_worker.state = kWorkerRunning;
+    main_worker.live_delta = 1;
+
+    all_workers = &main_worker;
+    worker_vec[0] = &main_worker;
+    worker_vec_len = 1;
+    target_workers = cpu_count();
+    num_workers_created = 1;
+    active_nonblocked_workers = 1;
+
+    all_tasks = &main_task;
+    drain_active = 0;
+    shutting_down = false;
+
+    epfd = syscall(SYS_epoll_create1, EPOLL_CLOEXEC);
+    if (epfd < 0) {
+        baf_gc_detail::panic_gc("panic: could not create epoll instance, Linux errno ", -epfd, true);
+    }
+    wake_efd = syscall(SYS_eventfd2, 0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wake_efd < 0) {
+        baf_gc_detail::panic_gc("panic: could not create eventfd, Linux errno ", -wake_efd, true);
+    }
+    struct epoll_event ev{};
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.u64 = 0;
+    const int64_t ctl_rc = syscall(SYS_epoll_ctl, static_cast<uint64_t>(epfd), EPOLL_CTL_ADD,
+                                   static_cast<uint64_t>(wake_efd), reinterpret_cast<uint64_t>(&ev));
+    if (ctl_rc < 0) {
+        baf_gc_detail::panic_gc("panic: could not register eventfd with epoll, Linux errno ", -ctl_rc, true);
+    }
+
+    global_roots = roots;
+    global_root_count = count;
+    if (!set_thread_pointer(&main_worker)) {
+        baf_gc_detail::panic_gc("panic: could not initialize native tasks", 0, false);
+    }
+    baf_thread_detail::hooks = TaskHooks{
+        heap_access_enter_impl,
+        heap_access_exit_impl,
+        for_each_gc_cache_impl,
+        sum_gc_pending_impl,
+        stop_world_impl,
+        resume_world_impl,
+        gc_worker_count_impl,
+        run_gc_parallel_impl,
+        baf_gc_detail::collect_heap_parallel,
+        baf_gc_detail::shutdown_parallel_gc,
+        mark_task_roots_impl,
+        shutdown_task_resources_impl,
+        park_for_gc_impl,
+        task_futex_wait_impl,
+        task_futex_wake_impl,
+        task_sleep_ns_impl,
+        task_can_spin_impl,
+        task_sem_acquire_impl,
+        task_sem_release_impl,
+        baf_task_block_begin,
+        baf_task_block_end,
+    };
+    baf_rt_threaded = true;
+}
+
+void park_yield_cb(Task* t, void* raw_w) {
+    auto* w = static_cast<Worker*>(raw_w);
+    if (t->is_main) {
+        w->deferred_main = t;
+        w->deferred_main_ticks = 0;
+    } else {
+        local_push_or_overflow(w, t);
+    }
+}
+
+inline void maybe_yield_single_worker(Worker* w) {
+    if (w != nullptr && target_workers == 1 &&
+        (__atomic_load_n(&w->q_tail, __ATOMIC_RELAXED) -
+         __atomic_load_n(&w->q_head, __ATOMIC_RELAXED)) >= kMaxCachedTasksLocal) {
+        park_current(park_yield_cb, w);
+    }
+}
+
+void baf_task_spawn_scoped(BafTaskFn fn, void* env, uint64_t cancel_handle) {
+    Worker* w = current_worker();
+    Task* t = alloc_task_and_stack(w);
+    if (t == nullptr) {
+        baf_gc_detail::panic_gc("panic: out of memory creating task", 0, false);
+    }
+    t->fn = fn;
+    t->env = env;
+    t->roots = nullptr;
+    __atomic_store_n(&t->cancel_node, reinterpret_cast<CancelNode*>(cancel_handle), __ATOMIC_RELEASE);
+    t->sp = init_context(static_cast<uint8_t*>(t->stack) + kTaskMappingBytes, task_entry);
+    if (w != nullptr) {
+        __atomic_store_n(&w->live_delta, w->live_delta + 1, __ATOMIC_RELEASE);
+    }
+    enqueue_task(t);
+    maybe_yield_single_worker(w);
+}
+
+void baf_task_spawn_child(BafTaskChildFn runner, void* state, void* fn_ptr, void* env_ptr, uint64_t cancel_handle) {
+    Worker* w = current_worker();
+    Task* t = alloc_task_and_stack(w);
+    if (t == nullptr) {
+        baf_gc_detail::panic_gc("panic: out of memory creating task", 0, false);
+    }
+    t->child_runner = runner;
+    t->scope_state = state;
+    t->child_fn = fn_ptr;
+    t->env = env_ptr;
+    t->fn = nullptr;
+    t->roots = nullptr;
+    __atomic_store_n(&t->cancel_node, reinterpret_cast<CancelNode*>(cancel_handle), __ATOMIC_RELEASE);
+    t->sp = init_context(static_cast<uint8_t*>(t->stack) + kTaskMappingBytes, task_entry);
+    if (w != nullptr) {
+        __atomic_store_n(&w->live_delta, w->live_delta + 1, __ATOMIC_RELEASE);
+    }
+    enqueue_task(t);
+    maybe_yield_single_worker(w);
+}
+
+void baf_task_spawn(BafTaskFn fn, void* env) {
+    baf_task_spawn_scoped(fn, env, 0);
+}
+
+uint64_t baf_task_cancel_enter(int64_t deadline_ns, bool has_deadline, bool shielded, uint64_t* prev_out) {
+    Task* cur = nullptr;
+    CancelNode* prev = nullptr;
+    if (baf_rt_threaded) {
+        Worker* w = current_worker();
+        if (w != nullptr && w->current != nullptr) {
+            cur = w->current;
+            prev = cur->cancel_node;
+        }
+    }
+    if (prev_out != nullptr) {
+        *prev_out = reinterpret_cast<uint64_t>(prev);
+    }
+
+    auto* node = static_cast<CancelNode*>(baf_os_alloc(sizeof(CancelNode)));
+    if (node == nullptr) {
+        baf_gc_detail::panic_gc("panic: out of memory allocating cancel scope", 0, false);
+    }
+    *node = CancelNode{};
+    node->shielded = shielded;
+
+    int64_t eff_deadline = 0;
+    if (has_deadline) {
+        eff_deadline = deadline_ns > 0 ? deadline_ns : 1;
+    }
+
+    if (!shielded && prev != nullptr) {
+        Lock lock(prev->mutex);
+        int32_t p_state = __atomic_load_n(&prev->state, __ATOMIC_ACQUIRE);
+        if (p_state == BAF_CANCEL_NONE && prev->deadline_ns > 0 && monotonic_ns() >= prev->deadline_ns) {
+            p_state = BAF_CANCEL_DEADLINE;
+        }
+        if (prev->deadline_ns > 0 && (eff_deadline == 0 || prev->deadline_ns < eff_deadline)) {
+            eff_deadline = prev->deadline_ns;
+        }
+        node->state = p_state;
+        node->parent = prev;
+        node->next_sibling = prev->first_child;
+        if (prev->first_child != nullptr) {
+            prev->first_child->prev_sibling = node;
+        }
+        prev->first_child = node;
+    }
+
+    node->deadline_ns = eff_deadline;
+    if (node->state == BAF_CANCEL_NONE && eff_deadline > 0 && monotonic_ns() >= eff_deadline) {
+        node->state = BAF_CANCEL_DEADLINE;
+    }
+
+    if (cur != nullptr) {
+        __atomic_store_n(&cur->cancel_node, node, __ATOMIC_RELEASE);
+    }
+    return reinterpret_cast<uint64_t>(node);
+}
+
+void baf_task_cancel_exit(uint64_t cancel_handle, uint64_t prev_handle) {
+    if (baf_rt_threaded) {
+        Worker* w = current_worker();
+        if (w != nullptr && w->current != nullptr) {
+            __atomic_store_n(&w->current->cancel_node, reinterpret_cast<CancelNode*>(prev_handle), __ATOMIC_RELEASE);
+        }
+    }
+    auto* node = reinterpret_cast<CancelNode*>(cancel_handle);
+    if (node == nullptr) {
+        return;
+    }
+    if (node->parent != nullptr) {
+        Lock lock(node->parent->mutex);
+        if (node->prev_sibling != nullptr) {
+            node->prev_sibling->next_sibling = node->next_sibling;
+        } else if (node->parent->first_child == node) {
+            node->parent->first_child = node->next_sibling;
+        }
+        if (node->next_sibling != nullptr) {
+            node->next_sibling->prev_sibling = node->prev_sibling;
+        }
+        node->prev_sibling = nullptr;
+        node->next_sibling = nullptr;
+        node->parent = nullptr;
+    }
+    {
+        // Drain any concurrent cancel_node_trigger() scan of all_tasks before freeing node.
+        Lock lock(tasks_mutex);
+    }
+    baf_os_free(node);
+}
+
+void baf_task_cancel(uint64_t cancel_handle, int32_t reason) {
+    if (reason == BAF_CANCEL_NONE) {
+        reason = BAF_CANCEL_CANCELED;
+    }
+    cancel_node_trigger(reinterpret_cast<CancelNode*>(cancel_handle), reason);
+}
+
+int32_t baf_task_cancel_reason(uint64_t cancel_handle) {
+    return cancel_node_check_reason(reinterpret_cast<CancelNode*>(cancel_handle));
+}
+
+int32_t baf_task_current_cancel_reason(void) {
+    return baf_thread_detail::task_check_cancel();
+}
+
+int32_t baf_task_sleep_cancellable(int64_t ns) {
+    if (baf_rt_threaded) {
+        return task_sleep_cancellable_impl(ns);
+    }
+    baf_time_sleep_ns(ns);
+    return BAF_CANCEL_NONE;
+}
+
+void baf_task_block_begin(void) {
+    Worker* self = current_worker();
+    flush_local_queue(self);
+    __atomic_sub_fetch(&active_nonblocked_workers, 1, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&global_q_len, __ATOMIC_SEQ_CST) > 0 ||
+        __atomic_load_n(&main_ready, __ATOMIC_SEQ_CST) != nullptr) {
+        wake_one_worker(true);
+    }
+    __atomic_store_n(&self->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0, 0)) {
+        notify_world();
+    }
+}
+
+void baf_task_block_end(void) {
+    Worker* self = current_worker();
+    __atomic_add_fetch(&active_nonblocked_workers, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&self->state, kWorkerRunning, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0, 0)) {
+        park_worker_for_gc(self);
+    }
+}
+
+void baf_task_drain(void) {
+    __atomic_store_n(&drain_active, 1, __ATOMIC_SEQ_CST);
+    while (total_live_tasks() > 1) {
+        park_current(park_drain_cb, nullptr);
+    }
+    __atomic_store_n(&drain_active, 0, __ATOMIC_RELEASE);
+}
+
+} // extern "C"

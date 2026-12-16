@@ -1,0 +1,411 @@
+#include "sema/typechecker_internal.hpp"
+#include "ast/ast_clone.hpp"
+
+#include <format>
+#include <unordered_set>
+#include <utility>
+
+namespace baf_lang {
+
+using sema_detail::ContextGuard;
+using sema_detail::extract_generic_receiver;
+using sema_detail::validate_func_params_and_intrinsic;
+using sema_detail::validate_interface_method_param;
+
+namespace {
+
+std::string sanitize_mangle_part(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_') {
+            out.push_back(c);
+        } else if (c == '*') {
+            out += "ptr_";
+        } else if (c == '[' || c == ']') {
+            out += "_";
+        } else if (c == '<' || c == '>' || c == '(' || c == ')' || c == ',' || c == ' ' || c == '.') {
+            if (out.empty() || out.back() != '_') out.push_back('_');
+        } else {
+            out.push_back('_');
+        }
+    }
+    while (!out.empty() && out.back() == '_') out.pop_back();
+    return out.empty() ? std::string("t") : out;
+}
+
+std::string format_generic_name(std::string_view base, const std::vector<const Type*>& args) {
+    std::string out(base);
+    out.push_back('<');
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (i > 0) out += ", ";
+        out += args[i] ? args[i]->name : "<err>";
+    }
+    out.push_back('>');
+    return out;
+}
+
+} // namespace
+
+bool TypeChecker::check_type_param_constraints(const std::vector<TypeParam>& params,
+                                               const std::vector<const Type*>& args,
+                                               SourceSpan span, SemaResult& res) {
+    sema_detail::ContextGuard guard(
+        current_pkg_id_, current_pkg_id_, current_file_imports_, current_file_imports_, type_param_scopes_);
+    std::unordered_map<std::string, const Type*> tp_bindings;
+    for (size_t i = 0; i < params.size() && i < args.size(); ++i) {
+        if (args[i] != nullptr) {
+            tp_bindings.emplace(params[i].name, args[i]);
+        }
+    }
+    type_param_scopes_.push_back(std::move(tp_bindings));
+
+    for (size_t i = 0; i < params.size() && i < args.size(); ++i) {
+        const Type* arg = args[i];
+        if (!arg) return false;
+        if (arg->is_tuple() || arg->is_nil()) {
+            diag_.report_error(span, std::format("invalid type argument '{}' for type parameter '{}'",
+                                                 arg->name, params[i].name));
+            return false;
+        }
+        if (params[i].constraint) {
+            if (const auto* nte = std::get_if<NamedTypeExpr>(&params[i].constraint->node)) {
+                if (nte->pkg_alias.empty() && nte->type_args.empty()) {
+                    if (nte->name == "comparable") {
+                        if (!arg->is_comparable()) {
+                            diag_.report_error(span,
+                                               std::format("type '{}' does not satisfy 'comparable' constraint for '{}'",
+                                                           arg->name, params[i].name));
+                            return false;
+                        }
+                        continue;
+                    }
+                    if (nte->name == "any") {
+                        continue;
+                    }
+                }
+            }
+            const Type* cty = resolve_type_expr(params[i].constraint.get(), res);
+            if (!cty) return false;
+            if (cty->is_any()) continue;
+            if (!cty->is_interface()) {
+                diag_.report_error(params[i].constraint->span,
+                                   std::format("invalid type constraint '{}'", cty->name));
+                return false;
+            }
+            std::string reason;
+            if (!satisfies_interface(arg, cty, res, &reason)) {
+                diag_.report_error(span, reason.empty()
+                                             ? std::format("type '{}' does not implement interface '{}'",
+                                                           arg->name, cty->name)
+                                             : reason);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+const Type* TypeChecker::instantiate_generic_struct(size_t pkg_id, const std::string& name,
+                                                      const std::vector<const Type*>& type_args,
+                                                      SourceSpan span, SemaResult& res) {
+    const PackageSema& pkg_sema = res.packages[pkg_id];
+    auto tmpl_it = pkg_sema.generic_structs.find(name);
+    if (tmpl_it == pkg_sema.generic_structs.end()) {
+        return nullptr;
+    }
+    const StructDecl* tmpl = tmpl_it->second;
+    if (type_args.size() != tmpl->type_params.size()) {
+        diag_.report_error(span, std::format("generic struct '{}' expects {} type argument(s), got {}",
+                                             name, tmpl->type_params.size(), type_args.size()));
+        return nullptr;
+    }
+    if (!check_type_param_constraints(tmpl->type_params, type_args, span, res)) {
+        return nullptr;
+    }
+
+    auto key = std::make_tuple(pkg_id, name, type_args);
+    if (auto cit = mono_struct_cache_.find(key); cit != mono_struct_cache_.end()) {
+        return cit->second;
+    }
+
+    std::string inst_name = format_generic_name(name, type_args);
+    Type* concrete = res.types.make_struct(pkg_id, inst_name, tmpl->is_public, tmpl->is_attr);
+    concrete->struct_info->generic_template_pkg = pkg_id;
+    concrete->struct_info->generic_template_name = name;
+    concrete->struct_info->generic_type_args = type_args;
+
+    mono_struct_cache_.emplace(std::move(key), concrete);
+    res.mono_structs.push_back(MonoStructEntry{pkg_id, concrete});
+
+    const std::unordered_map<std::string, size_t>* tmpl_imports = nullptr;
+    if (auto iit = pkg_sema.decl_file_imports.find(tmpl); iit != pkg_sema.decl_file_imports.end()) {
+        tmpl_imports = iit->second;
+    }
+
+    {
+        DiagnosticEngine::FileScope file_scope(diag_, declaration_file(tmpl));
+        ContextGuard guard(current_pkg_id_, pkg_id, current_file_imports_, tmpl_imports, type_param_scopes_);
+        std::unordered_map<std::string, const Type*> bindings;
+        for (size_t i = 0; i < tmpl->type_params.size(); ++i) {
+            bindings.emplace(tmpl->type_params[i].name, type_args[i]);
+        }
+        type_param_scopes_.push_back(std::move(bindings));
+
+        StructInfo* info = concrete->struct_info;
+        for (const auto& f : tmpl->fields) {
+            if (info->field_map.contains(f.name)) {
+                diag_.report_error(f.span, std::format("duplicate field '{}' in struct '{}'", f.name, name));
+                continue;
+            }
+            const Type* fty = resolve_type_expr(f.type.get(), res);
+            if (!fty) continue;
+            if (fty->is_void()) {
+                diag_.report_error(f.span, "struct field cannot have type 'void'");
+                continue;
+            }
+            if (fty->is_tuple()) {
+                diag_.report_error(f.span, "struct field cannot have tuple type");
+                continue;
+            }
+            size_t idx = info->fields.size();
+            info->field_map.emplace(f.name, idx);
+            info->fields.push_back(StructFieldInfo{f.name, fty, f.is_public, idx, {}});
+        }
+        check_attrs(tmpl->attrs, info->attrs, res);
+        for (const auto& f : tmpl->fields) {
+            if (f.attrs.empty()) continue;
+            if (auto fit = info->field_map.find(f.name); fit != info->field_map.end()) {
+                check_attrs(f.attrs, info->fields[fit->second].attrs, res);
+            }
+        }
+    }
+
+    // Check value-recursion cycle starting from this instantiated struct
+    {
+        std::unordered_set<const StructInfo*> visiting;
+        std::unordered_set<const StructInfo*> visited;
+        auto check_val_cycle = [&](auto& self, const StructInfo* s) -> bool {
+            if (visiting.contains(s)) {
+                diag_.report_error(span, std::format("invalid recursive struct '{}'", s->name));
+                return false;
+            }
+            if (visited.contains(s)) return true;
+            visiting.insert(s);
+            for (const auto& sf : s->fields) {
+                if (sf.type && sf.type->is_struct()) {
+                    if (!self(self, sf.type->struct_info)) return false;
+                }
+            }
+            visiting.erase(s);
+            visited.insert(s);
+            return true;
+        };
+        check_val_cycle(check_val_cycle, concrete->struct_info);
+    }
+
+    // Instantiate or register methods declared on this generic struct
+    auto mit = pkg_sema.generic_struct_methods.find(name);
+    if (mit != pkg_sema.generic_struct_methods.end()) {
+        for (const FuncDecl* m : mit->second) {
+            if (concrete->struct_info->field_map.contains(m->name)) {
+                diag_.report_error(m->span, std::format("method '{}' conflicts with field of struct '{}'",
+                                                         m->name, name));
+                continue;
+            }
+            std::string recv_st_name;
+            std::vector<std::string> recv_param_names;
+            bool recv_is_ptr = false;
+            extract_generic_receiver(*m->receiver, recv_st_name, recv_param_names, recv_is_ptr);
+            std::unordered_map<std::string, const Type*> recv_bindings;
+            for (size_t i = 0; i < recv_param_names.size() && i < type_args.size(); ++i) {
+                recv_bindings.emplace(recv_param_names[i], type_args[i]);
+            }
+            const std::unordered_map<std::string, size_t>* m_imports = nullptr;
+            if (auto miit = pkg_sema.decl_file_imports.find(m); miit != pkg_sema.decl_file_imports.end()) {
+                m_imports = miit->second;
+            }
+            if (m->type_params.empty()) {
+                if (concrete->struct_info->methods.contains(m->name)) {
+                    diag_.report_error(m->span, std::format("duplicate method '{}' on struct '{}'",
+                                                             m->name, name));
+                    continue;
+                }
+                const FuncDecl* inst_m = instantiate_generic_func(
+                    m, pkg_id, m_imports, std::move(recv_bindings), type_args,
+                    concrete->struct_info->name, span, res);
+                concrete->struct_info->methods.emplace(m->name, inst_m);
+            } else {
+                auto key_gm = std::make_pair(concrete->struct_info, m->name);
+                if (generic_methods_.contains(key_gm) || concrete->struct_info->methods.contains(m->name)) {
+                    diag_.report_error(m->span, std::format("duplicate method '{}' on struct '{}'",
+                                                             m->name, name));
+                    continue;
+                }
+                generic_methods_.emplace(std::move(key_gm),
+                                         GenericMethodTemplate{m, pkg_id, std::move(recv_bindings)});
+            }
+        }
+    }
+
+    return concrete;
+}
+
+const Type* TypeChecker::instantiate_generic_interface(size_t pkg_id, const std::string& name,
+                                                         const std::vector<const Type*>& type_args,
+                                                         SourceSpan span, SemaResult& res) {
+    const PackageSema& pkg_sema = res.packages[pkg_id];
+    auto tmpl_it = pkg_sema.generic_interfaces.find(name);
+    if (tmpl_it == pkg_sema.generic_interfaces.end()) {
+        return nullptr;
+    }
+    const InterfaceDecl* tmpl = tmpl_it->second;
+    if (type_args.size() != tmpl->type_params.size()) {
+        diag_.report_error(span, std::format("generic interface '{}' expects {} type argument(s), got {}",
+                                             name, tmpl->type_params.size(), type_args.size()));
+        return nullptr;
+    }
+    if (!check_type_param_constraints(tmpl->type_params, type_args, span, res)) {
+        return nullptr;
+    }
+
+    auto key = std::make_tuple(pkg_id, name, type_args);
+    if (auto cit = mono_iface_cache_.find(key); cit != mono_iface_cache_.end()) {
+        return cit->second;
+    }
+
+    std::string inst_name = format_generic_name(name, type_args);
+    Type* concrete = res.types.make_interface(pkg_id, inst_name, tmpl->is_public);
+    concrete->interface_info->generic_template_pkg = pkg_id;
+    concrete->interface_info->generic_template_name = name;
+    concrete->interface_info->generic_type_args = type_args;
+
+    mono_iface_cache_.emplace(std::move(key), concrete);
+
+    const std::unordered_map<std::string, size_t>* tmpl_imports = nullptr;
+    if (auto iit = pkg_sema.decl_file_imports.find(tmpl); iit != pkg_sema.decl_file_imports.end()) {
+        tmpl_imports = iit->second;
+    }
+
+    {
+        DiagnosticEngine::FileScope file_scope(diag_, declaration_file(tmpl));
+        ContextGuard guard(current_pkg_id_, pkg_id, current_file_imports_, tmpl_imports, type_param_scopes_);
+        std::unordered_map<std::string, const Type*> bindings;
+        for (size_t i = 0; i < tmpl->type_params.size(); ++i) {
+            bindings.emplace(tmpl->type_params[i].name, type_args[i]);
+        }
+        type_param_scopes_.push_back(std::move(bindings));
+
+        InterfaceInfo* info = concrete->interface_info;
+        for (const auto& m : tmpl->methods) {
+            if (info->method_map.contains(m.name)) {
+                diag_.report_error(m.span, std::format("duplicate method '{}' in interface '{}'", m.name, name));
+                continue;
+            }
+            InterfaceMethodSig msig;
+            msig.name = m.name;
+            for (const auto& p : m.params) {
+                const Type* pty = resolve_type_expr(p.type.get(), res);
+                validate_interface_method_param(diag_, p, pty);
+                msig.params.push_back(pty);
+            }
+            msig.return_type = m.return_type ? resolve_type_expr(m.return_type.get(), res) : res.types.void_t();
+            size_t idx = info->methods.size();
+            info->method_map.emplace(m.name, idx);
+            info->methods.push_back(std::move(msig));
+        }
+    }
+
+    return concrete;
+}
+
+const FuncDecl* TypeChecker::instantiate_generic_func(
+    const FuncDecl* tmpl, size_t pkg_id,
+    const std::unordered_map<std::string, size_t>* file_imports,
+    std::unordered_map<std::string, const Type*> bindings,
+    const std::vector<const Type*>& cache_key_args,
+    const std::string& owner_struct_name,
+    SourceSpan /*span*/, SemaResult& res) {
+    auto key = std::make_pair(tmpl, cache_key_args);
+    if (auto it = mono_func_cache_.find(key); it != mono_func_cache_.end()) {
+        return it->second;
+    }
+
+    auto cloned_up = clone_func_decl(*tmpl);
+    const FuncDecl* cloned = cloned_up.get();
+    res.mono_funcs.push_back(MonoFuncEntry{pkg_id, std::move(cloned_up)});
+    mono_func_cache_.emplace(std::move(key), cloned);
+
+    std::string mangled;
+    if (!owner_struct_name.empty()) {
+        mangled = std::format("baf_mono_p{}_{}_{}_{}", pkg_id,
+                              sanitize_mangle_part(owner_struct_name),
+                              sanitize_mangle_part(tmpl->name), mono_counter_++);
+    } else {
+        mangled = std::format("baf_mono_p{}_{}_{}", pkg_id,
+                              sanitize_mangle_part(tmpl->name), mono_counter_++);
+    }
+    res.mono_mangled_names.emplace(cloned, std::move(mangled));
+
+    {
+        DiagnosticEngine::FileScope file_scope(diag_, declaration_file(tmpl));
+        ContextGuard guard(current_pkg_id_, pkg_id, current_file_imports_, file_imports, type_param_scopes_);
+        type_param_scopes_.push_back(bindings);
+
+        FuncSig sig;
+        sig.pkg_id = pkg_id;
+        sig.decl = cloned;
+        sig.name = cloned->name;
+        sig.is_public = cloned->is_public;
+        sig.is_extern = cloned->is_extern;
+        if (cloned->receiver.has_value()) {
+            sig.receiver_type = resolve_type_expr(cloned->receiver->type.get(), res);
+        }
+        for (const auto& p : cloned->params) {
+            sig.params.push_back(resolve_type_expr(p.type.get(), res));
+        }
+        sig.return_type = cloned->return_type ? resolve_type_expr(cloned->return_type.get(), res)
+                                              : res.types.void_t();
+        validate_func_params_and_intrinsic(diag_, res.packages[pkg_id], *cloned, sig);
+        res.func_sigs.emplace(cloned, std::move(sig));
+    }
+
+    mono_worklist_.push_back(MonoWorkItem{cloned, pkg_id, file_imports, std::move(bindings), declaration_file(tmpl)});
+    return cloned;
+}
+
+void TypeChecker::drain_mono_worklist(SemaResult& res) {
+    size_t idx = 0;
+    while (idx < mono_worklist_.size()) {
+        MonoWorkItem item = std::move(mono_worklist_[idx++]);
+        if (item.decl->is_extern || item.decl->is_intrinsic) continue;
+
+        auto saved_scopes = std::move(scopes_);
+        auto saved_const_scopes = std::move(local_const_scopes_);
+        auto saved_cf_scopes = std::move(comptime_field_scopes_);
+        scopes_.clear();
+        local_const_scopes_.clear();
+        comptime_field_scopes_.clear();
+        if (item.pkg_id < pkg_global_scopes_.size()) {
+            scopes_.push_back(pkg_global_scopes_[item.pkg_id]);
+            local_const_scopes_.push_back(res.packages[item.pkg_id].const_values);
+        } else {
+            scopes_.emplace_back();
+            local_const_scopes_.emplace_back();
+        }
+        {
+            DiagnosticEngine::FileScope file_scope(diag_, item.file);
+            ContextGuard guard(current_pkg_id_, item.pkg_id, current_file_imports_,
+                               item.file_imports, type_param_scopes_);
+            type_param_scopes_.push_back(std::move(item.type_bindings));
+            check_function(*item.decl, res);
+        }
+        scopes_ = std::move(saved_scopes);
+        local_const_scopes_ = std::move(saved_const_scopes);
+        comptime_field_scopes_ = std::move(saved_cf_scopes);
+    }
+    mono_worklist_.clear();
+}
+
+} // namespace baf_lang

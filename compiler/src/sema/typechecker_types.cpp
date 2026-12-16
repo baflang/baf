@@ -1,0 +1,244 @@
+#include "sema/typechecker.hpp"
+
+#include <format>
+#include <type_traits>
+#include <utility>
+
+namespace baf_lang {
+
+const Type* TypeChecker::resolve_type_expr(const TypeExpr* te, SemaResult& res) {
+    if (te == nullptr) {
+        return nullptr;
+    }
+    return std::visit([&](const auto& node) -> const Type* {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, NamedTypeExpr>) {
+            if (node.pkg_alias.empty() && node.type_args.empty()) {
+                for (auto it = type_param_scopes_.rbegin(); it != type_param_scopes_.rend(); ++it) {
+                    if (auto found = it->find(node.name); found != it->end()) {
+                        return found->second;
+                    }
+                }
+            }
+            if (node.pkg_alias.empty() &&
+                (node.name == "elem_of" || node.name == "key_of" || node.name == "val_of")) {
+                if (node.type_args.size() != 1) {
+                    diag_.report_error(te->span, std::format("'{}' expects 1 type argument", node.name));
+                    return nullptr;
+                }
+                const Type* inner = resolve_type_expr(node.type_args[0].get(), res);
+                if (!inner) return nullptr;
+                if (node.name == "elem_of") {
+                    if (!inner->is_pointer() && !inner->is_slice()) {
+                        diag_.report_error(te->span,
+                                           std::format("elem_of<T> requires pointer or slice, got '{}'", inner->name));
+                        return nullptr;
+                    }
+                    return inner->elem;
+                }
+                if (!inner->is_map()) {
+                    diag_.report_error(te->span,
+                                       std::format("'{}<T>' requires map type, got '{}'", node.name, inner->name));
+                    return nullptr;
+                }
+                return (node.name == "key_of") ? inner->key : inner->val;
+            }
+            auto resolve_targs = [&](std::vector<const Type*>& out) -> bool {
+                out.reserve(node.type_args.size());
+                for (const auto& ta : node.type_args) {
+                    const Type* ty = resolve_type_expr(ta.get(), res);
+                    if (!ty) return false;
+                    out.push_back(ty);
+                }
+                return true;
+            };
+            if (!node.pkg_alias.empty()) {
+                auto dep_id = lookup_import(node.pkg_alias);
+                if (!dep_id) {
+                    diag_.report_error(te->span, std::format("undefined package '{}'", node.pkg_alias));
+                    return nullptr;
+                }
+                const PackageSema& dep = res.packages[*dep_id];
+                if (auto it = dep.named_structs.find(node.name); it != dep.named_structs.end()) {
+                    if (!it->second->struct_info->is_public) {
+                        diag_.report_error(te->span,
+                                           std::format("cannot access private type '{}.{}'", node.pkg_alias, node.name));
+                        return nullptr;
+                    }
+                    if (!node.type_args.empty()) {
+                        diag_.report_error(te->span, std::format("type '{}.{}' is not generic", node.pkg_alias, node.name));
+                        return nullptr;
+                    }
+                    return it->second;
+                }
+                if (auto it = dep.named_interfaces.find(node.name); it != dep.named_interfaces.end()) {
+                    if (!it->second->interface_info->is_public) {
+                        diag_.report_error(te->span,
+                                           std::format("cannot access private type '{}.{}'", node.pkg_alias, node.name));
+                        return nullptr;
+                    }
+                    if (!node.type_args.empty()) {
+                        diag_.report_error(te->span, std::format("type '{}.{}' is not generic", node.pkg_alias, node.name));
+                        return nullptr;
+                    }
+                    return it->second;
+                }
+                if (auto it = dep.generic_structs.find(node.name); it != dep.generic_structs.end()) {
+                    if (!it->second->is_public) {
+                        diag_.report_error(te->span,
+                                           std::format("cannot access private type '{}.{}'", node.pkg_alias, node.name));
+                        return nullptr;
+                    }
+                    if (node.type_args.empty()) {
+                        diag_.report_error(te->span,
+                                           std::format("generic struct '{}.{}' requires type arguments", node.pkg_alias, node.name));
+                        return nullptr;
+                    }
+                    std::vector<const Type*> targs;
+                    if (!resolve_targs(targs)) return nullptr;
+                    return instantiate_generic_struct(*dep_id, node.name, targs, te->span, res);
+                }
+                if (auto it = dep.generic_interfaces.find(node.name); it != dep.generic_interfaces.end()) {
+                    if (!it->second->is_public) {
+                        diag_.report_error(te->span,
+                                           std::format("cannot access private type '{}.{}'", node.pkg_alias, node.name));
+                        return nullptr;
+                    }
+                    if (node.type_args.empty()) {
+                        diag_.report_error(te->span,
+                                           std::format("generic interface '{}.{}' requires type arguments", node.pkg_alias, node.name));
+                        return nullptr;
+                    }
+                    std::vector<const Type*> targs;
+                    if (!resolve_targs(targs)) return nullptr;
+                    return instantiate_generic_interface(*dep_id, node.name, targs, te->span, res);
+                }
+                diag_.report_error(te->span,
+                                   std::format("package '{}' has no type '{}'", node.pkg_alias, node.name));
+                return nullptr;
+            }
+            if (const Type* prim = res.types.lookup_builtin(node.name)) {
+                if (!node.type_args.empty()) {
+                    diag_.report_error(te->span, std::format("builtin type '{}' is not generic", node.name));
+                    return nullptr;
+                }
+                return prim;
+            }
+            const PackageSema& cur = res.packages[current_pkg_id_];
+            if (auto it = cur.named_structs.find(node.name); it != cur.named_structs.end()) {
+                if (!node.type_args.empty()) {
+                    diag_.report_error(te->span, std::format("type '{}' is not generic", node.name));
+                    return nullptr;
+                }
+                return it->second;
+            }
+            if (auto it = cur.named_interfaces.find(node.name); it != cur.named_interfaces.end()) {
+                if (!node.type_args.empty()) {
+                    diag_.report_error(te->span, std::format("type '{}' is not generic", node.name));
+                    return nullptr;
+                }
+                return it->second;
+            }
+            if (cur.generic_structs.contains(node.name)) {
+                if (node.type_args.empty()) {
+                    diag_.report_error(te->span, std::format("generic struct '{}' requires type arguments", node.name));
+                    return nullptr;
+                }
+                std::vector<const Type*> targs;
+                if (!resolve_targs(targs)) return nullptr;
+                return instantiate_generic_struct(current_pkg_id_, node.name, targs, te->span, res);
+            }
+            if (cur.generic_interfaces.contains(node.name)) {
+                if (node.type_args.empty()) {
+                    diag_.report_error(te->span, std::format("generic interface '{}' requires type arguments", node.name));
+                    return nullptr;
+                }
+                std::vector<const Type*> targs;
+                if (!resolve_targs(targs)) return nullptr;
+                return instantiate_generic_interface(current_pkg_id_, node.name, targs, te->span, res);
+            }
+            diag_.report_error(te->span, std::format("unknown type '{}'", node.name));
+            return nullptr;
+        } else if constexpr (std::is_same_v<T, PointerTypeExpr>) {
+            const Type* elem = resolve_type_expr(node.elem.get(), res);
+            if (!elem) return nullptr;
+            if (elem->is_void()) {
+                diag_.report_error(te->span, "pointer to 'void' is not allowed");
+                return nullptr;
+            }
+            if (elem->is_tuple()) {
+                diag_.report_error(te->span, "pointer to tuple type is not allowed");
+                return nullptr;
+            }
+            return res.types.ptr_to(elem);
+        } else if constexpr (std::is_same_v<T, SliceTypeExpr>) {
+            const Type* elem = resolve_type_expr(node.elem.get(), res);
+            if (!elem) return nullptr;
+            if (elem->is_void()) {
+                diag_.report_error(te->span, "slice of 'void' is not allowed");
+                return nullptr;
+            }
+            if (elem->is_tuple()) {
+                diag_.report_error(te->span, "slice of tuple type is not allowed");
+                return nullptr;
+            }
+            return res.types.slice_of(elem);
+        } else if constexpr (std::is_same_v<T, MapTypeExpr>) {
+            const Type* key = resolve_type_expr(node.key.get(), res);
+            const Type* val = resolve_type_expr(node.val.get(), res);
+            if (!key || !val) return nullptr;
+            if (!key->is_comparable()) {
+                diag_.report_error(te->span,
+                                   std::format("invalid map key type '{}' (must be comparable)", key->name));
+                return nullptr;
+            }
+            if (val->is_void()) {
+                diag_.report_error(te->span, "map value type cannot be 'void'");
+                return nullptr;
+            }
+            if (val->is_tuple()) {
+                diag_.report_error(te->span, "map value type cannot be tuple type");
+                return nullptr;
+            }
+            return res.types.map_of(key, val);
+        } else if constexpr (std::is_same_v<T, FuncTypeExpr>) {
+            std::vector<const Type*> params;
+            params.reserve(node.params.size());
+            for (const auto& p : node.params) {
+                const Type* pty = resolve_type_expr(p.get(), res);
+                if (!pty) return nullptr;
+                if (pty->is_void()) {
+                    diag_.report_error(p->span, "function parameter type cannot be 'void'");
+                    return nullptr;
+                }
+                if (pty->is_tuple()) {
+                    diag_.report_error(p->span, "function parameter type cannot be tuple type");
+                    return nullptr;
+                }
+                params.push_back(pty);
+            }
+            const Type* ret = node.return_type ? resolve_type_expr(node.return_type.get(), res) : res.types.void_t();
+            if (!ret) return nullptr;
+            return res.types.func_of(std::move(params), ret);
+        } else {
+            std::vector<const Type*> elems;
+            elems.reserve(node.elems.size());
+            for (const auto& el : node.elems) {
+                const Type* ety = resolve_type_expr(el.get(), res);
+                if (!ety) return nullptr;
+                if (ety->is_void()) {
+                    diag_.report_error(el->span, "return tuple element cannot be 'void'");
+                    return nullptr;
+                }
+                if (ety->is_tuple()) {
+                    diag_.report_error(el->span, "nested tuple return types are not allowed");
+                    return nullptr;
+                }
+                elems.push_back(ety);
+            }
+            return res.types.tuple_of(std::move(elems));
+        }
+    }, te->node);
+}
+
+} // namespace baf_lang

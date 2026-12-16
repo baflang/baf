@@ -1,0 +1,159 @@
+#include "driver/driver.hpp"
+#include "driver/project.hpp"
+
+#include <iostream>
+#include <print>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+namespace {
+
+void print_usage() {
+    std::println(stderr,
+                 "Usage:\n"
+                 "  baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir]\n"
+                 "  baf run <path> [--debug | --optimized | -O]\n"
+                 "  baf test [path] [--debug | --optimized | -O]\n"
+                 "  baf bench [path] [--debug | --optimized | -O]\n"
+                 "  baf check <path> [--overlay [--hover-info]]\n"
+                 "  baf resolve-import <import-path>\n"
+                 "  baf version\n\n"
+                 "Baf finds baf.toml in the working directory or its nearest parent.\n"
+                 "baf build and baf bench default to optimized code for the host CPU.\n"
+                 "baf run and baf test default to debug builds for a generic CPU.\n"
+                 "baf check --overlay checks the package using a JSON object of path-to-source overrides from stdin.\n"
+                 "Use --hover-info with --overlay to print JSON hover information for lambda parameters and arrows.");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 2) {
+        print_usage();
+        return 1;
+    }
+
+    std::string_view cmd = argv[1];
+    if (cmd == "version" || cmd == "--version" || cmd == "-v") {
+        std::println("baf 0.2.0 (LLVM backend, debug & optimized profiles)");
+        return 0;
+    }
+
+    if (cmd == "help" || cmd == "--help" || cmd == "-h") {
+        print_usage();
+        return 0;
+    }
+
+    if (cmd == "resolve-import") {
+        if (argc != 3) {
+            std::println(stderr, "usage: baf resolve-import <import-path>");
+            return 1;
+        }
+        auto project = baf_lang::Project::load();
+        if (!project) {
+            std::println(stderr, "{}", project.error());
+            return 1;
+        }
+        const auto package = project->resolve_import(argv[2], &project->manifest());
+        if (!package) {
+            std::println(stderr, "{}", package.error());
+            return 1;
+        }
+        std::println("{}", package->dir.string());
+        return 0;
+    }
+
+    baf_lang::CompileOptions opts;
+    bool use_overlay = false;
+    bool hover_info = false;
+    if (cmd == "build" || cmd == "bench") {
+        opts.profile = baf_lang::BuildProfile::Optimized;
+    } else if (cmd == "check") {
+        opts.check_only = true;
+    } else if (cmd != "run" && cmd != "test") {
+        std::println(stderr, "unknown command '{}'", cmd);
+        print_usage();
+        return 1;
+    }
+
+    for (int i = 2; i < argc; ++i) {
+        std::string_view arg = argv[i];
+        if (arg == "-o") {
+            if (i + 1 >= argc) {
+                std::println(stderr, "missing argument after '-o'");
+                return 1;
+            }
+            opts.output_path = argv[++i];
+        } else if (arg == "--optimized" || arg == "-O") {
+            opts.profile = baf_lang::BuildProfile::Optimized;
+        } else if (arg == "--debug") {
+            opts.profile = baf_lang::BuildProfile::Debug;
+        } else if (arg == "--emit-ir") {
+            opts.emit_ir = true;
+        } else if (arg == "--overlay" && cmd == "check") {
+            use_overlay = true;
+        } else if (arg == "--hover-info" && cmd == "check") {
+            hover_info = true;
+        } else if (!arg.empty() && arg[0] == '-') {
+            std::println(stderr, "unknown flag '{}'", arg);
+            return 1;
+        } else if (opts.input_path.empty()) {
+            opts.input_path = std::string(arg);
+        } else {
+            std::println(stderr, "unexpected positional argument '{}'", arg);
+            return 1;
+        }
+    }
+
+    if (opts.input_path.empty()) {
+        if (cmd == "test" || cmd == "bench") {
+            opts.input_path = ".";
+        } else {
+            std::println(stderr, "missing input .baf file or package directory");
+            print_usage();
+            return 1;
+        }
+    }
+
+    if (cmd == "run" || cmd == "test" || cmd == "bench") {
+        auto run = cmd == "test" ? baf_lang::test_package :
+                   cmd == "bench" ? baf_lang::bench_package : baf_lang::run_file;
+        auto res = run(opts);
+        if (!res) {
+            std::cerr << res.error();
+            if (!res.error().empty() && res.error().back() != '\n') {
+                std::cerr << '\n';
+            }
+            return 1;
+        }
+        return *res;
+    }
+
+    if (hover_info && !use_overlay) {
+        std::println(stderr, "'--hover-info' requires '--overlay'");
+        return 1;
+    }
+    if (use_overlay) {
+        std::ostringstream input;
+        input << std::cin.rdbuf();
+        auto res = baf_lang::check_editor_file(opts.input_path, input.str(), hover_info);
+        if (res) {
+            std::cout << *res;
+            return 0;
+        }
+        std::cerr << res.error();
+        if (!res.error().empty() && res.error().back() != '\n') std::cerr << '\n';
+        return 1;
+    }
+
+    auto res = baf_lang::compile_file(opts);
+    if (!res) {
+        std::cerr << res.error();
+        if (!res.error().empty() && res.error().back() != '\n') {
+            std::cerr << '\n';
+        }
+        return 1;
+    }
+    return 0;
+}

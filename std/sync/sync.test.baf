@@ -1,0 +1,165 @@
+import (
+    "task"
+    "testing"
+)
+
+extern fn baf_gc_collect() void
+
+fn mutex_worker(mu *Mutex, count *i64, wg *WaitGroup, iters i64) void {
+    defer wg.done()
+    for i := 0; i < iters; i++ {
+        mu.lock()
+        *count = *count + 1
+        mu.unlock()
+    }
+}
+
+fn rw_reader(rw *RWMutex, a *i64, b *i64, wg *WaitGroup, ok_flag *AtomicBool) void {
+    defer wg.done()
+    for i := 0; i < 200; i++ {
+        rw.rlock()
+        if *a != *b {
+            ok_flag.store(false)
+        }
+        rw.runlock()
+    }
+}
+
+fn rw_writer(rw *RWMutex, a *i64, b *i64, wg *WaitGroup) void {
+    defer wg.done()
+    for i := 0; i < 100; i++ {
+        rw.lock()
+        *a = *a + 1
+        *b = *b + 1
+        rw.unlock()
+    }
+}
+
+fn once_worker(o *Once, calls *AtomicI64, wg *WaitGroup) void {
+    defer wg.done()
+    o.do(() => {
+        _ = calls.add(1)
+    })
+}
+
+fn gc_blocked_worker(mu *Mutex, wg *WaitGroup, allocs *AtomicI64) void {
+    defer wg.done()
+    mu.lock()
+    // Allocate while holding the mutex so other threads are blocked in futex_wait during GC.
+    for i := 0; i < 200; i++ {
+        s := make([]u8, 128)
+        s[0] = u8(i)
+        _ = allocs.add(1)
+    }
+    baf_gc_collect()
+    mu.unlock()
+}
+
+fn test_mutex_and_waitgroup(t *testing.T) void {
+    var mu Mutex
+    t.assert(mu.try_lock(), "try_lock on unlocked mutex should succeed")
+    t.assert(!mu.try_lock(), "try_lock on locked mutex should fail")
+    mu.unlock()
+
+    var wg WaitGroup
+    count := 0
+    wg.add(8)
+    err := task.scope((s task.Scope) error => {
+        for w := 0; w < 8; w++ {
+            s.spawn(() error => {
+                mutex_worker(&mu, &count, &wg, 500)
+                return nil
+            })
+        }
+        return nil
+    })
+    wg.wait()
+    t.assert(err == nil && count == 4000, "mutex-protected counter should equal 4000")
+}
+
+fn test_rwmutex(t *testing.T) void {
+    var rw RWMutex
+    var wg WaitGroup
+    var ok AtomicBool
+    ok.store(true)
+
+    a := 0
+    b := 0
+    wg.add(6)
+    err := task.scope((s task.Scope) error => {
+        for r := 0; r < 4; r++ {
+            s.spawn(() error => {
+                rw_reader(&rw, &a, &b, &wg, &ok)
+                return nil
+            })
+        }
+        for w := 0; w < 2; w++ {
+            s.spawn(() error => {
+                rw_writer(&rw, &a, &b, &wg)
+                return nil
+            })
+        }
+        return nil
+    })
+    wg.wait()
+    t.assert(err == nil && ok.load(), "rwmutex readers observed torn write")
+    t.assert(a == 200 && b == 200, "rwmutex writers should sum to 200")
+}
+
+fn test_once_and_atomics(t *testing.T) void {
+    var o Once
+    var calls AtomicI64
+    var wg WaitGroup
+    wg.add(8)
+    err := task.scope((s task.Scope) error => {
+        for i := 0; i < 8; i++ {
+            s.spawn(() error => {
+                once_worker(&o, &calls, &wg)
+                return nil
+            })
+        }
+        return nil
+    })
+    wg.wait()
+    t.assert(err == nil && calls.load() == 1, "Once.do should execute exactly once")
+
+    var ai AtomicI64
+    ai.store(10)
+    t.assert(ai.add(5) == 15, "AtomicI64.add")
+    t.assert(ai.swap(20) == 15, "AtomicI64.swap")
+    t.assert(ai.compare_and_swap(20, 30), "AtomicI64.cas true")
+    t.assert(!ai.compare_and_swap(20, 40), "AtomicI64.cas false")
+    t.assert(ai.load() == 30, "AtomicI64.load")
+
+    var au AtomicU64
+    au.store(u64(1))
+    t.assert(au.add(u64(2)) == u64(3), "AtomicU64.add")
+    t.assert(au.swap(u64(9)) == u64(3), "AtomicU64.swap")
+    t.assert(au.compare_and_swap(u64(9), u64(11)), "AtomicU64.cas")
+    t.assert(au.load() == u64(11), "AtomicU64.load")
+
+    var ab AtomicBool
+    t.assert(!ab.load(), "AtomicBool default false")
+    t.assert(!ab.swap(true), "AtomicBool swap")
+    t.assert(ab.load(), "AtomicBool load true")
+    t.assert(ab.compare_and_swap(true, false), "AtomicBool cas")
+    t.assert(!ab.load(), "AtomicBool load false")
+}
+
+fn test_gc_while_blocked_on_mutex_and_waitgroup(t *testing.T) void {
+    var mu Mutex
+    var wg WaitGroup
+    var allocs AtomicI64
+    wg.add(6)
+    err := task.scope((s task.Scope) error => {
+        for i := 0; i < 6; i++ {
+            s.spawn(() error => {
+                gc_blocked_worker(&mu, &wg, &allocs)
+                return nil
+            })
+        }
+        return nil
+    })
+    wg.wait()
+    t.assert(err == nil && allocs.load() == 1200, "all workers should finish without GC deadlock")
+}

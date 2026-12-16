@@ -1,0 +1,379 @@
+#pragma once
+
+#include "ast/ast.hpp"
+#include "diag/diagnostic.hpp"
+#include "driver/loader.hpp"
+#include "sema/type.hpp"
+
+#include <expected>
+#include <map>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace baf_lang {
+
+struct FuncSig {
+    size_t pkg_id = 0;
+    const FuncDecl* decl = nullptr;
+    std::string name;
+    bool is_public = false;
+    bool is_extern = false;
+    bool is_intrinsic = false;
+    bool is_variadic = false;
+    const Type* receiver_type = nullptr; // non-null for methods
+    std::vector<const Type*> params;
+    const Type* return_type = nullptr;
+};
+
+struct GlobalSymbol {
+    size_t pkg_id = 0;
+    std::string name;
+    const Type* type = nullptr;
+    bool is_public = false;
+    bool is_const = false;
+};
+
+struct ResolvedCall {
+    enum class Kind {
+        DirectFunc,
+        Method,
+        InterfaceCall,
+        BuiltinLen,
+        BuiltinCap,
+        BuiltinAppend,
+        BuiltinDelete,
+        BuiltinCopy,
+        BuiltinUnbox,
+        BuiltinPanic,
+        BuiltinFmtPrintf,
+        BuiltinFmtSprintf,
+        IntrinsicSyscall1,
+        IntrinsicSyscall3,
+        IntrinsicSyscall6,
+        IntrinsicStrDataAddr,
+        IntrinsicSliceDataAddr,
+        IntrinsicTaskStart,
+        Conversion,
+        ClosureCall,
+    };
+    Kind kind = Kind::DirectFunc;
+    const FuncDecl* func = nullptr;
+    bool receiver_auto_addr = false;
+    bool receiver_auto_deref = false;
+    const Type* conversion_target = nullptr;
+    const Type* iface_type = nullptr;
+    size_t iface_method_index = 0;
+};
+
+struct ResolvedField {
+    const Type* struct_type = nullptr;
+    size_t field_index = 0;
+    bool auto_deref = false;
+};
+
+struct TestFuncInfo {
+    size_t pkg_id = 0;
+    const FuncDecl* func = nullptr;
+    bool takes_t = false;
+};
+
+struct ClosureCapture {
+    std::string name;
+    const Type* type = nullptr;
+    const void* decl_node = nullptr;
+};
+
+struct BoundMethodInfo {
+    const FuncDecl* func = nullptr;
+    bool auto_addr = false;
+    bool auto_deref = false;
+};
+
+enum class OrKind {
+    Bool,
+    MapLookup,
+    Ptr,
+};
+
+struct OrExprInfo {
+    OrKind kind = OrKind::Bool;
+    const Type* lhs_type = nullptr;
+};
+
+struct CatchExprInfo {
+    const Type* lhs_type = nullptr;
+    std::string err_binding;
+};
+
+struct ComptimeFieldAccess {
+    const Type* struct_type = nullptr;
+    size_t field_index = 0;
+    bool is_ptr_access = false;
+    bool auto_deref = false;
+};
+
+struct MonoStructEntry {
+    size_t pkg_id = 0;
+    const Type* type = nullptr;
+};
+
+struct MonoFuncEntry {
+    size_t pkg_id = 0;
+    std::unique_ptr<FuncDecl> decl;
+};
+
+struct PackageSema {
+    size_t id = 0;
+    std::string name;
+    std::string std_package_path;
+    std::unordered_map<std::string, const Type*> named_structs;
+    std::unordered_map<std::string, const Type*> named_interfaces;
+    std::unordered_map<std::string, const StructDecl*> generic_structs;
+    std::unordered_map<std::string, const InterfaceDecl*> generic_interfaces;
+    std::unordered_map<std::string, const FuncDecl*> funcs;
+    std::unordered_map<std::string, const FuncDecl*> generic_funcs;
+    std::unordered_map<std::string, std::vector<const FuncDecl*>> generic_struct_methods;
+    std::unordered_map<const void*, const std::unordered_map<std::string, size_t>*> decl_file_imports;
+    std::unordered_map<std::string, GlobalSymbol> globals;
+    std::unordered_map<std::string, ConstVal> const_values;
+};
+
+struct SemaResult {
+    TypeRegistry types;
+    std::vector<PackageSema> packages;
+    std::unordered_map<const FuncDecl*, FuncSig> func_sigs;
+    std::unordered_map<const Expr*, const Type*> expr_types;
+    std::unordered_map<const Expr*, const Type*> iface_coercions;
+    std::unordered_map<const Expr*, const Type*> any_tuple_coercions;
+    std::unordered_map<const Stmt*, const Type*> stmt_types;
+    std::unordered_map<const Stmt*, std::vector<const Type*>> multi_stmt_types;
+    std::unordered_set<const Expr*> multi_redecl_targets;
+    std::unordered_map<const VarDecl*, const Type*> global_var_types;
+    std::unordered_map<const ConstDecl*, const Type*> global_const_types;
+    std::unordered_map<const CallExpr*, ResolvedCall> calls;
+    std::unordered_map<const FieldExpr*, ResolvedField> fields;
+    std::unordered_map<const FieldExpr*, GlobalSymbol> qualified_globals;
+    std::unordered_map<const Expr*, const void*> expr_var_decls; // IdentExpr* -> decl node
+    std::unordered_set<const void*> escaped_vars;                 // decl nodes (Stmt*, Param*, Receiver*)
+    std::unordered_map<const FuncLitExpr*, std::vector<ClosureCapture>> closure_captures;
+    std::unordered_map<const FuncLitExpr*, const Type*> closure_types;
+    std::vector<const FuncLitExpr*> editor_closures;
+    std::unordered_map<const Expr*, const FuncDecl*> func_values;
+    std::unordered_map<const FieldExpr*, BoundMethodInfo> bound_methods;
+    std::unordered_map<const Expr*, OrExprInfo> or_exprs;
+    std::unordered_map<const Expr*, CatchExprInfo> catch_exprs;
+    std::vector<MonoStructEntry> mono_structs;
+    std::vector<MonoFuncEntry> mono_funcs;
+    std::unordered_map<const FuncDecl*, std::string> mono_mangled_names;
+    std::unordered_map<const Expr*, ConstVal> comptime_expr_values;
+    std::unordered_map<const Expr*, ComptimeFieldAccess> comptime_field_access;
+    std::unordered_map<const Stmt*, bool> comptime_if_taken;
+    std::unordered_map<const Stmt*, std::vector<std::unique_ptr<BlockStmt>>> comptime_unrolled_blocks;
+    struct ResolvedSwitchCases {
+        std::vector<std::unique_ptr<std::vector<SwitchClauseVariant>>> owned_clause_lists;
+        std::vector<const SwitchCase*> cases;
+    };
+    std::unordered_map<const Stmt*, ResolvedSwitchCases> resolved_switch_cases;
+    const FuncDecl* entry_main = nullptr;
+    std::vector<TestFuncInfo> test_funcs;
+    const FuncDecl* benchmark_runner = nullptr;
+    std::vector<const FuncDecl*> benchmark_funcs;
+    bool uses_spawn = false;
+};
+
+class TypeChecker {
+public:
+    explicit TypeChecker(DiagnosticEngine& diag, std::string_view editor_file = {});
+
+    [[nodiscard]] std::expected<SemaResult, std::string> check(const File& file, std::string_view std_package_path = {});
+    [[nodiscard]] std::expected<SemaResult, std::string> check_program(const Program& prog);
+    [[nodiscard]] SemaResult analyze_program(const Program& prog);
+
+private:
+    struct VarEntry {
+        const Type* type = nullptr;
+        bool is_const = false;
+        const void* decl_node = nullptr;
+    };
+
+    using Scope = std::unordered_map<std::string, VarEntry>;
+
+    struct FuncScopeFrame {
+        size_t scope_base = 0;
+        const Type* return_type = nullptr;
+        bool infer_return_type = false;
+        bool saw_return = false;
+        int loop_depth = 0;
+        int switch_depth = 0;
+        const FuncLitExpr* closure = nullptr;
+        std::vector<ClosureCapture> captures;
+        std::unordered_map<const void*, size_t> capture_index;
+    };
+
+    struct ClosureHint {
+        std::vector<const Type*> param_types;
+        bool has_param_hints = false;
+        const Type* return_type = nullptr;
+        bool has_return_hint = false;
+    };
+
+    struct GenericMethodTemplate {
+        const FuncDecl* decl = nullptr;
+        size_t pkg_id = 0;
+        std::unordered_map<std::string, const Type*> receiver_bindings;
+    };
+
+    struct MonoWorkItem {
+        const FuncDecl* decl = nullptr;
+        size_t pkg_id = 0;
+        const std::unordered_map<std::string, size_t>* file_imports = nullptr;
+        std::unordered_map<std::string, const Type*> type_bindings;
+        std::string_view file;
+    };
+
+    struct ComptimeFieldBinding {
+        const Type* struct_type = nullptr;
+        size_t field_index = 0;
+    };
+
+    const Type* resolve_type_expr(const TypeExpr* te, SemaResult& res);
+    const Type* instantiate_generic_struct(size_t pkg_id, const std::string& name,
+                                           const std::vector<const Type*>& type_args,
+                                           SourceSpan span, SemaResult& res);
+    const Type* instantiate_generic_interface(size_t pkg_id, const std::string& name,
+                                              const std::vector<const Type*>& type_args,
+                                              SourceSpan span, SemaResult& res);
+    const FuncDecl* instantiate_generic_func(const FuncDecl* tmpl, size_t pkg_id,
+                                             const std::unordered_map<std::string, size_t>* file_imports,
+                                             std::unordered_map<std::string, const Type*> bindings,
+                                             const std::vector<const Type*>& cache_key_args,
+                                             const std::string& owner_struct_name,
+                                             SourceSpan span, SemaResult& res);
+    bool check_type_param_constraints(const std::vector<TypeParam>& params,
+                                      const std::vector<const Type*>& args,
+                                      SourceSpan span, SemaResult& res);
+    void drain_mono_worklist(SemaResult& res);
+    bool infer_type_args(const std::vector<TypeParam>& tparams,
+                         const std::vector<Param>& params,
+                         const std::vector<const Type*>& arg_types,
+                         const std::unordered_map<std::string, const Type*>& initial_bindings,
+                         std::unordered_map<std::string, const Type*>& out_bindings,
+                         std::vector<const Type*>& out_ordered_args,
+                         SourceSpan span);
+    ClosureHint build_closure_hint(const TypeExpr* pat, size_t tmpl_pkg_id,
+                                   const std::unordered_map<std::string, size_t>* tmpl_imports,
+                                   const std::unordered_set<std::string>& tparam_names,
+                                   const std::unordered_map<std::string, const Type*>& bindings,
+                                   SemaResult& res);
+    bool check_and_infer_generic_call_args(const FuncDecl* tmpl, size_t tmpl_pkg_id,
+                                           const std::unordered_map<std::string, size_t>* tmpl_imports,
+                                           const CallExpr& call,
+                                           const std::unordered_map<std::string, const Type*>& initial_bindings,
+                                           std::unordered_map<std::string, const Type*>& out_bindings,
+                                           std::vector<const Type*>& out_ordered_args,
+                                           std::vector<bool>& out_checked,
+                                           SourceSpan call_span, SemaResult& res);
+
+    void register_package_declarations(const LoadedPackage& pkg, SemaResult& res);
+    void check_struct_cycles(const LoadedPackage& pkg, SemaResult& res);
+    void check_package(const LoadedPackage& pkg, SemaResult& res, bool is_root_pkg, EntryMode entry_mode);
+    void check_benchmark(const FuncDecl& fn, SemaResult& res);
+    void check_entry_main(const FuncDecl& fn, SemaResult& res);
+    void check_function(const FuncDecl& fn, SemaResult& res);
+    void check_block(const BlockStmt& blk, SemaResult& res);
+    void check_stmt(const Stmt& stmt, SemaResult& res);
+    void check_switch_stmt(const SwitchStmt& sw, const Stmt& stmt, SemaResult& res);
+    void expand_switch_clauses(const std::vector<SwitchClauseVariant>& clauses,
+                               const Type* tag_ty, bool& seen_default,
+                               SemaResult::ResolvedSwitchCases& out, SemaResult& res);
+    void check_multi_assign(const MultiAssignStmt& ma, const Stmt& stmt, SemaResult& res);
+    void check_delayed_call(const Expr& expr, std::string_view keyword, SemaResult& res);
+    void check_global_any_initializer(const Expr* init, SemaResult& res);
+    void coerce_tuple_element_to_any(const Expr* tuple, size_t index, SemaResult& res);
+    void check_comptime_if(const ComptimeIfStmt& cif, const Stmt& stmt, SemaResult& res);
+    void check_comptime_for(const ComptimeForStmt& cfor, const Stmt& stmt, SemaResult& res);
+
+    bool is_valid_attr_field_type(const Type* ty) const noexcept;
+    ConstVal make_zero_const_val(const Type* ty) const;
+    std::optional<ConstVal> eval_const_expr(const Expr* e, const Type* expected_ty, SemaResult& res,
+                                            bool report_error = true);
+    void check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out, SemaResult& res);
+    std::optional<ComptimeFieldBinding> lookup_comptime_field(std::string_view name) const;
+    std::optional<const Type*> try_check_comptime_field(const FieldExpr& field, const Expr* field_expr,
+                                                        SemaResult& res);
+    std::optional<const Type*> try_check_comptime_call(const CallExpr& call, const Expr* call_expr,
+                                                       SemaResult& res);
+
+    const Type* check_expr(const Expr* expr, SemaResult& res, const Type* hint = nullptr);
+    const Type* check_func_lit(const FuncLitExpr& lit, const Expr* expr, SemaResult& res,
+                               const ClosureHint* hint = nullptr);
+    const Type* check_generic_inst_expr(const GenericInstExpr& gi, const Expr* gi_expr,
+                                        SemaResult& res, bool for_call,
+                                        const FuncDecl** out_fn = nullptr,
+                                        bool* out_is_method = nullptr,
+                                        bool* out_auto_addr = nullptr,
+                                        bool* out_auto_deref = nullptr);
+    const Type* check_call(const CallExpr& call, const Expr* call_expr, SemaResult& res);
+    bool check_call_args(const std::vector<const Type*>& param_types, const CallExpr& call,
+                         const Expr* call_expr, std::string_view target_name, SemaResult& res,
+                         const std::vector<bool>* already_checked = nullptr);
+    const Type* check_fmt_call(const CallExpr& call, const Expr* call_expr, ResolvedCall::Kind kind,
+                               SemaResult& res);
+    const Type* check_field(const FieldExpr& field, const Expr* field_expr, SemaResult& res);
+    const Type* check_struct_lit(const StructLitExpr& lit, SourceSpan span, SemaResult& res);
+    const Type* check_slice_lit(const SliceLitExpr& lit, SourceSpan span, SemaResult& res);
+    const Type* check_slice_conv(const SliceConvExpr& conv, SourceSpan span, SemaResult& res);
+    const Type* check_map_lit(const MapLitExpr& lit, SourceSpan span, SemaResult& res);
+    const Type* check_make(const MakeExpr& mk, SourceSpan span, SemaResult& res);
+    const Type* check_index(const IndexExpr& idx, SourceSpan span, SemaResult& res);
+    const Type* check_slice_expr(const SliceExpr& sl, SourceSpan span, SemaResult& res);
+
+    bool satisfies_interface(const Type* concrete, const Type* iface, const SemaResult& res,
+                             std::string* reason = nullptr) const;
+    bool is_assignable(const Type* target, const Expr* rhs, SemaResult& res);
+    bool is_lvalue(const Expr* expr, const SemaResult& res) const noexcept;
+    bool is_addressable(const Expr* expr, const SemaResult& res) const noexcept;
+    bool definitely_returns(const Stmt* stmt, const SemaResult& res) const noexcept;
+    bool definitely_diverges(const Stmt* stmt, const SemaResult& res) const noexcept;
+    bool block_definitely_diverges(const BlockStmt& blk, const SemaResult& res) const noexcept;
+    bool contains_unscoped_break(const Stmt* stmt, const SemaResult& res) const noexcept;
+    bool expr_contains_unscoped_break(const Expr* expr, const SemaResult& res) const noexcept;
+    void mark_escaped_from_expr(const Expr* expr, SemaResult& res);
+
+    void push_scope();
+    void pop_scope();
+    bool declare_local(const std::string& name, const Type* ty, bool is_const,
+                       const void* decl_node, SourceSpan span);
+    std::optional<VarEntry> lookup_var(const std::string& name) const;
+    std::optional<std::pair<VarEntry, size_t>> lookup_var_with_scope(const std::string& name) const;
+    void record_closure_capture(const std::string& name, const VarEntry& entry,
+                                size_t scope_idx, SemaResult& res);
+    std::optional<size_t> lookup_import(const std::string& alias) const;
+
+    [[nodiscard]] std::string_view declaration_file(const void* decl) const;
+
+    DiagnosticEngine& diag_;
+    std::string_view editor_file_;
+    std::unordered_map<const void*, std::string_view> declaration_files_;
+    std::vector<Scope> scopes_;
+    std::vector<Scope> pkg_global_scopes_;
+    std::vector<FuncScopeFrame> func_frames_;
+    std::vector<std::unordered_map<std::string, const Type*>> type_param_scopes_;
+    std::vector<std::unordered_map<std::string, ComptimeFieldBinding>> comptime_field_scopes_;
+    std::vector<std::unordered_map<std::string, ConstVal>> local_const_scopes_;
+    std::unordered_map<const StructDecl*, StructInfo*> struct_decl_infos_;
+    std::map<std::tuple<size_t, std::string, std::vector<const Type*>>, const Type*> mono_struct_cache_;
+    std::map<std::tuple<size_t, std::string, std::vector<const Type*>>, const Type*> mono_iface_cache_;
+    std::map<std::pair<const FuncDecl*, std::vector<const Type*>>, const FuncDecl*> mono_func_cache_;
+    std::map<std::pair<const StructInfo*, std::string>, GenericMethodTemplate> generic_methods_;
+    std::vector<MonoWorkItem> mono_worklist_;
+    uint64_t mono_counter_ = 0;
+    size_t current_pkg_id_ = 0;
+    const std::unordered_map<std::string, size_t>* current_file_imports_ = nullptr;
+};
+
+} // namespace baf_lang

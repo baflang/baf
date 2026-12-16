@@ -1,0 +1,1036 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BAF_BIN="$(realpath "$1")"
+if [[ $# -ge 3 ]]; then
+    E2E_DIR="$3"
+else
+    E2E_DIR="$2"
+fi
+E2E_DIR="$(cd "$E2E_DIR" && pwd)"
+cd "$E2E_DIR/../.."
+STD_DIR="$PWD/std"
+
+export BAF_STD_DIR="$STD_DIR"
+
+run_case() {
+    local file="$1"
+    local expected="$2"
+    local profile_flag="${3:-}"
+    local label="${4:-debug}"
+
+    local out
+    if [[ -n "$profile_flag" ]]; then
+        out="$("$BAF_BIN" run "$file" "$profile_flag")"
+    else
+        out="$("$BAF_BIN" run "$file")"
+    fi
+
+    if [[ "${5:-}" == "unordered" ]]; then
+        out="$(LC_ALL=C sort <<< "$out")"
+        expected="$(LC_ALL=C sort <<< "$expected")"
+    fi
+    if [[ "$out" != "$expected" ]]; then
+        echo "FAIL ($label) $file:"
+        echo "--- expected ---"
+        printf '%s\n' "$expected"
+        echo "--- got ---"
+        printf '%s\n' "$out"
+        exit 1
+    fi
+    echo "PASS ($label) $(basename "$file")"
+}
+
+ARITH_EXPECTED=$'16\n3\n19\n0\n255\n127.5\nhello baf\n9\ntrue'
+FIB_EXPECTED=$'55\n55\n16'
+GC_EXPECTED=$'10\n45'
+NESTED_EXPECTED=$'2\n777'
+IMPORTS_EXPECTED=$'imports ok\n15\n7'
+SLICES_EXPECTED=$'5\ncap ok\n16\n7\n20\n40\n0'
+MAPS_EXPECTED=$'3\ntrue\n15\nfalse\n0\n65\n2\n4\n3\n222\n1\n13\n-7\n0\n1'
+ESCAPE_EXPECTED=$'42\n99\n60\n0'
+PRINTF_EXPECTED=$'hello, baf\nslice=bcd|\nsigned=-12,-345,-67890,-1234567890123\nunsigned=250,65500,4000000000,18446744073709551615\nlit_u=42\nhex=ff,FF,002a\nfloat=1.500000,3.14,2.5\nbool=true,false\nv=-7,18446744073709551615,2.5,true,bcd\npct=100%,zero\npad=[    hi][hi    ][hel]\ndyn=ok,99'
+PRINTF_EXPECTED+=$'\nsprintf=[bcd  ] 002a 3.14 false 18446744073709551615\nsprintf=100%\nsprintf_empty=true,sprintf_bytes=true\nkept=still here,0000000042'
+SYS_IO_EXPECTED=$'raw sys\npure baf'
+CLOSURES_EXPECTED=$'double=12\nnil=true,true\ncnt=15,17,101\nnest=34,35\niife=47\nfield=15\nop=42\nop2=42\ncurry=35\nblk=14\nbm=8,8,5,8\nkept=777\nlive=0'
+MULTI_RETURN_EXPECTED=$'div=3,2\nfwd=4,5\nredecl=4,3\nswap=20,10\npipe=7,1\nclos=49,51\ngc=42,ok\nlive=0\nok=10,true'
+DEFER_SWITCH_EXPECTED=$'clos:last\nloop:2\nloop:1\nloop:0\nd2:20\nd1:10\nreturning\nholder=123\nlive=0\nsw_num=zero,small,other\nsw_str=1,2,9\nsw_tagless=neg,zero,pos\nloop_sw=417\nsw_wide_short=0,1,3,8,-1\nsw_wide_long=0,9,16,17,-1\nsw_comptime=11,33,-1'
+GENERICS_EXPECTED=$'id=42,hello\nswap=abc,123\nbox=15,45\nnested=88\npair=yes,true\nmap_slice=4,2,8\nfnval=99\nset=true,false\nnode=2,2\nlive=0'
+GENERICS_PKG_EXPECTED=$'xpkg=21,42'
+INTERFACES_EXPECTED=$'shapes=rect:12,circle:12,sum=24\nmapper=14,18\nwiden=3,abc,0,eof\nnil_widen=true,true\nbefore_close\nclosed:res1\nafter_close=true\ngc_kept=555,4,keep\nlive=0'
+STRINGS_BYTES_EXPECTED=$'chars=97,65,nl,sq,A\nconv=Xi!,hi!,hO!\nconcat=baf-lang,f-la\ncopy=3,1,2,3,4,hell\nlive=0'
+COMPTIME_ATTRS_EXPECTED=$'table=accounts,none\nbad=true,out of range: id\ngood=true\njson=true,{"account_id":42}\ndec=true,777,neo,\nkept={"account_id":123,"nick":"kept"}\nlive=0'
+TRY_OR_EXPECTED=$'res=14,true,true,neg,custom-err\npair=10,pair\nor_expr=8,77,1\nmap=0,2,99\nif_or=yes\nvoid=true,true,true,true,151\nopt_none=true,opt=99,false\nptr_or=12,34,88,true,55,1\nloop=12\npanic_ok=12\ncap=custom-err\ngc_res=55\nlive=0'
+VOID_SYMMETRY_EXPECTED=$'t1:void\nt2:val\niface:ok\nn=77,m=99,len_m=1,log=10:one,body,deferred'
+GC_OPT_DEBUG_EXPECTED=$'42\n1\n1\n1\n1\n23\n1\n41\n4\n10\n20\n2\n7'
+GC_OPT_EXPECTED=$'42\n0\n0\n0\n0\n23\n0\n41\n0\n10\n20\n1\n7'
+SPAWN_OUTPUT_EXPECTED="$(
+    for ((worker = 0; worker < 8; worker++)); do
+        for ((row = 0; row < 20; row++)); do
+            printf 'worker %d row %02d: done\nprint ok\nprintln ok\n' "$worker" "$row"
+        done
+    done
+)"
+
+for mode in "debug" "optimized"; do
+    flag=""
+    if [[ "$mode" == "optimized" ]]; then
+        flag="--optimized"
+    fi
+    run_case "$E2E_DIR/arithmetic.baf" "$ARITH_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/fibonacci.baf" "$FIB_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/structs_and_gc.baf" "$GC_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/nested_struct_gc.baf" "$NESTED_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/imports_pkg/main.baf" "$IMPORTS_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/slices.baf" "$SLICES_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/maps.baf" "$MAPS_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/any.baf" "any ok" "$flag" "$mode"
+    run_case "$E2E_DIR/escape_analysis.baf" "$ESCAPE_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/printf.baf" "$PRINTF_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/sys_io.baf" "$SYS_IO_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/closures.baf" "$CLOSURES_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/multi_return.baf" "$MULTI_RETURN_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/defer_switch.baf" "$DEFER_SWITCH_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/spawn.baf" "spawn ok" "$flag" "$mode"
+    run_case "$E2E_DIR/spawn_output.baf" "$SPAWN_OUTPUT_EXPECTED" "$flag" "$mode" "unordered"
+    run_case "$E2E_DIR/generics.baf" "$GENERICS_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/generics_pkg/main.baf" "$GENERICS_PKG_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/interfaces.baf" "$INTERFACES_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/strings_bytes.baf" "$STRINGS_BYTES_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/comptime_attrs.baf" "$COMPTIME_ATTRS_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/panic_error.baf" "e1=true,e2=custom-7,e3=boom,fn=42,even=8" "$flag" "$mode"
+    run_case "$E2E_DIR/try_or.baf" "$TRY_OR_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/void_symmetry.baf" "$VOID_SYMMETRY_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/gc_sync_stress.baf" "stress_ok=true,mu=1200,rw=600,once=1" "$flag" "$mode"
+    if [[ "$mode" == "optimized" ]]; then
+        run_case "$E2E_DIR/gc_optimization.baf" "$GC_OPT_EXPECTED" "$flag" "$mode"
+    else
+        run_case "$E2E_DIR/gc_optimization.baf" "$GC_OPT_DEBUG_EXPECTED" "$flag" "$mode"
+    fi
+
+    if [[ -n "$flag" ]]; then
+        test_out="$("$BAF_BIN" test "$E2E_DIR/calc_pkg" "$flag")"
+    else
+        test_out="$("$BAF_BIN" test "$E2E_DIR/calc_pkg")"
+    fi
+    if [[ "$test_out" != *"PASS (2/2 tests passed)"* ]]; then
+        echo "FAIL ($mode) baf test calc_pkg:"
+        printf '%s\n' "$test_out"
+        exit 1
+    fi
+    echo "PASS ($mode) baf test calc_pkg"
+
+    for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand json net net/url net/http sync task time os; do
+        if [[ -n "$flag" ]]; then
+            std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg" "$flag")"
+        else
+            std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg")"
+        fi
+        if [[ "$std_test_out" != *"PASS ("*"tests passed)"* || "$std_test_out" == *"PASS (0/0 tests passed)"* ]]; then
+            echo "FAIL ($mode) baf test std/$std_pkg:"
+            printf '%s\n' "$std_test_out"
+            exit 1
+        fi
+        echo "PASS ($mode) baf test std/$std_pkg"
+    done
+done
+
+bench_out="$("$BAF_BIN" bench "$STD_DIR/json")"
+mapfile -t bench_results <<< "$bench_out"
+if [[ "${#bench_results[@]}" -ne 6 ]]; then
+    echo "FAIL baf bench std/json produced unexpected output:"
+    printf '%s\n' "$bench_out"
+    exit 1
+fi
+for name in {ser,deser}_{skinny,wide,nested}; do
+    pattern="^${name}"$'\t''[0-9]+\.[0-9]+ ns/op'$'\t''[0-9]+\.[0-9]+ B/op'$'\t''[0-9]+\.[0-9]+ allocs/op$'
+    if ! grep -Eq "$pattern" <<< "$bench_out"; then
+        echo "FAIL baf bench std/json is missing a result for $name:"
+        printf '%s\n' "$bench_out"
+        exit 1
+    fi
+done
+echo "PASS baf bench std/json"
+
+# Verify --emit-ir emits the requested debug profile.
+ir_out="$("$BAF_BIN" build "$E2E_DIR/fibonacci.baf" --debug --emit-ir)"
+if [[ "$ir_out" != *"baf_fn_p0_fib_rec"* ]]; then
+    echo "FAIL --emit-ir did not contain baf_fn_p0_fib_rec"
+    exit 1
+fi
+echo "PASS --emit-ir"
+
+tmp_dir="$(mktemp -d /tmp/baf_neg_XXXXXX)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
+if manifest_diag="$(cd "$tmp_dir" && "$BAF_BIN" check "$E2E_DIR/fibonacci.baf" 2>&1)" ||
+    [[ "$manifest_diag" != *"baf.toml not found"* ]]; then
+    echo "FAIL manifest lookup should start from the working directory: $manifest_diag"
+    exit 1
+fi
+cd "$tmp_dir"
+cat > baf.toml <<'EOF'
+name = 'baf_e2e' # Project-local import prefix.
+EOF
+
+# Verify build defaults to optimized and accepts an explicit debug profile.
+"$BAF_BIN" build "$E2E_DIR/gc_optimization.baf" -o "$tmp_dir/build_optimized"
+"$BAF_BIN" build "$E2E_DIR/gc_optimization.baf" --debug -o "$tmp_dir/build_debug"
+if [[ "$("$tmp_dir/build_optimized")" != "$GC_OPT_EXPECTED" ||
+      "$("$tmp_dir/build_debug")" != "$GC_OPT_DEBUG_EXPECTED" ]]; then
+    echo "FAIL baf build profile selection"
+    exit 1
+fi
+echo "PASS baf build profile selection"
+
+# Check directory builds and both default and explicit import aliases.
+app_dir="$tmp_dir/folder-app"
+mkdir -p "$app_dir/feature-kit" "$app_dir/package"
+cat > "$app_dir/main.baf" <<'EOF'
+import (
+    tools "baf_e2e/folder-app/feature-kit"
+    "baf_e2e/folder-app/package"
+)
+fn main() void {
+    if tools.value() + package.value() != expected() {
+        panic("wrong answer")
+    }
+}
+EOF
+cat > "$app_dir/helper.baf" <<'EOF'
+fn expected() i64 { return 42 }
+EOF
+cat > "$app_dir/feature-kit/value.baf" <<'EOF'
+pub fn value() i64 { return 20 }
+EOF
+cat > "$app_dir/package/value.baf" <<'EOF'
+pub fn value() i64 { return base() + 1 }
+EOF
+cat > "$app_dir/package/helper.baf" <<'EOF'
+fn base() i64 { return 21 }
+EOF
+(cd "$app_dir" && "$BAF_BIN" run baf_e2e/folder-app)
+printf '{}' | (cd "$app_dir" && "$BAF_BIN" check main.baf --overlay)
+cat > "$tmp_dir/missing_alias.baf" <<'EOF'
+import "baf_e2e/folder-app/feature-kit"
+fn main() void {}
+EOF
+if alias_diag="$("$BAF_BIN" check "$tmp_dir/missing_alias.baf" 2>&1)" ||
+    [[ "$alias_diag" != *"needs an explicit alias"* ]]; then
+    echo "FAIL invalid default import alias: $alias_diag"
+    exit 1
+fi
+echo "PASS directory packages and import aliases"
+
+# Verify module boundaries, qualified roots, and import path validation.
+mkdir -p nested/config
+cat > nested/baf.toml <<'EOF'
+name = "example.com/nested"
+EOF
+cat > nested/main.baf <<'EOF'
+import "example.com/nested/config"
+import "fmt"
+
+fn main() void {
+    fmt.println(config.message())
+}
+EOF
+printf 'pub fn message() str { return "nested" }\n' > nested/config/config.baf
+if [[ "$(cd nested && "$BAF_BIN" run example.com/nested)" != nested ]]; then
+    echo "FAIL nearest manifest or qualified module import"
+    exit 1
+fi
+if module_diag="$("$BAF_BIN" resolve-import baf_e2e/nested/config 2>&1)" ||
+    [[ "$module_diag" != *"in a nested project"* ]]; then
+    echo "FAIL nested project boundary: $module_diag"
+    exit 1
+fi
+if module_diag="$("$BAF_BIN" check ./nested/config 2>&1)" ||
+    [[ "$module_diag" != *"in a nested project"* ]]; then
+    echo "FAIL nested project boundary for a directory argument: $module_diag"
+    exit 1
+fi
+for import_path in ./folder-app ../folder-app baf_e2e/folder-app/../priv std/fmt; do
+    printf 'import "%s"\nfn main() void {}\n' "$import_path" > bad_import.baf
+    if "$BAF_BIN" check bad_import.baf >/dev/null 2>&1; then
+        echo "FAIL accepted invalid import $import_path"
+        exit 1
+    fi
+done
+mkdir -p collision/config collision/http
+printf 'name = "net"\n' > collision/baf.toml
+printf 'pub fn value() i64 { return 1 }\n' > collision/config/config.baf
+cp collision/config/config.baf collision/http/http.baf
+if [[ "$(cd collision && "$BAF_BIN" resolve-import net/config)" != "$tmp_dir/collision/config" ]]; then
+    echo "FAIL project import with a standard library prefix"
+    exit 1
+fi
+if collision_diag="$(cd collision && "$BAF_BIN" resolve-import net/http 2>&1)" ||
+    [[ "$collision_diag" != *"ambiguous import 'net/http'"* ]]; then
+    echo "FAIL ambiguous standard library import: $collision_diag"
+    exit 1
+fi
+mkdir invalid-manifest
+printf 'name = "./invalid"\n' > invalid-manifest/baf.toml
+if manifest_diag="$(cd invalid-manifest && "$BAF_BIN" check "$E2E_DIR/fibonacci.baf" 2>&1)" ||
+    [[ "$manifest_diag" != *"expected 'name' to be a valid package path"* ]]; then
+    echo "FAIL invalid nearest manifest: $manifest_diag"
+    exit 1
+fi
+echo "PASS project manifest and import resolution"
+
+# Route inferred HTTPS URLs to local Git fixtures for dependency resolution.
+helper_repo="$tmp_dir/text-helper"
+tools_repo="$tmp_dir/text-tools"
+dep_app="$tmp_dir/dep-app"
+dep_gitconfig="$tmp_dir/dependency-gitconfig"
+mkdir -p "$helper_repo" "$tools_repo/detail" "$dep_app"
+git config --file "$dep_gitconfig" protocol.file.allow always
+git config --file "$dep_gitconfig" --add "url.file://$helper_repo.insteadOf" https://example.test/text-helper
+git config --file "$dep_gitconfig" --add "url.file://$tools_repo.insteadOf" https://example.test/text_tools
+run_dep_baf() (
+    cd "$dep_app"
+    GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$dep_gitconfig" GIT_CONFIG_COUNT=0 "$BAF_BIN" "$@"
+)
+write_dependency() {
+    cat > "$dep_app/baf.toml" <<EOF
+name = "dep_app"
+[dependencies]
+"${2:-example.test/text_tools}" = "$1"
+EOF
+}
+commit_fixture() {
+    git -C "$1" add .
+    git -C "$1" -c user.name=Baf -c user.email=baf@example.test -c commit.gpgsign=false commit -qm "$2"
+}
+git -C "$helper_repo" init -q --template=
+printf 'name = "example.test/text-helper"\n' > "$helper_repo/baf.toml"
+printf 'pub fn value() i64 { return 21 }\n' > "$helper_repo/helper.baf"
+commit_fixture "$helper_repo" helper
+git -C "$helper_repo" -c tag.gpgsign=false tag v1.0.0
+
+git -C "$tools_repo" init -q --template=
+cat > "$tools_repo/baf.toml" <<'EOF'
+name = "example.test/text_tools"
+[dependencies]
+"example.test/text-helper" = "v1.0.0"
+EOF
+cat > "$tools_repo/tools.baf" <<'EOF'
+import "example.test/text_tools/detail"
+import helper "example.test/text-helper"
+pub fn value() i64 { return detail.value() + helper.value() }
+EOF
+printf 'pub fn value() i64 { return 21 }\n' > "$tools_repo/detail/detail.baf"
+commit_fixture "$tools_repo" first-release
+git -C "$tools_repo" -c user.name=Baf -c user.email=baf@example.test -c tag.gpgsign=false tag -am 'first release' 1.0.0
+printf 'pub fn value() i64 { return 30 }\n' > "$tools_repo/detail/detail.baf"
+commit_fixture "$tools_repo" untagged
+untagged_commit="$(git -C "$tools_repo" rev-parse HEAD)"
+printf 'pub fn value() i64 { return 100 }\n' > "$tools_repo/detail/detail.baf"
+commit_fixture "$tools_repo" second-release
+git -C "$tools_repo" branch release/next
+git -C "$tools_repo" branch 1.0.0
+
+write_dependency 1.0.0
+cat > "$dep_app/main.baf" <<'EOF'
+import "fmt"
+import "example.test/text_tools"
+fn main() void { fmt.println(fmt.sprintf("%d", text_tools.value())) }
+EOF
+if [[ "$(run_dep_baf run dep_app)" != 42 ]]; then
+    echo "FAIL Git dependency tag, subpackage, or transitive dependency"
+    exit 1
+fi
+if [[ "$(run_dep_baf resolve-import example.test/text_tools/detail)" != \
+      "$dep_app"/.baf/deps/*/text_tools/detail ]]; then
+    echo "FAIL resolve-import for a dependency subpackage"
+    exit 1
+fi
+for import_path in example.test/text-tools example.test/text-helper; do
+    if run_dep_baf resolve-import "$import_path" >/dev/null 2>&1; then
+        echo "FAIL resolved undeclared dependency $import_path"
+        exit 1
+    fi
+done
+for branch in release/next refs/heads/1.0.0; do
+    write_dependency "$branch"
+    if [[ "$(run_dep_baf run dep_app)" != 121 ]]; then
+        echo "FAIL Git dependency branch $branch"
+        exit 1
+    fi
+done
+write_dependency "$untagged_commit"
+if [[ "$(run_dep_baf run dep_app)" != 51 ]]; then
+    echo "FAIL Git dependency commit hash"
+    exit 1
+fi
+write_dependency missing
+if dep_diag="$(run_dep_baf check dep_app 2>&1)" ||
+    [[ "$dep_diag" != *"no Git tag or branch 'missing' found at https://example.test/text_tools"* ]]; then
+    echo "FAIL missing Git revision diagnostic: $dep_diag"
+    exit 1
+fi
+git config --file "$dep_gitconfig" --add "url.file://$tools_repo.insteadOf" https://example.test/text-tools
+write_dependency 1.0.0 example.test/text-tools
+if dep_diag="$(run_dep_baf resolve-import example.test/text-tools 2>&1)" ||
+    [[ "$dep_diag" != *"dependency 'example.test/text-tools' has name 'example.test/text_tools'"* ]]; then
+    echo "FAIL mismatched dependency name: $dep_diag"
+    exit 1
+fi
+cat > "$dep_app/baf.toml" <<'EOF'
+name = "dep_app"
+[dependencies]
+"example.test/text_tools" = { url = "https://example.test/text_tools", version = "1.0.0" }
+EOF
+if dep_diag="$(run_dep_baf check dep_app 2>&1)" ||
+    [[ "$dep_diag" != *"must be a Git tag, branch, or full commit hash string"* ]]; then
+    echo "FAIL accepted a dependency URL table: $dep_diag"
+    exit 1
+fi
+write_dependency release/next
+mv "$tools_repo" "$tools_repo.offline"
+mv "$helper_repo" "$helper_repo.offline"
+if [[ "$(run_dep_baf run dep_app)" != 121 ]]; then
+    echo "FAIL cached dependencies should work offline"
+    exit 1
+fi
+echo "PASS Git dependency tags, branches, commit hashes, and exact import paths"
+
+printf 'package main\nfn main() void {}\n' > "$tmp_dir/removed_header.baf"
+if header_diag="$("$BAF_BIN" check "$tmp_dir/removed_header.baf" 2>&1)" ||
+    [[ "$header_diag" != *"expected top-level declaration, got 'package'"* ]]; then
+    echo "FAIL removed package declaration: $header_diag"
+    exit 1
+fi
+echo "PASS package declarations are rejected"
+
+printf 'startup failed\n' > "$tmp_dir/main_error_expected"
+for profile in --debug --optimized; do
+    if [[ "$profile" == "--debug" ]]; then
+        main_command=("$BAF_BIN" run "$E2E_DIR/main_error.baf" "$profile")
+    else
+        "$BAF_BIN" build "$E2E_DIR/main_error.baf" "$profile" -o "$tmp_dir/main_error"
+        main_command=("$tmp_dir/main_error")
+    fi
+
+    if ! main_out="$(BAF_TEST_MAIN_ERROR=0 "${main_command[@]}" 2>"$tmp_dir/main_error_stderr")" ||
+        [[ "$main_out" != "deferred" || -s "$tmp_dir/main_error_stderr" ]]; then
+        echo "FAIL ($profile) nil main error: $main_out"
+        cat "$tmp_dir/main_error_stderr"
+        exit 1
+    fi
+
+    main_rc=0
+    main_out="$(BAF_TEST_MAIN_ERROR=1 "${main_command[@]}" 2>"$tmp_dir/main_error_stderr")" || main_rc=$?
+    if [[ "$main_rc" != 1 || "$main_out" != $'deferred\ntask finished' ]] ||
+        ! cmp -s "$tmp_dir/main_error_expected" "$tmp_dir/main_error_stderr"; then
+        echo "FAIL ($profile) non-nil main error (rc=$main_rc): $main_out"
+        cat "$tmp_dir/main_error_stderr"
+        exit 1
+    fi
+    echo "PASS ($profile) main error exit status and output"
+done
+
+for signature in 'fn main(arg i64) error { return nil }' 'fn main() i64 { return 0 }' \
+    'fn main() (i64, error) { return 0, nil }'; do
+    printf '%s\n' "$signature" > "$tmp_dir/bad_main.baf"
+    if main_diag="$("$BAF_BIN" check "$tmp_dir/bad_main.baf" 2>&1)" ||
+        [[ "$main_diag" != *"fn main must have signature"* ]]; then
+        echo "FAIL invalid main signature: $signature"
+        printf '%s\n' "$main_diag"
+        exit 1
+    fi
+done
+echo "PASS invalid main signatures rejected"
+
+# Verify baf check rejects invalid source with non-zero exit code
+cat > "$tmp_dir/bad_type.baf" <<'EOF'
+fn main() void {
+    x := 1 + "bad"
+}
+EOF
+if "$BAF_BIN" check "$tmp_dir/bad_type.baf" >/dev/null 2>&1; then
+    echo "FAIL baf check unexpectedly succeeded on invalid file"
+    exit 1
+fi
+echo "PASS baf check error rejection"
+
+# Verify removed unsized/legacy builtin type names are rejected
+for removed_ty in int uint byte string; do
+    cat > "$tmp_dir/bad_${removed_ty}.baf" <<EOF
+fn main() void {
+    var x ${removed_ty}
+    _ = x
+}
+EOF
+    if "$BAF_BIN" check "$tmp_dir/bad_${removed_ty}.baf" >/dev/null 2>&1; then
+        echo "FAIL removed type '${removed_ty}' was unexpectedly accepted"
+        exit 1
+    fi
+done
+echo "PASS removed builtin types rejection"
+
+# Both formatting functions reject invalid format strings and argument lists.
+for formatter in printf sprintf; do
+    for args in '("%d", "hi")' '("%t", 1)' '("%s", 42)' '("%d %s", 1)' '("%z", 1)' '(123)' '()'; do
+        cat > "$tmp_dir/bad_format.baf" <<EOF
+import "fmt"
+fn main() void { fmt.${formatter}${args} }
+EOF
+        if "$BAF_BIN" check "$tmp_dir/bad_format.baf" >/dev/null 2>&1; then
+            echo "FAIL fmt.${formatter}${args} was unexpectedly accepted"
+            exit 1
+        fi
+    done
+    echo "PASS fmt.${formatter} negative checks"
+done
+
+# Verify baf check succeeds on std packages
+"$BAF_BIN" check "$STD_DIR/sys/sys.baf"
+"$BAF_BIN" check "$STD_DIR/errors/errors.baf"
+"$BAF_BIN" check "$STD_DIR/io/io.baf"
+"$BAF_BIN" check "$STD_DIR/bytes/bytes.baf"
+"$BAF_BIN" check "$STD_DIR/strings/strings.baf"
+"$BAF_BIN" check "$STD_DIR/strconv/strconv.baf"
+"$BAF_BIN" check "$STD_DIR/bufio/bufio.baf"
+"$BAF_BIN" check "$STD_DIR/json/json.baf"
+"$BAF_BIN" check "$STD_DIR/fmt/fmt.baf"
+"$BAF_BIN" check "$STD_DIR/testing/testing.baf"
+"$BAF_BIN" check "$STD_DIR/sync/sync.baf"
+"$BAF_BIN" check "$STD_DIR/task/task.baf"
+"$BAF_BIN" check "$STD_DIR/time/time.baf"
+"$BAF_BIN" check "$STD_DIR/os/os.baf"
+"$BAF_BIN" check "$STD_DIR/net"
+"$BAF_BIN" check "$STD_DIR/net/url"
+"$BAF_BIN" check "$STD_DIR/net/http"
+echo "PASS baf check std packages"
+
+# Verify compiled executable is a standalone static ELF binary with zero libc/libstdc++
+"$BAF_BIN" build "$E2E_DIR/printf.baf" -o "$tmp_dir/printf_bin"
+if command -v readelf >/dev/null 2>&1; then
+    dyn_out="$(readelf -d "$tmp_dir/printf_bin" 2>&1 || true)"
+    if [[ "$dyn_out" == *"NEEDED"* ]]; then
+        echo "FAIL binary unexpectedly has dynamic library dependencies:"
+        printf '%s\n' "$dyn_out"
+        exit 1
+    fi
+    phdrs="$(readelf -l "$tmp_dir/printf_bin" 2>&1 || true)"
+    if [[ "$phdrs" == *"INTERP"* ]]; then
+        echo "FAIL binary unexpectedly has PT_INTERP dynamic linker"
+        exit 1
+    fi
+fi
+if ldd "$tmp_dir/printf_bin" >/dev/null 2>&1; then
+    echo "FAIL ldd reported dynamic executable (expected static zero-libc ELF)"
+    exit 1
+fi
+echo "PASS zero-libc static ELF binary check"
+
+# Verify unknown intrinsics and invalid operations on 'any' are rejected.
+cat > "$tmp_dir/bad_intrinsic.baf" <<'EOF'
+pub intrinsic fn nope() void
+fn main() void {}
+EOF
+if "$BAF_BIN" check "$tmp_dir/bad_intrinsic.baf" >/dev/null 2>&1; then
+    echo "FAIL unknown intrinsic was unexpectedly accepted"
+    exit 1
+fi
+cat > "$tmp_dir/bad_any_key.baf" <<'EOF'
+fn main() void {
+    _ = make(map[any]str)
+}
+EOF
+if "$BAF_BIN" check "$tmp_dir/bad_any_key.baf" >/dev/null 2>&1; then
+    echo "FAIL 'any' map key was unexpectedly accepted"
+    exit 1
+fi
+cat > "$tmp_dir/bad_unbox.baf" <<'EOF'
+fn main() void {
+    value, _ := unbox<i64>("text")
+    _ = value
+}
+EOF
+if "$BAF_BIN" check "$tmp_dir/bad_unbox.baf" >/dev/null 2>&1; then
+    echo "FAIL unbox of non-any value was unexpectedly accepted"
+    exit 1
+fi
+echo "PASS unknown intrinsic and invalid 'any' operations"
+
+# Verify cross-package private visibility enforcement (function, field, method)
+mkdir -p "$tmp_dir/priv"
+cat > "$tmp_dir/priv/priv.baf" <<'EOF'
+pub type Box struct {
+    secret i64
+}
+pub fn make_box() *Box {
+    return new(Box)
+}
+fn hidden() i64 {
+    return 1
+}
+fn (b *Box) hidden_m() i64 {
+    return b.secret
+}
+EOF
+
+cat > "$tmp_dir/call_priv_fn.baf" <<'EOF'
+import "baf_e2e/priv"
+fn main() void {
+    _ = priv.hidden()
+}
+EOF
+if "$BAF_BIN" check "$tmp_dir/call_priv_fn.baf" >/dev/null 2>&1; then
+    echo "FAIL private function access was not rejected"
+    exit 1
+fi
+
+cat > "$tmp_dir/access_priv_field.baf" <<'EOF'
+import "baf_e2e/priv"
+fn main() void {
+    b := priv.make_box()
+    _ = b.secret
+}
+EOF
+if "$BAF_BIN" check "$tmp_dir/access_priv_field.baf" >/dev/null 2>&1; then
+    echo "FAIL private field access was not rejected"
+    exit 1
+fi
+
+cat > "$tmp_dir/call_priv_method.baf" <<'EOF'
+import "baf_e2e/priv"
+fn main() void {
+    b := priv.make_box()
+    _ = b.hidden_m()
+}
+EOF
+if "$BAF_BIN" check "$tmp_dir/call_priv_method.baf" >/dev/null 2>&1; then
+    echo "FAIL private method access was not rejected"
+    exit 1
+fi
+echo "PASS cross-package private visibility rejection"
+
+# Verify the old suffix is ordinary source and the new suffix runs a failing test.
+mkdir -p "$tmp_dir/fail_pkg"
+cat > "$tmp_dir/fail_pkg/fail_test.baf" <<'EOF'
+import "testing"
+fn test_fail(t *testing.T) void {
+    t.assert(1 == 2, "math is broken")
+}
+EOF
+test_out="$("$BAF_BIN" test "$tmp_dir/fail_pkg")"
+if [[ "$test_out" != *"PASS (0/0 tests passed)"* ]]; then
+    echo "FAIL _test.baf was discovered as a test file: $test_out"
+    exit 1
+fi
+mv "$tmp_dir/fail_pkg/fail_test.baf" "$tmp_dir/fail_pkg/fail.test.baf"
+if test_out="$("$BAF_BIN" test "$tmp_dir/fail_pkg" 2>&1)" || [[ "$test_out" != *"FAIL (0/1 passed, 1 failed)"* ]]; then
+    echo "FAIL .test.baf did not run the failing test: $test_out"
+    exit 1
+fi
+echo "PASS failing baf test exits non-zero"
+
+mkdir -p "$tmp_dir/bench_pkg"
+cat > "$tmp_dir/bench_pkg/invalid_bench.baf" <<'EOF'
+fn bench_invalid() void {}
+EOF
+bench_out="$("$BAF_BIN" bench "$tmp_dir/bench_pkg" --debug)"
+if [[ "$bench_out" != "No benchmarks found" ]]; then
+    echo "FAIL ordinary .baf file was discovered as a benchmark file: $bench_out"
+    exit 1
+fi
+mv "$tmp_dir/bench_pkg/invalid_bench.baf" "$tmp_dir/bench_pkg/invalid.test.baf"
+if bench_out="$("$BAF_BIN" bench "$tmp_dir/bench_pkg/invalid.test.baf" --debug 2>&1)" ||
+    [[ "$bench_out" != *"benchmark function 'bench_invalid' must have signature 'fn bench_invalid(b *bench.B) void'"* ]]; then
+    echo "FAIL invalid benchmark signature was not diagnosed: $bench_out"
+    exit 1
+fi
+echo "PASS benchmark discovery and signature validation"
+
+cat > "$tmp_dir/bench_pkg/allocs.test.baf" <<'EOF'
+import "bench"
+
+extern fn baf_gc_collect() void
+
+fn bench_allocs(b *bench.B) void {
+    _ = make([]u8, 128)
+    b.reset_timer()
+    for i := 0; i < b.n; i++ {
+        _ = make([]u8, 16)
+    }
+    baf_gc_collect()
+}
+EOF
+bench_out="$("$BAF_BIN" bench "$tmp_dir/bench_pkg/allocs.test.baf")"
+if [[ "$bench_out" != allocs$'\t'*" ns/op"$'\t32.00 B/op\t1.00 allocs/op' ]]; then
+    echo "FAIL benchmark allocation totals after reset and collection: $bench_out"
+    exit 1
+fi
+echo "PASS benchmark allocation totals"
+
+# Verify negative checks for closures, multi-return, defer, switch, and generics
+cat > "$tmp_dir/bad_comparable.baf" <<'EOF'
+type Set<K comparable> struct { v i64 }
+fn main() void { var s Set<[]i64>; _ = s }
+EOF
+cat > "$tmp_dir/bad_tuple_var.baf" <<'EOF'
+fn pair() (i64, i64) { return 1, 2 }
+fn main() void { x := pair(); _ = x }
+EOF
+cat > "$tmp_dir/bad_defer.baf" <<'EOF'
+fn main() void { defer 123 }
+EOF
+cat > "$tmp_dir/bad_spawn.baf" <<'EOF'
+fn foo() void {}
+fn main() void { spawn foo() }
+EOF
+cat > "$tmp_dir/bad_switch_default.baf" <<'EOF'
+fn main() void { switch 1 { default: default: } }
+EOF
+cat > "$tmp_dir/bad_fn_cmp.baf" <<'EOF'
+fn f() void {}
+fn main() void { a := f; b := f; _ = (a == b) }
+EOF
+cat > "$tmp_dir/bad_legacy_fn_lit.baf" <<'EOF'
+fn main() void {
+    f := fn(x i64) i64 { return x + 1 }
+    _ = f
+}
+EOF
+cat > "$tmp_dir/bad_omit_void_fn.baf" <<'EOF'
+fn main() {}
+EOF
+cat > "$tmp_dir/bad_omit_void_iface.baf" <<'EOF'
+type I interface { m() }
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_omit_void_fnty.baf" <<'EOF'
+fn f(cb fn()) void {}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_void_box.baf" <<'EOF'
+type Box<T> struct { v T }
+fn main() void { var b Box<void>; _ = b }
+EOF
+for bad_new in bad_comparable bad_tuple_var bad_defer bad_spawn bad_switch_default bad_fn_cmp bad_legacy_fn_lit bad_omit_void_fn bad_omit_void_iface bad_omit_void_fnty bad_void_box; do
+    if "$BAF_BIN" check "$tmp_dir/${bad_new}.baf" >/dev/null 2>&1; then
+        echo "FAIL ${bad_new}.baf was unexpectedly accepted"
+        exit 1
+    fi
+done
+echo "PASS negative checks for new features"
+
+# Verify negative checks for interfaces, char literals, slice conversions, and copy
+cat > "$tmp_dir/bad_iface_missing.baf" <<'EOF'
+type S interface { foo() i64 }
+type A struct{}
+fn main() void { var x S = A{}; _ = x }
+EOF
+cat > "$tmp_dir/bad_iface_ptr_recv.baf" <<'EOF'
+type S interface { foo() i64 }
+type A struct{}
+fn (a *A) foo() i64 { return 1 }
+fn main() void { var x S = A{}; _ = x }
+EOF
+cat > "$tmp_dir/bad_iface_priv.baf" <<'EOF'
+import "baf_e2e/priv"
+type HiddenIface interface { hidden_m() i64 }
+fn main() void {
+    b := priv.make_box()
+    var x HiddenIface = b
+    _ = x
+}
+EOF
+cat > "$tmp_dir/bad_conv_slice.baf" <<'EOF'
+fn main() void { _ = []i64("abc") }
+EOF
+cat > "$tmp_dir/bad_conv_str.baf" <<'EOF'
+fn main() void { _ = str([]i64{1}) }
+EOF
+cat > "$tmp_dir/bad_copy_str_i64.baf" <<'EOF'
+fn main() void { _ = copy([]i64{1}, "hi") }
+EOF
+cat > "$tmp_dir/bad_copy_mismatch.baf" <<'EOF'
+fn main() void { _ = copy([]i64{1}, []u8{1}) }
+EOF
+cat > "$tmp_dir/bad_char_empty.baf" <<'EOF'
+fn main() void { c := ''; _ = c }
+EOF
+cat > "$tmp_dir/bad_char_multi.baf" <<'EOF'
+fn main() void { c := 'ab'; _ = c }
+EOF
+for bad_ic in bad_iface_missing bad_iface_ptr_recv bad_iface_priv bad_conv_slice bad_conv_str bad_copy_str_i64 bad_copy_mismatch bad_char_empty bad_char_multi; do
+    if "$BAF_BIN" check "$tmp_dir/${bad_ic}.baf" >/dev/null 2>&1; then
+        echo "FAIL ${bad_ic}.baf was unexpectedly accepted"
+        exit 1
+    fi
+done
+echo "PASS negative checks for interfaces, conversions, copy, and char literals"
+
+# Verify negative checks for attributes and comptime introspection
+cat > "$tmp_dir/bad_attr_non_attr.baf" <<'EOF'
+type Plain struct { x i64 }
+type A struct {
+    @Plain{x: 1}
+    pub v i64
+}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_attr_typo.baf" <<'EOF'
+import "json"
+type A struct {
+    @json.Field{omitemtpy: true}
+    pub v i64
+}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_attr_type.baf" <<'EOF'
+import "json"
+type A struct {
+    @json.Field{omit_empty: "yes"}
+    pub v i64
+}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_attr_dup.baf" <<'EOF'
+import "json"
+type A struct {
+    @json.Field{name: "a"}
+    @json.Field{name: "b"}
+    pub v i64
+}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_attr_nonconst.baf" <<'EOF'
+import "json"
+fn rt() str { return "x" }
+type A struct {
+    @json.Field{name: rt()}
+    pub v i64
+}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_attr_iface.baf" <<'EOF'
+attr type Bad interface { f() i64 }
+fn main() void {}
+EOF
+for bad_at in bad_attr_non_attr bad_attr_typo bad_attr_type bad_attr_dup bad_attr_nonconst bad_attr_iface; do
+    if "$BAF_BIN" check "$tmp_dir/${bad_at}.baf" >/dev/null 2>&1; then
+        echo "FAIL ${bad_at}.baf was unexpectedly accepted"
+        exit 1
+    fi
+done
+echo "PASS negative checks for attributes and comptime"
+
+# Verify self-contained portable layout (bin/baf + share/baf/std/) with no env vars or PATH linker
+mkdir -p "$tmp_dir/portable/bin" "$tmp_dir/portable/share/baf"
+cp "$BAF_BIN" "$tmp_dir/portable/bin/baf"
+chmod +x "$tmp_dir/portable/bin/baf"
+cp -R "$STD_DIR" "$tmp_dir/portable/share/baf/std"
+
+cat > "$tmp_dir/portable.baf" <<'EOF'
+import "fmt"
+
+type Item struct {
+    name str
+    val  i64
+}
+
+fn main() void {
+    items := []Item{Item{name: "alpha", val: 10}, Item{name: "beta", val: 20}}
+    m := make(map[str]i64)
+    for _, it := range items {
+        m[it.name] = it.val
+    }
+    v, ok := m["beta"]
+    fmt.printf("portable=%s,%d,%t\n", items[0].name, v, ok)
+}
+EOF
+
+for pmode in "debug" "optimized"; do
+    pout_bin="$tmp_dir/portable_out_${pmode}"
+    env -i PATH="" "$tmp_dir/portable/bin/baf" build "$tmp_dir/portable.baf" "--$pmode" -o "$pout_bin"
+    pout_txt="$("$pout_bin")"
+    if [[ "$pout_txt" != "portable=alpha,20,true" ]]; then
+        echo "FAIL portable ($pmode): got '$pout_txt'"
+        exit 1
+    fi
+    if ldd "$pout_bin" >/dev/null 2>&1; then
+        echo "FAIL portable ($pmode): expected static zero-libc ELF"
+        exit 1
+    fi
+done
+echo "PASS portable zero-env empty-PATH build & run (debug + optimized)"
+
+# Verify ServeMux method helpers and nil handler return errors cleanly (without panicking)
+cat > "$tmp_dir/mux_err_invalid.baf" <<'EOF'
+import "net/http"
+fn main() error {
+    mux := http.new_serve_mux()
+    try mux.get("POST /x", (w, r) => {})
+    return nil
+}
+EOF
+cat > "$tmp_dir/mux_err_dup.baf" <<'EOF'
+import "net/http"
+fn main() error {
+    mux := http.new_serve_mux()
+    try mux.get("/dup", (w, r) => {})
+    try mux.get("/dup", (w, r) => {})
+    return nil
+}
+EOF
+cat > "$tmp_dir/http_nil_handler.baf" <<'EOF'
+import "net/http"
+fn main() error {
+    return http.listen_and_serve("127.0.0.1:0", nil)
+}
+EOF
+for err_case in mux_err_invalid mux_err_dup http_nil_handler; do
+    set +e
+    err_out="$("$BAF_BIN" run "$tmp_dir/${err_case}.baf" 2>&1)"
+    err_rc=$?
+    set -e
+    if [[ $err_rc -eq 0 ]] || [[ "$err_out" != *"http:"* ]] || [[ "$err_out" == *"panic:"* ]]; then
+        echo "FAIL ${err_case}.baf did not return expected error (rc=$err_rc): $err_out"
+        exit 1
+    fi
+done
+echo "PASS ServeMux method helper and nil handler error checks"
+
+# Verify builtin panic outputs for str, error, nil, and numeric values
+cat > "$tmp_dir/panic_str.baf" <<'EOF'
+fn main() void { panic("kaboom") }
+EOF
+cat > "$tmp_dir/panic_err.baf" <<'EOF'
+import "errors"
+fn main() void {
+    e := errors.new("bad input")
+    panic(e)
+}
+EOF
+cat > "$tmp_dir/panic_nil.baf" <<'EOF'
+fn main() void { panic(nil) }
+EOF
+cat > "$tmp_dir/panic_num.baf" <<'EOF'
+fn main() void { panic(42) }
+EOF
+verify_panic() {
+    local name="$1"
+    local expected="$2"
+    set +e
+    local out
+    out="$("$BAF_BIN" run "$tmp_dir/${name}.baf" 2>&1)"
+    local rc=$?
+    set -e
+    if [[ $rc -eq 0 ]] || [[ "$out" != *"$expected"* ]]; then
+        echo "FAIL ${name}.baf did not panic with '$expected' (rc=$rc): $out"
+        exit 1
+    fi
+}
+verify_panic panic_str "panic: kaboom"
+verify_panic panic_err "panic: bad input"
+verify_panic panic_nil "panic: nil"
+verify_panic panic_num "panic: 42"
+echo "PASS builtin panic stderr checks"
+
+# Verify try/catch/or negative checks
+cat > "$tmp_dir/bad_try_ret.baf" <<'EOF'
+fn f() error { return nil }
+fn main() void { try f() }
+EOF
+cat > "$tmp_dir/bad_catch_no_err.baf" <<'EOF'
+fn f() error { return nil }
+fn main() void { f() catch { _ = err } }
+EOF
+cat > "$tmp_dir/bad_catch_nondiv.baf" <<'EOF'
+fn f() (i64, error) { return 1, nil }
+fn main() void { _ = f() catch err { _ = err } }
+EOF
+cat > "$tmp_dir/bad_or_on_err.baf" <<'EOF'
+fn f() (i64, error) { return 1, nil }
+fn main() void { _ = f() or { return } }
+EOF
+cat > "$tmp_dir/bad_or_err_fallback.baf" <<'EOF'
+fn f() (i64, error) { return 1, nil }
+fn main() void { _ = f() or 0 }
+EOF
+cat > "$tmp_dir/bad_catch_on_bool.baf" <<'EOF'
+fn f() (i64, bool) { return 1, false }
+fn main() void { _ = f() catch e { return } }
+EOF
+cat > "$tmp_dir/bad_catch_on_ptr.baf" <<'EOF'
+type Box struct { v i64 }
+fn f() *Box { return nil }
+fn main() void { _ = f() catch { return } }
+EOF
+cat > "$tmp_dir/bad_catch_fallback.baf" <<'EOF'
+fn f() (i64, error) { return 1, nil }
+fn main() void { _ = f() catch 0 }
+EOF
+for bad_to in bad_try_ret bad_catch_no_err bad_catch_nondiv bad_or_on_err bad_or_err_fallback bad_catch_on_bool bad_catch_on_ptr bad_catch_fallback; do
+    if "$BAF_BIN" check "$tmp_dir/${bad_to}.baf" >/dev/null 2>&1; then
+        echo "FAIL ${bad_to}.baf was unexpectedly accepted"
+        exit 1
+    fi
+done
+echo "PASS try/catch/or negative checks"
+
+# Check unsaved source overrides with sibling files and a relative import.
+editor_dir="$tmp_dir/editor"
+mkdir -p "$editor_dir/dep"
+cat > "$editor_dir/main.baf" <<'EOF'
+import "baf_e2e/editor/dep"
+fn main() void { _ = sibling() + dep.value() }
+EOF
+cat > "$editor_dir/sibling.baf" <<'EOF'
+fn sibling() i64 { return 1 }
+EOF
+cat > "$editor_dir/dep/value.baf" <<'EOF'
+pub fn value() i64 { return 2 }
+EOF
+if overlay_out="$(printf '{"%s":"%s"}' "$editor_dir/dep/value.baf" 'pub fn value() i64 { return true }\n' |
+    "$BAF_BIN" check "$editor_dir/main.baf" --overlay 2>&1)"; then
+    echo "FAIL check --overlay accepted an unsaved type error"
+    exit 1
+fi
+if [[ "$overlay_out" != "$editor_dir/dep/value.baf":1:*"error:"* ]]; then
+    echo "FAIL check --overlay reported the error at the wrong source: $overlay_out"
+    exit 1
+fi
+printf '{}' | "$BAF_BIN" check "$editor_dir/main.baf" --overlay
+printf '{}' | "$BAF_BIN" check "$E2E_DIR/arithmetic.baf" --overlay
+echo "PASS editor overlays and standalone files"
+
+# Hover uses the unsaved callback, resolves parameter references, and reports its
+# inferred signature even when a different expression has a type error.
+hover_source='fn apply(f fn(a, b u64) u64) u64 { return f(2, 4) }
+fn main() void {
+    _ = apply((a, b) => a + b)
+    _ = missing
+}'
+hover_out="$(printf '{"%s":"%s"}' "$editor_dir/main.baf" "${hover_source//$'\n'/\\n}" |
+    "$BAF_BIN" check "$editor_dir/main.baf" --overlay --hover-info)"
+for prefix in 'apply((' 'apply((a, ' 'apply((a, b) ' '=> ' '=> a + '; do
+    before="${hover_source%%"$prefix"*}"
+    start="$(("${#before}" + "${#prefix}"))"
+    case "$prefix" in
+        'apply((' | '=> ') token=a; signature='a u64' ;;
+        'apply((a, b) ') token='=>'; signature='fn(u64, u64) u64' ;;
+        *) token=b; signature='b u64' ;;
+    esac
+    hover_entry='{"end":'"$((start + ${#token}))"',"signatures":["'"$signature"'"],"start":'"$start"'}'
+    if [[ "$hover_out" != *"$hover_entry"* ]]; then
+        echo "FAIL hover at byte $start. Expected $hover_entry in $hover_out"
+        exit 1
+    fi
+done
+echo "PASS compiler-backed lambda hover"
+
+# Verify standalone binary CLI args and environment capture via _start
+"$BAF_BIN" build "$E2E_DIR/os_cli.baf" -o "$tmp_dir/os_cli_bin"
+cli_out="$(BAF_CLI_ENV=ok "$tmp_dir/os_cli_bin" alpha beta)"
+if [[ "$cli_out" != "args=3,alpha,beta,env=true,ok" ]]; then
+    echo "FAIL os_cli_bin: expected 'args=3,alpha,beta,env=true,ok', got '$cli_out'"
+    exit 1
+fi
+echo "PASS standalone os_cli args/env capture"

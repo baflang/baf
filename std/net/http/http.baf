@@ -1,0 +1,352 @@
+import (
+    "errors"
+    "net"
+    "io"
+    "task"
+    "sync"
+    "time"
+)
+
+pub type Handler interface {
+    serve_http(w ResponseWriter, r *ServerRequest) void
+}
+
+type FunctionHandler struct {
+    handle fn(ResponseWriter, *ServerRequest) void
+}
+
+pub fn (h *FunctionHandler) serve_http(w ResponseWriter, r *ServerRequest) void {
+    h.handle(w, r)
+}
+
+pub fn handler_func(handle fn(ResponseWriter, *ServerRequest) void) Handler {
+    if handle == nil {
+        return nil
+    }
+    h := new(FunctionHandler)
+    h.handle = handle
+    return h
+}
+
+pub type Server struct {
+    pub addr str
+    pub handler Handler
+    pub read_header_timeout time.Duration
+    pub read_timeout time.Duration
+    pub write_timeout time.Duration
+    pub idle_timeout time.Duration
+    pub max_request_body_bytes i64
+
+    mu sync.Mutex
+    listener net.Listener
+    closing bool
+    conns map[*ServerConn]bool
+}
+
+type ServerConn struct {
+    conn net.Conn
+    active bool
+}
+
+pub fn (s *Server) listen_and_serve() error {
+    if s.handler == nil {
+        return errors.new("http: nil handler")
+    }
+    address := s.addr
+    if address == "" {
+        address = ":80"
+    }
+    listener := try net.listen("tcp", address)
+    return s.serve(listener)
+}
+
+pub fn (s *Server) serve(listener net.Listener) error {
+    if listener == nil {
+        return errors.new("http: nil listener")
+    }
+    if s.handler == nil {
+        _ = listener.close()
+        return errors.new("http: nil handler")
+    }
+    s.mu.lock()
+    if s.closing || s.listener != nil {
+        s.mu.unlock()
+        return errors.new("http: server already started or shut down")
+    }
+    s.listener = listener
+    s.conns = make(map[*ServerConn]bool)
+    s.mu.unlock()
+    defer s.stop_serving()
+    return serve_listener(listener, s.handler, s)
+}
+
+fn (s *Server) stop_serving() void {
+    s.mu.lock()
+    s.listener = nil
+    s.conns = nil
+    s.mu.unlock()
+}
+
+pub fn (s *Server) shutdown() error {
+    s.mu.lock()
+    if !s.closing {
+        s.closing = true
+        if s.listener != nil {
+            _ = s.listener.close()
+        }
+        for entry, _ := range s.conns {
+            if !entry.active {
+                _ = entry.conn.close()
+            }
+        }
+    }
+    running := s.listener != nil
+    s.mu.unlock()
+    for running {
+        try task.sleep(time.milliseconds(1))
+        s.mu.lock()
+        running = s.listener != nil
+        s.mu.unlock()
+    }
+    return nil
+}
+
+fn (s *Server) is_closing() bool {
+    s.mu.lock()
+    defer s.mu.unlock()
+    return s.closing
+}
+
+fn (s *Server) track(conn net.Conn) *ServerConn {
+    s.mu.lock()
+    defer s.mu.unlock()
+    if s.closing {
+        return nil
+    }
+    entry := new(ServerConn)
+    entry.conn = conn
+    s.conns[entry] = true
+    return entry
+}
+
+fn (s *Server) untrack(entry *ServerConn) void {
+    s.mu.lock()
+    delete(s.conns, entry)
+    s.mu.unlock()
+}
+
+fn (s *Server) set_active(entry *ServerConn, active bool) bool {
+    s.mu.lock()
+    defer s.mu.unlock()
+    if s.closing {
+        return false
+    }
+    entry.active = active
+    return true
+}
+
+pub fn listen_and_serve(addr str, handler Handler) error {
+    if handler == nil {
+        return errors.new("http: nil handler")
+    }
+    if addr == "" {
+        addr = ":80"
+    }
+    return serve(try net.listen("tcp", addr), handler)
+}
+
+pub fn serve(listener net.Listener, handler Handler) error {
+    return serve_listener(listener, handler, false)
+}
+
+fn serve_listener<T>(listener net.Listener, handler Handler, server T) error {
+    if listener == nil {
+        return errors.new("http: nil listener")
+    }
+    defer listener.close()
+    if handler == nil {
+        return errors.new("http: nil handler")
+    }
+    return task.supervise((scope task.Scope) error => {
+        for {
+            conn, err := listener.accept()
+            if err != nil {
+                comptime if is_same<T, *Server>() {
+                    if server.is_closing() {
+                        return nil
+                    }
+                }
+                return err
+            }
+            comptime if is_same<T, bool>() {
+                scope.spawn(() error => {
+                    serve_conn(conn, handler, false, nil)
+                    return nil
+                })
+            } else {
+                entry := server.track(conn)
+                if entry == nil {
+                    _ = conn.close()
+                    return nil
+                }
+                scope.spawn(() error => {
+                    defer server.untrack(entry)
+                    serve_conn(conn, handler, server, entry)
+                    return nil
+                })
+            }
+        }
+        return nil
+    })
+}
+
+fn (cr *ConnReader) await_input() error {
+    if cr.r < cr.w {
+        return nil
+    }
+    if cr.err != nil {
+        return cr.err
+    }
+    cr.r = 0
+    cr.w, cr.err = cr.conn.read(cr.buf)
+    if cr.w > 0 {
+        return nil
+    }
+    if cr.err != nil {
+        return cr.err
+    }
+    return io.eof()
+}
+
+fn serve_conn<T>(conn net.Conn, handler Handler, server T, entry *ServerConn) void {
+    defer conn.close()
+    reader := new_conn_reader(conn)
+    remote_addr := conn.remote_addr().string()
+    var buffers ResponseBuffers
+    body_limit := i64(max_body_bytes)
+    comptime if is_same<T, *Server>() {
+        if server.max_request_body_bytes > 0 {
+            body_limit = server.max_request_body_bytes
+        }
+    }
+    first := true
+    for {
+        var req *ServerRequest
+        var wants_close bool
+        var status i64
+        comptime if is_same<T, *Server>() {
+            if !server.set_active(entry, false) {
+                return
+            }
+            if !first && server.idle_timeout.ns > 0 {
+                err := task.with_timeout(server.idle_timeout, (scope task.Scope) error => {
+                    return reader.await_input()
+                })
+                if err != nil {
+                    return
+                }
+            }
+        }
+        first = false
+        comptime if is_same<T, *Server>() {
+            if server.read_header_timeout.ns > 0 {
+                err := task.with_timeout(server.read_header_timeout, (scope task.Scope) error => {
+                    req, wants_close, status = read_request_conn(&reader, body_limit)
+                    return nil
+                })
+                if err != nil {
+                    return
+                }
+            } else {
+                req, wants_close, status = read_request_conn(&reader, body_limit)
+            }
+        } else {
+            req, wants_close, status = read_request_conn(&reader, body_limit)
+        }
+
+        var w *Response
+        var body *IncomingBody
+        var write_deadline time.Time
+        if status != 0 {
+            w = buffers.new_response("HTTP/1.1", false, true)
+            error(w, status_text(status), status)
+        } else if req == nil {
+            return
+        } else {
+            comptime if is_same<T, *Server>() {
+                if !server.set_active(entry, true) {
+                    return
+                }
+            }
+            req.remote_addr = remote_addr
+            w = buffers.new_response(req.proto, req.method == method_head, wants_close)
+            reader.response = w
+            req.connection = &reader
+            comptime if is_same<T, *Server>() {
+                if server.write_timeout.ns > 0 {
+                    write_deadline = time.now().add(server.write_timeout)
+                    w.stream = new(ResponseStream)
+                    w.stream.write = (data []u8) error => {
+                        return task.with_deadline(write_deadline, (scope task.Scope) error => {
+                            _, err := conn.write(data)
+                            return err
+                        })
+                    }
+                }
+            }
+            if req.content_length != 0 {
+                body = new(IncomingBody)
+                body.reader = &reader
+                body.chunked = req.content_length < 0
+                body.continue_pending = req.header.has_token("expect", "100-continue")
+                body.limit = body_limit
+                if !body.chunked {
+                    body.remaining = req.content_length
+                }
+                req.body = body
+                comptime if is_same<T, *Server>() {
+                    if server.read_timeout.ns > 0 {
+                        timed := new(TimedBody)
+                        timed.body = body
+                        timed.deadline = time.now().add(server.read_timeout)
+                        req.body = timed
+                    }
+                }
+            }
+            handler.serve_http(w, req)
+            reader.response = nil
+            req.connection = nil
+            if body != nil {
+                if !body.done && !body.chunked && body.err == nil &&
+                   !body.continue_pending && body.remaining <= reader.w - reader.r {
+                    reader.r += body.remaining
+                    body.done = true
+                }
+                if !body.done {
+                    w.close_after_reply = true
+                }
+                body.done = true
+                body.reader = nil
+            }
+        }
+        var err error
+        comptime if is_same<T, *Server>() {
+            if server.is_closing() {
+                w.close_after_reply = true
+            }
+            if write_deadline.is_zero() {
+                err = w.finish_response(conn)
+            } else {
+                err = task.with_deadline(write_deadline, (scope task.Scope) error => {
+                    return w.finish_response(conn)
+                })
+            }
+        } else {
+            err = w.finish_response(conn)
+        }
+        if err != nil || w.close_after_reply {
+            return
+        }
+        buffers.reuse(w)
+    }
+}

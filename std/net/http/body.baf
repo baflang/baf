@@ -1,0 +1,187 @@
+import (
+    "errors"
+    "io"
+    "strconv"
+    "strings"
+    "sys"
+    "task"
+    "time"
+)
+
+type IncomingBody struct {
+    reader *ConnReader
+    remaining i64
+    limit i64
+    chunked bool
+    after_chunk bool
+    done bool
+    err error
+    continue_pending bool
+}
+
+pub fn (b *IncomingBody) read(dst []u8) (i64, error) {
+    if len(dst) == 0 {
+        return 0, nil
+    }
+    if b.err != nil {
+        return 0, b.err
+    }
+    if b.done {
+        return 0, io.eof()
+    }
+    n, err := b.read_body(dst)
+    if err != nil && !io.is_eof(err) {
+        b.err = err
+    }
+    return n, err
+}
+
+type TimedBody struct {
+    body *IncomingBody
+    deadline time.Time
+}
+
+pub fn (b *TimedBody) read(dst []u8) (i64, error) {
+    var n i64
+    err := task.with_deadline(b.deadline, (s task.Scope) error => {
+        var read_err error
+        n, read_err = b.body.read(dst)
+        return read_err
+    })
+    return n, err
+}
+
+fn (b *IncomingBody) read_body(dst []u8) (i64, error) {
+    if b.continue_pending {
+        b.continue_pending = false
+        response := b.reader.response
+        if response != nil && response.stream != nil && response.stream.started {
+            return 0, errors.new("http: final response sent before 100 Continue")
+        }
+        _ = try io.write_string(b.reader.conn, "HTTP/1.1 100 Continue\r\n\r\n")
+    }
+    if b.chunked && b.remaining == 0 {
+        try b.next_chunk()
+        if b.done {
+            return 0, io.eof()
+        }
+    }
+    if len(dst) > b.remaining {
+        dst = dst[:b.remaining]
+    }
+    n, err := b.reader.read(dst)
+    b.remaining -= n
+    if err != nil {
+        if io.is_eof(err) {
+            return n, io.unexpected_eof()
+        }
+        return n, err
+    }
+    if !b.chunked && b.remaining == 0 {
+        b.done = true
+    }
+    return n, nil
+}
+
+fn (b *IncomingBody) next_chunk() error {
+    if b.after_chunk {
+        crlf := make([]u8, 2)
+        try b.reader.read_exact(crlf)
+        if crlf[0] != '\r' || crlf[1] != '\n' {
+            return errors.new("http: invalid chunk terminator")
+        }
+    }
+    line := try b.reader.read_crlf_line(max_header_bytes)
+    size_text, _, _ := strings.cut(line, ";")
+    if len(size_text) == 0 || !hex_digits(size_text) || !valid_field_value(line) {
+        return errors.new("http: invalid chunk size")
+    }
+    length := try strconv.parse_u64(size_text, 16)
+    if length > u64(b.limit) {
+        return errors.new("http: request body exceeds limit")
+    }
+    if length == 0 {
+        try b.read_trailers()
+        b.done = true
+        return nil
+    }
+    b.remaining = i64(length)
+    b.limit -= b.remaining
+    b.after_chunk = true
+    return nil
+}
+
+fn (b *IncomingBody) read_trailers() error {
+    remaining := i64(max_header_bytes)
+    for remaining >= 2 {
+        line := try b.reader.read_crlf_line(remaining)
+        remaining -= len(line) + 2
+        if line == "" {
+            return nil
+        }
+        name, value, ok := strings.cut(line, ":")
+        if !ok || !valid_token(name) || !valid_field_value(value) ||
+           strings.equal_fold(name, "Content-Length") || strings.equal_fold(name, "Transfer-Encoding") {
+            return errors.new("http: invalid chunk trailer")
+        }
+    }
+    return errors.new("http: chunk trailers too large")
+}
+
+fn hex_digits(s str) bool {
+    for i := 0; i < len(s); i++ {
+        c := s[i]
+        if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') && !(c >= 'A' && c <= 'F') {
+            return false
+        }
+    }
+    return true
+}
+
+pub fn (cr *ConnReader) read(dst []u8) (i64, error) {
+    if cr.r < cr.w {
+        n := copy(dst, cr.buf[cr.r:cr.w])
+        cr.r += n
+        return n, nil
+    }
+    if cr.err != nil {
+        return 0, cr.err
+    }
+    return cr.conn.read(dst)
+}
+
+fn (cr *ConnReader) read_crlf_line(limit i64) (str, error) {
+    var line []u8
+    for {
+        view := cr.buf[cr.r:cr.w]
+        newline := baf_rt_index_byte(sys.slice_data_addr(view), len(view), '\n')
+        count := len(view)
+        if newline >= 0 {
+            count = newline + 1
+        }
+        if len(line) + count > limit {
+            return "", errors.new("http: line too long")
+        }
+        if count > 0 {
+            for i := 0; i < count; i++ {
+                line = append(line, view[i])
+            }
+            cr.r += count
+        }
+        if newline >= 0 {
+            if len(line) < 2 || line[len(line)-2] != '\r' {
+                return "", errors.new("http: invalid line ending")
+            }
+            return str(line[:len(line)-2]), nil
+        }
+        if cr.err != nil {
+            return "", io.unexpected_eof()
+        }
+        cr.r = 0
+        cr.w, cr.err = cr.conn.read(cr.buf)
+        if cr.w == 0 && cr.err == nil {
+            return "", io.unexpected_eof()
+        }
+    }
+    return "", io.unexpected_eof()
+}

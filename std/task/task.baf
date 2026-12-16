@@ -1,0 +1,196 @@
+import "time"
+
+extern fn baf_sync_mutex_lock(m *TaskMutex) void
+extern fn baf_sync_mutex_unlock(m *TaskMutex) void
+extern fn baf_sync_wg_add(wg *TaskWaitGroup, delta i64) void
+extern fn baf_sync_wg_wait(wg *TaskWaitGroup) void
+extern fn baf_sync_atomic_load_i32(ptr *i32) i32
+extern fn baf_sync_atomic_store_i32(ptr *i32, val i32) void
+
+extern fn baf_task_cancel_enter(deadline_ns i64, has_deadline bool, shielded bool, prev_out *u64) u64
+extern fn baf_task_cancel_exit(cancel_handle u64, prev_handle u64) void
+extern fn baf_task_cancel(cancel_handle u64, reason i32) void
+extern fn baf_task_cancel_reason(cancel_handle u64) i32
+extern fn baf_task_current_cancel_reason() i32
+extern fn baf_task_sleep_cancellable(ns i64) i32
+
+intrinsic fn start_task(cancel u64, state *ScopeState, f fn() error, runner fn(*ScopeState, fn() error) void) void
+
+const cancel_none i32 = 0
+const cancel_canceled i32 = 1
+const cancel_deadline i32 = 2
+
+// Layout must match BafMutex in runtime/include/baf_runtime.h.
+type TaskMutex struct {
+    state i32
+    sema  u32
+}
+
+// Layout must match BafWaitGroup in runtime/include/baf_runtime.h.
+type TaskWaitGroup struct {
+    state u64
+    sem   i32
+    pad   i32
+}
+
+type CanceledError struct {}
+
+pub fn (e *CanceledError) error() str {
+    return "task: canceled"
+}
+
+type DeadlineExceededError struct {}
+
+pub fn (e *DeadlineExceededError) error() str {
+    return "task: deadline exceeded"
+}
+
+var canceled_singleton CanceledError
+var deadline_exceeded_singleton DeadlineExceededError
+
+pub fn err_canceled() error {
+    return &canceled_singleton
+}
+
+pub fn err_deadline_exceeded() error {
+    return &deadline_exceeded_singleton
+}
+
+pub fn is_canceled(err error) bool {
+    return err == err_canceled()
+}
+
+pub fn is_deadline_exceeded(err error) bool {
+    return err == err_deadline_exceeded()
+}
+
+fn error_from_reason(reason i32) error {
+    if reason == cancel_deadline {
+        return err_deadline_exceeded()
+    }
+    if reason == cancel_canceled {
+        return err_canceled()
+    }
+    return nil
+}
+
+type ScopeState struct {
+    mu        TaskMutex
+    wg        TaskWaitGroup
+    cancel    u64
+    first_err error
+    fail_fast bool
+    closed    i32
+}
+
+fn (s *ScopeState) record_error(err error) void {
+    if err == nil || !s.fail_fast {
+        return
+    }
+    baf_sync_mutex_lock(&s.mu)
+    if s.first_err == nil || (is_canceled(s.first_err) && !is_canceled(err)) {
+        s.first_err = err
+    }
+    baf_sync_mutex_unlock(&s.mu)
+    baf_task_cancel(s.cancel, cancel_canceled)
+}
+
+fn run_child(state *ScopeState, f fn() error) void {
+    err := f()
+    if err != nil {
+        state.record_error(err)
+    }
+    baf_sync_wg_add(&state.wg, -1)
+}
+
+pub type Scope struct {
+    state *ScopeState
+}
+
+pub fn (s Scope) spawn(f fn() error) void {
+    if s.state == nil {
+        panic("task: nil scope")
+    }
+    if f == nil {
+        panic("task: nil task function")
+    }
+    state := s.state
+    if baf_sync_atomic_load_i32(&state.closed) != 0 {
+        panic("task: spawn on closed scope")
+    }
+    baf_sync_wg_add(&state.wg, 1)
+    start_task(state.cancel, state, f, run_child)
+}
+
+pub fn (s Scope) cancel() void {
+    if s.state != nil {
+        baf_task_cancel(s.state.cancel, cancel_canceled)
+    }
+}
+
+fn run_scope(deadline_ns i64, has_deadline bool, shielded bool, fail_fast bool, body fn(Scope) error) error {
+    var prev u64
+    cancel := baf_task_cancel_enter(deadline_ns, has_deadline, shielded, &prev)
+    state := new(ScopeState)
+    state.cancel = cancel
+    state.fail_fast = fail_fast
+
+    body_err := body(Scope{state: state})
+    if body_err != nil {
+        if fail_fast {
+            state.record_error(body_err)
+        } else {
+            baf_task_cancel(cancel, cancel_canceled)
+        }
+    }
+
+    baf_sync_wg_wait(&state.wg)
+
+    baf_sync_atomic_store_i32(&state.closed, 1)
+    result := state.first_err
+
+    if result == nil && body_err != nil {
+        result = body_err
+    }
+    if result == nil {
+        result = error_from_reason(baf_task_cancel_reason(cancel))
+    }
+
+    baf_task_cancel_exit(cancel, prev)
+    return result
+}
+
+pub fn scope(body fn(Scope) error) error {
+    return run_scope(0, false, false, true, body)
+}
+
+pub fn with_timeout(d time.Duration, body fn(Scope) error) error {
+    return run_scope(time.monotonic_now() + d.ns, true, false, true, body)
+}
+
+pub fn with_deadline(deadline time.Time, body fn(Scope) error) error {
+    return with_timeout(time.until(deadline), body)
+}
+
+pub fn supervise(body fn(Scope) error) error {
+    return run_scope(0, false, false, false, body)
+}
+
+pub fn shield(d time.Duration, body fn(Scope) error) error {
+    if d.ns > 0 {
+        return run_scope(time.monotonic_now() + d.ns, true, true, true, body)
+    }
+    return run_scope(0, false, true, true, body)
+}
+
+pub fn canceled() bool {
+    return baf_task_current_cancel_reason() != cancel_none
+}
+
+pub fn check_canceled() error {
+    return error_from_reason(baf_task_current_cancel_reason())
+}
+
+pub fn sleep(d time.Duration) error {
+    return error_from_reason(baf_task_sleep_cancellable(d.ns))
+}

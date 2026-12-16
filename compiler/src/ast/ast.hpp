@@ -1,0 +1,491 @@
+#pragma once
+
+#include "diag/diagnostic.hpp"
+#include "lexer/token.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+namespace baf_lang {
+
+struct TypeExpr;
+struct Expr;
+struct Stmt;
+struct BlockStmt;
+
+// --- Type Expressions ---
+
+struct TypeParam {
+    SourceSpan span{};
+    std::string name;
+    std::unique_ptr<TypeExpr> constraint; // optional, e.g. comparable / any / interface
+};
+
+struct NamedTypeExpr {
+    std::string pkg_alias; // empty if local/builtin
+    std::string name;
+    std::vector<std::unique_ptr<TypeExpr>> type_args;
+};
+
+struct PointerTypeExpr {
+    std::unique_ptr<TypeExpr> elem;
+};
+
+struct SliceTypeExpr {
+    std::unique_ptr<TypeExpr> elem;
+};
+
+struct MapTypeExpr {
+    std::unique_ptr<TypeExpr> key;
+    std::unique_ptr<TypeExpr> val;
+};
+
+struct FuncTypeExpr {
+    std::vector<std::unique_ptr<TypeExpr>> params;
+    std::unique_ptr<TypeExpr> return_type; // nullable => void; may be TupleTypeExpr
+};
+
+struct TupleTypeExpr {
+    std::vector<std::unique_ptr<TypeExpr>> elems;
+};
+
+using TypeExprVariant = std::variant<
+    NamedTypeExpr,
+    PointerTypeExpr,
+    SliceTypeExpr,
+    MapTypeExpr,
+    FuncTypeExpr,
+    TupleTypeExpr
+>;
+
+struct TypeExpr {
+    SourceSpan span{};
+    TypeExprVariant node;
+};
+
+// --- Expressions ---
+
+struct IntLitExpr {
+    uint64_t value = 0;
+    bool is_char = false;
+};
+
+struct FloatLitExpr {
+    double value = 0.0;
+};
+
+struct BoolLitExpr {
+    bool value = false;
+};
+
+struct StringLitExpr {
+    std::string value;
+};
+
+struct NilExpr {};
+
+struct IdentExpr {
+    std::string name;
+};
+
+struct UnaryExpr {
+    TokenKind op{};
+    std::unique_ptr<Expr> operand;
+};
+
+struct BinaryExpr {
+    TokenKind op{};
+    std::unique_ptr<Expr> lhs;
+    std::unique_ptr<Expr> rhs;
+};
+
+struct CallExpr {
+    std::unique_ptr<Expr> callee;
+    std::vector<std::unique_ptr<Expr>> args;
+};
+
+struct FieldExpr {
+    std::unique_ptr<Expr> base;
+    std::string field;
+};
+
+struct StructLitField {
+    SourceSpan span{};
+    std::optional<std::string> name;
+    std::unique_ptr<Expr> value;
+};
+
+struct StructLitExpr {
+    std::string pkg_alias;
+    std::string type_name;
+    std::vector<std::unique_ptr<TypeExpr>> type_args;
+    std::vector<StructLitField> fields;
+};
+
+struct SliceLitExpr {
+    std::unique_ptr<TypeExpr> elem_type;
+    std::vector<std::unique_ptr<Expr>> elems;
+};
+
+struct SliceConvExpr {
+    std::unique_ptr<TypeExpr> elem_type;
+    std::unique_ptr<Expr> arg;
+};
+
+struct MapLitEntry {
+    SourceSpan span{};
+    std::unique_ptr<Expr> key;
+    std::unique_ptr<Expr> val;
+};
+
+struct MapLitExpr {
+    std::unique_ptr<TypeExpr> key_type;
+    std::unique_ptr<TypeExpr> val_type;
+    std::vector<MapLitEntry> entries;
+};
+
+struct NewExpr {
+    std::unique_ptr<TypeExpr> type;
+};
+
+struct MakeExpr {
+    std::unique_ptr<TypeExpr> type;
+    std::vector<std::unique_ptr<Expr>> args;
+};
+
+struct IndexExpr {
+    std::unique_ptr<Expr> base;
+    std::unique_ptr<Expr> index;
+};
+
+struct SliceExpr {
+    std::unique_ptr<Expr> base;
+    std::unique_ptr<Expr> low;  // nullable
+    std::unique_ptr<Expr> high; // nullable
+};
+
+struct Param {
+    SourceSpan span{};
+    std::string name;
+    std::unique_ptr<TypeExpr> type;
+    bool is_variadic = false;
+};
+
+struct FuncLitExpr {
+    std::vector<Param> params;
+    std::unique_ptr<TypeExpr> return_type; // nullable => inferred or void
+    std::unique_ptr<BlockStmt> body;       // non-null for `{ ... }` block body
+    std::unique_ptr<Expr> body_expr;       // non-null for single-expression body
+    SourceSpan arrow_span;
+};
+
+struct GenericInstExpr {
+    std::unique_ptr<Expr> target; // IdentExpr or FieldExpr
+    std::vector<std::unique_ptr<TypeExpr>> type_args;
+};
+
+struct TryExpr {
+    std::unique_ptr<Expr> operand;
+};
+
+struct CatchExpr {
+    std::unique_ptr<Expr> lhs;
+    std::unique_ptr<BlockStmt> handler;
+    std::string err_binding;
+};
+
+struct OrExpr {
+    std::unique_ptr<Expr> lhs;
+    std::unique_ptr<Expr> fallback_expr;
+    std::unique_ptr<BlockStmt> fallback_block;
+};
+
+using ExprVariant = std::variant<
+    IntLitExpr,
+    FloatLitExpr,
+    BoolLitExpr,
+    StringLitExpr,
+    NilExpr,
+    IdentExpr,
+    UnaryExpr,
+    BinaryExpr,
+    CallExpr,
+    FieldExpr,
+    StructLitExpr,
+    SliceLitExpr,
+    SliceConvExpr,
+    MapLitExpr,
+    NewExpr,
+    MakeExpr,
+    IndexExpr,
+    SliceExpr,
+    FuncLitExpr,
+    GenericInstExpr,
+    TryExpr,
+    CatchExpr,
+    OrExpr
+>;
+
+struct Expr {
+    SourceSpan span{};
+    ExprVariant node;
+};
+
+// --- Statements ---
+
+struct BlockStmt {
+    SourceSpan span{};
+    std::vector<std::unique_ptr<Stmt>> stmts;
+};
+
+struct VarStmt {
+    std::string name;
+    std::unique_ptr<TypeExpr> type; // nullable if init is present
+    std::unique_ptr<Expr> init;     // nullable if type is present
+};
+
+struct ConstStmt {
+    std::string name;
+    std::unique_ptr<TypeExpr> type; // nullable
+    std::unique_ptr<Expr> init;
+};
+
+struct ShortVarStmt {
+    std::string name;
+    std::unique_ptr<Expr> init;
+};
+
+struct CommaOkStmt {
+    std::string val_name;
+    std::string ok_name;
+    bool is_short_decl = false;
+    std::unique_ptr<Expr> map_expr;
+    std::unique_ptr<Expr> key_expr;
+};
+
+struct AssignStmt {
+    TokenKind op{}; // Assign, PlusAssign, MinusAssign, StarAssign, SlashAssign, PercentAssign
+    std::unique_ptr<Expr> target;
+    std::unique_ptr<Expr> value;
+};
+
+struct IncDecStmt {
+    TokenKind op{}; // PlusPlus or MinusMinus
+    std::unique_ptr<Expr> target;
+};
+
+struct IfStmt {
+    std::unique_ptr<Stmt> init;      // nullable
+    std::unique_ptr<Expr> cond;
+    std::unique_ptr<BlockStmt> then_block;
+    std::unique_ptr<Stmt> else_stmt; // nullable (BlockStmt or IfStmt)
+};
+
+struct ForStmt {
+    std::unique_ptr<Stmt> init;      // nullable
+    std::unique_ptr<Expr> cond;      // nullable
+    std::unique_ptr<Stmt> post;      // nullable
+    std::unique_ptr<BlockStmt> body;
+};
+
+struct ForRangeStmt {
+    std::string key_name;
+    std::optional<std::string> val_name;
+    std::unique_ptr<Expr> iterable;
+    std::unique_ptr<BlockStmt> body;
+};
+
+struct ReturnStmt {
+    std::vector<std::unique_ptr<Expr>> values;
+};
+
+struct MultiAssignStmt {
+    bool is_short_decl = false;
+    std::vector<std::unique_ptr<Expr>> targets;
+    std::vector<std::unique_ptr<Expr>> values;
+};
+
+struct DeferStmt {
+    std::unique_ptr<Expr> call;
+};
+
+struct ComptimeSwitchIf;
+struct ComptimeSwitchFor;
+
+struct SwitchCase {
+    SourceSpan span{};
+    bool is_default = false;
+    std::vector<std::unique_ptr<Expr>> exprs;
+    std::vector<std::unique_ptr<Stmt>> body;
+};
+
+using SwitchClauseVariant = std::variant<
+    SwitchCase,
+    std::unique_ptr<ComptimeSwitchIf>,
+    std::unique_ptr<ComptimeSwitchFor>
+>;
+
+struct ComptimeSwitchIf {
+    SourceSpan span{};
+    std::unique_ptr<Expr> cond;
+    std::vector<SwitchClauseVariant> then_clauses;
+    std::vector<SwitchClauseVariant> else_clauses;
+};
+
+struct ComptimeSwitchFor {
+    SourceSpan span{};
+    std::string field_var;
+    std::unique_ptr<TypeExpr> target_type;
+    std::vector<SwitchClauseVariant> body_clauses;
+};
+
+struct SwitchStmt {
+    std::unique_ptr<Stmt> init;  // nullable
+    std::unique_ptr<Expr> tag;   // nullable (tagless switch)
+    std::vector<SwitchClauseVariant> clauses;
+};
+
+struct BreakStmt {};
+struct ContinueStmt {};
+
+struct ComptimeIfStmt {
+    std::unique_ptr<Expr> cond;
+    std::unique_ptr<BlockStmt> then_block;
+    std::unique_ptr<Stmt> else_stmt; // nullable (BlockStmt or ComptimeIfStmt)
+};
+
+struct ComptimeForStmt {
+    std::string field_var;
+    std::unique_ptr<TypeExpr> target_type;
+    std::unique_ptr<BlockStmt> body;
+};
+
+struct ExprStmt {
+    std::unique_ptr<Expr> expr;
+};
+
+using StmtVariant = std::variant<
+    std::unique_ptr<BlockStmt>,
+    VarStmt,
+    ConstStmt,
+    ShortVarStmt,
+    CommaOkStmt,
+    MultiAssignStmt,
+    AssignStmt,
+    IncDecStmt,
+    IfStmt,
+    ForStmt,
+    ForRangeStmt,
+    SwitchStmt,
+    DeferStmt,
+    ReturnStmt,
+    BreakStmt,
+    ContinueStmt,
+    ComptimeIfStmt,
+    ComptimeForStmt,
+    ExprStmt
+>;
+
+struct Stmt {
+    SourceSpan span{};
+    StmtVariant node;
+};
+
+// --- Declarations ---
+
+struct ImportSpec {
+    SourceSpan span{};
+    std::optional<std::string> alias;
+    std::string path;
+};
+
+struct Receiver {
+    SourceSpan span{};
+    std::string name;
+    std::unique_ptr<TypeExpr> type;
+};
+
+struct FuncDecl {
+    SourceSpan span{};
+    bool is_public = false;
+    bool is_extern = false;
+    bool is_intrinsic = false;
+    std::optional<Receiver> receiver;
+    std::string name;
+    std::vector<TypeParam> type_params;
+    std::vector<Param> params;
+    std::unique_ptr<TypeExpr> return_type; // nullable => void
+    std::unique_ptr<BlockStmt> body;       // nullable when extern or intrinsic
+};
+
+struct AttrSpec {
+    SourceSpan span{};
+    std::unique_ptr<Expr> literal; // StructLitExpr
+};
+
+struct StructField {
+    SourceSpan span{};
+    bool is_public = false;
+    std::string name;
+    std::unique_ptr<TypeExpr> type;
+    std::vector<AttrSpec> attrs;
+};
+
+struct StructDecl {
+    SourceSpan span{};
+    bool is_public = false;
+    bool is_attr = false;
+    std::string name;
+    std::vector<TypeParam> type_params;
+    std::vector<StructField> fields;
+    std::vector<AttrSpec> attrs;
+};
+
+struct InterfaceMethod {
+    SourceSpan span{};
+    std::string name;
+    std::vector<Param> params;
+    std::unique_ptr<TypeExpr> return_type; // nullable => void
+};
+
+struct InterfaceDecl {
+    SourceSpan span{};
+    bool is_public = false;
+    std::string name;
+    std::vector<TypeParam> type_params;
+    std::vector<InterfaceMethod> methods;
+};
+
+struct VarDecl {
+    SourceSpan span{};
+    bool is_public = false;
+    std::string name;
+    std::unique_ptr<TypeExpr> type;
+    std::unique_ptr<Expr> init;
+};
+
+struct ConstDecl {
+    SourceSpan span{};
+    bool is_public = false;
+    std::string name;
+    std::unique_ptr<TypeExpr> type;
+    std::unique_ptr<Expr> init;
+};
+
+using DeclVariant = std::variant<FuncDecl, StructDecl, InterfaceDecl, VarDecl, ConstDecl>;
+
+struct Decl {
+    SourceSpan span{};
+    DeclVariant node;
+};
+
+struct File {
+    std::vector<ImportSpec> imports;
+    std::vector<Decl> decls;
+};
+
+} // namespace baf_lang

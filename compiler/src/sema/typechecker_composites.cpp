@@ -1,0 +1,249 @@
+#include "sema/typechecker.hpp"
+
+#include <format>
+#include <unordered_set>
+
+namespace baf_lang {
+
+const Type* TypeChecker::check_struct_lit(const StructLitExpr& lit, SourceSpan span, SemaResult& res) {
+    const Type* st_ty = nullptr;
+    std::vector<const Type*> resolved_targs;
+    if (!lit.type_args.empty()) {
+        resolved_targs.reserve(lit.type_args.size());
+        for (const auto& ta : lit.type_args) {
+            const Type* ty = resolve_type_expr(ta.get(), res);
+            if (!ty) return nullptr;
+            resolved_targs.push_back(ty);
+        }
+    }
+
+    if (!lit.pkg_alias.empty()) {
+        auto dep_id = lookup_import(lit.pkg_alias);
+        if (!dep_id) {
+            diag_.report_error(span, std::format("undefined package '{}'", lit.pkg_alias));
+            return nullptr;
+        }
+        const PackageSema& dep = res.packages[*dep_id];
+        if (auto git = dep.generic_structs.find(lit.type_name); git != dep.generic_structs.end()) {
+            if (!git->second->is_public) {
+                diag_.report_error(span, std::format("cannot access private struct '{}.{}'",
+                                                     lit.pkg_alias, lit.type_name));
+                return nullptr;
+            }
+            if (lit.type_args.empty()) {
+                diag_.report_error(span, std::format("generic struct '{}.{}' requires type arguments",
+                                                     lit.pkg_alias, lit.type_name));
+                return nullptr;
+            }
+            st_ty = instantiate_generic_struct(*dep_id, lit.type_name, resolved_targs, span, res);
+            if (!st_ty) return nullptr;
+        } else {
+            auto it = dep.named_structs.find(lit.type_name);
+            if (it == dep.named_structs.end()) {
+                diag_.report_error(span, std::format("package '{}' has no struct '{}'",
+                                                     lit.pkg_alias, lit.type_name));
+                return nullptr;
+            }
+            if (!it->second->struct_info->is_public) {
+                diag_.report_error(span, std::format("cannot access private struct '{}.{}'",
+                                                     lit.pkg_alias, lit.type_name));
+                return nullptr;
+            }
+            if (!lit.type_args.empty()) {
+                diag_.report_error(span, std::format("struct '{}.{}' is not generic",
+                                                     lit.pkg_alias, lit.type_name));
+                return nullptr;
+            }
+            st_ty = it->second;
+        }
+    } else {
+        const PackageSema& cur = res.packages[current_pkg_id_];
+        if (cur.generic_structs.contains(lit.type_name)) {
+            if (lit.type_args.empty()) {
+                diag_.report_error(span, std::format("generic struct '{}' requires type arguments", lit.type_name));
+                return nullptr;
+            }
+            st_ty = instantiate_generic_struct(current_pkg_id_, lit.type_name, resolved_targs, span, res);
+            if (!st_ty) return nullptr;
+        } else {
+            auto it = cur.named_structs.find(lit.type_name);
+            if (it == cur.named_structs.end()) {
+                diag_.report_error(span, std::format("unknown struct type '{}' in struct literal", lit.type_name));
+                return nullptr;
+            }
+            if (!lit.type_args.empty()) {
+                diag_.report_error(span, std::format("struct '{}' is not generic", lit.type_name));
+                return nullptr;
+            }
+            st_ty = it->second;
+        }
+    }
+
+    const StructInfo* sinfo = st_ty->struct_info;
+    const bool is_foreign = (sinfo->owner_pkg_id != current_pkg_id_);
+
+    if (lit.fields.empty()) {
+        return st_ty;
+    }
+
+    bool is_named = lit.fields[0].name.has_value();
+    if (!is_named) {
+        if (is_foreign) {
+            for (const auto& sf : sinfo->fields) {
+                if (!sf.is_public) {
+                    diag_.report_error(span,
+                                       std::format("cannot use positional struct literal on '{}.{}' with private field '{}'",
+                                                   lit.pkg_alias, sinfo->name, sf.name));
+                    break;
+                }
+            }
+        }
+        if (lit.fields.size() != sinfo->fields.size()) {
+            diag_.report_error(span,
+                               std::format("struct literal '{}' has {} fields, expected {}",
+                                           sinfo->name, lit.fields.size(), sinfo->fields.size()));
+            return st_ty;
+        }
+        for (size_t i = 0; i < lit.fields.size(); ++i) {
+            const Type* expected = sinfo->fields[i].type;
+            const Type* actual = check_expr(lit.fields[i].value.get(), res, expected);
+            if (actual && expected && !is_assignable(expected, lit.fields[i].value.get(), res)) {
+                diag_.report_error(lit.fields[i].span,
+                                   std::format("cannot use '{}' as field '{}' of type '{}'",
+                                               actual->name, sinfo->fields[i].name, expected->name));
+            }
+        }
+    } else {
+        std::unordered_set<std::string> seen;
+        for (const auto& f : lit.fields) {
+            const std::string& fname = *f.name;
+            if (!seen.insert(fname).second) {
+                diag_.report_error(f.span, std::format("duplicate field '{}' in struct literal", fname));
+                continue;
+            }
+            auto fit = sinfo->field_map.find(fname);
+            if (fit == sinfo->field_map.end()) {
+                diag_.report_error(f.span, std::format("unknown field '{}' in struct '{}'", fname, sinfo->name));
+                continue;
+            }
+            const auto& sf = sinfo->fields[fit->second];
+            if (is_foreign && !sf.is_public) {
+                diag_.report_error(f.span,
+                                   std::format("cannot initialize private field '{}' of struct '{}'",
+                                               fname, sinfo->name));
+            }
+            const Type* expected = sf.type;
+            const Type* actual = check_expr(f.value.get(), res, expected);
+            if (actual && expected && !is_assignable(expected, f.value.get(), res)) {
+                diag_.report_error(f.span,
+                                   std::format("cannot use '{}' as field '{}' of type '{}'",
+                                               actual->name, fname, expected->name));
+            }
+        }
+    }
+
+    return st_ty;
+}
+
+const Type* TypeChecker::check_slice_lit(const SliceLitExpr& lit, SourceSpan span, SemaResult& res) {
+    const Type* elem_ty = resolve_type_expr(lit.elem_type.get(), res);
+    if (!elem_ty) return nullptr;
+    if (elem_ty->is_void()) {
+        diag_.report_error(span, "slice element type cannot be 'void'");
+        return nullptr;
+    }
+    for (const auto& el : lit.elems) {
+        const Type* ety = check_expr(el.get(), res, elem_ty);
+        if (ety && !is_assignable(elem_ty, el.get(), res)) {
+            diag_.report_error(el->span,
+                               std::format("cannot use '{}' as element of type '{}'", ety->name, elem_ty->name));
+        }
+    }
+    return res.types.slice_of(elem_ty);
+}
+
+const Type* TypeChecker::check_slice_conv(const SliceConvExpr& conv, SourceSpan span, SemaResult& res) {
+    const Type* elem_ty = resolve_type_expr(conv.elem_type.get(), res);
+    if (!elem_ty) return nullptr;
+    if (elem_ty->is_void()) {
+        diag_.report_error(span, "slice element type cannot be 'void'");
+        return nullptr;
+    }
+    const Type* target_ty = res.types.slice_of(elem_ty);
+    const Type* arg_ty = check_expr(conv.arg.get(), res, target_ty);
+    if (!arg_ty) return nullptr;
+    bool ok = (arg_ty == target_ty) ||
+              (elem_ty == res.types.u8_t() && arg_ty->is_string());
+    if (!ok) {
+        diag_.report_error(span, std::format("cannot convert '{}' to '{}'", arg_ty->name, target_ty->name));
+        return nullptr;
+    }
+    return target_ty;
+}
+
+const Type* TypeChecker::check_map_lit(const MapLitExpr& lit, SourceSpan span, SemaResult& res) {
+    const Type* key_ty = resolve_type_expr(lit.key_type.get(), res);
+    const Type* val_ty = resolve_type_expr(lit.val_type.get(), res);
+    if (!key_ty || !val_ty) return nullptr;
+    if (!key_ty->is_comparable()) {
+        diag_.report_error(span, std::format("invalid map key type '{}'", key_ty->name));
+        return nullptr;
+    }
+    if (val_ty->is_void()) {
+        diag_.report_error(span, "map value type cannot be 'void'");
+        return nullptr;
+    }
+    for (const auto& e : lit.entries) {
+        const Type* kty = check_expr(e.key.get(), res, key_ty);
+        const Type* vty = check_expr(e.val.get(), res, val_ty);
+        if (kty && !is_assignable(key_ty, e.key.get(), res)) {
+            diag_.report_error(e.key->span,
+                               std::format("cannot use '{}' as map key of type '{}'", kty->name, key_ty->name));
+        }
+        if (vty && !is_assignable(val_ty, e.val.get(), res)) {
+            diag_.report_error(e.val->span,
+                               std::format("cannot use '{}' as map value of type '{}'", vty->name, val_ty->name));
+        }
+    }
+    return res.types.map_of(key_ty, val_ty);
+}
+
+const Type* TypeChecker::check_make(const MakeExpr& mk, SourceSpan span, SemaResult& res) {
+    const Type* target_ty = resolve_type_expr(mk.type.get(), res);
+    if (!target_ty) return nullptr;
+
+    if (target_ty->is_slice()) {
+        if (mk.args.empty() || mk.args.size() > 2) {
+            diag_.report_error(span, "make([]T, ...) expects 1 or 2 length/capacity arguments");
+            return target_ty;
+        }
+        for (const auto& a : mk.args) {
+            const Type* aty = check_expr(a.get(), res, res.types.i64_t());
+            if (aty && !aty->is_integer()) {
+                diag_.report_error(a->span,
+                                   std::format("slice length/capacity must be integer, got '{}'", aty->name));
+            }
+        }
+        return target_ty;
+    }
+
+    if (target_ty->is_map()) {
+        if (mk.args.size() > 1) {
+            diag_.report_error(span, "make(map[K]V, ...) expects at most 1 capacity hint");
+            return target_ty;
+        }
+        if (!mk.args.empty()) {
+            const Type* aty = check_expr(mk.args[0].get(), res, res.types.i64_t());
+            if (aty && !aty->is_integer()) {
+                diag_.report_error(mk.args[0]->span,
+                                   std::format("map capacity hint must be integer, got '{}'", aty->name));
+            }
+        }
+        return target_ty;
+    }
+
+    diag_.report_error(span, std::format("cannot make type '{}' (expected slice or map)", target_ty->name));
+    return nullptr;
+}
+
+} // namespace baf_lang

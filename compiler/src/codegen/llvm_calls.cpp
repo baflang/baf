@@ -1,0 +1,535 @@
+#include "codegen/llvm_codegen_internal.hpp"
+
+#include <llvm/IR/InlineAsm.h>
+
+namespace baf_lang::codegen_detail {
+
+CodegenImpl::CallReceiver CodegenImpl::call_receiver(const CallExpr& call, const ResolvedCall& rc) const {
+    if (rc.kind == ResolvedCall::Kind::ClosureCall) {
+        return {call.callee.get(), sema_.expr_types.at(call.callee.get())};
+    }
+    if (rc.kind != ResolvedCall::Kind::InterfaceCall && rc.kind != ResolvedCall::Kind::Method) {
+        return {};
+    }
+    const Expr* callee = call.callee.get();
+    if (const auto* generic = std::get_if<GenericInstExpr>(&callee->node)) {
+        callee = generic->target.get();
+    }
+    const Expr* base = std::get<FieldExpr>(callee->node).base.get();
+    const Type* type = rc.kind == ResolvedCall::Kind::Method
+                           ? sema_.func_sigs.at(rc.func).receiver_type
+                           : sema_.expr_types.at(base);
+    return {base, type};
+}
+
+llvm::Value* CodegenImpl::emit_call_receiver(CallReceiver receiver, const ResolvedCall& rc, FuncCtx& fctx) {
+    if (rc.receiver_auto_addr) {
+        return emit_lvalue(receiver.expr, fctx);
+    }
+    llvm::Value* value = emit_expr(receiver.expr, fctx);
+    if (rc.receiver_auto_deref) {
+        return builder_.CreateLoad(to_llvm_type(receiver.type), value);
+    }
+    return value;
+}
+
+const std::vector<const Type*>& CodegenImpl::call_params(const ResolvedCall& rc, CallReceiver receiver) const {
+    if (rc.kind == ResolvedCall::Kind::ClosureCall) {
+        return receiver.type->func_params;
+    }
+    if (rc.kind == ResolvedCall::Kind::InterfaceCall) {
+        return rc.iface_type->interface_info->methods[rc.iface_method_index].params;
+    }
+    return sema_.func_sigs.at(rc.func).params;
+}
+
+llvm::Value* CodegenImpl::emit_error_message(llvm::Value* itab, llvm::Value* data) {
+    llvm::Value* fn_slot = builder_.CreateConstInBoundsGEP1_64(ptr_ty_, itab, 1, "error.fn_slot");
+    llvm::Value* fn_ptr = builder_.CreateLoad(ptr_ty_, fn_slot, "error.fn");
+    auto* fty = llvm::FunctionType::get(baf_string_ty_, {ptr_ty_}, false);
+    return builder_.CreateCall(fty, fn_ptr, {data}, "error.message");
+}
+
+llvm::Value* CodegenImpl::pack_fmt_arg(const Type* aty, llvm::Value* aval) {
+    llvm::Value* entry = llvm::Constant::getNullValue(baf_fmt_arg_ty_);
+    if (aty->is_signed()) {
+        llvm::Value* v64 = (aty->bit_width() < 64) ? builder_.CreateSExt(aval, i64_ty_) : aval;
+        entry = builder_.CreateInsertValue(entry, llvm::ConstantInt::get(i64_ty_, 0), 0);
+        entry = builder_.CreateInsertValue(entry, v64, 1);
+    } else if (aty->is_unsigned()) {
+        llvm::Value* v64 = (aty->bit_width() < 64) ? builder_.CreateZExt(aval, i64_ty_) : aval;
+        entry = builder_.CreateInsertValue(entry, llvm::ConstantInt::get(i64_ty_, 1), 0);
+        entry = builder_.CreateInsertValue(entry, v64, 1);
+    } else if (aty->is_float()) {
+        llvm::Value* vf64 = (aty->bit_width() < 64) ? builder_.CreateFPExt(aval, f64_ty_) : aval;
+        entry = builder_.CreateInsertValue(entry, llvm::ConstantInt::get(i64_ty_, 2), 0);
+        entry = builder_.CreateInsertValue(entry, vf64, 2);
+    } else if (aty->is_bool()) {
+        llvm::Value* v64 = builder_.CreateZExt(aval, i64_ty_);
+        entry = builder_.CreateInsertValue(entry, llvm::ConstantInt::get(i64_ty_, 3), 0);
+        entry = builder_.CreateInsertValue(entry, v64, 1);
+    } else if (aty->is_string()) {
+        llvm::Value* sdata = builder_.CreateExtractValue(aval, 0);
+        llvm::Value* slen = builder_.CreateExtractValue(aval, 1);
+        entry = builder_.CreateInsertValue(entry, llvm::ConstantInt::get(i64_ty_, 4), 0);
+        entry = builder_.CreateInsertValue(entry, slen, 1);
+        entry = builder_.CreateInsertValue(entry, sdata, 3);
+    }
+    return entry;
+}
+
+llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr, FuncCtx& fctx,
+                                   const CallInputs* captured) {
+    const ResolvedCall& rc = sema_.calls.at(&call);
+    auto argument = [&](size_t index) {
+        return captured ? captured->args[index] : emit_expr(call.args[index].get(), fctx);
+    };
+
+    if (rc.kind == ResolvedCall::Kind::BuiltinLen) {
+        const Type* aty = sema_.expr_types.at(call.args[0].get());
+        llvm::Value* v = emit_expr(call.args[0].get(), fctx);
+        if (aty->is_map()) {
+            return builder_.CreateCall(map_len_, {v}, "map.len");
+        }
+        return builder_.CreateExtractValue(v, 1, "len");
+    }
+
+    if (rc.kind == ResolvedCall::Kind::BuiltinCap) {
+        llvm::Value* v = emit_expr(call.args[0].get(), fctx);
+        return builder_.CreateExtractValue(v, 2, "slice.cap");
+    }
+
+    if (rc.kind == ResolvedCall::Kind::BuiltinUnbox) {
+        const Type* target = rc.conversion_target;
+        const Type* result_type = sema_.expr_types.at(call_expr);
+        llvm::Value* boxed = argument(0);
+        llvm::Value* tag = builder_.CreateExtractValue(boxed, 0, "any.type");
+        llvm::Value* data = builder_.CreateExtractValue(boxed, 1, "any.data");
+        llvm::Value* matches = builder_.CreateICmpEQ(tag, get_or_create_type_desc(target), "any.matches");
+        llvm::Type* value_type = to_llvm_type(target);
+        llvm::Value* zero = llvm::Constant::getNullValue(value_type);
+        llvm::Value* value;
+        if (target->is_pointer()) {
+            value = builder_.CreateSelect(matches, data, zero);
+        } else {
+            auto* from = builder_.GetInsertBlock();
+            auto* load = llvm::BasicBlock::Create(*ctx_, "unbox.load", fctx.fn);
+            auto* done = llvm::BasicBlock::Create(*ctx_, "unbox.done", fctx.fn);
+            builder_.CreateCondBr(matches, load, done);
+            builder_.SetInsertPoint(load);
+            llvm::Value* payload = builder_.CreateLoad(value_type, data);
+            builder_.CreateBr(done);
+            builder_.SetInsertPoint(done);
+            auto* phi = builder_.CreatePHI(value_type, 2);
+            phi->addIncoming(zero, from);
+            phi->addIncoming(payload, load);
+            value = phi;
+        }
+        llvm::Value* result = llvm::UndefValue::get(to_llvm_type(result_type));
+        result = builder_.CreateInsertValue(result, value, 0);
+        result = builder_.CreateInsertValue(result, matches, 1);
+        record_temp_root(fctx, call_expr, result_type, result);
+        return result;
+    }
+
+    if (rc.kind == ResolvedCall::Kind::BuiltinAppend) {
+        const Type* slice_ty = sema_.expr_types.at(call.args[0].get());
+        const Type* elem_ty = slice_ty->elem;
+        llvm::Type* elem_llvm = to_llvm_type(elem_ty);
+        llvm::Constant* elem_desc = get_or_create_type_desc(elem_ty);
+        llvm::AllocaInst* s_tmp = create_entry_alloca(fctx, baf_slice_ty_, "app.s");
+        llvm::AllocaInst* elem_tmp = create_entry_alloca(fctx, elem_llvm, "app.e");
+
+        llvm::Value* s_val = emit_expr(call.args[0].get(), fctx);
+        record_temp_root(fctx, call_expr, slice_ty, s_val);
+
+        for (size_t i = 1; i < call.args.size(); ++i) {
+            llvm::Value* ev = emit_expr(call.args[i].get(), fctx);
+            llvm::Value* data = builder_.CreateExtractValue(s_val, 0, "app.data");
+            llvm::Value* len = builder_.CreateExtractValue(s_val, 1, "app.len");
+            llvm::Value* cap = builder_.CreateExtractValue(s_val, 2, "app.cap");
+            llvm::Value* has_cap = builder_.CreateICmpSLT(len, cap, "app.has_cap");
+
+            auto* fast_bb = llvm::BasicBlock::Create(*ctx_, "app.fast", fctx.fn);
+            auto* grow_bb = llvm::BasicBlock::Create(*ctx_, "app.grow", fctx.fn);
+            auto* merge_bb = llvm::BasicBlock::Create(*ctx_, "app.merge", fctx.fn);
+            builder_.CreateCondBr(has_cap, fast_bb, grow_bb);
+
+            builder_.SetInsertPoint(fast_bb);
+            llvm::Value* dst = builder_.CreateInBoundsGEP(elem_llvm, data, len, "app.dst");
+            builder_.CreateStore(ev, dst);
+            llvm::Value* new_len = builder_.CreateAdd(len, llvm::ConstantInt::get(i64_ty_, 1), "app.new_len", false, true);
+            llvm::Value* fast_slice = builder_.CreateInsertValue(s_val, new_len, 1, "app.fast_slice");
+            llvm::BasicBlock* fast_end = builder_.GetInsertBlock();
+            builder_.CreateBr(merge_bb);
+
+            builder_.SetInsertPoint(grow_bb);
+            builder_.CreateStore(s_val, s_tmp);
+            builder_.CreateStore(ev, elem_tmp);
+            builder_.CreateCall(slice_append_into_, {s_tmp, elem_desc, elem_tmp, s_tmp});
+            llvm::Value* grow_slice = builder_.CreateLoad(baf_slice_ty_, s_tmp, "app.grow_slice");
+            llvm::BasicBlock* grow_end = builder_.GetInsertBlock();
+            builder_.CreateBr(merge_bb);
+
+            builder_.SetInsertPoint(merge_bb);
+            llvm::PHINode* phi = builder_.CreatePHI(baf_slice_ty_, 2, "app.res");
+            phi->addIncoming(fast_slice, fast_end);
+            phi->addIncoming(grow_slice, grow_end);
+            s_val = phi;
+            record_temp_root(fctx, call_expr, slice_ty, s_val);
+        }
+        return s_val;
+    }
+
+    if (rc.kind == ResolvedCall::Kind::BuiltinDelete) {
+        const Type* map_ty = sema_.expr_types.at(call.args[0].get());
+        llvm::Value* m = argument(0);
+        llvm::Value* kv = argument(1);
+        llvm::AllocaInst* k_tmp = create_entry_alloca(fctx, to_llvm_type(map_ty->key), "del.k");
+        builder_.CreateStore(kv, k_tmp);
+        builder_.CreateCall(map_delete_, {m, k_tmp});
+        return llvm::UndefValue::get(void_ty_);
+    }
+
+    if (rc.kind == ResolvedCall::Kind::BuiltinCopy) {
+        const Type* dst_ty = sema_.expr_types.at(call.args[0].get());
+        llvm::Value* dst_val = emit_expr(call.args[0].get(), fctx);
+        llvm::Value* src_val = emit_expr(call.args[1].get(), fctx);
+        llvm::Value* dst_data = builder_.CreateExtractValue(dst_val, 0, "copy.dst_data");
+        llvm::Value* dst_len = builder_.CreateExtractValue(dst_val, 1, "copy.dst_len");
+        llvm::Value* src_data = builder_.CreateExtractValue(src_val, 0, "copy.src_data");
+        llvm::Value* src_len = builder_.CreateExtractValue(src_val, 1, "copy.src_len");
+        uint64_t elem_sz = mod_->getDataLayout().getTypeAllocSize(to_llvm_type(dst_ty->elem));
+
+        llvm::Value* null_ptr = llvm::ConstantPointerNull::get(ptr_ty_);
+        llvm::Value* zero_i64 = llvm::ConstantInt::get(i64_ty_, 0);
+        llvm::Value* dst_ok = builder_.CreateAnd(
+            builder_.CreateICmpNE(dst_data, null_ptr, "copy.dst_nn"),
+            builder_.CreateICmpSGT(dst_len, zero_i64, "copy.dst_pos"));
+        llvm::Value* src_ok = builder_.CreateAnd(
+            builder_.CreateICmpNE(src_data, null_ptr, "copy.src_nn"),
+            builder_.CreateICmpSGT(src_len, zero_i64, "copy.src_pos"));
+        llvm::Value* can_copy = builder_.CreateAnd(dst_ok, src_ok, "copy.can");
+
+        llvm::BasicBlock* entry_bb = builder_.GetInsertBlock();
+        auto* do_bb = llvm::BasicBlock::Create(*ctx_, "copy.do", fctx.fn);
+        auto* done_bb = llvm::BasicBlock::Create(*ctx_, "copy.done", fctx.fn);
+        builder_.CreateCondBr(can_copy, do_bb, done_bb);
+
+        builder_.SetInsertPoint(do_bb);
+        llvm::Value* use_dst = builder_.CreateICmpSLT(dst_len, src_len, "copy.cmp");
+        llvm::Value* n = builder_.CreateSelect(use_dst, dst_len, src_len, "copy.n");
+        if (elem_sz > 0) {
+            llvm::Value* bytes = (elem_sz == 1)
+                                     ? n
+                                     : builder_.CreateMul(n, llvm::ConstantInt::get(i64_ty_, elem_sz), "copy.bytes");
+            builder_.CreateMemMove(dst_data, llvm::MaybeAlign(1), src_data, llvm::MaybeAlign(1), bytes);
+        }
+        builder_.CreateBr(done_bb);
+
+        builder_.SetInsertPoint(done_bb);
+        llvm::PHINode* phi = builder_.CreatePHI(i64_ty_, 2, "copy.res");
+        phi->addIncoming(zero_i64, entry_bb);
+        phi->addIncoming(n, do_bb);
+        return phi;
+    }
+
+    if (rc.kind == ResolvedCall::Kind::BuiltinFmtPrintf || rc.kind == ResolvedCall::Kind::BuiltinFmtSprintf) {
+        const bool returns_string = rc.kind == ResolvedCall::Kind::BuiltinFmtSprintf;
+        auto format_argument = [&](size_t index) {
+            const Expr* expr = call.args[index].get();
+            llvm::Value* value = argument(index);
+            if (returns_string && !captured) {
+                record_temp_root(fctx, expr, sema_.expr_types.at(expr), value);
+            }
+            return value;
+        };
+        llvm::Value* fmt_val = format_argument(0);
+        llvm::Value* fmt_data = builder_.CreateExtractValue(fmt_val, 0, "fmt.data");
+        llvm::Value* fmt_len = builder_.CreateExtractValue(fmt_val, 1, "fmt.len");
+
+        const size_t n_args = call.args.size() - 1;
+        llvm::Value* args = llvm::ConstantPointerNull::get(ptr_ty_);
+        if (n_args != 0) {
+            llvm::ArrayType* arr_ty = llvm::ArrayType::get(baf_fmt_arg_ty_, n_args);
+            args = create_entry_alloca(fctx, arr_ty, "fmt.args");
+            for (size_t i = 0; i < n_args; ++i) {
+                const Type* ty = sema_.expr_types.at(call.args[i + 1].get());
+                llvm::Value* entry = pack_fmt_arg(ty, format_argument(i + 1));
+                llvm::Value* slot = builder_.CreateConstInBoundsGEP2_64(arr_ty, args, 0, i);
+                builder_.CreateStore(entry, slot);
+            }
+        }
+
+        llvm::Value* count = llvm::ConstantInt::get(i64_ty_, n_args);
+        if (returns_string) {
+            llvm::Value* result = builder_.CreateCall(rt_sprintf_, {fmt_data, fmt_len, args, count}, "sprintf.res");
+            record_temp_root(fctx, call_expr, sema_.types.string_t(), result);
+            return result;
+        }
+        builder_.CreateCall(rt_printf_, {fmt_data, fmt_len, args, count});
+        return llvm::UndefValue::get(void_ty_);
+    }
+
+    if (rc.kind == ResolvedCall::Kind::BuiltinPanic) {
+        const Expr* arg_e = call.args[0].get();
+        const Type* orig_ty = sema_.expr_types.at(arg_e);
+        const bool is_err_iface = sema_.iface_coercions.contains(arg_e) || orig_ty->is_interface();
+        llvm::Value* v = argument(0);
+
+        if (orig_ty->is_string() && !is_err_iface) {
+            llvm::Value* data = builder_.CreateExtractValue(v, 0, "panic.sdata");
+            llvm::Value* slen = builder_.CreateExtractValue(v, 1, "panic.slen");
+            builder_.CreateCall(rt_panic_str_, {data, slen});
+            builder_.CreateUnreachable();
+        } else if (orig_ty->is_nil() && !is_err_iface) {
+            llvm::Constant* nil_s = create_global_string("nil", "__baf_panic_nil");
+            builder_.CreateCall(rt_panic_str_, {nil_s, llvm::ConstantInt::get(i64_ty_, 3)});
+            builder_.CreateUnreachable();
+        } else if (is_err_iface) {
+            llvm::Value* itab = builder_.CreateExtractValue(v, 0, "panic.itab");
+            llvm::Value* data = builder_.CreateExtractValue(v, 1, "panic.data");
+            llvm::Value* is_nil = builder_.CreateICmpEQ(
+                itab, llvm::ConstantPointerNull::get(ptr_ty_), "panic.is_nil");
+            auto* nil_bb = llvm::BasicBlock::Create(*ctx_, "panic.nil", fctx.fn);
+            auto* err_bb = llvm::BasicBlock::Create(*ctx_, "panic.err", fctx.fn);
+            builder_.CreateCondBr(is_nil, nil_bb, err_bb);
+
+            builder_.SetInsertPoint(nil_bb);
+            llvm::Constant* nil_s = create_global_string("nil", "__baf_panic_nil");
+            builder_.CreateCall(rt_panic_str_, {nil_s, llvm::ConstantInt::get(i64_ty_, 3)});
+            builder_.CreateUnreachable();
+
+            builder_.SetInsertPoint(err_bb);
+            llvm::Value* msg = emit_error_message(itab, data);
+            llvm::Value* mdata = builder_.CreateExtractValue(msg, 0, "panic.mdata");
+            llvm::Value* mlen = builder_.CreateExtractValue(msg, 1, "panic.mlen");
+            builder_.CreateCall(rt_panic_str_, {mdata, mlen});
+            builder_.CreateUnreachable();
+        } else {
+            llvm::AllocaInst* arg_alloca = create_entry_alloca(fctx, baf_fmt_arg_ty_, "panic.arg");
+            builder_.CreateStore(pack_fmt_arg(orig_ty, v), arg_alloca);
+            builder_.CreateCall(rt_panic_arg_, {arg_alloca});
+            builder_.CreateUnreachable();
+        }
+        return llvm::UndefValue::get(void_ty_);
+    }
+
+    if (rc.kind == ResolvedCall::Kind::IntrinsicSyscall1 ||
+        rc.kind == ResolvedCall::Kind::IntrinsicSyscall3 ||
+        rc.kind == ResolvedCall::Kind::IntrinsicSyscall6) {
+        std::vector<llvm::Type*> ptys(call.args.size(), i64_ty_);
+        std::vector<llvm::Value*> pvals;
+        pvals.reserve(call.args.size());
+        for (size_t i = 0; i < call.args.size(); ++i) {
+            pvals.push_back(argument(i));
+        }
+        const char* constraints = nullptr;
+        if (rc.kind == ResolvedCall::Kind::IntrinsicSyscall1) {
+            constraints = "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}";
+        } else if (rc.kind == ResolvedCall::Kind::IntrinsicSyscall3) {
+            constraints = "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}";
+        } else {
+            constraints = "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}";
+        }
+        auto* fty = llvm::FunctionType::get(i64_ty_, ptys, false);
+        llvm::InlineAsm* ia = llvm::InlineAsm::get(fty, "syscall", constraints, true);
+        if (sema_.uses_spawn) {
+            builder_.CreateCall(task_block_begin_);
+        }
+        llvm::Value* result = builder_.CreateCall(ia, pvals, "syscall.ret");
+        if (sema_.uses_spawn) {
+            builder_.CreateCall(task_block_end_);
+        }
+        return result;
+    }
+
+    if (rc.kind == ResolvedCall::Kind::IntrinsicStrDataAddr ||
+        rc.kind == ResolvedCall::Kind::IntrinsicSliceDataAddr) {
+        llvm::Value* agg = argument(0);
+        llvm::Value* data_ptr = builder_.CreateExtractValue(agg, 0, "data.ptr");
+        return builder_.CreatePtrToInt(data_ptr, i64_ty_, "data.addr");
+    }
+
+    if (rc.kind == ResolvedCall::Kind::IntrinsicTaskStart) {
+        llvm::Value* cancel_val = argument(0);
+        llvm::Value* state_ptr = argument(1);
+        llvm::Value* clos = argument(2);
+        llvm::Value* fn_ptr = builder_.CreateExtractValue(clos, 0, "task.fn");
+        llvm::Value* env_ptr = builder_.CreateExtractValue(clos, 1, "task.env");
+
+        const FuncDecl* runner_decl = sema_.func_values.at(call.args[3].get());
+        llvm::Function* bridge_fn = nullptr;
+        if (auto it = task_runner_bridges_.find(runner_decl); it != task_runner_bridges_.end()) {
+            bridge_fn = it->second;
+        } else {
+            llvm::Function* runner_fn = get_llvm_func(runner_decl);
+            auto* bridge_fty = llvm::FunctionType::get(void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_}, false);
+            bridge_fn = llvm::Function::Create(
+                bridge_fty, llvm::Function::InternalLinkage,
+                std::format("__baf_task_runner_bridge_{}", task_runner_bridges_.size()), *mod_);
+            llvm::IRBuilderBase::InsertPointGuard guard(builder_);
+            builder_.SetInsertPoint(llvm::BasicBlock::Create(*ctx_, "entry", bridge_fn));
+            auto ait = bridge_fn->arg_begin();
+            llvm::Value* b_state = &*ait++;
+            llvm::Value* b_fn = &*ait++;
+            llvm::Value* b_env = &*ait++;
+            llvm::Value* b_clos = llvm::UndefValue::get(baf_closure_ty_);
+            b_clos = builder_.CreateInsertValue(b_clos, b_fn, 0);
+            b_clos = builder_.CreateInsertValue(b_clos, b_env, 1);
+            auto* tc = builder_.CreateCall(runner_fn, {b_state, b_clos});
+            tc->setTailCall(true);
+            builder_.CreateRetVoid();
+            task_runner_bridges_.emplace(runner_decl, bridge_fn);
+        }
+
+        builder_.CreateCall(task_spawn_child_, {bridge_fn, state_ptr, fn_ptr, env_ptr, cancel_val});
+        return llvm::UndefValue::get(void_ty_);
+    }
+
+    if (rc.kind == ResolvedCall::Kind::Conversion) {
+        const Type* src_ty = sema_.expr_types.at(call.args[0].get());
+        const Type* dst_ty = rc.conversion_target;
+        llvm::Value* val = emit_expr(call.args[0].get(), fctx);
+        if (dst_ty->is_any()) {
+            record_temp_root(fctx, call_expr, dst_ty, val);
+            return val;
+        }
+        llvm::Type* dst_llvm = to_llvm_type(dst_ty);
+        if (src_ty == dst_ty) {
+            return val;
+        }
+        if (dst_ty->is_string() && src_ty->is_slice()) {
+            llvm::AllocaInst* b_tmp = create_entry_alloca(fctx, baf_slice_ty_, "sconv.b");
+            llvm::AllocaInst* out_tmp = create_entry_alloca(fctx, baf_string_ty_, "sconv.out");
+            builder_.CreateStore(val, b_tmp);
+            llvm::Constant* u8_desc = get_or_create_type_desc(sema_.types.u8_t());
+            builder_.CreateCall(str_from_bytes_into_, {b_tmp, u8_desc, out_tmp});
+            llvm::Value* res = builder_.CreateLoad(baf_string_ty_, out_tmp, "sconv.res");
+            record_temp_root(fctx, call_expr, dst_ty, res);
+            return res;
+        }
+        if (src_ty->is_float() && dst_ty->is_float()) {
+            return (src_ty->bit_width() < dst_ty->bit_width())
+                       ? builder_.CreateFPExt(val, dst_llvm)
+                       : builder_.CreateFPTrunc(val, dst_llvm);
+        }
+        if (src_ty->is_integer() && dst_ty->is_float()) {
+            return src_ty->is_signed()
+                       ? builder_.CreateSIToFP(val, dst_llvm)
+                       : builder_.CreateUIToFP(val, dst_llvm);
+        }
+        if (src_ty->is_float() && dst_ty->is_integer()) {
+            return dst_ty->is_signed()
+                       ? builder_.CreateFPToSI(val, dst_llvm)
+                       : builder_.CreateFPToUI(val, dst_llvm);
+        }
+        if (src_ty->is_integer() && dst_ty->is_integer()) {
+            if (src_ty->bit_width() < dst_ty->bit_width()) {
+                return src_ty->is_signed()
+                           ? builder_.CreateSExt(val, dst_llvm)
+                           : builder_.CreateZExt(val, dst_llvm);
+            }
+            if (src_ty->bit_width() > dst_ty->bit_width()) {
+                return builder_.CreateTrunc(val, dst_llvm);
+            }
+            return val;
+        }
+        return val;
+    }
+
+    auto append_call_args = [&](const std::vector<const Type*>& param_tys, std::vector<llvm::Value*>& args) {
+        if (captured) {
+            args.insert(args.end(), captured->args.begin(), captured->args.end());
+        } else if (call.args.size() == 1 && param_tys.size() > 1 &&
+            sema_.expr_types.at(call.args[0].get())->is_tuple()) {
+            const Type* tup_ty = sema_.expr_types.at(call.args[0].get());
+            llvm::Value* tup = emit_expr(call.args[0].get(), fctx);
+            for (size_t i = 0; i < param_tys.size(); ++i) {
+                llvm::Value* ev = builder_.CreateExtractValue(tup, static_cast<unsigned>(i));
+                if (param_tys[i]->is_interface() && tup_ty->tuple_elems[i] != param_tys[i]) {
+                    ev = emit_box_interface(ev, tup_ty->tuple_elems[i], param_tys[i], fctx);
+                }
+                args.push_back(ev);
+            }
+        } else {
+            for (const auto& arg : call.args) {
+                args.push_back(emit_expr(arg.get(), fctx));
+            }
+        }
+    };
+
+    if (rc.kind == ResolvedCall::Kind::InterfaceCall) {
+        llvm::Value* iface_val = captured ? captured->receiver
+                                        : emit_call_receiver(call_receiver(call, rc), rc, fctx);
+        llvm::Value* itab = builder_.CreateExtractValue(iface_val, 0, "iface.itab");
+        llvm::Value* data = builder_.CreateExtractValue(iface_val, 1, "iface.data");
+
+        llvm::Value* is_nil = builder_.CreateICmpEQ(
+            itab, llvm::ConstantPointerNull::get(ptr_ty_), "iface.is_nil");
+        auto* panic_bb = llvm::BasicBlock::Create(*ctx_, "iface.panic", fctx.fn);
+        auto* ok_bb = llvm::BasicBlock::Create(*ctx_, "iface.ok", fctx.fn);
+        builder_.CreateCondBr(is_nil, panic_bb, ok_bb);
+        builder_.SetInsertPoint(panic_bb);
+        builder_.CreateCall(nil_iface_panic_, {});
+        builder_.CreateUnreachable();
+        builder_.SetInsertPoint(ok_bb);
+
+        llvm::Value* fn_slot = builder_.CreateConstInBoundsGEP1_64(
+            ptr_ty_, itab, 1 + rc.iface_method_index, "iface.fn_slot");
+        llvm::Value* fn_ptr = builder_.CreateLoad(ptr_ty_, fn_slot, "iface.fn");
+
+        const InterfaceMethodSig& msig = rc.iface_type->interface_info->methods[rc.iface_method_index];
+        std::vector<llvm::Type*> param_llvm{ptr_ty_};
+        for (const Type* pt : msig.params) {
+            param_llvm.push_back(to_llvm_type(pt));
+        }
+        auto* fty = llvm::FunctionType::get(to_llvm_type(msig.return_type), param_llvm, false);
+        std::vector<llvm::Value*> args{data};
+        append_call_args(msig.params, args);
+
+        llvm::Value* call_res = builder_.CreateCall(fty, fn_ptr, args);
+        const Type* ret_ty = sema_.expr_types.at(call_expr);
+        record_temp_root(fctx, call_expr, ret_ty, call_res);
+        return call_res;
+    }
+
+    if (rc.kind == ResolvedCall::Kind::ClosureCall) {
+        const Type* callee_ty = sema_.expr_types.at(call.callee.get());
+        llvm::Value* clos = captured ? captured->receiver
+                                    : emit_call_receiver(call_receiver(call, rc), rc, fctx);
+        llvm::Value* fn_ptr = builder_.CreateExtractValue(clos, 0, "clos.fn");
+        llvm::Value* env_ptr = builder_.CreateExtractValue(clos, 1, "clos.env");
+
+        std::vector<llvm::Type*> param_llvm{ptr_ty_};
+        for (const Type* pt : callee_ty->func_params) {
+            param_llvm.push_back(to_llvm_type(pt));
+        }
+        auto* fty = llvm::FunctionType::get(to_llvm_type(callee_ty->func_return), param_llvm, false);
+
+        std::vector<llvm::Value*> args{env_ptr};
+        append_call_args(callee_ty->func_params, args);
+
+        llvm::Value* call_res = builder_.CreateCall(fty, fn_ptr, args);
+        const Type* ret_ty = sema_.expr_types.at(call_expr);
+        record_temp_root(fctx, call_expr, ret_ty, call_res);
+        return call_res;
+    }
+
+    std::vector<llvm::Value*> args;
+    if (rc.kind == ResolvedCall::Kind::Method) {
+        args.push_back(captured ? captured->receiver
+                                : emit_call_receiver(call_receiver(call, rc), rc, fctx));
+    }
+
+    const FuncSig& sig = sema_.func_sigs.at(rc.func);
+    append_call_args(sig.params, args);
+
+    llvm::Function* callee_fn = get_llvm_func(rc.func);
+    llvm::Value* call_res = builder_.CreateCall(callee_fn, args);
+    const Type* ret_ty = sema_.expr_types.at(call_expr);
+    record_temp_root(fctx, call_expr, ret_ty, call_res);
+    return call_res;
+}
+
+} // namespace baf_lang::codegen_detail

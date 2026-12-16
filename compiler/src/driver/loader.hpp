@@ -1,0 +1,48 @@
+#pragma once
+
+#include "ast/ast.hpp"
+
+#include <expected>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace baf_lang {
+
+enum class EntryMode {
+    Main,
+    Test,
+    Benchmark,
+};
+
+struct LoadedFile {
+    std::string path;
+    File ast;
+    bool is_test_file = false;
+};
+
+struct LoadedPackage {
+    size_t id = 0;
+    std::string std_package_path;
+    std::string name;
+    std::string dir;
+    std::vector<LoadedFile> files;
+    // Per-file import alias -> imported package id
+    std::unordered_map<const File*, std::unordered_map<std::string, size_t>> file_imports;
+};
+
+struct Program {
+    std::vector<LoadedPackage> packages; // Topologically ordered (deps first, root last)
+    size_t root_pkg_id = 0;
+    EntryMode entry_mode = EntryMode::Main;
+};
+
+using SourceOverlays = std::unordered_map<std::string, std::string>;
+
+class ProgramLoader {
+public:
+    [[nodiscard]] static std::expected<Program, std::string> load_entry(
+        const std::string& entry_path, EntryMode entry_mode, const SourceOverlays* overlays = nullptr);
+};
+
+} // namespace baf_lang

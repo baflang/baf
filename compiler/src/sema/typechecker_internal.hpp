@@ -1,0 +1,57 @@
+#pragma once
+
+#include "sema/typechecker.hpp"
+
+namespace baf_lang::sema_detail {
+
+struct ContextGuard {
+    size_t& pkg_ref;
+    size_t saved_pkg;
+    const std::unordered_map<std::string, size_t>*& imp_ref;
+    const std::unordered_map<std::string, size_t>* saved_imp;
+    std::vector<std::unordered_map<std::string, const Type*>>& tp_ref;
+    size_t saved_tp_size;
+
+    ContextGuard(size_t& pkg_r, size_t new_pkg,
+                 const std::unordered_map<std::string, size_t>*& imp_r,
+                 const std::unordered_map<std::string, size_t>* new_imp,
+                 std::vector<std::unordered_map<std::string, const Type*>>& tp_r)
+        : pkg_ref(pkg_r), saved_pkg(pkg_r),
+          imp_ref(imp_r), saved_imp(imp_r),
+          tp_ref(tp_r), saved_tp_size(tp_r.size()) {
+        pkg_ref = new_pkg;
+        imp_ref = new_imp;
+    }
+
+    ~ContextGuard() {
+        pkg_ref = saved_pkg;
+        imp_ref = saved_imp;
+        tp_ref.resize(saved_tp_size);
+    }
+};
+
+std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, const FuncDecl& fn) noexcept;
+bool extract_generic_receiver(const Receiver& rec, std::string& out_struct_name,
+                              std::vector<std::string>& out_param_names, bool& out_is_ptr);
+void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSema& pkg_sema,
+                                      const FuncDecl& fn, FuncSig& sig);
+void validate_interface_method_param(DiagnosticEngine& diag, const Param& p, const Type* pty);
+
+inline bool is_untyped_int_lit(const Expr* e) noexcept {
+    return e != nullptr && std::holds_alternative<IntLitExpr>(e->node);
+}
+
+inline bool is_untyped_float_lit(const Expr* e) noexcept {
+    return e != nullptr && std::holds_alternative<FloatLitExpr>(e->node);
+}
+
+inline bool is_nil_lit(const Expr* e) noexcept {
+    return e != nullptr && std::holds_alternative<NilExpr>(e->node);
+}
+
+inline bool is_nilable_type(const Type* ty) noexcept {
+    return ty != nullptr &&
+           (ty->is_pointer() || ty->is_slice() || ty->is_map() || ty->is_interface() || ty->is_func() || ty->is_any());
+}
+
+} // namespace baf_lang::sema_detail

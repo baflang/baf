@@ -1,0 +1,558 @@
+import (
+    "bufio"
+    "io"
+    "net"
+    "strings"
+    "sync"
+    "task"
+    "testing"
+    "time"
+)
+
+fn http_exchange(t *testing.T, addr str, request str) (str, str) {
+    conn, err := net.dial("tcp", addr)
+    if err != nil {
+        t.error(err.error())
+        return "", ""
+    }
+    defer conn.close()
+    _, err = io.write_string(conn, request)
+    if err != nil {
+        t.error(err.error())
+        return "", ""
+    }
+    data, err := io.read_all(conn)
+    if err != nil {
+        t.error(err.error())
+        return "", ""
+    }
+    head, body, complete := strings.cut(str(data), "\r\n\r\n")
+    t.assert(complete, "received a complete HTTP response")
+    return head, body
+}
+
+fn echo_request(w ResponseWriter, req *ServerRequest) void {
+    if req.header.get("X-TOKEN") != "one" || len(req.header.values("x-token")) != 2 ||
+       req.host != "baf.test" || req.method != method_post || req.content_length != 3 ||
+       req.url.path != "/echo" || req.url.raw_query != "flag=yes" || req.remote_addr == "" {
+        error(w, "unexpected request fields", status_bad_request)
+        return
+    }
+    w.header().set("Content-Type", "text/plain")
+    w.header().set("X-Response", "before")
+    w.header().set("X-Large", strings.repeat("a", 160))
+    w.header().set("X-Invalid", "bad\r\nInjected: yes")
+    w.header().set("Content-Length", "999")
+    w.write_header(status_created)
+    w.header().set("X-Response", "after")
+    w.write_header(status_ok)
+    _, _ = io.copy(w, req.body)
+}
+
+fn test_http_over_tcp(t *testing.T) void {
+    mux := new_serve_mux()
+    t.assert(mux.handle_func("/echo", echo_request) == nil, "register exact route")
+    t.assert(mux.handle_func("/echo", echo_request) != nil, "reject duplicate route")
+    t.assert(mux.handle_func("/tree/", (w, r) => {
+        _, _ = io.write_string(w, "branch")
+    }) == nil, "register subtree")
+    t.assert(mux.handle_func("/tree/leaf", (w, r) => {
+        w.write_header(status_no_content)
+        _, _ = io.write_string(w, "hidden")
+    }) == nil, "register exact route inside subtree")
+
+    listener, err := net.listen("tcp", "127.0.0.1:0")
+    if err != nil {
+        t.error(err.error())
+        return
+    }
+    addr := listener.addr().string()
+    _ = task.scope((s task.Scope) error => {
+        defer listener.close()
+        s.spawn(() error => {
+            _ = serve(listener, mux)
+            return nil
+        })
+        head, body := http_exchange(t, addr, "POST /echo?flag=yes HTTP/1.1\r\nHost: baf.test\r\n" +
+                                    "Connection: close\r\nX-Token: one\r\nx-token: two\r\nContent-Length: 3\r\n\r\nhey")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 201 Created") && body == "hey", "status and echoed body")
+        t.assert(strings.contains(head, "\r\nx-response: before"), "headers commit with status")
+        t.assert(strings.contains(head + "\r\n", "\r\nx-large: " + strings.repeat("a", 160) + "\r\n"),
+                 "preserve a header value larger than the initial response buffer")
+        t.assert(strings.contains(head, "\r\nContent-Length: 3") && !strings.contains(head, "999"),
+                 "the server frames the response body")
+        t.assert(!strings.contains(head, "Injected:"), "reject invalid response header values")
+
+        head, body = http_exchange(t, addr, "HEAD /tree/child HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 200 OK") &&
+                 strings.contains(head, "\r\nContent-Length: 6") && body == "", "HEAD on a subtree")
+
+        head, body = http_exchange(t, addr, "GET /tree/leaf HTTP/1.0\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.0 204 No Content") &&
+                 !strings.contains(head, "Content-Length:") && body == "", "unexpected 204 response: " + head + " " + body)
+
+        head, body = http_exchange(t, addr, "GET /missing HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 404 Not Found"), "unmatched route")
+        return nil
+    })
+}
+
+fn test_http_connection_reuse(t *testing.T) void {
+    listener, err := net.listen("tcp", "127.0.0.1:0")
+    if err != nil {
+        t.error(err.error())
+        return
+    }
+    addr := listener.addr().string()
+    _ = task.scope((s task.Scope) error => {
+        defer listener.close()
+        s.spawn(() error => {
+            _ = serve(listener, handler_func((w, r) => {
+                if r.url.path == "/close" {
+                    w.header().set("Connection", "close")
+                }
+                if r.method == method_post {
+                    w.header().set("X-Reply", "echo")
+                    _, _ = io.copy(w, r.body)
+                } else {
+                    _, _ = io.write_string(w, "hello")
+                }
+                w.header().del("Connection")
+            }))
+            return nil
+        })
+
+        get := "GET / HTTP/1.1\r\nHost: baf.test\r\n"
+        last := get + "Connection: close\r\n\r\n"
+        post := "POST / HTTP/1.1\r\nHost: baf.test\r\nContent-Length: 3\r\n\r\nhey"
+        head, responses := http_exchange(t, addr, post + last)
+        next_head, body, complete := strings.cut(responses, "\r\n\r\n")
+        t.assert(strings.contains(head, "\r\nContent-Length: 3") && strings.contains(head, "\r\nx-reply: echo") &&
+                 !strings.contains(head, "\r\nConnection:"),
+                 "HTTP/1.1 stays open by default")
+        t.assert(complete && strings.has_prefix(next_head, "heyHTTP/1.1 200 OK\r\n") &&
+                 strings.contains(next_head, "\r\nConnection: close") &&
+                 !strings.contains(next_head, "\r\nx-reply:") && body == "hello",
+                 "consume the first body and serve the next buffered request")
+
+        head, responses = http_exchange(t, addr, "GET / HTTP/1.0\r\nConnection: Keep-Alive\r\n\r\nGET / HTTP/1.0\r\n\r\n")
+        next_head, body, complete = strings.cut(responses, "\r\n\r\n")
+        t.assert(strings.contains(head, "\r\nConnection: keep-alive") && complete &&
+                 strings.has_prefix(next_head, "helloHTTP/1.0 200 OK\r\n") &&
+                 strings.contains(next_head, "\r\nConnection: close") && body == "hello",
+                 "HTTP/1.0 reuses the connection only when requested")
+
+        head, body = http_exchange(t, addr, get + "Connection: keep-alive\r\nConnection: other, cLoSe\r\n\r\n" + last)
+        t.assert(strings.contains(head, "\r\nConnection: close") && body == "hello",
+                 "close takes precedence across connection options")
+
+        head, body = http_exchange(t, addr, "GET /close HTTP/1.1\r\nHost: baf.test\r\n\r\n" + last)
+        t.assert(strings.contains(head, "\r\nConnection: close") && body == "hello",
+                 "a handler can close the connection at header commit")
+
+        head, responses = http_exchange(t, addr, get + "\r\nGET / HTTP/1.1\r\n\r\n")
+        next_head, body, complete = strings.cut(responses, "\r\n\r\n")
+        t.assert(complete && strings.has_prefix(next_head, "helloHTTP/1.1 400 Bad Request\r\n") &&
+                 strings.contains(next_head, "\r\nConnection: close") && body == "Bad Request\n",
+                 "a malformed follow-up request gets an error and closes the connection")
+        return nil
+    })
+}
+
+fn parse_request(raw str) (*ServerRequest, i64) {
+    head, _, ok := strings.cut(raw, "\r\n\r\n")
+    if !ok || len(head) + 4 > max_header_bytes {
+        return nil, status_request_header_fields_too_large
+    }
+    req, _, status := parse_request_head(head, max_body_bytes)
+    return req, status
+}
+
+fn test_request_framing(t *testing.T) void {
+    base := "POST / HTTP/1.1\r\nHost: localhost\r\n"
+    for _, raw := range []str{
+        "GET / HTTP/1.1\r\n\r\n",
+        base + "host: repeat\r\n\r\n",
+        base + "Content-Length : 0\r\n\r\n",
+        base + "Transfer-Encoding: chunked\r\nContent-Length: 0\r\n\r\n",
+        base + "Content-Length: -1\r\n\r\n",
+    } {
+        req, status := parse_request(raw)
+        t.assert(req == nil && status == status_bad_request, "reject malformed request: " + raw)
+    }
+    _, status := parse_request(base + "Content-Length: 1048577\r\n\r\n")
+    t.assert(status == status_request_entity_too_large, "limit request bodies")
+    _, status = parse_request(base + "X-Data: " + strings.repeat("a", max_header_bytes) + "\r\n\r\n")
+    t.assert(status == status_request_header_fields_too_large, "limit request headers")
+    _, status = parse_request(base + "Transfer-Encoding: gzip\r\n\r\n")
+    t.assert(status == status_not_implemented, "unsupported transfer coding")
+}
+
+fn test_empty_request_body(t *testing.T) void {
+    for _, header := range []str{"", "Content-Length: 0\r\n"} {
+        req, status := parse_request("POST / HTTP/1.1\r\nHost: localhost\r\n" + header + "\r\n")
+        if status != 0 || req == nil || req.body == nil {
+            t.error("empty request has no body reader")
+            continue
+        }
+        n, err := req.body.read(nil)
+        t.assert(n == 0 && err == nil, "zero-length read succeeds")
+        n, err = req.body.read(make([]u8, 1))
+        t.assert(n == 0 && io.is_eof(err), "empty body returns EOF")
+    }
+}
+
+fn dispatch_mux(mux *ServeMux, method str, path str) (i64, str, str, i64) {
+    w := new(Response)
+    w.head_only = method == method_head
+    w.close_after_reply = true
+    req := ServerRequest{method: method, url: URL{path: path}, proto: "HTTP/1.1"}
+    mux.serve_http(w, &req)
+    status := w.status
+    if status == 0 {
+        status = status_ok
+    }
+    return status, w.headers.get("Allow"), str(w.body.bytes()), w.size
+}
+
+fn test_mux_methods_and_wildcards_tcp(t *testing.T) void {
+    mux := new_serve_mux()
+    t.assert(mux.get("/{$}", (w, r) => {
+        _, _ = io.write_string(w, "root")
+    }) == nil, "register root")
+    t.assert(mux.get("/hello/{name}", (w, r) => {
+        _, _ = io.write_string(w, "hello:" + r.path_value("name") + ":" + r.path_value("missing"))
+    }) == nil, "register /hello/{name}")
+    t.assert(mux.get("/hello/world", (w, r) => {
+        _, _ = io.write_string(w, "literal-world")
+    }) == nil, "register /hello/world")
+    t.assert(mux.get("/users/{user}/posts/{post}", (w, r) => {
+        _, _ = io.write_string(w, r.path_value("user") + "/" + r.path_value("post"))
+    }) == nil, "register GET /users/{user}/posts/{post}")
+    t.assert(mux.post("/users/{user}/posts/{post}", (w, r) => {
+        _, _ = io.write_string(w, "post:" + r.path_value("user") + "/" + r.path_value("post"))
+    }) == nil, "register POST /users/{user}/posts/{post}")
+    t.assert(mux.get("/files/{path...}", (w, r) => {
+        _, _ = io.write_string(w, "file:" + r.path_value("path"))
+    }) == nil, "register /files/{path...}")
+    t.assert(mux.get("/assets/sub/{rest...}", (w, r) => {
+        _, _ = io.write_string(w, "sub:" + r.path_value("rest"))
+    }) == nil, "register /assets/sub/{rest...}")
+    t.assert(mux.get("/{slug}", (w, r) => {
+        _, _ = io.write_string(w, "slug:" + r.path_value("slug"))
+    }) == nil, "register /{slug}")
+
+    listener, err := net.listen("tcp", "127.0.0.1:0")
+    if err != nil {
+        t.error(err.error())
+        return
+    }
+    addr := listener.addr().string()
+    _ = task.scope((s task.Scope) error => {
+        defer listener.close()
+        s.spawn(() error => {
+            _ = serve(listener, mux)
+            return nil
+        })
+
+        head, body := http_exchange(t, addr, "GET / HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 200 OK") && body == "root", "GET /{$} matches root")
+
+        head, body = http_exchange(t, addr, "GET /about HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 200 OK") && body == "slug:about", "GET /{slug} matches single segment")
+
+        head, body = http_exchange(t, addr, "GET /hello/baf HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 200 OK") && body == "hello:baf:", "GET /hello/{name} extracts param")
+
+        head, body = http_exchange(t, addr, "HEAD /hello/baf HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 200 OK") &&
+                 strings.contains(head, "\r\nContent-Length: 10") && body == "",
+                 "HEAD matches GET route with Content-Length and empty body")
+
+        head, body = http_exchange(t, addr, "GET /hello/world HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 200 OK") && body == "literal-world", "literal beats wildcard")
+
+        head, body = http_exchange(t, addr, "GET /hello/ HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 404 Not Found"), "wildcard does not match empty trailing segment")
+
+        head, body = http_exchange(t, addr, "GET /users/alice/posts/42 HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 200 OK") && body == "alice/42", "multi-param GET")
+
+        head, body = http_exchange(t, addr, "POST /users/alice/posts/42 HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 200 OK") && body == "post:alice/42", "multi-param POST")
+
+        head, body = http_exchange(t, addr, "DELETE /users/alice/posts/42 HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 405 Method Not Allowed") &&
+                 strings.contains(head, "\r\nallow: GET, HEAD, POST\r\n"),
+                 "405 includes sorted Allow header with HEAD for GET: " + head)
+
+        head, body = http_exchange(t, addr, "GET /files/ HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 200 OK") && body == "file:", "catch-all matches trailing slash with empty value")
+
+        head, body = http_exchange(t, addr, "GET /files/a/b.txt HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 200 OK") && body == "file:a/b.txt", "catch-all captures remaining path")
+
+        head, body = http_exchange(t, addr, "GET /assets/sub HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+        t.assert(strings.has_prefix(head, "HTTP/1.1 404 Not Found"), "catch-all /assets/sub/{rest...} does not match /assets/sub")
+        return nil
+    })
+}
+
+fn test_mux_all_method_helpers_and_precedence(t *testing.T) void {
+    mux := new_serve_mux()
+    t.assert(mux.get("/item/{id}", (w, r) => {
+        _, _ = io.write_string(w, "get:" + r.path_value("id"))
+    }) == nil, "register get")
+    t.assert(mux.head("/item/{id}", (w, r) => {
+        _, _ = io.write_string(w, "head-only")
+    }) == nil, "register head")
+    t.assert(mux.post("/item/{id}", (w, r) => {
+        _, _ = io.write_string(w, "post:" + r.path_value("id"))
+    }) == nil, "register post")
+    t.assert(mux.put("/item/{id}", (w, r) => {
+        _, _ = io.write_string(w, "put:" + r.path_value("id"))
+    }) == nil, "register put")
+    t.assert(mux.patch("/item/{id}", (w, r) => {
+        _, _ = io.write_string(w, "patch:" + r.path_value("id"))
+    }) == nil, "register patch")
+    t.assert(mux.delete("/item/{id}", (w, r) => {
+        _, _ = io.write_string(w, "delete:" + r.path_value("id"))
+    }) == nil, "register delete")
+    t.assert(mux.options("/item/{id}", (w, r) => {
+        _, _ = io.write_string(w, "options:" + r.path_value("id"))
+    }) == nil, "register options")
+
+    st, _, body, _ := dispatch_mux(mux, method_get, "/item/9")
+    t.assert(st == status_ok && body == "get:9", "mux.get dispatch")
+    st, _, body, sz := dispatch_mux(mux, method_head, "/item/9")
+    t.assert(st == status_ok && body == "" && sz == 9, "explicit mux.head dispatch beats mux.get")
+    st, _, body, _ = dispatch_mux(mux, method_post, "/item/9")
+    t.assert(st == status_ok && body == "post:9", "mux.post dispatch")
+    st, _, body, _ = dispatch_mux(mux, method_put, "/item/9")
+    t.assert(st == status_ok && body == "put:9", "mux.put dispatch")
+    st, _, body, _ = dispatch_mux(mux, method_patch, "/item/9")
+    t.assert(st == status_ok && body == "patch:9", "mux.patch dispatch")
+    st, _, body, _ = dispatch_mux(mux, method_delete, "/item/9")
+    t.assert(st == status_ok && body == "delete:9", "mux.delete dispatch")
+    st, _, body, _ = dispatch_mux(mux, method_options, "/item/9")
+    t.assert(st == status_ok && body == "options:9", "mux.options dispatch")
+
+    st, allow, _, _ := dispatch_mux(mux, "TRACE", "/item/9")
+    t.assert(st == status_method_not_allowed &&
+             allow == "DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT",
+             "Allow header is deduplicated and sorted: " + allow)
+
+    t.assert(mux.handle_func("/", (w, r) => {
+        _, _ = io.write_string(w, "fallback")
+    }) == nil, "register root subtree")
+    t.assert(mux.handle_func("/tree/", (w, r) => {
+        _, _ = io.write_string(w, "tree")
+    }) == nil, "register /tree/ subtree")
+    t.assert(mux.handle("GET /tree/exact", handler_func((w, r) => {
+        _, _ = io.write_string(w, "get-exact")
+    })) == nil, "register method-specific exact route")
+
+    st, _, body, _ = dispatch_mux(mux, method_get, "/tree/exact")
+    t.assert(st == status_ok && body == "get-exact", "method-specific exact route beats parent subtree")
+    st, _, body, _ = dispatch_mux(mux, method_post, "/tree/exact")
+    t.assert(st == status_ok && body == "tree", "unmatched method falls back to method-less subtree")
+    st, _, body, _ = dispatch_mux(mux, method_get, "/other/path")
+    t.assert(st == status_ok && body == "fallback", "root subtree catches unmatched path")
+
+    req := ServerRequest{}
+    req.set_path_value("k", "v1")
+    t.assert(req.path_value("k") == "v1", "set_path_value adds param")
+    req.set_path_value("k", "v2")
+    t.assert(req.path_value("k") == "v2", "set_path_value updates existing param")
+}
+
+fn test_mux_registration_validation_and_conflicts(t *testing.T) void {
+    mux := new_serve_mux()
+    noop := (w ResponseWriter, r *ServerRequest) => {}
+
+    t.assert(mux.handle("/nil", nil) != nil, "reject nil handler")
+    t.assert(mux.get("POST /x", noop) != nil, "method helper rejects method in pattern")
+    t.assert(mux.get("/a?b=1", noop) != nil, "method helper rejects query in pattern")
+    t.assert(mux.get("/nil-method", nil) != nil, "method helper rejects nil handler")
+    t.assert(mux.get("/dup", noop) == nil, "method helper registers /dup")
+    t.assert(mux.get("/dup", noop) != nil, "method helper rejects duplicate /dup")
+
+    for _, bad := range []str{
+        "",
+        "no-slash",
+        "/a?b=1",
+        "/a#b",
+        "BAD METHOD /x",
+        "/{}",
+        "/{123}",
+        "/a{b}",
+        "/{a",
+        "/{id}/{id}",
+        "/{a...}/b",
+        "/{$}/b",
+    } {
+        t.assert(mux.handle_func(bad, noop) != nil, "reject invalid pattern: " + bad)
+    }
+
+    t.assert(mux.handle_func("/a/{x}", noop) == nil, "register /a/{x}")
+    t.assert(mux.handle_func("/a/{y}", noop) != nil, "reject equivalent wildcard /a/{y}")
+    t.assert(mux.handle_func("/{y}/b", noop) != nil, "reject overlapping /{y}/b vs /a/{x}")
+
+    t.assert(mux.get("/sub/", noop) == nil, "register GET /sub/")
+    t.assert(mux.handle_func("/sub/leaf", noop) != nil, "reject overlapping /sub/leaf vs GET /sub/")
+
+    t.assert(mux.get("/m/lit", noop) == nil, "register GET /m/lit")
+    t.assert(mux.handle_func("HEAD /m/{w}", noop) != nil, "reject overlapping HEAD /m/{w} vs GET /m/lit")
+
+    t.assert(mux.handle_func("/files/", noop) == nil, "register /files/")
+    t.assert(mux.handle_func("/files/{rest...}", noop) != nil, "reject equivalent /files/{rest...} vs /files/")
+}
+
+extern fn baf_gc_collect() void
+
+fn high_concurrency_client(addr str, iters i64, ok_count *sync.AtomicI64) void {
+    conn, err := net.dial("tcp", addr)
+    if err != nil {
+        return
+    }
+    defer conn.close()
+    reader := bufio.new_reader(conn)
+    for i := 0; i < iters; i++ {
+        req := "GET / HTTP/1.1\r\nHost: baf.test\r\n\r\n"
+        if i + 1 == iters {
+            req = "GET / HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n"
+        }
+        if _, werr := io.write_string(conn, req); werr != nil {
+            return
+        }
+        line, is_prefix, lerr := reader.read_line()
+        if lerr != nil || is_prefix || str(line) != "HTTP/1.1 200 OK" {
+            return
+        }
+        content_len := 0
+        for {
+            hdr, h_prefix, herr := reader.read_line()
+            if herr != nil || h_prefix {
+                return
+            }
+            if len(hdr) == 0 {
+                break
+            }
+            if str(hdr) == "Content-Length: 17" {
+                content_len = 17
+            }
+        }
+        if content_len != 17 {
+            return
+        }
+        body := make([]u8, 17)
+        if _, rerr := io.read_full(reader, body); rerr != nil {
+            return
+        }
+        if str(body) != "{\"hello\":\"world\"}" {
+            return
+        }
+        _ = ok_count.add(1)
+    }
+}
+
+fn test_http_high_concurrency(t *testing.T) void {
+    listener, err := net.listen("tcp", "127.0.0.1:0")
+    if err != nil {
+        t.error(err.error())
+        return
+    }
+    addr := listener.addr().string()
+    const clients i64 = 96
+    const iters i64 = 8
+    var ok_count sync.AtomicI64
+    scope_err := task.scope((server_scope task.Scope) error => {
+        defer listener.close()
+        server_scope.spawn(() error => {
+            _ = serve(listener, handler_func((w, r) => {
+                w.header().set("Content-Type", "application/json")
+                _, _ = io.write_string(w, "{\"hello\":\"world\"}")
+            }))
+            return nil
+        })
+
+        try task.scope((clients_scope task.Scope) error => {
+            for i := 0; i < clients; i++ {
+                clients_scope.spawn(() error => {
+                    high_concurrency_client(addr, iters, &ok_count)
+                    return nil
+                })
+            }
+            return nil
+        })
+        return nil
+    })
+    baf_gc_collect()
+    t.assert(scope_err == nil && ok_count.load() == clients * iters, "all concurrent keep-alive HTTP requests succeeded")
+}
+
+fn test_nil_handler_rejected(t *testing.T) void {
+    t.assert(listen_and_serve("127.0.0.1:0", nil) != nil, "listen_and_serve rejects nil handler")
+    listener, err := net.listen("tcp", "127.0.0.1:0")
+    if err != nil {
+        t.error(err.error())
+        return
+    }
+    defer listener.close()
+    t.assert(serve(listener, nil) != nil, "serve rejects nil handler")
+}
+
+fn test_http_with_timeout_cancels_stalled_request(t *testing.T) void {
+    listener, err := net.listen("tcp", "127.0.0.1:0")
+    if err != nil {
+        t.error(err.error())
+        return
+    }
+    addr := listener.addr().string()
+    var client_err error
+    var handler_err error
+    started := time.monotonic_now()
+
+    _ = task.scope((server_scope task.Scope) error => {
+        defer listener.close()
+        mux := new_serve_mux()
+        t.assert(mux.get("/slow", (w, r) => {
+            handler_err = task.sleep(time.seconds(10))
+            if handler_err == nil {
+                _, _ = io.write_string(w, "done")
+            }
+        }) == nil, "register /slow")
+        server_scope.spawn(() error => {
+            _ = serve(listener, mux)
+            return nil
+        })
+
+        terr := task.with_timeout(time.milliseconds(50), (req_scope task.Scope) error => {
+            req_scope.spawn(() error => {
+                conn, derr := net.dial("tcp", addr)
+                if derr != nil {
+                    client_err = derr
+                    return derr
+                }
+                defer conn.close()
+                _, werr := io.write_string(conn, "GET /slow HTTP/1.1\r\nHost: baf.test\r\nConnection: close\r\n\r\n")
+                if werr != nil {
+                    client_err = werr
+                    return werr
+                }
+                _, rerr := io.read_all(conn)
+                client_err = rerr
+                return rerr
+            })
+            return nil
+        })
+        t.assert(task.is_deadline_exceeded(terr) && task.is_deadline_exceeded(client_err),
+                 "with_timeout cancels stalled HTTP client read")
+        // Cancel server_scope so the stalled handler wakes up instead of sleeping 10s.
+        server_scope.cancel()
+        return nil
+    })
+    elapsed_ms := (time.monotonic_now() - started) / time.millisecond
+    t.assert(task.is_canceled(handler_err) && elapsed_ms < 1000,
+             "cancelling server scope wakes stalled handler promptly")
+}
