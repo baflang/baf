@@ -27,6 +27,16 @@ set(BAF_RUNTIME_SOURCES
 # Lower sqrt directly without the libc errno path.
 set_source_files_properties(src/math.cpp PROPERTIES COMPILE_OPTIONS -fno-math-errno)
 
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+    set(BAF_GO_ARCH arm64)
+    # The freestanding runtime cannot call the compiler's outlined atomic helpers.
+    set(BAF_RUNTIME_ARCH_OPTIONS -mno-outline-atomics)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+    set(BAF_GO_ARCH amd64)
+else()
+    message(FATAL_ERROR "Baf runtime does not support ${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+
 add_library(baf_runtime STATIC ${BAF_RUNTIME_SOURCES})
 
 target_include_directories(baf_runtime PUBLIC
@@ -39,6 +49,7 @@ set_target_properties(baf_runtime PROPERTIES
 )
 
 target_compile_options(baf_runtime PRIVATE
+    ${BAF_RUNTIME_ARCH_OPTIONS}
     -ffreestanding
     -fno-exceptions
     -fno-rtti
@@ -78,6 +89,7 @@ foreach(src_rel IN LISTS BAF_RUNTIME_INLINE_SOURCES)
             -fno-stack-protector
             -fno-builtin
             -fPIC
+            ${BAF_RUNTIME_ARCH_OPTIONS}
             -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
             -MMD -MF "${bc_out}.d" -MT "${bc_out}"
             -c -emit-llvm
@@ -122,6 +134,7 @@ foreach(src_rel IN LISTS BAF_RUNTIME_SOURCES)
             -fPIC
             -ffunction-sections
             -fdata-sections
+            ${BAF_RUNTIME_ARCH_OPTIONS}
             ${src_compile_options}
             -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
             -MMD -MF "${obj_out}.d" -MT "${obj_out}"
@@ -138,13 +151,6 @@ endforeach()
 
 find_program(BAF_GO NAMES go REQUIRED)
 set(BAF_NET_HELPER_BIN "${CMAKE_CURRENT_BINARY_DIR}/baf-net")
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    set(BAF_GO_ARCH arm64)
-elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
-    set(BAF_GO_ARCH amd64)
-else()
-    message(FATAL_ERROR "Baf networking helper does not support ${CMAKE_SYSTEM_PROCESSOR}")
-endif()
 add_custom_command(
     OUTPUT "${BAF_NET_HELPER_BIN}"
     COMMAND "${CMAKE_COMMAND}" -E env GOOS=linux GOARCH=${BAF_GO_ARCH} CGO_ENABLED=0

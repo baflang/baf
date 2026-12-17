@@ -64,6 +64,12 @@ bool CodegenImpl::compile(bool link_runtime) {
     ensure_llvm_targets_initialized();
 
     llvm::Triple target_triple(llvm::sys::getDefaultTargetTriple());
+    if (!target_triple.isOSLinux() ||
+        (target_triple.getArch() != llvm::Triple::x86_64 &&
+         target_triple.getArch() != llvm::Triple::aarch64)) {
+        diag_.report_error(SourceLoc{}, std::format("unsupported target '{}'", target_triple.str()));
+        return false;
+    }
     mod_->setTargetTriple(target_triple);
 
     std::string lookup_err;
@@ -82,6 +88,9 @@ bool CodegenImpl::compile(bool link_runtime) {
         for (const auto& feature : llvm::sys::getHostCPUFeatures()) {
             features.AddFeature(feature.getKey(), feature.getValue());
         }
+    }
+    if (target_triple.getArch() == llvm::Triple::aarch64) {
+        features.AddFeature("outline-atomics", false);
     }
     llvm::CodeGenOptLevel cg_opt = optimized ? llvm::CodeGenOptLevel::Aggressive
                                              : llvm::CodeGenOptLevel::None;

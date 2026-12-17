@@ -91,7 +91,7 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/closures.baf" "$CLOSURES_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/multi_return.baf" "$MULTI_RETURN_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/defer_switch.baf" "$DEFER_SWITCH_EXPECTED" "$flag" "$mode"
-    run_case "$E2E_DIR/spawn.baf" "spawn ok" "$flag" "$mode"
+    run_case "$E2E_DIR/spawn" "spawn ok" "$flag" "$mode"
     run_case "$E2E_DIR/spawn_output.baf" "$SPAWN_OUTPUT_EXPECTED" "$flag" "$mode" "unordered"
     run_case "$E2E_DIR/generics.baf" "$GENERICS_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/generics_pkg/main.baf" "$GENERICS_PKG_EXPECTED" "$flag" "$mode"
@@ -121,12 +121,8 @@ for mode in "debug" "optimized"; do
     echo "PASS ($mode) baf test calc_pkg"
 
     for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand json net net/url net/http sync task time os; do
-        if [[ -n "$flag" ]]; then
-            std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg" "$flag")"
-        else
-            std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg")"
-        fi
-        if [[ "$std_test_out" != *"PASS ("*"tests passed)"* || "$std_test_out" == *"PASS (0/0 tests passed)"* ]]; then
+        if ! std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg" ${flag:+"$flag"})" ||
+           [[ "$std_test_out" != *"PASS ("*"tests passed)"* || "$std_test_out" == *"PASS (0/0 tests passed)"* ]]; then
             echo "FAIL ($mode) baf test std/$std_pkg:"
             printf '%s\n' "$std_test_out"
             exit 1
@@ -197,8 +193,12 @@ fn main() void {
     }
 }
 EOF
-cat > "$app_dir/helper.baf" <<'EOF'
+cat > "$app_dir/helper.linux.baf" <<'EOF'
 fn expected() i64 { return 42 }
+EOF
+cat > "$app_dir/helper.darwin.baf" <<'EOF'
+import "missing-platform-dependency"
+fn expected() i64 { return 0 }
 EOF
 cat > "$app_dir/feature-kit/value.baf" <<'EOF'
 pub fn value() i64 { return 20 }
@@ -210,7 +210,29 @@ cat > "$app_dir/package/helper.baf" <<'EOF'
 fn base() i64 { return 21 }
 EOF
 (cd "$app_dir" && "$BAF_BIN" run baf_e2e/folder-app)
-printf '{}' | (cd "$app_dir" && "$BAF_BIN" check main.baf --overlay)
+printf '%s' '{"helper.windows.baf":"not valid Baf source"}' |
+    (cd "$app_dir" && "$BAF_BIN" check main.baf --overlay)
+if target_diag="$("$BAF_BIN" check "$app_dir/helper.darwin.baf" 2>&1)" ||
+    [[ "$target_diag" != *"does not match target"* ]]; then
+    echo "FAIL explicit file for a different target: $target_diag"
+    exit 1
+fi
+cat > "$app_dir/helper.linux.test.baf" <<'EOF'
+import "testing"
+fn test_expected(t *testing.T) void {
+    t.assert(expected() == 42, "wrong answer")
+}
+EOF
+cat > "$app_dir/helper.darwin.test.baf" <<'EOF'
+import "missing-platform-dependency"
+EOF
+for test_path in "$app_dir" "$app_dir/helper.linux.test.baf"; do
+    test_out="$("$BAF_BIN" test "$test_path")"
+    if [[ "$test_out" != *"PASS (1/1 tests passed)"* ]]; then
+        echo "FAIL target-specific tests for $test_path: $test_out"
+        exit 1
+    fi
+done
 cat > "$tmp_dir/missing_alias.baf" <<'EOF'
 import "baf_e2e/folder-app/feature-kit"
 fn main() void {}
@@ -220,7 +242,7 @@ if alias_diag="$("$BAF_BIN" check "$tmp_dir/missing_alias.baf" 2>&1)" ||
     echo "FAIL invalid default import alias: $alias_diag"
     exit 1
 fi
-echo "PASS directory packages and import aliases"
+echo "PASS directory packages, target-specific files, and import aliases"
 
 # Verify module boundaries, qualified roots, and import path validation.
 mkdir -p nested/config

@@ -324,16 +324,20 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         for (size_t i = 0; i < call.args.size(); ++i) {
             pvals.push_back(argument(i));
         }
-        const char* constraints = nullptr;
+        const bool arm64 = mod_->getTargetTriple().getArch() == llvm::Triple::aarch64;
+        const char* constraints;
         if (rc.kind == ResolvedCall::Kind::IntrinsicSyscall1) {
-            constraints = "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}";
+            constraints = arm64 ? "={x0},{x8},0,~{memory}"
+                                : "={rax},{rax},{rdi},~{rcx},~{r11},~{memory}";
         } else if (rc.kind == ResolvedCall::Kind::IntrinsicSyscall3) {
-            constraints = "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}";
+            constraints = arm64 ? "={x0},{x8},0,{x1},{x2},~{memory}"
+                                : "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}";
         } else {
-            constraints = "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}";
+            constraints = arm64 ? "={x0},{x8},0,{x1},{x2},{x3},{x4},{x5},~{memory}"
+                                : "={rax},{rax},{rdi},{rsi},{rdx},{r10},{r8},{r9},~{rcx},~{r11},~{memory}";
         }
         auto* fty = llvm::FunctionType::get(i64_ty_, ptys, false);
-        llvm::InlineAsm* ia = llvm::InlineAsm::get(fty, "syscall", constraints, true);
+        llvm::InlineAsm* ia = llvm::InlineAsm::get(fty, arm64 ? "svc #0" : "syscall", constraints, true);
         if (sema_.uses_spawn) {
             builder_.CreateCall(task_block_begin_);
         }

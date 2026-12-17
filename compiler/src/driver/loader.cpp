@@ -5,6 +5,9 @@
 #include "lexer/lexer.hpp"
 #include "parser/parser.hpp"
 
+#include <llvm/TargetParser/Host.h>
+#include <llvm/TargetParser/Triple.h>
+
 #include <algorithm>
 #include <filesystem>
 #include <format>
@@ -35,6 +38,29 @@ bool is_test_filename(const fs::path& p) {
     return name.size() > suffix.size() && name.ends_with(suffix);
 }
 
+bool matches_target(const fs::path& path, const llvm::Triple& target) {
+    const auto filename = path.stem().string();
+    std::string_view stem(filename);
+    if (stem.ends_with(".test")) stem.remove_suffix(5);
+    const auto dot = stem.rfind('.');
+    if (dot == std::string_view::npos || dot == 0) return true;
+
+    const auto suffix = stem.substr(dot + 1);
+    const auto separator = suffix.find('_');
+    const auto os = suffix.substr(0, separator);
+    const auto arch = separator == std::string_view::npos
+        ? std::string_view{} : suffix.substr(separator + 1);
+    if (os != "linux" && os != "darwin" && os != "windows") return true;
+    if (separator != std::string_view::npos && arch != "x86_64" && arch != "aarch64") return true;
+
+    const bool os_matches = (os == "linux" && target.isOSLinux()) ||
+                            (os == "darwin" && target.isMacOSX()) ||
+                            (os == "windows" && target.isOSWindows());
+    return os_matches && (arch.empty() ||
+                          (arch == "x86_64" && target.getArch() == llvm::Triple::x86_64) ||
+                          (arch == "aarch64" && target.getArch() == llvm::Triple::aarch64));
+}
+
 bool has_main(const File& file) {
     return std::ranges::any_of(file.decls, [](const Decl& decl) {
         const auto* fn = std::get_if<FuncDecl>(&decl.node);
@@ -61,6 +87,7 @@ struct LoaderState {
     explicit LoaderState(Project& project) : project(project) {}
 
     Project& project;
+    const llvm::Triple target{llvm::sys::getDefaultTargetTriple()};
     SourceOverlays overlays;
     std::vector<LoadedPackage> packages; // post-order (deps before dependents)
     std::unordered_map<std::string, size_t> key_to_id;
@@ -125,10 +152,10 @@ struct LoaderState {
         std::error_code ec;
         for (const auto& entry : fs::directory_iterator(canon, ec)) {
             if (!entry.is_regular_file()) continue;
-            fs::path p = entry.path();
+            const fs::path& p = entry.path();
             if (p.extension() != ".baf") continue;
             if (!include_tests && is_test_filename(p)) continue;
-            file_paths.push_back(fs::weakly_canonical(p));
+            if (matches_target(p, target)) file_paths.push_back(fs::weakly_canonical(p));
         }
         if (ec) {
             visiting.erase(canon);
@@ -137,7 +164,7 @@ struct LoaderState {
         for (const auto& [file, source] : overlays) {
             fs::path p(file);
             if (p.parent_path() == canon && p.extension() == ".baf" &&
-                (include_tests || !is_test_filename(p))) {
+                (include_tests || !is_test_filename(p)) && matches_target(p, target)) {
                 file_paths.push_back(std::move(p));
             }
         }
@@ -145,7 +172,7 @@ struct LoaderState {
         file_paths.erase(std::unique(file_paths.begin(), file_paths.end()), file_paths.end());
         if (file_paths.empty()) {
             visiting.erase(canon);
-            return std::unexpected(std::format("no .baf files found in '{}'", canon));
+            return std::unexpected(std::format("no .baf files found in '{}' for target '{}'", canon, target.str()));
         }
 
         LoadedPackage pkg;
@@ -212,9 +239,10 @@ struct LoaderState {
             std::error_code ec;
             for (const auto& entry : fs::directory_iterator(dir_str, ec)) {
                 if (!entry.is_regular_file()) continue;
-                fs::path p = fs::weakly_canonical(entry.path());
-                if (p.extension() != ".baf" || p == abs || is_test_filename(p)) continue;
-                siblings.push_back(p);
+                const auto& path = entry.path();
+                if (path.extension() != ".baf" || is_test_filename(path) || !matches_target(path, target)) continue;
+                fs::path p = fs::weakly_canonical(path);
+                if (p != abs) siblings.push_back(std::move(p));
             }
             std::sort(siblings.begin(), siblings.end());
             for (const auto& sp : siblings) {
@@ -237,7 +265,8 @@ std::expected<Program, std::string> ProgramLoader::load_entry(
     auto project = Project::load();
     if (!project) return std::unexpected(project.error());
     LoaderState state(*project);
-    fs::path p = fs::weakly_canonical(fs::absolute(entry_path));
+    const fs::path requested_path = fs::absolute(entry_path);
+    fs::path p = fs::weakly_canonical(requested_path);
     if (overlays) {
         for (const auto& [file, source] : *overlays) {
             state.overlays.emplace(fs::weakly_canonical(fs::absolute(file)).string(), source);
@@ -253,6 +282,9 @@ std::expected<Program, std::string> ProgramLoader::load_entry(
         manifest = nullptr;
     } else if (fs::is_directory(p)) {
         if (auto check = manifest->check_project_directory(p); !check) return std::unexpected(check.error());
+    }
+    if (requested_path.extension() == ".baf" && !fs::is_directory(p) && !matches_target(requested_path, state.target)) {
+        return std::unexpected(std::format("'{}' does not match target '{}'", entry_path, state.target.str()));
     }
 
     std::expected<size_t, std::string> root_id;

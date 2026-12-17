@@ -365,7 +365,11 @@ The Baf standard library is implemented in Baf (bridging to `runtime/` via `exte
   - `baf resolve-import <import-path>`
   - `baf version`
 
-Pass a directory to include all non-test `.baf` files in that package, or pass a single `.baf` file to compile it standalone. `baf test` and `baf bench` default to `.` and include `*.test.baf` files alongside the package's ordinary source files.
+Pass a directory to compile the package, or pass a single `.baf` file to compile it standalone. `baf test` and `baf bench` default to `.` and also include `*.test.baf` files.
+
+The package loader includes ordinary files alongside files that match the build target. For example, `sys.baf` is shared, `sys.linux.baf` is shared by Linux targets, and `numbers.linux_x86_64.baf` and `numbers.linux_aarch64.baf` supply different syscall numbers. Target-specific tests put the target before `.test.baf`, as in `sys.linux_aarch64.test.baf`. An explicitly named file for a different target produces an error.
+
+Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally followed by `_x86_64` or `_aarch64`. Baf builds native executables on Linux x86-64 and AArch64. The runtime assumes 4 KiB memory pages.
 
 ### 14.2 Tests & Benchmarks
 - `baf test` runs `fn test_xxx(t *testing.T) void` functions.

@@ -92,6 +92,18 @@ void CodegenImpl::emit_function(size_t pkg_id, const FuncDecl& fn) {
 }
 
 void CodegenImpl::emit_start_asm() {
+    if (mod_->getTargetTriple().getArch() == llvm::Triple::aarch64) {
+        mod_->appendModuleInlineAsm(llvm::StringRef(
+            ".text\n"
+            ".globl _start\n"
+            ".type _start, %function\n"
+            "_start:\n"
+            "    mov x29, xzr\n"
+            "    mov x0, sp\n"
+            "    bl __baf_entry\n"
+            "    brk #0\n"));
+        return;
+    }
     mod_->appendModuleInlineAsm(llvm::StringRef(
         ".text\n"
         ".globl _start\n"
