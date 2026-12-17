@@ -83,8 +83,7 @@ Replace `runtime/` with Baf one `baf_*` symbol at a time. Each port keeps the sy
 - [ ] **Tagged unions.** Explore types with a closed set of variants, typed payloads, and exhaustive `switch` handling.
 - [ ] **Primitive-backed unions.** Explore simple enums with exhaustive `switch` handling.
 
-## Compiler and runtime
+## Compiler
 
-- [ ] **Scalable garbage collection.** Large heaps are marked concurrently and swept lazily. Next, pace collection by memory footprint and sweep in the background. Introduce young collections when measurements show a reduction in total GC work. [GC design](design/gc.md)
 - [ ] **Growable task stacks.** Replace the fixed 128 KiB task stacks so deep recursion can continue past the current limit without hitting the 4 KiB guard page and crashing with `SIGSEGV`. [Current stack allocation](runtime/src/tasks.cpp)
 - [ ] **Debug information.** Emit DWARF from LLVM codegen so debuggers can show Baf source locations and local variables.
