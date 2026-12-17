@@ -63,8 +63,8 @@ STRINGS_BYTES_EXPECTED=$'chars=97,65,nl,sq,A\nconv=Xi!,hi!,hO!\nconcat=baf-lang,
 COMPTIME_ATTRS_EXPECTED=$'table=accounts,none\nbad=true,out of range: id\ngood=true\njson=true,{"account_id":42}\ndec=true,777,neo,\nkept={"account_id":123,"nick":"kept"}\nlive=0'
 TRY_OR_EXPECTED=$'res=14,true,true,neg,custom-err\npair=10,pair\nor_expr=8,77,1\nmap=0,2,99\nif_or=yes\nvoid=true,true,true,true,151\nopt_none=true,opt=99,false\nptr_or=12,34,88,true,55,1\nloop=12\npanic_ok=12\ncap=custom-err\ngc_res=55\nlive=0'
 VOID_SYMMETRY_EXPECTED=$'t1:void\nt2:val\niface:ok\nn=77,m=99,len_m=1,log=10:one,body,deferred'
-GC_OPT_DEBUG_EXPECTED=$'42\n1\n1\n1\n1\n23\n1\n41\n4\n10\n20\n2\n7'
-GC_OPT_EXPECTED=$'42\n0\n0\n0\n0\n23\n0\n41\n0\n10\n20\n1\n7'
+GC_OPT_DEBUG_EXPECTED=$'42\n1\n1\n1\n1\n23\n1\n41\n4\n10\n20\n2\n7\n6\n2\n12\n2\n10\n20'
+GC_OPT_EXPECTED=$'42\n0\n0\n0\n0\n23\n0\n41\n0\n10\n20\n1\n7\n6\n0\n12\n0\n10\n20'
 SPAWN_OUTPUT_EXPECTED="$(
     for ((worker = 0; worker < 8; worker++)); do
         for ((row = 0; row < 20; row++)); do

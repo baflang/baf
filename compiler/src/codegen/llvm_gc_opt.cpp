@@ -55,6 +55,35 @@ bool find_spill_loads(llvm::StoreInst* definition, const SlotSet& slots,
     return true;
 }
 
+// A carrier is compiler-owned memory, such as a local slice, whose address is
+// never exposed but which any store may write. Its loads, including loads of
+// fields, may return the stored reference or something else.
+bool find_carrier_loads(llvm::Value* addr, const SlotSet& slots,
+                        llvm::SmallVectorImpl<llvm::LoadInst*>& loads) {
+    if (!slots.contains(addr) && !llvm::isa<llvm::AllocaInst>(addr)) {
+        return false;
+    }
+    llvm::SmallVector<llvm::Value*, 8> pending{addr};
+    while (!pending.empty()) {
+        llvm::Value* field = pending.pop_back_val();
+        for (llvm::User* user : field->users()) {
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user); load && load->isSimple()) {
+                loads.push_back(load);
+            } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(user);
+                       store && store->isSimple() && store->getPointerOperand() == field &&
+                       store->getValueOperand() != field) {
+                continue;
+            } else if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(user);
+                       gep && gep->getPointerOperand() == field && gep->hasAllConstantIndices()) {
+                pending.push_back(gep);
+            } else {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 // Reports whether inst atomically accesses an integer, which neither captures
 // the address nor moves a reference.
 bool is_integer_atomic(const llvm::Instruction* inst) {
@@ -80,7 +109,8 @@ public:
         : slots_(slots), borrowing_(borrowing) {}
 
     bool stack_candidate(llvm::CallInst* allocation, SlotSet& spills) {
-        return walk({allocation}, {}, nullptr, &spills, allocation->getParent());
+        return walk({allocation}, {}, nullptr, &spills, allocation->getParent(),
+                    !in_cycle(allocation->getParent()));
     }
 
     bool local_root(llvm::Value* address, RootSlots roots, InstructionSet& uses) {
@@ -105,8 +135,16 @@ public:
 private:
     // Follow a borrowed argument into its callee. A visited argument closes a
     // recursive cycle, but the proof still checks all uses in that cycle.
+    //
+    // A promoted allocation gets one stack slot per call. When it runs at most
+    // once per call (acyclic), a local alias cannot outlive the object it
+    // names, so aliases may flow through phis and reassigned memory. Inside a
+    // loop they could carry one iteration's object into the next, which the
+    // stack slot would then overwrite. Borrowed aliases live in callee frames,
+    // which end before the caller's allocation can run again.
     bool walk(llvm::ArrayRef<llvm::Value*> values, RootSlots mirrored_roots,
-              InstructionSet* local_uses, SlotSet* spills, llvm::BasicBlock* allocation_block) {
+              InstructionSet* local_uses, SlotSet* spills, llvm::BasicBlock* allocation_block,
+              bool acyclic = false) {
         const bool follow_loaded_refs = local_uses != nullptr;
         struct Work {
             llvm::Value* value;
@@ -151,14 +189,11 @@ private:
                             continue;
                         }
                         llvm::SmallVector<llvm::LoadInst*, 8> loads;
-                        if (find_spill_loads(store, slots_, loads)) {
-                            if (local && allocation_block && store->getParent() != allocation_block) {
-                                return false;
-                            }
+                        const bool carries = spills && (!local || acyclic);
+                        if (find_spill_loads(store, slots_, loads) &&
+                            (!local || !allocation_block || store->getParent() == allocation_block) &&
+                            llvm::all_of(loads, [&](llvm::LoadInst* load) { return dominates(store, load); })) {
                             for (auto* load : loads) {
-                                if (!dominates(store, load)) {
-                                    return false;
-                                }
                                 pending.push_back({load, local});
                             }
                             if (local && spills && slots_.contains(store->getPointerOperand())) {
@@ -166,15 +201,23 @@ private:
                             }
                         } else if (is_write_only_root_slot(store->getPointerOperand(), slots_)) {
                             continue;
+                        } else if (carries &&
+                                   (loads.clear(), find_carrier_loads(carrier_base(store->getPointerOperand()),
+                                                                      slots_, loads))) {
+                            // The memory may also hold other references, so it stays a root.
+                            for (auto* load : loads) {
+                                pending.push_back({load, local});
+                            }
                         } else {
                             return false;
                         }
                     }
                 } else if (llvm::isa<llvm::GetElementPtrInst, llvm::BitCastInst>(user)) {
                     pending.push_back({user, local});
-                } else if (follow_loaded_refs &&
-                           llvm::isa<llvm::PHINode, llvm::SelectInst, llvm::ExtractValueInst,
-                                     llvm::InsertValueInst>(user)) {
+                } else if (llvm::isa<llvm::SelectInst, llvm::ExtractValueInst, llvm::InsertValueInst>(user) ||
+                           (llvm::isa<llvm::PHINode>(user) &&
+                            (follow_loaded_refs || !local || (spills && acyclic)))) {
+                    // Slices and strings carry the reference inside an aggregate.
                     if (user->getType()->isPointerTy() || user->getType()->isAggregateType()) {
                         pending.push_back({user, local});
                     }
@@ -199,6 +242,33 @@ private:
             }
         }
         return true;
+    }
+
+    // Returns the memory that addr is a constant offset into.
+    static llvm::Value* carrier_base(llvm::Value* addr) {
+        while (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(addr)) {
+            if (!gep->hasAllConstantIndices()) {
+                break;
+            }
+            addr = gep->getPointerOperand();
+        }
+        return addr;
+    }
+
+    // Reports whether block can run more than once in a call of its function.
+    static bool in_cycle(llvm::BasicBlock* block) {
+        llvm::SmallPtrSet<llvm::BasicBlock*, 32> seen;
+        llvm::SmallVector<llvm::BasicBlock*, 16> pending(llvm::successors(block));
+        while (!pending.empty()) {
+            llvm::BasicBlock* next = pending.pop_back_val();
+            if (next == block) {
+                return true;
+            }
+            if (seen.insert(next).second) {
+                llvm::append_range(pending, llvm::successors(next));
+            }
+        }
+        return false;
     }
 
     bool dominates(llvm::Instruction* def, llvm::Instruction* use) {

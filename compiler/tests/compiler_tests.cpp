@@ -1313,6 +1313,75 @@ std::string_view ir_function(std::string_view ir, std::string_view name) {
     return {};
 }
 
+void test_array_slice_promotion() {
+    using namespace baf_lang;
+    constexpr std::string_view source =
+        "type Holder struct {\n    s []u8\n}\n"
+        "fn sum(s []u8) i64 {\n"
+        "    t := i64(0)\n"
+        "    for _, b := range s {\n        t += i64(b)\n    }\n"
+        "    return t\n"
+        "}\n"
+        // Promoted: the slices never leave the call.
+        "fn reassigned(n i64) i64 {\n"
+        "    var a [32]u8\n    a[1] = 3\n"
+        "    s := a[:]\n    s = s[:n]\n"
+        "    return sum(s)\n"
+        "}\n"
+        "fn either(flag bool, n i64) i64 {\n"
+        "    var a [16]u8\n    var b [16]u8\n"
+        "    s := a[:]\n"
+        "    if flag {\n        s = b[:]\n    }\n"
+        "    if n > 16 {\n        s = make([]u8, n)\n    }\n"
+        "    return sum(s)\n"
+        "}\n"
+        "fn per_iteration() i64 {\n"
+        "    t := i64(0)\n"
+        "    for i := 0; i < 3; i++ {\n"
+        "        var a [8]u8\n        a[0] = u8(i)\n        t += sum(a[:])\n"
+        "    }\n"
+        "    return t\n"
+        "}\n"
+        // Kept on the heap: each slice outlives the array's scope.
+        "fn carried() i64 {\n"
+        "    var previous []u8\n    t := i64(0)\n"
+        "    for i := 0; i < 3; i++ {\n"
+        "        var a [8]u8\n        a[0] = u8(i)\n"
+        "        if previous != nil {\n            t += i64(previous[0])\n        }\n"
+        "        previous = a[:]\n"
+        "    }\n"
+        "    return t\n"
+        "}\n"
+        "fn returned() []u8 {\n    var a [8]u8\n    return a[:]\n}\n"
+        "fn stored(h *Holder) void {\n    var a [8]u8\n    h.s = a[:]\n}\n"
+        // Passing the functions to outside code keeps the optimizer from dropping them.
+        "extern fn keep_n(f fn(i64) i64) void\n"
+        "extern fn keep_flag(f fn(bool, i64) i64) void\n"
+        "extern fn keep_0(f fn() i64) void\n"
+        "extern fn keep_slice(f fn() []u8) void\n"
+        "extern fn keep_holder(f fn(*Holder) void) void\n"
+        "fn main() void {\n"
+        "    keep_n(reassigned)\n    keep_flag(either)\n    keep_0(per_iteration)\n"
+        "    keep_0(carried)\n    keep_slice(returned)\n    keep_holder(stored)\n"
+        "}\n";
+    const auto ir = compile_source_to_ir(source, "arrays.baf", BuildProfile::Optimized, "arrays");
+    EXPECT_TRUE(ir.has_value());
+    if (!ir) return;
+    for (std::string_view name : {"baf_fn_p0_reassigned", "baf_fn_p0_per_iteration"}) {
+        const std::string_view fn = ir_function(*ir, name);
+        EXPECT_TRUE(!fn.empty());
+        EXPECT_TRUE(!fn.contains("baf_gc_alloc"));
+    }
+    // Only the make remains.
+    const std::string_view either = ir_function(*ir, "baf_fn_p0_either");
+    EXPECT_TRUE(!either.contains("tdesc_[16]u8"));
+    for (std::string_view name : {"baf_fn_p0_carried", "baf_fn_p0_returned", "baf_fn_p0_stored"}) {
+        const std::string_view fn = ir_function(*ir, name);
+        EXPECT_TRUE(!fn.empty());
+        EXPECT_TRUE(fn.contains("tdesc_[8]u8"));
+    }
+}
+
 void test_runtime_mode_checks() {
     using namespace baf_lang;
     constexpr std::string_view prelude =
@@ -1796,6 +1865,7 @@ int main() {
     test_try_and_or();
     test_demand_driven_codegen();
     test_gc_frame_sinking();
+    test_array_slice_promotion();
     test_runtime_mode_checks();
     test_runtime_mode_codegen();
     test_exported_functions();
