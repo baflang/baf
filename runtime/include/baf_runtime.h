@@ -148,6 +148,8 @@ int64_t baf_gc_bytes_allocated(void);
 /* Cumulative heap allocations and bytes charged, including map backing tables. */
 void baf_gc_allocation_totals(uint64_t* allocs_out, uint64_t* bytes_out);
 int64_t baf_gc_collections(void);
+/* Last pause duration and, if requested, the completed collection count from the same snapshot. */
+int64_t baf_gc_last_pause_ns(int64_t* collections_out);
 void baf_gc_set_threshold(int64_t bytes);
 
 /* Slices & bounds checks */

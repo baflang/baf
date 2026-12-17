@@ -123,6 +123,7 @@ uint16_t g_fast_start_cursor = 0;
 uint32_t g_fast_payload_bytes = 0;
 
 uint64_t g_collections = 0;
+int64_t g_last_pause_ns = 0;
 uint64_t g_gc_threshold = kMinThresholdBytes;
 uint64_t g_reclaimed_objects = 0;
 uint64_t g_reclaimed_bytes = 0;
@@ -212,6 +213,7 @@ inline uint64_t compute_thread_budget() {
 }
 
 void collect_locked() {
+    const int64_t pause_started = baf_time_monotonic_ns();
     baf_thread_detail::stop_world();
     sync_fast_alloc();
     g_thread_large_cache_bytes = 0;
@@ -231,6 +233,7 @@ void collect_locked() {
     __atomic_store_n(&g_external_threshold, external_threshold, __ATOMIC_RELAXED);
     ++g_collections;
     baf_thread_detail::resume_world();
+    g_last_pause_ns = baf_time_monotonic_ns() - pause_started;
 }
 
 void* alloc_large_object_unlocked(const BafTypeDesc* desc, uint64_t elem_count, uint64_t total_bytes,
@@ -563,6 +566,7 @@ void baf_rt_shutdown(void) {
     g_reclaimed_objects = 0;
     g_reclaimed_bytes = 0;
     g_collections = 0;
+    g_last_pause_ns = 0;
     g_gc_threshold = kMinThresholdBytes;
     __atomic_store_n(&g_external_bytes, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_external_threshold, kMinExternalThresholdBytes, __ATOMIC_RELAXED);
@@ -716,6 +720,14 @@ void baf_gc_allocation_totals(uint64_t* allocs_out, uint64_t* bytes_out) {
 int64_t baf_gc_collections(void) {
     baf_thread_detail::HeapAccess access;
     return static_cast<int64_t>(g_collections);
+}
+
+int64_t baf_gc_last_pause_ns(int64_t* collections_out) {
+    baf_thread_detail::HeapAccess access;
+    if (collections_out != nullptr) {
+        *collections_out = static_cast<int64_t>(g_collections);
+    }
+    return g_last_pause_ns;
 }
 
 void baf_gc_set_threshold(int64_t bytes) {

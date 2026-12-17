@@ -24,6 +24,21 @@ The runner measures each case on one logical CPU and again on up to four, using 
 - **`task_runtime` mutex** starts four tasks together and runs them against one counter under a mutex. Each task times 512 batches of 512 lock, update, and unlock operations. The workload stays fixed across CPU counts. Rust uses the standard library mutex inside Tokio tasks.
 - **`gc_alloc`** keeps 16,384 eight-node chains alive across 256 allocation batches. Each batch creates 512 more chains and 32 buffers alternating between 16 and 64 KiB. It writes and reads one byte per 4 KiB of buffer. The live set and batches are divided among one allocation worker per selected logical CPU. Execution timing starts after the live set is built and ends after workers finish, including the final live-set checksum. Baf and Go reclaim memory through garbage collection, while Rust uses `Box` and `Vec` with scoped threads and ownership-based cleanup.
 
+## GC pauses on large live heaps
+
+`gc_alloc` measures allocation throughput and batch latency with about 2 MiB of live node payload. Run `gc_pause` separately to measure how Baf's collection pauses scale with the retained heap. It takes the heap shape, a target size in MiB, and an optional collection count (default 5).
+
+```sh
+BAF_STD_DIR=$PWD/std build/compiler/baf build --optimized benchmarks/gc_pause/main.baf -o build/gc_pause
+build/gc_pause graph 16 3
+build/gc_pause graph 2048 5
+build/gc_pause bytes 2048 5
+```
+
+The `graph` shape keeps separately allocated binary-tree nodes alive. The `bytes` shape keeps 1 MiB byte buffers alive and writes one byte per page so the backing pages are resident. Both shapes retain their live heap throughout the run and verify it afterward. A warm-up collection runs before timing. During measurement one task churns short-lived buffers and lets the runtime trigger collections at its normal heap threshold, while a separate task measures how late it wakes from a 1 ms sleep.
+
+The output includes the actual live bytes and object count after warm-up, each GC pause in nanoseconds, and the median and maximum pause. Pause timing includes waiting for workers to stop, marking, sweeping, and resuming the workers. The maximum timer lateness measures scheduling delay seen by a task and also includes noise from the OS. Use the same CPU affinity for comparisons. Budget for roughly twice the live heap size plus runtime overhead in RAM, since Baf currently grows the heap toward twice the post-collection size before collecting again.
+
 ## Map churn and JSON
 
 ```sh
