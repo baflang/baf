@@ -6,11 +6,7 @@
 #include <cstdint>
 #include <fcntl.h>
 #include <signal.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/wait.h>
-
-static_assert(sizeof(BafFileStat) == 24, "BafFileStat size must match Baf FileStat");
 
 namespace {
 
@@ -22,14 +18,6 @@ int64_t g_argc = 0;
 const char* const* g_argv = nullptr;
 int64_t g_envc = 0;
 const char* const* g_envp = nullptr;
-
-struct LinuxDirent64 {
-    uint64_t d_ino;
-    int64_t d_off;
-    uint16_t d_reclen;
-    uint8_t d_type;
-    char d_name[];
-};
 
 int64_t cstr_len(const char* s) {
     if (s == nullptr) {
@@ -253,13 +241,6 @@ int64_t copy_cpath(BafString s, char* buf, int64_t cap) {
     return 0;
 }
 
-void fill_stat(const struct stat& st, BafFileStat* out) {
-    out->size = static_cast<int64_t>(st.st_size);
-    out->mod_time_sec = static_cast<int64_t>(st.st_mtim.tv_sec);
-    out->mode = static_cast<uint32_t>(st.st_mode);
-    out->is_dir = S_ISDIR(st.st_mode) ? 1U : 0U;
-}
-
 int64_t copy_cstr_slice(const char* src, uint8_t* dst, int64_t cap) {
     if (src == nullptr) {
         return 0;
@@ -354,35 +335,6 @@ int64_t baf_os_env_copy(int64_t index, uint8_t* dst, int64_t cap) {
     return copy_cstr_slice(g_envp[index], dst, cap);
 }
 
-int64_t baf_os_getpid(void) {
-    return syscall(SYS_getpid, 0);
-}
-
-int64_t baf_os_getcwd(uint8_t* dst, int64_t cap) {
-    if (dst == nullptr || cap <= 0) {
-        return -EINVAL;
-    }
-    const int64_t rc = syscall(SYS_getcwd, reinterpret_cast<uint64_t>(dst),
-                               static_cast<uint64_t>(cap));
-    if (rc < 0) {
-        return rc;
-    }
-    // SYS_getcwd returns length including the trailing NUL on Linux.
-    if (rc > 0 && dst[rc - 1] == '\0') {
-        return rc - 1;
-    }
-    return rc;
-}
-
-int64_t baf_os_chdir(BafString path) {
-    char buf[kMaxPathBytes];
-    const int64_t err = copy_cpath(path, buf, sizeof(buf));
-    if (err < 0) {
-        return err;
-    }
-    return syscall(SYS_chdir, reinterpret_cast<uint64_t>(buf));
-}
-
 int64_t baf_os_getrandom(uint8_t* dst, int64_t len) {
     if (len == 0) {
         return 0;
@@ -411,255 +363,6 @@ int64_t baf_os_getrandom(uint8_t* dst, int64_t len) {
         baf_thread_detail::task_block_end();
     }
     return rc < 0 ? rc : done;
-}
-
-int64_t baf_os_open(BafString path, int64_t flags, uint32_t perm) {
-    char buf[kMaxPathBytes];
-    const int64_t err = copy_cpath(path, buf, sizeof(buf));
-    if (err < 0) {
-        return err;
-    }
-    int64_t rc;
-    do {
-        rc = syscall(SYS_openat,
-                     static_cast<uint64_t>(AT_FDCWD),
-                     reinterpret_cast<uint64_t>(buf),
-                     static_cast<uint64_t>(flags | O_CLOEXEC),
-                     static_cast<uint64_t>(perm));
-    } while (rc == -EINTR);
-    return rc;
-}
-
-int64_t baf_os_close(int64_t fd) {
-    if (fd < 0) {
-        return -EBADF;
-    }
-    return syscall(SYS_close, static_cast<uint64_t>(fd));
-}
-
-int64_t baf_os_read(int64_t fd, uint8_t* buf, int64_t len) {
-    if (fd < 0) {
-        return -EBADF;
-    }
-    if (len <= 0) {
-        return 0;
-    }
-    const bool threaded = baf_rt_threaded;
-    if (threaded) {
-        baf_thread_detail::task_block_begin();
-    }
-    int64_t rc;
-    do {
-        rc = syscall(SYS_read,
-                     static_cast<uint64_t>(fd),
-                     reinterpret_cast<uint64_t>(buf),
-                     static_cast<uint64_t>(len));
-    } while (rc == -EINTR);
-    if (threaded) {
-        baf_thread_detail::task_block_end();
-    }
-    return rc;
-}
-
-int64_t baf_os_write(int64_t fd, const uint8_t* buf, int64_t len) {
-    if (fd < 0) {
-        return -EBADF;
-    }
-    if (len <= 0) {
-        return 0;
-    }
-    const bool threaded = baf_rt_threaded;
-    if (threaded) {
-        baf_thread_detail::task_block_begin();
-    }
-    int64_t rc;
-    do {
-        rc = syscall(SYS_write,
-                     static_cast<uint64_t>(fd),
-                     reinterpret_cast<uint64_t>(buf),
-                     static_cast<uint64_t>(len));
-    } while (rc == -EINTR);
-    if (threaded) {
-        baf_thread_detail::task_block_end();
-    }
-    return rc;
-}
-
-int64_t baf_os_lseek(int64_t fd, int64_t offset, int64_t whence) {
-    if (fd < 0) {
-        return -EBADF;
-    }
-    return syscall(SYS_lseek,
-                   static_cast<uint64_t>(fd),
-                   static_cast<uint64_t>(offset),
-                   static_cast<uint64_t>(whence));
-}
-
-int64_t baf_os_fsync(int64_t fd) {
-    if (fd < 0) {
-        return -EBADF;
-    }
-    int64_t rc;
-    do {
-        rc = syscall(SYS_fsync, static_cast<uint64_t>(fd));
-    } while (rc == -EINTR);
-    return rc;
-}
-
-int64_t baf_os_stat(BafString path, BafFileStat* out) {
-    if (out == nullptr) {
-        return -EINVAL;
-    }
-    char buf[kMaxPathBytes];
-    const int64_t err = copy_cpath(path, buf, sizeof(buf));
-    if (err < 0) {
-        return err;
-    }
-    struct stat st{};
-    const int64_t rc = syscall(SYS_newfstatat,
-                               static_cast<uint64_t>(AT_FDCWD),
-                               reinterpret_cast<uint64_t>(buf),
-                               reinterpret_cast<uint64_t>(&st),
-                               0);
-    if (rc < 0) {
-        return rc;
-    }
-    fill_stat(st, out);
-    return 0;
-}
-
-int64_t baf_os_fstat(int64_t fd, BafFileStat* out) {
-    if (fd < 0) {
-        return -EBADF;
-    }
-    if (out == nullptr) {
-        return -EINVAL;
-    }
-    struct stat st{};
-    const int64_t rc = syscall(SYS_fstat,
-                               static_cast<uint64_t>(fd),
-                               reinterpret_cast<uint64_t>(&st));
-    if (rc < 0) {
-        return rc;
-    }
-    fill_stat(st, out);
-    return 0;
-}
-
-int64_t baf_os_mkdir(BafString path, uint32_t perm) {
-    char buf[kMaxPathBytes];
-    const int64_t err = copy_cpath(path, buf, sizeof(buf));
-    if (err < 0) {
-        return err;
-    }
-    return syscall(SYS_mkdirat,
-                   static_cast<uint64_t>(AT_FDCWD),
-                   reinterpret_cast<uint64_t>(buf),
-                   static_cast<uint64_t>(perm));
-}
-
-int64_t baf_os_unlink(BafString path) {
-    char buf[kMaxPathBytes];
-    const int64_t err = copy_cpath(path, buf, sizeof(buf));
-    if (err < 0) {
-        return err;
-    }
-    return syscall(SYS_unlinkat,
-                   static_cast<uint64_t>(AT_FDCWD),
-                   reinterpret_cast<uint64_t>(buf),
-                   0);
-}
-
-int64_t baf_os_rmdir(BafString path) {
-    char buf[kMaxPathBytes];
-    const int64_t err = copy_cpath(path, buf, sizeof(buf));
-    if (err < 0) {
-        return err;
-    }
-    return syscall(SYS_unlinkat,
-                   static_cast<uint64_t>(AT_FDCWD),
-                   reinterpret_cast<uint64_t>(buf),
-                   static_cast<uint64_t>(AT_REMOVEDIR));
-}
-
-int64_t baf_os_rename(BafString oldpath, BafString newpath) {
-    char oldbuf[kMaxPathBytes];
-    char newbuf[kMaxPathBytes];
-    const int64_t err1 = copy_cpath(oldpath, oldbuf, sizeof(oldbuf));
-    if (err1 < 0) {
-        return err1;
-    }
-    const int64_t err2 = copy_cpath(newpath, newbuf, sizeof(newbuf));
-    if (err2 < 0) {
-        return err2;
-    }
-    return syscall(SYS_renameat,
-                   static_cast<uint64_t>(AT_FDCWD),
-                   reinterpret_cast<uint64_t>(oldbuf),
-                   static_cast<uint64_t>(AT_FDCWD),
-                   reinterpret_cast<uint64_t>(newbuf));
-}
-
-int64_t baf_os_getdents64(int64_t fd, uint8_t* buf, int64_t cap) {
-    if (fd < 0) {
-        return -EBADF;
-    }
-    if (buf == nullptr || cap <= 0) {
-        return -EINVAL;
-    }
-    return syscall(SYS_getdents64,
-                   static_cast<uint64_t>(fd),
-                   reinterpret_cast<uint64_t>(buf),
-                   static_cast<uint64_t>(cap));
-}
-
-int64_t baf_os_dirent_copy(const uint8_t* buf, int64_t offset, int64_t* next_off_out,
-                           uint8_t* kind_out, uint8_t* name_dst, int64_t name_cap) {
-    if (buf == nullptr || offset < 0) {
-        return -EINVAL;
-    }
-    const auto* de = reinterpret_cast<const LinuxDirent64*>(buf + offset);
-    if (de->d_reclen < 20) {
-        return -EINVAL;
-    }
-    if (next_off_out != nullptr) {
-        *next_off_out = offset + static_cast<int64_t>(de->d_reclen);
-    }
-    if (kind_out != nullptr) {
-        if (de->d_type == 4) { // DT_DIR
-            *kind_out = 1;
-        } else if (de->d_type == 0) { // DT_UNKNOWN
-            *kind_out = 2;
-        } else {
-            *kind_out = 0;
-        }
-    }
-    const int64_t max_name = static_cast<int64_t>(de->d_reclen) - 19;
-    int64_t name_len = 0;
-    while (name_len < max_name && de->d_name[name_len] != '\0') {
-        ++name_len;
-    }
-    if (name_dst != nullptr && name_cap > 0) {
-        const int64_t n = (name_len < name_cap) ? name_len : name_cap;
-        if (n > 0) {
-            baf_rt_memcpy(name_dst, de->d_name, static_cast<uint64_t>(n));
-        }
-    }
-    return name_len;
-}
-
-int64_t baf_os_pipe(int64_t* read_fd_out, int64_t* write_fd_out) {
-    if (read_fd_out == nullptr || write_fd_out == nullptr) {
-        return -EINVAL;
-    }
-    int fds[2] = {-1, -1};
-    const int64_t rc = syscall(SYS_pipe2, reinterpret_cast<uint64_t>(fds), O_CLOEXEC);
-    if (rc < 0) {
-        return rc;
-    }
-    *read_fd_out = fds[0];
-    *write_fd_out = fds[1];
-    return 0;
 }
 
 int64_t baf_os_spawn(BafString path, const BafString* argv, int64_t argc,
@@ -842,49 +545,6 @@ int64_t baf_os_spawn(BafString path, const BafString* argv, int64_t argc,
 
     *pid_out = pid;
     return 0;
-}
-
-int64_t baf_os_waitpid(int64_t pid, int32_t* exit_code_out, int32_t* signal_out) {
-    if (pid <= 0 || exit_code_out == nullptr || signal_out == nullptr) {
-        return -EINVAL;
-    }
-    const bool threaded = baf_rt_threaded;
-    if (threaded) {
-        baf_thread_detail::task_block_begin();
-    }
-    int status = 0;
-    int64_t rc;
-    do {
-        rc = syscall(SYS_wait4,
-                     static_cast<uint64_t>(pid),
-                     reinterpret_cast<uint64_t>(&status),
-                     0,
-                     0);
-    } while (rc == -EINTR);
-    if (threaded) {
-        baf_thread_detail::task_block_end();
-    }
-    if (rc < 0) {
-        return rc;
-    }
-    if (WIFEXITED(status)) {
-        *exit_code_out = WEXITSTATUS(status);
-        *signal_out = 0;
-    } else if (WIFSIGNALED(status)) {
-        *exit_code_out = -1;
-        *signal_out = WTERMSIG(status);
-    } else {
-        *exit_code_out = -1;
-        *signal_out = 0;
-    }
-    return 0;
-}
-
-int64_t baf_os_kill(int64_t pid, int64_t sig) {
-    if (pid <= 0) {
-        return -EINVAL;
-    }
-    return syscall(SYS_kill, static_cast<uint64_t>(pid), static_cast<uint64_t>(sig));
 }
 
 } // extern "C"

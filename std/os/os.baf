@@ -36,42 +36,20 @@ pub const seek_end     i64 = 2
 
 const err_eperm     i64 = 1
 const err_enoent    i64 = 2
+const err_eintr     i64 = 4
 const err_ebadf     i64 = 9
 const err_eacces    i64 = 13
 const err_eexist    i64 = 17
+const err_enotdir   i64 = 20
 const err_eisdir    i64 = 21
+const err_einval    i64 = 22
+const err_erange    i64 = 34
 const err_enotempty i64 = 39
-
-// Layout must match BafFileStat in runtime/include/baf_runtime.h.
-type RawStat struct {
-    size         i64
-    mod_time_sec i64
-    mode         u32
-    is_dir       u32
-}
 
 extern fn baf_os_argc() i64
 extern fn baf_os_arg_copy(index i64, dst *u8, cap i64) i64
 extern fn baf_os_envc() i64
 extern fn baf_os_env_copy(index i64, dst *u8, cap i64) i64
-extern fn baf_os_getpid() i64
-extern fn baf_os_getcwd(dst *u8, cap i64) i64
-extern fn baf_os_chdir(path str) i64
-extern fn baf_os_open(path str, flags i64, perm u32) i64
-extern fn baf_os_close(fd i64) i64
-extern fn baf_os_read(fd i64, buf *u8, len i64) i64
-extern fn baf_os_write(fd i64, buf *u8, len i64) i64
-extern fn baf_os_lseek(fd i64, offset i64, whence i64) i64
-extern fn baf_os_fsync(fd i64) i64
-extern fn baf_os_stat(path str, out *RawStat) i64
-extern fn baf_os_fstat(fd i64, out *RawStat) i64
-extern fn baf_os_mkdir(path str, perm u32) i64
-extern fn baf_os_unlink(path str) i64
-extern fn baf_os_rmdir(path str) i64
-extern fn baf_os_rename(oldpath str, newpath str) i64
-extern fn baf_os_getdents64(fd i64, buf *u8, cap i64) i64
-extern fn baf_os_dirent_copy(buf *u8, offset i64, next_off *i64, kind *u8, name_dst *u8, name_cap i64) i64
-extern fn baf_os_pipe(read_fd_out *i64, write_fd_out *i64) i64
 
 // Records an error and the operation and file path that caused it.
 pub type PathError struct {
@@ -239,7 +217,7 @@ pub fn exit(code i64) void {
 
 // Returns the process ID of the caller.
 pub fn getpid() i64 {
-    return baf_os_getpid()
+    return sys.syscall1(sys.sys_getpid, 0)
 }
 
 // Returns a rooted path name corresponding to the current working directory.
@@ -247,11 +225,11 @@ pub fn getwd() (str, error) {
     cap_sz := i64(256)
     for cap_sz <= 65536 {
         buf := make([]u8, cap_sz)
-        n := baf_os_getcwd(&buf[0], cap_sz)
+        n := raw_getcwd(buf)
         if n >= 0 {
             return str(buf[:n]), nil
         }
-        if n != -34 { // ERANGE
+        if n != -err_erange {
             return "", path_error("getwd", ".", -n)
         }
         cap_sz *= 2
@@ -261,7 +239,7 @@ pub fn getwd() (str, error) {
 
 // Changes the current working directory to dir.
 pub fn chdir(dir str) error {
-    rc := baf_os_chdir(dir)
+    rc := raw_chdir(dir)
     if rc < 0 {
         return path_error("chdir", dir, -rc)
     }
@@ -352,7 +330,7 @@ pub fn (f *File) read(buf []u8) (i64, error) {
     if len(buf) == 0 {
         return 0, nil
     }
-    n := baf_os_read(f.raw_fd, &buf[0], len(buf))
+    n := raw_read(f.raw_fd, buf)
     if n < 0 {
         return 0, path_error("read", f.path, -n)
     }
@@ -376,7 +354,7 @@ pub fn (f *File) write(data []u8) (i64, error) {
     }
     written := 0
     for written < len(data) {
-        n := baf_os_write(f.raw_fd, &data[written], len(data) - written)
+        n := raw_write(f.raw_fd, data[written:])
         if n < 0 {
             return written, path_error("write", f.path, -n)
         }
@@ -402,7 +380,7 @@ pub fn (f *File) seek(offset i64, whence i64) (i64, error) {
         }
         return 0, path_error("seek", name, err_ebadf)
     }
-    pos := baf_os_lseek(f.raw_fd, offset, whence)
+    pos := raw_lseek(f.raw_fd, offset, whence)
     if pos < 0 {
         return 0, path_error("seek", f.path, -pos)
     }
@@ -418,7 +396,7 @@ pub fn (f *File) sync() error {
         }
         return path_error("sync", name, err_ebadf)
     }
-    rc := baf_os_fsync(f.raw_fd)
+    rc := raw_fsync(f.raw_fd)
     if rc < 0 {
         return path_error("sync", f.path, -rc)
     }
@@ -458,8 +436,8 @@ fn info_from_raw(path str, st *RawStat) FileInfo {
         name: base_name(path),
         size: st.size,
         mode: st.mode,
-        mod_time: time.unix(st.mod_time_sec, 0),
-        is_dir: st.is_dir != 0,
+        mod_time: time.unix(st.mtime, 0),
+        is_dir: st.mode & mode_type_mask == mode_dir,
     }
 }
 
@@ -473,7 +451,7 @@ pub fn (f *File) stat() (FileInfo, error) {
         return FileInfo{}, path_error("stat", name, err_ebadf)
     }
     var raw RawStat
-    rc := baf_os_fstat(f.raw_fd, &raw)
+    rc := raw_fstat(f.raw_fd, &raw)
     if rc < 0 {
         return FileInfo{}, path_error("stat", f.path, -rc)
     }
@@ -491,7 +469,7 @@ pub fn (f *File) close() error {
     }
     fd := f.raw_fd
     f.raw_fd = -1
-    rc := baf_os_close(fd)
+    rc := raw_close(fd)
     if rc < 0 {
         return path_error("close", f.path, -rc)
     }
@@ -511,18 +489,17 @@ pub fn new_file(fd i64, name str) *File {
 
 // Returns a connected pair of Files: a read end and a write end.
 pub fn pipe() (*File, *File, error) {
-    var rfd i64
-    var wfd i64
-    rc := baf_os_pipe(&rfd, &wfd)
+    fds := make([]i32, 2)
+    rc := raw_pipe(fds)
     if rc < 0 {
         return nil, nil, path_error("pipe", "", -rc)
     }
-    return new_file(rfd, "|0"), new_file(wfd, "|1"), nil
+    return new_file(i64(fds[0]), "|0"), new_file(i64(fds[1]), "|1"), nil
 }
 
 // Opens path with the specified o_* flags and permission bits.
 pub fn open_file(path str, flags i64, perm u32) (*File, error) {
-    fd := baf_os_open(path, flags, perm)
+    fd := raw_open(path, flags, perm)
     if fd < 0 {
         return nil, path_error("open", path, -fd)
     }
@@ -580,7 +557,7 @@ pub fn write_file(path str, data []u8, perm u32) error {
 // Returns the FileInfo describing the named file or directory.
 pub fn stat(path str) (FileInfo, error) {
     var raw RawStat
-    rc := baf_os_stat(path, &raw)
+    rc := raw_stat(path, &raw)
     if rc < 0 {
         return FileInfo{}, path_error("stat", path, -rc)
     }
@@ -595,7 +572,7 @@ pub fn exists(path str) bool {
 
 // Creates a new directory with the given name and permission bits.
 pub fn mkdir(path str, perm u32) error {
-    rc := baf_os_mkdir(path, perm)
+    rc := raw_mkdir(path, perm)
     if rc < 0 {
         return path_error("mkdir", path, -rc)
     }
@@ -639,16 +616,16 @@ pub fn mkdir_all(path str, perm u32) error {
 
 // Removes the named file or empty directory.
 pub fn remove(path str) error {
-    rc := baf_os_unlink(path)
+    rc := raw_unlink(path, 0)
     if rc == 0 {
         return nil
     }
     if rc == -err_eisdir || rc == -err_eperm {
-        rc2 := baf_os_rmdir(path)
+        rc2 := raw_unlink(path, at_removedir)
         if rc2 == 0 {
             return nil
         }
-        if rc2 != -20 { // ENOTDIR
+        if rc2 != -err_enotdir {
             return path_error("remove", path, -rc2)
         }
     }
@@ -672,9 +649,8 @@ pub fn read_dir(path str) ([]DirEntry, error) {
 
     entries := make([]DirEntry, 0, 16)
     kbuf := make([]u8, 4096)
-    nbuf := make([]u8, 512)
     for {
-        n := baf_os_getdents64(f.raw_fd, &kbuf[0], len(kbuf))
+        n := raw_getdents(f.raw_fd, kbuf)
         if n < 0 {
             return nil, path_error("readdir", path, -n)
         }
@@ -683,26 +659,13 @@ pub fn read_dir(path str) ([]DirEntry, error) {
         }
         off := 0
         for off < n {
-            var next_off i64
-            var kind u8
-            nlen := baf_os_dirent_copy(&kbuf[0], off, &next_off, &kind, &nbuf[0], len(nbuf))
-            if nlen < 0 {
-                return nil, path_error("readdir", path, 22)
-            }
-            var name str
-            if nlen <= len(nbuf) {
-                name = str(nbuf[:nlen])
-            } else {
-                big := make([]u8, nlen)
-                _ = baf_os_dirent_copy(&kbuf[0], off, &next_off, &kind, &big[0], len(big))
-                name = str(big)
-            }
-            off = next_off
+            name, kind, reclen := parse_dirent(kbuf[off:n])
+            off += reclen
             if name == "." || name == ".." {
                 continue
             }
-            is_d := kind == 1
-            if kind == 2 {
+            is_d := kind == dirent_dir
+            if kind == dirent_unknown {
                 st, serr := stat(join_path(path, name))
                 if serr == nil {
                     is_d = st.is_dir
@@ -740,7 +703,7 @@ pub fn remove_all(path str) error {
         child := join_path(path, e.name)
         try remove_all(child)
     }
-    rc := baf_os_rmdir(path)
+    rc := raw_unlink(path, at_removedir)
     if rc < 0 && -rc != err_enoent {
         return path_error("remove", path, -rc)
     }
@@ -749,7 +712,7 @@ pub fn remove_all(path str) error {
 
 // Renames (moves) oldpath to newpath.
 pub fn rename(oldpath str, newpath str) error {
-    rc := baf_os_rename(oldpath, newpath)
+    rc := raw_rename(oldpath, newpath)
     if rc < 0 {
         return path_error("rename", oldpath, -rc)
     }

@@ -312,44 +312,16 @@ void baf_time_realtime(int64_t* sec_out, int64_t* nsec_out);
 void baf_time_sleep_ns(int64_t ns);
 
 /* OS & filesystem (std/os) */
-typedef struct BafFileStat {
-    int64_t size;
-    int64_t mod_time_sec;
-    uint32_t mode;
-    uint32_t is_dir;
-} BafFileStat;
-
 void baf_os_init_args(const void* init_sp);
 int64_t baf_os_argc(void);
 int64_t baf_os_arg_copy(int64_t index, uint8_t* dst, int64_t cap);
 int64_t baf_os_envc(void);
 int64_t baf_os_env_copy(int64_t index, uint8_t* dst, int64_t cap);
-int64_t baf_os_getpid(void);
-int64_t baf_os_getcwd(uint8_t* dst, int64_t cap);
-int64_t baf_os_chdir(BafString path);
 int64_t baf_os_getrandom(uint8_t* dst, int64_t len);
-int64_t baf_os_open(BafString path, int64_t flags, uint32_t perm);
-int64_t baf_os_close(int64_t fd);
-int64_t baf_os_read(int64_t fd, uint8_t* buf, int64_t len);
-int64_t baf_os_write(int64_t fd, const uint8_t* buf, int64_t len);
-int64_t baf_os_lseek(int64_t fd, int64_t offset, int64_t whence);
-int64_t baf_os_fsync(int64_t fd);
-int64_t baf_os_stat(BafString path, BafFileStat* out);
-int64_t baf_os_fstat(int64_t fd, BafFileStat* out);
-int64_t baf_os_mkdir(BafString path, uint32_t perm);
-int64_t baf_os_unlink(BafString path);
-int64_t baf_os_rmdir(BafString path);
-int64_t baf_os_rename(BafString oldpath, BafString newpath);
-int64_t baf_os_getdents64(int64_t fd, uint8_t* buf, int64_t cap);
-int64_t baf_os_dirent_copy(const uint8_t* buf, int64_t offset, int64_t* next_off_out,
-                           uint8_t* kind_out, uint8_t* name_dst, int64_t name_cap);
-int64_t baf_os_pipe(int64_t* read_fd_out, int64_t* write_fd_out);
 int64_t baf_os_spawn(BafString path, const BafString* argv, int64_t argc,
                      const BafString* envp, int64_t envc, BafString dir,
                      int64_t stdin_fd, int64_t stdout_fd, int64_t stderr_fd,
                      int64_t* pid_out);
-int64_t baf_os_waitpid(int64_t pid, int32_t* exit_code_out, int32_t* signal_out);
-int64_t baf_os_kill(int64_t pid, int64_t sig);
 
 #ifdef __cplusplus
 }

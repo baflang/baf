@@ -597,7 +597,7 @@ done
 "$BAF_BIN" check "$STD_DIR/sync/sync.baf"
 "$BAF_BIN" check "$STD_DIR/task/task.baf"
 "$BAF_BIN" check "$STD_DIR/time/time.baf"
-"$BAF_BIN" check "$STD_DIR/os/os.baf"
+"$BAF_BIN" check "$STD_DIR/os"
 "$BAF_BIN" check "$STD_DIR/net"
 "$BAF_BIN" check "$STD_DIR/net/url"
 "$BAF_BIN" check "$STD_DIR/net/http"

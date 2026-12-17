@@ -1,7 +1,10 @@
 import (
     "io"
+    "strconv"
     "strings"
+    "task"
     "testing"
+    "time"
 )
 
 fn test_args_pid_wd_env(t *testing.T) void {
@@ -82,4 +85,90 @@ fn test_files_dirs_and_interfaces(t *testing.T) void {
     t.assert(pwe == nil && pw.close() == nil, "pipe write and close")
     pbytes, pre := io.read_all(pr)
     t.assert(pre == nil && str(pbytes) == "pipe-ok" && pr.close() == nil, "pipe read_all and close")
+}
+
+fn has_errno(err error, code i64) bool {
+    return err != nil && strings.has_suffix(err.error(), ": errno " + strconv.itoa(code))
+}
+
+fn test_invalid_paths(t *testing.T) void {
+    _, err := stat("")
+    t.assert(has_errno(err, err_enoent), "an empty path should not exist")
+    _, err = open("/tmp\0/hidden")
+    t.assert(has_errno(err, err_einval), "a null byte should be rejected")
+    t.assert(has_errno(rename("/tmp", "a\0b"), err_einval), "rename should check both paths")
+    _, err = stat(strings.repeat("a/", 2048))
+    t.assert(has_errno(err, 36), "a path of 4096 bytes should be too long")
+    _, err = read_dir("/dev/null")
+    t.assert(has_errno(err, err_enotdir), "read_dir should reject a file")
+}
+
+fn test_stat_fields(t *testing.T) void {
+    info, err := stat("/")
+    t.assert(err == nil && info.is_dir && info.name == "/", "root should be a directory")
+
+    f, cerr := create_temp("", "baf-stat-*")
+    t.assert(cerr == nil, "create_temp should succeed")
+    defer remove(f.name())
+    defer f.close()
+    before := time.now().unix()
+    _, _ = f.write_string("12345")
+    info, err = f.stat()
+    t.assert(err == nil && info.size == 5 && !info.is_dir, "size of an open file")
+    t.assert(info.mode == 0x8180, "regular file with mode 0600")
+    age := info.mod_time.unix() - before
+    t.assert(age >= -2 && age <= 2, "modification time should be current")
+}
+
+// The entries span several getdents64 calls and include names of the maximum length.
+fn test_read_dir_large(t *testing.T) void {
+    root, err := mkdir_temp("", "baf-dir-*")
+    t.assert(err == nil, "mkdir_temp should succeed")
+    defer remove_all(root)
+    for i := 0; i < 300; i++ {
+        digits := strconv.itoa(1000 + i)
+        name := digits + strings.repeat("x", i % 252)
+        if i % 10 == 0 {
+            t.assert(mkdir(root + "/" + name, u32(0x1c0)) == nil, "mkdir should succeed")
+        } else {
+            t.assert(write_file(root + "/" + name, nil, u32(0x180)) == nil, "write_file should succeed")
+        }
+    }
+    entries, derr := read_dir(root)
+    t.assert(derr == nil && len(entries) == 300, "read_dir should return every entry")
+    for i, e := range entries {
+        t.assert(e.name == strconv.itoa(1000 + i) + strings.repeat("x", i % 252), "entry name")
+        t.assert(e.is_dir == (i % 10 == 0), "entry type")
+    }
+}
+
+// Tasks stat and read files while others allocate, so collections overlap the syscalls.
+fn test_concurrent_calls(t *testing.T) void {
+    root, err := mkdir_temp("", "baf-tasks-*")
+    t.assert(err == nil, "mkdir_temp should succeed")
+    defer remove_all(root)
+    failures := make([]bool, 8)
+    err = task.scope((s task.Scope) error => {
+        for i := 0; i < len(failures); i++ {
+            id := i
+            s.spawn(() error => {
+                path := root + "/file-" + strconv.itoa(id)
+                for n := 0; n < 200; n++ {
+                    text := strings.repeat(strconv.itoa(id), n)
+                    werr := write_file(path, []u8(text), u32(0x180))
+                    info, serr := stat(path)
+                    data, rerr := read_file(path)
+                    if werr != nil || serr != nil || rerr != nil || info.size != n || str(data) != text {
+                        failures[id] = true
+                    }
+                }
+                return nil
+            })
+        }
+        return nil
+    })
+    t.assert(err == nil, "task scope should succeed")
+    for _, failed := range failures {
+        t.assert(!failed, "concurrent file operations should succeed")
+    }
 }
