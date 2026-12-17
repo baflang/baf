@@ -347,13 +347,16 @@ Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at
   - `baf resolve-import <import-path>`
   - `baf version`
 
-Pass a directory to compile the package, or pass a single `.baf` file to compile it standalone. `baf test` and `baf bench` default to `.` and also include `*.test.baf` files.
+For `baf build`, `baf run`, and `baf check`, pass a directory to compile the package or a `.baf` file to compile it standalone.
 
 The package loader includes ordinary files alongside files that match the build target. For example, `clock.baf` is shared, `clock.linux.baf` is shared by Linux targets, and `clock.linux_x86_64.baf` is specific to Linux x86-64. Target-specific tests put the target before `.test.baf`, as in `clock.linux_aarch64.test.baf`. An explicitly named file for a different target produces an error.
 
 Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally followed by `_x86_64` or `_aarch64`. Baf builds native executables on Linux x86-64 and AArch64. The runtime assumes 4 KiB memory pages.
 
 ### 13.2 Tests & Benchmarks
+
+`baf test` and `baf bench` search the working directory by default. A directory argument sets the starting directory. Baf runs each package with a matching `*.test.baf` file in that directory tree, skipping hidden subdirectories, directory symlinks, and nested projects. An explicit `.baf` file selects that file's suite, and an import path selects its package. The command exits with a nonzero status if any selected package fails to compile or run.
+
 - `baf test` runs non-generic `test_` functions that return `void`. A test can take a test context or declare no parameters.
 - `baf bench` runs non-generic `bench_` functions that take a benchmark context and return `void`. Results report elapsed nanoseconds, bytes allocated, and allocations per operation using cumulative Baf heap accounting.
 

@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <set>
 #include <sstream>
 #include <string_view>
 #include <unordered_set>
@@ -259,6 +260,39 @@ struct LoaderState {
 };
 
 } // namespace
+
+std::expected<std::vector<std::string>, std::string> ProgramLoader::discover_test_packages(
+    const std::string& directory) {
+    auto project = Project::load();
+    if (!project) return std::unexpected(project.error());
+
+    std::error_code ec;
+    const auto root = fs::canonical(directory, ec);
+    if (ec) return std::unexpected(std::format("cannot resolve directory '{}': {}", directory, ec.message()));
+    if (project->standard_package_path(root).empty()) {
+        if (auto check = project->manifest().check_project_directory(root); !check) {
+            return std::unexpected(check.error());
+        }
+    }
+
+    const llvm::Triple target{llvm::sys::getDefaultTargetTriple()};
+    std::set<std::string> packages;
+    const fs::recursive_directory_iterator end;
+    for (fs::recursive_directory_iterator entry(directory, ec); !ec && entry != end; entry.increment(ec)) {
+        const auto& path = entry->path();
+        if (fs::is_directory(entry->symlink_status(ec))) {
+            if (path.filename().string().starts_with('.') || fs::is_regular_file(path / "baf.toml", ec)) {
+                entry.disable_recursion_pending();
+            }
+        } else if (!ec && is_test_filename(path) && matches_target(path, target) && entry->is_regular_file(ec)) {
+            packages.insert(path.parent_path().string());
+        }
+        if (ec == std::errc::no_such_file_or_directory) ec.clear();
+        if (ec) return std::unexpected(std::format("cannot inspect '{}': {}", path.string(), ec.message()));
+    }
+    if (ec) return std::unexpected(std::format("cannot read directory '{}': {}", directory, ec.message()));
+    return std::vector(packages.begin(), packages.end());
+}
 
 std::expected<Program, std::string> ProgramLoader::load_entry(
     const std::string& entry_path, EntryMode entry_mode, const SourceOverlays* overlays) {

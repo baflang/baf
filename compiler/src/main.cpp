@@ -20,6 +20,7 @@ void print_usage() {
                  "  baf resolve-import <import-path>\n"
                  "  baf version\n\n"
                  "Baf finds baf.toml in the working directory or its nearest parent.\n"
+                 "baf test and baf bench search a directory tree, starting at '.' when no path is given.\n"
                  "baf build and baf bench default to optimized code for the host CPU.\n"
                  "baf run and baf test default to debug builds for a generic CPU.\n"
                  "baf check --overlay checks the package using a JSON object of path-to-source overrides from stdin.\n"

@@ -176,6 +176,56 @@ cat > baf.toml <<'EOF'
 name = 'baf_e2e' # Project-local import prefix.
 EOF
 
+suite_dir="$tmp_dir/suite"
+mkdir -p "$suite_dir/group/child" "$suite_dir/.baf/deps" "$suite_dir/nested" "$suite_dir/other-target"
+for scope in root child; do
+    package_dir="$suite_dir"
+    if [[ "$scope" == "child" ]]; then
+        package_dir="$suite_dir/group/child"
+    fi
+    cat > "$package_dir/suite.test.baf" <<EOF
+import "bench"
+fn test_${scope}_suite() void {}
+fn bench_${scope}_suite(b *bench.B) void {}
+EOF
+done
+printf 'name = "nested"\n' > "$suite_dir/nested/baf.toml"
+printf 'invalid source\n' > "$suite_dir/nested/ignored.test.baf"
+printf 'invalid source\n' > "$suite_dir/.baf/deps/ignored.test.baf"
+printf 'invalid source\n' > "$suite_dir/other-target/ignored.darwin.test.baf"
+ln -s group/child "$suite_dir/linked-child"
+
+test_out="$(cd "$suite_dir" && "$BAF_BIN" test)"
+bench_out="$(cd "$suite_dir" && "$BAF_BIN" bench)"
+if [[ "$test_out" != *"test_root_suite"*"test_child_suite"* ||
+      "$bench_out" != *$'root_suite\t'*$'child_suite\t'* ||
+      "$test_out" == *"linked-child"* || "$bench_out" == *"linked-child"* ]]; then
+    printf 'FAIL recursive discovery from the working directory\n%s\n%s\n' "$test_out" "$bench_out"
+    exit 1
+fi
+
+test_out="$("$BAF_BIN" test "$suite_dir/group")"
+bench_out="$("$BAF_BIN" bench "$suite_dir/group")"
+if [[ "$test_out" != *"test_child_suite"* || "$test_out" == *"test_root_suite"* ||
+      "$bench_out" != *$'child_suite\t'* || "$bench_out" == *$'root_suite\t'* ]]; then
+    printf 'FAIL recursive discovery from a directory argument\n%s\n%s\n' "$test_out" "$bench_out"
+    exit 1
+fi
+
+test_out="$("$BAF_BIN" test "$suite_dir/suite.test.baf")"
+if [[ "$test_out" != *"test_root_suite"* || "$test_out" == *"test_child_suite"* ]]; then
+    printf 'FAIL test discovery for an explicit file\n%s\n' "$test_out"
+    exit 1
+fi
+
+printf 'invalid source\n' > "$suite_dir/broken.test.baf"
+if test_out="$("$BAF_BIN" test "$suite_dir" 2>&1)" ||
+    [[ "$test_out" != *"broken.test.baf"*"--- PASS: test_child_suite"* ]]; then
+    printf 'FAIL recursive test should report a compile error and continue\n%s\n' "$test_out"
+    exit 1
+fi
+echo "PASS recursive test and benchmark discovery"
+
 # Verify build defaults to optimized and accepts an explicit debug profile.
 "$BAF_BIN" build "$E2E_DIR/gc_optimization.baf" -o "$tmp_dir/build_optimized"
 "$BAF_BIN" build "$E2E_DIR/gc_optimization.baf" --debug -o "$tmp_dir/build_debug"

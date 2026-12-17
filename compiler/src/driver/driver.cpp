@@ -338,6 +338,43 @@ std::expected<int, std::string> run_compiled(
     return run_process({bin_guard.path});
 }
 
+std::expected<int, std::string> run_test_packages(
+    const CompileOptions& opts, EntryMode entry_mode, std::string_view temp_prefix) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(opts.input_path, ec)) {
+        if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory) {
+            return std::unexpected(std::format("cannot inspect '{}': {}", opts.input_path, ec.message()));
+        }
+        return run_compiled(opts, entry_mode, temp_prefix);
+    }
+
+    auto packages = ProgramLoader::discover_test_packages(opts.input_path);
+    if (!packages) return std::unexpected(packages.error());
+    if (packages->empty()) {
+        std::cout << (entry_mode == EntryMode::Test ? "PASS (0/0 tests passed)\n" : "No benchmarks found\n");
+        return 0;
+    }
+
+    CompileOptions package_opts = opts;
+    if (packages->size() == 1) {
+        package_opts.input_path = packages->front();
+        return run_compiled(package_opts, entry_mode, temp_prefix);
+    }
+
+    int exit_status = 0;
+    for (const auto& package : *packages) {
+        std::cout << "==> " << package << '\n' << std::flush;
+        package_opts.input_path = package;
+        auto result = run_compiled(package_opts, entry_mode, temp_prefix);
+        if (!result) {
+            std::cerr << result.error();
+            if (!result.error().ends_with('\n')) std::cerr << '\n';
+        }
+        if (exit_status == 0) exit_status = result.value_or(1);
+    }
+    return exit_status;
+}
+
 } // namespace
 
 std::expected<int, std::string> run_file(const CompileOptions& opts) {
@@ -345,11 +382,11 @@ std::expected<int, std::string> run_file(const CompileOptions& opts) {
 }
 
 std::expected<int, std::string> test_package(const CompileOptions& opts) {
-    return run_compiled(opts, EntryMode::Test, "baf_test");
+    return run_test_packages(opts, EntryMode::Test, "baf_test");
 }
 
 std::expected<int, std::string> bench_package(const CompileOptions& opts) {
-    return run_compiled(opts, EntryMode::Benchmark, "baf_bench");
+    return run_test_packages(opts, EntryMode::Benchmark, "baf_bench");
 }
 
 } // namespace baf_lang
