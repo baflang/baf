@@ -4,7 +4,7 @@
 
 ### P1 — Everyday programs
 
-- [ ] `encoding/base64` — Standard and URL-safe Base64 for binary data in text.
+- [x] `encoding/base64` — Standard and URL-safe Base64 with padded and unpadded variants.
 - [ ] `encoding/csv` — Streaming CSV readers and writers.
 - [x] `encoding/hex` — Hexadecimal encoding and decoding of bytes.
 - [ ] `encoding/toml` — Read and write TOML configuration files.
