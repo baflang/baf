@@ -203,6 +203,27 @@ def language_columns(metric: str, label_suffix: str = "") -> list[tuple[str, str
     return [(label + label_suffix, f"{lang}_{metric}") for lang, label in LANGUAGES.items()]
 
 
+def format_comparison_values(
+    values: Sequence[float | None], formatter: Callable[[float], str], style: Style,
+    *, higher_is_better: bool = False,
+) -> list[str]:
+    cells = [formatter(value) if value is not None else "—" for value in values]
+    ranked = sorted(value for value in values if value is not None)
+    if len(ranked) < 2 or ranked[0] == ranked[-1]:
+        return cells
+
+    low, high = ranked[0], ranked[-1]
+    bold_low = low < ranked[1] and low * 2 <= ranked[1]
+    bold_high = high > ranked[-2] and high >= ranked[-2] * 2
+    color_low, color_high = (style.red, style.green) if higher_is_better else (style.green, style.red)
+    for i, value in enumerate(values):
+        if value == low:
+            cells[i] = color_low(cells[i], bold=bold_low)
+        elif value == high:
+            cells[i] = color_high(cells[i], bold=bold_high)
+    return cells
+
+
 def render_comparison(
     title: str, results: list[dict[str, str | float]], comparisons: list[Comparison], style: Style,
     *, details: Sequence[tuple[str, str]] = (),
@@ -226,31 +247,16 @@ def render_comparison(
         row = [style.bold(result["name"]), *(result[key] for _, key in details)]
         for comparison, values, group_ratios in zip(comparisons, groups, ratios):
             present = [value for value in values if value is not None]
-            if not present:
-                row.extend(["—"] * len(values))
-                continue
-            ranked = sorted(present)
-            low, high = ranked[0], ranked[-1]
-            bold_low = len(ranked) > 1 and low < ranked[1] and low * 2 <= ranked[1]
-            bold_high = len(ranked) > 1 and high > ranked[-2] and high >= ranked[-2] * 2
-            if comparison.higher_is_better:
-                best, worst = high, low
-                bold_best, bold_worst = bold_high, bold_low
-            else:
-                best, worst = low, high
-                bold_best, bold_worst = bold_low, bold_high
-            if len(present) == len(values) and low > 0:
-                group_ratios.append([
-                    best / value if comparison.higher_is_better else value / best for value in present
-                ])
-            for value in values:
-                cell = comparison.formatter(value) if value is not None else "—"
-                if best != worst:
-                    if value == best:
-                        cell = style.green(cell, bold=bold_best)
-                    elif value == worst:
-                        cell = style.red(cell, bold=bold_worst)
-                row.append(cell)
+            if len(present) == len(values) and min(present) > 0:
+                if comparison.higher_is_better:
+                    best = max(present)
+                    group_ratios.append([best / value for value in present])
+                else:
+                    best = min(present)
+                    group_ratios.append([value / best for value in present])
+            row.extend(format_comparison_values(
+                values, comparison.formatter, style, higher_is_better=comparison.higher_is_better,
+            ))
         rows.append(row)
     if not rows:
         return
@@ -676,17 +682,25 @@ def read_gc_pause_result(output: bytes, shape: str, heap_mib: int) -> tuple[int,
     return live_bytes, median_ns, max_ns, timer_ns
 
 
+@dataclass(frozen=True)
+class GCPauseReport:
+    heap_mib: int
+    cpu_count: str
+    measurements: dict[str, dict[str, dict[str, float]]]
+
+
 def measure_gc_pauses(
     binaries: dict[str, str], heaps_mib: Sequence[int], runs: int, measure_bin: str | None,
-) -> list[list[str]]:
+) -> list[GCPauseReport]:
     has_affinity = hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")
     cpus = tuple(sorted(os.sched_getaffinity(0))[:4]) if has_affinity else ()
     cpu_count = str(len(cpus)) if cpus else "—"
     go_env = dict(os.environ, GOMAXPROCS=cpu_count) if cpus else None
     languages = list(binaries)
-    rows = []
+    reports = []
     with temporary_affinity(cpus):
         for heap_mib in heaps_mib:
+            measurements = {}
             for shape in ("graph", "bytes"):
                 samples = {lang: [] for lang in languages}
                 arguments = [shape, str(heap_mib), str(GC_PAUSE_COLLECTIONS)]
@@ -702,23 +716,46 @@ def measure_gc_pauses(
                             raise RuntimeError(f"{LANGUAGES[lang]}, {shape}, {heap_mib} MiB: {err}") from err
                         samples[lang].append((*sample, rss_kib))
 
-                for lang, measurements in samples.items():
-                    live, medians, maxima, delays, rss = zip(*measurements)
-                    rows.append([
-                        shape, LANGUAGES[lang], cpu_count, f"{statistics.median(live) / 2**20:.1f} MiB",
-                        format_latency(statistics.median(medians) / 1e6),
-                        format_latency(max(maxima) / 1e6), format_latency(max(delays) / 1e6),
-                        format_kb(statistics.median(rss)),
-                    ])
-    return rows
+                measurements[shape] = {}
+                for lang, runs_for_lang in samples.items():
+                    live, medians, maxima, delays, rss = zip(*runs_for_lang)
+                    measurements[shape][lang] = {
+                        "live_heap": statistics.median(live) / 2**20,
+                        "median_pause": statistics.median(medians) / 1e6,
+                        "max_pause": max(maxima) / 1e6,
+                        "max_timer_delay": max(delays) / 1e6,
+                        "rss": statistics.median(rss),
+                    }
+            reports.append(GCPauseReport(heap_mib, cpu_count, measurements))
+    return reports
 
 
-def render_gc_pauses(rows: list[list[str]], style: Style) -> None:
-    if rows:
+def render_gc_pauses(reports: list[GCPauseReport], style: Style) -> None:
+    for report in reports:
+        headers = ["Metric"]
+        live_heaps = []
+        for shape, runtimes in report.measurements.items():
+            headers.extend(f"{shape.capitalize()} {LANGUAGES[lang]}" for lang in runtimes)
+            live_heaps.extend(f"{metrics['live_heap']:.1f} MiB" for metrics in runtimes.values())
+
+        rows = [
+            [style.bold("CPUs"), *([report.cpu_count] * (len(headers) - 1))],
+            [style.bold("Live heap"), *live_heaps],
+        ]
+        for label, metric, formatter in (
+            ("Median pause", "median_pause", format_latency),
+            ("Max pause", "max_pause", format_latency),
+            ("Max timer delay", "max_timer_delay", format_latency),
+            ("Peak RSS", "rss", format_kb),
+        ):
+            row = [style.bold(label)]
+            for runtimes in report.measurements.values():
+                values = [metrics[metric] for metrics in runtimes.values()]
+                row.extend(format_comparison_values(values, formatter, style))
+            rows.append(row)
         render_table(
-            "GC Pauses per Cycle",
-            ["Heap shape", "Runtime", "CPUs", "Live heap", "Median pause", "Max pause", "Max timer delay", "Peak RSS"],
-            rows, [False, False, True, True, True, True, True, True], style,
+            f"GC Pauses per Cycle ({report.heap_mib} MiB target)",
+            headers, rows, [False] + [True] * (len(headers) - 1), style,
         )
 
 
@@ -875,7 +912,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--gc-pause-mib", type=int, action="append", metavar="MIB",
-        help="Retained heap size for gc_pause (repeatable, defaults to 16 and 256 MiB).",
+        help="Retained heap size for --only gc_pause (repeatable, defaults to 16 and 256 MiB).",
     )
     args = parser.parse_args(cli_args)
 
@@ -905,7 +942,7 @@ def main() -> int:
             return 1
         benchmarks = [b for b in all_benchmarks if b in requested]
     else:
-        benchmarks = all_benchmarks
+        benchmarks = [name for name in all_benchmarks if name != GC_PAUSE]
 
     if not benchmarks:
         print("Error: no benchmarks found.", file=sys.stderr)
@@ -943,7 +980,7 @@ def main() -> int:
     print()
 
     results = []
-    gc_rows = []
+    gc_reports = []
     with tempfile.TemporaryDirectory(prefix="baf_bench_") as tmpdir:
         measure_bin = None if builds == [HTTP_SERVER] and not gc_selected else compile_measure_helper(tmpdir)
 
@@ -962,14 +999,16 @@ def main() -> int:
                     print(f"{LANGUAGES[lang]} build failed for {GC_PAUSE}:\n{res.stderr}", file=sys.stderr)
                     return 1
             try:
-                gc_rows = measure_gc_pauses(gc_binaries, args.gc_pause_mib or GC_PAUSE_HEAPS_MIB, args.runs, measure_bin)
+                gc_reports = measure_gc_pauses(
+                    gc_binaries, args.gc_pause_mib or GC_PAUSE_HEAPS_MIB, args.runs, measure_bin,
+                )
             except RuntimeError as err:
                 print(style.red("FAIL"))
                 print(f"{GC_PAUSE}: {err}", file=sys.stderr)
                 return 1
             print(style.green("ok") + style.dim(" (retained heaps verified)"))
             if not comparison_benchmarks:
-                render_gc_pauses(gc_rows, style)
+                render_gc_pauses(gc_reports, style)
                 return 0
 
         # Pre-warm a baseline Go build cache so stdlib compilation is cached once.
@@ -1180,7 +1219,7 @@ def main() -> int:
             for metric in ("median", "tail")
         ]
         render_comparison(title, results, comparisons, style, details=details)
-    render_gc_pauses(gc_rows, style)
+    render_gc_pauses(gc_reports, style)
     tables = [
         ("HTTP Requests/s", [
             Comparison(language_columns("rps"), lambda value: f"{value:,.0f}", higher_is_better=True),

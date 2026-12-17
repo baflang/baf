@@ -26,7 +26,7 @@ The runner measures each case on one logical CPU and again on up to four, using 
 
 ## GC pauses on large live heaps
 
-`gc_alloc` measures allocation throughput and batch latency with about 2 MiB of live node payload. The **GC Pauses per Cycle** table compares Baf and Go on 16 and 256 MiB graph and byte-buffer heaps. Each run measures five automatic collections with the same affinity on up to four available CPUs on Linux. Go's `GOMAXPROCS` matches that CPU count. The table reports the median of the run medians, the largest pause and timer delay across all runs, and the median peak RSS.
+`gc_alloc` measures allocation throughput and batch latency with about 2 MiB of live node payload. Select `gc_pause` explicitly to see the **GC Pauses per Cycle** report. It compares Baf and Go side by side for graph and byte-buffer heaps, with one table per target size (16 and 256 MiB by default). Each run measures five automatic collections with the same affinity on up to four available CPUs on Linux. Go's `GOMAXPROCS` matches that CPU count. The table reports the median of the run medians, the largest pause and timer delay across all runs, and the median peak RSS. Highlighting compares the runtimes within each heap shape.
 
 Each pause sample is the total time tasks were stopped for one completed GC cycle. Go's pause history sums the stop-the-world phases in each cycle. The runtimes use their own collection thresholds, so they can allocate different amounts of garbage before completing the five cycles. The timer measures the application-visible scheduling delay. [Go pause accounting](https://pkg.go.dev/runtime#MemStats)
 
