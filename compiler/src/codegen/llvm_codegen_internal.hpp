@@ -153,6 +153,8 @@ private:
     bool expr_may_gc(const Expr& e);
     void compute_may_gc_funcs();
     void align_packed_accesses();
+    // Moves large array values through memory instead of SSA registers.
+    void lower_large_values();
     // Moves the functions of std/runtime, with copies of the functions they use, into
     // runtime_mod_, so that debug builds can optimize them.
     void split_runtime_module();
@@ -234,6 +236,9 @@ private:
     llvm::Value* emit_int_shift(FuncCtx& fctx, TokenKind op, const Type* ty,
                                   llvm::Value* lhs, llvm::Value* rhs);
     llvm::Value* emit_lvalue(const Expr* e, FuncCtx& fctx, const VarStorage** out_root_sync = nullptr);
+    bool is_gep_lvalue_base(const Expr* b) const;
+    llvm::Value* emit_array_elem_ptr(const IndexExpr& idx, FuncCtx& fctx, const VarStorage** out_root_sync = nullptr);
+    bool expr_may_have_effects(const Expr* e) const;
     llvm::Constant* emit_const_val(const ConstVal& cv);
     llvm::Value* emit_expr_raw(const Expr* e, FuncCtx& fctx);
     llvm::Value* emit_expr(const Expr* e, FuncCtx& fctx);

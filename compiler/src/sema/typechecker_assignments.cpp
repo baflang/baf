@@ -27,6 +27,7 @@ bool TypeChecker::is_lvalue(const Expr* expr, const SemaResult& res) const noexc
     if (const auto* idx = std::get_if<IndexExpr>(&expr->node)) {
         auto bit = res.expr_types.find(idx->base.get());
         if (bit != res.expr_types.end() && bit->second != nullptr) {
+            if (bit->second->is_array()) return is_lvalue(idx->base.get(), res);
             return bit->second->is_slice() || bit->second->is_map();
         }
         return false;
@@ -54,6 +55,9 @@ bool TypeChecker::is_addressable(const Expr* expr, const SemaResult& res) const 
     }
     if (const auto* idx = std::get_if<IndexExpr>(&expr->node)) {
         auto bit = res.expr_types.find(idx->base.get());
+        if (bit != res.expr_types.end() && bit->second != nullptr && bit->second->is_array()) {
+            return is_addressable(idx->base.get(), res);
+        }
         return bit != res.expr_types.end() && bit->second != nullptr && bit->second->is_slice();
     }
     if (const auto* un = std::get_if<UnaryExpr>(&expr->node)) {
@@ -88,6 +92,13 @@ void TypeChecker::note_address_taken(const Expr* expr, SemaResult& res) {
                 return;
             }
             expr = fe->base.get();
+            continue;
+        }
+        if (const auto* idx = std::get_if<IndexExpr>(&expr->node)) {
+            // An element of an array lives in the array; one of a slice is already on the heap.
+            auto bit = res.expr_types.find(idx->base.get());
+            if (bit == res.expr_types.end() || bit->second == nullptr || !bit->second->is_array()) return;
+            expr = idx->base.get();
             continue;
         }
         return;

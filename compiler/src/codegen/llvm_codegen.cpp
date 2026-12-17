@@ -148,6 +148,7 @@ bool CodegenImpl::compile(bool link_runtime) {
         emit_function(pkg_id, *fn);
     }
 
+    lower_large_values();
     align_packed_accesses();
     if (profile_ == BuildProfile::Optimized) {
         optimize_gc_storage();

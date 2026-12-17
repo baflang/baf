@@ -166,6 +166,7 @@ llvm::Type* CodegenImpl::to_llvm_type(const Type* ty) const {
     case TypeKind::F64: return f64_ty_;
     case TypeKind::String: return baf_string_ty_;
     case TypeKind::Slice: return baf_slice_ty_;
+    case TypeKind::Array: return llvm::ArrayType::get(to_llvm_type(ty->elem), ty->array_len);
     case TypeKind::Nil:
     case TypeKind::Pointer:
     case TypeKind::Map: return ptr_ty_;

@@ -481,14 +481,25 @@ void CodegenImpl::emit_switch_stmt(const Stmt& stmt, const SwitchStmt& node, Fun
 
 void CodegenImpl::emit_for_range(const Stmt& stmt, const ForRangeStmt& node, FuncCtx& fctx) {
     const Type* iter_ty = sema_.stmt_types.at(&stmt);
-    llvm::Value* iter_val = emit_expr(node.iterable.get(), fctx);
+    const bool has_val = node.val_name.has_value() && *node.val_name != "_";
+    // Ranging over an array reads a copy of it, which is needed only for the values.
+    llvm::Value* iter_val = nullptr;
+    if (!iter_ty->is_array() || has_val || expr_may_have_effects(node.iterable.get())) {
+        iter_val = emit_expr(node.iterable.get(), fctx);
+    }
+    llvm::Value* array_copy = nullptr;
+    if (iter_ty->is_array() && has_val) {
+        array_copy = create_entry_alloca(fctx, to_llvm_type(iter_ty), "range.array");
+        builder_.CreateStore(iter_val, array_copy);
+    }
     std::vector<uint64_t> saved_range_temps;
     saved_range_temps.swap(fctx.active_temp_slots);
 
     fctx.scopes.emplace_back();
     const Type* k_ty = iter_ty->is_map() ? iter_ty->key : sema_.types.i64_t();
-    const Type* v_ty = iter_ty->is_slice() ? iter_ty->elem
-                                           : (iter_ty->is_map() ? iter_ty->val : sema_.types.u8_t());
+    const Type* v_ty = iter_ty->is_slice() || iter_ty->is_array()
+                           ? iter_ty->elem
+                           : (iter_ty->is_map() ? iter_ty->val : sema_.types.u8_t());
 
     std::optional<VarStorage> key_vs;
     std::optional<VarStorage> val_vs;
@@ -508,9 +519,16 @@ void CodegenImpl::emit_for_range(const Stmt& stmt, const ForRangeStmt& node, Fun
     auto* post_bb = llvm::BasicBlock::Create(*ctx_, "range.post", fctx.fn);
     auto* end_bb = llvm::BasicBlock::Create(*ctx_, "range.end", fctx.fn);
 
-    if (iter_ty->is_slice() || iter_ty->is_string()) {
-        llvm::Value* data_ptr = builder_.CreateExtractValue(iter_val, 0, "range.data");
-        llvm::Value* len_val = builder_.CreateExtractValue(iter_val, 1, "range.len");
+    if (iter_ty->is_slice() || iter_ty->is_string() || iter_ty->is_array()) {
+        llvm::Value* data_ptr = nullptr;
+        llvm::Value* len_val = nullptr;
+        if (iter_ty->is_array()) {
+            data_ptr = array_copy;
+            len_val = llvm::ConstantInt::get(i64_ty_, iter_ty->array_len);
+        } else {
+            data_ptr = builder_.CreateExtractValue(iter_val, 0, "range.data");
+            len_val = builder_.CreateExtractValue(iter_val, 1, "range.len");
+        }
         llvm::AllocaInst* idx_alloca = create_entry_alloca(fctx, i64_ty_, "range.idx");
         builder_.CreateStore(llvm::ConstantInt::get(i64_ty_, 0), idx_alloca);
 

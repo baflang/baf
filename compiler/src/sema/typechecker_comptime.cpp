@@ -494,6 +494,19 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
         }
         return std::nullopt;
     }
+    if (const auto* alit = std::get_if<ArrayLitExpr>(&e->node)) {
+        const Type* array_ty = check_array_lit(*alit, e->span, res);
+        if (!array_ty || alit->elems.size() > array_ty->array_len) return std::nullopt;
+        res.expr_types[e] = array_ty;
+        ConstVal cv = make_zero_const_val(array_ty);
+        cv.struct_fields.reserve(alit->elems.size());
+        for (const auto& elem : alit->elems) {
+            auto ecv = eval_const_expr(elem.get(), array_ty->elem, res, report_error);
+            if (!ecv || ecv->type != array_ty->elem) return std::nullopt;
+            cv.struct_fields.push_back(std::move(*ecv));
+        }
+        return cv;
+    }
     if (const auto* slit = std::get_if<StructLitExpr>(&e->node)) {
         const Type* st_ty = check_struct_lit(*slit, e->span, res);
         if (!st_ty || !st_ty->is_struct()) return std::nullopt;

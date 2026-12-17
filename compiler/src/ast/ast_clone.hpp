@@ -28,6 +28,9 @@ inline std::unique_ptr<TypeExpr> clone_type_expr(const TypeExpr* t) {
             return std::make_unique<TypeExpr>(TypeExpr{t->span, PointerTypeExpr{clone_type_expr(node.elem.get())}});
         } else if constexpr (std::is_same_v<T, SliceTypeExpr>) {
             return std::make_unique<TypeExpr>(TypeExpr{t->span, SliceTypeExpr{clone_type_expr(node.elem.get())}});
+        } else if constexpr (std::is_same_v<T, ArrayTypeExpr>) {
+            return std::make_unique<TypeExpr>(TypeExpr{
+                t->span, ArrayTypeExpr{std::shared_ptr<Expr>(clone_expr(node.len.get())), clone_type_expr(node.elem.get())}});
         } else if constexpr (std::is_same_v<T, MapTypeExpr>) {
             return std::make_unique<TypeExpr>(
                 TypeExpr{t->span, MapTypeExpr{clone_type_expr(node.key.get()), clone_type_expr(node.val.get())}});
@@ -109,6 +112,14 @@ inline std::unique_ptr<Expr> clone_expr(const Expr* e) {
             }
             return std::make_unique<Expr>(
                 Expr{e->span, SliceLitExpr{clone_type_expr(node.elem_type.get()), std::move(elems)}});
+        } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+            std::vector<std::unique_ptr<Expr>> elems;
+            elems.reserve(node.elems.size());
+            for (const auto& el : node.elems) {
+                elems.push_back(clone_expr(el.get()));
+            }
+            return std::make_unique<Expr>(
+                Expr{e->span, ArrayLitExpr{clone_type_expr(node.type.get()), std::move(elems)}});
         } else if constexpr (std::is_same_v<T, SliceConvExpr>) {
             return std::make_unique<Expr>(
                 Expr{e->span, SliceConvExpr{clone_type_expr(node.elem_type.get()), clone_expr(node.arg.get())}});

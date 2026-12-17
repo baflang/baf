@@ -306,6 +306,12 @@ private:
     };
 
     const Type* resolve_type_expr(const TypeExpr* te, SemaResult& res);
+    std::optional<uint64_t> eval_array_len(const Expr* len, SemaResult& res);
+    // Evaluates the package's constants that need no declared type, so that
+    // array lengths in its declarations can use them.
+    void declare_early_consts(const std::vector<const File*>& files,
+                              const std::vector<const std::unordered_map<std::string, size_t>*>& imports,
+                              SemaResult& res);
     const Type* instantiate_generic_struct(size_t pkg_id, const std::string& name,
                                            const std::vector<const Type*>& type_args,
                                            SourceSpan span, SemaResult& res);
@@ -401,6 +407,8 @@ private:
     const Type* check_field(const FieldExpr& field, const Expr* field_expr, SemaResult& res);
     const Type* check_struct_lit(const StructLitExpr& lit, SourceSpan span, SemaResult& res);
     const Type* check_slice_lit(const SliceLitExpr& lit, SourceSpan span, SemaResult& res);
+    const Type* check_array_lit(const ArrayLitExpr& lit, SourceSpan span, SemaResult& res);
+    std::optional<int64_t> const_index_value(const Expr* e, SemaResult& res);
     const Type* check_slice_conv(const SliceConvExpr& conv, SourceSpan span, SemaResult& res);
     const Type* check_map_lit(const MapLitExpr& lit, SourceSpan span, SemaResult& res);
     const Type* check_make(const MakeExpr& mk, SourceSpan span, SemaResult& res);
@@ -449,6 +457,7 @@ private:
     std::map<std::pair<const StructInfo*, std::string>, GenericMethodTemplate> generic_methods_;
     std::vector<MonoWorkItem> mono_worklist_;
     std::vector<UntracedCheck> untraced_checks_;
+    std::vector<const void*> large_locals_; // locals of the function being checked that are too large for its stack
     std::optional<SourceSite> unsafe_use_site_; // caller of the 'unsafe' function being instantiated
     uint64_t mono_counter_ = 0;
     size_t current_pkg_id_ = 0;

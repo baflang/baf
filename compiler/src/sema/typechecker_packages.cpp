@@ -1,5 +1,6 @@
 #include "sema/typechecker_internal.hpp"
 
+#include <algorithm>
 #include <format>
 #include <type_traits>
 #include <unordered_set>
@@ -54,6 +55,109 @@ using sema_detail::extract_generic_receiver;
 using sema_detail::classify_intrinsic;
 using sema_detail::validate_func_params_and_intrinsic;
 using sema_detail::validate_interface_method_param;
+
+namespace {
+
+// Reports whether e can be a constant whose value is known before any type is declared.
+bool is_early_const_expr(const Expr* e, const TypeRegistry& types) {
+    if (e == nullptr) return false;
+    return std::visit([&](const auto& node) -> bool {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, IntLitExpr> || std::is_same_v<T, FloatLitExpr> ||
+                      std::is_same_v<T, BoolLitExpr> || std::is_same_v<T, StringLitExpr> ||
+                      std::is_same_v<T, IdentExpr>) {
+            return true;
+        } else if constexpr (std::is_same_v<T, FieldExpr>) {
+            return std::holds_alternative<IdentExpr>(node.base->node);
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+            return is_early_const_expr(node.operand.get(), types);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+            return is_early_const_expr(node.lhs.get(), types) && is_early_const_expr(node.rhs.get(), types);
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+            const auto* id = std::get_if<IdentExpr>(&node.callee->node);
+            const Type* target = id ? types.lookup_builtin(id->name) : nullptr;
+            return target != nullptr && target->is_numeric() && node.args.size() == 1 &&
+                   is_early_const_expr(node.args[0].get(), types);
+        } else {
+            return false;
+        }
+    }, e->node);
+}
+
+// Collects the names e uses from its own package, which must be known before e is evaluated.
+void collect_local_names(const Expr* e, std::vector<std::string>& names) {
+    std::visit([&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, IdentExpr>) {
+            names.push_back(node.name);
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+            collect_local_names(node.operand.get(), names);
+        } else if constexpr (std::is_same_v<T, BinaryExpr>) {
+            collect_local_names(node.lhs.get(), names);
+            collect_local_names(node.rhs.get(), names);
+        } else if constexpr (std::is_same_v<T, CallExpr>) {
+            collect_local_names(node.args[0].get(), names);
+        }
+    }, e->node);
+}
+
+} // namespace
+
+void TypeChecker::declare_early_consts(const std::vector<const File*>& files,
+                                       const std::vector<const std::unordered_map<std::string, size_t>*>& imports,
+                                       SemaResult& res) {
+    struct Pending {
+        const ConstDecl* decl;
+        const std::unordered_map<std::string, size_t>* imports;
+        const Type* type;
+    };
+    std::vector<Pending> pending;
+    for (size_t i = 0; i < files.size(); ++i) {
+        for (const auto& decl : files[i]->decls) {
+            const auto* cd = std::get_if<ConstDecl>(&decl.node);
+            if (cd == nullptr || !is_early_const_expr(cd->init.get(), res.types)) continue;
+            const Type* type = nullptr;
+            if (cd->type) {
+                const auto* named = std::get_if<NamedTypeExpr>(&cd->type->node);
+                if (named == nullptr || !named->pkg_alias.empty() || !named->type_args.empty()) continue;
+                type = res.types.lookup_builtin(named->name);
+                if (type == nullptr || !(type->is_numeric() || type->is_bool() || type->is_string())) continue;
+            }
+            pending.push_back(Pending{cd, imports[i], type});
+        }
+    }
+    PackageSema& p_sema = res.packages[current_pkg_id_];
+    const auto saved_imports = current_file_imports_;
+    // A constant can use one declared after it, so repeat until no more are known.
+    for (bool progress = true; progress && !pending.empty();) {
+        progress = false;
+        PackageScopeGuard scope_guard(*this, current_pkg_id_, res);
+        for (auto it = pending.begin(); it != pending.end();) {
+            current_file_imports_ = it->imports;
+            std::vector<std::string> names;
+            collect_local_names(it->decl->init.get(), names);
+            const auto& known = scopes_.back();
+            if (!std::all_of(names.begin(), names.end(), [&](const std::string& n) { return known.contains(n); })) {
+                ++it;
+                continue;
+            }
+            auto value = eval_const_expr(it->decl->init.get(), it->type, res, false);
+            if (!value || value->type == nullptr || (it->type != nullptr && value->type != it->type)) {
+                ++it;
+                continue;
+            }
+            const std::string& name = it->decl->name;
+            const VarEntry entry{value->type, true, nullptr};
+            scopes_.back()[name] = entry;
+            pkg_global_scopes_[current_pkg_id_][name] = entry;
+            const_value_scopes_.back()[name] = *value;
+            p_sema.const_values[name] = std::move(*value);
+            it = pending.erase(it);
+            progress = true;
+        }
+    }
+    current_file_imports_ = saved_imports;
+}
 
 void TypeChecker::register_package_declarations(const LoadedPackage& pkg, SemaResult& res) {
     PackageSema& p_sema = res.packages[pkg.id];
@@ -138,6 +242,19 @@ void TypeChecker::register_package_declarations(const LoadedPackage& pkg, SemaRe
             }
         }
     }
+
+    {
+        std::vector<const File*> files;
+        std::vector<const std::unordered_map<std::string, size_t>*> imports;
+        for (const auto& lf : pkg.files) {
+            files.push_back(&lf.ast);
+            auto imp_it = pkg.file_imports.find(&lf.ast);
+            imports.push_back(imp_it != pkg.file_imports.end() ? &imp_it->second : nullptr);
+        }
+        declare_early_consts(files, imports, res);
+    }
+    // Array lengths in declarations can name the package's constants.
+    PackageScopeGuard scope_guard(*this, pkg.id, res);
 
     // Resolve struct fields and interface methods (using each file's import map)
     for (const auto& lf : pkg.files) {
@@ -307,8 +424,10 @@ void TypeChecker::check_struct_cycles(const LoadedPackage& pkg, SemaResult& res)
         if (st == 2) return true;
         st = 1;
         for (const auto& f : s->fields) {
-            if (f.type && f.type->is_struct() && f.type->struct_info->owner_pkg_id == pkg.id) {
-                if (!self(self, f.type->struct_info, span)) return false;
+            const Type* type = f.type;
+            while (type && type->is_array()) type = type->elem;
+            if (type && type->is_struct() && type->struct_info->owner_pkg_id == pkg.id) {
+                if (!self(self, type->struct_info, span)) return false;
             }
         }
         st = 2;

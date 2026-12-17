@@ -4,7 +4,7 @@ const KEYWORDS = new Set(
 const IDENTIFIER = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
 const TYPE_NAMES = "void bool str any comparable error i8 i16 i32 i64 u8 u16 u32 u64 f32 f64".split(" ");
 const BUILTIN_SIGNATURES = {
-  len: ["len(value) i64", "Returns the length of a string, slice, or map."],
+  len: ["len(value) i64", "Returns the length of a string, array, slice, or map."],
   cap: ["cap(slice) i64", "Returns the capacity of a slice."],
   make: ["make(Type, sizes...)", "Creates a slice or map."],
   append: ["append(slice, values...)", "Appends values to a slice and returns the resulting slice."],

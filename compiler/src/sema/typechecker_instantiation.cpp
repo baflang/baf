@@ -2,6 +2,8 @@
 #include "ast/ast_clone.hpp"
 
 #include <format>
+#include <set>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -167,6 +169,8 @@ const Type* TypeChecker::instantiate_generic_struct(size_t pkg_id, const std::st
             bindings.emplace(tmpl->type_params[i].name, type_args[i]);
         }
         type_param_scopes_.push_back(std::move(bindings));
+        // Array lengths name constants of the template's package, not of the place it is used.
+        PackageScopeGuard scope_guard(*this, pkg_id, res);
 
         StructInfo* info = concrete->struct_info;
         for (const auto& f : tmpl->fields) {
@@ -210,8 +214,10 @@ const Type* TypeChecker::instantiate_generic_struct(size_t pkg_id, const std::st
             if (visited.contains(s)) return true;
             visiting.insert(s);
             for (const auto& sf : s->fields) {
-                if (sf.type && sf.type->is_struct()) {
-                    if (!self(self, sf.type->struct_info)) return false;
+                const Type* type = sf.type;
+                while (type && type->is_array()) type = type->elem;
+                if (type && type->is_struct()) {
+                    if (!self(self, type->struct_info)) return false;
                 }
             }
             visiting.erase(s);
@@ -408,6 +414,9 @@ std::vector<const Type*> sema_detail::method_cache_args(const StructInfo& receiv
 }
 
 bool sema_detail::contains_traced_refs(const Type* ty) {
+    if (ty->is_array()) {
+        return ty->array_len != 0 && contains_traced_refs(ty->elem);
+    }
     if (ty->is_struct()) {
         for (const auto& field : ty->struct_info->fields) {
             if (contains_traced_refs(field.type)) return true;
@@ -449,8 +458,11 @@ void TypeChecker::mark_packed_structs(const File& file, SemaResult& res) {
 }
 
 void TypeChecker::check_untraced_types() {
+    // A type written once is resolved again for every instance of a generic.
+    std::set<std::tuple<std::string_view, uint32_t, std::string>> reported;
     for (UntracedCheck& check : untraced_checks_) {
-        if (sema_detail::contains_traced_refs(check.type)) {
+        if (sema_detail::contains_traced_refs(check.type) &&
+            reported.emplace(check.site.file, check.site.span.start.offset, check.message).second) {
             DiagnosticEngine::FileScope file_scope(diag_, check.site.file);
             diag_.report_error(check.site.span, std::move(check.message));
         }

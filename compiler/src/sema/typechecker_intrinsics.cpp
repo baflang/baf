@@ -168,6 +168,7 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
 
 bool is_byte_aligned(const Type* ty) noexcept {
     if (ty == nullptr) return true; // already diagnosed
+    if (ty->is_array()) return is_byte_aligned(ty->elem);
     if (ty->is_struct()) {
         if (ty->struct_info->is_packed) return true;
         for (const auto& field : ty->struct_info->fields) {
@@ -190,6 +191,10 @@ TypeLayout layout_of(const Type* ty) noexcept {
         return {16, 8};
     case TypeKind::Slice:
         return {24, 8};
+    case TypeKind::Array: {
+        const TypeLayout elem = layout_of(ty->elem);
+        return {elem.size * ty->array_len, elem.align};
+    }
     case TypeKind::Struct: {
         const StructInfo& info = *ty->struct_info;
         TypeLayout out;
@@ -216,9 +221,34 @@ ResolvedCall::Kind direct_call_kind(const PackageSema& pkg, const FuncDecl& fn) 
     return classify_intrinsic(pkg, fn).value_or(ResolvedCall::Kind::DirectFunc);
 }
 
+namespace {
+
+bool contains_array(const Type* ty) {
+    if (ty == nullptr) return false;
+    if (ty->is_array()) return true;
+    if (ty->is_struct()) {
+        for (const auto& field : ty->struct_info->fields) {
+            if (contains_array(field.type)) return true;
+        }
+    }
+    if (ty->is_tuple()) {
+        for (const Type* elem : ty->tuple_elems) {
+            if (contains_array(elem)) return true;
+        }
+    }
+    return false;
+}
+
+} // namespace
+
 void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSema& pkg_sema,
                                       const FuncDecl& fn, FuncSig& sig) {
     sig.is_intrinsic = fn.is_intrinsic;
+    // Code outside Baf receives these, and Baf passes a large array by reference.
+    if ((fn.is_extern || fn.is_exported) &&
+        (std::ranges::any_of(sig.params, contains_array) || contains_array(sig.return_type))) {
+        diag.report_error(fn.span, std::format("'extern' function '{}' cannot take or return an array", fn.name));
+    }
     if (fn.is_exported) {
         // Only this package is compiled into every program without an import.
         if (pkg_sema.std_package_path != "runtime") {

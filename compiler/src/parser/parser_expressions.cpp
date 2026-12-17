@@ -278,12 +278,13 @@ std::unique_ptr<Expr> Parser::parse_primary() {
         diag_.report_error(t.span, "function literals use '=>' syntax (e.g. 'x => expr' or '(x T) => { ... }')");
         return nullptr;
     case TokenKind::LBracket: {
-        SourceLoc start = advance().span.start;
-        if (!expect(TokenKind::RBracket, "expected ']' in slice literal type")) {
-            return nullptr;
+        SourceLoc start = t.span.start;
+        auto lit_ty = parse_type();
+        if (!lit_ty) return nullptr;
+        if (std::holds_alternative<ArrayTypeExpr>(lit_ty->node)) {
+            return parse_array_lit(std::move(lit_ty), start);
         }
-        auto elem_ty = parse_type();
-        if (!elem_ty) return nullptr;
+        auto elem_ty = std::move(std::get<SliceTypeExpr>(lit_ty->node).elem);
         if (match(TokenKind::LParen)) {
             bool saved_allow = allow_struct_lit_;
             allow_struct_lit_ = true;

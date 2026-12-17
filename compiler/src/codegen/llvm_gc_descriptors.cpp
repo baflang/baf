@@ -19,6 +19,14 @@ void CodegenImpl::collect_ptr_offsets(const Type* ty, uint64_t base_offset, std:
         out.push_back(base_offset + il->getElementOffset(1));
         return;
     }
+    if (ty->is_array()) {
+        if (count_gc_ptrs_in_type(ty->elem) == 0) return;
+        const uint64_t stride = mod_->getDataLayout().getTypeAllocSize(to_llvm_type(ty->elem));
+        for (uint64_t i = 0; i < ty->array_len; ++i) {
+            collect_ptr_offsets(ty->elem, base_offset + i * stride, out);
+        }
+        return;
+    }
     if (ty->is_tuple()) {
         auto* st_llvm = llvm::cast<llvm::StructType>(to_llvm_type(ty));
         const llvm::StructLayout* layout = mod_->getDataLayout().getStructLayout(st_llvm);
@@ -43,6 +51,9 @@ size_t CodegenImpl::count_gc_ptrs_in_type(const Type* ty) {
     if (ty == nullptr) return 0;
     if (ty->is_pointer() || ty->is_map() || ty->is_slice() || ty->is_string() ||
         ty->is_func() || ty->is_interface() || ty->is_any()) return 1;
+    if (ty->is_array()) {
+        return ty->array_len * count_gc_ptrs_in_type(ty->elem);
+    }
     if (ty->is_tuple()) {
         size_t n = 0;
         for (const Type* el : ty->tuple_elems) {
@@ -141,6 +152,7 @@ static bool is_type_box_comparable(const Type* ty) {
     case TypeKind::Void:
     case TypeKind::Nil:
     case TypeKind::Slice:
+    case TypeKind::Array:
     case TypeKind::Map:
     case TypeKind::Func:
         return false;

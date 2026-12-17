@@ -71,6 +71,19 @@ std::unique_ptr<TypeExpr> Parser::parse_return_types() {
     return nullptr;
 }
 
+// Parses the length between the brackets of an array type.
+std::shared_ptr<Expr> Parser::parse_array_len() {
+    if (check(TokenKind::Ellipsis)) {
+        diag_.report_error(peek().span, "array length '...' is not supported yet; write the length");
+        return nullptr;
+    }
+    bool saved_allow = allow_struct_lit_;
+    allow_struct_lit_ = true;
+    auto len = parse_expr();
+    allow_struct_lit_ = saved_allow;
+    return len;
+}
+
 std::unique_ptr<TypeExpr> Parser::parse_type() {
     SourceLoc start = peek().span.start;
     if (match(TokenKind::Star)) {
@@ -80,12 +93,20 @@ std::unique_ptr<TypeExpr> Parser::parse_type() {
         return std::make_unique<TypeExpr>(TypeExpr{span, PointerTypeExpr{std::move(elem)}});
     }
     if (match(TokenKind::LBracket)) {
-        if (!expect(TokenKind::RBracket, "expected ']' in slice type")) {
+        std::shared_ptr<Expr> len;
+        if (!check(TokenKind::RBracket)) {
+            len = parse_array_len();
+            if (!len) return nullptr;
+        }
+        if (!expect(TokenKind::RBracket, len ? "expected ']' after array length" : "expected ']' in slice type")) {
             return nullptr;
         }
         auto elem = parse_type();
         if (!elem) return nullptr;
         SourceSpan span{start, elem->span.end};
+        if (len) {
+            return std::make_unique<TypeExpr>(TypeExpr{span, ArrayTypeExpr{std::move(len), std::move(elem)}});
+        }
         return std::make_unique<TypeExpr>(TypeExpr{span, SliceTypeExpr{std::move(elem)}});
     }
     if (match(TokenKind::KwMap)) {

@@ -22,8 +22,13 @@ public:
         if (fn_.receiver) {
             check_escape(&*fn_.receiver, fn_.receiver->name, fn_.receiver->span);
         }
-        for (const auto& param : fn_.params) {
+        const auto sig = res_.func_sigs.find(&fn_);
+        for (size_t i = 0; i < fn_.params.size(); ++i) {
+            const Param& param = fn_.params[i];
             check_escape(&param, param.name, param.span);
+            if (sig != res_.func_sigs.end() && i < sig->second.params.size()) {
+                check_local_size(sig->second.params[i], param.name, param.span);
+            }
         }
         visit(*fn_.body);
     }
@@ -58,13 +63,29 @@ private:
     // A store to a local needs no write barrier. Globals are checked where they are named.
     bool is_heap_location(const Expr& target) const {
         const Expr* expr = &target;
-        while (const auto* field = std::get_if<FieldExpr>(&expr->node)) {
-            if (res_.qualified_globals.contains(field)) return false;
-            const auto it = res_.fields.find(field);
-            if (it != res_.fields.end() && it->second.auto_deref) return true;
-            expr = field->base.get();
+        while (true) {
+            if (const auto* field = std::get_if<FieldExpr>(&expr->node)) {
+                if (res_.qualified_globals.contains(field)) return false;
+                const auto it = res_.fields.find(field);
+                if (it != res_.fields.end() && it->second.auto_deref) return true;
+                expr = field->base.get();
+            } else if (const auto* index = std::get_if<IndexExpr>(&expr->node);
+                       index != nullptr && type_of(*index->base) != nullptr && type_of(*index->base)->is_array()) {
+                expr = index->base.get();
+            } else {
+                break;
+            }
         }
         return !std::holds_alternative<IdentExpr>(expr->node);
+    }
+
+    // Codegen puts a local this large on the heap.
+    void check_local_size(const Type* type, std::string_view name, SourceSpan span) {
+        if (type == nullptr) return;
+        const uint64_t size = sema_detail::layout_of(type).size;
+        if (size > kMaxStackValueBytes) {
+            reject(span, std::format("cannot declare '{}' of {} bytes, which is allocated on the heap", name, size));
+        }
     }
 
     void check_store(const Expr& target) {
@@ -193,6 +214,8 @@ private:
                 }
             } else if constexpr (std::is_same_v<T, StructLitExpr>) {
                 for (const auto& field : node.fields) visit(*field.value);
+            } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+                for (const auto& elem : node.elems) visit(*elem);
             } else if constexpr (std::is_same_v<T, SliceLitExpr>) {
                 reject(expr.span, "cannot use a slice literal, which allocates");
             } else if constexpr (std::is_same_v<T, SliceConvExpr>) {
@@ -240,6 +263,10 @@ private:
             } else if constexpr (std::is_same_v<T, VarStmt> || std::is_same_v<T, ConstStmt> ||
                                  std::is_same_v<T, ShortVarStmt>) {
                 check_escape(&stmt, node.name, stmt.span);
+                if constexpr (!std::is_same_v<T, ConstStmt>) {
+                    const auto type = res_.stmt_types.find(&stmt);
+                    check_local_size(type != res_.stmt_types.end() ? type->second : nullptr, node.name, stmt.span);
+                }
                 visit(node.init);
             } else if constexpr (std::is_same_v<T, CommaOkStmt>) {
                 reject(stmt.span, "cannot use maps");

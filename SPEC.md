@@ -73,6 +73,7 @@ Builtin type names cannot be shadowed by user struct or interface declarations.
 
 ### 3.2 Composite & Reference Types
 - **Pointers:** `*T`. Dereferenced with `*p`, field/method access auto-dereferences (`p.field`, `p.method()`). Taking `&local` is sound: escape analysis automatically boxes escaped locals onto the GC heap.
+- **Arrays:** `[N]T`. A fixed-length sequence of `N` elements stored inline, with no header or heap allocation of its own. `N` is a non-negative integer constant expression, such as `[4]u8` or `[Rows * Cols]f64`. Arrays are values: they are zero-initialized, and assignment, argument passing and returning copy every element. Literals `[3]i64{1, 2}` list leading elements and zero the rest. Supports indexing `a[i]` (bounds-checked at runtime; a constant out-of-range index is a compile-time error), `len(a)` (a constant), `for i, v := range a` (over a copy taken when the loop starts), `&a[i]`, and slicing `a[low:high]`, which needs an addressable array and shares its storage. Arrays cannot be compared with `==` yet, cannot be map keys, and cannot appear in `extern` signatures. Element types must not hold garbage-collected references (`str`, pointers, slices, maps, interfaces, functions) for now. A local array larger than 16 KiB lives on the heap.
 - **Slices:** `[]T`. Dynamic view over a contiguous GC-managed backing array (`[]T{1, 2, 3}`, `make([]T, len)` or `make([]T, len, cap)`). Supports indexing `s[i]`, slicing `s[low:high]`, `s[:high]`, `s[low:]`, `s[:]`, `len(s)`, `cap(s)`, `append(s, x, ...)`, and `copy(dst, src)`.
 - **Maps:** `map[K]V`. Hash map keyed by any `comparable` type (`bool`, numeric types, `str`, `*T`). Supports literals `map[str]i64{"a": 1}`, `make(map[K]V)` or `make(map[K]V, cap_hint)`, indexing `m[k]`, comma-ok lookup `v, ok := m[k]`, fallback `m[k] or default_val`, `len(m)`, and `delete(m, k)`.
 - **Structs:** `type Name struct { ... }`. Value types; zero-initialized when fields are omitted in struct literals `Name{field: val}` or positional `Name{v1, v2}`. Fields are stored in declared order, each at its natural alignment, matching the target's C struct layout. `@unsafe.Packed{}` removes the padding.
@@ -276,7 +277,7 @@ pub type Account struct {
 
 | Builtin | Signature / Behavior |
 | :--- | :--- |
-| `len(x)` | Returns length (`i64`) of `str`, `[]T`, or `map[K]V`. |
+| `len(x)` | Returns length (`i64`) of `str`, `[N]T`, `[]T`, or `map[K]V`. For `[N]T` it is the constant `N`. |
 | `cap(s)` | Returns capacity (`i64`) of slice `[]T`. |
 | `new(T)` | Allocates a zero-initialized `T` on the GC heap and returns `*T`. |
 | `make(T, ...)` | Allocates `[]T` (`make([]T, len)` or `make([]T, len, cap)`) or `map[K]V` (`make(map[K]V)` or `make(map[K]V, cap)`). |
@@ -366,6 +367,7 @@ Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally fol
 ---
 
 ## 14. Future / Planned Features
+- Arrays: `[...]T{}` literals, `==`, map keys, generics over the length, and elements holding garbage-collected references
 - Typed channels and `select` on the task scheduler
 - DWARF debug info emission in LLVM codegen
 - User-defined variadic functions (beyond `intrinsic fn`)

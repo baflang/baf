@@ -46,6 +46,7 @@ FIB_EXPECTED=$'55\n55\n16'
 GC_EXPECTED=$'10\n45'
 NESTED_EXPECTED=$'2\n777'
 IMPORTS_EXPECTED=$'imports ok\n15\n7'
+ARRAYS_EXPECTED=$'copy=0,2,3,1 b0=9 len=4\npass=1006 after=0\ngrid=7,8 dims=3,6\npoints=2,3,0,6\nglobals=9,16\nrange=135,100\nslice=50,60,2 cap=3\nhalves=33,44,55\nlarge=44,33630,33674,true\nrecords=4,19,head\nclosure=12\ndeferred=1,12\nmap=44,false\nany=4,true\ngeneric=2.5,1\niface=497\nhuge=0,1,9\ndone'
 SLICES_EXPECTED=$'5\ncap ok\n16\n7\n20\n40\n0'
 MAPS_EXPECTED=$'3\ntrue\n15\nfalse\n0\n65\n2\n8\n7\n222\n1\n13\n-7\n0\n1'
 ESCAPE_EXPECTED=$'42\n99\n60\n0'
@@ -83,6 +84,7 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/nested_struct_gc.baf" "$NESTED_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/imports_pkg/main.baf" "$IMPORTS_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/slices.baf" "$SLICES_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/arrays.baf" "$ARRAYS_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/maps.baf" "$MAPS_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/any.baf" "any ok" "$flag" "$mode"
     run_case "$E2E_DIR/escape_analysis.baf" "$ESCAPE_EXPECTED" "$flag" "$mode"

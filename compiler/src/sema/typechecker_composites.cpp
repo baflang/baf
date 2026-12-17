@@ -162,6 +162,24 @@ const Type* TypeChecker::check_slice_lit(const SliceLitExpr& lit, SourceSpan spa
     return res.types.slice_of(elem_ty);
 }
 
+const Type* TypeChecker::check_array_lit(const ArrayLitExpr& lit, SourceSpan span, SemaResult& res) {
+    const Type* array_ty = resolve_type_expr(lit.type.get(), res);
+    if (!array_ty) return nullptr;
+    const Type* elem_ty = array_ty->elem;
+    for (const auto& el : lit.elems) {
+        const Type* ety = check_expr(el.get(), res, elem_ty);
+        if (ety && !is_assignable(elem_ty, el.get(), res)) {
+            diag_.report_error(el->span,
+                               std::format("cannot use '{}' as element of type '{}'", ety->name, elem_ty->name));
+        }
+    }
+    if (lit.elems.size() > array_ty->array_len) {
+        diag_.report_error(span, std::format("array literal has {} elements, but '{}' holds {}",
+                                             lit.elems.size(), array_ty->name, array_ty->array_len));
+    }
+    return array_ty;
+}
+
 const Type* TypeChecker::check_slice_conv(const SliceConvExpr& conv, SourceSpan span, SemaResult& res) {
     const Type* elem_ty = resolve_type_expr(conv.elem_type.get(), res);
     if (!elem_ty) return nullptr;

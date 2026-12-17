@@ -152,7 +152,7 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
                     }
                     return res.types.bool_t();
                 }
-                if (lty->is_struct() || lty->is_void()) {
+                if (lty->is_struct() || lty->is_array() || lty->is_void()) {
                     diag_.report_error(expr->span,
                                        std::format("operator cannot be applied to type '{}'", lty->name));
                     return nullptr;
@@ -222,6 +222,8 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
             return check_struct_lit(node, expr->span, res);
         } else if constexpr (std::is_same_v<T, SliceLitExpr>) {
             return check_slice_lit(node, expr->span, res);
+        } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+            return check_array_lit(node, expr->span, res);
         } else if constexpr (std::is_same_v<T, SliceConvExpr>) {
             return check_slice_conv(node, expr->span, res);
         } else if constexpr (std::is_same_v<T, MapLitExpr>) {
@@ -566,9 +568,52 @@ const Type* TypeChecker::check_field(const FieldExpr& field, const Expr* field_e
     return nullptr;
 }
 
+namespace {
+
+// Reports whether an index or bound may be a constant, which is checked against an array's length.
+bool may_be_const_index(const Expr* e) noexcept {
+    if (e == nullptr) return false;
+    if (std::holds_alternative<IntLitExpr>(e->node) || std::holds_alternative<IdentExpr>(e->node)) {
+        return true;
+    }
+    if (const auto* un = std::get_if<UnaryExpr>(&e->node)) {
+        return (un->op == TokenKind::Minus || un->op == TokenKind::Plus) && may_be_const_index(un->operand.get());
+    }
+    if (const auto* bin = std::get_if<BinaryExpr>(&e->node)) {
+        return may_be_const_index(bin->lhs.get()) && may_be_const_index(bin->rhs.get());
+    }
+    return false;
+}
+
+} // namespace
+
+// Returns the value of a constant index or bound, or nullopt if it is not constant.
+std::optional<int64_t> TypeChecker::const_index_value(const Expr* e, SemaResult& res) {
+    if (!may_be_const_index(e)) return std::nullopt;
+    const Type* checked = res.expr_types.contains(e) ? res.expr_types.at(e) : nullptr;
+    auto value = eval_const_expr(e, checked, res, false);
+    if (checked != nullptr) res.expr_types[e] = checked;
+    if (!value || value->type == nullptr || !value->type->is_integer()) return std::nullopt;
+    if (value->type->is_signed()) return value->i64_val;
+    return value->u64_val > static_cast<uint64_t>(INT64_MAX) ? INT64_MAX : static_cast<int64_t>(value->u64_val);
+}
+
 const Type* TypeChecker::check_index(const IndexExpr& idx, SourceSpan span, SemaResult& res) {
     const Type* base_ty = check_expr(idx.base.get(), res);
     if (!base_ty) return nullptr;
+
+    if (base_ty->is_array()) {
+        const Type* it = check_expr(idx.index.get(), res, res.types.i64_t());
+        if (it && !it->is_integer()) {
+            diag_.report_error(idx.index->span,
+                               std::format("array index must be integer, got '{}'", it->name));
+        } else if (const auto index = const_index_value(idx.index.get(), res);
+                   index && (*index < 0 || static_cast<uint64_t>(*index) >= base_ty->array_len)) {
+            diag_.report_error(idx.index->span,
+                               std::format("index {} is out of range for '{}'", *index, base_ty->name));
+        }
+        return base_ty->elem;
+    }
 
     if (base_ty->is_slice()) {
         const Type* it = check_expr(idx.index.get(), res, res.types.i64_t());
@@ -602,9 +647,17 @@ const Type* TypeChecker::check_index(const IndexExpr& idx, SourceSpan span, Sema
 const Type* TypeChecker::check_slice_expr(const SliceExpr& sl, SourceSpan span, SemaResult& res) {
     const Type* base_ty = check_expr(sl.base.get(), res);
     if (!base_ty) return nullptr;
-    if (!base_ty->is_slice() && !base_ty->is_string()) {
+    if (!base_ty->is_slice() && !base_ty->is_string() && !base_ty->is_array()) {
         diag_.report_error(span, std::format("cannot slice type '{}'", base_ty->name));
         return nullptr;
+    }
+    if (base_ty->is_array()) {
+        if (!is_addressable(sl.base.get(), res)) {
+            diag_.report_error(span, std::format("cannot slice a '{}' value that is not addressable; "
+                                                 "store it in a variable first", base_ty->name));
+            return nullptr;
+        }
+        note_address_taken(sl.base.get(), res);
     }
     if (sl.low) {
         const Type* lt = check_expr(sl.low.get(), res, res.types.i64_t());
@@ -617,6 +670,22 @@ const Type* TypeChecker::check_slice_expr(const SliceExpr& sl, SourceSpan span, 
         if (ht && !ht->is_integer()) {
             diag_.report_error(sl.high->span, "slice high bound must be integer");
         }
+    }
+    if (base_ty->is_array()) {
+        const auto low = sl.low ? const_index_value(sl.low.get(), res) : std::optional<int64_t>(0);
+        const auto high = sl.high ? const_index_value(sl.high.get(), res)
+                                  : std::optional<int64_t>(static_cast<int64_t>(base_ty->array_len));
+        for (const auto& [bound, expr] : {std::pair(low, sl.low.get()), std::pair(high, sl.high.get())}) {
+            if (expr && bound && (*bound < 0 || static_cast<uint64_t>(*bound) > base_ty->array_len)) {
+                diag_.report_error(expr->span,
+                                   std::format("slice bound {} is out of range for '{}'", *bound, base_ty->name));
+                return res.types.slice_of(base_ty->elem);
+            }
+        }
+        if (low && high && *low > *high) {
+            diag_.report_error(span, std::format("invalid slice bounds {}:{}", *low, *high));
+        }
+        return res.types.slice_of(base_ty->elem);
     }
     return base_ty;
 }

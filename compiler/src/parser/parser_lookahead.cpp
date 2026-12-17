@@ -8,10 +8,23 @@ std::optional<size_t> Parser::skip_type_tokens(size_t idx) const noexcept {
         return skip_type_tokens(idx + 1);
     }
     if (k == TokenKind::LBracket) {
-        if (peek(idx + 1).kind != TokenKind::RBracket) {
-            return std::nullopt;
+        // [N]T holds an expression, so skip to the matching bracket.
+        size_t j = idx + 1;
+        int depth = 1;
+        while (depth > 0) {
+            TokenKind tk = peek(j).kind;
+            if (tk == TokenKind::Eof || tk == TokenKind::LBrace || tk == TokenKind::RBrace ||
+                tk == TokenKind::Semicolon) {
+                return std::nullopt;
+            }
+            if (tk == TokenKind::LBracket) {
+                ++depth;
+            } else if (tk == TokenKind::RBracket) {
+                --depth;
+            }
+            ++j;
         }
-        return skip_type_tokens(idx + 2);
+        return skip_type_tokens(j);
     }
     if (k == TokenKind::KwMap) {
         if (peek(idx + 1).kind != TokenKind::LBracket) {
@@ -215,6 +228,14 @@ bool Parser::looks_like_generic_args() const noexcept {
         case TokenKind::RBracket:
             if (bracket_depth == 0) return false;
             --bracket_depth;
+            break;
+        case TokenKind::IntLit:
+        case TokenKind::Plus:
+        case TokenKind::Minus:
+        case TokenKind::Slash:
+        case TokenKind::Percent:
+            // Only an array length can hold these.
+            if (bracket_depth == 0) return false;
             break;
         case TokenKind::Ident:
         case TokenKind::Dot:

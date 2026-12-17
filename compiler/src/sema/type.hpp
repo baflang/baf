@@ -14,6 +14,9 @@ namespace baf_lang {
 
 struct FuncDecl;
 
+// Codegen puts a local variable larger than this on the heap, since task stacks are small.
+inline constexpr uint64_t kMaxStackValueBytes = 16 * 1024;
+
 enum class TypeKind {
     Void,
     Bool,
@@ -31,6 +34,7 @@ enum class TypeKind {
     Nil,
     Pointer,
     Slice,
+    Array,
     Map,
     Struct,
     Interface,
@@ -48,6 +52,7 @@ struct ConstVal {
     uint64_t u64_val = 0;
     double f64_val = 0.0;
     std::string str_val;
+    // The fields of a struct, or the leading elements of an array, whose other elements are zero.
     std::vector<ConstVal> struct_fields;
     const FuncDecl* func = nullptr; // null for a nil function value
 };
@@ -100,7 +105,8 @@ struct InterfaceInfo {
 struct Type {
     TypeKind kind = TypeKind::Void;
     std::string name;
-    const Type* elem = nullptr;         // for Pointer and Slice
+    const Type* elem = nullptr;         // for Pointer, Slice and Array
+    uint64_t array_len = 0;             // for Array
     const Type* key = nullptr;          // for Map
     const Type* val = nullptr;          // for Map
     StructInfo* struct_info = nullptr;  // for Struct
@@ -115,6 +121,7 @@ struct Type {
     [[nodiscard]] bool is_nil() const noexcept { return kind == TypeKind::Nil; }
     [[nodiscard]] bool is_pointer() const noexcept { return kind == TypeKind::Pointer; }
     [[nodiscard]] bool is_slice() const noexcept { return kind == TypeKind::Slice; }
+    [[nodiscard]] bool is_array() const noexcept { return kind == TypeKind::Array; }
     [[nodiscard]] bool is_map() const noexcept { return kind == TypeKind::Map; }
     [[nodiscard]] bool is_struct() const noexcept { return kind == TypeKind::Struct; }
     [[nodiscard]] bool is_interface() const noexcept { return kind == TypeKind::Interface; }
@@ -254,6 +261,22 @@ public:
         return raw;
     }
 
+    [[nodiscard]] const Type* array_of(const Type* elem, uint64_t len) {
+        const auto key = std::make_pair(elem, len);
+        if (auto it = array_cache_.find(key); it != array_cache_.end()) {
+            return it->second;
+        }
+        auto ty = std::make_unique<Type>();
+        ty->kind = TypeKind::Array;
+        ty->name = "[" + std::to_string(len) + "]" + elem->name;
+        ty->elem = elem;
+        ty->array_len = len;
+        const Type* raw = ty.get();
+        owned_types_.push_back(std::move(ty));
+        array_cache_.emplace(key, raw);
+        return raw;
+    }
+
     // In the order in which the program mentions them.
     [[nodiscard]] const std::vector<const Type*>& map_types() const noexcept { return map_types_; }
 
@@ -373,6 +396,7 @@ private:
     std::vector<std::unique_ptr<InterfaceInfo>> owned_interfaces_;
     std::unordered_map<const Type*, const Type*> ptr_cache_;
     std::unordered_map<const Type*, const Type*> slice_cache_;
+    std::map<std::pair<const Type*, uint64_t>, const Type*> array_cache_;
     std::unordered_map<const Type*, std::unordered_map<const Type*, const Type*>> map_cache_;
     std::vector<const Type*> map_types_;
     std::map<std::vector<const Type*>, const Type*> tuple_cache_;

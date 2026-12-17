@@ -6,6 +6,28 @@
 
 namespace baf_lang {
 
+std::optional<uint64_t> TypeChecker::eval_array_len(const Expr* len, SemaResult& res) {
+    // An array of any type this large could not be allocated anyway.
+    constexpr uint64_t max_len = uint64_t{1} << 32;
+    const auto value = eval_const_expr(len, nullptr, res, true);
+    if (!value) return std::nullopt;
+    if (value->type == nullptr || !value->type->is_integer()) {
+        diag_.report_error(len->span, std::format("array length must be an integer constant, got '{}'",
+                                                  value->type ? value->type->name : "<err>"));
+        return std::nullopt;
+    }
+    if (value->type->is_signed() && value->i64_val < 0) {
+        diag_.report_error(len->span, std::format("array length {} is negative", value->i64_val));
+        return std::nullopt;
+    }
+    const uint64_t n = value->type->is_signed() ? static_cast<uint64_t>(value->i64_val) : value->u64_val;
+    if (n > max_len) {
+        diag_.report_error(len->span, std::format("array length {} is too large", n));
+        return std::nullopt;
+    }
+    return n;
+}
+
 const Type* TypeChecker::resolve_type_expr(const TypeExpr* te, SemaResult& res) {
     if (te == nullptr) {
         return nullptr;
@@ -183,6 +205,25 @@ const Type* TypeChecker::resolve_type_expr(const TypeExpr* te, SemaResult& res) 
                 return nullptr;
             }
             return res.types.slice_of(elem);
+        } else if constexpr (std::is_same_v<T, ArrayTypeExpr>) {
+            const Type* elem = resolve_type_expr(node.elem.get(), res);
+            const auto len = eval_array_len(node.len.get(), res);
+            if (!elem || !len) return nullptr;
+            if (elem->is_void()) {
+                diag_.report_error(te->span, "array of 'void' is not allowed");
+                return nullptr;
+            }
+            if (elem->is_tuple()) {
+                diag_.report_error(te->span, "array of tuple type is not allowed");
+                return nullptr;
+            }
+            // Field types may be incomplete here, so this is checked once the program is declared.
+            untraced_checks_.push_back(UntracedCheck{
+                elem,
+                std::format("arrays of '{}' are not supported yet, because it holds garbage-collected references",
+                            elem->name),
+                SourceSite{te->span, diag_.file()}});
+            return res.types.array_of(elem, *len);
         } else if constexpr (std::is_same_v<T, MapTypeExpr>) {
             const Type* key = resolve_type_expr(node.key.get(), res);
             const Type* val = resolve_type_expr(node.val.get(), res);

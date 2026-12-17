@@ -158,6 +158,13 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
 
     if (rc.kind == ResolvedCall::Kind::BuiltinLen) {
         const Type* aty = sema_.expr_types.at(call.args[0].get());
+        if (aty->is_array()) {
+            // Only an operand that calls a function has an effect to keep.
+            if (expr_may_have_effects(call.args[0].get())) {
+                emit_expr(call.args[0].get(), fctx);
+            }
+            return llvm::ConstantInt::get(i64_ty_, aty->array_len);
+        }
         llvm::Value* v = emit_expr(call.args[0].get(), fctx);
         if (aty->is_map()) {
             return emit_map_call(aty, &MapFuncs::len, {v}, "map.len");

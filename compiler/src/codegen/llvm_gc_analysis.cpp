@@ -76,6 +76,10 @@ void CodegenImpl::scan_expr_may_gc(const Expr* e, bool& direct_gc, std::vector<c
             for (const auto& el : node.elems) {
                 scan_expr_may_gc(el.get(), direct_gc, fn_callees);
             }
+        } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+            for (const auto& el : node.elems) {
+                scan_expr_may_gc(el.get(), direct_gc, fn_callees);
+            }
         } else if constexpr (std::is_same_v<T, SliceConvExpr>) {
             direct_gc = true;
             scan_expr_may_gc(node.arg.get(), direct_gc, fn_callees);
@@ -131,6 +135,28 @@ void CodegenImpl::scan_expr_may_gc(const Expr* e, bool& direct_gc, std::vector<c
                     fn_callees.push_back(rc.func);
                 }
             }
+        }
+    }, e->node);
+}
+
+// Reports whether evaluating e could do more than read memory: call a function or allocate.
+bool CodegenImpl::expr_may_have_effects(const Expr* e) const {
+    if (e == nullptr || sema_.comptime_expr_values.contains(e)) return false;
+    return std::visit([&](const auto& node) -> bool {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, IdentExpr> || std::is_same_v<T, IntLitExpr> ||
+                      std::is_same_v<T, FloatLitExpr> || std::is_same_v<T, BoolLitExpr> ||
+                      std::is_same_v<T, StringLitExpr> || std::is_same_v<T, NilExpr>) {
+            return false;
+        } else if constexpr (std::is_same_v<T, FieldExpr>) {
+            return sema_.bound_methods.contains(&node) || expr_may_have_effects(node.base.get());
+        } else if constexpr (std::is_same_v<T, IndexExpr>) {
+            const Type* base = sema_.expr_types.at(node.base.get());
+            return base->is_map() || expr_may_have_effects(node.base.get()) || expr_may_have_effects(node.index.get());
+        } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+            return expr_may_have_effects(node.operand.get());
+        } else {
+            return true;
         }
     }, e->node);
 }
@@ -484,6 +510,10 @@ void CodegenImpl::count_roots_in_expr(const Expr* e, FuncCtx& fctx, bool need_se
                 count_roots_in_expr(el.get(), fctx);
             }
             add_temp_root_range(fctx, e, sema_.expr_types.at(e));
+        } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+            for (const auto& el : node.elems) {
+                count_roots_in_expr(el.get(), fctx);
+            }
         } else if constexpr (std::is_same_v<T, SliceConvExpr>) {
             count_roots_in_expr(node.arg.get(), fctx);
             if (raw_need_root) {
@@ -591,6 +621,8 @@ void CodegenImpl::prescan_expr_var_roots(const Expr* e, FuncCtx& fctx) {
         } else if constexpr (std::is_same_v<T, StructLitExpr>) {
             for (const auto& f : node.fields) prescan_expr_var_roots(f.value.get(), fctx);
         } else if constexpr (std::is_same_v<T, SliceLitExpr>) {
+            for (const auto& el : node.elems) prescan_expr_var_roots(el.get(), fctx);
+        } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
             for (const auto& el : node.elems) prescan_expr_var_roots(el.get(), fctx);
         } else if constexpr (std::is_same_v<T, SliceConvExpr>) {
             prescan_expr_var_roots(node.arg.get(), fctx);
@@ -767,8 +799,9 @@ void CodegenImpl::prescan_stmt(const Stmt* s, FuncCtx& fctx) {
             fctx.root_variables = false;
             const Type* iter_ty = sema_.stmt_types.at(s);
             const Type* k_ty = iter_ty->is_map() ? iter_ty->key : sema_.types.i64_t();
-            const Type* v_ty = iter_ty->is_slice() ? iter_ty->elem
-                                                   : (iter_ty->is_map() ? iter_ty->val : sema_.types.u8_t());
+            const Type* v_ty = iter_ty->is_slice() || iter_ty->is_array()
+                                   ? iter_ty->elem
+                                   : (iter_ty->is_map() ? iter_ty->val : sema_.types.u8_t());
             if (node.key_name != "_") {
                 fctx.var_root_count += count_var_roots(s, k_ty);
             }

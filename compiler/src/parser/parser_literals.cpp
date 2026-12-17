@@ -186,6 +186,17 @@ std::unique_ptr<Expr> Parser::parse_slice_lit(std::unique_ptr<TypeExpr> elem_typ
     });
 }
 
+std::unique_ptr<Expr> Parser::parse_array_lit(std::unique_ptr<TypeExpr> type, SourceLoc start) {
+    if (!check(TokenKind::LBrace)) {
+        diag_.report_error(peek().span, "expected '{' in array literal");
+        return nullptr;
+    }
+    auto lit = parse_slice_lit(nullptr, start);
+    if (!lit) return nullptr;
+    auto& elems = std::get<SliceLitExpr>(lit->node).elems;
+    return std::make_unique<Expr>(Expr{lit->span, ArrayLitExpr{std::move(type), std::move(elems)}});
+}
+
 std::unique_ptr<Expr> Parser::parse_map_lit(std::unique_ptr<TypeExpr> key_type,
                                             std::unique_ptr<TypeExpr> val_type,
                                             SourceLoc start) {

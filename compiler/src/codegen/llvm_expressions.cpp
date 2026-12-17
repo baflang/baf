@@ -156,6 +156,50 @@ llvm::Value* CodegenImpl::emit_int_shift(FuncCtx& fctx, TokenKind op, const Type
     return builder_.CreateSelect(in_range, shifted, overflow_val, "shift.res");
 }
 
+// Reports whether emit_lvalue can give the address of b without copying it.
+bool CodegenImpl::is_gep_lvalue_base(const Expr* b) const {
+    if (b == nullptr || sema_.comptime_expr_values.contains(b)) {
+        return false;
+    }
+    if (std::holds_alternative<IdentExpr>(b->node)) {
+        return true;
+    }
+    if (const auto* un = std::get_if<UnaryExpr>(&b->node)) {
+        return un->op == TokenKind::Star;
+    }
+    if (const auto* idx = std::get_if<IndexExpr>(&b->node)) {
+        const Type* ib = sema_.expr_types.at(idx->base.get());
+        return ib && (ib->is_slice() || (ib->is_array() && is_gep_lvalue_base(idx->base.get())));
+    }
+    if (const auto* fe = std::get_if<FieldExpr>(&b->node)) {
+        if (sema_.qualified_globals.contains(fe)) {
+            return true;
+        }
+        if (auto fit = sema_.fields.find(fe); fit != sema_.fields.end() && fit->second.auto_deref) {
+            return true;
+        }
+        return is_gep_lvalue_base(fe->base.get());
+    }
+    return false;
+}
+
+// Returns the address of an element of an array, after checking the index.
+llvm::Value* CodegenImpl::emit_array_elem_ptr(const IndexExpr& idx, FuncCtx& fctx, const VarStorage** out_root_sync) {
+    const Type* array_ty = sema_.expr_types.at(idx.base.get());
+    llvm::Type* array_llvm = to_llvm_type(array_ty);
+    llvm::Value* base_ptr = nullptr;
+    if (is_gep_lvalue_base(idx.base.get())) {
+        base_ptr = emit_lvalue(idx.base.get(), fctx, out_root_sync);
+    } else {
+        llvm::Value* value = emit_expr(idx.base.get(), fctx);
+        base_ptr = create_entry_alloca(fctx, array_llvm, "array.tmp");
+        builder_.CreateStore(value, base_ptr);
+    }
+    llvm::Value* i64_idx = to_i64(emit_expr(idx.index.get(), fctx), sema_.expr_types.at(idx.index.get()));
+    emit_bounds_check(fctx, i64_idx, llvm::ConstantInt::get(i64_ty_, array_ty->array_len));
+    return builder_.CreateInBoundsGEP(array_llvm, base_ptr, {llvm::ConstantInt::get(i64_ty_, 0), i64_idx});
+}
+
 llvm::Value* CodegenImpl::emit_lvalue(const Expr* e, FuncCtx& fctx, const VarStorage** out_root_sync) {
     if (const auto* id = std::get_if<IdentExpr>(&e->node)) {
         const VarStorage* vs = lookup_storage(fctx, id->name);
@@ -181,6 +225,9 @@ llvm::Value* CodegenImpl::emit_lvalue(const Expr* e, FuncCtx& fctx, const VarSto
     }
     if (const auto* idx = std::get_if<IndexExpr>(&e->node)) {
         const Type* base_ty = sema_.expr_types.at(idx->base.get());
+        if (base_ty->is_array()) {
+            return emit_array_elem_ptr(*idx, fctx, out_root_sync);
+        }
         llvm::Value* slice_val = emit_expr(idx->base.get(), fctx);
         llvm::Value* raw_i = emit_expr(idx->index.get(), fctx);
         llvm::Value* i64_idx = to_i64(raw_i, sema_.expr_types.at(idx->index.get()));
@@ -407,6 +454,19 @@ llvm::Constant* CodegenImpl::emit_const_val(const ConstVal& cv) {
         }
         return llvm::ConstantStruct::get(st_llvm, elems);
     }
+    if (ty->is_array()) {
+        auto* array_llvm = llvm::cast<llvm::ArrayType>(to_llvm_type(ty));
+        if (cv.struct_fields.empty()) {
+            return llvm::Constant::getNullValue(array_llvm);
+        }
+        std::vector<llvm::Constant*> elems;
+        elems.reserve(ty->array_len);
+        for (const auto& ec : cv.struct_fields) {
+            elems.push_back(emit_const_val(ec));
+        }
+        elems.resize(ty->array_len, llvm::Constant::getNullValue(array_llvm->getElementType()));
+        return llvm::ConstantArray::get(array_llvm, elems);
+    }
     if (cv.func != nullptr) {
         return llvm::ConstantStruct::get(
             baf_closure_ty_, {get_or_create_fn_wrapper(cv.func), llvm::ConstantPointerNull::get(ptr_ty_)});
@@ -594,28 +654,6 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
                 record_temp_root(fctx, e, ty, res);
                 return res;
             }
-            auto is_gep_lvalue_base = [&](auto& self, const Expr* b) -> bool {
-                if (b == nullptr || sema_.comptime_expr_values.contains(b)) {
-                    return false;
-                }
-                if (std::holds_alternative<IdentExpr>(b->node)) {
-                    return true;
-                }
-                if (const auto* un = std::get_if<UnaryExpr>(&b->node)) {
-                    return un->op == TokenKind::Star;
-                }
-                if (const auto* idx = std::get_if<IndexExpr>(&b->node)) {
-                    const Type* ib = sema_.expr_types.at(idx->base.get());
-                    return ib && ib->is_slice();
-                }
-                if (const auto* fe = std::get_if<FieldExpr>(&b->node)) {
-                    if (auto fit = sema_.fields.find(fe); fit != sema_.fields.end() && fit->second.auto_deref) {
-                        return true;
-                    }
-                    return self(self, fe->base.get());
-                }
-                return false;
-            };
             const ResolvedField& rf = sema_.fields.at(&node);
             llvm::Value* res = nullptr;
             if (rf.auto_deref) {
@@ -625,7 +663,7 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
                 llvm::Value* fptr = builder_.CreateStructGEP(
                     st_llvm, ptr, static_cast<unsigned>(rf.field_index));
                 res = builder_.CreateLoad(to_llvm_type(ty), fptr);
-            } else if (is_gep_lvalue_base(is_gep_lvalue_base, node.base.get())) {
+            } else if (is_gep_lvalue_base(node.base.get())) {
                 llvm::Value* fptr = emit_lvalue(e, fctx);
                 res = builder_.CreateLoad(to_llvm_type(ty), fptr);
             } else {
@@ -671,6 +709,13 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
                 builder_.CreateStore(ev, ep);
             }
             return s_val;
+        } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
+            llvm::Value* agg = llvm::Constant::getNullValue(to_llvm_type(ty));
+            for (size_t i = 0; i < node.elems.size(); ++i) {
+                llvm::Value* ev = emit_expr(node.elems[i].get(), fctx);
+                agg = builder_.CreateInsertValue(agg, ev, static_cast<unsigned>(i));
+            }
+            return agg;
         } else if constexpr (std::is_same_v<T, SliceConvExpr>) {
             const Type* arg_ty = sema_.expr_types.at(node.arg.get());
             llvm::Value* arg_val = emit_expr(node.arg.get(), fctx);
@@ -731,6 +776,11 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
                 record_temp_root(fctx, e, ty, res);
                 return res;
             }
+            if (base_ty->is_array()) {
+                llvm::Value* res = builder_.CreateLoad(to_llvm_type(ty), emit_array_elem_ptr(node, fctx));
+                record_temp_root(fctx, e, ty, res);
+                return res;
+            }
             llvm::Value* agg = emit_expr(node.base.get(), fctx);
             llvm::Value* i64_idx = to_i64(emit_expr(node.index.get(), fctx),
                                           sema_.expr_types.at(node.index.get()));
@@ -743,9 +793,23 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             record_temp_root(fctx, e, ty, res);
             return res;
         } else if constexpr (std::is_same_v<T, SliceExpr>) {
-            llvm::Value* agg = emit_expr(node.base.get(), fctx);
-            llvm::Value* data_ptr = builder_.CreateExtractValue(agg, 0);
-            llvm::Value* len_val = builder_.CreateExtractValue(agg, 1);
+            const Type* base_ty = sema_.expr_types.at(node.base.get());
+            llvm::Value* agg = nullptr;
+            llvm::Value* data_ptr = nullptr;
+            llvm::Value* len_val = nullptr;
+            if (base_ty->is_array()) {
+                // The type checker allows only addressable arrays, and makes a local one escape.
+                data_ptr = emit_lvalue(node.base.get(), fctx);
+                len_val = llvm::ConstantInt::get(i64_ty_, base_ty->array_len);
+                agg = llvm::UndefValue::get(baf_slice_ty_);
+                agg = builder_.CreateInsertValue(agg, data_ptr, 0);
+                agg = builder_.CreateInsertValue(agg, len_val, 1);
+                agg = builder_.CreateInsertValue(agg, len_val, 2);
+            } else {
+                agg = emit_expr(node.base.get(), fctx);
+                data_ptr = builder_.CreateExtractValue(agg, 0);
+                len_val = builder_.CreateExtractValue(agg, 1);
+            }
             llvm::Value* low_val = node.low
                                        ? to_i64(emit_expr(node.low.get(), fctx),
                                                 sema_.expr_types.at(node.low.get()))

@@ -39,6 +39,13 @@ struct SliceTypeExpr {
     std::unique_ptr<TypeExpr> elem;
 };
 
+// [len]elem. Expr is incomplete here, so the length is held by a shared_ptr,
+// whose deleter does not need the complete type where TypeExpr is destroyed.
+struct ArrayTypeExpr {
+    std::shared_ptr<Expr> len;
+    std::unique_ptr<TypeExpr> elem;
+};
+
 struct MapTypeExpr {
     std::unique_ptr<TypeExpr> key;
     std::unique_ptr<TypeExpr> val;
@@ -57,6 +64,7 @@ using TypeExprVariant = std::variant<
     NamedTypeExpr,
     PointerTypeExpr,
     SliceTypeExpr,
+    ArrayTypeExpr,
     MapTypeExpr,
     FuncTypeExpr,
     TupleTypeExpr
@@ -128,6 +136,12 @@ struct StructLitExpr {
 
 struct SliceLitExpr {
     std::unique_ptr<TypeExpr> elem_type;
+    std::vector<std::unique_ptr<Expr>> elems;
+};
+
+// [N]T{...}. type is an ArrayTypeExpr.
+struct ArrayLitExpr {
+    std::unique_ptr<TypeExpr> type;
     std::vector<std::unique_ptr<Expr>> elems;
 };
 
@@ -217,6 +231,7 @@ using ExprVariant = std::variant<
     FieldExpr,
     StructLitExpr,
     SliceLitExpr,
+    ArrayLitExpr,
     SliceConvExpr,
     MapLitExpr,
     NewExpr,

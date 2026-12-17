@@ -57,6 +57,9 @@ bool TypeChecker::declare_local(const std::string& name, const Type* ty, bool is
         return false;
     }
     top.emplace(name, VarEntry{ty, is_const, decl_node});
+    if (!is_const && decl_node != nullptr && ty != nullptr && sema_detail::layout_of(ty).size > kMaxStackValueBytes) {
+        large_locals_.push_back(decl_node);
+    }
     return true;
 }
 
@@ -120,6 +123,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     generic_methods_.clear();
     mono_worklist_.clear();
     untraced_checks_.clear();
+    large_locals_.clear();
     unsafe_use_site_.reset();
     mono_counter_ = 0;
 
@@ -188,6 +192,11 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
             }
         }
     }
+
+    declare_early_consts({&file}, {nullptr}, res);
+    // Array lengths in declarations can name the package's constants.
+    std::optional<PackageScopeGuard> early_scope;
+    early_scope.emplace(*this, 0, res);
 
     // Pass 1b (Part 2): Resolve non-generic struct fields and interface methods
     for (const auto& decl : file.decls) {
@@ -317,6 +326,8 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
         }
     }
 
+    early_scope.reset();
+
     // Check struct value cycles
     std::unordered_map<const StructInfo*, int> cycle_state;
     auto dfs = [&](auto& self, const StructInfo* s, SourceSpan span) -> bool {
@@ -328,7 +339,9 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
         if (st == 2) return true;
         st = 1;
         for (const auto& f : s->fields) {
-            if (f.type && f.type->is_struct() && !self(self, f.type->struct_info, span)) return false;
+            const Type* type = f.type;
+            while (type && type->is_array()) type = type->elem;
+            if (type && type->is_struct() && !self(self, type->struct_info, span)) return false;
         }
         st = 2;
         return true;
@@ -387,6 +400,9 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     pop_scope();
 
     drain_mono_worklist(res);
+    if (!diag_.has_errors()) {
+        check_untraced_types();
+    }
 
     if (auto it = res.packages[0].funcs.find("main"); it != res.packages[0].funcs.end()) {
         check_entry_main(*it->second, res);
@@ -436,6 +452,7 @@ SemaResult TypeChecker::analyze_program(const Program& prog) {
     generic_methods_.clear();
     mono_worklist_.clear();
     untraced_checks_.clear();
+    large_locals_.clear();
     unsafe_use_site_.reset();
     mono_counter_ = 0;
 

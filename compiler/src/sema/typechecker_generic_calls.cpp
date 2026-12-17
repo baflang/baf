@@ -27,7 +27,8 @@ bool type_expr_has_unbound_tparam(const TypeExpr* te,
                 if (type_expr_has_unbound_tparam(ta.get(), tparam_names, bindings)) return true;
             }
             return false;
-        } else if constexpr (std::is_same_v<T, PointerTypeExpr> || std::is_same_v<T, SliceTypeExpr>) {
+        } else if constexpr (std::is_same_v<T, PointerTypeExpr> || std::is_same_v<T, SliceTypeExpr> ||
+                             std::is_same_v<T, ArrayTypeExpr>) {
             return type_expr_has_unbound_tparam(node.elem.get(), tparam_names, bindings);
         } else if constexpr (std::is_same_v<T, MapTypeExpr>) {
             return type_expr_has_unbound_tparam(node.key.get(), tparam_names, bindings) ||
@@ -87,6 +88,8 @@ bool unify_type_pattern(const TypeExpr* pat, const Type* actual,
             return actual->is_pointer() ? unify_type_pattern(node.elem.get(), actual->elem, param_names, out_bindings) : true;
         } else if constexpr (std::is_same_v<T, SliceTypeExpr>) {
             return actual->is_slice() ? unify_type_pattern(node.elem.get(), actual->elem, param_names, out_bindings) : true;
+        } else if constexpr (std::is_same_v<T, ArrayTypeExpr>) {
+            return actual->is_array() ? unify_type_pattern(node.elem.get(), actual->elem, param_names, out_bindings) : true;
         } else if constexpr (std::is_same_v<T, MapTypeExpr>) {
             if (!actual->is_map()) return true;
             return unify_type_pattern(node.key.get(), actual->key, param_names, out_bindings) &&

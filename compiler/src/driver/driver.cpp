@@ -120,6 +120,7 @@ std::string editor_type_name(const Type* type, const SemaResult& sema, size_t pk
     switch (type->kind) {
     case TypeKind::Pointer: return "*" + name(type->elem);
     case TypeKind::Slice: return "[]" + name(type->elem);
+    case TypeKind::Array: return "[" + std::to_string(type->array_len) + "]" + name(type->elem);
     case TypeKind::Map: return "map[" + name(type->key) + "]" + name(type->val);
     case TypeKind::Struct: return qualified(*type->struct_info);
     case TypeKind::Interface: return qualified(*type->interface_info);

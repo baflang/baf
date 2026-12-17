@@ -99,7 +99,8 @@ After machine-level operations:
 
 ## Language features
 
-- [ ] **Array types.** Support for `var x [8]u8` types.
+- [x] **Array types.** Support for `var x [8]u8` types.
+- [ ] **Array follow-ups.** `[...]T{}` literals, `==` and map keys, generics over the length, and arrays of `str`, pointers and other GC references.
 - [ ] **Typed channels.** Support buffered and unbuffered communication between tasks, define close semantics, and park blocked senders and receivers on the task scheduler so they can respond to scope cancellation.
 - [ ] **Channel selection.** Add `select` or an equivalent mechanism for waiting on multiple channel operations. Define how it handles cancellation, deadlines, and multiple ready cases.
 - [ ] **User-defined variadic functions.** Allow ordinary functions to accept a variable number of typed arguments and forward a slice as variadic arguments.

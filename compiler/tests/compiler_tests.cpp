@@ -1389,6 +1389,8 @@ void test_runtime_mode_checks() {
          "cannot call 'ordinary'"},
         {"runtime fn f<T>(x T) []T { return make([]T, 1) }\nfn g() void { _ = f<i64>(1) }\n", "cannot use 'make'"},
         {"fn helper<T>(x T) T { return x }\nruntime fn f(x i64) i64 { return helper<i64>(x) }\n", "cannot call 'helper'"},
+        {"runtime fn f() i64 {\n    var big [20000]u8\n    return i64(big[0])\n}\n", "cannot declare 'big' of 20000 bytes"},
+        {"runtime fn f(a [20000]u8) u8 { return a[0] }\n", "cannot declare 'a' of 20000 bytes"},
         {"runtime intrinsic fn f() void\n", "expected"},
         {"intrinsic runtime fn f() void\n", "cannot be both 'intrinsic' and 'runtime'"},
     };
@@ -1411,6 +1413,7 @@ void test_runtime_mode_checks() {
         "runtime fn f(x i64) void {\n    if x < 0 {\n        panic(\"negative\")\n    }\n    panic(x)\n}\n",
         "runtime fn f(n *Node) Shape { return n }\n",
         "runtime fn f() (i64, error) { return 1, nil }\n",
+        "runtime fn f(n *Node) i64 {\n    var a [4]i64\n    a[1] = n.value\n    a[2] += a[1]\n    return a[2] + len(a)\n}\n",
         "runtime fn f<T>(s []T, i i64) T { return s[i] }\nfn g(s []str) str { return f(s, 0) }\n",
         // 'runtime' is only special in front of 'fn'.
         "fn f(runtime i64) i64 { return runtime }\n",
@@ -1713,6 +1716,68 @@ void test_runtime_safety_checks() {
 
 } // namespace
 
+void test_array_types() {
+    using namespace baf_lang;
+    const auto check = [](std::string_view source) {
+        DiagnosticEngine diag;
+        const std::string text(source);
+        Lexer lexer(text, diag);
+        const auto tokens = lexer.tokenize();
+        Parser parser(tokens, diag);
+        auto file = parser.parse_file();
+        if (file && !diag.has_errors()) {
+            TypeChecker checker(diag);
+            (void)checker.check(*file, "");
+        }
+        return diag.format_all("arrays.baf");
+    };
+
+    const struct {
+        std::string_view source;
+        std::string_view error;
+    } rejected[] = {
+        {"fn f() void {\n    var a [3]i64\n    _ = a[3]\n}\n", "index 3 is out of range for '[3]i64'"},
+        {"fn f() void {\n    var a [3]i64\n    _ = a[-1]\n}\n", "out of range"},
+        {"fn f() void {\n    var a [3]i64\n    _ = a[1:4]\n}\n", "out of range"},
+        {"fn f() void { _ = [2]i64{1, 2, 3} }\n", "3 elements"},
+        {"fn f(n i64) void {\n    var a [n]i64\n    _ = a\n}\n", "constant"},
+        {"fn f() void {\n    var a [-1]i64\n    _ = a\n}\n", "negative"},
+        {"fn f() void {\n    var a [2.5]i64\n    _ = a\n}\n", "integer"},
+        {"fn f() void { _ = [...]i64{1, 2} }\n", "'...' is not supported yet"},
+        {"fn f() void {\n    var a [2]str\n    _ = a\n}\n", "arrays of 'str' are not supported yet"},
+        {"type T struct {\n    refs [2]*T\n}\n", "arrays of '*T' are not supported yet"},
+        {"fn f(a [2]i64, b [2]i64) bool { return a == b }\n", "cannot be applied to type '[2]i64'"},
+        {"fn f(a [2]i64, b [3]i64) void { a = b }\n", "cannot assign '[3]i64' to '[2]i64'"},
+        {"fn f() []i64 { return g()[:] }\nfn g() [2]i64 { return [2]i64{} }\n", "not addressable"},
+        {"type T struct {\n    inner [2]T\n}\n", "recursive"},
+        {"extern fn c_fill(a [4]u8) void\n", "cannot take or return an array"},
+    };
+    for (const auto& c : rejected) {
+        const std::string errors = check(c.source);
+        if (!errors.contains(c.error)) {
+            std::println(stderr, "array check missed '{}' in:\n{}got: {}", c.error, c.source, errors);
+            ++g_failures;
+        }
+    }
+
+    constexpr std::string_view accepted[] = {
+        "const N = 4\ntype Grid struct {\n    cells [N][N * 2]u8\n}\n"
+        "fn f(g *Grid) i64 {\n    g.cells[3][7] = 1\n    return len(g.cells[0])\n}\n",
+        "var table = [3]i64{1, 2}\nfn f() i64 {\n    t := table\n    t[2] = 5\n    return t[2] + table[0]\n}\n",
+        "fn f() []i64 {\n    var a [4]i64\n    for i, v := range a {\n        a[i] = v + i64(i)\n    }\n    return a[1:3]\n}\n",
+        "fn f(a [4]f64) [4]f64 {\n    p := &a[2]\n    *p = 1.5\n    return a\n}\n",
+        "fn first<T>(a [2]T) T { return a[0] }\nfn f() u8 { return first([2]u8{7, 8}) }\n",
+        "fn f(i i64) i64 {\n    var a [3]i64\n    return a[i]\n}\n",
+    };
+    for (std::string_view source : accepted) {
+        const std::string errors = check(source);
+        if (!errors.empty()) {
+            std::println(stderr, "array check rejected:\n{}got: {}", source, errors);
+            ++g_failures;
+        }
+    }
+}
+
 int main() {
     test_lexer_asi_and_keywords();
     test_parser_disambiguation_and_methods();
@@ -1736,6 +1801,7 @@ int main() {
     test_exported_functions();
     test_explicit_void_and_symmetry();
     test_runtime_safety_checks();
+    test_array_types();
 
     if (g_failures == 0) {
         std::println("All compiler unit tests passed.");

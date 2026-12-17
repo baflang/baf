@@ -96,9 +96,9 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
             }
             const Type* arg_ty = check_expr(call.args[0].get(), res);
             if (!arg_ty) return nullptr;
-            if (!arg_ty->is_string() && !arg_ty->is_slice() && !arg_ty->is_map()) {
+            if (!arg_ty->is_string() && !arg_ty->is_slice() && !arg_ty->is_map() && !arg_ty->is_array()) {
                 diag_.report_error(call.args[0]->span,
-                                   std::format("'len' requires str, slice, or map, got '{}'", arg_ty->name));
+                                   std::format("'len' requires str, slice, array, or map, got '{}'", arg_ty->name));
                 return nullptr;
             }
             res.calls[&call] = ResolvedCall{ResolvedCall::Kind::BuiltinLen, nullptr, false, false, nullptr};

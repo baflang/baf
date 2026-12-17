@@ -52,6 +52,7 @@ private:
     // Types
     static bool can_start_type(TokenKind k) noexcept;
     std::unique_ptr<TypeExpr> parse_type();
+    std::shared_ptr<Expr> parse_array_len();
     std::unique_ptr<TypeExpr> parse_return_types();
     static std::unique_ptr<TypeExpr> clone_type_expr(const TypeExpr* t);
 
@@ -83,6 +84,7 @@ private:
     std::unique_ptr<Expr> parse_struct_lit(std::string pkg_alias, std::string name,
                                            std::vector<std::unique_ptr<TypeExpr>> type_args, SourceLoc start);
     std::unique_ptr<Expr> parse_slice_lit(std::unique_ptr<TypeExpr> elem_type, SourceLoc start);
+    std::unique_ptr<Expr> parse_array_lit(std::unique_ptr<TypeExpr> type, SourceLoc start);
     std::unique_ptr<Expr> parse_map_lit(std::unique_ptr<TypeExpr> key_type,
                                         std::unique_ptr<TypeExpr> val_type,
                                         SourceLoc start);

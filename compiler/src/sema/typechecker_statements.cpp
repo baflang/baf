@@ -237,7 +237,7 @@ void TypeChecker::check_stmt(const Stmt& stmt, SemaResult& res) {
             if (!iter_ty) return;
             const Type* k_ty = nullptr;
             const Type* v_ty = nullptr;
-            if (iter_ty->is_slice()) {
+            if (iter_ty->is_slice() || iter_ty->is_array()) {
                 k_ty = res.types.i64_t();
                 v_ty = iter_ty->elem;
             } else if (iter_ty->is_map()) {
@@ -493,7 +493,7 @@ void TypeChecker::check_switch_stmt(const SwitchStmt& sw, const Stmt& stmt, Sema
     const Type* tag_ty = nullptr;
     if (sw.tag) {
         tag_ty = check_expr(sw.tag.get(), res);
-        if (tag_ty && (tag_ty->is_void() || tag_ty->is_tuple() || tag_ty->is_struct())) {
+        if (tag_ty && (tag_ty->is_void() || tag_ty->is_tuple() || tag_ty->is_struct() || tag_ty->is_array())) {
             diag_.report_error(sw.tag->span,
                                std::format("cannot switch on value of type '{}'", tag_ty->name));
         }

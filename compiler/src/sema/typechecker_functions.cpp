@@ -73,6 +73,14 @@ void TypeChecker::check_function(const FuncDecl& fn, SemaResult& res) {
 
     pop_scope();
     func_frames_.pop_back();
+    if (func_frames_.empty()) {
+        // Codegen keeps escaped locals on the heap. Runtime-mode functions cannot allocate, so
+        // the runtime-mode check rejects their large locals instead.
+        if (!fn.is_runtime) {
+            res.escaped_vars.insert(large_locals_.begin(), large_locals_.end());
+        }
+        large_locals_.clear();
+    }
 }
 
 void TypeChecker::check_block(const BlockStmt& blk, SemaResult& res) {
