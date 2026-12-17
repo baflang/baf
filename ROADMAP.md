@@ -6,7 +6,7 @@
 
 - [ ] `encoding/base64` — Standard and URL-safe Base64 for binary data in text.
 - [ ] `encoding/csv` — Streaming CSV readers and writers.
-- [ ] `encoding/hex` — Hexadecimal encoding and decoding of bytes.
+- [x] `encoding/hex` — Hexadecimal encoding and decoding of bytes.
 - [ ] `encoding/toml` — Read and write TOML configuration files.
 - [ ] `flag` — Typed command-line flags, argument parsing, and usage text.
 - [ ] `io/fs` — Read-only filesystem interfaces for opening, listing, and walking files on disk or in memory.
