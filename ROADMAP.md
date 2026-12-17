@@ -54,6 +54,27 @@
 - [ ] Extend `net.lookup_ip` to resolve IPv4 and IPv6 addresses via DNS with task cancellation and deadlines. [Current resolver](std/net/resolve.baf)
 - [ ] Restore the `net/http` client with streaming bodies and connection reuse. Add HTTPS once `net/tls` is available.
 
+## Low-level foundations
+
+These language features let Baf express the code that lives in `runtime/` today. Each one is gated to `unsafe` code or runtime-only packages so ordinary programs keep their safety guarantees. Land them in this order, since each step depends on the ones before it.
+
+- [ ] **Raw memory access.** Add an untraced pointer type with typed loads and stores, pointer arithmetic, conversion to and from `u64`, `sizeof` and `alignof`, and C-layout and packed struct attributes. Today `*T` is always traced by the GC and an address from `sys.str_data_addr` cannot be dereferenced. [Current intrinsics](std/sys/sys.baf)
+- [ ] **Atomic intrinsics.** Provide load, store, swap, compare-and-swap, add, and fence with explicit memory orderings, lowered directly to LLVM atomics. This replaces the `baf_sync_atomic_*` runtime calls, which are inlined only in optimized builds. [Current atomics](std/sync/sync.baf)
+- [ ] **Runtime-mode functions.** Add an annotation for functions that must not allocate, push a GC frame, poll a safepoint, emit write barriers, or raise allocating panics, and have the compiler reject code that does. Add untraced static globals. A collector, allocator, or scheduler written in Baf needs this so it cannot re-enter itself.
+- [ ] **Machine-level escape hatches.** Provide intrinsics to read and set the thread pointer, switch task contexts, and create threads. Add naked functions or module-level assembly, calling-convention attributes such as `preserve_most` for the write barrier, branch-likelihood and cold hints, and SIMD vector types. [Current assembly](runtime/src/sys.cpp)
+
+## Runtime in Baf
+
+Replace `runtime/` with Baf one `baf_*` symbol at a time. Each port keeps the symbol's contract, deletes the C++ implementation, and passes the end-to-end tests and the relevant benchmarks before and after. Runtime code compiled as Baf shares the program's LLVM module, so it is inlined across the boundary in every build profile. That replaces the hand-picked inline list and the struct-argument ABI adapter in codegen. [Runtime link step](compiler/src/codegen/llvm_codegen.cpp) · [Runtime C API](runtime/include/baf_runtime.h)
+
+- [ ] **System call wrappers.** Port the file, process, directory, time, and socket wrappers in `os.cpp`, `io.cpp`, `time.cpp`, and `net.cpp` to `std/sys` syscalls. Requires raw memory access for `stat` structures, directory entries, and socket addresses.
+- [ ] **Formatting and test hooks.** Port `printf`, `sprintf`, float formatting, and `testing.cpp`.
+- [ ] **String and slice helpers.** Port `ascii_lower`, string comparison, byte search, concatenation, conversion between strings and bytes, and slice growth from `slice.cpp` and `mem.cpp`. Keep SIMD paths in C++ until vector types land.
+- [ ] **Maps.** Replace the type-erased table in `map.cpp` with a generic Baf implementation specialized per key and value type, so hashing and equality are no longer byte-wise calls through the runtime. Compare `hashmap` and `hashmap_churn` before and after. Requires runtime-mode functions for barrier-aware stores. [Current maps](runtime/src/map.cpp)
+- [ ] **Synchronization.** Port mutex, read-write mutex, and wait group slow paths and the futex parking in `sync.cpp`. Requires atomic intrinsics.
+- [ ] **Scheduler and netpoller.** Port task creation, parking, cancellation, and the netpoller in `tasks.cpp`. Requires runtime-mode functions and machine-level escape hatches. [Current scheduler](runtime/src/tasks.cpp)
+- [ ] **Garbage collector.** Port allocation, spans, marking, and sweeping last, keeping `BAF_GC_VERIFY` coverage throughout. The marker core can stay in C++ until the scheduler port has proven runtime-mode code. [GC design](design/gc.md)
+
 ## Language features
 
 - [ ] **Typed channels.** Support buffered and unbuffered communication between tasks, define close semantics, and park blocked senders and receivers on the task scheduler so they can respond to scope cancellation.
