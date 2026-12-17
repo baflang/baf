@@ -218,7 +218,7 @@ void baf_map_iter_init_into(BafMap* m, BafMapIter* out);
 bool baf_map_iter_next(BafMapIter* it, void* key_out, void* val_out);
 
 /* Testing runner hooks */
-void baf_rt_test_begin(int64_t total);
+void baf_rt_test_begin(int64_t results_fd);
 void baf_rt_test_start(const char* name);
 void baf_rt_test_fail(BafString msg);
 void baf_rt_test_end(const char* name, bool failed);

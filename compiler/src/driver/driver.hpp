@@ -14,6 +14,7 @@ struct CompileOptions {
     bool emit_ir = false;
     bool check_only = false;
     EntryMode entry_mode = EntryMode::Main;
+    int test_results_fd = -1;
 };
 
 [[nodiscard]] std::expected<std::string, std::string> compile_source_to_ir(

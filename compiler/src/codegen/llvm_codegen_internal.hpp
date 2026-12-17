@@ -30,7 +30,7 @@ class CodegenImpl {
 public:
     CodegenImpl(std::vector<PackageView> packages, EntryMode entry_mode,
                 const SemaResult& sema, BuildProfile profile,
-                DiagnosticEngine& diag, std::string_view module_name);
+                DiagnosticEngine& diag, std::string_view module_name, int test_results_fd = -1);
     ~CodegenImpl();
 
     bool compile(bool link_runtime = false);
@@ -234,6 +234,7 @@ private:
 
     std::vector<PackageView> packages_;
     EntryMode entry_mode_;
+    int test_results_fd_;
     const SemaResult& sema_;
     BuildProfile profile_;
     DiagnosticEngine& diag_;

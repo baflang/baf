@@ -23,11 +23,18 @@ namespace {
 
 constexpr std::string_view manifest_name = "baf.toml";
 
-fs::path resolve_std_dir() {
+fs::path resolve_std_dir(const fs::path& project_root) {
     if (const char* env = std::getenv("BAF_STD_DIR"); env != nullptr && *env != '\0') {
         return env;
     }
     std::error_code ec;
+#ifdef BAF_DEFAULT_STD_DIR
+    const fs::path source_std_dir = BAF_DEFAULT_STD_DIR;
+    // Use the same standard library for explicit paths and imports in the source checkout.
+    if (fs::equivalent(project_root, source_std_dir.parent_path(), ec) && fs::is_directory(source_std_dir, ec)) {
+        return source_std_dir;
+    }
+#endif
     fs::path exe_path = fs::read_symlink("/proc/self/exe", ec);
     if (!ec) {
         const auto exe_dir = exe_path.parent_path();
@@ -36,7 +43,7 @@ fs::path resolve_std_dir() {
         }
     }
 #ifdef BAF_DEFAULT_STD_DIR
-    return BAF_DEFAULT_STD_DIR;
+    return source_std_dir;
 #else
     return "std";
 #endif
@@ -303,7 +310,7 @@ std::expected<Project, std::string> Project::load() {
         if (fs::is_regular_file(manifest, ec)) {
             auto config = read_manifest(dir);
             if (!config) return std::unexpected(config.error());
-            const auto std_dir = fs::weakly_canonical(fs::absolute(resolve_std_dir()), ec);
+            const auto std_dir = fs::weakly_canonical(fs::absolute(resolve_std_dir(config->root)), ec);
             if (ec) return std::unexpected(std::format("cannot resolve standard library directory: {}", ec.message()));
             return Project{std::move(*config), std_dir};
         }

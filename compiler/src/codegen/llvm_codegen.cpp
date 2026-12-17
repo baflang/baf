@@ -49,9 +49,10 @@ void ensure_llvm_targets_initialized() {
 
 CodegenImpl::CodegenImpl(std::vector<PackageView> packages, EntryMode entry_mode,
                          const SemaResult& sema, BuildProfile profile,
-                         DiagnosticEngine& diag, std::string_view module_name)
+                         DiagnosticEngine& diag, std::string_view module_name, int test_results_fd)
     : packages_(std::move(packages)),
       entry_mode_(entry_mode),
+      test_results_fd_(test_results_fd),
       sema_(sema),
       profile_(profile),
       diag_(diag),
@@ -483,8 +484,8 @@ std::expected<void, std::string> LLVMCodegen::emit_object(
 
 std::expected<void, std::string> LLVMCodegen::emit_object(
     const Program& prog, const SemaResult& sema, std::string_view module_name,
-    const std::string& obj_path) {
-    CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name);
+    const std::string& obj_path, int test_results_fd) {
+    CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name, test_results_fd);
     if (!impl.compile(true) || !impl.write_object(obj_path)) {
         return std::unexpected("codegen failed");
     }

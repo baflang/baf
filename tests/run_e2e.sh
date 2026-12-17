@@ -120,7 +120,7 @@ for mode in "debug" "optimized"; do
     else
         test_out="$("$BAF_BIN" test "$E2E_DIR/calc_pkg")"
     fi
-    if [[ "$test_out" != *"PASS (2/2 tests passed)"* ]]; then
+    if [[ "$test_out" != $'✓ test_add\n✓ test_sum_slice\n2 passed, 0 failed' ]]; then
         echo "FAIL ($mode) baf test calc_pkg:"
         printf '%s\n' "$test_out"
         exit 1
@@ -129,7 +129,7 @@ for mode in "debug" "optimized"; do
 
     for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand encoding/binary encoding/json net net/url net/http sync task time os os/exec unsafe; do
         if ! std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg" ${flag:+"$flag"})" ||
-           [[ "$std_test_out" != *"PASS ("*"tests passed)"* || "$std_test_out" == *"PASS (0/0 tests passed)"* ]]; then
+           [[ ! "${std_test_out##*$'\n'}" =~ ^[1-9][0-9]*\ passed,\ 0\ failed$ ]]; then
             echo "FAIL ($mode) baf test std/$std_pkg:"
             printf '%s\n' "$std_test_out"
             exit 1
@@ -166,6 +166,17 @@ echo "PASS --emit-ir"
 tmp_dir="$(mktemp -d /tmp/baf_neg_XXXXXX)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
+install_dir="$tmp_dir/install"
+install -Dm755 "$BAF_BIN" "$install_dir/bin/baf"
+mkdir -p "$install_dir/share/baf"
+cp -R "$STD_DIR" "$install_dir/share/baf/std"
+if ! test_out="$(env -u BAF_STD_DIR "$install_dir/bin/baf" test std 2>&1)" ||
+    [[ ! "${test_out##*$'\n'}" =~ ^[1-9][0-9]*\ passed,\ 0\ failed$ ]]; then
+    printf 'FAIL installed baf test std from its source checkout\n%s\n' "$test_out"
+    exit 1
+fi
+echo "PASS installed baf test std from its source checkout"
+
 if manifest_diag="$(cd "$tmp_dir" && "$BAF_BIN" check "$E2E_DIR/fibonacci.baf" 2>&1)" ||
     [[ "$manifest_diag" != *"baf.toml not found"* ]]; then
     echo "FAIL manifest lookup should start from the working directory: $manifest_diag"
@@ -197,31 +208,39 @@ ln -s group/child "$suite_dir/linked-child"
 
 test_out="$(cd "$suite_dir" && "$BAF_BIN" test)"
 bench_out="$(cd "$suite_dir" && "$BAF_BIN" bench)"
-if [[ "$test_out" != *"test_root_suite"*"test_child_suite"* ||
+if [[ "$test_out" != $'✓ test_root_suite\n✓ test_child_suite\n2 passed, 0 failed' ||
       "$bench_out" != *$'root_suite\t'*$'child_suite\t'* ||
-      "$test_out" == *"linked-child"* || "$bench_out" == *"linked-child"* ]]; then
+      "$bench_out" == *"linked-child"* ]]; then
     printf 'FAIL recursive discovery from the working directory\n%s\n%s\n' "$test_out" "$bench_out"
     exit 1
 fi
 
 test_out="$("$BAF_BIN" test "$suite_dir/group")"
 bench_out="$("$BAF_BIN" bench "$suite_dir/group")"
-if [[ "$test_out" != *"test_child_suite"* || "$test_out" == *"test_root_suite"* ||
+if [[ "$test_out" != $'✓ test_child_suite\n1 passed, 0 failed' ||
       "$bench_out" != *$'child_suite\t'* || "$bench_out" == *$'root_suite\t'* ]]; then
     printf 'FAIL recursive discovery from a directory argument\n%s\n%s\n' "$test_out" "$bench_out"
     exit 1
 fi
 
 test_out="$("$BAF_BIN" test "$suite_dir/suite.test.baf")"
-if [[ "$test_out" != *"test_root_suite"* || "$test_out" == *"test_child_suite"* ]]; then
+if [[ "$test_out" != $'✓ test_root_suite\n1 passed, 0 failed' ]]; then
     printf 'FAIL test discovery for an explicit file\n%s\n' "$test_out"
     exit 1
 fi
 
 printf 'invalid source\n' > "$suite_dir/broken.test.baf"
-if test_out="$("$BAF_BIN" test "$suite_dir" 2>&1)" ||
-    [[ "$test_out" != *"broken.test.baf"*"--- PASS: test_child_suite"* ]]; then
-    printf 'FAIL recursive test should report a compile error and continue\n%s\n' "$test_out"
+mkdir "$suite_dir/aborted"
+printf 'fn test_aborted() void { panic("test aborted") }\n' > "$suite_dir/aborted/aborted.test.baf"
+expected_test_out="✗ $suite_dir
+✗ $suite_dir/aborted
+✓ test_child_suite
+1 passed, 0 failed, 2 packages failed"
+if test_out="$("$BAF_BIN" test "$suite_dir" 2> "$tmp_dir/suite_stderr")" ||
+    [[ "$test_out" != "$expected_test_out" ||
+       "$(< "$tmp_dir/suite_stderr")" != *"broken.test.baf"*"panic: test aborted"* ]]; then
+    printf 'FAIL recursive test should report package failures and continue\n%s\n' "$test_out"
+    cat "$tmp_dir/suite_stderr"
     exit 1
 fi
 echo "PASS recursive test and benchmark discovery"
@@ -285,7 +304,7 @@ import "missing-platform-dependency"
 EOF
 for test_path in "$app_dir" "$app_dir/helper.linux.test.baf"; do
     test_out="$("$BAF_BIN" test "$test_path")"
-    if [[ "$test_out" != *"PASS (1/1 tests passed)"* ]]; then
+    if [[ "$test_out" != $'✓ test_expected\n1 passed, 0 failed' ]]; then
         echo "FAIL target-specific tests for $test_path: $test_out"
         exit 1
     fi
@@ -697,12 +716,16 @@ fn test_fail(t *testing.T) void {
 }
 EOF
 test_out="$("$BAF_BIN" test "$tmp_dir/fail_pkg")"
-if [[ "$test_out" != *"PASS (0/0 tests passed)"* ]]; then
+if [[ "$test_out" != "0 passed, 0 failed" ]]; then
     echo "FAIL _test.baf was discovered as a test file: $test_out"
     exit 1
 fi
 mv "$tmp_dir/fail_pkg/fail_test.baf" "$tmp_dir/fail_pkg/fail.test.baf"
-if test_out="$("$BAF_BIN" test "$tmp_dir/fail_pkg" 2>&1)" || [[ "$test_out" != *"FAIL (0/1 passed, 1 failed)"* ]]; then
+mkdir "$tmp_dir/fail_pkg/child"
+printf 'fn test_pass() void {}\n' > "$tmp_dir/fail_pkg/child/pass.test.baf"
+if test_out="$("$BAF_BIN" test "$tmp_dir/fail_pkg" 2> "$tmp_dir/test_stderr")" ||
+    [[ "$test_out" != $'✗ test_fail\n✓ test_pass\n1 passed, 1 failed' ||
+       "$(< "$tmp_dir/test_stderr")" != *"math is broken"* ]]; then
     echo "FAIL .test.baf did not run the failing test: $test_out"
     exit 1
 fi

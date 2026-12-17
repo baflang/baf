@@ -12,13 +12,16 @@
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <cerrno>
 #include <cstdlib>
+#include <fcntl.h>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <set>
+#include <sys/mman.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -30,7 +33,7 @@ namespace baf_lang {
 
 namespace {
 
-std::expected<int, std::string> run_process(const std::vector<std::string>& args) {
+std::expected<int, std::string> run_process(const std::vector<std::string>& args, int results_fd) {
     std::vector<char*> c_args;
     c_args.reserve(args.size() + 1);
     for (const auto& a : args) {
@@ -43,12 +46,15 @@ std::expected<int, std::string> run_process(const std::vector<std::string>& args
         return std::unexpected("fork() failed");
     }
     if (pid == 0) {
+        if (results_fd >= 0 && ::fcntl(results_fd, F_SETFD, 0) < 0) {
+            ::_exit(127);
+        }
         ::execvp(c_args[0], c_args.data());
         ::_exit(127);
     }
     int status = 0;
-    if (::waitpid(pid, &status, 0) < 0) {
-        return std::unexpected("waitpid() failed");
+    while (::waitpid(pid, &status, 0) < 0) {
+        if (errno != EINTR) return std::unexpected("waitpid() failed");
     }
     if (WIFEXITED(status)) {
         return WEXITSTATUS(status);
@@ -81,6 +87,16 @@ struct TempFileGuard {
         }
     }
 };
+
+struct TestResultsFile {
+    int fd;
+    ~TestResultsFile() { ::close(fd); }
+};
+
+void print_diagnostic(const std::string& message) {
+    std::cerr << message;
+    if (!message.ends_with('\n')) std::cerr << '\n';
+}
 
 std::string editor_type_name(const Type* type, const SemaResult& sema, size_t pkg_id) {
     if (!type) return "<unknown>";
@@ -227,7 +243,7 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
     }
 
     TempFileGuard obj_guard{make_temp_path("baf_obj", ".o")};
-    auto obj_res = codegen.emit_object(*prog, *sema, opts.input_path, obj_guard.path);
+    auto obj_res = codegen.emit_object(*prog, *sema, opts.input_path, obj_guard.path, opts.test_results_fd);
     if (!obj_res) {
         return std::unexpected(diag.format_all(opts.input_path));
     }
@@ -335,44 +351,54 @@ std::expected<int, std::string> run_compiled(
         return std::unexpected(compiled.error());
     }
 
-    return run_process({bin_guard.path});
+    return run_process({bin_guard.path}, build_opts.test_results_fd);
 }
 
-std::expected<int, std::string> run_test_packages(
+struct SuiteResult {
+    int exit_status = 0;
+    size_t failed_packages = 0;
+};
+
+std::expected<SuiteResult, std::string> run_test_packages(
     const CompileOptions& opts, EntryMode entry_mode, std::string_view temp_prefix) {
+    std::vector<std::string> packages;
     std::error_code ec;
-    if (!std::filesystem::is_directory(opts.input_path, ec)) {
+    if (std::filesystem::is_directory(opts.input_path, ec)) {
+        auto discovered = ProgramLoader::discover_test_packages(opts.input_path);
+        if (!discovered) return std::unexpected(discovered.error());
+        packages = std::move(*discovered);
+    } else {
         if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory) {
             return std::unexpected(std::format("cannot inspect '{}': {}", opts.input_path, ec.message()));
         }
-        return run_compiled(opts, entry_mode, temp_prefix);
+        packages.push_back(opts.input_path);
     }
 
-    auto packages = ProgramLoader::discover_test_packages(opts.input_path);
-    if (!packages) return std::unexpected(packages.error());
-    if (packages->empty()) {
-        std::cout << (entry_mode == EntryMode::Test ? "PASS (0/0 tests passed)\n" : "No benchmarks found\n");
-        return 0;
-    }
+    const bool benchmarking = entry_mode == EntryMode::Benchmark;
+    if (benchmarking && packages.empty()) std::cout << "No benchmarks found\n";
 
     CompileOptions package_opts = opts;
-    if (packages->size() == 1) {
-        package_opts.input_path = packages->front();
-        return run_compiled(package_opts, entry_mode, temp_prefix);
-    }
-
-    int exit_status = 0;
-    for (const auto& package : *packages) {
-        std::cout << "==> " << package << '\n' << std::flush;
+    SuiteResult suite_result;
+    for (const auto& package : packages) {
+        if (benchmarking && packages.size() > 1) {
+            std::cout << "==> " << package << '\n' << std::flush;
+        }
         package_opts.input_path = package;
         auto result = run_compiled(package_opts, entry_mode, temp_prefix);
-        if (!result) {
-            std::cerr << result.error();
-            if (!result.error().ends_with('\n')) std::cerr << '\n';
+        const int status = result.value_or(1);
+        if (status == 0) continue;
+
+        if (benchmarking && packages.size() == 1 && !result) {
+            return std::unexpected(result.error());
         }
-        if (exit_status == 0) exit_status = result.value_or(1);
+        if (!benchmarking) {
+            std::cout << "✗ " << package << '\n' << std::flush;
+        }
+        if (!result) print_diagnostic(result.error());
+        ++suite_result.failed_packages;
+        if (suite_result.exit_status == 0) suite_result.exit_status = status;
     }
-    return exit_status;
+    return suite_result;
 }
 
 } // namespace
@@ -382,11 +408,48 @@ std::expected<int, std::string> run_file(const CompileOptions& opts) {
 }
 
 std::expected<int, std::string> test_package(const CompileOptions& opts) {
-    return run_test_packages(opts, EntryMode::Test, "baf_test");
+    // Keep outcomes separate from stdout, which tests can write to directly.
+    int fd = ::memfd_create("baf-test-results", MFD_CLOEXEC);
+    if (fd >= 0 && fd < 3) {
+        const int results_fd = ::fcntl(fd, F_DUPFD_CLOEXEC, 3);
+        ::close(fd);
+        fd = results_fd;
+    }
+    if (fd < 0) return std::unexpected("cannot create test results file");
+    TestResultsFile results_file{fd};
+
+    CompileOptions test_opts = opts;
+    test_opts.test_results_fd = results_file.fd;
+    auto result = run_test_packages(test_opts, EntryMode::Test, "baf_test");
+    if (!result) return std::unexpected(result.error());
+
+    size_t passed = 0;
+    size_t failed = 0;
+    char results[4096];
+    for (off_t offset = 0;;) {
+        const auto count = ::pread(results_file.fd, results, sizeof(results), offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) return std::unexpected("cannot read test results");
+        if (count == 0) break;
+        for (ssize_t i = 0; i < count; ++i) {
+            passed += results[i] == 'P';
+            failed += results[i] == 'F';
+        }
+        offset += count;
+    }
+    std::cout << passed << " passed, " << failed << " failed";
+    if (result->failed_packages > 0) {
+        std::cout << ", " << result->failed_packages
+                  << (result->failed_packages == 1 ? " package failed" : " packages failed");
+    }
+    std::cout << '\n';
+    if (result->exit_status != 0) return result->exit_status;
+    return failed > 0 ? 1 : 0;
 }
 
 std::expected<int, std::string> bench_package(const CompileOptions& opts) {
-    return run_test_packages(opts, EntryMode::Benchmark, "baf_bench");
+    return run_test_packages(opts, EntryMode::Benchmark, "baf_bench")
+        .transform([](const SuiteResult& result) { return result.exit_status; });
 }
 
 } // namespace baf_lang

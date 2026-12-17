@@ -32,7 +32,7 @@ public:
 
     [[nodiscard]] std::expected<void, std::string> emit_object(
         const Program& prog, const SemaResult& sema, std::string_view module_name,
-        const std::string& obj_path);
+        const std::string& obj_path, int test_results_fd = -1);
 
 private:
     DiagnosticEngine& diag_;

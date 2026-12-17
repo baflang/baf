@@ -212,7 +212,7 @@ llvm::Value* CodegenImpl::emit_main(llvm::Function* entry_fn) {
 }
 
 llvm::Value* CodegenImpl::emit_tests() {
-    builder_.CreateCall(rt_test_begin_, {llvm::ConstantInt::get(i64_ty_, sema_.test_funcs.size())});
+    builder_.CreateCall(rt_test_begin_, {llvm::ConstantInt::getSigned(i64_ty_, test_results_fd_)});
 
     // Allocate a 1-slot GC frame in test main so testing.T survives GC inside tests
     auto* arr_ty = llvm::ArrayType::get(ptr_ty_, 1);
