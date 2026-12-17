@@ -31,33 +31,22 @@ fn (list *ThreadList) push(pc i64, start i64, slots []i64) void {
     _ = copy(list.captures[offset:], slots)
 }
 
-type ClosureStep struct {
-    pc i64
-    slot i64
-    old i64
-}
-
 type Machine struct {
     re *Regexp
     first ThreadList
     second ThreadList
-    seen []bool
-    visited []i64
-    stack []ClosureStep
+    seen []u64
+    epoch u64
+    slots i64
     empty_slots []i64
     best_slots []i64
+    bits []i64
+    bit_extent i64
+    jobs []SearchJob
 }
 
 fn new_machine(re *Regexp, groups i64) Machine {
-    vm := Machine{re: re, seen: make([]bool, len(re.program))}
-    if groups > 0 {
-        vm.empty_slots = make([]i64, groups * 2)
-        vm.best_slots = make([]i64, groups * 2)
-        for i := 0; i < len(vm.empty_slots); i++ {
-            vm.empty_slots[i] = -1
-        }
-    }
-    return vm
+    return Machine{re: re, slots: groups * 2}
 }
 
 fn (vm *Machine) group_span(group i64) Span {
@@ -65,89 +54,151 @@ fn (vm *Machine) group_span(group i64) Span {
     return Span{vm.best_slots[slot], vm.best_slots[slot+1]}
 }
 
-fn (vm *Machine) clear_seen() void {
-    for _, pc := range vm.visited {
-        vm.seen[pc] = false
+fn (vm *Machine) advance_epoch() void {
+    vm.epoch++
+    if vm.epoch == 0 {
+        for i := 0; i < len(vm.seen); i++ {
+            vm.seen[i] = 0
+        }
+        vm.epoch = 1
     }
-    vm.visited = vm.visited[:0]
 }
 
 // Expand epsilon instructions in priority order. Save instructions update the
 // capture row along the current path, then restore it before the next branch.
 fn (vm *Machine) enqueue(list *ThreadList, pc i64, start i64, pos i64, context i64, slots []i64) void {
-    vm.stack = append(vm.stack, ClosureStep{pc: pc})
-    for len(vm.stack) > 0 {
-        last := len(vm.stack) - 1
-        step := vm.stack[last]
-        vm.stack = vm.stack[:last]
-        if step.pc < 0 {
-            slots[step.slot] = step.old
-            continue
-        }
-        if vm.seen[step.pc] {
-            continue
-        }
-        vm.seen[step.pc] = true
-        vm.visited = append(vm.visited, step.pc)
-
-        inst := vm.re.program[step.pc]
-        switch inst.op {
-        case op_jump:
-            vm.stack = append(vm.stack, ClosureStep{pc: inst.next})
-        case op_split:
-            vm.stack = append(vm.stack, ClosureStep{pc: inst.alternate}, ClosureStep{pc: inst.next})
-        case op_save:
-            if inst.value < len(slots) {
-                vm.stack = append(vm.stack, ClosureStep{pc: -1, slot: inst.value, old: slots[inst.value]})
-                slots[inst.value] = pos
+    program := vm.re.program
+    for {
+        for pc >= 0 && vm.seen[pc] != vm.epoch {
+            vm.seen[pc] = vm.epoch
+            entry := pc
+            inst := &program[pc]
+            pc = inst.next
+            switch inst.op {
+            case op_jump:
+                continue
+            case op_split:
+                vm.jobs = append(vm.jobs, SearchJob{pc: inst.alternate})
+            case op_save:
+                slot := inst.value
+                if slot < len(slots) {
+                    vm.jobs = append(vm.jobs, SearchJob{pc: -1 - slot, pos: slots[slot]})
+                    slots[slot] = pos
+                }
+            case op_assert:
+                if (context & (i64(1) << inst.value)) == 0 {
+                    pc = -1
+                }
+            default:
+                list.push(entry, start, slots)
+                pc = -1
             }
-            vm.stack = append(vm.stack, ClosureStep{pc: inst.next})
-        case op_assert:
-            if (context & (i64(1) << inst.value)) != 0 {
-                vm.stack = append(vm.stack, ClosureStep{pc: inst.next})
-            }
-        default:
-            list.push(step.pc, start, slots)
+        }
+        last := len(vm.jobs) - 1
+        if last < 0 {
+            return
+        }
+        job := vm.jobs[last]
+        vm.jobs = vm.jobs[:last]
+        pc = job.pc
+        if pc < 0 {
+            slots[-1-pc] = job.pos
         }
     }
 }
 
 fn (vm *Machine) search(text str, start i64, earliest bool) (Span, bool) {
+    if vm.re.anchored {
+        if start != 0 || (vm.re.start_bytes != nil && !vm.re.can_start(text, start)) {
+            return Span{}, false
+        }
+    } else {
+        start = vm.re.candidate(text, start)
+        if vm.re.start_bytes != nil && start == len(text) {
+            return Span{}, false
+        }
+    }
+    remaining := len(text) - start
+    if remaining <= max_bit_input && remaining < max_bit_states / len(vm.re.program) {
+        return vm.search_bits(text, start, earliest)
+    }
+    return vm.search_nfa(text, start, earliest)
+}
+
+fn (vm *Machine) search_nfa(text str, start i64, earliest bool) (Span, bool) {
+    if vm.seen == nil {
+        vm.seen = make([]u64, len(vm.re.program))
+        if vm.slots > 0 {
+            if vm.best_slots == nil {
+                vm.best_slots = make([]i64, vm.slots)
+            }
+            vm.empty_slots = make([]i64, vm.slots)
+            for i := 0; i < len(vm.empty_slots); i++ {
+                vm.empty_slots[i] = -1
+            }
+        }
+    }
     current := &vm.first
     next := &vm.second
     current.reset()
-    vm.clear_seen()
+    vm.jobs = vm.jobs[:0]
+    vm.advance_epoch()
     slots := len(vm.empty_slots)
 
     var best Span
     found := false
     pos := start
-    context := assertion_context(text, pos)
+    context := 0
+    if vm.re.has_assertions {
+        context = assertion_context(text, pos)
+    }
     for {
-        if !found {
+        if vm.re.anchored && pos != 0 && len(current.threads) == 0 {
+            return best, found
+        }
+        if !found && !vm.re.anchored && len(current.threads) == 0 {
+            candidate := vm.re.candidate(text, pos)
+            if candidate != pos {
+                vm.advance_epoch()
+                pos = candidate
+                if vm.re.has_assertions {
+                    context = assertion_context(text, pos)
+                }
+            }
+            if vm.re.start_bytes != nil && pos == len(text) {
+                return Span{}, false
+            }
+        }
+        if !found && (!vm.re.anchored || pos == 0) &&
+            (vm.re.start_bytes == nil || (pos < len(text) && vm.re.start_bytes[text[pos]] != 0)) {
             vm.enqueue(current, vm.re.entry, pos, pos, context, vm.empty_slots)
         }
 
-        cp, width := utf8.decode_string(text[pos:])
+        cp, width := code_point_at(text, pos)
         next_pos := pos + width
-        next_context := assertion_context(text, next_pos)
-        vm.clear_seen()
+        next_context := 0
+        if vm.re.has_assertions {
+            next_context = assertion_context(text, next_pos)
+        }
+        vm.advance_epoch()
         next.reset()
 
         for i, thread := range current.threads {
             inst := vm.re.program[thread.pc]
-            row := current.captures[i*slots:(i+1)*slots]
             if inst.op == op_match {
                 best = Span{thread.start, pos}
                 if earliest {
                     return best, true
                 }
                 found = true
-                _ = copy(vm.best_slots, row)
+                if slots > 0 {
+                    _ = copy(vm.best_slots, current.captures[i*slots:(i+1)*slots])
+                }
                 // Keep the higher-priority threads already advanced to next.
                 break
             }
             if width > 0 && consumes(inst, cp) {
+                row := current.captures[i*slots:(i+1)*slots]
                 vm.enqueue(next, inst.next, thread.start, next_pos, next_context, row)
             }
         }
@@ -159,6 +210,17 @@ fn (vm *Machine) search(text str, start i64, earliest bool) (Span, bool) {
         context = next_context
     }
     return best, found
+}
+
+fn code_point_at(text str, pos i64) (i64, i64) {
+    if pos == len(text) {
+        return 0, 0
+    }
+    byte := text[pos]
+    if byte < 128 {
+        return i64(byte), 1
+    }
+    return utf8.decode_string(text[pos:])
 }
 
 fn consumes(inst Instruction, cp i64) bool {

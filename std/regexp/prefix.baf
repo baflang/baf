@@ -1,0 +1,155 @@
+import "strings"
+
+const max_prefix_bytes i64 = 8
+
+fn (re *Regexp) prepare_search() void {
+    for pc := 0; pc < len(re.program); pc++ {
+        inst := &re.program[pc]
+        switch inst.op {
+        case op_assert:
+            re.has_assertions = true
+        case op_split:
+            inst.alternate_byte = required_ascii_byte(re.program, inst.alternate)
+        }
+    }
+    re.prepare_starts()
+}
+
+// A filter is safe only if every path to a match consumes an ASCII byte first.
+// A short literal prefix can further narrow the candidates for that byte.
+fn (re *Regexp) prepare_starts() void {
+    pc := re.entry
+    // Skip an unconditional chain leading to a beginning-of-input assertion.
+    // The length bound handles epsilon cycles without adding scratch storage.
+    for i := 0; i < len(re.program); i++ {
+        inst := re.program[pc]
+        if inst.op == op_assert && inst.value == assert_begin {
+            re.anchored = true
+            break
+        }
+        if inst.op != op_jump && inst.op != op_save && inst.op != op_assert {
+            break
+        }
+        pc = inst.next
+    }
+
+    table := make([]u8, 256)
+    var prefixes []str
+    seen := make([]bool, len(re.program))
+    pending := []i64{re.entry}
+    for len(pending) > 0 {
+        last := len(pending) - 1
+        pc = pending[last]
+        pending = pending[:last]
+        if seen[pc] {
+            continue
+        }
+        seen[pc] = true
+        inst := re.program[pc]
+        switch inst.op {
+        case op_jump, op_save, op_assert:
+            pending = append(pending, inst.next)
+        case op_split:
+            pending = append(pending, inst.next, inst.alternate)
+        case op_char:
+            if inst.value >= 128 {
+                return
+            }
+            if table[inst.value] != 0 {
+                table[inst.value] = 1
+                continue
+            }
+            prefix := literal_prefix(re.program, pc)
+            if len(prefix) <= 1 {
+                table[inst.value] = 1
+            } else {
+                table[inst.value] = u8(len(prefixes) + 2)
+                prefixes = append(prefixes, prefix)
+            }
+        case op_class:
+            if inst.negated || inst.ranges[len(inst.ranges)-1].high >= 128 {
+                return
+            }
+            for _, interval := range inst.ranges {
+                for byte := interval.low; byte <= interval.high; byte++ {
+                    table[byte] = 1
+                }
+            }
+        default:
+            return
+        }
+    }
+    unique := -1
+    for i := 0; i < 128; i++ {
+        if table[i] != 0 {
+            if unique >= 0 {
+                unique = -1
+                break
+            }
+            unique = i
+        }
+    }
+    re.leading_byte = unique
+    re.start_bytes = table
+    re.prefixes = prefixes
+}
+
+fn literal_prefix(program []Instruction, pc i64) str {
+    var bytes []u8
+    for len(bytes) < max_prefix_bytes {
+        inst := program[pc]
+        if inst.op != op_char || inst.value >= 128 {
+            break
+        }
+        bytes = append(bytes, u8(inst.value))
+        pc = inst.next
+    }
+    return str(bytes)
+}
+
+// Returns the required byte plus one, or zero if a branch cannot be filtered.
+fn required_ascii_byte(program []Instruction, pc i64) u8 {
+    for i := 0; i < max_prefix_bytes; i++ {
+        inst := &program[pc]
+        switch inst.op {
+        case op_char:
+            if inst.value < 128 {
+                return u8(inst.value + 1)
+            }
+            return 0
+        case op_jump, op_save, op_assert:
+            pc = inst.next
+        default:
+            return 0
+        }
+    }
+    return 0
+}
+
+fn (re *Regexp) can_start(text str, pos i64) bool {
+    if pos == len(text) {
+        return false
+    }
+    prefix := re.start_bytes[text[pos]]
+    return prefix == 1 || (prefix > 1 && strings.has_prefix(text[pos:], re.prefixes[prefix-2]))
+}
+
+fn (re *Regexp) candidate(text str, pos i64) i64 {
+    if re.start_bytes == nil {
+        return pos
+    }
+    for pos < len(text) {
+        if re.leading_byte >= 0 {
+            index := strings.index_byte(text[pos:], u8(re.leading_byte))
+            if index < 0 {
+                break
+            }
+            pos += index
+        }
+        if re.can_start(text, pos) {
+            return pos
+        }
+        pos++
+    }
+    return len(text)
+}
