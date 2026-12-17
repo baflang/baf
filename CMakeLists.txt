@@ -21,12 +21,42 @@ add_subdirectory(compiler)
 
 include(GNUInstallDirs)
 install(TARGETS baf RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+set(BAF_STDLIB_INSTALL_DIR "${CMAKE_INSTALL_DATADIR}/baf/std")
 install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/std/"
-    DESTINATION "${CMAKE_INSTALL_DATADIR}/baf/std"
+    DESTINATION "${BAF_STDLIB_INSTALL_DIR}"
 )
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/compiler/TOMLPLUSPLUS-LICENSE.txt"
     DESTINATION "${CMAKE_INSTALL_DATADIR}/baf"
 )
+
+# Prune the previous source installation after the new files have been copied.
+string(CONFIGURE [=[
+    if("$ENV{BAF_PRUNE_STDLIB}" STREQUAL "1")
+        set(baf_std_dir "@BAF_STDLIB_INSTALL_DIR@")
+        if(NOT IS_ABSOLUTE "${baf_std_dir}")
+            set(baf_std_dir "${CMAKE_INSTALL_PREFIX}/${baf_std_dir}")
+        endif()
+        execute_process(
+            COMMAND find . -depth -mindepth 1 -exec bash -c [==[
+                src_dir=$1
+                shift
+                for entry; do
+                    if [[ -e "$src_dir/$entry" || -L "$src_dir/$entry" ]]; then
+                        continue
+                    fi
+                    if [[ -d "$entry" && ! -L "$entry" ]]; then
+                        rmdir -- "$entry" || exit 1
+                    else
+                        rm -f -- "$entry" || exit 1
+                    fi
+                done
+            ]==] bash "@CMAKE_CURRENT_SOURCE_DIR@/std" "{}" +
+            WORKING_DIRECTORY "$ENV{DESTDIR}${baf_std_dir}"
+            COMMAND_ERROR_IS_FATAL ANY
+        )
+    endif()
+]=] BAF_PRUNE_STDLIB_CODE @ONLY)
+install(CODE "${BAF_PRUNE_STDLIB_CODE}")
 
 string(TOLOWER "${CMAKE_SYSTEM_NAME}" BAF_OS_LOWER)
 set(CPACK_GENERATOR "TGZ")

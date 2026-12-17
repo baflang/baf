@@ -63,7 +63,7 @@ if [[ -n "$INSTALL_DIR" ]]; then
 else
     BIN_DIR="$PREFIX/bin"
     STD_DEST="$PREFIX/share/baf/std"
-    cmake --install "$BUILD_DIR" --prefix "$PREFIX"
+    BAF_PRUNE_STDLIB=1 cmake --install "$BUILD_DIR" --prefix "$PREFIX"
 fi
 
 echo "Installed baf to $BIN_DIR/baf ($("$BIN_DIR/baf" version))"
