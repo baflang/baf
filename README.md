@@ -1,2 +1,33 @@
 # Baf
-Baf ([baflang.dev](https://baflang.dev)) is a statically typed, compiled, garbage collected language.
+
+Baf is a statically typed, compiled, garbage-collected language. See the [Quick Start](https://baflang.dev/#quick-start) for the prebuilt installer.
+
+## Build from source
+
+Baf builds on Linux x86-64 and ARM64. Install CMake 3.28 or newer, Ninja, a C++23 compiler and standard library, Go, and the toml++ headers. You also need the LLVM and LLD development packages and matching LLVM tools (`clang++`, `llvm-link`, and `llvm-ar`).
+
+```sh
+git clone https://github.com/baflang/baf.git
+cd baf
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build --target baf
+./build/compiler/baf version
+```
+
+If CMake cannot find LLVM or LLD, pass `-DLLVM_DIR=/path/to/lib/cmake/llvm` and `-DLLD_DIR=/path/to/lib/cmake/lld` to the configure command.
+
+From the repository root, use the built compiler to typecheck an example, run the JSON package tests, and benchmark slice sorting.
+
+```sh
+./build/compiler/baf check tests/e2e/fibonacci.baf
+./build/compiler/baf test std/json
+./build/compiler/baf bench std/slices
+```
+
+To install the compiler and standard library from the checkout, run the source installer. It uses the existing `build/` directory and defaults to `$HOME/.local` for installation. Set `PREFIX` to install elsewhere.
+
+```sh
+./compiler/install.sh
+export PATH="$HOME/.local/bin:$PATH"
+baf version
+```

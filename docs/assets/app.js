@@ -6,8 +6,9 @@
   root.setAttribute("data-theme", initialTheme);
 
   const SEARCH_INDEX = [
-    { title: "Overview & Quick Start", page: "Home", url: "./index.html", desc: "Install, build, and run your first Baf program and HTTP server." },
-    { title: "Getting Started & CLI", page: "Guide", url: "./guide.html#getting-started", desc: "baf build, baf run, baf test, baf bench, baf check, debug vs optimized profiles." },
+    { title: "Quick Start & Installation", page: "Home", url: "./index.html#quick-start", desc: "Install the prebuilt Baf release on Linux x86-64 or ARM64." },
+    { title: "Hello, Baf", page: "Guide", url: "./guide.html#hello-world", desc: "Create baf.toml and hello.baf, then run your first program." },
+    { title: "CLI Commands", page: "Guide", url: "./guide.html#cli", desc: "baf build, baf run, baf test, baf bench, baf check, baf version, debug vs optimized profiles." },
     { title: "Packages & baf.toml", page: "Guide", url: "./guide.html#packages", desc: "Project manifests, package-private defaults, Git dependencies in .baf/deps/." },
     { title: "Types & Declarations", page: "Guide", url: "./guide.html#types", desc: "i8..i64, u8..u64, f32, f64, bool, str, any, slices, maps, structs, pointers." },
     { title: "Control Flow & switch", page: "Guide", url: "./guide.html#control-flow", desc: "if/else, for/range loops, non-fallthrough switch, tagless switch, defer." },
