@@ -2,6 +2,8 @@
 
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/IntrinsicsAArch64.h>
+#include <llvm/IR/IntrinsicsX86.h>
 
 namespace baf_lang::codegen_detail {
 
@@ -62,6 +64,61 @@ llvm::Constant* CodegenImpl::emit_layout_query(const ResolvedCall& rc) const {
     llvm::Type* type = to_llvm_type(sema_.func_sigs.at(rc.func).type_args[0]);
     return llvm::ConstantInt::get(i64_ty_, size ? layout.getTypeAllocSize(type).getFixedValue()
                                                 : layout.getABITypeAlign(type).value());
+}
+
+namespace {
+
+llvm::AtomicOrdering to_llvm_ordering(const ConstVal& order) {
+    switch (static_cast<AtomicOrdering>(order.i64_val)) {
+    case AtomicOrdering::Relaxed: return llvm::AtomicOrdering::Monotonic;
+    case AtomicOrdering::Acquire: return llvm::AtomicOrdering::Acquire;
+    case AtomicOrdering::Release: return llvm::AtomicOrdering::Release;
+    case AtomicOrdering::AcquireRelease: return llvm::AtomicOrdering::AcquireRelease;
+    case AtomicOrdering::SequentiallyConsistent: break;
+    }
+    return llvm::AtomicOrdering::SequentiallyConsistent;
+}
+
+} // namespace
+
+// Emits an atomic operation. args holds the call's arguments before the memory orderings.
+llvm::Value* CodegenImpl::emit_atomic(FuncCtx& fctx, const ResolvedCall& rc, const CallExpr& call,
+                                      llvm::ArrayRef<llvm::Value*> args) {
+    using Kind = ResolvedCall::Kind;
+    const auto order = [&](size_t index) {
+        return to_llvm_ordering(sema_.comptime_expr_values.at(call.args[index].get()));
+    };
+    if (rc.kind == Kind::IntrinsicAtomicFence) {
+        builder_.CreateFence(order(0));
+        return llvm::UndefValue::get(void_ty_);
+    }
+    // LLVM has no atomic i1 operations, so a bool uses its whole byte.
+    llvm::Type* type = to_llvm_type(sema_.func_sigs.at(rc.func).type_args[0]);
+    llvm::Type* memory_type = type == bool_ty_ ? builder_.getInt8Ty() : type;
+    const llvm::Align align = mod_->getDataLayout().getABITypeAlign(memory_type);
+    const auto operand = [&](size_t index) { return builder_.CreateZExt(args[index], memory_type); };
+    const auto result = [&](llvm::Value* value) { return builder_.CreateTrunc(value, type); };
+    llvm::Value* ptr = args[0];
+    emit_nil_ptr_check(fctx, ptr);
+    switch (rc.kind) {
+    case Kind::IntrinsicAtomicLoad: {
+        auto* load = builder_.CreateAlignedLoad(memory_type, ptr, align, "atomic.load");
+        load->setAtomic(order(1));
+        return result(load);
+    }
+    case Kind::IntrinsicAtomicStore:
+        builder_.CreateAlignedStore(operand(1), ptr, align)->setAtomic(order(2));
+        return llvm::UndefValue::get(void_ty_);
+    case Kind::IntrinsicAtomicSwap:
+        return result(builder_.CreateAtomicRMW(llvm::AtomicRMWInst::Xchg, ptr, operand(1), align, order(2)));
+    case Kind::IntrinsicAtomicAdd:
+        return builder_.CreateAdd(
+            builder_.CreateAtomicRMW(llvm::AtomicRMWInst::Add, ptr, args[1], align, order(2)), args[1]);
+    default: {
+        auto* swap = builder_.CreateAtomicCmpXchg(ptr, operand(1), operand(2), align, order(3), order(4));
+        return builder_.CreateExtractValue(swap, 1, "atomic.swapped");
+    }
+    }
 }
 
 llvm::Value* CodegenImpl::pack_fmt_arg(const Type* aty, llvm::Value* aval) {
@@ -380,7 +437,24 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         return value;
     }
 
+    if (rc.kind >= ResolvedCall::Kind::IntrinsicAtomicLoad && rc.kind <= ResolvedCall::Kind::IntrinsicAtomicFence) {
+        const size_t orders = rc.kind == ResolvedCall::Kind::IntrinsicAtomicCompareAndSwap ? 2 : 1;
+        llvm::SmallVector<llvm::Value*, 3> args;
+        for (size_t i = 0; i + orders < call.args.size(); ++i) {
+            args.push_back(argument(i));
+        }
+        return emit_atomic(fctx, rc, call, args);
+    }
+
     switch (rc.kind) {
+    case ResolvedCall::Kind::IntrinsicAtomicSpinHint:
+        if (mod_->getTargetTriple().getArch() == llvm::Triple::aarch64) {
+            constexpr uint32_t yield_hint = 1;
+            builder_.CreateIntrinsic(void_ty_, llvm::Intrinsic::aarch64_hint, {builder_.getInt32(yield_hint)});
+        } else {
+            builder_.CreateIntrinsic(void_ty_, llvm::Intrinsic::x86_sse2_pause, {});
+        }
+        return llvm::UndefValue::get(void_ty_);
     case ResolvedCall::Kind::IntrinsicRefAddr:
         return builder_.CreatePtrToInt(argument(0), i64_ty_, "ref.addr");
     case ResolvedCall::Kind::IntrinsicRawLoad:

@@ -55,6 +55,25 @@ bool find_spill_loads(llvm::StoreInst* definition, const SlotSet& slots,
     return true;
 }
 
+// Reports whether inst atomically accesses an integer, which neither captures
+// the address nor moves a reference.
+bool is_integer_atomic(const llvm::Instruction* inst) {
+    if (!inst->isAtomic() || inst->isVolatile()) {
+        return false;
+    }
+    if (auto* load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
+        return load->getType()->isIntegerTy();
+    }
+    if (auto* store = llvm::dyn_cast<llvm::StoreInst>(inst)) {
+        return store->getValueOperand()->getType()->isIntegerTy();
+    }
+    if (auto* swap = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(inst)) {
+        return swap->getNewValOperand()->getType()->isIntegerTy();
+    }
+    auto* rmw = llvm::dyn_cast<llvm::AtomicRMWInst>(inst);
+    return rmw != nullptr && rmw->getType()->isIntegerTy();
+}
+
 class ReferenceUses {
 public:
     ReferenceUses(const SlotSet& slots, const FunctionSet& borrowing)
@@ -111,6 +130,9 @@ private:
                 }
                 if (local && local_uses) {
                     local_uses->insert(user);
+                }
+                if (is_integer_atomic(user)) {
+                    continue;
                 }
                 if (auto* load = llvm::dyn_cast<llvm::LoadInst>(user)) {
                     if (!load->isSimple()) {
@@ -484,8 +506,7 @@ void CodegenImpl::optimize_gc_storage() {
     }
     for (llvm::Function& f : *mod_) {
         const llvm::StringRef name = f.getName();
-        if (name == "baf_sync_mutex_lock_fast" || name == "baf_sync_mutex_try_lock" ||
-            name == "baf_sync_mutex_unlock" || name == "baf_sync_wg_add") {
+        if (name == "baf_task_sem_release" || name == "baf_task_futex_wake" || name == "baf_task_can_spin") {
             borrowing.insert(&f);
         }
     }
@@ -555,13 +576,13 @@ void CodegenImpl::optimize_gc_storage() {
     }
     for (auto callee : {map_get_, map_set_, map_find_or_insert_, map_delete_,
                         map_iter_init_into_, map_iter_next_, bounds_panic_, slice_bounds_panic_,
-                        nil_iface_panic_, rt_panic_str_, rt_panic_arg_, gc_top_slot_}) {
+                        nil_iface_panic_, nil_ptr_panic_, div_zero_panic_, neg_shift_panic_,
+                        rt_panic_str_, rt_panic_arg_, gc_top_slot_}) {
         non_collecting.insert(llvm::cast<llvm::Function>(callee.getCallee()));
     }
     for (llvm::Function& f : *mod_) {
         const llvm::StringRef name = f.getName();
-        if (name == "baf_time_monotonic_ns" || name == "baf_time_realtime" ||
-            name.starts_with("baf_sync_atomic_")) {
+        if (name == "baf_time_monotonic_ns" || name == "baf_time_realtime") {
             non_collecting.insert(&f);
         }
     }

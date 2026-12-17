@@ -10,12 +10,6 @@ namespace baf_gc_detail {
 struct ThreadGcCache;
 }
 
-namespace baf_sync_detail {
-void mutex_lock_slow(BafMutex* m);
-void mutex_unlock_slow(BafMutex* m, int32_t next);
-void wg_add_slow(BafWaitGroup* wg, uint64_t state, int64_t delta);
-} // namespace baf_sync_detail
-
 namespace baf_thread_detail {
 
 struct PollDesc;
@@ -47,13 +41,7 @@ void netpoll_free(PollDesc* pd);
 
 int32_t task_check_cancel();
 
-void task_futex_wait(int32_t* word, int32_t expected);
-void task_futex_wake(int32_t* word, int32_t count);
 void task_sleep_ns(int64_t ns);
-bool task_can_spin();
-inline int64_t task_monotonic_ns() { return baf_time_monotonic_ns(); }
-void task_sem_acquire(uint32_t* addr, bool lifo);
-void task_sem_release(uint32_t* addr);
 
 class Mutex {
 public:

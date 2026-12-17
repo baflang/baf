@@ -101,6 +101,7 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/panic_error.baf" "e1=true,e2=custom-7,e3=boom,fn=42,even=8" "$flag" "$mode"
     run_case "$E2E_DIR/try_or.baf" "$TRY_OR_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/void_symmetry.baf" "$VOID_SYMMETRY_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/atomic.baf" "atomic ok" "$flag" "$mode"
     run_case "$E2E_DIR/gc_sync_stress.baf" "stress_ok=true,mu=1200,rw=600,once=1" "$flag" "$mode"
     run_case "$E2E_DIR/gc_large_heap.baf" "large_heap_ok" "$flag" "$mode"
     run_case "$E2E_DIR/gc_globals.baf" "0 corrupted" "$flag" "$mode"
@@ -127,7 +128,16 @@ for mode in "debug" "optimized"; do
     fi
     echo "PASS ($mode) baf test calc_pkg"
 
-    for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand encoding/binary encoding/json net net/url net/http sync task time os os/exec unsafe; do
+    # std/task imports sync, so the tests of sync, which use tasks, live outside its package
+    if ! sync_test_out="$("$BAF_BIN" test "$E2E_DIR/sync_pkg" ${flag:+"$flag"})" ||
+       [[ ! "${sync_test_out##*$'\n'}" =~ ^[1-9][0-9]*\ passed,\ 0\ failed$ ]]; then
+        echo "FAIL ($mode) baf test sync_pkg:"
+        echo "$sync_test_out"
+        exit 1
+    fi
+    echo "PASS ($mode) baf test sync_pkg"
+
+    for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand encoding/binary encoding/json net net/url net/http atomic task time os os/exec unsafe; do
         if ! std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg" ${flag:+"$flag"})" ||
            [[ ! "${std_test_out##*$'\n'}" =~ ^[1-9][0-9]*\ passed,\ 0\ failed$ ]]; then
             echo "FAIL ($mode) baf test std/$std_pkg:"
@@ -1054,6 +1064,55 @@ f := p.inner.touch; f()
 comptime for f := range fields_of<P>() { _ = f.ptr(&p) }
 EOF
 echo "PASS negative checks for unsafe"
+
+# Verify operand types and memory orderings of atomic operations
+atomic_case=0
+while IFS='|' read -r atomic_use atomic_error; do
+    atomic_case=$((atomic_case + 1))
+    atomic_file="$tmp_dir/bad_atomic_$atomic_case.baf"
+    cat > "$atomic_file" <<EOF
+import "atomic"
+fn main() void { n := 0; b := false; f := 1.5; s := "x"; order := atomic.relaxed; $atomic_use; _ = n; _ = b; _ = f; _ = s; _ = order }
+EOF
+    if atomic_diag="$("$BAF_BIN" check "$atomic_file" 2>&1)" ||
+        [[ "$atomic_diag" != *"bad_atomic_$atomic_case.baf:2:"*"error: $atomic_error"* ]]; then
+        echo "FAIL atomic check for '$atomic_use': $atomic_diag"
+        exit 1
+    fi
+done <<'EOF'
+_ = atomic.load(&n, order)|memory ordering must be a constant such as 'atomic.acquire'
+_ = atomic.load(&n, 5)|memory ordering must be a constant such as 'atomic.acquire'
+_ = atomic.load(&n, atomic.release)|'atomic.load' cannot use 'release' ordering
+atomic.store(&n, 1, atomic.acq_rel)|'atomic.store' cannot use 'acq_rel' ordering
+_ = atomic.compare_and_swap(&n, 0, 1, atomic.release, atomic.release)|'atomic.compare_and_swap' cannot use 'release' ordering on failure
+atomic.fence(atomic.relaxed)|'atomic.fence' cannot use 'relaxed' ordering
+_ = atomic.load(&f, atomic.seq_cst)|'atomic.load' requires an integer or bool type, got 'f64'
+_ = atomic.load(&s, atomic.seq_cst)|'atomic.load' requires an integer or bool type, got 'str'
+_ = atomic.load<void>(&n, atomic.seq_cst)|
+_ = atomic.add(&b, true, atomic.seq_cst)|'atomic.add' requires an integer type, got 'bool'
+_ = atomic.add(&n, 1.5, atomic.seq_cst)|
+g := atomic.fence; g(atomic.seq_cst)|cannot use compiler intrinsic
+EOF
+echo "PASS negative checks for atomic"
+
+# Verify that misuse of sync types panics
+while IFS='|' read -r sync_use sync_panic; do
+    cat > "$tmp_dir/bad_sync.baf" <<EOF
+import "sync"
+fn main() void { $sync_use }
+EOF
+    if sync_out="$("$BAF_BIN" run "$tmp_dir/bad_sync.baf" 2>&1)" || [[ "$sync_out" != *"panic: $sync_panic"* ]]; then
+        echo "FAIL sync misuse '$sync_use': $sync_out"
+        exit 1
+    fi
+done <<'EOF'
+var m sync.Mutex; m.unlock()|sync: unlock of unlocked mutex
+var rw sync.RWMutex; rw.unlock()|sync: unlock of unlocked rwmutex
+var rw sync.RWMutex; rw.rlock(); rw.unlock()|sync: unlock of unlocked rwmutex
+var rw sync.RWMutex; rw.runlock()|sync: runlock of unlocked rwmutex
+var wg sync.WaitGroup; wg.done()|sync: negative WaitGroup counter
+EOF
+echo "PASS misuse of sync panics"
 
 # Verify self-contained portable layout (bin/baf + share/baf/std/) with no env vars or PATH linker
 mkdir -p "$tmp_dir/portable/bin" "$tmp_dir/portable/share/baf"

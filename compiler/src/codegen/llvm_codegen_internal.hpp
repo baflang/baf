@@ -209,6 +209,8 @@ private:
     void emit_bounds_check(FuncCtx& fctx, llvm::Value* idx, llvm::Value* len);
     void emit_slice_bounds_check(FuncCtx& fctx, llvm::Value* low, llvm::Value* high, llvm::Value* max_len);
     void emit_nil_ptr_check(FuncCtx& fctx, llvm::Value* ptr);
+    llvm::Value* emit_atomic(FuncCtx& fctx, const ResolvedCall& rc, const CallExpr& call,
+                             llvm::ArrayRef<llvm::Value*> args);
     llvm::Value* emit_int_div_rem(FuncCtx& fctx, TokenKind op, const Type* ty,
                                     llvm::Value* lhs, llvm::Value* rhs);
     llvm::Value* emit_int_shift(FuncCtx& fctx, TokenKind op, const Type* ty,

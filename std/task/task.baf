@@ -5,14 +5,11 @@
 //! and cancellable sleeps yield to the scheduler and wake on cancellation
 //! or deadline expiration.
 
-import "time"
-
-extern fn baf_sync_mutex_lock(m *TaskMutex) void
-extern fn baf_sync_mutex_unlock(m *TaskMutex) void
-extern fn baf_sync_wg_add(wg *TaskWaitGroup, delta i64) void
-extern fn baf_sync_wg_wait(wg *TaskWaitGroup) void
-extern fn baf_sync_atomic_load_i32(ptr *i32) i32
-extern fn baf_sync_atomic_store_i32(ptr *i32, val i32) void
+import (
+    "atomic"
+    "sync"
+    "time"
+)
 
 extern fn baf_task_cancel_enter(deadline_ns i64, has_deadline bool, shielded bool, prev_out *u64) u64
 extern fn baf_task_cancel_exit(cancel_handle u64, prev_handle u64) void
@@ -26,19 +23,6 @@ intrinsic fn start_task(cancel u64, state *ScopeState, f fn() error, runner fn(*
 const cancel_none i32 = 0
 const cancel_canceled i32 = 1
 const cancel_deadline i32 = 2
-
-// Layout must match BafMutex in runtime/include/baf_runtime.h.
-type TaskMutex struct {
-    state i32
-    sema  u32
-}
-
-// Layout must match BafWaitGroup in runtime/include/baf_runtime.h.
-type TaskWaitGroup struct {
-    state u64
-    sem   i32
-    pad   i32
-}
 
 type CanceledError struct {}
 
@@ -88,23 +72,23 @@ fn error_from_reason(reason i32) error {
 }
 
 type ScopeState struct {
-    mu        TaskMutex
-    wg        TaskWaitGroup
+    mu        sync.Mutex
+    wg        sync.WaitGroup
     cancel    u64
     first_err error
     fail_fast bool
-    closed    i32
+    closed    atomic.Bool
 }
 
 fn (s *ScopeState) record_error(err error) void {
     if err == nil || !s.fail_fast {
         return
     }
-    baf_sync_mutex_lock(&s.mu)
+    s.mu.lock()
     if s.first_err == nil || (is_canceled(s.first_err) && !is_canceled(err)) {
         s.first_err = err
     }
-    baf_sync_mutex_unlock(&s.mu)
+    s.mu.unlock()
     baf_task_cancel(s.cancel, cancel_canceled)
 }
 
@@ -113,7 +97,7 @@ fn run_child(state *ScopeState, f fn() error) void {
     if err != nil {
         state.record_error(err)
     }
-    baf_sync_wg_add(&state.wg, -1)
+    state.wg.done()
 }
 
 // Scope owns the child tasks started within it and waits for them before returning.
@@ -130,10 +114,10 @@ pub fn (s Scope) spawn(f fn() error) void {
         panic("task: nil task function")
     }
     state := s.state
-    if baf_sync_atomic_load_i32(&state.closed) != 0 {
+    if state.closed.load() {
         panic("task: spawn on closed scope")
     }
-    baf_sync_wg_add(&state.wg, 1)
+    state.wg.add(1)
     start_task(state.cancel, state, f, run_child)
 }
 
@@ -160,9 +144,9 @@ fn run_scope(deadline_ns i64, has_deadline bool, shielded bool, fail_fast bool, 
         }
     }
 
-    baf_sync_wg_wait(&state.wg)
+    state.wg.wait()
 
-    baf_sync_atomic_store_i32(&state.closed, 1)
+    state.closed.store(true)
     result := state.first_err
 
     if result == nil && body_err != nil {

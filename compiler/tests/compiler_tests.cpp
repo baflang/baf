@@ -765,6 +765,10 @@ void test_intrinsic_and_variadic_any() {
         {"pub intrinsic fn size_of<T>() i64\n"},
         {"pub intrinsic fn bogus<T>() i64\n", "unsafe"},
         {"pub intrinsic fn size_of<T>() u8\nfn main() void { _ = size_of<i64>() }\n", "unsafe"},
+        {"pub intrinsic fn bogus<T>(ptr *T) T\n", "atomic"},
+        {"pub intrinsic fn fence() void\n", "atomic"},
+        {"pub intrinsic fn load(ptr *i64, order i64) i64\n", "atomic"},
+        {"pub intrinsic fn load<T>(ptr *T) T\nfn f(p *i64) i64 { return load(p) }\n", "atomic"},
     };
     for (const auto& [source, std_package_path] : bad_sema_cases) {
         DiagnosticEngine diag;
@@ -1416,21 +1420,21 @@ void test_gc_frame_sinking() {
         "type Box struct {\n"
         "    state i32\n"
         "}\n"
-        "extern fn baf_sync_mutex_lock_fast(b *Box) bool\n"
-        "extern fn baf_sync_mutex_lock_slow(b *Box) void\n"
+        "extern fn baf_task_can_spin() bool\n"
+        "extern fn baf_task_sem_acquire(b *Box, lifo bool) void\n"
         "var g_box Box\n"
         "fn main() void {\n"
         "    b := &g_box\n"
-        "    if baf_sync_mutex_lock_fast(b) {\n"
+        "    if baf_task_can_spin() {\n"
         "        return\n"
         "    }\n"
-        "    baf_sync_mutex_lock_slow(b)\n"
+        "    baf_task_sem_acquire(b, false)\n"
         "}\n";
     auto ir = compile_source_to_ir(src, "gc_sink.baf", BuildProfile::Optimized);
     EXPECT_TRUE(ir.has_value());
     if (ir.has_value()) {
-        size_t call_pos = ir->find("call i1 @baf_sync_mutex_lock_fast");
-        size_t slow_pos = ir->find("call void @baf_sync_mutex_lock_slow");
+        size_t call_pos = ir->find("call i1 @baf_task_can_spin");
+        size_t slow_pos = ir->find("call void @baf_task_sem_acquire");
         size_t top_pos = ir->find("store ptr %gc.frame, ptr @baf_gc_top");
         EXPECT_TRUE(call_pos != std::string::npos);
         EXPECT_TRUE(slow_pos != std::string::npos);

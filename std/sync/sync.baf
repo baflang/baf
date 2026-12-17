@@ -1,37 +1,36 @@
 //! Synchronization primitives for shared state and coordination between tasks.
 
-extern fn baf_sync_mutex_lock(m *Mutex) void
-extern fn baf_sync_mutex_lock_fast(m *Mutex) bool
-extern fn baf_sync_mutex_lock_slow(m *Mutex) void
-extern fn baf_sync_mutex_try_lock(m *Mutex) bool
-extern fn baf_sync_mutex_unlock(m *Mutex) void
+import (
+    "atomic"
+    "time"
+)
 
-extern fn baf_sync_rwmutex_rlock(rw *RWMutex) void
-extern fn baf_sync_rwmutex_runlock(rw *RWMutex) void
-extern fn baf_sync_rwmutex_lock(rw *RWMutex) void
-extern fn baf_sync_rwmutex_unlock(rw *RWMutex) void
+// The scheduler parks tasks on the address of a word.
+extern fn baf_task_futex_wait(word *i32, expected i32) void
+extern fn baf_task_futex_wake(word *i32, count i32) void
+extern fn baf_task_sem_acquire(sema *u32, lifo bool) void
+extern fn baf_task_sem_release(sema *u32) void
+extern fn baf_task_can_spin() bool
 
-extern fn baf_sync_wg_add(wg *WaitGroup, delta i64) void
-extern fn baf_sync_wg_wait(wg *WaitGroup) void
+// Fast paths return early so that the compiler sets up a GC frame only on the slow path.
 
-extern fn baf_sync_atomic_load_i64(ptr *i64) i64
-extern fn baf_sync_atomic_store_i64(ptr *i64, val i64) void
-extern fn baf_sync_atomic_add_i64(ptr *i64, delta i64) i64
-extern fn baf_sync_atomic_swap_i64(ptr *i64, val i64) i64
-extern fn baf_sync_atomic_cas_i64(ptr *i64, expected i64, desired i64) bool
+const wake_all i32 = 2147483647
 
-extern fn baf_sync_atomic_load_u64(ptr *u64) u64
-extern fn baf_sync_atomic_store_u64(ptr *u64, val u64) void
-extern fn baf_sync_atomic_add_u64(ptr *u64, delta u64) u64
-extern fn baf_sync_atomic_swap_u64(ptr *u64, val u64) u64
-extern fn baf_sync_atomic_cas_u64(ptr *u64, expected u64, desired u64) bool
+// Bits of Mutex.state. The bits above them count waiting tasks.
+const mutex_locked       i32 = 1
+const mutex_woken        i32 = 2
+const mutex_starving     i32 = 4
+const mutex_waiter_shift i32 = 3
+const mutex_waiter       i32 = 8
 
-extern fn baf_sync_atomic_load_i32(ptr *i32) i32
-extern fn baf_sync_atomic_store_i32(ptr *i32, val i32) void
-extern fn baf_sync_atomic_swap_i32(ptr *i32, val i32) i32
-extern fn baf_sync_atomic_cas_i32(ptr *i32, expected i32, desired i32) bool
+// A task that waits longer than this makes the mutex starving.
+const starvation_threshold_ns i64 = time.millisecond
 
 // Mutex provides exclusive access to shared state.
+//
+// While the mutex is not starving, a released mutex goes to any task that
+// asks for it, which favors running tasks. A starving mutex is handed directly
+// to the longest waiting task.
 pub type Mutex struct {
     state i32
     sema  u32
@@ -39,192 +38,302 @@ pub type Mutex struct {
 
 // Acquires m, blocking until it is available.
 pub fn (m *Mutex) lock() void {
-    if baf_sync_mutex_lock_fast(m) {
+    if atomic.compare_and_swap(&m.state, 0, mutex_locked, atomic.acquire, atomic.relaxed) {
         return
     }
-    baf_sync_mutex_lock_slow(m)
+    m.lock_slow()
 }
 
 // Attempts to acquire m without blocking and reports whether it succeeded.
 pub fn (m *Mutex) try_lock() bool {
-    return baf_sync_mutex_try_lock(m)
+    old := atomic.load(&m.state, atomic.relaxed)
+    if old & (mutex_locked | mutex_starving) != 0 {
+        return false
+    }
+    return atomic.compare_and_swap(&m.state, old, old | mutex_locked, atomic.acquire, atomic.relaxed)
 }
 
 // Releases m.
 pub fn (m *Mutex) unlock() void {
-    baf_sync_mutex_unlock(m)
+    state := atomic.add(&m.state, -mutex_locked, atomic.release)
+    if state == 0 {
+        return
+    }
+    m.unlock_slow(state)
+}
+
+fn (m *Mutex) lock_slow() void {
+    wait_start := 0
+    starving := false
+    awoke := false
+    spins := 0
+    for {
+        old := atomic.load(&m.state, atomic.relaxed)
+        if old & (mutex_locked | mutex_starving) == mutex_locked && spins < 4 && baf_task_can_spin() {
+            // Tell unlock not to wake another task while this one is spinning.
+            if !awoke && old & mutex_woken == 0 && old >> mutex_waiter_shift != 0 {
+                awoke = atomic.compare_and_swap(&m.state, old, old | mutex_woken, atomic.relaxed, atomic.relaxed)
+            }
+            for i := 0; i < 30; i++ {
+                atomic.spin_hint()
+            }
+            spins++
+            continue
+        }
+
+        desired := old
+        if old & mutex_starving == 0 {
+            desired = desired | mutex_locked
+        }
+        if old & (mutex_locked | mutex_starving) != 0 {
+            desired += mutex_waiter
+        }
+        if starving && old & mutex_locked != 0 {
+            desired = desired | mutex_starving
+        }
+        if awoke {
+            if desired & mutex_woken == 0 {
+                panic("sync: inconsistent mutex state")
+            }
+            desired -= mutex_woken
+        }
+        if !atomic.compare_and_swap(&m.state, old, desired, atomic.acquire, atomic.relaxed) {
+            continue
+        }
+        if old & (mutex_locked | mutex_starving) == 0 {
+            return
+        }
+
+        // A task that already waited goes to the front of the queue.
+        waited := wait_start != 0
+        if !waited {
+            wait_start = time.monotonic_now()
+        }
+        baf_task_sem_acquire(&m.sema, waited)
+        starving = starving || time.monotonic_now() - wait_start > starvation_threshold_ns
+        old = atomic.load(&m.state, atomic.relaxed)
+        if old & mutex_starving != 0 {
+            // Unlock handed the mutex to this task without setting the locked bit.
+            if old & (mutex_locked | mutex_woken) != 0 || old >> mutex_waiter_shift == 0 {
+                panic("sync: inconsistent mutex state")
+            }
+            delta := mutex_locked - mutex_waiter
+            if !starving || old >> mutex_waiter_shift == 1 {
+                delta -= mutex_starving
+            }
+            _ = atomic.add(&m.state, delta, atomic.acq_rel)
+            return
+        }
+        awoke = true
+        spins = 0
+    }
+}
+
+// state is the value after unlock cleared the locked bit.
+fn (m *Mutex) unlock_slow(state i32) void {
+    if (state + mutex_locked) & mutex_locked == 0 {
+        panic("sync: unlock of unlocked mutex")
+    }
+    if state & mutex_starving != 0 {
+        baf_task_sem_release(&m.sema)
+        return
+    }
+    for old := state; old >> mutex_waiter_shift != 0 && old & (mutex_locked | mutex_woken | mutex_starving) == 0; {
+        if atomic.compare_and_swap(&m.state, old, (old - mutex_waiter) | mutex_woken, atomic.release, atomic.relaxed) {
+            baf_task_sem_release(&m.sema)
+            return
+        }
+        old = atomic.load(&m.state, atomic.relaxed)
+    }
+}
+
+// Protects the fields of an RWMutex for a few instructions at a time.
+// The state is 0 when unlocked, 1 when locked, and 2 when tasks may be waiting.
+type WordLock struct {
+    state i32
+}
+
+fn (l *WordLock) try_lock() bool {
+    return atomic.compare_and_swap(&l.state, 0, 1, atomic.acquire, atomic.relaxed)
+}
+
+fn (l *WordLock) lock() void {
+    if l.try_lock() {
+        return
+    }
+    l.lock_slow()
+}
+
+fn (l *WordLock) lock_slow() void {
+    for i := 0; i < 32; i++ {
+        if atomic.load(&l.state, atomic.relaxed) == 0 && l.try_lock() {
+            return
+        }
+        atomic.spin_hint()
+    }
+    for atomic.swap(&l.state, 2, atomic.acquire) != 0 {
+        baf_task_futex_wait(&l.state, 2)
+    }
+}
+
+fn (l *WordLock) unlock() void {
+    if atomic.swap(&l.state, 0, atomic.release) == 2 {
+        baf_task_futex_wake(&l.state, 1)
+    }
 }
 
 // RWMutex allows multiple readers or one exclusive writer.
+// New readers wait while a writer is waiting.
 pub type RWMutex struct {
-    // Layout must match BafRWMutex in runtime/include/baf_runtime.h.
-    state          i32
-    writer_waiters i32
-    reader_waiters i32
-    writer_sem     i32
-    reader_sem     i32
-    mutex          i32
+    guard           WordLock
+    readers         i32 // number of active readers, or -1 while write-locked
+    waiting_writers i32
+    waiting_readers i32
+    writer_wakeups  i32 // changes to wake a writer
+    reader_wakeups  i32 // changes to wake all readers
 }
 
 // Acquires rw for reading.
 pub fn (rw *RWMutex) rlock() void {
-    baf_sync_rwmutex_rlock(rw)
+    rw.guard.lock()
+    if rw.readers < 0 || rw.waiting_writers > 0 {
+        rw.waiting_readers++
+        for rw.readers < 0 || rw.waiting_writers > 0 {
+            seen := atomic.load(&rw.reader_wakeups, atomic.relaxed)
+            rw.guard.unlock()
+            baf_task_futex_wait(&rw.reader_wakeups, seen)
+            rw.guard.lock()
+        }
+        rw.waiting_readers--
+    }
+    rw.readers++
+    rw.guard.unlock()
 }
 
 // Releases a single read lock on rw.
 pub fn (rw *RWMutex) runlock() void {
-    baf_sync_rwmutex_runlock(rw)
+    rw.guard.lock()
+    if rw.readers <= 0 {
+        rw.guard.unlock()
+        panic("sync: runlock of unlocked rwmutex")
+    }
+    rw.readers--
+    wake_writer := rw.readers == 0 && rw.waiting_writers > 0
+    if wake_writer {
+        _ = atomic.add(&rw.writer_wakeups, 1, atomic.release)
+    }
+    rw.guard.unlock()
+    if wake_writer {
+        baf_task_futex_wake(&rw.writer_wakeups, 1)
+    }
 }
 
 // Acquires rw for exclusive writing.
 pub fn (rw *RWMutex) lock() void {
-    baf_sync_rwmutex_lock(rw)
+    rw.guard.lock()
+    if rw.readers != 0 {
+        rw.waiting_writers++
+        for rw.readers != 0 {
+            seen := atomic.load(&rw.writer_wakeups, atomic.relaxed)
+            rw.guard.unlock()
+            baf_task_futex_wait(&rw.writer_wakeups, seen)
+            rw.guard.lock()
+        }
+        rw.waiting_writers--
+    }
+    rw.readers = -1
+    rw.guard.unlock()
 }
 
 // Releases an exclusive write lock on rw.
 pub fn (rw *RWMutex) unlock() void {
-    baf_sync_rwmutex_unlock(rw)
+    rw.guard.lock()
+    if rw.readers != -1 {
+        rw.guard.unlock()
+        panic("sync: unlock of unlocked rwmutex")
+    }
+    rw.readers = 0
+    wake_writer := rw.waiting_writers > 0
+    wake_readers := !wake_writer && rw.waiting_readers > 0
+    if wake_writer {
+        _ = atomic.add(&rw.writer_wakeups, 1, atomic.release)
+    } else if wake_readers {
+        _ = atomic.add(&rw.reader_wakeups, 1, atomic.release)
+    }
+    rw.guard.unlock()
+    if wake_writer {
+        baf_task_futex_wake(&rw.writer_wakeups, 1)
+    } else if wake_readers {
+        baf_task_futex_wake(&rw.reader_wakeups, wake_all)
+    }
 }
 
 // WaitGroup counts pending work and lets a task wait until the count reaches zero.
 pub type WaitGroup struct {
-    // Layout must match BafWaitGroup in runtime/include/baf_runtime.h.
-    state u64
-    sem   i32
-    pad   i32
+    state   u64 // pending count in the high 32 bits, number of waiting tasks in the low 32
+    wakeups i32 // changes to wake all waiting tasks
 }
 
 // Adds delta (which may be negative) to the WaitGroup counter.
 pub fn (wg *WaitGroup) add(delta i64) void {
-    baf_sync_wg_add(wg, delta)
+    state := atomic.add(&wg.state, u64(delta) << 32, atomic.acq_rel)
+    count := i32(state >> 32)
+    if count < 0 || u32(state) != 0 && (count == 0 || delta > 0 && i64(count) == delta) {
+        wg.add_slow(state, count)
+    }
+}
+
+fn (wg *WaitGroup) add_slow(state u64, count i32) void {
+    if count < 0 {
+        panic("sync: negative WaitGroup counter")
+    }
+    // Tasks may only wait on a positive count, so a count that grew from zero must have no waiters.
+    if count > 0 || atomic.load(&wg.state, atomic.acquire) != state {
+        panic("sync: WaitGroup misuse: add called concurrently with wait")
+    }
+    atomic.store(&wg.state, 0, atomic.release)
+    _ = atomic.add(&wg.wakeups, 1, atomic.release)
+    baf_task_futex_wake(&wg.wakeups, wake_all)
 }
 
 // Decrements the WaitGroup counter by one.
 pub fn (wg *WaitGroup) done() void {
-    baf_sync_wg_add(wg, -1)
+    wg.add(-1)
 }
 
 // Blocks until the WaitGroup counter reaches zero.
 pub fn (wg *WaitGroup) wait() void {
-    baf_sync_wg_wait(wg)
+    for {
+        state := atomic.load(&wg.state, atomic.acquire)
+        if state >> 32 == 0 {
+            return
+        }
+        seen := atomic.load(&wg.wakeups, atomic.acquire)
+        if !atomic.compare_and_swap(&wg.state, state, state + 1, atomic.acquire, atomic.relaxed) {
+            continue
+        }
+        for atomic.load(&wg.wakeups, atomic.acquire) == seen && atomic.load(&wg.state, atomic.acquire) >> 32 != 0 {
+            baf_task_futex_wait(&wg.wakeups, seen)
+        }
+        return
+    }
 }
 
 // Ensures an initialization action runs at most once across callers.
 pub type Once struct {
-    done i32
+    done bool
     mu   Mutex
 }
 
 // Calls f if it has not been executed yet for this Once instance.
 pub fn (o *Once) do(f fn() void) void {
-    if baf_sync_atomic_load_i32(&o.done) != 0 {
+    if atomic.load(&o.done, atomic.acquire) {
         return
     }
     o.mu.lock()
     defer o.mu.unlock()
-    if baf_sync_atomic_load_i32(&o.done) == 0 {
+    if !o.done {
         f()
-        baf_sync_atomic_store_i32(&o.done, 1)
+        atomic.store(&o.done, true, atomic.release)
     }
-}
-
-// Atomic i64 value supporting lock-free operations.
-pub type AtomicI64 struct {
-    v i64
-}
-
-// Atomically loads and returns the current value.
-pub fn (a *AtomicI64) load() i64 {
-    return baf_sync_atomic_load_i64(&a.v)
-}
-
-// Atomically stores val.
-pub fn (a *AtomicI64) store(val i64) void {
-    baf_sync_atomic_store_i64(&a.v, val)
-}
-
-// Atomically adds delta and returns the new value.
-pub fn (a *AtomicI64) add(delta i64) i64 {
-    return baf_sync_atomic_add_i64(&a.v, delta)
-}
-
-// Atomically stores val and returns the previous value.
-pub fn (a *AtomicI64) swap(val i64) i64 {
-    return baf_sync_atomic_swap_i64(&a.v, val)
-}
-
-// Atomically sets the value to desired if it equals expected, reporting whether it swapped.
-pub fn (a *AtomicI64) compare_and_swap(expected i64, desired i64) bool {
-    return baf_sync_atomic_cas_i64(&a.v, expected, desired)
-}
-
-// Atomic u64 value supporting lock-free operations.
-pub type AtomicU64 struct {
-    v u64
-}
-
-// Atomically loads and returns the current value.
-pub fn (a *AtomicU64) load() u64 {
-    return baf_sync_atomic_load_u64(&a.v)
-}
-
-// Atomically stores val.
-pub fn (a *AtomicU64) store(val u64) void {
-    baf_sync_atomic_store_u64(&a.v, val)
-}
-
-// Atomically adds delta and returns the new value.
-pub fn (a *AtomicU64) add(delta u64) u64 {
-    return baf_sync_atomic_add_u64(&a.v, delta)
-}
-
-// Atomically stores val and returns the previous value.
-pub fn (a *AtomicU64) swap(val u64) u64 {
-    return baf_sync_atomic_swap_u64(&a.v, val)
-}
-
-// Atomically sets the value to desired if it equals expected, reporting whether it swapped.
-pub fn (a *AtomicU64) compare_and_swap(expected u64, desired u64) bool {
-    return baf_sync_atomic_cas_u64(&a.v, expected, desired)
-}
-
-// Atomic bool value supporting lock-free operations.
-pub type AtomicBool struct {
-    v i32
-}
-
-// Atomically loads and returns the current boolean value.
-pub fn (a *AtomicBool) load() bool {
-    return baf_sync_atomic_load_i32(&a.v) != 0
-}
-
-// Atomically stores val.
-pub fn (a *AtomicBool) store(val bool) void {
-    var iv i32
-    if val {
-        iv = 1
-    }
-    baf_sync_atomic_store_i32(&a.v, iv)
-}
-
-// Atomically stores val and returns the previous boolean value.
-pub fn (a *AtomicBool) swap(val bool) bool {
-    var iv i32
-    if val {
-        iv = 1
-    }
-    return baf_sync_atomic_swap_i32(&a.v, iv) != 0
-}
-
-// Atomically sets the value to desired if it equals expected, reporting whether it swapped.
-pub fn (a *AtomicBool) compare_and_swap(expected bool, desired bool) bool {
-    var ev i32
-    if expected {
-        ev = 1
-    }
-    var dv i32
-    if desired {
-        dv = 1
-    }
-    return baf_sync_atomic_cas_i32(&a.v, ev, dv)
 }

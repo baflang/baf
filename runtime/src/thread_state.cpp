@@ -62,22 +62,6 @@ uint32_t running_workers() {
     return 1;
 }
 
-void task_futex_wait(int32_t* word, int32_t expected) {
-    if (baf_rt_threaded && hooks.task_futex_wait != nullptr) {
-        hooks.task_futex_wait(word, expected);
-        return;
-    }
-    futex_wait(word, expected);
-}
-
-void task_futex_wake(int32_t* word, int32_t count) {
-    if (baf_rt_threaded && hooks.task_futex_wake != nullptr) {
-        hooks.task_futex_wake(word, count);
-        return;
-    }
-    futex_wake(word, count);
-}
-
 void task_sleep_ns(int64_t ns) {
     if (ns <= 0) {
         return;
@@ -96,16 +80,36 @@ void task_sleep_ns(int64_t ns) {
     }
 }
 
-bool task_can_spin() {
-    if (baf_rt_threaded && hooks.task_can_spin != nullptr) {
-        return hooks.task_can_spin();
+} // namespace baf_thread_detail
+
+extern "C" {
+
+void baf_task_futex_wait(int32_t* word, int32_t expected) {
+    if (baf_rt_threaded && baf_thread_detail::hooks.task_futex_wait != nullptr) {
+        baf_thread_detail::hooks.task_futex_wait(word, expected);
+        return;
+    }
+    baf_thread_detail::futex_wait(word, expected);
+}
+
+void baf_task_futex_wake(int32_t* word, int32_t count) {
+    if (baf_rt_threaded && baf_thread_detail::hooks.task_futex_wake != nullptr) {
+        baf_thread_detail::hooks.task_futex_wake(word, count);
+        return;
+    }
+    baf_thread_detail::futex_wake(word, count);
+}
+
+bool baf_task_can_spin() {
+    if (baf_rt_threaded && baf_thread_detail::hooks.task_can_spin != nullptr) {
+        return baf_thread_detail::hooks.task_can_spin();
     }
     return false;
 }
 
-void task_sem_acquire(uint32_t* addr, bool lifo) {
-    if (baf_rt_threaded && hooks.task_sem_acquire != nullptr) {
-        hooks.task_sem_acquire(addr, lifo);
+void baf_task_sem_acquire(uint32_t* addr, bool lifo) {
+    if (baf_rt_threaded && baf_thread_detail::hooks.task_sem_acquire != nullptr) {
+        baf_thread_detail::hooks.task_sem_acquire(addr, lifo);
         return;
     }
     for (;;) {
@@ -114,20 +118,20 @@ void task_sem_acquire(uint32_t* addr, bool lifo) {
                                                  __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             return;
         }
-        futex_wait(reinterpret_cast<int32_t*>(addr), 0);
+        baf_thread_detail::futex_wait(reinterpret_cast<int32_t*>(addr), 0);
     }
 }
 
-void task_sem_release(uint32_t* addr) {
-    if (baf_rt_threaded && hooks.task_sem_release != nullptr) {
-        hooks.task_sem_release(addr);
+void baf_task_sem_release(uint32_t* addr) {
+    if (baf_rt_threaded && baf_thread_detail::hooks.task_sem_release != nullptr) {
+        baf_thread_detail::hooks.task_sem_release(addr);
         return;
     }
     __atomic_add_fetch(addr, 1, __ATOMIC_RELEASE);
-    futex_wake(reinterpret_cast<int32_t*>(addr), 1);
+    baf_thread_detail::futex_wake(reinterpret_cast<int32_t*>(addr), 1);
 }
 
-} // namespace baf_thread_detail
+} // extern "C"
 
 namespace baf_gc_detail {
 

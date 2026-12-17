@@ -204,7 +204,16 @@ bool TypeChecker::check_and_infer_generic_call_args(
         if (std::holds_alternative<FuncLitExpr>(call.args[i]->node)) {
             continue;
         }
-        const Type* aty = check_expr(call.args[i].get(), res);
+        // An earlier argument may fix the type of a numeric literal here.
+        const Type* hint = nullptr;
+        if (const auto* name = std::get_if<NamedTypeExpr>(&tmpl->params[i].type->node);
+            name != nullptr && name->pkg_alias.empty() && name->type_args.empty()) {
+            if (auto bound = out_bindings.find(name->name);
+                bound != out_bindings.end() && bound->second != nullptr && bound->second->is_numeric()) {
+                hint = bound->second;
+            }
+        }
+        const Type* aty = check_expr(call.args[i].get(), res, hint);
         if (!aty) return false;
         if (!unify_type_pattern(tmpl->params[i].type.get(), aty, param_names, out_bindings)) {
             diag_.report_error(call_span, "conflicting inferred type arguments in generic call");

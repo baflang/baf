@@ -249,13 +249,7 @@ bool CodegenImpl::link_embedded_runtime() {
     rt_mod->setDataLayout(mod_->getDataLayout());
 
     auto is_inline_fastpath = [](llvm::StringRef name) {
-        return name == "baf_sync_mutex_lock" ||
-               name == "baf_sync_mutex_lock_fast" ||
-               name == "baf_sync_mutex_try_lock" ||
-               name == "baf_sync_mutex_unlock" ||
-               name == "baf_sync_wg_add" ||
-               name.starts_with("baf_sync_atomic_") ||
-               name == "baf_task_safepoint" ||
+        return name == "baf_task_safepoint" ||
                name == "baf_gc_top_slot" ||
                name == "baf_gc_push_frame" ||
                name == "baf_gc_pop_frame" ||

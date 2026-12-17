@@ -39,6 +39,9 @@ struct GlobalSymbol {
     bool is_const = false;
 };
 
+// Memory orderings, with the values of the constants in std/atomic.
+enum class AtomicOrdering : int64_t { Relaxed, Acquire, Release, AcquireRelease, SequentiallyConsistent };
+
 struct ResolvedCall {
     enum class Kind {
         DirectFunc,
@@ -67,6 +70,13 @@ struct ResolvedCall {
         IntrinsicRawStore,
         IntrinsicRawLoadUnaligned,
         IntrinsicRawStoreUnaligned,
+        IntrinsicAtomicLoad,
+        IntrinsicAtomicStore,
+        IntrinsicAtomicSwap,
+        IntrinsicAtomicAdd,
+        IntrinsicAtomicCompareAndSwap,
+        IntrinsicAtomicFence,
+        IntrinsicAtomicSpinHint,
         Conversion,
         ClosureCall,
     };
@@ -364,6 +374,7 @@ private:
                                         bool* out_auto_addr = nullptr,
                                         bool* out_auto_deref = nullptr);
     const Type* check_call(const CallExpr& call, const Expr* call_expr, SemaResult& res);
+    void check_atomic_call(const CallExpr& call, const Expr* call_expr, SemaResult& res);
     bool check_call_args(const std::vector<const Type*>& param_types, const CallExpr& call,
                          const Expr* call_expr, std::string_view target_name, SemaResult& res,
                          const std::vector<bool>* already_checked = nullptr);

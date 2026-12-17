@@ -7,17 +7,13 @@ namespace baf_lang::codegen_detail {
 namespace {
 
 bool is_non_gc_extern(std::string_view name) {
-    if (name == "baf_sync_mutex_unlock" ||
-        name == "baf_sync_mutex_lock_fast" ||
-        name == "baf_sync_mutex_try_lock" ||
-        name == "baf_sync_wg_add" ||
+    return name == "baf_task_sem_release" ||
+        name == "baf_task_futex_wake" ||
+        name == "baf_task_can_spin" ||
         name == "baf_time_monotonic_ns" ||
         name == "baf_time_realtime" ||
         name == "baf_json_scan_string" ||
-        name == "baf_json_key_eq") {
-        return true;
-    }
-    return name.starts_with("baf_sync_atomic_");
+        name == "baf_json_key_eq";
 }
 
 } // namespace

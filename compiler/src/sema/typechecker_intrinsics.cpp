@@ -65,6 +65,60 @@ void check_unsafe_intrinsic(DiagnosticEngine& diag, const FuncDecl& fn, const Fu
     }
 }
 
+void check_atomic_intrinsic(DiagnosticEngine& diag, const FuncDecl& fn, const FuncSig& sig,
+                            ResolvedCall::Kind kind) {
+    using Kind = ResolvedCall::Kind;
+    const Type* t = sig.type_args.size() == 1 ? sig.type_args[0] : nullptr;
+    const auto is_kind = [](const Type* ty, TypeKind k) { return ty != nullptr && ty->kind == k; };
+    size_t values = 0;
+    size_t orders = 1;
+    bool returns_ok = false;
+    std::string_view expected;
+    switch (kind) {
+    case Kind::IntrinsicAtomicLoad:
+        expected = "<T>(ptr *T, order i64) T";
+        returns_ok = sig.return_type == t;
+        break;
+    case Kind::IntrinsicAtomicStore:
+        expected = "<T>(ptr *T, value T, order i64) void";
+        values = 1;
+        returns_ok = is_kind(sig.return_type, TypeKind::Void);
+        break;
+    case Kind::IntrinsicAtomicCompareAndSwap:
+        expected = "<T>(ptr *T, expected T, desired T, success i64, failure i64) bool";
+        values = 2;
+        orders = 2;
+        returns_ok = is_kind(sig.return_type, TypeKind::Bool);
+        break;
+    case Kind::IntrinsicAtomicFence:
+        expected = "(order i64) void";
+        returns_ok = is_kind(sig.return_type, TypeKind::Void);
+        break;
+    case Kind::IntrinsicAtomicSpinHint:
+        expected = "() void";
+        orders = 0;
+        returns_ok = is_kind(sig.return_type, TypeKind::Void);
+        break;
+    default:
+        expected = "<T>(ptr *T, value T, order i64) T";
+        values = 1;
+        returns_ok = sig.return_type == t;
+        break;
+    }
+    const size_t pointers = kind == Kind::IntrinsicAtomicFence || kind == Kind::IntrinsicAtomicSpinHint ? 0 : 1;
+    bool ok = returns_ok && (t != nullptr) == (pointers == 1) && sig.params.size() == pointers + values + orders;
+    for (size_t i = 0; ok && i < sig.params.size(); ++i) {
+        const Type* param = sig.params[i];
+        ok = i < pointers            ? is_kind(param, TypeKind::Pointer) && param->elem == t
+             : i < pointers + values ? param == t
+                                     : is_kind(param, TypeKind::I64);
+    }
+    if (!ok) {
+        diag.report_error(fn.span, std::format("intrinsic 'atomic.{0}' must have signature '{0}{1}'",
+                                               fn.name, expected));
+    }
+}
+
 } // namespace
 
 std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, const FuncDecl& fn) noexcept {
@@ -95,6 +149,15 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "raw_store") return ResolvedCall::Kind::IntrinsicRawStore;
         if (fn.name == "raw_load_unaligned") return ResolvedCall::Kind::IntrinsicRawLoadUnaligned;
         if (fn.name == "raw_store_unaligned") return ResolvedCall::Kind::IntrinsicRawStoreUnaligned;
+    }
+    if (pkg.std_package_path == "atomic") {
+        if (fn.name == "load") return ResolvedCall::Kind::IntrinsicAtomicLoad;
+        if (fn.name == "store") return ResolvedCall::Kind::IntrinsicAtomicStore;
+        if (fn.name == "swap") return ResolvedCall::Kind::IntrinsicAtomicSwap;
+        if (fn.name == "add") return ResolvedCall::Kind::IntrinsicAtomicAdd;
+        if (fn.name == "compare_and_swap") return ResolvedCall::Kind::IntrinsicAtomicCompareAndSwap;
+        if (fn.name == "fence") return ResolvedCall::Kind::IntrinsicAtomicFence;
+        if (fn.name == "spin_hint") return ResolvedCall::Kind::IntrinsicAtomicSpinHint;
     }
     return std::nullopt;
 }
@@ -175,6 +238,10 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
         }
         if (pkg_sema.std_package_path == "unsafe") {
             check_unsafe_intrinsic(diag, fn, sig, *kind);
+            return;
+        }
+        if (pkg_sema.std_package_path == "atomic") {
+            check_atomic_intrinsic(diag, fn, sig, *kind);
             return;
         }
         if (!fn.type_params.empty()) {
@@ -270,6 +337,53 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
 } // namespace sema_detail
 
 using sema_detail::is_untyped_int_lit;
+
+// Checks the operand type and memory orderings of a call to an 'atomic' intrinsic.
+// Records each ordering as a compile-time value for code generation.
+void TypeChecker::check_atomic_call(const CallExpr& call, const Expr* call_expr, SemaResult& res) {
+    using Kind = ResolvedCall::Kind;
+    using enum AtomicOrdering;
+    const auto it = res.calls.find(&call);
+    if (it == res.calls.end() || it->second.kind < Kind::IntrinsicAtomicLoad ||
+        it->second.kind > Kind::IntrinsicAtomicFence) {
+        return;
+    }
+    const Kind kind = it->second.kind;
+    const FuncDecl& fn = *it->second.func;
+    const FuncSig& sig = res.func_sigs.at(&fn);
+    if (call.args.size() != sig.params.size()) return; // already diagnosed
+
+    if (!sig.type_args.empty()) {
+        const Type* type = sig.type_args[0];
+        if (!type->is_integer() && (!type->is_bool() || kind == Kind::IntrinsicAtomicAdd)) {
+            diag_.report_error(call_expr->span,
+                               std::format("'atomic.{}' requires an integer{} type, got '{}'", fn.name,
+                                           kind == Kind::IntrinsicAtomicAdd ? "" : " or bool", type->name));
+        }
+    }
+    const size_t first_order = call.args.size() - (kind == Kind::IntrinsicAtomicCompareAndSwap ? 2 : 1);
+    for (size_t i = first_order; i < call.args.size(); ++i) {
+        const Expr* arg = call.args[i].get();
+        auto value = eval_const_expr(arg, res.types.i64_t(), res, false);
+        if (!value || value->type != res.types.i64_t() || value->i64_val < static_cast<int64_t>(Relaxed) ||
+            value->i64_val > static_cast<int64_t>(SequentiallyConsistent)) {
+            diag_.report_error(arg->span, "memory ordering must be a constant such as 'atomic.acquire'");
+            continue;
+        }
+        const auto order = static_cast<AtomicOrdering>(value->i64_val);
+        const bool cas_failure = kind == Kind::IntrinsicAtomicCompareAndSwap && i > first_order;
+        const bool only_reads = kind == Kind::IntrinsicAtomicLoad || cas_failure;
+        if ((only_reads && (order == Release || order == AcquireRelease)) ||
+            (kind == Kind::IntrinsicAtomicStore && (order == Acquire || order == AcquireRelease)) ||
+            (kind == Kind::IntrinsicAtomicFence && order == Relaxed)) {
+            constexpr std::string_view names[] = {"relaxed", "acquire", "release", "acq_rel", "seq_cst"};
+            diag_.report_error(arg->span, std::format("'atomic.{}' cannot use '{}' ordering{}", fn.name,
+                                                      names[value->i64_val], cas_failure ? " on failure" : ""));
+            continue;
+        }
+        res.comptime_expr_values[arg] = std::move(*value);
+    }
+}
 
 const Type* TypeChecker::check_fmt_call(const CallExpr& call, const Expr* call_expr, ResolvedCall::Kind kind,
                                        SemaResult& res) {

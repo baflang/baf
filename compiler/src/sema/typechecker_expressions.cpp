@@ -213,7 +213,9 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
                 return nullptr;
             }
         } else if constexpr (std::is_same_v<T, CallExpr>) {
-            return check_call(node, expr, res);
+            const Type* type = check_call(node, expr, res);
+            check_atomic_call(node, expr, res);
+            return type;
         } else if constexpr (std::is_same_v<T, FieldExpr>) {
             return check_field(node, expr, res);
         } else if constexpr (std::is_same_v<T, StructLitExpr>) {

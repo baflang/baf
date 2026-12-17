@@ -59,7 +59,7 @@
 These language features let Baf express the code that lives in `runtime/` today. Each one is gated to `unsafe` code or runtime-only packages so ordinary programs keep their safety guarantees. Land them in this order, since each step depends on the ones before it.
 
 - [x] **Raw memory access.** `unsafe` provides an untraced pointer type with typed loads and stores, pointer arithmetic, conversion to and from `u64`, `size_of` and `align_of`, and a packed struct attribute. Other structs have a guaranteed C-compatible layout. [Package](std/unsafe/unsafe.baf)
-- [ ] **Atomic intrinsics.** Provide load, store, swap, compare-and-swap, add, and fence with explicit memory orderings, lowered directly to LLVM atomics. This replaces the `baf_sync_atomic_*` runtime calls, which are inlined only in optimized builds. [Current atomics](std/sync/sync.baf)
+- [x] **Atomic intrinsics.** `atomic` provides load, store, swap, compare-and-swap, add, and fence with explicit memory orderings, lowered directly to LLVM atomics in every build profile. [Package](std/atomic/atomic.baf)
 - [ ] **Runtime-mode functions.** Add an annotation for functions that must not allocate, push a GC frame, poll a safepoint, emit write barriers, or raise allocating panics, and have the compiler reject code that does. Add untraced static globals. A collector, allocator, or scheduler written in Baf needs this so it cannot re-enter itself.
 - [ ] **Machine-level escape hatches.** Provide intrinsics to read and set the thread pointer, switch task contexts, and create threads. Add naked functions or module-level assembly, calling-convention attributes such as `preserve_most` for the write barrier, branch-likelihood and cold hints, and SIMD vector types. [Current assembly](runtime/src/sys.cpp)
 
@@ -71,7 +71,7 @@ Replace `runtime/` with Baf one `baf_*` symbol at a time. Each port keeps the sy
 - [ ] **Formatting and test hooks.** Port `printf`, `sprintf`, float formatting, and `testing.cpp`.
 - [ ] **String and slice helpers.** Port `ascii_lower`, string comparison, byte search, concatenation, conversion between strings and bytes, and slice growth from `slice.cpp` and `mem.cpp`. Keep SIMD paths in C++ until vector types land.
 - [ ] **Maps.** Replace the type-erased table in `map.cpp` with a generic Baf implementation specialized per key and value type, so hashing and equality are no longer byte-wise calls through the runtime. Compare `hashmap` and `hashmap_churn` before and after. Requires runtime-mode functions for barrier-aware stores. [Current maps](runtime/src/map.cpp)
-- [ ] **Synchronization.** Port mutex, read-write mutex, and wait group slow paths and the futex parking in `sync.cpp`. Requires atomic intrinsics.
+- [x] **Synchronization.** `sync` implements the mutex, read-write mutex, and wait group in Baf on top of `atomic`. The scheduler still parks and wakes tasks. [Package](std/sync/sync.baf)
 - [ ] **Scheduler and netpoller.** Port task creation, parking, cancellation, and the netpoller in `tasks.cpp`. Requires runtime-mode functions and machine-level escape hatches. [Current scheduler](runtime/src/tasks.cpp)
 - [ ] **Garbage collector.** Port allocation, spans, marking, and sweeping last, keeping `BAF_GC_VERIFY` coverage throughout. The marker core can stay in C++ until the scheduler port has proven runtime-mode code. [GC design](design/gc.md)
 

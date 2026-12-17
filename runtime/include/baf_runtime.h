@@ -255,56 +255,12 @@ void baf_rt_panic_arg(const BafFmtArg* arg);
 void baf_rt_exit(int64_t code);
 
 /* Synchronization primitives (std/sync) */
-typedef struct BafMutex {
-    int32_t state;
-    uint32_t sema;
-} BafMutex;
-
-typedef struct BafRWMutex {
-    int32_t state;
-    int32_t writer_waiters;
-    int32_t reader_waiters;
-    int32_t writer_sem;
-    int32_t reader_sem;
-    int32_t mutex;
-} BafRWMutex;
-
-typedef struct BafWaitGroup {
-    uint64_t state;
-    int32_t sem;
-    int32_t pad;
-} BafWaitGroup;
-
-void baf_sync_mutex_lock(BafMutex* m);
-bool baf_sync_mutex_lock_fast(BafMutex* m);
-void baf_sync_mutex_lock_slow(BafMutex* m);
-bool baf_sync_mutex_try_lock(BafMutex* m);
-void baf_sync_mutex_unlock(BafMutex* m);
-
-void baf_sync_rwmutex_rlock(BafRWMutex* rw);
-void baf_sync_rwmutex_runlock(BafRWMutex* rw);
-void baf_sync_rwmutex_lock(BafRWMutex* rw);
-void baf_sync_rwmutex_unlock(BafRWMutex* rw);
-
-void baf_sync_wg_add(BafWaitGroup* wg, int64_t delta);
-void baf_sync_wg_wait(BafWaitGroup* wg);
-
-int64_t baf_sync_atomic_load_i64(const int64_t* ptr);
-void baf_sync_atomic_store_i64(int64_t* ptr, int64_t val);
-int64_t baf_sync_atomic_add_i64(int64_t* ptr, int64_t delta);
-int64_t baf_sync_atomic_swap_i64(int64_t* ptr, int64_t val);
-bool baf_sync_atomic_cas_i64(int64_t* ptr, int64_t expected, int64_t desired);
-
-uint64_t baf_sync_atomic_load_u64(const uint64_t* ptr);
-void baf_sync_atomic_store_u64(uint64_t* ptr, uint64_t val);
-uint64_t baf_sync_atomic_add_u64(uint64_t* ptr, uint64_t delta);
-uint64_t baf_sync_atomic_swap_u64(uint64_t* ptr, uint64_t val);
-bool baf_sync_atomic_cas_u64(uint64_t* ptr, uint64_t expected, uint64_t desired);
-
-int32_t baf_sync_atomic_load_i32(const int32_t* ptr);
-void baf_sync_atomic_store_i32(int32_t* ptr, int32_t val);
-int32_t baf_sync_atomic_swap_i32(int32_t* ptr, int32_t val);
-bool baf_sync_atomic_cas_i32(int32_t* ptr, int32_t expected, int32_t desired);
+void baf_task_futex_wait(int32_t* word, int32_t expected);
+void baf_task_futex_wake(int32_t* word, int32_t count);
+// A lifo waiter is the first to be released.
+void baf_task_sem_acquire(uint32_t* sema, bool lifo);
+void baf_task_sem_release(uint32_t* sema);
+bool baf_task_can_spin(void);
 
 /* Time (std/time) */
 int64_t baf_time_monotonic_ns(void);
