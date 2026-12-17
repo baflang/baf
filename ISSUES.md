@@ -15,8 +15,10 @@
 - [ ] Add incremental / per-package compilation caching rather than recompiling and optimizing the entire program as one LLVM module in `compiler/src/codegen/llvm_codegen.cpp`.
 
 ## Networking & TLS
-- [ ] Remove the embedded 4.6 MB Go helper binary (`runtime/nethelper/main.go`, `runtime/src/net_helper.cpp`, `std/net/helper.baf`) and replace `memfd_create` + `clone` + `execveat` subprocess calls with native DNS resolution and native or linked TLS.
-- [ ] Add connection pooling / keep-alive reuse to `http.Client` in `std/net/http/client.baf` (currently opens a new connection per request).
+- [x] Remove the embedded Go helper (`memfd_create` + `clone` + `execveat`). This also dropped `http.Client`, `net.dial_tls`, and `net.TLSConfig`; `net.lookup_ip` now reads `/etc/hosts`.
+- [ ] Add native DNS resolution (UDP/TCP queries using `/etc/resolv.conf`) to `std/net/resolve.baf`.
+- [ ] Add native TLS (crypto primitives, X.509 verification, TLS 1.3 client) and restore `http.Client` with `https` support.
+- [ ] Add connection pooling / keep-alive reuse to the restored `http.Client`.
 - [ ] Add TLS server support (`https`) and HTTP/2 support to `std/net/http/http.baf` (currently plaintext HTTP/1.x only).
 
 ## Portability & Ecosystem Interop

@@ -44,14 +44,3 @@ add_test(
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e"
 )
 set_tests_properties(baf_e2e_tests PROPERTIES DEPENDS "baf")
-
-add_test(
-    NAME baf_tls_e2e
-    COMMAND "${BAF_GO}" run "${CMAKE_CURRENT_SOURCE_DIR}/tests/tls_e2e.go"
-            "$<TARGET_FILE:baf>" "${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e/http_tls_client.baf"
-)
-set_tests_properties(baf_tls_e2e PROPERTIES
-    ENVIRONMENT "BAF_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    TIMEOUT 30
-)

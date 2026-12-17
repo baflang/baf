@@ -4,7 +4,7 @@ Baf is a statically typed, compiled, garbage-collected language. See the [Quick 
 
 ## Build from source
 
-Baf builds on Linux x86-64 and ARM64. Install CMake 3.28 or newer, Ninja, a C++23 compiler and standard library, Go, and the toml++ headers. You also need the LLVM and LLD development packages and matching LLVM tools (`clang++`, `llvm-link`, and `llvm-ar`).
+Baf builds on Linux x86-64 and ARM64. Install CMake 3.28 or newer, Ninja, a C++23 compiler and standard library, and the toml++ headers. You also need the LLVM and LLD development packages and matching LLVM tools (`clang++`, `llvm-link`, and `llvm-ar`).
 
 ```sh
 git clone https://github.com/baflang/baf.git

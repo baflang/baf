@@ -15,7 +15,6 @@ set(BAF_RUNTIME_SOURCES
     src/os.cpp
     src/io.cpp
     src/net.cpp
-    src/net_helper.cpp
     src/format_float.cpp
     src/json.cpp
     src/slice.cpp
@@ -24,11 +23,9 @@ set(BAF_RUNTIME_SOURCES
 )
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-    set(BAF_GO_ARCH arm64)
     # The freestanding runtime cannot call the compiler's outlined atomic helpers.
     set(BAF_RUNTIME_ARCH_OPTIONS -mno-outline-atomics)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
-    set(BAF_GO_ARCH amd64)
 else()
     message(FATAL_ERROR "Baf runtime does not support ${CMAKE_SYSTEM_PROCESSOR}")
 endif()
@@ -142,26 +139,6 @@ foreach(src_rel IN LISTS BAF_RUNTIME_SOURCES)
     )
     list(APPEND BAF_RUNTIME_OBJ_FILES "${obj_out}")
 endforeach()
-
-find_program(BAF_GO NAMES go REQUIRED)
-set(BAF_NET_HELPER_BIN "${CMAKE_CURRENT_BINARY_DIR}/baf-net")
-add_custom_command(
-    OUTPUT "${BAF_NET_HELPER_BIN}"
-    COMMAND "${CMAKE_COMMAND}" -E env GOOS=linux GOARCH=${BAF_GO_ARCH} CGO_ENABLED=0
-        "${BAF_GO}" build -trimpath "-ldflags=-s -w" -o "${BAF_NET_HELPER_BIN}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/nethelper/main.go"
-    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/nethelper/main.go"
-    VERBATIM
-)
-configure_file(nethelper/image.S.in "${CMAKE_CURRENT_BINARY_DIR}/baf_net_image.S" @ONLY)
-set(BAF_NET_HELPER_OBJ "${BAF_RUNTIME_OBJ_DIR}/baf_net_image.o")
-add_custom_command(
-    OUTPUT "${BAF_NET_HELPER_OBJ}"
-    COMMAND "${BAF_CLANGXX}" -c "${CMAKE_CURRENT_BINARY_DIR}/baf_net_image.S" -o "${BAF_NET_HELPER_OBJ}"
-    DEPENDS "${BAF_NET_HELPER_BIN}" "${CMAKE_CURRENT_BINARY_DIR}/baf_net_image.S"
-    VERBATIM
-)
-list(APPEND BAF_RUNTIME_OBJ_FILES "${BAF_NET_HELPER_OBJ}")
 
 set(BAF_RUNTIME_PRECOMPILED_A "${CMAKE_CURRENT_BINARY_DIR}/libbaf_runtime_precompiled.a")
 add_custom_command(
