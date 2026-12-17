@@ -1,0 +1,479 @@
+import "encoding/utf8"
+
+const max_pattern_bytes i64 = 65536
+const max_group_depth i64 = 64
+const max_groups i64 = 128
+const max_repeat i64 = 1000
+
+const node_empty i64 = 0
+const node_literal i64 = 1
+const node_any i64 = 2
+const node_class i64 = 3
+const node_assert i64 = 4
+const node_concat i64 = 5
+const node_alt i64 = 6
+const node_group i64 = 7
+const node_repeat i64 = 8
+
+const flag_multiline i64 = 1
+const flag_dot_all i64 = 2
+
+type Node struct {
+    kind i64
+    offset i64
+    value i64
+    children []i64
+    ranges []CodeRange
+    negated bool
+    nullable bool
+    child i64
+    min i64
+    max i64
+    lazy bool
+}
+
+type Parser struct {
+    pattern str
+    pos i64
+    groups i64
+    flags i64
+    nodes []Node
+    names map[str]i64
+}
+
+type ParseFrame struct {
+    opening i64
+    sequence_start i64
+    group i64
+    saved_flags i64
+    sequence []i64
+    alternatives []i64
+}
+
+fn compile_error(offset i64, message str) error {
+    return CompileError{offset: offset, message: message}
+}
+
+fn (p *Parser) parse() (i64, error) {
+    if len(p.pattern) > max_pattern_bytes {
+        return 0, compile_error(max_pattern_bytes, "pattern too long")
+    }
+    if !utf8.valid_string(p.pattern) {
+        for i := 0; i < len(p.pattern); {
+            cp, width := utf8.decode_string(p.pattern[i:])
+            if cp == utf8.replacement && width == 1 {
+                return 0, compile_error(i, "invalid UTF-8")
+            }
+            i += width
+        }
+    }
+    return p.expression()
+}
+
+fn (p *Parser) add(node Node) i64 {
+    index := len(p.nodes)
+    p.nodes = append(p.nodes, node)
+    return index
+}
+
+fn (p *Parser) peek() u8 {
+    if p.pos < len(p.pattern) {
+        return p.pattern[p.pos]
+    }
+    return 0
+}
+
+fn (p *Parser) take(ch u8) bool {
+    if p.peek() != ch {
+        return false
+    }
+    p.pos++
+    return true
+}
+
+fn (p *Parser) expression() (i64, error) {
+    frames := []ParseFrame{ParseFrame{}}
+    for p.pos < len(p.pattern) {
+        last := len(frames) - 1
+        start := p.pos
+        switch p.peek() {
+        case '(':
+            p.pos++
+            flags := p.flags
+            group := try p.open_group(start)
+            if group < 0 {
+                continue
+            }
+            if last == max_group_depth {
+                return 0, compile_error(start, "group nesting limit exceeded")
+            }
+            frames = append(frames, ParseFrame{
+                opening: start, sequence_start: p.pos, group: group, saved_flags: flags,
+            })
+        case '|':
+            p.pos++
+            frame := &frames[last]
+            sequence := p.finish_sequence(frame)
+            frame.alternatives = append(frame.alternatives, sequence)
+            frame.sequence = nil
+            frame.sequence_start = p.pos
+        case ')':
+            if last == 0 {
+                return 0, compile_error(start, "unexpected closing parenthesis")
+            }
+            p.pos++
+            frame := &frames[last]
+            child := p.finish_frame(frame)
+            if frame.group != 0 {
+                child = p.add(Node{
+                    kind: node_group, offset: frame.opening, value: frame.group,
+                    child: child, nullable: p.nodes[child].nullable,
+                })
+            }
+            p.flags = frame.saved_flags
+            frames = frames[:last]
+            try p.add_term(&frames[last-1], child)
+        default:
+            child := try p.atom()
+            try p.add_term(&frames[last], child)
+        }
+    }
+    if len(frames) != 1 {
+        return 0, compile_error(p.pos, "unclosed group")
+    }
+    return p.finish_frame(&frames[0]), nil
+}
+
+fn (p *Parser) add_term(frame *ParseFrame, child i64) error {
+    term := try p.quantify(child)
+    frame.sequence = append(frame.sequence, term)
+    return nil
+}
+
+fn (p *Parser) finish_sequence(frame *ParseFrame) i64 {
+    children := frame.sequence
+    switch len(children) {
+    case 0:
+        return p.add(Node{kind: node_empty, offset: frame.sequence_start, nullable: true})
+    case 1:
+        return children[0]
+    }
+    nullable := true
+    for _, child := range children {
+        nullable = nullable && p.nodes[child].nullable
+    }
+    return p.add(Node{kind: node_concat, children: children, offset: frame.sequence_start, nullable: nullable})
+}
+
+fn (p *Parser) finish_frame(frame *ParseFrame) i64 {
+    last := p.finish_sequence(frame)
+    if len(frame.alternatives) == 0 {
+        return last
+    }
+    children := append(frame.alternatives, last)
+    nullable := false
+    for _, child := range children {
+        nullable = nullable || p.nodes[child].nullable
+    }
+    return p.add(Node{kind: node_alt, children: children, offset: frame.opening, nullable: nullable})
+}
+
+fn (p *Parser) atom() (i64, error) {
+    start := p.pos
+    ch := p.pattern[p.pos]
+    p.pos++
+    switch ch {
+    case '[':
+        return p.character_class(start)
+    case '.':
+        return p.add(Node{kind: node_any, offset: start, value: p.flags & flag_dot_all}), nil
+    case '^':
+        assertion := assert_begin
+        if (p.flags & flag_multiline) != 0 {
+            assertion = assert_line_begin
+        }
+        return p.add(Node{kind: node_assert, offset: start, value: assertion, nullable: true}), nil
+    case '$':
+        assertion := assert_end
+        if (p.flags & flag_multiline) != 0 {
+            assertion = assert_line_end
+        }
+        return p.add(Node{kind: node_assert, offset: start, value: assertion, nullable: true}), nil
+    case '\\':
+        node := try p.escape(start, false)
+        return p.add(node), nil
+    case '*', '+', '?', '{':
+        return 0, compile_error(start, "repetition has no operand")
+    case '}':
+        return 0, compile_error(start, "unexpected closing brace")
+    }
+
+    cp, width := utf8.decode_string(p.pattern[start:])
+    p.pos = start + width
+    return p.add(Node{kind: node_literal, offset: start, value: cp}), nil
+}
+
+fn (p *Parser) open_group(start i64) (i64, error) {
+    capture := true
+    name := ""
+    if p.take('?') {
+        capture = false
+        if p.take('<') {
+            if p.peek() == '=' || p.peek() == '!' {
+                return 0, compile_error(start, "lookaround is unsupported")
+            }
+            capture = true
+            name = try p.group_name()
+        } else if !p.take(':') {
+            if p.peek() == '=' || p.peek() == '!' {
+                return 0, compile_error(start, "lookaround is unsupported")
+            }
+            try p.read_flags()
+            if p.take(')') {
+                return -1, nil
+            }
+            if !p.take(':') {
+                return 0, compile_error(p.pos, "expected ')' or ':' after flags")
+            }
+        }
+    }
+    if !capture {
+        return 0, nil
+    }
+    if p.groups >= max_groups {
+        return 0, compile_error(start, "capture limit exceeded")
+    }
+    p.groups++
+    if name != "" {
+        if p.names == nil {
+            p.names = make(map[str]i64)
+        }
+        _, exists := p.names[name]
+        if exists {
+            return 0, compile_error(start, "duplicate capture name")
+        }
+        p.names[name] = p.groups
+    }
+    return p.groups, nil
+}
+
+fn (p *Parser) group_name() (str, error) {
+    start := p.pos
+    ch := p.peek()
+    if !ascii_letter(ch) && ch != '_' {
+        return "", compile_error(p.pos, "invalid capture name")
+    }
+    for ascii_word(p.peek()) {
+        p.pos++
+    }
+    end := p.pos
+    if !p.take('>') {
+        return "", compile_error(p.pos, "expected '>' after capture name")
+    }
+    return p.pattern[start:end], nil
+}
+
+fn (p *Parser) read_flags() error {
+    clearing := false
+    seen := false
+    for {
+        flag := 0
+        switch p.peek() {
+        case 'm':
+            flag = flag_multiline
+        case 's':
+            flag = flag_dot_all
+        case '-':
+            if clearing {
+                return compile_error(p.pos, "unexpected '-' in flags")
+            }
+            clearing = true
+            seen = false
+            p.pos++
+            continue
+        default:
+            if seen {
+                return nil
+            }
+            return compile_error(p.pos, "unsupported group or flag")
+        }
+        seen = true
+        if clearing {
+            p.flags = p.flags ^ (p.flags & flag)
+        } else {
+            p.flags = p.flags | flag
+        }
+        p.pos++
+    }
+    return nil
+}
+
+fn (p *Parser) quantify(child i64) (i64, error) {
+    start := p.pos
+    node := Node{kind: node_repeat, child: child, offset: start, max: -1}
+    switch p.peek() {
+    case '*':
+        p.pos++
+    case '+':
+        p.pos++
+        node.min = 1
+    case '?':
+        p.pos++
+        node.max = 1
+    case '{':
+        p.pos++
+        node.min, node.max = try p.repeat_bounds()
+    default:
+        return child, nil
+    }
+    node.lazy = p.take('?')
+    node.nullable = node.min == 0 || p.nodes[child].nullable
+    return p.add(node), nil
+}
+
+fn (p *Parser) repeat_bounds() (i64, i64, error) {
+    start := p.pos
+    lower := try p.repeat_count()
+    upper := lower
+    if p.take(',') {
+        upper = -1
+        if p.peek() != '}' {
+            upper = try p.repeat_count()
+        }
+    }
+    if !p.take('}') {
+        return 0, 0, compile_error(p.pos, "expected '}' after repetition")
+    }
+    if upper >= 0 && upper < lower {
+        return 0, 0, compile_error(start, "reversed repetition bounds")
+    }
+    return lower, upper, nil
+}
+
+fn (p *Parser) repeat_count() (i64, error) {
+    start := p.pos
+    if !ascii_digit(p.peek()) {
+        return 0, compile_error(start, "expected repetition count")
+    }
+    count := 0
+    for ascii_digit(p.peek()) {
+        count = count * 10 + i64(p.peek() - '0')
+        if count > max_repeat {
+            return 0, compile_error(start, "repetition count exceeds 1000")
+        }
+        p.pos++
+    }
+    return count, nil
+}
+
+fn (p *Parser) escape(start i64, in_class bool) (Node, error) {
+    if p.pos == len(p.pattern) {
+        return Node{}, compile_error(start, "trailing backslash")
+    }
+    ch := p.peek()
+    p.pos++
+    node := Node{kind: node_literal, offset: start}
+    switch ch {
+    case 'd', 'D', 's', 'S', 'w', 'W':
+        node.kind = node_class
+        node.ranges = shorthand(ch)
+    case 'A', 'z', 'b', 'B':
+        if in_class {
+            return Node{}, compile_error(start, "assertion inside character class")
+        }
+        node.kind = node_assert
+        node.nullable = true
+        switch ch {
+        case 'A':
+            node.value = assert_begin
+        case 'z':
+            node.value = assert_end
+        case 'b':
+            node.value = assert_word
+        case 'B':
+            node.value = assert_nonword
+        }
+    case 'a':
+        node.value = 7
+    case 'f':
+        node.value = 12
+    case 'n':
+        node.value = 10
+    case 'r':
+        node.value = 13
+    case 't':
+        node.value = 9
+    case 'v':
+        node.value = 11
+    case 'x':
+        node.value = try p.hex_escape(start)
+    case '0':
+        if ascii_digit(p.peek()) {
+            return Node{}, compile_error(start, "octal escapes are unsupported")
+        }
+        node.value = 0
+    default:
+        if ascii_digit(ch) {
+            return Node{}, compile_error(start, "backreferences are unsupported")
+        }
+        if ch < ' ' || ch > '~' || ascii_letter(ch) {
+            return Node{}, compile_error(start, "unsupported escape")
+        }
+        node.value = i64(ch)
+    }
+    return node, nil
+}
+
+fn (p *Parser) hex_escape(start i64) (i64, error) {
+    value := 0
+    if p.take('{') {
+        digits := p.pos
+        for hex_digit(p.peek()) >= 0 {
+            value = value * 16 + hex_digit(p.peek())
+            if value > utf8.max_code_point {
+                return 0, compile_error(start, "invalid Unicode code point")
+            }
+            p.pos++
+        }
+        if p.pos == digits || !p.take('}') {
+            return 0, compile_error(p.pos, "expected hexadecimal code point and '}'")
+        }
+    } else {
+        for i := 0; i < 2; i++ {
+            digit := hex_digit(p.peek())
+            if digit < 0 {
+                return 0, compile_error(p.pos, "expected hexadecimal digit")
+            }
+            value = value * 16 + digit
+            p.pos++
+        }
+    }
+    if !utf8.valid_code_point(value) {
+        return 0, compile_error(start, "invalid Unicode code point")
+    }
+    return value, nil
+}
+
+fn hex_digit(ch u8) i64 {
+    if ascii_digit(ch) {
+        return i64(ch - '0')
+    }
+    folded := ch | 0x20
+    if folded >= 'a' && folded <= 'f' {
+        return i64(folded - 'a') + 10
+    }
+    return -1
+}
+
+fn ascii_digit(ch u8) bool {
+    return ch >= '0' && ch <= '9'
+}
+
+fn ascii_letter(ch u8) bool {
+    folded := ch | 0x20
+    return folded >= 'a' && folded <= 'z'
+}
+
+fn ascii_word(ch u8) bool {
+    return ascii_letter(ch) || ascii_digit(ch) || ch == '_'
+}

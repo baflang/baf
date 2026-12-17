@@ -1,0 +1,200 @@
+import "encoding/utf8"
+
+type Thread struct {
+    pc i64
+    start i64
+}
+
+type ThreadList struct {
+    threads []Thread
+    captures []i64
+}
+
+fn (list *ThreadList) reset() void {
+    list.threads = list.threads[:0]
+    list.captures = list.captures[:0]
+}
+
+fn (list *ThreadList) push(pc i64, start i64, slots []i64) void {
+    list.threads = append(list.threads, Thread{pc, start})
+    if len(slots) == 0 {
+        return
+    }
+    offset := len(list.captures)
+    size := offset + len(slots)
+    if size > cap(list.captures) {
+        grown := make([]i64, offset, size * 2)
+        _ = copy(grown, list.captures)
+        list.captures = grown
+    }
+    list.captures = list.captures[:size]
+    _ = copy(list.captures[offset:], slots)
+}
+
+type ClosureStep struct {
+    pc i64
+    slot i64
+    old i64
+}
+
+type Machine struct {
+    re *Regexp
+    first ThreadList
+    second ThreadList
+    seen []bool
+    visited []i64
+    stack []ClosureStep
+    empty_slots []i64
+    best_slots []i64
+}
+
+fn new_machine(re *Regexp, groups i64) Machine {
+    vm := Machine{re: re, seen: make([]bool, len(re.program))}
+    if groups > 0 {
+        vm.empty_slots = make([]i64, groups * 2)
+        vm.best_slots = make([]i64, groups * 2)
+        for i := 0; i < len(vm.empty_slots); i++ {
+            vm.empty_slots[i] = -1
+        }
+    }
+    return vm
+}
+
+fn (vm *Machine) group_span(group i64) Span {
+    slot := (group - 1) * 2
+    return Span{vm.best_slots[slot], vm.best_slots[slot+1]}
+}
+
+fn (vm *Machine) clear_seen() void {
+    for _, pc := range vm.visited {
+        vm.seen[pc] = false
+    }
+    vm.visited = vm.visited[:0]
+}
+
+// Expand epsilon instructions in priority order. Save instructions update the
+// capture row along the current path, then restore it before the next branch.
+fn (vm *Machine) enqueue(list *ThreadList, pc i64, start i64, pos i64, context i64, slots []i64) void {
+    vm.stack = append(vm.stack, ClosureStep{pc: pc})
+    for len(vm.stack) > 0 {
+        last := len(vm.stack) - 1
+        step := vm.stack[last]
+        vm.stack = vm.stack[:last]
+        if step.pc < 0 {
+            slots[step.slot] = step.old
+            continue
+        }
+        if vm.seen[step.pc] {
+            continue
+        }
+        vm.seen[step.pc] = true
+        vm.visited = append(vm.visited, step.pc)
+
+        inst := vm.re.program[step.pc]
+        switch inst.op {
+        case op_jump:
+            vm.stack = append(vm.stack, ClosureStep{pc: inst.next})
+        case op_split:
+            vm.stack = append(vm.stack, ClosureStep{pc: inst.alternate}, ClosureStep{pc: inst.next})
+        case op_save:
+            if inst.value < len(slots) {
+                vm.stack = append(vm.stack, ClosureStep{pc: -1, slot: inst.value, old: slots[inst.value]})
+                slots[inst.value] = pos
+            }
+            vm.stack = append(vm.stack, ClosureStep{pc: inst.next})
+        case op_assert:
+            if (context & (i64(1) << inst.value)) != 0 {
+                vm.stack = append(vm.stack, ClosureStep{pc: inst.next})
+            }
+        default:
+            list.push(step.pc, start, slots)
+        }
+    }
+}
+
+fn (vm *Machine) search(text str, start i64, earliest bool) (Span, bool) {
+    current := &vm.first
+    next := &vm.second
+    current.reset()
+    vm.clear_seen()
+    slots := len(vm.empty_slots)
+
+    var best Span
+    found := false
+    pos := start
+    context := assertion_context(text, pos)
+    for {
+        if !found {
+            vm.enqueue(current, vm.re.entry, pos, pos, context, vm.empty_slots)
+        }
+
+        cp, width := utf8.decode_string(text[pos:])
+        next_pos := pos + width
+        next_context := assertion_context(text, next_pos)
+        vm.clear_seen()
+        next.reset()
+
+        for i, thread := range current.threads {
+            inst := vm.re.program[thread.pc]
+            row := current.captures[i*slots:(i+1)*slots]
+            if inst.op == op_match {
+                best = Span{thread.start, pos}
+                if earliest {
+                    return best, true
+                }
+                found = true
+                _ = copy(vm.best_slots, row)
+                // Keep the higher-priority threads already advanced to next.
+                break
+            }
+            if width > 0 && consumes(inst, cp) {
+                vm.enqueue(next, inst.next, thread.start, next_pos, next_context, row)
+            }
+        }
+        if width == 0 || (found && len(next.threads) == 0) {
+            return best, found
+        }
+        current, next = next, current
+        pos = next_pos
+        context = next_context
+    }
+    return best, found
+}
+
+fn consumes(inst Instruction, cp i64) bool {
+    switch inst.op {
+    case op_char:
+        return cp == inst.value
+    case op_any:
+        return cp != 10 || inst.value != 0
+    case op_class:
+        return in_ranges(cp, inst.ranges) != inst.negated
+    }
+    return false
+}
+
+fn assertion_context(text str, pos i64) i64 {
+    context := 0
+    var prev u8
+    var next u8
+    if pos == 0 {
+        context = context | (1 << assert_begin) | (1 << assert_line_begin)
+    } else {
+        prev = text[pos-1]
+        if prev == '\n' {
+            context = context | (1 << assert_line_begin)
+        }
+    }
+    if pos == len(text) {
+        context = context | (1 << assert_end) | (1 << assert_line_end)
+    } else {
+        next = text[pos]
+        if next == '\n' {
+            context = context | (1 << assert_line_end)
+        }
+    }
+    if ascii_word(prev) != ascii_word(next) {
+        return context | (1 << assert_word)
+    }
+    return context | (1 << assert_nonword)
+}

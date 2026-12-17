@@ -1,0 +1,183 @@
+const max_instructions i64 = 4096
+
+const op_match i64 = 0
+const op_jump i64 = 1
+const op_split i64 = 2
+const op_save i64 = 3
+const op_assert i64 = 4
+const op_char i64 = 5
+const op_any i64 = 6
+const op_class i64 = 7
+
+const assert_begin i64 = 0
+const assert_end i64 = 1
+const assert_line_begin i64 = 2
+const assert_line_end i64 = 3
+const assert_word i64 = 4
+const assert_nonword i64 = 5
+
+const build_node i64 = 0
+const build_alternative i64 = 1
+const join_alternative i64 = 2
+const save_group_start i64 = 3
+const repeat_required i64 = 4
+const repeat_optional i64 = 5
+const finish_optional i64 = 6
+const finish_loop i64 = 7
+
+type Instruction struct {
+    op i64
+    next i64
+    alternate i64
+    value i64
+    ranges []CodeRange
+    negated bool
+}
+
+type Compiler struct {
+    nodes []Node
+    program []Instruction
+    pending []BuildStep
+}
+
+type BuildStep struct {
+    action i64
+    index i64
+    remaining i64
+    next i64
+    branch i64
+}
+
+fn (c *Compiler) emit(inst Instruction, offset i64) (i64, error) {
+    pc := len(c.program)
+    if pc == max_instructions {
+        return 0, compile_error(offset, "compiled pattern too large")
+    }
+    c.program = append(c.program, inst)
+    return pc, nil
+}
+
+// Build backward from the continuation so that branches can share its entry.
+// Keep pending work in a slice to bound stack use on deeply nested patterns.
+fn (c *Compiler) build(index i64, next i64) (i64, error) {
+    c.pending = append(c.pending, BuildStep{index: index})
+    for len(c.pending) > 0 {
+        last := len(c.pending) - 1
+        step := c.pending[last]
+        c.pending = c.pending[:last]
+        node := c.nodes[step.index]
+        switch step.action {
+        case build_node:
+            next = try c.build_one(step.index, node, next)
+        case build_alternative:
+            join := step
+            join.action = join_alternative
+            join.branch = next
+            c.pending = append(c.pending, join, BuildStep{index: node.children[step.remaining]})
+            next = step.next
+        case join_alternative:
+            next = try c.emit(split_instruction(next, step.branch, false), node.offset)
+            if step.remaining > 0 {
+                step.action = build_alternative
+                step.remaining--
+                c.pending = append(c.pending, step)
+            }
+        case save_group_start:
+            slot := 2 * (node.value - 1)
+            next = try c.emit(Instruction{op: op_save, next: next, value: slot}, node.offset)
+        case repeat_required:
+            if step.remaining > 1 {
+                step.remaining--
+                c.pending = append(c.pending, step)
+            }
+            c.pending = append(c.pending, BuildStep{index: node.child})
+        case repeat_optional:
+            finish := BuildStep{action: finish_optional, index: step.index, next: step.next}
+            if step.remaining > 1 {
+                step.remaining--
+                c.pending = append(c.pending, step)
+            }
+            c.pending = append(c.pending, finish, BuildStep{index: node.child})
+        case finish_optional:
+            next = try c.emit(split_instruction(next, step.next, node.lazy), node.offset)
+        case finish_loop:
+            c.program[step.branch] = split_instruction(next, step.next, node.lazy)
+            if node.min == 0 {
+                if c.nodes[node.child].nullable {
+                    // A separate entry lets a nullable body capture on its
+                    // first empty iteration before the loop exit is chosen.
+                    next = try c.emit(split_instruction(next, step.next, node.lazy), node.offset)
+                } else {
+                    next = step.branch
+                }
+            }
+        }
+    }
+    return next, nil
+}
+
+fn (c *Compiler) build_one(index i64, node Node, next i64) (i64, error) {
+    switch node.kind {
+    case node_empty:
+        return c.emit(Instruction{op: op_jump, next: next}, node.offset)
+    case node_literal:
+        return c.emit(Instruction{op: op_char, next: next, value: node.value}, node.offset)
+    case node_any:
+        return c.emit(Instruction{op: op_any, next: next, value: node.value}, node.offset)
+    case node_class:
+        return c.emit(Instruction{op: op_class, next: next, ranges: node.ranges, negated: node.negated}, node.offset)
+    case node_assert:
+        return c.emit(Instruction{op: op_assert, next: next, value: node.value}, node.offset)
+    case node_concat:
+        for _, child := range node.children {
+            c.pending = append(c.pending, BuildStep{index: child})
+        }
+        return next, nil
+    case node_alt:
+        last := len(node.children) - 1
+        step := BuildStep{action: build_alternative, index: index, remaining: last - 1, next: next}
+        c.pending = append(c.pending, step, BuildStep{index: node.children[last]})
+        return next, nil
+    case node_group:
+        slot := 2 * (node.value - 1) + 1
+        c.pending = append(c.pending, BuildStep{action: save_group_start, index: index}, BuildStep{index: node.child})
+        return c.emit(Instruction{op: op_save, next: next, value: slot}, node.offset)
+    case node_repeat:
+        return c.schedule_repeat(index, node, next)
+    }
+    panic("regexp: invalid syntax tree")
+    return 0, nil
+}
+
+fn split_instruction(first i64, second i64, lazy bool) Instruction {
+    if lazy {
+        return Instruction{op: op_split, next: second, alternate: first}
+    }
+    return Instruction{op: op_split, next: first, alternate: second}
+}
+
+fn (c *Compiler) schedule_repeat(index i64, node Node, next i64) (i64, error) {
+    if node.max == 0 {
+        return c.emit(Instruction{op: op_jump, next: next}, node.offset)
+    }
+    mandatory := node.min
+    if node.max < 0 && mandatory > 0 {
+        // The loop body also serves as the last mandatory copy.
+        mandatory--
+    }
+    if mandatory > 0 {
+        c.pending = append(c.pending, BuildStep{action: repeat_required, index: index, remaining: mandatory})
+    }
+    if node.max < 0 {
+        loop := try c.emit(Instruction{}, node.offset)
+        finish := BuildStep{action: finish_loop, index: index, next: next, branch: loop}
+        c.pending = append(c.pending, finish, BuildStep{index: node.child})
+        return loop, nil
+    }
+    if node.max > node.min {
+        c.pending = append(c.pending, BuildStep{
+            action: repeat_optional, index: index, remaining: node.max - node.min, next: next,
+        })
+    }
+    return next, nil
+}
