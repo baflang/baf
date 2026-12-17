@@ -1,0 +1,606 @@
+import (
+    "bytes"
+    "errors"
+    "io"
+    "os"
+    "strconv"
+    "strings"
+    "task"
+)
+
+extern fn baf_os_spawn(path str, argv *str, argc i64, envp *str, envc i64, dir str, stdin_fd i64, stdout_fd i64, stderr_fd i64, pid_out *i64) i64
+extern fn baf_os_waitpid(pid i64, exit_code_out *i32, signal_out *i32) i64
+extern fn baf_os_kill(pid i64, sig i64) i64
+
+const sig_kill i64 = 9
+
+type NotFoundError struct {}
+
+pub fn (e *NotFoundError) error() str {
+    return "exec: executable file not found in $PATH"
+}
+
+var not_found_singleton NotFoundError
+
+pub fn err_not_found() error {
+    return &not_found_singleton
+}
+
+fn new_exec_error(name str, err error) *Error {
+    e := new(Error)
+    e.name = name
+    e.err = err
+    return e
+}
+
+fn new_exit_error(state *ProcessState, stderr []u8) *ExitError {
+    e := new(ExitError)
+    e.state = state
+    e.stderr = stderr
+    return e
+}
+
+pub type Error struct {
+    pub name str
+    pub err  error
+}
+
+pub fn (e *Error) error() str {
+    if e == nil {
+        return "<nil>"
+    }
+    msg := "exec: \"" + e.name + "\""
+    if e.err != nil {
+        return msg + ": " + e.err.error()
+    }
+    return msg
+}
+
+pub type ProcessState struct {
+    proc_pid i64
+    did_exit bool
+    code     i64
+    sig      i64
+}
+
+pub fn (s *ProcessState) pid() i64 {
+    if s == nil {
+        return -1
+    }
+    return s.proc_pid
+}
+
+pub fn (s *ProcessState) exited() bool {
+    if s == nil {
+        return false
+    }
+    return s.did_exit
+}
+
+pub fn (s *ProcessState) success() bool {
+    if s == nil {
+        return false
+    }
+    return s.did_exit && s.code == 0
+}
+
+pub fn (s *ProcessState) exit_code() i64 {
+    if s == nil || !s.did_exit {
+        return -1
+    }
+    return s.code
+}
+
+pub fn (s *ProcessState) signal() i64 {
+    if s == nil {
+        return 0
+    }
+    return s.sig
+}
+
+pub fn (s *ProcessState) string() str {
+    if s == nil {
+        return "<nil>"
+    }
+    if s.did_exit {
+        return "exit status " + strconv.itoa(s.code)
+    }
+    if s.sig > 0 {
+        return "signal " + strconv.itoa(s.sig)
+    }
+    return "unknown exit status"
+}
+
+pub type ExitError struct {
+    pub state  *ProcessState
+    pub stderr []u8
+}
+
+pub fn (e *ExitError) error() str {
+    if e == nil || e.state == nil {
+        return "exit status -1"
+    }
+    return e.state.string()
+}
+
+pub type Process struct {
+    pub pid i64
+    done    bool
+}
+
+pub fn (p *Process) signal(sig i64) error {
+    if p == nil || p.pid <= 0 {
+        return errors.new("exec: process not started")
+    }
+    if p.done {
+        return errors.new("exec: process already finished")
+    }
+    rc := baf_os_kill(p.pid, sig)
+    if rc < 0 {
+        return errors.new("exec: kill failed: errno " + strconv.itoa(-rc))
+    }
+    return nil
+}
+
+pub fn (p *Process) kill() error {
+    return p.signal(sig_kill)
+}
+
+pub fn (p *Process) wait() (*ProcessState, error) {
+    if p == nil || p.pid <= 0 {
+        return nil, errors.new("exec: process not started")
+    }
+    if p.done {
+        return nil, errors.new("exec: process already waited")
+    }
+    var code i32
+    var sig i32
+    rc := baf_os_waitpid(p.pid, &code, &sig)
+    if rc < 0 {
+        return nil, errors.new("exec: waitpid failed: errno " + strconv.itoa(-rc))
+    }
+    p.done = true
+    st := new(ProcessState)
+    st.proc_pid = p.pid
+    if sig == 0 && code >= 0 {
+        st.did_exit = true
+        st.code = i64(code)
+    } else {
+        st.did_exit = false
+        st.code = -1
+        st.sig = i64(sig)
+    }
+    return st, nil
+}
+
+fn is_executable_file(path str) bool {
+    info, err := os.stat(path)
+    if err != nil || info.is_dir {
+        return false
+    }
+    // Regular file (0100000 = 0x8000) with at least one execute bit (0111 = 0x49).
+    if (info.mode & u32(0xf000)) != u32(0x8000) {
+        return false
+    }
+    return (info.mode & u32(0x49)) != u32(0)
+}
+
+fn join_dir_file(dir str, file str) str {
+    if dir == "" {
+        return "./" + file
+    }
+    if dir[len(dir)-1] == '/' {
+        return dir + file
+    }
+    return dir + "/" + file
+}
+
+pub fn look_path(file str) (str, error) {
+    if file == "" {
+        return "", new_exec_error(file, err_not_found())
+    }
+    if strings.contains(file, "/") {
+        if is_executable_file(file) {
+            return file, nil
+        }
+        _, serr := os.stat(file)
+        if serr != nil {
+            return "", new_exec_error(file, serr)
+        }
+        return "", new_exec_error(file, errors.new("permission denied"))
+    }
+    path_env := os.getenv("PATH")
+    if path_env == "" {
+        return "", new_exec_error(file, err_not_found())
+    }
+    dirs := strings.split(path_env, ":")
+    for _, dir := range dirs {
+        d := dir
+        if d == "" {
+            d = "."
+        }
+        candidate := join_dir_file(d, file)
+        if is_executable_file(candidate) {
+            return candidate, nil
+        }
+    }
+    return "", new_exec_error(file, err_not_found())
+}
+
+type InputPump struct {
+    dst *os.File
+    src io.Reader
+}
+
+type OutputPump struct {
+    dst io.Writer
+    src *os.File
+}
+
+pub type Cmd struct {
+    pub path          str
+    pub args          []str
+    pub env           []str
+    pub dir           str
+    pub stdin         io.Reader
+    pub stdout        io.Writer
+    pub stderr        io.Writer
+    pub process       *Process
+    pub process_state *ProcessState
+
+    look_path_err     error
+    started           bool
+    finished          bool
+    stdin_pipe_r      *os.File
+    stdin_pipe_w      *os.File
+    stdout_pipe_r     *os.File
+    stdout_pipe_w     *os.File
+    stderr_pipe_r     *os.File
+    stderr_pipe_w     *os.File
+    close_after_start []*os.File
+    close_after_wait  []*os.File
+    has_in_pump       bool
+    in_pump           InputPump
+    out_pumps         []OutputPump
+}
+
+pub fn command(name str, args []str) *Cmd {
+    argv := make([]str, 0, 1 + len(args))
+    argv = append(argv, name)
+    for _, a := range args {
+        argv = append(argv, a)
+    }
+    cmd := new(Cmd)
+    cmd.path = name
+    cmd.args = argv
+    if !strings.contains(name, "/") {
+        resolved, err := look_path(name)
+        if err != nil {
+            cmd.look_path_err = err
+        } else {
+            cmd.path = resolved
+        }
+    }
+    return cmd
+}
+
+fn close_files(files []*os.File) void {
+    for _, f := range files {
+        if f != nil && f.fd() >= 0 {
+            _ = f.close()
+        }
+    }
+}
+
+pub fn (c *Cmd) stdin_pipe() (io.WriteCloser, error) {
+    if c == nil {
+        return nil, errors.new("exec: nil Cmd")
+    }
+    if c.stdin != nil {
+        return nil, errors.new("exec: stdin already set")
+    }
+    if c.started {
+        return nil, errors.new("exec: stdin_pipe after process started")
+    }
+    if c.stdin_pipe_w != nil {
+        return nil, errors.new("exec: stdin_pipe already called")
+    }
+    pr, pw, err := os.pipe()
+    if err != nil {
+        return nil, err
+    }
+    c.stdin_pipe_r = pr
+    c.stdin_pipe_w = pw
+    c.close_after_start = append(c.close_after_start, pr)
+    c.close_after_wait = append(c.close_after_wait, pw)
+    return pw, nil
+}
+
+pub fn (c *Cmd) stdout_pipe() (io.ReadCloser, error) {
+    if c == nil {
+        return nil, errors.new("exec: nil Cmd")
+    }
+    if c.stdout != nil {
+        return nil, errors.new("exec: stdout already set")
+    }
+    if c.started {
+        return nil, errors.new("exec: stdout_pipe after process started")
+    }
+    if c.stdout_pipe_r != nil {
+        return nil, errors.new("exec: stdout_pipe already called")
+    }
+    pr, pw, err := os.pipe()
+    if err != nil {
+        return nil, err
+    }
+    c.stdout_pipe_r = pr
+    c.stdout_pipe_w = pw
+    c.close_after_start = append(c.close_after_start, pw)
+    c.close_after_wait = append(c.close_after_wait, pr)
+    return pr, nil
+}
+
+pub fn (c *Cmd) stderr_pipe() (io.ReadCloser, error) {
+    if c == nil {
+        return nil, errors.new("exec: nil Cmd")
+    }
+    if c.stderr != nil {
+        return nil, errors.new("exec: stderr already set")
+    }
+    if c.started {
+        return nil, errors.new("exec: stderr_pipe after process started")
+    }
+    if c.stderr_pipe_r != nil {
+        return nil, errors.new("exec: stderr_pipe already called")
+    }
+    pr, pw, err := os.pipe()
+    if err != nil {
+        return nil, err
+    }
+    c.stderr_pipe_r = pr
+    c.stderr_pipe_w = pw
+    c.close_after_start = append(c.close_after_start, pw)
+    c.close_after_wait = append(c.close_after_wait, pr)
+    return pr, nil
+}
+
+fn (c *Cmd) setup_stdin() (i64, error) {
+    if c.stdin_pipe_r != nil {
+        return c.stdin_pipe_r.fd(), nil
+    }
+    if c.stdin == nil {
+        return -1, nil
+    }
+    var std_in io.Reader = os.stdin()
+    if c.stdin == std_in {
+        return 0, nil
+    }
+    pr, pw, err := os.pipe()
+    if err != nil {
+        return -1, err
+    }
+    c.close_after_start = append(c.close_after_start, pr)
+    c.close_after_wait = append(c.close_after_wait, pw)
+    c.has_in_pump = true
+    c.in_pump = InputPump{dst: pw, src: c.stdin}
+    return pr.fd(), nil
+}
+
+fn (c *Cmd) setup_writer(w io.Writer, pipe_w *os.File) (i64, *os.File, error) {
+    if pipe_w != nil {
+        return pipe_w.fd(), nil, nil
+    }
+    if w == nil {
+        return -1, nil, nil
+    }
+    var std_out io.Writer = os.stdout()
+    if w == std_out {
+        return 1, nil, nil
+    }
+    var std_err io.Writer = os.stderr()
+    if w == std_err {
+        return 2, nil, nil
+    }
+    pr, pw, err := os.pipe()
+    if err != nil {
+        return -1, nil, err
+    }
+    c.close_after_start = append(c.close_after_start, pw)
+    c.close_after_wait = append(c.close_after_wait, pr)
+    c.out_pumps = append(c.out_pumps, OutputPump{dst: w, src: pr})
+    return pw.fd(), pw, nil
+}
+
+pub fn (c *Cmd) start() error {
+    if c == nil {
+        return errors.new("exec: nil Cmd")
+    }
+    if c.look_path_err != nil {
+        close_files(c.close_after_start)
+        close_files(c.close_after_wait)
+        return c.look_path_err
+    }
+    if c.started {
+        return errors.new("exec: already started")
+    }
+    if c.path == "" {
+        return new_exec_error("", errors.new("no command"))
+    }
+
+    stdin_fd, in_err := c.setup_stdin()
+    if in_err != nil {
+        close_files(c.close_after_start)
+        close_files(c.close_after_wait)
+        return in_err
+    }
+    stdout_fd, stdout_pw, out_err := c.setup_writer(c.stdout, c.stdout_pipe_w)
+    if out_err != nil {
+        close_files(c.close_after_start)
+        close_files(c.close_after_wait)
+        return out_err
+    }
+    var stderr_fd i64 = -1
+    if c.stderr_pipe_w != nil {
+        stderr_fd = c.stderr_pipe_w.fd()
+    } else if c.stderr != nil && c.stdout != nil && c.stderr == c.stdout && stdout_pw != nil {
+        stderr_fd = stdout_pw.fd()
+    } else {
+        sfd, _, err_err := c.setup_writer(c.stderr, nil)
+        if err_err != nil {
+            close_files(c.close_after_start)
+            close_files(c.close_after_wait)
+            return err_err
+        }
+        stderr_fd = sfd
+    }
+
+    argv := c.args
+    if len(argv) == 0 {
+        argv = []str{c.path}
+    }
+    var argv_ptr *str
+    if len(argv) > 0 {
+        argv_ptr = &argv[0]
+    }
+
+    env := c.env
+    if env == nil {
+        env = os.environ()
+    }
+    var env_ptr *str
+    if len(env) > 0 {
+        env_ptr = &env[0]
+    }
+
+    var pid i64
+    rc := baf_os_spawn(c.path, argv_ptr, len(argv), env_ptr, len(env), c.dir, stdin_fd, stdout_fd, stderr_fd, &pid)
+    close_files(c.close_after_start)
+    c.close_after_start = nil
+    if rc < 0 {
+        close_files(c.close_after_wait)
+        c.close_after_wait = nil
+        return new_exec_error(c.path, errors.new("errno " + strconv.itoa(-rc)))
+    }
+
+    c.started = true
+    proc := new(Process)
+    proc.pid = pid
+    c.process = proc
+    return nil
+}
+
+pub fn (c *Cmd) wait() error {
+    if c == nil {
+        return errors.new("exec: nil Cmd")
+    }
+    if !c.started {
+        return errors.new("exec: not started")
+    }
+    if c.finished {
+        return errors.new("exec: wait was already called")
+    }
+
+    var state *ProcessState
+    var wait_err error
+    var in_err error
+    pump_errs := make([]error, len(c.out_pumps))
+
+    if c.has_in_pump || len(c.out_pumps) > 0 {
+        _ = task.supervise((s task.Scope) error => {
+            if c.has_in_pump {
+                pump := c.in_pump
+                s.spawn(() error => {
+                    _, copy_err := io.copy(pump.dst, pump.src)
+                    close_err := pump.dst.close()
+                    if copy_err != nil {
+                        in_err = copy_err
+                    } else if close_err != nil {
+                        in_err = close_err
+                    }
+                    return nil
+                })
+            }
+            for i := 0; i < len(c.out_pumps); i++ {
+                idx := i
+                pump := c.out_pumps[idx]
+                s.spawn(() error => {
+                    _, copy_err := io.copy(pump.dst, pump.src)
+                    close_err := pump.src.close()
+                    if copy_err != nil {
+                        pump_errs[idx] = copy_err
+                    } else if close_err != nil {
+                        pump_errs[idx] = close_err
+                    }
+                    return nil
+                })
+            }
+            state, wait_err = c.process.wait()
+            return nil
+        })
+    } else {
+        state, wait_err = c.process.wait()
+    }
+
+    close_files(c.close_after_wait)
+    c.close_after_wait = nil
+    c.finished = true
+
+    if wait_err != nil {
+        return wait_err
+    }
+    c.process_state = state
+    if !state.success() {
+        return new_exit_error(state, nil)
+    }
+    for _, perr := range pump_errs {
+        if perr != nil {
+            return perr
+        }
+    }
+    return in_err
+}
+
+pub fn (c *Cmd) run() error {
+    try c.start()
+    return c.wait()
+}
+
+pub fn (c *Cmd) output() ([]u8, error) {
+    if c == nil {
+        return nil, errors.new("exec: nil Cmd")
+    }
+    if c.stdout != nil {
+        return nil, errors.new("exec: stdout already set")
+    }
+    var stdout_buf bytes.Buffer
+    c.stdout = &stdout_buf
+
+    capture_err := c.stderr == nil
+    var stderr_buf bytes.Buffer
+    if capture_err {
+        c.stderr = &stderr_buf
+    }
+
+    err := c.run()
+    if err != nil && capture_err && c.process_state != nil && !c.process_state.success() {
+        return stdout_buf.bytes(), new_exit_error(c.process_state, stderr_buf.bytes())
+    }
+    return stdout_buf.bytes(), err
+}
+
+pub fn (c *Cmd) combined_output() ([]u8, error) {
+    if c == nil {
+        return nil, errors.new("exec: nil Cmd")
+    }
+    if c.stdout != nil {
+        return nil, errors.new("exec: stdout already set")
+    }
+    if c.stderr != nil {
+        return nil, errors.new("exec: stderr already set")
+    }
+    var buf bytes.Buffer
+    c.stdout = &buf
+    c.stderr = &buf
+    err := c.run()
+    return buf.bytes(), err
+}

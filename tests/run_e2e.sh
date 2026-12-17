@@ -120,7 +120,7 @@ for mode in "debug" "optimized"; do
     fi
     echo "PASS ($mode) baf test calc_pkg"
 
-    for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand json net net/url net/http sync task time os; do
+    for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand json net net/url net/http sync task time os os/exec; do
         if ! std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg" ${flag:+"$flag"})" ||
            [[ "$std_test_out" != *"PASS ("*"tests passed)"* || "$std_test_out" == *"PASS (0/0 tests passed)"* ]]; then
             echo "FAIL ($mode) baf test std/$std_pkg:"

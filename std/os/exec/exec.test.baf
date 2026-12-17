@@ -1,0 +1,113 @@
+import (
+    "bytes"
+    "io"
+    "os"
+    "strings"
+    "testing"
+)
+
+fn test_look_path(t *testing.T) void {
+    p, err := look_path("sh")
+    t.assert(err == nil && len(p) > 0 && p[0] == '/', "look_path should find sh")
+
+    p2, err2 := look_path(p)
+    t.assert(err2 == nil && p2 == p, "look_path with slash should validate executable")
+
+    _, miss := look_path("baf-definitely-missing-binary-12345")
+    t.assert(miss != nil, "look_path missing binary should fail")
+
+    _, bad := look_path("/definitely/missing/binary/12345")
+    t.assert(bad != nil, "look_path missing explicit path should fail")
+}
+
+fn test_output_and_combined_output(t *testing.T) void {
+    cmd := command("sh", []str{"-c", "printf 'hello %s' baf"})
+    out, err := cmd.output()
+    t.assert(err == nil && str(out) == "hello baf", "output should capture stdout")
+    t.assert(cmd.process_state != nil && cmd.process_state.success() && cmd.process_state.exit_code() == 0,
+             "process_state should reflect exit 0")
+
+    cmd2 := command("sh", []str{"-c", "printf 'out:'; printf 'err' >&2"})
+    comb, err2 := cmd2.combined_output()
+    t.assert(err2 == nil && str(comb) == "out:err", "combined_output should capture stdout and stderr")
+}
+
+fn test_exit_error(t *testing.T) void {
+    cmd := command("sh", []str{"-c", "printf 'bad' >&2; exit 7"})
+    out, err := cmd.output()
+    t.assert(len(out) == 0 && err != nil, "non-zero exit should return error")
+    t.assert(cmd.process_state != nil && cmd.process_state.exited() && !cmd.process_state.success(),
+             "process_state exited without success")
+    t.assert(cmd.process_state.exit_code() == 7, "exit_code should be 7")
+    t.assert(err.error() == "exit status 7", "ExitError string mismatch")
+}
+
+fn test_stdin_stdout_stderr_dir_and_env(t *testing.T) void {
+    var out bytes.Buffer
+    var err_buf bytes.Buffer
+    cmd := command("sh", []str{"-c", "cat; printf 'warn' >&2"})
+    cmd.stdin = strings.new_reader("from-stdin")
+    cmd.stdout = &out
+    cmd.stderr = &err_buf
+    rerr := cmd.run()
+    t.assert(rerr == nil, "run with stdin/stdout/stderr should succeed")
+    t.assert(out.string() == "from-stdin", "stdout should receive stdin echoed by cat")
+    t.assert(err_buf.string() == "warn", "stderr should receive child stderr")
+
+    tmp, derr := os.mkdir_temp("", "baf-exec-dir-*")
+    t.assert(derr == nil, "mkdir_temp should succeed")
+    defer os.remove_all(tmp)
+
+    dir_cmd := command("sh", []str{"-c", "pwd"})
+    dir_cmd.dir = tmp
+    pwd_out, perr := dir_cmd.output()
+    t.assert(perr == nil && strings.trim_space(str(pwd_out)) == tmp, "dir should set child working directory")
+
+    env_cmd := command("sh", []str{"-c", "printf '%s' \"$BAF_EXEC_CUSTOM\""})
+    env_cmd.env = []str{"BAF_EXEC_CUSTOM=custom_val"}
+    env_out, eerr := env_cmd.output()
+    t.assert(eerr == nil && str(env_out) == "custom_val", "custom env should be passed to child")
+
+    t.assert(os.setenv("BAF_EXEC_INHERIT", "inherited_val") == nil, "setenv should succeed")
+    defer os.unsetenv("BAF_EXEC_INHERIT")
+    inh_cmd := command("sh", []str{"-c", "printf '%s' \"$BAF_EXEC_INHERIT\""})
+    inh_out, ierr := inh_cmd.output()
+    t.assert(ierr == nil && str(inh_out) == "inherited_val", "inherited env should include os.setenv")
+}
+
+fn test_pipes_and_kill(t *testing.T) void {
+    cmd := command("cat", nil)
+    w, werr := cmd.stdin_pipe()
+    t.assert(werr == nil, "stdin_pipe should succeed")
+    r, rerr := cmd.stdout_pipe()
+    t.assert(rerr == nil, "stdout_pipe should succeed")
+
+    serr := cmd.start()
+    t.assert(serr == nil && cmd.process != nil && cmd.process.pid > 0, "start should succeed")
+
+    _, write_err := io.write_string(w, "pipe-data")
+    t.assert(write_err == nil, "write to stdin_pipe should succeed")
+    t.assert(w.close() == nil, "closing stdin_pipe should succeed")
+
+    got, read_err := io.read_all(r)
+    t.assert(read_err == nil && str(got) == "pipe-data", "read_all from stdout_pipe should match")
+    t.assert(cmd.wait() == nil, "wait after reading stdout_pipe should succeed")
+
+    // Test stderr_pipe.
+    err_cmd := command("sh", []str{"-c", "printf 'err-pipe' >&2"})
+    er, er_err := err_cmd.stderr_pipe()
+    t.assert(er_err == nil, "stderr_pipe should succeed")
+    t.assert(err_cmd.start() == nil, "start stderr_pipe cmd should succeed")
+    egot, eread_err := io.read_all(er)
+    t.assert(eread_err == nil && str(egot) == "err-pipe", "read_all from stderr_pipe should match")
+    t.assert(err_cmd.wait() == nil, "wait after reading stderr_pipe should succeed")
+
+    // Test killing a running child process.
+    sleep_cmd := command("sleep", []str{"10"})
+    t.assert(sleep_cmd.start() == nil, "start sleep should succeed")
+    t.assert(sleep_cmd.process.kill() == nil, "kill should succeed")
+    kerr := sleep_cmd.wait()
+    t.assert(kerr != nil, "killed process wait should return error")
+    t.assert(sleep_cmd.process_state != nil && !sleep_cmd.process_state.exited() && sleep_cmd.process_state.signal() == 9,
+             "killed process should report signal 9")
+}

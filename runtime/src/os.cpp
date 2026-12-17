@@ -5,8 +5,10 @@
 #include <cerrno>
 #include <cstdint>
 #include <fcntl.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 
 static_assert(sizeof(BafFileStat) == 24, "BafFileStat size must match Baf FileStat");
 
@@ -270,6 +272,27 @@ int64_t copy_cstr_slice(const char* src, uint8_t* dst, int64_t cap) {
         }
     }
     return len;
+}
+
+[[noreturn]] void child_fail(int err_fd, int64_t neg_err) {
+    int32_t code = (neg_err < 0) ? static_cast<int32_t>(-neg_err) : EIO;
+    const auto* p = reinterpret_cast<const uint8_t*>(&code);
+    uint64_t off = 0;
+    while (off < sizeof(code)) {
+        const int64_t n = syscall(SYS_write,
+                                  static_cast<uint64_t>(err_fd),
+                                  reinterpret_cast<uint64_t>(p + off),
+                                  sizeof(code) - off);
+        if (n == -EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        off += static_cast<uint64_t>(n);
+    }
+    syscall(SYS_exit, 127);
+    __builtin_unreachable();
 }
 
 } // namespace
@@ -623,6 +646,245 @@ int64_t baf_os_dirent_copy(const uint8_t* buf, int64_t offset, int64_t* next_off
         }
     }
     return name_len;
+}
+
+int64_t baf_os_pipe(int64_t* read_fd_out, int64_t* write_fd_out) {
+    if (read_fd_out == nullptr || write_fd_out == nullptr) {
+        return -EINVAL;
+    }
+    int fds[2] = {-1, -1};
+    const int64_t rc = syscall(SYS_pipe2, reinterpret_cast<uint64_t>(fds), O_CLOEXEC);
+    if (rc < 0) {
+        return rc;
+    }
+    *read_fd_out = fds[0];
+    *write_fd_out = fds[1];
+    return 0;
+}
+
+int64_t baf_os_spawn(BafString path, const BafString* argv, int64_t argc,
+                     const BafString* envp, int64_t envc, BafString dir,
+                     int64_t stdin_fd, int64_t stdout_fd, int64_t stderr_fd,
+                     int64_t* pid_out) {
+    if (pid_out == nullptr || argc < 0 || envc < 0 ||
+        (argc > 0 && argv == nullptr) || (envc > 0 && envp == nullptr)) {
+        return -EINVAL;
+    }
+    char path_buf[kMaxPathBytes];
+    const int64_t path_err = copy_cpath(path, path_buf, sizeof(path_buf));
+    if (path_err < 0) {
+        return path_err;
+    }
+
+    char dir_buf[kMaxPathBytes];
+    if (dir.len < 0) {
+        return -EINVAL;
+    }
+    if (dir.len > 0) {
+        const int64_t dir_err = copy_cpath(dir, dir_buf, sizeof(dir_buf));
+        if (dir_err < 0) {
+            return dir_err;
+        }
+    }
+
+    uint64_t str_bytes = 0;
+    auto measure_strings = [&](const BafString* items, int64_t count) -> int64_t {
+        for (int64_t i = 0; i < count; ++i) {
+            const BafString& s = items[i];
+            if (s.len < 0 || (s.len > 0 && s.data == nullptr)) {
+                return -EINVAL;
+            }
+            for (int64_t j = 0; j < s.len; ++j) {
+                if (s.data[j] == '\0') {
+                    return -EINVAL;
+                }
+            }
+            str_bytes += static_cast<uint64_t>(s.len) + 1ULL;
+        }
+        return 0;
+    };
+    if (const int64_t err = measure_strings(argv, argc); err < 0) {
+        return err;
+    }
+    if (const int64_t err = measure_strings(envp, envc); err < 0) {
+        return err;
+    }
+
+    const uint64_t ptr_slots = static_cast<uint64_t>(argc) + 1ULL + static_cast<uint64_t>(envc) + 1ULL;
+    const uint64_t total_alloc = ptr_slots * sizeof(char*) + str_bytes;
+    void* raw_buf = baf_os_alloc(total_alloc);
+    if (raw_buf == nullptr) {
+        return -ENOMEM;
+    }
+
+    auto** c_argv = static_cast<char**>(raw_buf);
+    auto** c_envp = c_argv + argc + 1;
+    char* cursor = reinterpret_cast<char*>(c_envp + envc + 1);
+    auto pack_strings = [&](char** out_ptrs, const BafString* items, int64_t count) {
+        for (int64_t i = 0; i < count; ++i) {
+            out_ptrs[i] = cursor;
+            if (items[i].len > 0) {
+                baf_rt_memcpy(cursor, items[i].data, static_cast<uint64_t>(items[i].len));
+                cursor += items[i].len;
+            }
+            *cursor++ = '\0';
+        }
+        out_ptrs[count] = nullptr;
+    };
+    pack_strings(c_argv, argv, argc);
+    pack_strings(c_envp, envp, envc);
+
+    int err_pipe[2] = {-1, -1};
+    if (const int64_t rc = syscall(SYS_pipe2, reinterpret_cast<uint64_t>(err_pipe), O_CLOEXEC); rc < 0) {
+        baf_os_free(raw_buf);
+        return rc;
+    }
+    if (err_pipe[1] < 3) {
+        const int64_t moved = syscall(SYS_fcntl, static_cast<uint64_t>(err_pipe[1]), F_DUPFD_CLOEXEC, 3);
+        syscall(SYS_close, static_cast<uint64_t>(err_pipe[1]));
+        if (moved < 0) {
+            syscall(SYS_close, static_cast<uint64_t>(err_pipe[0]));
+            baf_os_free(raw_buf);
+            return moved;
+        }
+        err_pipe[1] = static_cast<int>(moved);
+    }
+
+    const int64_t pid = syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+    if (pid == 0) {
+        // Child shares no heap/scheduler locks; use only raw syscalls until execve.
+        syscall(SYS_close, static_cast<uint64_t>(err_pipe[0]));
+
+        if (dir.len > 0) {
+            const int64_t rc = syscall(SYS_chdir, reinterpret_cast<uint64_t>(dir_buf));
+            if (rc < 0) {
+                child_fail(err_pipe[1], rc);
+            }
+        }
+
+        int64_t fds[3] = {stdin_fd, stdout_fd, stderr_fd};
+        for (int i = 0; i < 3; ++i) {
+            if (fds[i] < 0) {
+                const int64_t flags = (i == 0 ? O_RDONLY : O_WRONLY) | O_CLOEXEC;
+                const int64_t devnull = syscall(SYS_openat,
+                                                static_cast<uint64_t>(AT_FDCWD),
+                                                reinterpret_cast<uint64_t>("/dev/null"),
+                                                static_cast<uint64_t>(flags),
+                                                0);
+                if (devnull < 0) {
+                    child_fail(err_pipe[1], devnull);
+                }
+                fds[i] = devnull;
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (fds[i] < 3 && fds[i] != i) {
+                const int64_t moved = syscall(SYS_fcntl, static_cast<uint64_t>(fds[i]), F_DUPFD_CLOEXEC, 3);
+                if (moved < 0) {
+                    child_fail(err_pipe[1], moved);
+                }
+                fds[i] = moved;
+            }
+        }
+        for (int i = 0; i < 3; ++i) {
+            if (fds[i] == i) {
+                const int64_t rc = syscall(SYS_fcntl, static_cast<uint64_t>(i), F_SETFD, 0);
+                if (rc < 0) {
+                    child_fail(err_pipe[1], rc);
+                }
+            } else {
+                const int64_t rc = syscall(SYS_dup3, static_cast<uint64_t>(fds[i]), static_cast<uint64_t>(i), 0);
+                if (rc < 0) {
+                    child_fail(err_pipe[1], rc);
+                }
+            }
+        }
+
+        const int64_t rc = syscall(SYS_execve,
+                                   reinterpret_cast<uint64_t>(path_buf),
+                                   reinterpret_cast<uint64_t>(c_argv),
+                                   reinterpret_cast<uint64_t>(c_envp));
+        child_fail(err_pipe[1], rc < 0 ? rc : -ENOEXEC);
+    }
+
+    syscall(SYS_close, static_cast<uint64_t>(err_pipe[1]));
+    baf_os_free(raw_buf);
+    if (pid < 0) {
+        syscall(SYS_close, static_cast<uint64_t>(err_pipe[0]));
+        return pid;
+    }
+
+    int32_t child_errno = 0;
+    uint64_t got = 0;
+    auto* dst = reinterpret_cast<uint8_t*>(&child_errno);
+    while (got < sizeof(child_errno)) {
+        const int64_t n = syscall(SYS_read,
+                                  static_cast<uint64_t>(err_pipe[0]),
+                                  reinterpret_cast<uint64_t>(dst + got),
+                                  sizeof(child_errno) - got);
+        if (n == -EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            break;
+        }
+        got += static_cast<uint64_t>(n);
+    }
+    syscall(SYS_close, static_cast<uint64_t>(err_pipe[0]));
+
+    if (got > 0) {
+        int st = 0;
+        while (syscall(SYS_wait4, static_cast<uint64_t>(pid), reinterpret_cast<uint64_t>(&st), 0, 0) == -EINTR) {}
+        return (got == sizeof(child_errno) && child_errno > 0)
+                   ? -static_cast<int64_t>(child_errno)
+                   : -EIO;
+    }
+
+    *pid_out = pid;
+    return 0;
+}
+
+int64_t baf_os_waitpid(int64_t pid, int32_t* exit_code_out, int32_t* signal_out) {
+    if (pid <= 0 || exit_code_out == nullptr || signal_out == nullptr) {
+        return -EINVAL;
+    }
+    const bool threaded = baf_rt_threaded;
+    if (threaded) {
+        baf_thread_detail::task_block_begin();
+    }
+    int status = 0;
+    int64_t rc;
+    do {
+        rc = syscall(SYS_wait4,
+                     static_cast<uint64_t>(pid),
+                     reinterpret_cast<uint64_t>(&status),
+                     0,
+                     0);
+    } while (rc == -EINTR);
+    if (threaded) {
+        baf_thread_detail::task_block_end();
+    }
+    if (rc < 0) {
+        return rc;
+    }
+    if (WIFEXITED(status)) {
+        *exit_code_out = WEXITSTATUS(status);
+        *signal_out = 0;
+    } else if (WIFSIGNALED(status)) {
+        *exit_code_out = -1;
+        *signal_out = WTERMSIG(status);
+    } else {
+        *exit_code_out = -1;
+        *signal_out = 0;
+    }
+    return 0;
+}
+
+int64_t baf_os_kill(int64_t pid, int64_t sig) {
+    if (pid <= 0) {
+        return -EINVAL;
+    }
+    return syscall(SYS_kill, static_cast<uint64_t>(pid), static_cast<uint64_t>(sig));
 }
 
 } // extern "C"

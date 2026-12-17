@@ -308,6 +308,13 @@ int64_t baf_os_rename(BafString oldpath, BafString newpath);
 int64_t baf_os_getdents64(int64_t fd, uint8_t* buf, int64_t cap);
 int64_t baf_os_dirent_copy(const uint8_t* buf, int64_t offset, int64_t* next_off_out,
                            uint8_t* kind_out, uint8_t* name_dst, int64_t name_cap);
+int64_t baf_os_pipe(int64_t* read_fd_out, int64_t* write_fd_out);
+int64_t baf_os_spawn(BafString path, const BafString* argv, int64_t argc,
+                     const BafString* envp, int64_t envc, BafString dir,
+                     int64_t stdin_fd, int64_t stdout_fd, int64_t stderr_fd,
+                     int64_t* pid_out);
+int64_t baf_os_waitpid(int64_t pid, int32_t* exit_code_out, int32_t* signal_out);
+int64_t baf_os_kill(int64_t pid, int64_t sig);
 
 #ifdef __cplusplus
 }
