@@ -59,6 +59,7 @@ RUNTIME_BENCHMARKS = {
     "gc_alloc": RuntimeBenchmark({"": ()}, scale_cpus=True),
     "hashmap_churn": RuntimeBenchmark({"reuse": ("reuse", "8192"), "rotate": ("rotate", "8192")}),
     "json": RuntimeBenchmark({"": ("20000",)}, sample_unit="round trip"),
+    "regexp": RuntimeBenchmark({"": ("2048",)}, sample_unit="log batch"),
     "sort": RuntimeBenchmark({
         "random 1K": ("random", "1024", "512"),
         "random 32K": ("random", "32768", "128"),
@@ -71,6 +72,7 @@ RUNTIME_BENCHMARKS = {
 }
 RUST_FEATURES = {
     "http_server": "http-server",
+    "regexp": "regexp",
     "task_runtime": "task-runtime",
 }
 GC_PAUSE = "gc_pause"
@@ -859,7 +861,7 @@ def measure_http_sustained(
 def discover_benchmarks(bench_root: str) -> list[str]:
     preferred = [
         "matmul", "hashmap", "hashmap_churn", "binary_trees", "task_runtime",
-        "gc_alloc", GC_PAUSE, "json", "sort", HTTP_BENCHMARK,
+        "gc_alloc", GC_PAUSE, "json", "regexp", "sort", HTTP_BENCHMARK,
     ]
     found = []
     for entry in sorted(os.listdir(bench_root)):
@@ -1017,7 +1019,10 @@ def main() -> int:
         warmup_go = os.path.join(tmpdir, "warmup.go")
         warmup_bin = os.path.join(tmpdir, "warmup_bin")
         with open(warmup_go, "w", encoding="utf-8") as f:
-            f.write('package main\nimport (json "encoding/json/v2"; "fmt"; "strconv")\nfunc main() { out, _ := json.Marshal(1); fmt.Println(strconv.Itoa(1), len(out)) }\n')
+            f.write('package main\nimport (json "encoding/json/v2"; "fmt"; "strconv")\n')
+            if "regexp" in builds:
+                f.write('import _ "regexp"\n')
+            f.write('func main() { out, _ := json.Marshal(1); fmt.Println(strconv.Itoa(1), len(out)) }\n')
         warmup_env = os.environ.copy()
         warmup_env["GOCACHE"] = gocache_base
         subprocess.run(

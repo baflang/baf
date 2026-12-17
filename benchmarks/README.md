@@ -61,6 +61,20 @@ The runner pins all three languages to one logical CPU on Linux and reports runt
 - **`hashmap_churn`** keeps an integer map at 40,000 entries after a prefill outside the timed window. Each of 8,192 batches deletes, inserts, and looks up 128 keys. The `reuse` case reinserts each deleted key, and `rotate` inserts a fresh key on every replacement.
 - **`json`** performs 20,000 round trips on one payload containing nested records with 1, 8, and 64 fields. Each round trip encodes the payload, then decodes those bytes for the next iteration. The payload includes escaped strings, booleans, `f32` and `f64`, every signed and unsigned integer width from 8 to 64 bits, nested objects, and arrays of objects, integers, and strings. Each implementation checks the final payload against the original JSON fixture outside the timed window. Baf uses `encoding/json`, Go uses `encoding/json/v2`, and Rust uses `serde_json`.
 
+## Regular expressions
+
+```sh
+benchmarks/run.sh --only regexp
+```
+
+Each sample processes a batch of eight log lines, including UTF-8 paths,
+missing fields, and lines that fail to match. The batch identifies health
+checks, extracts request fields, finds all diagnostic codes, splits metadata
+fields, and redacts token and session values with a capture-based replacement.
+Patterns are compiled once before sampling. The runner compares Baf's
+`regexp`, Go's `regexp`, and Rust's `regex` in one case and verifies the
+checksum, line count, and sample count across all three.
+
 ## Sorting
 
 ```sh
