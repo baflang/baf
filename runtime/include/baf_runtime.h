@@ -150,6 +150,21 @@ void baf_gc_allocation_totals(uint64_t* allocs_out, uint64_t* bytes_out);
 int64_t baf_gc_collections(void);
 /* Last pause duration and, if requested, the completed collection count from the same snapshot. */
 int64_t baf_gc_last_pause_ns(int64_t* collections_out);
+typedef struct BafGcCycleStats {
+    uint64_t collection;
+    uint64_t pause_ns;
+    uint64_t stop_ns;
+    uint64_t prepare_ns;
+    uint64_t roots_ns;
+    uint64_t mark_ns;
+    uint64_t sweep_ns;
+    uint64_t large_sweep_ns;
+    uint64_t mark_workers;
+    uint64_t retired_bytes;
+    uint64_t lazy_sweep_spans;
+    uint64_t lazy_sweep_large_objects;
+} BafGcCycleStats;
+void baf_gc_last_cycle(BafGcCycleStats* out);
 void baf_gc_set_threshold(int64_t bytes);
 
 /* Slices & bounds checks */

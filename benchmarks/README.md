@@ -1,6 +1,6 @@
 # Benchmarks
 
-Build Baf, then run `benchmarks/run.sh` from the repository root. The runner also needs Go, Cargo, Rust, and Python 3. Set `BAF_BIN` to use a specific Baf compiler. Use `--only` to select individual workloads and `--help` for the full set of options.
+Build Baf, then run `benchmarks/run.sh` from the repository root. The full suite also needs Go, Cargo, Rust, and Python 3. Set `BAF_BIN` to use a specific Baf compiler. Use `--only` to select individual workloads and `--help` for the full set of options.
 
 Each Baf workload is a standalone `main.baf` program. Run package tests in `*.test.baf` files with `baf test`.
 
@@ -26,18 +26,29 @@ The runner measures each case on one logical CPU and again on up to four, using 
 
 ## GC pauses on large live heaps
 
-`gc_alloc` measures allocation throughput and batch latency with about 2 MiB of live node payload. Run `gc_pause` separately to measure how Baf's collection pauses scale with the retained heap. It takes the heap shape, a target size in MiB, and an optional collection count (default 5).
+`gc_alloc` measures allocation throughput and batch latency with about 2 MiB of live node payload. The **GC Pauses per Cycle** table compares Baf and Go on 16 and 256 MiB graph and byte-buffer heaps. Each run measures five automatic collections with the same affinity on up to four available CPUs on Linux. Go's `GOMAXPROCS` matches that CPU count. The table reports the median of the run medians, the largest pause and timer delay across all runs, and the median peak RSS.
+
+Each pause sample is the total time tasks were stopped for one completed GC cycle. Go's pause history sums the stop-the-world phases in each cycle. The runtimes use their own collection thresholds, so they can allocate different amounts of garbage before completing the five cycles. The timer measures the application-visible scheduling delay. [Go pause accounting](https://pkg.go.dev/runtime#MemStats)
+
+```sh
+benchmarks/run.sh --only gc_pause
+benchmarks/run.sh --only gc_pause --gc-pause-mib 2048
+```
+
+Repeat `--gc-pause-mib` to compare several target heap sizes. Go is required for this report. Run either program directly for additional heap shapes, forced collections, or mutations. The arguments are the heap shape, a target size in MiB, an optional collection count (default 5), and an optional mode (default `auto`). Use the same CPU affinity and mode for comparisons. The Baf program also reports timing for individual GC phases.
 
 ```sh
 BAF_STD_DIR=$PWD/std build/compiler/baf build --optimized benchmarks/gc_pause/main.baf -o build/gc_pause
 build/gc_pause graph 16 3
 build/gc_pause graph 2048 5
 build/gc_pause bytes 2048 5
+build/gc_pause graph 2048 5 mutate
+build/gc_pause pointers 2048 5 forced
 ```
 
-The `graph` shape keeps separately allocated binary-tree nodes alive. The `bytes` shape keeps 1 MiB byte buffers alive and writes one byte per page so the backing pages are resident. Both shapes retain their live heap throughout the run and verify it afterward. A warm-up collection runs before timing. During measurement one task churns short-lived buffers and lets the runtime trigger collections at its normal heap threshold, while a separate task measures how late it wakes from a 1 ms sleep.
+The `graph` shape keeps separately allocated binary-tree nodes alive. The `bytes` shape keeps 1 MiB byte buffers alive and writes one byte per page so the backing pages are resident. The `pointers` shape keeps one wide pointer array alive. Each shape verifies its live heap afterward. After a warm-up collection, `auto` churns short-lived buffers at the runtime's normal threshold. `mutate` also replaces subtrees in the retained graph. `forced` explicitly collects the retained heap without generating garbage. A separate task measures wakeup lateness from a 1 ms sleep in all three modes.
 
-The output includes the actual live bytes and object count after warm-up, each GC pause in nanoseconds, and the median and maximum pause. Pause timing includes waiting for workers to stop, marking, sweeping, and resuming the workers. The maximum timer lateness measures scheduling delay seen by a task and also includes noise from the OS. Use the same CPU affinity for comparisons. Budget for roughly twice the live heap size plus runtime overhead in RAM, since Baf currently grows the heap toward twice the post-collection size before collecting again.
+The output includes live bytes and object count after warm-up, individual phase timings, actual marking workers, and pause median and maximum. A large automatic collection can sweep spans and large objects lazily after tasks resume. `lazy_sweep_spans` and `lazy_sweep_large_objects` report that backlog, and `retired_bytes` counts detached mappings awaiting release when the pause ends. The timer probe measures task scheduling delay, including OS noise. The elapsed time includes allocation and reclamation work during the measurement. `churn_bytes` counts buffer allocations. Budget for roughly twice the live heap size plus runtime overhead in RAM.
 
 ## Map churn and JSON
 

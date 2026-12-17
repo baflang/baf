@@ -266,8 +266,8 @@ inline void notify_world() {
 void park_gc_loop(Worker* w) {
     while (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
         const int32_t gen = __atomic_load_n(&world_changed, __ATOMIC_SEQ_CST);
-        const int32_t epoch = __atomic_load_n(&gc_job_epoch, __ATOMIC_ACQUIRE);
         const int32_t active = __atomic_load_n(&gc_job_active, __ATOMIC_ACQUIRE);
+        const int32_t epoch = __atomic_load_n(&gc_job_epoch, __ATOMIC_ACQUIRE);
         if (active != 0 && epoch != w->last_gc_epoch) {
             __atomic_add_fetch(&gc_active_helpers, 1, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&gc_job_active, __ATOMIC_SEQ_CST) != 0 &&
@@ -1519,6 +1519,9 @@ Task* poll_net_and_timers_raw(Worker* w, bool blocking) {
 
 Task* worker_go_idle(Worker* w) {
     for (;;) {
+        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_ACQUIRE) != 0) {
+            park_worker_for_gc(w);
+        }
         if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE)) {
             return nullptr;
         }
@@ -1541,6 +1544,7 @@ Task* worker_go_idle(Worker* w) {
             __atomic_store_n(&poller_worker, w, __ATOMIC_SEQ_CST);
             // Dekker re-check after publishing poller_active/poller_worker.
             if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0 ||
                 (w->is_main_worker && __atomic_load_n(&main_ready, __ATOMIC_ACQUIRE) != nullptr) ||
                 __atomic_load_n(&global_q_len, __ATOMIC_ACQUIRE) > 0 ||
                 any_stealable_work(w)) {
@@ -1563,6 +1567,7 @@ Task* worker_go_idle(Worker* w) {
         {
             Lock lock(idle_mutex);
             if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0 ||
                 (w->is_main_worker && __atomic_load_n(&main_ready, __ATOMIC_ACQUIRE) != nullptr) ||
                 __atomic_load_n(&global_q_len, __ATOMIC_ACQUIRE) > 0) {
                 return nullptr;
@@ -1694,6 +1699,10 @@ Task* find_runnable_task(Worker* w) {
                     }
                 }
             }
+        }
+
+        if (baf_gc_detail::release_retired_mappings() || baf_gc_detail::assist_sweep()) {
+            continue;
         }
 
         const bool poll_sources = has_poll_sources();
@@ -2005,10 +2014,27 @@ void resume_world_impl() {
 
 uint32_t gc_worker_count_impl() {
     const uint32_t n = __atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE);
-    return (n > 0) ? n : 1U;
+    return (n > 0 && target_workers > 1) ? n : 1U;
 }
 
-void run_gc_parallel_impl(void (*fn)(uint32_t worker_id, void* ctx), void* ctx) {
+void prepare_gc_workers_impl(uint32_t desired) {
+    if (desired > target_workers) {
+        desired = target_workers;
+    }
+    if (desired <= __atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    Lock lock(workers_mutex);
+    while (worker_vec_len < desired) {
+        const uint32_t before = worker_vec_len;
+        spawn_os_worker_locked(false);
+        if (worker_vec_len == before) {
+            return;
+        }
+    }
+}
+
+void run_gc_parallel_impl(void (*fn)(uint32_t worker_id, void* ctx), void* ctx, bool wake_idle) {
     if (__atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE) <= 1) {
         fn(0, ctx);
         return;
@@ -2017,9 +2043,12 @@ void run_gc_parallel_impl(void (*fn)(uint32_t worker_id, void* ctx), void* ctx) 
     const uint32_t self_id = (self != nullptr) ? static_cast<uint32_t>(self->id) : 0U;
     gc_job_fn = fn;
     gc_job_ctx = ctx;
-    __atomic_store_n(&gc_job_active, 1, __ATOMIC_SEQ_CST);
     __atomic_add_fetch(&gc_job_epoch, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gc_job_active, 1, __ATOMIC_SEQ_CST);
     notify_world();
+    if (wake_idle) {
+        wake_all_workers();
+    }
 
     fn(self_id, ctx);
 
@@ -2044,6 +2073,15 @@ void run_gc_parallel_impl(void (*fn)(uint32_t worker_id, void* ctx), void* ctx) 
 
 void park_for_gc_impl() {
     park_worker_for_gc(current_worker());
+}
+
+void set_gc_reclaiming_impl(bool reclaiming) {
+    Worker* self = current_worker();
+    if (reclaiming) {
+        enter_worker_blocked(self);
+    } else {
+        leave_worker_blocked(self);
+    }
 }
 
 void task_futex_wait_impl(int32_t* word, int32_t expected) {
@@ -2567,12 +2605,14 @@ void baf_task_init(void* const* const* roots, uint64_t count) {
         stop_world_impl,
         resume_world_impl,
         gc_worker_count_impl,
+        prepare_gc_workers_impl,
         run_gc_parallel_impl,
         baf_gc_detail::collect_heap_parallel,
         baf_gc_detail::shutdown_parallel_gc,
         mark_task_roots_impl,
         shutdown_task_resources_impl,
         park_for_gc_impl,
+        set_gc_reclaiming_impl,
         task_futex_wait_impl,
         task_futex_wake_impl,
         task_sleep_ns_impl,

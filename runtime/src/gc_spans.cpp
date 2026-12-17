@@ -70,7 +70,7 @@ void release_empty_span(GcSpan* s) {
         g_empty_span_cache = s;
         ++g_empty_span_count;
     } else {
-        baf_sys_munmap(s, kSpanSize);
+        retire_mapping(s, kSpanSize);
     }
 }
 
@@ -372,6 +372,7 @@ GcSpan* create_span_for_bucket(SpanBucket* b) {
     s->is_array_span = b->is_array_bucket;
     s->has_ptrs = b->has_ptrs;
     s->has_finalizer = b->has_finalizer;
+    s->sweep_epoch = g_sweep_epoch;
     const BafTypeDesc* desc = b->type;
     s->has_pointer_pair = !b->is_array_bucket && desc != nullptr && desc->trace_fn == nullptr &&
                           desc->ptr_count == 2 && desc->ptr_offsets != nullptr &&
@@ -393,6 +394,10 @@ void release_span(GcSpan* span) {
     unlink_all_span(span);
     span_table_erase(span);
     release_empty_span(span);
+}
+
+uint64_t active_span_count() {
+    return g_span_len;
 }
 
 void shrink_span_table() {

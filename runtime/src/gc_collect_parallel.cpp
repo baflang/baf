@@ -7,11 +7,15 @@ namespace {
 
 constexpr uint32_t kMarkChunkCap = 128;
 constexpr uint32_t kMarkLocalCap = 256;
+constexpr uint64_t kArrayRangePointerSlots = 4096;
 constexpr uint32_t kMaxSweepWorkers = 128;
 
 struct MarkChunk {
     MarkChunk* next;
     uint32_t count;
+    // A range chunk contains one large-object item. Ordinary chunks have a zero end.
+    uint64_t range_begin;
+    uint64_t range_end;
     MarkItem items[kMarkChunkCap];
 };
 
@@ -69,6 +73,7 @@ MarkChunk* alloc_mark_chunk_locked() {
     g_mark_chunk_free = c->next;
     c->next = nullptr;
     c->count = 0;
+    c->range_end = 0;
     return c;
 }
 
@@ -106,6 +111,9 @@ void parallel_mark_worker(uint32_t, void*) {
     MarkItem local[kMarkLocalCap];
     uint32_t local_top = 0;
     MarkChunk* spare = nullptr;
+    bool marked = false;
+    uint64_t range_begin = 0;
+    uint64_t range_end = 0;
 
     struct PushCtx {
         MarkItem* local;
@@ -120,6 +128,7 @@ void parallel_mark_worker(uint32_t, void*) {
                 spare = alloc_mark_chunk_locked();
             }
             spare->count = kMarkChunkCap;
+            spare->range_end = 0;
             for (uint32_t i = 0; i < kMarkChunkCap; ++i) {
                 spare->items[i] = local[i];
                 local[i] = local[i + kMarkChunkCap];
@@ -144,6 +153,7 @@ void parallel_mark_worker(uint32_t, void*) {
             }
             MarkChunk* sp = *pc->spare;
             sp->count = kMarkChunkCap;
+            sp->range_end = 0;
             for (uint32_t i = 0; i < kMarkChunkCap; ++i) {
                 sp->items[i] = pc->local[i];
                 pc->local[i] = pc->local[i + kMarkChunkCap];
@@ -167,10 +177,15 @@ void parallel_mark_worker(uint32_t, void*) {
             {
                 baf_thread_detail::Lock lock(g_mark_work_mutex);
                 if (g_mark_work_head != nullptr) {
+                    marked = true;
                     MarkChunk* chunk = g_mark_work_head;
                     g_mark_work_head = chunk->next;
                     __atomic_add_fetch(&g_mark_working, 1, __ATOMIC_SEQ_CST);
                     const uint32_t cnt = chunk->count;
+                    range_end = chunk->range_end;
+                    if (range_end != 0) {
+                        range_begin = chunk->range_begin;
+                    }
                     for (uint32_t i = 0; i < cnt; ++i) {
                         local[i] = chunk->items[i];
                     }
@@ -200,8 +215,31 @@ void parallel_mark_worker(uint32_t, void*) {
             const MarkItem item = local[--local_top];
             if (item.is_large != 0) {
                 auto* obj = static_cast<LargeObj*>(item.owner);
-                trace_object_impl<true>(obj->type, reinterpret_cast<uint8_t*>(obj + 1),
-                                        obj->elem_count, ctx, mark_cb_parallel, push_local);
+                auto* payload = reinterpret_cast<uint8_t*>(obj + 1);
+                const BafTypeDesc* desc = obj->type;
+                const uint64_t first = range_end != 0 ? range_begin : 0;
+                uint64_t end = range_end != 0 ? range_end : obj->elem_count;
+                range_end = 0;
+                if (desc->trace_fn == nullptr) {
+                    const uint64_t max_elements = desc->ptr_count < kArrayRangePointerSlots
+                                                       ? kArrayRangePointerSlots / desc->ptr_count : 1;
+                    while (end - first > max_elements) {
+                        const uint64_t mid = first + (end - first) / 2;
+                        baf_thread_detail::Lock lock(g_mark_work_mutex);
+                        MarkChunk* range = spare != nullptr ? spare : alloc_mark_chunk_locked();
+                        spare = nullptr;
+                        range->items[0] = item;
+                        range->range_begin = mid;
+                        range->range_end = end;
+                        range->count = 1;
+                        range->next = g_mark_work_head;
+                        g_mark_work_head = range;
+                        end = mid;
+                    }
+                    payload += first * desc->size;
+                }
+                trace_object_impl<true>(desc, payload, end - first,
+                                        ctx, mark_cb_parallel, push_local);
                 continue;
             }
 
@@ -229,6 +267,9 @@ void parallel_mark_worker(uint32_t, void*) {
         __atomic_sub_fetch(&g_mark_working, 1, __ATOMIC_SEQ_CST);
     }
 
+    if (marked) {
+        __atomic_fetch_add(&g_last_cycle.mark_workers, 1, __ATOMIC_RELAXED);
+    }
     if (spare != nullptr) {
         baf_thread_detail::Lock lock(g_mark_work_mutex);
         spare->next = g_mark_chunk_free;
@@ -237,7 +278,8 @@ void parallel_mark_worker(uint32_t, void*) {
 }
 
 void mark_from_roots_parallel() {
-    build_large_index();
+    prepare_large_index_for_mark();
+    const int64_t roots_started = baf_time_monotonic_ns();
     g_mark_work_head = nullptr;
     __atomic_store_n(&g_mark_working, 0, __ATOMIC_RELAXED);
 
@@ -259,9 +301,12 @@ void mark_from_roots_parallel() {
         }
     }
 
+    const int64_t mark_started = baf_time_monotonic_ns();
+    g_last_cycle.roots_ns = mark_started - roots_started;
     if (g_mark_work_head != nullptr) {
-        baf_thread_detail::run_gc_parallel(parallel_mark_worker, nullptr);
+        baf_thread_detail::run_gc_parallel(parallel_mark_worker, nullptr, g_recruit_idle_markers);
     }
+    g_last_cycle.mark_ns = baf_time_monotonic_ns() - mark_started;
 }
 
 void parallel_sweep_worker(uint32_t worker_id, void*) {
@@ -335,7 +380,7 @@ void parallel_sweep_worker(uint32_t worker_id, void*) {
     }
 }
 
-uint64_t sweep_parallel() {
+void sweep_parallel_spans() {
     const uint32_t nworkers = baf_thread_detail::gc_worker_count();
     uint64_t count = 0;
     for (GcSpan* span = g_all_spans; span != nullptr; span = span->all_next) {
@@ -369,7 +414,7 @@ uint64_t sweep_parallel() {
             g_sweep_stats[i].freed_bytes = 0;
         }
 
-        baf_thread_detail::run_gc_parallel(parallel_sweep_worker, nullptr);
+        baf_thread_detail::run_gc_parallel(parallel_sweep_worker, nullptr, g_recruit_idle_markers);
 
         uint64_t total_freed_objs = 0;
         uint64_t total_freed_bytes = 0;
@@ -392,16 +437,21 @@ uint64_t sweep_parallel() {
         }
     }
 
-    return sweep_large_objects();
 }
 
 } // namespace
 
-uint64_t collect_heap_parallel() {
+void collect_heap_parallel(bool lazy_sweep) {
     mark_from_roots_parallel();
-    const uint64_t live_large_bytes = sweep_parallel();
-    shrink_span_table();
-    return live_large_bytes;
+    const int64_t sweep_started = baf_time_monotonic_ns();
+    if (lazy_sweep) {
+        start_lazy_sweep();
+    } else {
+        sweep_parallel_spans();
+        shrink_span_table();
+        sweep_large_objects();
+    }
+    g_last_cycle.sweep_ns = baf_time_monotonic_ns() - sweep_started;
 }
 
 void shutdown_parallel_gc() {

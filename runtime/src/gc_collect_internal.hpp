@@ -17,22 +17,11 @@ struct MarkCtx {
     void* push_ctx;
 };
 
-struct LargeRange {
-    uintptr_t start;
-    uintptr_t end;
-    LargeObj* obj;
-};
+bool sweep_span_with_finalizer(GcSpan* span);
+void sweep_large_objects();
 
-extern LargeRange* g_large_index;
-extern uint64_t g_large_index_len;
-extern uintptr_t g_large_min;
-extern uintptr_t g_large_max;
-
-void build_large_index();
-void sweep_span_with_finalizer(GcSpan* span);
-uint64_t sweep_large_objects();
-
-uint64_t collect_heap_parallel();
+void start_lazy_sweep();
+void collect_heap_parallel(bool lazy_sweep);
 void shutdown_parallel_gc();
 
 inline bool test_bit(const uint64_t* bits, uint32_t idx) {
@@ -130,25 +119,7 @@ inline void mark_ptr_impl(void* ptr, GcSpan*& last_span, uintptr_t& last_base, P
         return;
     }
 
-    if (g_large_index_len == 0 || addr < g_large_min || addr >= g_large_max) {
-        return;
-    }
-    uint64_t lo = 0;
-    uint64_t hi = g_large_index_len;
-    while (lo < hi) {
-        const uint64_t mid = lo + (hi - lo) / 2;
-        if (g_large_index[mid].start <= addr) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    if (lo == 0) {
-        return;
-    }
-    const LargeRange& entry = g_large_index[lo - 1];
-    if (addr < entry.end) {
-        LargeObj* obj = entry.obj;
+    if (LargeObj* obj = find_large_object(addr)) {
         bool claimed = false;
         if constexpr (Parallel) {
             claimed = (__atomic_load_n(&obj->marked, __ATOMIC_RELAXED) == 0) &&

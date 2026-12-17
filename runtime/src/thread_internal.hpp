@@ -141,12 +141,14 @@ struct __attribute__((visibility("hidden"))) TaskHooks {
     void (*stop_world)();
     void (*resume_world)();
     uint32_t (*gc_worker_count)();
-    void (*run_gc_parallel)(void (*fn)(uint32_t worker_id, void* ctx), void* ctx);
-    uint64_t (*collect_heap_parallel)();
+    void (*prepare_gc_workers)(uint32_t desired);
+    void (*run_gc_parallel)(void (*fn)(uint32_t worker_id, void* ctx), void* ctx, bool wake_idle);
+    void (*collect_heap_parallel)(bool lazy_sweep);
     void (*shutdown_parallel_gc)();
     void (*mark_task_roots)(BafGcMarkCb mark, void* ctx);
     void (*shutdown_task_resources)();
     void (*park_for_gc)();
+    void (*set_gc_reclaiming)(bool reclaiming);
     void (*task_futex_wait)(int32_t* word, int32_t expected);
     void (*task_futex_wake)(int32_t* word, int32_t count);
     void (*task_sleep_ns)(int64_t ns);
@@ -184,7 +186,7 @@ void sum_thread_gc_pending(uint64_t* objs_out, uint64_t* bytes_out);
 void stop_world();
 void resume_world();
 uint32_t gc_worker_count();
-void run_gc_parallel(void (*fn)(uint32_t worker_id, void* ctx), void* ctx);
+void run_gc_parallel(void (*fn)(uint32_t worker_id, void* ctx), void* ctx, bool wake_idle);
 
 inline void task_block_begin() {
     if (baf_rt_threaded && hooks.task_block_begin != nullptr) {

@@ -20,16 +20,6 @@ else
     exit 1
 fi
 
-if ! command -v go >/dev/null 2>&1; then
-    echo "Error: 'go' toolchain not found in PATH." >&2
-    exit 1
-fi
-
-if ! command -v cargo >/dev/null 2>&1 || ! command -v rustc >/dev/null 2>&1; then
-    echo "Error: 'cargo'/'rustc' toolchain not found in PATH." >&2
-    exit 1
-fi
-
 if ! command -v python3 >/dev/null 2>&1; then
     echo "Error: 'python3' not found in PATH." >&2
     exit 1
@@ -83,6 +73,9 @@ RUST_FEATURES = {
     "http_server": "http-server",
     "task_runtime": "task-runtime",
 }
+GC_PAUSE = "gc_pause"
+GC_PAUSE_HEAPS_MIB = (16, 256)
+GC_PAUSE_COLLECTIONS = 5
 HTTP_BENCHMARK = "http_sustained"
 HTTP_SERVER = "http_server"
 HTTP_CONCURRENCIES = (16, 2048)
@@ -529,13 +522,15 @@ def wait_with_rusage(process: subprocess.Popen[bytes], timeout_s: float) -> tupl
         delay = min(delay * 1.5, 0.02)
 
 
-def run_runtime_program(
-    binary: str, args: list[str], measure_bin: str | None,
-) -> tuple[tuple[int, int, int], dict[str, float]]:
+def run_sampled_program(
+    binary: str, args: list[str], measure_bin: str | None, *, env: dict[str, str] | None = None,
+) -> tuple[bytes, float]:
     with tempfile.NamedTemporaryFile() as output, tempfile.TemporaryFile() as stderr_file:
         if measure_bin:
             command = [measure_bin, "--output", output.name, binary, *args]
-            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=stderr_file, start_new_session=True) as process:
+            with subprocess.Popen(
+                command, stdout=subprocess.PIPE, stderr=stderr_file, start_new_session=True, env=env,
+            ) as process:
                 try:
                     measurement, _ = process.communicate(timeout=60)
                 except subprocess.TimeoutExpired:
@@ -551,7 +546,7 @@ def run_runtime_program(
                 rss_kib /= 1024.0
         else:
             command = [binary, *args]
-            process = subprocess.Popen(command, stdout=output, stderr=stderr_file, start_new_session=True)
+            process = subprocess.Popen(command, stdout=output, stderr=stderr_file, start_new_session=True, env=env)
             try:
                 status, rss_kib = wait_with_rusage(process, 60.0)
             except BaseException:
@@ -565,15 +560,23 @@ def run_runtime_program(
                 raise RuntimeError(f"exited with status {process.returncode}: {message}")
 
         output.seek(0)
-        try:
-            checksum, work, elapsed_ns = map(int, output.readline().split())
-            samples_ns = list(map(int, output))
-            if work < 1 or elapsed_ns < 1 or not samples_ns:
-                raise ValueError("missing or invalid measurement")
-            if min(samples_ns) < 1:
-                raise ValueError("nonpositive latency sample")
-        except ValueError as err:
-            raise RuntimeError(f"invalid benchmark output: {err}") from err
+        return output.read(), rss_kib
+
+
+def run_runtime_program(
+    binary: str, args: list[str], measure_bin: str | None,
+) -> tuple[tuple[int, int, int], dict[str, float]]:
+    output, rss_kib = run_sampled_program(binary, args, measure_bin)
+    header, _, samples = output.partition(b"\n")
+    try:
+        checksum, work, elapsed_ns = map(int, header.split())
+        samples_ns = list(map(int, samples.splitlines()))
+        if work < 1 or elapsed_ns < 1 or not samples_ns:
+            raise ValueError("missing or invalid measurement")
+        if min(samples_ns) < 1:
+            raise ValueError("nonpositive latency sample")
+    except ValueError as err:
+        raise RuntimeError(f"invalid benchmark output: {err}") from err
 
     values = {
         "rss": rss_kib,
@@ -654,6 +657,69 @@ def temporary_affinity(cpus: tuple[int, ...]):
         yield
     finally:
         os.sched_setaffinity(0, original)
+
+
+def read_gc_pause_result(output: bytes, shape: str, heap_mib: int) -> tuple[int, int, int, int]:
+    header, *collections, summary, timer = output.splitlines()
+    heap = dict(field.split(b"=", 1) for field in header.split())
+    stats = dict(field.split(b"=", 1) for field in summary.split())
+    timer_stats = dict(field.split(b"=", 1) for field in timer.split())
+    live_bytes = int(heap[b"live_bytes"])
+    median_ns = int(stats[b"median_pause_ns"])
+    max_ns = int(stats[b"max_pause_ns"])
+    timer_ns = int(timer_stats[b"max_timer_late_ns"])
+    if (heap[b"shape"] != shape.encode("ascii") or int(heap[b"target_mib"]) != heap_mib
+        or len(collections) != GC_PAUSE_COLLECTIONS or int(stats[b"collections"]) != GC_PAUSE_COLLECTIONS
+        or live_bytes <= 0 or not 0 < median_ns <= max_ns
+        or int(timer_stats[b"timer_wakes"]) <= 0 or timer_ns < 0):
+        raise ValueError("unexpected heap or incomplete pause measurement")
+    return live_bytes, median_ns, max_ns, timer_ns
+
+
+def measure_gc_pauses(
+    binaries: dict[str, str], heaps_mib: Sequence[int], runs: int, measure_bin: str | None,
+) -> list[list[str]]:
+    has_affinity = hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")
+    cpus = tuple(sorted(os.sched_getaffinity(0))[:4]) if has_affinity else ()
+    cpu_count = str(len(cpus)) if cpus else "—"
+    go_env = dict(os.environ, GOMAXPROCS=cpu_count) if cpus else None
+    languages = list(binaries)
+    rows = []
+    with temporary_affinity(cpus):
+        for heap_mib in heaps_mib:
+            for shape in ("graph", "bytes"):
+                samples = {lang: [] for lang in languages}
+                arguments = [shape, str(heap_mib), str(GC_PAUSE_COLLECTIONS)]
+                for run in range(runs):
+                    offset = run % len(languages)
+                    for lang in languages[offset:] + languages[:offset]:
+                        try:
+                            output, rss_kib = run_sampled_program(
+                                binaries[lang], arguments, measure_bin, env=go_env if lang == "go" else None,
+                            )
+                            sample = read_gc_pause_result(output, shape, heap_mib)
+                        except (KeyError, ValueError, RuntimeError) as err:
+                            raise RuntimeError(f"{LANGUAGES[lang]}, {shape}, {heap_mib} MiB: {err}") from err
+                        samples[lang].append((*sample, rss_kib))
+
+                for lang, measurements in samples.items():
+                    live, medians, maxima, delays, rss = zip(*measurements)
+                    rows.append([
+                        shape, LANGUAGES[lang], cpu_count, f"{statistics.median(live) / 2**20:.1f} MiB",
+                        format_latency(statistics.median(medians) / 1e6),
+                        format_latency(max(maxima) / 1e6), format_latency(max(delays) / 1e6),
+                        format_kb(statistics.median(rss)),
+                    ])
+    return rows
+
+
+def render_gc_pauses(rows: list[list[str]], style: Style) -> None:
+    if rows:
+        render_table(
+            "GC Pauses per Cycle",
+            ["Heap shape", "Runtime", "CPUs", "Live heap", "Median pause", "Max pause", "Max timer delay", "Peak RSS"],
+            rows, [False, False, True, True, True, True, True, True], style,
+        )
 
 
 def http_cpu_sets() -> tuple[tuple[int, ...], tuple[int, ...]]:
@@ -756,7 +822,7 @@ def measure_http_sustained(
 def discover_benchmarks(bench_root: str) -> list[str]:
     preferred = [
         "matmul", "hashmap", "hashmap_churn", "binary_trees", "task_runtime",
-        "gc_alloc", "json", "sort", HTTP_BENCHMARK,
+        "gc_alloc", GC_PAUSE, "json", "sort", HTTP_BENCHMARK,
     ]
     found = []
     for entry in sorted(os.listdir(bench_root)):
@@ -765,7 +831,7 @@ def discover_benchmarks(bench_root: str) -> list[str]:
             os.path.isdir(full)
             and os.path.isfile(os.path.join(full, "main.baf"))
             and os.path.isfile(os.path.join(full, "main.go"))
-            and os.path.isfile(os.path.join(full, "main.rs"))
+            and (entry == GC_PAUSE or os.path.isfile(os.path.join(full, "main.rs")))
         ):
             found.append(HTTP_BENCHMARK if entry == HTTP_SERVER else entry)
     ordered = [b for b in preferred if b in found]
@@ -807,11 +873,17 @@ def main() -> int:
         action="store_true",
         help="Disable ANSI color output.",
     )
+    parser.add_argument(
+        "--gc-pause-mib", type=int, action="append", metavar="MIB",
+        help="Retained heap size for gc_pause (repeatable, defaults to 16 and 256 MiB).",
+    )
     args = parser.parse_args(cli_args)
 
     if args.runs < 1 or args.compile_runs < 1:
         print("Error: --runs and --compile-runs must be >= 1.", file=sys.stderr)
         return 1
+    if args.gc_pause_mib and min(args.gc_pause_mib) < 1:
+        parser.error("--gc-pause-mib must be positive")
 
     use_color = (not args.no_color) and sys.stdout.isatty() and ("NO_COLOR" not in os.environ)
     style = Style(use_color)
@@ -839,28 +911,66 @@ def main() -> int:
         print("Error: no benchmarks found.", file=sys.stderr)
         return 1
     http_selected = HTTP_BENCHMARK in benchmarks
-    builds = [HTTP_SERVER if name == HTTP_BENCHMARK else name for name in benchmarks]
+    gc_selected = GC_PAUSE in benchmarks
+    comparison_benchmarks = [name for name in benchmarks if name != GC_PAUSE]
+    builds = [HTTP_SERVER if name == HTTP_BENCHMARK else name for name in comparison_benchmarks]
 
+    required_tools = ("go", "cargo", "rustc") if comparison_benchmarks else ("go",)
+    for tool in required_tools:
+        if not shutil.which(tool):
+            print(f"Error: '{tool}' toolchain not found in PATH.", file=sys.stderr)
+            return 1
     baf_version = subprocess.check_output([baf_compiler, "version"], text=True).strip()
     go_version = subprocess.check_output(["go", "version"], text=True).strip()
-    rust_version = subprocess.check_output(["rustc", "--version"], text=True).strip()
+    if comparison_benchmarks:
+        rust_version = subprocess.check_output(["rustc", "--version"], text=True).strip()
     cpu_name = get_cpu_name()
     os_info = f"{platform.system()} {platform.machine()}"
 
-    print(style.bold("Baf vs Go vs Rust Benchmarks"))
+    print(style.bold("Baf vs Go vs Rust Benchmarks" if comparison_benchmarks else "Baf vs Go Benchmarks"))
     print(style.dim(f"  Baf:     {baf_version} (execution: --optimized)"))
     print(style.dim(f"  Go:      {go_version}"))
-    print(style.dim(f"  Rust:    {rust_version} (execution: --release, -C target-cpu=native)"))
+    if comparison_benchmarks:
+        print(style.dim(f"  Rust:    {rust_version} (execution: --release, -C target-cpu=native)"))
     print(style.dim(f"  Host:    {cpu_name} ({os_info})"))
-    print(style.dim(f"  Config:  {args.runs} program exec runs (median), {args.compile_runs} compile runs (median)"))
+    if comparison_benchmarks:
+        print(style.dim(f"  Config:  {args.runs} program exec runs (median), {args.compile_runs} compile runs (median)"))
+    if gc_selected:
+        print(style.dim(f"  GC pauses: {args.runs} runs per heap, {GC_PAUSE_COLLECTIONS} collections per run"))
     if http_selected:
         clients = " and ".join(f"{count:,}" for count in HTTP_CONCURRENCIES)
         print(style.dim(f"  Sustained HTTP: {clients} clients, {HTTP_DURATION}s each, one run per language"))
     print()
 
     results = []
+    gc_rows = []
     with tempfile.TemporaryDirectory(prefix="baf_bench_") as tmpdir:
-        measure_bin = None if builds == [HTTP_SERVER] else compile_measure_helper(tmpdir)
+        measure_bin = None if builds == [HTTP_SERVER] and not gc_selected else compile_measure_helper(tmpdir)
+
+        if gc_selected:
+            print(f"▸ [1/{len(benchmarks)}] {style.bold(GC_PAUSE)} ... ", end="", flush=True)
+            gc_src = os.path.join(bench_root, GC_PAUSE, "main.baf")
+            gc_binaries = {lang: os.path.join(tmpdir, f"{GC_PAUSE}_{lang}") for lang in ("baf", "go")}
+            gc_builds = {
+                "baf": [baf_compiler, "build", "--optimized", gc_src, "-o", gc_binaries["baf"]],
+                "go": ["go", "build", "-buildvcs=false", "-o", gc_binaries["go"], f"./{GC_PAUSE}"],
+            }
+            for lang, command in gc_builds.items():
+                res = subprocess.run(command, cwd=bench_root, capture_output=True, text=True)
+                if res.returncode != 0:
+                    print(style.red("FAIL"))
+                    print(f"{LANGUAGES[lang]} build failed for {GC_PAUSE}:\n{res.stderr}", file=sys.stderr)
+                    return 1
+            try:
+                gc_rows = measure_gc_pauses(gc_binaries, args.gc_pause_mib or GC_PAUSE_HEAPS_MIB, args.runs, measure_bin)
+            except RuntimeError as err:
+                print(style.red("FAIL"))
+                print(f"{GC_PAUSE}: {err}", file=sys.stderr)
+                return 1
+            print(style.green("ok") + style.dim(" (retained heaps verified)"))
+            if not comparison_benchmarks:
+                render_gc_pauses(gc_rows, style)
+                return 0
 
         # Pre-warm a baseline Go build cache so stdlib compilation is cached once.
         gocache_base = os.path.join(tmpdir, "gocache_base")
@@ -926,8 +1036,8 @@ def main() -> int:
                     print(res.stderr, file=sys.stderr)
                     return 1
 
-        for idx, (label, name) in enumerate(zip(benchmarks, builds)):
-            print(f"▸ [{idx + 1}/{len(builds)}] {style.bold(label)} ... ", end="", flush=True)
+        for idx, (label, name) in enumerate(zip(comparison_benchmarks, builds), start=1 + int(gc_selected)):
+            print(f"▸ [{idx}/{len(benchmarks)}] {style.bold(label)} ... ", end="", flush=True)
             baf_src = os.path.join(bench_root, name, "main.baf")
             go_src = f"./{name}/main.go"
             baf_out = os.path.join(tmpdir, f"{name}_baf")
@@ -1070,6 +1180,7 @@ def main() -> int:
             for metric in ("median", "tail")
         ]
         render_comparison(title, results, comparisons, style, details=details)
+    render_gc_pauses(gc_rows, style)
     tables = [
         ("HTTP Requests/s", [
             Comparison(language_columns("rps"), lambda value: f"{value:,.0f}", higher_is_better=True),

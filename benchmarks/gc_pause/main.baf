@@ -11,7 +11,7 @@ import (
 extern fn baf_gc_collect() void
 extern fn baf_gc_bytes_allocated() i64
 extern fn baf_gc_live_objects() i64
-extern fn baf_gc_last_pause_ns(collections_out *i64) i64
+extern fn baf_gc_last_cycle(out *CycleStats) void
 
 const mib i64 = 1024 * 1024
 const page_bytes i64 = 4096
@@ -31,6 +31,22 @@ type Node struct {
 type LiveHeap struct {
     trees []*Node
     buffers [][]u8
+    pointers []*i64
+}
+
+type CycleStats struct {
+    collection i64
+    pause_ns i64
+    stop_ns i64
+    prepare_ns i64
+    roots_ns i64
+    mark_ns i64
+    sweep_ns i64
+    large_sweep_ns i64
+    mark_workers i64
+    retired_bytes i64
+    lazy_sweep_spans i64
+    lazy_sweep_large_objects i64
 }
 
 type TimerStats struct {
@@ -65,6 +81,15 @@ fn make_live_heap(shape str, live_mib i64) LiveHeap {
         }
         return LiveHeap{trees: roots}
     }
+    if shape == "pointers" {
+        pointers := make([]*i64, live_mib*mib/8)
+        referent := new(i64)
+        *referent = 42
+        for i := 0; i < len(pointers); i++ {
+            pointers[i] = referent
+        }
+        return LiveHeap{pointers: pointers}
+    }
     buffers := make([][]u8, live_mib)
     for i := 0; i < len(buffers); i++ {
         buffers[i] = make_buffer(mib, i)
@@ -93,6 +118,11 @@ fn verify_live_heap(heap LiveHeap) void {
             }
         }
     }
+    for _, p := range heap.pointers {
+        if *p != 42 {
+            panic("live pointer array checksum mismatch")
+        }
+    }
 }
 
 fn probe_timer(ready *sync.WaitGroup, done *sync.AtomicBool) TimerStats {
@@ -113,27 +143,41 @@ fn probe_timer(ready *sync.WaitGroup, done *sync.AtomicBool) TimerStats {
     return stats
 }
 
-fn measure_pauses(pauses []i64) i64 {
+fn measure_pauses(samples []CycleStats, mode str, heap LiveHeap) i64 {
+    if mode == "forced" {
+        for i := 0; i < len(samples); i++ {
+            time.sleep(time.milliseconds(2))
+            baf_gc_collect()
+            baf_gc_last_cycle(&samples[i])
+        }
+        return 0
+    }
+
     recent := make([][]u8, 8)
-    var previous i64
-    _ = baf_gc_last_pause_ns(&previous)
+    var cycle CycleStats
+    baf_gc_last_cycle(&cycle)
+    previous := cycle.collection
     allocations := 0
-    for sample := 0; sample < len(pauses); {
+    for sample := 0; sample < len(samples); {
+        if mode == "mutate" {
+            tree := allocations % len(heap.trees)
+            root := heap.trees[tree]
+            root.left = make_tree(tree_depth-1, tree+1)
+        }
         recent[allocations%len(recent)] = make_buffer(churn_bytes, allocations)
         allocations++
-        var collections i64
-        pause_ns := baf_gc_last_pause_ns(&collections)
-        if collections != previous {
-            if collections != previous+1 || pause_ns <= 0 {
+        baf_gc_last_cycle(&cycle)
+        if cycle.collection != previous {
+            if cycle.collection != previous+1 || cycle.pause_ns <= 0 {
                 panic("expected one timed collection between samples")
             }
-            pauses[sample] = pause_ns
+            samples[sample] = cycle
             sample++
-            previous = collections
+            previous = cycle.collection
         }
-        if allocations%16 == 0 || sample == len(pauses) {
-            // Let the timer probe run even with one scheduler worker.
-            time.sleep(time.nanoseconds(1))
+        if allocations%16 == 0 || sample == len(samples) {
+            // Give a single worker time to poll the timer queue.
+            time.sleep(time.microseconds(10))
         }
     }
     if recent[(allocations-1)%len(recent)][0] != u8((allocations-1)%251 + 1) {
@@ -144,22 +188,30 @@ fn measure_pauses(pauses []i64) i64 {
 
 fn main() void {
     args := os.args()
-    if len(args) < 3 || len(args) > 4 || (args[1] != "graph" && args[1] != "bytes") {
-        panic("usage: gc_pause graph|bytes live_mib [collections]")
+    if len(args) < 3 || len(args) > 5 || (args[1] != "graph" && args[1] != "bytes" && args[1] != "pointers") {
+        panic("usage: gc_pause graph|bytes|pointers live_mib [collections [auto|forced|mutate]]")
     }
     live_mib, size_err := strconv.atoi(args[2])
     if size_err != nil || live_mib < 1 || live_mib > 9223372036854775807/mib {
         panic("live_mib must be a positive size in MiB")
     }
     samples := 5
-    if len(args) == 4 {
+    if len(args) >= 4 {
         count, err := strconv.atoi(args[3])
         if err != nil || count < 1 {
             panic("collections must be a positive integer")
         }
         samples = count
     }
+    mode := "auto"
+    if len(args) == 5 {
+        mode = args[4]
+        if mode != "auto" && mode != "forced" && (mode != "mutate" || args[1] != "graph") {
+            panic("collection mode must be auto, forced, or mutate (graph only)")
+        }
+    }
 
+    cycles := make([]CycleStats, samples)
     pauses := make([]i64, samples)
     heap := make_live_heap(args[1], live_mib)
     baf_gc_collect()
@@ -179,16 +231,20 @@ fn main() void {
         })
         ready.wait()
         started := time.monotonic_now()
-        churned_bytes = measure_pauses(pauses)
+        churned_bytes = measure_pauses(cycles, mode, heap)
         elapsed_ns = time.monotonic_now() - started
         done.store(true)
         return nil
     })
     verify_live_heap(heap)
 
-    fmt.printf("shape=%s target_mib=%d live_bytes=%d live_objects=%d\n", args[1], live_mib, live_bytes, live_objects)
-    for i, pause_ns := range pauses {
-        fmt.printf("collection=%d pause_ns=%d\n", i+1, pause_ns)
+    fmt.printf("shape=%s mode=%s target_mib=%d live_bytes=%d live_objects=%d\n", args[1], mode, live_mib, live_bytes, live_objects)
+    for i, cycle := range cycles {
+        pauses[i] = cycle.pause_ns
+        fmt.printf("collection=%d pause_ns=%d stop_ns=%d prepare_ns=%d roots_ns=%d mark_ns=%d sweep_ns=%d large_sweep_ns=%d mark_workers=%d retired_bytes=%d lazy_sweep_spans=%d lazy_sweep_large_objects=%d\n",
+                   i+1, cycle.pause_ns, cycle.stop_ns, cycle.prepare_ns, cycle.roots_ns,
+                   cycle.mark_ns, cycle.sweep_ns, cycle.large_sweep_ns, cycle.mark_workers, cycle.retired_bytes,
+                   cycle.lazy_sweep_spans, cycle.lazy_sweep_large_objects)
     }
     slices.sort_func<i64>(pauses, (a i64, b i64) i64 => a - b)
     lower := pauses[(samples-1)/2]

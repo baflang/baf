@@ -62,9 +62,9 @@ uint32_t gc_worker_count() {
     return 1;
 }
 
-void run_gc_parallel(void (*fn)(uint32_t worker_id, void* ctx), void* ctx) {
+void run_gc_parallel(void (*fn)(uint32_t worker_id, void* ctx), void* ctx, bool wake_idle) {
     if (baf_rt_threaded && hooks.run_gc_parallel != nullptr) {
-        hooks.run_gc_parallel(fn, ctx);
+        hooks.run_gc_parallel(fn, ctx, wake_idle);
         return;
     }
     fn(0, ctx);
