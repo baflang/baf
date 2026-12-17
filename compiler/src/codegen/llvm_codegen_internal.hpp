@@ -144,6 +144,10 @@ private:
     bool expr_may_gc(const Expr& e);
     void compute_may_gc_funcs();
     void optimize_gc_storage();
+
+    // Marks a bulk move whose destination holds references.
+    static constexpr const char* kMovesReferences = "baf.refs";
+    void insert_write_barriers();
     void sink_gc_frame_push(llvm::Function* fn, GcFrame& frame,
                             const std::unordered_map<llvm::BasicBlock*, llvm::Instruction*>& last_call,
                             const llvm::SmallPtrSet<llvm::BasicBlock*, 32>& can_collect);

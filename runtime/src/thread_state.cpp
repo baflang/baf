@@ -55,19 +55,11 @@ void resume_world() {
     }
 }
 
-uint32_t gc_worker_count() {
-    if (baf_rt_threaded && hooks.gc_worker_count != nullptr) {
-        return hooks.gc_worker_count();
+uint32_t running_workers() {
+    if (baf_rt_threaded && hooks.running_workers != nullptr) {
+        return hooks.running_workers();
     }
     return 1;
-}
-
-void run_gc_parallel(void (*fn)(uint32_t worker_id, void* ctx), void* ctx, bool wake_idle) {
-    if (baf_rt_threaded && hooks.run_gc_parallel != nullptr) {
-        hooks.run_gc_parallel(fn, ctx, wake_idle);
-        return;
-    }
-    fn(0, ctx);
 }
 
 void task_futex_wait(int32_t* word, int32_t expected) {

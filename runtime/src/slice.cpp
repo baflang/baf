@@ -20,6 +20,12 @@ struct LocalFrame2 {
     void* roots[2];
 };
 
+inline void before_overwrite(void* dst, uint64_t bytes) {
+    if (__builtin_expect(__atomic_load_n(&baf_gc_marking, __ATOMIC_RELAXED) != 0, 0) && bytes != 0) {
+        baf_gc_write_barrier(dst, bytes);
+    }
+}
+
 void write_cstr(int64_t fd, const char* s) {
     int64_t len = 0;
     while (s[len] != '\0') {
@@ -74,6 +80,7 @@ BafSlice baf_slice_append(BafSlice s, const BafTypeDesc* elem_desc, const void* 
     if (s.len < s.cap && s.data != nullptr && s.data != &baf_empty_slice_sentinel) {
         if (elem_size > 0) {
             auto* dst = static_cast<uint8_t*>(s.data) + static_cast<uint64_t>(s.len) * elem_size;
+            before_overwrite(dst, elem_desc->ptr_count != 0 ? elem_size : 0);
             baf_rt_memcpy(dst, elem_ptr, elem_size);
         }
         return BafSlice{s.data, s.len + 1, s.cap};
@@ -181,6 +188,7 @@ int64_t baf_slice_copy(const BafSlice* dst, const void* src_data, int64_t src_le
     }
     int64_t n = (dst->len < src_len) ? dst->len : src_len;
     if (n > 0 && elem_size > 0) {
+        before_overwrite(dst->data, static_cast<uint64_t>(n) * elem_size);
         baf_rt_memmove(dst->data, src_data, static_cast<uint64_t>(n) * elem_size);
     }
     return n;

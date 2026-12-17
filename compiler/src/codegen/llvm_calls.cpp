@@ -225,7 +225,10 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
             llvm::Value* bytes = (elem_sz == 1)
                                      ? n
                                      : builder_.CreateMul(n, llvm::ConstantInt::get(i64_ty_, elem_sz), "copy.bytes");
-            builder_.CreateMemMove(dst_data, llvm::MaybeAlign(1), src_data, llvm::MaybeAlign(1), bytes);
+            auto* move = builder_.CreateMemMove(dst_data, llvm::MaybeAlign(1), src_data, llvm::MaybeAlign(1), bytes);
+            if (count_gc_ptrs_in_type(dst_ty->elem) > 0) {
+                move->setMetadata(kMovesReferences, llvm::MDNode::get(*ctx_, {}));
+            }
         }
         builder_.CreateBr(done_bb);
 

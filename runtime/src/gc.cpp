@@ -1,7 +1,10 @@
-#include "gc_internal.hpp"
+#include "gc_mark.hpp"
 #include "thread_internal.hpp"
 
+#include "sys_internal.hpp"
+
 #include <new>
+#include <sys/syscall.h>
 
 namespace baf_gc_detail {
 
@@ -15,7 +18,6 @@ uint64_t g_thread_large_cache_bytes = 0;
 uint64_t g_live_objects = 0;
 uint64_t g_bytes_allocated = 0;
 BafGcCycleStats g_last_cycle = {};
-bool g_recruit_idle_markers = false;
 
 namespace {
 
@@ -121,13 +123,12 @@ static inline void flush_pending_large(ThreadGcCache* tc) {
         return;
     }
     for (LargeObj* obj = tc->pending_large_head; obj != nullptr; obj = obj->next) {
-        index_large_object(obj);
+        ++g_large_count;
     }
     tc->pending_large_tail->next = g_large_objects;
     g_large_objects = tc->pending_large_head;
     tc->pending_large_head = nullptr;
     tc->pending_large_tail = nullptr;
-    maybe_activate_persistent_index();
 }
 
 void flush_thread_cache_for_gc(ThreadGcCache* cache) {
@@ -135,6 +136,10 @@ void flush_thread_cache_for_gc(ThreadGcCache* cache) {
         return;
     }
     flush_pending_large(cache);
+    if (baf_gc_marking != 0) {
+        flush_shade_buffer(&cache->shaded);
+    }
+    cache->shaded.count = 0;
     g_live_objects += cache->pending_objs;
     g_bytes_allocated += cache->pending_bytes;
     __atomic_store_n(&cache->pending_objs, 0, __ATOMIC_RELAXED);
@@ -184,20 +189,48 @@ namespace {
 
 using namespace baf_gc_detail;
 
+#ifdef BAF_GC_VERIFY
+// Collect constantly and always concurrently, to expose missing barriers.
+constexpr uint64_t kMinThresholdBytes = 64 * 1024;
+constexpr uint64_t kMinExternalThresholdBytes = 64 * 1024;
+constexpr bool kAlwaysConcurrent = true;
+#else
 constexpr uint64_t kMinThresholdBytes = 4 * 1024 * 1024; // 4 MiB
 constexpr uint64_t kMinExternalThresholdBytes = 4 * 1024 * 1024; // 4 MiB
+constexpr bool kAlwaysConcurrent = false;
+#endif
 constexpr uint64_t kMaxThreadRefillBudget = kSpanSize * 64;
-constexpr uint64_t kLazySweepMinSpans = 4096;
-constexpr uint64_t kLazySweepMinLargeObjects = 4096;
+constexpr uint64_t kMarkingThreadBudget = 128 * 1024;
 constexpr uint64_t kSweepBatch = 64;
-constexpr uint64_t kObjectsPerGcWorker = 1024 * 1024;
-constexpr uint64_t kMarkNsPerGcWorker = 20 * 1000 * 1000;
+constexpr uint64_t kCatchUpSweepBatch = 1024;
+// Heaps up to this size are swept inside the closing pause.
+constexpr uint64_t kPausedSweepMaxObjects = 128;
+// A heap that marks within this budget never leaves the opening pause.
+constexpr int64_t kOpeningDrainNs = 100 * 1000;
+constexpr int64_t kClosingDrainNs = 50 * 1000;
+constexpr int64_t kAssistSliceNs = 500 * 1000;
+constexpr int64_t kForcedSliceNs = 1000 * 1000;
+constexpr int64_t kForcedYieldNs = 10 * 1000;
+constexpr uint64_t kMinRunwayBytes = 1024 * 1024;
 
 GcSpan* g_fast_span = nullptr;
 uint16_t g_fast_start_cursor = 0;
 uint32_t g_fast_payload_bytes = 0;
 
 uint64_t g_collections = 0;
+BafGcCycleStats g_cycle = {}; // The open cycle. Published to g_last_cycle when it closes.
+
+// Pacing. A cycle opens at g_gc_threshold so that marking finishes near g_gc_goal.
+uint64_t g_gc_goal = kMinThresholdBytes;
+uint64_t g_runway_permille = 300; // Share of the goal's headroom reserved for marking.
+uint64_t g_open_bytes = 0;
+uint64_t g_newborn_bytes = 0; // Allocated while the last cycle marked, and kept without being traced.
+uint64_t g_open_external_bytes = 0;
+uint64_t g_assist_runway = kMinRunwayBytes;
+uint64_t g_expected_units = 0;
+uint64_t g_last_units = 0;
+bool g_mark_in_pause = true; // The last cycle finished within the opening pause.
+ShadeBuffer g_main_shaded = {};
 uint64_t g_gc_threshold = kMinThresholdBytes;
 uint64_t g_sweep_live_bytes = 0;
 uint64_t g_reclaimed_objects = 0;
@@ -276,6 +309,9 @@ inline void flush_self_pending(ThreadGcCache* tc) {
 }
 
 inline uint64_t compute_thread_budget() {
+    if (baf_gc_marking != 0) {
+        return kMarkingThreadBudget; // Return often enough to assist.
+    }
     if (g_bytes_allocated >= g_gc_threshold) {
         return 0;
     }
@@ -288,8 +324,14 @@ inline uint64_t compute_thread_budget() {
 }
 
 void set_gc_thresholds(uint64_t live_bytes) {
-    const uint64_t doubled = live_bytes * 2;
-    g_gc_threshold = doubled > kMinThresholdBytes ? doubled : kMinThresholdBytes;
+    // Let the heap grow by what was proven reachable. Newborn storage may be
+    // mostly garbage, so it earns at most half as much room as traced storage.
+    const uint64_t traced = live_bytes > g_newborn_bytes ? live_bytes - g_newborn_bytes : 0;
+    const uint64_t growth = traced > live_bytes / 2 ? traced : live_bytes / 2;
+    const uint64_t goal = live_bytes + growth;
+    g_gc_goal = goal > kMinThresholdBytes ? goal : kMinThresholdBytes;
+    const uint64_t headroom = g_gc_goal - live_bytes;
+    g_gc_threshold = g_gc_goal - headroom / 1000 * g_runway_permille;
     // Size the budgets independently so live backing tables cannot expand the managed heap budget.
     const uint64_t external_doubled = __atomic_load_n(&g_external_bytes, __ATOMIC_RELAXED) * 2;
     const uint64_t external_threshold = external_doubled > kMinExternalThresholdBytes
@@ -325,6 +367,11 @@ void sweep_batch_locked(uint64_t limit) {
 }
 
 GcSpan* allocation_span(SpanBucket* bucket) {
+    if (baf_gc_marking != 0) {
+        // Older spans keep their shape until they are swept. New ones are linked ahead of them.
+        GcSpan* head = bucket->partial_head;
+        return head != nullptr && head->birth_epoch == g_alloc_epoch ? head : nullptr;
+    }
     if (!has_pending_sweep()) {
         return bucket->partial_head;
     }
@@ -335,38 +382,205 @@ GcSpan* allocation_span(SpanBucket* bucket) {
     return span;
 }
 
-void collect_locked(bool eager_sweep = false) {
-    sweep_batch_locked(UINT64_MAX);
-    const uint64_t by_objects = g_live_objects / kObjectsPerGcWorker;
-    const uint64_t by_mark_time = g_last_cycle.mark_ns / kMarkNsPerGcWorker;
-    const uint64_t available_work = by_objects > by_mark_time ? by_objects : by_mark_time;
-    g_recruit_idle_markers = available_work != 0;
-    if (baf_thread_detail::hooks.prepare_gc_workers != nullptr) {
-        baf_thread_detail::hooks.prepare_gc_workers(static_cast<uint32_t>(available_work < 127 ? available_work + 1 : 128));
+// --- Collection cycle ---
+
+class Pause {
+public:
+    Pause() : started_(baf_time_monotonic_ns()) {
+        baf_thread_detail::stop_world();
+        g_cycle.stop_ns += baf_time_monotonic_ns() - started_;
     }
-    const int64_t pause_started = baf_time_monotonic_ns();
-    baf_thread_detail::stop_world();
-    const int64_t stopped_at = baf_time_monotonic_ns();
-    g_last_cycle = {};
-    g_last_cycle.stop_ns = stopped_at - pause_started;
+    ~Pause() {
+        baf_thread_detail::resume_world();
+        g_cycle.pause_ns += baf_time_monotonic_ns() - started_;
+    }
+    Pause(const Pause&) = delete;
+    Pause& operator=(const Pause&) = delete;
+
+private:
+    int64_t started_;
+};
+
+// Runs in a pause once nothing is left to mark.
+void close_cycle_paused() {
+    const int64_t started = baf_time_monotonic_ns();
+    g_cycle.mark_ns = started - g_cycle.mark_ns; // Held the opening time until now.
+    g_cycle.mark_workers = mark_participants();
+    close_mark_phase();
+
+    baf_thread_detail::for_each_thread_gc_cache(flush_self_pending);
     sync_fast_alloc();
-    baf_thread_detail::for_each_thread_gc_cache(flush_thread_cache_for_gc);
     snapshot_large_cache_bytes();
-    // Account for reclaimed storage once per collection, leaving allocation fast paths alone.
+#ifdef BAF_GC_VERIFY
+    verify_marks();
+#endif
+
+    g_last_units = mark_units_done();
+    const uint64_t allocated = g_bytes_allocated > g_open_bytes ? g_bytes_allocated - g_open_bytes : 0;
+    const uint64_t headroom = g_gc_goal > g_sweep_live_bytes ? g_gc_goal - g_sweep_live_bytes : 1;
+    // Leave a quarter more room than this cycle used, and smooth over cycles.
+    uint64_t wanted = allocated * 1250 / headroom;
+    wanted = wanted < 50 ? 50 : wanted > 700 ? 700 : wanted;
+    g_runway_permille = (g_runway_permille + wanted) / 2;
+
     const uint64_t objects_before = g_live_objects;
     const uint64_t bytes_before = g_bytes_allocated;
-    g_last_cycle.prepare_ns = baf_time_monotonic_ns() - stopped_at;
-    const bool lazy_sweep = !eager_sweep &&
-        (active_span_count() >= kLazySweepMinSpans || active_large_count() >= kLazySweepMinLargeObjects);
-    collect_heap(lazy_sweep);
+    const bool small = active_span_count() <= kPausedSweepMaxObjects && active_large_count() <= kPausedSweepMaxObjects;
+    start_lazy_sweep();
+    g_cycle.lazy_sweep_spans = small ? 0 : static_cast<int64_t>(active_span_count());
+    g_cycle.lazy_sweep_large_objects = small ? 0 : static_cast<int64_t>(active_large_count());
+    if (small) {
+        sweep_pending_objects(UINT64_MAX);
+    }
     g_reclaimed_objects += objects_before - g_live_objects;
     g_reclaimed_bytes += bytes_before - g_bytes_allocated;
     g_sweep_live_bytes = g_bytes_allocated;
+    g_newborn_bytes = allocated;
     set_gc_thresholds(g_bytes_allocated);
-    g_last_cycle.collection = ++g_collections;
-    g_last_cycle.retired_bytes = retired_mapping_bytes();
-    baf_thread_detail::resume_world();
-    g_last_cycle.pause_ns = baf_time_monotonic_ns() - pause_started;
+    g_cycle.collection = ++g_collections;
+    g_cycle.retired_bytes = retired_mapping_bytes();
+    g_cycle.sweep_ns = baf_time_monotonic_ns() - started;
+}
+
+void publish_cycle() {
+    g_last_cycle = g_cycle;
+    release_deferred_frees();
+}
+
+void open_cycle_locked() {
+    bool closed = false;
+    g_cycle = {};
+    {
+        Pause pause;
+        const int64_t stopped = baf_time_monotonic_ns();
+        sync_fast_alloc();
+        baf_thread_detail::for_each_thread_gc_cache(flush_thread_cache_for_gc);
+        g_open_bytes = g_bytes_allocated;
+        g_open_external_bytes = __atomic_load_n(&g_external_bytes, __ATOMIC_RELAXED);
+        const uint64_t min_runway = g_bytes_allocated / 16 > kMinRunwayBytes ? g_bytes_allocated / 16 : kMinRunwayBytes;
+        g_assist_runway = g_gc_goal > g_open_bytes + min_runway ? g_gc_goal - g_open_bytes : min_runway;
+        // The heap holds both live objects and garbage. Expect a little more
+        // work than last time, and at least half of everything allocated.
+        g_expected_units = g_last_units + g_last_units / 4;
+        if (g_expected_units < g_live_objects / 2) {
+            g_expected_units = g_live_objects / 2;
+        }
+        const int64_t flushed = baf_time_monotonic_ns();
+        g_cycle.prepare_ns = flushed - stopped;
+
+        open_mark_phase();
+        scan_roots();
+        g_cycle.mark_ns = baf_time_monotonic_ns();
+        g_cycle.roots_ns = g_cycle.mark_ns - flushed;
+        if (g_mark_in_pause && !kAlwaysConcurrent) {
+            (void)drain_mark_queue(MarkMode::Paused, g_cycle.mark_ns + kOpeningDrainNs, UINT64_MAX);
+        }
+        if (!kAlwaysConcurrent && mark_queue_idle()) {
+            close_cycle_paused();
+            g_mark_in_pause = true;
+            closed = true;
+        }
+    }
+    if (closed) {
+        publish_cycle();
+    } else {
+        wake_background_markers();
+    }
+}
+
+// Collect the last shaded objects. If they lead to more work than the pause
+// allows, marking resumes. Each attempt shrinks what the snapshot has left.
+void try_close_cycle_locked() {
+    bool closed = false;
+    {
+        Pause pause;
+        baf_thread_detail::for_each_thread_gc_cache([](ThreadGcCache* cache) { flush_shade_buffer(&cache->shaded); });
+        flush_shade_buffer(&g_main_shaded);
+        (void)drain_mark_queue(MarkMode::Paused, baf_time_monotonic_ns() + kClosingDrainNs, UINT64_MAX);
+        if (mark_queue_idle()) {
+            close_cycle_paused();
+            g_mark_in_pause = g_cycle.mark_ns <= kOpeningDrainNs;
+            closed = true;
+        }
+    }
+    if (closed) {
+        publish_cycle();
+    } else {
+        wake_background_markers();
+    }
+}
+
+void advance_cycle_locked(uint64_t incoming_bytes) {
+    if (baf_gc_marking != 0) {
+        if (mark_queue_idle()) {
+            try_close_cycle_locked();
+        }
+        return;
+    }
+    const auto due = [incoming_bytes] {
+        return g_bytes_allocated + incoming_bytes >= g_gc_threshold || external_allocation_limit_reached();
+    };
+    if (!due()) {
+        return;
+    }
+    // Finish the last sweep in steps before opening another cycle.
+    sweep_batch_locked(kCatchUpSweepBatch);
+    if (!has_pending_sweep() && due()) {
+        open_cycle_locked();
+    }
+}
+
+// Trace in proportion to what has been allocated since the cycle opened, so
+// allocation cannot outrun marking. Runs outside the heap lock.
+void assist_marking() {
+    if (__atomic_load_n(&baf_gc_marking, __ATOMIC_RELAXED) == 0) {
+        return;
+    }
+    const uint64_t bytes = __atomic_load_n(&g_bytes_allocated, __ATOMIC_RELAXED);
+    const uint64_t external = __atomic_load_n(&g_external_bytes, __ATOMIC_RELAXED);
+    uint64_t grown = bytes > g_open_bytes ? bytes - g_open_bytes : 0;
+    grown += external > g_open_external_bytes ? external - g_open_external_bytes : 0;
+    const double progress = static_cast<double>(grown) / static_cast<double>(g_assist_runway);
+    const uint64_t target = static_cast<uint64_t>(progress * static_cast<double>(g_expected_units));
+    const uint64_t done = mark_units_done();
+    if (done < target || progress > 1.0) {
+        // Past the goal, every allocation slice pays for a full assist.
+        const uint64_t units = progress > 1.0 ? UINT64_MAX : target - done;
+        (void)drain_mark_queue(MarkMode::Task, baf_time_monotonic_ns() + kAssistSliceNs, units);
+    }
+}
+
+// Finish any open cycle, then run a whole one so that everything unreachable
+// at the call is found. Other tasks keep running.
+void collect_and_wait() {
+    uint64_t target = 0;
+    for (;;) {
+        {
+            baf_thread_detail::HeapAccess access;
+            if (target == 0) {
+                target = g_collections + (baf_gc_marking != 0 ? 2 : 1);
+            }
+            if (baf_gc_marking != 0) {
+                if (mark_queue_idle()) {
+                    try_close_cycle_locked();
+                }
+            } else if (g_collections < target) {
+                sweep_batch_locked(UINT64_MAX);
+                open_cycle_locked();
+            }
+            if (baf_gc_marking == 0 && g_collections >= target) {
+                sweep_batch_locked(UINT64_MAX);
+                return;
+            }
+        }
+        (void)drain_mark_queue(MarkMode::Task, baf_time_monotonic_ns() + kForcedSliceNs, UINT64_MAX);
+        // Let other tasks and the markers run between slices. The deadline has to
+        // be in the future, or this task resumes before the timers are polled.
+        if (baf_rt_threaded) {
+            baf_thread_detail::task_sleep_ns(kForcedYieldNs);
+        }
+        (void)baf_sys_detail::syscall(SYS_sched_yield, 0);
+    }
 }
 
 void* alloc_large_object_unlocked(const BafTypeDesc* desc, uint64_t elem_count, uint64_t total_bytes,
@@ -389,6 +603,8 @@ void* alloc_large_object_unlocked(const BafTypeDesc* desc, uint64_t elem_count, 
             obj->elem_count = elem_count;
             obj->payload_bytes = total_bytes;
             obj->marked = 0;
+            obj->birth_epoch = g_alloc_epoch;
+            publish_large_object(obj);
             obj->next = tc->pending_large_head;
             tc->pending_large_head = obj;
             if (tc->pending_large_tail == nullptr) {
@@ -400,6 +616,7 @@ void* alloc_large_object_unlocked(const BafTypeDesc* desc, uint64_t elem_count, 
         }
     }
 
+    assist_marking();
     LargeObj* obj = nullptr;
     ThreadGcCache* tc = nullptr;
     {
@@ -411,9 +628,7 @@ void* alloc_large_object_unlocked(const BafTypeDesc* desc, uint64_t elem_count, 
         sync_fast_alloc();
         sweep_batch_locked(kSweepBatch);
 
-        if (g_bytes_allocated + alloc_payload >= g_gc_threshold || external_allocation_limit_reached()) {
-            collect_locked();
-        }
+        advance_cycle_locked(alloc_payload);
 
         if (pages >= 1 && pages <= kMaxLargeCachePages && g_large_cache_bins[pages] != nullptr) {
             obj = g_large_cache_bins[pages];
@@ -459,6 +674,8 @@ void* alloc_large_object_unlocked(const BafTypeDesc* desc, uint64_t elem_count, 
     obj->elem_count = elem_count;
     obj->payload_bytes = total_bytes;
     obj->marked = 0;
+    obj->birth_epoch = g_alloc_epoch;
+    publish_large_object(obj);
 
     if (tc != nullptr) {
         obj->next = tc->pending_large_head;
@@ -470,10 +687,9 @@ void* alloc_large_object_unlocked(const BafTypeDesc* desc, uint64_t elem_count, 
         __atomic_store_n(&tc->pending_bytes, tc->pending_bytes + total_bytes, __ATOMIC_RELAXED);
     } else {
         baf_thread_detail::HeapAccess access;
-        index_large_object(obj);
+        ++g_large_count;
         obj->next = g_large_objects;
         g_large_objects = obj;
-        maybe_activate_persistent_index();
         ++g_live_objects;
         g_bytes_allocated += total_bytes;
     }
@@ -553,6 +769,7 @@ void* alloc_array_impl(const BafTypeDesc* elem_desc, int64_t count, bool zero_pa
     }
 
     release_retired_mappings();
+    assist_marking();
     baf_thread_detail::HeapAccess access;
     ThreadGcCache* tc = baf_rt_threaded ? baf_thread_detail::current_gc_cache() : nullptr;
     if (tc != nullptr) {
@@ -561,9 +778,7 @@ void* alloc_array_impl(const BafTypeDesc* elem_desc, int64_t count, bool zero_pa
     sync_fast_alloc();
     sweep_batch_locked(kSweepBatch);
 
-    if (g_bytes_allocated + alloc_payload >= g_gc_threshold || external_allocation_limit_reached()) {
-        collect_locked();
-    }
+    advance_cycle_locked(alloc_payload);
 
     SpanBucket* b = get_array_bucket(elem_desc, total_bytes);
     GcSpan* s = nullptr;
@@ -636,6 +851,10 @@ void cache_thread_obj_span(ThreadGcCache* tc, const BafTypeDesc* desc, GcSpan* s
 
 namespace baf_gc_detail {
 
+ShadeBuffer* current_shade_buffer() {
+    return baf_rt_threaded ? &baf_thread_detail::current_gc_cache()->shaded : &g_main_shaded;
+}
+
 bool assist_sweep() {
     if (!has_pending_sweep()) {
         return false;
@@ -662,10 +881,9 @@ void poll_external_allocation_pressure() {
     if (!external_allocation_limit_reached()) {
         return;
     }
+    assist_marking();
     baf_thread_detail::HeapAccess access;
-    if (external_allocation_limit_reached()) {
-        collect_locked();
-    }
+    advance_cycle_locked(0);
 }
 
 } // namespace baf_gc_detail
@@ -684,6 +902,7 @@ void baf_rt_init(void) {
 }
 
 void baf_rt_shutdown(void) {
+    shutdown_marking();
     {
         baf_thread_detail::HeapAccess access;
         sync_fast_alloc();
@@ -705,7 +924,7 @@ void baf_rt_shutdown(void) {
         obj = next;
     }
     g_large_objects = nullptr;
-    clear_large_object_index();
+    g_large_count = 0;
 
     for (uint64_t p = 0; p <= kMaxLargeCachePages; ++p) {
         LargeObj* cached = g_large_cache_bins[p];
@@ -720,7 +939,7 @@ void baf_rt_shutdown(void) {
     g_thread_large_cache_bytes = 0;
 
     shutdown_span_tables();
-    shutdown_mark_stack();
+    reset_sweep();
 
     g_live_objects = 0;
     g_bytes_allocated = 0;
@@ -728,6 +947,11 @@ void baf_rt_shutdown(void) {
     g_reclaimed_bytes = 0;
     g_collections = 0;
     g_last_cycle = {};
+    g_cycle = {};
+    g_last_units = 0;
+    g_mark_in_pause = true;
+    g_main_shaded.count = 0;
+    g_gc_goal = kMinThresholdBytes;
     g_gc_threshold = kMinThresholdBytes;
     __atomic_store_n(&g_external_bytes, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&g_external_threshold, kMinExternalThresholdBytes, __ATOMIC_RELAXED);
@@ -744,6 +968,7 @@ void* baf_gc_alloc_slow(const BafTypeDesc* desc) {
     }
 
     release_retired_mappings();
+    assist_marking();
     baf_thread_detail::HeapAccess access;
     ThreadGcCache* tc = baf_rt_threaded ? baf_thread_detail::current_gc_cache() : nullptr;
     if (tc != nullptr) {
@@ -752,9 +977,7 @@ void* baf_gc_alloc_slow(const BafTypeDesc* desc) {
     sync_fast_alloc();
     sweep_batch_locked(kSweepBatch);
 
-    if (g_bytes_allocated + alloc_payload >= g_gc_threshold || external_allocation_limit_reached()) {
-        collect_locked();
-    }
+    advance_cycle_locked(alloc_payload);
 
     GcSpan* s = nullptr;
     if (tc != nullptr && desc != nullptr) {
@@ -812,9 +1035,10 @@ void* baf_gc_alloc_slow(const BafTypeDesc* desc) {
         tc->budget_bytes = compute_thread_budget();
     } else if (!span_has_free(s)) {
         unlink_partial_span(s);
-    } else if (desc != nullptr && g_bytes_allocated + alloc_payload < g_gc_threshold) {
+    } else if (desc != nullptr && (baf_gc_marking != 0 || g_bytes_allocated + alloc_payload < g_gc_threshold)) {
         const uint64_t span_rem = static_cast<uint64_t>(s->capacity - s->free_cursor);
-        const uint64_t budget_rem = (g_gc_threshold - g_bytes_allocated - 1) / alloc_payload;
+        const uint64_t budget_rem = baf_gc_marking != 0
+            ? span_rem : (g_gc_threshold - g_bytes_allocated - 1) / alloc_payload;
         const uint64_t arm_slots = (span_rem < budget_rem) ? span_rem : budget_rem;
         if (arm_slots > 0) {
             g_fast_span = s;
@@ -840,10 +1064,7 @@ void* baf_gc_alloc_array_uninit(const BafTypeDesc* elem_desc, int64_t count) {
 }
 
 void baf_gc_collect(void) {
-    {
-        baf_thread_detail::HeapAccess access;
-        collect_locked(true);
-    }
+    collect_and_wait();
     release_retired_mappings(UINT64_MAX);
 }
 

@@ -119,29 +119,12 @@ void CodegenImpl::emit_start_asm() {
 void CodegenImpl::emit_runtime_init(llvm::Value* init_sp) {
     builder_.CreateCall(rt_init_);
     builder_.CreateCall(os_init_args_, {init_sp});
-    // Preserve the standalone runtime path while registering global storage that can hold an any.
-    auto contains_any = [](auto& self, const Type* type, std::unordered_set<const Type*>& seen) -> bool {
-        if (!seen.insert(type).second) return false;
-        if (type->is_any()) return true;
-        if (type->is_pointer() || type->is_slice()) return self(self, type->elem, seen);
-        if (type->is_map()) return self(self, type->key, seen) || self(self, type->val, seen);
-        if (type->is_struct()) {
-            for (const auto& field : type->struct_info->fields) {
-                if (self(self, field.type, seen)) return true;
-            }
-        }
-        return false;
-    };
     std::vector<llvm::Constant*> roots;
     for (const auto& [pkg, globals] : globals_) {
         for (const auto& [name, storage] : globals) {
             auto* global = llvm::cast<llvm::GlobalVariable>(storage.ptr);
             if (global->isConstant()) {
                 continue;
-            }
-            if (!sema_.uses_spawn) {
-                std::unordered_set<const Type*> seen;
-                if (!contains_any(contains_any, storage.type, seen)) continue;
             }
             std::vector<uint64_t> offsets;
             collect_ptr_offsets(storage.type, 0, offsets);

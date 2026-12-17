@@ -103,6 +103,7 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/void_symmetry.baf" "$VOID_SYMMETRY_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/gc_sync_stress.baf" "stress_ok=true,mu=1200,rw=600,once=1" "$flag" "$mode"
     run_case "$E2E_DIR/gc_large_heap.baf" "large_heap_ok" "$flag" "$mode"
+    run_case "$E2E_DIR/gc_globals.baf" "0 corrupted" "$flag" "$mode"
     if [[ "$mode" == "optimized" ]]; then
         run_case "$E2E_DIR/gc_optimization.baf" "$GC_OPT_EXPECTED" "$flag" "$mode"
     else

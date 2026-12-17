@@ -1,4 +1,4 @@
-#include "gc_internal.hpp"
+#include "gc_mark.hpp"
 #include "sys_internal.hpp"
 #include "thread_internal.hpp"
 
@@ -11,6 +11,7 @@ struct BafMap {
     const BafTypeDesc* val_desc;
     bool key_is_string;
     bool using_inline_slots;
+    uint32_t table_version; // Odd while rehash replaces the table.
     uint64_t cap;
     uint64_t len;
     uint64_t tombstones;
@@ -265,30 +266,34 @@ bool keys_equal(const BafMap* m, const void* a, const void* b) {
     return baf_rt_memcmp(a, b, ksize) == 0;
 }
 
-void trace_desc_fields(uint8_t* base, const BafTypeDesc* desc, BafGcMarkCb mark_cb, void* ctx) {
+void trace_desc_fields(const uint8_t* base, const BafTypeDesc* desc, BafGcMarkCb mark_cb, void* ctx) {
     if (desc == nullptr || desc->ptr_count == 0 || desc->ptr_offsets == nullptr) {
         return;
     }
     for (uint64_t i = 0; i < desc->ptr_count; ++i) {
-        void* child = *reinterpret_cast<void* const*>(base + desc->ptr_offsets[i]);
+        void* child = __atomic_load_n(reinterpret_cast<void* const*>(base + desc->ptr_offsets[i]), __ATOMIC_RELAXED);
         mark_cb(child, ctx);
     }
 }
 
-void baf_map_gc_trace(void* obj, BafGcMarkCb mark_cb, void* ctx) {
-    auto* m = static_cast<BafMap*>(obj);
-    if (m == nullptr || m->states == nullptr) {
-        return;
-    }
-    const uint64_t ksize = m->key_desc->size;
-    const uint64_t vsize = m->val_desc->size;
-    for (uint64_t i = 0; i < m->cap; ++i) {
-        if (is_occupied(m->states[i])) {
-            trace_desc_fields(m->keys + i * ksize, m->key_desc, mark_cb, ctx);
-            trace_desc_fields(m->vals + i * vsize, m->val_desc, mark_cb, ctx);
-        }
+// A slot's references disappear when its entry is deleted or overwritten.
+inline void shade_slot(const uint8_t* slot, const BafTypeDesc* desc) {
+    if (__builtin_expect(__atomic_load_n(&baf_gc_marking, __ATOMIC_RELAXED) != 0, 0) && desc->ptr_count != 0) {
+        baf_gc_shade_words(slot, desc->size);
     }
 }
+
+} // namespace
+
+extern "C" void baf_map_gc_trace(void* obj, BafGcMarkCb mark_cb, void* ctx) {
+    BafMapTable table;
+    baf_map_read_table(obj, &table);
+    if (table.states != nullptr) {
+        baf_map_trace_range(&table, 0, table.cap, mark_cb, ctx);
+    }
+}
+
+namespace {
 
 uint64_t slot_width(const BafTypeDesc* desc) {
     return desc->size > 0 ? desc->size : 1;
@@ -352,31 +357,43 @@ void rehash(BafMap* m, uint64_t new_cap, uint8_t* inline_slots = nullptr) {
         panic_msg("panic: out of memory allocating map\n");
     }
 
-    m->cap = new_cap;
-    m->using_inline_slots = inline_slots != nullptr;
-    m->tombstones = 0;
-    m->states = raw;
-    m->keys = raw + keys_off;
-    m->vals = raw + vals_off;
-
+    uint8_t* states = raw;
+    uint8_t* keys = raw + keys_off;
+    uint8_t* vals = raw + vals_off;
     const uint64_t mask = new_cap - 1;
     for (uint64_t i = 0; i < old_cap; ++i) {
         if (is_occupied(old_states[i])) {
             const uint8_t* kptr = old_keys + i * ksize;
             const uint8_t* vptr = old_vals + i * vsize;
             uint64_t idx = hash_key(m, kptr) & mask;
-            while (is_occupied(m->states[idx])) {
-                add_crossing(m->states[idx]);
+            while (is_occupied(states[idx])) {
+                add_crossing(states[idx]);
                 idx = (idx + 1) & mask;
             }
-            m->states[idx] = kOccupiedBit;
-            copy_slot(m->keys + idx * ksize, kptr, ksize);
-            copy_slot(m->vals + idx * vsize, vptr, vsize);
+            states[idx] = kOccupiedBit;
+            copy_slot(keys + idx * ksize, kptr, ksize);
+            copy_slot(vals + idx * vsize, vptr, vsize);
         }
     }
 
-    if (!old_inline) {
-        baf_os_free(old_states);
+    // Swap in the filled table. A concurrent marker sees one table or the other.
+    const uint32_t version = m->table_version;
+    __atomic_store_n(&m->table_version, version + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&m->cap, new_cap, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->states, states, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->keys, keys, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->vals, vals, __ATOMIC_RELAXED);
+    __atomic_store_n(&m->table_version, version + 2, __ATOMIC_RELEASE);
+    m->using_inline_slots = inline_slots != nullptr;
+    m->tombstones = 0;
+
+    if (!old_inline && old_states != nullptr) {
+        if (__atomic_load_n(&baf_gc_marking, __ATOMIC_RELAXED) != 0) {
+            baf_gc_detail::defer_free_until_marked(old_states);
+        } else {
+            baf_os_free(old_states);
+        }
     }
     const uint64_t old_bytes = old_inline ? 0 : table_bytes(m, old_cap);
     const uint64_t new_bytes = m->using_inline_slots ? 0 : total_bytes;
@@ -432,6 +449,7 @@ uint8_t* map_write(BafMap* m, const void* key_ptr, WriteValue write_value) {
             }
         } else if (keys_equal(m, m->keys + idx * ksize, key_ptr)) {
             uint8_t* value = m->vals + idx * vsize;
+            shade_slot(value, m->val_desc);
             write_value(value, vsize, false);
             return value;
         }
@@ -450,6 +468,39 @@ uint64_t next_pow2(uint64_t v) {
 } // namespace
 
 extern "C" {
+
+void baf_map_read_table(const void* map, BafMapTable* out) {
+    const auto* m = static_cast<const BafMap*>(map);
+    for (;;) {
+        const uint32_t version = __atomic_load_n(&m->table_version, __ATOMIC_ACQUIRE);
+        if ((version & 1) == 0) {
+            *out = BafMapTable{
+                __atomic_load_n(&m->states, __ATOMIC_RELAXED),
+                __atomic_load_n(&m->keys, __ATOMIC_RELAXED),
+                __atomic_load_n(&m->vals, __ATOMIC_RELAXED),
+                __atomic_load_n(&m->cap, __ATOMIC_RELAXED),
+                m->key_desc,
+                m->val_desc,
+            };
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&m->table_version, __ATOMIC_RELAXED) == version) {
+                return;
+            }
+        }
+        baf_thread_detail::cpu_relax();
+    }
+}
+
+void baf_map_trace_range(const BafMapTable* table, uint64_t begin, uint64_t end, BafGcMarkCb mark_cb, void* ctx) {
+    const uint64_t ksize = table->key_desc->size;
+    const uint64_t vsize = table->val_desc->size;
+    for (uint64_t i = begin; i < end; ++i) {
+        if (is_occupied(__atomic_load_n(&table->states[i], __ATOMIC_ACQUIRE))) {
+            trace_desc_fields(table->keys + i * ksize, table->key_desc, mark_cb, ctx);
+            trace_desc_fields(table->vals + i * vsize, table->val_desc, mark_cb, ctx);
+        }
+    }
+}
 
 BafMap* baf_map_make(const BafTypeDesc* key_desc, const BafTypeDesc* val_desc,
                    bool key_is_string, int64_t cap_hint) {
@@ -548,6 +599,8 @@ void baf_map_delete(BafMap* m, const void* key_ptr) {
             return;
         }
         if (is_occupied(st) && keys_equal(m, m->keys + idx * ksize, key_ptr)) {
+            shade_slot(m->keys + idx * ksize, m->key_desc);
+            shade_slot(m->vals + idx * m->val_desc->size, m->val_desc);
             for (uint64_t crossed = home; crossed != idx; crossed = (crossed + 1) & mask) {
                 auto& state = states[crossed];
                 // A saturated count is sticky until rehash reconstructs it.

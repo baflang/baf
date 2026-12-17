@@ -1,4 +1,3 @@
-#include "gc_collect_internal.hpp"
 #include "gc_internal.hpp"
 #include "sys_internal.hpp"
 #include "thread_internal.hpp"
@@ -125,7 +124,6 @@ struct Worker {
     uint32_t rng_state;
     int32_t tid;
     int32_t id;
-    int32_t last_gc_epoch;
     bool is_main_worker;
     alignas(64) int32_t state;
     alignas(64) int64_t live_delta;
@@ -186,12 +184,6 @@ uint32_t global_free_count = 0;
 // Stop-the-world GC coordination.
 Mutex world_mutex;
 alignas(64) int32_t world_changed = 0;
-using GcJobFn = void (*)(uint32_t worker_id, void* ctx);
-GcJobFn gc_job_fn = nullptr;
-void* gc_job_ctx = nullptr;
-alignas(64) int32_t gc_job_epoch = 0;
-alignas(64) int32_t gc_job_active = 0;
-alignas(64) int32_t gc_active_helpers = 0;
 void* const* const* global_roots = nullptr;
 uint64_t global_root_count = 0;
 
@@ -263,33 +255,11 @@ inline void notify_world() {
     futex_wake(&world_changed, INT32_MAX);
 }
 
-void park_gc_loop(Worker* w) {
+void park_gc_loop() {
     while (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
         const int32_t gen = __atomic_load_n(&world_changed, __ATOMIC_SEQ_CST);
-        const int32_t active = __atomic_load_n(&gc_job_active, __ATOMIC_ACQUIRE);
-        const int32_t epoch = __atomic_load_n(&gc_job_epoch, __ATOMIC_ACQUIRE);
-        if (active != 0 && epoch != w->last_gc_epoch) {
-            __atomic_add_fetch(&gc_active_helpers, 1, __ATOMIC_SEQ_CST);
-            if (__atomic_load_n(&gc_job_active, __ATOMIC_SEQ_CST) != 0 &&
-                __atomic_load_n(&gc_job_epoch, __ATOMIC_ACQUIRE) == epoch) {
-                GcJobFn fn = gc_job_fn;
-                void* ctx = gc_job_ctx;
-                if (fn != nullptr) {
-                    fn(static_cast<uint32_t>(w->id), ctx);
-                }
-                w->last_gc_epoch = epoch;
-            }
-            if (__atomic_sub_fetch(&gc_active_helpers, 1, __ATOMIC_SEQ_CST) == 0) {
-                futex_wake(&gc_active_helpers, 1);
-            }
-            continue;
-        }
         if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) == 0) {
             break;
-        }
-        if (__atomic_load_n(&gc_job_active, __ATOMIC_SEQ_CST) != 0 &&
-            __atomic_load_n(&gc_job_epoch, __ATOMIC_ACQUIRE) != w->last_gc_epoch) {
-            continue;
         }
         futex_wait(&world_changed, gen);
     }
@@ -299,7 +269,7 @@ void park_worker_for_gc(Worker* w) {
     for (;;) {
         __atomic_store_n(&w->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
         notify_world();
-        park_gc_loop(w);
+        park_gc_loop();
         __atomic_store_n(&w->state, kWorkerRunning, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) == 0) {
             return;
@@ -389,7 +359,6 @@ void spawn_os_worker_locked(bool is_spare) {
         w->rng_state = 1;
     }
     w->tid = 0;
-    w->last_gc_epoch = 0;
     w->is_main_worker = false;
     w->state = kWorkerBlocked;
     w->live_delta = 0;
@@ -1939,14 +1908,14 @@ void heap_access_enter_impl() {
         __atomic_store_n(&self->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
             notify_world();
-            park_gc_loop(self);
+            park_gc_loop();
             continue;
         }
         world_mutex.lock();
         if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
             world_mutex.unlock();
             notify_world();
-            park_gc_loop(self);
+            park_gc_loop();
             continue;
         }
         __atomic_store_n(&self->state, kWorkerRunning, __ATOMIC_SEQ_CST);
@@ -2012,63 +1981,12 @@ void resume_world_impl() {
     notify_world();
 }
 
-uint32_t gc_worker_count_impl() {
-    const uint32_t n = __atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE);
-    return (n > 0 && target_workers > 1) ? n : 1U;
-}
-
-void prepare_gc_workers_impl(uint32_t desired) {
-    if (desired > target_workers) {
-        desired = target_workers;
+uint32_t running_workers_impl() {
+    uint32_t running = 0;
+    for (Worker* w = __atomic_load_n(&all_workers, __ATOMIC_ACQUIRE); w != nullptr; w = w->next) {
+        running += __atomic_load_n(&w->state, __ATOMIC_RELAXED) == kWorkerRunning;
     }
-    if (desired <= __atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE)) {
-        return;
-    }
-    Lock lock(workers_mutex);
-    while (worker_vec_len < desired) {
-        const uint32_t before = worker_vec_len;
-        spawn_os_worker_locked(false);
-        if (worker_vec_len == before) {
-            return;
-        }
-    }
-}
-
-void run_gc_parallel_impl(void (*fn)(uint32_t worker_id, void* ctx), void* ctx, bool wake_idle) {
-    if (__atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE) <= 1) {
-        fn(0, ctx);
-        return;
-    }
-    Worker* self = current_worker();
-    const uint32_t self_id = (self != nullptr) ? static_cast<uint32_t>(self->id) : 0U;
-    gc_job_fn = fn;
-    gc_job_ctx = ctx;
-    __atomic_add_fetch(&gc_job_epoch, 1, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&gc_job_active, 1, __ATOMIC_SEQ_CST);
-    notify_world();
-    if (wake_idle) {
-        wake_all_workers();
-    }
-
-    fn(self_id, ctx);
-
-    __atomic_store_n(&gc_job_active, 0, __ATOMIC_SEQ_CST);
-    for (;;) {
-        if (__atomic_load_n(&gc_active_helpers, __ATOMIC_SEQ_CST) == 0) {
-            break;
-        }
-        for (int spin = 0; spin < 64; ++spin) {
-            cpu_pause_sched();
-            if (__atomic_load_n(&gc_active_helpers, __ATOMIC_SEQ_CST) == 0) {
-                return;
-            }
-        }
-        const int32_t cur = __atomic_load_n(&gc_active_helpers, __ATOMIC_SEQ_CST);
-        if (cur == 0) {
-            break;
-        }
-        futex_wait(&gc_active_helpers, cur);
-    }
+    return running;
 }
 
 void park_for_gc_impl() {
@@ -2264,7 +2182,6 @@ void shutdown_task_resources_impl() {
     baf_rt_threaded = false;
     baf_thread_detail::hooks = TaskHooks{};
     __atomic_store_n(&stop_requested_flag, 0, __ATOMIC_RELAXED);
-    baf_gc_detail::shutdown_parallel_gc();
 
     if (epfd >= 0) {
         (void)syscall(SYS_close, static_cast<uint64_t>(epfd));
@@ -2332,11 +2249,6 @@ void shutdown_task_resources_impl() {
     poller_wake_pending = 0;
     netpoll_open_count = 0;
     shutting_down = false;
-    gc_job_fn = nullptr;
-    gc_job_ctx = nullptr;
-    gc_job_epoch = 0;
-    gc_job_active = 0;
-    gc_active_helpers = 0;
     main_worker = Worker{};
     main_task = Task{};
     global_roots = nullptr;
@@ -2604,11 +2516,7 @@ void baf_task_init(void* const* const* roots, uint64_t count) {
         sum_gc_pending_impl,
         stop_world_impl,
         resume_world_impl,
-        gc_worker_count_impl,
-        prepare_gc_workers_impl,
-        run_gc_parallel_impl,
-        baf_gc_detail::collect_heap_parallel,
-        baf_gc_detail::shutdown_parallel_gc,
+        running_workers_impl,
         mark_task_roots_impl,
         shutdown_task_resources_impl,
         park_for_gc_impl,

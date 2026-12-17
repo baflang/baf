@@ -63,6 +63,6 @@
 
 ## Compiler and runtime
 
-- [ ] **Scalable garbage collection.** Keep allocation cheap on small heaps and move large-heap tracing and reclamation off the pause path. Introduce young collections when measurements show a reduction in total GC work. [GC design](design/gc.md)
+- [ ] **Scalable garbage collection.** Large heaps are marked concurrently and swept lazily. Next, pace collection by memory footprint and sweep in the background. Introduce young collections when measurements show a reduction in total GC work. [GC design](design/gc.md)
 - [ ] **Growable task stacks.** Replace the fixed 128 KiB task stacks so deep recursion can continue past the current limit without hitting the 4 KiB guard page and crashing with `SIGSEGV`. [Current stack allocation](runtime/src/tasks.cpp)
 - [ ] **Debug information.** Emit DWARF from LLVM codegen so debuggers can show Baf source locations and local variables.

@@ -20,6 +20,14 @@ namespace baf_thread_detail {
 
 struct PollDesc;
 
+inline void cpu_relax() {
+#if defined(__x86_64__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield");
+#endif
+}
+
 void* map_stack(uint64_t size, uint64_t guard_size);
 bool set_thread_pointer(void* ptr);
 int64_t clone_thread(uint64_t flags, void* stack, int32_t* tid, void* tls, void (*entry)());
@@ -64,11 +72,7 @@ private:
             if (__atomic_load_n(&state, __ATOMIC_RELAXED) == 0 && try_lock(state)) {
                 return;
             }
-#if defined(__x86_64__)
-            __builtin_ia32_pause();
-#elif defined(__aarch64__)
-            asm volatile("yield");
-#endif
+            cpu_relax();
         }
         while (__atomic_exchange_n(&state, 2, __ATOMIC_ACQUIRE) != 0) {
             futex_wait(&state, 2);
@@ -140,11 +144,7 @@ struct __attribute__((visibility("hidden"))) TaskHooks {
     void (*sum_gc_pending)(uint64_t* objs_out, uint64_t* bytes_out);
     void (*stop_world)();
     void (*resume_world)();
-    uint32_t (*gc_worker_count)();
-    void (*prepare_gc_workers)(uint32_t desired);
-    void (*run_gc_parallel)(void (*fn)(uint32_t worker_id, void* ctx), void* ctx, bool wake_idle);
-    void (*collect_heap_parallel)(bool lazy_sweep);
-    void (*shutdown_parallel_gc)();
+    uint32_t (*running_workers)();
     void (*mark_task_roots)(BafGcMarkCb mark, void* ctx);
     void (*shutdown_task_resources)();
     void (*park_for_gc)();
@@ -185,8 +185,8 @@ void sum_thread_gc_pending(uint64_t* objs_out, uint64_t* bytes_out);
 
 void stop_world();
 void resume_world();
-uint32_t gc_worker_count();
-void run_gc_parallel(void (*fn)(uint32_t worker_id, void* ctx), void* ctx, bool wake_idle);
+// Workers executing tasks or scheduling, as opposed to idle or in a system call.
+uint32_t running_workers();
 
 inline void task_block_begin() {
     if (baf_rt_threaded && hooks.task_block_begin != nullptr) {

@@ -3,15 +3,12 @@
 namespace baf_gc_detail {
 
 GcSpan* g_all_spans = nullptr;
+uintptr_t* g_page_root[1ULL << kPageRootBits] = {};
 
 namespace {
 
 constexpr uint64_t kMaxCachedEmptySpans = 512;         // 8 MiB empty span reuse cache
-constexpr uint64_t kSpanTableInitCap = 256;
 constexpr uint64_t kTypeTableInitCap = 64;
-
-constexpr uintptr_t kDirEmpty = 0;
-constexpr uintptr_t kDirTombstone = 1;
 
 struct TypeBucketEntry {
     const BafTypeDesc* key;
@@ -21,10 +18,7 @@ struct TypeBucketEntry {
 GcSpan* g_empty_span_cache = nullptr;
 uint64_t g_empty_span_count = 0;
 
-uintptr_t* g_span_table = nullptr;
-uint64_t g_span_cap = 0;
-uint64_t g_span_len = 0;
-uint64_t g_span_tombstones = 0;
+uint64_t g_span_count = 0;
 
 TypeBucketEntry* g_type_table = nullptr;
 uint64_t g_type_cap = 0;
@@ -71,99 +65,6 @@ void release_empty_span(GcSpan* s) {
         ++g_empty_span_count;
     } else {
         retire_mapping(s, kSpanSize);
-    }
-}
-
-// --- Span Directory (Open-Addressed Hash Set of Aligned Span Bases) ---
-
-inline uint64_t hash_span_base(uintptr_t base) {
-    uint64_t x = static_cast<uint64_t>(base >> kSpanShift) * 11400714819323198485ULL;
-    return x ^ (x >> 33);
-}
-
-void span_table_rehash(uint64_t new_cap) {
-    uintptr_t* old_table = g_span_table;
-    const uint64_t old_cap = g_span_cap;
-
-    const uint64_t map_bytes = align_up_page(new_cap * sizeof(uintptr_t));
-    g_span_table = static_cast<uintptr_t*>(baf_sys_mmap(map_bytes));
-    if (g_span_table == nullptr) {
-        panic_gc("panic: out of memory in GC span directory", 0, false);
-    }
-    g_span_cap = new_cap;
-    g_span_len = 0;
-    g_span_tombstones = 0;
-
-    const uint64_t mask = new_cap - 1;
-    for (uint64_t i = 0; i < old_cap; ++i) {
-        const uintptr_t entry = old_table[i];
-        if (entry > kDirTombstone) {
-            uint64_t idx = hash_span_base(entry) & mask;
-            while (g_span_table[idx] != kDirEmpty) {
-                idx = (idx + 1) & mask;
-            }
-            g_span_table[idx] = entry;
-            ++g_span_len;
-        }
-    }
-    if (old_table != nullptr) {
-        baf_sys_munmap(old_table, align_up_page(old_cap * sizeof(uintptr_t)));
-    }
-}
-
-void span_table_insert(GcSpan* span) {
-    if (g_span_cap == 0) {
-        span_table_rehash(kSpanTableInitCap);
-    } else if ((g_span_len + g_span_tombstones + 1) * 10 >= g_span_cap * 7) {
-        const uint64_t next_cap = (g_span_len * 2 >= g_span_cap) ? (g_span_cap * 2) : g_span_cap;
-        span_table_rehash(next_cap > kSpanTableInitCap ? next_cap : kSpanTableInitCap);
-    }
-
-    const uintptr_t key = reinterpret_cast<uintptr_t>(span);
-    const uint64_t mask = g_span_cap - 1;
-    uint64_t idx = hash_span_base(key) & mask;
-    uint64_t first_tomb = UINT64_MAX;
-    for (uint64_t probe = 0; probe < g_span_cap; ++probe) {
-        const uintptr_t entry = g_span_table[idx];
-        if (entry == kDirEmpty) {
-            const uint64_t ins = (first_tomb != UINT64_MAX) ? first_tomb : idx;
-            if (g_span_table[ins] == kDirTombstone) {
-                --g_span_tombstones;
-            }
-            g_span_table[ins] = key;
-            ++g_span_len;
-            return;
-        }
-        if (entry == kDirTombstone) {
-            if (first_tomb == UINT64_MAX) {
-                first_tomb = idx;
-            }
-        } else if (entry == key) {
-            return;
-        }
-        idx = (idx + 1) & mask;
-    }
-}
-
-void span_table_erase(GcSpan* span) {
-    if (g_span_cap == 0 || g_span_len == 0) {
-        return;
-    }
-    const uintptr_t key = reinterpret_cast<uintptr_t>(span);
-    const uint64_t mask = g_span_cap - 1;
-    uint64_t idx = hash_span_base(key) & mask;
-    for (uint64_t probe = 0; probe < g_span_cap; ++probe) {
-        const uintptr_t entry = g_span_table[idx];
-        if (entry == kDirEmpty) {
-            return;
-        }
-        if (entry == key) {
-            g_span_table[idx] = kDirTombstone;
-            --g_span_len;
-            ++g_span_tombstones;
-            return;
-        }
-        idx = (idx + 1) & mask;
     }
 }
 
@@ -236,21 +137,37 @@ void unlink_all_span(GcSpan* s) {
 
 } // namespace
 
-GcSpan* find_span_by_base(uintptr_t base) {
-    if (g_span_cap == 0 || g_span_len == 0 || base == 0) {
-        return nullptr;
+void publish_pages(const void* start, uint64_t bytes, uintptr_t entry) {
+    uintptr_t page = reinterpret_cast<uintptr_t>(start) >> kPageShift;
+    const uintptr_t end = page + (bytes >> kPageShift);
+    while (page < end) {
+        uintptr_t** root = &g_page_root[page >> kPageLeafBits];
+        uintptr_t* leaf = __atomic_load_n(root, __ATOMIC_ACQUIRE);
+        if (leaf == nullptr) {
+            constexpr uint64_t kLeafBytes = sizeof(uintptr_t) << kPageLeafBits;
+            auto* fresh = static_cast<uintptr_t*>(baf_sys_mmap(kLeafBytes));
+            if (fresh == nullptr) {
+                panic_gc("panic: out of memory in GC page directory", 0, false);
+            }
+            if (__atomic_compare_exchange_n(root, &leaf, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                leaf = fresh;
+            } else {
+                baf_sys_munmap(fresh, kLeafBytes);
+            }
+        }
+        do {
+            __atomic_store_n(&leaf[page & ((1ULL << kPageLeafBits) - 1)], entry, __ATOMIC_RELEASE);
+            ++page;
+        } while (page < end && (page & ((1ULL << kPageLeafBits) - 1)) != 0);
     }
-    const uint64_t mask = g_span_cap - 1;
-    uint64_t idx = hash_span_base(base) & mask;
-    for (;;) {
-        const uintptr_t entry = g_span_table[idx];
-        if (entry == base) {
-            return reinterpret_cast<GcSpan*>(base);
+}
+
+void clear_page_directory() {
+    for (uintptr_t*& leaf : g_page_root) {
+        if (leaf != nullptr) {
+            baf_sys_munmap(leaf, sizeof(uintptr_t) << kPageLeafBits);
+            leaf = nullptr;
         }
-        if (entry == kDirEmpty) {
-            return nullptr;
-        }
-        idx = (idx + 1) & mask;
     }
 }
 
@@ -373,6 +290,7 @@ GcSpan* create_span_for_bucket(SpanBucket* b) {
     s->has_ptrs = b->has_ptrs;
     s->has_finalizer = b->has_finalizer;
     s->sweep_epoch = g_sweep_epoch;
+    s->birth_epoch = g_alloc_epoch;
     const BafTypeDesc* desc = b->type;
     s->has_pointer_pair = !b->is_array_bucket && desc != nullptr && desc->trace_fn == nullptr &&
                           desc->ptr_count == 2 && desc->ptr_offsets != nullptr &&
@@ -384,7 +302,8 @@ GcSpan* create_span_for_bucket(SpanBucket* b) {
                                : -1;
 
     link_all_span(s);
-    span_table_insert(s);
+    publish_pages(s, kSpanSize, reinterpret_cast<uintptr_t>(s));
+    ++g_span_count;
     link_partial_span(s);
     return s;
 }
@@ -392,22 +311,13 @@ GcSpan* create_span_for_bucket(SpanBucket* b) {
 void release_span(GcSpan* span) {
     unlink_partial_span(span);
     unlink_all_span(span);
-    span_table_erase(span);
+    publish_pages(span, kSpanSize, 0);
+    --g_span_count;
     release_empty_span(span);
 }
 
 uint64_t active_span_count() {
-    return g_span_len;
-}
-
-void shrink_span_table() {
-    if (g_span_cap > kSpanTableInitCap && g_span_len * 8 < g_span_cap) {
-        uint64_t next_cap = g_span_cap;
-        while (next_cap > kSpanTableInitCap && g_span_len * 4 < next_cap) {
-            next_cap >>= 1;
-        }
-        span_table_rehash(next_cap);
-    }
+    return g_span_count;
 }
 
 void shutdown_spans() {
@@ -448,13 +358,8 @@ void shutdown_spans() {
 }
 
 void shutdown_span_tables() {
-    if (g_span_table != nullptr) {
-        baf_sys_munmap(g_span_table, align_up_page(g_span_cap * sizeof(uintptr_t)));
-        g_span_table = nullptr;
-    }
-    g_span_cap = 0;
-    g_span_len = 0;
-    g_span_tombstones = 0;
+    clear_page_directory();
+    g_span_count = 0;
 
     if (g_type_table != nullptr) {
         for (uint64_t i = 0; i < g_type_cap; ++i) {

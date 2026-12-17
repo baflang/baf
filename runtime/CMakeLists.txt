@@ -6,8 +6,8 @@ set(BAF_RUNTIME_SOURCES
     src/thread_state.cpp
     src/inline_fastpaths.cpp
     src/gc.cpp
-    src/gc_collect.cpp
-    src/gc_collect_parallel.cpp
+    src/gc_mark.cpp
+    src/gc_sweep.cpp
     src/gc_spans.cpp
     src/tasks.cpp
     src/sync.cpp
@@ -28,6 +28,11 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
 else()
     message(FATAL_ERROR "Baf runtime does not support ${CMAKE_SYSTEM_PROCESSOR}")
+endif()
+
+option(BAF_GC_VERIFY "Collect constantly and check every concurrent mark against a full trace" OFF)
+if(BAF_GC_VERIFY)
+    list(APPEND BAF_RUNTIME_ARCH_OPTIONS -DBAF_GC_VERIFY)
 endif()
 
 add_library(baf_runtime STATIC ${BAF_RUNTIME_SOURCES})

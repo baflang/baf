@@ -60,6 +60,10 @@ struct alignas(16) GcSpan {
     uint64_t alloc_bits[kBitmapWords];
     uint64_t mark_bits[kBitmapWords];
     uint64_t sweep_epoch;
+    uint64_t birth_epoch;
+#ifdef BAF_GC_VERIFY
+    uint64_t seen_bits[kBitmapWords];
+#endif
 };
 
 constexpr uint64_t kSpanDataOffset = (sizeof(GcSpan) + 15) & ~uint64_t(15);
@@ -68,19 +72,19 @@ static_assert((kSpanSize - kSpanDataOffset) / 8 <= kBitmapWords * 64,
 
 struct alignas(16) LargeObj {
     LargeObj* next;
-    LargeObj* address_left;
-    LargeObj* address_right;
     const BafTypeDesc* type;
     uint64_t elem_count;
     uint64_t payload_bytes;
     uint64_t mmap_bytes;
     uint64_t marked;
+    uint64_t birth_epoch;
+    uint64_t reserved;
 };
 
 static_assert(sizeof(LargeObj) % 16 == 0, "LargeObj must preserve 16-byte payload alignment");
 
 constexpr uint64_t kMaxLargeCachePages = 64; // Up to 256 KiB
-constexpr uint64_t kMaxLargeCacheTotalBytes = 8 * 1024 * 1024;
+constexpr uint64_t kMaxLargeCacheTotalBytes = 16 * 1024 * 1024;
 
 extern uint8_t g_fast_slot_shift;
 extern GcSpan* g_all_spans;
@@ -92,11 +96,30 @@ extern uint64_t g_live_objects;
 extern uint64_t g_bytes_allocated;
 extern BafGcCycleStats g_last_cycle;
 extern uint64_t g_sweep_epoch;
-extern bool g_recruit_idle_markers;
+
+// Advances when a mark phase opens. During that phase and the sweep after it,
+// storage born in the current epoch is live: the collector neither traces nor
+// reclaims it, and tasks allocate only from it. Older spans therefore keep a
+// fixed shape while background threads read them.
+extern uint64_t g_alloc_epoch;
 
 constexpr uint64_t kThreadObjCacheSlots = 8;
 constexpr uint64_t kMaxThreadLargeCachePages = 32;
 constexpr uint64_t kMaxThreadLargeCacheBytes = 2 * 1024 * 1024;
+
+struct MarkItem {
+    void* owner;
+    uint32_t slot;
+    uint32_t is_large;
+};
+
+constexpr uint32_t kMarkChunkCap = 128;
+
+// Objects a task shaded while overwriting references to them.
+struct ShadeBuffer {
+    uint32_t count;
+    MarkItem items[kMarkChunkCap];
+};
 
 struct ThreadGcCache {
     const BafTypeDesc* obj_descs[kThreadObjCacheSlots];
@@ -111,6 +134,7 @@ struct ThreadGcCache {
     uint64_t pending_objs;
     uint64_t pending_bytes;
     uint64_t budget_bytes;
+    ShadeBuffer shaded;
 };
 
 void flush_thread_cache_for_gc(ThreadGcCache* cache);
@@ -122,14 +146,39 @@ void retire_mapping(void* addr, uint64_t bytes);
 bool release_retired_mappings(uint64_t budget = kRetiredMappingBatchBytes);
 uint64_t retired_mapping_bytes();
 
-// The collector reads the address tree while the world is stopped. The allocator
-// publishes pending objects and changes the tree under the heap lock.
-void index_large_object(LargeObj* obj);
-void maybe_activate_persistent_index();
-void prepare_large_index_for_mark();
-void unindex_large_object(LargeObj* obj);
-LargeObj* find_large_object(uintptr_t addr);
-void clear_large_object_index();
+// --- Page directory ---
+//
+// Maps every 4 KiB page of the heap to its span or large object. Entries are
+// published before an object can be referenced and removed only by the sweeper,
+// which never overlaps a mark phase, so readers need no lock.
+
+constexpr uint64_t kPageShift = 12;
+constexpr uint64_t kAddressBits = 48;
+constexpr uint64_t kPageLeafBits = 18; // One leaf covers 1 GiB.
+constexpr uint64_t kPageRootBits = kAddressBits - kPageShift - kPageLeafBits;
+constexpr uintptr_t kLargeEntryTag = 1;
+
+extern uintptr_t* g_page_root[1ULL << kPageRootBits];
+
+void publish_pages(const void* start, uint64_t bytes, uintptr_t entry);
+void clear_page_directory();
+
+inline void publish_large_object(LargeObj* obj) {
+    publish_pages(obj, obj->mmap_bytes, reinterpret_cast<uintptr_t>(obj) | kLargeEntryTag);
+}
+
+inline uintptr_t find_page(uintptr_t addr) {
+    if (__builtin_expect((addr >> kAddressBits) != 0, 0)) {
+        return 0;
+    }
+    const uintptr_t* leaf = __atomic_load_n(&g_page_root[addr >> (kPageShift + kPageLeafBits)], __ATOMIC_ACQUIRE);
+    if (leaf == nullptr) {
+        return 0;
+    }
+    return __atomic_load_n(&leaf[(addr >> kPageShift) & ((1ULL << kPageLeafBits) - 1)], __ATOMIC_ACQUIRE);
+}
+
+extern uint64_t g_large_count;
 uint64_t active_large_count();
 
 // Track storage freed by a GC object's finalizer. Resizing must not collect.
@@ -141,22 +190,23 @@ void panic_gc(const char* msg, int64_t val, bool has_val);
 SpanBucket* get_type_bucket(const BafTypeDesc* desc);
 SpanBucket* get_array_bucket(const BafTypeDesc* elem_desc, uint64_t total_bytes);
 GcSpan* create_span_for_bucket(SpanBucket* bucket);
-GcSpan* find_span_by_base(uintptr_t base);
 void link_partial_span(GcSpan* span);
 void unlink_partial_span(GcSpan* span);
 void release_span(GcSpan* span);
 uint64_t active_span_count();
-void shrink_span_table();
 void shutdown_spans();
 void shutdown_span_tables();
 
-void collect_heap(bool lazy_sweep);
+void start_lazy_sweep();
+void reset_sweep();
 bool has_pending_sweep();
 void sweep_pending_objects(uint64_t limit);
 GcSpan* sweep_partial_span(SpanBucket* bucket, uint64_t limit);
 bool assist_sweep();
-void shutdown_mark_stack();
 void mark_task_roots(BafGcMarkCb mark, void* ctx);
+
+// Release storage that a concurrent marker may still be reading.
+void defer_free_until_marked(void* ptr);
 
 inline uint64_t align_up_page(uint64_t n) {
     constexpr uint64_t kPage = 4096;

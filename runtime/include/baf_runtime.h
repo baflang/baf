@@ -142,6 +142,17 @@ void* baf_gc_alloc_array(const BafTypeDesc* elem_desc, int64_t count);
 void* baf_gc_alloc_array_uninit(const BafTypeDesc* elem_desc, int64_t count);
 void baf_gc_collect(void);
 
+/* Snapshot write barrier. While baf_gc_marking is nonzero, call one of these
+ * before overwriting memory that holds managed references. The first takes a
+ * destination anywhere. The second takes reference storage outside the heap,
+ * such as a map table. Neither collects. */
+extern int32_t baf_gc_marking;
+#ifdef __clang__
+__attribute__((preserve_most))
+#endif
+void baf_gc_write_barrier(void* dst, uint64_t bytes);
+void baf_gc_shade_words(const void* src, uint64_t bytes);
+
 /* GC diagnostics & tuning */
 int64_t baf_gc_live_objects(void);
 int64_t baf_gc_bytes_allocated(void);

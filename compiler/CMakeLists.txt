@@ -31,6 +31,7 @@ add_library(baf_compiler STATIC
     src/codegen/llvm_functions.cpp
     src/codegen/llvm_gc_analysis.cpp
     src/codegen/llvm_gc_descriptors.cpp
+    src/codegen/llvm_gc_barriers.cpp
     src/codegen/llvm_gc_opt.cpp
     src/codegen/llvm_gc_storage.cpp
     src/codegen/llvm_statements.cpp

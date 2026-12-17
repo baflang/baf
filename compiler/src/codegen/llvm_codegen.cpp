@@ -137,6 +137,7 @@ bool CodegenImpl::compile(bool link_runtime) {
     if (profile_ == BuildProfile::Optimized) {
         optimize_gc_storage();
     }
+    insert_write_barriers();
 
     std::string verify_err;
     llvm::raw_string_ostream verify_os(verify_err);
