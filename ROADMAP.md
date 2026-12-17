@@ -60,6 +60,7 @@
 - [ ] **Channel selection.** Add `select` or an equivalent mechanism for waiting on multiple channel operations. Define how it handles cancellation, deadlines, and multiple ready cases.
 - [ ] **User-defined variadic functions.** Allow ordinary functions to accept a variable number of typed arguments and forward a slice as variadic arguments.
 - [ ] **Tagged unions.** Explore types with a closed set of variants, typed payloads, and exhaustive `switch` handling.
+- [ ] **Primitive-backed unions.** Explore simple enums with exhaustive `switch` handling.
 
 ## Compiler and runtime
 
