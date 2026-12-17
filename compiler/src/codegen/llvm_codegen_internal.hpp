@@ -200,6 +200,11 @@ private:
     llvm::Value* to_i64(llvm::Value* v, const Type* ty);
     void emit_bounds_check(FuncCtx& fctx, llvm::Value* idx, llvm::Value* len);
     void emit_slice_bounds_check(FuncCtx& fctx, llvm::Value* low, llvm::Value* high, llvm::Value* max_len);
+    void emit_nil_ptr_check(FuncCtx& fctx, llvm::Value* ptr);
+    llvm::Value* emit_int_div_rem(FuncCtx& fctx, TokenKind op, const Type* ty,
+                                    llvm::Value* lhs, llvm::Value* rhs);
+    llvm::Value* emit_int_shift(FuncCtx& fctx, TokenKind op, const Type* ty,
+                                  llvm::Value* lhs, llvm::Value* rhs);
     llvm::Value* emit_lvalue(const Expr* e, FuncCtx& fctx, const VarStorage** out_root_sync = nullptr);
     llvm::Constant* emit_const_val(const ConstVal& cv);
     llvm::Value* emit_expr_raw(const Expr* e, FuncCtx& fctx);
@@ -288,6 +293,9 @@ private:
     llvm::FunctionCallee bounds_panic_;
     llvm::FunctionCallee slice_bounds_panic_;
     llvm::FunctionCallee nil_iface_panic_;
+    llvm::FunctionCallee nil_ptr_panic_;
+    llvm::FunctionCallee div_zero_panic_;
+    llvm::FunctionCallee neg_shift_panic_;
     llvm::FunctionCallee map_make_;
     llvm::FunctionCallee map_len_;
     llvm::FunctionCallee map_get_;

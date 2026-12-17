@@ -464,9 +464,8 @@ llvm::Value* CodegenImpl::emit_compound_op(TokenKind op, const Type* ty, llvm::V
         case TokenKind::MinusAssign: return builder_.CreateSub(lhs, rhs);
         case TokenKind::StarAssign: return builder_.CreateMul(lhs, rhs);
         case TokenKind::SlashAssign:
-            return ty->is_signed() ? builder_.CreateSDiv(lhs, rhs) : builder_.CreateUDiv(lhs, rhs);
         case TokenKind::PercentAssign:
-            return ty->is_signed() ? builder_.CreateSRem(lhs, rhs) : builder_.CreateURem(lhs, rhs);
+            return emit_int_div_rem(fctx, op, ty, lhs, rhs);
         default: break;
         }
     }

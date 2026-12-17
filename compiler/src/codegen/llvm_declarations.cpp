@@ -82,7 +82,12 @@ void CodegenImpl::declare_runtime_functions() {
     bounds_panic_ = decl_fn("baf_rt_bounds_panic", void_ty_, {i64_ty_, i64_ty_});
     slice_bounds_panic_ = decl_fn("baf_rt_slice_bounds_panic", void_ty_, {i64_ty_, i64_ty_, i64_ty_});
     nil_iface_panic_ = decl_fn("baf_rt_nil_iface_panic", void_ty_, {});
-    for (llvm::FunctionCallee fc : {bounds_panic_, slice_bounds_panic_, nil_iface_panic_}) {
+    nil_ptr_panic_ = decl_fn("baf_rt_nil_ptr_panic", void_ty_, {});
+    div_zero_panic_ = decl_fn("baf_rt_div_zero_panic", void_ty_, {});
+    neg_shift_panic_ = decl_fn("baf_rt_neg_shift_panic", void_ty_, {});
+    for (llvm::FunctionCallee fc :
+         {bounds_panic_, slice_bounds_panic_, nil_iface_panic_,
+          nil_ptr_panic_, div_zero_panic_, neg_shift_panic_}) {
         if (auto* f = llvm::dyn_cast<llvm::Function>(fc.getCallee())) {
             f->addFnAttr(llvm::Attribute::NoReturn);
             f->addFnAttr(llvm::Attribute::Cold);

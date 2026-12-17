@@ -191,6 +191,21 @@ void baf_rt_nil_iface_panic(void) {
     baf_sys_exit(1);
 }
 
+void baf_rt_nil_ptr_panic(void) {
+    write_cstr(2, "panic: nil pointer dereference\n");
+    baf_sys_exit(1);
+}
+
+void baf_rt_div_zero_panic(void) {
+    write_cstr(2, "panic: integer divide by zero\n");
+    baf_sys_exit(1);
+}
+
+void baf_rt_neg_shift_panic(void) {
+    write_cstr(2, "panic: negative shift amount\n");
+    baf_sys_exit(1);
+}
+
 void baf_rt_bounds_panic(int64_t idx, int64_t len) {
     write_cstr(2, "panic: index out of range [");
     write_i64(2, idx);

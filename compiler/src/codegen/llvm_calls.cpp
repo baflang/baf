@@ -29,6 +29,7 @@ llvm::Value* CodegenImpl::emit_call_receiver(CallReceiver receiver, const Resolv
     }
     llvm::Value* value = emit_expr(receiver.expr, fctx);
     if (rc.receiver_auto_deref) {
+        emit_nil_ptr_check(fctx, value);
         return builder_.CreateLoad(to_llvm_type(receiver.type), value);
     }
     return value;

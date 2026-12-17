@@ -1,5 +1,7 @@
 #include "codegen/llvm_codegen_internal.hpp"
 
+#include <llvm/ADT/APInt.h>
+
 #include <type_traits>
 
 namespace baf_lang::codegen_detail {
@@ -41,6 +43,93 @@ void CodegenImpl::emit_slice_bounds_check(FuncCtx& fctx, llvm::Value* low, llvm:
     builder_.SetInsertPoint(ok_bb);
 }
 
+void CodegenImpl::emit_nil_ptr_check(FuncCtx& fctx, llvm::Value* ptr) {
+    llvm::Value* is_nil = builder_.CreateICmpEQ(
+        ptr, llvm::ConstantPointerNull::get(ptr_ty_), "ptr.is_nil");
+    auto* panic_bb = llvm::BasicBlock::Create(*ctx_, "ptr.panic", fctx.fn);
+    auto* ok_bb = llvm::BasicBlock::Create(*ctx_, "ptr.ok", fctx.fn);
+    builder_.CreateCondBr(is_nil, panic_bb, ok_bb);
+    builder_.SetInsertPoint(panic_bb);
+    builder_.CreateCall(nil_ptr_panic_, {});
+    builder_.CreateUnreachable();
+    builder_.SetInsertPoint(ok_bb);
+}
+
+llvm::Value* CodegenImpl::emit_int_div_rem(FuncCtx& fctx, TokenKind op, const Type* ty,
+                                           llvm::Value* lhs, llvm::Value* rhs) {
+    const bool is_div = (op == TokenKind::Slash || op == TokenKind::SlashAssign);
+    llvm::Type* int_ty = lhs->getType();
+    llvm::Value* zero = llvm::ConstantInt::get(int_ty, 0);
+    llvm::Value* is_zero = builder_.CreateICmpEQ(rhs, zero, "div.is_zero");
+    auto* panic_bb = llvm::BasicBlock::Create(*ctx_, "div.panic", fctx.fn);
+    auto* ok_bb = llvm::BasicBlock::Create(*ctx_, "div.ok", fctx.fn);
+    builder_.CreateCondBr(is_zero, panic_bb, ok_bb);
+    builder_.SetInsertPoint(panic_bb);
+    builder_.CreateCall(div_zero_panic_, {});
+    builder_.CreateUnreachable();
+    builder_.SetInsertPoint(ok_bb);
+
+    if (!ty->is_signed()) {
+        return is_div ? builder_.CreateUDiv(lhs, rhs) : builder_.CreateURem(lhs, rhs);
+    }
+
+    llvm::Value* min_val = llvm::ConstantInt::get(
+        *ctx_, llvm::APInt::getSignedMinValue(ty->bit_width()));
+    llvm::Value* neg_one = llvm::ConstantInt::getAllOnesValue(int_ty);
+    llvm::Value* is_overflow = builder_.CreateAnd(
+        builder_.CreateICmpEQ(lhs, min_val, "div.is_min"),
+        builder_.CreateICmpEQ(rhs, neg_one, "div.is_neg1"),
+        "div.overflow");
+    auto* safe_bb = llvm::BasicBlock::Create(*ctx_, "div.safe", fctx.fn);
+    auto* merge_bb = llvm::BasicBlock::Create(*ctx_, "div.merge", fctx.fn);
+    llvm::BasicBlock* ovf_bb = builder_.GetInsertBlock();
+    builder_.CreateCondBr(is_overflow, merge_bb, safe_bb);
+
+    builder_.SetInsertPoint(safe_bb);
+    llvm::Value* res = is_div ? builder_.CreateSDiv(lhs, rhs) : builder_.CreateSRem(lhs, rhs);
+    llvm::BasicBlock* safe_end = builder_.GetInsertBlock();
+    builder_.CreateBr(merge_bb);
+
+    builder_.SetInsertPoint(merge_bb);
+    llvm::PHINode* phi = builder_.CreatePHI(int_ty, 2, "div.res");
+    phi->addIncoming(is_div ? min_val : zero, ovf_bb);
+    phi->addIncoming(res, safe_end);
+    return phi;
+}
+
+llvm::Value* CodegenImpl::emit_int_shift(FuncCtx& fctx, TokenKind op, const Type* ty,
+                                         llvm::Value* lhs, llvm::Value* rhs) {
+    llvm::Type* int_ty = lhs->getType();
+    const unsigned width = ty->bit_width();
+    llvm::Value* zero = llvm::ConstantInt::get(int_ty, 0);
+    if (ty->is_signed()) {
+        llvm::Value* is_neg = builder_.CreateICmpSLT(rhs, zero, "shift.is_neg");
+        auto* panic_bb = llvm::BasicBlock::Create(*ctx_, "shift.panic", fctx.fn);
+        auto* ok_bb = llvm::BasicBlock::Create(*ctx_, "shift.ok", fctx.fn);
+        builder_.CreateCondBr(is_neg, panic_bb, ok_bb);
+        builder_.SetInsertPoint(panic_bb);
+        builder_.CreateCall(neg_shift_panic_, {});
+        builder_.CreateUnreachable();
+        builder_.SetInsertPoint(ok_bb);
+    }
+
+    llvm::Value* width_val = llvm::ConstantInt::get(int_ty, width);
+    llvm::Value* in_range = builder_.CreateICmpULT(rhs, width_val, "shift.in_range");
+    llvm::Value* safe_rhs = builder_.CreateSelect(in_range, rhs, zero, "shift.amt");
+    llvm::Value* shifted = nullptr;
+    llvm::Value* overflow_val = zero;
+    if (op == TokenKind::Shl) {
+        shifted = builder_.CreateShl(lhs, safe_rhs, "shl");
+    } else if (ty->is_signed()) {
+        shifted = builder_.CreateAShr(lhs, safe_rhs, "ashr");
+        overflow_val = builder_.CreateAShr(
+            lhs, llvm::ConstantInt::get(int_ty, width - 1), "ashr.sat");
+    } else {
+        shifted = builder_.CreateLShr(lhs, safe_rhs, "lshr");
+    }
+    return builder_.CreateSelect(in_range, shifted, overflow_val, "shift.res");
+}
+
 llvm::Value* CodegenImpl::emit_lvalue(const Expr* e, FuncCtx& fctx, const VarStorage** out_root_sync) {
     if (const auto* id = std::get_if<IdentExpr>(&e->node)) {
         const VarStorage* vs = lookup_storage(fctx, id->name);
@@ -57,6 +146,7 @@ llvm::Value* CodegenImpl::emit_lvalue(const Expr* e, FuncCtx& fctx, const VarSto
         llvm::Value* base_ptr = nullptr;
         if (rf.auto_deref) {
             base_ptr = emit_expr(fe->base.get(), fctx);
+            emit_nil_ptr_check(fctx, base_ptr);
         } else {
             base_ptr = emit_lvalue(fe->base.get(), fctx, out_root_sync);
         }
@@ -75,7 +165,9 @@ llvm::Value* CodegenImpl::emit_lvalue(const Expr* e, FuncCtx& fctx, const VarSto
     }
     if (const auto* un = std::get_if<UnaryExpr>(&e->node)) {
         if (un->op == TokenKind::Star) {
-            return emit_expr(un->operand.get(), fctx);
+            llvm::Value* ptr = emit_expr(un->operand.get(), fctx);
+            emit_nil_ptr_check(fctx, ptr);
+            return ptr;
         }
     }
     return nullptr;
@@ -362,6 +454,7 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             }
             if (node.op == TokenKind::Star) {
                 llvm::Value* ptr = emit_expr(node.operand.get(), fctx);
+                emit_nil_ptr_check(fctx, ptr);
                 return builder_.CreateLoad(to_llvm_type(ty), ptr);
             }
             llvm::Value* v = emit_expr(node.operand.get(), fctx);
@@ -475,15 +568,14 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
                 case TokenKind::Minus: return builder_.CreateSub(lhs, rhs);
                 case TokenKind::Star: return builder_.CreateMul(lhs, rhs);
                 case TokenKind::Slash:
-                    return is_signed ? builder_.CreateSDiv(lhs, rhs) : builder_.CreateUDiv(lhs, rhs);
                 case TokenKind::Percent:
-                    return is_signed ? builder_.CreateSRem(lhs, rhs) : builder_.CreateURem(lhs, rhs);
+                    return emit_int_div_rem(fctx, node.op, op_ty, lhs, rhs);
                 case TokenKind::Amp: return builder_.CreateAnd(lhs, rhs);
                 case TokenKind::Pipe: return builder_.CreateOr(lhs, rhs);
                 case TokenKind::Caret: return builder_.CreateXor(lhs, rhs);
-                case TokenKind::Shl: return builder_.CreateShl(lhs, rhs);
+                case TokenKind::Shl:
                 case TokenKind::Shr:
-                    return is_signed ? builder_.CreateAShr(lhs, rhs) : builder_.CreateLShr(lhs, rhs);
+                    return emit_int_shift(fctx, node.op, op_ty, lhs, rhs);
                 case TokenKind::Eq: return builder_.CreateICmpEQ(lhs, rhs);
                 case TokenKind::Neq: return builder_.CreateICmpNE(lhs, rhs);
                 case TokenKind::Lt:
@@ -541,6 +633,7 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             llvm::Value* res = nullptr;
             if (rf.auto_deref) {
                 llvm::Value* ptr = emit_expr(node.base.get(), fctx);
+                emit_nil_ptr_check(fctx, ptr);
                 llvm::StructType* st_llvm = struct_llvm_types_.at(rf.struct_type);
                 llvm::Value* fptr = builder_.CreateStructGEP(
                     st_llvm, ptr, static_cast<unsigned>(rf.field_index));

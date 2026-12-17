@@ -163,6 +163,9 @@ void baf_rt_bounds_panic(int64_t idx, int64_t len);
 void baf_rt_slice_bounds_check(int64_t low, int64_t high, int64_t max_len);
 void baf_rt_slice_bounds_panic(int64_t low, int64_t high, int64_t max_len);
 void baf_rt_nil_iface_panic(void);
+void baf_rt_nil_ptr_panic(void);
+void baf_rt_div_zero_panic(void);
+void baf_rt_neg_shift_panic(void);
 
 /* Maps */
 BafMap* baf_map_make(const BafTypeDesc* key_desc, const BafTypeDesc* val_desc,

@@ -1527,6 +1527,62 @@ void test_explicit_void_and_symmetry() {
     }
 }
 
+void test_runtime_safety_checks() {
+    using namespace baf_lang;
+    DiagnosticEngine diag;
+    const char* src =
+        "type Pair struct { x i64 }\n"
+        "fn (p Pair) get_x() i64 { return p.x }\n"
+        "fn deref_read(p *Pair) i64 {\n"
+        "    a := (*p).x\n"
+        "    b := p.x\n"
+        "    c := p.get_x()\n"
+        "    return a + b + c\n"
+        "}\n"
+        "fn deref_write(p *i64, q *Pair) void {\n"
+        "    *p = 7\n"
+        "    q.x = *p\n"
+        "}\n"
+        "fn div_mod(a i64, b i64, c u64, d u64) i64 {\n"
+        "    a /= b\n"
+        "    a %= b\n"
+        "    return (a / b) + (a % b) + i64(c / d) + i64(c % d)\n"
+        "}\n"
+        "fn shifts(a i64, b i64, c u64, d u64) i64 {\n"
+        "    return (a << b) + (a >> b) + i64(c << d) + i64(c >> d)\n"
+        "}\n"
+        "fn main() void {\n"
+        "    var p Pair\n"
+        "    var n i64 = 1\n"
+        "    deref_write(&n, &p)\n"
+        "    _ = deref_read(&p)\n"
+        "    _ = div_mod(10, 2, u64(10), u64(2))\n"
+        "    _ = shifts(10, 2, u64(10), u64(2))\n"
+        "}\n";
+    Lexer lex(src, diag);
+    auto toks = lex.tokenize();
+    EXPECT_TRUE(!diag.has_errors());
+    Parser parser(toks, diag);
+    auto file = parser.parse_file();
+    EXPECT_TRUE(file.has_value());
+    if (!file) return;
+    TypeChecker tc(diag);
+    auto sema = tc.check(*file);
+    EXPECT_TRUE(sema.has_value());
+    EXPECT_TRUE(!diag.has_errors());
+    if (!sema) return;
+    LLVMCodegen cg(diag, BuildProfile::Debug);
+    auto ir = cg.emit_ir(*file, *sema, "safety_checks_test");
+    EXPECT_TRUE(ir.has_value());
+    EXPECT_TRUE(!diag.has_errors());
+    if (!ir) return;
+    EXPECT_TRUE(ir->find("baf_rt_nil_ptr_panic") != std::string::npos);
+    EXPECT_TRUE(ir->find("baf_rt_div_zero_panic") != std::string::npos);
+    EXPECT_TRUE(ir->find("baf_rt_neg_shift_panic") != std::string::npos);
+    EXPECT_TRUE(ir->find("shift.in_range") != std::string::npos);
+    EXPECT_TRUE(ir->find("div.overflow") != std::string::npos);
+}
+
 } // namespace
 
 int main() {
@@ -1548,6 +1604,7 @@ int main() {
     test_demand_driven_codegen();
     test_gc_frame_sinking();
     test_explicit_void_and_symmetry();
+    test_runtime_safety_checks();
 
     if (g_failures == 0) {
         std::println("All compiler unit tests passed.");

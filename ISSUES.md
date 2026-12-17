@@ -7,7 +7,7 @@
 - [ ] Add data-race detection (e.g., `-race` instrumentation or TSan integration) or compile-time thread-safety guarantees for shared mutable state across tasks.
 
 ## Compiler & Language Semantics
-- [ ] Add runtime nil-pointer dereference checks, integer division/modulo-by-zero checks, and shift-width guards in `compiler/src/codegen/llvm_expressions.cpp` instead of emitting raw LLVM UB.
+- [x] Add runtime nil-pointer dereference checks, integer division/modulo-by-zero checks, and shift-width guards in `compiler/src/codegen/llvm_expressions.cpp` instead of emitting raw LLVM UB.
 - [ ] Fix `any` and interface equality (`==`) in `compiler/src/codegen/llvm_expressions.cpp` so boxed value types compare by value rather than by heap-box pointer identity.
 - [ ] Emit DWARF debug info in LLVM codegen (`compiler/src/codegen/`) and symbolized stack traces on `panic`.
 - [ ] Implement typed channels and `select` integrated with the M:N task scheduler.

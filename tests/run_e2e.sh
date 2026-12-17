@@ -955,6 +955,127 @@ verify_panic panic_nil "panic: nil"
 verify_panic panic_num "panic: 42"
 echo "PASS builtin panic stderr checks"
 
+# Verify runtime nil-pointer dereference, div/mod-by-zero, and shift-width guards
+cat > "$tmp_dir/nil_deref_read.baf" <<'EOF'
+fn read_ptr(p *i64) i64 { return *p }
+fn main() void {
+    var p *i64 = nil
+    _ = read_ptr(p)
+}
+EOF
+cat > "$tmp_dir/nil_deref_write.baf" <<'EOF'
+fn write_ptr(p *i64) void { *p = 1 }
+fn main() void {
+    var p *i64 = nil
+    write_ptr(p)
+}
+EOF
+cat > "$tmp_dir/nil_deref_field.baf" <<'EOF'
+type Box struct { x i64 }
+fn get_x(b *Box) i64 { return b.x }
+fn main() void {
+    var b *Box = nil
+    _ = get_x(b)
+}
+EOF
+cat > "$tmp_dir/nil_deref_field_write.baf" <<'EOF'
+type Box struct { x i64 }
+fn set_x(b *Box) void { b.x = 5 }
+fn main() void {
+    var b *Box = nil
+    set_x(b)
+}
+EOF
+cat > "$tmp_dir/nil_deref_method.baf" <<'EOF'
+type Box struct { x i64 }
+fn (b Box) get_x() i64 { return b.x }
+fn call_val(b *Box) i64 { return b.get_x() }
+fn main() void {
+    var b *Box = nil
+    _ = call_val(b)
+}
+EOF
+cat > "$tmp_dir/div_zero_signed.baf" <<'EOF'
+fn div(a i64, b i64) i64 { return a / b }
+fn main() void { _ = div(10, 0) }
+EOF
+cat > "$tmp_dir/mod_zero_unsigned.baf" <<'EOF'
+fn rem(a u64, b u64) u64 { return a % b }
+fn main() void { _ = rem(u64(10), u64(0)) }
+EOF
+cat > "$tmp_dir/div_assign_zero.baf" <<'EOF'
+fn div_eq(a i64, b i64) i64 {
+    a /= b
+    return a
+}
+fn main() void { _ = div_eq(10, 0) }
+EOF
+cat > "$tmp_dir/neg_shift_l.baf" <<'EOF'
+fn shl(a i64, b i64) i64 { return a << b }
+fn main() void { _ = shl(1, -1) }
+EOF
+cat > "$tmp_dir/neg_shift_r.baf" <<'EOF'
+fn shr(a i64, b i64) i64 { return a >> b }
+fn main() void { _ = shr(1, -1) }
+EOF
+for flag in "" "--optimized"; do
+    for name in nil_deref_read nil_deref_write nil_deref_field nil_deref_field_write nil_deref_method; do
+        set +e
+        out="$("$BAF_BIN" run "$tmp_dir/${name}.baf" ${flag:+$flag} 2>&1)"
+        rc=$?
+        set -e
+        if [[ $rc -eq 0 ]] || [[ "$out" != *"panic: nil pointer dereference"* ]]; then
+            echo "FAIL ${name}.baf (${flag:-debug}) did not panic with nil pointer dereference (rc=$rc): $out"
+            exit 1
+        fi
+    done
+    for name in div_zero_signed mod_zero_unsigned div_assign_zero; do
+        set +e
+        out="$("$BAF_BIN" run "$tmp_dir/${name}.baf" ${flag:+$flag} 2>&1)"
+        rc=$?
+        set -e
+        if [[ $rc -eq 0 ]] || [[ "$out" != *"panic: integer divide by zero"* ]]; then
+            echo "FAIL ${name}.baf (${flag:-debug}) did not panic with integer divide by zero (rc=$rc): $out"
+            exit 1
+        fi
+    done
+    for name in neg_shift_l neg_shift_r; do
+        set +e
+        out="$("$BAF_BIN" run "$tmp_dir/${name}.baf" ${flag:+$flag} 2>&1)"
+        rc=$?
+        set -e
+        if [[ $rc -eq 0 ]] || [[ "$out" != *"panic: negative shift amount"* ]]; then
+            echo "FAIL ${name}.baf (${flag:-debug}) did not panic with negative shift amount (rc=$rc): $out"
+            exit 1
+        fi
+    done
+done
+cat > "$tmp_dir/guarded_ub_ops.baf" <<'EOF'
+extern fn baf_rt_print_i64(v i64) void
+fn sdiv(a i64, b i64) i64 { return a / b }
+fn srem(a i64, b i64) i64 { return a % b }
+fn shl_i(a i64, b i64) i64 { return a << b }
+fn shr_i(a i64, b i64) i64 { return a >> b }
+fn shl_u(a u64, b u64) u64 { return a << b }
+fn shr_u(a u64, b u64) u64 { return a >> b }
+fn shl_u8(a u8, b u8) u8 { return a << b }
+fn main() void {
+    min_i64 := i64(-9223372036854775807) - i64(1)
+    baf_rt_print_i64(sdiv(min_i64, -1))
+    baf_rt_print_i64(srem(min_i64, -1))
+    baf_rt_print_i64(shl_i(1, 64))
+    baf_rt_print_i64(shr_i(8, 64))
+    baf_rt_print_i64(shr_i(-8, 64))
+    baf_rt_print_i64(i64(shl_u(u64(1), u64(64))))
+    baf_rt_print_i64(i64(shr_u(u64(8), u64(64))))
+    baf_rt_print_i64(i64(shl_u8(u8(1), u8(8))))
+}
+EOF
+GUARDED_EXPECTED=$'-9223372036854775808\n0\n0\n0\n-1\n0\n0\n0'
+run_case "$tmp_dir/guarded_ub_ops.baf" "$GUARDED_EXPECTED" "" "debug"
+run_case "$tmp_dir/guarded_ub_ops.baf" "$GUARDED_EXPECTED" "--optimized" "optimized"
+echo "PASS runtime nil-ptr, div-zero, and shift-width safety checks"
+
 # Verify try/catch/or negative checks
 cat > "$tmp_dir/bad_try_ret.baf" <<'EOF'
 fn f() error { return nil }
