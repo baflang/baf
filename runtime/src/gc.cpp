@@ -40,6 +40,10 @@ void retire_mapping(void* addr, uint64_t bytes) {
     __atomic_store_n(&retired_ready, true, __ATOMIC_RELAXED);
 }
 
+bool has_retired_mappings() {
+    return __atomic_load_n(&retired_ready, __ATOMIC_RELAXED);
+}
+
 bool release_retired_mappings(uint64_t budget) {
     if (!__atomic_load_n(&retired_ready, __ATOMIC_RELAXED)) {
         return false;
@@ -206,7 +210,7 @@ constexpr uint64_t kCatchUpSweepBatch = 1024;
 // Heaps up to this size are swept inside the closing pause.
 constexpr uint64_t kPausedSweepMaxObjects = 128;
 // A heap that marks within this budget never leaves the opening pause.
-constexpr int64_t kOpeningDrainNs = 100 * 1000;
+constexpr int64_t kOpeningDrainNs = 20 * 1000;
 constexpr int64_t kClosingDrainNs = 50 * 1000;
 constexpr int64_t kAssistSliceNs = 500 * 1000;
 constexpr int64_t kForcedSliceNs = 1000 * 1000;
@@ -324,11 +328,12 @@ inline uint64_t compute_thread_budget() {
 }
 
 void set_gc_thresholds(uint64_t live_bytes) {
-    // Let the heap grow by what was proven reachable. Newborn storage may be
-    // mostly garbage, so it earns at most half as much room as traced storage.
+    // Aim for twice what was proven reachable. Newborn storage may be mostly
+    // garbage, so count it only as far as needed to leave room to allocate.
     const uint64_t traced = live_bytes > g_newborn_bytes ? live_bytes - g_newborn_bytes : 0;
-    const uint64_t growth = traced > live_bytes / 2 ? traced : live_bytes / 2;
-    const uint64_t goal = live_bytes + growth;
+    const uint64_t doubled = traced * 2;
+    const uint64_t floor = live_bytes + live_bytes / 2;
+    const uint64_t goal = doubled > floor ? doubled : floor;
     g_gc_goal = goal > kMinThresholdBytes ? goal : kMinThresholdBytes;
     const uint64_t headroom = g_gc_goal - live_bytes;
     g_gc_threshold = g_gc_goal - headroom / 1000 * g_runway_permille;

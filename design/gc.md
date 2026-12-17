@@ -12,7 +12,7 @@ Use a proposed steady-state target of **5 ms p99 global GC pauses at 2 and 8 GiB
 
 The first implementation brought the 2 GiB automatic buffer case to a 0.53 ms median pause. The 2 GiB graph under allocation and mutation reached 534 ms, with roughly the same peak RSS as the baseline. A forced 8 GiB graph collected successfully at 8.32 GiB peak RSS and had a 2.15 s median across two collections. Full-heap tracing remained the dominant cost in both graph cases.
 
-Concurrent marking removed that cost from the pause. With four CPUs and a 2 GiB graph, the median pause fell from 526 ms to about 10 µs, or about 60 µs when the graph is mutated during the cycle. The 2 GiB buffer case is about 75 µs. Peak RSS on the graph rose about 12%, because storage allocated during a cycle survives until the next one.
+Concurrent marking removed that cost from the pause. With four CPUs and a 2 GiB graph, the median pause fell from 526 ms to about 10 µs, or about 60 µs when the graph is mutated during the cycle. The 2 GiB buffer case is also about 10 µs. Peak RSS on the graph is about the same as with the original collector.
 
 ## Heap metadata and reclamation
 
@@ -24,7 +24,7 @@ Concurrent marking removed that cost from the pause. With four CPUs and a 2 GiB 
 
 The collector keeps everything that was reachable when the cycle opened, plus everything allocated since. This is snapshot-at-the-beginning marking. Roots are scanned once, so stacks need no barrier and no second scan. [Marking](../runtime/src/gc_mark.cpp) · [Cycle control](../runtime/src/gc.cpp)
 
-1. **Opening pause.** Flush allocation caches, start a new allocation epoch, enable the barrier, and queue every object referenced by task frames, globals, and runtime-held roots. A heap that marks within 100 µs finishes here, unless the previous cycle had to run concurrently.
+1. **Opening pause.** Flush allocation caches, start a new allocation epoch, enable the barrier, and queue every object referenced by task frames, globals, and runtime-held roots. A heap that marks within 20 µs finishes here, unless the previous cycle had to run concurrently.
 2. **Deletion barrier.** Before a heap reference is overwritten, the old value is shaded so the snapshot stays complete. The compiler emits a flag check and an unlikely call ahead of reference stores and typed bulk moves. It omits both for stack slots, globals, and fresh allocations that have not been published. Runtime slice and map operations shade the entries that they overwrite. [Compiler lowering](../compiler/src/codegen/llvm_gc_barriers.cpp)
 3. **Newborn storage.** Spans and large objects carry the epoch in which they were created. Storage from the open epoch is live without tracing. During marking, tasks allocate only from newborn spans, so older spans keep a fixed shape while markers read them.
 4. **Racing reads.** The marker resolves any word through the page directory and ignores values that do not name an allocated slot, so a stale or torn slot is harmless. A map resize fills a new table and publishes it under a sequence counter. The old table is freed after the cycle closes.
@@ -35,7 +35,7 @@ Configure with `-DBAF_GC_VERIFY=ON` to collect constantly and compare every cycl
 
 ## Pace for both scan work and memory
 
-The heap goal is the surviving heap plus the bytes that were traced. Storage allocated during the last cycle earns at most half as much room, since much of it may be garbage. A cycle opens ahead of the goal by a runway learned from previous cycles. Tasks that allocate during marking help trace in slices of at most 500 µs, in proportion to how much of the runway has been used. The rest of this section describes the planned footprint-aware pacer.
+The heap goal is twice the bytes that were traced, and at least one and a half times the surviving heap. Storage allocated during the last cycle is not doubled, since much of it may be garbage. A cycle opens ahead of the goal by a runway learned from previous cycles. Tasks that allocate during marking help trace in slices of at most 500 µs, in proportion to how much of the runway has been used. The rest of this section describes the planned footprint-aware pacer.
 
 Maintain separate estimates for remaining trace work and runtime footprint. Pointer-free buffers raise memory pressure while contributing little trace work. Include roots, pointer slots, allocation rate, and measured marking speed in the work estimate. Include committed heap pages, cached and retired mappings, task stacks, metadata, and registered external allocations in the footprint. Count each committed byte once. Track peak RSS separately as a deployment measurement. [GC cost and memory limits](https://go.dev/doc/gc-guide)
 

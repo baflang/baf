@@ -143,6 +143,7 @@ void shutdown_task_resources();
 
 constexpr uint64_t kRetiredMappingBatchBytes = 1024 * 1024;
 void retire_mapping(void* addr, uint64_t bytes);
+bool has_retired_mappings();
 bool release_retired_mappings(uint64_t budget = kRetiredMappingBatchBytes);
 uint64_t retired_mapping_bytes();
 

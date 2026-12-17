@@ -199,6 +199,8 @@ bool shutting_down = false;
 int64_t epfd = -1;
 int64_t wake_efd = -1;
 int32_t poller_active = 0;
+int32_t idle_reclaimer_active = 0;
+int32_t poller_handoff = 0; // An idle worker has been woken to take over polling.
 Worker* poller_worker = nullptr;
 int32_t poller_wake_pending = 0;
 alignas(64) int64_t netpoll_open_count = 0;
@@ -1510,6 +1512,7 @@ Task* worker_go_idle(Worker* w) {
         int32_t zero = 0;
         if (__atomic_compare_exchange_n(&poller_active, &zero, 1, false,
                                           __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&poller_handoff, 0, __ATOMIC_RELAXED);
             __atomic_store_n(&poller_worker, w, __ATOMIC_SEQ_CST);
             // Dekker re-check after publishing poller_active/poller_worker.
             if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
@@ -1594,6 +1597,38 @@ inline uint32_t next_rand(Worker* w) {
     return x;
 }
 
+// Tasks and memory reclamation can occupy a worker for a long time. Before
+// starting either, leave an idle worker waiting on timers and network events.
+inline void hand_off_poller() {
+    if (__atomic_load_n(&poller_handoff, __ATOMIC_RELAXED) != 0) {
+        __atomic_store_n(&poller_handoff, 0, __ATOMIC_RELAXED);
+    }
+    if (__atomic_load_n(&poller_active, __ATOMIC_SEQ_CST) != 0 || !has_poll_sources() ||
+        __atomic_load_n(&spinning_workers, __ATOMIC_SEQ_CST) > 0 ||
+        (__atomic_load_n(&idle_count, __ATOMIC_SEQ_CST) <= 0 &&
+         __atomic_load_n(&num_workers_created, __ATOMIC_RELAXED) >= target_workers)) {
+        return;
+    }
+    if (__atomic_exchange_n(&poller_handoff, 1, __ATOMIC_ACQ_REL) == 0) {
+        wake_one_worker();
+    }
+}
+
+// Reclaim one batch so the caller can look for tasks again. Unmapping can wait
+// milliseconds on the kernel, so only one worker does this at a time.
+bool reclaim_while_idle() {
+    if (!baf_gc_detail::has_retired_mappings() && !baf_gc_detail::has_pending_sweep()) {
+        return false;
+    }
+    if (__atomic_exchange_n(&idle_reclaimer_active, 1, __ATOMIC_ACQUIRE) != 0) {
+        return false;
+    }
+    hand_off_poller();
+    const bool reclaimed = baf_gc_detail::release_retired_mappings() || baf_gc_detail::assist_sweep();
+    __atomic_store_n(&idle_reclaimer_active, 0, __ATOMIC_RELEASE);
+    return reclaimed;
+}
+
 Task* find_runnable_task(Worker* w) {
     for (;;) {
         if (__atomic_load_n(&stop_requested_flag, __ATOMIC_ACQUIRE) != 0) {
@@ -1670,10 +1705,6 @@ Task* find_runnable_task(Worker* w) {
             }
         }
 
-        if (baf_gc_detail::release_retired_mappings() || baf_gc_detail::assist_sweep()) {
-            continue;
-        }
-
         const bool poll_sources = has_poll_sources();
         if (poll_sources && __atomic_load_n(&poller_active, __ATOMIC_ACQUIRE) == 0) {
             int32_t zero = 0;
@@ -1689,11 +1720,18 @@ Task* find_runnable_task(Worker* w) {
                     }
                     continue;
                 }
+                if (reclaim_while_idle()) {
+                    continue;
+                }
                 if (Task* polled_blocking = worker_go_idle(w)) {
                     return polled_blocking;
                 }
                 continue;
             }
+        }
+
+        if (reclaim_while_idle()) {
+            continue;
         }
 
         if (nworkers > 1) {
@@ -1781,6 +1819,7 @@ void worker_sched_loop(Worker* w) {
         if (next == nullptr) {
             return;
         }
+        hand_off_poller();
         w->current = next;
         ctx_switch(&w->sched_sp, next->sp);
         finish_park(w);
@@ -2245,6 +2284,8 @@ void shutdown_task_resources_impl() {
     drain_waiter = nullptr;
     drain_active = 0;
     poller_active = 0;
+    poller_handoff = 0;
+    idle_reclaimer_active = 0;
     poller_worker = nullptr;
     poller_wake_pending = 0;
     netpoll_open_count = 0;
