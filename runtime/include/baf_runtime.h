@@ -273,9 +273,6 @@ int64_t baf_time_monotonic_ns(void);
 void baf_time_realtime(int64_t* sec_out, int64_t* nsec_out);
 void baf_time_sleep_ns(int64_t ns);
 
-/* Math (std/math) */
-double baf_math_sqrt(double x);
-
 /* OS & filesystem (std/os) */
 typedef struct BafFileStat {
     int64_t size;

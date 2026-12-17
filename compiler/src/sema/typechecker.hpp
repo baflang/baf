@@ -51,6 +51,7 @@ struct ResolvedCall {
         BuiltinPanic,
         BuiltinFmtPrintf,
         BuiltinFmtSprintf,
+        IntrinsicSqrtF64,
         IntrinsicSyscall1,
         IntrinsicSyscall3,
         IntrinsicSyscall6,

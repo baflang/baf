@@ -12,7 +12,6 @@ set(BAF_RUNTIME_SOURCES
     src/tasks.cpp
     src/sync.cpp
     src/time.cpp
-    src/math.cpp
     src/os.cpp
     src/io.cpp
     src/net.cpp
@@ -23,9 +22,6 @@ set(BAF_RUNTIME_SOURCES
     src/map.cpp
     src/testing.cpp
 )
-
-# Lower sqrt directly without the libc errno path.
-set_source_files_properties(src/math.cpp PROPERTIES COMPILE_OPTIONS -fno-math-errno)
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     set(BAF_GO_ARCH arm64)
@@ -118,7 +114,6 @@ file(MAKE_DIRECTORY "${BAF_RUNTIME_OBJ_DIR}")
 set(BAF_RUNTIME_OBJ_FILES "")
 foreach(src_rel IN LISTS BAF_RUNTIME_SOURCES)
     get_filename_component(src_name "${src_rel}" NAME_WE)
-    get_property(src_compile_options SOURCE "${src_rel}" PROPERTY COMPILE_OPTIONS)
     set(src_abs "${CMAKE_CURRENT_SOURCE_DIR}/${src_rel}")
     set(obj_out "${BAF_RUNTIME_OBJ_DIR}/${src_name}.o")
     add_custom_command(
@@ -135,7 +130,6 @@ foreach(src_rel IN LISTS BAF_RUNTIME_SOURCES)
             -ffunction-sections
             -fdata-sections
             ${BAF_RUNTIME_ARCH_OPTIONS}
-            ${src_compile_options}
             -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
             -MMD -MF "${obj_out}.d" -MT "${obj_out}"
             -c

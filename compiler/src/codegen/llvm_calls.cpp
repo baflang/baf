@@ -1,6 +1,7 @@
 #include "codegen/llvm_codegen_internal.hpp"
 
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Intrinsics.h>
 
 namespace baf_lang::codegen_detail {
 
@@ -313,6 +314,10 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
             builder_.CreateUnreachable();
         }
         return llvm::UndefValue::get(void_ty_);
+    }
+
+    if (rc.kind == ResolvedCall::Kind::IntrinsicSqrtF64) {
+        return builder_.CreateUnaryIntrinsic(llvm::Intrinsic::sqrt, argument(0));
     }
 
     if (rc.kind == ResolvedCall::Kind::IntrinsicSyscall1 ||

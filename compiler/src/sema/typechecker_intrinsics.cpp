@@ -29,6 +29,9 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "printf") return ResolvedCall::Kind::BuiltinFmtPrintf;
         if (fn.name == "sprintf") return ResolvedCall::Kind::BuiltinFmtSprintf;
     }
+    if (pkg.std_package_path == "math" && fn.name == "sqrt_f64") {
+        return ResolvedCall::Kind::IntrinsicSqrtF64;
+    }
     if (pkg.std_package_path == "sys") {
         if (fn.name == "syscall1") return ResolvedCall::Kind::IntrinsicSyscall1;
         if (fn.name == "syscall3") return ResolvedCall::Kind::IntrinsicSyscall3;
@@ -80,6 +83,15 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
                 diag.report_error(fn.span,
                                   std::format("intrinsic 'fmt.{}' must have signature '(format str, args ...any){}'",
                                               fn.name, returns_string ? " str" : " void"));
+            }
+            break;
+        }
+        case ResolvedCall::Kind::IntrinsicSqrtF64: {
+            bool ok = fn.params.size() == 1 && !fn.params[0].is_variadic &&
+                      sig.params[0] != nullptr && sig.params[0]->kind == TypeKind::F64 &&
+                      sig.return_type != nullptr && sig.return_type->kind == TypeKind::F64;
+            if (!ok) {
+                diag.report_error(fn.span, "intrinsic 'math.sqrt_f64' must have signature '(x f64) f64'");
             }
             break;
         }
