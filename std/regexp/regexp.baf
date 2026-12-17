@@ -40,6 +40,7 @@ import (
     "encoding/utf8"
     "fmt"
     "strings"
+    "sync"
 )
 
 // A half-open byte range in the original input.
@@ -66,9 +67,36 @@ pub type Regexp struct {
     names map[str]i64
     anchored bool
     has_assertions bool
-    leading_byte i64
     start_bytes []u8
     prefixes []str
+    // Candidate starts are found by scanning for these bytes, then backing
+    // up over any bytes in skip_bytes.
+    scan StartSet
+    skip_bytes []u8
+    // One reusable machine. A search that finds it in use allocates its own.
+    pool sync.Mutex
+    cached *Machine
+}
+
+fn (re *Regexp) acquire(groups i64) *Machine {
+    if !re.pool.try_lock() {
+        return new_machine(re, groups)
+    }
+    vm := re.cached
+    if vm == nil {
+        vm = new_machine(re, groups)
+        re.cached = vm
+    }
+    vm.slots = groups * 2
+    vm.pooled = true
+    return vm
+}
+
+fn (re *Regexp) release(vm *Machine) void {
+    if vm.pooled {
+        vm.pooled = false
+        re.pool.unlock()
+    }
 }
 
 // Compiles a UTF-8 pattern. Reports syntax and size errors as CompileError.
@@ -105,15 +133,18 @@ pub fn quote_meta(text str) str {
 
 // Reports whether the pattern occurs anywhere in text.
 pub fn (re *Regexp) matches(text str) bool {
-    vm := new_machine(re, 0)
+    vm := re.acquire(0)
     _, ok := vm.search(text, 0, true)
+    re.release(vm)
     return ok
 }
 
 // Returns the first match and whether one was found.
 pub fn (re *Regexp) find(text str) (Span, bool) {
-    vm := new_machine(re, 0)
-    return vm.search(text, 0, false)
+    vm := re.acquire(0)
+    span, ok := vm.search(text, 0, false)
+    re.release(vm)
+    return span, ok
 }
 
 // Returns up to n successive non-overlapping matches. A negative n returns
@@ -131,6 +162,7 @@ pub fn (re *Regexp) find_all(text str, n i64) []Span {
         }
         out = append(out, span)
     }
+    re.release(scanner.vm)
     return out
 }
 
@@ -138,9 +170,10 @@ pub fn (re *Regexp) find_all(text str, n i64) []Span {
 // to right by opening parenthesis. Returns nil when there is no match.
 // An unmatched group has span [-1, -1).
 pub fn (re *Regexp) captures(text str) []Span {
-    vm := new_machine(re, re.groups)
+    vm := re.acquire(re.groups)
     span, ok := vm.search(text, 0, false)
     if !ok {
+        re.release(vm)
         return nil
     }
     out := make([]Span, re.groups + 1)
@@ -148,6 +181,7 @@ pub fn (re *Regexp) captures(text str) []Span {
     for i := 1; i < len(out); i++ {
         out[i] = vm.group_span(i)
     }
+    re.release(vm)
     return out
 }
 
@@ -188,11 +222,12 @@ pub fn (re *Regexp) split_n(text str, n i64) []str {
         out = append(out, text[start:span.start])
         start = span.end
     }
+    re.release(scanner.vm)
     return append(out, text[start:])
 }
 
 type Scanner struct {
-    vm Machine
+    vm *Machine
     text str
     offset i64
     last_end i64
@@ -200,7 +235,7 @@ type Scanner struct {
 }
 
 fn new_scanner(re *Regexp, text str, groups i64) Scanner {
-    return Scanner{vm: new_machine(re, groups), text: text, last_end: -1}
+    return Scanner{vm: re.acquire(groups), text: text, last_end: -1}
 }
 
 fn (s *Scanner) next() (Span, bool) {

@@ -1,4 +1,9 @@
-import "strings"
+import (
+    "strings"
+    "unsafe"
+)
+
+extern runtime fn baf_rt_count_trailing_zeros(bits u64) i64
 
 const max_prefix_bytes i64 = 8
 
@@ -33,19 +38,34 @@ fn (re *Regexp) prepare_starts() void {
         pc = inst.next
     }
 
+    starts, ok := first_bytes(re.program, re.entry)
+    if !ok {
+        return
+    }
+    re.start_bytes = starts.table
+    re.prefixes = starts.prefixes
+    re.scan = starts
+    if !re.anchored {
+        re.prepare_loop_skip()
+    }
+}
+
+// The bytes that can begin a match from pc, or false if some path reaches a
+// match, an assertion-free empty path, or a non-ASCII code point first.
+fn first_bytes(program []Instruction, entry i64) (StartSet, bool) {
     table := make([]u8, 256)
     var prefixes []str
-    seen := make([]bool, len(re.program))
-    pending := []i64{re.entry}
+    seen := make([]bool, len(program))
+    pending := []i64{entry}
     for len(pending) > 0 {
         last := len(pending) - 1
-        pc = pending[last]
+        pc := pending[last]
         pending = pending[:last]
         if seen[pc] {
             continue
         }
         seen[pc] = true
-        inst := re.program[pc]
+        inst := program[pc]
         switch inst.op {
         case op_jump, op_save, op_assert:
             pending = append(pending, inst.next)
@@ -53,13 +73,13 @@ fn (re *Regexp) prepare_starts() void {
             pending = append(pending, inst.next, inst.alternate)
         case op_char:
             if inst.value >= 128 {
-                return
+                return StartSet{}, false
             }
             if table[inst.value] != 0 {
                 table[inst.value] = 1
                 continue
             }
-            prefix := literal_prefix(re.program, pc)
+            prefix := literal_prefix(program, pc)
             if len(prefix) <= 1 {
                 table[inst.value] = 1
             } else {
@@ -67,8 +87,8 @@ fn (re *Regexp) prepare_starts() void {
                 prefixes = append(prefixes, prefix)
             }
         case op_class:
-            if inst.negated || inst.ranges[len(inst.ranges)-1].high >= 128 {
-                return
+            if !ascii_class(inst) {
+                return StartSet{}, false
             }
             for _, interval := range inst.ranges {
                 for byte := interval.low; byte <= interval.high; byte++ {
@@ -76,22 +96,83 @@ fn (re *Regexp) prepare_starts() void {
                 }
             }
         default:
+            return StartSet{}, false
+        }
+    }
+    set := StartSet{table: table, prefixes: prefixes}
+    for i := 0; i < 128; i++ {
+        if table[i] != 0 {
+            if set.needles == 3 {
+                set.needles = 0
+                break
+            }
+            set.needles++
+            set.c = set.b
+            set.b = set.a
+            set.a = u8(i)
+        }
+    }
+    return set, true
+}
+
+fn ascii_class(inst Instruction) bool {
+    return !inst.negated && inst.ranges[len(inst.ranges)-1].high < 128
+}
+
+// For a pattern that begins with a star loop over ASCII bytes, such as
+// `[ \t]*\|`, scan for the bytes that can follow the loop and back up over
+// the loop instead of trying each loop byte as a start. This requires the
+// two byte sets to be disjoint, so that every start in a run of loop bytes
+// reaches the following byte in the same state.
+fn (re *Regexp) prepare_loop_skip() void {
+    program := re.program
+    pc := re.entry
+    for i := 0; i < len(program) && (program[pc].op == op_jump || program[pc].op == op_save); i++ {
+        pc = program[pc].next
+    }
+    split := program[pc]
+    if split.op != op_split {
+        return
+    }
+    body := program[split.next]
+    exit := split.alternate
+    if body.next != pc {
+        body = program[split.alternate]
+        exit = split.next
+        if body.next != pc {
             return
         }
     }
-    unique := -1
-    for i := 0; i < 128; i++ {
-        if table[i] != 0 {
-            if unique >= 0 {
-                unique = -1
-                break
+    skip := make([]u8, 256)
+    switch body.op {
+    case op_char:
+        if body.value >= 128 {
+            return
+        }
+        skip[body.value] = 1
+    case op_class:
+        if !ascii_class(body) {
+            return
+        }
+        for _, interval := range body.ranges {
+            for byte := interval.low; byte <= interval.high; byte++ {
+                skip[byte] = 1
             }
-            unique = i
+        }
+    default:
+        return
+    }
+    follow, ok := first_bytes(program, exit)
+    if !ok {
+        return
+    }
+    for i := 0; i < 128; i++ {
+        if skip[i] != 0 && follow.table[i] != 0 {
+            return
         }
     }
-    re.leading_byte = unique
-    re.start_bytes = table
-    re.prefixes = prefixes
+    re.scan = follow
+    re.skip_bytes = skip
 }
 
 fn literal_prefix(program []Instruction, pc i64) str {
@@ -134,22 +215,97 @@ fn (re *Regexp) can_start(text str, pos i64) bool {
     return prefix == 1 || (prefix > 1 && strings.has_prefix(text[pos:], re.prefixes[prefix-2]))
 }
 
+// A set of bytes that can begin a match, with literal prefixes for some of
+// them. The table holds 1 for a byte alone or 2 plus a prefix index. When
+// at most three bytes are possible, needles counts them in a, b and c.
+type StartSet struct {
+    table []u8
+    prefixes []str
+    needles i64
+    a u8
+    b u8
+    c u8
+}
+
+fn (set *StartSet) accepts(text str, pos i64) bool {
+    prefix := set.table[text[pos]]
+    return prefix == 1 || (prefix > 1 && strings.has_prefix(text[pos:], set.prefixes[prefix-2]))
+}
+
+// Returns the first offset at or after pos where a byte in the set occurs,
+// or len(text). Up to three bytes are compared a word at a time.
+fn (set *StartSet) index(text str, pos i64) i64 {
+    switch set.needles {
+    case 1:
+        index := strings.index_byte(text[pos:], set.a)
+        if index < 0 {
+            return len(text)
+        }
+        return pos + index
+    case 2, 3:
+        ones := u64(0x0101010101010101)
+        highs := ones * 128
+        a := ones * u64(set.a)
+        b := ones * u64(set.b)
+        c := ones * u64(set.c)
+        if set.needles == 2 {
+            c = b
+        }
+        data := unsafe.str_ptr(text)
+        for pos + 8 <= len(text) {
+            word := data.add(pos).cast<u64>().load_unaligned()
+            x := word ^ a
+            y := word ^ b
+            z := word ^ c
+            // A zero byte sets its high bit. Borrows can only mark bytes
+            // above the first zero byte, so the lowest mark is exact.
+            found := ((x - ones) & (x ^ all_bits)) | ((y - ones) & (y ^ all_bits)) | ((z - ones) & (z ^ all_bits))
+            found = found & highs
+            if found != 0 {
+                return pos + (baf_rt_count_trailing_zeros(found) >> 3)
+            }
+            pos += 8
+        }
+    }
+    for pos < len(text) && set.table[text[pos]] == 0 {
+        pos++
+    }
+    return pos
+}
+
+const all_bits u64 = 0xffffffffffffffff
+
 fn (re *Regexp) candidate(text str, pos i64) i64 {
     if re.start_bytes == nil {
         return pos
     }
     for pos < len(text) {
-        if re.leading_byte >= 0 {
-            index := strings.index_byte(text[pos:], u8(re.leading_byte))
-            if index < 0 {
-                break
+        next := re.scan.index(text, pos)
+        if next == len(text) {
+            break
+        }
+        if re.scan.accepts(text, next) {
+            if re.skip_bytes != nil {
+                for next > pos && re.skip_bytes[text[next-1]] != 0 {
+                    next--
+                }
             }
-            pos += index
+            return next
         }
-        if re.can_start(text, pos) {
-            return pos
-        }
-        pos++
+        pos = next + 1
     }
     return len(text)
+}
+
+// Returns the next candidate after a failed attempt at a start from candidate.
+// Every start in a run of loop bytes, and the byte that follows the run,
+// fails in the same way, so the search resumes after that byte.
+fn (re *Regexp) retry(text str, offset i64) i64 {
+    if re.skip_bytes != nil {
+        for offset < len(text) && re.skip_bytes[text[offset]] != 0 {
+            offset++
+        }
+    }
+    _, width := code_point_at(text, offset)
+    return re.candidate(text, offset + width)
 }
