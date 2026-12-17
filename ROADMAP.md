@@ -5,7 +5,7 @@
 ### P1 — Everyday programs
 
 - [ ] `encoding/base64` — Standard and URL-safe Base64 for binary data in text.
-- [ ] `encoding/binary` — Byte-order conversions and variable-length integers for files and protocols.
+- [x] `encoding/binary` — Byte-order conversions and variable-length integers for files and protocols.
 - [ ] `encoding/csv` — Streaming CSV readers and writers.
 - [ ] `encoding/hex` — Hexadecimal encoding and decoding of bytes.
 - [ ] `encoding/toml` — Read and write TOML configuration files.
