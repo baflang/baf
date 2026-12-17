@@ -31,3 +31,12 @@ To install the compiler and standard library from the checkout, run the source i
 export PATH="$HOME/.local/bin:$PATH"
 baf version
 ```
+
+## Preview the documentation
+
+Build the site and serve it locally with Python 3. The build uses the Baf parser to read public declarations from `std/`. See the [standard library documentation conventions](std/README.md) for how to add package and API descriptions.
+
+```sh
+python3 tools/build_docs.py
+python3 -m http.server --directory build/site
+```

@@ -1,6 +1,6 @@
 # The Baf Programming Language — Specification (v0.2)
 
-**Baf** ([baflang.dev](https://baflang.dev)) is a statically typed, compiled, garbage-collected programming language with `PascalCase` types and `snake_case` values/functions, explicit `pub` visibility, explicit return types (including `void`), `<>` generics, implicit interfaces, compile-time reflection via attributes and `comptime`, structured concurrency (`task`), and an LLVM backend that produces freestanding static ELF executables on Linux.
+**Baf** ([baflang.dev](https://baflang.dev)) is a statically typed, compiled, garbage-collected programming language with `PascalCase` types and `snake_case` values/functions, explicit `pub` visibility, explicit return types (including `void`), `<>` generics, implicit interfaces, compile-time reflection via attributes and `comptime`, structured concurrency, and an LLVM backend that produces freestanding static ELF executables on Linux.
 
 ---
 
@@ -16,7 +16,7 @@
 | **Generics** | `<T>` on functions, types, methods, and interfaces via monomorphization |
 | **Interfaces** | Implicit structural satisfaction (`error` built in; generic interfaces supported) |
 | **Metaprogramming** | User-defined `attr` structs, `@Attr` annotations, `comptime if`, `comptime for` |
-| **Concurrency** | Structured `task` scopes on an M:N scheduler with integrated netpoller & timer heap |
+| **Concurrency** | Structured task scopes on an M:N scheduler with integrated netpoller & timer heap |
 | **Memory management** | Precise shadow-stack mark-and-sweep GC with escape analysis |
 | **Linking & runtime** | Freestanding runtime (`no libc`, `no libstdc++`), `_start` entry point, static `ld.lld` |
 | **Testing & benchmarks** | `xxx.test.baf` (`test_` and `bench_` functions) |
@@ -124,7 +124,7 @@ fn (u *User) rename(name str) void {
 
 - Calling a method on a value or pointer auto-takes the address or auto-dereferences the receiver as needed when addressable.
 - Bound method values (`u.rename`, `rect.area`) produce first-class `fn(...)` values that capture the receiver.
-- `extern fn` declares an external C-ABI symbol provided by the runtime or linked object; `intrinsic fn` declares a compiler intrinsic (used in `std/fmt`, `std/sys`, and `std/task`).
+- `extern fn` declares an external C-ABI symbol provided by the runtime or a linked object. `intrinsic fn` declares a function implemented by the compiler.
 
 ### 4.2 Closures
 Arrow closures support explicit or inferred parameter and return types:
@@ -277,8 +277,6 @@ pub type Account struct {
 | `panic(v)` | Terminates with a runtime panic (`str`, `error`, numeric, `bool`, or `nil`). |
 | `unbox<T>(a)` | Unboxes `any` to `(T, bool)`. |
 
-Note: Baf has no `print` or `println` keyword/builtin; use `fmt.print`, `fmt.println`, `fmt.printf`, `fmt.sprintf`, or `sys.write`. `fmt.printf` and `fmt.sprintf` validate literal format strings (`%s`, `%d`, `%u`, `%x`, `%X`, `%f`, `%g`, `%t`, `%v`, flags, width, precision, `%%`) against argument types at compile time.
-
 ---
 
 ## 10. Memory Management & Garbage Collection
@@ -289,15 +287,13 @@ Note: Baf has no `print` or `println` keyword/builtin; use `fmt.print`, `fmt.pri
 
 ---
 
-## 11. Structured Concurrency (`task`)
+## 11. Task Scheduling
 
-Structured concurrency in `task` runs child tasks inside lexical scopes (`task.scope`, `task.with_timeout`, `task.with_deadline`, `task.supervise`, `task.shield`) on Baf's M:N task scheduler with an integrated Linux epoll netpoller and timer heap.
+The runtime multiplexes tasks onto worker threads with an M:N scheduler, a Linux epoll netpoller, and a timer heap.
 
-- `s.spawn(() error => ...)` launches a child task linked to the enclosing scope's cancellation and deadline tree; the scope exits only after all child tasks have settled.
-- `task.scope` is fail-fast: the first non-`nil` child error cancels sibling tasks and is returned. `task.supervise` isolates child errors while propagating parent cancellation. `task.shield(d, ...)` runs cleanup in an uncancelled scope bounded by duration `d`.
-- Tasks share the process heap and file descriptors; synchronize shared mutable state with `sync` (`Mutex`, `RWMutex`, `WaitGroup`, `Once`, `AtomicI64`, `AtomicU64`, `AtomicBool`).
-- Blocking `net` I/O and `task.sleep` / `time.sleep` yield the worker thread and wake immediately on cancellation or deadline expiration. The collector coordinates tasks at safepoints and traces the shadow stacks of running and blocked tasks.
-- Returning from `main` waits for all tasks to drain. The `baf test` runner waits for all tasks started by each test before reporting results. Calling `sys.exit` or `os.exit` terminates the process immediately.
+- Tasks share the process heap and file descriptors. The garbage collector coordinates tasks at safepoints and traces the shadow stacks of running and blocked tasks.
+- Blocking operations integrated with the scheduler park the task so the worker thread can run other tasks.
+- Returning from `main` waits for all tasks to drain. The `baf test` runner waits for all tasks started by each test before reporting results.
 
 ---
 
@@ -306,8 +302,8 @@ Structured concurrency in `task` runs child tasks inside lexical scopes (`task.s
 Baf searches for `baf.toml` from the command's working directory up through its parent directories. The nearest manifest defines the project root. Its required top-level `name` string sets the project's import prefix (e.g. `"myapp"` or `"example.com/myapp"`).
 
 - Each directory containing `.baf` files is a package. In a project named `myapp`, `import "myapp/config"` loads `config/` next to `baf.toml`, and `import "myapp"` names the root package. A nested `baf.toml` starts a separate project.
-- Standard-library imports use paths such as `"fmt"` and `"net/http"`. Relative imports are rejected, and ambiguous paths colliding with `std` are reported as errors.
-- Default import alias is the last path component (e.g., `import "net/http"` binds `http`). Explicit aliases (`import tools "myapp/dev-tools"`) resolve conflicts, hyphens, or keyword names.
+- Relative imports are rejected. An import path that matches both a project or dependency package and a bundled package is ambiguous.
+- Default import alias is the last path component (e.g., `import "myapp/config"` binds `config`). Explicit aliases (`import tools "myapp/dev-tools"`) resolve conflicts, hyphens, or keyword names.
 - Optional `[dependencies]` in `baf.toml` maps repository paths to Git tags, branches, or full commit hashes:
 
 ```toml
@@ -321,39 +317,9 @@ Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at
 
 ---
 
-## 13. Standard Library (`std/`)
+## 13. Tooling, Build Profiles, Tests & Benchmarks
 
-The Baf standard library is implemented in Baf (bridging to `runtime/` via `extern fn` or `intrinsic fn` where OS/GC primitives are required):
-
-| Package | Summary |
-| :--- | :--- |
-| `fmt` | `print`, `println`, compile-time-checked `printf` and `sprintf` |
-| `io` | `Reader`, `Writer`, `Closer`, `ReadWriter`, `ReadCloser`, `WriteCloser`, `ReadWriteCloser`, `eof()`, `copy`, `copy_n`, `read_all`, `read_full`, `write_string` |
-| `os` | Files (`File`, `open`, `create`, `open_file`, `read_file`, `write_file`), `stdin`/`stdout`/`stderr`, directories (`read_dir`, `mkdir`, `mkdir_all`, `remove`, `remove_all`, `rename`, `stat`, `exists`), temp files/dirs, env (`getenv`, `lookup_env`, `setenv`, `unsetenv`, `environ`), `args`, `getwd`, `chdir`, `getpid`, `exit` |
-| `strings` | `Builder`, `Reader`, `compare`, `contains`, `index`, `index_byte`, `last_index_byte`, `has_prefix`, `has_suffix`, `trim_space`, `trim_prefix`, `trim_suffix`, `to_lower`, `to_upper`, `equal_fold`, `split`, `split_n`, `cut`, `join`, `repeat` |
-| `bytes` | `Buffer`, `equal`, `index`, `index_byte`, `contains`, `has_prefix`, `has_suffix`, `trim_space`, `split`, `join` |
-| `strconv` | `itoa`, `atoi`, `parse_i64`, `parse_u64`, `parse_f64`, `parse_bool`, `format_i64`, `format_u64`, `format_f64`, `format_bool`, `append_i64`, `append_u64`, `append_f64` |
-| `slices` | Generic `contains`, `clone`, `map`, `filter`, and in-place O(n log n) `sort_func` |
-| `math` | `pi`, `e`, `abs`, `sqrt`, `trunc`, `floor`, `ceil`, `round`, `is_nan`, `is_inf`, `is_finite` |
-| `errors` | `errors.new(msg str) error` |
-| `time` | `Duration`, `Time`, `now`, `monotonic_now`, `unix`, `sleep`, `since`, `until`, formatting & calendar helpers |
-| `sync` | `Mutex`, `RWMutex`, `WaitGroup`, `Once`, `AtomicI64`, `AtomicU64`, `AtomicBool` |
-| `task` | `Scope`, `scope`, `with_timeout`, `with_deadline`, `supervise`, `shield`, `sleep`, `canceled`, `check_canceled`, `err_canceled`, `err_deadline_exceeded`, `is_canceled`, `is_deadline_exceeded` |
-| `json` | `marshal`, `marshal_string`, `unmarshal`, `unmarshal_string`, `decode<T>`, `parse`, `valid`, streaming `Encoder`/`Decoder`, `Value`, `Marshaler`/`Unmarshaler`, `@json.Field` attributes |
-| `bufio` | Buffered `Reader` (`read`, `read_byte`, `peek`, `read_slice`, `read_line`) and `Writer` (`write`, `write_byte`, `write_string`, `flush`) |
-| `net` | TCP `listen`/`dial`, `Listener`, `Conn`, `TCPAddr`, `lookup_ip`, `dial_tls`, `TLSConfig` (DNS/TLS use an embedded Go helper on Linux 5.4+) |
-| `net/http` | `Server`, `ServeMux` (method routes, `{name}` and `{path...}` wildcards), `Handler`, `handler_func`, `ServerRequest`, `ResponseWriter`, `Header`, `Client`, `get`, `post`, status constants |
-| `net/url` | `URL`, `parse`, `Values`, `parse_query`, `path_escape`/`path_unescape`, `query_escape`/`query_unescape` |
-| `crypto/rand` | `rand.fill(buf []u8) error` via Linux `getrandom` |
-| `sys` | Low-level Linux syscalls (`syscall1`, `syscall3`, `syscall6`), `write`, `write_bytes`, `exit`, `str_data_addr`, `slice_data_addr` |
-| `testing` | `testing.T` (`error`, `assert`) for `test_` functions in `*.test.baf` |
-| `bench` | `bench.B` (`b.n`, `b.reset_timer()`) for `bench_` functions in `*.test.baf` |
-
----
-
-## 14. Tooling, Build Profiles, Tests & Benchmarks
-
-### 14.1 Build Profiles & CLI
+### 13.1 Build Profiles & CLI
 - **`debug`** (`--debug`): Targets a generic CPU (`CodeGenOptLevel::None`, `-O0`). Default for `baf run` and `baf test`.
 - **`optimized`** (`--optimized` / `-O`): Targets the host CPU (`OptimizationLevel::O3`, `CodeGenOptLevel::Aggressive`). Default for `baf build` and `baf bench`.
 - **Commands:**
@@ -367,17 +333,17 @@ The Baf standard library is implemented in Baf (bridging to `runtime/` via `exte
 
 Pass a directory to compile the package, or pass a single `.baf` file to compile it standalone. `baf test` and `baf bench` default to `.` and also include `*.test.baf` files.
 
-The package loader includes ordinary files alongside files that match the build target. For example, `sys.baf` is shared, `sys.linux.baf` is shared by Linux targets, and `numbers.linux_x86_64.baf` and `numbers.linux_aarch64.baf` supply different syscall numbers. Target-specific tests put the target before `.test.baf`, as in `sys.linux_aarch64.test.baf`. An explicitly named file for a different target produces an error.
+The package loader includes ordinary files alongside files that match the build target. For example, `clock.baf` is shared, `clock.linux.baf` is shared by Linux targets, and `clock.linux_x86_64.baf` is specific to Linux x86-64. Target-specific tests put the target before `.test.baf`, as in `clock.linux_aarch64.test.baf`. An explicitly named file for a different target produces an error.
 
 Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally followed by `_x86_64` or `_aarch64`. Baf builds native executables on Linux x86-64 and AArch64. The runtime assumes 4 KiB memory pages.
 
-### 14.2 Tests & Benchmarks
-- `baf test` runs `fn test_xxx(t *testing.T) void` functions.
-- `baf bench` runs `fn bench_xxx(b *bench.B) void` functions, scaling `b.n` to target ~100 ms (up to one billion iterations). Call `b.reset_timer()` after setup to exclude setup time and allocations. Results report elapsed nanoseconds, bytes allocated, and allocations per operation using cumulative Baf heap accounting.
+### 13.2 Tests & Benchmarks
+- `baf test` runs non-generic `test_` functions that return `void`. A test can take a test context or declare no parameters.
+- `baf bench` runs non-generic `bench_` functions that take a benchmark context and return `void`. Results report elapsed nanoseconds, bytes allocated, and allocations per operation using cumulative Baf heap accounting.
 
 ---
 
-## 15. Future / Planned Features
-- Typed channels and `select` on the `task` scheduler
+## 14. Future / Planned Features
+- Typed channels and `select` on the task scheduler
 - DWARF debug info emission in LLVM codegen
 - User-defined variadic functions (beyond `intrinsic fn`)

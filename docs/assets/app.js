@@ -20,18 +20,8 @@
     { title: "Structured Concurrency (task)", page: "Guide", url: "./guide.html#concurrency", desc: "task.scope, task.with_timeout, task.supervise, task.shield, s.spawn, M:N netpoller." },
     { title: "Memory & Garbage Collection", page: "Guide", url: "./guide.html#gc", desc: "Precise shadow-stack mark-and-sweep GC, escape analysis, BafGcFrame." },
     { title: "Testing & Benchmarking", page: "Guide", url: "./guide.html#testing", desc: "xxx.test.baf files, testing.T, bench.B, baf test, baf bench." },
-    { title: "fmt — Formatted I/O", page: "Stdlib", url: "./stdlib.html#fmt", desc: "print, println, compile-time checked printf and sprintf." },
-    { title: "io — Streaming Interfaces", page: "Stdlib", url: "./stdlib.html#io", desc: "Reader, Writer, Closer, ReadWriter, eof, copy, read_all, read_full." },
-    { title: "os — Files, Env & Processes", page: "Stdlib", url: "./stdlib.html#os", desc: "open, create, read_file, write_file, read_dir, getenv, args, exit." },
-    { title: "strings & bytes", page: "Stdlib", url: "./stdlib.html#strings", desc: "strings.Builder, strings.Reader, bytes.Buffer, split, cut, trim, join." },
-    { title: "strconv & math", page: "Stdlib", url: "./stdlib.html#strconv", desc: "itoa, atoi, parse_i64, parse_f64, format_f64, math.sqrt, pi, e." },
-    { title: "slices — Generic Slice Helpers", page: "Stdlib", url: "./stdlib.html#slices", desc: "contains, clone, map, filter, in-place O(n log n) sort_func." },
-    { title: "time & sync", page: "Stdlib", url: "./stdlib.html#time-sync", desc: "Duration, Time, Mutex, RWMutex, WaitGroup, Once, AtomicI64/U64/Bool." },
-    { title: "task — Scoped Concurrency", page: "Stdlib", url: "./stdlib.html#task", desc: "Scope, scope, with_timeout, with_deadline, supervise, shield, sleep." },
-    { title: "json — Marshal, Decode & Streaming", page: "Stdlib", url: "./stdlib.html#json", desc: "marshal, decode<T>, @json.Field attributes, Encoder/Decoder, Value." },
-    { title: "net, net/http & net/url", page: "Stdlib", url: "./stdlib.html#net", desc: "TCP listen/dial, dial_tls, ServeMux, Server, Client, URL parsing." },
-    { title: "crypto/rand, bufio, errors, sys", page: "Stdlib", url: "./stdlib.html#other", desc: "rand.fill, bufio.Reader/Writer, errors.new, sys syscalls, testing, bench." },
-    { title: "Language Specification (v0.2)", page: "Spec", url: "./spec.html", desc: "Formal specification of Baf lexical rules, types, operators, runtime, and CLI." }
+    { title: "Language Specification (v0.2)", page: "Spec", url: "./spec.html", desc: "Formal specification of Baf lexical rules, types, operators, runtime, and CLI." },
+    ...(globalThis.BAF_STDLIB_SEARCH || [])
   ];
 
   // Baf syntax highlighter
@@ -233,7 +223,7 @@
           a.setAttribute("aria-label", `Link to ${h.textContent}`);
           h.appendChild(a);
         }
-        if (tocList) {
+        if (tocList && !h.classList.contains("api-symbol")) {
           const li = document.createElement("li");
           const link = document.createElement("a");
           link.href = `#${h.id}`;
@@ -244,13 +234,14 @@
         }
       });
 
-      if (tocList && headings.length > 0) {
-        const tocLinks = Array.from(tocList.querySelectorAll("a"));
+      const navigationHeadings = headings.filter((h) => !h.classList.contains("api-symbol"));
+      if (navigationHeadings.length > 0) {
+        const tocLinks = tocList ? Array.from(tocList.querySelectorAll("a")) : [];
         const sidebarLinks = sidebar ? Array.from(sidebar.querySelectorAll("a[href^='#']")) : [];
         const updateActive = () => {
-          let currentId = headings[0].id;
+          let currentId = navigationHeadings[0].id;
           const threshold = 110;
-          for (const h of headings) {
+          for (const h of navigationHeadings) {
             if (h.getBoundingClientRect().top <= threshold) {
               currentId = h.id;
             }
@@ -281,7 +272,7 @@
             item.title.toLowerCase().includes(q) ||
             item.desc.toLowerCase().includes(q) ||
             item.page.toLowerCase().includes(q)
-          )
+          ).slice(0, 30)
         : SEARCH_INDEX.slice(0, 8);
       if (matches.length === 0) {
         searchResults.innerHTML = `<div class="search-empty">No matching topics for "${escapeHtml(query)}"</div>`;
