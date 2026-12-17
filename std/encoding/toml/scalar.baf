@@ -1,0 +1,272 @@
+import (
+    "errors"
+    "strconv"
+    "strings"
+)
+
+fn (p *Parser) read_scalar() (Value, error) {
+    start := p.pos
+    p.scan_token()
+    // A single space can separate the date and time.
+    if p.pos - start == 10 && p.peek() == ' ' && p.pos + 1 < len(p.data) &&
+        p.data[start+4] == '-' && p.data[start+7] == '-' && is_digit(p.data[p.pos+1]) {
+        p.pos++
+        p.scan_token()
+    }
+    token := p.data[start:p.pos]
+    switch token {
+    case "true", "false":
+        return Value{kind: kind_bool, b: token == "true"}, nil
+    case "inf", "+inf", "-inf":
+        bits := u64(0x7ff0000000000000)
+        if token == "-inf" {
+            bits = bits | (u64(1) << 63)
+        }
+        return Value{kind: kind_float, float: float_bits(bits)}, nil
+    case "nan", "+nan", "-nan":
+        return Value{kind: kind_float, float: float_bits(0x7ff8000000000000)}, nil
+    }
+    if kind := temporal_kind(token); kind != 0 {
+        return Value{kind: kind, s: token}, nil
+    }
+    v, err := read_number(token)
+    if err != nil {
+        p.pos = start
+        return Value{}, p.fail(err.error())
+    }
+    return v, nil
+}
+
+fn (p *Parser) scan_token() void {
+    for p.pos < len(p.data) {
+        switch p.peek() {
+        case ' ', '\t', '\n', '\r', '#', ',', ']', '}':
+            return
+        }
+        p.pos++
+    }
+}
+
+fn is_digit(c u8) bool {
+    return c >= '0' && c <= '9'
+}
+
+fn is_base_digit(c u8, base i64) bool {
+    if is_digit(c) {
+        return i64(c - '0') < base
+    }
+    return base == 16 && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))
+}
+
+// Scans a nonempty sequence of digits with optional internal underscores.
+fn digit_run(s str, start i64, base i64) i64 {
+    if start >= len(s) || !is_base_digit(s[start], base) {
+        return -1
+    }
+    i := start + 1
+    for i < len(s) {
+        if s[i] == '_' {
+            if i + 1 >= len(s) || !is_base_digit(s[i+1], base) {
+                return -1
+            }
+            i += 2
+        } else if is_base_digit(s[i], base) {
+            i++
+        } else {
+            break
+        }
+    }
+    return i
+}
+
+fn numeric_text(s str) str {
+    if strings.index_byte(s, '_') < 0 {
+        return s
+    }
+    out := make([]u8, 0, len(s))
+    for i := 0; i < len(s); i++ {
+        if s[i] != '_' {
+            out = append(out, s[i])
+        }
+    }
+    return str(out)
+}
+
+fn read_number(s str) (Value, error) {
+    if len(s) == 0 {
+        return Value{}, errors.new("expected value")
+    }
+    base := 10
+    if len(s) >= 2 && s[0] == '0' {
+        switch s[1] {
+        case 'x':
+            base = 16
+        case 'o':
+            base = 8
+        case 'b':
+            base = 2
+        }
+    }
+    if base != 10 {
+        if digit_run(s, 2, base) != len(s) {
+            return Value{}, errors.new("invalid integer")
+        }
+        return read_integer(numeric_text(s[2:]), base)
+    }
+    start := 0
+    if s[0] == '+' || s[0] == '-' {
+        start++
+    }
+    end := digit_run(s, start, 10)
+    if end < 0 || (s[start] == '0' && end - start > 1) {
+        return Value{}, errors.new("invalid value")
+    }
+    if end == len(s) {
+        return read_integer(numeric_text(s), 10)
+    }
+    if s[end] == '.' {
+        end = digit_run(s, end + 1, 10)
+        if end < 0 {
+            return Value{}, errors.new("invalid float fraction")
+        }
+    }
+    if end < len(s) && (s[end] == 'e' || s[end] == 'E') {
+        end++
+        if end < len(s) && (s[end] == '+' || s[end] == '-') {
+            end++
+        }
+        end = digit_run(s, end, 10)
+    }
+    if end != len(s) {
+        return Value{}, errors.new("invalid value")
+    }
+    n := try decimal_float(numeric_text(s))
+    return Value{kind: kind_float, float: n}, nil
+}
+
+fn read_integer(s str, base i64) (Value, error) {
+    n, err := strconv.parse_i64(s, base)
+    if err != nil {
+        return Value{}, errors.new("integer out of range")
+    }
+    return Value{kind: kind_integer, integer: n}, nil
+}
+
+fn decimal_at(s str, start i64, width i64) i64 {
+    n := 0
+    for i := start; i < start + width; i++ {
+        if !is_digit(s[i]) {
+            return -1
+        }
+        n = n * 10 + i64(s[i] - '0')
+    }
+    return n
+}
+
+fn date_valid(s str) bool {
+    if len(s) < 10 || s[4] != '-' || s[7] != '-' {
+        return false
+    }
+    year := decimal_at(s, 0, 4)
+    month := decimal_at(s, 5, 2)
+    day := decimal_at(s, 8, 2)
+    if year < 0 || month < 1 || month > 12 || day < 1 {
+        return false
+    }
+    days := 31
+    switch month {
+    case 4, 6, 9, 11:
+        days = 30
+    case 2:
+        days = 28
+        if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+            days = 29
+        }
+    }
+    return day <= days
+}
+
+// Returns the end of the time, before an optional offset.
+fn time_end(s str) i64 {
+    if len(s) < 8 || s[2] != ':' || s[5] != ':' {
+        return -1
+    }
+    hour := decimal_at(s, 0, 2)
+    minute := decimal_at(s, 3, 2)
+    second := decimal_at(s, 6, 2)
+    if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 60 {
+        return -1
+    }
+    end := 8
+    if end < len(s) && s[end] == '.' {
+        end++
+        if end == len(s) || !is_digit(s[end]) {
+            return -1
+        }
+        for end < len(s) && is_digit(s[end]) {
+            end++
+        }
+    }
+    return end
+}
+
+fn offset_valid(s str) bool {
+    if s == "Z" || s == "z" {
+        return true
+    }
+    if len(s) != 6 || (s[0] != '+' && s[0] != '-') || s[3] != ':' {
+        return false
+    }
+    hour := decimal_at(s, 1, 2)
+    minute := decimal_at(s, 4, 2)
+    return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
+}
+
+fn valid_leap_second(clock str, offset str) bool {
+    if clock[6:8] != "60" {
+        return true
+    }
+    minute := decimal_at(clock, 3, 2)
+    if len(offset) == 6 {
+        offset_minute := decimal_at(offset, 4, 2)
+        if offset[0] == '+' {
+            minute += 60 - offset_minute
+        } else {
+            minute += offset_minute
+        }
+    }
+    return minute % 60 == 59
+}
+
+fn temporal_kind(s str) i64 {
+    if len(s) < 8 {
+        return 0
+    }
+    if s[2] == ':' && time_end(s) == len(s) && valid_leap_second(s, "") {
+        return kind_local_time
+    }
+    if !date_valid(s) {
+        return 0
+    }
+    if len(s) == 10 {
+        return kind_local_date
+    }
+    if s[10] != 'T' && s[10] != 't' && s[10] != ' ' {
+        return 0
+    }
+    clock := s[11:]
+    end := time_end(clock)
+    if end < 0 {
+        return 0
+    }
+    if end == len(clock) {
+        if valid_leap_second(clock, "") {
+            return kind_local_datetime
+        }
+        return 0
+    }
+    if offset_valid(clock[end:]) && valid_leap_second(clock, clock[end:]) {
+        return kind_offset_datetime
+    }
+    return 0
+}

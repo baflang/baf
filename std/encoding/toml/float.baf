@@ -1,0 +1,218 @@
+import (
+    "errors"
+    "unsafe"
+)
+
+// Every binary64 rounding midpoint has fewer than 800 significant decimal
+// digits. Keep this many digits plus a flag for any discarded nonzero tail
+// so we can distinguish a midpoint from a value just above it.
+const decimal_digits i64 = 800
+const float_hidden_bit u64 = u64(1) << 52
+
+type Decimal struct {
+    digits []u8
+    // Number of digit positions before the decimal point, including
+    // any trailing zeros that aren't stored in digits.
+    point i64
+    truncated bool
+}
+
+fn float_bits(bits u64) f64 {
+    return unsafe.ptr_of(&bits).cast<f64>().load()
+}
+
+// Converts an already-validated decimal token to binary64, rounding to
+// nearest with ties to even. All scaling before rounding uses decimal digits.
+fn decimal_float(s str) (f64, error) {
+    sign := u64(0)
+    start := 0
+    if s[0] == '-' || s[0] == '+' {
+        if s[0] == '-' {
+            sign = u64(1) << 63
+        }
+        start++
+    }
+    var d Decimal
+    d.read(s, start)
+    if len(d.digits) == 0 || d.point < -323 {
+        return float_bits(sign), nil
+    }
+    if d.point > 309 {
+        return 0.0, errors.new("float out of range")
+    }
+
+    // Normalize to [1, 2), using that three binary places scale by eight.
+    exp := 0
+    for d.point <= 0 {
+        shift := min_shift_bits(1 - 3*d.point)
+        d.shift_up(shift)
+        exp -= shift
+    }
+    for d.point > 1 {
+        shift := min_shift_bits(3*(d.point-1))
+        d.shift_down(shift)
+        exp += shift
+    }
+    for d.digits[0] >= 2 {
+        d.shift_down(1)
+        exp++
+    }
+
+    if exp < -1075 {
+        return float_bits(sign), nil
+    }
+    if exp < -1022 {
+        d.shift_down(-1022 - exp)
+        exp = -1022
+    }
+    d.shift_up(52)
+    mantissa := d.round_integer()
+    if mantissa == float_hidden_bit * u64(2) {
+        mantissa = mantissa >> 1
+        exp++
+    }
+    if exp > 1023 {
+        return 0.0, errors.new("float out of range")
+    }
+    if mantissa < float_hidden_bit {
+        return float_bits(sign | mantissa), nil
+    }
+    exponent := u64(exp + 1023) << 52
+    return float_bits(sign | exponent | (mantissa - float_hidden_bit)), nil
+}
+
+fn min_shift_bits(bits i64) i64 {
+    if bits > 27 {
+        return 27
+    }
+    return bits
+}
+
+fn (d *Decimal) read(s str, start i64) void {
+    whole := true
+    i := start
+    for i < len(s) {
+        c := s[i]
+        if c == '.' {
+            whole = false
+        } else if c == 'e' || c == 'E' {
+            break
+        } else {
+            if whole {
+                d.point++
+            }
+            if len(d.digits) == 0 && c == '0' {
+                d.point--
+            } else if len(d.digits) < decimal_digits {
+                d.digits = append(d.digits, c - '0')
+            } else if c != '0' {
+                d.truncated = true
+            }
+        }
+        i++
+    }
+    if i < len(s) {
+        i++
+        negative := s[i] == '-'
+        if s[i] == '-' || s[i] == '+' {
+            i++
+        }
+        exponent := 0
+        // The exponent can cancel at most len(s) positions in the significand.
+        for i < len(s) && exponent < len(s) + 400 {
+            exponent = exponent * 10 + i64(s[i] - '0')
+            i++
+        }
+        if negative {
+            exponent = -exponent
+        }
+        d.point += exponent
+    }
+    d.trim()
+}
+
+fn (d *Decimal) trim() void {
+    end := len(d.digits)
+    for end > 0 && d.digits[end-1] == 0 {
+        end--
+    }
+    d.digits = d.digits[:end]
+}
+
+fn (d *Decimal) shift_up(bits i64) void {
+    // Multiplication produces at most 16 extra decimal digits for the
+    // shifts used here. Reserve those slots before writing right to left.
+    length := len(d.digits)
+    product := make([]u8, length + 16)
+    write := len(product)
+    carry := u64(0)
+    for i := length - 1; i >= 0; i-- {
+        n := (u64(d.digits[i]) << u64(bits)) + carry
+        write--
+        product[write] = u8(n % u64(10))
+        carry = n / u64(10)
+    }
+    for carry > 0 {
+        write--
+        product[write] = u8(carry % u64(10))
+        carry /= u64(10)
+    }
+    digits := product[write:]
+    d.point += len(digits) - length
+    if len(digits) > decimal_digits {
+        for _, digit := range digits[decimal_digits:] {
+            if digit != 0 {
+                d.truncated = true
+            }
+        }
+        digits = digits[:decimal_digits]
+    }
+    d.digits = digits
+    d.trim()
+}
+
+fn (d *Decimal) shift_down(bits i64) void {
+    mask := (u64(1) << u64(bits)) - u64(1)
+    remainder := u64(0)
+    quotient := make([]u8, 0, len(d.digits))
+    i := 0
+    for i < len(d.digits) || remainder != 0 {
+        if len(quotient) == decimal_digits {
+            // d.digits was trimmed, so unread digits include a nonzero tail.
+            d.truncated = true
+            break
+        }
+        n := remainder * u64(10)
+        if i < len(d.digits) {
+            n += u64(d.digits[i])
+        }
+        digit := u8(n >> u64(bits))
+        remainder = n & mask
+        if digit == 0 && len(quotient) == 0 {
+            d.point--
+        } else {
+            quotient = append(quotient, digit)
+        }
+        i++
+    }
+    d.digits = quotient
+    d.trim()
+}
+
+fn (d *Decimal) round_integer() u64 {
+    integer := u64(0)
+    for i := 0; i < d.point; i++ {
+        integer *= u64(10)
+        if i < len(d.digits) {
+            integer += u64(d.digits[i])
+        }
+    }
+    if d.point >= 0 && d.point < len(d.digits) {
+        next := d.digits[d.point]
+        if next > 5 || (next == 5 && (d.point + 1 < len(d.digits) ||
+                                      d.truncated || integer % u64(2) != 0)) {
+            integer++
+        }
+    }
+    return integer
+}
