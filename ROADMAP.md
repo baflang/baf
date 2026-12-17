@@ -8,6 +8,7 @@
 - [ ] `encoding/csv` — Streaming CSV readers and writers.
 - [x] `encoding/hex` — Hexadecimal encoding and decoding of bytes.
 - [ ] `encoding/toml` — Read and write TOML configuration files.
+- [x] `encoding/utf8` — Validate, encode, and decode UTF-8 and iterate over code points.
 - [ ] `flag` — Typed command-line flags, argument parsing, and usage text.
 - [ ] `io/fs` — Read-only filesystem interfaces for opening, listing, and walking files on disk or in memory.
 - [ ] `log` — Structured logging with levels, fields, and text and JSON output.
@@ -17,7 +18,6 @@
 - [ ] `path/filepath` — OS-aware path joining, cleaning, relative paths, and globbing.
 - [ ] `regexp` — Regular expression matching, capture groups, splitting, and replacement.
 - [ ] `unicode` — Unicode character properties and case mapping.
-- [ ] `unicode/utf8` — Validate, encode, and decode UTF-8 and iterate over code points.
 
 ### P2 — Applications and services
 
