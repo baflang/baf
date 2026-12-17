@@ -1,6 +1,10 @@
 #include "gc_internal.hpp"
+#include "sys_internal.hpp"
+#include "thread_internal.hpp"
 
 #include <cstdint>
+#include <sys/syscall.h>
+#include <time.h>
 
 struct BafMap {
     const BafTypeDesc* key_desc;
@@ -10,6 +14,7 @@ struct BafMap {
     uint64_t cap;
     uint64_t len;
     uint64_t tombstones;
+    uint64_t seed;
     uint8_t* states;
     uint8_t* keys;
     uint8_t* vals;
@@ -19,6 +24,11 @@ namespace {
 
 using u64_unaligned = uint64_t __attribute__((aligned(1), may_alias));
 using u32_unaligned = uint32_t __attribute__((aligned(1), may_alias));
+using u16_unaligned = uint16_t __attribute__((aligned(1), may_alias));
+
+alignas(64) uint64_t g_hash_secret[4] = {};
+uint32_t g_hash_secret_state = 0; // 0 = uninitialized, 1 = initializing, 2 = ready
+uint64_t g_map_seed_seq = 0;
 
 constexpr uint8_t kSlotEmpty = 0;
 // The high bit records occupancy. The low bits count live entries whose
@@ -53,14 +63,131 @@ struct InlineMap {
     __builtin_unreachable();
 }
 
-uint64_t fnv1a(const void* data, uint64_t len) {
-    const auto* bytes = static_cast<const uint8_t*>(data);
-    uint64_t h = 14695981039346656037ULL;
-    for (uint64_t i = 0; i < len; ++i) {
-        h ^= bytes[i];
-        h *= 1099511628211ULL;
+inline uint64_t splitmix64(uint64_t x) {
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return x ^ (x >> 31);
+}
+
+inline void wymix(uint64_t& a, uint64_t& b) {
+    const __uint128_t r = static_cast<__uint128_t>(a) * static_cast<__uint128_t>(b);
+    a = static_cast<uint64_t>(r);
+    b = static_cast<uint64_t>(r >> 64);
+}
+
+inline uint64_t wymum(uint64_t a, uint64_t b) {
+    wymix(a, b);
+    return a ^ b;
+}
+
+void ensure_hash_secret() {
+    if (__atomic_load_n(&g_hash_secret_state, __ATOMIC_ACQUIRE) == 2) {
+        return;
     }
-    return h;
+    uint32_t expected = 0;
+    if (__atomic_compare_exchange_n(&g_hash_secret_state, &expected, 1, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        uint64_t raw[4] = {};
+        const int64_t got = baf_os_getrandom(reinterpret_cast<uint8_t*>(raw),
+                                             static_cast<int64_t>(sizeof(raw)));
+        if (got != static_cast<int64_t>(sizeof(raw))) {
+            struct timespec ts{};
+            (void)baf_sys_detail::syscall(SYS_clock_gettime, CLOCK_MONOTONIC,
+                                          reinterpret_cast<uint64_t>(&ts));
+            const int64_t pid = baf_sys_detail::syscall(SYS_getpid, 0);
+            uint64_t entropy = static_cast<uint64_t>(ts.tv_sec) * 0x9e3779b97f4a7c15ULL ^
+                               static_cast<uint64_t>(ts.tv_nsec) ^
+                               (static_cast<uint64_t>(pid) << 32) ^
+                               reinterpret_cast<uintptr_t>(&raw) ^
+                               reinterpret_cast<uintptr_t>(&ensure_hash_secret);
+            for (int i = 0; i < 4; ++i) {
+                entropy = splitmix64(entropy + static_cast<uint64_t>(i));
+                raw[i] = entropy;
+            }
+        }
+        // Keep every secret lane odd and non-zero for 128-bit multiplicative mixing.
+        for (int i = 0; i < 4; ++i) {
+            g_hash_secret[i] = raw[i] | 1ULL;
+        }
+        __atomic_store_n(&g_hash_secret_state, 2, __ATOMIC_RELEASE);
+        return;
+    }
+    while (__atomic_load_n(&g_hash_secret_state, __ATOMIC_ACQUIRE) != 2) {
+        baf_thread_detail::task_sleep_ns(1000);
+    }
+}
+
+uint64_t next_map_seed(const BafMap* m) {
+    const uint64_t seq = __atomic_fetch_add(&g_map_seed_seq, 1, __ATOMIC_RELAXED);
+    return wymum(g_hash_secret[0] ^ reinterpret_cast<uintptr_t>(m),
+                 (g_hash_secret[1] ^ splitmix64(seq)) | 1ULL);
+}
+
+inline uint64_t read_u64(const uint8_t* p) {
+    return *reinterpret_cast<const u64_unaligned*>(p);
+}
+
+inline uint64_t read_u32(const uint8_t* p) {
+    return static_cast<uint64_t>(*reinterpret_cast<const u32_unaligned*>(p));
+}
+
+inline uint64_t read_small(const uint8_t* p, uint64_t k) {
+    return (static_cast<uint64_t>(p[0]) << 16) |
+           (static_cast<uint64_t>(p[k >> 1]) << 8) |
+           static_cast<uint64_t>(p[k - 1]);
+}
+
+inline uint64_t hash_u64(uint64_t x, uint64_t seed) {
+    uint64_t a = x ^ g_hash_secret[1];
+    uint64_t b = (seed ^ g_hash_secret[2]) | 1ULL;
+    wymix(a, b);
+    return wymum(a ^ g_hash_secret[0], b ^ g_hash_secret[3]);
+}
+
+uint64_t hash_bytes(const void* data, uint64_t len, uint64_t seed) {
+    const auto* p = static_cast<const uint8_t*>(data);
+    const uint64_t s0 = g_hash_secret[0];
+    const uint64_t s1 = g_hash_secret[1];
+    const uint64_t s2 = g_hash_secret[2];
+    const uint64_t s3 = g_hash_secret[3];
+
+    seed ^= wymum(seed ^ s0, s1);
+    uint64_t a = 0;
+    uint64_t b = 0;
+    if (len <= 16) {
+        if (len >= 4) {
+            a = (read_u32(p) << 32) | read_u32(p + ((len >> 3) << 2));
+            b = (read_u32(p + len - 4) << 32) | read_u32(p + len - 4 - ((len >> 3) << 2));
+        } else if (len > 0) {
+            a = read_small(p, len);
+        }
+    } else {
+        uint64_t i = len;
+        if (i > 48) {
+            uint64_t see1 = seed;
+            uint64_t see2 = seed;
+            do {
+                seed = wymum(read_u64(p) ^ s1, read_u64(p + 8) ^ seed);
+                see1 = wymum(read_u64(p + 16) ^ s2, read_u64(p + 24) ^ see1);
+                see2 = wymum(read_u64(p + 32) ^ s3, read_u64(p + 40) ^ see2);
+                p += 48;
+                i -= 48;
+            } while (i > 48);
+            seed ^= see1 ^ see2;
+        }
+        while (i > 16) {
+            seed = wymum(read_u64(p) ^ s1, read_u64(p + 8) ^ seed);
+            i -= 16;
+            p += 16;
+        }
+        a = read_u64(p + i - 16);
+        b = read_u64(p + i - 8);
+    }
+    a ^= s1;
+    b ^= seed;
+    wymix(a, b);
+    return wymum(a ^ s0 ^ len, b ^ s1);
 }
 
 inline void copy_slot(void* dst, const void* src, uint64_t size) {
@@ -89,29 +216,28 @@ inline void zero_slot(void* dst, uint64_t size) {
     }
 }
 
-inline uint64_t mix64(uint64_t x) {
-    x ^= x >> 33;
-    x *= 0xff51afd7ed558ccdULL;
-    x ^= x >> 33;
-    return x;
-}
-
 uint64_t hash_key(const BafMap* m, const void* key_ptr) {
     if (m->key_is_string) {
         const auto* s = static_cast<const BafString*>(key_ptr);
         if (s->data == nullptr || s->len <= 0) {
-            return fnv1a("", 0);
+            return hash_bytes("", 0, m->seed);
         }
-        return fnv1a(s->data, static_cast<uint64_t>(s->len));
+        return hash_bytes(s->data, static_cast<uint64_t>(s->len), m->seed);
     }
     const uint64_t ksize = m->key_desc->size;
     if (ksize == 8) {
-        return mix64(*reinterpret_cast<const u64_unaligned*>(key_ptr));
+        return hash_u64(*reinterpret_cast<const u64_unaligned*>(key_ptr), m->seed);
     }
     if (ksize == 4) {
-        return mix64(static_cast<uint64_t>(*reinterpret_cast<const u32_unaligned*>(key_ptr)));
+        return hash_u64(static_cast<uint64_t>(*reinterpret_cast<const u32_unaligned*>(key_ptr)), m->seed);
     }
-    return fnv1a(key_ptr, ksize);
+    if (ksize == 2) {
+        return hash_u64(static_cast<uint64_t>(*reinterpret_cast<const u16_unaligned*>(key_ptr)), m->seed);
+    }
+    if (ksize == 1) {
+        return hash_u64(static_cast<uint64_t>(*static_cast<const uint8_t*>(key_ptr)), m->seed);
+    }
+    return hash_bytes(key_ptr, ksize, m->seed);
 }
 
 bool keys_equal(const BafMap* m, const void* a, const void* b) {
@@ -326,6 +452,7 @@ extern "C" {
 
 BafMap* baf_map_make(const BafTypeDesc* key_desc, const BafTypeDesc* val_desc,
                    bool key_is_string, int64_t cap_hint) {
+    ensure_hash_secret();
     // Map creation already permits GC. Rehash can also run inside writes, which must not collect.
     baf_gc_detail::poll_external_allocation_pressure();
     const uint64_t init_cap = cap_hint > static_cast<int64_t>(kInitialCapacity)
@@ -348,6 +475,7 @@ BafMap* baf_map_make(const BafTypeDesc* key_desc, const BafTypeDesc* val_desc,
     m->key_desc = key_desc;
     m->val_desc = val_desc;
     m->key_is_string = key_is_string;
+    m->seed = next_map_seed(m);
     rehash(m, init_cap, slots);
     return m;
 }

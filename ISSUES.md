@@ -1,7 +1,7 @@
 # Issues & Roadmap Gaps
 
 ## Runtime & Memory Safety
-- [ ] Replace unseeded `fnv1a` and `mix64` in `runtime/src/map.cpp` with per-process/per-map randomized hashing to prevent HashDoS $O(n^2)$ collisions on untrusted keys.
+- [x] Replace unseeded `fnv1a` and `mix64` in `runtime/src/map.cpp` with per-process/per-map randomized hashing to prevent HashDoS $O(n^2)$ collisions on untrusted keys.
 - [ ] Replace or augment fixed 128 KiB task stacks (`kTaskStackBytes` in `runtime/src/tasks.cpp`) with growable stacks or safe overflow diagnostics instead of `SIGSEGV` on the 4 KiB guard page.
 - [ ] Evolve stop-the-world mark-and-sweep GC (`runtime/src/gc.cpp`, `runtime/src/gc_collect.cpp`) toward concurrent marking or generational collection so tail latencies scale to multi-gigabyte live heaps.
 - [ ] Add data-race detection (e.g., `-race` instrumentation or TSan integration) or compile-time thread-safety guarantees for shared mutable state across tasks.

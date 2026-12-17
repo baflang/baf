@@ -401,6 +401,138 @@ void test_runtime_slice_and_map_gc() {
     baf_rt_shutdown();
 }
 
+void test_runtime_map_hashing() {
+    baf_rt_init();
+
+    const BafTypeDesc str_desc{"str", sizeof(BafString), 0, nullptr, nullptr, nullptr};
+    const BafTypeDesc i64_desc{"i64", sizeof(int64_t), 0, nullptr, nullptr, nullptr};
+    const BafTypeDesc i32_desc{"i32", sizeof(int32_t), 0, nullptr, nullptr, nullptr};
+    const BafTypeDesc u16_desc{"u16", sizeof(uint16_t), 0, nullptr, nullptr, nullptr};
+    const BafTypeDesc u8_desc{"u8", sizeof(uint8_t), 0, nullptr, nullptr, nullptr};
+
+    struct Frame4 {
+        BafGcFrame* prev;
+        uint64_t root_count;
+        void* roots[4];
+    };
+    Frame4 frame{nullptr, 4, {nullptr, nullptr, nullptr, nullptr}};
+    baf_gc_push_frame(reinterpret_cast<BafGcFrame*>(&frame));
+
+    // Exercise all hash_bytes length boundaries (0, 1..3, 4..16, 17..48, >48).
+    BafMap* sm = baf_map_make(&str_desc, &i64_desc, true, 0);
+    frame.roots[0] = sm;
+    std::vector<std::string> storage;
+    const std::vector<size_t> lengths{0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 32, 48, 49, 100};
+    for (size_t idx = 0; idx < lengths.size(); ++idx) {
+        std::string s(lengths[idx], static_cast<char>('a' + (idx % 26)));
+        if (!s.empty()) {
+            s.back() = static_cast<char>('A' + (idx % 26));
+        }
+        storage.push_back(std::move(s));
+    }
+    for (size_t idx = 0; idx < storage.size(); ++idx) {
+        BafString key{storage[idx].empty() ? nullptr : storage[idx].data(),
+                      static_cast<int64_t>(storage[idx].size())};
+        int64_t val = static_cast<int64_t>(idx + 100);
+        baf_map_set(sm, &key, &val);
+    }
+    EXPECT_EQ(baf_map_len(sm), static_cast<int64_t>(storage.size()));
+    for (size_t idx = 0; idx < storage.size(); ++idx) {
+        BafString key{storage[idx].data(), static_cast<int64_t>(storage[idx].size())};
+        int64_t out = 0;
+        EXPECT_TRUE(baf_map_get(sm, &key, &out, sizeof(out)));
+        EXPECT_EQ(out, static_cast<int64_t>(idx + 100));
+    }
+    BafString missing_empty{"", 0};
+    int64_t out = -1;
+    EXPECT_TRUE(baf_map_get(sm, &missing_empty, &out, sizeof(out)));
+    EXPECT_EQ(out, int64_t{100});
+    BafString not_present{"missing-key", 11};
+    EXPECT_TRUE(!baf_map_get(sm, &not_present, &out, sizeof(out)));
+
+    // Exercise 1, 2, 4-byte key widths.
+    BafMap* m8 = baf_map_make(&u8_desc, &i64_desc, false, 0);
+    BafMap* m16 = baf_map_make(&u16_desc, &i64_desc, false, 0);
+    BafMap* m32 = baf_map_make(&i32_desc, &i64_desc, false, 0);
+    frame.roots[1] = m8;
+    frame.roots[2] = m16;
+    frame.roots[3] = m32;
+    for (int i = 0; i < 20; ++i) {
+        uint8_t k8 = static_cast<uint8_t>(i);
+        uint16_t k16 = static_cast<uint16_t>(i * 300);
+        int32_t k32 = i * 100000;
+        int64_t v = i * 7;
+        baf_map_set(m8, &k8, &v);
+        baf_map_set(m16, &k16, &v);
+        baf_map_set(m32, &k32, &v);
+    }
+    for (int i = 0; i < 20; ++i) {
+        uint8_t k8 = static_cast<uint8_t>(i);
+        uint16_t k16 = static_cast<uint16_t>(i * 300);
+        int32_t k32 = i * 100000;
+        int64_t v = -1;
+        EXPECT_TRUE(baf_map_get(m8, &k8, &v, sizeof(v)) && v == i * 7);
+        EXPECT_TRUE(baf_map_get(m16, &k16, &v, sizeof(v)) && v == i * 7);
+        EXPECT_TRUE(baf_map_get(m32, &k32, &v, sizeof(v)) && v == i * 7);
+    }
+
+    // Verify per-map randomized seeds produce distinct table layouts for identical inputs.
+    BafMap* ia = baf_map_make(&i64_desc, &i64_desc, false, 32);
+    BafMap* ib = baf_map_make(&i64_desc, &i64_desc, false, 32);
+    frame.roots[0] = ia;
+    frame.roots[1] = ib;
+    for (int64_t k = 0; k < 32; ++k) {
+        baf_map_set(ia, &k, &k);
+        baf_map_set(ib, &k, &k);
+    }
+    std::vector<int64_t> order_ia;
+    std::vector<int64_t> order_ib;
+    BafMapIter it_ia = baf_map_iter_init(ia);
+    BafMapIter it_ib = baf_map_iter_init(ib);
+    int64_t key_tmp = 0;
+    while (baf_map_iter_next(&it_ia, &key_tmp, nullptr)) {
+        order_ia.push_back(key_tmp);
+    }
+    while (baf_map_iter_next(&it_ib, &key_tmp, nullptr)) {
+        order_ib.push_back(key_tmp);
+    }
+    EXPECT_EQ(order_ia.size(), size_t{32});
+    EXPECT_EQ(order_ib.size(), size_t{32});
+    EXPECT_TRUE(order_ia != order_ib);
+
+    BafMap* sa = baf_map_make(&str_desc, &i64_desc, true, 32);
+    BafMap* sb = baf_map_make(&str_desc, &i64_desc, true, 32);
+    frame.roots[2] = sa;
+    frame.roots[3] = sb;
+    std::vector<std::string> skeys;
+    for (int i = 0; i < 32; ++i) {
+        skeys.push_back(std::format("key-{:02d}", i));
+    }
+    for (int i = 0; i < 32; ++i) {
+        BafString ks{skeys[i].data(), static_cast<int64_t>(skeys[i].size())};
+        int64_t v = i;
+        baf_map_set(sa, &ks, &v);
+        baf_map_set(sb, &ks, &v);
+    }
+    std::vector<int64_t> order_sa;
+    std::vector<int64_t> order_sb;
+    BafMapIter it_sa = baf_map_iter_init(sa);
+    BafMapIter it_sb = baf_map_iter_init(sb);
+    int64_t val_tmp = 0;
+    while (baf_map_iter_next(&it_sa, nullptr, &val_tmp)) {
+        order_sa.push_back(val_tmp);
+    }
+    while (baf_map_iter_next(&it_sb, nullptr, &val_tmp)) {
+        order_sb.push_back(val_tmp);
+    }
+    EXPECT_EQ(order_sa.size(), size_t{32});
+    EXPECT_EQ(order_sb.size(), size_t{32});
+    EXPECT_TRUE(order_sa != order_sb);
+
+    baf_gc_pop_frame(reinterpret_cast<BafGcFrame*>(&frame));
+    baf_rt_shutdown();
+}
+
 void test_runtime_gc_large_allocations() {
     baf_rt_init();
 
@@ -1408,6 +1540,7 @@ int main() {
     test_arrow_closures();
     test_runtime_gc_direct();
     test_runtime_slice_and_map_gc();
+    test_runtime_map_hashing();
     test_runtime_gc_large_allocations();
     test_ir_emission();
     test_builtin_error_and_panic();
