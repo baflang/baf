@@ -20,7 +20,7 @@
     { title: "Structured Concurrency (task)", page: "Guide", url: "./guide.html#concurrency", desc: "task.scope, task.with_timeout, task.supervise, task.shield, s.spawn, M:N netpoller." },
     { title: "Memory & Garbage Collection", page: "Guide", url: "./guide.html#gc", desc: "Precise shadow-stack mark-and-sweep GC, escape analysis, BafGcFrame." },
     { title: "Testing & Benchmarking", page: "Guide", url: "./guide.html#testing", desc: "xxx.test.baf files, testing.T, bench.B, baf test, baf bench." },
-    { title: "Language Specification (v0.2)", page: "Spec", url: "./spec.html", desc: "Formal specification of Baf lexical rules, types, operators, runtime, and CLI." },
+    { title: "Language Specification", page: "Spec", url: "./spec.html", desc: "Formal specification of Baf lexical rules, types, operators, runtime, and CLI." },
     ...(globalThis.BAF_STDLIB_SEARCH || [])
   ];
 
@@ -238,9 +238,10 @@
       if (navigationHeadings.length > 0) {
         const tocLinks = tocList ? Array.from(tocList.querySelectorAll("a")) : [];
         const sidebarLinks = sidebar ? Array.from(sidebar.querySelectorAll("a[href^='#']")) : [];
+        const header = document.querySelector(".site-header");
         const updateActive = () => {
           let currentId = navigationHeadings[0].id;
-          const threshold = 110;
+          const threshold = header.offsetHeight + 50;
           for (const h of navigationHeadings) {
             if (h.getBoundingClientRect().top <= threshold) {
               currentId = h.id;
@@ -259,13 +260,13 @@
     }
 
     // Search modal
-    const backdrop = document.getElementById("search-backdrop");
+    const searchDialog = document.getElementById("search-dialog");
     const searchInput = document.getElementById("search-input");
     const searchResults = document.getElementById("search-results");
     const searchTrigger = document.getElementById("search-trigger");
+    const searchClose = document.getElementById("search-close");
 
     function renderResults(query) {
-      if (!searchResults) return;
       const q = query.trim().toLowerCase();
       const matches = q
         ? SEARCH_INDEX.filter((item) =>
@@ -289,41 +290,37 @@
       `).join("");
     }
 
+    function fitSearchToViewport() {
+      if (searchDialog.open && window.visualViewport) {
+        searchDialog.style.setProperty("--search-viewport-height", `${window.visualViewport.height}px`);
+      }
+    }
+
     function openSearch() {
-      if (!backdrop || !searchInput) return;
-      backdrop.classList.add("open");
+      if (searchDialog.open) return;
       searchInput.value = "";
       renderResults("");
-      setTimeout(() => searchInput.focus(), 10);
+      searchDialog.showModal();
+      fitSearchToViewport();
     }
 
-    function closeSearch() {
-      if (!backdrop) return;
-      backdrop.classList.remove("open");
-    }
-
-    if (searchTrigger) searchTrigger.addEventListener("click", openSearch);
-    if (backdrop) {
-      backdrop.addEventListener("click", (e) => {
-        if (e.target === backdrop) closeSearch();
-      });
-    }
-    if (searchInput) {
-      searchInput.addEventListener("input", () => renderResults(searchInput.value));
-      searchInput.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") closeSearch();
-        if (e.key === "Enter") {
-          const sel = searchResults && searchResults.querySelector(".search-result.selected");
-          if (sel) window.location.href = sel.getAttribute("href");
-        }
-      });
-    }
+    searchTrigger.addEventListener("click", openSearch);
+    searchClose.addEventListener("click", () => searchDialog.close());
+    searchDialog.addEventListener("click", (e) => {
+      if (e.target === searchDialog) searchDialog.close();
+    });
+    searchResults.addEventListener("click", (e) => {
+      if (e.target.closest(".search-result")) searchDialog.close();
+    });
+    searchInput.addEventListener("input", () => renderResults(searchInput.value));
+    searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") searchResults.querySelector(".search-result.selected")?.click();
+    });
+    window.visualViewport?.addEventListener("resize", fitSearchToViewport);
     document.addEventListener("keydown", (e) => {
       if ((e.key === "k" && (e.metaKey || e.ctrlKey)) || (e.key === "/" && !/INPUT|TEXTAREA/.test(document.activeElement?.tagName || ""))) {
         e.preventDefault();
         openSearch();
-      } else if (e.key === "Escape") {
-        closeSearch();
       }
     });
   });
