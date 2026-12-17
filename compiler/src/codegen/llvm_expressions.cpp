@@ -495,14 +495,17 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             llvm::Value* rhs = emit_expr(node.rhs.get(), fctx);
             const Type* op_ty = sema_.expr_types.at(node.lhs.get());
 
+            if (node.op == TokenKind::Eq || node.op == TokenKind::Neq) {
+                llvm::Value* eq = emit_eq_comparison(op_ty, lhs, rhs, fctx);
+                return (node.op == TokenKind::Eq) ? eq : builder_.CreateNot(eq);
+            }
+
             if (op_ty->is_float()) {
                 switch (node.op) {
                 case TokenKind::Plus: return builder_.CreateFAdd(lhs, rhs);
                 case TokenKind::Minus: return builder_.CreateFSub(lhs, rhs);
                 case TokenKind::Star: return builder_.CreateFMul(lhs, rhs);
                 case TokenKind::Slash: return builder_.CreateFDiv(lhs, rhs);
-                case TokenKind::Eq: return builder_.CreateFCmpOEQ(lhs, rhs);
-                case TokenKind::Neq: return builder_.CreateFCmpUNE(lhs, rhs);
                 case TokenKind::Lt: return builder_.CreateFCmpOLT(lhs, rhs);
                 case TokenKind::Le: return builder_.CreateFCmpOLE(lhs, rhs);
                 case TokenKind::Gt: return builder_.CreateFCmpOGT(lhs, rhs);
@@ -515,52 +518,6 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
                     record_temp_root(fctx, e, ty, res);
                     return res;
                 }
-                llvm::Value* ldata = builder_.CreateExtractValue(lhs, 0);
-                llvm::Value* llen = builder_.CreateExtractValue(lhs, 1);
-                llvm::Value* rdata = builder_.CreateExtractValue(rhs, 0);
-                llvm::Value* rlen = builder_.CreateExtractValue(rhs, 1);
-                llvm::Value* len_eq = builder_.CreateICmpEQ(llen, rlen);
-                auto* cmp_bb = llvm::BasicBlock::Create(*ctx_, "str.cmp", fctx.fn);
-                auto* end_bb = llvm::BasicBlock::Create(*ctx_, "str.cmp.end", fctx.fn);
-                llvm::BasicBlock* entry_bb = builder_.GetInsertBlock();
-                builder_.CreateCondBr(len_eq, cmp_bb, end_bb);
-
-                builder_.SetInsertPoint(cmp_bb);
-                llvm::Value* mc = builder_.CreateCall(rt_memcmp_, {ldata, rdata, llen});
-                llvm::Value* bytes_eq = builder_.CreateICmpEQ(mc, llvm::ConstantInt::get(i32_ty_, 0));
-                builder_.CreateBr(end_bb);
-
-                builder_.SetInsertPoint(end_bb);
-                auto* phi = builder_.CreatePHI(bool_ty_, 2);
-                phi->addIncoming(llvm::ConstantInt::get(bool_ty_, 0), entry_bb);
-                phi->addIncoming(bytes_eq, cmp_bb);
-                return (node.op == TokenKind::Eq) ? static_cast<llvm::Value*>(phi)
-                                                  : builder_.CreateNot(phi);
-            } else if (op_ty->is_interface() || op_ty->is_any()) {
-                llvm::Value* litab = builder_.CreateExtractValue(lhs, 0);
-                llvm::Value* ldata = builder_.CreateExtractValue(lhs, 1);
-                llvm::Value* ritab = builder_.CreateExtractValue(rhs, 0);
-                llvm::Value* rdata = builder_.CreateExtractValue(rhs, 1);
-                llvm::Value* eq = builder_.CreateAnd(
-                    builder_.CreateICmpEQ(litab, ritab),
-                    builder_.CreateICmpEQ(ldata, rdata));
-                return (node.op == TokenKind::Eq) ? eq : builder_.CreateNot(eq);
-            } else if (op_ty->is_slice()) {
-                llvm::Value* ldata = builder_.CreateExtractValue(lhs, 0);
-                llvm::Value* rdata = builder_.CreateExtractValue(rhs, 0);
-                return (node.op == TokenKind::Eq)
-                           ? builder_.CreateICmpEQ(ldata, rdata)
-                           : builder_.CreateICmpNE(ldata, rdata);
-            } else if (op_ty->is_func()) {
-                llvm::Value* lfn = builder_.CreateExtractValue(lhs, 0);
-                llvm::Value* rfn = builder_.CreateExtractValue(rhs, 0);
-                return (node.op == TokenKind::Eq)
-                           ? builder_.CreateICmpEQ(lfn, rfn)
-                           : builder_.CreateICmpNE(lfn, rfn);
-            } else if (op_ty->is_pointer() || op_ty->is_map()) {
-                return (node.op == TokenKind::Eq)
-                           ? builder_.CreateICmpEQ(lhs, rhs)
-                           : builder_.CreateICmpNE(lhs, rhs);
             } else {
                 bool is_signed = op_ty->is_signed();
                 switch (node.op) {
@@ -576,8 +533,6 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
                 case TokenKind::Shl:
                 case TokenKind::Shr:
                     return emit_int_shift(fctx, node.op, op_ty, lhs, rhs);
-                case TokenKind::Eq: return builder_.CreateICmpEQ(lhs, rhs);
-                case TokenKind::Neq: return builder_.CreateICmpNE(lhs, rhs);
                 case TokenKind::Lt:
                     return is_signed ? builder_.CreateICmpSLT(lhs, rhs) : builder_.CreateICmpULT(lhs, rhs);
                 case TokenKind::Le:

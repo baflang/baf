@@ -6,7 +6,7 @@ extern "C" uint8_t baf_empty_slice_sentinel;
 
 namespace {
 
-constexpr BafTypeDesc kByteDesc{"u8", 1, 0, nullptr, nullptr, nullptr};
+constexpr BafTypeDesc kByteDesc{"u8", 1, 0, nullptr, nullptr, nullptr, nullptr};
 
 struct LocalFrame1 {
     BafGcFrame* prev;
@@ -236,6 +236,35 @@ void baf_rt_slice_bounds_check(int64_t low, int64_t high, int64_t max_len) {
     if (low < 0 || high < low || high > max_len) {
         baf_rt_slice_bounds_panic(low, high, max_len);
     }
+}
+
+bool baf_rt_ptr_eq(const void* a, const void* b) {
+    return a == b;
+}
+
+void baf_rt_uncomparable_panic(const char* type_name) {
+    write_cstr(2, "panic: runtime error: comparing uncomparable type ");
+    write_cstr(2, type_name != nullptr ? type_name : "<unknown>");
+    write_cstr(2, "\n");
+    baf_sys_exit(1);
+}
+
+bool baf_rt_iface_eq(const void* lhs_itab, const void* lhs_data,
+                     const void* rhs_itab, const void* rhs_data,
+                     bool is_any) {
+    if (lhs_itab != rhs_itab) {
+        return false;
+    }
+    if (lhs_itab == nullptr) {
+        return true;
+    }
+    const BafTypeDesc* desc = is_any
+        ? static_cast<const BafTypeDesc*>(lhs_itab)
+        : *static_cast<const BafTypeDesc* const*>(lhs_itab);
+    if (desc == nullptr || desc->eq_fn == nullptr) {
+        baf_rt_uncomparable_panic(desc != nullptr ? desc->name : nullptr);
+    }
+    return desc->eq_fn(lhs_data, rhs_data);
 }
 
 } // extern "C"

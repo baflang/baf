@@ -21,9 +21,9 @@ void CodegenImpl::init_builtin_types() {
     baf_slice_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, i64_ty_, i64_ty_}, "BafSlice");
     // { ptr map, i64 index }
     baf_map_iter_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, i64_ty_}, "BafMapIter");
-    // { ptr name, i64 size, i64 ptr_count, ptr offsets, ptr trace_fn, ptr finalize_fn }
+    // { ptr name, i64 size, i64 ptr_count, ptr offsets, ptr trace_fn, ptr finalize_fn, ptr eq_fn }
     baf_type_desc_ty_ = llvm::StructType::create(
-        *ctx_, {ptr_ty_, i64_ty_, i64_ty_, ptr_ty_, ptr_ty_, ptr_ty_}, "BafTypeDesc");
+        *ctx_, {ptr_ty_, i64_ty_, i64_ty_, ptr_ty_, ptr_ty_, ptr_ty_, ptr_ty_}, "BafTypeDesc");
     // { ptr type_info, ptr data }
     baf_iface_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, ptr_ty_}, "BafInterface");
     // { i64 tag, i64 i64_val, double f64_val, ptr str_data }
@@ -85,6 +85,8 @@ void CodegenImpl::declare_runtime_functions() {
     nil_ptr_panic_ = decl_fn("baf_rt_nil_ptr_panic", void_ty_, {});
     div_zero_panic_ = decl_fn("baf_rt_div_zero_panic", void_ty_, {});
     neg_shift_panic_ = decl_fn("baf_rt_neg_shift_panic", void_ty_, {});
+    rt_ptr_eq_ = decl_fn("baf_rt_ptr_eq", bool_ty_, {ptr_ty_, ptr_ty_});
+    rt_iface_eq_ = decl_fn("baf_rt_iface_eq", bool_ty_, {ptr_ty_, ptr_ty_, ptr_ty_, ptr_ty_, bool_ty_});
     for (llvm::FunctionCallee fc :
          {bounds_panic_, slice_bounds_panic_, nil_iface_panic_,
           nil_ptr_panic_, div_zero_panic_, neg_shift_panic_}) {

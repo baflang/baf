@@ -416,7 +416,7 @@ void TypeChecker::expand_switch_clauses(const std::vector<SwitchClauseVariant>& 
                                                std::format("case expression in tagless switch must be bool, got '{}'",
                                                            ce_ty->name));
                         }
-                    } else if (tag_ty->is_slice() || tag_ty->is_map() || tag_ty->is_func() || tag_ty->is_any()) {
+                    } else if (tag_ty->is_slice() || tag_ty->is_map() || tag_ty->is_func()) {
                         if (!is_nil_lit(ce.get())) {
                             diag_.report_error(ce->span,
                                                std::format("type '{}' can only be compared to nil", tag_ty->name));

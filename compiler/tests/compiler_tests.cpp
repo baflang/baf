@@ -262,7 +262,7 @@ void test_runtime_gc_direct() {
         Node* next;
     };
     const uint64_t ptr_offsets[] = {offsetof(Node, next)};
-    const BafTypeDesc node_desc{"Node", sizeof(Node), 1, ptr_offsets, nullptr, nullptr};
+    const BafTypeDesc node_desc{"Node", sizeof(Node), 1, ptr_offsets, nullptr, nullptr, nullptr};
 
     struct Frame1 {
         BafGcFrame* prev;
@@ -322,9 +322,9 @@ void test_runtime_slice_and_map_gc() {
     struct Box {
         int64_t v;
     };
-    const BafTypeDesc box_desc{"Box", sizeof(Box), 0, nullptr, nullptr, nullptr};
-    const BafTypeDesc ptr_desc{"*Box", sizeof(void*), 1, (const uint64_t[]){0}, nullptr, nullptr};
-    const BafTypeDesc str_desc{"string", sizeof(BafString), 0, nullptr, nullptr, nullptr};
+    const BafTypeDesc box_desc{"Box", sizeof(Box), 0, nullptr, nullptr, nullptr, nullptr};
+    const BafTypeDesc ptr_desc{"*Box", sizeof(void*), 1, (const uint64_t[]){0}, nullptr, nullptr, nullptr};
+    const BafTypeDesc str_desc{"string", sizeof(BafString), 0, nullptr, nullptr, nullptr, nullptr};
 
     struct Frame1 {
         BafGcFrame* prev;
@@ -404,11 +404,11 @@ void test_runtime_slice_and_map_gc() {
 void test_runtime_map_hashing() {
     baf_rt_init();
 
-    const BafTypeDesc str_desc{"str", sizeof(BafString), 0, nullptr, nullptr, nullptr};
-    const BafTypeDesc i64_desc{"i64", sizeof(int64_t), 0, nullptr, nullptr, nullptr};
-    const BafTypeDesc i32_desc{"i32", sizeof(int32_t), 0, nullptr, nullptr, nullptr};
-    const BafTypeDesc u16_desc{"u16", sizeof(uint16_t), 0, nullptr, nullptr, nullptr};
-    const BafTypeDesc u8_desc{"u8", sizeof(uint8_t), 0, nullptr, nullptr, nullptr};
+    const BafTypeDesc str_desc{"str", sizeof(BafString), 0, nullptr, nullptr, nullptr, nullptr};
+    const BafTypeDesc i64_desc{"i64", sizeof(int64_t), 0, nullptr, nullptr, nullptr, nullptr};
+    const BafTypeDesc i32_desc{"i32", sizeof(int32_t), 0, nullptr, nullptr, nullptr, nullptr};
+    const BafTypeDesc u16_desc{"u16", sizeof(uint16_t), 0, nullptr, nullptr, nullptr, nullptr};
+    const BafTypeDesc u8_desc{"u8", sizeof(uint8_t), 0, nullptr, nullptr, nullptr, nullptr};
 
     struct Frame4 {
         BafGcFrame* prev;
@@ -536,7 +536,7 @@ void test_runtime_map_hashing() {
 void test_runtime_gc_large_allocations() {
     baf_rt_init();
 
-    const BafTypeDesc byte_desc{"u8", 1, 0, nullptr, nullptr, nullptr};
+    const BafTypeDesc byte_desc{"u8", 1, 0, nullptr, nullptr, nullptr, nullptr};
     constexpr int64_t size = 128 * 1024;
     auto* retained = static_cast<uint8_t*>(baf_gc_alloc_array(&byte_desc, size));
     retained[size - 1] = 42;
@@ -756,7 +756,6 @@ void test_intrinsic_and_variadic_any() {
         {"pub intrinsic fn bogus() void\n"},
         {"pub intrinsic fn printf(format str) void\n", "fmt"},
         {"fn foo(args ...i64) void {}\n"},
-        {"fn main() void { var x any; var y any; _ = x == y }\n"},
         {"fn main() void { _ = map[any]i64{} }\n"},
         {"fn main() void { value, ok := unbox<void>(nil); _ = value; _ = ok }\n"},
         {"pub intrinsic fn syscall1(num i64, a1 i64) i64\n", "sys"},
@@ -794,6 +793,33 @@ void test_intrinsic_and_variadic_any() {
         EXPECT_TRUE(!diag.has_errors());
         TypeChecker tc(diag);
         auto sema = tc.check(*file, "sys");
+        EXPECT_TRUE(sema.has_value());
+        EXPECT_TRUE(!diag.has_errors());
+    }
+
+    // Valid 'any' equality and switch comparisons
+    {
+        DiagnosticEngine diag;
+        std::string_view src =
+            "fn f(x any, y any) bool {\n"
+            "    switch x {\n"
+            "    case nil:\n"
+            "        return y == nil\n"
+            "    case 42:\n"
+            "        return x == y\n"
+            "    default:\n"
+            "        return x != y\n"
+            "    }\n"
+            "}\n"
+            "fn main() void { _ = f(any(42), any(42)) }\n";
+        Lexer lex(src, diag);
+        auto toks = lex.tokenize();
+        Parser parser(toks, diag);
+        auto file = parser.parse_file();
+        EXPECT_TRUE(file.has_value());
+        EXPECT_TRUE(!diag.has_errors());
+        TypeChecker tc(diag);
+        auto sema = tc.check(*file);
         EXPECT_TRUE(sema.has_value());
         EXPECT_TRUE(!diag.has_errors());
     }

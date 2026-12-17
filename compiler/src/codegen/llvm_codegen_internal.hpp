@@ -132,6 +132,7 @@ private:
     llvm::Constant* create_type_desc_from_offsets(std::string_view label, uint64_t size,
                                                   const std::vector<uint64_t>& offsets);
     llvm::Constant* get_defer_node_desc();
+    llvm::Constant* get_or_create_eq_fn(const Type* ty);
     llvm::Constant* get_or_create_type_desc(const Type* ty);
     llvm::Constant* get_or_create_itable(const Type* src_ty, const Type* iface_ty);
     llvm::Value* emit_box_interface(llvm::Value* val, const Type* src_ty, const Type* dst_iface, FuncCtx& fctx);
@@ -190,6 +191,7 @@ private:
     llvm::Value* emit_inc_dec(TokenKind op, const Type* ty, llvm::Value* cur);
     llvm::Value* emit_compound_op(TokenKind op, const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx);
 
+    llvm::Value* emit_value_eq(const Type* ty, llvm::Value* lhs, llvm::Value* rhs, llvm::Function* fn);
     llvm::Value* emit_eq_comparison(const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx);
     void emit_switch_stmt(const Stmt& stmt, const SwitchStmt& node, FuncCtx& fctx);
     void emit_for_range(const Stmt& stmt, const ForRangeStmt& node, FuncCtx& fctx);
@@ -258,6 +260,7 @@ private:
     uint64_t wrapper_counter_ = 0;
     uint64_t delayed_call_counter_ = 0;
     uint64_t itable_counter_ = 0;
+    uint64_t eq_fn_counter_ = 0;
 
     llvm::FunctionCallee rt_init_;
     llvm::FunctionCallee rt_shutdown_;
@@ -296,6 +299,8 @@ private:
     llvm::FunctionCallee nil_ptr_panic_;
     llvm::FunctionCallee div_zero_panic_;
     llvm::FunctionCallee neg_shift_panic_;
+    llvm::FunctionCallee rt_ptr_eq_;
+    llvm::FunctionCallee rt_iface_eq_;
     llvm::FunctionCallee map_make_;
     llvm::FunctionCallee map_len_;
     llvm::FunctionCallee map_get_;
@@ -317,6 +322,7 @@ private:
 
     std::unordered_map<const Type*, llvm::StructType*> struct_llvm_types_;
     std::unordered_map<const Type*, llvm::Constant*> type_descs_;
+    std::unordered_map<const Type*, llvm::Constant*> type_eq_fns_;
     std::map<std::pair<const Type*, const Type*>, llvm::Constant*> itables_;
     std::unordered_map<const FuncDecl*, llvm::Function*> llvm_funcs_;
     std::vector<std::pair<size_t, const FuncDecl*>> pending_funcs_;

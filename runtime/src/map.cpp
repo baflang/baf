@@ -319,12 +319,13 @@ const BafTypeDesc kMapTypeDesc = {
     nullptr,
     baf_map_gc_trace,
     baf_map_gc_finalize,
+    nullptr,
 };
 
 template <uint64_t Size>
 BafMap* make_inline_map(uint8_t*& slots) {
     static const BafTypeDesc desc = {
-        "BafMap", sizeof(InlineMap<Size>), 0, nullptr, baf_map_gc_trace, baf_map_gc_finalize,
+        "BafMap", sizeof(InlineMap<Size>), 0, nullptr, baf_map_gc_trace, baf_map_gc_finalize, nullptr,
     };
     auto* obj = static_cast<InlineMap<Size>*>(baf_gc_alloc(&desc));
     slots = obj->slots;

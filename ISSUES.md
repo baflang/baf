@@ -8,7 +8,7 @@
 
 ## Compiler & Language Semantics
 - [x] Add runtime nil-pointer dereference checks, integer division/modulo-by-zero checks, and shift-width guards in `compiler/src/codegen/llvm_expressions.cpp` instead of emitting raw LLVM UB.
-- [ ] Fix `any` and interface equality (`==`) in `compiler/src/codegen/llvm_expressions.cpp` so boxed value types compare by value rather than by heap-box pointer identity.
+- [x] Fix `any` and interface equality (`==`) in `compiler/src/codegen/llvm_expressions.cpp` so boxed value types compare by value rather than by heap-box pointer identity.
 - [ ] Emit DWARF debug info in LLVM codegen (`compiler/src/codegen/`) and symbolized stack traces on `panic`.
 - [ ] Implement typed channels and `select` integrated with the M:N task scheduler.
 - [ ] Support user-defined variadic functions beyond `intrinsic fn`.

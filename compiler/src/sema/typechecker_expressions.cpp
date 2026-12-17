@@ -148,7 +148,7 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
                                        std::format("cannot compare '{}' and '{}'", lty->name, rty->name));
                     return nullptr;
                 }
-                if (lty->is_slice() || lty->is_map() || lty->is_func() || lty->is_any()) {
+                if (lty->is_slice() || lty->is_map() || lty->is_func()) {
                     // Only allowed when comparing with nil!
                     if (!is_nil_lit(node.lhs.get()) && !is_nil_lit(node.rhs.get())) {
                         diag_.report_error(expr->span,

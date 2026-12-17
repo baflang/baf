@@ -88,6 +88,7 @@ llvm::Constant* CodegenImpl::create_type_desc_from_offsets(std::string_view labe
             offsets_ptr,
             null_fn,
             null_fn,
+            null_fn,
         });
     auto* desc_gv = new llvm::GlobalVariable(
         *mod_, baf_type_desc_ty_, true, llvm::GlobalValue::PrivateLinkage,
@@ -108,6 +109,88 @@ llvm::Constant* CodegenImpl::get_defer_node_desc() {
     uint64_t sz = mod_->getDataLayout().getTypeAllocSize(baf_defer_node_ty_);
     defer_node_desc_ = create_type_desc_from_offsets("BafDeferNode", sz, offsets);
     return defer_node_desc_;
+}
+
+static bool is_type_box_comparable(const Type* ty) {
+    if (ty == nullptr) return false;
+    switch (ty->kind) {
+    case TypeKind::Bool:
+    case TypeKind::I8:
+    case TypeKind::I16:
+    case TypeKind::I32:
+    case TypeKind::I64:
+    case TypeKind::U8:
+    case TypeKind::U16:
+    case TypeKind::U32:
+    case TypeKind::U64:
+    case TypeKind::F32:
+    case TypeKind::F64:
+    case TypeKind::String:
+    case TypeKind::Pointer:
+    case TypeKind::Interface:
+    case TypeKind::Any:
+        return true;
+    case TypeKind::Struct:
+        if (!ty->struct_info) return false;
+        for (const auto& f : ty->struct_info->fields) {
+            if (!is_type_box_comparable(f.type)) return false;
+        }
+        return true;
+    case TypeKind::Tuple:
+        for (const Type* el : ty->tuple_elems) {
+            if (!is_type_box_comparable(el)) return false;
+        }
+        return true;
+    case TypeKind::Void:
+    case TypeKind::Nil:
+    case TypeKind::Slice:
+    case TypeKind::Map:
+    case TypeKind::Func:
+        return false;
+    }
+    return false;
+}
+
+llvm::Constant* CodegenImpl::get_or_create_eq_fn(const Type* ty) {
+    if (ty == nullptr) {
+        return llvm::ConstantPointerNull::get(ptr_ty_);
+    }
+    if (ty->is_pointer()) {
+        return llvm::cast<llvm::Constant>(rt_ptr_eq_.getCallee());
+    }
+    if (!is_type_box_comparable(ty)) {
+        return llvm::ConstantPointerNull::get(ptr_ty_);
+    }
+    if (auto it = type_eq_fns_.find(ty); it != type_eq_fns_.end()) {
+        return it->second;
+    }
+
+    auto* eq_fty = llvm::FunctionType::get(bool_ty_, {ptr_ty_, ptr_ty_}, false);
+    auto* eq_fn = llvm::Function::Create(
+        eq_fty, llvm::Function::InternalLinkage,
+        std::format("__baf_eq_{}", eq_fn_counter_++), *mod_);
+    type_eq_fns_.emplace(ty, eq_fn);
+
+    {
+        llvm::IRBuilderBase::InsertPointGuard guard(builder_);
+        auto* bb = llvm::BasicBlock::Create(*ctx_, "entry", eq_fn);
+        builder_.SetInsertPoint(bb);
+        auto ait = eq_fn->arg_begin();
+        llvm::Value* lhs_ptr = &*ait++;
+        llvm::Value* rhs_ptr = &*ait;
+        lhs_ptr->setName("lhs");
+        rhs_ptr->setName("rhs");
+
+        llvm::Type* llvm_ty = to_llvm_type(ty);
+        if (llvm_ty->isEmptyTy()) {
+            builder_.CreateRet(llvm::ConstantInt::getTrue(bool_ty_));
+        } else {
+            llvm::Value* lhs_val = builder_.CreateLoad(llvm_ty, lhs_ptr, "lhs.val");
+            llvm::Value* rhs_val = builder_.CreateLoad(llvm_ty, rhs_ptr, "rhs.val");
+            builder_.CreateRet(emit_value_eq(ty, lhs_val, rhs_val, eq_fn));
+        }
+    }
+    return eq_fn;
 }
 
 llvm::Constant* CodegenImpl::get_or_create_type_desc(const Type* ty) {
@@ -137,6 +220,7 @@ llvm::Constant* CodegenImpl::get_or_create_type_desc(const Type* ty) {
         offsets_ptr = offsets_gv;
     }
 
+    llvm::Constant* eq_fn = get_or_create_eq_fn(ty);
     llvm::Constant* null_fn = llvm::ConstantPointerNull::get(ptr_ty_);
     auto* desc_init = llvm::ConstantStruct::get(
         baf_type_desc_ty_,
@@ -147,6 +231,7 @@ llvm::Constant* CodegenImpl::get_or_create_type_desc(const Type* ty) {
             offsets_ptr,
             null_fn,
             null_fn,
+            eq_fn,
         });
     auto* desc_gv = new llvm::GlobalVariable(
         *mod_, baf_type_desc_ty_, true, llvm::GlobalValue::PrivateLinkage,

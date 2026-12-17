@@ -10,6 +10,7 @@ extern "C" {
 typedef void (*BafGcMarkCb)(void* ptr, void* ctx);
 typedef void (*BafGcTraceFn)(void* obj, BafGcMarkCb mark_cb, void* ctx);
 typedef void (*BafGcFinalizeFn)(void* obj);
+typedef bool (*BafEqFn)(const void* a, const void* b);
 
 typedef struct BafTypeDesc {
     const char* name;
@@ -18,6 +19,7 @@ typedef struct BafTypeDesc {
     const uint64_t* ptr_offsets;
     BafGcTraceFn trace_fn;
     BafGcFinalizeFn finalize_fn;
+    BafEqFn eq_fn;
 } BafTypeDesc;
 
 typedef struct BafGcFrame {
@@ -166,6 +168,11 @@ void baf_rt_nil_iface_panic(void);
 void baf_rt_nil_ptr_panic(void);
 void baf_rt_div_zero_panic(void);
 void baf_rt_neg_shift_panic(void);
+bool baf_rt_ptr_eq(const void* a, const void* b);
+bool baf_rt_iface_eq(const void* lhs_itab, const void* lhs_data,
+                     const void* rhs_itab, const void* rhs_data,
+                     bool is_any);
+void baf_rt_uncomparable_panic(const char* type_name);
 
 /* Maps */
 BafMap* baf_map_make(const BafTypeDesc* key_desc, const BafTypeDesc* val_desc,

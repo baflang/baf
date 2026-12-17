@@ -107,7 +107,7 @@ uint64_t hash_long_str_key(std::string_view s) {
 
 } // namespace
 
-llvm::Value* CodegenImpl::emit_eq_comparison(const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx) {
+llvm::Value* CodegenImpl::emit_value_eq(const Type* ty, llvm::Value* lhs, llvm::Value* rhs, llvm::Function* fn) {
     if (ty->is_float()) {
         return builder_.CreateFCmpOEQ(lhs, rhs);
     }
@@ -117,8 +117,8 @@ llvm::Value* CodegenImpl::emit_eq_comparison(const Type* ty, llvm::Value* lhs, l
         llvm::Value* rdata = builder_.CreateExtractValue(rhs, 0);
         llvm::Value* rlen = builder_.CreateExtractValue(rhs, 1);
         llvm::Value* len_eq = builder_.CreateICmpEQ(llen, rlen);
-        auto* cmp_bb = llvm::BasicBlock::Create(*ctx_, "str.cmp", fctx.fn);
-        auto* end_bb = llvm::BasicBlock::Create(*ctx_, "str.cmp.end", fctx.fn);
+        auto* cmp_bb = llvm::BasicBlock::Create(*ctx_, "str.cmp", fn);
+        auto* end_bb = llvm::BasicBlock::Create(*ctx_, "str.cmp.end", fn);
         llvm::BasicBlock* entry_bb = builder_.GetInsertBlock();
         builder_.CreateCondBr(len_eq, cmp_bb, end_bb);
 
@@ -148,11 +148,56 @@ llvm::Value* CodegenImpl::emit_eq_comparison(const Type* ty, llvm::Value* lhs, l
         llvm::Value* ldata = builder_.CreateExtractValue(lhs, 1);
         llvm::Value* ritab = builder_.CreateExtractValue(rhs, 0);
         llvm::Value* rdata = builder_.CreateExtractValue(rhs, 1);
-        return builder_.CreateAnd(
-            builder_.CreateICmpEQ(litab, ritab),
-            builder_.CreateICmpEQ(ldata, rdata));
+        return builder_.CreateCall(
+            rt_iface_eq_,
+            {litab, ldata, ritab, rdata, llvm::ConstantInt::get(bool_ty_, ty->is_any() ? 1 : 0)});
+    }
+    if (ty->is_struct() || ty->is_tuple()) {
+        const size_t count = ty->is_struct() ? ty->struct_info->fields.size() : ty->tuple_elems.size();
+        if (count == 0) {
+            return llvm::ConstantInt::getTrue(bool_ty_);
+        }
+        auto elem_type = [&](size_t idx) -> const Type* {
+            return ty->is_struct() ? ty->struct_info->fields[idx].type : ty->tuple_elems[idx];
+        };
+        if (count == 1) {
+            llvm::Value* lf = builder_.CreateExtractValue(lhs, {0});
+            llvm::Value* rf = builder_.CreateExtractValue(rhs, {0});
+            return emit_value_eq(elem_type(0), lf, rf, fn);
+        }
+        auto* end_bb = llvm::BasicBlock::Create(*ctx_, "agg.eq.end", fn);
+        std::vector<llvm::BasicBlock*> false_preds;
+        false_preds.reserve(count - 1);
+        llvm::Value* last_eq = nullptr;
+        llvm::BasicBlock* last_bb = nullptr;
+        for (size_t i = 0; i < count; ++i) {
+            llvm::Value* lf = builder_.CreateExtractValue(lhs, {static_cast<unsigned>(i)});
+            llvm::Value* rf = builder_.CreateExtractValue(rhs, {static_cast<unsigned>(i)});
+            llvm::Value* eq = emit_value_eq(elem_type(i), lf, rf, fn);
+            if (i + 1 < count) {
+                false_preds.push_back(builder_.GetInsertBlock());
+                auto* next_bb = llvm::BasicBlock::Create(*ctx_, "agg.eq.next", fn);
+                builder_.CreateCondBr(eq, next_bb, end_bb);
+                builder_.SetInsertPoint(next_bb);
+            } else {
+                last_eq = eq;
+                last_bb = builder_.GetInsertBlock();
+                builder_.CreateBr(end_bb);
+            }
+        }
+        builder_.SetInsertPoint(end_bb);
+        auto* phi = builder_.CreatePHI(bool_ty_, static_cast<unsigned>(count));
+        for (llvm::BasicBlock* pred : false_preds) {
+            phi->addIncoming(llvm::ConstantInt::getFalse(bool_ty_), pred);
+        }
+        phi->addIncoming(last_eq, last_bb);
+        return phi;
     }
     return builder_.CreateICmpEQ(lhs, rhs);
+}
+
+llvm::Value* CodegenImpl::emit_eq_comparison(const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx) {
+    return emit_value_eq(ty, lhs, rhs, fctx.fn);
 }
 
 void CodegenImpl::emit_switch_stmt(const Stmt& stmt, const SwitchStmt& node, FuncCtx& fctx) {

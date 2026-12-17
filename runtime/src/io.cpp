@@ -429,7 +429,7 @@ BafString baf_rt_sprintf(const char* fmt_data, int64_t fmt_len, const BafFmtArg*
         return BafString{"", 0};
     }
 
-    static constexpr BafTypeDesc byte_desc{"u8", 1, 0, nullptr, nullptr, nullptr};
+    static constexpr BafTypeDesc byte_desc{"u8", 1, 0, nullptr, nullptr, nullptr, nullptr};
     auto* data = static_cast<char*>(baf_gc_alloc_array_uninit(&byte_desc, len));
     FmtOutput output(data);
     format(output, fmt_data, fmt_len, args, arg_count);

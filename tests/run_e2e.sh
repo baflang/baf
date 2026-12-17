@@ -1050,6 +1050,23 @@ for flag in "" "--optimized"; do
         fi
     done
 done
+cat > "$tmp_dir/any_uncomparable.baf" <<'EOF'
+fn main() void {
+    a := any([]i64{1, 2})
+    b := any([]i64{1, 2})
+    _ = a == b
+}
+EOF
+for flag in "" "--optimized"; do
+    set +e
+    out="$("$BAF_BIN" run "$tmp_dir/any_uncomparable.baf" ${flag:+$flag} 2>&1)"
+    rc=$?
+    set -e
+    if [[ $rc -eq 0 ]] || [[ "$out" != *"panic: runtime error: comparing uncomparable type []i64"* ]]; then
+        echo "FAIL any_uncomparable.baf (${flag:-debug}) did not panic as expected (rc=$rc): $out"
+        exit 1
+    fi
+done
 cat > "$tmp_dir/guarded_ub_ops.baf" <<'EOF'
 extern fn baf_rt_print_i64(v i64) void
 fn sdiv(a i64, b i64) i64 { return a / b }
