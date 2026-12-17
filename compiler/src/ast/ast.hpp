@@ -424,6 +424,11 @@ struct Receiver {
     std::unique_ptr<TypeExpr> type;
 };
 
+struct AttrSpec {
+    SourceSpan span{};
+    std::unique_ptr<Expr> literal; // StructLitExpr
+};
+
 struct FuncDecl {
     SourceSpan span{};
     bool is_public = false;
@@ -437,11 +442,7 @@ struct FuncDecl {
     std::vector<Param> params;
     std::unique_ptr<TypeExpr> return_type; // nullable => void
     std::unique_ptr<BlockStmt> body;       // nullable when extern or intrinsic
-};
-
-struct AttrSpec {
-    SourceSpan span{};
-    std::unique_ptr<Expr> literal; // StructLitExpr
+    std::vector<AttrSpec> attrs;
 };
 
 struct StructField {

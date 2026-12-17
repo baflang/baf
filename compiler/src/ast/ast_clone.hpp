@@ -350,6 +350,10 @@ inline std::unique_ptr<FuncDecl> clone_func_decl(const FuncDecl& fn) {
     }
     out->return_type = clone_type_expr(fn.return_type.get());
     out->body = clone_block(fn.body.get());
+    out->attrs.reserve(fn.attrs.size());
+    for (const auto& attr : fn.attrs) {
+        out->attrs.push_back(AttrSpec{attr.span, clone_expr(attr.literal.get())});
+    }
     return out;
 }
 

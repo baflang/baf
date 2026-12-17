@@ -332,10 +332,18 @@ llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
     llvm_funcs_.emplace(fn, lfn);
     if (!fn->is_extern && !fn->is_intrinsic) {
         pending_funcs_.emplace_back(sig.pkg_id, fn);
-        // Keep the slow paths of std/sync out of line, so that the fast paths stay small enough to inline.
-        if (sema_.packages[sig.pkg_id].std_package_path == "sync" && fn->name.ends_with("_slow")) {
-            lfn->addFnAttr(llvm::Attribute::NoInline);
-        }
+    }
+    if (sig.hints.cold) {
+        // LLVM may still inline a small cold function, which would put its code back on the hot path.
+        lfn->addFnAttr(llvm::Attribute::Cold);
+        lfn->addFnAttr(llvm::Attribute::NoInline);
+    }
+    if (sig.hints.no_inline) {
+        lfn->addFnAttr(llvm::Attribute::NoInline);
+    }
+    if (sig.hints.preserve_most) {
+        // Calls take the convention from the callee in match_calling_conventions.
+        lfn->setCallingConv(llvm::CallingConv::PreserveMost);
     }
     return lfn;
 }

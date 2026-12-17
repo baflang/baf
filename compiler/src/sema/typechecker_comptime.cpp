@@ -582,7 +582,7 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
 }
 
 void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out,
-                              SemaResult& res) {
+                              SemaResult& res, bool on_function) {
     out.clear();
     if (specs.empty()) return;
     // A generic struct is instantiated wherever it is used, so names local to that place must not apply
@@ -602,6 +602,10 @@ void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<At
             diag_.report_error(spec.span,
                                std::format("type '{}' is not an 'attr' struct (declare with 'attr type ... struct')",
                                            attr_ty->name));
+            continue;
+        }
+        if (!on_function && res.packages[attr_ty->struct_info->owner_pkg_id].std_package_path == "hint") {
+            diag_.report_error(spec.span, std::format("attribute '@{}' only applies to functions", attr_ty->name));
             continue;
         }
         if (!seen.insert(attr_ty).second) {

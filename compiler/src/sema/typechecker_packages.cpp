@@ -585,6 +585,8 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
                         check_attrs(f.attrs, sinfo->fields[fit->second].attrs, res);
                     }
                 }
+            } else if (const auto* fn = std::get_if<FuncDecl>(&decl.node)) {
+                check_func_hints(*fn, res);
             }
         }
     }

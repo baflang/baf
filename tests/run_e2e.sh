@@ -104,6 +104,7 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/try_or.baf" "$TRY_OR_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/void_symmetry.baf" "$VOID_SYMMETRY_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/atomic.baf" "atomic ok" "$flag" "$mode"
+    run_case "$E2E_DIR/hints.baf" "total=200 twice=6 value=42 pick=2" "$flag" "$mode"
     run_case "$E2E_DIR/gc_sync_stress.baf" "stress_ok=true,mu=1200,rw=600,once=1" "$flag" "$mode"
     run_case "$E2E_DIR/gc_large_heap.baf" "large_heap_ok" "$flag" "$mode"
     run_case "$E2E_DIR/gc_globals.baf" "0 corrupted" "$flag" "$mode"
@@ -934,6 +935,69 @@ for bad_at in bad_attr_non_attr bad_attr_typo bad_attr_type bad_attr_dup bad_att
     fi
 done
 echo "PASS negative checks for attributes and comptime"
+
+# Verify that std/hint reaches the IR, and that the slow paths of std/sync stay out of line.
+hint_attrs() {
+    local group
+    group="$(grep -Eo "^define [^@]*@$2\([^{]*#[0-9]+" <<< "$1" | grep -Eo '#[0-9]+$')" || return 1
+    grep -E "^attributes $group = " <<< "$1"
+}
+hint_ir="$("$BAF_BIN" build "$E2E_DIR/hints.baf" --debug --emit-ir)"
+for want in 'define internal preserve_mostcc i64 @baf_fn_p[0-9]+_bump\(' \
+            'call preserve_mostcc i64 @baf_fn_p[0-9]+_bump\(' \
+            '@llvm\.expect\.i1\(i1 %[^,]+, i1 false\)' \
+            '@llvm\.expect\.i1\(i1 %[^,]+, i1 true\)'; do
+    if ! grep -Eq "$want" <<< "$hint_ir"; then
+        echo "FAIL hints.baf IR is missing /$want/"
+        exit 1
+    fi
+done
+for fn_attr in 'baf_fn_p[0-9]+_grow|cold noinline' 'baf_mono_p[0-9]+_pick_[0-9]+|cold noinline' \
+               'baf_fn_p[0-9]+_twice|noinline'; do
+    if [[ "$(hint_attrs "$hint_ir" "${fn_attr%%|*}")" != *"{ ${fn_attr#*|} "* ]]; then
+        echo "FAIL hints.baf IR: ${fn_attr%%|*} lacks '${fn_attr#*|}'"
+        exit 1
+    fi
+done
+cat > "$tmp_dir/hint_sync.baf" <<'EOF'
+import "sync"
+fn main() void {
+    var mu sync.Mutex
+    mu.lock()
+    mu.unlock()
+}
+EOF
+sync_ir="$("$BAF_BIN" build "$tmp_dir/hint_sync.baf" --optimized --emit-ir)"
+for fn in lock_slow unlock_slow; do
+    if [[ "$(hint_attrs "$sync_ir" "baf_m_p[0-9]+_Mutex_$fn")" != *"cold noinline"* ]]; then
+        echo "FAIL sync.Mutex.$fn is not cold and out of line"
+        exit 1
+    fi
+done
+echo "PASS std/hint IR"
+
+# Verify misuse of std/hint
+hint_case=0
+while IFS='|' read -r hint_src hint_error; do
+    hint_case=$((hint_case + 1))
+    hint_file="$tmp_dir/bad_hint_$hint_case.baf"
+    printf 'import "hint"\n%b\nfn main() void {}\n' "$hint_src" > "$hint_file"
+    if hint_diag="$("$BAF_BIN" check "$hint_file" 2>&1)" || [[ "$hint_diag" != *"error: $hint_error"* ]]; then
+        echo "FAIL hint check for '$hint_src': $hint_diag"
+        exit 1
+    fi
+done <<'EOF'
+@hint.Cold{}\n@hint.NoInline{}\nfn f() void {}|function 'f' does not need '@hint.NoInline'
+@hint.PreserveMost{}\ntype S struct {}|attribute '@PreserveMost' only applies to functions
+type S struct {\n    @hint.Cold{}\n    x i64\n}|attribute '@Cold' only applies to functions
+type S struct {}\n@hint.PreserveMost{}\nfn (s S) m() void {}|function 'm' is a method and cannot use '@hint.PreserveMost'
+@hint.PreserveMost{}\nfn p<T>(x T) void {}\nfn q() void { p(1) }|function 'p' is generic and cannot use '@hint.PreserveMost'
+@hint.Cold{}\nextern fn baf_x() void|function 'baf_x' is defined outside Baf
+attr type Mine struct {}\n@Mine{}\nfn f() void {}|attribute '@Mine' cannot be applied to a function
+@hint.Cold{}\nvar x i64 = 1|attributes are only supported on functions
+fn f(x i64) void { _ = hint.likely(x) }|argument 1 to likely has type 'i64'
+EOF
+echo "PASS negative checks for std/hint"
 
 # Verify package-level initializers that are not compile-time values are rejected
 global_case=0

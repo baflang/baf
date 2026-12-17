@@ -126,12 +126,10 @@ std::optional<Decl> Parser::parse_top_decl() {
     }
 
     if (match(TokenKind::KwFn)) {
-        if (!attrs.empty()) {
-            diag_.report_error(attrs[0].span, "attributes are only supported on struct declarations and struct fields");
-        }
         auto fn = parse_func_decl(is_public, is_extern, is_intrinsic, start);
         if (!fn) return std::nullopt;
         fn->is_runtime = is_runtime;
+        fn->attrs = std::move(attrs);
         SourceSpan span = fn->span;
         return Decl{span, std::move(*fn)};
     }
@@ -140,7 +138,7 @@ std::optional<Decl> Parser::parse_top_decl() {
     }
     if (match(TokenKind::KwVar)) {
         if (!attrs.empty()) {
-            diag_.report_error(attrs[0].span, "attributes are only supported on struct declarations and struct fields");
+            diag_.report_error(attrs[0].span, "attributes are only supported on functions, struct declarations and struct fields");
         }
         auto v = parse_top_var_decl(is_public, start);
         if (!v) return std::nullopt;
@@ -149,7 +147,7 @@ std::optional<Decl> Parser::parse_top_decl() {
     }
     if (match(TokenKind::KwConst)) {
         if (!attrs.empty()) {
-            diag_.report_error(attrs[0].span, "attributes are only supported on struct declarations and struct fields");
+            diag_.report_error(attrs[0].span, "attributes are only supported on functions, struct declarations and struct fields");
         }
         auto c = parse_top_const_decl(is_public, start);
         if (!c) return std::nullopt;
@@ -356,7 +354,7 @@ std::optional<Decl> Parser::parse_type_decl(bool is_public, bool is_attr,
             diag_.report_error(start, "'attr' cannot be used on interface declarations");
         }
         if (!attrs.empty()) {
-            diag_.report_error(attrs[0].span, "attributes are only supported on struct declarations and struct fields");
+            diag_.report_error(attrs[0].span, "attributes are only supported on functions, struct declarations and struct fields");
         }
         auto iface = parse_interface_decl(is_public, std::move(name), std::move(type_params), start);
         if (!iface) return std::nullopt;

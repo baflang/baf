@@ -35,6 +35,48 @@ void TypeChecker::record_closure_capture(const std::string& name, const VarEntry
     }
 }
 
+// Reads the std/hint attributes of a function into its signature. Functions take no other attributes.
+void TypeChecker::check_func_hints(const FuncDecl& fn, SemaResult& res) {
+    if (fn.attrs.empty()) return;
+    std::vector<AttrInstance> attrs;
+    check_attrs(fn.attrs, attrs, res, true);
+    auto sig = res.func_sigs.find(&fn);
+    if (sig == res.func_sigs.end()) return;
+    FuncHints& hints = sig->second.hints;
+    for (const AttrInstance& attr : attrs) {
+        const StructInfo& info = *attr.type->struct_info;
+        if (res.packages[info.owner_pkg_id].std_package_path != "hint") {
+            diag_.report_error(fn.span, std::format("attribute '@{}' cannot be applied to a function; "
+                                                    "functions only take the attributes of std/hint",
+                                                    attr.type->name));
+        } else if (info.name == "Cold") {
+            hints.cold = true;
+        } else if (info.name == "NoInline") {
+            hints.no_inline = true;
+        } else if (info.name == "PreserveMost") {
+            hints.preserve_most = true;
+        }
+    }
+    const auto reject = [&](std::string_view reason) {
+        diag_.report_error(fn.span, std::format("function '{}' {}", fn.name, reason));
+        hints = {};
+    };
+    if (!hints.cold && !hints.no_inline && !hints.preserve_most) return;
+    if (fn.is_intrinsic) {
+        reject("is an intrinsic and cannot take code generation hints");
+    } else if (fn.is_extern && !fn.is_exported) {
+        reject("is defined outside Baf and cannot take code generation hints");
+    } else if (hints.cold && hints.no_inline) {
+        reject("does not need '@hint.NoInline', because '@hint.Cold' already keeps it out of line");
+    } else if (hints.preserve_most && fn.is_exported) {
+        reject("is called from outside Baf and cannot use '@hint.PreserveMost'");
+    } else if (hints.preserve_most && fn.receiver.has_value()) {
+        reject("is a method and cannot use '@hint.PreserveMost'");
+    } else if (hints.preserve_most && !fn.type_params.empty()) {
+        reject("is generic and cannot use '@hint.PreserveMost'");
+    }
+}
+
 void TypeChecker::check_function(const FuncDecl& fn, SemaResult& res) {
     const FuncSig& sig = res.func_sigs.at(&fn);
     FuncScopeFrame frame;

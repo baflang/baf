@@ -148,6 +148,7 @@ bool CodegenImpl::compile(bool link_runtime) {
         emit_function(pkg_id, *fn);
     }
 
+    match_calling_conventions();
     lower_large_values();
     align_packed_accesses();
     if (profile_ == BuildProfile::Optimized) {
@@ -272,6 +273,25 @@ void CodegenImpl::split_runtime_module() {
     for (llvm::Function* fn : exported) {
         fn->deleteBody();
         fn->setSection("");
+    }
+}
+
+// Calls are emitted with the C calling convention. Gives each call to a
+// function with another convention, from @hint.PreserveMost, that convention.
+// Function values reach such a function through a wrapper that calls it.
+void CodegenImpl::match_calling_conventions() {
+    for (const auto& [decl, fn] : llvm_funcs_) {
+        const llvm::CallingConv::ID conv = fn->getCallingConv();
+        if (conv == llvm::CallingConv::C) continue;
+        for (llvm::Use& use : fn->uses()) {
+            auto* call = llvm::dyn_cast<llvm::CallBase>(use.getUser());
+            if (call == nullptr || !call->isCallee(&use)) {
+                throw std::logic_error(std::format("'{}' is used other than by a call, but has a calling convention "
+                                                   "that callers cannot know",
+                                                   fn->getName().str()));
+            }
+            call->setCallingConv(conv);
+        }
     }
 }
 

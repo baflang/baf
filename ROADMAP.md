@@ -72,7 +72,7 @@ Code inside the allocator, collector, or scheduler cannot use the services it im
 ### Next: machine-level operations
 
 - [ ] **Threads and contexts.** Add intrinsics to read and set the thread pointer, switch task contexts, and create threads. Add naked functions or module-level assembly. [Current assembly](runtime/src/sys.cpp)
-- [ ] **Code generation hints.** Let Baf code mark a function as cold or never inlined, mark a branch as unlikely, and select the `preserve_most` calling convention that write barriers use. These replace the rule that never inlines `sync` functions whose names end in `_slow`. [Current rule](compiler/src/codegen/llvm_declarations.cpp)
+- [x] **Code generation hints.** `std/hint` provides `@hint.Cold{}`, `@hint.NoInline{}` and `@hint.PreserveMost{}` for functions, and `hint.likely` and `hint.unlikely` for branch conditions. The slow paths of `sync` use `@hint.Cold{}` in place of the rule that never inlined functions whose names end in `_slow`. [Hints](std/hint/hint.baf)
 - [ ] **SIMD vector types.** Needed by the byte search and other vectorized helpers.
 
 ## Runtime in Baf

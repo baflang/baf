@@ -17,6 +17,13 @@
 
 namespace baf_lang {
 
+// Code generation hints from the attributes of std/hint.
+struct FuncHints {
+    bool cold = false;
+    bool no_inline = false;
+    bool preserve_most = false;
+};
+
 struct FuncSig {
     size_t pkg_id = 0;
     const FuncDecl* decl = nullptr;
@@ -29,6 +36,7 @@ struct FuncSig {
     std::vector<const Type*> params;
     const Type* return_type = nullptr;
     std::vector<const Type*> type_args; // for instances of generic functions
+    FuncHints hints;                    // from std/hint attributes
 };
 
 struct GlobalSymbol {
@@ -79,6 +87,8 @@ struct ResolvedCall {
         IntrinsicAtomicCompareAndSwap,
         IntrinsicAtomicFence,
         IntrinsicAtomicSpinHint,
+        IntrinsicLikely,
+        IntrinsicUnlikely,
         Conversion,
         ClosureCall,
     };
@@ -381,7 +391,9 @@ private:
     ConstVal make_zero_const_val(const Type* ty) const;
     std::optional<ConstVal> eval_const_expr(const Expr* e, const Type* expected_ty, SemaResult& res,
                                             bool report_error = true);
-    void check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out, SemaResult& res);
+    void check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out, SemaResult& res,
+                     bool on_function = false);
+    void check_func_hints(const FuncDecl& fn, SemaResult& res);
     std::optional<ComptimeFieldBinding> lookup_comptime_field(std::string_view name) const;
     std::optional<const Type*> try_check_comptime_field(const FieldExpr& field, const Expr* field_expr,
                                                         SemaResult& res);

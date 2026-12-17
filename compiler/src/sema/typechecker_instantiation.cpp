@@ -399,6 +399,7 @@ const FuncDecl* TypeChecker::instantiate_generic_func(
                                               : res.types.void_t();
         validate_func_params_and_intrinsic(diag_, res.packages[pkg_id], *cloned, sig);
         res.func_sigs.emplace(cloned, std::move(sig));
+        check_func_hints(*cloned, res);
     }
     unsafe_use_site_ = outer_use_site;
 

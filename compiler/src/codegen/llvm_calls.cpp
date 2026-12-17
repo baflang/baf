@@ -470,6 +470,13 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         }
         return builder_.CreateZExt(key, i64_ty_, "key.bits");
     }
+    case ResolvedCall::Kind::IntrinsicLikely:
+    case ResolvedCall::Kind::IntrinsicUnlikely: {
+        const bool expected = rc.kind == ResolvedCall::Kind::IntrinsicLikely;
+        return builder_.CreateIntrinsic(bool_ty_, llvm::Intrinsic::expect,
+                                        {argument(0), builder_.getInt1(expected)}, nullptr,
+                                        expected ? "likely" : "unlikely");
+    }
     case ResolvedCall::Kind::IntrinsicMulHigh: {
         llvm::Type* wide = builder_.getInt128Ty();
         llvm::Value* product = builder_.CreateMul(builder_.CreateZExt(argument(0), wide),

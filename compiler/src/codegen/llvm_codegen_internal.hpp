@@ -153,6 +153,7 @@ private:
     bool expr_may_gc(const Expr& e);
     void compute_may_gc_funcs();
     void align_packed_accesses();
+    void match_calling_conventions();
     // Moves large array values through memory instead of SSA registers.
     void lower_large_values();
     // Moves the functions of std/runtime, with copies of the functions they use, into

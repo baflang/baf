@@ -44,7 +44,7 @@ void write_exports(const File& file, const std::vector<Token>& tokens) {
                 name = symbol_name(node);
                 if (node.body) signature.end = node.body->span.start;
             }
-            if constexpr (std::is_same_v<DeclType, StructDecl>) {
+            if constexpr (std::is_same_v<DeclType, StructDecl> || std::is_same_v<DeclType, FuncDecl>) {
                 if (!node.attrs.empty()) doc_start = node.attrs.front().span.start.offset;
             }
 

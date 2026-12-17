@@ -256,6 +256,7 @@ pub type Account struct {
 
 - Attribute struct fields must be compile-time-constant-storable types (`bool`, numeric types, `str`, or nested structs of those types) and cannot be generic.
 - `@Attr{...}` or `@pkg.Attr{...}` annotations attach compile-time struct values to `struct` declarations and `struct` fields. Duplicate attributes of the same type on the same target are rejected.
+- Functions take only the attributes of `std/hint`, which guide code generation without changing behavior: `@hint.Cold{}` (rarely called; never inlined and placed apart from hot code), `@hint.NoInline{}`, and `@hint.PreserveMost{}` (the function saves almost all registers, so callers keep values in registers across the call; not allowed on methods, generic or `extern` functions). `@hint.Cold{}` and `@hint.NoInline{}` cannot be combined. The `std/hint` attributes apply only to functions. The intrinsics `hint.likely(cond)` and `hint.unlikely(cond)` return `cond` and mark which way a branch usually goes.
 
 ### 8.2 `comptime` Constructs & Builtins
 - **`comptime if cond { ... } else { ... }`:** Evaluates `cond` at compile time and only typechecks/emits the taken branch.

@@ -154,6 +154,10 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "key_bits") return ResolvedCall::Kind::IntrinsicKeyBits;
         if (fn.name == "mul_high") return ResolvedCall::Kind::IntrinsicMulHigh;
     }
+    if (pkg.std_package_path == "hint") {
+        if (fn.name == "likely") return ResolvedCall::Kind::IntrinsicLikely;
+        if (fn.name == "unlikely") return ResolvedCall::Kind::IntrinsicUnlikely;
+    }
     if (pkg.std_package_path == "atomic") {
         if (fn.name == "load") return ResolvedCall::Kind::IntrinsicAtomicLoad;
         if (fn.name == "store") return ResolvedCall::Kind::IntrinsicAtomicStore;
@@ -322,6 +326,16 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
                       sig.return_type != nullptr && sig.return_type->kind == TypeKind::F64;
             if (!ok) {
                 diag.report_error(fn.span, "intrinsic 'math.sqrt_f64' must have signature '(x f64) f64'");
+            }
+            break;
+        }
+        case ResolvedCall::Kind::IntrinsicLikely:
+        case ResolvedCall::Kind::IntrinsicUnlikely: {
+            const auto is_bool = [](const Type* ty) { return ty != nullptr && ty->is_bool(); };
+            if (sig.params.size() != 1 || fn.params[0].is_variadic || !is_bool(sig.params[0]) ||
+                !is_bool(sig.return_type)) {
+                diag.report_error(fn.span,
+                                  std::format("intrinsic 'hint.{}' must have signature '(cond bool) bool'", fn.name));
             }
             break;
         }
