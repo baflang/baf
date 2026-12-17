@@ -381,6 +381,10 @@ llvm::Constant* CodegenImpl::emit_const_val(const ConstVal& cv) {
         }
         return llvm::ConstantStruct::get(st_llvm, elems);
     }
+    if (cv.func != nullptr) {
+        return llvm::ConstantStruct::get(
+            baf_closure_ty_, {get_or_create_fn_wrapper(cv.func), llvm::ConstantPointerNull::get(ptr_ty_)});
+    }
     return llvm::Constant::getNullValue(to_llvm_type(ty));
 }
 

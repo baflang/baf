@@ -6,6 +6,8 @@
 namespace baf_lang {
 
 using sema_detail::classify_intrinsic;
+using sema_detail::direct_call_kind;
+using sema_detail::method_cache_args;
 
 bool TypeChecker::check_call_args(const std::vector<const Type*>& param_types, const CallExpr& call,
                                   const Expr* call_expr, std::string_view target_name, SemaResult& res,
@@ -297,7 +299,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                 tmpl, current_pkg_id_, f_imps, std::move(bindings), ordered_args, "", call_expr->span, res);
             const FuncSig& sig = res.func_sigs.at(inst);
             check_call_args(sig.params, call, call_expr, id->name, res, &checked_args);
-            res.calls[&call] = ResolvedCall{ResolvedCall::Kind::DirectFunc, inst, false, false, nullptr};
+            res.calls[&call] = ResolvedCall{direct_call_kind(cur, *inst), inst, false, false, nullptr};
             return sig.return_type;
         }
         const FuncDecl* fn = fn_it->second;
@@ -383,7 +385,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                             tmpl, *dep_id, f_imps, std::move(bindings), ordered_args, "", call_expr->span, res);
                         const FuncSig& sig = res.func_sigs.at(inst);
                         check_call_args(sig.params, call, call_expr, fe->field, res, &checked_args);
-                        res.calls[&call] = ResolvedCall{ResolvedCall::Kind::DirectFunc, inst, false, false, nullptr};
+                        res.calls[&call] = ResolvedCall{direct_call_kind(dep, *inst), inst, false, false, nullptr};
                         return sig.return_type;
                     }
                     const FuncDecl* fn = fn_it->second;
@@ -509,7 +511,8 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                 return nullptr;
             }
             const FuncDecl* inst = instantiate_generic_func(
-                tmpl, gm.pkg_id, f_imps, std::move(bindings), ordered_args, sinfo->name, call_expr->span, res);
+                tmpl, gm.pkg_id, f_imps, std::move(bindings), method_cache_args(*sinfo, ordered_args),
+                sinfo->name, call_expr->span, res);
             const FuncSig& sig = res.func_sigs.at(inst);
 
             bool auto_addr = false;
@@ -521,7 +524,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                     return sig.return_type;
                 }
                 auto_addr = true;
-                mark_escaped_from_expr(fe->base.get(), res);
+                note_address_taken(fe->base.get(), res);
             } else if (!sig.receiver_type->is_pointer() && recv_ty->is_pointer()) {
                 auto_deref = true;
             }
@@ -546,7 +549,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                 return sig.return_type;
             }
             auto_addr = true;
-            mark_escaped_from_expr(fe->base.get(), res);
+            note_address_taken(fe->base.get(), res);
         } else if (!sig.receiver_type->is_pointer() && recv_ty->is_pointer()) {
             auto_deref = true;
         }
@@ -567,7 +570,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
         const FuncSig& sig = res.func_sigs.at(fn);
         check_call_args(sig.params, call, call_expr, fn->name, res);
         res.calls[&call] = ResolvedCall{
-            is_method ? ResolvedCall::Kind::Method : ResolvedCall::Kind::DirectFunc,
+            is_method ? ResolvedCall::Kind::Method : direct_call_kind(res.packages[sig.pkg_id], *fn),
             fn, auto_addr, auto_deref, nullptr};
         return sig.return_type;
     }

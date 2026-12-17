@@ -61,13 +61,14 @@ void TypeChecker::check_stmt(const Stmt& stmt, SemaResult& res) {
             }
             const Type* final_ty = decl_ty ? decl_ty : init_ty;
             if (final_ty) {
-                declare_local(node.name, final_ty, true, &stmt, stmt.span);
+                // Evaluated before the declaration, since the initializer can use an outer constant of the same name
+                std::optional<ConstVal> cv;
+                if (node.name != "_") cv = eval_const_expr(node.init.get(), final_ty, res, false);
+                const bool declared = declare_local(node.name, final_ty, true, &stmt, stmt.span);
                 res.stmt_types[&stmt] = final_ty;
-                if (node.name != "_" && !local_const_scopes_.empty()) {
-                    if (auto cv = eval_const_expr(node.init.get(), final_ty, res, false)) {
-                        local_const_scopes_.back()[node.name] = *cv;
-                        res.comptime_expr_values[node.init.get()] = *cv;
-                    }
+                if (cv && declared) {
+                    const_value_scopes_.back()[node.name] = *cv;
+                    res.comptime_expr_values[node.init.get()] = std::move(*cv);
                 }
             }
         } else if constexpr (std::is_same_v<T, ShortVarStmt>) {

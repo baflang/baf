@@ -49,6 +49,7 @@ struct ConstVal {
     double f64_val = 0.0;
     std::string str_val;
     std::vector<ConstVal> struct_fields;
+    const FuncDecl* func = nullptr; // null for a nil function value
 };
 
 struct AttrInstance {
@@ -69,6 +70,7 @@ struct StructInfo {
     std::string name;
     bool is_public = false;
     bool is_attr = false;
+    bool is_packed = false; // set by @unsafe.Packed
     std::vector<StructFieldInfo> fields;
     std::unordered_map<std::string, size_t> field_map;
     std::unordered_map<std::string, const FuncDecl*> methods;

@@ -1,6 +1,7 @@
 #include "sema/typechecker_internal.hpp"
 
 #include <format>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 
@@ -50,6 +51,7 @@ void validate_interface_method_param(DiagnosticEngine& diag, const Param& p, con
 } // namespace sema_detail
 
 using sema_detail::extract_generic_receiver;
+using sema_detail::classify_intrinsic;
 using sema_detail::validate_func_params_and_intrinsic;
 using sema_detail::validate_interface_method_param;
 
@@ -266,6 +268,9 @@ void TypeChecker::register_package_declarations(const LoadedPackage& pkg, SemaRe
                 } else {
                     claim_top_name(fn->name, fn->span);
                     if (!fn->type_params.empty()) {
+                        if (fn->is_intrinsic && !classify_intrinsic(p_sema, *fn)) {
+                            diag_.report_error(fn->span, std::format("unknown compiler intrinsic '{}'", fn->name));
+                        }
                         p_sema.generic_funcs.emplace(fn->name, fn);
                         p_sema.decl_file_imports[fn] = current_file_imports_;
                         continue;
@@ -341,22 +346,84 @@ void TypeChecker::check_struct_cycles(const LoadedPackage& pkg, SemaResult& res)
     }
 }
 
-void TypeChecker::check_global_any_initializer(const Expr* init, SemaResult& res) {
-    if (init == nullptr || sema_detail::is_nil_lit(init)) return;
-    if (const auto* call = std::get_if<CallExpr>(&init->node)) {
-        auto rc = res.calls.find(call);
-        if (rc != res.calls.end() && rc->second.kind == ResolvedCall::Kind::Conversion &&
-            rc->second.conversion_target->is_any()) {
-            init = call->args[0].get();
+// Checks that a package-level initializer is a compile-time value and records
+// the value for codegen. Nothing runs before main to evaluate any other kind.
+void TypeChecker::check_global_initializer(const std::string& name, const Expr* init, const Type* ty,
+                                           SemaResult& res) {
+    const Type* value_ty = ty;
+    if (ty->is_any()) {
+        if (const auto* call = std::get_if<CallExpr>(&init->node)) {
+            auto rc = res.calls.find(call);
+            if (rc != res.calls.end() && rc->second.kind == ResolvedCall::Kind::Conversion &&
+                rc->second.conversion_target->is_any()) {
+                init = call->args[0].get();
+            }
         }
+        if (sema_detail::is_nil_lit(init)) return;
+        auto source = res.expr_types.find(init);
+        if (source == res.expr_types.end() || source->second == nullptr) return;
+        value_ty = source->second;
     }
-    if (sema_detail::is_nil_lit(init)) return;
-    auto source = res.expr_types.find(init);
-    if (source == res.expr_types.end() || source->second == nullptr) return;
-    if (auto value = eval_const_expr(init, source->second, res, false)) {
+    auto value = eval_const_expr(init, value_ty, res, false);
+    if (value && value->type == value_ty) {
         res.comptime_expr_values[init] = std::move(*value);
     } else {
-        diag_.report_error(init->span, "global 'any' initializer must be a compile-time value or nil");
+        diag_.report_error(init->span,
+                           std::format("initializer of package-level '{}' must be a compile-time value or nil", name));
+    }
+}
+
+// Returns the type of a package-level variable or constant, or null if it has none.
+template <typename DeclT>
+const Type* TypeChecker::check_global(const DeclT& decl, PackageSema& p_sema, SemaResult& res) {
+    const size_t prior_diags = diag_.diagnostics().size();
+    constexpr bool is_const = std::is_same_v<DeclT, ConstDecl>;
+    const Type* decl_ty = decl.type ? resolve_type_expr(decl.type.get(), res) : nullptr;
+    if (decl_ty && decl_ty->is_tuple()) {
+        diag_.report_error(decl.span, is_const ? "constant cannot have tuple type"
+                                               : "global variable cannot have tuple type");
+    }
+    const Type* init_ty = decl.init ? check_expr(decl.init.get(), res, decl_ty) : nullptr;
+    if (init_ty && init_ty->is_tuple()) {
+        diag_.report_error(decl.span, is_const ? "cannot initialize constant with multiple values"
+                                               : "cannot initialize global variable with multiple values");
+    }
+    if (decl_ty && init_ty && !is_assignable(decl_ty, decl.init.get(), res)) {
+        diag_.report_error(decl.span, std::format("cannot initialize {} '{}' of type '{}' with '{}'",
+                                                  is_const ? "const" : "global",
+                                                  decl.name, decl_ty->name, init_ty->name));
+    }
+    const Type* ty = decl_ty ? decl_ty : init_ty;
+    if (ty == nullptr) return nullptr;
+    if (ty->is_nil()) {
+        diag_.report_error(decl.span, "cannot use untyped 'nil' without an explicit type");
+        return nullptr;
+    }
+    if (init_ty && diag_.diagnostics().size() == prior_diags) {
+        check_global_initializer(decl.name, decl.init.get(), ty, res);
+    }
+    p_sema.globals[decl.name].type = ty;
+    const VarEntry entry{ty, is_const, nullptr};
+    scopes_.back()[decl.name] = entry;
+    pkg_global_scopes_[current_pkg_id_][decl.name] = entry;
+    return ty;
+}
+
+void TypeChecker::check_globals(const File& file, PackageSema& p_sema, SemaResult& res) {
+    for (const auto& decl : file.decls) {
+        if (const auto* vd = std::get_if<VarDecl>(&decl.node)) {
+            if (const Type* ty = check_global(*vd, p_sema, res)) res.global_var_types[vd] = ty;
+        } else if (const auto* cd = std::get_if<ConstDecl>(&decl.node)) {
+            const Type* ty = check_global(*cd, p_sema, res);
+            if (ty == nullptr) continue;
+            res.global_const_types[cd] = ty;
+            if (ty->is_any()) continue;
+            if (auto value = res.comptime_expr_values.find(cd->init.get());
+                value != res.comptime_expr_values.end()) {
+                p_sema.const_values[cd->name] = value->second;
+                const_value_scopes_.back()[cd->name] = value->second;
+            }
+        }
     }
 }
 
@@ -365,69 +432,20 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
     PackageSema& p_sema = res.packages[pkg.id];
     push_scope(); // package-level globals scope
 
-    // First resolve & typecheck all package-level vars/consts across all files
+    // Initializers can use the size of any struct in the package, so packing must be known first
+    for (const auto& lf : pkg.files) {
+        auto imp_it = pkg.file_imports.find(&lf.ast);
+        current_file_imports_ = (imp_it != pkg.file_imports.end()) ? &imp_it->second : nullptr;
+        mark_packed_structs(lf.ast, res);
+    }
+
+    // Resolve & typecheck all package-level vars/consts across all files
     for (const auto& lf : pkg.files) {
         diag_.set_file(lf.path);
         auto imp_it = pkg.file_imports.find(&lf.ast);
         current_file_imports_ = (imp_it != pkg.file_imports.end()) ? &imp_it->second : nullptr;
-
-        for (const auto& decl : lf.ast.decls) {
-            if (const auto* vd = std::get_if<VarDecl>(&decl.node)) {
-                const Type* decl_ty = vd->type ? resolve_type_expr(vd->type.get(), res) : nullptr;
-                if (decl_ty && decl_ty->is_tuple()) {
-                    diag_.report_error(vd->span, "global variable cannot have tuple type");
-                }
-                const Type* init_ty = vd->init ? check_expr(vd->init.get(), res, decl_ty) : nullptr;
-                if (init_ty && init_ty->is_tuple()) {
-                    diag_.report_error(vd->span, "cannot initialize global variable with multiple values");
-                }
-                if (decl_ty && vd->init && init_ty && !is_assignable(decl_ty, vd->init.get(), res)) {
-                    diag_.report_error(vd->span,
-                                       std::format("cannot initialize global '{}' of type '{}' with '{}'",
-                                                   vd->name, decl_ty->name, init_ty->name));
-                }
-                const Type* final_ty = decl_ty ? decl_ty : init_ty;
-                if (final_ty && final_ty->is_nil()) {
-                    diag_.report_error(vd->span, "cannot use untyped 'nil' without an explicit type");
-                } else if (final_ty) {
-                    if (final_ty->is_any()) check_global_any_initializer(vd->init.get(), res);
-                    p_sema.globals[vd->name].type = final_ty;
-                    res.global_var_types[vd] = final_ty;
-                    scopes_.back()[vd->name] = VarEntry{final_ty, false, nullptr};
-                }
-            } else if (const auto* cd = std::get_if<ConstDecl>(&decl.node)) {
-                const Type* decl_ty = cd->type ? resolve_type_expr(cd->type.get(), res) : nullptr;
-                if (decl_ty && decl_ty->is_tuple()) {
-                    diag_.report_error(cd->span, "constant cannot have tuple type");
-                }
-                const Type* init_ty = cd->init ? check_expr(cd->init.get(), res, decl_ty) : nullptr;
-                if (init_ty && init_ty->is_tuple()) {
-                    diag_.report_error(cd->span, "cannot initialize constant with multiple values");
-                }
-                if (decl_ty && cd->init && init_ty && !is_assignable(decl_ty, cd->init.get(), res)) {
-                    diag_.report_error(cd->span,
-                                       std::format("cannot initialize const '{}' of type '{}' with '{}'",
-                                                   cd->name, decl_ty->name, init_ty->name));
-                }
-                const Type* final_ty = decl_ty ? decl_ty : init_ty;
-                if (final_ty) {
-                    if (final_ty->is_any()) check_global_any_initializer(cd->init.get(), res);
-                    p_sema.globals[cd->name].type = final_ty;
-                    res.global_const_types[cd] = final_ty;
-                    scopes_.back()[cd->name] = VarEntry{final_ty, true, nullptr};
-                    if (cd->init) {
-                        if (auto cv = eval_const_expr(cd->init.get(), final_ty, res, false)) {
-                            p_sema.const_values[cd->name] = *cv;
-                            if (!local_const_scopes_.empty()) {
-                                local_const_scopes_.back()[cd->name] = *cv;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        check_globals(lf.ast, p_sema, res);
     }
-    pkg_global_scopes_[pkg.id] = scopes_.back();
 
     // Validate & evaluate attributes on all concrete structs and fields
     for (const auto& lf : pkg.files) {
@@ -441,6 +459,7 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
                 if (sit == struct_decl_infos_.end()) continue;
                 StructInfo* sinfo = sit->second;
                 check_attrs(st->attrs, sinfo->attrs, res);
+                apply_packed_attr(p_sema.named_structs.at(st->name), st->span, res);
                 for (const auto& f : st->fields) {
                     if (f.attrs.empty()) continue;
                     if (auto fit = sinfo->field_map.find(f.name); fit != sinfo->field_map.end()) {

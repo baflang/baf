@@ -55,7 +55,7 @@ SYS_IO_EXPECTED=$'raw sys\npure baf'
 CLOSURES_EXPECTED=$'double=12\nnil=true,true\ncnt=15,17,101\nnest=34,35\niife=47\nfield=15\nop=42\nop2=42\ncurry=35\nblk=14\nbm=8,8,5,8\nkept=777\nlive=0'
 MULTI_RETURN_EXPECTED=$'div=3,2\nfwd=4,5\nredecl=4,3\nswap=20,10\npipe=7,1\nclos=49,51\ngc=42,ok\nlive=0\nok=10,true'
 DEFER_SWITCH_EXPECTED=$'clos:last\nloop:2\nloop:1\nloop:0\nd2:20\nd1:10\nreturning\nholder=123\nlive=0\nsw_num=zero,small,other\nsw_str=1,2,9\nsw_tagless=neg,zero,pos\nloop_sw=417\nsw_wide_short=0,1,3,8,-1\nsw_wide_long=0,9,16,17,-1\nsw_comptime=11,33,-1'
-GENERICS_EXPECTED=$'id=42,hello\nswap=abc,123\nbox=15,45\nnested=88\npair=yes,true\nmap_slice=4,2,8\nfnval=99\nset=true,false\nnode=2,2\nlive=0'
+GENERICS_EXPECTED=$'id=42,hello\nswap=abc,123\nbox=15,45\nbox_recv=4\nnested=88\npair=yes,true\nmap_slice=4,2,8\nfnval=99\nset=true,false\nnode=2,2\nlive=0'
 GENERICS_PKG_EXPECTED=$'xpkg=21,42'
 INTERFACES_EXPECTED=$'shapes=rect:12,circle:12,sum=24\nmapper=14,18\nwiden=3,abc,0,eof\nnil_widen=true,true\nbefore_close\nclosed:res1\nafter_close=true\ngc_kept=555,4,keep\nlive=0'
 STRINGS_BYTES_EXPECTED=$'chars=97,65,nl,sq,A\nconv=Xi!,hi!,hO!\nconcat=baf-lang,f-la\ncopy=3,1,2,3,4,hell\nlive=0'
@@ -104,6 +104,8 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/gc_sync_stress.baf" "stress_ok=true,mu=1200,rw=600,once=1" "$flag" "$mode"
     run_case "$E2E_DIR/gc_large_heap.baf" "large_heap_ok" "$flag" "$mode"
     run_case "$E2E_DIR/gc_globals.baf" "0 corrupted" "$flag" "$mode"
+    run_case "$E2E_DIR/global_init.baf" "global_init ok" "$flag" "$mode"
+    run_case "$E2E_DIR/const_shadowing/main.baf" "const_shadowing ok" "$flag" "$mode"
     if (( $(nproc) > 1 )); then
         run_case "$E2E_DIR/timer_progress.baf" "true" "$flag" "$mode"
     fi
@@ -125,7 +127,7 @@ for mode in "debug" "optimized"; do
     fi
     echo "PASS ($mode) baf test calc_pkg"
 
-    for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand encoding/binary encoding/json net net/url net/http sync task time os os/exec; do
+    for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand encoding/binary encoding/json net net/url net/http sync task time os os/exec unsafe; do
         if ! std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg" ${flag:+"$flag"})" ||
            [[ "$std_test_out" != *"PASS ("*"tests passed)"* || "$std_test_out" == *"PASS (0/0 tests passed)"* ]]; then
             echo "FAIL ($mode) baf test std/$std_pkg:"
@@ -847,6 +849,138 @@ for bad_at in bad_attr_non_attr bad_attr_typo bad_attr_type bad_attr_dup bad_att
     fi
 done
 echo "PASS negative checks for attributes and comptime"
+
+# Verify package-level initializers that are not compile-time values are rejected
+global_case=0
+while IFS= read -r global_init; do
+    global_case=$((global_case + 1))
+    global_file="$tmp_dir/bad_global_init_$global_case.baf"
+    cat > "$global_file" <<EOF
+type Shape interface { area() i64 }
+type Square struct { side i64 }
+fn (s Square) area() i64 { return s.side * s.side }
+type Holder struct { n i64; ref *Holder; shape Shape; value any }
+fn f() i64 { return 4 }
+fn nothing() void {}
+var g Holder
+$global_init
+fn main() void {}
+EOF
+    if global_diag="$("$BAF_BIN" check "$global_file" 2>&1)" ||
+        [[ "$global_diag" != *":8:"*"initializer of package-level 'q' must be a compile-time value or nil"* ]]; then
+        echo "FAIL global initializer check for '$global_init': $global_diag"
+        exit 1
+    fi
+done <<'EOF'
+var q = f()
+const q = f()
+var q = nothing()
+var q = (f() + 1) * 2
+var q = len("abc")
+var q = g
+var q = g.n
+var q = &g
+var q = &g.n
+var q = new(Holder)
+var q = []i64{1, 2}
+var q = map[str]i64{"a": 1}
+var q = (x i64) => { return x }
+var q Shape = Square{side: 1}
+var q = Holder{n: f()}
+var q = Holder{ref: &g}
+var q = Holder{shape: Square{side: 1}}
+var q = Holder{value: 1}
+var q any = f()
+const q = 1 / 0
+const q = 1 % 0
+const q = 1 << -1
+EOF
+echo "PASS negative checks for package-level initializers"
+
+# Verify a runtime value that shadows a package constant is not usable at compile time
+shadow_case=0
+while IFS= read -r shadow_fn; do
+    shadow_case=$((shadow_case + 1))
+    shadow_file="$tmp_dir/bad_shadow_$shadow_case.baf"
+    cat > "$shadow_file" <<EOF
+const yes = true
+fn f() bool { return false }
+$shadow_fn
+fn main() void { _ = g<i64>(false) }
+EOF
+    if shadow_diag="$("$BAF_BIN" check "$shadow_file" 2>&1)" ||
+        [[ "$shadow_diag" != *":3:"*"identifier 'yes' is not a compile-time constant"* ]]; then
+        echo "FAIL constant shadowing check for '$shadow_fn': $shadow_diag"
+        exit 1
+    fi
+done <<'EOF'
+fn g<T>(v bool) bool { const yes = f(); comptime if yes { }; return v }
+fn g<T>(v bool) bool { yes := f(); comptime if yes { }; return v }
+fn g<T>(yes bool) bool { comptime if yes { }; return yes }
+EOF
+echo "PASS negative checks for constant shadowing"
+
+# Verify the limits on raw pointers, packed structs, and generic intrinsics
+check_unsafe_error() {
+    local name="$1" expected="$2" diag
+    { echo 'import "unsafe"'; cat; } > "$tmp_dir/$name.baf"
+    if diag="$("$BAF_BIN" check "$tmp_dir/$name.baf" 2>&1)" ||
+        [[ "$diag" != *"$name.baf:$expected"* ]]; then
+        echo "FAIL $name.baf did not report '$expected': $diag"
+        exit 1
+    fi
+}
+check_unsafe_error bad_unsafe_ptr "2:24: error: 'unsafe.Ptr' cannot point to 'str'" <<'EOF'
+fn main() void { var p unsafe.Ptr<str>; _ = p }
+EOF
+check_unsafe_error bad_unsafe_ref "5:9: error: 'unsafe.Ptr' cannot point to 'S'" <<'EOF'
+type S struct { items []u8 }
+fn main() void {
+    s := S{}
+    _ = unsafe.ptr_of(&s)
+}
+EOF
+check_unsafe_error bad_unsafe_node "2:25: error: 'unsafe.Ptr' cannot point to 'Node'" <<'EOF'
+type Node struct { next unsafe.Ptr<Node>; name str }
+fn main() void { _ = Node{} }
+EOF
+check_unsafe_error bad_unsafe_void "2:22: error: type argument of 'unsafe.size_of' cannot be 'void'" <<'EOF'
+fn main() void { _ = unsafe.size_of<void>() }
+EOF
+check_unsafe_error bad_unsafe_value "2:23: error: cannot use compiler intrinsic 'unsafe.size_of' as a value" <<'EOF'
+fn main() void { f := unsafe.size_of<i64>; _ = f }
+EOF
+check_unsafe_error bad_unsafe_packed "3:1: error: '@unsafe.Packed' struct 'P' cannot contain garbage-collected references" <<'EOF'
+@unsafe.Packed{}
+type P struct { next *P }
+fn main() void { _ = P{} }
+EOF
+packed_case=0
+while IFS= read -r packed_use; do
+    packed_case=$((packed_case + 1))
+    packed_file="$tmp_dir/bad_packed_addr_$packed_case.baf"
+    cat > "$packed_file" <<EOF
+import "unsafe"
+type Inner struct { x u32 }
+fn (i *Inner) touch() void { i.x = 1 }
+@unsafe.Packed{}
+type P struct { tag u8; size u32; inner Inner }
+fn main() void { p := P{}; $packed_use }
+EOF
+    if packed_diag="$("$BAF_BIN" check "$packed_file" 2>&1)" ||
+        [[ "$packed_diag" != *"cannot take address of field"*"in packed struct 'P'"* ]]; then
+        echo "FAIL packed address check for '$packed_use': $packed_diag"
+        exit 1
+    fi
+done <<'EOF'
+_ = &p.size
+q := &p; _ = &q.size
+_ = &p.inner.x
+p.inner.touch()
+f := p.inner.touch; f()
+comptime for f := range fields_of<P>() { _ = f.ptr(&p) }
+EOF
+echo "PASS negative checks for unsafe"
 
 # Verify self-contained portable layout (bin/baf + share/baf/std/) with no env vars or PATH linker
 mkdir -p "$tmp_dir/portable/bin" "$tmp_dir/portable/share/baf"

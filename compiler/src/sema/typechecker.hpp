@@ -8,6 +8,7 @@
 #include <expected>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -27,6 +28,7 @@ struct FuncSig {
     const Type* receiver_type = nullptr; // non-null for methods
     std::vector<const Type*> params;
     const Type* return_type = nullptr;
+    std::vector<const Type*> type_args; // for instances of generic functions
 };
 
 struct GlobalSymbol {
@@ -58,6 +60,13 @@ struct ResolvedCall {
         IntrinsicStrDataAddr,
         IntrinsicSliceDataAddr,
         IntrinsicTaskStart,
+        IntrinsicSizeOf,
+        IntrinsicAlignOf,
+        IntrinsicRefAddr,
+        IntrinsicRawLoad,
+        IntrinsicRawStore,
+        IntrinsicRawLoadUnaligned,
+        IntrinsicRawStoreUnaligned,
         Conversion,
         ClosureCall,
     };
@@ -203,6 +212,28 @@ private:
 
     using Scope = std::unordered_map<std::string, VarEntry>;
 
+    struct ComptimeFieldBinding {
+        const Type* struct_type = nullptr;
+        size_t field_index = 0;
+    };
+
+    // Hides every local scope, leaving only the package-level names of one package.
+    class PackageScopeGuard {
+    public:
+        PackageScopeGuard(TypeChecker& checker, size_t pkg_id, const SemaResult& res);
+        ~PackageScopeGuard();
+        PackageScopeGuard(const PackageScopeGuard&) = delete;
+        PackageScopeGuard& operator=(const PackageScopeGuard&) = delete;
+
+    private:
+        void swap_scopes() noexcept;
+
+        TypeChecker& checker_;
+        std::vector<Scope> scopes_;
+        std::vector<std::unordered_map<std::string, ConstVal>> const_value_scopes_;
+        std::vector<std::unordered_map<std::string, ComptimeFieldBinding>> comptime_field_scopes_;
+    };
+
     struct FuncScopeFrame {
         size_t scope_base = 0;
         const Type* return_type = nullptr;
@@ -236,9 +267,17 @@ private:
         std::string_view file;
     };
 
-    struct ComptimeFieldBinding {
-        const Type* struct_type = nullptr;
-        size_t field_index = 0;
+    struct SourceSite {
+        SourceSpan span;
+        std::string_view file;
+    };
+
+    // Field types may be incomplete when a type is first named, so the check
+    // for collected references runs after the whole program is declared.
+    struct UntracedCheck {
+        const Type* type = nullptr;
+        std::string message;
+        SourceSite site;
     };
 
     const Type* resolve_type_expr(const TypeExpr* te, SemaResult& res);
@@ -258,6 +297,9 @@ private:
                                       const std::vector<const Type*>& args,
                                       SourceSpan span, SemaResult& res);
     void drain_mono_worklist(SemaResult& res);
+    void apply_packed_attr(const Type* type, SourceSpan span, const SemaResult& res);
+    void mark_packed_structs(const File& file, SemaResult& res);
+    void check_untraced_types();
     bool infer_type_args(const std::vector<TypeParam>& tparams,
                          const std::vector<Param>& params,
                          const std::vector<const Type*>& arg_types,
@@ -293,7 +335,10 @@ private:
                                SemaResult::ResolvedSwitchCases& out, SemaResult& res);
     void check_multi_assign(const MultiAssignStmt& ma, const Stmt& stmt, SemaResult& res);
     void check_delayed_call(const Expr& expr, std::string_view keyword, SemaResult& res);
-    void check_global_any_initializer(const Expr* init, SemaResult& res);
+    void check_globals(const File& file, PackageSema& p_sema, SemaResult& res);
+    template <typename DeclT>
+    const Type* check_global(const DeclT& decl, PackageSema& p_sema, SemaResult& res);
+    void check_global_initializer(const std::string& name, const Expr* init, const Type* ty, SemaResult& res);
     void coerce_tuple_element_to_any(const Expr* tuple, size_t index, SemaResult& res);
     void check_comptime_if(const ComptimeIfStmt& cif, const Stmt& stmt, SemaResult& res);
     void check_comptime_for(const ComptimeForStmt& cfor, const Stmt& stmt, SemaResult& res);
@@ -343,7 +388,7 @@ private:
     bool block_definitely_diverges(const BlockStmt& blk, const SemaResult& res) const noexcept;
     bool contains_unscoped_break(const Stmt* stmt, const SemaResult& res) const noexcept;
     bool expr_contains_unscoped_break(const Expr* expr, const SemaResult& res) const noexcept;
-    void mark_escaped_from_expr(const Expr* expr, SemaResult& res);
+    void note_address_taken(const Expr* expr, SemaResult& res);
 
     void push_scope();
     void pop_scope();
@@ -353,6 +398,8 @@ private:
     std::optional<std::pair<VarEntry, size_t>> lookup_var_with_scope(const std::string& name) const;
     void record_closure_capture(const std::string& name, const VarEntry& entry,
                                 size_t scope_idx, SemaResult& res);
+    // The compile-time value of the declaration name refers to, or null if it has none.
+    const ConstVal* lookup_const(const std::string& name) const;
     std::optional<size_t> lookup_import(const std::string& alias) const;
 
     [[nodiscard]] std::string_view declaration_file(const void* decl) const;
@@ -365,13 +412,15 @@ private:
     std::vector<FuncScopeFrame> func_frames_;
     std::vector<std::unordered_map<std::string, const Type*>> type_param_scopes_;
     std::vector<std::unordered_map<std::string, ComptimeFieldBinding>> comptime_field_scopes_;
-    std::vector<std::unordered_map<std::string, ConstVal>> local_const_scopes_;
+    std::vector<std::unordered_map<std::string, ConstVal>> const_value_scopes_; // parallel to scopes_
     std::unordered_map<const StructDecl*, StructInfo*> struct_decl_infos_;
     std::map<std::tuple<size_t, std::string, std::vector<const Type*>>, const Type*> mono_struct_cache_;
     std::map<std::tuple<size_t, std::string, std::vector<const Type*>>, const Type*> mono_iface_cache_;
     std::map<std::pair<const FuncDecl*, std::vector<const Type*>>, const FuncDecl*> mono_func_cache_;
     std::map<std::pair<const StructInfo*, std::string>, GenericMethodTemplate> generic_methods_;
     std::vector<MonoWorkItem> mono_worklist_;
+    std::vector<UntracedCheck> untraced_checks_;
+    std::optional<SourceSite> unsafe_use_site_; // caller of the 'unsafe' function being instantiated
     uint64_t mono_counter_ = 0;
     size_t current_pkg_id_ = 0;
     const std::unordered_map<std::string, size_t>* current_file_imports_ = nullptr;

@@ -33,6 +33,26 @@ struct ContextGuard {
 std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, const FuncDecl& fn) noexcept;
 bool extract_generic_receiver(const Receiver& rec, std::string& out_struct_name,
                               std::vector<std::string>& out_param_names, bool& out_is_ptr);
+// Instances of a generic method differ by the receiver's type arguments as well
+// as the method's own.
+std::vector<const Type*> method_cache_args(const StructInfo& receiver,
+                                           const std::vector<const Type*>& method_args);
+
+// Reports whether every address is suitably aligned for a value of type ty.
+bool is_byte_aligned(const Type* ty) noexcept;
+
+struct TypeLayout {
+    uint64_t size = 0;
+    uint64_t align = 1;
+};
+
+// The size and alignment of ty. They match what LLVM computes for the supported
+// targets, which are all 64-bit.
+TypeLayout layout_of(const Type* ty) noexcept;
+
+// The call kind for a direct call to fn, which belongs to pkg.
+ResolvedCall::Kind direct_call_kind(const PackageSema& pkg, const FuncDecl& fn) noexcept;
+
 void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSema& pkg_sema,
                                       const FuncDecl& fn, FuncSig& sig);
 void validate_interface_method_param(DiagnosticEngine& diag, const Param& p, const Type* pty);

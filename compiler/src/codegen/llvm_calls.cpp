@@ -52,6 +52,18 @@ llvm::Value* CodegenImpl::emit_error_message(llvm::Value* itab, llvm::Value* dat
     return builder_.CreateCall(fty, fn_ptr, {data}, "error.message");
 }
 
+// Returns the value of a size_of or align_of call, or null for any other call.
+llvm::Constant* CodegenImpl::emit_layout_query(const ResolvedCall& rc) const {
+    const bool size = rc.kind == ResolvedCall::Kind::IntrinsicSizeOf;
+    if (!size && rc.kind != ResolvedCall::Kind::IntrinsicAlignOf) {
+        return nullptr;
+    }
+    const llvm::DataLayout& layout = mod_->getDataLayout();
+    llvm::Type* type = to_llvm_type(sema_.func_sigs.at(rc.func).type_args[0]);
+    return llvm::ConstantInt::get(i64_ty_, size ? layout.getTypeAllocSize(type).getFixedValue()
+                                                : layout.getABITypeAlign(type).value());
+}
+
 llvm::Value* CodegenImpl::pack_fmt_arg(const Type* aty, llvm::Value* aval) {
     llvm::Value* entry = llvm::Constant::getNullValue(baf_fmt_arg_ty_);
     if (aty->is_signed()) {
@@ -362,6 +374,34 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         llvm::Value* agg = argument(0);
         llvm::Value* data_ptr = builder_.CreateExtractValue(agg, 0, "data.ptr");
         return builder_.CreatePtrToInt(data_ptr, i64_ty_, "data.addr");
+    }
+
+    if (llvm::Constant* value = emit_layout_query(rc)) {
+        return value;
+    }
+
+    switch (rc.kind) {
+    case ResolvedCall::Kind::IntrinsicRefAddr:
+        return builder_.CreatePtrToInt(argument(0), i64_ty_, "ref.addr");
+    case ResolvedCall::Kind::IntrinsicRawLoad:
+    case ResolvedCall::Kind::IntrinsicRawLoadUnaligned:
+    case ResolvedCall::Kind::IntrinsicRawStore:
+    case ResolvedCall::Kind::IntrinsicRawStoreUnaligned: {
+        // Pointees hold no collected references, so neither roots nor write barriers apply.
+        const bool unaligned = rc.kind == ResolvedCall::Kind::IntrinsicRawLoadUnaligned ||
+                               rc.kind == ResolvedCall::Kind::IntrinsicRawStoreUnaligned;
+        llvm::Type* type = to_llvm_type(sema_.func_sigs.at(rc.func).type_args[0]);
+        const llvm::Align align = unaligned ? llvm::Align(1) : mod_->getDataLayout().getABITypeAlign(type);
+        llvm::Value* ptr = builder_.CreateIntToPtr(argument(0), ptr_ty_, "raw.ptr");
+        if (rc.kind == ResolvedCall::Kind::IntrinsicRawLoad ||
+            rc.kind == ResolvedCall::Kind::IntrinsicRawLoadUnaligned) {
+            return builder_.CreateAlignedLoad(type, ptr, align, "raw.load");
+        }
+        builder_.CreateAlignedStore(argument(1), ptr, align);
+        return llvm::UndefValue::get(void_ty_);
+    }
+    default:
+        break;
     }
 
     if (rc.kind == ResolvedCall::Kind::IntrinsicTaskStart) {

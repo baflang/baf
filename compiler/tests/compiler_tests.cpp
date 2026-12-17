@@ -738,6 +738,7 @@ void test_intrinsic_and_variadic_any() {
         "pub extern intrinsic fn foo() void\n",
         "pub intrinsic fn foo(a ...any, b i64) void\n",
         "pub intrinsic fn foo(a, b ...any) void\n",
+        "pub extern fn foo<T>() void\n",
     };
     for (const char* src : bad_parse_cases) {
         DiagnosticEngine diag;
@@ -761,6 +762,9 @@ void test_intrinsic_and_variadic_any() {
         {"pub intrinsic fn syscall1(num i64, a1 i64) i64\n", "sys"},
         {"pub intrinsic fn str_data_addr(s []u8) u64\n", "sys"},
         {"pub intrinsic fn slice_data_addr(s []i64) u64\n", "sys"},
+        {"pub intrinsic fn size_of<T>() i64\n"},
+        {"pub intrinsic fn bogus<T>() i64\n", "unsafe"},
+        {"pub intrinsic fn size_of<T>() u8\nfn main() void { _ = size_of<i64>() }\n", "unsafe"},
     };
     for (const auto& [source, std_package_path] : bad_sema_cases) {
         DiagnosticEngine diag;

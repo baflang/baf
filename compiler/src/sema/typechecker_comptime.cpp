@@ -1,6 +1,7 @@
 #include "sema/typechecker_internal.hpp"
 #include "ast/ast_clone.hpp"
 
+#include <algorithm>
 #include <format>
 #include <type_traits>
 #include <unordered_set>
@@ -126,6 +127,57 @@ bool convert_const_numeric(const ConstVal& src, const Type* dst_ty, ConstVal& ou
     return true;
 }
 
+// Folds an integer operation with the wrapping and shift behavior it has at
+// runtime. Operands are sign- or zero-extended to 64 bits. Returns nullopt and
+// sets error if the operation is invalid.
+std::optional<ConstVal> fold_int_binary(TokenKind op, const Type* ty, uint64_t a, uint64_t b,
+                                        std::string_view& error) {
+    const bool is_signed = ty->is_signed();
+    const auto sa = static_cast<int64_t>(a);
+    const auto sb = static_cast<int64_t>(b);
+    uint64_t v = 0;
+    switch (op) {
+    case TokenKind::Plus: v = a + b; break;
+    case TokenKind::Minus: v = a - b; break;
+    case TokenKind::Star: v = a * b; break;
+    case TokenKind::Slash:
+        if (b == 0) {
+            error = "division by zero in constant expression";
+            return std::nullopt;
+        }
+        if (!is_signed) v = a / b;
+        else v = (sb == -1) ? 0 - a : static_cast<uint64_t>(sa / sb);
+        break;
+    case TokenKind::Percent:
+        if (b == 0) {
+            error = "modulo by zero in constant expression";
+            return std::nullopt;
+        }
+        if (!is_signed) v = a % b;
+        else v = (sb == -1) ? 0 : static_cast<uint64_t>(sa % sb);
+        break;
+    case TokenKind::Amp: v = a & b; break;
+    case TokenKind::Pipe: v = a | b; break;
+    case TokenKind::Caret: v = a ^ b; break;
+    case TokenKind::Shl:
+    case TokenKind::Shr:
+        if (is_signed && sb < 0) {
+            error = "negative shift amount in constant expression";
+            return std::nullopt;
+        }
+        if (op == TokenKind::Shl) v = (b < 64) ? a << b : 0;
+        else if (is_signed) v = static_cast<uint64_t>(sa >> std::min<uint64_t>(b, 63));
+        else v = (b < 64) ? a >> b : 0;
+        break;
+    default:
+        error = "unsupported operator in constant expression";
+        return std::nullopt;
+    }
+    ConstVal wrapped;
+    convert_const_numeric(make_int_const(ty, v), ty, wrapped);
+    return wrapped;
+}
+
 } // namespace
 
 std::optional<ConstVal> TypeChecker::eval_const_expr(
@@ -140,6 +192,16 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
         return cit->second;
     }
 
+    if (sema_detail::is_nil_lit(e) && sema_detail::is_nilable_type(expected_ty)) {
+        res.expr_types[e] = expected_ty;
+        return make_zero_const_val(expected_ty);
+    }
+    if (auto fit = res.func_values.find(e); fit != res.func_values.end()) {
+        ConstVal cv;
+        cv.type = res.expr_types.at(e);
+        cv.func = fit->second;
+        return cv;
+    }
     if (const auto* bl = std::get_if<BoolLitExpr>(&e->node)) {
         ConstVal cv;
         cv.type = res.types.bool_t();
@@ -170,16 +232,9 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
         return cv;
     }
     if (const auto* id = std::get_if<IdentExpr>(&e->node)) {
-        for (auto it = local_const_scopes_.rbegin(); it != local_const_scopes_.rend(); ++it) {
-            if (auto found = it->find(id->name); found != it->end()) {
-                res.expr_types[e] = found->second.type;
-                return found->second;
-            }
-        }
-        const PackageSema& cur = res.packages[current_pkg_id_];
-        if (auto found = cur.const_values.find(id->name); found != cur.const_values.end()) {
-            res.expr_types[e] = found->second.type;
-            return found->second;
+        if (const ConstVal* value = lookup_const(id->name)) {
+            res.expr_types[e] = value->type;
+            return *value;
         }
         if (report_error) {
             diag_.report_error(e->span, std::format("identifier '{}' is not a compile-time constant", id->name));
@@ -216,10 +271,11 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
                 if (cv.type->is_float()) {
                     cv.f64_val = -cv.f64_val;
                 } else if (cv.type->is_signed()) {
-                    cv.i64_val = -cv.i64_val;
+                    cv.i64_val = static_cast<int64_t>(0 - static_cast<uint64_t>(cv.i64_val));
                 } else {
                     cv.u64_val = -cv.u64_val;
                 }
+                convert_const_numeric(ConstVal(cv), cv.type, cv);
             }
             res.expr_types[e] = cv.type;
             return cv;
@@ -360,74 +416,22 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
             else if (bin->op == TokenKind::Minus) out.f64_val = lhs->f64_val - rhs->f64_val;
             else if (bin->op == TokenKind::Star) out.f64_val = lhs->f64_val * rhs->f64_val;
             else out.f64_val = lhs->f64_val / rhs->f64_val;
+            if (ty->bit_width() == 32) out.f64_val = static_cast<float>(out.f64_val);
             res.expr_types[e] = ty;
             return out;
         }
         if (ty->is_integer()) {
-            out.type = ty;
-            if (ty->is_signed()) {
-                int64_t a = lhs->i64_val;
-                int64_t b = rhs->i64_val;
-                switch (bin->op) {
-                case TokenKind::Plus: out.i64_val = a + b; break;
-                case TokenKind::Minus: out.i64_val = a - b; break;
-                case TokenKind::Star: out.i64_val = a * b; break;
-                case TokenKind::Slash:
-                    if (b == 0) {
-                        if (report_error) diag_.report_error(e->span, "division by zero in constant expression");
-                        return std::nullopt;
-                    }
-                    out.i64_val = a / b;
-                    break;
-                case TokenKind::Percent:
-                    if (b == 0) {
-                        if (report_error) diag_.report_error(e->span, "modulo by zero in constant expression");
-                        return std::nullopt;
-                    }
-                    out.i64_val = a % b;
-                    break;
-                case TokenKind::Amp: out.i64_val = a & b; break;
-                case TokenKind::Pipe: out.i64_val = a | b; break;
-                case TokenKind::Caret: out.i64_val = a ^ b; break;
-                case TokenKind::Shl: out.i64_val = a << b; break;
-                case TokenKind::Shr: out.i64_val = a >> b; break;
-                default:
-                    if (report_error) diag_.report_error(e->span, "unsupported operator in constant expression");
-                    return std::nullopt;
-                }
-            } else {
-                uint64_t a = lhs->u64_val;
-                uint64_t b = rhs->u64_val;
-                switch (bin->op) {
-                case TokenKind::Plus: out.u64_val = a + b; break;
-                case TokenKind::Minus: out.u64_val = a - b; break;
-                case TokenKind::Star: out.u64_val = a * b; break;
-                case TokenKind::Slash:
-                    if (b == 0) {
-                        if (report_error) diag_.report_error(e->span, "division by zero in constant expression");
-                        return std::nullopt;
-                    }
-                    out.u64_val = a / b;
-                    break;
-                case TokenKind::Percent:
-                    if (b == 0) {
-                        if (report_error) diag_.report_error(e->span, "modulo by zero in constant expression");
-                        return std::nullopt;
-                    }
-                    out.u64_val = a % b;
-                    break;
-                case TokenKind::Amp: out.u64_val = a & b; break;
-                case TokenKind::Pipe: out.u64_val = a | b; break;
-                case TokenKind::Caret: out.u64_val = a ^ b; break;
-                case TokenKind::Shl: out.u64_val = a << b; break;
-                case TokenKind::Shr: out.u64_val = a >> b; break;
-                default:
-                    if (report_error) diag_.report_error(e->span, "unsupported operator in constant expression");
-                    return std::nullopt;
-                }
+            const auto bits = [&](const ConstVal& v) {
+                return ty->is_signed() ? static_cast<uint64_t>(v.i64_val) : v.u64_val;
+            };
+            std::string_view error;
+            auto folded = fold_int_binary(bin->op, ty, bits(*lhs), bits(*rhs), error);
+            if (folded) {
+                res.expr_types[e] = ty;
+            } else if (report_error) {
+                diag_.report_error(e->span, std::string(error));
             }
-            res.expr_types[e] = ty;
-            return out;
+            return folded;
         }
         if (report_error) {
             diag_.report_error(e->span, "expression is not a compile-time constant");
@@ -501,7 +505,7 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
             if (!is_named) {
                 for (size_t i = 0; i < slit->fields.size() && i < sinfo->fields.size(); ++i) {
                     auto fcv = eval_const_expr(slit->fields[i].value.get(), sinfo->fields[i].type, res, report_error);
-                    if (!fcv) return std::nullopt;
+                    if (!fcv || fcv->type != sinfo->fields[i].type) return std::nullopt;
                     cv.struct_fields[i] = std::move(*fcv);
                 }
             } else {
@@ -510,7 +514,7 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
                     if (fit == sinfo->field_map.end()) continue;
                     size_t idx = fit->second;
                     auto fcv = eval_const_expr(f.value.get(), sinfo->fields[idx].type, res, report_error);
-                    if (!fcv) return std::nullopt;
+                    if (!fcv || fcv->type != sinfo->fields[idx].type) return std::nullopt;
                     cv.struct_fields[idx] = std::move(*fcv);
                 }
             }
@@ -522,6 +526,13 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
             res.expr_types[e] = *cty;
             if (auto cit = res.comptime_expr_values.find(e); cit != res.comptime_expr_values.end()) {
                 return cit->second;
+            }
+        }
+        if (auto rc = res.calls.find(call); rc != res.calls.end()) {
+            const bool is_size = rc->second.kind == ResolvedCall::Kind::IntrinsicSizeOf;
+            if (is_size || rc->second.kind == ResolvedCall::Kind::IntrinsicAlignOf) {
+                const auto layout = sema_detail::layout_of(res.func_sigs.at(rc->second.func).type_args[0]);
+                return make_int_const(res.types.i64_t(), is_size ? layout.size : layout.align);
             }
         }
         if (const auto* id = std::get_if<IdentExpr>(&call->callee->node)) {
@@ -560,6 +571,9 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
 void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out,
                               SemaResult& res) {
     out.clear();
+    if (specs.empty()) return;
+    // A generic struct is instantiated wherever it is used, so names local to that place must not apply
+    PackageScopeGuard scope_guard(*this, current_pkg_id_, res);
     std::unordered_set<const Type*> seen;
     for (const auto& spec : specs) {
         const auto* slit = std::get_if<StructLitExpr>(&spec.literal->node);
@@ -836,7 +850,7 @@ std::optional<const Type*> TypeChecker::try_check_comptime_call(
                                        "cannot take address of non-addressable struct value in 'ptr'");
                     return nullptr;
                 }
-                mark_escaped_from_expr(call.args[0].get(), res);
+                note_address_taken(call.args[0].get(), res);
             }
         } else {
             diag_.report_error(call.args[0]->span,
@@ -846,6 +860,12 @@ std::optional<const Type*> TypeChecker::try_check_comptime_call(
             return nullptr;
         }
         bool is_ptr_access = (fe->field == "ptr");
+        if (is_ptr_access && sinfo->is_packed && !sema_detail::is_byte_aligned(sf.type)) {
+            diag_.report_error(call_expr->span,
+                               std::format("cannot take address of field '{}' in packed struct '{}'",
+                                           sf.name, sinfo->name));
+            return nullptr;
+        }
         res.comptime_field_access[call_expr] = ComptimeFieldAccess{
             binding->struct_type, binding->field_index, is_ptr_access, auto_deref};
         return is_ptr_access ? res.types.ptr_to(sf.type) : sf.type;

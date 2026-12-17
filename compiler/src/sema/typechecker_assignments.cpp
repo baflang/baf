@@ -62,7 +62,12 @@ bool TypeChecker::is_addressable(const Expr* expr, const SemaResult& res) const 
     return false;
 }
 
-void TypeChecker::mark_escaped_from_expr(const Expr* expr, SemaResult& res) {
+void TypeChecker::note_address_taken(const Expr* expr, SemaResult& res) {
+    // Code holding a *T assumes natural alignment, which packed fields lack.
+    const Expr* target = expr;
+    const auto target_type = res.expr_types.find(target);
+    const bool may_misalign = target_type != res.expr_types.end() &&
+                              !sema_detail::is_byte_aligned(target_type->second);
     while (expr != nullptr) {
         if (std::holds_alternative<IdentExpr>(expr->node)) {
             if (auto it = res.expr_var_decls.find(expr); it != res.expr_var_decls.end() && it->second != nullptr) {
@@ -71,7 +76,14 @@ void TypeChecker::mark_escaped_from_expr(const Expr* expr, SemaResult& res) {
             return;
         }
         if (const auto* fe = std::get_if<FieldExpr>(&expr->node)) {
-            if (auto rit = res.fields.find(fe); rit != res.fields.end() && rit->second.auto_deref) {
+            auto rit = res.fields.find(fe);
+            if (rit != res.fields.end() && may_misalign && rit->second.struct_type->struct_info->is_packed) {
+                diag_.report_error(target->span,
+                                   std::format("cannot take address of field '{}' in packed struct '{}'",
+                                               fe->field, rit->second.struct_type->name));
+                return;
+            }
+            if (rit != res.fields.end() && rit->second.auto_deref) {
                 // Base is already a pointer; taking &base.field does not escape base's local pointer slot.
                 return;
             }

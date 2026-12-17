@@ -25,6 +25,7 @@
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 
+#include <algorithm>
 #include <format>
 #include <mutex>
 #include <utility>
@@ -134,6 +135,7 @@ bool CodegenImpl::compile(bool link_runtime) {
         emit_function(pkg_id, *fn);
     }
 
+    align_packed_accesses();
     if (profile_ == BuildProfile::Optimized) {
         optimize_gc_storage();
     }
@@ -188,6 +190,44 @@ bool CodegenImpl::compile(bool link_runtime) {
     }
 
     return !diag_.has_errors();
+}
+
+// Loads and stores are emitted with the natural alignment of their type. Lower
+// it for fields reached through a packed struct.
+void CodegenImpl::align_packed_accesses() {
+    if (std::ranges::none_of(struct_llvm_types_, [](const auto& entry) { return entry.second->isPacked(); })) {
+        return;
+    }
+    const llvm::DataLayout& layout = mod_->getDataLayout();
+    const auto access_align = [&](llvm::Value* ptr, llvm::Align natural) {
+        // Constant addresses may have been folded to byte offsets, which hide
+        // the struct type but leave an exact offset from a global.
+        llvm::APInt offset(layout.getIndexTypeSizeInBits(ptr->getType()), 0);
+        llvm::Value* base = ptr->stripAndAccumulateConstantOffsets(layout, offset, true);
+        if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(base)) {
+            return std::min(natural, llvm::commonAlignment(global->getPointerAlignment(layout),
+                                                           offset.getZExtValue()));
+        }
+        while (auto* gep = llvm::dyn_cast<llvm::GEPOperator>(ptr)) {
+            if (auto* type = llvm::dyn_cast<llvm::StructType>(gep->getSourceElementType());
+                type != nullptr && type->isPacked()) {
+                return llvm::Align(1);
+            }
+            ptr = gep->getPointerOperand();
+        }
+        return natural;
+    };
+    for (llvm::Function& fn : *mod_) {
+        for (llvm::BasicBlock& block : fn) {
+            for (llvm::Instruction& inst : block) {
+                if (auto* load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+                    load->setAlignment(access_align(load->getPointerOperand(), load->getAlign()));
+                } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                    store->setAlignment(access_align(store->getPointerOperand(), store->getAlign()));
+                }
+            }
+        }
+    }
 }
 
 bool CodegenImpl::link_embedded_runtime() {

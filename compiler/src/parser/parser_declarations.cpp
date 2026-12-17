@@ -273,8 +273,8 @@ std::optional<FuncDecl> Parser::parse_func_decl(bool is_public, bool is_extern, 
     }
     fn.name = advance().lexeme;
     if (check(TokenKind::Lt)) {
-        if (is_extern || is_intrinsic) {
-            diag_.report_error(peek().span, "extern/intrinsic functions cannot be generic");
+        if (is_extern) {
+            diag_.report_error(peek().span, "extern functions cannot be generic");
         }
         fn.type_params = parse_type_param_list();
     }

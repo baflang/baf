@@ -7,6 +7,7 @@
 namespace baf_lang {
 
 using sema_detail::extract_generic_receiver;
+using sema_detail::classify_intrinsic;
 using sema_detail::validate_func_params_and_intrinsic;
 using sema_detail::validate_interface_method_param;
 
@@ -20,12 +21,29 @@ std::string_view TypeChecker::declaration_file(const void* decl) const {
 
 void TypeChecker::push_scope() {
     scopes_.emplace_back();
-    local_const_scopes_.emplace_back();
+    const_value_scopes_.emplace_back();
 }
 
 void TypeChecker::pop_scope() {
     scopes_.pop_back();
-    local_const_scopes_.pop_back();
+    const_value_scopes_.pop_back();
+}
+
+TypeChecker::PackageScopeGuard::PackageScopeGuard(TypeChecker& checker, size_t pkg_id, const SemaResult& res)
+    : checker_(checker),
+      scopes_{checker.pkg_global_scopes_[pkg_id]},
+      const_value_scopes_{res.packages[pkg_id].const_values} {
+    swap_scopes();
+}
+
+TypeChecker::PackageScopeGuard::~PackageScopeGuard() {
+    swap_scopes();
+}
+
+void TypeChecker::PackageScopeGuard::swap_scopes() noexcept {
+    scopes_.swap(checker_.scopes_);
+    const_value_scopes_.swap(checker_.const_value_scopes_);
+    comptime_field_scopes_.swap(checker_.comptime_field_scopes_);
 }
 
 bool TypeChecker::declare_local(const std::string& name, const Type* ty, bool is_const,
@@ -62,6 +80,14 @@ TypeChecker::lookup_var_with_scope(const std::string& name) const {
     return std::nullopt;
 }
 
+const ConstVal* TypeChecker::lookup_const(const std::string& name) const {
+    const auto found = lookup_var_with_scope(name);
+    if (!found) return nullptr;
+    const auto& values = const_value_scopes_[found->second];
+    const auto value = values.find(name);
+    return value != values.end() ? &value->second : nullptr;
+}
+
 std::optional<size_t> TypeChecker::lookup_import(const std::string& alias) const {
     if (current_file_imports_ == nullptr) {
         return std::nullopt;
@@ -82,7 +108,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     current_pkg_id_ = 0;
     current_file_imports_ = nullptr;
     scopes_.clear();
-    local_const_scopes_.clear();
+    const_value_scopes_.clear();
     comptime_field_scopes_.clear();
     struct_decl_infos_.clear();
     pkg_global_scopes_.assign(1, {});
@@ -93,6 +119,8 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     mono_func_cache_.clear();
     generic_methods_.clear();
     mono_worklist_.clear();
+    untraced_checks_.clear();
+    unsafe_use_site_.reset();
     mono_counter_ = 0;
 
     // Pass 1a: Register struct and interface names (concrete and generic)
@@ -266,6 +294,9 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
             } else {
                 claim_top_name(fn->name, fn->span);
                 if (!fn->type_params.empty()) {
+                    if (fn->is_intrinsic && !classify_intrinsic(res.packages[0], *fn)) {
+                        diag_.report_error(fn->span, std::format("unknown compiler intrinsic '{}'", fn->name));
+                    }
                     res.packages[0].generic_funcs.emplace(fn->name, fn);
                     continue;
                 }
@@ -328,60 +359,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     }
 
     push_scope(); // package-level globals scope
-    for (const auto& decl : file.decls) {
-        if (const auto* vd = std::get_if<VarDecl>(&decl.node)) {
-            const Type* decl_ty = vd->type ? resolve_type_expr(vd->type.get(), res) : nullptr;
-            if (decl_ty && decl_ty->is_tuple()) {
-                diag_.report_error(vd->span, "global variable cannot have tuple type");
-            }
-            const Type* init_ty = vd->init ? check_expr(vd->init.get(), res, decl_ty) : nullptr;
-            if (init_ty && init_ty->is_tuple()) {
-                diag_.report_error(vd->span, "cannot initialize global variable with multiple values");
-            }
-            if (decl_ty && vd->init && init_ty && !is_assignable(decl_ty, vd->init.get(), res)) {
-                diag_.report_error(vd->span, std::format("cannot initialize global '{}' of type '{}' with '{}'",
-                                                         vd->name, decl_ty->name, init_ty->name));
-            }
-            const Type* final_ty = decl_ty ? decl_ty : init_ty;
-            if (final_ty && final_ty->is_nil()) {
-                diag_.report_error(vd->span, "cannot use untyped 'nil' without an explicit type");
-            } else if (final_ty) {
-                if (final_ty->is_any()) check_global_any_initializer(vd->init.get(), res);
-                res.packages[0].globals[vd->name].type = final_ty;
-                res.global_var_types[vd] = final_ty;
-                scopes_.back()[vd->name] = VarEntry{final_ty, false, nullptr};
-            }
-        } else if (const auto* cd = std::get_if<ConstDecl>(&decl.node)) {
-            const Type* decl_ty = cd->type ? resolve_type_expr(cd->type.get(), res) : nullptr;
-            if (decl_ty && decl_ty->is_tuple()) {
-                diag_.report_error(cd->span, "constant cannot have tuple type");
-            }
-            const Type* init_ty = cd->init ? check_expr(cd->init.get(), res, decl_ty) : nullptr;
-            if (init_ty && init_ty->is_tuple()) {
-                diag_.report_error(cd->span, "cannot initialize constant with multiple values");
-            }
-            if (decl_ty && cd->init && init_ty && !is_assignable(decl_ty, cd->init.get(), res)) {
-                diag_.report_error(cd->span, std::format("cannot initialize const '{}' of type '{}' with '{}'",
-                                                         cd->name, decl_ty->name, init_ty->name));
-            }
-            const Type* final_ty = decl_ty ? decl_ty : init_ty;
-            if (final_ty) {
-                if (final_ty->is_any()) check_global_any_initializer(cd->init.get(), res);
-                res.packages[0].globals[cd->name].type = final_ty;
-                res.global_const_types[cd] = final_ty;
-                scopes_.back()[cd->name] = VarEntry{final_ty, true, nullptr};
-                if (cd->init) {
-                    if (auto cv = eval_const_expr(cd->init.get(), final_ty, res, false)) {
-                        res.packages[0].const_values[cd->name] = *cv;
-                        if (!local_const_scopes_.empty()) {
-                            local_const_scopes_.back()[cd->name] = *cv;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    pkg_global_scopes_[0] = scopes_.back();
+    check_globals(file, res.packages[0], res);
 
     for (const auto& decl : file.decls) {
         if (const auto* st = std::get_if<StructDecl>(&decl.node); st && st->type_params.empty()) {
@@ -445,7 +423,7 @@ SemaResult TypeChecker::analyze_program(const Program& prog) {
     SemaResult res;
     res.packages.resize(prog.packages.size());
     scopes_.clear();
-    local_const_scopes_.clear();
+    const_value_scopes_.clear();
     comptime_field_scopes_.clear();
     struct_decl_infos_.clear();
     pkg_global_scopes_.assign(prog.packages.size(), {});
@@ -456,6 +434,8 @@ SemaResult TypeChecker::analyze_program(const Program& prog) {
     mono_func_cache_.clear();
     generic_methods_.clear();
     mono_worklist_.clear();
+    untraced_checks_.clear();
+    unsafe_use_site_.reset();
     mono_counter_ = 0;
 
     // Packages are already in topological order (dependencies first).
@@ -478,6 +458,9 @@ SemaResult TypeChecker::analyze_program(const Program& prog) {
     }
 
     drain_mono_worklist(res);
+    if (!diag_.has_errors()) {
+        check_untraced_types();
+    }
 
     return res;
 }

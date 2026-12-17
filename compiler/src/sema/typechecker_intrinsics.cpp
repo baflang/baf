@@ -1,5 +1,6 @@
 #include "sema/typechecker_internal.hpp"
 
+#include <algorithm>
 #include <format>
 
 namespace baf_lang {
@@ -19,6 +20,49 @@ bool check_syscall_sig(const FuncDecl& fn, const FuncSig& sig, size_t arg_count)
         }
     }
     return sig.return_type != nullptr && sig.return_type->kind == TypeKind::I64;
+}
+
+// Checks an instance of a one-type-parameter 'unsafe' intrinsic.
+void check_unsafe_intrinsic(DiagnosticEngine& diag, const FuncDecl& fn, const FuncSig& sig,
+                            ResolvedCall::Kind kind) {
+    using Kind = ResolvedCall::Kind;
+    const Type* t = sig.type_args.size() == 1 ? sig.type_args[0] : nullptr;
+    const Type* ret = sig.return_type;
+    const auto param = [&](size_t i) { return sig.params[i]; };
+    const auto is_kind = [](const Type* ty, TypeKind k) { return ty != nullptr && ty->kind == k; };
+    const size_t n = sig.params.size();
+    bool ok = false;
+    std::string_view expected;
+    switch (kind) {
+    case Kind::IntrinsicSizeOf:
+    case Kind::IntrinsicAlignOf:
+        expected = "<T>() i64";
+        ok = n == 0 && is_kind(ret, TypeKind::I64);
+        break;
+    case Kind::IntrinsicRefAddr:
+        expected = "<T>(ref *T) u64";
+        ok = n == 1 && is_kind(param(0), TypeKind::Pointer) && param(0)->elem == t &&
+             is_kind(ret, TypeKind::U64);
+        break;
+    case Kind::IntrinsicSliceDataAddr:
+        expected = "<T>(s []T) u64";
+        ok = n == 1 && is_kind(param(0), TypeKind::Slice) && param(0)->elem == t &&
+             is_kind(ret, TypeKind::U64);
+        break;
+    case Kind::IntrinsicRawLoad:
+    case Kind::IntrinsicRawLoadUnaligned:
+        expected = "<T>(addr u64) T";
+        ok = n == 1 && is_kind(param(0), TypeKind::U64) && ret == t;
+        break;
+    default:
+        expected = "<T>(addr u64, value T) void";
+        ok = n == 2 && is_kind(param(0), TypeKind::U64) && param(1) == t && is_kind(ret, TypeKind::Void);
+        break;
+    }
+    if (t == nullptr || !ok) {
+        diag.report_error(fn.span, std::format("intrinsic 'unsafe.{0}' must have signature '{0}{1}'",
+                                               fn.name, expected));
+    }
 }
 
 } // namespace
@@ -42,7 +86,67 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
     if (pkg.std_package_path == "task" && fn.name == "start_task") {
         return ResolvedCall::Kind::IntrinsicTaskStart;
     }
+    if (pkg.std_package_path == "unsafe") {
+        if (fn.name == "size_of") return ResolvedCall::Kind::IntrinsicSizeOf;
+        if (fn.name == "align_of") return ResolvedCall::Kind::IntrinsicAlignOf;
+        if (fn.name == "ref_addr") return ResolvedCall::Kind::IntrinsicRefAddr;
+        if (fn.name == "slice_addr") return ResolvedCall::Kind::IntrinsicSliceDataAddr;
+        if (fn.name == "raw_load") return ResolvedCall::Kind::IntrinsicRawLoad;
+        if (fn.name == "raw_store") return ResolvedCall::Kind::IntrinsicRawStore;
+        if (fn.name == "raw_load_unaligned") return ResolvedCall::Kind::IntrinsicRawLoadUnaligned;
+        if (fn.name == "raw_store_unaligned") return ResolvedCall::Kind::IntrinsicRawStoreUnaligned;
+    }
     return std::nullopt;
+}
+
+bool is_byte_aligned(const Type* ty) noexcept {
+    if (ty == nullptr) return true; // already diagnosed
+    if (ty->is_struct()) {
+        if (ty->struct_info->is_packed) return true;
+        for (const auto& field : ty->struct_info->fields) {
+            if (!is_byte_aligned(field.type)) return false;
+        }
+        return true;
+    }
+    return ty->is_bool() || (ty->is_integer() && ty->bit_width() == 8);
+}
+
+TypeLayout layout_of(const Type* ty) noexcept {
+    if (ty == nullptr) return {}; // already diagnosed
+    switch (ty->kind) {
+    case TypeKind::Bool:
+        return {1, 1};
+    case TypeKind::String:
+    case TypeKind::Func:
+    case TypeKind::Interface:
+    case TypeKind::Any:
+        return {16, 8};
+    case TypeKind::Slice:
+        return {24, 8};
+    case TypeKind::Struct: {
+        const StructInfo& info = *ty->struct_info;
+        TypeLayout out;
+        const auto round_up = [](uint64_t size, uint64_t align) { return (size + align - 1) / align * align; };
+        for (const auto& field : info.fields) {
+            const TypeLayout f = layout_of(field.type);
+            const uint64_t align = info.is_packed ? 1 : f.align;
+            out.size = round_up(out.size, align) + f.size;
+            out.align = std::max(out.align, align);
+        }
+        out.size = round_up(out.size, out.align);
+        return out;
+    }
+    default:
+        if (ty->is_numeric()) {
+            const uint64_t bytes = ty->bit_width() / 8;
+            return {bytes, bytes};
+        }
+        return {8, 8}; // pointers and maps
+    }
+}
+
+ResolvedCall::Kind direct_call_kind(const PackageSema& pkg, const FuncDecl& fn) noexcept {
+    return classify_intrinsic(pkg, fn).value_or(ResolvedCall::Kind::DirectFunc);
 }
 
 void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSema& pkg_sema,
@@ -67,6 +171,14 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
         auto kind = classify_intrinsic(pkg_sema, fn);
         if (!kind) {
             diag.report_error(fn.span, std::format("unknown compiler intrinsic '{}'", fn.name));
+            return;
+        }
+        if (pkg_sema.std_package_path == "unsafe") {
+            check_unsafe_intrinsic(diag, fn, sig, *kind);
+            return;
+        }
+        if (!fn.type_params.empty()) {
+            diag.report_error(fn.span, std::format("intrinsic '{}' cannot be generic", fn.name));
             return;
         }
         switch (*kind) {

@@ -8,6 +8,7 @@
 namespace baf_lang {
 
 using sema_detail::ContextGuard;
+using sema_detail::method_cache_args;
 
 namespace {
 
@@ -330,6 +331,11 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
         const FuncSig& sig = res.func_sigs.at(inst);
         if (out_fn) *out_fn = inst;
         if (!for_call) {
+            if (sig.is_intrinsic) {
+                diag_.report_error(gi_expr->span,
+                                   std::format("cannot use compiler intrinsic '{}' as a value", id->name));
+                return nullptr;
+            }
             res.func_values[gi_expr] = inst;
             res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type);
             return res.expr_types[gi_expr];
@@ -380,6 +386,12 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
                     const FuncSig& sig = res.func_sigs.at(inst);
                     if (out_fn) *out_fn = inst;
                     if (!for_call) {
+                        if (sig.is_intrinsic) {
+                            diag_.report_error(gi_expr->span,
+                                               std::format("cannot use compiler intrinsic '{}.{}' as a value",
+                                                           pkg_id_expr->name, fe->field));
+                            return nullptr;
+                        }
                         res.func_values[gi_expr] = inst;
                         res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type);
                         return res.expr_types[gi_expr];
@@ -433,7 +445,8 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
             f_imps = current_file_imports_;
         }
         const FuncDecl* inst = instantiate_generic_func(
-            tmpl, gm.pkg_id, f_imps, std::move(bindings), targs, sinfo->name, gi_expr->span, res);
+            tmpl, gm.pkg_id, f_imps, std::move(bindings), method_cache_args(*sinfo, targs),
+            sinfo->name, gi_expr->span, res);
         const FuncSig& sig = res.func_sigs.at(inst);
 
         bool auto_addr = false;
@@ -445,7 +458,7 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
                 return nullptr;
             }
             auto_addr = true;
-            mark_escaped_from_expr(fe->base.get(), res);
+            note_address_taken(fe->base.get(), res);
         } else if (!sig.receiver_type->is_pointer() && recv_ty->is_pointer()) {
             auto_deref = true;
         }

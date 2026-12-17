@@ -145,7 +145,7 @@ void CodegenImpl::declare_struct_types() {
             for (const auto& f : info->fields) {
                 field_tys.push_back(to_llvm_type(f.type));
             }
-            struct_llvm_types_.at(ty)->setBody(field_tys, false);
+            struct_llvm_types_.at(ty)->setBody(field_tys, info->is_packed);
         }
     }
     for (const auto& ms : sema_.mono_structs) {
@@ -155,7 +155,7 @@ void CodegenImpl::declare_struct_types() {
         for (const auto& f : info->fields) {
             field_tys.push_back(to_llvm_type(f.type));
         }
-        struct_llvm_types_.at(ms.type)->setBody(field_tys, false);
+        struct_llvm_types_.at(ms.type)->setBody(field_tys, info->is_packed);
     }
 }
 
@@ -226,12 +226,7 @@ void CodegenImpl::declare_globals() {
                 if (const auto* vd = std::get_if<VarDecl>(&decl.node)) {
                     const Type* ty = sema_.global_var_types.at(vd);
                     llvm::Type* lty = to_llvm_type(ty);
-                    llvm::Constant* init = llvm::Constant::getNullValue(lty);
-                    if (vd->init) {
-                        if (auto* c = try_eval_const_expr(vd->init.get(), ty)) {
-                            init = c;
-                        }
-                    }
+                    llvm::Constant* init = emit_global_init(vd->init.get(), ty);
                     auto* gv = new llvm::GlobalVariable(
                         *mod_, lty, false, llvm::GlobalValue::InternalLinkage,
                         init, std::format("baf_g_p{}_{}", pkg.id, vd->name));
@@ -239,12 +234,7 @@ void CodegenImpl::declare_globals() {
                 } else if (const auto* cd = std::get_if<ConstDecl>(&decl.node)) {
                     const Type* ty = sema_.global_const_types.at(cd);
                     llvm::Type* lty = to_llvm_type(ty);
-                    llvm::Constant* init = llvm::Constant::getNullValue(lty);
-                    if (cd->init) {
-                        if (auto* c = try_eval_const_expr(cd->init.get(), ty)) {
-                            init = c;
-                        }
-                    }
+                    llvm::Constant* init = emit_global_init(cd->init.get(), ty);
                     auto* gv = new llvm::GlobalVariable(
                         *mod_, lty, true, llvm::GlobalValue::InternalLinkage,
                         init, std::format("baf_c_p{}_{}", pkg.id, cd->name));
@@ -255,65 +245,23 @@ void CodegenImpl::declare_globals() {
     }
 }
 
-llvm::Constant* CodegenImpl::try_eval_const_expr(const Expr* e, const Type* ty) {
-    if (!e || !ty) return nullptr;
-    if (ty->is_any()) {
-        if (const auto* call = std::get_if<CallExpr>(&e->node)) {
-            const ResolvedCall& rc = sema_.calls.at(call);
-            if (rc.kind == ResolvedCall::Kind::Conversion && rc.conversion_target->is_any()) {
-                e = call->args[0].get();
-            }
+llvm::Constant* CodegenImpl::emit_global_init(const Expr* e, const Type* ty) {
+    if (e == nullptr) return llvm::Constant::getNullValue(to_llvm_type(ty));
+    if (!ty->is_any()) return emit_const_val(sema_.comptime_expr_values.at(e));
+    if (const auto* call = std::get_if<CallExpr>(&e->node)) {
+        const ResolvedCall& rc = sema_.calls.at(call);
+        if (rc.kind == ResolvedCall::Kind::Conversion && rc.conversion_target->is_any()) {
+            e = call->args[0].get();
         }
-        if (std::holds_alternative<NilExpr>(e->node)) {
-            return llvm::Constant::getNullValue(baf_iface_ty_);
-        }
-        const ConstVal& value = sema_.comptime_expr_values.at(e);
-        llvm::Constant* data = emit_const_val(value);
-        auto* payload = new llvm::GlobalVariable(*mod_, data->getType(), true,
-                                                 llvm::GlobalValue::PrivateLinkage, data, ".any.payload");
-        return llvm::ConstantStruct::get(baf_iface_ty_, {get_or_create_type_desc(value.type), payload});
-    }
-    if (const auto* il = std::get_if<IntLitExpr>(&e->node)) {
-        if (ty->is_float()) return llvm::ConstantFP::get(to_llvm_type(ty), static_cast<double>(il->value));
-        return llvm::ConstantInt::get(to_llvm_type(ty), il->value, ty->is_signed());
-    }
-    if (const auto* fl = std::get_if<FloatLitExpr>(&e->node)) {
-        return llvm::ConstantFP::get(to_llvm_type(ty), fl->value);
-    }
-    if (const auto* bl = std::get_if<BoolLitExpr>(&e->node)) {
-        return llvm::ConstantInt::get(bool_ty_, bl->value ? 1 : 0);
     }
     if (std::holds_alternative<NilExpr>(e->node)) {
-        if (ty->is_slice()) return llvm::Constant::getNullValue(baf_slice_ty_);
-        if (ty->is_func()) return llvm::Constant::getNullValue(baf_closure_ty_);
-        if (ty->is_interface()) return llvm::Constant::getNullValue(baf_iface_ty_);
-        return llvm::ConstantPointerNull::get(ptr_ty_);
+        return llvm::Constant::getNullValue(baf_iface_ty_);
     }
-    if (auto fvit = sema_.func_values.find(e); fvit != sema_.func_values.end()) {
-        llvm::Function* wrap = get_or_create_fn_wrapper(fvit->second);
-        return llvm::ConstantStruct::get(
-            baf_closure_ty_, {wrap, llvm::ConstantPointerNull::get(ptr_ty_)});
-    }
-    if (const auto* sl = std::get_if<StringLitExpr>(&e->node)) {
-        llvm::Constant* str_ptr = create_global_string(sl->value, ".str");
-        return llvm::ConstantStruct::get(
-            baf_string_ty_,
-            {str_ptr, llvm::ConstantInt::get(i64_ty_, static_cast<uint64_t>(sl->value.size()))});
-    }
-    if (const auto* un = std::get_if<UnaryExpr>(&e->node)) {
-        auto* inner = try_eval_const_expr(un->operand.get(), ty);
-        if (!inner) return nullptr;
-        if (un->op == TokenKind::Minus) {
-            if (ty->is_float()) {
-                llvm::APFloat apf = llvm::cast<llvm::ConstantFP>(inner)->getValueAPF();
-                apf.changeSign();
-                return llvm::ConstantFP::get(*ctx_, apf);
-            }
-            return llvm::ConstantExpr::getNeg(inner);
-        }
-        if (un->op == TokenKind::Plus) return inner;
-    }
-    return nullptr;
+    const ConstVal& value = sema_.comptime_expr_values.at(e);
+    llvm::Constant* data = emit_const_val(value);
+    auto* payload = new llvm::GlobalVariable(*mod_, data->getType(), true,
+                                             llvm::GlobalValue::PrivateLinkage, data, ".any.payload");
+    return llvm::ConstantStruct::get(baf_iface_ty_, {get_or_create_type_desc(value.type), payload});
 }
 
 llvm::Function* CodegenImpl::get_or_create_fn_wrapper(const FuncDecl* fn) {

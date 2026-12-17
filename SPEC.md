@@ -75,7 +75,7 @@ Builtin type names cannot be shadowed by user struct or interface declarations.
 - **Pointers:** `*T`. Dereferenced with `*p`, field/method access auto-dereferences (`p.field`, `p.method()`). Taking `&local` is sound: escape analysis automatically boxes escaped locals onto the GC heap.
 - **Slices:** `[]T`. Dynamic view over a contiguous GC-managed backing array (`[]T{1, 2, 3}`, `make([]T, len)` or `make([]T, len, cap)`). Supports indexing `s[i]`, slicing `s[low:high]`, `s[:high]`, `s[low:]`, `s[:]`, `len(s)`, `cap(s)`, `append(s, x, ...)`, and `copy(dst, src)`.
 - **Maps:** `map[K]V`. Hash map keyed by any `comparable` type (`bool`, numeric types, `str`, `*T`). Supports literals `map[str]i64{"a": 1}`, `make(map[K]V)` or `make(map[K]V, cap_hint)`, indexing `m[k]`, comma-ok lookup `v, ok := m[k]`, fallback `m[k] or default_val`, `len(m)`, and `delete(m, k)`.
-- **Structs:** `type Name struct { ... }`. Value types; zero-initialized when fields are omitted in struct literals `Name{field: val}` or positional `Name{v1, v2}`.
+- **Structs:** `type Name struct { ... }`. Value types; zero-initialized when fields are omitted in struct literals `Name{field: val}` or positional `Name{v1, v2}`. Fields are stored in declared order, each at its natural alignment, matching the target's C struct layout. `@unsafe.Packed{}` removes the padding.
 - **Interfaces:** `type Name interface { ... }`. Fat pointer `{type_info*, data*}` supporting implicit structural satisfaction.
 - **Functions & Closures:** `fn(A, B) R` or `fn(A, B) (R1, R2)`. Zero value is `nil`.
 - **Multiple Return Tuples:** `(T1, T2, ...)` in function/method return positions.
@@ -97,6 +97,13 @@ pub fn greet(u *User) void { ... }
 
 ### 3.5 Variable & Constant Declarations
 - Top-level `var name T`, `var name T = expr`, `var name = expr`, and `const name [T] = expr`.
+- A package-level initializer must be a compile-time value, for both `var` and `const`. Any other initializer is an error, because no code runs before `main` to evaluate it. Assign such values inside a function instead. Compile-time values are:
+  - literals, and `nil` for a declared type or struct field that accepts it
+  - names of functions
+  - constants declared earlier in the package or exported by an imported package
+  - struct literals whose fields are compile-time values, except values stored in non-`nil` interface or `any` fields
+  - numeric conversions, `unsafe.size_of<T>()`, and `unsafe.align_of<T>()`
+  - unary `+`, `-`, and `!`, and binary operators applied to compile-time values. Integer operations wrap as they do at runtime. Division by zero and negative shifts are errors.
 - Local `var` and `const` declarations follow the same syntax.
 - Short local declaration `x := expr` (and multi-target `a, b := pair()`).
 - Integer literals default to `i64` (`u8` for character literals) and floating-point literals default to `f64` when no numeric type context is present. A type annotation (`var n u64 = 4`), typed operand (`m := n + 1`), parameter type, or return type provides numeric literal context.
@@ -124,7 +131,7 @@ fn (u *User) rename(name str) void {
 
 - Calling a method on a value or pointer auto-takes the address or auto-dereferences the receiver as needed when addressable.
 - Bound method values (`u.rename`, `rect.area`) produce first-class `fn(...)` values that capture the receiver.
-- `extern fn` declares an external C-ABI symbol provided by the runtime or a linked object. `intrinsic fn` declares a function implemented by the compiler.
+- `extern fn` declares an external C-ABI symbol provided by the runtime or a linked object. `intrinsic fn` declares a function implemented by the compiler and is reserved for the standard library.
 
 ### 4.2 Closures
 Arrow closures support explicit or inferred parameter and return types:
@@ -201,7 +208,7 @@ code, ok := unbox<i64>(payload["code"])
 
 - `unbox<T>(v)` returns `(T, bool)`. It succeeds when the stored runtime type is exactly `T`; on failure it returns the zero value of `T` and `false`.
 - The zero value of `any` is `nil`. A typed `nil` (such as `any(var p *Item = nil)`) retains its type and can be unboxed to `*Item`, while `v == nil` is `false` for a typed `nil` and `true` for an untyped `nil`.
-- Package-level `any` initializers accept compile-time values and `nil`. Boxing a non-pointer value at runtime can allocate.
+- Package-level `any` initializers accept [compile-time values](#35-variable--constant-declarations) and `nil`. Boxing a non-pointer value at runtime can allocate.
 
 ---
 
@@ -284,6 +291,15 @@ pub type Account struct {
 - Baf uses a **precise shadow-stack mark-and-sweep garbage collector** with parallel collection support across scheduler worker threads.
 - Heap allocations (`new(T)`, slices, maps, boxed interfaces/closures/`any`, and escaped locals) carry exact `BafTypeDesc` pointer-offset or trace-hook metadata computed from LLVM's target `DataLayout`, with interior-pointer range tracking for sub-slices and field pointers.
 - Functions holding heap pointers maintain a stack-allocated `BafGcFrame` linked into a per-task root stack, making stack scanning 100% precise without conservative scanning.
+
+### 10.1 Raw Memory (`unsafe`)
+
+Importing the standard `unsafe` package gives a program access to memory that the compiler and collector do not check.
+
+- `unsafe.Ptr<T>` holds an address that the collector does not trace. It supports typed `load` and `store`, unaligned access, arithmetic, `cast<U>()`, and conversion to and from `u64`. `T` cannot contain garbage-collected references.
+- A `Ptr` into a heap object does not keep that object alive. Heap objects do not move, so the address stays valid while a normal reference to the object remains in scope.
+- `unsafe.size_of<T>()` and `unsafe.align_of<T>()` return the size and alignment of `T` in bytes as `i64`.
+- `@unsafe.Packed{}` on a struct removes padding and reduces the struct's alignment to one byte. A packed struct cannot contain garbage-collected references. The address of a packed field cannot be taken if its type requires a larger alignment.
 
 ---
 

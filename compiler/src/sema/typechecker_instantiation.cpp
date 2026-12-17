@@ -130,6 +130,14 @@ const Type* TypeChecker::instantiate_generic_struct(size_t pkg_id, const std::st
         return cit->second;
     }
 
+    const bool is_unsafe_ptr = pkg_sema.std_package_path == "unsafe" && name == "Ptr";
+    if (is_unsafe_ptr && type_args[0]->is_void()) {
+        const SourceSite site = unsafe_use_site_.value_or(SourceSite{span, diag_.file()});
+        DiagnosticEngine::FileScope file_scope(diag_, site.file);
+        diag_.report_error(site.span, "'unsafe.Ptr' cannot point to 'void'");
+        return nullptr;
+    }
+
     std::string inst_name = format_generic_name(name, type_args);
     Type* concrete = res.types.make_struct(pkg_id, inst_name, tmpl->is_public, tmpl->is_attr);
     concrete->struct_info->generic_template_pkg = pkg_id;
@@ -138,6 +146,13 @@ const Type* TypeChecker::instantiate_generic_struct(size_t pkg_id, const std::st
 
     mono_struct_cache_.emplace(std::move(key), concrete);
     res.mono_structs.push_back(MonoStructEntry{pkg_id, concrete});
+    if (is_unsafe_ptr) {
+        untraced_checks_.push_back(UntracedCheck{
+            type_args[0],
+            std::format("'unsafe.Ptr' cannot point to '{}', which contains garbage-collected references",
+                        type_args[0]->name),
+            unsafe_use_site_.value_or(SourceSite{span, diag_.file()})});
+    }
 
     const std::unordered_map<std::string, size_t>* tmpl_imports = nullptr;
     if (auto iit = pkg_sema.decl_file_imports.find(tmpl); iit != pkg_sema.decl_file_imports.end()) {
@@ -174,6 +189,7 @@ const Type* TypeChecker::instantiate_generic_struct(size_t pkg_id, const std::st
             info->fields.push_back(StructFieldInfo{f.name, fty, f.is_public, idx, {}});
         }
         check_attrs(tmpl->attrs, info->attrs, res);
+        apply_packed_attr(concrete, tmpl->span, res);
         for (const auto& f : tmpl->fields) {
             if (f.attrs.empty()) continue;
             if (auto fit = info->field_map.find(f.name); fit != info->field_map.end()) {
@@ -326,7 +342,7 @@ const FuncDecl* TypeChecker::instantiate_generic_func(
     std::unordered_map<std::string, const Type*> bindings,
     const std::vector<const Type*>& cache_key_args,
     const std::string& owner_struct_name,
-    SourceSpan /*span*/, SemaResult& res) {
+    SourceSpan span, SemaResult& res) {
     auto key = std::make_pair(tmpl, cache_key_args);
     if (auto it = mono_func_cache_.find(key); it != mono_func_cache_.end()) {
         return it->second;
@@ -348,6 +364,13 @@ const FuncDecl* TypeChecker::instantiate_generic_func(
     }
     res.mono_mangled_names.emplace(cloned, std::move(mangled));
 
+    const auto outer_use_site = unsafe_use_site_;
+    if (current_pkg_id_ != pkg_id && res.packages[pkg_id].std_package_path == "unsafe") {
+        unsafe_use_site_ = SourceSite{span, diag_.file()};
+        if (tmpl->is_intrinsic && cache_key_args[0]->is_void()) {
+            diag_.report_error(span, std::format("type argument of 'unsafe.{}' cannot be 'void'", tmpl->name));
+        }
+    }
     {
         DiagnosticEngine::FileScope file_scope(diag_, declaration_file(tmpl));
         ContextGuard guard(current_pkg_id_, pkg_id, current_file_imports_, file_imports, type_param_scopes_);
@@ -359,6 +382,7 @@ const FuncDecl* TypeChecker::instantiate_generic_func(
         sig.name = cloned->name;
         sig.is_public = cloned->is_public;
         sig.is_extern = cloned->is_extern;
+        sig.type_args = cache_key_args;
         if (cloned->receiver.has_value()) {
             sig.receiver_type = resolve_type_expr(cloned->receiver->type.get(), res);
         }
@@ -370,9 +394,72 @@ const FuncDecl* TypeChecker::instantiate_generic_func(
         validate_func_params_and_intrinsic(diag_, res.packages[pkg_id], *cloned, sig);
         res.func_sigs.emplace(cloned, std::move(sig));
     }
+    unsafe_use_site_ = outer_use_site;
 
     mono_worklist_.push_back(MonoWorkItem{cloned, pkg_id, file_imports, std::move(bindings), declaration_file(tmpl)});
     return cloned;
+}
+
+std::vector<const Type*> sema_detail::method_cache_args(const StructInfo& receiver,
+                                                        const std::vector<const Type*>& method_args) {
+    std::vector<const Type*> args = receiver.generic_type_args;
+    args.insert(args.end(), method_args.begin(), method_args.end());
+    return args;
+}
+
+namespace {
+
+bool contains_traced_refs(const Type* ty) {
+    if (ty->is_struct()) {
+        for (const auto& field : ty->struct_info->fields) {
+            if (contains_traced_refs(field.type)) return true;
+        }
+        return false;
+    }
+    return !ty->is_bool() && !ty->is_numeric();
+}
+
+} // namespace
+
+void TypeChecker::apply_packed_attr(const Type* type, SourceSpan span, const SemaResult& res) {
+    for (const AttrInstance& attr : type->struct_info->attrs) {
+        const StructInfo& info = *attr.type->struct_info;
+        if (res.packages[info.owner_pkg_id].std_package_path != "unsafe" || info.name != "Packed") continue;
+        type->struct_info->is_packed = true;
+        untraced_checks_.push_back(UntracedCheck{
+            type,
+            std::format("'@unsafe.Packed' struct '{}' cannot contain garbage-collected references", type->name),
+            SourceSite{span, diag_.file()}});
+    }
+}
+
+// Sets the packing of concrete structs ahead of the full attribute check, which
+// needs the values of package constants.
+void TypeChecker::mark_packed_structs(const File& file, SemaResult& res) {
+    for (const auto& decl : file.decls) {
+        const auto* st = std::get_if<StructDecl>(&decl.node);
+        auto info = st != nullptr ? struct_decl_infos_.find(st) : struct_decl_infos_.end();
+        if (info == struct_decl_infos_.end()) continue;
+        for (const AttrSpec& spec : st->attrs) {
+            const auto* lit = std::get_if<StructLitExpr>(&spec.literal->node);
+            if (lit == nullptr || lit->type_name != "Packed") continue;
+            const auto pkg_id = lit->pkg_alias.empty() ? std::optional(current_pkg_id_)
+                                                       : lookup_import(lit->pkg_alias);
+            if (pkg_id && res.packages[*pkg_id].std_package_path == "unsafe") {
+                info->second->is_packed = true;
+            }
+        }
+    }
+}
+
+void TypeChecker::check_untraced_types() {
+    for (UntracedCheck& check : untraced_checks_) {
+        if (contains_traced_refs(check.type)) {
+            DiagnosticEngine::FileScope file_scope(diag_, check.site.file);
+            diag_.report_error(check.site.span, std::move(check.message));
+        }
+    }
+    untraced_checks_.clear();
 }
 
 void TypeChecker::drain_mono_worklist(SemaResult& res) {
@@ -381,29 +468,12 @@ void TypeChecker::drain_mono_worklist(SemaResult& res) {
         MonoWorkItem item = std::move(mono_worklist_[idx++]);
         if (item.decl->is_extern || item.decl->is_intrinsic) continue;
 
-        auto saved_scopes = std::move(scopes_);
-        auto saved_const_scopes = std::move(local_const_scopes_);
-        auto saved_cf_scopes = std::move(comptime_field_scopes_);
-        scopes_.clear();
-        local_const_scopes_.clear();
-        comptime_field_scopes_.clear();
-        if (item.pkg_id < pkg_global_scopes_.size()) {
-            scopes_.push_back(pkg_global_scopes_[item.pkg_id]);
-            local_const_scopes_.push_back(res.packages[item.pkg_id].const_values);
-        } else {
-            scopes_.emplace_back();
-            local_const_scopes_.emplace_back();
-        }
-        {
-            DiagnosticEngine::FileScope file_scope(diag_, item.file);
-            ContextGuard guard(current_pkg_id_, item.pkg_id, current_file_imports_,
-                               item.file_imports, type_param_scopes_);
-            type_param_scopes_.push_back(std::move(item.type_bindings));
-            check_function(*item.decl, res);
-        }
-        scopes_ = std::move(saved_scopes);
-        local_const_scopes_ = std::move(saved_const_scopes);
-        comptime_field_scopes_ = std::move(saved_cf_scopes);
+        PackageScopeGuard scope_guard(*this, item.pkg_id, res);
+        DiagnosticEngine::FileScope file_scope(diag_, item.file);
+        ContextGuard guard(current_pkg_id_, item.pkg_id, current_file_imports_,
+                           item.file_imports, type_param_scopes_);
+        type_param_scopes_.push_back(std::move(item.type_bindings));
+        check_function(*item.decl, res);
     }
     mono_worklist_.clear();
 }

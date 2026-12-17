@@ -123,7 +123,8 @@ private:
     llvm::Constant* create_global_string(std::string_view text, const llvm::Twine& name);
     std::string mangle_func_name(size_t pkg_id, const FuncDecl& fn) const;
     void declare_globals();
-    llvm::Constant* try_eval_const_expr(const Expr* e, const Type* ty);
+    llvm::Constant* emit_global_init(const Expr* e, const Type* ty);
+    llvm::Constant* emit_layout_query(const ResolvedCall& rc) const;
     llvm::Function* get_or_create_fn_wrapper(const FuncDecl* fn);
     llvm::Function* get_llvm_func(const FuncDecl* fn);
 
@@ -143,6 +144,7 @@ private:
     bool block_may_gc(const BlockStmt& blk);
     bool expr_may_gc(const Expr& e);
     void compute_may_gc_funcs();
+    void align_packed_accesses();
     void optimize_gc_storage();
 
     // Marks a bulk move whose destination holds references.

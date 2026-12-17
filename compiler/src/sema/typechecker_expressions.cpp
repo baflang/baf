@@ -37,13 +37,8 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
             if (auto found = lookup_var_with_scope(node.name)) {
                 record_closure_capture(node.name, found->first, found->second, res);
                 res.expr_var_decls[expr] = found->first.decl_node;
-                if (found->first.is_const) {
-                    for (auto lit = local_const_scopes_.rbegin(); lit != local_const_scopes_.rend(); ++lit) {
-                        if (auto cit = lit->find(node.name); cit != lit->end()) {
-                            res.comptime_expr_values[expr] = cit->second;
-                            break;
-                        }
-                    }
+                if (const ConstVal* value = lookup_const(node.name)) {
+                    res.comptime_expr_values[expr] = *value;
                 }
                 return found->first.type;
             }
@@ -78,7 +73,7 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
                     diag_.report_error(expr->span, "cannot take address of non-addressable expression");
                     return nullptr;
                 }
-                mark_escaped_from_expr(node.operand.get(), res);
+                note_address_taken(node.operand.get(), res);
                 return res.types.ptr_to(op_ty);
             }
             if (node.op == TokenKind::Star) {
@@ -551,7 +546,7 @@ const Type* TypeChecker::check_field(const FieldExpr& field, const Expr* field_e
                 return nullptr;
             }
             m_auto_addr = true;
-            mark_escaped_from_expr(field.base.get(), res);
+            note_address_taken(field.base.get(), res);
         } else if (!sig.receiver_type->is_pointer() && base_ty->is_pointer()) {
             m_auto_deref = true;
         }
