@@ -59,7 +59,7 @@ benchmarks/run.sh --only hashmap_churn,json
 The runner pins all three languages to one logical CPU on Linux and reports runtime measurements as medians across `--runs`. It verifies each case's checksum, work count, and sample count across languages and runs.
 
 - **`hashmap_churn`** keeps an integer map at 40,000 entries after a prefill outside the timed window. Each of 8,192 batches deletes, inserts, and looks up 128 keys. The `reuse` case reinserts each deleted key, and `rotate` inserts a fresh key on every replacement.
-- **`json`** performs 20,000 round trips on one payload containing nested records with 1, 8, and 64 fields. Each round trip encodes the payload, then decodes those bytes for the next iteration. The payload includes escaped strings, booleans, `f32` and `f64`, every signed and unsigned integer width from 8 to 64 bits, nested objects, and arrays of objects, integers, and strings. Each implementation checks the final payload against the original JSON fixture outside the timed window. Baf uses `json`, Go uses `encoding/json/v2`, and Rust uses `serde_json`.
+- **`json`** performs 20,000 round trips on one payload containing nested records with 1, 8, and 64 fields. Each round trip encodes the payload, then decodes those bytes for the next iteration. The payload includes escaped strings, booleans, `f32` and `f64`, every signed and unsigned integer width from 8 to 64 bits, nested objects, and arrays of objects, integers, and strings. Each implementation checks the final payload against the original JSON fixture outside the timed window. Baf uses `encoding/json`, Go uses `encoding/json/v2`, and Rust uses `serde_json`.
 
 ## Sorting
 

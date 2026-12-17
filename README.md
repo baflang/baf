@@ -20,7 +20,7 @@ From the repository root, use the built compiler to typecheck an example, run th
 
 ```sh
 ./build/compiler/baf check tests/e2e/fibonacci.baf
-./build/compiler/baf test std/json
+./build/compiler/baf test std/encoding/json
 ./build/compiler/baf bench std/slices
 ```
 

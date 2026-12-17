@@ -125,7 +125,7 @@ for mode in "debug" "optimized"; do
     fi
     echo "PASS ($mode) baf test calc_pkg"
 
-    for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand encoding/binary json net net/url net/http sync task time os os/exec; do
+    for std_pkg in errors io bytes strings slices strconv bufio math crypto/rand encoding/binary encoding/json net net/url net/http sync task time os os/exec; do
         if ! std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg" ${flag:+"$flag"})" ||
            [[ "$std_test_out" != *"PASS ("*"tests passed)"* || "$std_test_out" == *"PASS (0/0 tests passed)"* ]]; then
             echo "FAIL ($mode) baf test std/$std_pkg:"
@@ -136,22 +136,22 @@ for mode in "debug" "optimized"; do
     done
 done
 
-bench_out="$("$BAF_BIN" bench "$STD_DIR/json")"
+bench_out="$("$BAF_BIN" bench "$STD_DIR/encoding/json")"
 mapfile -t bench_results <<< "$bench_out"
 if [[ "${#bench_results[@]}" -ne 6 ]]; then
-    echo "FAIL baf bench std/json produced unexpected output:"
+    echo "FAIL baf bench std/encoding/json produced unexpected output:"
     printf '%s\n' "$bench_out"
     exit 1
 fi
 for name in {ser,deser}_{skinny,wide,nested}; do
     pattern="^${name}"$'\t''[0-9]+\.[0-9]+ ns/op'$'\t''[0-9]+\.[0-9]+ B/op'$'\t''[0-9]+\.[0-9]+ allocs/op$'
     if ! grep -Eq "$pattern" <<< "$bench_out"; then
-        echo "FAIL baf bench std/json is missing a result for $name:"
+        echo "FAIL baf bench std/encoding/json is missing a result for $name:"
         printf '%s\n' "$bench_out"
         exit 1
     fi
 done
-echo "PASS baf bench std/json"
+echo "PASS baf bench std/encoding/json"
 
 # Verify --emit-ir emits the requested debug profile.
 ir_out="$("$BAF_BIN" build "$E2E_DIR/fibonacci.baf" --debug --emit-ir)"
@@ -520,7 +520,7 @@ done
 "$BAF_BIN" check "$STD_DIR/strings/strings.baf"
 "$BAF_BIN" check "$STD_DIR/strconv/strconv.baf"
 "$BAF_BIN" check "$STD_DIR/bufio/bufio.baf"
-"$BAF_BIN" check "$STD_DIR/json/json.baf"
+"$BAF_BIN" check "$STD_DIR/encoding/json/json.baf"
 "$BAF_BIN" check "$STD_DIR/fmt/fmt.baf"
 "$BAF_BIN" check "$STD_DIR/testing/testing.baf"
 "$BAF_BIN" check "$STD_DIR/sync/sync.baf"
@@ -803,7 +803,7 @@ type A struct {
 fn main() void {}
 EOF
 cat > "$tmp_dir/bad_attr_typo.baf" <<'EOF'
-import "json"
+import "encoding/json"
 type A struct {
     @json.Field{omitemtpy: true}
     pub v i64
@@ -811,7 +811,7 @@ type A struct {
 fn main() void {}
 EOF
 cat > "$tmp_dir/bad_attr_type.baf" <<'EOF'
-import "json"
+import "encoding/json"
 type A struct {
     @json.Field{omit_empty: "yes"}
     pub v i64
@@ -819,7 +819,7 @@ type A struct {
 fn main() void {}
 EOF
 cat > "$tmp_dir/bad_attr_dup.baf" <<'EOF'
-import "json"
+import "encoding/json"
 type A struct {
     @json.Field{name: "a"}
     @json.Field{name: "b"}
@@ -828,7 +828,7 @@ type A struct {
 fn main() void {}
 EOF
 cat > "$tmp_dir/bad_attr_nonconst.baf" <<'EOF'
-import "json"
+import "encoding/json"
 fn rt() str { return "x" }
 type A struct {
     @json.Field{name: rt()}
