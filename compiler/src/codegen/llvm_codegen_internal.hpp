@@ -35,7 +35,8 @@ public:
 
     bool compile(bool link_runtime = false);
     std::string dump_ir() const;
-    bool write_object(const std::string& path);
+    // runtime_path is only written in debug builds.
+    bool write_objects(const std::string& path, const std::string& runtime_path);
 
 private:
     struct VarStorage {
@@ -89,15 +90,19 @@ private:
     struct FuncCtx {
         size_t pkg_id = 0;
         llvm::Function* fn = nullptr;
-        const FuncDecl* decl = nullptr;
+        const FuncDecl* decl = nullptr; // null for closures
         const Type* return_type = nullptr;
         uint64_t root_count = 0;
         uint64_t var_root_count = 0;
         uint64_t temp_root_count = 0;
         uint64_t temp_root_cursor = 0;
+        bool root_variables = false; // whether temporaries read from variables need roots
         llvm::AllocaInst* gc_frame = nullptr;
         llvm::Value* gc_top_slot = nullptr;
         llvm::ArrayType* roots_arr_ty = nullptr;
+
+        [[nodiscard]] bool is_runtime() const noexcept { return decl != nullptr && decl->is_runtime; }
+
         uint64_t next_slot = 0;
         bool has_defers = false;
         bool has_delayed_calls = false;
@@ -141,10 +146,17 @@ private:
 
     void scan_expr_may_gc(const Expr* e, bool& direct_gc, std::vector<const FuncDecl*>& fn_callees);
     void scan_stmt_may_gc(const Stmt* s, bool& direct_gc, std::vector<const FuncDecl*>& fn_callees);
+    bool is_map_element(const Expr& target) const;
+    bool can_be_overwritten(const Expr* e) const;
+    void count_roots_in_target(const Expr* target, FuncCtx& fctx);
     bool block_may_gc(const BlockStmt& blk);
     bool expr_may_gc(const Expr& e);
     void compute_may_gc_funcs();
     void align_packed_accesses();
+    // Moves the functions of std/runtime, with copies of the functions they use, into
+    // runtime_mod_, so that debug builds can optimize them.
+    void split_runtime_module();
+    void optimize_module(llvm::Module& mod, llvm::TargetMachine& tm);
     void optimize_gc_storage();
 
     // Marks a bulk move whose destination holds references.
@@ -164,6 +176,8 @@ private:
     void record_temp_root(FuncCtx& fctx, const Expr* e, const Type* ty, llvm::Value* val);
     void sync_struct_roots(FuncCtx& fctx, const VarStorage& vs);
     llvm::AllocaInst* create_entry_alloca(FuncCtx& fctx, llvm::Type* ty, const std::string& name);
+    // Lets a loop pause for the collector. Emits nothing in programs without tasks or in runtime-mode functions.
+    void emit_safepoint_poll(const FuncCtx& fctx);
     llvm::Value* emit_gc_alloc_size(FuncCtx& fctx, uint64_t sz, llvm::Constant* desc,
                                     const std::string& name);
     llvm::Value* emit_gc_alloc_inline(FuncCtx& fctx, const Type* elem_ty, llvm::Constant* desc,
@@ -192,8 +206,12 @@ private:
     void emit_block(const BlockStmt& blk, FuncCtx& fctx);
     void emit_stmt(const Stmt& stmt, FuncCtx& fctx);
     void emit_multi_assign(const Stmt& stmt, const MultiAssignStmt& node, FuncCtx& fctx);
-    llvm::Value* emit_map_get(llvm::Value* map, llvm::Value* key, llvm::AllocaInst* value,
-                              const llvm::Twine& name = "");
+    // Calls one of the functions in std/runtime that implement map_ty.
+    llvm::Value* emit_map_call(const Type* map_ty, const FuncDecl* MapFuncs::*func, llvm::ArrayRef<llvm::Value*> args,
+                               const llvm::Twine& name = "");
+    // Returns the value for key, or a zero value, and whether the map contains it.
+    std::pair<llvm::Value*, llvm::Value*> emit_map_get(FuncCtx& fctx, const Type* map_ty, llvm::Value* map,
+                                                       llvm::Value* key);
     llvm::Value* emit_inc_dec(TokenKind op, const Type* ty, llvm::Value* cur);
     llvm::Value* emit_compound_op(TokenKind op, const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx);
 
@@ -243,8 +261,10 @@ private:
 
     std::unique_ptr<llvm::LLVMContext> ctx_;
     std::unique_ptr<llvm::Module> mod_;
+    std::unique_ptr<llvm::Module> runtime_mod_;
     llvm::IRBuilder<> builder_;
     std::unique_ptr<llvm::TargetMachine> tm_;
+    std::unique_ptr<llvm::TargetMachine> runtime_tm_;
 
     llvm::PointerType* ptr_ty_ = nullptr;
     llvm::Type* i8_ty_ = nullptr;
@@ -257,7 +277,6 @@ private:
     llvm::Type* void_ty_ = nullptr;
     llvm::StructType* baf_string_ty_ = nullptr;
     llvm::StructType* baf_slice_ty_ = nullptr;
-    llvm::StructType* baf_map_iter_ty_ = nullptr;
     llvm::StructType* baf_type_desc_ty_ = nullptr;
     llvm::StructType* baf_iface_ty_ = nullptr;
     llvm::StructType* baf_fmt_arg_ty_ = nullptr;
@@ -310,14 +329,6 @@ private:
     llvm::FunctionCallee neg_shift_panic_;
     llvm::FunctionCallee rt_ptr_eq_;
     llvm::FunctionCallee rt_iface_eq_;
-    llvm::FunctionCallee map_make_;
-    llvm::FunctionCallee map_len_;
-    llvm::FunctionCallee map_get_;
-    llvm::FunctionCallee map_set_;
-    llvm::FunctionCallee map_find_or_insert_;
-    llvm::FunctionCallee map_delete_;
-    llvm::FunctionCallee map_iter_init_into_;
-    llvm::FunctionCallee map_iter_next_;
     llvm::FunctionCallee rt_test_begin_;
     llvm::FunctionCallee rt_test_start_;
     llvm::FunctionCallee rt_test_end_;

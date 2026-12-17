@@ -132,6 +132,8 @@ fn (u *User) rename(name str) void {
 - Calling a method on a value or pointer auto-takes the address or auto-dereferences the receiver as needed when addressable.
 - Bound method values (`u.rename`, `rect.area`) produce first-class `fn(...)` values that capture the receiver.
 - `extern fn` declares an external C-ABI symbol provided by the runtime or a linked object. `intrinsic fn` declares a function implemented by the compiler and is reserved for the standard library.
+- `runtime fn` declares a function that is safe to call inside the allocator, collector, and scheduler. It never allocates, emits a write barrier, or pauses for garbage collection, and it can only call other `runtime` functions. The compiler rejects operations that break these rules, including implicit allocations such as escaping variables, closures, and interface conversions. Panics are allowed. On `extern runtime fn`, the modifier is a promise about the external implementation. `runtime` is reserved for the standard library, and it is a keyword only directly before `fn`.
+- The standard library's `runtime` package is part of every program without an import. There, an `extern fn` with a body defines the C-ABI symbol that it names.
 
 ### 4.2 Closures
 Arrow closures support explicit or inferred parameter and return types:
@@ -289,7 +291,7 @@ pub type Account struct {
 ## 10. Memory Management & Garbage Collection
 
 - Baf uses a **precise shadow-stack mark-and-sweep garbage collector** with parallel collection support across scheduler worker threads.
-- Heap allocations (`new(T)`, slices, maps, boxed interfaces/closures/`any`, and escaped locals) carry exact `BafTypeDesc` pointer-offset or trace-hook metadata computed from LLVM's target `DataLayout`, with interior-pointer range tracking for sub-slices and field pointers.
+- Heap allocations (`new(T)`, slices, maps, boxed interfaces/closures/`any`, and escaped locals) carry exact `BafTypeDesc` pointer-offset metadata computed from LLVM's target `DataLayout`, with interior-pointer range tracking for sub-slices and field pointers.
 - Functions holding heap pointers maintain a stack-allocated `BafGcFrame` linked into a per-task root stack, making stack scanning 100% precise without conservative scanning.
 
 ### 10.1 Raw Memory (`unsafe`)

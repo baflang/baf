@@ -72,11 +72,7 @@ void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
             const Type* mty = sema_.expr_types.at(node.map_expr.get());
             llvm::Value* map_ptr = emit_expr(node.map_expr.get(), fctx);
             llvm::Value* key_val = emit_expr(node.key_expr.get(), fctx);
-            llvm::AllocaInst* key_tmp = create_entry_alloca(fctx, to_llvm_type(mty->key), "map.key");
-            builder_.CreateStore(key_val, key_tmp);
-            llvm::AllocaInst* val_tmp = create_entry_alloca(fctx, to_llvm_type(mty->val), "map.val");
-            llvm::Value* ok_val = emit_map_get(map_ptr, key_tmp, val_tmp, "map.ok");
-            llvm::Value* loaded_val = builder_.CreateLoad(to_llvm_type(mty->val), val_tmp);
+            const auto [loaded_val, ok_val] = emit_map_get(fctx, mty, map_ptr, key_val);
 
             if (node.is_short_decl) {
                 if (node.val_name != "_") {
@@ -116,31 +112,20 @@ void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
                 if (base_ty->is_map()) {
                     llvm::Value* map_ptr = emit_expr(idx->base.get(), fctx);
                     llvm::Value* key_val = emit_expr(idx->index.get(), fctx);
-                    llvm::AllocaInst* key_tmp = create_entry_alloca(fctx, to_llvm_type(base_ty->key), "map.k");
-                    builder_.CreateStore(key_val, key_tmp);
                     // The RHS can mutate the map. Get the slot after evaluating it.
                     llvm::Value* rhs_val = emit_expr(node.value.get(), fctx);
-                    llvm::Type* val_ty = to_llvm_type(base_ty->val);
-                    const bool update_in_place = profile_ == BuildProfile::Optimized && base_ty->val->is_integer() &&
-                                                 (node.op == TokenKind::PlusAssign || node.op == TokenKind::MinusAssign);
-                    llvm::Value* val_addr;
-                    if (update_in_place) {
-                        val_addr = builder_.CreateCall(map_find_or_insert_, {map_ptr, key_tmp}, "map.slot");
+                    if (node.op == TokenKind::Assign) {
+                        emit_map_call(base_ty, &MapFuncs::set, {map_ptr, key_val, rhs_val});
+                    } else if (base_ty->val->is_integer() &&
+                               (node.op == TokenKind::PlusAssign || node.op == TokenKind::MinusAssign)) {
+                        llvm::Value* slot = emit_map_call(base_ty, &MapFuncs::slot, {map_ptr, key_val}, "map.slot");
+                        llvm::Value* cur = builder_.CreateLoad(to_llvm_type(base_ty->val), slot);
+                        builder_.CreateStore(emit_compound_op(node.op, base_ty->val, cur, rhs_val, fctx), slot);
                     } else {
-                        auto* val_tmp = create_entry_alloca(fctx, val_ty, "map.v");
-                        if (node.op != TokenKind::Assign) {
-                            emit_map_get(map_ptr, key_tmp, val_tmp);
-                        }
-                        val_addr = val_tmp;
-                    }
-                    llvm::Value* updated = rhs_val;
-                    if (node.op != TokenKind::Assign) {
-                        llvm::Value* cur = builder_.CreateLoad(val_ty, val_addr);
-                        updated = emit_compound_op(node.op, base_ty->val, cur, rhs_val, fctx);
-                    }
-                    builder_.CreateStore(updated, val_addr);
-                    if (!update_in_place) {
-                        builder_.CreateCall(map_set_, {map_ptr, key_tmp, val_addr});
+                        // The operation can panic or allocate, so leave the map alone until it is done.
+                        llvm::Value* cur = emit_map_get(fctx, base_ty, map_ptr, key_val).first;
+                        llvm::Value* updated = emit_compound_op(node.op, base_ty->val, cur, rhs_val, fctx);
+                        emit_map_call(base_ty, &MapFuncs::set, {map_ptr, key_val, updated});
                     }
                     clear_temp_roots(fctx);
                     return;
@@ -168,24 +153,9 @@ void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
                 if (base_ty->is_map()) {
                     llvm::Value* map_ptr = emit_expr(idx->base.get(), fctx);
                     llvm::Value* key_val = emit_expr(idx->index.get(), fctx);
-                    llvm::AllocaInst* key_tmp = create_entry_alloca(fctx, to_llvm_type(base_ty->key), "map.k");
-                    builder_.CreateStore(key_val, key_tmp);
-                    llvm::Type* val_ty = to_llvm_type(base_ty->val);
-                    const bool update_in_place = profile_ == BuildProfile::Optimized && base_ty->val->is_integer();
-                    llvm::Value* val_addr;
-                    if (update_in_place) {
-                        val_addr = builder_.CreateCall(map_find_or_insert_, {map_ptr, key_tmp}, "map.slot");
-                    } else {
-                        auto* val_tmp = create_entry_alloca(fctx, val_ty, "map.v");
-                        emit_map_get(map_ptr, key_tmp, val_tmp);
-                        val_addr = val_tmp;
-                    }
-                    llvm::Value* cur = builder_.CreateLoad(val_ty, val_addr);
-                    llvm::Value* updated = emit_inc_dec(node.op, base_ty->val, cur);
-                    builder_.CreateStore(updated, val_addr);
-                    if (!update_in_place) {
-                        builder_.CreateCall(map_set_, {map_ptr, key_tmp, val_addr});
-                    }
+                    llvm::Value* slot = emit_map_call(base_ty, &MapFuncs::slot, {map_ptr, key_val}, "map.slot");
+                    llvm::Value* cur = builder_.CreateLoad(to_llvm_type(base_ty->val), slot);
+                    builder_.CreateStore(emit_inc_dec(node.op, base_ty->val, cur), slot);
                     clear_temp_roots(fctx);
                     return;
                 }
@@ -267,9 +237,7 @@ void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
             if (node.post) {
                 emit_stmt(*node.post, fctx);
             }
-            if (sema_.uses_spawn) {
-                builder_.CreateCall(task_safepoint_);
-            }
+            emit_safepoint_poll(fctx);
             builder_.CreateBr(cond_bb);
 
             builder_.SetInsertPoint(end_bb);
@@ -416,11 +384,7 @@ void CodegenImpl::emit_multi_assign(const Stmt& stmt, const MultiAssignStmt& nod
                 if (base_ty->is_map()) {
                     llvm::Value* map_ptr = emit_expr(idx->base.get(), fctx);
                     llvm::Value* key_val = emit_expr(idx->index.get(), fctx);
-                    llvm::AllocaInst* key_tmp = create_entry_alloca(fctx, to_llvm_type(base_ty->key), "map.k");
-                    builder_.CreateStore(key_val, key_tmp);
-                    llvm::AllocaInst* val_tmp = create_entry_alloca(fctx, to_llvm_type(base_ty->val), "map.v");
-                    builder_.CreateStore(rhs_vals[i], val_tmp);
-                    builder_.CreateCall(map_set_, {map_ptr, key_tmp, val_tmp});
+                    emit_map_call(base_ty, &MapFuncs::set, {map_ptr, key_val, rhs_vals[i]});
                     continue;
                 }
             }

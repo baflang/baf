@@ -26,13 +26,14 @@ public:
     [[nodiscard]] std::expected<std::string, std::string> emit_ir(
         const Program& prog, const SemaResult& sema, std::string_view module_name);
 
+    // Debug builds write a second object, runtime_obj_path, which must also be linked.
     [[nodiscard]] std::expected<void, std::string> emit_object(
         const File& file, const SemaResult& sema, std::string_view module_name,
-        const std::string& obj_path);
+        const std::string& obj_path, const std::string& runtime_obj_path);
 
     [[nodiscard]] std::expected<void, std::string> emit_object(
         const Program& prog, const SemaResult& sema, std::string_view module_name,
-        const std::string& obj_path, int test_results_fd = -1);
+        const std::string& obj_path, const std::string& runtime_obj_path, int test_results_fd = -1);
 
 private:
     DiagnosticEngine& diag_;

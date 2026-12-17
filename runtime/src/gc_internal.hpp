@@ -31,7 +31,6 @@ struct SpanBucket {
     uint32_t slot_size;
     uint8_t slot_shift;
     bool has_ptrs;
-    bool has_finalizer;
     bool is_array_bucket;
 };
 
@@ -52,7 +51,6 @@ struct alignas(16) GcSpan {
     uint8_t slot_shift;
     bool is_array_span;
     bool has_ptrs;
-    bool has_finalizer;
     bool in_partial;
     bool has_pointer_pair;
     int16_t single_ptr_offset;
@@ -182,10 +180,6 @@ inline uintptr_t find_page(uintptr_t addr) {
 extern uint64_t g_large_count;
 uint64_t active_large_count();
 
-// Track storage freed by a GC object's finalizer. Resizing must not collect.
-void resize_external_allocation(uint64_t old_bytes, uint64_t new_bytes);
-void poll_external_allocation_pressure();
-
 void panic_gc(const char* msg, int64_t val, bool has_val);
 
 SpanBucket* get_type_bucket(const BafTypeDesc* desc);
@@ -206,9 +200,6 @@ GcSpan* sweep_partial_span(SpanBucket* bucket, uint64_t limit);
 bool assist_sweep();
 void mark_task_roots(BafGcMarkCb mark, void* ctx);
 
-// Release storage that a concurrent marker may still be reading.
-void defer_free_until_marked(void* ptr);
-
 inline uint64_t align_up_page(uint64_t n) {
     constexpr uint64_t kPage = 4096;
     if (n == 0) {
@@ -218,10 +209,7 @@ inline uint64_t align_up_page(uint64_t n) {
 }
 
 inline bool type_has_ptrs(const BafTypeDesc* desc) {
-    if (desc == nullptr) {
-        return false;
-    }
-    return desc->trace_fn != nullptr || (desc->ptr_count > 0 && desc->ptr_offsets != nullptr);
+    return desc != nullptr && desc->ptr_count > 0 && desc->ptr_offsets != nullptr;
 }
 
 inline void set_bit(uint64_t* bits, uint32_t idx) {

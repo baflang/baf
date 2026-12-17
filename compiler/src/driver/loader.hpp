@@ -32,7 +32,7 @@ struct LoadedPackage {
 };
 
 struct Program {
-    std::vector<LoadedPackage> packages; // Topologically ordered (deps first, root last)
+    std::vector<LoadedPackage> packages; // Topologically ordered, dependencies first
     size_t root_pkg_id = 0;
     EntryMode entry_mode = EntryMode::Main;
 };

@@ -14,6 +14,16 @@
 #include <string_view>
 #include <vector>
 
+// These tests link the C++ runtime without std/runtime, which defines this in programs.
+extern "C" int32_t baf_rt_memcmp(const void* a, const void* b, uint64_t n) {
+    const auto* x = static_cast<const uint8_t*>(a);
+    const auto* y = static_cast<const uint8_t*>(b);
+    for (uint64_t i = 0; i < n; ++i) {
+        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
+    }
+    return 0;
+}
+
 namespace {
 
 int g_failures = 0;
@@ -262,7 +272,7 @@ void test_runtime_gc_direct() {
         Node* next;
     };
     const uint64_t ptr_offsets[] = {offsetof(Node, next)};
-    const BafTypeDesc node_desc{"Node", sizeof(Node), 1, ptr_offsets, nullptr, nullptr, nullptr};
+    const BafTypeDesc node_desc{"Node", sizeof(Node), 1, ptr_offsets, nullptr};
 
     struct Frame1 {
         BafGcFrame* prev;
@@ -316,15 +326,14 @@ void test_runtime_gc_direct() {
     baf_rt_shutdown();
 }
 
-void test_runtime_slice_and_map_gc() {
+void test_runtime_slice_gc() {
     baf_rt_init();
 
     struct Box {
         int64_t v;
     };
-    const BafTypeDesc box_desc{"Box", sizeof(Box), 0, nullptr, nullptr, nullptr, nullptr};
-    const BafTypeDesc ptr_desc{"*Box", sizeof(void*), 1, (const uint64_t[]){0}, nullptr, nullptr, nullptr};
-    const BafTypeDesc str_desc{"string", sizeof(BafString), 0, nullptr, nullptr, nullptr, nullptr};
+    const BafTypeDesc box_desc{"Box", sizeof(Box), 0, nullptr, nullptr};
+    const BafTypeDesc ptr_desc{"*Box", sizeof(void*), 1, (const uint64_t[]){0}, nullptr};
 
     struct Frame1 {
         BafGcFrame* prev;
@@ -351,192 +360,39 @@ void test_runtime_slice_and_map_gc() {
     // 1 backing array + 6 Box elements = 7 live objects!
     EXPECT_EQ(baf_gc_live_objects(), int64_t{7});
 
-    // Clear slice root and test map GC tracing
     frame.roots[0] = nullptr;
     baf_gc_collect();
     EXPECT_EQ(baf_gc_live_objects(), int64_t{0});
-
-    BafMap* m = baf_map_make(&str_desc, &ptr_desc, true, 4);
-    frame.roots[0] = m;
-    auto* b1 = static_cast<Box*>(baf_gc_alloc(&box_desc));
-    b1->v = 42;
-    frame.roots[1] = b1;
-    BafString k1{"answer", 6};
-    baf_map_set(m, &k1, &b1);
-    frame.roots[1] = nullptr;
-
-    baf_gc_collect();
-    EXPECT_EQ(baf_gc_live_objects(), int64_t{2}); // BafMap + b1
-    Box* out = nullptr;
-    EXPECT_TRUE(baf_map_get(m, &k1, &out, sizeof(out)));
-    EXPECT_EQ(out->v, int64_t{42});
-
-    // Grow the table out of inline storage while the original value is live.
-    uint64_t allocs_before = 0;
-    uint64_t bytes_before = 0;
-    baf_gc_allocation_totals(&allocs_before, &bytes_before);
-    for (BafString key : {BafString{"b", 1}, BafString{"c", 1}, BafString{"d", 1},
-                          BafString{"e", 1}, BafString{"f", 1}}) {
-        Box* empty = nullptr;
-        baf_map_set(m, &key, &empty);
-    }
-    EXPECT_EQ(baf_map_len(m), int64_t{6});
-    baf_gc_collect();
-    EXPECT_EQ(baf_gc_live_objects(), int64_t{2});
-    uint64_t allocs_after = 0;
-    uint64_t bytes_after = 0;
-    baf_gc_allocation_totals(&allocs_after, &bytes_after);
-    EXPECT_EQ(allocs_after - allocs_before, uint64_t{1});
-    EXPECT_EQ(bytes_after - bytes_before, 16 * (1 + sizeof(BafString) + sizeof(void*)));
-    EXPECT_TRUE(baf_map_get(m, &k1, &out, sizeof(out)));
-    EXPECT_EQ(out->v, int64_t{42});
-    EXPECT_TRUE(!baf_map_get(nullptr, &k1, &out, sizeof(out)));
-    EXPECT_TRUE(out == nullptr);
-
-    baf_map_delete(m, &k1);
-    baf_gc_collect();
-    EXPECT_EQ(baf_gc_live_objects(), int64_t{1}); // Only BafMap remains
 
     baf_gc_pop_frame(reinterpret_cast<BafGcFrame*>(&frame));
     baf_rt_shutdown();
 }
 
-void test_runtime_map_hashing() {
-    baf_rt_init();
-
-    const BafTypeDesc str_desc{"str", sizeof(BafString), 0, nullptr, nullptr, nullptr, nullptr};
-    const BafTypeDesc i64_desc{"i64", sizeof(int64_t), 0, nullptr, nullptr, nullptr, nullptr};
-    const BafTypeDesc i32_desc{"i32", sizeof(int32_t), 0, nullptr, nullptr, nullptr, nullptr};
-    const BafTypeDesc u16_desc{"u16", sizeof(uint16_t), 0, nullptr, nullptr, nullptr, nullptr};
-    const BafTypeDesc u8_desc{"u8", sizeof(uint8_t), 0, nullptr, nullptr, nullptr, nullptr};
-
-    struct Frame4 {
-        BafGcFrame* prev;
-        uint64_t root_count;
-        void* roots[4];
-    };
-    Frame4 frame{nullptr, 4, {nullptr, nullptr, nullptr, nullptr}};
-    baf_gc_push_frame(reinterpret_cast<BafGcFrame*>(&frame));
-
-    // Exercise all hash_bytes length boundaries (0, 1..3, 4..16, 17..48, >48).
-    BafMap* sm = baf_map_make(&str_desc, &i64_desc, true, 0);
-    frame.roots[0] = sm;
-    std::vector<std::string> storage;
-    const std::vector<size_t> lengths{0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 32, 48, 49, 100};
-    for (size_t idx = 0; idx < lengths.size(); ++idx) {
-        std::string s(lengths[idx], static_cast<char>('a' + (idx % 26)));
-        if (!s.empty()) {
-            s.back() = static_cast<char>('A' + (idx % 26));
+void test_runtime_memmove() {
+    // Every size class and both directions of overlap.
+    for (int64_t n = 0; n <= 150; ++n) {
+        for (int64_t shift = -40; shift <= 40; ++shift) {
+            uint8_t buffer[256];
+            for (size_t i = 0; i < sizeof(buffer); ++i) {
+                buffer[i] = static_cast<uint8_t>(i);
+            }
+            constexpr int64_t from = 50;
+            baf_rt_memmove(buffer + from + shift, buffer + from, static_cast<uint64_t>(n));
+            bool ok = true;
+            for (int64_t i = 0; i < static_cast<int64_t>(sizeof(buffer)); ++i) {
+                const int64_t offset = i - (from + shift);
+                const int64_t expected = offset >= 0 && offset < n ? from + offset : i;
+                ok = ok && buffer[i] == static_cast<uint8_t>(expected);
+            }
+            EXPECT_TRUE(ok);
         }
-        storage.push_back(std::move(s));
     }
-    for (size_t idx = 0; idx < storage.size(); ++idx) {
-        BafString key{storage[idx].empty() ? nullptr : storage[idx].data(),
-                      static_cast<int64_t>(storage[idx].size())};
-        int64_t val = static_cast<int64_t>(idx + 100);
-        baf_map_set(sm, &key, &val);
-    }
-    EXPECT_EQ(baf_map_len(sm), static_cast<int64_t>(storage.size()));
-    for (size_t idx = 0; idx < storage.size(); ++idx) {
-        BafString key{storage[idx].data(), static_cast<int64_t>(storage[idx].size())};
-        int64_t out = 0;
-        EXPECT_TRUE(baf_map_get(sm, &key, &out, sizeof(out)));
-        EXPECT_EQ(out, static_cast<int64_t>(idx + 100));
-    }
-    BafString missing_empty{"", 0};
-    int64_t out = -1;
-    EXPECT_TRUE(baf_map_get(sm, &missing_empty, &out, sizeof(out)));
-    EXPECT_EQ(out, int64_t{100});
-    BafString not_present{"missing-key", 11};
-    EXPECT_TRUE(!baf_map_get(sm, &not_present, &out, sizeof(out)));
-
-    // Exercise 1, 2, 4-byte key widths.
-    BafMap* m8 = baf_map_make(&u8_desc, &i64_desc, false, 0);
-    BafMap* m16 = baf_map_make(&u16_desc, &i64_desc, false, 0);
-    BafMap* m32 = baf_map_make(&i32_desc, &i64_desc, false, 0);
-    frame.roots[1] = m8;
-    frame.roots[2] = m16;
-    frame.roots[3] = m32;
-    for (int i = 0; i < 20; ++i) {
-        uint8_t k8 = static_cast<uint8_t>(i);
-        uint16_t k16 = static_cast<uint16_t>(i * 300);
-        int32_t k32 = i * 100000;
-        int64_t v = i * 7;
-        baf_map_set(m8, &k8, &v);
-        baf_map_set(m16, &k16, &v);
-        baf_map_set(m32, &k32, &v);
-    }
-    for (int i = 0; i < 20; ++i) {
-        uint8_t k8 = static_cast<uint8_t>(i);
-        uint16_t k16 = static_cast<uint16_t>(i * 300);
-        int32_t k32 = i * 100000;
-        int64_t v = -1;
-        EXPECT_TRUE(baf_map_get(m8, &k8, &v, sizeof(v)) && v == i * 7);
-        EXPECT_TRUE(baf_map_get(m16, &k16, &v, sizeof(v)) && v == i * 7);
-        EXPECT_TRUE(baf_map_get(m32, &k32, &v, sizeof(v)) && v == i * 7);
-    }
-
-    // Verify per-map randomized seeds produce distinct table layouts for identical inputs.
-    BafMap* ia = baf_map_make(&i64_desc, &i64_desc, false, 32);
-    BafMap* ib = baf_map_make(&i64_desc, &i64_desc, false, 32);
-    frame.roots[0] = ia;
-    frame.roots[1] = ib;
-    for (int64_t k = 0; k < 32; ++k) {
-        baf_map_set(ia, &k, &k);
-        baf_map_set(ib, &k, &k);
-    }
-    std::vector<int64_t> order_ia;
-    std::vector<int64_t> order_ib;
-    BafMapIter it_ia = baf_map_iter_init(ia);
-    BafMapIter it_ib = baf_map_iter_init(ib);
-    int64_t key_tmp = 0;
-    while (baf_map_iter_next(&it_ia, &key_tmp, nullptr)) {
-        order_ia.push_back(key_tmp);
-    }
-    while (baf_map_iter_next(&it_ib, &key_tmp, nullptr)) {
-        order_ib.push_back(key_tmp);
-    }
-    EXPECT_EQ(order_ia.size(), size_t{32});
-    EXPECT_EQ(order_ib.size(), size_t{32});
-    EXPECT_TRUE(order_ia != order_ib);
-
-    BafMap* sa = baf_map_make(&str_desc, &i64_desc, true, 32);
-    BafMap* sb = baf_map_make(&str_desc, &i64_desc, true, 32);
-    frame.roots[2] = sa;
-    frame.roots[3] = sb;
-    std::vector<std::string> skeys;
-    for (int i = 0; i < 32; ++i) {
-        skeys.push_back(std::format("key-{:02d}", i));
-    }
-    for (int i = 0; i < 32; ++i) {
-        BafString ks{skeys[i].data(), static_cast<int64_t>(skeys[i].size())};
-        int64_t v = i;
-        baf_map_set(sa, &ks, &v);
-        baf_map_set(sb, &ks, &v);
-    }
-    std::vector<int64_t> order_sa;
-    std::vector<int64_t> order_sb;
-    BafMapIter it_sa = baf_map_iter_init(sa);
-    BafMapIter it_sb = baf_map_iter_init(sb);
-    int64_t val_tmp = 0;
-    while (baf_map_iter_next(&it_sa, nullptr, &val_tmp)) {
-        order_sa.push_back(val_tmp);
-    }
-    while (baf_map_iter_next(&it_sb, nullptr, &val_tmp)) {
-        order_sb.push_back(val_tmp);
-    }
-    EXPECT_EQ(order_sa.size(), size_t{32});
-    EXPECT_EQ(order_sb.size(), size_t{32});
-    EXPECT_TRUE(order_sa != order_sb);
-
-    baf_gc_pop_frame(reinterpret_cast<BafGcFrame*>(&frame));
-    baf_rt_shutdown();
 }
 
 void test_runtime_gc_large_allocations() {
     baf_rt_init();
 
-    const BafTypeDesc byte_desc{"u8", 1, 0, nullptr, nullptr, nullptr, nullptr};
+    const BafTypeDesc byte_desc{"u8", 1, 0, nullptr, nullptr};
     constexpr int64_t size = 128 * 1024;
     auto* retained = static_cast<uint8_t*>(baf_gc_alloc_array(&byte_desc, size));
     retained[size - 1] = 42;
@@ -1042,8 +898,8 @@ void test_arrow_closures() {
     {
         DiagnosticEngine diag;
         std::string_view src =
-            "fn op<K, V>(m map[K]V, key K, f fn(V) void) void {\n"
-            "    v := m[key]\n"
+            "fn op<K, V>(key K, values fn(K) V, f fn(V) void) void {\n"
+            "    v := values(key)\n"
             "    f(v)\n"
             "}\n"
             "fn map_slice<T, U>(items []T, f fn(T) U) []U {\n"
@@ -1059,10 +915,10 @@ void test_arrow_closures() {
             "fn consume(u u64) void {}\n"
             "fn apply(a, b u64, f fn(a, b u64) u64) u64 { return f(a, b) }\n"
             "fn main() void {\n"
-            "    m := map[str]u64{\"foo\": 3}\n"
-            "    op(m, \"foo\", v => consume(v))\n"
-            "    op(m, \"foo\", (v) => consume(v))\n"
-            "    op(m, \"foo\", (v u64) => { consume(v) })\n"
+            "    values := (key str) => u64(len(key))\n"
+            "    op(\"foo\", values, v => consume(v))\n"
+            "    op(\"foo\", values, (v) => consume(v))\n"
+            "    op(\"foo\", values, (v u64) => { consume(v) })\n"
             "    nums := []i64{1, 2, 3}\n"
             "    doubled := map_slice(nums, x => x * 2)\n"
             "    _ = doubled\n"
@@ -1239,12 +1095,9 @@ void test_try_and_or() {
             "    return pair_gen<T>(v, ok) or fb\n"
             "}\n"
             "fn main() void {\n"
-            "    m1 := map[str]i64{\"a\": 10}\n"
-            "    m2 := map[str]i64{\"b\": 20}\n"
-            "    flags := map[str]bool{\"on\": true}\n"
             "    fallback := false\n"
-            "    if flags[\"on\"] or fallback {\n"
-            "        _ = m1[\"missing\"] or m2[\"b\"] or 0\n"
+            "    if !fallback {\n"
+            "        _ = lookup(\"missing\") or 0\n"
             "    }\n"
             "    _ = lookup(\"a\") or 99\n"
             "    _ = lookup(\"a\") or panic(\"boom\")\n"
@@ -1445,6 +1298,252 @@ void test_gc_frame_sinking() {
     }
 }
 
+// Returns the text of one function from an IR dump, or an empty string. The
+// optimizer may have inlined it into the wrapper for its function value.
+std::string_view ir_function(std::string_view ir, std::string_view name) {
+    const std::string marker = std::format("@{}(", name);
+    const std::string wrapper = std::format("@__baf_fnwrap_{}_", name);
+    const bool inlined = !ir.contains(marker);
+    for (size_t start = ir.find("\ndefine "); start != std::string_view::npos; start = ir.find("\ndefine ", start + 1)) {
+        const std::string_view header = ir.substr(start + 1, ir.find('\n', start + 1) - start);
+        if (header.contains(inlined ? wrapper : marker)) {
+            return ir.substr(start, ir.find("\n}", start) - start);
+        }
+    }
+    return {};
+}
+
+void test_runtime_mode_checks() {
+    using namespace baf_lang;
+    constexpr std::string_view prelude =
+        "type Node struct {\n    value i64\n    next *Node\n}\n"
+        "type Shape interface {\n    area() i64\n}\n"
+        "fn (n Node) area() i64 { return n.value }\n"
+        "fn (n *Node) poke() void { n.value++ }\n"
+        "fn ordinary() void {}\n"
+        "fn pair() (i64, bool) { return 1, true }\n"
+        "extern fn baf_task_sem_acquire(sema *u32, lifo bool) void\n"
+        "extern runtime fn baf_task_can_spin() bool\n"
+        "runtime fn leaf(x i64) i64 { return x + 1 }\n"
+        "runtime fn (n *Node) last() *Node {\n"
+        "    for n.next != nil {\n        n = n.next\n    }\n    return n\n}\n"
+        "var count i64 = 0\n"
+        "var names []str\n"
+        "const greeting str = \"hi\"\n";
+
+    const auto check = [&](std::string_view source, std::string_view std_package_path) {
+        DiagnosticEngine diag;
+        const std::string text = std::string(prelude) + std::string(source);
+        Lexer lexer(text, diag);
+        const auto tokens = lexer.tokenize();
+        Parser parser(tokens, diag);
+        auto file = parser.parse_file();
+        if (file && !diag.has_errors()) {
+            TypeChecker checker(diag);
+            (void)checker.check(*file, std_package_path);
+        }
+        return diag.format_all("runtime.baf");
+    };
+
+    const struct {
+        std::string_view source;
+        std::string_view error;
+    } rejected[] = {
+        {"runtime fn f() void { ordinary() }\n", "cannot call 'ordinary', which is not runtime-mode"},
+        {"runtime fn f(n *Node) void { n.poke() }\n", "cannot call 'poke', which is not runtime-mode"},
+        {"runtime fn f(s *u32) void { baf_task_sem_acquire(s, false) }\n", "cannot call 'baf_task_sem_acquire'"},
+        {"runtime fn f(g fn() void) void { g() }\n", "cannot call a function value"},
+        {"runtime fn f(s Shape) i64 { return s.area() }\n", "cannot call an interface method"},
+        {"runtime fn f() *Node { return new(Node) }\n", "cannot use 'new'"},
+        {"runtime fn f() []u8 { return make([]u8, 4) }\n", "cannot use 'make'"},
+        {"runtime fn f() []u8 { return []u8{1} }\n", "cannot use a slice literal"},
+        {"runtime fn f(s []u8) []u8 { return append(s, 1) }\n", "cannot use 'append'"},
+        {"runtime fn f(a str, b str) str { return a + b }\n", "cannot concatenate strings"},
+        {"runtime fn f(a str) str {\n    a += \"x\"\n    return a\n}\n", "cannot concatenate strings"},
+        {"runtime fn f(b []u8) str { return str(b) }\n", "cannot convert a value to 'str'"},
+        {"runtime fn f(s str) []u8 { return []u8(s) }\n", "cannot convert a value to a slice"},
+        {"runtime fn f(x i64) any { return x }\n", "cannot convert 'i64' to 'any'"},
+        {"runtime fn f(n Node) Shape { return n }\n", "cannot convert 'Node' to 'Shape'"},
+        {"runtime fn f(x i64) *i64 { return &x }\n", "variable 'x' escape"},
+        {"runtime fn f() *i64 {\n    x := 1\n    return &x\n}\n", "variable 'x' escape"},
+        {"runtime fn f(x i64) fn() i64 { return () i64 => x }\n", "variable 'x' escape"},
+        {"runtime fn f(x i64) fn() i64 { return () i64 => x }\n", "cannot capture variables"},
+        {"runtime fn f(n Node) fn() i64 { return n.area }\n", "cannot use method 'area' as a value"},
+        {"runtime fn f() void { defer leaf(1) }\n", "cannot use 'defer'"},
+        {"runtime fn f(m map[i64]i64) i64 { return m[1] }\n", "cannot use maps"},
+        {"runtime fn f(m map[i64]i64) void { m[1] = 2 }\n", "cannot use maps"},
+        {"runtime fn f(m map[i64]i64) i64 { return len(m) }\n", "cannot use maps"},
+        {"runtime fn f(m map[i64]i64) bool {\n    _, ok := m[1]\n    return ok\n}\n", "cannot use maps"},
+        {"runtime fn f(m map[i64]i64) void { delete(m, 1) }\n", "cannot use maps"},
+        {"runtime fn f(m map[i64]i64) void {\n    for _, v := range m {\n        _ = v\n    }\n}\n", "cannot use maps"},
+        {"runtime fn f(n *Node) void { n.next = nil }\n", "needs a write barrier"},
+        {"runtime fn f(n *Node, m Node) void { *n = m }\n", "needs a write barrier"},
+        {"runtime fn f(s []str) void { s[0] = \"x\" }\n", "needs a write barrier"},
+        {"runtime fn f(s []*Node) void { s[0], s[1] = s[1], s[0] }\n", "needs a write barrier"},
+        {"runtime fn f(a []str, b []str) i64 { return copy(a, b) }\n", "needs a write barrier"},
+        {"runtime fn f() i64 { return len(names) }\n", "global 'names', which holds garbage-collected references"},
+        {"runtime fn f(e error) void { panic(e) }\n", "cannot panic with an error value"},
+        {"runtime fn f(x i64) void {\n    if x > 0 {\n        for {\n            ordinary()\n        }\n    }\n}\n",
+         "cannot call 'ordinary'"},
+        {"runtime fn f(x i64) void {\n    switch x {\n    case 1:\n        ordinary()\n    default:\n    }\n}\n",
+         "cannot call 'ordinary'"},
+        {"runtime fn f<T>(x T) []T { return make([]T, 1) }\nfn g() void { _ = f<i64>(1) }\n", "cannot use 'make'"},
+        {"fn helper<T>(x T) T { return x }\nruntime fn f(x i64) i64 { return helper<i64>(x) }\n", "cannot call 'helper'"},
+        {"runtime intrinsic fn f() void\n", "expected"},
+        {"intrinsic runtime fn f() void\n", "cannot be both 'intrinsic' and 'runtime'"},
+    };
+    for (const auto& c : rejected) {
+        const std::string errors = check(c.source, "sync");
+        if (!errors.contains(c.error)) {
+            std::println(stderr, "runtime-mode check missed '{}' in:\n{}got: {}", c.error, c.source, errors);
+            ++g_failures;
+        }
+    }
+
+    constexpr std::string_view accepted[] = {
+        "runtime fn f(n *Node) i64 { return leaf(n.last().value) }\n",
+        "runtime fn f(n *Node, s []u8) void {\n    n.value = 3\n    s[0]++\n    count += len(s)\n}\n",
+        "runtime fn f(a []u8, b str) i64 { return copy(a, b) }\n",
+        "runtime fn f(n *Node) *i64 { return &n.value }\n",
+        "runtime fn f(n *Node) Node {\n    local := *n\n    local.next = n\n    return local\n}\n",
+        "runtime fn f(a str) bool { return a == greeting && baf_task_can_spin() }\n",
+        "runtime fn f(s str) i64 {\n    n := 0\n    for _, c := range s {\n        n += i64(c)\n    }\n    return n\n}\n",
+        "runtime fn f(x i64) void {\n    if x < 0 {\n        panic(\"negative\")\n    }\n    panic(x)\n}\n",
+        "runtime fn f(n *Node) Shape { return n }\n",
+        "runtime fn f() (i64, error) { return 1, nil }\n",
+        "runtime fn f<T>(s []T, i i64) T { return s[i] }\nfn g(s []str) str { return f(s, 0) }\n",
+        // 'runtime' is only special in front of 'fn'.
+        "fn f(runtime i64) i64 { return runtime }\n",
+    };
+    for (std::string_view source : accepted) {
+        const std::string errors = check(source, "sync");
+        if (!errors.empty()) {
+            std::println(stderr, "runtime-mode check rejected:\n{}got: {}", source, errors);
+            ++g_failures;
+        }
+    }
+
+    // Outside the standard library, the modifier is an error on every kind of function.
+    for (std::string_view source : {"", "runtime fn f<T>(x T) T { return x }\n"}) {
+        EXPECT_TRUE(check(source, "").contains("reserved for the standard library"));
+    }
+}
+
+void test_runtime_mode_codegen() {
+    using namespace baf_lang;
+    // Declaring the task intrinsic and calling it makes this a program that uses tasks.
+    constexpr std::string_view source =
+        "type State struct {}\n"
+        "type Node struct {\n    value i64\n    next *Node\n}\n"
+        "intrinsic fn start_task(cancel u64, state *State, f fn() error, runner fn(*State, fn() error) void) void\n"
+        "extern runtime fn baf_task_can_spin() bool\n"
+        "fn run(s *State, f fn() error) void { _ = f() }\n"
+        "fn spawn(s *State, f fn() error) void { start_task(0, s, f, run) }\n"
+        "runtime fn find(n *Node, names []str, want str) i64 {\n"
+        "    for n != nil {\n"
+        "        for i := 0; i < len(names); i++ {\n"
+        "            if names[i] == want && baf_task_can_spin() {\n"
+        "                return n.value\n"
+        "            }\n"
+        "        }\n"
+        "        for _, name := range names {\n"
+        "            n.value += len(name)\n"
+        "        }\n"
+        "        n = n.next\n"
+        "    }\n"
+        "    return 0\n"
+        "}\n"
+        "fn caller(n *Node, names []str, want str) i64 { return find(n, names, want) }\n"
+        "fn polls(names []str) i64 {\n"
+        "    total := 0\n"
+        "    for _, name := range names {\n        total += len(name)\n    }\n"
+        "    return total\n"
+        "}\n"
+        // Passing the functions to outside code keeps the optimizer from dropping them.
+        "extern fn keep_lookup(f fn(*Node, []str, str) i64) void\n"
+        "extern fn keep_polls(f fn([]str) i64) void\n"
+        "fn main() void {\n"
+        "    spawn(nil, () error => nil)\n"
+        "    keep_lookup(find)\n"
+        "    keep_lookup(caller)\n"
+        "    keep_polls(polls)\n"
+        "}\n";
+    // The optimizer inlines the poll, which leaves a load of the flag.
+    const auto has_poll = [](std::string_view fn) {
+        return fn.contains("baf_task_safepoint") || fn.contains("stop_requested");
+    };
+    for (BuildProfile profile : {BuildProfile::Debug, BuildProfile::Optimized}) {
+        const auto ir = compile_source_to_ir(source, "task.baf", profile, "task");
+        if (!ir) {
+            std::println(stderr, "runtime-mode program failed to compile: {}", ir.error());
+            ++g_failures;
+            continue;
+        }
+        EXPECT_TRUE(has_poll(ir_function(*ir, "baf_fn_p0_polls")));
+        for (std::string_view name : {"baf_fn_p0_find", "baf_fn_p0_caller"}) {
+            const std::string_view fn = ir_function(*ir, name);
+            EXPECT_TRUE(!fn.empty());
+            EXPECT_TRUE(!has_poll(fn));
+            EXPECT_TRUE(!fn.contains("gc.frame"));
+            EXPECT_TRUE(!fn.contains("baf_gc_top_slot"));
+            EXPECT_TRUE(!fn.contains("baf_gc_write_barrier"));
+            EXPECT_TRUE(!fn.contains("baf_gc_alloc"));
+        }
+    }
+
+    // A system call in runtime-mode code must not tell the scheduler that it may block.
+    constexpr std::string_view calls =
+        "intrinsic fn syscall1(num i64, a1 u64) i64\n"
+        "runtime fn quiet() i64 { return syscall1(39, 0) }\n"
+        "fn main() void { _ = quiet() }\n";
+    const auto ir = compile_source_to_ir(calls, "sys.baf", BuildProfile::Debug, "sys");
+    EXPECT_TRUE(ir.has_value());
+    if (ir) {
+        EXPECT_TRUE(!ir_function(*ir, "baf_fn_p0_quiet").empty());
+        EXPECT_TRUE(!ir_function(*ir, "baf_fn_p0_quiet").contains("baf_task_block"));
+    }
+}
+
+void test_exported_functions() {
+    using namespace baf_lang;
+    constexpr std::string_view source =
+        "extern runtime fn baf_rt_memcmp(a *u8, b *u8, n i64) i32 { return i32(n) }\n"
+        "extern fn baf_rt_join(a str, b str) str { return a + b }\n"
+        "fn main() void { _ = \"a\" == \"b\" }\n";
+    for (BuildProfile profile : {BuildProfile::Debug, BuildProfile::Optimized}) {
+        const auto ir = compile_source_to_ir(source, "runtime.baf", profile, "runtime");
+        EXPECT_TRUE(ir.has_value());
+        if (!ir) continue;
+        // Defined under their own names, even when no Baf code calls them.
+        for (std::string_view name : {"baf_rt_memcmp", "baf_rt_join"}) {
+            const std::string_view fn = ir_function(*ir, name);
+            EXPECT_TRUE(!fn.empty());
+            EXPECT_TRUE(!fn.starts_with("define internal"));
+        }
+    }
+
+    const struct {
+        std::string_view source;
+        std::string_view std_package_path;
+        std::string_view error;
+    } rejected[] = {
+        {"extern fn baf_f() void {}\nfn main() void {}\n", "", "are reserved for the standard library's 'runtime' package"},
+        {"extern fn baf_f() void {}\nfn main() void {}\n", "sync", "are reserved for the standard library's 'runtime' package"},
+        {"extern fn f() void {}\nfn main() void {}\n", "runtime", "must have a name that starts with 'baf_'"},
+        {"extern runtime fn baf_f() *i64 { return new(i64) }\nfn main() void {}\n", "runtime", "cannot use 'new'"},
+        {"extern fn baf_rt_memcmp(a i64) i32 { return 0 }\nfn main() void {}\n", "runtime",
+         "does not match its other declarations"},
+    };
+    for (const auto& test : rejected) {
+        const auto ir = compile_source_to_ir(test.source, "runtime.baf", BuildProfile::Debug, test.std_package_path);
+        EXPECT_TRUE(!ir.has_value());
+        if (!ir && !ir.error().contains(test.error)) {
+            std::println(stderr, "expected '{}' in: {}", test.error, ir.error());
+            ++g_failures;
+        }
+    }
+}
+
 void test_explicit_void_and_symmetry() {
     using namespace baf_lang;
 
@@ -1460,9 +1559,6 @@ void test_explicit_void_and_symmetry() {
             "fn ret_void_with_defer() void {\n"
             "    defer cleanup()\n"
             "    return step()\n"
-            "}\n"
-            "fn ret_void_delete(m map[str]i64) void {\n"
-            "    return delete(m, \"k\")\n"
             "}\n"
             "fn ret_void_panic(cond bool) void {\n"
             "    if cond {\n"
@@ -1490,8 +1586,6 @@ void test_explicit_void_and_symmetry() {
             "fn main() void {\n"
             "    ret_void_call()\n"
             "    ret_void_with_defer()\n"
-            "    m := map[str]i64{\"k\": 1}\n"
-            "    ret_void_delete(m)\n"
             "    ret_void_panic(false)\n"
             "    a := () => step()\n"
             "    b := () => { return step() }\n"
@@ -1629,14 +1723,17 @@ int main() {
     test_new_language_features();
     test_arrow_closures();
     test_runtime_gc_direct();
-    test_runtime_slice_and_map_gc();
-    test_runtime_map_hashing();
+    test_runtime_slice_gc();
+    test_runtime_memmove();
     test_runtime_gc_large_allocations();
     test_ir_emission();
     test_builtin_error_and_panic();
     test_try_and_or();
     test_demand_driven_codegen();
     test_gc_frame_sinking();
+    test_runtime_mode_checks();
+    test_runtime_mode_codegen();
+    test_exported_functions();
     test_explicit_void_and_symmetry();
     test_runtime_safety_checks();
 

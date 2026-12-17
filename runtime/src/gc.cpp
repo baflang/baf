@@ -196,11 +196,9 @@ using namespace baf_gc_detail;
 #ifdef BAF_GC_VERIFY
 // Collect constantly and always concurrently, to expose missing barriers.
 constexpr uint64_t kMinThresholdBytes = 64 * 1024;
-constexpr uint64_t kMinExternalThresholdBytes = 64 * 1024;
 constexpr bool kAlwaysConcurrent = true;
 #else
 constexpr uint64_t kMinThresholdBytes = 4 * 1024 * 1024; // 4 MiB
-constexpr uint64_t kMinExternalThresholdBytes = 4 * 1024 * 1024; // 4 MiB
 constexpr bool kAlwaysConcurrent = false;
 #endif
 constexpr uint64_t kMaxThreadRefillBudget = kSpanSize * 64;
@@ -229,7 +227,6 @@ uint64_t g_gc_goal = kMinThresholdBytes;
 uint64_t g_runway_permille = 300; // Share of the goal's headroom reserved for marking.
 uint64_t g_open_bytes = 0;
 uint64_t g_newborn_bytes = 0; // Allocated while the last cycle marked, and kept without being traced.
-uint64_t g_open_external_bytes = 0;
 uint64_t g_assist_runway = kMinRunwayBytes;
 uint64_t g_expected_units = 0;
 uint64_t g_last_units = 0;
@@ -239,16 +236,6 @@ uint64_t g_gc_threshold = kMinThresholdBytes;
 uint64_t g_sweep_live_bytes = 0;
 uint64_t g_reclaimed_objects = 0;
 uint64_t g_reclaimed_bytes = 0;
-uint64_t g_external_bytes = 0;
-uint64_t g_external_threshold = kMinExternalThresholdBytes;
-uint64_t g_external_total_allocs = 0;
-uint64_t g_external_total_bytes = 0;
-
-inline bool external_allocation_limit_reached() {
-    const uint64_t bytes = __atomic_load_n(&g_external_bytes, __ATOMIC_RELAXED);
-    const uint64_t threshold = __atomic_load_n(&g_external_threshold, __ATOMIC_RELAXED);
-    return bytes >= threshold;
-}
 
 inline void set_bit_range(uint64_t* bits, uint32_t lo, uint32_t hi) {
     if (lo >= hi) {
@@ -337,11 +324,6 @@ void set_gc_thresholds(uint64_t live_bytes) {
     g_gc_goal = goal > kMinThresholdBytes ? goal : kMinThresholdBytes;
     const uint64_t headroom = g_gc_goal - live_bytes;
     g_gc_threshold = g_gc_goal - headroom / 1000 * g_runway_permille;
-    // Size the budgets independently so live backing tables cannot expand the managed heap budget.
-    const uint64_t external_doubled = __atomic_load_n(&g_external_bytes, __ATOMIC_RELAXED) * 2;
-    const uint64_t external_threshold = external_doubled > kMinExternalThresholdBytes
-        ? external_doubled : kMinExternalThresholdBytes;
-    __atomic_store_n(&g_external_threshold, external_threshold, __ATOMIC_RELAXED);
 }
 
 void account_lazy_sweep(uint64_t objects_before, uint64_t bytes_before) {
@@ -449,7 +431,6 @@ void close_cycle_paused() {
 
 void publish_cycle() {
     g_last_cycle = g_cycle;
-    release_deferred_frees();
 }
 
 void open_cycle_locked() {
@@ -461,7 +442,6 @@ void open_cycle_locked() {
         sync_fast_alloc();
         baf_thread_detail::for_each_thread_gc_cache(flush_thread_cache_for_gc);
         g_open_bytes = g_bytes_allocated;
-        g_open_external_bytes = __atomic_load_n(&g_external_bytes, __ATOMIC_RELAXED);
         const uint64_t min_runway = g_bytes_allocated / 16 > kMinRunwayBytes ? g_bytes_allocated / 16 : kMinRunwayBytes;
         g_assist_runway = g_gc_goal > g_open_bytes + min_runway ? g_gc_goal - g_open_bytes : min_runway;
         // The heap holds both live objects and garbage. Expect a little more
@@ -523,7 +503,7 @@ void advance_cycle_locked(uint64_t incoming_bytes) {
         return;
     }
     const auto due = [incoming_bytes] {
-        return g_bytes_allocated + incoming_bytes >= g_gc_threshold || external_allocation_limit_reached();
+        return g_bytes_allocated + incoming_bytes >= g_gc_threshold;
     };
     if (!due()) {
         return;
@@ -542,9 +522,7 @@ void assist_marking() {
         return;
     }
     const uint64_t bytes = __atomic_load_n(&g_bytes_allocated, __ATOMIC_RELAXED);
-    const uint64_t external = __atomic_load_n(&g_external_bytes, __ATOMIC_RELAXED);
-    uint64_t grown = bytes > g_open_bytes ? bytes - g_open_bytes : 0;
-    grown += external > g_open_external_bytes ? external - g_open_external_bytes : 0;
+    const uint64_t grown = bytes > g_open_bytes ? bytes - g_open_bytes : 0;
     const double progress = static_cast<double>(grown) / static_cast<double>(g_assist_runway);
     const uint64_t target = static_cast<uint64_t>(progress * static_cast<double>(g_expected_units));
     const uint64_t done = mark_units_done();
@@ -750,7 +728,7 @@ void* alloc_array_impl(const BafTypeDesc* elem_desc, int64_t count, bool zero_pa
         ThreadGcCache* tc = baf_thread_detail::current_gc_cache();
         if (__builtin_expect(!baf_thread_detail::stop_requested() && tc->pending_bytes < tc->budget_bytes, 1)) {
             const uint8_t shift = array_slot_shift(total_bytes);
-            const bool noscan = !type_has_ptrs(elem_desc) && (elem_desc == nullptr || elem_desc->finalize_fn == nullptr);
+            const bool noscan = !type_has_ptrs(elem_desc);
             GcSpan*& cached_span = noscan ? tc->noscan_arr_spans[shift - 3] : tc->scan_arr_spans[shift - 3];
             GcSpan* s = cached_span;
             if (s != nullptr) {
@@ -788,7 +766,7 @@ void* alloc_array_impl(const BafTypeDesc* elem_desc, int64_t count, bool zero_pa
     SpanBucket* b = get_array_bucket(elem_desc, total_bytes);
     GcSpan* s = nullptr;
     if (tc != nullptr) {
-        GcSpan*& cached_span = (!b->has_ptrs && !b->has_finalizer)
+        GcSpan*& cached_span = !b->has_ptrs
                                    ? tc->noscan_arr_spans[b->slot_shift - 3]
                                    : tc->scan_arr_spans[b->slot_shift - 3];
         if (cached_span != nullptr && span_has_free(cached_span)) {
@@ -809,7 +787,7 @@ void* alloc_array_impl(const BafTypeDesc* elem_desc, int64_t count, bool zero_pa
 
     if (tc != nullptr) {
         unlink_partial_span(s);
-        GcSpan*& cached_span = (!b->has_ptrs && !b->has_finalizer)
+        GcSpan*& cached_span = !b->has_ptrs
                                    ? tc->noscan_arr_spans[b->slot_shift - 3]
                                    : tc->scan_arr_spans[b->slot_shift - 3];
         if (cached_span != nullptr && cached_span != s) {
@@ -869,28 +847,6 @@ bool assist_sweep() {
     return true;
 }
 
-void resize_external_allocation(uint64_t old_bytes, uint64_t new_bytes) {
-    // The replacement table is a fresh allocation even when its capacity is unchanged.
-    if (new_bytes > 0) {
-        __atomic_fetch_add(&g_external_total_allocs, 1, __ATOMIC_RELAXED);
-        __atomic_fetch_add(&g_external_total_bytes, new_bytes, __ATOMIC_RELAXED);
-    }
-    if (new_bytes > old_bytes) {
-        __atomic_fetch_add(&g_external_bytes, new_bytes - old_bytes, __ATOMIC_RELAXED);
-    } else if (old_bytes > new_bytes) {
-        __atomic_fetch_sub(&g_external_bytes, old_bytes - new_bytes, __ATOMIC_RELAXED);
-    }
-}
-
-void poll_external_allocation_pressure() {
-    if (!external_allocation_limit_reached()) {
-        return;
-    }
-    assist_marking();
-    baf_thread_detail::HeapAccess access;
-    advance_cycle_locked(0);
-}
-
 } // namespace baf_gc_detail
 
 extern "C" {
@@ -922,9 +878,6 @@ void baf_rt_shutdown(void) {
     LargeObj* obj = g_large_objects;
     while (obj != nullptr) {
         LargeObj* next = obj->next;
-        if (obj->type != nullptr && obj->type->finalize_fn != nullptr) {
-            obj->type->finalize_fn(obj + 1);
-        }
         baf_sys_munmap(obj, obj->mmap_bytes);
         obj = next;
     }
@@ -958,10 +911,6 @@ void baf_rt_shutdown(void) {
     g_main_shaded.count = 0;
     g_gc_goal = kMinThresholdBytes;
     g_gc_threshold = kMinThresholdBytes;
-    __atomic_store_n(&g_external_bytes, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_external_threshold, kMinExternalThresholdBytes, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_external_total_allocs, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_external_total_bytes, 0, __ATOMIC_RELAXED);
     baf_gc_top = nullptr;
 }
 
@@ -1104,10 +1053,8 @@ void baf_gc_allocation_totals(uint64_t* allocs_out, uint64_t* bytes_out) {
         pending_objects += fast_objects;
         pending_bytes += fast_objects * g_fast_payload_bytes;
     }
-    *allocs_out = g_live_objects + g_reclaimed_objects + pending_objects +
-                  __atomic_load_n(&g_external_total_allocs, __ATOMIC_RELAXED);
-    *bytes_out = g_bytes_allocated + g_reclaimed_bytes + pending_bytes +
-                 __atomic_load_n(&g_external_total_bytes, __ATOMIC_RELAXED);
+    *allocs_out = g_live_objects + g_reclaimed_objects + pending_objects;
+    *bytes_out = g_bytes_allocated + g_reclaimed_bytes + pending_bytes;
     baf_thread_detail::resume_world();
 }
 

@@ -38,6 +38,9 @@ bool extract_generic_receiver(const Receiver& rec, std::string& out_struct_name,
 std::vector<const Type*> method_cache_args(const StructInfo& receiver,
                                            const std::vector<const Type*>& method_args);
 
+// Reports whether ty holds references that the collector traces.
+bool contains_traced_refs(const Type* ty);
+
 // Reports whether every address is suitably aligned for a value of type ty.
 bool is_byte_aligned(const Type* ty) noexcept;
 

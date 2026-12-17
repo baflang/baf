@@ -18,7 +18,8 @@ struct CompileOptions {
 };
 
 [[nodiscard]] std::expected<std::string, std::string> compile_source_to_ir(
-    std::string_view source, std::string_view filename, BuildProfile profile);
+    std::string_view source, std::string_view filename, BuildProfile profile,
+    std::string_view std_package_path = {});
 
 [[nodiscard]] std::expected<void, std::string> compile_file(const CompileOptions& opts);
 [[nodiscard]] std::expected<std::string, std::string> check_editor_file(

@@ -120,7 +120,8 @@ def read_packages(executable):
             package["symbols"][name].append(
                 (signature, declaration_doc(source, doc_offset), target, source_url)
             )
-    return packages
+    # std/runtime is compiled into every program and has no public declarations.
+    return {path: package for path, package in packages.items() if package["symbols"]}
 
 
 def render_reference(packages):

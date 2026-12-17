@@ -302,7 +302,7 @@ function indexSource(source) {
     const attributeStart = i;
     if (!tokens[i].scope) i = afterAttributes(i);
     const start = i;
-    while (["pub", "attr", "extern", "intrinsic"].includes(value(i))) i++;
+    while (["pub", "attr", "extern", "intrinsic"].includes(value(i)) || (value(i) === "runtime" && value(i + 1) === "fn")) i++;
     const token = tokens[i];
     if (!token) break;
     if (!token.scope && token.value === "import") {

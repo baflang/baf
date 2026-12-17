@@ -381,6 +381,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
             if (!fn->is_extern && !fn->is_intrinsic && res.func_sigs.contains(fn)) {
                 check_function(*fn, res);
             }
+            check_runtime_mode(*fn, res);
         }
     }
     pop_scope();

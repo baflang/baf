@@ -97,9 +97,19 @@ std::optional<Decl> Parser::parse_top_decl() {
     bool is_attr = match(TokenKind::KwAttr);
     bool is_extern = match(TokenKind::KwExtern);
     bool is_intrinsic = match(TokenKind::KwIntrinsic);
+    // Only a modifier here, so that 'runtime' stays available as a name.
+    const bool is_runtime = check(TokenKind::Ident) && peek().lexeme == "runtime" &&
+                            peek(1).kind == TokenKind::KwFn;
+    if (is_runtime) {
+        advance();
+    }
 
     if (is_extern && is_intrinsic) {
         diag_.report_error(prev().span, "function cannot be both 'extern' and 'intrinsic'");
+        return std::nullopt;
+    }
+    if (is_intrinsic && is_runtime) {
+        diag_.report_error(prev().span, "function cannot be both 'intrinsic' and 'runtime'");
         return std::nullopt;
     }
     if (is_attr && (is_extern || is_intrinsic || !check(TokenKind::KwType))) {
@@ -121,6 +131,7 @@ std::optional<Decl> Parser::parse_top_decl() {
         }
         auto fn = parse_func_decl(is_public, is_extern, is_intrinsic, start);
         if (!fn) return std::nullopt;
+        fn->is_runtime = is_runtime;
         SourceSpan span = fn->span;
         return Decl{span, std::move(*fn)};
     }
@@ -292,11 +303,13 @@ std::optional<FuncDecl> Parser::parse_func_decl(bool is_public, bool is_extern, 
         return std::nullopt;
     }
 
-    if (is_extern || is_intrinsic) {
+    if (is_extern && check(TokenKind::LBrace)) {
+        fn.is_extern = false;
+        fn.is_exported = true;
+    }
+    if (fn.is_extern || is_intrinsic) {
         if (check(TokenKind::LBrace)) {
-            diag_.report_error(peek().span,
-                               is_extern ? "extern function cannot have a body"
-                                         : "intrinsic function cannot have a body");
+            diag_.report_error(peek().span, "intrinsic function cannot have a body");
             return std::nullopt;
         }
         expect(TokenKind::Semicolon,

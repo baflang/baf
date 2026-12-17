@@ -501,7 +501,7 @@ void CodegenImpl::optimize_gc_storage() {
     FunctionSet borrowing;
     // These runtime functions consume their arguments within the call and
     // neither return nor retain a reference to them.
-    for (auto callee : {rt_printf_, rt_memcmp_, map_len_, rt_str_switch_short_, rt_str_switch_long_}) {
+    for (auto callee : {rt_printf_, rt_memcmp_, rt_str_switch_short_, rt_str_switch_long_}) {
         borrowing.insert(llvm::cast<llvm::Function>(callee.getCallee()));
     }
     for (llvm::Function& f : *mod_) {
@@ -570,21 +570,14 @@ void CodegenImpl::optimize_gc_storage() {
         non_collecting.erase(llvm::cast<llvm::Function>(rt_printf_.getCallee()));
     }
     for (const auto& [decl, fn] : llvm_funcs_) {
-        if (!decl->is_extern && !decl->is_intrinsic && !may_gc_funcs_.contains(decl)) {
+        if (decl->is_extern ? decl->is_runtime : !decl->is_intrinsic && !may_gc_funcs_.contains(decl)) {
             non_collecting.insert(fn);
         }
     }
-    for (auto callee : {map_get_, map_set_, map_find_or_insert_, map_delete_,
-                        map_iter_init_into_, map_iter_next_, bounds_panic_, slice_bounds_panic_,
+    for (auto callee : {bounds_panic_, slice_bounds_panic_,
                         nil_iface_panic_, nil_ptr_panic_, div_zero_panic_, neg_shift_panic_,
                         rt_panic_str_, rt_panic_arg_, gc_top_slot_}) {
         non_collecting.insert(llvm::cast<llvm::Function>(callee.getCallee()));
-    }
-    for (llvm::Function& f : *mod_) {
-        const llvm::StringRef name = f.getName();
-        if (name == "baf_time_monotonic_ns" || name == "baf_time_realtime") {
-            non_collecting.insert(&f);
-        }
     }
 
     ReferenceUses liveness(slots, borrowing);

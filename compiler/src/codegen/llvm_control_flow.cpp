@@ -551,41 +551,37 @@ void CodegenImpl::emit_for_range(const Stmt& stmt, const ForRangeStmt& node, Fun
         llvm::Value* next_idx = builder_.CreateAdd(
             builder_.CreateLoad(i64_ty_, idx_alloca), llvm::ConstantInt::get(i64_ty_, 1));
         builder_.CreateStore(next_idx, idx_alloca);
-        if (sema_.uses_spawn) {
-            builder_.CreateCall(task_safepoint_);
-        }
+        emit_safepoint_poll(fctx);
         builder_.CreateBr(cond_bb);
     } else {
         // Map range loop
-        llvm::AllocaInst* it_alloca = create_entry_alloca(fctx, baf_map_iter_ty_, "range.map_it");
-        builder_.CreateCall(map_iter_init_into_, {iter_val, it_alloca});
-
-        llvm::AllocaInst* k_tmp = create_entry_alloca(fctx, to_llvm_type(k_ty), "range.mk");
-        llvm::AllocaInst* v_tmp = create_entry_alloca(fctx, to_llvm_type(v_ty), "range.mv");
+        llvm::AllocaInst* index = create_entry_alloca(fctx, i64_ty_, "range.map_index");
+        builder_.CreateStore(llvm::ConstantInt::get(i64_ty_, 0), index);
 
         builder_.CreateBr(cond_bb);
         builder_.SetInsertPoint(cond_bb);
-        llvm::Value* has_next = builder_.CreateCall(map_iter_next_, {it_alloca, k_tmp, v_tmp});
-        builder_.CreateCondBr(has_next, body_bb, end_bb);
+        llvm::Value* slot = emit_map_call(iter_ty, &MapFuncs::next, {iter_val, builder_.CreateLoad(i64_ty_, index)},
+                                          "range.slot");
+        builder_.CreateCondBr(builder_.CreateICmpSGE(slot, llvm::ConstantInt::get(i64_ty_, 0)), body_bb, end_bb);
 
         builder_.SetInsertPoint(body_bb);
-        if (key_vs.has_value()) {
-            if (key_vs->is_escaped_box) {
-                llvm::Value* box = builder_.CreateCall(gc_alloc_, {get_or_create_type_desc(k_ty)}, "rmk.box");
-                builder_.CreateStore(box, key_vs->ptr);
+        builder_.CreateStore(builder_.CreateAdd(slot, llvm::ConstantInt::get(i64_ty_, 1)), index);
+        for (const auto& [var, type] : {std::pair(&key_vs, k_ty), std::pair(&val_vs, v_ty)}) {
+            if (var->has_value() && (*var)->is_escaped_box) {
+                builder_.CreateStore(builder_.CreateCall(gc_alloc_, {get_or_create_type_desc(type)}, "range.box"),
+                                     (*var)->ptr);
             }
-            llvm::Value* kv = builder_.CreateLoad(to_llvm_type(k_ty), k_tmp);
-            builder_.CreateStore(kv, get_var_addr(*key_vs));
-            sync_struct_roots(fctx, *key_vs);
         }
-        if (val_vs.has_value()) {
-            if (val_vs->is_escaped_box) {
-                llvm::Value* box = builder_.CreateCall(gc_alloc_, {get_or_create_type_desc(v_ty)}, "rmv.box");
-                builder_.CreateStore(box, val_vs->ptr);
+        // The allocations can pause this task, so find the entry after them.
+        llvm::Value* entry = emit_map_call(iter_ty, &MapFuncs::entry, {iter_val, slot}, "range.entry");
+        const Type* entry_ty = sema_.func_sigs.at(sema_.map_funcs.at(iter_ty).entry).return_type->elem;
+        unsigned field = 0;
+        for (const auto& [var, type] : {std::pair(&key_vs, k_ty), std::pair(&val_vs, v_ty)}) {
+            llvm::Value* addr = builder_.CreateStructGEP(struct_llvm_types_.at(entry_ty), entry, field++);
+            if (var->has_value()) {
+                builder_.CreateStore(builder_.CreateLoad(to_llvm_type(type), addr), get_var_addr(**var));
+                sync_struct_roots(fctx, **var);
             }
-            llvm::Value* vv = builder_.CreateLoad(to_llvm_type(v_ty), v_tmp);
-            builder_.CreateStore(vv, get_var_addr(*val_vs));
-            sync_struct_roots(fctx, *val_vs);
         }
 
         fctx.loop_stack.push_back(LoopTarget{end_bb, post_bb, fctx.scopes.size()});
@@ -596,9 +592,7 @@ void CodegenImpl::emit_for_range(const Stmt& stmt, const ForRangeStmt& node, Fun
         fctx.loop_stack.pop_back();
 
         builder_.SetInsertPoint(post_bb);
-        if (sema_.uses_spawn) {
-            builder_.CreateCall(task_safepoint_);
-        }
+        emit_safepoint_poll(fctx);
         builder_.CreateBr(cond_bb);
     }
 

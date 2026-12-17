@@ -323,6 +323,8 @@ inline std::unique_ptr<FuncDecl> clone_func_decl(const FuncDecl& fn) {
     out->is_public = fn.is_public;
     out->is_extern = fn.is_extern;
     out->is_intrinsic = fn.is_intrinsic;
+    out->is_exported = fn.is_exported;
+    out->is_runtime = fn.is_runtime;
     if (fn.receiver.has_value()) {
         out->receiver = Receiver{fn.receiver->span, fn.receiver->name, clone_type_expr(fn.receiver->type.get())};
     }

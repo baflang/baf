@@ -173,7 +173,8 @@ std::string editor_hover_info(const SemaResult& sema, size_t pkg_id) {
 } // namespace
 
 std::expected<std::string, std::string> compile_source_to_ir(
-    std::string_view source, std::string_view filename, BuildProfile profile) {
+    std::string_view source, std::string_view filename, BuildProfile profile,
+    std::string_view std_package_path) {
     DiagnosticEngine diag;
     Lexer lexer(source, diag);
     auto tokens = lexer.tokenize();
@@ -188,7 +189,7 @@ std::expected<std::string, std::string> compile_source_to_ir(
     }
 
     TypeChecker tc(diag);
-    auto sema = tc.check(*file);
+    auto sema = tc.check(*file, std_package_path);
     if (!sema) {
         return std::unexpected(diag.format_all(filename));
     }
@@ -243,7 +244,12 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
     }
 
     TempFileGuard obj_guard{make_temp_path("baf_obj", ".o")};
-    auto obj_res = codegen.emit_object(*prog, *sema, opts.input_path, obj_guard.path, opts.test_results_fd);
+    TempFileGuard runtime_obj_guard;
+    if (opts.profile == BuildProfile::Debug) {
+        runtime_obj_guard.path = make_temp_path("baf_rt_obj", ".o");
+    }
+    auto obj_res = codegen.emit_object(*prog, *sema, opts.input_path, obj_guard.path, runtime_obj_guard.path,
+                                       opts.test_results_fd);
     if (!obj_res) {
         return std::unexpected(diag.format_all(opts.input_path));
     }
@@ -282,6 +288,9 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
         "-o",
         out_bin.c_str(),
     };
+    if (!runtime_obj_guard.path.empty()) {
+        link_args.push_back(runtime_obj_guard.path.c_str());
+    }
     std::string lld_stdout;
     std::string lld_stderr;
     llvm::raw_string_ostream out_os(lld_stdout);

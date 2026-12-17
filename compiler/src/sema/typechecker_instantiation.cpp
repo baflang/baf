@@ -407,9 +407,7 @@ std::vector<const Type*> sema_detail::method_cache_args(const StructInfo& receiv
     return args;
 }
 
-namespace {
-
-bool contains_traced_refs(const Type* ty) {
+bool sema_detail::contains_traced_refs(const Type* ty) {
     if (ty->is_struct()) {
         for (const auto& field : ty->struct_info->fields) {
             if (contains_traced_refs(field.type)) return true;
@@ -418,8 +416,6 @@ bool contains_traced_refs(const Type* ty) {
     }
     return !ty->is_bool() && !ty->is_numeric();
 }
-
-} // namespace
 
 void TypeChecker::apply_packed_attr(const Type* type, SourceSpan span, const SemaResult& res) {
     for (const AttrInstance& attr : type->struct_info->attrs) {
@@ -454,7 +450,7 @@ void TypeChecker::mark_packed_structs(const File& file, SemaResult& res) {
 
 void TypeChecker::check_untraced_types() {
     for (UntracedCheck& check : untraced_checks_) {
-        if (contains_traced_refs(check.type)) {
+        if (sema_detail::contains_traced_refs(check.type)) {
             DiagnosticEngine::FileScope file_scope(diag_, check.site.file);
             diag_.report_error(check.site.span, std::move(check.message));
         }
@@ -462,9 +458,41 @@ void TypeChecker::check_untraced_types() {
     untraced_checks_.clear();
 }
 
+void TypeChecker::instantiate_map_funcs(const Type* map, SemaResult& res) {
+    // The editor does not load this package.
+    const auto runtime = std::ranges::find(res.packages, "runtime", &PackageSema::std_package_path);
+    if (runtime == res.packages.end() || diag_.has_errors()) return;
+
+    MapFuncs funcs;
+    const std::pair<const char*, const FuncDecl**> names[] = {
+        {"map_make", &funcs.make}, {"map_len", &funcs.len},       {"map_find", &funcs.find}, {"map_slot", &funcs.slot},
+        {"map_set", &funcs.set},   {"map_remove", &funcs.remove}, {"map_next", &funcs.next}, {"map_entry", &funcs.entry},
+    };
+    for (const auto& [name, func] : names) {
+        const auto it = runtime->generic_funcs.find(name);
+        if (it == runtime->generic_funcs.end() || it->second->type_params.size() != 2) {
+            diag_.report_error(SourceSpan{}, std::format("std/runtime does not define '{}<K, V>'", name));
+            return;
+        }
+        const FuncDecl* tmpl = it->second;
+        const auto imports = runtime->decl_file_imports.find(tmpl);
+        *func = instantiate_generic_func(
+            tmpl, runtime->id, imports != runtime->decl_file_imports.end() ? imports->second : nullptr,
+            {{tmpl->type_params[0].name, map->key}, {tmpl->type_params[1].name, map->val}},
+            {map->key, map->val}, "", tmpl->span, res);
+    }
+    res.map_funcs.emplace(map, funcs);
+}
+
 void TypeChecker::drain_mono_worklist(SemaResult& res) {
     size_t idx = 0;
-    while (idx < mono_worklist_.size()) {
+    size_t next_map = 0;
+    while (true) {
+        if (idx == mono_worklist_.size()) {
+            if (next_map == res.types.map_types().size()) break;
+            instantiate_map_funcs(res.types.map_types()[next_map++], res);
+            continue;
+        }
         MonoWorkItem item = std::move(mono_worklist_[idx++]);
         if (item.decl->is_extern || item.decl->is_intrinsic) continue;
 
@@ -474,6 +502,7 @@ void TypeChecker::drain_mono_worklist(SemaResult& res) {
                            item.file_imports, type_param_scopes_);
         type_param_scopes_.push_back(std::move(item.type_bindings));
         check_function(*item.decl, res);
+        check_runtime_mode(*item.decl, res);
     }
     mono_worklist_.clear();
 }

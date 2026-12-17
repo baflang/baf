@@ -12,57 +12,9 @@ GcSpan* sweep_cursor = nullptr;
 LargeObj* large_sweep_cursor = nullptr;
 bool sweep_pending = false;
 
-bool sweep_span_with_finalizer(GcSpan* span) {
-    const uint32_t words = (static_cast<uint32_t>(span->free_cursor) + 63U) >> 6;
-    uint16_t freed = 0;
-    for (uint32_t w = 0; w < words; ++w) {
-        uint64_t dead = span->alloc_bits[w] & ~span->mark_bits[w];
-        span->alloc_bits[w] = span->mark_bits[w];
-        span->mark_bits[w] = 0;
-        while (dead != 0) {
-            const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(dead));
-            dead &= dead - 1;
-            const uint32_t slot = (w << 6) + bit;
-            const uintptr_t slot_addr = span->data_base + (static_cast<uintptr_t>(slot) << span->slot_shift);
-
-            uint64_t obj_bytes = 0;
-            if (!span->is_array_span) {
-                span->type->finalize_fn(reinterpret_cast<void*>(slot_addr));
-                obj_bytes = span->payload_bytes;
-            } else {
-                auto* ah = reinterpret_cast<SmallArrHdr*>(slot_addr);
-                if (ah->type != nullptr && ah->type->finalize_fn != nullptr) {
-                    ah->type->finalize_fn(reinterpret_cast<void*>(ah + 1));
-                }
-                obj_bytes = span->slot_size;
-            }
-            g_bytes_allocated = (g_bytes_allocated >= obj_bytes) ? (g_bytes_allocated - obj_bytes) : 0;
-
-            *reinterpret_cast<void**>(slot_addr) = span->free_list;
-            span->free_list = reinterpret_cast<void*>(slot_addr);
-            ++freed;
-        }
-    }
-
-    span->live_count = (span->live_count >= freed) ? static_cast<uint16_t>(span->live_count - freed) : 0;
-    g_live_objects = (g_live_objects >= freed) ? (g_live_objects - freed) : 0;
-
-    if (span->live_count == 0) {
-        release_span(span);
-        return false;
-    }
-    if (freed > 0 && !span->in_partial) {
-        link_partial_span(span);
-    }
-    return true;
-}
-
 bool sweep_one_span(GcSpan* span) {
     if (span->birth_epoch == g_alloc_epoch) {
         return true; // Born during marking, and possibly in use by a task's cache.
-    }
-    if (span->has_finalizer) {
-        return sweep_span_with_finalizer(span);
     }
     const uint32_t words = (static_cast<uint32_t>(span->free_cursor) + 63U) >> 6;
     const uint64_t per_obj = span->is_array_span ? static_cast<uint64_t>(span->slot_size)
@@ -139,9 +91,6 @@ bool sweep_large_object(LargeObj* obj) {
 
     --g_large_count;
     publish_pages(obj, obj->mmap_bytes, 0);
-    if (obj->type != nullptr && obj->type->finalize_fn != nullptr) {
-        obj->type->finalize_fn(obj + 1);
-    }
     const uint64_t bytes = obj->payload_bytes;
     g_bytes_allocated = g_bytes_allocated >= bytes ? g_bytes_allocated - bytes : 0;
     if (g_live_objects > 0) {

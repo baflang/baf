@@ -1,22 +1,9 @@
 #include "codegen/llvm_codegen_internal.hpp"
 
+#include <algorithm>
 #include <type_traits>
 
 namespace baf_lang::codegen_detail {
-
-namespace {
-
-bool is_non_gc_extern(std::string_view name) {
-    return name == "baf_task_sem_release" ||
-        name == "baf_task_futex_wake" ||
-        name == "baf_task_can_spin" ||
-        name == "baf_time_monotonic_ns" ||
-        name == "baf_time_realtime" ||
-        name == "baf_json_scan_string" ||
-        name == "baf_json_key_eq";
-}
-
-} // namespace
 
 void CodegenImpl::scan_expr_may_gc(const Expr* e, bool& direct_gc, std::vector<const FuncDecl*>& fn_callees) {
     if (!e) return;
@@ -138,7 +125,7 @@ void CodegenImpl::scan_expr_may_gc(const Expr* e, bool& direct_gc, std::vector<c
             } else if (rc.kind == ResolvedCall::Kind::DirectFunc ||
                        rc.kind == ResolvedCall::Kind::Method) {
                 if (rc.func == nullptr || rc.func->is_intrinsic ||
-                    (rc.func->is_extern && !is_non_gc_extern(rc.func->name))) {
+                    (rc.func->is_extern && !rc.func->is_runtime)) {
                     direct_gc = true;
                 } else if (!rc.func->is_extern) {
                     fn_callees.push_back(rc.func);
@@ -146,6 +133,12 @@ void CodegenImpl::scan_expr_may_gc(const Expr* e, bool& direct_gc, std::vector<c
             }
         }
     }, e->node);
+}
+
+// Storing an element can grow the map, which allocates.
+bool CodegenImpl::is_map_element(const Expr& target) const {
+    const auto* index = std::get_if<IndexExpr>(&target.node);
+    return index != nullptr && sema_.expr_types.at(index->base.get())->is_map();
 }
 
 void CodegenImpl::scan_stmt_may_gc(const Stmt* s, bool& direct_gc, std::vector<const FuncDecl*>& fn_callees) {
@@ -175,7 +168,7 @@ void CodegenImpl::scan_stmt_may_gc(const Stmt* s, bool& direct_gc, std::vector<c
             }
         } else if constexpr (std::is_same_v<T, MultiAssignStmt>) {
             for (const auto& tg : node.targets) {
-                if (sema_.escaped_vars.contains(tg.get())) direct_gc = true;
+                if (sema_.escaped_vars.contains(tg.get()) || is_map_element(*tg)) direct_gc = true;
                 scan_expr(scan_expr, tg.get());
             }
             for (const auto& v : node.values) {
@@ -196,6 +189,7 @@ void CodegenImpl::scan_stmt_may_gc(const Stmt* s, bool& direct_gc, std::vector<c
                 }
             }
         } else if constexpr (std::is_same_v<T, AssignStmt>) {
+            if (is_map_element(*node.target)) direct_gc = true;
             scan_expr(scan_expr, node.target.get());
             scan_expr(scan_expr, node.value.get());
             if (node.op == TokenKind::PlusAssign) {
@@ -205,6 +199,7 @@ void CodegenImpl::scan_stmt_may_gc(const Stmt* s, bool& direct_gc, std::vector<c
                 }
             }
         } else if constexpr (std::is_same_v<T, IncDecStmt>) {
+            if (is_map_element(*node.target)) direct_gc = true;
             scan_expr(scan_expr, node.target.get());
         } else if constexpr (std::is_same_v<T, IfStmt>) {
             if (node.init) scan_stmt_may_gc(node.init.get(), direct_gc, fn_callees);
@@ -286,7 +281,8 @@ void CodegenImpl::compute_may_gc_funcs() {
     std::unordered_map<const FuncDecl*, std::vector<const FuncDecl*>> callees;
 
     auto analyze_fn = [&](const FuncDecl* fn) {
-        if (!fn || fn->is_extern || fn->is_intrinsic || !fn->body || !sema_.func_sigs.contains(fn)) {
+        // The type checker has verified that runtime-mode functions cannot collect.
+        if (!fn || fn->is_extern || fn->is_intrinsic || fn->is_runtime || !fn->body || !sema_.func_sigs.contains(fn)) {
             return;
         }
         bool direct_gc = false;
@@ -355,6 +351,32 @@ void CodegenImpl::add_temp_root_range(FuncCtx& fctx, const Expr* e, const Type* 
     }
 }
 
+// Reports whether code that runs after variable e is read, but before its value
+// is used, can overwrite the variable. Only its own function assigns to a local
+// variable that has not escaped, and it does so in separate statements.
+bool CodegenImpl::can_be_overwritten(const Expr* e) const {
+    if (sema_.uses_spawn) return true;
+    const auto decl = sema_.expr_var_decls.find(e);
+    return decl == sema_.expr_var_decls.end() || decl->second == nullptr || sema_.escaped_vars.contains(decl->second);
+}
+
+// An assignment evaluates the operands of its target before its value.
+void CodegenImpl::count_roots_in_target(const Expr* target, FuncCtx& fctx) {
+    if (const auto* index = std::get_if<IndexExpr>(&target->node)) {
+        count_roots_in_expr(index->base.get(), fctx);
+        count_roots_in_expr(index->index.get(), fctx);
+    } else if (const auto* field = std::get_if<FieldExpr>(&target->node)) {
+        if (sema_.qualified_globals.contains(field)) return;
+        if (sema_.fields.at(field).auto_deref) {
+            count_roots_in_expr(field->base.get(), fctx);
+        } else {
+            count_roots_in_target(field->base.get(), fctx);
+        }
+    } else if (const auto* unary = std::get_if<UnaryExpr>(&target->node)) {
+        count_roots_in_expr(unary->operand.get(), fctx);
+    }
+}
+
 void CodegenImpl::count_roots_in_expr(const Expr* e, FuncCtx& fctx, bool need_self_root) {
     if (!e) return;
     const bool has_iface_coercion = sema_.iface_coercions.contains(e);
@@ -387,6 +409,9 @@ void CodegenImpl::count_roots_in_expr(const Expr* e, FuncCtx& fctx, bool need_se
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, UnaryExpr>) {
             count_roots_in_expr(node.operand.get(), fctx);
+            if (raw_need_root && node.op == TokenKind::Star) {
+                add_temp_root_range(fctx, e, sema_.expr_types.at(e));
+            }
         } else if constexpr (std::is_same_v<T, BinaryExpr>) {
             const bool rhs_gc = node.rhs && expr_may_gc(*node.rhs);
             count_roots_in_expr(node.lhs.get(), fctx, rhs_gc);
@@ -525,7 +550,7 @@ void CodegenImpl::count_roots_in_expr(const Expr* e, FuncCtx& fctx, bool need_se
                 add_temp_root_range(fctx, e, sema_.expr_types.at(e));
             }
         } else if constexpr (std::is_same_v<T, IdentExpr>) {
-            if (has_iface_coercion || (sema_.uses_spawn && need_self_root)) {
+            if (has_iface_coercion || (need_self_root && (fctx.root_variables || can_be_overwritten(e)))) {
                 if (auto it = sema_.expr_types.find(e); it != sema_.expr_types.end()) {
                     add_temp_root_range(fctx, e, it->second);
                 }
@@ -676,16 +701,21 @@ void CodegenImpl::prescan_stmt(const Stmt* s, FuncCtx& fctx) {
                     count_roots_in_expr(tg.get(), fctx);
                 }
             }
+            // An assignment can overwrite a variable whose old value a later target still needs.
+            fctx.root_variables = std::ranges::any_of(node.targets, [&](const auto& target) {
+                return is_map_element(*target) || expr_may_gc(*target);
+            });
             for (const auto& v : node.values) {
                 prescan_expr_var_roots(v.get(), fctx);
                 count_roots_in_expr(v.get(), fctx, node.values.size() > 1 || node.targets.size() > 1);
             }
+            fctx.root_variables = false;
             fctx.temp_root_cursor = base_cursor;
         } else if constexpr (std::is_same_v<T, AssignStmt>) {
             prescan_expr_var_roots(node.target.get(), fctx);
             prescan_expr_var_roots(node.value.get(), fctx);
             if (expr_may_gc(*node.target) || expr_may_gc(*node.value)) {
-                count_roots_in_expr(node.target.get(), fctx);
+                count_roots_in_target(node.target.get(), fctx);
                 count_roots_in_expr(node.value.get(), fctx, false);
             }
             fctx.temp_root_cursor = base_cursor;
@@ -731,7 +761,10 @@ void CodegenImpl::prescan_stmt(const Stmt* s, FuncCtx& fctx) {
             fctx.temp_root_cursor = base_cursor;
         } else if constexpr (std::is_same_v<T, ForRangeStmt>) {
             prescan_expr_var_roots(node.iterable.get(), fctx);
+            // The body can overwrite the variable that the loop ranges over.
+            fctx.root_variables = block_may_gc(*node.body);
             count_roots_in_expr(node.iterable.get(), fctx);
+            fctx.root_variables = false;
             const Type* iter_ty = sema_.stmt_types.at(s);
             const Type* k_ty = iter_ty->is_map() ? iter_ty->key : sema_.types.i64_t();
             const Type* v_ty = iter_ty->is_slice() ? iter_ty->elem

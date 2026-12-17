@@ -20,6 +20,7 @@ add_library(baf_compiler STATIC
     src/sema/typechecker_instantiation.cpp
     src/sema/typechecker_intrinsics.cpp
     src/sema/typechecker_packages.cpp
+    src/sema/typechecker_runtime_mode.cpp
     src/sema/typechecker_statements.cpp
     src/sema/typechecker_types.cpp
     src/codegen/llvm_codegen.cpp

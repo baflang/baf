@@ -70,6 +70,8 @@ struct ResolvedCall {
         IntrinsicRawStore,
         IntrinsicRawLoadUnaligned,
         IntrinsicRawStoreUnaligned,
+        IntrinsicKeyBits,
+        IntrinsicMulHigh,
         IntrinsicAtomicLoad,
         IntrinsicAtomicStore,
         IntrinsicAtomicSwap,
@@ -146,6 +148,18 @@ struct MonoFuncEntry {
     std::unique_ptr<FuncDecl> decl;
 };
 
+// The functions in std/runtime that implement one map type.
+struct MapFuncs {
+    const FuncDecl* make = nullptr;
+    const FuncDecl* len = nullptr;
+    const FuncDecl* find = nullptr;
+    const FuncDecl* slot = nullptr;
+    const FuncDecl* set = nullptr;
+    const FuncDecl* remove = nullptr;
+    const FuncDecl* next = nullptr;
+    const FuncDecl* entry = nullptr;
+};
+
 struct PackageSema {
     size_t id = 0;
     std::string name;
@@ -189,6 +203,7 @@ struct SemaResult {
     std::vector<MonoStructEntry> mono_structs;
     std::vector<MonoFuncEntry> mono_funcs;
     std::unordered_map<const FuncDecl*, std::string> mono_mangled_names;
+    std::unordered_map<const Type*, MapFuncs> map_funcs;
     std::unordered_map<const Expr*, ConstVal> comptime_expr_values;
     std::unordered_map<const Expr*, ComptimeFieldAccess> comptime_field_access;
     std::unordered_map<const Stmt*, bool> comptime_if_taken;
@@ -307,6 +322,7 @@ private:
                                       const std::vector<const Type*>& args,
                                       SourceSpan span, SemaResult& res);
     void drain_mono_worklist(SemaResult& res);
+    void instantiate_map_funcs(const Type* map, SemaResult& res);
     void apply_packed_attr(const Type* type, SourceSpan span, const SemaResult& res);
     void mark_packed_structs(const File& file, SemaResult& res);
     void check_untraced_types();
@@ -345,6 +361,8 @@ private:
                                SemaResult::ResolvedSwitchCases& out, SemaResult& res);
     void check_multi_assign(const MultiAssignStmt& ma, const Stmt& stmt, SemaResult& res);
     void check_delayed_call(const Expr& expr, std::string_view keyword, SemaResult& res);
+    // Rejects operations that a runtime-mode function may not perform.
+    void check_runtime_mode(const FuncDecl& fn, const SemaResult& res);
     void check_globals(const File& file, PackageSema& p_sema, SemaResult& res);
     template <typename DeclT>
     const Type* check_global(const DeclT& decl, PackageSema& p_sema, SemaResult& res);

@@ -17,7 +17,6 @@ set(BAF_RUNTIME_SOURCES
     src/format_float.cpp
     src/json.cpp
     src/slice.cpp
-    src/map.cpp
     src/testing.cpp
 )
 

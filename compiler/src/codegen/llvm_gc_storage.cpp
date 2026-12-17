@@ -111,6 +111,12 @@ llvm::AllocaInst* CodegenImpl::create_entry_alloca(FuncCtx& fctx, llvm::Type* ty
     return tmp.CreateAlloca(ty, nullptr, name);
 }
 
+void CodegenImpl::emit_safepoint_poll(const FuncCtx& fctx) {
+    if (sema_.uses_spawn && !fctx.is_runtime()) {
+        builder_.CreateCall(task_safepoint_);
+    }
+}
+
 llvm::Value* CodegenImpl::emit_gc_alloc_size(FuncCtx& fctx, uint64_t sz, llvm::Constant* desc,
                                              const std::string& name) {
     if (sema_.uses_spawn || sz > 4096) {

@@ -203,7 +203,6 @@ SpanBucket* get_type_bucket(const BafTypeDesc* desc) {
     b->slot_size = static_cast<uint32_t>(1ULL << shift);
     b->slot_shift = shift;
     b->has_ptrs = type_has_ptrs(desc);
-    b->has_finalizer = (desc != nullptr && desc->finalize_fn != nullptr);
     b->is_array_bucket = false;
 
     g_type_table[idx] = TypeBucketEntry{desc, b};
@@ -223,7 +222,6 @@ SpanBucket* get_array_bucket(const BafTypeDesc* elem_desc, uint64_t total_bytes)
                 static_cast<uint32_t>(1ULL << shift),
                 shift,
                 false,
-                false,
                 true,
             };
             g_scan_array_buckets[i] = SpanBucket{
@@ -233,14 +231,13 @@ SpanBucket* get_array_bucket(const BafTypeDesc* elem_desc, uint64_t total_bytes)
                 shift,
                 true,
                 true,
-                true,
             };
         }
         g_array_buckets_init = true;
     }
     const uint64_t need = sizeof(SmallArrHdr) + (total_bytes > 0 ? total_bytes : 1);
     const uint8_t shift = compute_slot_shift(need, 4);
-    const bool noscan = !type_has_ptrs(elem_desc) && (elem_desc == nullptr || elem_desc->finalize_fn == nullptr);
+    const bool noscan = !type_has_ptrs(elem_desc);
     return noscan ? &g_noscan_array_buckets[shift - 3] : &g_scan_array_buckets[shift - 3];
 }
 
@@ -277,7 +274,7 @@ void unlink_partial_span(GcSpan* s) {
 }
 
 GcSpan* create_span_for_bucket(SpanBucket* b) {
-    const bool zero_data = (!b->is_array_bucket || b->has_ptrs || b->has_finalizer);
+    const bool zero_data = !b->is_array_bucket || b->has_ptrs;
     GcSpan* s = acquire_empty_span(zero_data);
     s->bucket = b;
     s->type = b->type;
@@ -288,15 +285,12 @@ GcSpan* create_span_for_bucket(SpanBucket* b) {
     s->capacity = static_cast<uint16_t>((kSpanSize - kSpanDataOffset) >> b->slot_shift);
     s->is_array_span = b->is_array_bucket;
     s->has_ptrs = b->has_ptrs;
-    s->has_finalizer = b->has_finalizer;
     s->sweep_epoch = g_sweep_epoch;
     s->birth_epoch = g_alloc_epoch;
     const BafTypeDesc* desc = b->type;
-    s->has_pointer_pair = !b->is_array_bucket && desc != nullptr && desc->trace_fn == nullptr &&
-                          desc->ptr_count == 2 && desc->ptr_offsets != nullptr &&
+    s->has_pointer_pair = !b->is_array_bucket && desc != nullptr && desc->ptr_count == 2 && desc->ptr_offsets != nullptr &&
                           desc->ptr_offsets[0] == 0 && desc->ptr_offsets[1] == sizeof(void*);
-    s->single_ptr_offset = (!b->is_array_bucket && desc != nullptr && desc->trace_fn == nullptr &&
-                            desc->ptr_count == 1 && desc->ptr_offsets != nullptr &&
+    s->single_ptr_offset = (!b->is_array_bucket && desc != nullptr && desc->ptr_count == 1 && desc->ptr_offsets != nullptr &&
                             desc->ptr_offsets[0] <= 32767)
                                ? static_cast<int16_t>(desc->ptr_offsets[0])
                                : -1;
@@ -324,26 +318,6 @@ void shutdown_spans() {
     GcSpan* span = g_all_spans;
     while (span != nullptr) {
         GcSpan* next = span->all_next;
-        const uint32_t words = (static_cast<uint32_t>(span->free_cursor) + 63U) >> 6;
-        if (span->has_finalizer) {
-            for (uint32_t w = 0; w < words; ++w) {
-                uint64_t live = span->alloc_bits[w];
-                while (live != 0) {
-                    const uint32_t bit = static_cast<uint32_t>(__builtin_ctzll(live));
-                    live &= live - 1;
-                    const uint32_t slot = (w << 6) + bit;
-                    const uintptr_t slot_addr = span->data_base + (static_cast<uintptr_t>(slot) << span->slot_shift);
-                    if (!span->is_array_span) {
-                        span->type->finalize_fn(reinterpret_cast<void*>(slot_addr));
-                    } else {
-                        auto* ah = reinterpret_cast<SmallArrHdr*>(slot_addr);
-                        if (ah->type != nullptr && ah->type->finalize_fn != nullptr) {
-                            ah->type->finalize_fn(reinterpret_cast<void*>(ah + 1));
-                        }
-                    }
-                }
-            }
-        }
         baf_sys_munmap(span, kSpanSize);
         span = next;
     }

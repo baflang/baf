@@ -160,7 +160,7 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         const Type* aty = sema_.expr_types.at(call.args[0].get());
         llvm::Value* v = emit_expr(call.args[0].get(), fctx);
         if (aty->is_map()) {
-            return builder_.CreateCall(map_len_, {v}, "map.len");
+            return emit_map_call(aty, &MapFuncs::len, {v}, "map.len");
         }
         return builder_.CreateExtractValue(v, 1, "len");
     }
@@ -256,9 +256,7 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         const Type* map_ty = sema_.expr_types.at(call.args[0].get());
         llvm::Value* m = argument(0);
         llvm::Value* kv = argument(1);
-        llvm::AllocaInst* k_tmp = create_entry_alloca(fctx, to_llvm_type(map_ty->key), "del.k");
-        builder_.CreateStore(kv, k_tmp);
-        builder_.CreateCall(map_delete_, {m, k_tmp});
+        emit_map_call(map_ty, &MapFuncs::remove, {m, kv});
         return llvm::UndefValue::get(void_ty_);
     }
 
@@ -416,11 +414,13 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         }
         auto* fty = llvm::FunctionType::get(i64_ty_, ptys, false);
         llvm::InlineAsm* ia = llvm::InlineAsm::get(fty, arm64 ? "svc #0" : "syscall", constraints, true);
-        if (sema_.uses_spawn) {
+        // Entering a blocking call lets the collector run, which runtime-mode code must not allow.
+        const bool may_block = sema_.uses_spawn && !fctx.is_runtime();
+        if (may_block) {
             builder_.CreateCall(task_block_begin_);
         }
         llvm::Value* result = builder_.CreateCall(ia, pvals, "syscall.ret");
-        if (sema_.uses_spawn) {
+        if (may_block) {
             builder_.CreateCall(task_block_end_);
         }
         return result;
@@ -455,6 +455,20 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
             builder_.CreateIntrinsic(void_ty_, llvm::Intrinsic::x86_sse2_pause, {});
         }
         return llvm::UndefValue::get(void_ty_);
+    case ResolvedCall::Kind::IntrinsicKeyBits: {
+        llvm::Value* key = argument(0);
+        if (key->getType()->isPointerTy()) return builder_.CreatePtrToInt(key, i64_ty_, "key.bits");
+        if (key->getType()->isFloatingPointTy()) {
+            key = builder_.CreateBitCast(key, builder_.getIntNTy(key->getType()->getScalarSizeInBits()));
+        }
+        return builder_.CreateZExt(key, i64_ty_, "key.bits");
+    }
+    case ResolvedCall::Kind::IntrinsicMulHigh: {
+        llvm::Type* wide = builder_.getInt128Ty();
+        llvm::Value* product = builder_.CreateMul(builder_.CreateZExt(argument(0), wide),
+                                                  builder_.CreateZExt(argument(1), wide), "", true, false);
+        return builder_.CreateTrunc(builder_.CreateLShr(product, 64), i64_ty_, "mul.high");
+    }
     case ResolvedCall::Kind::IntrinsicRefAddr:
         return builder_.CreatePtrToInt(argument(0), i64_ty_, "ref.addr");
     case ResolvedCall::Kind::IntrinsicRawLoad:

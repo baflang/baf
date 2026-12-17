@@ -19,11 +19,9 @@ void CodegenImpl::init_builtin_types() {
     baf_string_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, i64_ty_}, "BafString");
     // { ptr data, i64 len, i64 cap }
     baf_slice_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, i64_ty_, i64_ty_}, "BafSlice");
-    // { ptr map, i64 index }
-    baf_map_iter_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, i64_ty_}, "BafMapIter");
-    // { ptr name, i64 size, i64 ptr_count, ptr offsets, ptr trace_fn, ptr finalize_fn, ptr eq_fn }
+    // { ptr name, i64 size, i64 ptr_count, ptr offsets, ptr eq_fn }
     baf_type_desc_ty_ = llvm::StructType::create(
-        *ctx_, {ptr_ty_, i64_ty_, i64_ty_, ptr_ty_, ptr_ty_, ptr_ty_, ptr_ty_}, "BafTypeDesc");
+        *ctx_, {ptr_ty_, i64_ty_, i64_ty_, ptr_ty_, ptr_ty_}, "BafTypeDesc");
     // { ptr type_info, ptr data }
     baf_iface_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, ptr_ty_}, "BafInterface");
     // { i64 tag, i64 i64_val, double f64_val, ptr str_data }
@@ -97,14 +95,6 @@ void CodegenImpl::declare_runtime_functions() {
         }
     }
 
-    map_make_ = decl_fn("baf_map_make", ptr_ty_, {ptr_ty_, ptr_ty_, bool_ty_, i64_ty_});
-    map_len_ = decl_fn("baf_map_len", i64_ty_, {ptr_ty_});
-    map_get_ = decl_fn("baf_map_get", bool_ty_, {ptr_ty_, ptr_ty_, ptr_ty_, i64_ty_});
-    map_set_ = decl_fn("baf_map_set", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_});
-    map_find_or_insert_ = decl_fn("baf_map_find_or_insert", ptr_ty_, {ptr_ty_, ptr_ty_});
-    map_delete_ = decl_fn("baf_map_delete", void_ty_, {ptr_ty_, ptr_ty_});
-    map_iter_init_into_ = decl_fn("baf_map_iter_init_into", void_ty_, {ptr_ty_, ptr_ty_});
-    map_iter_next_ = decl_fn("baf_map_iter_next", bool_ty_, {ptr_ty_, ptr_ty_, ptr_ty_});
 
     rt_test_begin_ = decl_fn("baf_rt_test_begin", void_ty_, {i64_ty_});
     rt_test_start_ = decl_fn("baf_rt_test_start", void_ty_, {ptr_ty_});
@@ -207,7 +197,7 @@ std::string CodegenImpl::mangle_func_name(size_t pkg_id, const FuncDecl& fn) con
     if (auto mit = sema_.mono_mangled_names.find(&fn); mit != sema_.mono_mangled_names.end()) {
         return mit->second;
     }
-    if (fn.is_extern) {
+    if (fn.is_extern || fn.is_exported) {
         return fn.name;
     }
     if (fn.receiver.has_value()) {
@@ -315,15 +305,29 @@ llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
     llvm::Type* ret_ty = to_llvm_type(sig.return_type);
     auto* fty = llvm::FunctionType::get(ret_ty, param_tys, false);
     std::string name = mangle_func_name(sig.pkg_id, *fn);
-    if (fn->is_extern) {
-        if (auto* existing = mod_->getFunction(name); existing && existing->getFunctionType() == fty) {
-            llvm_funcs_.emplace(fn, existing);
-            return existing;
+    llvm::Function* lfn = nullptr;
+    if (fn->is_extern || fn->is_exported) {
+        lfn = mod_->getFunction(name);
+        if (lfn != nullptr && lfn->getFunctionType() != fty) {
+            if (fn->is_exported) {
+                diag_.report_error(fn->span, std::format("exported function '{}' does not match its other declarations", name));
+            }
+            lfn = nullptr;
+        }
+        if (lfn != nullptr && fn->is_extern) {
+            llvm_funcs_.emplace(fn, lfn);
+            return lfn;
         }
     }
-    auto linkage = fn->is_extern ? llvm::Function::ExternalLinkage
-                                 : llvm::Function::InternalLinkage;
-    auto* lfn = llvm::Function::Create(fty, linkage, name, *mod_);
+    if (lfn == nullptr) {
+        auto linkage = fn->is_extern || fn->is_exported ? llvm::Function::ExternalLinkage
+                                                        : llvm::Function::InternalLinkage;
+        lfn = llvm::Function::Create(fty, linkage, name, *mod_);
+    }
+    if (fn->is_exported) {
+        // Lets the linker drop it from programs that do not need it.
+        lfn->setSection(".text." + name);
+    }
     llvm_funcs_.emplace(fn, lfn);
     if (!fn->is_extern && !fn->is_intrinsic) {
         pending_funcs_.emplace_back(sig.pkg_id, fn);

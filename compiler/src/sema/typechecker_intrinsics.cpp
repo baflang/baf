@@ -150,6 +150,10 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "raw_load_unaligned") return ResolvedCall::Kind::IntrinsicRawLoadUnaligned;
         if (fn.name == "raw_store_unaligned") return ResolvedCall::Kind::IntrinsicRawStoreUnaligned;
     }
+    if (pkg.std_package_path == "runtime") {
+        if (fn.name == "key_bits") return ResolvedCall::Kind::IntrinsicKeyBits;
+        if (fn.name == "mul_high") return ResolvedCall::Kind::IntrinsicMulHigh;
+    }
     if (pkg.std_package_path == "atomic") {
         if (fn.name == "load") return ResolvedCall::Kind::IntrinsicAtomicLoad;
         if (fn.name == "store") return ResolvedCall::Kind::IntrinsicAtomicStore;
@@ -215,6 +219,14 @@ ResolvedCall::Kind direct_call_kind(const PackageSema& pkg, const FuncDecl& fn) 
 void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSema& pkg_sema,
                                       const FuncDecl& fn, FuncSig& sig) {
     sig.is_intrinsic = fn.is_intrinsic;
+    if (fn.is_exported) {
+        // Only this package is compiled into every program without an import.
+        if (pkg_sema.std_package_path != "runtime") {
+            diag.report_error(fn.span, "'extern' functions with a body are reserved for the standard library's 'runtime' package");
+        } else if (!fn.name.starts_with("baf_")) {
+            diag.report_error(fn.span, std::format("exported function '{}' must have a name that starts with 'baf_'", fn.name));
+        }
+    }
     for (size_t i = 0; i < fn.params.size(); ++i) {
         const Param& p = fn.params[i];
         const Type* pty = sig.params[i];
@@ -244,6 +256,15 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
             check_atomic_intrinsic(diag, fn, sig, *kind);
             return;
         }
+        if (*kind == ResolvedCall::Kind::IntrinsicKeyBits) {
+            const Type* key = sig.type_args.size() == 1 ? sig.type_args[0] : nullptr;
+            if (key == nullptr || !key->is_comparable() || key->is_string() || sig.params.size() != 1 ||
+                sig.params[0] != key || sig.return_type == nullptr || sig.return_type->kind != TypeKind::U64) {
+                diag.report_error(fn.span, "intrinsic 'runtime.key_bits' must have signature "
+                                           "'key_bits<K comparable>(key K) u64' and a key that is not a string");
+            }
+            return;
+        }
         if (!fn.type_params.empty()) {
             diag.report_error(fn.span, std::format("intrinsic '{}' cannot be generic", fn.name));
             return;
@@ -271,6 +292,13 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
                       sig.return_type != nullptr && sig.return_type->kind == TypeKind::F64;
             if (!ok) {
                 diag.report_error(fn.span, "intrinsic 'math.sqrt_f64' must have signature '(x f64) f64'");
+            }
+            break;
+        }
+        case ResolvedCall::Kind::IntrinsicMulHigh: {
+            const auto is_u64 = [](const Type* ty) { return ty != nullptr && ty->kind == TypeKind::U64; };
+            if (sig.params.size() != 2 || !is_u64(sig.params[0]) || !is_u64(sig.params[1]) || !is_u64(sig.return_type)) {
+                diag.report_error(fn.span, "intrinsic 'runtime.mul_high' must have signature '(a u64, b u64) u64'");
             }
             break;
         }

@@ -37,7 +37,6 @@ void close_mark_phase();
 // Trace the heap from scratch and panic if anything reachable was not marked.
 void verify_marks();
 #endif
-void release_deferred_frees();
 
 // The calling worker's buffer, or the only one when no task runtime is present.
 ShadeBuffer* current_shade_buffer();
@@ -46,20 +45,3 @@ void wake_background_markers();
 void shutdown_marking();
 
 } // namespace baf_gc_detail
-
-// A map's table can be replaced while it is being traced. The collector reads
-// one consistent view and scans it in ranges.
-struct BafMapTable {
-    const uint8_t* states;
-    const uint8_t* keys;
-    const uint8_t* vals;
-    uint64_t cap;
-    const BafTypeDesc* key_desc;
-    const BafTypeDesc* val_desc;
-};
-
-extern "C" {
-void baf_map_gc_trace(void* obj, BafGcMarkCb mark_cb, void* ctx);
-void baf_map_read_table(const void* map, BafMapTable* out);
-void baf_map_trace_range(const BafMapTable* table, uint64_t begin, uint64_t end, BafGcMarkCb mark_cb, void* ctx);
-}

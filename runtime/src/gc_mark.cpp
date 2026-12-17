@@ -31,14 +31,12 @@ constexpr int64_t kMarkerSliceNs = 1000 * 1000;
 enum class ChunkKind : uint8_t {
     Items,
     Array, // Elements [begin, end) of the object in items[0].
-    Map,   // Slots [begin, end) of `table`.
 };
 
 struct MarkChunk {
     MarkChunk* next;
     uint64_t begin;
     uint64_t end;
-    BafMapTable table;
     uint32_t count;
     ChunkKind kind;
     MarkItem items[kMarkChunkCap];
@@ -47,11 +45,6 @@ struct MarkChunk {
 struct MarkSlab {
     MarkSlab* next;
     uint64_t bytes;
-};
-
-struct DeferredFree {
-    DeferredFree* next;
-    void* ptr;
 };
 
 Mutex queue_mutex;
@@ -63,9 +56,6 @@ uint32_t queue_holders = 0; // Threads tracing work they took from the queue.
 alignas(64) uint64_t units_done = 0;
 alignas(64) int32_t hungry = 0;
 uint32_t participants = 0;
-
-Mutex deferred_mutex;
-DeferredFree* deferred_head = nullptr;
 
 struct Marker {
     baf_thread_detail::WorkerHeader tls; // First: the thread pointer refers to it.
@@ -309,7 +299,6 @@ private:
     // finds the queue empty. Marking is complete once nobody holds any work.
     bool take_chunk() {
         MarkItem owner{};
-        BafMapTable table;
         uint64_t begin = 0;
         uint64_t end = 0;
         ChunkKind kind;
@@ -339,7 +328,6 @@ private:
             } else {
                 // Carve a range off the front and leave the rest for anyone.
                 owner = chunk->items[0];
-                table = chunk->table;
                 begin = chunk->begin;
                 end = chunk->end;
                 if (end - begin > chunk->count) {
@@ -357,23 +345,18 @@ private:
         if (kind == ChunkKind::Array) {
             auto* obj = static_cast<LargeObj*>(owner.owner);
             trace_elements(obj->type, reinterpret_cast<uint8_t*>(obj + 1), begin, end);
-        } else if (kind == ChunkKind::Map) {
-            trace_map(table, begin, end);
         }
         return true;
     }
 
-    void queue_range(ChunkKind kind, MarkItem owner, const BafMapTable* table, uint64_t end, uint64_t step) {
+    void queue_array(MarkItem array, uint64_t count, uint64_t step) {
         {
             Lock lock(queue_mutex);
             MarkChunk* chunk = alloc_chunk_locked();
-            chunk->kind = kind;
-            chunk->items[0] = owner;
-            if (table != nullptr) {
-                chunk->table = *table;
-            }
+            chunk->kind = ChunkKind::Array;
+            chunk->items[0] = array;
             chunk->begin = 0;
-            chunk->end = end;
+            chunk->end = count;
             chunk->count = static_cast<uint32_t>(step);
             push_chunk_locked(chunk);
         }
@@ -386,28 +369,6 @@ private:
 
     static void mark_cb(void* ptr, void* self) {
         static_cast<Tracer*>(self)->mark(ptr);
-    }
-
-    void trace_map(const BafMapTable& table, uint64_t begin, uint64_t end) {
-        units_ += 1 + (end - begin) / 8;
-        baf_map_trace_range(&table, begin, end, mark_cb, this);
-    }
-
-    void trace_object(const BafTypeDesc* desc, uint8_t* payload) {
-        if (desc->trace_fn == baf_map_gc_trace) {
-            BafMapTable table;
-            baf_map_read_table(payload, &table);
-            if (table.states == nullptr) {
-                return;
-            }
-            if (table.cap > kRangeSlots) {
-                queue_range(ChunkKind::Map, MarkItem{}, &table, table.cap, kRangeSlots);
-            } else {
-                trace_map(table, 0, table.cap);
-            }
-            return;
-        }
-        desc->trace_fn(payload, mark_cb, this);
     }
 
     void trace_elements(const BafTypeDesc* desc, uint8_t* payload, uint64_t begin, uint64_t end) {
@@ -426,13 +387,9 @@ private:
             auto* obj = static_cast<LargeObj*>(item.owner);
             auto* payload = reinterpret_cast<uint8_t*>(obj + 1);
             const BafTypeDesc* desc = obj->type;
-            if (desc->trace_fn != nullptr) {
-                trace_object(desc, payload);
-                return;
-            }
             const uint64_t step = desc->ptr_count < kRangeSlots ? kRangeSlots / desc->ptr_count : 1;
             if (obj->elem_count > step) {
-                queue_range(ChunkKind::Array, item, nullptr, obj->elem_count, step);
+                queue_array(item, obj->elem_count, step);
             } else {
                 trace_elements(desc, payload, 0, obj->elem_count);
             }
@@ -455,11 +412,7 @@ private:
                 count = header->elem_count;
                 slot += sizeof(SmallArrHdr);
             }
-            if (desc->trace_fn != nullptr) {
-                trace_object(desc, slot);
-            } else {
-                trace_elements(desc, slot, 0, count);
-            }
+            trace_elements(desc, slot, 0, count);
         }
     }
 
@@ -613,31 +566,6 @@ void close_mark_phase() {
     __atomic_store_n(&baf_gc_marking, 0, __ATOMIC_SEQ_CST);
 }
 
-void defer_free_until_marked(void* ptr) {
-    auto* node = static_cast<DeferredFree*>(baf_os_alloc(sizeof(DeferredFree)));
-    if (node == nullptr) {
-        panic_gc("panic: out of memory deferring a GC release", 0, false);
-    }
-    Lock lock(deferred_mutex);
-    *node = DeferredFree{deferred_head, ptr};
-    deferred_head = node;
-}
-
-void release_deferred_frees() {
-    DeferredFree* node;
-    {
-        Lock lock(deferred_mutex);
-        node = deferred_head;
-        deferred_head = nullptr;
-    }
-    while (node != nullptr) {
-        DeferredFree* next = node->next;
-        baf_os_free(node->ptr);
-        baf_os_free(node);
-        node = next;
-    }
-}
-
 void wake_background_markers() {
     start_markers(marker_limit());
     __atomic_add_fetch(&marker_signal, 1, __ATOMIC_SEQ_CST);
@@ -769,10 +697,6 @@ struct Verifier {
         if (!type_has_ptrs(desc)) {
             return;
         }
-        if (desc->trace_fn != nullptr) {
-            desc->trace_fn(payload, visit, this);
-            return;
-        }
         for (uint64_t e = 0; e < count; ++e) {
             for (uint64_t i = 0; i < desc->ptr_count; ++i) {
                 visit(load_slot(payload + e * desc->size + desc->ptr_offsets[i]), this);
@@ -817,7 +741,6 @@ void shutdown_marking() {
     marker_count = 0;
     __atomic_store_n(&markers_stopping, false, __ATOMIC_RELAXED);
     close_mark_phase();
-    release_deferred_frees();
     queue_head = nullptr;
     queue_holders = 0;
     chunk_free = nullptr;

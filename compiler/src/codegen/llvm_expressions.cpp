@@ -2,14 +2,40 @@
 
 #include <llvm/ADT/APInt.h>
 
+#include <format>
+#include <stdexcept>
+#include <tuple>
 #include <type_traits>
 
 namespace baf_lang::codegen_detail {
 
-llvm::Value* CodegenImpl::emit_map_get(llvm::Value* map, llvm::Value* key, llvm::AllocaInst* value,
-                                       const llvm::Twine& name) {
-    const uint64_t size = mod_->getDataLayout().getTypeAllocSize(value->getAllocatedType());
-    return builder_.CreateCall(map_get_, {map, key, value, llvm::ConstantInt::get(i64_ty_, size)}, name);
+llvm::Value* CodegenImpl::emit_map_call(const Type* map_ty, const FuncDecl* MapFuncs::*func,
+                                        llvm::ArrayRef<llvm::Value*> args, const llvm::Twine& name) {
+    const auto it = sema_.map_funcs.find(map_ty);
+    if (it == sema_.map_funcs.end()) {
+        throw std::logic_error(std::format("no functions for '{}': std/runtime is not loaded", map_ty->name));
+    }
+    llvm::Function* fn = get_llvm_func(it->second.*func);
+    return builder_.CreateCall(fn, args, fn->getReturnType()->isVoidTy() ? llvm::Twine() : name);
+}
+
+std::pair<llvm::Value*, llvm::Value*> CodegenImpl::emit_map_get(FuncCtx& fctx, const Type* map_ty, llvm::Value* map,
+                                                                llvm::Value* key) {
+    llvm::Value* ptr = emit_map_call(map_ty, &MapFuncs::find, {map, key}, "map.find");
+    llvm::Value* found = builder_.CreateIsNotNull(ptr, "map.found");
+    llvm::BasicBlock* missing_bb = builder_.GetInsertBlock();
+    auto* found_bb = llvm::BasicBlock::Create(*ctx_, "map.load", fctx.fn);
+    auto* done_bb = llvm::BasicBlock::Create(*ctx_, "map.done", fctx.fn);
+    builder_.CreateCondBr(found, found_bb, done_bb);
+    builder_.SetInsertPoint(found_bb);
+    llvm::Type* value_ty = to_llvm_type(map_ty->val);
+    llvm::Value* loaded = builder_.CreateLoad(value_ty, ptr);
+    builder_.CreateBr(done_bb);
+    builder_.SetInsertPoint(done_bb);
+    llvm::PHINode* value = builder_.CreatePHI(value_ty, 2, "map.value");
+    value->addIncoming(loaded, found_bb);
+    value->addIncoming(llvm::Constant::getNullValue(value_ty), missing_bb);
+    return {value, found};
 }
 
 llvm::Value* CodegenImpl::to_i64(llvm::Value* v, const Type* ty) {
@@ -459,7 +485,9 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             if (node.op == TokenKind::Star) {
                 llvm::Value* ptr = emit_expr(node.operand.get(), fctx);
                 emit_nil_ptr_check(fctx, ptr);
-                return builder_.CreateLoad(to_llvm_type(ty), ptr);
+                llvm::Value* val = builder_.CreateLoad(to_llvm_type(ty), ptr);
+                record_temp_root(fctx, e, ty, val);
+                return val;
             }
             llvm::Value* v = emit_expr(node.operand.get(), fctx);
             if (node.op == TokenKind::Bang) {
@@ -659,20 +687,13 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             record_temp_root(fctx, e, ty, arg_val);
             return arg_val;
         } else if constexpr (std::is_same_v<T, MapLitExpr>) {
-            llvm::Constant* k_desc = get_or_create_type_desc(ty->key);
-            llvm::Constant* v_desc = get_or_create_type_desc(ty->val);
-            llvm::Value* is_str = llvm::ConstantInt::get(bool_ty_, ty->key->is_string() ? 1 : 0);
-            llvm::Value* cap_hint = llvm::ConstantInt::get(i64_ty_, node.entries.size());
-            llvm::Value* m = builder_.CreateCall(map_make_, {k_desc, v_desc, is_str, cap_hint}, "mlit");
+            llvm::Value* hint = llvm::ConstantInt::get(i64_ty_, node.entries.size());
+            llvm::Value* m = emit_map_call(ty, &MapFuncs::make, {hint}, "mlit");
             record_temp_root(fctx, e, ty, m);
-            llvm::AllocaInst* k_tmp = create_entry_alloca(fctx, to_llvm_type(ty->key), "mlit.k");
-            llvm::AllocaInst* v_tmp = create_entry_alloca(fctx, to_llvm_type(ty->val), "mlit.v");
             for (const auto& entry : node.entries) {
-                llvm::Value* kv = emit_expr(entry.key.get(), fctx);
-                llvm::Value* vv = emit_expr(entry.val.get(), fctx);
-                builder_.CreateStore(kv, k_tmp);
-                builder_.CreateStore(vv, v_tmp);
-                builder_.CreateCall(map_set_, {m, k_tmp, v_tmp});
+                llvm::Value* key = emit_expr(entry.key.get(), fctx);
+                llvm::Value* value = emit_expr(entry.val.get(), fctx);
+                emit_map_call(ty, &MapFuncs::set, {m, key, value});
             }
             return m;
         } else if constexpr (std::is_same_v<T, NewExpr>) {
@@ -694,14 +715,10 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
                 record_temp_root(fctx, e, ty, res);
                 return res;
             } else {
-                llvm::Constant* k_desc = get_or_create_type_desc(ty->key);
-                llvm::Constant* v_desc = get_or_create_type_desc(ty->val);
-                llvm::Value* is_str = llvm::ConstantInt::get(bool_ty_, ty->key->is_string() ? 1 : 0);
-                llvm::Value* cap_hint = node.args.empty()
-                                            ? llvm::ConstantInt::get(i64_ty_, 0)
-                                            : to_i64(emit_expr(node.args[0].get(), fctx),
-                                                     sema_.expr_types.at(node.args[0].get()));
-                llvm::Value* m = builder_.CreateCall(map_make_, {k_desc, v_desc, is_str, cap_hint}, "make.map");
+                llvm::Value* hint = node.args.empty() ? llvm::ConstantInt::get(i64_ty_, 0)
+                                                      : to_i64(emit_expr(node.args[0].get(), fctx),
+                                                               sema_.expr_types.at(node.args[0].get()));
+                llvm::Value* m = emit_map_call(ty, &MapFuncs::make, {hint}, "make.map");
                 record_temp_root(fctx, e, ty, m);
                 return m;
             }
@@ -710,11 +727,7 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             if (base_ty->is_map()) {
                 llvm::Value* m = emit_expr(node.base.get(), fctx);
                 llvm::Value* kv = emit_expr(node.index.get(), fctx);
-                llvm::AllocaInst* k_tmp = create_entry_alloca(fctx, to_llvm_type(base_ty->key), "idx.mk");
-                llvm::AllocaInst* v_tmp = create_entry_alloca(fctx, to_llvm_type(base_ty->val), "idx.mv");
-                builder_.CreateStore(kv, k_tmp);
-                emit_map_get(m, k_tmp, v_tmp);
-                llvm::Value* res = builder_.CreateLoad(to_llvm_type(ty), v_tmp);
+                llvm::Value* res = emit_map_get(fctx, base_ty, m, kv).first;
                 record_temp_root(fctx, e, ty, res);
                 return res;
             }
@@ -906,7 +919,7 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
         } else if constexpr (std::is_same_v<T, OrExpr>) {
             const OrExprInfo& info = sema_.or_exprs.at(e);
             llvm::Value* lhs_val = nullptr;
-            llvm::AllocaInst* map_val_tmp = nullptr;
+            llvm::Value* map_val = nullptr;
             llvm::Value* is_ok = nullptr;
 
             if (info.kind == OrKind::MapLookup) {
@@ -914,10 +927,7 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
                 const Type* base_ty = sema_.expr_types.at(idx.base.get());
                 llvm::Value* m = emit_expr(idx.base.get(), fctx);
                 llvm::Value* kv = emit_expr(idx.index.get(), fctx);
-                llvm::AllocaInst* k_tmp = create_entry_alloca(fctx, to_llvm_type(base_ty->key), "or.mk");
-                map_val_tmp = create_entry_alloca(fctx, to_llvm_type(base_ty->val), "or.mv");
-                builder_.CreateStore(kv, k_tmp);
-                is_ok = emit_map_get(m, k_tmp, map_val_tmp, "or.map_ok");
+                std::tie(map_val, is_ok) = emit_map_get(fctx, base_ty, m, kv);
             } else if (info.kind == OrKind::Ptr) {
                 lhs_val = emit_expr(node.lhs.get(), fctx);
                 is_ok = builder_.CreateICmpNE(
@@ -982,7 +992,7 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             llvm::Value* ok_val = nullptr;
             if (!ty->is_void()) {
                 if (info.kind == OrKind::MapLookup) {
-                    ok_val = builder_.CreateLoad(to_llvm_type(ty), map_val_tmp, "or.map_val");
+                    ok_val = map_val;
                 } else if (info.kind == OrKind::Ptr) {
                     ok_val = lhs_val;
                 } else if (info.lhs_type->is_tuple()) {

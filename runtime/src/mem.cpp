@@ -22,6 +22,8 @@ inline v16u8 load16(const void* p) {
 
 extern "C" {
 
+// memmove also uses this for overlapping moves to a lower address, so every size
+// class reads the end of the source before writing over it.
 void* baf_rt_memcpy(void* dst, const void* src, uint64_t n) {
     auto* d = static_cast<uint8_t*>(dst);
     const auto* s = static_cast<const uint8_t*>(src);
@@ -38,13 +40,17 @@ void* baf_rt_memcpy(void* dst, const void* src, uint64_t n) {
         return dst;
     }
     if (n <= 7) {
-        *reinterpret_cast<u32_unaligned*>(d) = *reinterpret_cast<const u32_unaligned*>(s);
-        *reinterpret_cast<u32_unaligned*>(d + n - 4) = *reinterpret_cast<const u32_unaligned*>(s + n - 4);
+        const uint32_t lo = *reinterpret_cast<const u32_unaligned*>(s);
+        const uint32_t hi = *reinterpret_cast<const u32_unaligned*>(s + n - 4);
+        *reinterpret_cast<u32_unaligned*>(d) = lo;
+        *reinterpret_cast<u32_unaligned*>(d + n - 4) = hi;
         return dst;
     }
     if (n <= 15) {
-        *reinterpret_cast<u64_unaligned*>(d) = *reinterpret_cast<const u64_unaligned*>(s);
-        *reinterpret_cast<u64_unaligned*>(d + n - 8) = *reinterpret_cast<const u64_unaligned*>(s + n - 8);
+        const uint64_t lo = *reinterpret_cast<const u64_unaligned*>(s);
+        const uint64_t hi = *reinterpret_cast<const u64_unaligned*>(s + n - 8);
+        *reinterpret_cast<u64_unaligned*>(d) = lo;
+        *reinterpret_cast<u64_unaligned*>(d + n - 8) = hi;
         return dst;
     }
     if (n <= 32) {
@@ -54,14 +60,15 @@ void* baf_rt_memcpy(void* dst, const void* src, uint64_t n) {
         store16(d + n - 16, hi);
         return dst;
     }
+    // The loop can overwrite the end of an overlapping source.
+    const v16u8 tail0 = load16(s + n - 32);
+    const v16u8 tail1 = load16(s + n - 16);
     uint64_t i = 0;
     while (i + 32 <= n) {
         store16(d + i, load16(s + i));
         store16(d + i + 16, load16(s + i + 16));
         i += 32;
     }
-    v16u8 tail0 = load16(s + n - 32);
-    v16u8 tail1 = load16(s + n - 16);
     store16(d + n - 32, tail0);
     store16(d + n - 16, tail1);
     return dst;
@@ -137,36 +144,6 @@ void* baf_rt_memset(void* dst, int32_t c, uint64_t n) {
     store16(d + n - 32, vec);
     store16(d + n - 16, vec);
     return dst;
-}
-
-int32_t baf_rt_memcmp(const void* a, const void* b, uint64_t n) {
-    const auto* pa = static_cast<const uint8_t*>(a);
-    const auto* pb = static_cast<const uint8_t*>(b);
-    uint64_t i = 0;
-    while (i + 8 <= n) {
-        if (*reinterpret_cast<const u64_unaligned*>(pa + i) != *reinterpret_cast<const u64_unaligned*>(pb + i)) {
-            break;
-        }
-        i += 8;
-    }
-    while (i < n) {
-        if (pa[i] != pb[i]) {
-            return (pa[i] < pb[i]) ? -1 : 1;
-        }
-        ++i;
-    }
-    return 0;
-}
-
-int64_t baf_rt_compare_strings(BafString a, BafString b) {
-    const int64_t shared_len = a.len < b.len ? a.len : b.len;
-    if (a.data != b.data) {
-        const int32_t order = baf_rt_memcmp(a.data, b.data, shared_len);
-        if (order != 0) {
-            return order;
-        }
-    }
-    return (a.len > b.len) - (a.len < b.len);
 }
 
 int64_t baf_rt_count_trailing_zeros(uint64_t bits) {

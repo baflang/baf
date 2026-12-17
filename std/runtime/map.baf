@@ -1,0 +1,357 @@
+// The map type behind `map[K]V`. The compiler represents a map as a `*Map<K, V>`
+// and calls the `map_*` functions below, which it instantiates for each map type.
+//
+// The table uses linear probing with one state byte per slot and keeps at most
+// 70% of the slots in use. The state's high bit records occupancy. The low bits
+// count live entries whose probes pass through the slot. A vacant slot with a
+// count is a tombstone, so a deletion can turn slots that no probe needs back
+// into empty ones.
+
+import (
+    "atomic"
+    "sys"
+    "unsafe"
+)
+
+const slot_empty u8 = 0
+const occupied_bit u8 = 128
+const max_crossings u8 = 127
+const initial_capacity i64 = 8
+
+type Entry<K, V> struct {
+    key   K
+    value V
+}
+
+type Map<K comparable, V> struct {
+    states     []u8
+    entries    []Entry<K, V>
+    count      i64
+    tombstones i64
+    seed       u64
+}
+
+// Returns the bits of a key that is not a string, or the address of a pointer. Equal
+// bits mean equal keys.
+intrinsic fn key_bits<K comparable>(key K) u64
+// Returns the high 64 bits of the 128-bit product of a and b.
+intrinsic fn mul_high(a u64, b u64) u64
+
+// Random values that make hashes differ between runs of a program.
+type HashSecret struct {
+    a u64
+    b u64
+    c u64
+    d u64
+}
+
+const secret_missing u32 = 0
+const secret_writing u32 = 1
+const secret_ready u32 = 2
+
+var hash_secret HashSecret
+var hash_secret_state u32 = secret_missing
+
+fn init_hash_secret() void {
+    random := make([]u64, 4)
+    n := sys.syscall3(sys.sys_getrandom, unsafe.slice_ptr(random).addr(), 32, 0)
+    if n != 32 {
+        // Without a random source, addresses still vary between runs.
+        for i := 0; i < len(random); i++ {
+            random[i] = fold(unsafe.slice_ptr(random).addr() + u64(i), 0xbf58476d1ce4e5b9)
+        }
+    }
+    store_hash_secret(random)
+}
+
+// Keeps the secret of the first task that gets here. This is a runtime-mode
+// function so that no task can pause while others wait for it.
+runtime fn store_hash_secret(random []u64) void {
+    if atomic.compare_and_swap(&hash_secret_state, secret_missing, secret_writing, atomic.relaxed, atomic.relaxed) {
+        // Odd values keep the multiplications from losing bits.
+        hash_secret.a = random[0] | 1
+        hash_secret.b = random[1] | 1
+        hash_secret.c = random[2] | 1
+        hash_secret.d = random[3] | 1
+        atomic.store(&hash_secret_state, secret_ready, atomic.release)
+        return
+    }
+    for atomic.load(&hash_secret_state, atomic.acquire) != secret_ready {
+        atomic.spin_hint()
+    }
+}
+
+// Mixes a and b into all bits of the result.
+runtime fn fold(a u64, b u64) u64 {
+    return (a * b) ^ mul_high(a, b)
+}
+
+runtime fn finish_hash(a u64, b u64, n u64) u64 {
+    low := a * b
+    high := mul_high(a, b)
+    return fold(low ^ hash_secret.a ^ n, high ^ hash_secret.b)
+}
+
+// Hashes the bytes of s with wyhash.
+runtime fn hash_str(s str, seed u64) u64 {
+    p := unsafe.str_ptr(s)
+    n := len(s)
+    seed = seed ^ fold(seed ^ hash_secret.a, hash_secret.b)
+    a := u64(0)
+    b := u64(0)
+    if n <= 16 {
+        if n >= 4 {
+            middle := (n >> 3) << 2
+            a = (load_u32(p, 0) << 32) | load_u32(p, middle)
+            b = (load_u32(p, n - 4) << 32) | load_u32(p, n - 4 - middle)
+        } else if n > 0 {
+            a = (u64(p.load()) << 16) | (u64(p.add(n >> 1).load()) << 8) | u64(p.add(n - 1).load())
+        }
+    } else {
+        left := n
+        if left > 48 {
+            seed1 := seed
+            seed2 := seed
+            for left > 48 {
+                seed = fold(load_u64(p, 0) ^ hash_secret.b, load_u64(p, 8) ^ seed)
+                seed1 = fold(load_u64(p, 16) ^ hash_secret.c, load_u64(p, 24) ^ seed1)
+                seed2 = fold(load_u64(p, 32) ^ hash_secret.d, load_u64(p, 40) ^ seed2)
+                p = p.add(48)
+                left -= 48
+            }
+            seed = seed ^ seed1 ^ seed2
+        }
+        for left > 16 {
+            seed = fold(load_u64(p, 0) ^ hash_secret.b, load_u64(p, 8) ^ seed)
+            p = p.add(16)
+            left -= 16
+        }
+        a = load_u64(p, left - 16)
+        b = load_u64(p, left - 8)
+    }
+    return finish_hash(a ^ hash_secret.b, b ^ seed, u64(n))
+}
+
+runtime fn hash_key<K comparable>(key K, seed u64) i64 {
+    comptime if is_string<K>() {
+        return i64(hash_str(key, seed))
+    } else {
+        return i64(finish_hash(key_bits(key) ^ hash_secret.b, seed ^ hash_secret.c, 0))
+    }
+}
+
+runtime fn keys_equal<K comparable>(a K, b K) bool {
+    comptime if is_string<K>() {
+        return a == b
+    } else {
+        // Floats also compare by their bits, so that a map can find a NaN key.
+        return key_bits(a) == key_bits(b)
+    }
+}
+
+// Returns an empty map with room for hint entries.
+fn map_make<K comparable, V>(hint i64) *Map<K, V> {
+    if atomic.load(&hash_secret_state, atomic.acquire) != secret_ready {
+        init_hash_secret()
+    }
+    capacity := initial_capacity
+    if hint > initial_capacity {
+        for capacity < hint * 2 {
+            capacity *= 2
+        }
+    }
+    m := new(Map<K, V>)
+    m.states = make([]u8, capacity)
+    m.entries = make([]Entry<K, V>, capacity)
+    // Maps with the same keys iterate in different orders.
+    m.seed = fold(hash_secret.a ^ key_bits(m), hash_secret.b)
+    return m
+}
+
+runtime fn map_len<K comparable, V>(m *Map<K, V>) i64 {
+    if m == nil {
+        return 0
+    }
+    return m.count
+}
+
+// Returns the value for key, or nil if the map does not contain it. The next
+// insertion invalidates the pointer.
+runtime fn map_find<K comparable, V>(m *Map<K, V>, key K) *V {
+    if m == nil || m.count == 0 {
+        return nil
+    }
+    i := find_slot(m, key, hash_key(key, m.seed))
+    if i < 0 {
+        return nil
+    }
+    return &m.entries[i].value
+}
+
+// Returns the slot that holds key, or -1.
+runtime fn find_slot<K comparable, V>(m *Map<K, V>, key K, hash i64) i64 {
+    states := m.states
+    entries := m.entries
+    mask := len(states) - 1
+    i := hash & mask
+    for states[i] != slot_empty {
+        if states[i] >= occupied_bit && keys_equal(entries[i].key, key) {
+            return i
+        }
+        i = (i + 1) & mask
+    }
+    return -1
+}
+
+// Returns the slot that holds key and true, or the slot to insert it into and false.
+runtime fn probe<K comparable, V>(m *Map<K, V>, key K, hash i64) (i64, bool) {
+    states := m.states
+    entries := m.entries
+    mask := len(states) - 1
+    i := hash & mask
+    vacant := -1
+    for states[i] != slot_empty {
+        if states[i] >= occupied_bit {
+            if keys_equal(entries[i].key, key) {
+                return i, true
+            }
+        } else if vacant < 0 {
+            vacant = i
+        }
+        i = (i + 1) & mask
+    }
+    if vacant >= 0 {
+        return vacant, false
+    }
+    return i, false
+}
+
+// Records in each slot between hash and i that an entry's probe passes through it.
+runtime fn add_crossings(states []u8, hash i64, i i64) void {
+    mask := len(states) - 1
+    for crossed := hash & mask; crossed != i; crossed = (crossed + 1) & mask {
+        if states[crossed] & max_crossings != max_crossings {
+            states[crossed]++
+        }
+    }
+}
+
+// Claims the first free slot for hash in a table without tombstones.
+runtime fn place(states []u8, hash i64) i64 {
+    mask := len(states) - 1
+    i := hash & mask
+    for states[i] >= occupied_bit {
+        if states[i] & max_crossings != max_crossings {
+            states[i]++
+        }
+        i = (i + 1) & mask
+    }
+    states[i] = occupied_bit
+    return i
+}
+
+// Returns the value for key, inserting a zero value if the map does not contain
+// it. The next insertion invalidates the pointer.
+fn map_slot<K comparable, V>(m *Map<K, V>, key K) *V {
+    if m == nil {
+        panic("assignment to entry in nil map")
+    }
+    hash := hash_key(key, m.seed)
+    i, found := probe(m, key, hash)
+    if found {
+        return &m.entries[i].value
+    }
+    if m.states[i] != slot_empty {
+        m.tombstones--
+    } else if (m.count + m.tombstones + 1) * 10 >= len(m.states) * 7 {
+        // Only an insertion into an empty slot uses up more of the table.
+        rehash(m)
+        i = place(m.states, hash)
+        m.entries[i].key = key
+        m.count++
+        return &m.entries[i].value
+    }
+    add_crossings(m.states, hash, i)
+    m.states[i] = m.states[i] | occupied_bit
+    m.entries[i].key = key
+    m.count++
+    return &m.entries[i].value
+}
+
+fn map_set<K comparable, V>(m *Map<K, V>, key K, value V) void {
+    *map_slot(m, key) = value
+}
+
+fn rehash<K comparable, V>(m *Map<K, V>) void {
+    old_states := m.states
+    old_entries := m.entries
+    capacity := len(old_states)
+    if m.count * 2 >= capacity {
+        capacity *= 2
+    }
+    states := make([]u8, capacity)
+    entries := make([]Entry<K, V>, capacity)
+    for i := 0; i < len(old_states); i++ {
+        if old_states[i] >= occupied_bit {
+            to := place(states, hash_key(old_entries[i].key, m.seed))
+            entries[to] = old_entries[i]
+        }
+    }
+    m.states = states
+    m.entries = entries
+    m.tombstones = 0
+}
+
+fn map_remove<K comparable, V>(m *Map<K, V>, key K) void {
+    if m == nil || m.count == 0 {
+        return
+    }
+    hash := hash_key(key, m.seed)
+    i := find_slot(m, key, hash)
+    if i < 0 {
+        return
+    }
+    m.tombstones += vacate(m.states, hash, i)
+    m.count--
+    // An insertion relies on vacant values being zero, and the collector traces vacant slots.
+    var vacant Entry<K, V>
+    m.entries[i] = vacant
+}
+
+// Marks slot i vacant and returns how many tombstones that adds.
+runtime fn vacate(states []u8, hash i64, i i64) i64 {
+    added := 0
+    mask := len(states) - 1
+    for crossed := hash & mask; crossed != i; crossed = (crossed + 1) & mask {
+        // A saturated count stays until a rehash rebuilds it.
+        if states[crossed] & max_crossings != max_crossings {
+            states[crossed]--
+            if states[crossed] == slot_empty {
+                added--
+            }
+        }
+    }
+    states[i] = states[i] & max_crossings
+    if states[i] != slot_empty {
+        added++
+    }
+    return added
+}
+
+// Returns the first occupied slot at or after index, or -1.
+runtime fn map_next<K comparable, V>(m *Map<K, V>, index i64) i64 {
+    if m == nil {
+        return -1
+    }
+    states := m.states
+    for i := index; i < len(states); i++ {
+        if states[i] >= occupied_bit {
+            return i
+        }
+    }
+    return -1
+}
+
+runtime fn map_entry<K comparable, V>(m *Map<K, V>, index i64) *Entry<K, V> {
+    return &m.entries[index]
+}

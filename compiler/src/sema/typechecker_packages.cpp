@@ -481,6 +481,7 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
                 if (!fn->is_extern && !fn->is_intrinsic && res.func_sigs.contains(fn)) {
                     check_function(*fn, res);
                 }
+                check_runtime_mode(*fn, res);
                 if (!is_root_pkg || !lf.is_test_file || fn->receiver || fn->is_extern || fn->is_intrinsic) {
                     continue;
                 }

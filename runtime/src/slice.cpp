@@ -6,7 +6,7 @@ extern "C" uint8_t baf_empty_slice_sentinel;
 
 namespace {
 
-constexpr BafTypeDesc kByteDesc{"u8", 1, 0, nullptr, nullptr, nullptr, nullptr};
+constexpr BafTypeDesc kByteDesc{"u8", 1, 0, nullptr, nullptr};
 
 struct LocalFrame1 {
     BafGcFrame* prev;

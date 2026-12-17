@@ -78,7 +78,6 @@ llvm::Constant* CodegenImpl::create_type_desc_from_offsets(std::string_view labe
         offsets_gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
         offsets_ptr = offsets_gv;
     }
-    llvm::Constant* null_fn = llvm::ConstantPointerNull::get(ptr_ty_);
     auto* desc_init = llvm::ConstantStruct::get(
         baf_type_desc_ty_,
         {
@@ -86,9 +85,7 @@ llvm::Constant* CodegenImpl::create_type_desc_from_offsets(std::string_view labe
             llvm::ConstantInt::get(i64_ty_, size),
             llvm::ConstantInt::get(i64_ty_, offsets.size()),
             offsets_ptr,
-            null_fn,
-            null_fn,
-            null_fn,
+            llvm::ConstantPointerNull::get(ptr_ty_),
         });
     auto* desc_gv = new llvm::GlobalVariable(
         *mod_, baf_type_desc_ty_, true, llvm::GlobalValue::PrivateLinkage,
@@ -221,7 +218,6 @@ llvm::Constant* CodegenImpl::get_or_create_type_desc(const Type* ty) {
     }
 
     llvm::Constant* eq_fn = get_or_create_eq_fn(ty);
-    llvm::Constant* null_fn = llvm::ConstantPointerNull::get(ptr_ty_);
     auto* desc_init = llvm::ConstantStruct::get(
         baf_type_desc_ty_,
         {
@@ -229,8 +225,6 @@ llvm::Constant* CodegenImpl::get_or_create_type_desc(const Type* ty) {
             llvm::ConstantInt::get(i64_ty_, size),
             llvm::ConstantInt::get(i64_ty_, offsets.size()),
             offsets_ptr,
-            null_fn,
-            null_fn,
             eq_fn,
         });
     auto* desc_gv = new llvm::GlobalVariable(

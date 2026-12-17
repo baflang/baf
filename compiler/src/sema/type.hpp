@@ -254,6 +254,9 @@ public:
         return raw;
     }
 
+    // In the order in which the program mentions them.
+    [[nodiscard]] const std::vector<const Type*>& map_types() const noexcept { return map_types_; }
+
     [[nodiscard]] const Type* map_of(const Type* key, const Type* val) {
         auto& inner = map_cache_[key];
         if (auto it = inner.find(val); it != inner.end()) {
@@ -267,6 +270,7 @@ public:
         const Type* raw = ty.get();
         owned_types_.push_back(std::move(ty));
         inner.emplace(val, raw);
+        map_types_.push_back(raw);
         return raw;
     }
 
@@ -370,6 +374,7 @@ private:
     std::unordered_map<const Type*, const Type*> ptr_cache_;
     std::unordered_map<const Type*, const Type*> slice_cache_;
     std::unordered_map<const Type*, std::unordered_map<const Type*, const Type*>> map_cache_;
+    std::vector<const Type*> map_types_;
     std::map<std::vector<const Type*>, const Type*> tuple_cache_;
     std::map<std::pair<std::vector<const Type*>, const Type*>, const Type*> func_cache_;
 

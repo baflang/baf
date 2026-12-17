@@ -414,6 +414,8 @@ struct FuncDecl {
     bool is_public = false;
     bool is_extern = false;
     bool is_intrinsic = false;
+    bool is_exported = false; // an extern function with a body, which defines the symbol
+    bool is_runtime = false; // never allocates or pauses for the collector
     std::optional<Receiver> receiver;
     std::string name;
     std::vector<TypeParam> type_params;

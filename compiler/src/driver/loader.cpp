@@ -336,6 +336,17 @@ std::expected<Program, std::string> ProgramLoader::load_entry(
         return std::unexpected(root_id.error());
     }
 
+    // Compiler-generated code and the C++ runtime call functions defined in this
+    // package. The editor only needs the packages that the program imports.
+    if (!overlays) {
+        auto runtime = project->resolve_import("runtime", nullptr);
+        if (!runtime) return std::unexpected(std::format("standard library: {}", runtime.error()));
+        if (fs::path(state.packages[*root_id].dir) != fs::weakly_canonical(runtime->dir)) {
+            auto id = state.load_package_dir(runtime->dir.string(), "runtime", false, nullptr);
+            if (!id) return std::unexpected(id.error());
+        }
+    }
+
     Program prog;
     prog.packages = std::move(state.packages);
     prog.root_pkg_id = *root_id;

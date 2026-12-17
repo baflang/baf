@@ -8,8 +8,6 @@ extern "C" {
 #endif
 
 typedef void (*BafGcMarkCb)(void* ptr, void* ctx);
-typedef void (*BafGcTraceFn)(void* obj, BafGcMarkCb mark_cb, void* ctx);
-typedef void (*BafGcFinalizeFn)(void* obj);
 typedef bool (*BafEqFn)(const void* a, const void* b);
 
 typedef struct BafTypeDesc {
@@ -17,8 +15,6 @@ typedef struct BafTypeDesc {
     uint64_t size;
     uint64_t ptr_count;
     const uint64_t* ptr_offsets;
-    BafGcTraceFn trace_fn;
-    BafGcFinalizeFn finalize_fn;
     BafEqFn eq_fn;
 } BafTypeDesc;
 
@@ -38,13 +34,6 @@ typedef struct BafSlice {
     int64_t len;
     int64_t cap;
 } BafSlice;
-
-typedef struct BafMap BafMap;
-
-typedef struct BafMapIter {
-    BafMap* map;
-    int64_t index;
-} BafMapIter;
 
 /* Runtime lifecycle */
 void baf_rt_init(void);
@@ -101,7 +90,6 @@ void* baf_rt_memcpy(void* dst, const void* src, uint64_t n);
 void* baf_rt_memmove(void* dst, const void* src, uint64_t n);
 void* baf_rt_memset(void* dst, int32_t c, uint64_t n);
 int32_t baf_rt_memcmp(const void* a, const void* b, uint64_t n);
-int64_t baf_rt_compare_strings(BafString a, BafString b);
 int64_t baf_rt_count_trailing_zeros(uint64_t bits);
 int64_t baf_rt_index_byte(uint64_t addr, int64_t len, uint8_t needle);
 
@@ -201,21 +189,6 @@ bool baf_rt_iface_eq(const void* lhs_itab, const void* lhs_data,
                      const void* rhs_itab, const void* rhs_data,
                      bool is_any);
 void baf_rt_uncomparable_panic(const char* type_name);
-
-/* Maps */
-BafMap* baf_map_make(const BafTypeDesc* key_desc, const BafTypeDesc* val_desc,
-                   bool key_is_string, int64_t cap_hint);
-int64_t baf_map_len(const BafMap* m);
-/* If val_out is non-null, write the value or its zero value on a miss. */
-bool baf_map_get(const BafMap* m, const void* key_ptr, void* val_out, uint64_t nil_val_size);
-void baf_map_set(BafMap* m, const void* key_ptr, const void* val_ptr);
-/* Returns a slot for immediate use, inserting a zero value when the key is absent.
- * The compiler must finish the update before any call or safepoint. */
-void* baf_map_find_or_insert(BafMap* m, const void* key_ptr);
-void baf_map_delete(BafMap* m, const void* key_ptr);
-BafMapIter baf_map_iter_init(BafMap* m);
-void baf_map_iter_init_into(BafMap* m, BafMapIter* out);
-bool baf_map_iter_next(BafMapIter* it, void* key_out, void* val_out);
 
 /* Testing runner hooks */
 void baf_rt_test_begin(int64_t results_fd);
