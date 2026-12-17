@@ -14,6 +14,7 @@
 - [ ] `log` — Structured logging with levels, fields, and text and JSON output.
 - [ ] `maps` — Generic helpers for cloning and merging maps and collecting keys and values.
 - [ ] `math/rand` — Seedable pseudorandom generators and shuffling for tests and simulations.
+- [x] `net/url` — URL parsing, percent escaping for path segments and query parameters, and repeated query values.
 - [ ] `os/signal` — Handle process signals such as `SIGINT` and `SIGTERM` for graceful shutdown.
 - [ ] `path/filepath` — OS-aware path joining, cleaning, relative paths, and globbing.
 - [ ] `regexp` — Regular expression matching, capture groups, splitting, and replacement.
