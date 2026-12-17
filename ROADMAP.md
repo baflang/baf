@@ -5,7 +5,6 @@
 ### P1 — Everyday programs
 
 - [ ] `encoding/base64` — Standard and URL-safe Base64 for binary data in text.
-- [x] `encoding/binary` — Byte-order conversions and variable-length integers for files and protocols.
 - [ ] `encoding/csv` — Streaming CSV readers and writers.
 - [ ] `encoding/hex` — Hexadecimal encoding and decoding of bytes.
 - [ ] `encoding/toml` — Read and write TOML configuration files.
@@ -56,24 +55,51 @@
 
 ## Low-level foundations
 
-These language features let Baf express the code that lives in `runtime/` today. Each one is gated to `unsafe` code or runtime-only packages so ordinary programs keep their safety guarantees. Land them in this order, since each step depends on the ones before it.
+`runtime/` will be replaced with Baf. The `unsafe`, `atomic`, and `sys` packages already cover raw memory, atomic operations, and system calls. The two steps below cover the rest, in this order.
 
-- [x] **Raw memory access.** `unsafe` provides an untraced pointer type with typed loads and stores, pointer arithmetic, conversion to and from `u64`, `size_of` and `align_of`, and a packed struct attribute. Other structs have a guaranteed C-compatible layout. [Package](std/unsafe/unsafe.baf)
-- [x] **Atomic intrinsics.** `atomic` provides load, store, swap, compare-and-swap, add, and fence with explicit memory orderings, lowered directly to LLVM atomics in every build profile. [Package](std/atomic/atomic.baf)
-- [ ] **Runtime-mode functions.** Add an annotation for functions that must not allocate, push a GC frame, poll a safepoint, emit write barriers, or raise allocating panics, and have the compiler reject code that does. Add untraced static globals. A collector, allocator, or scheduler written in Baf needs this so it cannot re-enter itself.
-- [ ] **Machine-level escape hatches.** Provide intrinsics to read and set the thread pointer, switch task contexts, and create threads. Add naked functions or module-level assembly, calling-convention attributes such as `preserve_most` for the write barrier, branch-likelihood and cold hints, and SIMD vector types. [Current assembly](runtime/src/sys.cpp)
+### Next: runtime-mode functions
+
+Code inside the allocator, collector, or scheduler cannot use the services it implements. If the allocator allocated, or the scheduler reached a point where its own task could be paused, it would re-enter itself while its state is inconsistent. The compiler currently adds such operations to ordinary Baf code without any sign in the source: an escaping variable allocates, and a `for` loop polls for a pause in programs that use tasks. Runtime-mode functions make the compiler guarantee that none of this happens.
+
+- [ ] **Annotation.** Mark a function as runtime-mode. The exact syntax is undecided. Only the standard library may use it.
+- [ ] **Checks.** Reject a runtime-mode function that allocates, stores a traced reference in the heap (which needs a write barrier), or calls a function that is not runtime-mode. The error names the operation, and the call that leads to it. Cover implicit allocations: escaping variables, closures, interface conversions, string concatenation, `append`, and maps. Panics stay allowed, because they print a message and exit without allocating.
+- [ ] **Code generation.** Emit no GC frame and no safepoint poll in these functions, including in their loops. Keep this true when they are inlined into ordinary functions.
+- [ ] **External functions.** Allow the annotation on `extern fn`, as a promise that the C++ implementation follows the same rules. This replaces the list of function names in the compiler. [Current list](compiler/src/codegen/llvm_gc_analysis.cpp)
+- [ ] **Exported symbols.** Let a standard library function define a `baf_*` symbol that compiler-generated code and the remaining C++ can call. This includes ordinary functions, since helpers such as string concatenation need to allocate. Today a Baf function can call such symbols but cannot define one. Compile the packages that define them into every program that needs them, without an `import`.
+- [ ] **Static globals.** Guarantee that globals used by runtime-mode functions have constant initial values and hold no traced references, so they are valid before package initializers run.
+
+This step is finished when:
+
+- Compiler tests cover every rejected operation, and inspect the generated code for frames, polls, and barriers in debug and optimized builds.
+- `baf_rt_memcmp`, which both compiler-generated code and the remaining C++ call, is written in Baf, and its C++ version is deleted without a slowdown.
+- The end-to-end tests pass, including with `BAF_GC_VERIFY`.
+
+### Then: machine-level operations
+
+- [ ] **Threads and contexts.** Add intrinsics to read and set the thread pointer, switch task contexts, and create threads. Add naked functions or module-level assembly. [Current assembly](runtime/src/sys.cpp)
+- [ ] **Code generation hints.** Let Baf code mark a function as cold or never inlined, mark a branch as unlikely, and select the `preserve_most` calling convention that write barriers use. These replace the rule that never inlines `sync` functions whose names end in `_slow`. [Current rule](compiler/src/codegen/llvm_declarations.cpp)
+- [ ] **SIMD vector types.** Needed by the byte search and other vectorized helpers.
 
 ## Runtime in Baf
 
-Replace `runtime/` with Baf one `baf_*` symbol at a time. Each port keeps the symbol's contract, deletes the C++ implementation, and passes the end-to-end tests and the relevant benchmarks before and after. Runtime code compiled as Baf shares the program's LLVM module, so it is inlined across the boundary in every build profile. That replaces the hand-picked inline list and the struct-argument ABI adapter in codegen. [Runtime link step](compiler/src/codegen/llvm_codegen.cpp) · [Runtime C API](runtime/include/baf_runtime.h)
+Port one group of `baf_*` functions at a time. Each port deletes the C++ implementation, and passes the end-to-end tests and the relevant benchmarks before and after. Once the last port lands, remove the list of runtime functions to inline and the adapter for C++ struct arguments. [Runtime link step](compiler/src/codegen/llvm_codegen.cpp) · [Runtime C API](runtime/include/baf_runtime.h)
 
-- [ ] **System call wrappers.** The file, directory, pipe, and process control wrappers in `os.cpp` now live in [`std/os`](std/os/syscalls.linux.baf). Port the remaining time and socket wrappers in `io.cpp`, `time.cpp`, and `net.cpp` to `std/sys` syscalls. Process spawning stays in C++ until runtime-mode functions land, because the child runs between `clone` and `execve`.
-- [ ] **Formatting and test hooks.** Port `printf`, `sprintf`, float formatting, and `testing.cpp`.
-- [ ] **String and slice helpers.** Port `ascii_lower`, string comparison, byte search, concatenation, conversion between strings and bytes, and slice growth from `slice.cpp` and `mem.cpp`. Keep SIMD paths in C++ until vector types land.
-- [ ] **Maps.** Replace the type-erased table in `map.cpp` with a generic Baf implementation specialized per key and value type, so hashing and equality are no longer byte-wise calls through the runtime. Compare `hashmap` and `hashmap_churn` before and after. Requires runtime-mode functions for barrier-aware stores. [Current maps](runtime/src/map.cpp)
-- [x] **Synchronization.** `sync` implements the mutex, read-write mutex, and wait group in Baf on top of `atomic`. The scheduler still parks and wakes tasks. [Package](std/sync/sync.baf)
-- [ ] **Scheduler and netpoller.** Port task creation, parking, cancellation, and the netpoller in `tasks.cpp`. Requires runtime-mode functions and machine-level escape hatches. [Current scheduler](runtime/src/tasks.cpp)
-- [ ] **Garbage collector.** Port allocation, spans, marking, and sweeping last, keeping `BAF_GC_VERIFY` coverage throughout. The marker core can stay in C++ until the scheduler port has proven runtime-mode code. [GC design](design/gc.md)
+Possible now:
+
+- [ ] **Maps.** Replace the type-erased table with a generic Baf implementation specialized per key and value type, and have the compiler lower map syntax to it. Built on ordinary slices, it gets tracing and write barriers from the compiler. Compare the `hashmap` and `hashmap_churn` benchmarks, since bounds checks may cost more than the specialization saves. [Current maps](runtime/src/map.cpp)
+- [ ] **Sockets.** Move the socket calls in `net.cpp` to `std/net` on top of `sys`. The netpoller stays in C++ and is called through a few `extern` functions, as `sync` does for parking. [Current sockets](runtime/src/net.cpp)
+
+After runtime-mode functions:
+
+- [ ] **String and slice helpers.** Port memory copying and comparison, string concatenation, conversion between strings and bytes, slice growth, and interface equality from `slice.cpp` and `mem.cpp`. Keep the SIMD paths in C++ until vector types land.
+- [ ] **Formatting and test hooks.** Port `printf`, `sprintf`, float formatting, panic messages, and the functions behind `baf test`. [Current formatting](runtime/src/io.cpp)
+- [ ] **Process startup and spawning.** Port argument and environment access, the vDSO clock lookup, and `baf_os_spawn`. The child of a spawn runs between `clone` and `execve`, where it must not allocate or pause. [Current code](runtime/src/os.cpp)
+
+After machine-level operations:
+
+- [ ] **JSON scanning.** Port the string scanner, which needs SIMD vectors to keep its speed, and the key comparison. [Current scanner](runtime/src/json.cpp)
+- [ ] **Scheduler and netpoller.** Port task creation, parking, timers, cancellation, and the netpoller. [Current scheduler](runtime/src/tasks.cpp)
+- [ ] **Garbage collector.** Port allocation, spans, marking, and sweeping last, with `BAF_GC_VERIFY` coverage throughout. [GC design](design/gc.md)
 
 ## Language features
 
