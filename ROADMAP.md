@@ -84,12 +84,12 @@ Done:
 
 - [x] **Comparison.** `baf_rt_memcmp` and string ordering. [Package](std/runtime/runtime.baf)
 - [x] **Maps.** The compiler specializes a generic Baf map for each key and value type and lowers map syntax to it. Building maps of about four entries is slower than in C++, which stored small tables inside the map object. [Maps](std/runtime/map.baf)
+- [x] **Sockets.** The socket calls and the descriptor lifecycle are in `std/net` on top of `sys`. The netpoller stays in C++ behind a few `baf_netpoll_*` functions. [Sockets](std/net/socket.linux.baf)
 
 Possible now:
 
-- [ ] **Sockets.** Move the socket calls in `net.cpp` to `std/net` on top of `sys`. The netpoller stays in C++ and is called through a few `extern` functions, as `sync` does for parking. [Current sockets](runtime/src/net.cpp)
 - [ ] **String and slice helpers.** Port memory copying, string concatenation, conversion between strings and bytes, slice growth, and interface equality from `slice.cpp` and `mem.cpp`. Keep the SIMD paths in C++ until vector types land.
-- [ ] **Formatting and test hooks.** Port `printf`, `sprintf`, float formatting, panic messages, and the functions behind `baf test`. [Current formatting](runtime/src/io.cpp)
+- [ ] **Formatting.** Port `printf`, `sprintf`, float formatting and panic messages. The functions behind `baf test` are already in `std/runtime`. [Current formatting](runtime/src/io.cpp)
 - [ ] **Process startup and spawning.** Port argument and environment access, the vDSO clock lookup, and `baf_os_spawn`. The child of a spawn runs between `clone` and `execve`, where it must not allocate or pause. [Current code](runtime/src/os.cpp)
 
 After machine-level operations:

@@ -352,6 +352,7 @@ bool CodegenImpl::link_embedded_runtime() {
 
     auto is_inline_fastpath = [](llvm::StringRef name) {
         return name == "baf_task_safepoint" ||
+               name == "baf_rt_is_threaded" ||
                name == "baf_gc_top_slot" ||
                name == "baf_gc_push_frame" ||
                name == "baf_gc_pop_frame" ||

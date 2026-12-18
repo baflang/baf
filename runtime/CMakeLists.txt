@@ -13,7 +13,6 @@ set(BAF_RUNTIME_SOURCES
     src/time.cpp
     src/os.cpp
     src/io.cpp
-    src/net.cpp
     src/format_float.cpp
     src/json.cpp
     src/slice.cpp

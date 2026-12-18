@@ -81,6 +81,10 @@ void* baf_gc_alloc(const BafTypeDesc* desc) {
     return baf_gc_alloc_slow(desc);
 }
 
+bool baf_rt_is_threaded(void) {
+    return baf_rt_threaded;
+}
+
 void baf_task_safepoint(void) {
     if (__builtin_expect(
             __atomic_load_n(&baf_thread_detail::stop_requested_flag, __ATOMIC_ACQUIRE) != 0, 0)) {

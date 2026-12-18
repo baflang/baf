@@ -54,21 +54,13 @@ pub fn (addr TCPAddr) network() str {
     return "tcp"
 }
 
-// Matches the layout of BafSocket in the runtime.
+// An open socket. See socket.linux.baf.
 type Socket struct {
     fd i64
     users i32
     mutex i32
     poll_desc u64
 }
-
-extern fn baf_net_listen(addr u64) i64
-extern fn baf_net_dial(addr u64) i64
-extern fn baf_net_addr(fd i64, peer bool) i64
-extern fn baf_net_accept(socket *Socket, peer_addr_out *i64) i64
-extern fn baf_net_read(socket *Socket, buf *u8, size i64) i64
-extern fn baf_net_write(socket *Socket, buf *u8, size i64) i64
-extern fn baf_net_close(socket *Socket) i64
 
 type ClosedError struct {}
 var closed_error ClosedError
@@ -170,12 +162,12 @@ pub fn listen(network str, address str) (Listener, error) {
             host = "::"
         }
         ip, scope := try parse_ipv6(host)
-        fd = baf_net_listen6(&ip[0], u16(port), scope)
+        fd = socket_listen6(&ip[0], u16(port), scope)
     } else if host == "" {
-        fd = baf_net_listen(u64(port))
+        fd = socket_listen(u64(port))
     } else {
         ip := try parse_ipv4(host)
-        fd = baf_net_listen(ip * 65536 + u64(port))
+        fd = socket_listen(ip * 65536 + u64(port))
     }
     if fd < 0 {
         return nil, socket_error("listen " + address, fd)
@@ -192,7 +184,7 @@ pub fn listen(network str, address str) (Listener, error) {
         listener.address = addr
         return listener, nil
     }
-    local := baf_net_addr(fd, false)
+    local := socket_addr(fd, false)
     if local < 0 {
         _ = listener.close()
         return nil, socket_error("getsockname", local)
@@ -204,14 +196,14 @@ pub fn listen(network str, address str) (Listener, error) {
 // Waits for and returns the next connection to the listener.
 pub fn (l *TCPListener) accept() (Conn, error) {
     if l.ipv6 {
-        fd := baf_net_accept(&l.socket, nil)
+        fd := socket_accept(&l.socket, nil)
         if fd < 0 {
             return nil, socket_error("accept", fd)
         }
         return new_conn6(fd)
     }
-    var peer_packed i64
-    fd := baf_net_accept(&l.socket, &peer_packed)
+    peer := new(AcceptAddr)
+    fd := socket_accept(&l.socket, peer)
     if fd < 0 {
         return nil, socket_error("accept", fd)
     }
@@ -220,14 +212,14 @@ pub fn (l *TCPListener) accept() (Conn, error) {
     if l.address.ip != "0.0.0.0" {
         conn.local = l.address
     } else {
-        local := baf_net_addr(fd, false)
+        local := socket_addr(fd, false)
         if local < 0 {
             _ = conn.close()
             return nil, socket_error("getsockname", local)
         }
         conn.local = unpack_addr(local)
     }
-    conn.remote = unpack_addr(peer_packed)
+    conn.remote = unpack_addr(accepted_peer(fd, peer))
     return conn, nil
 }
 
@@ -238,7 +230,7 @@ pub fn (l *TCPListener) addr() TCPAddr {
 
 // Stops listening on the TCP socket and closes it.
 pub fn (l *TCPListener) close() error {
-    return socket_error("close", baf_net_close(&l.socket))
+    return socket_error("close", socket_close(&l.socket))
 }
 
 type TCPConn struct {
@@ -250,12 +242,12 @@ type TCPConn struct {
 fn new_conn(fd i64) (Conn, error) {
     conn := new(TCPConn)
     conn.socket.fd = fd + 1
-    local := baf_net_addr(fd, false)
+    local := socket_addr(fd, false)
     if local < 0 {
         _ = conn.close()
         return nil, socket_error("getsockname", local)
     }
-    remote := baf_net_addr(fd, true)
+    remote := socket_addr(fd, true)
     if remote < 0 {
         _ = conn.close()
         return nil, socket_error("getpeername", remote)
@@ -288,7 +280,7 @@ fn dial_ip(network str, host str, port i64) (Conn, error) {
             return nil, errors.new("net: IPv6 address with tcp4")
         }
         ip, scope := try parse_ipv6(host)
-        fd := baf_net_dial6(&ip[0], u16(port), scope)
+        fd := socket_dial6(&ip[0], u16(port), scope)
         if fd < 0 {
             return nil, socket_error("dial " + host, fd)
         }
@@ -298,7 +290,7 @@ fn dial_ip(network str, host str, port i64) (Conn, error) {
         return nil, errors.new("net: IPv4 address with tcp6")
     }
     ip := try parse_ipv4(host)
-    fd := baf_net_dial(ip * 65536 + u64(port))
+    fd := socket_dial(ip * 65536 + u64(port))
     if fd < 0 {
         return nil, socket_error("dial " + host, fd)
     }
@@ -346,7 +338,7 @@ pub fn (c *TCPConn) read(buf []u8) (i64, error) {
     if len(buf) > 0 {
         data = &buf[0]
     }
-    n := baf_net_read(&c.socket, data, len(buf))
+    n := socket_read(&c.socket, data, len(buf))
     if n < 0 {
         return 0, socket_error("read", n)
     }
@@ -359,11 +351,11 @@ pub fn (c *TCPConn) read(buf []u8) (i64, error) {
 // Writes all bytes of data to the TCP connection.
 pub fn (c *TCPConn) write(data []u8) (i64, error) {
     if len(data) == 0 {
-        return 0, socket_error("write", baf_net_write(&c.socket, nil, 0))
+        return 0, socket_error("write", socket_write(&c.socket, nil, 0))
     }
     written := 0
     for written < len(data) {
-        n := baf_net_write(&c.socket, &data[written], len(data) - written)
+        n := socket_write(&c.socket, &data[written], len(data) - written)
         if n < 0 {
             return written, socket_error("write", n)
         }
@@ -387,5 +379,5 @@ pub fn (c *TCPConn) remote_addr() TCPAddr {
 
 // Closes the TCP connection.
 pub fn (c *TCPConn) close() error {
-    return socket_error("close", baf_net_close(&c.socket))
+    return socket_error("close", socket_close(&c.socket))
 }

@@ -69,21 +69,15 @@ void* baf_sys_mmap(uint64_t len);
 void baf_sys_munmap(void* ptr, uint64_t len);
 void baf_sys_exit(int64_t code);
 
-/* IPv4 TCP sockets. Addresses pack the host-order IPv4 number above the low 16 port bits. */
-typedef struct BafSocket {
-    int64_t fd;
-    int32_t users;
-    int32_t mutex;   /* Guards this socket's descriptor, users, and poll_desc. */
-    void* poll_desc; /* Runtime netpoller descriptor (not traced by GC). */
-} BafSocket;
-
-int64_t baf_net_listen(uint64_t address);
-int64_t baf_net_dial(uint64_t address);
-int64_t baf_net_addr(int64_t fd, bool peer);
-int64_t baf_net_accept(BafSocket* socket, int64_t* peer_addr_out);
-int64_t baf_net_read(BafSocket* socket, uint8_t* buf, int64_t len);
-int64_t baf_net_write(BafSocket* socket, const uint8_t* buf, int64_t len);
-int64_t baf_net_close(BafSocket* socket);
+/* The netpoller, for sockets in std/net. A descriptor of 0 means none. The
+   wait functions park the task and return a BAF_CANCEL_* reason. */
+bool baf_rt_is_threaded(void);
+uint64_t baf_netpoll_open(int64_t fd, bool want_write);
+bool baf_netpoll_enable_write(uint64_t pd, int64_t fd);
+int32_t baf_netpoll_wait_read(uint64_t pd);
+int32_t baf_netpoll_wait_write(uint64_t pd);
+void baf_netpoll_close(uint64_t pd, int64_t fd);
+void baf_netpoll_free(uint64_t pd);
 
 void* baf_rt_memcpy(void* dst, const void* src, uint64_t n);
 void* baf_rt_memmove(void* dst, const void* src, uint64_t n);

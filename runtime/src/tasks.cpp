@@ -2764,6 +2764,30 @@ void baf_task_block_end(void) {
     }
 }
 
+uint64_t baf_netpoll_open(int64_t fd, bool want_write) {
+    return reinterpret_cast<uint64_t>(baf_thread_detail::netpoll_open(fd, want_write));
+}
+
+bool baf_netpoll_enable_write(uint64_t pd, int64_t fd) {
+    return baf_thread_detail::netpoll_enable_write(reinterpret_cast<PollDesc*>(pd), fd);
+}
+
+int32_t baf_netpoll_wait_read(uint64_t pd) {
+    return baf_thread_detail::netpoll_wait_read(reinterpret_cast<PollDesc*>(pd));
+}
+
+int32_t baf_netpoll_wait_write(uint64_t pd) {
+    return baf_thread_detail::netpoll_wait_write(reinterpret_cast<PollDesc*>(pd));
+}
+
+void baf_netpoll_close(uint64_t pd, int64_t fd) {
+    baf_thread_detail::netpoll_close(reinterpret_cast<PollDesc*>(pd), fd);
+}
+
+void baf_netpoll_free(uint64_t pd) {
+    baf_thread_detail::netpoll_free(reinterpret_cast<PollDesc*>(pd));
+}
+
 void baf_task_drain(void) {
     __atomic_store_n(&drain_active, 1, __ATOMIC_SEQ_CST);
     while (total_live_tasks() > 1) {
