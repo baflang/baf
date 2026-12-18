@@ -295,7 +295,7 @@ std::expected<std::vector<std::string>, std::string> ProgramLoader::discover_tes
 }
 
 std::expected<Program, std::string> ProgramLoader::load_entry(
-    const std::string& entry_path, EntryMode entry_mode, const SourceOverlays* overlays) {
+    const std::string& entry_path, EntryMode entry_mode, const SourceOverlays* overlays, bool include_runtime) {
     auto project = Project::load();
     if (!project) return std::unexpected(project.error());
     LoaderState state(*project);
@@ -337,8 +337,9 @@ std::expected<Program, std::string> ProgramLoader::load_entry(
     }
 
     // Compiler-generated code and the C++ runtime call functions defined in this
-    // package. The editor only needs the packages that the program imports.
-    if (!overlays) {
+    // package. Ordinary editor typechecks only need the program's imports,
+    // but heap escape analysis also needs the runtime's code.
+    if (!overlays || include_runtime) {
         auto runtime = project->resolve_import("runtime", nullptr);
         if (!runtime) return std::unexpected(std::format("standard library: {}", runtime.error()));
         if (fs::path(state.packages[*root_id].dir) != fs::weakly_canonical(runtime->dir)) {

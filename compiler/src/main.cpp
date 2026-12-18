@@ -14,16 +14,17 @@ void print_usage() {
                  "Usage:\n"
                  "  baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir] [--report-escapes]\n"
                  "  baf run <path> [--debug | --optimized | -O] [-- <args>...]\n"
-                 "  baf test [path] [--debug | --optimized | -O]\n"
-                 "  baf bench [path] [--debug | --optimized | -O]\n"
-                 "  baf check <path> [--overlay [--hover-info]]\n"
+                 "  baf test [path] [--debug | --optimized | -O] [--no-recursive]\n"
+                 "  baf bench [path] [--debug | --optimized | -O] [--no-recursive]\n"
+                 "  baf check <path> [--overlay [--hover-info]] [--report-escapes]\n"
                  "  baf resolve-import <import-path>\n"
                  "  baf version\n\n"
                  "Baf finds baf.toml in the working directory or its nearest parent.\n"
                  "baf test and baf bench search a directory tree, starting at '.' when no path is given.\n"
                  "baf build and baf bench default to optimized code for the host CPU.\n"
                  "baf run and baf test default to debug builds for a generic CPU.\n"
-                 "baf build --report-escapes reports heap escapes to stderr.\n"
+                 "Use --no-recursive to limit tests or benchmarks to one package.\n"
+                 "baf build and baf check --report-escapes report heap escapes to stderr.\n"
                  "baf check --overlay checks the package using a JSON object of path-to-source overrides from stdin.\n"
                  "Use --hover-info with --overlay to print JSON hover information for lambda parameters and arrows.");
 }
@@ -73,6 +74,7 @@ int main(int argc, char** argv) {
         opts.profile = baf_lang::BuildProfile::Optimized;
     } else if (cmd == "check") {
         opts.check_only = true;
+        opts.profile = baf_lang::BuildProfile::Optimized;
     } else if (cmd != "run" && cmd != "test") {
         std::println(stderr, "unknown command '{}'", cmd);
         print_usage();
@@ -98,8 +100,10 @@ int main(int argc, char** argv) {
             opts.profile = baf_lang::BuildProfile::Debug;
         } else if (arg == "--emit-ir") {
             opts.emit_ir = true;
-        } else if (arg == "--report-escapes" && cmd == "build") {
+        } else if (arg == "--report-escapes" && (cmd == "build" || cmd == "check")) {
             opts.report_escapes = true;
+        } else if (arg == "--no-recursive" && (cmd == "test" || cmd == "bench")) {
+            opts.recursive = false;
         } else if (arg == "--overlay" && cmd == "check") {
             use_overlay = true;
         } else if (arg == "--hover-info" && cmd == "check") {
@@ -146,7 +150,7 @@ int main(int argc, char** argv) {
     if (use_overlay) {
         std::ostringstream input;
         input << std::cin.rdbuf();
-        auto res = baf_lang::check_editor_file(opts.input_path, input.str(), hover_info);
+        auto res = baf_lang::check_editor_file(opts, input.str(), hover_info);
         if (res) {
             std::cout << *res;
             return 0;

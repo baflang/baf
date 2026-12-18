@@ -15,6 +15,7 @@ struct CompileOptions {
     bool emit_ir = false;
     bool report_escapes = false;
     bool check_only = false;
+    bool recursive = true;
     EntryMode entry_mode = EntryMode::Main;
     int test_results_fd = -1;
     std::vector<std::string> program_args;
@@ -26,7 +27,7 @@ struct CompileOptions {
 
 [[nodiscard]] std::expected<void, std::string> compile_file(const CompileOptions& opts);
 [[nodiscard]] std::expected<std::string, std::string> check_editor_file(
-    const std::string& path, std::string_view overlay_json, bool hover_info = false);
+    const CompileOptions& opts, std::string_view overlay_json, bool hover_info = false);
 [[nodiscard]] std::expected<int, std::string> run_file(const CompileOptions& opts);
 [[nodiscard]] std::expected<int, std::string> test_package(const CompileOptions& opts);
 [[nodiscard]] std::expected<int, std::string> bench_package(const CompileOptions& opts);

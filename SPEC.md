@@ -346,15 +346,17 @@ Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at
 - **Commands:**
   - `baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir] [--report-escapes]`
   - `baf run <path> [--debug | --optimized | -O] [-- <args>...]`
-  - `baf test [path] [--debug | --optimized | -O]`
-  - `baf bench [path] [--debug | --optimized | -O]`
-  - `baf check <path> [--overlay [--hover-info]]`
+  - `baf test [path] [--debug | --optimized | -O] [--no-recursive]`
+  - `baf bench [path] [--debug | --optimized | -O] [--no-recursive]`
+  - `baf check <path> [--overlay [--hover-info]] [--report-escapes]`
   - `baf resolve-import <import-path>`
   - `baf version`
 
 For `baf build`, `baf run`, and `baf check`, pass a directory to compile the package or a `.baf` file to compile it standalone.
 
 `baf build --report-escapes` prints source locations and reasons for heap escapes to stderr, including those in imported packages. It reports boxed locals, `new(T)` allocations that remain on the heap, closure environments, method receivers, interface boxes, and captured defer arguments. Reports reflect the selected build profile's stack promotion decisions.
+
+`baf check --report-escapes` reports heap escapes as hints without producing an executable. It defaults to the optimized profile and supports unsaved source overlays.
 
 `baf run` forwards arguments following `--` to the executable. They are available in `os.args()[1:]`, in their original order.
 
@@ -365,6 +367,8 @@ Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally fol
 ### 13.2 Tests & Benchmarks
 
 `baf test` and `baf bench` search the working directory by default. A directory argument sets the starting directory. Baf runs each package with a matching `*.test.baf` file in that directory tree, skipping hidden subdirectories, directory symlinks, and nested projects. An explicit `.baf` file selects that file's suite, and an import path selects its package. The command exits with a nonzero status if any selected package fails to compile or run.
+
+Pass `--no-recursive` to run the suite in a single package directory without searching its subdirectories.
 
 - `baf test` runs non-generic `test_` functions that return `void`. A test can take a test context or declare no parameters.
 - `baf bench` runs non-generic `bench_` functions that take a benchmark context and return `void`. Results report elapsed nanoseconds, bytes allocated, and allocations per operation using cumulative Baf heap accounting.

@@ -20,6 +20,9 @@ class LLVMCodegen {
 public:
     LLVMCodegen(DiagnosticEngine& diag, BuildProfile profile, bool report_escapes = false);
 
+    [[nodiscard]] std::expected<void, std::string> report_escapes(
+        const Program& prog, const SemaResult& sema, std::string_view module_name);
+
     [[nodiscard]] std::expected<std::string, std::string> emit_ir(
         const File& file, const SemaResult& sema, std::string_view module_name);
 

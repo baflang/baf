@@ -35,7 +35,7 @@ public:
                 int test_results_fd = -1);
     ~CodegenImpl();
 
-    bool compile(bool link_runtime = false);
+    bool compile(bool link_runtime = false, bool escapes_only = false);
     std::string dump_ir() const;
     // runtime_path is only written in debug builds.
     bool write_objects(const std::string& path, const std::string& runtime_path);

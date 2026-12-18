@@ -76,10 +76,48 @@ function runInTerminal(name, compilerPath, args, env, cwd, vscodeApi) {
   terminal.sendText(cmdLine);
 }
 
+function registerSuiteFeatures(vscode) {
+  const suites = [
+    { command: "baf.testFile", title: "run file tests", kind: "test", fileOnly: true },
+    { command: "baf.test", title: "run package tests", kind: "test", fileOnly: false },
+    { command: "baf.benchFile", title: "run file benchmarks", kind: "bench", fileOnly: true },
+    { command: "baf.bench", title: "run package benchmarks", kind: "bench", fileOnly: false },
+  ];
+  const isSuiteFile = (file) => path.basename(file).length > ".test.baf".length && file.endsWith(".test.baf");
+
+  const lenses = vscode.languages.registerCodeLensProvider({ language: "baf", scheme: "file" }, {
+    provideCodeLenses(document) {
+      if (!isSuiteFile(document.uri.fsPath)) return [];
+      return suites.map(({ command, title }) => new vscode.CodeLens(new vscode.Range(0, 0, 0, 0), {
+        command, title, arguments: [document.uri],
+      }));
+    },
+  });
+
+  return [lenses, ...suites.map(({ command, kind, fileOnly }) =>
+    vscode.commands.registerCommand(command, async (uri = vscode.window.activeTextEditor?.document.uri) => {
+      if (uri?.scheme !== "file" || !uri.fsPath.endsWith(".baf") || (fileOnly && !isSuiteFile(uri.fsPath))) {
+        vscode.window.showInformationMessage(fileOnly ? "Open a .test.baf file." : "Open a .baf file in a package.");
+        return;
+      }
+      const { compilerPath, env, cwd } = resolveTooling(uri, vscode);
+      for (const doc of vscode.workspace.textDocuments) {
+        if (doc.languageId !== "baf" || doc.uri.scheme !== "file" || !doc.isDirty ||
+            path.dirname(doc.uri.fsPath) !== cwd) continue;
+        if (fileOnly && isSuiteFile(doc.uri.fsPath) && doc.uri.fsPath !== uri.fsPath) continue;
+        if (!await doc.save()) return;
+      }
+      const args = fileOnly ? [kind, uri.fsPath] : [kind, cwd, "--no-recursive"];
+      runInTerminal(kind === "test" ? "Baf Test" : "Baf Bench", compilerPath, args, env, cwd, vscode);
+    })
+  )];
+}
+
 function activate(context) {
   const vscode = require("vscode");
   const diagnostics = registerDiagnostics(vscode, resolveTooling);
-  context.subscriptions.push(diagnostics, ...registerLanguageFeatures(vscode, resolveTooling));
+  context.subscriptions.push(diagnostics, ...registerLanguageFeatures(vscode, resolveTooling),
+    ...registerSuiteFeatures(vscode));
 
   context.subscriptions.push(
     vscode.commands.registerCommand("baf.check", () => {
@@ -99,17 +137,6 @@ function activate(context) {
       const doc = editor.document;
       const { compilerPath, env, cwd } = resolveTooling(doc.uri, vscode);
       runInTerminal("Baf Run", compilerPath, ["run", doc.uri.fsPath], env, cwd, vscode);
-    }),
-    vscode.commands.registerCommand("baf.test", () => {
-      const editor = vscode.window.activeTextEditor;
-      if (!editor || editor.document.languageId !== "baf") {
-        vscode.window.showInformationMessage("Open a .baf file in a package to test.");
-        return;
-      }
-      const doc = editor.document;
-      const pkgDir = path.dirname(doc.uri.fsPath);
-      const { compilerPath, env, cwd } = resolveTooling(doc.uri, vscode);
-      runInTerminal("Baf Test", compilerPath, ["test", pkgDir], env, cwd, vscode);
     })
   );
 }
@@ -121,4 +148,5 @@ module.exports = {
   deactivate,
   parseDiagnosticLine,
   parseDiagnostics,
+  registerSuiteFeatures,
 };

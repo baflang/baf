@@ -242,6 +242,14 @@ if [[ "$test_out" != $'✓ test_root_suite\n1 passed, 0 failed' ]]; then
     exit 1
 fi
 
+test_out="$("$BAF_BIN" test "$suite_dir" --no-recursive)"
+bench_out="$("$BAF_BIN" bench "$suite_dir" --no-recursive)"
+if [[ "$test_out" != $'✓ test_root_suite\n1 passed, 0 failed' ||
+      "$bench_out" != *$'root_suite\t'* || "$bench_out" == *$'child_suite\t'* ]]; then
+    printf 'FAIL package-only suite discovery\n%s\n%s\n' "$test_out" "$bench_out"
+    exit 1
+fi
+
 printf 'invalid source\n' > "$suite_dir/broken.test.baf"
 mkdir "$suite_dir/aborted"
 printf 'fn test_aborted() void { panic("test aborted") }\n' > "$suite_dir/aborted/aborted.test.baf"
@@ -1536,6 +1544,31 @@ fi
 printf '{}' | "$BAF_BIN" check "$editor_dir/main.baf" --overlay
 printf '{}' | "$BAF_BIN" check "$E2E_DIR/arithmetic.baf" --overlay
 echo "PASS editor overlays and standalone files"
+
+# Escape hints use the current buffer and optimized stack promotion.
+escape_source='fn escape() *i64 {
+    value := i64(1)
+    return &value
+}
+fn local() i64 {
+    p := new(i64)
+    return *p
+}
+fn map_use() void {
+    m := make(map[str]i64)
+    m["key"] = 1
+}'
+escaped_json="${escape_source//\\/\\\\}"
+escaped_json="${escaped_json//\"/\\\"}"
+escaped_json="${escaped_json//$'\n'/\\n}"
+escape_out="$(printf '{"%s":"%s"}' "$editor_dir/main.baf" "$escaped_json" |
+    "$BAF_BIN" check "$editor_dir/main.baf" --overlay --report-escapes 2>&1)"
+if [[ "$escape_out" != *"$editor_dir/main.baf:2:"*"hint: variable 'value' escapes to heap"* ||
+      "$escape_out" == *"$editor_dir/main.baf:6:"* ]]; then
+    printf 'FAIL editor escape hints\n%s\n' "$escape_out"
+    exit 1
+fi
+echo "PASS editor escape hints"
 
 # Hover uses the unsaved callback, resolves parameter references, and reports its
 # inferred signature even when a different expression has a type error.

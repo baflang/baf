@@ -44,7 +44,8 @@ public:
     [[nodiscard]] static std::expected<std::vector<std::string>, std::string> discover_test_packages(
         const std::string& directory);
     [[nodiscard]] static std::expected<Program, std::string> load_entry(
-        const std::string& entry_path, EntryMode entry_mode, const SourceOverlays* overlays = nullptr);
+        const std::string& entry_path, EntryMode entry_mode, const SourceOverlays* overlays = nullptr,
+        bool include_runtime = false);
 };
 
 } // namespace baf_lang

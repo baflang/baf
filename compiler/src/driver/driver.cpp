@@ -217,6 +217,12 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
     }
 
     if (opts.check_only) {
+        if (opts.report_escapes) {
+            LLVMCodegen codegen(diag, opts.profile);
+            if (!codegen.report_escapes(*prog, *sema, opts.input_path)) {
+                return std::unexpected(diag.format_all(opts.input_path));
+            }
+        }
         return {};
     }
 
@@ -314,7 +320,8 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
 }
 
 std::expected<std::string, std::string> check_editor_file(
-    const std::string& path, std::string_view overlay_json, bool hover_info) {
+    const CompileOptions& opts, std::string_view overlay_json, bool hover_info) {
+    const auto& path = opts.input_path;
     auto json = llvm::json::parse(overlay_json);
     if (!json) return std::unexpected(llvm::toString(json.takeError()));
     const auto* object = json->getAsObject();
@@ -329,7 +336,7 @@ std::expected<std::string, std::string> check_editor_file(
         overlays.emplace(key.str(), *source);
     }
 
-    auto prog = ProgramLoader::load_entry(path, EntryMode::Main, &overlays);
+    auto prog = ProgramLoader::load_entry(path, EntryMode::Main, &overlays, opts.report_escapes && !hover_info);
     if (!prog) return std::unexpected(prog.error());
 
     DiagnosticEngine diag;
@@ -340,9 +347,14 @@ std::expected<std::string, std::string> check_editor_file(
     }
     TypeChecker tc(diag);
     auto sema = tc.check_program(*prog);
-    auto messages = diag.format_all(path);
-    if (!sema) return std::unexpected(std::move(messages));
-    return messages;
+    if (!sema) return std::unexpected(diag.format_all(path));
+    if (opts.report_escapes) {
+        LLVMCodegen codegen(diag, opts.profile);
+        if (!codegen.report_escapes(*prog, *sema, path)) {
+            return std::unexpected(diag.format_all(path));
+        }
+    }
+    return diag.format_all(path);
 }
 
 namespace {
@@ -375,7 +387,7 @@ std::expected<SuiteResult, std::string> run_test_packages(
     const CompileOptions& opts, EntryMode entry_mode, std::string_view temp_prefix) {
     std::vector<std::string> packages;
     std::error_code ec;
-    if (std::filesystem::is_directory(opts.input_path, ec)) {
+    if (opts.recursive && std::filesystem::is_directory(opts.input_path, ec)) {
         auto discovered = ProgramLoader::discover_test_packages(opts.input_path);
         if (!discovered) return std::unexpected(discovered.error());
         packages = std::move(*discovered);

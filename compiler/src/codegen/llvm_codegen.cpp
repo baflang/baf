@@ -76,7 +76,7 @@ void CodegenImpl::report_heap_escape(std::string_view file, SourceSpan span, std
         reason);
 }
 
-bool CodegenImpl::compile(bool link_runtime) {
+bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
     ensure_llvm_targets_initialized();
 
     llvm::Triple target_triple(llvm::sys::getDefaultTargetTriple());
@@ -124,7 +124,7 @@ bool CodegenImpl::compile(bool link_runtime) {
     declare_globals();
     compute_may_gc_funcs();
 
-    if (entry_mode_ != EntryMode::Main || sema_.entry_main != nullptr) {
+    if (!escapes_only && (entry_mode_ != EntryMode::Main || sema_.entry_main != nullptr)) {
         emit_start_wrapper();
         // The C++ runtime may call these even if no Baf code does.
         for (const PackageView& pkg : packages_) {
@@ -168,8 +168,10 @@ bool CodegenImpl::compile(bool link_runtime) {
     }
     for (const auto& [site, reason] : heap_escapes_) {
         const auto& [file, line, col, description] = site;
-        std::println(stderr, "{}:{}:{}: {} escapes to heap ({})", file, line, col, description, reason);
+        std::println(stderr, "{}:{}:{}: {}{} escapes to heap ({})",
+                     file, line, col, escapes_only ? "hint: " : "", description, reason);
     }
+    if (escapes_only) return !diag_.has_errors();
     insert_write_barriers();
 
     std::string verify_err;
@@ -577,6 +579,15 @@ std::vector<PackageView> make_views(const Program& prog) {
 
 LLVMCodegen::LLVMCodegen(DiagnosticEngine& diag, BuildProfile profile, bool report_escapes)
     : diag_(diag), profile_(profile), report_escapes_(report_escapes) {}
+
+std::expected<void, std::string> LLVMCodegen::report_escapes(
+    const Program& prog, const SemaResult& sema, std::string_view module_name) {
+    CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name, true);
+    if (!impl.compile(false, true)) {
+        return std::unexpected("escape analysis failed");
+    }
+    return {};
+}
 
 std::expected<std::string, std::string> LLVMCodegen::emit_ir(
     const File& file, const SemaResult& sema, std::string_view module_name) {
