@@ -1,0 +1,163 @@
+import (
+	"compress/flate"
+	"encoding/binary"
+	"encoding/utf8"
+	"errors"
+	"hash/crc32"
+	"io"
+)
+
+// A streaming gzip encoder. Set header fields before the first write,
+// flush, or close. Use new_writer or new_writer_level to construct a Writer.
+pub type Writer struct {
+	pub header Header
+	output     io.Writer
+	compressor *flate.Writer
+	table      *crc32.Table
+	level      i64
+	digest     u32
+	size       u32
+	started    bool
+	is_closed  bool
+	err        error
+}
+
+// Returns an encoder using default_compression. The header is written lazily.
+pub fn new_writer(output io.Writer) *Writer {
+	w, _ := new_writer_level(output, default_compression)
+	return w
+}
+
+// Returns an encoder at the specified DEFLATE compression level.
+// Valid levels are 0 through 9, default_compression (-1), and huffman_only (-2).
+pub fn new_writer_level(output io.Writer, level i64) (*Writer, error) {
+	compressor, err := flate.new_writer(output, level)
+	if err != nil {
+		return nil, errors.new("gzip: invalid compression level")
+	}
+	w := new(Writer)
+	w.header.os = 255
+	w.output = output
+	w.compressor = compressor
+	w.table = crc32.ieee_table()
+	w.level = level
+	return w, nil
+}
+
+// Discards the current stream and reuses the encoder with the original
+// compression level and a fresh header.
+pub fn (w *Writer) reset(output io.Writer) void {
+	w.header = Header{os: 255}
+	w.output = output
+	w.compressor.reset(output)
+	w.digest = 0
+	w.size = 0
+	w.started = false
+	w.is_closed = false
+	w.err = nil
+}
+
+// Accepts uncompressed bytes. Write errors are retained until reset.
+pub fn (w *Writer) write(data []u8) (i64, error) {
+	if err := w.start(); err != nil {
+		return 0, err
+	}
+	n, err := w.compressor.write(data)
+	w.digest = crc32.update(w.digest, w.table, data[:n])
+	w.size += u32(n)
+	w.err = err
+	return n, err
+}
+
+// Makes all pending input available to a decoder while keeping the stream open.
+pub fn (w *Writer) flush() error {
+	try w.start()
+	w.err = w.compressor.flush()
+	return w.err
+}
+
+// Finishes the gzip member, including its checksum and size trailer, without
+// closing the underlying writer. Repeated calls return the same result.
+pub fn (w *Writer) close() error {
+	if w.err != nil || w.is_closed {
+		return w.err
+	}
+	try w.start()
+	w.is_closed = true
+	w.err = w.compressor.close()
+	if w.err != nil {
+		return w.err
+	}
+	var trailer [8]u8
+	order := binary.little_endian()
+	order.put_u32(trailer[:4], w.digest)
+	order.put_u32(trailer[4:], w.size)
+	w.err = w.send(trailer[:])
+	return w.err
+}
+
+fn (w *Writer) start() error {
+	if w.err != nil {
+		return w.err
+	}
+	if w.is_closed {
+		return closed()
+	}
+	if !w.started {
+		w.err = w.write_header()
+		w.started = w.err == nil
+	}
+	return w.err
+}
+
+fn (w *Writer) send(data []u8) error {
+	n := try w.output.write(data)
+	if n != len(data) {
+		return io.short_write()
+	}
+	return nil
+}
+
+fn (w *Writer) write_header() error {
+	header := w.header
+	if len(header.extra) > 65535 {
+		return errors.new("gzip: extra field too large")
+	}
+	out := []u8{0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, header.os}
+	order := binary.little_endian()
+	seconds := header.mod_time.unix()
+	if seconds > 0 && seconds <= 0xffffffff {
+		order.put_u32(out[4:8], u32(seconds))
+	}
+	if w.level == best_compression {
+		out[8] = 2
+	} else if w.level == best_speed {
+		out[8] = 4
+	}
+	if header.extra != nil {
+		out[3] = out[3] | flag_extra
+		out = order.append_u16(out, u16(len(header.extra)))
+		out = append(out, ...header.extra)
+	}
+	if header.name != "" {
+		out[3] = out[3] | flag_name
+		out = try append_latin1(out, header.name)
+	}
+	if header.comment != "" {
+		out[3] = out[3] | flag_comment
+		out = try append_latin1(out, header.comment)
+	}
+	return w.send(out)
+}
+
+fn append_latin1(dst []u8, s str) ([]u8, error) {
+	for len(s) > 0 {
+		cp, width := utf8.decode_string(s)
+		if cp == 0 || cp > 255 {
+			return nil, errors.new("gzip: header strings must be NUL-free ISO-8859-1")
+		}
+		dst = append(dst, u8(cp))
+		s = s[width:]
+	}
+	return append(dst, 0), nil
+}

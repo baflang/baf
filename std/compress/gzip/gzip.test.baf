@@ -1,0 +1,311 @@
+import (
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"io"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Fixtures independently generated with Python gzip and zlib.
+const empty_member str = "1f8b08000000000002ff03000000000000000000"
+const hello_member str = "1f8b08000000000002ffcb48cdc9c95728cf2fca49010085114a0d0b000000"
+const stored_member str = "1f8b08000000000000ff010b00f4ff68656c6c6f20776f726c6485114a0d0b000000"
+// All optional fields, including FHCRC, with Latin-1 strings and a large MTIME.
+const metadata_member str = "1f8b081f674523f100030600585902000102636166e92e747874006372e86d6500add12bcf2cc950c84d2d494c492c495448cc4b51700e720600cf50e4c815000000"
+const dynamic_member str = "1f8b08000000000002ffedcc310a80300c85e1dd63642eb63876172fe005420d04412c269d8a77b7f7f08def87f775bac4f53e28d3b6ee14a8b2eb1891cdc42d72adf369a39bb337a3bca414a87051191f7f9abc53870103060c183060c0800103068c1f191fcf3461b5480d0000"
+
+fn from_hex(value str) []u8 {
+	data, err := hex.decode_string(value)
+	if err != nil {
+		panic("invalid gzip test fixture")
+	}
+	return data
+}
+
+fn expect_decode(t *testing.T, encoded str, expected str) void {
+	r, err := new_reader(bytes.new_buffer(from_hex(encoded)))
+	t.assert(err == nil, "read fixture header")
+	if err != nil {
+		return
+	}
+	var reader io.ReadCloser = r
+	data, err := io.read_all(reader)
+	t.assert(err == nil && str(data) == expected, "decode reference gzip member")
+	t.assert(reader.close() == nil, "close reader")
+}
+
+fn test_reference_members(t *testing.T) void {
+	expect_decode(t, empty_member, "")
+	expect_decode(t, hello_member, "hello world")
+	expect_decode(t, stored_member, "hello world")
+	expect_decode(t, dynamic_member, strings.repeat("{\"method\":\"GET\",\"path\":\"/assets/app.js\",\"status\":200,\"cached\":true}\n", 50))
+	r, err := new_reader(bytes.new_buffer(from_hex(metadata_member)))
+	t.assert(err == nil, "metadata header")
+	if err != nil {
+		return
+	}
+	t.assert(r.header.name == "café.txt" && r.header.comment == "crème", "Latin-1 strings")
+	t.assert(r.header.mod_time.unix() == 0xf1234567 && r.header.os == 3, "timestamp and operating system")
+	t.assert(bytes.equal(r.header.extra, from_hex("585902000102")), "extra field")
+	data, err := io.read_all(r)
+	t.assert(err == nil && str(data) == "with metadata and CRC", "header checksum fixture")
+}
+
+fn test_writer_levels_and_wire_format(t *testing.T) void {
+	for level := huffman_only; level <= best_compression; level++ {
+		output := bytes.new_buffer(nil)
+		w, err := new_writer_level(output, level)
+		t.assert(err == nil, "valid level")
+		if err != nil {
+			return
+		}
+		t.assert(output.len() == 0, "header is lazy")
+		var writer io.WriteCloser = w
+		n, err := writer.write([]u8("hello "))
+		t.assert(n == 6 && err == nil, "first write")
+		n, err = writer.write([]u8("world"))
+		t.assert(n == 5 && err == nil, "second write")
+		t.assert(writer.close() == nil && writer.close() == nil, "idempotent close")
+		if level == no_compression {
+			t.assert(bytes.equal(output.bytes(), from_hex(stored_member)), "matches independently generated stored member")
+		}
+		if level == best_speed {
+			t.assert(output.bytes()[8] == 4, "fast compression flag")
+		} else if level == best_compression {
+			t.assert(output.bytes()[8] == 2, "maximum compression flag")
+		}
+		r, err := new_reader(output)
+		t.assert(err == nil, "written header")
+		if err != nil {
+			return
+		}
+		data, err := io.read_all(r)
+		t.assert(err == nil && str(data) == "hello world", "round trip at every level")
+	}
+	w, err := new_writer_level(bytes.new_buffer(nil), best_compression + 1)
+	t.assert(w == nil && err != nil, "invalid positive level")
+	w, err = new_writer_level(bytes.new_buffer(nil), huffman_only - 1)
+	t.assert(w == nil && err != nil, "invalid negative level")
+}
+
+fn test_write_metadata_and_reset(t *testing.T) void {
+	output := bytes.new_buffer(nil)
+	w := new_writer(output)
+	w.header = Header{
+		name: "café.txt",
+		comment: "crème",
+		extra: from_hex("585902000102"),
+		mod_time: time.unix(0xf1234567, 123),
+		os: 3,
+	}
+	_, _ = w.write([]u8("with metadata and CRC"))
+	t.assert(w.close() == nil, "write metadata")
+	t.assert(bytes.equal(output.bytes()[:33], from_hex("1f8b081c674523f100030600585902000102636166e92e747874006372e86d6500")), "metadata wire format")
+	r, err := new_reader(output)
+	t.assert(err == nil, "read written metadata")
+	if err != nil {
+		return
+	}
+	t.assert(r.header.name == w.header.name && r.header.comment == w.header.comment && bytes.equal(r.header.extra, w.header.extra), "metadata round trip")
+	data, err := io.read_all(r)
+	t.assert(err == nil && str(data) == "with metadata and CRC", "data with metadata")
+	output.reset()
+	w.reset(output)
+	t.assert(w.header.name == "" && w.header.comment == "" && w.header.extra == nil && w.header.mod_time.is_zero() && w.header.os == 255, "reset restores default header")
+	t.assert(w.close() == nil, "close empty stream without write")
+	t.assert(r.reset(output) == nil, "reader reset")
+	data, err = io.read_all(r)
+	t.assert(err == nil && len(data) == 0 && r.header.name == "", "empty stream after reset")
+}
+
+fn test_multistream(t *testing.T) void {
+	encoded := from_hex(metadata_member + empty_member + hello_member + empty_member)
+	input := bytes.new_buffer(encoded)
+	r, err := new_reader(input)
+	t.assert(err == nil, "multi-member header")
+	if err != nil {
+		return
+	}
+	data, err := io.read_all(r)
+	t.assert(err == nil && str(data) == "with metadata and CRChello world", "concatenated members including empty members")
+	t.assert(r.header.name == "café.txt", "retains first header")
+	input = bytes.new_buffer(from_hex(hello_member + empty_member + "deadbeef"))
+	t.assert(r.reset(input) == nil, "reset for single member")
+	r.multistream(false)
+	data, err = io.read_all(r)
+	t.assert(err == nil && str(data) == "hello world", "single member")
+	t.assert(bytes.equal(input.bytes(), from_hex(empty_member + "deadbeef")), "next member remains unread")
+	t.assert(r.reset(input) == nil, "reset at member boundary")
+	r.multistream(false)
+	data, err = io.read_all(r)
+	t.assert(err == nil && len(data) == 0 && bytes.equal(input.bytes(), from_hex("deadbeef")), "single empty member preserves trailing bytes")
+	t.assert(r.reset(bytes.new_buffer(from_hex(hello_member + hello_member))) == nil, "reset restores multistream")
+	data, err = io.read_all(r)
+	t.assert(err == nil && str(data) == "hello worldhello world", "multistream restored")
+}
+
+fn test_flush_and_streaming(t *testing.T) void {
+	output := bytes.new_buffer(nil)
+	w := new_writer(output)
+	_, _ = w.write([]u8("first part"))
+	t.assert(w.flush() == nil, "flush")
+	r, err := new_reader(output)
+	t.assert(err == nil, "header available after flush")
+	if err != nil {
+		return
+	}
+	var dst [10]u8
+	n, err := io.read_full(r, dst[:])
+	t.assert(n == 10 && err == nil && str(dst[:]) == "first part", "flushed bytes available")
+	large := strings.repeat("0123456789abcdef", 2200)
+	n, err = w.write([]u8(large))
+	t.assert(n == len(large) && err == nil, "write spanning DEFLATE blocks")
+	t.assert(w.flush() == nil && w.flush() == nil, "repeated flush")
+	t.assert(w.close() == nil, "finish stream")
+	data, err := io.read_all(r)
+	t.assert(err == nil && str(data) == large, "resume after flush and validate trailer")
+	_, err = w.write([]u8("late"))
+	t.assert(err != nil && w.flush() != nil, "write and flush after close")
+}
+
+type FragmentReader struct {
+	source *strings.Reader
+}
+
+fn (r *FragmentReader) read(dst []u8) (i64, error) {
+	if len(dst) > 1 {
+		dst = dst[:1]
+	}
+	return r.source.read(dst)
+}
+
+type EndingReader struct {
+	source *strings.Reader
+}
+
+pub fn (r *EndingReader) read(dst []u8) (i64, error) {
+	n, err := r.source.read(dst)
+	if err == nil && r.source.len() == 0 {
+		return n, io.eof()
+	}
+	return n, err
+}
+
+pub fn (r *EndingReader) read_byte() (u8, error) {
+	return r.source.read_byte()
+}
+
+fn test_fragmented_and_final_eof(t *testing.T) void {
+	source := new(FragmentReader)
+	source.source = strings.new_reader(str(from_hex(metadata_member + stored_member)))
+	r, err := new_reader(source)
+	t.assert(err == nil, "fragmented metadata header")
+	if err != nil {
+		return
+	}
+	data, err := io.read_all(r)
+	t.assert(err == nil && str(data) == "with metadata and CRChello world", "plain Reader fragmentation across member boundaries")
+	ending := new(EndingReader)
+	ending.source = strings.new_reader(str(from_hex(stored_member)))
+	t.assert(r.reset(ending) == nil, "byte reader header")
+	data, err = io.read_all(r)
+	t.assert(err == nil && str(data) == "hello world", "last trailer bytes accompanied by EOF")
+}
+
+fn test_invalid_and_truncated_members(t *testing.T) void {
+	_, err := new_reader(bytes.new_buffer(nil))
+	t.assert(io.is_eof(err), "empty compressed input is EOF")
+	for _, offset := range []i64{0, 1, 2, 3, 33} {
+		encoded := from_hex(metadata_member)
+		encoded[offset] = encoded[offset] ^ 0x80
+		_, err = new_reader(bytes.new_buffer(encoded))
+		t.assert(err == err_header(), "invalid magic, method, reserved flags, or header CRC")
+	}
+	fixture := from_hex(metadata_member)
+	for n := 1; n < len(fixture); n++ {
+		r, err := new_reader(bytes.new_buffer(fixture[:n]))
+		if err == nil {
+			_, err = io.read_all(r)
+		}
+		t.assert(err == io.unexpected_eof(), "truncation at every header, payload, and trailer position")
+	}
+	for _, offset := range []i64{0, 4} {
+		encoded := from_hex(hello_member)
+		encoded[len(encoded) - 8 + offset] = encoded[len(encoded) - 8 + offset] ^ 1
+		r, err := new_reader(bytes.new_buffer(encoded))
+		t.assert(err == nil, "checksum fixture header")
+		if err != nil {
+			return
+		}
+		data, err := io.read_all(r)
+		t.assert(err == err_checksum() && str(data) == "hello world", "CRC and size mismatches detected")
+		var dst [1]u8
+		n, again := r.read(dst[:])
+		t.assert(n == 0 && again == err && r.close() == err, "sticky checksum error")
+	}
+	r, err := new_reader(bytes.new_buffer(from_hex(hello_member + "1f8b")))
+	if err != nil {
+		t.error("valid first header")
+		return
+	}
+	_, err = io.read_all(r)
+	t.assert(err == io.unexpected_eof(), "reject truncated subsequent member")
+	encoded := from_hex(hello_member)
+	encoded[10] = encoded[10] | 6
+	t.assert(r.reset(bytes.new_buffer(encoded)) == nil, "valid header with invalid DEFLATE payload")
+	_, err = io.read_all(r)
+	t.assert(err != nil && !io.is_eof(err), "reject malformed DEFLATE payload")
+	t.assert(r.reset(bytes.new_buffer(from_hex(hello_member))) == nil, "reader reset after payload error")
+	data, err := io.read_all(r)
+	t.assert(err == nil && str(data) == "hello world", "reader recovers after error")
+}
+
+type FailingWriter struct {
+	writes i64
+	fail   i64
+	err    error
+}
+
+fn (w *FailingWriter) write(data []u8) (i64, error) {
+	w.writes++
+	if w.writes == w.fail {
+		return len(data) / 2, w.err
+	}
+	return len(data), nil
+}
+
+fn test_writer_errors(t *testing.T) void {
+	output := bytes.new_buffer(nil)
+	w := new_writer(output)
+	for _, name := range []str{"bad\0name", "世界"} {
+		w.reset(output)
+		w.header.name = name
+		n, err := w.write([]u8("hello"))
+		t.assert(n == 0 && err != nil && w.close() == err && output.len() == 0, "invalid metadata rejected before writing")
+	}
+	w.reset(output)
+	w.header.extra = make([]u8, 65536)
+	t.assert(w.flush() != nil && output.len() == 0, "oversized extra field")
+	// Fail separately during the header, compressed stream, and trailer writes.
+	for fail := 1; fail <= 3; fail++ {
+		sink := new(FailingWriter)
+		sink.fail = fail
+		w.reset(sink)
+		n, err := w.write([]u8("pending"))
+		if fail == 1 {
+			t.assert(n == 0 && err == io.short_write(), "header short write")
+		} else {
+			t.assert(n == 7 && err == nil, "accept pending input")
+		}
+		t.assert(w.close() == io.short_write() && w.flush() == io.short_write(), "short write is sticky")
+	}
+	sink := new(FailingWriter)
+	sink.fail = 1
+	sink.err = errors.new("failed output")
+	w.reset(sink)
+	t.assert(w.flush() == sink.err && w.close() == sink.err, "preserve underlying error")
+	w.reset(output)
+	t.assert(w.close() == nil, "reset recovers after error")
+}

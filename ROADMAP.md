@@ -32,7 +32,7 @@ Done: fixed-length arrays, user-defined variadic functions, type switches (`swit
 - [x] **`net/http/httptest` (HTTP).** Synthetic requests, response recorders, and task-scoped loopback HTTP servers. [Package](std/net/http/httptest)
 - [ ] **TLS support follow-ups.** X.509 key decoding, certificate chain verification, system trust stores, and HTTPS test servers. See [ROAD_TO_TLS.md](ROAD_TO_TLS.md).
 - [x] **P1: `compress/flate`.** Streaming raw DEFLATE encoding and decoding, stored and Huffman-coded blocks, compression levels 0–9, preset dictionaries, flush and reusable state. Verified against zlib and benchmarked for HTTP and incompressible data. Foundation for gzip, zlib, and ZIP. [Package](std/compress/flate)
-- [ ] **P1: `compress/gzip`.** Stream gzip bodies and files over DEFLATE with CRC-32 validation for HTTP and archive interoperability.
+- [x] **P1: `compress/gzip`.** Streaming gzip encoding and decoding over DEFLATE, CRC-32 and uncompressed size validation, metadata headers, concatenated members, flush, and reusable state. Verified against Python gzip and zlib. [Package](std/compress/gzip)
 - [ ] **HTTP content negotiation.** Select a supported coding using `Accept-Encoding` preferences, emit `Content-Encoding` and `Vary: Accept-Encoding`, and support streaming compression and decompression. Start with gzip, then prefer Zstandard for dynamic responses and Brotli for precompressed static assets when accepted.
 - [ ] **P2: `compress/zstd`.** Streaming Zstandard for fast general-purpose compression, dynamic HTTP responses, and archives. Supported by current Chromium, Firefox, and Safari.
 - [ ] **P2: `compress/zlib`.** Read and write zlib streams over DEFLATE with Adler-32 validation for HTTP deflate, PNG, and other formats.
