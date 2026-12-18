@@ -8,6 +8,9 @@ Language support for the [Baf programming language](https://baflang.dev) (`.baf`
 - **Language Configuration** (`language-configuration.json`): bracket matching, auto-closing pairs, comments, folding markers, and indentation rules (including `case:` / `default:` in `switch` statements).
 - **Snippets** (`snippets/baf.json`): `pkg`, `imp`, `fn`, `pfn`, `fnl`, `gfn`, `pgfn`, `meth`, `pmeth`, `struct`, `pstruct`, `gstruct`, `pgstruct`, `attr`, `iface`, `forr`, `fori`, `if`, `ife`, `cif`, `cfor`, `switch`, `switcht`, `defer`, `test`, `pf`.
 - **Hover & Completion**: Hover over a struct type to see its full declaration, including its fields. Hover over a field, function, or other named item to see its signature and any leading comments. A field's trailing comment also works as documentation. With a compiler that supports `baf check --overlay --hover-info`, hover over a lambda parameter or its use to see its type, or hover over `=>` to see the full signature. Complete local and package declarations, built-ins, and visible members of imported packages and recognized struct or interface types. Use `.` for member suggestions or invoke completion manually.
+- **Package Hover** shows leading `//!` documentation from an imported package when you hover over its namespace, alias, or import path. Markdown code spans and examples are rendered in the hover.
+- **Go to Definition** (`F12` or Ctrl+click) opens the declaration of a symbol, including declarations in sibling files and imported packages. Import paths and namespaces open the package source.
+- **Rename Symbol** (`F2`) updates the declaration and references in scope, including unopened package files and workspace references to exported symbols. It supports local variables, parameters, import aliases, types, functions, and resolved fields and methods. Renaming an implicit import alias introduces an explicit alias. The editor uses its source index for navigation and rename, so complex inferred types, compile-time reflection, and implicit interface contracts may require additional edits.
 - **Diagnostics & Commands**:
   - Compiler diagnostics update as you edit, including unsaved changes in other open Baf files. Diagnostics also run on open and save. Live diagnostics require a compiler that supports `baf check --overlay`. Older compilers still check saved files.
   - `Baf: Check Current File` (`baf.check`)
@@ -31,7 +34,9 @@ Build the `.vsix` package and install it into VS Code:
 ./vscode-extension/install.sh
 ```
 
-Package hover and completion use the compiler's `baf resolve-import` command. The extension runs Baf from the open file's directory so that each file uses the nearest `baf.toml`.
+Package hover, completion, definition navigation, and rename use the compiler's `baf resolve-import` command. The extension resolves imports from the importing file's directory so that each file uses the nearest `baf.toml`.
+
+Run the extension's language feature tests with `npm test` in `vscode-extension/`.
 
 Rebuild Baf with `cmake --build build --target baf` if the checkout is already configured. The extension picks up `build/compiler/baf` when this repository is the workspace root. For other workspaces, install the updated compiler with `./compiler/install.sh` or set `baf.compilerPath` to the updated binary.
 
