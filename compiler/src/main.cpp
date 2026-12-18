@@ -13,7 +13,7 @@ void print_usage() {
     std::println(stderr,
                  "Usage:\n"
                  "  baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir]\n"
-                 "  baf run <path> [--debug | --optimized | -O]\n"
+                 "  baf run <path> [--debug | --optimized | -O] [-- <args>...]\n"
                  "  baf test [path] [--debug | --optimized | -O]\n"
                  "  baf bench [path] [--debug | --optimized | -O]\n"
                  "  baf check <path> [--overlay [--hover-info]]\n"
@@ -80,7 +80,12 @@ int main(int argc, char** argv) {
 
     for (int i = 2; i < argc; ++i) {
         std::string_view arg = argv[i];
-        if (arg == "-o") {
+        if (cmd == "run" && arg == "--") {
+            while (++i < argc) {
+                opts.program_args.emplace_back(argv[i]);
+            }
+            break;
+        } else if (arg == "-o") {
             if (i + 1 >= argc) {
                 std::println(stderr, "missing argument after '-o'");
                 return 1;

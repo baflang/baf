@@ -9,7 +9,7 @@
 - [x] `encoding/hex` — Hexadecimal encoding and decoding of bytes.
 - [x] `encoding/toml` — Read and write TOML configuration files.
 - [x] `encoding/utf8` — Validate, encode, and decode UTF-8 and iterate over code points.
-- [ ] `flag` — Typed command-line flags, argument parsing, and usage text.
+- [x] `flag` — Typed command-line flags, argument parsing, and usage text.
 - [ ] `io/fs` — Read-only filesystem interfaces for opening, listing, and walking files on disk or in memory.
 - [ ] `log` — Structured logging with levels, fields, and text and JSON output.
 - [ ] `maps` — Generic helpers for cloning and merging maps and collecting keys and values.

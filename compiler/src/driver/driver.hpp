@@ -4,6 +4,7 @@
 
 #include <expected>
 #include <string>
+#include <vector>
 
 namespace baf_lang {
 
@@ -15,6 +16,7 @@ struct CompileOptions {
     bool check_only = false;
     EntryMode entry_mode = EntryMode::Main;
     int test_results_fd = -1;
+    std::vector<std::string> program_args;
 };
 
 [[nodiscard]] std::expected<std::string, std::string> compile_source_to_ir(

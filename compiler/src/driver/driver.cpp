@@ -361,7 +361,9 @@ std::expected<int, std::string> run_compiled(
         return std::unexpected(compiled.error());
     }
 
-    return run_process({bin_guard.path}, build_opts.test_results_fd);
+    std::vector<std::string> args{bin_guard.path};
+    args.insert(args.end(), opts.program_args.begin(), opts.program_args.end());
+    return run_process(args, build_opts.test_results_fd);
 }
 
 struct SuiteResult {

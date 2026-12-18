@@ -345,7 +345,7 @@ Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at
 - **`optimized`** (`--optimized` / `-O`): Targets the host CPU (`OptimizationLevel::O3`, `CodeGenOptLevel::Aggressive`). Default for `baf build` and `baf bench`.
 - **Commands:**
   - `baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir]`
-  - `baf run <path> [--debug | --optimized | -O]`
+  - `baf run <path> [--debug | --optimized | -O] [-- <args>...]`
   - `baf test [path] [--debug | --optimized | -O]`
   - `baf bench [path] [--debug | --optimized | -O]`
   - `baf check <path> [--overlay [--hover-info]]`
@@ -353,6 +353,8 @@ Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at
   - `baf version`
 
 For `baf build`, `baf run`, and `baf check`, pass a directory to compile the package or a `.baf` file to compile it standalone.
+
+`baf run` forwards arguments following `--` to the executable. They are available in `os.args()[1:]`, in their original order.
 
 The package loader includes ordinary files alongside files that match the build target. For example, `clock.baf` is shared, `clock.linux.baf` is shared by Linux targets, and `clock.linux_x86_64.baf` is specific to Linux x86-64. Target-specific tests put the target before `.test.baf`, as in `clock.linux_aarch64.test.baf`. An explicitly named file for a different target produces an error.
 
