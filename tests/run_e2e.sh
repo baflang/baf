@@ -1,11 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-BAF_BIN="$(realpath "$1")"
+# Usage: run_e2e.sh [BAF_BIN [E2E_DIR]]
+# Defaults to build/compiler/baf and tests/e2e in this checkout.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BAF_BIN="$(realpath "${1:-$SCRIPT_DIR/../build/compiler/baf}")"
 if [[ $# -ge 3 ]]; then
     E2E_DIR="$3"
 else
-    E2E_DIR="$2"
+    E2E_DIR="${2:-$SCRIPT_DIR/e2e}"
+fi
+if [[ ! -x "$BAF_BIN" ]]; then
+    echo "run_e2e.sh: compiler not found at $BAF_BIN; build it or pass its path as the first argument" >&2
+    exit 2
 fi
 E2E_DIR="$(cd "$E2E_DIR" && pwd)"
 cd "$E2E_DIR/../.."
@@ -166,6 +173,14 @@ TRACES
         printf '%s\n' "$overflow_err"
         exit 1
     fi
+    main_overflow_err="$("$BAF_BIN" run "$E2E_DIR/main_stack_overflow.baf" ${flag:+"$flag"} 2>&1 >/dev/null || true)"
+    if [[ "$(head -1 <<< "$main_overflow_err")" != "panic: stack overflow in main (limit set by ulimit -s)" ||
+          "$main_overflow_err" != *'main_stack_overflow.baf'*' in forever'* ]]; then
+        echo "FAIL ($mode) main_stack_overflow.baf:"
+        printf '%s\n' "$main_overflow_err"
+        exit 1
+    fi
+    echo "PASS ($mode) main_stack_overflow.baf"
     run_case "$E2E_DIR/task_stack_segments.baf" "67961066 0.003428571 0.003428571" "$flag" "$mode"
     run_case "$E2E_DIR/atomic.baf" "atomic ok" "$flag" "$mode"
     run_case "$E2E_DIR/hints.baf" "total=200 twice=6 value=42 pick=2" "$flag" "$mode"

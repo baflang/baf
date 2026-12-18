@@ -1271,6 +1271,37 @@ bool grow_stack(Task* t, uintptr_t addr) {
     return true;
 }
 
+// Set once baf_task_init has made the main thread's thread pointer a Worker.
+bool tasks_started = false;
+
+// Whether a fault at addr lies at the bound the main thread's stack may grow to.
+bool is_main_overflow(uintptr_t addr) {
+    return main_stack_low != 0 && addr < main_stack_low + kMainOverflowSlack &&
+           addr + kMainOverflowSlack >= main_stack_low;
+}
+
+// Gives the main thread an alternate signal stack once for the life of the
+// process, since the runtime may be initialized again after a shutdown.
+void install_main_sig_stack() {
+    static void* main_sig_stack = nullptr;
+    if (main_sig_stack != nullptr) {
+        return;
+    }
+    void* mem = map_stack(kSigMappingBytes, kGuardBytes);
+    if (mem == nullptr) {
+        baf_gc_detail::panic_gc("panic: out of memory allocating signal stack", 0, false);
+    }
+    KernelStack ss{};
+    ss.sp = static_cast<uint8_t*>(mem) + kGuardBytes;
+    ss.flags = 0;
+    ss.size = kSigStackBytes;
+    const int64_t rc = syscall(SYS_sigaltstack, reinterpret_cast<uint64_t>(&ss), 0);
+    if (rc != 0) {
+        baf_gc_detail::panic_gc("panic: could not set signal stack, Linux errno ", -rc, true);
+    }
+    main_sig_stack = mem;
+}
+
 // Prints the trace of the code that faulted, from the registers it had.
 void trace_fault(void* ucontext) {
     const auto* uc = static_cast<const uint8_t*>(ucontext);
@@ -1295,6 +1326,14 @@ BAF_NO_SPLIT_STACK void overflow_handler(int sig, void* info, void* ucontext) {
     // thread the thread pointer is not a Worker.
     Worker* w = current_worker();
     Task* t = (w != nullptr && is_known_worker(w)) ? w->current : nullptr;
+    // Before baf_task_init, and in programs that never spawn, only the main
+    // thread runs Baf code and the thread pointer is not a Worker yet.
+    const bool main_before_tasks = t == nullptr && !__atomic_load_n(&tasks_started, __ATOMIC_ACQUIRE);
+    if (main_before_tasks && sig == static_cast<int>(kSigSegv) && is_main_overflow(addr)) {
+        write_overflow("panic: stack overflow in main (limit set by ulimit -s)\n");
+        trace_fault(ucontext);
+        baf_sys_exit(1);
+    }
     if (t != nullptr && sig == static_cast<int>(kSigSegv)) {
         if (BAF_SEGMENTED_STACKS && !t->is_main) {
             // Segments have no guard pages; this fault is not an overflow.
@@ -1312,8 +1351,7 @@ BAF_NO_SPLIT_STACK void overflow_handler(int sig, void* info, void* ucontext) {
                 write_overflow("panic: out of memory growing task stack\n");
                 baf_sys_exit(1);
             }
-        } else if (t->is_main && main_stack_low != 0 && addr < main_stack_low + kMainOverflowSlack &&
-                   addr + kMainOverflowSlack >= main_stack_low) {
+        } else if (t->is_main && is_main_overflow(addr)) {
             write_overflow("panic: stack overflow in main (limit set by ulimit -s)\n");
             trace_fault(ucontext);
             baf_sys_exit(1);
@@ -2965,6 +3003,13 @@ void netpoll_free(PollDesc* pd) {
     g_poll_free = pd;
 }
 
+// Installs the stack overflow handler for the main thread. Every program
+// calls this from baf_rt_init, whether or not it spawns tasks.
+void install_main_overflow_handler() {
+    install_main_sig_stack();
+    install_overflow_handler();
+}
+
 } // namespace baf_thread_detail
 
 extern "C" {
@@ -3023,15 +3068,10 @@ void baf_task_init(void* const* const* roots, uint64_t count) {
     if (!set_thread_pointer(&main_worker)) {
         baf_gc_detail::panic_gc("panic: could not initialize native tasks", 0, false);
     }
-    // The main thread keeps its alternate stack for the life of the process,
-    // since the runtime may be initialized again after a shutdown.
-    static void* main_sig_stack = nullptr;
-    if (main_sig_stack == nullptr) {
-        install_sig_stack(&main_worker);
-        main_sig_stack = main_worker.sig_stack;
-    }
+    // baf_rt_init already gave the main thread its alternate stack and
+    // installed the overflow handler; the main worker owns no signal stack.
     main_worker.sig_stack = nullptr;
-    install_overflow_handler();
+    __atomic_store_n(&tasks_started, true, __ATOMIC_RELEASE);
     baf_thread_detail::hooks = TaskHooks{
         heap_access_enter_impl,
         heap_access_exit_impl,

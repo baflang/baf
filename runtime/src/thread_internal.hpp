@@ -34,6 +34,8 @@ inline void cpu_relax() {
 // reserves its pages without charging them to the commit limit.
 void* map_stack(uint64_t size, uint64_t guard_size, bool lazy = false);
 bool set_thread_pointer(void* ptr);
+// Installs the stack overflow handler and the main thread's alternate signal stack.
+void install_main_overflow_handler();
 int64_t clone_thread(uint64_t flags, void* stack, int32_t* tid, void* tls, void (*entry)());
 void ctx_switch(void** from_sp, void* to_sp);
 void* init_context(void* stack_top, void (*entry)());

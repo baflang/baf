@@ -861,6 +861,7 @@ void baf_rt_init(void) {
     g_sweep_live_bytes = 0;
     g_fast_span = nullptr;
     baf_gc_fast = {nullptr, nullptr, nullptr};
+    baf_thread_detail::install_main_overflow_handler();
 }
 
 void baf_rt_shutdown(void) {
