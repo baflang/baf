@@ -98,6 +98,9 @@ struct Task {
     BafTaskChildFn child_runner;
     void* scope_state;
     void* child_fn;
+    // Head of the task's immutable task-local binding list (a managed object).
+    // Spawned children copy it; the list is never mutated in place.
+    void* locals;
 };
 
 struct Worker {
@@ -812,6 +815,7 @@ Task* alloc_task_and_stack(Worker* w) {
         t->child_runner = nullptr;
         t->scope_state = nullptr;
         t->child_fn = nullptr;
+        t->locals = nullptr;
         return t;
     }
 
@@ -930,6 +934,7 @@ void task_exit_cb(Task* t, void*) {
     t->child_fn = nullptr;
     t->env = nullptr;
     t->roots = nullptr;
+    t->locals = nullptr;
     __atomic_store_n(&t->cancel_node, nullptr, __ATOMIC_RELEASE);
     park_current(task_exit_cb, nullptr);
     __builtin_trap();
@@ -2182,6 +2187,9 @@ void mark_task_roots_impl(BafGcMarkCb mark, void* ctx) {
         if (t->scope_state != nullptr) {
             mark(t->scope_state, ctx);
         }
+        if (t->locals != nullptr) {
+            mark(t->locals, ctx);
+        }
         for (BafGcFrame* frame = t->roots; frame != nullptr; frame = frame->prev) {
             for (uint64_t i = 0; i < frame->root_count; ++i) {
                 mark(frame->roots[i], ctx);
@@ -2601,6 +2609,7 @@ void baf_task_spawn_scoped(BafTaskFn fn, void* env, uint64_t cancel_handle) {
     t->fn = fn;
     t->env = env;
     t->roots = nullptr;
+    t->locals = (w != nullptr && w->current != nullptr) ? w->current->locals : nullptr;
     __atomic_store_n(&t->cancel_node, reinterpret_cast<CancelNode*>(cancel_handle), __ATOMIC_RELEASE);
     t->sp = init_context(static_cast<uint8_t*>(t->stack) + kTaskMappingBytes, task_entry);
     if (w != nullptr) {
@@ -2622,6 +2631,7 @@ void baf_task_spawn_child(BafTaskChildFn runner, void* state, void* fn_ptr, void
     t->env = env_ptr;
     t->fn = nullptr;
     t->roots = nullptr;
+    t->locals = (w != nullptr && w->current != nullptr) ? w->current->locals : nullptr;
     __atomic_store_n(&t->cancel_node, reinterpret_cast<CancelNode*>(cancel_handle), __ATOMIC_RELEASE);
     t->sp = init_context(static_cast<uint8_t*>(t->stack) + kTaskMappingBytes, task_entry);
     if (w != nullptr) {
@@ -2731,6 +2741,24 @@ int32_t baf_task_cancel_reason(uint64_t cancel_handle) {
 
 int32_t baf_task_current_cancel_reason(void) {
     return baf_thread_detail::task_check_cancel();
+}
+
+void* baf_task_locals(void) {
+    if (!baf_rt_threaded) {
+        return nullptr;
+    }
+    Worker* w = current_worker();
+    return (w != nullptr && w->current != nullptr) ? w->current->locals : nullptr;
+}
+
+void baf_task_set_locals(void* head) {
+    if (!baf_rt_threaded) {
+        return;
+    }
+    Worker* w = current_worker();
+    if (w != nullptr && w->current != nullptr) {
+        w->current->locals = head;
+    }
 }
 
 int32_t baf_task_sleep_cancellable(int64_t ns) {

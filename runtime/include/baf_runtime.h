@@ -61,6 +61,11 @@ void baf_task_cancel(uint64_t cancel_handle, int32_t reason);
 int32_t baf_task_cancel_reason(uint64_t cancel_handle);
 int32_t baf_task_current_cancel_reason(void);
 int32_t baf_task_sleep_cancellable(int64_t ns);
+/* The current task's task-local binding list, an immutable managed list that
+   spawned children inherit by pointer. Null outside a threaded program, where
+   std/task keeps the list itself. Stores need no barrier: the slot is a root. */
+void* baf_task_locals(void);
+void baf_task_set_locals(void* head);
 void baf_task_drain(void);
 void baf_task_safepoint(void);
 void baf_task_block_begin(void);

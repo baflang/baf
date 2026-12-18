@@ -3,7 +3,8 @@
 //! Child tasks share the process heap and file descriptors. Use synchronization
 //! from `sync` when tasks share mutable state. Blocking network operations
 //! and cancellable sleeps yield to the scheduler and wake on cancellation
-//! or deadline expiration.
+//! or deadline expiration. A `Local` carries task-local values, such as
+//! request IDs, from a task to the children it spawns.
 
 import (
     "atomic"
@@ -17,6 +18,9 @@ extern fn baf_task_cancel(cancel_handle u64, reason i32) void
 extern fn baf_task_cancel_reason(cancel_handle u64) i32
 extern fn baf_task_current_cancel_reason() i32
 extern fn baf_task_sleep_cancellable(ns i64) i32
+extern fn baf_task_locals() *local_binding
+extern fn baf_task_set_locals(head *local_binding) void
+extern runtime fn baf_rt_is_threaded() bool
 
 intrinsic fn start_task(cancel u64, state *ScopeState, f fn() error, runner fn(*ScopeState, fn() error) void) void
 
@@ -205,4 +209,93 @@ pub fn check_canceled() error {
 // sleep parks the current task for d and wakes early on cancellation.
 pub fn sleep(d time.Duration) error {
     return error_from_reason(baf_task_sleep_cancellable(d.ns))
+}
+
+// Identifies a Local. Its address is the key, so it needs a nonzero size.
+type local_key struct {
+    unused u8
+}
+
+// One binding in a task's immutable task-local list. Bindings are never
+// modified after they are published, so a child task shares its parent's
+// list by copying the head pointer when it is spawned.
+type local_binding struct {
+    next  *local_binding
+    key   *local_key
+    value any
+}
+
+// The binding list of a program that never spawns tasks. Programs that do
+// keep the list on each task in the runtime.
+var unthreaded_locals *local_binding
+
+fn current_locals() *local_binding {
+    if baf_rt_is_threaded() {
+        return baf_task_locals()
+    }
+    return unthreaded_locals
+}
+
+fn set_current_locals(head *local_binding) void {
+    if baf_rt_is_threaded() {
+        baf_task_set_locals(head)
+    } else {
+        unthreaded_locals = head
+    }
+}
+
+// Local is a task-local value of type T. A value bound with `with` is visible
+// to the current task until `with` returns, and to every child task spawned
+// in the meantime, including children of children. A child keeps the values
+// that were bound when it was spawned; later bindings in either task do not
+// affect the other.
+//
+// Each Local variable is a distinct key, identified by its address, so
+// declare one as a package-level variable and do not copy it:
+//
+// ```baf
+// var request_id task.Local<str>
+//
+// fn handle(id str) error {
+//     return request_id.with(id, () error => {
+//         return task.scope((s task.Scope) error => {
+//             s.spawn(() error => {
+//                 rid := request_id.get() or "" // id
+//                 return nil
+//             })
+//             return nil
+//         })
+//     })
+// }
+// ```
+pub type Local<T> struct {
+    key local_key
+}
+
+// get returns the innermost value bound to l in the current task and true, or
+// the zero value of T and false if l is unbound. Use `l.get() or fallback`
+// for a default.
+pub fn (l *Local<T>) get() (T, bool) {
+    key := &l.key
+    for b := current_locals(); b != nil; b = b.next {
+        if b.key == key {
+            return unbox<T>(b.value)
+        }
+    }
+    var zero T
+    return zero, false
+}
+
+// with binds value to l while body runs and returns body's error. The binding
+// shadows any outer one and is undone when body returns.
+pub fn (l *Local<T>) with(value T, body fn() error) error {
+    prev := current_locals()
+    b := new(local_binding)
+    b.next = prev
+    b.key = &l.key
+    b.value = any(value)
+    set_current_locals(b)
+    err := body()
+    set_current_locals(prev)
+    return err
 }
