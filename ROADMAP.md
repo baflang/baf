@@ -12,7 +12,7 @@
 - [x] `flag` — Typed command-line flags, argument parsing, and usage text.
 - [x] `io/fs` — Read-only filesystem interfaces for opening, listing, and walking files on disk or in memory.
 - [ ] `log` — Structured logging with levels, fields, and text and JSON output.
-- [ ] `maps` — Generic helpers for cloning and merging maps and collecting keys and values.
+- [x] `maps` — Generic helpers for cloning, merging, comparing, and filtering maps and collecting keys and values.
 - [x] `math/rand` — Seeded pseudorandom generators and shuffling for tests, simulations, and benchmarks. `crypto/rand` has the same helpers without a seed.
 - [x] `net/url` — URL parsing, percent escaping for path segments and query parameters, and repeated query values.
 - [x] `os/env` — Load typed configuration from environment variables into annotated structs.
