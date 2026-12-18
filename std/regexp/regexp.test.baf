@@ -311,3 +311,85 @@ fn bench_find_all_greedy_rescan(b *bench.B) void {
         }
     }
 }
+
+fn test_bit_state_windows(t *testing.T) void {
+    re := must_compile("[0-9]+\\.[0-9]+")
+    // Matches straddle window boundaries as the window slides.
+    text := ""
+    want := []Span{}
+    for i := 0; i < 200; i++ {
+        text += "ab 12.5 "
+        want = append(want, Span{i * 8 + 3, i * 8 + 7})
+    }
+    assert_spans(t, re.find_all(text, -1), want, "matches across sliding windows")
+
+    // A match longer than any window falls back to the Pike VM.
+    long := strings.repeat("x", 100) + strings.repeat("1", 2000) + ".5 9.9"
+    assert_spans(t, re.find_all(long, -1), []Span{Span{100, 2102}, Span{2103, 2106}}, "match longer than a window")
+
+    // Leftmost-longest keeps going past the window from a start near its end.
+    posix := compile_with("a|a+b*", Options{longest: true}) catch { panic("compile") }
+    pad := strings.repeat("-", 300)
+    body := strings.repeat("a", 400) + strings.repeat("b", 400)
+    assert_spans(t, posix.find_all(pad + body + "-ab", -1), []Span{Span{300, 1100}, Span{1101, 1103}}, "longest match past a window")
+
+    // Captures survive a retry in a fresh window.
+    groups := must_compile("(x+)(y)")
+    input := strings.repeat(".", 250) + strings.repeat("x", 400) + "y"
+    assert_spans(t, groups.captures(input), []Span{Span{250, 651}, Span{250, 650}, Span{650, 651}}, "captures after a window retry")
+
+    // A multi-byte code point that ends past the window limit.
+    wide := must_compile("é+z")
+    input = strings.repeat(".", 255) + strings.repeat("é", 300) + "z"
+    assert_spans(t, wide.find_all(input, -1), []Span{Span{255, 856}}, "code points across a window limit")
+
+    // End anchors only hold at the end of the text, not of a window.
+    end := must_compile("[a-z]+$")
+    input = strings.repeat("ab ", 400) + "tail"
+    assert_spans(t, end.find_all(input, -1), []Span{Span{1200, 1204}}, "end anchor in a later window")
+}
+
+fn test_bit_state_windows_match_pike(t *testing.T) void {
+    patterns := []str{
+        "(a+)(b*)",
+        "[0-9]+\\.[0-9]+",
+        "(x|xy)(y*)z",
+        "\\b[a-z]+\\b",
+        "(?m)^[a-c ]*$",
+        "é+(a|b)",
+        "(?:ab|a)*c",
+        "[^z]*z",
+    }
+    alphabet := []str{"a", "b", "c", "x", "y", "z", " ", "\n", "1", "2", ".", "é", "aaaa", "bbbbbbbb"}
+    r := rand.seeded(7)
+    for _, pattern := range patterns {
+        for _, longest := range []bool{false, true} {
+            re := compile_with(pattern, Options{longest: longest}) catch err { panic(err.error()) }
+            bits := new_machine(re, re.groups)
+            pike := new_machine(re, re.groups)
+            for round := 0; round < 40; round++ {
+                var b strings.Builder
+                size := 200 + r.int_n(1500)
+                for i := 0; i < size; i++ {
+                    _, _ = b.write_string(alphabet[r.int_n(len(alphabet))])
+                }
+                text := b.string()
+                start := r.int_n(len(text) + 1)
+                if !re.anchored {
+                    start = re.candidate(text, start)
+                }
+                got, got_ok := bits.search_bits(text, start, false)
+                want, want_ok := pike.search_nfa(text, start, false)
+                message := fmt.sprintf("%s longest=%t round %d from %d", pattern, longest, round, start)
+                t.assert(got_ok == want_ok, message + ": found")
+                if !got_ok || !want_ok {
+                    continue
+                }
+                assert_spans(t, []Span{got}, []Span{want}, message)
+                for g := 1; g <= re.groups; g++ {
+                    assert_spans(t, []Span{bits.group_span(g)}, []Span{pike.group_span(g)}, message + " group")
+                }
+            }
+        }
+    }
+}

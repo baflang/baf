@@ -1,6 +1,7 @@
 //! Files, directories, standard streams, environment variables, and process information.
 
 import (
+    "atomic"
     "crypto/rand"
     "errors"
     "io"
@@ -332,7 +333,12 @@ pub type DirEntry struct {
 // Represents an open file descriptor.
 pub type File struct {
     raw_fd i64
+    // The name the File was opened with. For a File opened relative to a
+    // directory, the name relative to parent: the full name is joined only
+    // when asked for, so walking a deep tree does not copy every ancestor's
+    // name once per level.
     path   str
+    parent *File
 }
 
 var stdin_file = File{raw_fd: 0, path: "/dev/stdin"}
@@ -367,7 +373,10 @@ pub fn (f *File) name() str {
     if f == nil {
         return ""
     }
-    return f.path
+    if f.parent == nil {
+        return f.path
+    }
+    return join_path(f.parent.name(), f.path)
 }
 
 // Reads up to len(buf) bytes from the file.
@@ -375,7 +384,7 @@ pub fn (f *File) read(buf []u8) (i64, error) {
     if f == nil || f.raw_fd < 0 {
         name := ""
         if f != nil {
-            name = f.path
+            name = f.name()
         }
         return 0, path_error("read", name, err_ebadf)
     }
@@ -384,7 +393,7 @@ pub fn (f *File) read(buf []u8) (i64, error) {
     }
     n := raw_read(f.raw_fd, buf)
     if n < 0 {
-        return 0, path_error("read", f.path, -n)
+        return 0, path_error("read", f.name(), -n)
     }
     if n == 0 {
         return 0, io.eof()
@@ -397,7 +406,7 @@ pub fn (f *File) write(data []u8) (i64, error) {
     if f == nil || f.raw_fd < 0 {
         name := ""
         if f != nil {
-            name = f.path
+            name = f.name()
         }
         return 0, path_error("write", name, err_ebadf)
     }
@@ -408,7 +417,7 @@ pub fn (f *File) write(data []u8) (i64, error) {
     for written < len(data) {
         n := raw_write(f.raw_fd, data[written:])
         if n < 0 {
-            return written, path_error("write", f.path, -n)
+            return written, path_error("write", f.name(), -n)
         }
         if n == 0 {
             return written, io.short_write()
@@ -428,13 +437,13 @@ pub fn (f *File) seek(offset i64, whence i64) (i64, error) {
     if f == nil || f.raw_fd < 0 {
         name := ""
         if f != nil {
-            name = f.path
+            name = f.name()
         }
         return 0, path_error("seek", name, err_ebadf)
     }
     pos := raw_lseek(f.raw_fd, offset, whence)
     if pos < 0 {
-        return 0, path_error("seek", f.path, -pos)
+        return 0, path_error("seek", f.name(), -pos)
     }
     return pos, nil
 }
@@ -444,13 +453,13 @@ pub fn (f *File) sync() error {
     if f == nil || f.raw_fd < 0 {
         name := ""
         if f != nil {
-            name = f.path
+            name = f.name()
         }
         return path_error("sync", name, err_ebadf)
     }
     rc := raw_fsync(f.raw_fd)
     if rc < 0 {
-        return path_error("sync", f.path, -rc)
+        return path_error("sync", f.name(), -rc)
     }
     return nil
 }
@@ -520,15 +529,16 @@ pub fn (f *File) stat() (FileInfo, error) {
     if f == nil || f.raw_fd < 0 {
         name := ""
         if f != nil {
-            name = f.path
+            name = f.name()
         }
         return FileInfo{}, path_error("stat", name, err_ebadf)
     }
     var raw RawStat
     rc := raw_fstat(f.raw_fd, &raw)
     if rc < 0 {
-        return FileInfo{}, path_error("stat", f.path, -rc)
+        return FileInfo{}, path_error("stat", f.name(), -rc)
     }
+    // A name relative to a parent has the same base as the joined name.
     return info_from_raw(f.path, &raw), nil
 }
 
@@ -537,7 +547,7 @@ pub fn (f *File) close() error {
     if f == nil || f.raw_fd < 0 {
         name := ""
         if f != nil {
-            name = f.path
+            name = f.name()
         }
         return path_error("close", name, err_ebadf)
     }
@@ -545,7 +555,7 @@ pub fn (f *File) close() error {
     f.raw_fd = -1
     rc := raw_close(fd)
     if rc < 0 {
-        return path_error("close", f.path, -rc)
+        return path_error("close", f.name(), -rc)
     }
     return nil
 }
@@ -771,7 +781,7 @@ fn (f *File) path_of(name str) str {
     if len(name) > 0 && name[0] == '/' {
         return name
     }
-    return join_path(f.path, name)
+    return join_path(f.name(), name)
 }
 
 // Checks that f is open, for a method that resolves names relative to it.
@@ -794,7 +804,10 @@ pub fn (f *File) open_at(name str, flags i64, perm u32) (*File, error) {
     }
     child := new(File)
     child.raw_fd = fd
-    child.path = f.path_of(name)
+    child.path = name
+    if len(name) == 0 || name[0] != '/' {
+        child.parent = f
+    }
     return child, nil
 }
 
@@ -840,18 +853,38 @@ pub fn (f *File) read_dir() ([]DirEntry, error) {
 // file system lists them, without "." and "..". Each call lists the whole
 // directory from the start.
 pub fn (f *File) read_dir_unsorted() ([]DirEntry, error) {
-    dirfd := try f.dir_fd("readdir", f.name())
+    if f == nil || f.raw_fd < 0 {
+        return nil, path_error("readdir", f.name(), err_ebadf)
+    }
+    if dirent_buf_busy.swap(true) {
+        return f.read_dir_into(make([]u8, dirent_buf_size))
+    }
+    entries, err := f.read_dir_into(dirent_buf[:])
+    dirent_buf_busy.store(false)
+    return entries, err
+}
+
+// The kernel's records for a directory listing are read into one shared
+// buffer, so walking a tree does not allocate a fresh one per directory.
+// A listing that finds it in use, in another task, allocates its own.
+const dirent_buf_size i64 = 4096
+var dirent_buf [4096]u8
+var dirent_buf_busy atomic.Bool
+
+// Lists the directory open as f using kbuf for the kernel's records. Names
+// are copied out of kbuf.
+fn (f *File) read_dir_into(kbuf []u8) ([]DirEntry, error) {
+    dirfd := f.raw_fd
     rc := raw_lseek(dirfd, 0, seek_start)
     if rc < 0 {
-        return nil, path_error("readdir", f.path, -rc)
+        return nil, path_error("readdir", f.name(), -rc)
     }
 
     entries := make([]DirEntry, 0, 16)
-    kbuf := make([]u8, 4096)
     for {
         n := raw_getdents(dirfd, kbuf)
         if n < 0 {
-            return nil, path_error("readdir", f.path, -n)
+            return nil, path_error("readdir", f.name(), -n)
         }
         if n == 0 {
             break
