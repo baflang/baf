@@ -653,6 +653,8 @@ const Type* TypeChecker::check_call_target(const CallExpr& call, const Expr* cal
                 tmpl, gm.pkg_id, f_imps, std::move(bindings), method_cache_args(*sinfo, ordered_args),
                 sinfo->name, call_expr->span, res);
             const FuncSig& sig = res.func_sigs.at(inst);
+            // An unresolvable receiver (e.g. its struct name was redeclared) was already reported.
+            if (!sig.receiver_type) return nullptr;
 
             bool auto_addr = false;
             bool auto_deref = false;
@@ -673,6 +675,7 @@ const Type* TypeChecker::check_call_target(const CallExpr& call, const Expr* cal
         }
         const FuncDecl* mfn = m_it->second;
         const FuncSig& sig = res.func_sigs.at(mfn);
+        if (!sig.receiver_type) return nullptr; // unresolvable receiver, already reported
         if (sinfo->owner_pkg_id != current_pkg_id_ && !sig.is_public) {
             diag_.report_error(call.callee->span,
                                std::format("cannot call private method '{}' on struct '{}'",

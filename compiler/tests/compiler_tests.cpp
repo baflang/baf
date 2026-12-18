@@ -1942,6 +1942,72 @@ void test_array_types() {
     }
 }
 
+// A redeclared type name must not crash the checker: the first declaration wins and
+// only the redeclaration is reported. Used to segfault calling methods of a generic
+// struct when a later plain struct reused its name.
+void test_redeclared_types() {
+    using namespace baf_lang;
+    auto check_errors = [](std::string_view src) {
+        DiagnosticEngine diag;
+        Lexer lex(src, diag);
+        auto toks = lex.tokenize();
+        Parser parser(toks, diag);
+        auto file = parser.parse_file();
+        EXPECT_TRUE(file.has_value());
+        if (!file) return std::vector<std::string>{};
+        TypeChecker tc(diag);
+        (void)tc.check(*file);
+        std::vector<std::string> msgs;
+        for (const auto& d : diag.diagnostics()) msgs.push_back(d.message);
+        return msgs;
+    };
+
+    {
+        auto msgs = check_errors(
+            "type Box<T> struct {\n"
+            "    val T\n"
+            "}\n"
+            "fn (b *Box<T>) get() T {\n"
+            "    return b.val\n"
+            "}\n"
+            "fn (b *Box<T>) transform<U>(f fn(T) U) Box<U> {\n"
+            "    return Box<U>{val: f(b.val)}\n"
+            "}\n"
+            "type Box struct {\n"
+            "    n i64\n"
+            "}\n"
+            "fn main() void {\n"
+            "    text := Box<str>{val: \"four\"}\n"
+            "    a := text.transform<i64>(v => len(v))\n"
+            "    b := text.transform((v str) => len(v))\n"
+            "    c := text.get()\n"
+            "    _ = a\n"
+            "    _ = b\n"
+            "    _ = c\n"
+            "}\n");
+        EXPECT_EQ(msgs.size(), size_t{1});
+        EXPECT_TRUE(!msgs.empty() && msgs[0] == "redeclaration of top-level symbol 'Box'");
+    }
+
+    // The dropped declaration's fields are not merged into the surviving struct.
+    {
+        auto msgs = check_errors(
+            "type P struct {\n"
+            "    x i64\n"
+            "}\n"
+            "type P struct {\n"
+            "    y i64\n"
+            "}\n"
+            "fn main() void {\n"
+            "    p := P{x: 1}\n"
+            "    _ = p.y\n"
+            "}\n");
+        EXPECT_EQ(msgs.size(), size_t{2});
+        EXPECT_TRUE(msgs.size() == 2 && msgs[0] == "redeclaration of top-level symbol 'P'");
+        EXPECT_TRUE(msgs.size() == 2 && msgs[1].find("'y'") != std::string::npos);
+    }
+}
+
 int main() {
     test_lexer_asi_and_keywords();
     test_parser_disambiguation_and_methods();
@@ -1968,6 +2034,7 @@ int main() {
     test_explicit_void_and_symmetry();
     test_runtime_safety_checks();
     test_array_types();
+    test_redeclared_types();
 
     if (g_failures == 0) {
         std::println("All compiler unit tests passed.");

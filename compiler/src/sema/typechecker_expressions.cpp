@@ -536,6 +536,7 @@ const Type* TypeChecker::check_field(const FieldExpr& field, const Expr* field_e
     if (auto mit = sinfo->methods.find(field.field); mit != sinfo->methods.end()) {
         const FuncDecl* mfn = mit->second;
         const FuncSig& sig = res.func_sigs.at(mfn);
+        if (!sig.receiver_type) return nullptr; // unresolvable receiver, already reported
         if (sinfo->owner_pkg_id != current_pkg_id_ && !sig.is_public) {
             diag_.report_error(field_expr->span,
                                std::format("cannot access private method '{}' of struct '{}'",

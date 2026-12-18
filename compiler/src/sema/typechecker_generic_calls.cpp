@@ -489,6 +489,8 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
             tmpl, gm.pkg_id, f_imps, std::move(bindings), method_cache_args(*sinfo, targs),
             sinfo->name, gi_expr->span, res);
         const FuncSig& sig = res.func_sigs.at(inst);
+        // An unresolvable receiver (e.g. its struct name was redeclared) was already reported.
+        if (!sig.receiver_type) return nullptr;
 
         bool auto_addr = false;
         bool auto_deref = false;

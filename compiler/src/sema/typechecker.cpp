@@ -130,18 +130,26 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
 
     // Pass 1a: Register struct and interface names (concrete and generic)
     std::unordered_set<std::string> top_names;
+    // Returns false, after reporting, when the name is already taken.
     auto claim_top_name = [&](const std::string& name, SourceSpan span) {
-        if (name == "_") return;
+        if (name == "_") return true;
         if (!top_names.insert(name).second) {
             diag_.report_error(span, std::format("redeclaration of top-level symbol '{}'", name));
+            return false;
         }
+        return true;
     };
+    // Type declarations dropped as redeclarations; the first declaration of a name wins.
+    std::unordered_set<const void*> dropped_type_decls;
 
     std::unordered_map<std::string, Type*> mutable_structs;
     std::unordered_map<std::string, Type*> mutable_interfaces;
     for (const auto& decl : file.decls) {
         if (const auto* st = std::get_if<StructDecl>(&decl.node)) {
-            claim_top_name(st->name, st->span);
+            if (!claim_top_name(st->name, st->span)) {
+                dropped_type_decls.insert(st);
+                continue;
+            }
             if (res.types.lookup_builtin(st->name) != nullptr) {
                 diag_.report_error(st->span, std::format("cannot shadow builtin type '{}'", st->name));
                 continue;
@@ -155,7 +163,10 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
                 struct_decl_infos_[st] = ty->struct_info;
             }
         } else if (const auto* iface = std::get_if<InterfaceDecl>(&decl.node)) {
-            claim_top_name(iface->name, iface->span);
+            if (!claim_top_name(iface->name, iface->span)) {
+                dropped_type_decls.insert(iface);
+                continue;
+            }
             if (res.types.lookup_builtin(iface->name) != nullptr) {
                 diag_.report_error(iface->span, std::format("cannot shadow builtin type '{}'", iface->name));
                 continue;
@@ -202,6 +213,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     // Pass 1b (Part 2): Resolve non-generic struct fields and interface methods
     for (const auto& decl : file.decls) {
         if (const auto* st = std::get_if<StructDecl>(&decl.node)) {
+            if (dropped_type_decls.contains(st)) continue;
             auto it = mutable_structs.find(st->name);
             if (it == mutable_structs.end()) continue;
             StructInfo* info = it->second->struct_info;
@@ -225,6 +237,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
                 info->fields.push_back(StructFieldInfo{f.name, fty, f.is_public, idx, {}});
             }
         } else if (const auto* iface = std::get_if<InterfaceDecl>(&decl.node)) {
+            if (dropped_type_decls.contains(iface)) continue;
             auto it = mutable_interfaces.find(iface->name);
             if (it == mutable_interfaces.end()) continue;
             InterfaceInfo* info = it->second->interface_info;
