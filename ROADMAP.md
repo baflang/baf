@@ -17,7 +17,7 @@
 - [x] `net/url` — URL parsing, percent escaping for path segments and query parameters, and repeated query values.
 - [x] `os/env` — Load typed configuration from environment variables into annotated structs.
 - [ ] `os/signal` — Handle process signals such as `SIGINT` and `SIGTERM` for graceful shutdown.
-- [ ] `path/filepath` — OS-aware path joining, cleaning, relative paths, and globbing.
+- [x] `path/filepath` — OS-aware path joining, cleaning, relative paths, matching, globbing, and directory walks.
 - [x] `regexp` — Regular expression matching, capture groups, splitting, and replacement.
 - [x] `unicode` — Unicode character properties and case mapping.
 
