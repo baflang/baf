@@ -53,15 +53,113 @@ impl Patterns {
     }
 }
 
+struct ScanPatterns {
+    email: Regex,
+    address: Regex,
+    absent: Regex,
+    status: Regex,
+}
+
+impl ScanPatterns {
+    fn process(&self, doc: &str, mut hash: u64) -> u64 {
+        let mut emails = 0;
+        for span in self.email.find_iter(doc) {
+            hash = mix(hash, span.start() as u64);
+            hash = mix(hash, span.end() as u64);
+            emails += 1;
+        }
+        hash = mix(hash, emails);
+
+        let mut addresses = 0;
+        for span in self.address.find_iter(doc) {
+            hash = mix(hash, span.start() as u64);
+            hash = mix(hash, span.end() as u64);
+            addresses += 1;
+        }
+        hash = mix(hash, addresses);
+
+        hash = mix(hash, u64::from(self.absent.is_match(doc)));
+
+        if let Some(captures) = self.status.captures(doc) {
+            hash = mix(hash, captures.len() as u64);
+            for capture in captures.iter() {
+                let (start, end) =
+                    capture.map_or((0, 0), |span| (span.start() + 1, span.end() + 1));
+                hash = mix(hash, start as u64);
+                hash = mix(hash, end as u64);
+            }
+        } else {
+            hash = mix(hash, 0);
+        }
+        hash
+    }
+}
+
+fn scan_document() -> (String, usize) {
+    let templates = [
+        "2026-12-18T09:14:03Z worker-7 accepted job 4411 from ops@example.com via 10.0.4.17",
+        "2026-12-18T09:14:05Z worker-2 retried upload for café-owner@bistro.fr after 250ms",
+        "2026-12-18T09:14:09Z gateway forwarded 3 requests to 192.168.12.200 and 172.16.0.3",
+        "2026-12-18T09:14:12Z scheduler queued nightly report for 東京 team, owner kenji.sato@corp.example.jp",
+        "2026-12-18T09:14:20Z cache evicted 1024 entries; next sweep in 30s",
+        "2026-12-18T09:14:31Z auth rejected token for 203.0.113.9: expired 2 hours ago",
+    ];
+    let lines = 256;
+    let mut doc = String::new();
+    for i in 0..lines {
+        doc.push_str(templates[i % templates.len()]);
+        doc.push_str(" seq=");
+        doc.push_str(&i.to_string());
+        doc.push('\n');
+    }
+    doc.push_str("2026-12-18T23:59:59Z shutdown complete, exit status 0\n");
+    (doc, lines + 1)
+}
+
+fn run_scan(batches: usize) {
+    let patterns = ScanPatterns {
+        email: Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap(),
+        address: Regex::new(r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}").unwrap(),
+        absent: Regex::new(r"(?i)(?:panic|fatal error|segfault)").unwrap(),
+        status: Regex::new(r"(?<what>[a-z]+) complete, exit status (?<code>[0-9]+)").unwrap(),
+    };
+    let (doc, lines) = scan_document();
+    let mut samples = vec![0; batches];
+    let mut hash = 0xcbf2_9ce4_8422_2325;
+    let started = Instant::now();
+    for sample in &mut samples {
+        let batch_started = Instant::now();
+        hash = patterns.process(&doc, hash);
+        *sample = batch_started.elapsed().as_nanos();
+    }
+    let elapsed = started.elapsed().as_nanos();
+
+    println!(
+        "{} {} {elapsed}",
+        hash & 0x7fff_ffff_ffff_ffff,
+        batches * lines
+    );
+    for sample in samples {
+        println!("{sample}");
+    }
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
-    assert_eq!(args.len(), 2, "usage: regexp batches");
-    let batches: usize = args[1].parse().expect("invalid batch count");
+    assert_eq!(args.len(), 3, "usage: regexp logs|scan batches");
+    let batches: usize = args[2].parse().expect("invalid batch count");
     assert!(
         (1..=1_000_000).contains(&batches),
         "batches must be between 1 and 1000000"
     );
+    match args[1].as_str() {
+        "logs" => run_logs(batches),
+        "scan" => run_scan(batches),
+        _ => panic!("mode must be logs or scan"),
+    }
+}
 
+fn run_logs(batches: usize) {
     let patterns = Patterns {
         health: Regex::new(r"^INFO (?:GET|HEAD) /(?:healthz|readyz)[? ]").unwrap(),
         request: Regex::new(

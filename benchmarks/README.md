@@ -67,13 +67,21 @@ The runner pins all three languages to one logical CPU on Linux and reports runt
 benchmarks/run.sh --only regexp
 ```
 
-Each sample processes a batch of eight log lines, including UTF-8 paths,
-missing fields, and lines that fail to match. The batch identifies health
-checks, extracts request fields, finds all diagnostic codes, splits metadata
-fields, and redacts token and session values with a capture-based replacement.
+The `logs` case processes a batch of eight log lines in each sample,
+including UTF-8 paths, missing fields, and lines that fail to match. The batch
+identifies health checks, extracts request fields, finds all diagnostic codes,
+splits metadata fields, and redacts token and session values with a
+capture-based replacement.
+
+The `scan` case searches one 23 KB log document in each sample. It finds all
+email addresses and IPv4 addresses, checks for error words that never occur
+with a case-insensitive pattern, and extracts captures from the final line.
+None of these patterns begins with a literal, so start-byte filters skip
+little of the document.
+
 Patterns are compiled once before sampling. The runner compares Baf's
-`regexp`, Go's `regexp`, and Rust's `regex` in one case and verifies the
-checksum, line count, and sample count across all three.
+`regexp`, Go's `regexp`, and Rust's `regex` and verifies the checksum, line
+count, and sample count across all three.
 
 ## Sorting
 

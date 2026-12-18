@@ -59,7 +59,7 @@ RUNTIME_BENCHMARKS = {
     "gc_alloc": RuntimeBenchmark({"": ()}, scale_cpus=True),
     "hashmap_churn": RuntimeBenchmark({"reuse": ("reuse", "8192"), "rotate": ("rotate", "8192")}),
     "json": RuntimeBenchmark({"": ("20000",)}, sample_unit="round trip"),
-    "regexp": RuntimeBenchmark({"": ("2048",)}, sample_unit="log batch"),
+    "regexp": RuntimeBenchmark({"logs": ("logs", "2048"), "scan": ("scan", "256")}, sample_unit="batch"),
     "sort": RuntimeBenchmark({
         "random 1K": ("random", "1024", "512"),
         "random 32K": ("random", "32768", "128"),
