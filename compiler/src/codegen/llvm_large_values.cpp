@@ -408,11 +408,15 @@ void CodegenImpl::lower_large_values() {
     for (const auto& [old_fn, replacement] : replaced) {
         renamed.emplace(old_fn, replacement.function);
     }
-    for (auto* map : {&llvm_funcs_, &fn_wrappers_, &task_runner_bridges_, &bound_method_thunks_}) {
-        for (auto& [decl, fn] : *map) {
+    const auto rename_all = [&](auto& map) {
+        for (auto& [key, fn] : map) {
             if (auto it = renamed.find(fn); it != renamed.end()) fn = it->second;
         }
-    }
+    };
+    rename_all(llvm_funcs_);
+    rename_all(task_runner_bridges_);
+    rename_all(fn_wrappers_);
+    rename_all(bound_method_thunks_);
     for (const auto& [old_fn, replacement] : replaced) {
         if (auto frame = gc_frames_.extract(old_fn)) {
             frame.key() = replacement.function;

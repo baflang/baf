@@ -37,6 +37,7 @@ struct FuncSig {
     const Type* return_type = nullptr;
     std::vector<const Type*> type_args; // for instances of generic functions
     FuncHints hints;                    // from std/hint attributes
+    bool track_caller = false;          // from @source.TrackCaller: takes its call's location as a hidden last argument
     std::string_view source_file;
 };
 
@@ -91,6 +92,8 @@ struct ResolvedCall {
         IntrinsicAtomicSpinHint,
         IntrinsicLikely,
         IntrinsicUnlikely,
+        IntrinsicSourceHere,
+        IntrinsicSourceCaller,
         Conversion,
         ClosureCall,
     };
@@ -230,6 +233,8 @@ struct SemaResult {
     const FuncDecl* benchmark_runner = nullptr;
     std::vector<const FuncDecl*> benchmark_funcs;
     bool uses_spawn = false;
+    // The path that source locations show for each loaded file, keyed by its full path.
+    std::unordered_map<std::string, std::string> source_paths;
 };
 
 class TypeChecker {
@@ -398,6 +403,7 @@ private:
     void check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out, SemaResult& res,
                      bool on_function = false);
     void check_func_hints(const FuncDecl& fn, SemaResult& res);
+    void check_source_caller(const CallExpr& call, const SemaResult& res);
     std::optional<ComptimeFieldBinding> lookup_comptime_field(std::string_view name) const;
     std::optional<const Type*> try_check_comptime_field(const FieldExpr& field, const Expr* field_expr,
                                                         SemaResult& res);
@@ -472,6 +478,7 @@ private:
     std::vector<Scope> scopes_;
     std::vector<Scope> pkg_global_scopes_;
     std::vector<FuncScopeFrame> func_frames_;
+    const FuncDecl* current_func_ = nullptr; // the named function being checked
     std::vector<std::unordered_map<std::string, const Type*>> type_param_scopes_;
     std::vector<std::unordered_map<std::string, ComptimeFieldBinding>> comptime_field_scopes_;
     std::vector<std::unordered_map<std::string, ConstVal>> const_value_scopes_; // parallel to scopes_

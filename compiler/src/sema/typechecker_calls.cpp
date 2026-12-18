@@ -456,6 +456,9 @@ const Type* TypeChecker::check_call_target(const CallExpr& call, const Expr* cal
             if (*ikind == ResolvedCall::Kind::IntrinsicTaskStart) {
                 res.uses_spawn = true;
             }
+            if (*ikind == ResolvedCall::Kind::IntrinsicSourceCaller) {
+                check_source_caller(call, res);
+            }
             call_kind = *ikind;
         }
         check_call_args(sig.params, sig.is_variadic, call, call_expr, id->name, res);
@@ -547,6 +550,9 @@ const Type* TypeChecker::check_call_target(const CallExpr& call, const Expr* cal
                         }
                         if (*ikind == ResolvedCall::Kind::IntrinsicTaskStart) {
                             res.uses_spawn = true;
+                        }
+                        if (*ikind == ResolvedCall::Kind::IntrinsicSourceCaller) {
+                            check_source_caller(call, res);
                         }
                         call_kind = *ikind;
                     }

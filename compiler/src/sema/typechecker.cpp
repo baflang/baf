@@ -116,6 +116,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     struct_decl_infos_.clear();
     pkg_global_scopes_.assign(1, {});
     func_frames_.clear();
+    current_func_ = nullptr;
     type_param_scopes_.clear();
     mono_struct_cache_.clear();
     mono_iface_cache_.clear();
@@ -462,6 +463,7 @@ SemaResult TypeChecker::analyze_program(const Program& prog) {
     // Packages are already in topological order (dependencies first).
     for (const auto& pkg : prog.packages) {
         for (const auto& file : pkg.files) {
+            res.source_paths.emplace(file.path, file.source_path.empty() ? file.path : file.source_path);
             for (const auto& decl : file.ast.decls) {
                 std::visit([&](const auto& node) { declaration_files_.emplace(&node, file.path); }, decl.node);
             }

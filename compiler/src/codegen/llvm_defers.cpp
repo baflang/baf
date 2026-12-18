@@ -73,15 +73,27 @@ void CodegenImpl::emit_delayed_call(const Expr& expr, FuncCtx& fctx) {
         }
     }
 
+    // A panic or a call to a tracked function reports where the defer was written. In a tracked
+    // function that is its caller's location, which only exists at run time, so the environment keeps it.
+    const bool needs_location = rc.kind == ResolvedCall::Kind::BuiltinPanic ||
+                                ((rc.kind == ResolvedCall::Kind::DirectFunc || rc.kind == ResolvedCall::Kind::Method) &&
+                                 rc.func != nullptr && sema_.func_sigs.at(rc.func).track_caller);
+    llvm::Value* location = needs_location ? call_location(fctx, expr.span) : nullptr;
+    const bool captures_location = location != nullptr && !llvm::isa<llvm::Constant>(location);
+
     const uint64_t id = delayed_call_counter_++;
     const char* name = "defer";
     llvm::Value* null_ptr = llvm::ConstantPointerNull::get(ptr_ty_);
     llvm::Value* env = null_ptr;
     llvm::StructType* env_type = nullptr;
-    if (!field_types.empty()) {
+    if (!field_types.empty() || captures_location) {
         std::vector<llvm::Type*> llvm_fields;
         for (const Type* type : field_types) {
             llvm_fields.push_back(to_llvm_type(type));
+        }
+        if (captures_location) {
+            // Locations are constants outside the heap, so the collector need not trace this field.
+            llvm_fields.push_back(ptr_ty_);
         }
         env_type = llvm::StructType::get(*ctx_, llvm_fields);
         const llvm::StructLayout* layout = mod_->getDataLayout().getStructLayout(env_type);
@@ -118,6 +130,9 @@ void CodegenImpl::emit_delayed_call(const Expr& expr, FuncCtx& fctx) {
                 capture(emit_expr(arg.get(), fctx));
             }
         }
+        if (captures_location) {
+            capture(location);
+        }
     }
 
     auto* thunk_type = llvm::FunctionType::get(void_ty_, {ptr_ty_}, false);
@@ -129,6 +144,12 @@ void CodegenImpl::emit_delayed_call(const Expr& expr, FuncCtx& fctx) {
         builder_.SetInsertPoint(llvm::BasicBlock::Create(*ctx_, "entry", thunk));
         llvm::Value* env_arg = &*thunk->arg_begin();
         CallInputs inputs;
+        if (captures_location) {
+            inputs.location = builder_.CreateLoad(
+                ptr_ty_, builder_.CreateStructGEP(env_type, env_arg, field_types.size()), "defer.loc");
+        } else {
+            inputs.location = location;
+        }
         for (size_t i = 0; i < field_types.size(); ++i) {
             llvm::Value* ptr = builder_.CreateStructGEP(env_type, env_arg, i);
             llvm::Value* value = builder_.CreateLoad(to_llvm_type(field_types[i]), ptr);
@@ -140,6 +161,8 @@ void CodegenImpl::emit_delayed_call(const Expr& expr, FuncCtx& fctx) {
         }
         FuncCtx thunk_ctx;
         thunk_ctx.fn = thunk;
+        thunk_ctx.loc_function = fctx.loc_function;
+        thunk_ctx.cur_span = expr.span;
         emit_call(call, &expr, thunk_ctx, &inputs);
         if (!builder_.GetInsertBlock()->hasTerminator()) {
             builder_.CreateRetVoid();

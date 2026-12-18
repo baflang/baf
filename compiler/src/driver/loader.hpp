@@ -28,6 +28,8 @@ struct LoadedFile {
     File ast;
     SourceKind kind = SourceKind::Ordinary;
     std::array<uint8_t, 32> source_hash{};
+    // The path that source locations show: the package's import path and the file name.
+    std::string source_path;
 };
 
 struct LoadedPackage {

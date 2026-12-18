@@ -123,6 +123,21 @@ struct LoaderState {
     std::expected<size_t, std::string> finish_package(LoadedPackage pkg, const ProjectManifest* manifest) {
         pkg.name = fs::path(pkg.dir).filename().string();
         pkg.std_package_path = project.standard_package_path(pkg.dir);
+        // Source locations name a file by import path, so they do not depend on where it is checked out.
+        fs::path import_path;
+        if (!pkg.std_package_path.empty()) {
+            import_path = pkg.std_package_path;
+        } else if (manifest != nullptr) {
+            // A file outside the project, run by its path, shows only its name.
+            const fs::path rel = fs::path(pkg.dir).lexically_relative(fs::weakly_canonical(manifest->root));
+            if (!rel.empty() && *rel.begin() != "..") {
+                import_path = fs::path(manifest->name);
+                if (rel != ".") import_path /= rel;
+            }
+        }
+        for (auto& file : pkg.files) {
+            file.source_path = (import_path / fs::path(file.path).filename()).generic_string();
+        }
 
         for (const auto& file : pkg.files) {
             for (const auto& imp : file.ast.imports) {

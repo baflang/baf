@@ -122,6 +122,25 @@ private:
         std::vector<std::unordered_map<std::string, VarStorage>> scopes;
         std::unordered_map<const void*, VarStorage> decl_storage;
         std::vector<LoopTarget> loop_stack;
+
+        // Source locations. cur_span is the innermost expression or statement being emitted,
+        // which the checks the compiler inserts report.
+        SourceSpan cur_span;
+        std::string loc_function;          // the function name that locations in this code show
+        llvm::Value* caller_loc = nullptr; // the hidden location argument of a tracked function
+    };
+
+    // Makes span the current source position while an expression or statement is emitted.
+    class SpanScope {
+    public:
+        SpanScope(FuncCtx& fctx, SourceSpan span) : fctx_(fctx), saved_(fctx.cur_span) { fctx.cur_span = span; }
+        ~SpanScope() { fctx_.cur_span = saved_; }
+        SpanScope(const SpanScope&) = delete;
+        SpanScope& operator=(const SpanScope&) = delete;
+
+    private:
+        FuncCtx& fctx_;
+        SourceSpan saved_;
     };
 
     bool link_embedded_runtime();
@@ -135,7 +154,20 @@ private:
     void declare_globals();
     llvm::Constant* emit_global_init(const Expr* e, const Type* ty);
     llvm::Constant* emit_layout_query(const ResolvedCall& rc) const;
-    llvm::Function* get_or_create_fn_wrapper(const FuncDecl* fn);
+    // loc is the location a tracked function receives through the wrapper; null for its declaration.
+    llvm::Function* get_or_create_fn_wrapper(const FuncDecl* fn, llvm::Constant* loc = nullptr);
+    // A constant source.Location for a position in a file, shared by equal positions.
+    llvm::Constant* location_constant(std::string_view file, std::string_view function, SourceLoc at);
+    // The location of a position in the function being emitted.
+    llvm::Constant* site_location(const FuncCtx& fctx, SourceSpan span);
+    // The location a call at span passes on: a tracked function passes on its own caller's.
+    llvm::Value* call_location(const FuncCtx& fctx, SourceSpan span);
+    // The location of a function's declaration.
+    llvm::Constant* decl_location(const FuncDecl* fn);
+    // The name a location shows for a function: "name" or "Type.method".
+    std::string location_function_name(const FuncDecl* fn) const;
+    // Appends the hidden location argument of a call to fn, if fn is tracked.
+    void append_location_arg(const FuncDecl* fn, std::vector<llvm::Value*>& args, llvm::Value* loc);
     llvm::Function* get_llvm_func(const FuncDecl* fn);
 
     void collect_ptr_offsets(const Type* ty, uint64_t base_offset, std::vector<uint64_t>& out);
@@ -263,6 +295,7 @@ private:
     struct CallInputs {
         llvm::Value* receiver = nullptr;
         std::vector<llvm::Value*> args;
+        llvm::Value* location = nullptr; // for a call that needs its location, captured where it was written
     };
     CallReceiver call_receiver(const CallExpr& call, const ResolvedCall& rc) const;
     llvm::Value* emit_call_receiver(CallReceiver receiver, const ResolvedCall& rc, FuncCtx& fctx);
@@ -302,6 +335,7 @@ private:
     llvm::StructType* baf_fmt_arg_ty_ = nullptr;
     llvm::StructType* baf_gc_fast_ty_ = nullptr;
     llvm::StructType* baf_closure_ty_ = nullptr;
+    llvm::StructType* baf_location_ty_ = nullptr; // source.Location: file, function, line, column
     llvm::StructType* baf_defer_node_ty_ = nullptr;
     llvm::Constant* defer_node_desc_ = nullptr;
     uint64_t closure_counter_ = 0;
@@ -366,9 +400,11 @@ private:
     std::map<std::pair<const Type*, const Type*>, llvm::Constant*> itables_;
     std::unordered_map<const FuncDecl*, llvm::Function*> llvm_funcs_;
     std::vector<std::pair<size_t, const FuncDecl*>> pending_funcs_;
-    std::unordered_map<const FuncDecl*, llvm::Function*> fn_wrappers_;
+    std::map<std::pair<const FuncDecl*, llvm::Constant*>, llvm::Function*> fn_wrappers_;
+    std::map<std::tuple<std::string_view, std::string, uint32_t, uint32_t>, llvm::Constant*> locations_;
+    std::unordered_map<std::string, llvm::Constant*> location_strings_;
     std::unordered_map<const FuncDecl*, llvm::Function*> task_runner_bridges_;
-    std::unordered_map<const FuncDecl*, llvm::Function*> bound_method_thunks_;
+    std::map<std::pair<const FuncDecl*, llvm::Constant*>, llvm::Function*> bound_method_thunks_;
     std::unordered_set<const FuncDecl*> may_gc_funcs_;
     std::unordered_map<llvm::Function*, GcFrame> gc_frames_;
     std::vector<StackCandidate> stack_candidates_;

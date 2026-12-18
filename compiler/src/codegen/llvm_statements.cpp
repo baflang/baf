@@ -19,6 +19,7 @@ void CodegenImpl::emit_block(const BlockStmt& blk, FuncCtx& fctx) {
 }
 
 void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
+    SpanScope span_scope(fctx, stmt.span);
     std::visit([&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, std::unique_ptr<BlockStmt>>) {

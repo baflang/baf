@@ -604,7 +604,8 @@ void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<At
                                            attr_ty->name));
             continue;
         }
-        if (!on_function && res.packages[attr_ty->struct_info->owner_pkg_id].std_package_path == "hint") {
+        const std::string& attr_pkg = res.packages[attr_ty->struct_info->owner_pkg_id].std_package_path;
+        if (!on_function && (attr_pkg == "hint" || (attr_pkg == "source" && attr_ty->struct_info->name == "TrackCaller"))) {
             diag_.report_error(spec.span, std::format("attribute '@{}' only applies to functions", attr_ty->name));
             continue;
         }

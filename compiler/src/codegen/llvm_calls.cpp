@@ -173,6 +173,11 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
     auto argument = [&](size_t index) {
         return captured ? captured->args[index] : emit_expr(call.args[index].get(), fctx);
     };
+    // The location this call reports or passes on. A deferred call captured it where it was written.
+    auto location = [&]() -> llvm::Value* {
+        if (captured != nullptr && captured->location != nullptr) return captured->location;
+        return call_location(fctx, call_expr->span);
+    };
 
     if (rc.kind == ResolvedCall::Kind::BuiltinLen) {
         const Type* aty = sema_.expr_types.at(call.args[0].get());
@@ -413,15 +418,16 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         const Type* orig_ty = sema_.expr_types.at(arg_e);
         const bool is_err_iface = sema_.iface_coercions.contains(arg_e) || orig_ty->is_interface();
         llvm::Value* v = argument(0);
+        llvm::Value* loc = location();
 
         if (orig_ty->is_string() && !is_err_iface) {
             llvm::Value* data = builder_.CreateExtractValue(v, 0, "panic.sdata");
             llvm::Value* slen = builder_.CreateExtractValue(v, 1, "panic.slen");
-            builder_.CreateCall(rt_panic_str_, {data, slen});
+            builder_.CreateCall(rt_panic_str_, {data, slen, loc});
             builder_.CreateUnreachable();
         } else if (orig_ty->is_nil() && !is_err_iface) {
             llvm::Constant* nil_s = create_global_string("nil", "__baf_panic_nil");
-            builder_.CreateCall(rt_panic_str_, {nil_s, llvm::ConstantInt::get(i64_ty_, 3)});
+            builder_.CreateCall(rt_panic_str_, {nil_s, llvm::ConstantInt::get(i64_ty_, 3), loc});
             builder_.CreateUnreachable();
         } else if (is_err_iface) {
             llvm::Value* itab = builder_.CreateExtractValue(v, 0, "panic.itab");
@@ -434,19 +440,19 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
 
             builder_.SetInsertPoint(nil_bb);
             llvm::Constant* nil_s = create_global_string("nil", "__baf_panic_nil");
-            builder_.CreateCall(rt_panic_str_, {nil_s, llvm::ConstantInt::get(i64_ty_, 3)});
+            builder_.CreateCall(rt_panic_str_, {nil_s, llvm::ConstantInt::get(i64_ty_, 3), loc});
             builder_.CreateUnreachable();
 
             builder_.SetInsertPoint(err_bb);
             llvm::Value* msg = emit_error_message(itab, data);
             llvm::Value* mdata = builder_.CreateExtractValue(msg, 0, "panic.mdata");
             llvm::Value* mlen = builder_.CreateExtractValue(msg, 1, "panic.mlen");
-            builder_.CreateCall(rt_panic_str_, {mdata, mlen});
+            builder_.CreateCall(rt_panic_str_, {mdata, mlen, loc});
             builder_.CreateUnreachable();
         } else {
             llvm::AllocaInst* arg_alloca = create_entry_alloca(fctx, baf_fmt_arg_ty_, "panic.arg");
             builder_.CreateStore(pack_fmt_arg(orig_ty, v), arg_alloca);
-            builder_.CreateCall(rt_panic_arg_, {arg_alloca});
+            builder_.CreateCall(rt_panic_arg_, {arg_alloca, loc});
             builder_.CreateUnreachable();
         }
         return llvm::UndefValue::get(void_ty_);
@@ -536,6 +542,13 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
             key = builder_.CreateBitCast(key, builder_.getIntNTy(key->getType()->getScalarSizeInBits()));
         }
         return builder_.CreateZExt(key, i64_ty_, "key.bits");
+    }
+    case ResolvedCall::Kind::IntrinsicSourceHere:
+    case ResolvedCall::Kind::IntrinsicSourceCaller: {
+        // Sema allows caller() only where the function has its caller's location.
+        llvm::Value* loc = rc.kind == ResolvedCall::Kind::IntrinsicSourceCaller ? location()
+                                                                               : site_location(fctx, call_expr->span);
+        return builder_.CreateLoad(to_llvm_type(sema_.expr_types.at(call_expr)), loc, "source.loc");
     }
     case ResolvedCall::Kind::IntrinsicLikely:
     case ResolvedCall::Kind::IntrinsicUnlikely: {
@@ -693,7 +706,7 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         auto* ok_bb = llvm::BasicBlock::Create(*ctx_, "iface.ok", fctx.fn);
         builder_.CreateCondBr(is_nil, panic_bb, ok_bb);
         builder_.SetInsertPoint(panic_bb);
-        builder_.CreateCall(nil_iface_panic_, {});
+        builder_.CreateCall(nil_iface_panic_, {site_location(fctx, fctx.cur_span)});
         builder_.CreateUnreachable();
         builder_.SetInsertPoint(ok_bb);
 
@@ -746,6 +759,9 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
 
     const FuncSig& sig = sema_.func_sigs.at(rc.func);
     append_call_args(sig.params, args);
+    if (sig.track_caller) {
+        args.push_back(location());
+    }
 
     llvm::Function* callee_fn = get_llvm_func(rc.func);
     llvm::Value* call_res = builder_.CreateCall(callee_fn, args);

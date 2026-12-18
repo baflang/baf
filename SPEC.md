@@ -265,7 +265,8 @@ pub type Account struct {
 
 - Attribute struct fields must be compile-time-constant-storable types (`bool`, numeric types, `str`, or nested structs of those types) and cannot be generic.
 - `@Attr{...}` or `@pkg.Attr{...}` annotations attach compile-time struct values to `struct` declarations and `struct` fields. Duplicate attributes of the same type on the same target are rejected.
-- Functions take only the attributes of `std/hint`, which guide code generation without changing behavior: `@hint.Cold{}` (rarely called; never inlined and placed apart from hot code), `@hint.NoInline{}`, and `@hint.PreserveMost{}` (the function saves almost all registers, so callers keep values in registers across the call; not allowed on methods, generic or `extern` functions). `@hint.Cold{}` and `@hint.NoInline{}` cannot be combined. The `std/hint` attributes apply only to functions. The intrinsics `hint.likely(cond)` and `hint.unlikely(cond)` return `cond` and mark which way a branch usually goes.
+- Functions take only the attributes of `std/hint` and `@source.TrackCaller{}`. The `std/hint` attributes guide code generation without changing behavior: `@hint.Cold{}` (rarely called; never inlined and placed apart from hot code), `@hint.NoInline{}`, and `@hint.PreserveMost{}` (the function saves almost all registers, so callers keep values in registers across the call; not allowed on methods, generic or `extern` functions). `@hint.Cold{}` and `@hint.NoInline{}` cannot be combined. The `std/hint` attributes apply only to functions. The intrinsics `hint.likely(cond)` and `hint.unlikely(cond)` return `cond` and mark which way a branch usually goes.
+- `@source.TrackCaller{}` makes each call to a function pass the call's location as a hidden argument. Inside such a function, `source.caller()` returns that location as a `source.Location` (`file`, `function`, `line`, `column`), and `panic` reports it. Elsewhere, `source.caller()` is an error, including inside closures. `source.here()` returns the location of its own call in any function. A tracked function that calls another tracked function passes on the location it received. A tracked function used as a function value or a bound method value reports where the value was made, and a tracked method called through an interface reports its own declaration. Checks the compiler inserts, such as bounds checks, report their own position. Intrinsic and `extern` functions cannot be tracked.
 
 ### 8.2 `comptime` Constructs & Builtins
 - **`comptime if cond { ... } else { ... }`:** Evaluates `cond` at compile time and only typechecks/emits the taken branch.
@@ -294,7 +295,7 @@ pub type Account struct {
 | `append(s, x, ...)` | Appends one or more elements to slice `s` and returns the resulting slice. `append(s, ...t)` appends every element of slice `t`, or the bytes of a `str` when `s` is a `[]u8`. |
 | `copy(dst, src)` | Copies elements from `src` (`[]T` or `str` when `dst` is `[]u8`) into `dst` and returns element count (`i64`). |
 | `delete(m, k)` | Removes key `k` from map `m` (`void`). |
-| `panic(v)` | Terminates with a runtime panic (`str`, `error`, numeric, `bool`, or `nil`). |
+| `panic(v)` | Terminates with a runtime panic (`str`, `error`, numeric, `bool`, or `nil`). Writes `panic: <v>` and the panic's source location to standard error. |
 | `unbox<T>(a)` | Unboxes `any` to `(T, bool)`. |
 
 ---

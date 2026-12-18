@@ -15,6 +15,8 @@ void CodegenImpl::emit_function(size_t pkg_id, const FuncDecl& fn) {
     fctx.fn = lfn;
     fctx.decl = &fn;
     fctx.return_type = sig.return_type;
+    fctx.loc_function = location_function_name(&fn);
+    fctx.cur_span = fn.span;
 
     if (may_gc_funcs_.contains(&fn)) {
         if (fn.receiver.has_value() && sig.receiver_type != nullptr) {
@@ -63,6 +65,10 @@ void CodegenImpl::emit_function(size_t pkg_id, const FuncDecl& fn) {
         builder_.CreateStore(&*arg_it, get_var_addr(vs));
         sync_struct_roots(fctx, vs);
         fctx.scopes.back().emplace(p.name, vs);
+    }
+    if (sig.track_caller) {
+        arg_it->setName("caller.loc");
+        fctx.caller_loc = &*arg_it;
     }
 
     if (fn.body) {
@@ -174,7 +180,9 @@ llvm::Value* CodegenImpl::emit_main(llvm::Function* entry_fn) {
     fctx.root_count = returns_error ? 1 : 0;
     setup_gc_frame_and_defers(fctx, false);
 
-    llvm::Value* result = builder_.CreateCall(get_llvm_func(sema_.entry_main), {});
+    std::vector<llvm::Value*> main_args;
+    append_location_arg(sema_.entry_main, main_args, nullptr);
+    llvm::Value* result = builder_.CreateCall(get_llvm_func(sema_.entry_main), main_args);
     llvm::Value* exit_code = llvm::ConstantInt::get(i64_ty_, 0);
     if (returns_error) {
         llvm::Value* itab = builder_.CreateExtractValue(result, 0, "main.error.itab");
@@ -239,7 +247,9 @@ llvm::Value* CodegenImpl::emit_tests() {
             llvm::Constant* t_desc = get_or_create_type_desc(t_struct_ty);
             llvm::Value* t_ptr = builder_.CreateCall(gc_alloc_, {t_desc}, "testing.T");
             builder_.CreateStore(t_ptr, t_slot);
-            builder_.CreateCall(test_fn, {t_ptr});
+            std::vector<llvm::Value*> test_args{t_ptr};
+            append_location_arg(tf.func, test_args, nullptr);
+            builder_.CreateCall(test_fn, test_args);
             if (sema_.uses_spawn) {
                 builder_.CreateCall(task_drain_);
             }
@@ -249,7 +259,9 @@ llvm::Value* CodegenImpl::emit_tests() {
             builder_.CreateStore(llvm::ConstantPointerNull::get(ptr_ty_), t_slot);
             builder_.CreateCall(rt_test_end_, {name_str, failed_val});
         } else {
-            builder_.CreateCall(test_fn, {});
+            std::vector<llvm::Value*> test_args;
+            append_location_arg(tf.func, test_args, nullptr);
+            builder_.CreateCall(test_fn, test_args);
             if (sema_.uses_spawn) {
                 builder_.CreateCall(task_drain_);
             }
@@ -305,8 +317,11 @@ llvm::Value* CodegenImpl::emit_bound_method(const FieldExpr& fe, const BoundMeth
     }
 
     llvm::Function* target = get_llvm_func(bm.func);
+    // A tracked method gets a thunk for each place it becomes a value, which passes that place on.
+    llvm::Constant* loc = sig.track_caller ? site_location(fctx, expr->span) : nullptr;
+    const auto thunk_key = std::make_pair(bm.func, loc);
     llvm::Function* thunk = nullptr;
-    if (auto it = bound_method_thunks_.find(bm.func); it != bound_method_thunks_.end()) {
+    if (auto it = bound_method_thunks_.find(thunk_key); it != bound_method_thunks_.end()) {
         thunk = it->second;
     } else {
         std::vector<llvm::Type*> param_tys{ptr_ty_};
@@ -327,13 +342,14 @@ llvm::Value* CodegenImpl::emit_bound_method(const FieldExpr& fe, const BoundMeth
         for (; ait != thunk->arg_end(); ++ait) {
             fwd_args.push_back(&*ait);
         }
+        append_location_arg(bm.func, fwd_args, loc);
         llvm::Value* res = builder_.CreateCall(target, fwd_args);
         if (sig.return_type->is_void()) {
             builder_.CreateRetVoid();
         } else {
             builder_.CreateRet(res);
         }
-        bound_method_thunks_.emplace(bm.func, thunk);
+        bound_method_thunks_.emplace(thunk_key, thunk);
     }
 
     llvm::Constant* recv_desc = get_or_create_type_desc(recv_ty);
@@ -379,6 +395,8 @@ llvm::Value* CodegenImpl::emit_func_lit(const FuncLitExpr& lit, const Expr* expr
         child_fctx.pkg_id = fctx.pkg_id;
         child_fctx.fn = clos_fn;
         child_fctx.return_type = fn_ty->func_return;
+        child_fctx.loc_function = fctx.loc_function;
+        child_fctx.cur_span = expr->span;
 
         if (needs_gc) {
             if (has_env) {

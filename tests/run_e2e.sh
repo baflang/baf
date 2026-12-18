@@ -58,6 +58,7 @@ MULTI_RETURN_EXPECTED=$'div=3,2\nfwd=4,5\nredecl=4,3\nswap=20,10\npipe=7,1\nclos
 DEFER_SWITCH_EXPECTED=$'clos:last\nloop:2\nloop:1\nloop:0\nd2:20\nd1:10\nreturning\nholder=123\nlive=0\nsw_num=zero,small,other\nsw_str=1,2,9\nsw_tagless=neg,zero,pos\nloop_sw=417\nsw_wide_short=0,1,3,8,-1\nsw_wide_long=0,9,16,17,-1\nsw_comptime=11,33,-1'
 GENERICS_EXPECTED=$'id=42,hello\nswap=abc,123\nbox=15,45\nbox_recv=4\nnested=88\npair=yes,true\nmap_slice=4,2,8\nfnval=99\nset=true,false\nnode=2,2\nlive=0'
 VARIADIC_EXPECTED=$'sum=0,1,6\nspread=15\njoin=[a, b, c],[]\nany=3,0\nnil=true,false\ngeneric=7,y,4\nmethod=48\nvalues=3,15,103\nshared=99\nappend=10,5,4,7,abcd\nappend_gc=w0,w49\nlog:n=42,true,1.5,200,-3,<Point>,<nil>\nsprintf=a/ff,%d\ngc=321\nlive=0'
+SOURCE_LOCATION_EXPECTED=$'here=baf/tests/e2e/source_location.baf:49:18:main\ndirect=baf/tests/e2e/source_location.baf:50:5:main\nchain=baf/tests/e2e/source_location.baf:51:5:main\nvalue=baf/tests/e2e/source_location.baf:52:10:main\nlog_method=baf/tests/e2e/source_location.baf:56:5:main\nlog_bound=baf/tests/e2e/source_location.baf:57:10:main\nlog_iface=baf/tests/e2e/source_location.baf:26:1:Logger.info\ngeneric=baf/tests/e2e/source_location.baf:61:5:main\ngeneric=baf/tests/e2e/source_location.baf:62:5:main\ndefer=baf/tests/e2e/source_location.baf:40:11:deferred\ntracked_defer=baf/tests/e2e/source_location.baf:64:5:main\nclosure=baf/tests/e2e/source_location.baf:65:18:main'
 GENERICS_PKG_EXPECTED=$'xpkg=21,42'
 INTERFACES_EXPECTED=$'shapes=rect:12,circle:12,sum=24\nmapper=14,18\nwiden=3,abc,0,eof\nnil_widen=true,true\nbefore_close\nclosed:res1\nafter_close=true\ngc_kept=555,4,keep\nlive=0'
 STRINGS_BYTES_EXPECTED=$'chars=97,65,nl,sq,A\nconv=Xi!,hi!,hO!\nconcat=baf-lang,f-la\ncopy=3,1,2,3,4,hell\nlive=0'
@@ -104,6 +105,30 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/comptime_attrs.baf" "$COMPTIME_ATTRS_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/panic_error.baf" "e1=true,e2=custom-7,e3=boom,fn=42,even=8" "$flag" "$mode"
     run_case "$E2E_DIR/try_or.baf" "$TRY_OR_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/source_location.baf" "$SOURCE_LOCATION_EXPECTED" "$flag" "$mode"
+    # Each panic names the line it happened on, or the caller of a tracked function.
+    while IFS='|' read -r kind message position; do
+        panic_err="$("$BAF_BIN" run "$E2E_DIR/panic_location.baf" ${flag:+"$flag"} -- "$kind" 2>&1 >/dev/null || true)"
+        panic_want="panic: $message"$'\n'"    at baf/tests/e2e/panic_location.baf:$position in main"
+        if [[ "$panic_err" != "$panic_want" ]]; then
+            echo "FAIL ($mode) panic location for $kind:"
+            printf -- '--- expected ---\n%s\n--- got ---\n%s\n' "$panic_want" "$panic_err"
+            exit 1
+        fi
+    done <<'PANICS'
+index|index out of range [3] with length 3|37:13
+slice|slice bounds out of range [2:1] with capacity/length 3|39:13
+nil|nil pointer dereference|41:13
+div|integer divide by zero|43:13
+shift|negative shift amount|45:13
+iface|call on nil interface|47:13
+str|boom|49:9
+int|42|51:9
+error|bad thing|53:9
+tracked|check failed|55:9
+deferred|late|57:15
+PANICS
+    echo "PASS ($mode) panic_location.baf"
     run_case "$E2E_DIR/void_symmetry.baf" "$VOID_SYMMETRY_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/atomic.baf" "atomic ok" "$flag" "$mode"
     run_case "$E2E_DIR/hints.baf" "total=200 twice=6 value=42 pick=2" "$flag" "$mode"

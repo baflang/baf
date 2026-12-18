@@ -51,7 +51,7 @@ void CodegenImpl::emit_bounds_check(FuncCtx& fctx, llvm::Value* idx, llvm::Value
     auto* ok_bb = llvm::BasicBlock::Create(*ctx_, "bounds.ok", fctx.fn);
     builder_.CreateCondBr(oob, panic_bb, ok_bb);
     builder_.SetInsertPoint(panic_bb);
-    builder_.CreateCall(bounds_panic_, {idx, len});
+    builder_.CreateCall(bounds_panic_, {idx, len, site_location(fctx, fctx.cur_span)});
     builder_.CreateUnreachable();
     builder_.SetInsertPoint(ok_bb);
 }
@@ -64,7 +64,7 @@ void CodegenImpl::emit_slice_bounds_check(FuncCtx& fctx, llvm::Value* low, llvm:
     auto* ok_bb = llvm::BasicBlock::Create(*ctx_, "slice.ok", fctx.fn);
     builder_.CreateCondBr(oob, panic_bb, ok_bb);
     builder_.SetInsertPoint(panic_bb);
-    builder_.CreateCall(slice_bounds_panic_, {low, high, max_len});
+    builder_.CreateCall(slice_bounds_panic_, {low, high, max_len, site_location(fctx, fctx.cur_span)});
     builder_.CreateUnreachable();
     builder_.SetInsertPoint(ok_bb);
 }
@@ -76,7 +76,7 @@ void CodegenImpl::emit_nil_ptr_check(FuncCtx& fctx, llvm::Value* ptr) {
     auto* ok_bb = llvm::BasicBlock::Create(*ctx_, "ptr.ok", fctx.fn);
     builder_.CreateCondBr(is_nil, panic_bb, ok_bb);
     builder_.SetInsertPoint(panic_bb);
-    builder_.CreateCall(nil_ptr_panic_, {});
+    builder_.CreateCall(nil_ptr_panic_, {site_location(fctx, fctx.cur_span)});
     builder_.CreateUnreachable();
     builder_.SetInsertPoint(ok_bb);
 }
@@ -91,7 +91,7 @@ llvm::Value* CodegenImpl::emit_int_div_rem(FuncCtx& fctx, TokenKind op, const Ty
     auto* ok_bb = llvm::BasicBlock::Create(*ctx_, "div.ok", fctx.fn);
     builder_.CreateCondBr(is_zero, panic_bb, ok_bb);
     builder_.SetInsertPoint(panic_bb);
-    builder_.CreateCall(div_zero_panic_, {});
+    builder_.CreateCall(div_zero_panic_, {site_location(fctx, fctx.cur_span)});
     builder_.CreateUnreachable();
     builder_.SetInsertPoint(ok_bb);
 
@@ -134,7 +134,7 @@ llvm::Value* CodegenImpl::emit_int_shift(FuncCtx& fctx, TokenKind op, const Type
         auto* ok_bb = llvm::BasicBlock::Create(*ctx_, "shift.ok", fctx.fn);
         builder_.CreateCondBr(is_neg, panic_bb, ok_bb);
         builder_.SetInsertPoint(panic_bb);
-        builder_.CreateCall(neg_shift_panic_, {});
+        builder_.CreateCall(neg_shift_panic_, {site_location(fctx, fctx.cur_span)});
         builder_.CreateUnreachable();
         builder_.SetInsertPoint(ok_bb);
     }
@@ -201,6 +201,7 @@ llvm::Value* CodegenImpl::emit_array_elem_ptr(const IndexExpr& idx, FuncCtx& fct
 }
 
 llvm::Value* CodegenImpl::emit_lvalue(const Expr* e, FuncCtx& fctx, const VarStorage** out_root_sync) {
+    SpanScope span_scope(fctx, e->span);
     if (const auto* id = std::get_if<IdentExpr>(&e->node)) {
         const VarStorage* vs = lookup_storage(fctx, id->name);
         if (out_root_sync && vs && !vs->is_escaped_box && vs->struct_root_count > 0) {
@@ -306,6 +307,8 @@ llvm::Constant* CodegenImpl::get_or_create_itable(const Type* src_ty, const Type
                 for (; ait != thunk->arg_end(); ++ait) {
                     fwd_args.push_back(&*ait);
                 }
+                // An interface call cannot pass its location, so a tracked method reports its declaration.
+                append_location_arg(mfn, fwd_args, nullptr);
                 call_res = builder_.CreateCall(target, fwd_args);
             }
 
@@ -479,6 +482,7 @@ llvm::Constant* CodegenImpl::emit_const_val(const ConstVal& cv) {
 }
 
 llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
+    SpanScope span_scope(fctx, e->span);
     const Type* ty = sema_.expr_types.at(e);
     if (auto cit = sema_.comptime_expr_values.find(e); cit != sema_.comptime_expr_values.end()) {
         return emit_const_val(cit->second);
@@ -534,7 +538,9 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             return llvm::ConstantPointerNull::get(ptr_ty_);
         } else if constexpr (std::is_same_v<T, IdentExpr>) {
             if (auto fvit = sema_.func_values.find(e); fvit != sema_.func_values.end()) {
-                llvm::Function* wrap = get_or_create_fn_wrapper(fvit->second);
+                const FuncDecl* fn = fvit->second;
+                llvm::Function* wrap = get_or_create_fn_wrapper(
+                    fn, sema_.func_sigs.at(fn).track_caller ? site_location(fctx, e->span) : nullptr);
                 return llvm::ConstantStruct::get(
                     baf_closure_ty_, {wrap, llvm::ConstantPointerNull::get(ptr_ty_)});
             }
@@ -645,7 +651,9 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             return emit_call(node, e, fctx);
         } else if constexpr (std::is_same_v<T, FieldExpr>) {
             if (auto fvit = sema_.func_values.find(e); fvit != sema_.func_values.end()) {
-                llvm::Function* wrap = get_or_create_fn_wrapper(fvit->second);
+                const FuncDecl* fn = fvit->second;
+                llvm::Function* wrap = get_or_create_fn_wrapper(
+                    fn, sema_.func_sigs.at(fn).track_caller ? site_location(fctx, e->span) : nullptr);
                 return llvm::ConstantStruct::get(
                     baf_closure_ty_, {wrap, llvm::ConstantPointerNull::get(ptr_ty_)});
             }
@@ -850,7 +858,9 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             return emit_func_lit(node, e, fctx);
         } else if constexpr (std::is_same_v<T, GenericInstExpr>) {
             if (auto fvit = sema_.func_values.find(e); fvit != sema_.func_values.end()) {
-                llvm::Function* wrap = get_or_create_fn_wrapper(fvit->second);
+                const FuncDecl* fn = fvit->second;
+                llvm::Function* wrap = get_or_create_fn_wrapper(
+                    fn, sema_.func_sigs.at(fn).track_caller ? site_location(fctx, e->span) : nullptr);
                 return llvm::ConstantStruct::get(
                     baf_closure_ty_, {wrap, llvm::ConstantPointerNull::get(ptr_ty_)});
             }

@@ -35,7 +35,8 @@ void TypeChecker::record_closure_capture(const std::string& name, const VarEntry
     }
 }
 
-// Reads the std/hint attributes of a function into its signature. Functions take no other attributes.
+// Reads the attributes of a function into its signature: those of std/hint and
+// @source.TrackCaller. Functions take no other attributes.
 void TypeChecker::check_func_hints(const FuncDecl& fn, SemaResult& res) {
     if (fn.attrs.empty()) return;
     std::vector<AttrInstance> attrs;
@@ -45,9 +46,21 @@ void TypeChecker::check_func_hints(const FuncDecl& fn, SemaResult& res) {
     FuncHints& hints = sig->second.hints;
     for (const AttrInstance& attr : attrs) {
         const StructInfo& info = *attr.type->struct_info;
-        if (res.packages[info.owner_pkg_id].std_package_path != "hint") {
+        const std::string& owner = res.packages[info.owner_pkg_id].std_package_path;
+        if (owner == "source" && info.name == "TrackCaller") {
+            if (fn.is_intrinsic) {
+                diag_.report_error(fn.span, std::format("function '{}' is an intrinsic and cannot use "
+                                                        "'@source.TrackCaller'", fn.name));
+            } else if (fn.is_extern || fn.is_exported) {
+                diag_.report_error(fn.span, std::format("function '{}' is 'extern' and cannot use "
+                                                        "'@source.TrackCaller'", fn.name));
+            } else {
+                sig->second.track_caller = true;
+            }
+        } else if (owner != "hint") {
             diag_.report_error(fn.span, std::format("attribute '@{}' cannot be applied to a function; "
-                                                    "functions only take the attributes of std/hint",
+                                                    "functions only take the attributes of std/hint "
+                                                    "and '@source.TrackCaller'",
                                                     attr.type->name));
         } else if (info.name == "Cold") {
             hints.cold = true;
@@ -77,9 +90,24 @@ void TypeChecker::check_func_hints(const FuncDecl& fn, SemaResult& res) {
     }
 }
 
+// source.caller() reads the hidden location argument of a tracked function, which a closure does not have.
+void TypeChecker::check_source_caller(const CallExpr& call, const SemaResult& res) {
+    if (!func_frames_.empty() && func_frames_.back().closure != nullptr) {
+        diag_.report_error(call.callee->span, "'source.caller()' cannot be called in a closure");
+        return;
+    }
+    const bool tracked = current_func_ != nullptr && func_frames_.size() == 1 &&
+                         res.func_sigs.at(current_func_).track_caller;
+    if (!tracked) {
+        diag_.report_error(call.callee->span, "'source.caller()' can only be called in a function "
+                                              "annotated with '@source.TrackCaller'");
+    }
+}
+
 void TypeChecker::check_function(const FuncDecl& fn, SemaResult& res) {
     FuncSig& sig = res.func_sigs.at(&fn);
     sig.source_file = diag_.file();
+    const FuncDecl* outer_func = std::exchange(current_func_, &fn);
     FuncScopeFrame frame;
     frame.scope_base = scopes_.size();
     frame.return_type = sig.return_type;
@@ -116,6 +144,7 @@ void TypeChecker::check_function(const FuncDecl& fn, SemaResult& res) {
 
     pop_scope();
     func_frames_.pop_back();
+    current_func_ = outer_func;
     if (func_frames_.empty()) {
         // Codegen keeps escaped locals on the heap. Runtime-mode functions cannot allocate, so
         // the runtime-mode check rejects their large locals instead.

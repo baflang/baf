@@ -30,6 +30,9 @@ void CodegenImpl::init_builtin_types() {
     baf_gc_fast_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, ptr_ty_, ptr_ty_}, "BafGcFastAlloc");
     // { ptr fn_ptr, ptr env_ptr }
     baf_closure_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, ptr_ty_}, "BafClosure");
+    // { BafString file, BafString function, i32 line, i32 column }, the layout of source.Location
+    baf_location_ty_ = llvm::StructType::create(
+        *ctx_, {baf_string_ty_, baf_string_ty_, i32_ty_, i32_ty_}, "BafLocation");
     // { ptr next, ptr thunk, ptr env }
     baf_defer_node_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, ptr_ty_, ptr_ty_}, "BafDeferNode");
 }
@@ -77,12 +80,13 @@ void CodegenImpl::declare_runtime_functions() {
     bytes_from_str_into_ = decl_fn("baf_bytes_from_str_into", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_});
     str_concat_into_ = decl_fn("baf_str_concat_into", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_, ptr_ty_});
     slice_copy_ = decl_fn("baf_slice_copy", i64_ty_, {ptr_ty_, ptr_ty_, i64_ty_, i64_ty_});
-    bounds_panic_ = decl_fn("baf_rt_bounds_panic", void_ty_, {i64_ty_, i64_ty_});
-    slice_bounds_panic_ = decl_fn("baf_rt_slice_bounds_panic", void_ty_, {i64_ty_, i64_ty_, i64_ty_});
-    nil_iface_panic_ = decl_fn("baf_rt_nil_iface_panic", void_ty_, {});
-    nil_ptr_panic_ = decl_fn("baf_rt_nil_ptr_panic", void_ty_, {});
-    div_zero_panic_ = decl_fn("baf_rt_div_zero_panic", void_ty_, {});
-    neg_shift_panic_ = decl_fn("baf_rt_neg_shift_panic", void_ty_, {});
+    // Each check panic takes the location of the check last.
+    bounds_panic_ = decl_fn("baf_rt_bounds_panic", void_ty_, {i64_ty_, i64_ty_, ptr_ty_});
+    slice_bounds_panic_ = decl_fn("baf_rt_slice_bounds_panic", void_ty_, {i64_ty_, i64_ty_, i64_ty_, ptr_ty_});
+    nil_iface_panic_ = decl_fn("baf_rt_nil_iface_panic", void_ty_, {ptr_ty_});
+    nil_ptr_panic_ = decl_fn("baf_rt_nil_ptr_panic", void_ty_, {ptr_ty_});
+    div_zero_panic_ = decl_fn("baf_rt_div_zero_panic", void_ty_, {ptr_ty_});
+    neg_shift_panic_ = decl_fn("baf_rt_neg_shift_panic", void_ty_, {ptr_ty_});
     rt_ptr_eq_ = decl_fn("baf_rt_ptr_eq", bool_ty_, {ptr_ty_, ptr_ty_});
     rt_iface_eq_ = decl_fn("baf_rt_iface_eq", bool_ty_, {ptr_ty_, ptr_ty_, ptr_ty_, ptr_ty_, bool_ty_});
     for (llvm::FunctionCallee fc :
@@ -102,8 +106,8 @@ void CodegenImpl::declare_runtime_functions() {
     rt_printf_ = decl_fn("baf_rt_printf", void_ty_, {ptr_ty_, i64_ty_, ptr_ty_, i64_ty_});
     rt_sprintf_ = decl_fn("baf_rt_sprintf", baf_string_ty_, {ptr_ty_, i64_ty_, ptr_ty_, i64_ty_});
     rt_fmt_args_from_any_ = decl_fn("baf_rt_fmt_args_from_any", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_});
-    rt_panic_str_ = decl_fn("baf_rt_panic_str", void_ty_, {ptr_ty_, i64_ty_});
-    rt_panic_arg_ = decl_fn("baf_rt_panic_arg", void_ty_, {ptr_ty_});
+    rt_panic_str_ = decl_fn("baf_rt_panic_str", void_ty_, {ptr_ty_, i64_ty_, ptr_ty_});
+    rt_panic_arg_ = decl_fn("baf_rt_panic_arg", void_ty_, {ptr_ty_, ptr_ty_});
     for (llvm::FunctionCallee fc : {rt_panic_str_, rt_panic_arg_}) {
         if (auto* f = llvm::dyn_cast<llvm::Function>(fc.getCallee())) {
             f->addFnAttr(llvm::Attribute::NoReturn);
@@ -255,12 +259,69 @@ llvm::Constant* CodegenImpl::emit_global_init(const Expr* e, const Type* ty) {
     return llvm::ConstantStruct::get(baf_iface_ty_, {get_or_create_type_desc(value.type), payload});
 }
 
-llvm::Function* CodegenImpl::get_or_create_fn_wrapper(const FuncDecl* fn) {
-    if (auto it = fn_wrappers_.find(fn); it != fn_wrappers_.end()) {
+llvm::Constant* CodegenImpl::location_constant(std::string_view file, std::string_view function, SourceLoc at) {
+    std::string_view shown = file;
+    if (auto it = sema_.source_paths.find(std::string(file)); it != sema_.source_paths.end()) {
+        shown = it->second;
+    }
+    auto key = std::make_tuple(shown, std::string(function), at.line, at.col);
+    if (auto it = locations_.find(key); it != locations_.end()) {
+        return it->second;
+    }
+    auto str = [&](std::string_view text) -> llvm::Constant* {
+        llvm::Constant*& data = location_strings_[std::string(text)];
+        if (data == nullptr) {
+            data = text.empty() ? llvm::ConstantPointerNull::get(ptr_ty_) : create_global_string(text, "__baf_loc_str");
+        }
+        return llvm::ConstantStruct::get(baf_string_ty_, {data, llvm::ConstantInt::get(i64_ty_, text.size())});
+    };
+    llvm::Constant* init = llvm::ConstantStruct::get(
+        baf_location_ty_, {str(shown), str(function), llvm::ConstantInt::get(i32_ty_, at.line),
+                           llvm::ConstantInt::get(i32_ty_, at.col)});
+    auto* gv = new llvm::GlobalVariable(*mod_, baf_location_ty_, true, llvm::GlobalValue::PrivateLinkage, init,
+                                        "__baf_loc");
+    gv->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    gv->setAlignment(llvm::Align(8));
+    locations_.emplace(key, gv);
+    return gv;
+}
+
+llvm::Constant* CodegenImpl::site_location(const FuncCtx& fctx, SourceSpan span) {
+    return location_constant(diag_.file(), fctx.loc_function, span.start);
+}
+
+llvm::Value* CodegenImpl::call_location(const FuncCtx& fctx, SourceSpan span) {
+    return fctx.caller_loc != nullptr ? fctx.caller_loc : site_location(fctx, span);
+}
+
+std::string CodegenImpl::location_function_name(const FuncDecl* fn) const {
+    const FuncSig& sig = sema_.func_sigs.at(fn);
+    if (sig.receiver_type != nullptr) {
+        const Type* base = sig.receiver_type->is_pointer() ? sig.receiver_type->elem : sig.receiver_type;
+        return std::format("{}.{}", base->name, fn->name);
+    }
+    return fn->name;
+}
+
+llvm::Constant* CodegenImpl::decl_location(const FuncDecl* fn) {
+    return location_constant(sema_.func_sigs.at(fn).source_file, location_function_name(fn), fn->span.start);
+}
+
+void CodegenImpl::append_location_arg(const FuncDecl* fn, std::vector<llvm::Value*>& args, llvm::Value* loc) {
+    if (fn != nullptr && sema_.func_sigs.at(fn).track_caller) {
+        args.push_back(loc != nullptr ? loc : decl_location(fn));
+    }
+}
+
+llvm::Function* CodegenImpl::get_or_create_fn_wrapper(const FuncDecl* fn, llvm::Constant* loc) {
+    const FuncSig& sig = sema_.func_sigs.at(fn);
+    // Only a tracked function needs a wrapper for each place it becomes a value.
+    if (!sig.track_caller) loc = nullptr;
+    const auto key = std::make_pair(fn, loc);
+    if (auto it = fn_wrappers_.find(key); it != fn_wrappers_.end()) {
         return it->second;
     }
     llvm::Function* target = get_llvm_func(fn);
-    const FuncSig& sig = sema_.func_sigs.at(fn);
     std::vector<llvm::Type*> param_tys;
     param_tys.push_back(ptr_ty_); // unused %env
     for (const Type* p : sig.params) {
@@ -275,19 +336,20 @@ llvm::Function* CodegenImpl::get_or_create_fn_wrapper(const FuncDecl* fn) {
     auto* bb = llvm::BasicBlock::Create(*ctx_, "entry", wrap);
     builder_.SetInsertPoint(bb);
     std::vector<llvm::Value*> fwd_args;
-    fwd_args.reserve(sig.params.size());
+    fwd_args.reserve(sig.params.size() + 1);
     auto ait = wrap->arg_begin();
     ++ait; // skip %env
     for (; ait != wrap->arg_end(); ++ait) {
         fwd_args.push_back(&*ait);
     }
+    append_location_arg(fn, fwd_args, loc);
     llvm::Value* res = builder_.CreateCall(target, fwd_args);
     if (sig.return_type->is_void()) {
         builder_.CreateRetVoid();
     } else {
         builder_.CreateRet(res);
     }
-    fn_wrappers_.emplace(fn, wrap);
+    fn_wrappers_.emplace(key, wrap);
     return wrap;
 }
 
@@ -302,6 +364,9 @@ llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
     }
     for (const Type* p : sig.params) {
         param_tys.push_back(to_llvm_type(p));
+    }
+    if (sig.track_caller) {
+        param_tys.push_back(ptr_ty_); // the caller's location
     }
     llvm::Type* ret_ty = to_llvm_type(sig.return_type);
     auto* fty = llvm::FunctionType::get(ret_ty, param_tys, false);

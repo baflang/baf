@@ -107,6 +107,7 @@ fs::path build_cache_entry(const Program& prog, const CompileOptions& opts) {
         hash_number(hash, pkg.files.size());
         for (const auto& file : pkg.files) {
             hash_field(hash, file.path);
+            hash_field(hash, file.source_path); // Panics and source.Location show it.
             hash_number(hash, static_cast<int>(file.kind));
             // The loader hashes the same bytes it parses. A concurrent edit can
             // never associate an object with a newer, uncompiled source version.

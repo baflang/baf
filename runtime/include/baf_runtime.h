@@ -202,8 +202,16 @@ BafString baf_rt_sprintf(const char* fmt_data, int64_t fmt_len, const BafFmtArg*
 void baf_rt_fmt_args_from_any(const BafSlice* values, const BafTypeDesc* const* descs, BafFmtArg* out);
 int64_t baf_rt_format_f64(double val, uint8_t verb, int64_t prec, uint64_t dst_addr, int64_t dst_cap);
 void baf_rt_write_stdout(BafString s, bool newline);
-void baf_rt_panic_str(const char* data, int64_t len);
-void baf_rt_panic_arg(const BafFmtArg* arg);
+/* A source.Location. The compiler emits these as constants; loc may be null where no position is known. */
+typedef struct BafLocation {
+    BafString file;
+    BafString function;
+    int32_t line;
+    int32_t column;
+} BafLocation;
+
+void baf_rt_panic_str(const char* data, int64_t len, const BafLocation* loc);
+void baf_rt_panic_arg(const BafFmtArg* arg, const BafLocation* loc);
 
 /* Synchronization primitives (std/sync) */
 void baf_task_futex_wait(int32_t* word, int32_t expected);

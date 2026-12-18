@@ -54,7 +54,7 @@ private:
     int64_t advance(int64_t len) {
         if (len > INT64_MAX - size_) {
             constexpr char msg[] = "formatted string is too large";
-            baf_rt_panic_str(msg, sizeof(msg) - 1);
+            baf_rt_panic_str(msg, sizeof(msg) - 1, nullptr);
         }
         const int64_t start = size_;
         size_ += len;
@@ -502,16 +502,47 @@ void baf_rt_write_stdout(BafString s, bool newline) {
     }
 }
 
-void baf_rt_panic_str(const char* data, int64_t len) {
+// Ends a panic message, then writes "    at file:line:column in function" for a known location.
+static void finish_panic(const BafLocation* loc) {
+    (void)baf_sys_write(2, "\n", 1);
+    if (loc != nullptr) {
+        const auto write_str = [](BafString s) {
+            if (s.data != nullptr && s.len > 0) (void)baf_sys_write(2, s.data, s.len);
+        };
+        const auto write_num = [](int32_t n) {
+            char buf[16];
+            int pos = sizeof(buf);
+            uint32_t mag = n < 0 ? 0 : static_cast<uint32_t>(n);
+            do {
+                buf[--pos] = static_cast<char>('0' + mag % 10);
+                mag /= 10;
+            } while (mag > 0);
+            (void)baf_sys_write(2, buf + pos, sizeof(buf) - pos);
+        };
+        (void)baf_sys_write(2, "    at ", 7);
+        write_str(loc->file);
+        (void)baf_sys_write(2, ":", 1);
+        write_num(loc->line);
+        (void)baf_sys_write(2, ":", 1);
+        write_num(loc->column);
+        if (loc->function.len > 0) {
+            (void)baf_sys_write(2, " in ", 4);
+            write_str(loc->function);
+        }
+        (void)baf_sys_write(2, "\n", 1);
+    }
+    baf_sys_exit(1);
+}
+
+void baf_rt_panic_str(const char* data, int64_t len, const BafLocation* loc) {
     (void)baf_sys_write(2, "panic: ", 7);
     if (data != nullptr && len > 0) {
         (void)baf_sys_write(2, data, len);
     }
-    (void)baf_sys_write(2, "\n", 1);
-    baf_sys_exit(1);
+    finish_panic(loc);
 }
 
-void baf_rt_panic_arg(const BafFmtArg* arg) {
+void baf_rt_panic_arg(const BafFmtArg* arg, const BafLocation* loc) {
     (void)baf_sys_write(2, "panic: ", 7);
     if (arg != nullptr) {
         switch (arg->tag) {
@@ -557,8 +588,7 @@ void baf_rt_panic_arg(const BafFmtArg* arg) {
             break;
         }
     }
-    (void)baf_sys_write(2, "\n", 1);
-    baf_sys_exit(1);
+    finish_panic(loc);
 }
 
 } // extern "C"

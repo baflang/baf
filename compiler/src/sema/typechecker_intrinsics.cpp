@@ -156,6 +156,10 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "key_bits") return ResolvedCall::Kind::IntrinsicKeyBits;
         if (fn.name == "mul_high") return ResolvedCall::Kind::IntrinsicMulHigh;
     }
+    if (pkg.std_package_path == "source") {
+        if (fn.name == "here") return ResolvedCall::Kind::IntrinsicSourceHere;
+        if (fn.name == "caller") return ResolvedCall::Kind::IntrinsicSourceCaller;
+    }
     if (pkg.std_package_path == "hint") {
         if (fn.name == "likely") return ResolvedCall::Kind::IntrinsicLikely;
         if (fn.name == "unlikely") return ResolvedCall::Kind::IntrinsicUnlikely;
@@ -348,6 +352,15 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
                 !is_bool(sig.return_type)) {
                 diag.report_error(fn.span,
                                   std::format("intrinsic 'hint.{}' must have signature '(cond bool) bool'", fn.name));
+            }
+            break;
+        }
+        case ResolvedCall::Kind::IntrinsicSourceHere:
+        case ResolvedCall::Kind::IntrinsicSourceCaller: {
+            const Type* ret = sig.return_type;
+            if (!sig.params.empty() || ret == nullptr || !ret->is_struct() || ret->struct_info->name != "Location") {
+                diag.report_error(fn.span,
+                                  std::format("intrinsic 'source.{}' must have signature '() Location'", fn.name));
             }
             break;
         }
