@@ -1,0 +1,186 @@
+import (
+    "bytes"
+    "errors"
+    "io"
+    "strings"
+    "testing"
+)
+
+fn assert_record(t *testing.T, record []str, expected []str) void {
+    t.assert(len(record) == len(expected), "record field count")
+    if len(record) != len(expected) {
+        return
+    }
+    for i, field := range record {
+        t.assert(field == expected[i], "field mismatch: " + field)
+    }
+}
+
+fn test_read(t *testing.T) void {
+    r := new_reader(strings.new_reader("\r\n\nname,description,extra\r\n" +
+        "\"one,two\",\"he said \"\"hi\"\"\",\r\n" +
+        "\"a\r\nb\",\"c\nd\",  \nlast,,tail"))
+    header, err := r.read()
+    t.assert(err == nil && r.fields_per_record == 3, "learns field count")
+    assert_record(t, header, []str{"name", "description", "extra"})
+
+    records, err := r.read_all()
+    t.assert(err == nil && len(records) == 3, "reads remaining records")
+    if len(records) == 3 {
+        assert_record(t, records[0], []str{"one,two", "he said \"hi\"", ""})
+        assert_record(t, records[1], []str{"a\r\nb", "c\nd", "  "})
+        assert_record(t, records[2], []str{"last", "", "tail"})
+    }
+    assert_record(t, header, []str{"name", "description", "extra"})
+    _, err = r.read()
+    t.assert(io.is_eof(err), "EOF after final record")
+}
+
+fn test_read_empty_fields(t *testing.T) void {
+    r := new_reader(strings.new_reader("\n\"\"\n,\r\n,\n\n\"\"\"\"\n \rX,"))
+    r.fields_per_record = -1
+    records, err := r.read_all()
+    t.assert(err == nil && len(records) == 5, "blank lines skipped but empty fields retained")
+    if len(records) == 5 {
+        assert_record(t, records[0], []str{""})
+        assert_record(t, records[1], []str{"", ""})
+        assert_record(t, records[2], []str{"", ""})
+        assert_record(t, records[3], []str{"\""})
+        assert_record(t, records[4], []str{" \rX", ""})
+    }
+
+    records, err = new_reader(strings.new_reader("\r\n\n")).read_all()
+    t.assert(err == nil && len(records) == 0, "blank input has no records")
+}
+
+fn test_read_errors(t *testing.T) void {
+    r := new_reader(strings.new_reader("a,b\nwrong\nx,y\n"))
+    r.fields_per_record = 2
+    first, err := r.read()
+    t.assert(err == nil && len(first) == 2, "fixed field count")
+    wrong, err := r.read()
+    t.assert(err != nil && len(wrong) == 1, "wrong count returns the record and error")
+    last, err := r.read()
+    t.assert(err == nil && len(last) == 2, "recovers after wrong field count")
+
+    for _, input := range []str{"a\"b", "\"a\" b", "\"a", "\"a\"\"", "\"a\"\r"} {
+        malformed := new_reader(strings.new_reader("good\n" + input))
+        rows, parse_err := malformed.read_all()
+        t.assert(parse_err != nil && !io.is_eof(parse_err) && len(rows) == 1, "malformed CSV: " + input)
+        _, next_err := malformed.read()
+        t.assert(next_err == parse_err, "syntax error stops reader")
+    }
+
+    r = new_reader(strings.new_reader("a;b"))
+    r.comma = '"'
+    _, err = r.read()
+    t.assert(err != nil, "invalid delimiter")
+    r.comma = ';'
+    record, err := r.read()
+    t.assert(err == nil, "invalid delimiter did not consume input")
+    assert_record(t, record, []str{"a", "b"})
+    _, err = new_reader(nil).read()
+    t.assert(err != nil, "nil input rejected")
+}
+
+type ChunkReader struct {
+    data str
+    pos i64
+    end_err error
+    chunk_size i64
+}
+
+pub fn (r *ChunkReader) read(dst []u8) (i64, error) {
+    take := len(r.data) - r.pos
+    if take > r.chunk_size {
+        take = r.chunk_size
+    }
+    n := copy(dst, r.data[r.pos:r.pos+take])
+    r.pos += n
+    if r.pos == len(r.data) {
+        return n, r.end_err
+    }
+    return n, nil
+}
+
+fn test_chunked_read(t *testing.T) void {
+    long := strings.repeat("é", 2500)
+    input := "a,\"x\"\"y\"\r\n\"" + long + "\r\nz\",last"
+    source := ChunkReader{data: input, chunk_size: 1, end_err: io.eof()}
+    r := new_reader(&source)
+    records, err := r.read_all()
+    t.assert(err == nil && len(records) == 2, "small reads across record and quote boundaries")
+    if len(records) == 2 {
+        assert_record(t, records[0], []str{"a", "x\"y"})
+        assert_record(t, records[1], []str{long + "\r\nz", "last"})
+    }
+
+    failure := errors.new("read failed")
+    broken := ChunkReader{data: "one\npartial\r", chunk_size: 32, end_err: failure}
+    records, err = new_reader(&broken).read_all()
+    t.assert(err == failure && len(records) == 1, "returns completed records and underlying read error")
+}
+
+fn test_write(t *testing.T) void {
+    var out bytes.Buffer
+    w := new_writer(&out)
+    t.assert(w.write([]str{"a", "b,c", "hello \"world\"", "", "x\ny", "x\ry"}) == nil, "writes record")
+    t.assert(w.write([]str{""}) == nil, "writes a single empty field")
+    t.assert(out.len() == 0, "small writes are buffered")
+    t.assert(w.flush() == nil, "flush succeeds")
+    want := "a,\"b,c\",\"hello \"\"world\"\"\",,\"x\ny\",\"x\ry\"\n\"\"\n"
+    t.assert(out.string() == want, "quoting and LF output")
+    t.assert(w.flush() == nil && out.string() == want, "second flush does not duplicate data")
+}
+
+fn test_round_trip(t *testing.T) void {
+    var out bytes.Buffer
+    w := new_writer(&out)
+    w.comma = '\t'
+    w.use_crlf = true
+    long := strings.repeat("abcdef", 2000)
+    input := [][]str{[]str{"a,b", "one\ttwo", "x\r\ny"}, []str{"  ", "hi", long}, []str{"", "", ""}}
+    t.assert(w.write_all(input) == nil, "write_all flushes with custom delimiter and CRLF")
+    t.assert(strings.has_prefix(out.string(), "a,b\t\"one\ttwo\"\t\"x\r\ny\"\r\n"), "custom delimiter and record ending")
+    r := new_reader(&out)
+    r.comma = '\t'
+    records, err := r.read_all()
+    t.assert(err == nil && len(records) == len(input), "round trip record count")
+    if len(records) == len(input) {
+        for i, row := range records {
+            assert_record(t, row, input[i])
+        }
+    }
+}
+
+type FailingWriter struct {
+    err error
+    calls i64
+}
+
+pub fn (w *FailingWriter) write(data []u8) (i64, error) {
+    w.calls++
+    return 0, w.err
+}
+
+fn test_write_errors(t *testing.T) void {
+    failure := errors.new("write failed")
+    broken := FailingWriter{err: failure}
+    w := new_writer(&broken)
+    t.assert(w.write([]str{"a"}) == nil, "buffers record before write failure")
+    t.assert(w.flush() == failure, "flush propagates write error")
+    t.assert(w.write([]str{"b"}) == failure && w.flush() == failure && broken.calls == 1, "write error is sticky")
+
+    short := FailingWriter{}
+    w = new_writer(&short)
+    err := w.write([]str{strings.repeat("x", 10000)})
+    t.assert(err == io.short_write() && w.flush() == err, "detects short writes even for large fields")
+
+    var out bytes.Buffer
+    w = new_writer(&out)
+    w.comma = '\n'
+    t.assert(w.write([]str{"a"}) != nil, "invalid delimiter rejected")
+    w.comma = ';'
+    t.assert(w.write_all([][]str{[]str{"a", "b"}}) == nil && out.string() == "a;b\n", "invalid delimiter writes nothing")
+    t.assert(new_writer(nil).write([]str{"a"}) != nil, "nil output rejected")
+}
