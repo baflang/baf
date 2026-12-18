@@ -2005,6 +2005,9 @@ void test_redeclared_types() {
         EXPECT_EQ(msgs.size(), size_t{2});
         EXPECT_TRUE(msgs.size() == 2 && msgs[0] == "redeclaration of top-level symbol 'P'");
         EXPECT_TRUE(msgs.size() == 2 && msgs[1].find("'y'") != std::string::npos);
+    }
+}
+
 void test_inferred_struct_literals() {
     using namespace baf_lang;
     const auto check = [](std::string_view source) {
