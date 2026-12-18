@@ -140,7 +140,7 @@ for mode in "debug" "optimized"; do
     fi
     echo "PASS ($mode) baf test sync_pkg"
 
-    for std_pkg in errors io bytes strings slices strconv flag bufio math crypto/rand encoding/binary encoding/json net net/url net/http atomic task time os os/exec unsafe; do
+    for std_pkg in errors io bytes strings slices strconv flag bufio math crypto/rand encoding/binary encoding/json net net/url net/http atomic task time os os/env os/exec unsafe; do
         if ! std_test_out="$("$BAF_BIN" test "$STD_DIR/$std_pkg" ${flag:+"$flag"})" ||
            [[ ! "${std_test_out##*$'\n'}" =~ ^[1-9][0-9]*\ passed,\ 0\ failed$ ]]; then
             echo "FAIL ($mode) baf test std/$std_pkg:"
@@ -1533,17 +1533,22 @@ if [[ "$cli_out" != "args=3,alpha,beta,env=true,ok" ]]; then
 fi
 echo "PASS standalone os_cli args/env capture"
 
-# Verify argument forwarding and flag bindings from an imported package.
+# Verify argument forwarding and configuration precedence with imported flag and env packages.
 for profile in --debug --optimized; do
-    cli_out="$("$BAF_BIN" run "$E2E_DIR/flag_cli.baf" "$profile" -- -vp9000 dir -- --debug "")"
+    cli_out="$(BAF_TEST_FLAG_PORT=7070 "$BAF_BIN" run "$E2E_DIR/flag_cli.baf" "$profile" -- -vp9000 dir -- --debug "")"
     if [[ "$cli_out" != "port=9000,verbose=true,args=3,dir|--debug|" ]]; then
         echo "FAIL ($profile) baf run argument forwarding: $cli_out"
         exit 1
     fi
-    help_out="$("$BAF_BIN" run "$E2E_DIR/flag_cli.baf" "$profile" -- --help)"
+    help_out="$(env -u BAF_TEST_FLAG_PORT "$BAF_BIN" run "$E2E_DIR/flag_cli.baf" "$profile" -- --help)"
     if [[ "$help_out" != *"Usage: serve [options] [directory]"* || "$help_out" != *"(default: 8080)"* ]]; then
         echo "FAIL ($profile) imported flag help: $help_out"
         exit 1
     fi
-    echo "PASS ($profile) baf run argument forwarding and flag help"
+    env_out="$(BAF_TEST_FLAG_PORT=7070 "$BAF_BIN" run "$E2E_DIR/flag_cli.baf" "$profile" --)"
+    if [[ "$env_out" != "port=7070,verbose=false,args=0," ]]; then
+        echo "FAIL ($profile) imported env binding: $env_out"
+        exit 1
+    fi
+    echo "PASS ($profile) baf run argument forwarding, flag help, and environment binding"
 done
