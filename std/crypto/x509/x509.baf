@@ -1,0 +1,299 @@
+//! Parsing X.509 certificates and matching DNS and IP service identities.
+//!
+//! Certificates retain their exact DER encodings and algorithm identifiers,
+//! including unknown algorithms and extensions. Parsing does not establish
+//! trust. Signature checking, path validation and private key decoding
+//! require additional cryptographic primitives.
+
+import (
+	"bytes"
+	"encoding/pem"
+	"encoding/utf8"
+	"errors"
+	"strings"
+	"time"
+)
+
+// An X.509 AlgorithmIdentifier, independent of the implementation of the
+// identified algorithm. Parameters contains the complete DER value if present.
+pub type AlgorithmIdentifier struct {
+	pub oid        str
+	pub parameters []u8
+}
+
+// SubjectPublicKeyInfo as encoded in a certificate. The key material is
+// uninterpreted; algorithm-specific key validation must precede its use.
+pub type PublicKeyInfo struct {
+	pub raw        []u8
+	pub algorithm  AlgorithmIdentifier
+	pub bytes      []u8
+	pub bit_length i64
+}
+
+// One attribute in an X.500 distinguished name.
+pub type NameAttribute struct {
+	pub oid   str
+	pub tag   u8
+	pub value []u8
+}
+
+// A distinguished name with its relative distinguished names in DER order.
+pub type Name struct {
+	pub raw         []u8
+	pub rdns        [][]NameAttribute
+	// Common Name decoded from UTF8String, PrintableString or IA5String.
+	pub common_name str
+}
+
+// An extension and its raw extnValue contents (without the OCTET STRING wrapper).
+pub type Extension struct {
+	pub oid      str
+	pub critical bool
+	pub value    []u8
+}
+
+// A parsed certificate. Raw and all DER fields are views into a private copy
+// of the input. Treat them as read-only. Public fields are untrusted until
+// the certificate has been verified against the appropriate trust policy.
+pub type Certificate struct {
+	pub raw                           []u8
+	pub raw_tbs_certificate           []u8
+	pub version                       i64
+	// Unsigned big-endian serial number.
+	pub serial_number                 []u8
+	pub signature_algorithm           AlgorithmIdentifier
+	pub signature                     []u8
+	pub issuer                        Name
+	pub subject                       Name
+	pub not_before                    time.Time
+	pub not_after                     time.Time
+	pub public_key                    PublicKeyInfo
+	pub extensions                    []Extension
+	// Critical extension identifiers whose contents still require interpretation.
+	pub unhandled_critical_extensions []str
+	pub dns_names                     []str
+	pub ip_addresses                  [][]u8
+	pub email_addresses               []str
+	pub uris                          []str
+	pub basic_constraints_valid       bool
+	pub is_ca                         bool
+	// -1 means no path length constraint was specified.
+	pub max_path_len                  i64
+	pub key_usage                     u16
+	pub ext_key_usage                 []str
+	pub subject_key_id                []u8
+	pub authority_key_id              []u8
+}
+
+fn parse_algorithm(v DERValue) (AlgorithmIdentifier, error) {
+	r := DERReader{data: v.data}
+	oid := try r.oid()
+	var params []u8
+	if !r.empty() {
+		p := try r.take()
+		params = p.raw
+	}
+	if !r.empty() {
+		return AlgorithmIdentifier{}, malformed()
+	}
+	return AlgorithmIdentifier{oid: oid, parameters: params}, nil
+}
+
+fn parse_public_key(v DERValue) (PublicKeyInfo, error) {
+	r := DERReader{data: v.data}
+	alg := try r.read(0x30)
+	algorithm := try parse_algorithm(alg)
+	bits := try r.read(0x03)
+	key, n := try bit_string(bits.data)
+	if !r.empty() || n == 0 {
+		return PublicKeyInfo{}, malformed()
+	}
+	return PublicKeyInfo{raw: v.raw, algorithm: algorithm, bytes: key, bit_length: n}, nil
+}
+
+// Parses a standalone DER SubjectPublicKeyInfo. Algorithm-specific key
+// parameters and key material still need to be validated by the caller.
+pub fn parse_public_key_info(der []u8) (PublicKeyInfo, error) {
+	if len(der) > max_certificate_size {
+		return PublicKeyInfo{}, errors.new("x509: public key exceeds size limit")
+	}
+	data := make([]u8, len(der))
+	_ = copy(data, der)
+	v := try read_single(data, 0x30)
+	return parse_public_key(v)
+}
+
+fn parse_name(v DERValue) (Name, error) {
+	name := Name{raw: v.raw}
+	r := DERReader{data: v.data}
+	for !r.empty() {
+		set := try r.read(0x31)
+		members := DERReader{data: set.data}
+		var rdn []NameAttribute
+		var previous []u8
+		for !members.empty() {
+			item := try members.read(0x30)
+			if previous != nil && der_less(item.raw, previous) {
+				return Name{}, malformed()
+			}
+			previous = item.raw
+			parts := DERReader{data: item.data}
+			oid := try parts.oid()
+			value := try parts.take()
+			if !parts.empty() || !valid_name_value(value) {
+				return Name{}, malformed()
+			}
+			rdn = append(rdn, NameAttribute{oid: oid, tag: value.tag, value: value.data})
+			if oid == "2.5.4.3" && (value.tag == 0x0c || value.tag == 0x13 || value.tag == 0x16) {
+				name.common_name = str(value.data)
+			}
+		}
+		if len(rdn) == 0 {
+			return Name{}, malformed()
+		}
+		name.rdns = append(name.rdns, rdn)
+	}
+	return name, nil
+}
+
+// Validate the string encodings we expose as text. Other attribute
+// encodings remain available as their original tag and bytes.
+fn valid_name_value(v DERValue) bool {
+	switch v.tag {
+	case 0x0c:
+		return utf8.valid(v.data)
+	case 0x13:
+		for _, c := range v.data {
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+				(c >= '0' && c <= '9') || strings.index_byte(" '()+,-./:=?", c) >= 0) {
+				return false
+			}
+		}
+	case 0x16:
+		for _, c := range v.data {
+			if c > 0x7f {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Parses one complete DER certificate, rejecting trailing data.
+pub fn parse_certificate(der []u8) (*Certificate, error) {
+	if len(der) > max_certificate_size {
+		return nil, errors.new("x509: certificate exceeds size limit")
+	}
+	data := make([]u8, len(der))
+	_ = copy(data, der)
+	root := try read_single(data, 0x30)
+	r := DERReader{data: root.data}
+	tbs := try r.read(0x30)
+	alg := try r.read(0x30)
+	signature := try r.read(0x03)
+	signature_bytes, bit_length := try bit_string(signature.data)
+	if !r.empty() || bit_length == 0 || bit_length % 8 != 0 {
+		return nil, malformed()
+	}
+
+	cert := new(Certificate)
+	cert.raw = data
+	cert.raw_tbs_certificate = tbs.raw
+	cert.signature_algorithm = try parse_algorithm(alg)
+	cert.signature = signature_bytes
+	cert.max_path_len = -1
+	try cert.parse_tbs(tbs.data, alg.raw)
+	return cert, nil
+}
+
+fn (cert *Certificate) parse_tbs(data []u8, outer_algorithm []u8) error {
+	r := DERReader{data: data}
+	cert.version = 1
+	if !r.empty() && r.data[0] == 0xa0 {
+		explicit := try r.read(0xa0)
+		v := try read_single(explicit.data, 0x02)
+		version := try small_integer(v.data)
+		if version < 1 || version > 2 {
+			return errors.new("x509: invalid certificate version")
+		}
+		cert.version = version + 1
+	}
+	serial := try r.read(0x02)
+	cert.serial_number = try unsigned_integer(serial.data)
+	signature := try r.read(0x30)
+	if !bytes.equal(signature.raw, outer_algorithm) {
+		return errors.new("x509: signature algorithms differ")
+	}
+	issuer := try r.read(0x30)
+	cert.issuer = try parse_name(issuer)
+	if len(cert.issuer.rdns) == 0 {
+		return malformed()
+	}
+	validity := try r.read(0x30)
+	times := DERReader{data: validity.data}
+	before := try times.take()
+	after := try times.take()
+	cert.not_before = try der_time(before)
+	cert.not_after = try der_time(after)
+	if !times.empty() || cert.not_after.before(cert.not_before) {
+		return malformed()
+	}
+	subject := try r.read(0x30)
+	cert.subject = try parse_name(subject)
+	spki := try r.read(0x30)
+	cert.public_key = try parse_public_key(spki)
+
+	for tag := u8(0x81); tag <= 0x82; tag++ {
+		if !r.empty() && r.data[0] == tag {
+			if cert.version < 2 {
+				return malformed()
+			}
+			id := try r.read(tag)
+			_, _ = try bit_string(id.data)
+		}
+	}
+	if !r.empty() && r.data[0] == 0xa3 && cert.version == 3 {
+		extensions := try r.read(0xa3)
+		try cert.parse_extensions(extensions.data)
+	}
+	if !r.empty() {
+		return malformed()
+	}
+	return nil
+}
+
+// Parses a sequence of concatenated DER certificates.
+pub fn parse_certificates(der []u8) ([]*Certificate, error) {
+	r := DERReader{data: der}
+	var certs []*Certificate
+	for !r.empty() {
+		v := try r.read(0x30)
+		cert := try parse_certificate(v.raw)
+		certs = append(certs, cert)
+	}
+	if len(certs) == 0 {
+		return nil, errors.new("x509: no certificates")
+	}
+	return certs, nil
+}
+
+// Parses the CERTIFICATE blocks in a PEM bundle in input order.
+// Returns an error if no certificates are found or a block cannot be decoded.
+pub fn parse_pem_certificates(data []u8) ([]*Certificate, error) {
+	var certs []*Certificate
+	for len(data) > 0 {
+		block, rest := try pem.decode(data)
+		if block == nil {
+			break
+		}
+		data = rest
+		if block.label == "CERTIFICATE" {
+			cert := try parse_certificate(block.data)
+			certs = append(certs, cert)
+		}
+	}
+	if len(certs) == 0 {
+		return nil, errors.new("x509: no certificates in PEM")
+	}
+	return certs, nil
+}

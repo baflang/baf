@@ -1,0 +1,147 @@
+import (
+	"bytes"
+	"encoding/pem"
+	"testing"
+	"time"
+)
+
+// OpenSSL-generated Ed25519 certificate containing the fields used in TLS.
+const certificate_pem str = "-----BEGIN CERTIFICATE-----\n" +
+	"MIIB3zCCAZGgAwIBAgICAIAwBQYDK2VwMCgxDDAKBgNVBAoMA0JhZjEYMBYGA1UE\n" +
+	"AwwPaWdub3JlZC5leGFtcGxlMB4XDTI2MTIxODE5Mzg0N1oXDTI3MTIxODE5Mzg0\n" +
+	"N1owKDEMMAoGA1UECgwDQmFmMRgwFgYDVQQDDA9pZ25vcmVkLmV4YW1wbGUwKjAF\n" +
+	"BgMrZXADIQDLGjJPUjlvD4wOCu/QKCTBmLwvHBSwZgRtBC7/1bjQBqOB3jCB2zAd\n" +
+	"BgNVHQ4EFgQULyAXKbZbkkUZ+0gG+ZbrETf0xE8wEgYDVR0TAQH/BAgwBgEB/wIB\n" +
+	"ADAOBgNVHQ8BAf8EBAMCAYYwHQYDVR0lBBYwFAYIKwYBBQUHAwEGCCsGAQUFBwMC\n" +
+	"MGkGA1UdEQRiMGCCD3d3dy5leGFtcGxlLmNvbYINKi5leGFtcGxlLm5ldIcEfwAA\n" +
+	"AYcQIAENuAAAAAAAAAAAAAAAAYERaGVsbG9AZXhhbXBsZS5jb22GE2h0dHBzOi8v\n" +
+	"ZXhhbXBsZS5jb20wDAYDKgMEAQH/BAIFADAFBgMrZXADQQAGNm2fTmbZpyzeovNi\n" +
+	"LwmQWTXSGIpJT6Y844XboQlkDuyDexDvKnIvE+6A8IvHRg9ZxInRdxwO9DJGk4I0\n" +
+	"9gAI\n" +
+	"-----END CERTIFICATE-----\n"
+
+fn test_parse_certificate(t *testing.T) void {
+	block, _, err := pem.decode([]u8(certificate_pem))
+	if err != nil || block == nil {
+		t.error("invalid test fixture")
+		return
+	}
+	cert, err := parse_certificate(block.data)
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	t.assert(cert.version == 3 && bytes.equal(cert.serial_number, []u8{0x80}), "version and unsigned serial")
+	t.assert(bytes.equal(cert.raw, block.data) && len(cert.raw_tbs_certificate) == 405, "original DER and signed bytes")
+	t.assert(cert.signature_algorithm.oid == "1.3.101.112" && len(cert.signature) == 64, "signature")
+	t.assert(cert.public_key.algorithm.oid == "1.3.101.112" && cert.public_key.bit_length == 256, "public key algorithm and bits")
+	pubkey, err := parse_public_key_info(cert.public_key.raw)
+	t.assert(err == nil && bytes.equal(pubkey.bytes, cert.public_key.bytes), "standalone SPKI")
+	t.assert(cert.subject.common_name == "ignored.example" && cert.issuer.common_name == "ignored.example", "distinguished names")
+	t.assert(len(cert.subject.rdns) == 2 && bytes.equal(cert.subject.raw, cert.issuer.raw), "preserved names")
+	t.assert(cert.not_before.string() == "2026-12-18T19:38:47Z" && cert.not_after.string() == "2027-12-18T19:38:47Z", "validity")
+	t.assert(cert.basic_constraints_valid && cert.is_ca && cert.max_path_len == 0, "basic constraints")
+	t.assert(cert.key_usage == key_usage_digital_signature | key_usage_cert_sign | key_usage_crl_sign, "key usage")
+	t.assert(
+		len(cert.ext_key_usage) == 2 && cert.ext_key_usage[0] == ext_key_usage_server_auth &&
+		cert.ext_key_usage[1] == ext_key_usage_client_auth, "extended key usage",
+	)
+	t.assert(len(cert.subject_key_id) == 20 && len(cert.extensions) == 6, "extensions")
+	t.assert(
+		len(cert.unhandled_critical_extensions) == 1 &&
+		cert.unhandled_critical_extensions[0] == "1.2.3.4", "unknown critical extension is preserved",
+	)
+	t.assert(len(cert.email_addresses) == 1 && cert.email_addresses[0] == "hello@example.com", "email SAN")
+	t.assert(len(cert.uris) == 1 && cert.uris[0] == "https://example.com", "URI SAN")
+	block.data[0] = 0
+	t.assert(cert.raw[0] == 0x30, "parser owns its DER")
+}
+
+fn test_identity(t *testing.T) void {
+	certs, err := parse_pem_certificates([]u8(certificate_pem + certificate_pem))
+	if err != nil || len(certs) != 2 {
+		t.error("parse PEM bundle")
+		return
+	}
+	cert := certs[0]
+	for _, host := range []str{"www.example.com", "WWW.EXAMPLE.COM.", "a.example.net", "127.0.0.1", "2001:db8:0:0::1", "[2001:db8::1]"} {
+		t.assert(cert.verify_hostname(host) == nil, "matches " + host)
+	}
+	for _, host := range []str{"example.net", "a.b.example.net", "ignored.example", "www.example.org", "127.0.0.2", "2001:db8::2", "127.000.0.1"} {
+		t.assert(cert.verify_hostname(host) != nil, "rejects " + host)
+	}
+	cert.dns_names = []str{"127.0.0.2", "w*.example.org", "*.*.example.com"}
+	t.assert(cert.verify_hostname("127.0.0.2") != nil, "IP cannot match DNS SAN")
+	t.assert(cert.verify_hostname("www.example.org") != nil && cert.verify_hostname("a.b.example.com") != nil, "invalid wildcards")
+}
+
+fn test_reject_malformed(t *testing.T) void {
+	block, _, _ := pem.decode([]u8(certificate_pem))
+	for n := 0; n < len(block.data); n++ {
+		cert, err := parse_certificate(block.data[:n])
+		t.assert(err != nil && cert == nil, "truncated DER")
+	}
+	joined := make([]u8, 0, len(block.data) * 2)
+	joined = append(joined, ...block.data)
+	joined = append(joined, ...block.data)
+	_, err := parse_certificate(joined)
+	t.assert(err != nil, "rejects trailing certificate")
+	certs, err := parse_certificates(joined)
+	t.assert(err == nil && len(certs) == 2, "accepts concatenated DER through bundle parser")
+	for _, data := range [][]u8{
+		[]u8{0x30, 0x80, 0, 0},
+		[]u8{0x30, 0x81, 0x00},
+		[]u8{0x30, 0x81, 0x01, 0},
+		[]u8{0x30, 0x84, 0xff, 0xff, 0xff, 0xff},
+	} {
+		_, err := parse_certificate(data)
+		t.assert(err != nil, "rejects invalid DER length")
+	}
+	_, err = parse_pem_certificates([]u8("nothing"))
+	t.assert(err != nil, "empty PEM bundle")
+}
+
+fn test_der_time_and_oid(t *testing.T) void {
+	for _, data := range []str{"491231235959Z", "500101000000Z", "000229000000Z"} {
+		_, err := der_time(DERValue{tag: 0x17, data: []u8(data)})
+		t.assert(err == nil, "valid UTC time")
+	}
+	for _, data := range []str{"010229000000Z", "001300000000Z", "000101000060Z", "0001010000Z", "000101000000+"} {
+		_, err := der_time(DERValue{tag: 0x17, data: []u8(data)})
+		t.assert(err != nil, "invalid UTC time")
+	}
+	value, err := der_time(DERValue{tag: 0x18, data: []u8("20500101000000Z")})
+	t.assert(err == nil && value.equal(time.unix(2524608000, 0)), "generalized time")
+	oid, err := der_oid([]u8{0x88, 0x37, 0x03})
+	t.assert(err == nil && oid == "2.999.3", "multi-byte first OID component")
+	_, err = der_oid([]u8{0x80, 0})
+	t.assert(err != nil, "non-minimal OID")
+}
+
+fn test_cert_pool(t *testing.T) void {
+	pool := new_cert_pool()
+	err := pool.append_certs_from_pem([]u8(certificate_pem + certificate_pem))
+	t.assert(err == nil && len(pool.certificates()) == 1, "deduplicate PEM bundle")
+	certs := pool.certificates()
+	certs[0] = nil
+	t.assert(pool.certificates()[0] != nil, "independent slice")
+	t.assert(pool.add_cert(nil) != nil, "reject nil certificate")
+	err = pool.append_certs_from_pem([]u8(certificate_pem + "-----BEGIN CERTIFICATE-----\n"))
+	t.assert(err != nil && len(pool.certificates()) == 1, "invalid PEM leaves pool intact")
+}
+
+fn test_der_field_errors(t *testing.T) void {
+	var cert Certificate
+	duplicate := []u8{0x30, 0x12, 0x30, 7, 6, 2, 0x2a, 3, 4, 1, 0, 0x30, 7, 6, 2, 0x2a, 3, 4, 1, 0}
+	t.assert(cert.parse_extensions(duplicate) != nil, "duplicate extension")
+	_, err := cert.parse_subject_alt_names([]u8{0x30, 5, 0x87, 3, 1, 2, 3})
+	t.assert(err != nil, "invalid IP SAN size")
+	_, err = cert.parse_subject_alt_names([]u8{0x30, 3, 0x82, 1, 0})
+	t.assert(err != nil, "invalid DNS SAN character")
+	block, _, _ := pem.decode([]u8(certificate_pem))
+	block.data[len(block.data) - 68] = 0x71
+	_, err = parse_certificate(block.data)
+	t.assert(err != nil, "inner and outer signature algorithms must agree")
+	_, _, err = bit_string([]u8{3, 1})
+	t.assert(err != nil, "unused bits must be zero")
+}

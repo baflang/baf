@@ -1,0 +1,216 @@
+//! Helpers for testing HTTP handlers in memory and over local TCP.
+//!
+//! Call a handler with `new_request` and `new_recorder` to inspect the
+//! response without opening a socket. Use `new_server` in a task scope
+//! when a test needs a real HTTP connection or calls `ServerRequest.flush`.
+
+import (
+	"atomic"
+	"bytes"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"task"
+)
+
+// Constructs a synthetic HTTP/1.1 server request. The target can be a path
+// with an optional query or an absolute HTTP(S) URL. A nil body is empty.
+// For other readers the content length is -1 unless the remaining size is
+// known. The request uses example.com as its default host.
+pub fn new_request(method str, target str, body io.Reader) (*http.ServerRequest, error) {
+	if method == "" {
+		method = http.method_get
+	}
+	for i := 0; i < len(method); i++ {
+		c := method[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || strings.index_byte("!#$%&'*+-.^_`|~", c) >= 0) {
+			return nil, errors.new("httptest: invalid method")
+		}
+	}
+	raw := target
+	if strings.has_prefix(target, "/") {
+		raw = "http://example.com" + target
+	}
+	if strings.contains(target, "#") {
+		return nil, errors.new("httptest: request target contains a fragment")
+	}
+	parsed := try url.parse(raw)
+	if (parsed.scheme != "http" && parsed.scheme != "https") || parsed.host == "" {
+		return nil, errors.new("httptest: invalid request target")
+	}
+	request := new(http.ServerRequest)
+	request.method = method
+	request.proto = "HTTP/1.1"
+	request.host = parsed.host
+	request.request_uri = parsed.request_uri()
+	request.url = http.URL{path: parsed.path, raw_query: parsed.raw_query}
+	if request.url.path == "" {
+		request.url.path = "/"
+	}
+	request.remote_addr = "192.0.2.1:1234"
+	request.header.set("Host", request.host)
+	request.body = body
+	switch type b := body {
+	case nil:
+		request.body = bytes.new_buffer(nil)
+	case *bytes.Buffer:
+		request.content_length = b.len()
+		request.header.set("Content-Length", strconv.itoa(request.content_length))
+	case *strings.Reader:
+		request.content_length = b.len()
+		request.header.set("Content-Length", strconv.itoa(request.content_length))
+	default:
+		request.content_length = -1
+	}
+	return request, nil
+}
+
+// An HTTP response captured by a ResponseRecorder.
+pub type Response struct {
+	pub status_code    i64
+	pub header         http.Header
+	pub body           *bytes.Buffer
+	pub content_length i64
+}
+
+// A ResponseWriter that records response headers, status, and body.
+// Its zero value can also record responses.
+pub type ResponseRecorder struct {
+	pub code    i64
+	pub body    bytes.Buffer
+	pub flushed bool
+	headers     http.Header
+	committed   http.Header
+	wrote_head  bool
+}
+
+// Returns a recorder with the default status of 200 OK.
+pub fn new_recorder() *ResponseRecorder {
+	r := new(ResponseRecorder)
+	r.code = http.status_ok
+	return r
+}
+
+// Returns the mutable header map used by the handler.
+pub fn (r *ResponseRecorder) header() *http.Header {
+	return &r.headers
+}
+
+// Commits the status and a snapshot of the response headers. Later calls
+// to write_header are ignored, as on a live Baf HTTP server.
+pub fn (r *ResponseRecorder) write_header(code i64) void {
+	if r.wrote_head || code < 200 || code > 599 {
+		return
+	}
+	r.code = code
+	r.committed = r.headers.clone()
+	r.wrote_head = true
+}
+
+// Appends body data and implicitly commits a 200 OK status if needed.
+pub fn (r *ResponseRecorder) write(data []u8) (i64, error) {
+	if !r.wrote_head {
+		r.write_header(http.status_ok)
+	}
+	if len(data) != 0 && (r.code == http.status_no_content ||
+		r.code == http.status_reset_content || r.code == http.status_not_modified) {
+		return 0, errors.new("http: status does not allow a response body")
+	}
+	return r.body.write(data)
+}
+
+// Commits the headers if necessary and records a flush.
+pub fn (r *ResponseRecorder) flush() error {
+	if !r.wrote_head {
+		r.write_header(http.status_ok)
+	}
+	r.flushed = true
+	return nil
+}
+
+// Returns an independent snapshot of the response. Call after the handler
+// returns. The result uses the headers committed by the first write.
+pub fn (r *ResponseRecorder) result() Response {
+	if !r.wrote_head {
+		r.write_header(http.status_ok)
+	}
+	header := r.committed.clone()
+	data := make([]u8, r.body.len())
+	_ = copy(data, r.body.bytes())
+	if len(data) > 0 && len(header.values("Content-Type")) == 0 {
+		header.set("Content-Type", "application/octet-stream")
+	}
+	header.del("Transfer-Encoding")
+	header.del("Content-Length")
+	length := i64(-1)
+	if r.code != http.status_no_content && r.code != http.status_not_modified {
+		length = len(data)
+		header.set("Content-Length", strconv.itoa(length))
+	}
+	return Response{status_code: r.code, header: header, body: bytes.new_buffer(data), content_length: length}
+}
+
+// A loopback HTTP server owned by the task scope supplied to new_server.
+pub type Server struct {
+	pub url  str
+	pub addr str
+	listener net.Listener
+	http     *http.Server
+	closing  atomic.Bool
+	done     sync.WaitGroup
+}
+
+// Starts a plaintext HTTP server on an available IPv4 loopback port.
+// Close the server before leaving scope. For example:
+//
+// ```baf
+// try task.scope((s task.Scope) error => {
+//     server := try httptest.new_server(s, handler)
+//     defer server.close()
+//     conn := try net.dial("tcp", server.addr)
+//     defer conn.close()
+//     return nil
+// })
+// ```
+pub fn new_server(scope task.Scope, handler http.Handler) (*Server, error) {
+	if handler == nil {
+		return nil, errors.new("httptest: nil handler")
+	}
+	listener := try net.listen("tcp", "127.0.0.1:0")
+	s := new(Server)
+	s.listener = listener
+	s.addr = listener.addr().string()
+	s.url = "http://" + s.addr
+	s.http = new(http.Server)
+	s.http.handler = handler
+	s.done.add(1)
+	scope.spawn(() error => {
+		defer s.done.done()
+		defer listener.close()
+		err := s.http.serve(listener)
+		if s.closing.load() {
+			return nil
+		}
+		return err
+	})
+	return s, nil
+}
+
+// Stops accepting connections and waits for active responses to finish.
+// Call from a task other than a request handler. Repeated calls are safe.
+pub fn (s *Server) close() error {
+	s.closing.store(true)
+	err := s.http.shutdown()
+	_ = s.listener.close()
+	if err != nil {
+		return err
+	}
+	s.done.wait()
+	return nil
+}

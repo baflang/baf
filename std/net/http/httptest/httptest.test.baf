@@ -1,0 +1,131 @@
+import (
+	"bytes"
+	"io"
+	"net"
+	"net/http"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+fn test_handler(t *testing.T) void {
+	mux := http.new_serve_mux()
+	err := mux.handle_func("POST /items/{id}", (w, r) => {
+		t.assert(r.path_value("id") == "42", "route capture")
+		query, err := r.url.query()
+		t.assert(err == nil && query.get("q") == "a b", "query")
+		t.assert(
+			r.host == "example.com" && r.content_length == 3 &&
+			r.header.get("X-Token") == "test", "request fields",
+		)
+		w.header().set("X-First", "one")
+		w.header().set("X-Second", "two")
+		w.header().set("X-Third", "before")
+		w.header().add("X-Third", "other")
+		w.write_header(http.status_created)
+		w.header().set("X-Third", "after")
+		w.write_header(http.status_bad_request)
+		_, _ = io.copy(w, r.body)
+	})
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	req, err := new_request(http.method_post, "/items/42?q=a+b", strings.new_reader("yes"))
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	req.header.set("X-Token", "test")
+	rec := new_recorder()
+	mux.serve_http(rec, req)
+	result := rec.result()
+	t.assert(rec.code == http.status_created && result.status_code == http.status_created, "first status wins")
+	t.assert(rec.body.string() == "yes" && result.body.string() == "yes", "response body")
+	t.assert(result.header.get("X-Third") == "before" && len(result.header.values("X-Third")) == 2, "committed header copy")
+	t.assert(rec.header().get("X-Third") == "after", "mutable handler header")
+	t.assert(result.header.get("Content-Length") == "3" && result.content_length == 3, "body framing")
+	t.assert(result.header.get("Content-Type") == "application/octet-stream", "default content type")
+	_, _ = result.body.write_string("!")
+	t.assert(rec.body.string() == "yes", "snapshot body is independent")
+}
+
+fn test_request_defaults(t *testing.T) void {
+	req, err := new_request("", "http://test.example:8080?flag", nil)
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	t.assert(req.method == http.method_get && req.proto == "HTTP/1.1", "method and protocol")
+	t.assert(req.host == "test.example:8080" && req.url.path == "/" && req.request_uri == "/?flag", "absolute target")
+	t.assert(req.content_length == 0 && req.remote_addr != "", "empty body and remote address")
+	data, err := io.read_all(req.body)
+	t.assert(err == nil && len(data) == 0, "empty body is readable")
+	req, err = new_request("PUT", "//path", bytes.new_buffer_string("a"))
+	t.assert(err == nil && req.url.path == "//path" && req.content_length == 1, "origin-form double slash")
+	for _, target := range []str{"", "relative", "http://", "/bad#fragment", "/space here"} {
+		_, err := new_request("", target, nil)
+		t.assert(err != nil, "rejects " + target)
+	}
+	_, err = new_request("bad method", "/", nil)
+	t.assert(err != nil, "rejects malformed method")
+}
+
+fn test_recorder_defaults(t *testing.T) void {
+	var rec ResponseRecorder
+	t.assert(rec.result().status_code == http.status_ok, "implicit status")
+	t.assert(rec.result().content_length == 0, "empty response")
+	rec = ResponseRecorder{}
+	_, _ = io.write_string(&rec, "one")
+	t.assert(rec.code == http.status_ok, "write commits status")
+	rec.write_header(http.status_created)
+	t.assert(rec.code == http.status_ok, "late status ignored")
+	rec = ResponseRecorder{}
+	rec.write_header(http.status_no_content)
+	n, err := io.write_string(&rec, "no")
+	t.assert(n == 0 && err != nil && rec.body.len() == 0, "status forbids body")
+	result := rec.result()
+	t.assert(result.header.get("Content-Length") == "", "204 no content length")
+	rec = ResponseRecorder{}
+	_ = rec.flush()
+	t.assert(rec.flushed && rec.code == http.status_ok, "flush commits status")
+}
+
+fn test_loopback_server(t *testing.T) void {
+	err := task.with_timeout(time.seconds(3), (s task.Scope) error => {
+		server := try new_server(s, http.handler_func((w, r) => {
+			w.header().set("X-Test", "yes")
+			_, _ = io.write_string(w, "hello")
+		}))
+		defer server.close()
+		t.assert(server.url == "http://" + server.addr && strings.has_prefix(server.addr, "127.0.0.1:"), "dynamic loopback address")
+		conn := try net.dial("tcp", server.addr)
+		defer conn.close()
+		_ = try io.write_string(conn, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+		raw := try io.read_all(conn)
+		t.assert(
+			strings.contains(str(raw), "HTTP/1.1 200 OK") &&
+			strings.contains(str(raw), "x-test: yes") && strings.has_suffix(str(raw), "\r\n\r\nhello"), "real response",
+		)
+		try server.close()
+		try server.close()
+		_, err := net.dial("tcp", server.addr)
+		t.assert(err != nil, "close releases port")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+fn test_server_close_before_accept(t *testing.T) void {
+	err := task.with_timeout(time.seconds(3), (s task.Scope) error => {
+		for i := 0; i < 10; i++ {
+			server := try new_server(s, http.handler_func((w, r) => {}))
+			try server.close()
+		}
+		return nil
+	})
+	t.assert(err == nil, "closing immediately releases server task")
+}
