@@ -117,6 +117,7 @@ bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
         return false;
     }
     mod_->setDataLayout(tm_->createDataLayout());
+    init_debug_info();
 
     init_builtin_types();
     declare_runtime_functions();
@@ -179,6 +180,7 @@ bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
     }
     if (escapes_only) return !diag_.has_errors();
     insert_write_barriers();
+    finish_debug_info();
 
     std::string verify_err;
     llvm::raw_string_ostream verify_os(verify_err);
@@ -294,6 +296,19 @@ void CodegenImpl::split_runtime_module() {
         return llvm::isa<llvm::Function>(value) && seen.contains(value);
     });
     runtime_mod_->removeModuleInlineAsm(); // It defines _start.
+    // Keep only the compile units whose functions moved, so each unit is emitted once.
+    if (llvm::NamedMDNode* units = runtime_mod_->getNamedMetadata("llvm.dbg.cu")) {
+        llvm::SmallPtrSet<llvm::Metadata*, 8> used;
+        for (llvm::Function& fn : *runtime_mod_) {
+            if (llvm::DISubprogram* sp = fn.getSubprogram()) used.insert(sp->getUnit());
+        }
+        llvm::SmallVector<llvm::MDNode*, 8> keep;
+        for (llvm::MDNode* unit : units->operands()) {
+            if (used.contains(unit)) keep.push_back(unit);
+        }
+        units->clearOperands();
+        for (llvm::MDNode* unit : keep) units->addOperand(unit);
+    }
     for (llvm::Function* fn : exported) {
         fn->deleteBody();
         fn->setSection("");
@@ -541,6 +556,10 @@ std::string CodegenImpl::dump_ir() const {
 
 bool CodegenImpl::write_objects(const std::string& path, const std::string& runtime_path) {
     const auto write = [&](llvm::Module& mod, llvm::TargetMachine& tm, const std::string& object_path) {
+        // Stack traces walk the chain of frame pointers.
+        for (llvm::Function& fn : mod) {
+            if (!fn.isDeclaration()) fn.addFnAttr("frame-pointer", "all");
+        }
         std::error_code ec;
         llvm::raw_fd_ostream dest(object_path, ec, llvm::sys::fs::OF_None);
         if (ec) {

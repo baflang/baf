@@ -5,6 +5,7 @@
 namespace baf_lang::codegen_detail {
 
 void CodegenImpl::emit_block(const BlockStmt& blk, FuncCtx& fctx) {
+    llvm::DIScope* outer_scope = begin_debug_block(fctx, blk.span);
     fctx.scopes.emplace_back();
     for (const auto& s : blk.stmts) {
         if (builder_.GetInsertBlock()->hasTerminator()) {
@@ -16,10 +17,11 @@ void CodegenImpl::emit_block(const BlockStmt& blk, FuncCtx& fctx) {
         clear_scope_roots(fctx, fctx.scopes.back());
     }
     fctx.scopes.pop_back();
+    fctx.di_scope = outer_scope;
 }
 
 void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
-    SpanScope span_scope(fctx, stmt.span);
+    SpanScope span_scope(*this, fctx, stmt.span);
     std::visit([&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, std::unique_ptr<BlockStmt>>) {

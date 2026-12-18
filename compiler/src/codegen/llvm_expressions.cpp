@@ -201,7 +201,7 @@ llvm::Value* CodegenImpl::emit_array_elem_ptr(const IndexExpr& idx, FuncCtx& fct
 }
 
 llvm::Value* CodegenImpl::emit_lvalue(const Expr* e, FuncCtx& fctx, const VarStorage** out_root_sync) {
-    SpanScope span_scope(fctx, e->span);
+    SpanScope span_scope(*this, fctx, e->span);
     if (const auto* id = std::get_if<IdentExpr>(&e->node)) {
         const VarStorage* vs = lookup_storage(fctx, id->name);
         if (out_root_sync && vs && !vs->is_escaped_box && vs->struct_root_count > 0) {
@@ -573,7 +573,7 @@ llvm::Constant* CodegenImpl::emit_const_val(const ConstVal& cv) {
 }
 
 llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
-    SpanScope span_scope(fctx, e->span);
+    SpanScope span_scope(*this, fctx, e->span);
     const Type* ty = sema_.expr_types.at(e);
     if (auto cit = sema_.comptime_expr_values.find(e); cit != sema_.comptime_expr_values.end()) {
         return emit_const_val(cit->second);

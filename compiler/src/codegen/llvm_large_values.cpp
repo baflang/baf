@@ -90,6 +90,8 @@ public:
             fn->setAttributes(llvm::AttributeList::get(mod_.getContext(), old_fn->getAttributes().getFnAttrs(), {}, {}));
             fn->takeName(old_fn);
             fn->splice(fn->begin(), old_fn);
+            fn->setSubprogram(old_fn->getSubprogram());
+            old_fn->setSubprogram(nullptr);
             auto new_arg = fn->arg_begin() + (sret ? 1 : 0);
             for (llvm::Argument& arg : old_fn->args()) {
                 new_arg->setName(arg.getName());

@@ -17,6 +17,7 @@ set(BAF_RUNTIME_SOURCES
     src/format_float.cpp
     src/json.cpp
     src/slice.cpp
+    src/trace.cpp
 )
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
@@ -50,6 +51,8 @@ target_compile_options(baf_runtime PRIVATE
     -fno-rtti
     -fno-stack-protector
     -fno-builtin
+    # Stack traces walk the chain of frame pointers.
+    -fno-omit-frame-pointer
     -Wall
     -Wextra
 )
@@ -83,6 +86,7 @@ foreach(src_rel IN LISTS BAF_RUNTIME_INLINE_SOURCES)
             -fno-rtti
             -fno-stack-protector
             -fno-builtin
+            -fno-omit-frame-pointer
             -fPIC
             ${BAF_RUNTIME_ARCH_OPTIONS}
             -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -115,16 +119,22 @@ foreach(src_rel IN LISTS BAF_RUNTIME_SOURCES)
     get_filename_component(src_name "${src_rel}" NAME_WE)
     set(src_abs "${CMAKE_CURRENT_SOURCE_DIR}/${src_rel}")
     set(obj_out "${BAF_RUNTIME_OBJ_DIR}/${src_name}.o")
+    # Stack traces run only after a panic, so they are built for size.
+    set(src_opt -O3)
+    if(src_name STREQUAL "trace")
+        set(src_opt -Os)
+    endif()
     add_custom_command(
         OUTPUT "${obj_out}"
         COMMAND "${BAF_CLANGXX}"
             -std=c++23
-            -O3
+            ${src_opt}
             -ffreestanding
             -fno-exceptions
             -fno-rtti
             -fno-stack-protector
             -fno-builtin
+            -fno-omit-frame-pointer
             -fPIC
             -ffunction-sections
             -fdata-sections

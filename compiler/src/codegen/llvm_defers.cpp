@@ -9,6 +9,7 @@ void CodegenImpl::emit_defer_exit_block(FuncCtx& fctx) {
         return;
     }
     builder_.SetInsertPoint(fctx.defer_exit_bb);
+    set_debug_location(fctx, SourceSpan{fctx.end_loc, fctx.end_loc});
     auto* loop_bb = llvm::BasicBlock::Create(*ctx_, "defer.loop", fctx.fn);
     auto* run_bb = llvm::BasicBlock::Create(*ctx_, "defer.run", fctx.fn);
     auto* done_bb = llvm::BasicBlock::Create(*ctx_, "defer.done", fctx.fn);

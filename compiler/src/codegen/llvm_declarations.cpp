@@ -97,6 +97,8 @@ void CodegenImpl::declare_runtime_functions() {
             f->addFnAttr(llvm::Attribute::NoReturn);
             f->addFnAttr(llvm::Attribute::Cold);
             f->addFnAttr(llvm::Attribute::NoUnwind);
+            // Merged calls get line 0 in the debug info, which stack traces show.
+            f->addFnAttr(llvm::Attribute::NoMerge);
         }
     }
 
@@ -114,6 +116,8 @@ void CodegenImpl::declare_runtime_functions() {
             f->addFnAttr(llvm::Attribute::NoReturn);
             f->addFnAttr(llvm::Attribute::Cold);
             f->addFnAttr(llvm::Attribute::NoUnwind);
+            // Merged calls get line 0 in the debug info, which stack traces show.
+            f->addFnAttr(llvm::Attribute::NoMerge);
         }
     }
 }

@@ -17,6 +17,7 @@ void CodegenImpl::emit_function(size_t pkg_id, const FuncDecl& fn) {
     fctx.return_type = sig.return_type;
     fctx.loc_function = location_function_name(&fn);
     fctx.cur_span = fn.span;
+    fctx.end_loc = fn.span.end;
 
     if (may_gc_funcs_.contains(&fn)) {
         if (fn.receiver.has_value() && sig.receiver_type != nullptr) {
@@ -43,15 +44,17 @@ void CodegenImpl::emit_function(size_t pkg_id, const FuncDecl& fn) {
 
     auto* entry_bb = llvm::BasicBlock::Create(*ctx_, "entry", lfn);
     builder_.SetInsertPoint(entry_bb);
+    begin_debug_function(fctx, lfn, sig.source_file, fctx.loc_function, fn.span.start, &sig);
 
     setup_gc_frame_and_defers(fctx, false);
 
     fctx.scopes.emplace_back();
     auto arg_it = lfn->arg_begin();
+    unsigned arg_no = 0;
     if (fn.receiver.has_value() && sig.receiver_type != nullptr) {
         arg_it->setName(fn.receiver->name);
         VarStorage vs = alloc_local_var(fctx, fn.receiver->name, sig.receiver_type,
-                                        &fn.receiver.value(), fn.receiver->span);
+                                        &fn.receiver.value(), fn.receiver->span, ++arg_no);
         builder_.CreateStore(&*arg_it, get_var_addr(vs));
         sync_struct_roots(fctx, vs);
         fctx.scopes.back().emplace(fn.receiver->name, vs);
@@ -61,7 +64,7 @@ void CodegenImpl::emit_function(size_t pkg_id, const FuncDecl& fn) {
         const auto& p = fn.params[i];
         const Type* pty = sig.params[i];
         arg_it->setName(p.name);
-        VarStorage vs = alloc_local_var(fctx, p.name, pty, &p, p.span);
+        VarStorage vs = alloc_local_var(fctx, p.name, pty, &p, p.span, ++arg_no);
         builder_.CreateStore(&*arg_it, get_var_addr(vs));
         sync_struct_roots(fctx, vs);
         fctx.scopes.back().emplace(p.name, vs);
@@ -98,6 +101,7 @@ void CodegenImpl::emit_function(size_t pkg_id, const FuncDecl& fn) {
         }
     }
     emit_defer_exit_block(fctx);
+    builder_.SetCurrentDebugLocation({});
 }
 
 void CodegenImpl::emit_start_asm() {
@@ -397,6 +401,7 @@ llvm::Value* CodegenImpl::emit_func_lit(const FuncLitExpr& lit, const Expr* expr
         child_fctx.return_type = fn_ty->func_return;
         child_fctx.loc_function = fctx.loc_function;
         child_fctx.cur_span = expr->span;
+        child_fctx.end_loc = expr->span.end;
 
         if (needs_gc) {
             if (has_env) {
@@ -425,6 +430,12 @@ llvm::Value* CodegenImpl::emit_func_lit(const FuncLitExpr& lit, const Expr* expr
 
         auto* entry_bb = llvm::BasicBlock::Create(*ctx_, "entry", clos_fn);
         builder_.SetInsertPoint(entry_bb);
+        builder_.SetCurrentDebugLocation({});
+        if (fctx.di_scope != nullptr) {
+            begin_debug_function(child_fctx, clos_fn, diag_.file(),
+                                 std::format("{}.func{}", fctx.loc_function, ++fctx.closure_count),
+                                 expr->span.start, nullptr);
+        }
         setup_gc_frame_and_defers(child_fctx, has_env);
 
         child_fctx.scopes.emplace_back();
@@ -438,6 +449,8 @@ llvm::Value* CodegenImpl::emit_func_lit(const FuncLitExpr& lit, const Expr* expr
             for (size_t i = 0; i < captures.size(); ++i) {
                 llvm::Value* cap_slot = builder_.CreateStructGEP(
                     env_st, env_arg, static_cast<unsigned>(i), "cap." + captures[i].name);
+                declare_debug_capture(child_fctx, captures[i].name, captures[i].type, static_cast<unsigned>(i),
+                                      expr->span);
                 VarStorage cvs{captures[i].type, cap_slot, false, false, 0, 0, true};
                 child_fctx.scopes.back().emplace(captures[i].name, cvs);
                 child_fctx.decl_storage[captures[i].decl_node] = cvs;
@@ -448,7 +461,7 @@ llvm::Value* CodegenImpl::emit_func_lit(const FuncLitExpr& lit, const Expr* expr
             const auto& p = lit.params[i];
             const Type* pty = fn_ty->func_params[i];
             arg_it->setName(p.name);
-            VarStorage vs = alloc_local_var(child_fctx, p.name, pty, &p, p.span);
+            VarStorage vs = alloc_local_var(child_fctx, p.name, pty, &p, p.span, static_cast<unsigned>(i + 1));
             builder_.CreateStore(&*arg_it, get_var_addr(vs));
             sync_struct_roots(child_fctx, vs);
             child_fctx.scopes.back().emplace(p.name, vs);

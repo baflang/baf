@@ -213,6 +213,9 @@ typedef struct BafLocation {
 } BafLocation;
 
 void baf_rt_panic_str(const char* data, int64_t len, const BafLocation* loc);
+// Prints the stack below a panic, leaving out the frames down to loc, which the
+// panic message already named. loc may be null.
+void baf_rt_traceback(const BafLocation* loc);
 void baf_rt_panic_arg(const BafFmtArg* arg, const BafLocation* loc);
 
 /* Synchronization primitives (std/sync) */

@@ -199,7 +199,14 @@ llvm::Value* CodegenImpl::emit_local_gc_alloc(FuncCtx& fctx, const Type* elem_ty
 }
 
 CodegenImpl::VarStorage CodegenImpl::alloc_local_var(FuncCtx& fctx, const std::string& name, const Type* ty,
-                                                    const void* decl_node, SourceSpan span) {
+                                                    const void* decl_node, SourceSpan span, unsigned arg_no) {
+    VarStorage vs = alloc_local_storage(fctx, name, ty, decl_node, span);
+    if (decl_node != nullptr) declare_debug_variable(fctx, name, vs, span, arg_no);
+    return vs;
+}
+
+CodegenImpl::VarStorage CodegenImpl::alloc_local_storage(FuncCtx& fctx, const std::string& name, const Type* ty,
+                                                        const void* decl_node, SourceSpan span) {
     if (fctx.gc_frame == nullptr) {
         llvm::AllocaInst* alloca = create_entry_alloca(fctx, to_llvm_type(ty), name);
         return VarStorage{ty, alloca, false, false, 0, 0, false};
@@ -336,7 +343,8 @@ void CodegenImpl::setup_gc_frame_and_defers(FuncCtx& fctx, bool has_env_root) {
     }
     if (has_env_root && fctx.gc_frame != nullptr) {
         uint64_t slot = fctx.next_slot++;
-        builder_.CreateStore(&*fctx.fn->arg_begin(), get_root_slot_ptr(fctx, slot));
+        fctx.env_slot = get_root_slot_ptr(fctx, slot);
+        builder_.CreateStore(&*fctx.fn->arg_begin(), fctx.env_slot);
     }
     if (fctx.has_delayed_calls) {
         fctx.call_env_root = get_root_slot_ptr(fctx, fctx.next_slot++);

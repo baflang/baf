@@ -28,6 +28,7 @@ add_library(baf_compiler STATIC
     src/codegen/llvm_codegen.cpp
     src/codegen/llvm_calls.cpp
     src/codegen/llvm_control_flow.cpp
+    src/codegen/llvm_debug_info.cpp
     src/codegen/llvm_declarations.cpp
     src/codegen/llvm_defers.cpp
     src/codegen/llvm_expressions.cpp

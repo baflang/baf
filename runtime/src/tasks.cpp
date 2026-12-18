@@ -1,6 +1,7 @@
 #include "gc_internal.hpp"
 #include "sys_internal.hpp"
 #include "thread_internal.hpp"
+#include "trace_internal.hpp"
 
 #include <cerrno>
 #include <linux/sched.h>
@@ -1040,7 +1041,21 @@ bool grow_stack(Task* t, uintptr_t addr) {
     return true;
 }
 
-void overflow_handler(int sig, void* info, void*) {
+// Prints the trace of the code that faulted, from the registers it had.
+void trace_fault(void* ucontext) {
+    const auto* uc = static_cast<const uint8_t*>(ucontext);
+#if defined(__x86_64__)
+    // uc_mcontext.gregs follows uc_flags, uc_link and uc_stack; REG_RBP is 10, REG_RIP 16.
+    const auto* gregs = reinterpret_cast<const uint64_t*>(uc + 40);
+    baf_trace_detail::print_trace_from(gregs[16], gregs[10]);
+#elif defined(__aarch64__)
+    // uc_mcontext (struct sigcontext) is at 176: fault_address, regs[31], sp, pc.
+    const auto* regs = reinterpret_cast<const uint64_t*>(uc + 176 + 8);
+    baf_trace_detail::print_trace_from(regs[32], regs[29]);
+#endif
+}
+
+void overflow_handler(int sig, void* info, void* ucontext) {
     // si_addr follows si_signo, si_errno, si_code and padding on 64-bit Linux.
     const uintptr_t addr = *reinterpret_cast<uintptr_t*>(static_cast<uint8_t*>(info) + 16);
     // Only threads that run tasks set an alternate stack; on any other
@@ -1052,6 +1067,7 @@ void overflow_handler(int sig, void* info, void*) {
             const uintptr_t base = reinterpret_cast<uintptr_t>(t->stack);
             if (addr >= base && addr < base + kGuardBytes) {
                 write_overflow("panic: stack overflow (task stack limit is 64 MiB)\n");
+                trace_fault(ucontext);
                 baf_sys_exit(1);
             }
             if (addr >= base + kGuardBytes && addr < t->stack_low) {
@@ -1064,6 +1080,7 @@ void overflow_handler(int sig, void* info, void*) {
         } else if (t->is_main && main_stack_low != 0 && addr < main_stack_low + kMainOverflowSlack &&
                    addr + kMainOverflowSlack >= main_stack_low) {
             write_overflow("panic: stack overflow in main (limit set by ulimit -s)\n");
+            trace_fault(ucontext);
             baf_sys_exit(1);
         }
     }

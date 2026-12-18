@@ -145,7 +145,6 @@ labels in the emitted code.
 
 - Track interface method calls. This would need a location slot in the
   interface calling convention.
-- Debug info (DWARF line tables). That would allow stack traces, which this
-  design does not attempt.
+- ~~Debug info and stack traces.~~ Done: see [debug-info.md](debug-info.md).
 - Recover the size cost (about 4% of `.text`, see Cost) with return-address
   tables, if it matters.

@@ -133,10 +133,35 @@ tracked|check failed|55:3
 deferred|late|57:9
 PANICS
     echo "PASS ($mode) panic_location.baf"
+    # Each panic prints the frames below the one it names. Standard library frames
+    # (the task runner) are left out of the comparison.
+    while IFS='|' read -r kind message frames; do
+        trace_err="$("$BAF_BIN" run "$E2E_DIR/panic_trace.baf" ${flag:+"$flag"} -- "$kind" 2>&1 >/dev/null || true)"
+        trace_err="$(grep -v '^    at task/' <<< "$trace_err")"
+        trace_want="panic: $message"
+        IFS=',' read -ra trace_frames <<< "$frames"
+        for frame in "${trace_frames[@]}"; do
+            trace_want+=$'\n'"    at baf/tests/e2e/panic_trace.baf:$frame"
+        done
+        if [[ "$trace_err" != "$trace_want" ]]; then
+            echo "FAIL ($mode) panic trace for $kind:"
+            printf -- '--- expected ---\n%s\n--- got ---\n%s\n' "$trace_want" "$trace_err"
+            exit 1
+        fi
+    done <<'TRACES'
+method|index out of range [-1] with length 0|14:9 in Stack.top,20:10 in depth,22:10 in depth,22:10 in depth,36:10 in run,55:6 in main
+closure|index out of range [-1] with length 0|14:9 in Stack.top,20:10 in depth,22:10 in depth,39:27 in run.func2,38:31 in run.func1,39:10 in run,55:6 in main
+tracked|must failed|41:3 in run,55:6 in main
+task|index out of range [-1] with length 0|14:9 in Stack.top,20:10 in depth,45:9 in run.func1
+TRACES
+    echo "PASS ($mode) panic_trace.baf"
     run_case "$E2E_DIR/void_symmetry.baf" "$VOID_SYMMETRY_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/task_stack_growth.baf" "168226 704679 314033 142099 24168192" "$flag" "$mode"
     overflow_err="$("$BAF_BIN" run "$E2E_DIR/task_stack_growth.baf" ${flag:+"$flag"} -- overflow 2>&1 >/dev/null || true)"
-    if [[ "$overflow_err" != "panic: stack overflow (task stack limit is 64 MiB)" ]]; then
+    overflow_frames="$(grep -c '^    at baf/tests/e2e/task_stack_growth.baf:[0-9:]* in forever$' <<< "$overflow_err" || true)"
+    if [[ "$(head -1 <<< "$overflow_err")" != "panic: stack overflow (task stack limit is 64 MiB)" ||
+          "$overflow_err" != *$'\n    ... '*' frames elided ...'$'\n'* ||
+          "$overflow_err" != *'in main.func1'* || "$overflow_frames" -lt 100 ]]; then
         echo "FAIL ($mode) task_stack_growth.baf overflow:"
         printf '%s\n' "$overflow_err"
         exit 1

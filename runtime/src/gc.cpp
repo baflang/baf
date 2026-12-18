@@ -113,6 +113,7 @@ void panic_gc(const char* msg, int64_t val, bool has_val) {
         (void)baf_sys_write(2, buf + pos, 32 - pos);
     }
     (void)baf_sys_write(2, "\n", 1);
+    baf_rt_traceback(nullptr);
     baf_sys_exit(1);
 }
 

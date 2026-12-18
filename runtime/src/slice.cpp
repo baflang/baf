@@ -56,6 +56,7 @@ BafSlice slice_make(const BafTypeDesc* elem_desc, int64_t len, int64_t cap) {
         write_cstr(2, ", cap=");
         write_i64(2, cap);
         write_cstr(2, ")\n");
+        baf_rt_traceback(nullptr);
         baf_sys_exit(1);
     }
     if (cap == 0) {
@@ -208,6 +209,7 @@ void baf_rt_uncomparable_panic(const char* type_name) {
     write_cstr(2, "panic: runtime error: comparing uncomparable type ");
     write_cstr(2, type_name != nullptr ? type_name : "<unknown>");
     write_cstr(2, "\n");
+    baf_rt_traceback(nullptr);
     baf_sys_exit(1);
 }
 

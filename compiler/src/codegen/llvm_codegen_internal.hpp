@@ -2,6 +2,7 @@
 
 #include "codegen/llvm_codegen.hpp"
 
+#include <llvm/IR/DIBuilder.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Module.h>
 
@@ -130,20 +131,65 @@ private:
         SourceSpan cur_span;
         std::string loc_function;          // the function name that locations in this code show
         llvm::Value* caller_loc = nullptr; // the hidden location argument of a tracked function
+
+        // Debug info: the innermost scope (the function or a block) and the file of this code.
+        // Null when the function has no debug info.
+        llvm::DIScope* di_scope = nullptr;
+        llvm::DIFile* di_file = nullptr;
+        llvm::DIBuilder* di_builder = nullptr;
+        llvm::Value* env_slot = nullptr; // a closure's frame slot holding its environment
+        SourceLoc end_loc;               // the end of the function, where deferred calls run
+        uint32_t closure_count = 0; // names closures "outer.func1", "outer.func2", ...
     };
 
-    // Makes span the current source position while an expression or statement is emitted.
+    // Makes span the current source position while an expression or statement
+    // is emitted, for location constants and for debug line info.
     class SpanScope {
     public:
-        SpanScope(FuncCtx& fctx, SourceSpan span) : fctx_(fctx), saved_(fctx.cur_span) { fctx.cur_span = span; }
-        ~SpanScope() { fctx_.cur_span = saved_; }
+        SpanScope(CodegenImpl& cg, FuncCtx& fctx, SourceSpan span)
+            : cg_(cg), fctx_(fctx), saved_(fctx.cur_span), saved_loc_(cg.builder_.getCurrentDebugLocation()) {
+            fctx.cur_span = span;
+            cg.set_debug_location(fctx, span);
+        }
+        ~SpanScope() {
+            fctx_.cur_span = saved_;
+            cg_.builder_.SetCurrentDebugLocation(saved_loc_);
+        }
         SpanScope(const SpanScope&) = delete;
         SpanScope& operator=(const SpanScope&) = delete;
 
     private:
+        CodegenImpl& cg_;
         FuncCtx& fctx_;
         SourceSpan saved_;
+        llvm::DebugLoc saved_loc_;
     };
+
+    // Debug info (llvm_debug_info.cpp). Debug builds describe functions, types and
+    // local variables; optimized builds only line tables, which panic stack traces need.
+    struct DebugUnit {
+        std::unique_ptr<llvm::DIBuilder> builder;
+        llvm::DICompileUnit* unit = nullptr;
+    };
+    [[nodiscard]] bool full_debug_info() const noexcept { return profile_ == BuildProfile::Debug; }
+    void init_debug_info();
+    DebugUnit& debug_unit(std::string_view file);
+    llvm::DIFile* debug_file(std::string_view file);
+    llvm::DIType* debug_type(const Type* ty);
+    // Gives fn a subprogram and makes fctx emit line info into it.
+    void begin_debug_function(FuncCtx& fctx, llvm::Function* fn, std::string_view file,
+                              const std::string& name, SourceLoc at, const FuncSig* sig);
+    void set_debug_location(const FuncCtx& fctx, SourceSpan span);
+    // Opens a lexical block for blk; returns the scope to restore afterwards.
+    llvm::DIScope* begin_debug_block(FuncCtx& fctx, SourceSpan span);
+    // Describes a local variable or parameter (arg_no > 0) stored in vs.
+    void declare_debug_variable(FuncCtx& fctx, const std::string& name, const VarStorage& vs, SourceSpan span,
+                                unsigned arg_no);
+    // Describes the variable a closure captured as field index of its environment.
+    void declare_debug_capture(FuncCtx& fctx, const std::string& name, const Type* ty, unsigned index,
+                               SourceSpan span);
+    // Finalizes the compile units and repairs locations that later passes left out or moved.
+    void finish_debug_info();
 
     bool link_embedded_runtime();
 
@@ -249,8 +295,11 @@ private:
                                       const std::string& name);
     llvm::Value* emit_local_gc_alloc(FuncCtx& fctx, const Type* elem_ty, const std::string& name,
                                     SourceSpan span, std::string description);
+    // A user variable (decl_node non-null) also gets debug info; arg_no > 0 marks a parameter.
     VarStorage alloc_local_var(FuncCtx& fctx, const std::string& name, const Type* ty,
-                               const void* decl_node, SourceSpan span = {});
+                               const void* decl_node, SourceSpan span = {}, unsigned arg_no = 0);
+    VarStorage alloc_local_storage(FuncCtx& fctx, const std::string& name, const Type* ty,
+                                   const void* decl_node, SourceSpan span);
     llvm::Value* get_var_addr(const VarStorage& vs);
     const VarStorage* lookup_storage(FuncCtx& fctx, const std::string& name) const;
     void emit_pop_frame_if_needed(FuncCtx& fctx);
@@ -443,6 +492,10 @@ private:
     std::unordered_map<llvm::Function*, GcFrame> gc_frames_;
     std::vector<StackCandidate> stack_candidates_;
     std::unordered_map<size_t, std::unordered_map<std::string, VarStorage>> globals_;
+
+    std::map<std::string, DebugUnit> debug_units_; // by package directory
+    std::unordered_map<std::string, llvm::DIFile*> debug_files_;
+    std::unordered_map<const Type*, llvm::DIType*> debug_types_;
 };
 
 } // namespace baf_lang::codegen_detail

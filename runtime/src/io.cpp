@@ -531,6 +531,7 @@ static void finish_panic(const BafLocation* loc) {
         }
         (void)baf_sys_write(2, "\n", 1);
     }
+    baf_rt_traceback(loc);
     baf_sys_exit(1);
 }
 
