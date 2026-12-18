@@ -85,6 +85,11 @@ void* baf_rt_memset(void* dst, int32_t c, uint64_t n);
 int32_t baf_rt_memcmp(const void* a, const void* b, uint64_t n);
 int64_t baf_rt_count_trailing_zeros(uint64_t bits);
 int64_t baf_rt_index_byte(uint64_t addr, int64_t len, uint8_t needle);
+int64_t baf_rt_last_index_byte(uint64_t addr, int64_t len, uint8_t needle);
+int64_t baf_rt_count_byte(uint64_t addr, int64_t len, uint8_t needle);
+int64_t baf_rt_rare_pair(uint64_t addr, int64_t len);
+int64_t baf_rt_index_pair(uint64_t haystack_addr, int64_t haystack_len, uint64_t needle_addr,
+                          int64_t needle_len, int64_t pair);
 
 void* baf_os_alloc(uint64_t size);
 void baf_os_free(void* ptr);

@@ -1,9 +1,13 @@
 import (
+    "encoding/utf8"
     "strings"
+    "sys"
     "unsafe"
 )
 
 extern runtime fn baf_rt_count_trailing_zeros(bits u64) i64
+extern runtime fn baf_rt_rare_pair(addr u64, len i64) i64
+extern runtime fn baf_rt_index_pair(haystack u64, haystack_len i64, needle u64, needle_len i64, pair i64) i64
 
 const max_prefix_bytes i64 = 8
 
@@ -17,7 +21,75 @@ fn (re *Regexp) prepare_search() void {
             inst.alternate_byte = required_ascii_byte(re.program, inst.alternate)
         }
     }
+    re.prepare_literal()
     re.prepare_starts()
+}
+
+// A pattern that is a fixed string, ignoring captures, is searched for
+// directly. U+FFFD is left out because it also matches malformed input.
+fn (re *Regexp) prepare_literal() void {
+    var bytes []u8
+    pc := re.entry
+    for i := 0; i < len(re.program); i++ {
+        inst := re.program[pc]
+        switch inst.op {
+        case op_jump, op_save:
+            pc = inst.next
+        case op_char:
+            if inst.value == 0xfffd {
+                return
+            }
+            bytes = utf8.append_encode(bytes, inst.value)
+            pc = inst.next
+        case op_match:
+            re.literal = unsafe.str_from_bytes(bytes)
+            re.literal_pair = rare_pair(re.literal)
+            re.is_literal = true
+            return
+        default:
+            return
+        }
+    }
+}
+
+fn rare_pair(needle str) i64 {
+    if len(needle) < 2 {
+        return 0
+    }
+    return baf_rt_rare_pair(sys.str_data_addr(needle), len(needle))
+}
+
+// Returns the offset of needle in text at or after pos, or -1. pair comes
+// from rare_pair.
+fn index_from(text str, pos i64, needle str, pair i64) i64 {
+    if len(needle) == 1 {
+        index := strings.index_byte(text[pos:], needle[0])
+        if index < 0 {
+            return -1
+        }
+        return pos + index
+    }
+    if len(needle) == 0 {
+        return pos
+    }
+    index := baf_rt_index_pair(sys.str_data_addr(text) + u64(pos), len(text) - pos,
+        sys.str_data_addr(needle), len(needle), pair)
+    if index < 0 {
+        return -1
+    }
+    return pos + index
+}
+
+// Finds the first match of a literal pattern at or after start.
+fn (re *Regexp) find_literal(text str, start i64) (Span, bool) {
+    if start > len(text) {
+        return Span{}, false
+    }
+    at := index_from(text, start, re.literal, re.literal_pair)
+    if at < 0 {
+        return Span{}, false
+    }
+    return Span{at, at + len(re.literal)}, true
 }
 
 // A filter is safe only if every path to a match consumes an ASCII byte first.
@@ -112,6 +184,10 @@ fn first_bytes(program []Instruction, entry i64) (StartSet, bool) {
             set.b = set.a
             set.a = u8(i)
         }
+    }
+    if set.needles == 1 && table[set.a] > 1 {
+        set.prefix = prefixes[table[set.a]-2]
+        set.prefix_pair = rare_pair(set.prefix)
     }
     return set, true
 }
@@ -220,6 +296,7 @@ fn (re *Regexp) can_start(text str, pos i64) bool {
 // A set of bytes that can begin a match, with literal prefixes for some of
 // them. The table holds 1 for a byte alone or 2 plus a prefix index. When
 // at most three bytes are possible, needles counts them in a, b and c.
+// When every start begins with one literal prefix, it is in prefix.
 type StartSet struct {
     table [256]u8
     prefixes []str
@@ -227,6 +304,8 @@ type StartSet struct {
     a u8
     b u8
     c u8
+    prefix str
+    prefix_pair i64
 }
 
 fn (set *StartSet) accepts(text str, pos i64) bool {
@@ -239,6 +318,15 @@ fn (set *StartSet) accepts(text str, pos i64) bool {
 fn (set *StartSet) index(text str, pos i64) i64 {
     switch set.needles {
     case 1:
+        if len(set.prefix) > 0 {
+            // Scanning for the rarest bytes of the prefix skips most of
+            // the places where only its first byte occurs.
+            index := index_from(text, pos, set.prefix, set.prefix_pair)
+            if index < 0 {
+                return len(text)
+            }
+            return index
+        }
         index := strings.index_byte(text[pos:], set.a)
         if index < 0 {
             return len(text)
