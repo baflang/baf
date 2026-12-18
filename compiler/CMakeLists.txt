@@ -84,6 +84,7 @@ add_executable(baf
     src/main.cpp
 )
 target_link_libraries(baf PRIVATE baf_compiler)
+target_compile_definitions(baf PRIVATE BAF_VERSION="${BAF_VERSION}")
 target_compile_options(baf PRIVATE -Wall -Wextra)
 if (BAF_STATIC_EXE)
     if (NOT BAF_STATIC_LLVM)

@@ -37,7 +37,7 @@ int main(int argc, char** argv) {
 
     std::string_view cmd = argv[1];
     if (cmd == "version" || cmd == "--version" || cmd == "-v") {
-        std::println("baf 0.2.0 (LLVM backend, debug & optimized profiles)");
+        std::println("baf {} (LLVM backend, debug & optimized profiles)", BAF_VERSION);
         return 0;
     }
 

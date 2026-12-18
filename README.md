@@ -32,6 +32,10 @@ export PATH="$HOME/.local/bin:$PATH"
 baf version
 ```
 
+## Releases
+
+Pushing a Git tag of the form `vMAJOR.MINOR.PATCH` builds and publishes a GitHub release. The tag supplies the compiler version and archive names. Source builds derive their version from Git when CMake configures, falling back to `0.0.0-dev` if Git metadata is unavailable.
+
 ## Preview the documentation
 
 Build the site and serve it locally with Python 3. The build uses the Baf parser to read public declarations from `std/`. See the [standard library documentation conventions](std/README.md) for how to add package and API descriptions.

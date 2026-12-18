@@ -1,5 +1,32 @@
 cmake_minimum_required(VERSION 3.28)
-project(baf_lang VERSION 0.2.0 LANGUAGES C CXX)
+project(baf_lang LANGUAGES C CXX)
+
+# The release workflow supplies the version from the Git tag. For source
+# builds, use Git metadata when available and fall back to a development version.
+set(BAF_VERSION "0.0.0-dev")
+if(NOT "$ENV{BAF_BUILD_VERSION}" STREQUAL "")
+    set(BAF_VERSION "$ENV{BAF_BUILD_VERSION}")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/.git")
+    find_package(Git QUIET)
+    if(Git_FOUND)
+        execute_process(
+            COMMAND "${GIT_EXECUTABLE}" describe --tags --match "v[0-9]*.[0-9]*.[0-9]*" --always --dirty
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            OUTPUT_VARIABLE baf_git_version
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            ERROR_QUIET
+        )
+        if(baf_git_version MATCHES "^v([0-9]+\\.[0-9]+\\.[0-9]+(-[0-9]+-g[0-9a-f]+)?(-dirty)?)$")
+            set(BAF_VERSION "${CMAKE_MATCH_1}")
+        elseif(baf_git_version MATCHES "^[0-9a-f]+(-dirty)?$")
+            set(BAF_VERSION "0.0.0-dev-${baf_git_version}")
+        endif()
+    endif()
+endif()
+if(NOT BAF_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+    message(FATAL_ERROR "Invalid Baf version: ${BAF_VERSION}")
+endif()
+message(STATUS "Baf version: ${BAF_VERSION}")
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -61,8 +88,8 @@ install(CODE "${BAF_PRUNE_STDLIB_CODE}")
 string(TOLOWER "${CMAKE_SYSTEM_NAME}" BAF_OS_LOWER)
 set(CPACK_GENERATOR "TGZ")
 set(CPACK_PACKAGE_NAME "baf")
-set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
-set(CPACK_PACKAGE_FILE_NAME "baf-${PROJECT_VERSION}-${BAF_OS_LOWER}-${CMAKE_SYSTEM_PROCESSOR}")
+set(CPACK_PACKAGE_VERSION "${BAF_VERSION}")
+set(CPACK_PACKAGE_FILE_NAME "baf-${BAF_VERSION}-${BAF_OS_LOWER}-${CMAKE_SYSTEM_PROCESSOR}")
 set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY ON)
 set(CPACK_STRIP_FILES ON)
 include(CPack)
