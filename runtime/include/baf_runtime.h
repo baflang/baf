@@ -49,7 +49,6 @@ void baf_rt_shutdown(void);
 typedef void (*BafTaskFn)(void* env);
 typedef void (*BafTaskChildFn)(void* state, void* fn_ptr, void* env_ptr);
 void baf_task_init(void* const* const* global_roots, uint64_t root_count);
-void baf_task_spawn(BafTaskFn fn, void* env);
 void baf_task_spawn_scoped(BafTaskFn fn, void* env, uint64_t cancel_handle);
 void baf_task_spawn_child(BafTaskChildFn runner, void* state, void* fn_ptr, void* env_ptr, uint64_t cancel_handle);
 uint64_t baf_task_cancel_enter(int64_t deadline_ns, bool has_deadline, bool shielded, uint64_t* prev_out);
@@ -147,8 +146,6 @@ int64_t baf_gc_bytes_allocated(void);
 /* Cumulative heap allocations and bytes charged, including map backing tables. */
 void baf_gc_allocation_totals(uint64_t* allocs_out, uint64_t* bytes_out);
 int64_t baf_gc_collections(void);
-/* Last pause duration and, if requested, the completed collection count from the same snapshot. */
-int64_t baf_gc_last_pause_ns(int64_t* collections_out);
 typedef struct BafGcCycleStats {
     uint64_t collection;
     uint64_t pause_ns;
@@ -193,9 +190,7 @@ void baf_rt_uncomparable_panic(const char* type_name);
 /* Testing runner hooks */
 void baf_rt_test_begin(int64_t results_fd);
 void baf_rt_test_start(const char* name);
-void baf_rt_test_fail(BafString msg);
 void baf_rt_test_end(const char* name, bool failed);
-bool baf_rt_test_current_failed(void);
 int32_t baf_rt_test_summary(void);
 
 /* Low-level I/O & process hooks */
@@ -225,7 +220,6 @@ void baf_rt_print_str(BafString s);
 void baf_rt_write_stdout(BafString s, bool newline);
 void baf_rt_panic_str(const char* data, int64_t len);
 void baf_rt_panic_arg(const BafFmtArg* arg);
-void baf_rt_exit(int64_t code);
 
 /* Synchronization primitives (std/sync) */
 void baf_task_futex_wait(int32_t* word, int32_t expected);
@@ -246,7 +240,6 @@ int64_t baf_os_argc(void);
 int64_t baf_os_arg_copy(int64_t index, uint8_t* dst, int64_t cap);
 int64_t baf_os_envc(void);
 int64_t baf_os_env_copy(int64_t index, uint8_t* dst, int64_t cap);
-int64_t baf_os_getrandom(uint8_t* dst, int64_t len);
 int64_t baf_os_spawn(BafString path, const BafString* argv, int64_t argc,
                      const BafString* envp, int64_t envc, BafString dir,
                      int64_t stdin_fd, int64_t stdout_fd, int64_t stderr_fd,

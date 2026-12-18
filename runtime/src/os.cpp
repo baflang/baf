@@ -309,10 +309,6 @@ void baf_os_init_args(const void* init_sp) {
     init_vdso(envp, envc);
 }
 
-const char* const* baf_os_initial_environment() {
-    return g_envp;
-}
-
 int64_t baf_os_argc(void) {
     return g_argc;
 }
@@ -333,36 +329,6 @@ int64_t baf_os_env_copy(int64_t index, uint8_t* dst, int64_t cap) {
         return -EINVAL;
     }
     return copy_cstr_slice(g_envp[index], dst, cap);
-}
-
-int64_t baf_os_getrandom(uint8_t* dst, int64_t len) {
-    if (len == 0) {
-        return 0;
-    }
-    if (dst == nullptr || len < 0) {
-        return -EINVAL;
-    }
-    const bool threaded = baf_rt_threaded;
-    if (threaded) {
-        baf_thread_detail::task_block_begin();
-    }
-    int64_t done = 0;
-    int64_t rc = 0;
-    while (done < len) {
-        do {
-            rc = syscall(SYS_getrandom,
-                         reinterpret_cast<uint64_t>(dst + done),
-                         static_cast<uint64_t>(len - done), 0);
-        } while (rc == -EINTR);
-        if (rc <= 0) {
-            break;
-        }
-        done += rc;
-    }
-    if (threaded) {
-        baf_thread_detail::task_block_end();
-    }
-    return rc < 0 ? rc : done;
 }
 
 int64_t baf_os_spawn(BafString path, const BafString* argv, int64_t argc,

@@ -2631,10 +2631,6 @@ void baf_task_spawn_child(BafTaskChildFn runner, void* state, void* fn_ptr, void
     maybe_yield_single_worker(w);
 }
 
-void baf_task_spawn(BafTaskFn fn, void* env) {
-    baf_task_spawn_scoped(fn, env, 0);
-}
-
 uint64_t baf_task_cancel_enter(int64_t deadline_ns, bool has_deadline, bool shielded, uint64_t* prev_out) {
     Task* cur = nullptr;
     CancelNode* prev = nullptr;

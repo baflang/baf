@@ -1063,14 +1063,6 @@ int64_t baf_gc_collections(void) {
     return static_cast<int64_t>(g_collections);
 }
 
-int64_t baf_gc_last_pause_ns(int64_t* collections_out) {
-    baf_thread_detail::HeapAccess access;
-    if (collections_out != nullptr) {
-        *collections_out = static_cast<int64_t>(g_collections);
-    }
-    return static_cast<int64_t>(g_last_cycle.pause_ns);
-}
-
 void baf_gc_last_cycle(BafGcCycleStats* out) {
     baf_thread_detail::HeapAccess access;
     *out = g_last_cycle;

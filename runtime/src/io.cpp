@@ -534,8 +534,4 @@ void baf_rt_panic_arg(const BafFmtArg* arg) {
     baf_sys_exit(1);
 }
 
-void baf_rt_exit(int64_t code) {
-    baf_sys_exit(code);
-}
-
 } // extern "C"

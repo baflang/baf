@@ -10,7 +10,6 @@ namespace {
 int64_t g_results_fd = -1;
 int64_t g_passed_tests = 0;
 int64_t g_failed_tests = 0;
-bool g_current_failed = false;
 
 void write_cstr(const char* s, int fd = 1) {
     int64_t len = 0;
@@ -49,44 +48,27 @@ void baf_rt_test_begin(int64_t results_fd) {
     }
     g_passed_tests = 0;
     g_failed_tests = 0;
-    g_current_failed = false;
 }
 
-void baf_rt_test_start(const char*) {
-    g_current_failed = false;
-}
-
-void baf_rt_test_fail(BafString msg) {
-    g_current_failed = true;
-    if (msg.data != nullptr && msg.len > 0) {
-        write_cstr("    ", 2);
-        (void)baf_sys_write(2, msg.data, msg.len);
-        write_cstr("\n", 2);
-    }
-}
+void baf_rt_test_start(const char*) {}
 
 void baf_rt_test_end(const char* name, bool failed) {
-    const bool eff_failed = failed || g_current_failed;
-    if (eff_failed) {
+    if (failed) {
         ++g_failed_tests;
     } else {
         ++g_passed_tests;
     }
-    write_cstr(eff_failed ? "✗ " : "✓ ");
+    write_cstr(failed ? "✗ " : "✓ ");
     write_cstr(name != nullptr ? name : "<unknown>");
     write_cstr("\n");
 
     if (g_results_fd >= 0) {
-        const char result = eff_failed ? 'F' : 'P';
+        const char result = failed ? 'F' : 'P';
         if (baf_sys_write(g_results_fd, &result, sizeof(result)) != sizeof(result)) {
             write_cstr("could not report test result\n", 2);
             baf_sys_exit(1);
         }
     }
-}
-
-bool baf_rt_test_current_failed(void) {
-    return g_current_failed;
 }
 
 int32_t baf_rt_test_summary(void) {
