@@ -13,7 +13,6 @@ Language support for the [Baf programming language](https://baflang.dev) (`.baf`
 - **Rename Symbol** (`F2`) updates the declaration and references in scope, including unopened package files and workspace references to exported symbols. It supports local variables, parameters, import aliases, types, functions, and resolved fields and methods. Renaming an implicit import alias introduces an explicit alias. The editor uses its source index for navigation and rename, so complex inferred types, compile-time reflection, and implicit interface contracts may require additional edits.
 - **Diagnostics & Commands**:
   - Compiler diagnostics update as you edit, including unsaved changes in other open Baf files. Diagnostics also run on open and save. Live diagnostics require a compiler that supports `baf check --overlay`. Older compilers still check saved files.
-  - Heap escapes are reported as hints using `baf check --report-escapes`, based on the optimized build profile.
   - Test files (`*.test.baf`) have CodeLens links to run file or package tests. Benchmark files (`*.bench.baf`) have links to run file or package benchmarks. Package actions run only the current package.
   - `Baf: Check Current File` (`baf.check`)
   - `Baf: Run Current File` (`baf.run`)

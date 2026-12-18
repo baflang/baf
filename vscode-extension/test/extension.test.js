@@ -71,7 +71,7 @@ test("suite CodeLens commands run the selected file or its package", async () =>
   assert.deepEqual(saved, ["source.baf", "suite.test.baf", "other.test.baf", "suite.bench.baf", "other.bench.baf"]);
 });
 
-test("heap escape reports use the hint severity alongside warnings and errors", () => {
+test("diagnostics ignore heap escape hints and report warnings and errors", () => {
   const file = path.resolve("example.baf");
   const vscode = {
     Position, Range, DiagnosticSeverity: { Error: 0, Warning: 1, Information: 2, Hint: 3 },
@@ -79,13 +79,13 @@ test("heap escape reports use the hint severity alongside warnings and errors", 
   };
   const result = parseDiagnostics([
     `${file}:1:4: hint: variable 'value' escapes to heap (stack lifetime could not be proven)`,
-    `${file}:2:2: warning: warning message`,
+    `${file}:1:4: warning: warning message`,
     `${file}:3:1: error: error message`,
   ].join("\n"), file, vscode, new Map([[file, { file, lines: ["é value"] }]]));
-  const [hint, warning, error] = result.get(file);
-  assert.equal(hint.severity, vscode.DiagnosticSeverity.Hint);
-  assert.equal(hint.range.start.character, 2);
-  assert.match(hint.message, /escapes to heap/);
+  const diagnostics = result.get(file);
+  assert.equal(diagnostics.length, 2);
+  const [warning, error] = diagnostics;
   assert.equal(warning.severity, vscode.DiagnosticSeverity.Warning);
+  assert.equal(warning.range.start.character, 2);
   assert.equal(error.severity, vscode.DiagnosticSeverity.Error);
 });

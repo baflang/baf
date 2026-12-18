@@ -34,14 +34,52 @@ type Route struct {
 // A ServeMux matches HTTP methods, exact segments, single-segment wildcards
 // (`{name}`), multi-segment catch-all wildcards (`{name...}`), and trailing-slash
 // subtrees (including exact-end `{$}`). A matching `GET` route also handles
-// `HEAD`. Register handlers before serving requests.
+// `HEAD`. Configure middleware and register handlers before serving requests.
 pub type ServeMux struct {
     routes []Route
+    middleware Handler
+    middleware_tail *MiddlewareNext
 }
 
 // Returns a new empty ServeMux.
 pub fn new_serve_mux() *ServeMux {
     return new(ServeMux)
+}
+
+type MiddlewareNext struct {
+    handler Handler
+}
+
+pub fn (next *MiddlewareNext) serve_http(w ResponseWriter, r *ServerRequest) void {
+    next.handler.serve_http(w, r)
+}
+
+// Adds middleware that runs before routing for all requests, including 404
+// and 405 responses. Middleware runs in the order added and can call its
+// next handler or respond directly. Call use before serving requests.
+pub fn (mux *ServeMux) use(middleware ...fn(Handler) Handler) error {
+    if len(middleware) == 0 {
+        return nil
+    }
+    if !valid_middleware(middleware) {
+        return errors.new("http: nil middleware")
+    }
+
+    tail := new(MiddlewareNext)
+    tail.handler = handler_func(mux.dispatch)
+    wrapped := wrap_middleware(tail, middleware)
+    if wrapped == nil {
+        return errors.new("http: middleware returned nil handler")
+    }
+
+    // Extend the existing middleware without recreating earlier wrappers.
+    if mux.middleware_tail == nil {
+        mux.middleware = wrapped
+    } else {
+        mux.middleware_tail.handler = wrapped
+    }
+    mux.middleware_tail = tail
+    return nil
 }
 
 fn valid_wildcard_name(name str) bool {
@@ -63,7 +101,7 @@ fn valid_wildcard_name(name str) bool {
     return true
 }
 
-fn parse_pattern(raw str) (Pattern, error) {
+fn parse_pattern(raw str, prefix str) (Pattern, error) {
     if len(raw) == 0 {
         return Pattern{}, errors.new("http: empty pattern")
     }
@@ -91,6 +129,13 @@ fn parse_pattern(raw str) (Pattern, error) {
 
     if !valid_target(path) || strings.contains(path, "?") {
         return Pattern{}, errors.new("http: pattern must be a path")
+    }
+    if prefix != "" {
+        path = prefix + path
+        raw = path
+        if method != "" {
+            raw = method + " " + path
+        }
     }
 
     parts := strings.split(path[1:], "/")
@@ -267,18 +312,26 @@ fn compare_patterns(a *Pattern, b *Pattern) i64 {
 
 // Registers handler for the given route pattern.
 pub fn (mux *ServeMux) handle(pattern str, handler Handler) error {
-    parsed := try parse_pattern(pattern)
+    return mux.register(pattern, "", handler, nil)
+}
+
+fn (mux *ServeMux) register(pattern str, prefix str, handler Handler, middleware []fn(Handler) Handler) error {
+    parsed := try parse_pattern(pattern, prefix)
     if handler == nil {
         return errors.new("http: nil handler")
     }
     for i := 0; i < len(mux.routes); i++ {
         rel := compare_patterns(&parsed, &mux.routes[i].pattern)
         if rel == rel_equivalent {
-            return errors.new("http: pattern already registered: " + pattern)
+            return errors.new("http: pattern already registered: " + parsed.raw)
         }
         if rel == rel_overlaps {
-            return errors.new("http: pattern conflicts with existing route: " + pattern)
+            return errors.new("http: pattern conflicts with existing route: " + parsed.raw)
         }
+    }
+    handler = wrap_middleware(handler, middleware)
+    if handler == nil {
+        return errors.new("http: middleware returned nil handler")
     }
     mux.routes = append(mux.routes, Route{pattern: parsed, handler: handler})
     return nil
@@ -289,11 +342,16 @@ pub fn (mux *ServeMux) handle_func(pattern str, handler fn(ResponseWriter, *Serv
     return mux.handle(pattern, handler_func(handler))
 }
 
-fn (mux *ServeMux) handle_method(method str, pattern str, handler fn(ResponseWriter, *ServerRequest) void) error {
+fn method_pattern(method str, pattern str) (str, error) {
     if !valid_target(pattern) || strings.contains(pattern, "?") {
-        return errors.new("http: pattern must be a path")
+        return "", errors.new("http: pattern must be a path")
     }
-    return mux.handle(method + " " + pattern, handler_func(handler))
+    return method + " " + pattern, nil
+}
+
+fn (mux *ServeMux) handle_method(method str, pattern str, handler fn(ResponseWriter, *ServerRequest) void) error {
+    route := try method_pattern(method, pattern)
+    return mux.handle(route, handler_func(handler))
 }
 
 // Registers a GET handler function for the given path pattern.
@@ -424,8 +482,17 @@ fn append_unique_str(list []str, val str) []str {
     return append(list, val)
 }
 
-// Dispatches r to the most specific matching route, or replies with 404 or 405.
+// Runs mux middleware, then dispatches r to the most specific matching route
+// or replies with 404 or 405.
 pub fn (mux *ServeMux) serve_http(w ResponseWriter, r *ServerRequest) void {
+    if mux.middleware != nil {
+        mux.middleware.serve_http(w, r)
+        return
+    }
+    mux.dispatch(w, r)
+}
+
+fn (mux *ServeMux) dispatch(w ResponseWriter, r *ServerRequest) void {
     path := r.url.path
     best_idx := i64(-1)
     var allowed []str

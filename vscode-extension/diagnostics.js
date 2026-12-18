@@ -2,7 +2,7 @@ const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const DIAG_LINE_RE = /^(.+):(\d+):(\d+):\s+(error|warning|hint):\s+(.+)$/;
+const DIAG_LINE_RE = /^(.+):(\d+):(\d+):\s+(error|warning):\s+(.+)$/;
 const CHANGE_DELAY = 250;
 const MAX_PARALLEL_CHECKS = 4;
 
@@ -27,7 +27,6 @@ function parseDiagnostics(output, fallbackPath, vscode, snapshots = new Map()) {
     const severity = {
       error: vscode.DiagnosticSeverity.Error,
       warning: vscode.DiagnosticSeverity.Warning,
-      hint: vscode.DiagnosticSeverity.Hint,
     }[parsed.level];
     const diagnostic = new vscode.Diagnostic(new vscode.Range(pos, pos), parsed.message, severity);
     diagnostic.source = "baf";
@@ -82,7 +81,7 @@ function registerDiagnostics(vscode, resolveTooling) {
     collection.set(updates);
   }
 
-  function run(entry, legacy = false, reportEscapes = true) {
+  function run(entry, legacy = false) {
     const { doc } = entry;
     const version = doc.version;
     const file = doc.uri.fsPath;
@@ -107,7 +106,6 @@ function registerDiagnostics(vscode, resolveTooling) {
 
     const args = ["check", file];
     if (!legacy) args.push("--overlay");
-    if (reportEscapes) args.push("--report-escapes");
     running++;
     const child = execFile(compilerPath, args, { env, cwd, timeout: 20000 }, (error, stdout, stderr) => {
       running--;
@@ -118,9 +116,7 @@ function registerDiagnostics(vscode, resolveTooling) {
       if (current && version === doc.version) {
         const combined = [stderr, stdout].filter(Boolean).join("\n");
         if (!legacy && error && combined.includes("unknown flag '--overlay'")) {
-          run(entry, true, reportEscapes);
-        } else if (reportEscapes && error && combined.includes("unknown flag '--report-escapes'")) {
-          run(entry, legacy, false);
+          run(entry, true);
         } else if (error?.code !== "ENOENT") {
           const result = parseDiagnostics(combined, file, vscode, snapshots);
           if (error && ![...result.values()].some((diagnostics) =>
