@@ -19,7 +19,7 @@
 - [ ] `os/signal` — Handle process signals such as `SIGINT` and `SIGTERM` for graceful shutdown.
 - [ ] `path/filepath` — OS-aware path joining, cleaning, relative paths, and globbing.
 - [x] `regexp` — Regular expression matching, capture groups, splitting, and replacement.
-- [ ] `unicode` — Unicode character properties and case mapping.
+- [x] `unicode` — Unicode character properties and case mapping.
 
 ### P2 — Applications and services
 
