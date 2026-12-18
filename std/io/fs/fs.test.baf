@@ -1,0 +1,326 @@
+import (
+    "errors"
+    "io"
+    "os"
+    "strings"
+    "testing"
+)
+
+fn test_valid_path(t *testing.T) void {
+    for _, name := range []str{".", "file", "a/b", ".hidden", "a/..hidden", "a/世界", "a\\b"} {
+        t.assert(valid_path(name), "valid path: " + name)
+    }
+    for _, name := range []str{"", "/", "/a", "a/", "a//b", "./a", "a/.", "..", "../a", "a/../b", "a\0b"} {
+        t.assert(!valid_path(name), "invalid path: " + name)
+    }
+}
+
+fn fixture_entries() map[str]MemEntry {
+    return map[str]MemEntry{
+        "z.txt": MemEntry{data: []u8("hello")},
+        "a/child.txt": MemEntry{data: []u8("child")},
+        "a/deep/leaf": MemEntry{},
+        "empty": MemEntry{is_dir: true},
+    }
+}
+
+fn check_filesystem(t *testing.T, filesystem FS) void {
+    info, err := stat(filesystem, ".")
+    t.assert(err == nil && info.is_dir && info.name == ".", "root metadata")
+    info, err = stat(filesystem, "z.txt")
+    t.assert(err == nil && !info.is_dir && info.name == "z.txt" && info.size == 5, "file metadata")
+
+    entries, err := read_dir(filesystem, ".")
+    t.assert(err == nil && len(entries) == 3, "root listing")
+    if len(entries) == 3 {
+        t.assert(entries[0].name == "a" && entries[0].is_dir, "implicit directory")
+        t.assert(entries[1].name == "empty" && entries[1].is_dir, "empty directory")
+        t.assert(entries[2].name == "z.txt" && !entries[2].is_dir, "regular file")
+    }
+    entries, err = read_dir(filesystem, "empty")
+    t.assert(err == nil && len(entries) == 0, "empty directory listing")
+    _, err = read_dir(filesystem, "z.txt")
+    t.assert(err != nil, "cannot list a file")
+
+    data, err := read_file(filesystem, "z.txt")
+    t.assert(err == nil && str(data) == "hello", "read entire file")
+    data, err = read_file(filesystem, "a/deep/leaf")
+    t.assert(err == nil && len(data) == 0, "read empty file")
+    _, err = read_file(filesystem, ".")
+    t.assert(err != nil, "cannot read a directory as bytes")
+
+    f, err := open(filesystem, "z.txt")
+    if err != nil {
+        t.error("open file: " + err.error())
+        return
+    }
+    second, err := filesystem.open("z.txt")
+    if err != nil {
+        t.error("open second handle: " + err.error())
+        _ = f.close()
+        return
+    }
+    defer second.close()
+    buf := make([]u8, 2)
+    n, err := f.read(buf)
+    t.assert(err == nil && n == 2 && str(buf) == "he", "initial read")
+    info, err = f.stat()
+    t.assert(err == nil && info.size == 5 && info.name == "z.txt", "open file metadata")
+    data, err = io.read_all(f)
+    t.assert(err == nil && str(data) == "llo", "read remaining bytes")
+    n, err = f.read(buf)
+    t.assert(io.is_eof(err) && n == 0, "EOF")
+    n, err = f.read(nil)
+    t.assert(err == nil && n == 0, "empty buffer at EOF")
+    t.assert(f.close() == nil, "close file")
+    _, err = f.read(buf)
+    t.assert(err != nil, "read after close")
+    _, err = f.stat()
+    t.assert(err != nil, "stat after close")
+    t.assert(f.close() != nil, "double close")
+    data, err = io.read_all(second)
+    t.assert(err == nil && str(data) == "hello", "independent handle")
+
+    for _, path := range []str{"", "/z.txt", "a/../z.txt", "./z.txt", "a//child.txt", "a/"} {
+        _, err = filesystem.open(path)
+        t.assert(err != nil, "reject invalid open: " + path)
+        _, err = filesystem.stat(path)
+        t.assert(err != nil, "reject invalid stat: " + path)
+        _, err = filesystem.read_dir(path)
+        t.assert(err != nil, "reject invalid directory: " + path)
+    }
+    _, err = open(filesystem, "missing")
+    t.assert(os.is_not_exist(err), "missing file")
+    _, err = stat(filesystem, "z.txt/child")
+    t.assert(err != nil, "file cannot be a parent directory")
+
+    var paths []str
+    err = walk_dir(filesystem, ".", (path str, entry os.DirEntry, err error) error => {
+        try err
+        if path == "." || path == "a" || path == "a/deep" || path == "empty" {
+            t.assert(entry.is_dir, "directory entry: " + path)
+        } else {
+            t.assert(!entry.is_dir, "file entry: " + path)
+        }
+        t.assert(entry.name == base_name(path), "entry name: " + path)
+        paths = append(paths, path)
+        return nil
+    })
+    t.assert(err == nil && strings.join(paths, " ") == ". a a/child.txt a/deep a/deep/leaf empty z.txt", "walk order")
+}
+
+fn test_mem_fs(t *testing.T) void {
+    entries := fixture_entries()
+    filesystem, err := new_mem_fs(entries)
+    if err != nil {
+        t.error(err.error())
+        return
+    }
+    original := entries["z.txt"]
+    original.data[0] = 'X'
+    delete(entries, "a/child.txt")
+    listing, err := filesystem.read_dir(".")
+    t.assert(err == nil && len(listing) == 3, "original listing")
+    if len(listing) > 0 {
+        listing[0].name = "changed"
+    }
+    check_filesystem(t, filesystem)
+}
+
+fn test_mem_fs_construction(t *testing.T) void {
+    for _, entries := range []map[str]MemEntry{
+        map[str]MemEntry{"../file": MemEntry{}},
+        map[str]MemEntry{".": MemEntry{}},
+        map[str]MemEntry{"a": MemEntry{}, "a/b/c": MemEntry{}},
+        map[str]MemEntry{"dir": MemEntry{is_dir: true, data: []u8("bad")}},
+    } {
+        _, err := new_mem_fs(entries)
+        t.assert(err != nil, "invalid memory filesystem")
+    }
+    filesystem, err := new_mem_fs(nil)
+    t.assert(err == nil, "nil entries create an empty filesystem")
+    if err == nil {
+        children, err := filesystem.read_dir(".")
+        t.assert(err == nil && len(children) == 0, "empty filesystem has a root directory")
+    }
+}
+
+fn test_disk_fs(t *testing.T) void {
+    root, err := os.mkdir_temp("", "baf-fs-*")
+    if err != nil {
+        t.error(err.error())
+        return
+    }
+    defer os.remove_all(root)
+    err = os.mkdir_all(root + "/a/deep", u32(0x1c0))
+    t.assert(err == nil, "make nested directories")
+    for path, entry := range fixture_entries() {
+        if entry.is_dir {
+            err = os.mkdir(root + "/" + path, u32(0x1c0))
+        } else {
+            err = os.write_file(root + "/" + path, entry.data, u32(0x180))
+        }
+        if err != nil {
+            t.error(err.error())
+            return
+        }
+    }
+    check_filesystem(t, dir_fs(root + "/"))
+}
+
+fn test_walk_control(t *testing.T) void {
+    filesystem := new_mem_fs(fixture_entries()) catch err {
+        t.error(err.error())
+        return
+    }
+    var paths []str
+    err := walk_dir(filesystem, ".", (path str, entry os.DirEntry, err error) error => {
+        try err
+        paths = append(paths, path)
+        if path == "a" {
+            return skip_dir()
+        }
+        return nil
+    })
+    t.assert(err == nil && strings.join(paths, " ") == ". a empty z.txt", "skip directory")
+
+    paths = nil
+    err = walk_dir(filesystem, ".", (path str, entry os.DirEntry, err error) error => {
+        try err
+        paths = append(paths, path)
+        if path == "a/child.txt" {
+            return skip_dir()
+        }
+        return nil
+    })
+    t.assert(err == nil && strings.join(paths, " ") == ". a a/child.txt empty z.txt", "skip file siblings")
+
+    paths = nil
+    err = walk_dir(filesystem, ".", (path str, entry os.DirEntry, err error) error => {
+        try err
+        paths = append(paths, path)
+        if path == "a/deep" {
+            return skip_all()
+        }
+        return nil
+    })
+    t.assert(err == nil && strings.join(paths, " ") == ". a a/child.txt a/deep", "stop walk successfully")
+
+    paths = nil
+    err = walk_dir(filesystem, "a/child.txt", (path str, entry os.DirEntry, err error) error => {
+        try err
+        paths = append(paths, path)
+        return nil
+    })
+    t.assert(err == nil && strings.join(paths, " ") == "a/child.txt", "walk a single file")
+
+    failure := errors.new("visitor failed")
+    err = walk_dir(filesystem, ".", (path str, entry os.DirEntry, err error) error => failure)
+    t.assert(err == failure, "visitor error propagated")
+
+    missing_called := false
+    err = walk_dir(filesystem, "missing", (path str, entry os.DirEntry, err error) error => {
+        missing_called = true
+        t.assert(path == "missing" && entry.name == "" && os.is_not_exist(err), "missing root reported")
+        return nil
+    })
+    t.assert(err == nil && missing_called, "visitor can handle missing root")
+}
+
+fn test_deep_walk(t *testing.T) void {
+    name := strings.repeat("d/", 500) + "leaf"
+    filesystem := new_mem_fs(map[str]MemEntry{name: MemEntry{}}) catch err {
+        t.error(err.error())
+        return
+    }
+    count := 0
+    err := walk_dir(filesystem, ".", (path str, entry os.DirEntry, err error) error => {
+        try err
+        count++
+        if !entry.is_dir {
+            t.assert(path == name, "deep file path")
+        }
+        return nil
+    })
+    t.assert(err == nil && count == 502, "walk deeply nested filesystem")
+}
+
+type FaultFile struct {
+    read_err error
+    close_err error
+    closed bool
+}
+
+pub fn (f *FaultFile) read(buf []u8) (i64, error) {
+    return copy(buf, []u8("data")), f.read_err
+}
+
+pub fn (f *FaultFile) stat() (os.FileInfo, error) {
+    return os.FileInfo{name: "fault", size: 4}, nil
+}
+
+pub fn (f *FaultFile) close() error {
+    f.closed = true
+    return f.close_err
+}
+
+type FaultFS struct {
+    base FS
+    file *FaultFile
+    list_err error
+}
+
+pub fn (fs *FaultFS) open(path str) (File, error) {
+    return fs.file, nil
+}
+
+pub fn (fs *FaultFS) stat(path str) (os.FileInfo, error) {
+    return fs.base.stat(path)
+}
+
+pub fn (fs *FaultFS) read_dir(path str) ([]os.DirEntry, error) {
+    entries := try fs.base.read_dir(path)
+    if path == "a" {
+        return entries[:1], fs.list_err
+    }
+    return entries, nil
+}
+
+fn test_read_file_errors(t *testing.T) void {
+    read_err := errors.new("read failure")
+    close_err := errors.new("close failure")
+    file := new(FaultFile)
+    filesystem := new(FaultFS)
+    filesystem.file = file
+    file.read_err = read_err
+    file.close_err = close_err
+    data, err := read_file(filesystem, "fault")
+    t.assert(file.closed && err == read_err && str(data) == "data", "close on read error and preserve partial data")
+
+    file.closed = false
+    file.read_err = io.eof()
+    data, err = read_file(filesystem, "fault")
+    t.assert(file.closed && err == close_err && str(data) == "data", "report close error after successful read")
+}
+
+fn test_walk_listing_error(t *testing.T) void {
+    base := new_mem_fs(fixture_entries()) catch err {
+        t.error(err.error())
+        return
+    }
+    filesystem := new(FaultFS)
+    filesystem.base = base
+    filesystem.list_err = errors.new("directory read failed")
+    var paths []str
+    err := walk_dir(filesystem, ".", (path str, entry os.DirEntry, err error) error => {
+        paths = append(paths, path)
+        if err != nil {
+            t.assert(path == "a" && entry.is_dir && err == filesystem.list_err, "directory listing error")
+        }
+        return nil
+    })
+    t.assert(err == nil && strings.join(paths, " ") == ". a a a/child.txt empty z.txt", "continue with partial listing")
+
+    err = walk_dir(filesystem, ".", (path str, entry os.DirEntry, err error) error => err)
+    t.assert(err == filesystem.list_err, "propagate listing error")
+}
