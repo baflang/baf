@@ -2,6 +2,8 @@
 
 #include "ast/ast.hpp"
 
+#include <array>
+#include <cstdint>
 #include <expected>
 #include <string>
 #include <unordered_map>
@@ -19,6 +21,7 @@ struct LoadedFile {
     std::string path;
     File ast;
     bool is_test_file = false;
+    std::array<uint8_t, 32> source_hash{};
 };
 
 struct LoadedPackage {

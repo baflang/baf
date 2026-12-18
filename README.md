@@ -32,6 +32,12 @@ export PATH="$HOME/.local/bin:$PATH"
 baf version
 ```
 
+## Build cache
+
+Both build profiles reuse compiled object files from previous successful builds when the resolved sources, dependencies, compiler, and target are unchanged. The linker still produces the requested executable, and `baf run`, `baf test` and `baf bench` still execute it normally.
+
+The cache lives under `$XDG_CACHE_HOME/baf` (defaulting to `~/.cache/baf`). Set `BAF_CACHE_DIR` to use another cache directory, or `BAF_CACHE_DIR=off` to disable caching. Cached objects can be removed at any time.
+
 ## Releases
 
 Pushing a Git tag of the form `vMAJOR.MINOR.PATCH` builds and publishes a GitHub release. The tag supplies the compiler version and archive names. Source builds derive their version from Git when CMake configures, falling back to `0.0.0-dev` if Git metadata is unavailable.

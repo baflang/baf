@@ -2,6 +2,7 @@
 
 #include "codegen/embedded_runtime.hpp"
 #include "diag/diagnostic.hpp"
+#include "driver/build_cache.hpp"
 #include "driver/loader.hpp"
 #include "lexer/lexer.hpp"
 #include "parser/parser.hpp"
@@ -203,15 +204,13 @@ std::expected<std::string, std::string> compile_source_to_ir(
     return *ir;
 }
 
-std::expected<void, std::string> compile_file(const CompileOptions& opts) {
-    auto prog = ProgramLoader::load_entry(opts.input_path, opts.entry_mode);
-    if (!prog) {
-        return std::unexpected(prog.error());
-    }
+namespace {
 
+std::expected<void, std::string> compile_program(const Program& prog, const CompileOptions& opts,
+                                                const std::string& object, const std::string& runtime_object) {
     DiagnosticEngine diag;
     TypeChecker tc(diag);
-    auto sema = tc.check_program(*prog);
+    auto sema = tc.check_program(prog);
     if (!sema) {
         return std::unexpected(diag.format_all(opts.input_path));
     }
@@ -219,7 +218,7 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
     if (opts.check_only) {
         if (opts.report_escapes) {
             LLVMCodegen codegen(diag, opts.profile);
-            if (!codegen.report_escapes(*prog, *sema, opts.input_path)) {
+            if (!codegen.report_escapes(prog, *sema, opts.input_path)) {
                 return std::unexpected(diag.format_all(opts.input_path));
             }
         }
@@ -228,7 +227,7 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
 
     LLVMCodegen codegen(diag, opts.profile, opts.report_escapes);
     if (opts.emit_ir) {
-        auto ir = codegen.emit_ir(*prog, *sema, opts.input_path);
+        auto ir = codegen.emit_ir(prog, *sema, opts.input_path);
         if (!ir) {
             return std::unexpected(diag.format_all(opts.input_path));
         }
@@ -250,15 +249,32 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
             opts.input_path));
     }
 
+    auto obj_res = codegen.emit_object(prog, *sema, opts.input_path, object, runtime_object, opts.test_results_fd);
+    if (!obj_res) {
+        return std::unexpected(diag.format_all(opts.input_path));
+    }
+    return {};
+}
+
+} // namespace
+
+std::expected<void, std::string> compile_file(const CompileOptions& opts) {
+    auto prog = ProgramLoader::load_entry(opts.input_path, opts.entry_mode);
+    if (!prog) {
+        return std::unexpected(prog.error());
+    }
+    if (opts.check_only || opts.emit_ir) return compile_program(*prog, opts, {}, {});
+
     TempFileGuard obj_guard{make_temp_path("baf_obj", ".o")};
     TempFileGuard runtime_obj_guard;
     if (opts.profile == BuildProfile::Debug) {
         runtime_obj_guard.path = make_temp_path("baf_rt_obj", ".o");
     }
-    auto obj_res = codegen.emit_object(*prog, *sema, opts.input_path, obj_guard.path, runtime_obj_guard.path,
-                                       opts.test_results_fd);
-    if (!obj_res) {
-        return std::unexpected(diag.format_all(opts.input_path));
+    const auto cache_entry = build_cache_entry(*prog, opts);
+    const bool cached = restore_cached_objects(cache_entry, obj_guard.path, runtime_obj_guard.path);
+    if (!cached) {
+        auto compiled = compile_program(*prog, opts, obj_guard.path, runtime_obj_guard.path);
+        if (!compiled) return compiled;
     }
 
     std::string out_bin = opts.output_path;
@@ -316,6 +332,7 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
         return std::unexpected(std::format("linker failed: {}", msg));
     }
 
+    if (!cached) store_cached_objects(cache_entry, obj_guard.path, runtime_obj_guard.path);
     return {};
 }
 

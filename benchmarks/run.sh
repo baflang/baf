@@ -9,16 +9,14 @@ if [[ -n "${BAF_BIN:-}" ]]; then
 elif [[ -x "$REPO_ROOT/build/compiler/baf" ]]; then
     RESOLVED_BAF="$REPO_ROOT/build/compiler/baf"
     export BAF_RUNTIME_LIB="${BAF_RUNTIME_LIB:-$REPO_ROOT/build/runtime/libbaf_runtime.a}"
-    export BAF_STD_DIR="${BAF_STD_DIR:-$REPO_ROOT/std}"
 elif command -v baf >/dev/null 2>&1; then
     RESOLVED_BAF="$(command -v baf)"
-    if [[ -z "${BAF_STD_DIR:-}" && -d "$REPO_ROOT/std" ]]; then
-        export BAF_STD_DIR="$REPO_ROOT/std"
-    fi
 else
     echo "Error: 'baf' compiler not found. Build it or set BAF_BIN." >&2
     exit 1
 fi
+
+export BAF_STD_DIR="$(realpath "${BAF_STD_DIR:-$REPO_ROOT/std}")"
 
 if ! command -v python3 >/dev/null 2>&1; then
     echo "Error: 'python3' not found in PATH." >&2
@@ -28,6 +26,7 @@ fi
 exec python3 - "$SCRIPT_DIR" "$RESOLVED_BAF" "$@" <<'PYEOF'
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import platform
@@ -42,6 +41,7 @@ import time
 from collections.abc import Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -72,6 +72,7 @@ RUNTIME_BENCHMARKS = {
 }
 RUST_FEATURES = {
     "http_server": "http-server",
+    "json": "json",
     "regexp": "regexp",
     "task_runtime": "task-runtime",
 }
@@ -249,7 +250,7 @@ def render_comparison(
         row = [style.bold(result["name"]), *(result[key] for _, key in details)]
         for comparison, values, group_ratios in zip(comparisons, groups, ratios):
             present = [value for value in values if value is not None]
-            if len(present) == len(values) and min(present) > 0:
+            if len(present) == len(values) and len(present) > 1 and min(present) > 0:
                 if comparison.higher_is_better:
                     best = max(present)
                     group_ratios.append([best / value for value in present])
@@ -880,6 +881,161 @@ def discover_benchmarks(bench_root: str) -> list[str]:
     return ordered
 
 
+def go_build_env() -> dict[str, str]:
+    # Suppress user-configured external build caches and flags for comparable runs.
+    return dict(os.environ, GOENV="off", GOFLAGS="", GOCACHEPROG="", GOTOOLCHAIN="local")
+
+
+def prepare_compile_sources(bench_root: str, tmpdir: str, *, go: bool, rust: bool) -> str:
+    # Edited builds must never modify the checked-out benchmark sources.
+    workspace = Path(tmpdir) / "source"
+    workspace.mkdir()
+    shutil.copy2(Path(bench_root).parent / "baf.toml", workspace / "baf.toml")
+    source_root = workspace / "benchmarks"
+    shutil.copytree(bench_root, source_root, ignore=shutil.ignore_patterns("target", ".baf"))
+
+    # Download dependency sources outside all timed runs. Artifact caches are
+    # created independently for every sample below.
+    if go:
+        res = subprocess.run(["go", "mod", "download"], cwd=source_root, env=go_build_env(),
+                             capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Go dependency download failed:\n{res.stderr}")
+    if rust:
+        command = ["cargo", "fetch", "--locked", "--color", "never"]
+        res = subprocess.run([*command, "--offline"], cwd=source_root, capture_output=True, text=True)
+        if res.returncode != 0:
+            res = subprocess.run(command, cwd=source_root, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(f"Cargo dependency download failed:\n{res.stderr}")
+    return str(source_root)
+
+
+def build_command(baf_compiler: str, source_root: str, name: str, lang: str, profile: str,
+                  sample_dir: str) -> tuple[list[str], dict[str, str], Path]:
+    env = os.environ.copy()
+    output = Path(sample_dir) / "program"
+    if lang == "baf":
+        env["BAF_CACHE_DIR"] = os.path.join(sample_dir, "baf-cache")
+        flag = "--debug" if profile == "debug" else "--optimized"
+        command = [baf_compiler, "build", flag, os.path.join(source_root, name, "main.baf"), "-o", str(output)]
+    elif lang == "go":
+        env = go_build_env()
+        env["GOCACHE"] = os.path.join(sample_dir, "go-cache")
+        env["GOPROXY"] = "off"
+        command = ["go", "build", "-buildvcs=false", "-mod=readonly", "-o", str(output), f"./{name}/main.go"]
+    else:
+        target = Path(sample_dir) / "target"
+        env["CARGO_TARGET_DIR"] = str(target)
+        env["CARGO_BUILD_BUILD_DIR"] = os.path.join(sample_dir, "build")
+        env["RUSTC_WRAPPER"] = ""
+        env["RUSTC_WORKSPACE_WRAPPER"] = ""
+        env["CARGO_INCREMENTAL"] = "1" if profile == "dev" else "0"
+        if profile == "release":
+            rustflags = env.get("CARGO_ENCODED_RUSTFLAGS")
+            if rustflags is None:
+                rustflags = "\x1f".join(env.get("RUSTFLAGS", "").split())
+            env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
+                flag for flag in (rustflags, "-Ctarget-cpu=native") if flag
+            )
+        feature = RUST_FEATURES.get(name)
+        features = ["--features", feature] if feature else []
+        command = ["cargo", "build", "--locked", "--offline", "--color", "never", "--profile", profile,
+                   *features, "--bin", name]
+        output = target / ("debug" if profile == "dev" else "release") / name
+    return command, env, output
+
+
+def timed_compile(command: list[str], env: dict[str, str], source_root: str,
+                  output: Path, label: str) -> tuple[float, str]:
+    # Recreate the requested executable for every measurement, even on a cache hit.
+    output.unlink(missing_ok=True)
+    t0 = time.perf_counter()
+    res = subprocess.run(command, cwd=source_root, env=env, capture_output=True, text=True)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    if res.returncode != 0 or not output.is_file():
+        raise RuntimeError(f"{label} build failed:\n{res.stderr}")
+    return elapsed_ms, res.stderr
+
+
+def edited_source(source: bytes, lang: str) -> bytes:
+    # Force a real application-code change using libraries already in the benchmark.
+    statement = {
+        "baf": b'fmt.println("compile benchmark edit")',
+        "go": b'fmt.Println("compile benchmark edit")',
+        "rust": b'println!("compile benchmark edit");',
+    }[lang]
+    edited, count = re.subn(rb"(?m)^(?:fn|func) main\(\)[^{\n]*\{",
+                            lambda match: match.group(0) + b"\n    " + statement + b"\n", source, count=1)
+    if count != 1:
+        raise RuntimeError(f"Could not locate the {LANGUAGES[lang]} benchmark main function.")
+    return edited
+
+
+def measure_compile_times(baf_compiler: str, source_root: str, name: str, tmpdir: str, runs: int,
+                          *, baf_only: bool = False, keep_executables: bool = False
+                          ) -> tuple[dict[str, float], dict[str, str]]:
+    profiles = [("baf", "debug"), ("baf", "release")]
+    if not baf_only:
+        profiles.append(("go", "default"))
+        if name != GC_PAUSE:
+            profiles.extend((("rust", "dev"), ("rust", "release")))
+    results = {}
+    binaries = {}
+    for lang, profile in profiles:
+        extension = "rs" if lang == "rust" else lang
+        source = Path(source_root) / name / f"main.{extension}"
+        original = source.read_bytes()
+        edited = edited_source(original, lang)
+        times = {"cold": [], "edited": [], "warm": []}
+        label = f"{LANGUAGES[lang]} {profile} {name}"
+        for _ in range(runs):
+            with tempfile.TemporaryDirectory(prefix="compile-", dir=tmpdir) as sample_dir:
+                command, env, output = build_command(baf_compiler, source_root, name, lang, profile, sample_dir)
+                elapsed, log = timed_compile(command, env, source_root, output, f"{label} cold")
+                times["cold"].append(elapsed)
+                if lang == "rust" and "Compiling baf-benchmarks" not in log:
+                    raise RuntimeError(f"{label} did not compile the crate from an empty cache:\n{log}")
+                original_digest = hashlib.sha256(output.read_bytes()).digest()
+                if keep_executables and profile in ("release", "default"):
+                    destination = os.path.join(tmpdir, f"{name}_{lang}")
+                    shutil.copy2(output, destination)
+                    binaries[lang] = destination
+
+                elapsed, log = timed_compile(command, env, source_root, output, f"{label} warm")
+                times["warm"].append(elapsed)
+                if hashlib.sha256(output.read_bytes()).digest() != original_digest:
+                    raise RuntimeError(f"{label} warm build changed the executable.")
+                if lang == "rust" and "Compiling baf-benchmarks" in log:
+                    raise RuntimeError(f"{label} unexpectedly recompiled the unchanged crate:\n{log}")
+
+                try:
+                    source.write_bytes(edited)
+                    elapsed, log = timed_compile(command, env, source_root, output, f"{label} edited")
+                    times["edited"].append(elapsed)
+                    if hashlib.sha256(output.read_bytes()).digest() == original_digest:
+                        raise RuntimeError(f"{label} edited build did not change the executable.")
+                    if lang == "rust" and "Compiling baf-benchmarks" not in log:
+                        raise RuntimeError(f"{label} did not recompile the edited crate:\n{log}")
+                finally:
+                    source.write_bytes(original)
+        for cache_state, samples in times.items():
+            results[f"{lang}_{profile}_{cache_state}"] = statistics.median(samples)
+    return results, binaries
+
+
+def render_compile_times(results: list[dict[str, str | float]], style: Style, *, baf_only: bool = False) -> None:
+    for state, title in (("cold", "Cold Cache"), ("edited", "Edited Source, Warm Cache"),
+                         ("warm", "Unchanged Source, Warm Cache")):
+        dev = [("Baf (debug)", f"baf_debug_{state}")]
+        release = [("Baf (optimized)", f"baf_release_{state}")]
+        if not baf_only:
+            dev.extend([("Go (default)", f"go_default_{state}"), ("Rust (dev)", f"rust_dev_{state}")])
+            release.extend([("Go (default)", f"go_default_{state}"), ("Rust (release)", f"rust_release_{state}")])
+        render_comparison(f"Compile Time — {title} (median)", results,
+                          [Comparison(dev, format_ms), Comparison(release, format_ms)], style)
+
+
 def main() -> int:
     bench_root = sys.argv[1]
     baf_compiler = sys.argv[2]
@@ -902,6 +1058,14 @@ def main() -> int:
         help="Timed compile runs per benchmark (default: 3, reports median).",
     )
     parser.add_argument(
+        "--compile-only", action="store_true",
+        help="Measure compilation for all languages, skipping program execution.",
+    )
+    parser.add_argument(
+        "--baf-only", action="store_true",
+        help="Measure Baf compilation only (implies --compile-only).",
+    )
+    parser.add_argument(
         "--only",
         action="append",
         default=[],
@@ -917,6 +1081,7 @@ def main() -> int:
         help="Retained heap size for --only gc_pause (repeatable, defaults to 16 and 256 MiB).",
     )
     args = parser.parse_args(cli_args)
+    args.compile_only = args.compile_only or args.baf_only
 
     if args.runs < 1 or args.compile_runs < 1:
         print("Error: --runs and --compile-runs must be >= 1.", file=sys.stderr)
@@ -954,29 +1119,38 @@ def main() -> int:
     comparison_benchmarks = [name for name in benchmarks if name != GC_PAUSE]
     builds = [HTTP_SERVER if name == HTTP_BENCHMARK else name for name in comparison_benchmarks]
 
-    required_tools = ("go", "cargo", "rustc") if comparison_benchmarks else ("go",)
+    required_tools = () if args.baf_only else ("go",)
+    if comparison_benchmarks and not args.baf_only:
+        required_tools += ("cargo", "rustc")
     for tool in required_tools:
         if not shutil.which(tool):
             print(f"Error: '{tool}' toolchain not found in PATH.", file=sys.stderr)
             return 1
     baf_version = subprocess.check_output([baf_compiler, "version"], text=True).strip()
-    go_version = subprocess.check_output(["go", "version"], text=True).strip()
-    if comparison_benchmarks:
+    if not args.baf_only:
+        go_version = subprocess.check_output(["go", "version"], text=True).strip()
+    if comparison_benchmarks and not args.baf_only:
         rust_version = subprocess.check_output(["rustc", "--version"], text=True).strip()
     cpu_name = get_cpu_name()
     os_info = f"{platform.system()} {platform.machine()}"
 
-    print(style.bold("Baf vs Go vs Rust Benchmarks" if comparison_benchmarks else "Baf vs Go Benchmarks"))
-    print(style.dim(f"  Baf:     {baf_version} (execution: --optimized)"))
-    print(style.dim(f"  Go:      {go_version}"))
-    if comparison_benchmarks:
-        print(style.dim(f"  Rust:    {rust_version} (execution: --release, -C target-cpu=native)"))
+    title = "Baf Benchmarks"
+    if not args.baf_only:
+        title = "Baf vs Go vs Rust Benchmarks" if comparison_benchmarks else "Baf vs Go Benchmarks"
+    print(style.bold(title + (" — Compilation Only" if args.compile_only else "")))
+    print(style.dim(f"  Baf:     {baf_version} (--debug / --optimized)"))
+    if not args.baf_only:
+        print(style.dim(f"  Go:      {go_version} (default build in both profiles)"))
+    if comparison_benchmarks and not args.baf_only:
+        print(style.dim(f"  Rust:    {rust_version} (dev / release with -C target-cpu=native)"))
     print(style.dim(f"  Host:    {cpu_name} ({os_info})"))
-    if comparison_benchmarks:
+    if args.compile_only:
+        print(style.dim(f"  Config:  {args.compile_runs} compile samples per profile and cache state (median)"))
+    elif comparison_benchmarks:
         print(style.dim(f"  Config:  {args.runs} program exec runs (median), {args.compile_runs} compile runs (median)"))
-    if gc_selected:
+    if gc_selected and not args.compile_only:
         print(style.dim(f"  GC pauses: {args.runs} runs per heap, {GC_PAUSE_COLLECTIONS} collections per run"))
-    if http_selected:
+    if http_selected and not args.compile_only:
         clients = " and ".join(f"{count:,}" for count in HTTP_CONCURRENCIES)
         print(style.dim(f"  Sustained HTTP: {clients} clients, {HTTP_DURATION}s each, one run per language"))
     print()
@@ -984,6 +1158,30 @@ def main() -> int:
     results = []
     gc_reports = []
     with tempfile.TemporaryDirectory(prefix="baf_bench_") as tmpdir:
+        if args.compile_only or comparison_benchmarks:
+            try:
+                source_root = prepare_compile_sources(bench_root, tmpdir, go=not args.baf_only,
+                                                      rust=bool(comparison_benchmarks) and not args.baf_only)
+            except RuntimeError as err:
+                print(err, file=sys.stderr)
+                return 1
+
+        if args.compile_only:
+            for label in benchmarks:
+                name = HTTP_SERVER if label == HTTP_BENCHMARK else label
+                print(f"▸ {label} ... ", end="", flush=True)
+                try:
+                    timings, _ = measure_compile_times(baf_compiler, source_root, name, tmpdir, args.compile_runs,
+                                                       baf_only=args.baf_only)
+                except RuntimeError as err:
+                    print(style.red("FAIL"))
+                    print(err, file=sys.stderr)
+                    return 1
+                results.append({"name": label, **timings})
+                print(style.green("ok"))
+            render_compile_times(results, style, baf_only=args.baf_only)
+            return 0
+
         measure_bin = None if builds == [HTTP_SERVER] and not gc_selected else compile_measure_helper(tmpdir)
 
         if gc_selected:
@@ -1013,34 +1211,13 @@ def main() -> int:
                 render_gc_pauses(gc_reports, style)
                 return 0
 
-        # Pre-warm a baseline Go build cache so stdlib compilation is cached once.
-        gocache_base = os.path.join(tmpdir, "gocache_base")
-        os.makedirs(gocache_base, exist_ok=True)
-        warmup_go = os.path.join(tmpdir, "warmup.go")
-        warmup_bin = os.path.join(tmpdir, "warmup_bin")
-        with open(warmup_go, "w", encoding="utf-8") as f:
-            f.write('package main\nimport (json "encoding/json/v2"; "fmt"; "strconv")\n')
-            if "regexp" in builds:
-                f.write('import _ "regexp"\n')
-            f.write('func main() { out, _ := json.Marshal(1); fmt.Println(strconv.Itoa(1), len(out)) }\n')
-        warmup_env = os.environ.copy()
-        warmup_env["GOCACHE"] = gocache_base
-        subprocess.run(
-            ["go", "build", "-buildvcs=false", "-o", warmup_bin, warmup_go],
-            cwd=bench_root,
-            env=warmup_env,
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-        )
-
         http_load = os.path.join(tmpdir, "http_load")
         if http_selected:
-            # Building the load client also warms net/http for the Go server.
+            # The load generator is not part of any timed server build.
             res = subprocess.run(
                 ["go", "build", "-buildvcs=false", "-o", http_load, "./http_server/load"],
                 cwd=bench_root,
-                env=warmup_env,
+                env=go_build_env(),
                 capture_output=True,
                 text=True,
             )
@@ -1049,136 +1226,18 @@ def main() -> int:
                 print(res.stderr, file=sys.stderr)
                 return 1
 
-        # Cache Cargo dependencies for both profiles before timing the benchmark crates.
-        cargo_options = ["--manifest-path", os.path.join(bench_root, "Cargo.toml"), "--color", "never"]
-        if os.path.isfile(os.path.join(bench_root, "Cargo.lock")):
-            cargo_options.append("--locked")
-        rust_target = os.path.join(tmpdir, "rust_target")
-        rust_dev_env = os.environ.copy()
-        rust_dev_env["CARGO_TARGET_DIR"] = rust_target
-        rust_release_env = rust_dev_env.copy()
-        rustflags = rust_release_env.get("CARGO_ENCODED_RUSTFLAGS")
-        if rustflags is None:
-            rustflags = "\x1f".join(rust_release_env.get("RUSTFLAGS", "").split())
-        rust_release_env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(
-            flag for flag in (rustflags, "-Ctarget-cpu=native") if flag
-        )
-        rust_profiles = {"release": rust_release_env, "dev": rust_dev_env}
-        selected_features = sorted({RUST_FEATURES.get(name, "") for name in builds})
-        for profile, rust_env in rust_profiles.items():
-            for feature in selected_features:
-                features = ["--features", feature] if feature else []
-                res = subprocess.run(
-                    ["cargo", "build", *cargo_options, "--profile", profile, *features, "--bin", "matmul"],
-                    cwd=bench_root,
-                    env=rust_env,
-                    capture_output=True,
-                    text=True,
-                )
-                if res.returncode != 0:
-                    print(style.red(f"Cargo {profile} cache warmup failed."), file=sys.stderr)
-                    print(res.stderr, file=sys.stderr)
-                    return 1
-
         for idx, (label, name) in enumerate(zip(comparison_benchmarks, builds), start=1 + int(gc_selected)):
             print(f"▸ [{idx}/{len(benchmarks)}] {style.bold(label)} ... ", end="", flush=True)
-            baf_src = os.path.join(bench_root, name, "main.baf")
-            go_src = f"./{name}/main.go"
-            baf_out = os.path.join(tmpdir, f"{name}_baf")
-            go_out = os.path.join(tmpdir, f"{name}_go")
-            rust_out = os.path.join(rust_target, "release", name)
-
-            baf_build_times: dict[str, float] = {}
-            for profile, flags, output in (
-                ("optimized", ["--optimized"], baf_out),
-                ("unoptimized", ["--debug"], os.path.join(tmpdir, f"{name}_baf_unoptimized")),
-            ):
-                times = []
-                for _ in range(args.compile_runs):
-                    if os.path.exists(output):
-                        os.remove(output)
-                    t0 = time.perf_counter()
-                    res = subprocess.run(
-                        [baf_compiler, "build", *flags, baf_src, "-o", output],
-                        cwd=bench_root,
-                        capture_output=True,
-                        text=True,
-                    )
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    if res.returncode != 0:
-                        print(style.red("FAIL"))
-                        print(f"Baf {profile} build failed for {name}:\n{res.stderr}", file=sys.stderr)
-                        return 1
-                    times.append(elapsed_ms)
-                baf_build_times[profile] = statistics.median(times)
-
-            # Compile Go (using a fresh copy of the warmed stdlib cache per run)
-            go_compile_times: list[float] = []
-            for run_i in range(args.compile_runs):
-                if os.path.exists(go_out):
-                    os.remove(go_out)
-                run_cache = os.path.join(tmpdir, f"gocache_{name}_{run_i}")
-                shutil.copytree(gocache_base, run_cache)
-                env = os.environ.copy()
-                env["GOCACHE"] = run_cache
-                t0 = time.perf_counter()
-                res = subprocess.run(
-                    ["go", "build", "-buildvcs=false", "-o", go_out, go_src],
-                    cwd=bench_root,
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
+            try:
+                compile_times, binaries = measure_compile_times(
+                    baf_compiler, source_root, name, tmpdir, args.compile_runs, keep_executables=True,
                 )
-                elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                shutil.rmtree(run_cache, ignore_errors=True)
-                if res.returncode != 0:
-                    print(style.red("FAIL"))
-                    print(res.stderr, file=sys.stderr)
-                    return 1
-                go_compile_times.append(elapsed_ms)
+            except RuntimeError as err:
+                print(style.red("FAIL"))
+                print(err, file=sys.stderr)
+                return 1
 
-            # Clean only the selected profile's benchmark artifacts so dependencies stay cached.
-            rust_build_times: dict[str, float] = {}
-            feature = RUST_FEATURES.get(name)
-            features = ["--features", feature] if feature else []
-            for profile, rust_env in rust_profiles.items():
-                profile_options = [*cargo_options, "--profile", profile, "--offline"]
-                times = []
-                for _ in range(args.compile_runs):
-                    subprocess.run(
-                        ["cargo", "clean", *profile_options, "-p", "baf-benchmarks"],
-                        cwd=bench_root,
-                        env=rust_env,
-                        check=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                    t0 = time.perf_counter()
-                    res = subprocess.run(
-                        ["cargo", "build", *profile_options, *features, "--bin", name],
-                        cwd=bench_root,
-                        env=rust_env,
-                        capture_output=True,
-                        text=True,
-                    )
-                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-                    if res.returncode != 0:
-                        print(style.red("FAIL"))
-                        print(f"Cargo {profile} build failed for {name}:\n{res.stderr}", file=sys.stderr)
-                        return 1
-                    if "Compiling baf-benchmarks" not in res.stderr:
-                        print(style.red("FAIL"))
-                        print(f"Expected Cargo to recompile {name} ({profile}), got:\n{res.stderr}", file=sys.stderr)
-                        return 1
-                    times.append(elapsed_ms)
-                rust_build_times[profile] = statistics.median(times)
-
-            baf_size = os.path.getsize(baf_out)
-            go_size = os.path.getsize(go_out)
-            rust_size = os.path.getsize(rust_out)
-
-            binaries = {"baf": baf_out, "go": go_out, "rust": rust_out}
+            sizes = {f"{lang}_size": float(os.path.getsize(binary)) for lang, binary in binaries.items()}
             execution = {}
             runtime_entries: list[dict[str, float | str]] = []
             if name == HTTP_SERVER:
@@ -1204,14 +1263,8 @@ def main() -> int:
             results.append({
                 "name": label,
                 **execution,
-                "baf_build": baf_build_times["optimized"],
-                "baf_build_unoptimized": baf_build_times["unoptimized"],
-                "go_build": statistics.median(go_compile_times),
-                "rust_build": rust_build_times["release"],
-                "rust_build_dev": rust_build_times["dev"],
-                "baf_size": float(baf_size),
-                "go_size": float(go_size),
-                "rust_size": float(rust_size),
+                **compile_times,
+                **sizes,
             })
             results.extend(runtime_entries)
 
@@ -1234,17 +1287,11 @@ def main() -> int:
             Comparison(language_columns("http_p999", " p99.9"), format_latency),
         ]),
         ("Peak Memory RSS", [Comparison(language_columns("rss"), format_kb)]),
-        ("Compile Time (median)", [Comparison([
-            ("Baf (optimized)", "baf_build"),
-            ("Baf (unoptimized)", "baf_build_unoptimized"),
-            ("Go", "go_build"),
-            ("Rust (release)", "rust_build"),
-            ("Rust (dev)", "rust_build_dev"),
-        ], format_ms)]),
         ("Binary Size", [Comparison(language_columns("size"), format_bytes)]),
     ]
     for title, comparisons in tables:
         render_comparison(title, results, comparisons, style)
+    render_compile_times(results, style)
 
     print()
     return 0

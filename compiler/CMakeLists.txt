@@ -37,6 +37,7 @@ add_library(baf_compiler STATIC
     src/codegen/llvm_gc_storage.cpp
     src/codegen/llvm_large_values.cpp
     src/codegen/llvm_statements.cpp
+    src/driver/build_cache.cpp
     src/driver/loader.cpp
     src/driver/project.cpp
     src/driver/driver.cpp

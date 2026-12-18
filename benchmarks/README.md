@@ -1,10 +1,29 @@
 # Benchmarks
 
-Build Baf, then run `benchmarks/run.sh` from the repository root. The full suite also needs Go, Cargo, Rust, and Python 3. Set `BAF_BIN` to use a specific Baf compiler. Use `--only` to select individual workloads and `--help` for the full set of options.
+Build Baf, then run `benchmarks/run.sh` from the repository root. Cross-language runs also need Go, Cargo, Rust, and Python 3. Set `BAF_BIN` to use a specific Baf compiler and `BAF_STD_DIR` to select its standard library (defaults to this checkout). Use `--only` to select individual workloads and `--help` for the full set of options.
 
 Each Baf workload is a standalone `main.baf` program. Run package tests in `*.test.baf` files with `baf test`.
 
-Execution measurements use `baf build --optimized` and Rust's release profile with `-C target-cpu=native`. Development compile timings use `baf build --debug` and Rust's dev profile with Cargo's normal CPU target settings.
+## Compilation
+
+The compilation tables compare normal development builds (`baf build --debug` and Cargo's `dev` profile) and release builds (`baf build --optimized` and Cargo's `release` profile with `-C target-cpu=native`). Go uses its ordinary optimized `go build` command for both workflows, so the same Go measurement appears in both column groups. Execution measurements use the original release executables.
+
+Each profile reports the median of three independent samples by default. Every sample runs an original cold build, an unchanged warm build, and then an edited warm build in an isolated cache, recreating the final executable each time.
+
+- **Cold cache:** build from an empty artifact cache. Baf uses a new `BAF_CACHE_DIR`, Go a new `GOCACHE`, and Cargo new target and build directories. No previous application or dependency compilation artifacts are available. Downloaded dependency sources and the artifacts shipped with each toolchain are available, and downloading is excluded from timing.
+- **Unchanged source, warm cache:** repeat the original build with its populated cache. Only the final executable is removed, so each compiler must reproduce it using its normal cache behavior. The runner verifies that its bytes match the cold executable.
+- **Edited source, warm cache:** rebuild after adding a small, observable print statement to `main` in a temporary source copy, with all previously generated artifacts available. This measures incremental recompilation and dependency reuse after a real semantic edit. The edited executable is only used for compilation measurement.
+
+Go caches package and build outputs. Cargo caches artifacts for both profiles and enables compiler incremental compilation in its development profile. Baf currently caches complete compiled objects, so the source edit invalidates its cached build. Rust dependencies are enabled only for workloads that require them. External Go build caches and Rust compiler wrappers are disabled for the measurements. See [Go build caching](https://pkg.go.dev/cmd/go#hdr-Build_and_test_caching), [Cargo build cache](https://doc.rust-lang.org/cargo/reference/build-cache.html), and [Cargo profiles](https://doc.rust-lang.org/cargo/reference/profiles.html).
+
+Use `--compile-only` to produce all compilation tables without running programs, or `--baf-only` to measure only Baf when working on the compiler. Cold builds of dependencies can take substantially longer than warm builds. Adjust `--compile-runs` to control the number of samples.
+
+```sh
+benchmarks/run.sh --compile-only --only matmul,json --compile-runs 3
+benchmarks/run.sh --baf-only
+```
+
+## Execution
 
 `Execution Time per Run` summarizes elapsed times for program benchmarks across `--runs`. `Sample Latency` compares the median and tail for the unit of work shown in the `Sample` column, such as a batch or a JSON round trip. The runner calculates both statistics within each program run and reports the median of each across runs.
 

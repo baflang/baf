@@ -7,6 +7,7 @@
 
 #include <llvm/TargetParser/Host.h>
 #include <llvm/TargetParser/Triple.h>
+#include <llvm/Support/SHA256.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -94,13 +95,20 @@ struct LoaderState {
     std::unordered_map<std::string, size_t> key_to_id;
     std::unordered_set<std::string> visiting;
 
-    std::expected<File, std::string> parse_baf_file(const std::string& path) {
+    std::expected<LoadedFile, std::string> parse_baf_file(const std::string& path) {
+        auto parse = [&](std::string_view source) -> std::expected<LoadedFile, std::string> {
+            auto ast = parse_baf_source(source, path);
+            if (!ast) return std::unexpected(ast.error());
+            llvm::SHA256 hash;
+            hash.update(source);
+            return LoadedFile{path, std::move(*ast), is_test_filename(path), hash.final()};
+        };
         if (auto it = overlays.find(path); it != overlays.end()) {
-            return parse_baf_source(it->second, path);
+            return parse(it->second);
         }
         auto src = read_file_text(path);
         if (!src) return std::unexpected(src.error());
-        return parse_baf_source(*src, path);
+        return parse(*src);
     }
 
     std::expected<size_t, std::string> finish_package(LoadedPackage pkg, const ProjectManifest* manifest) {
@@ -185,7 +193,7 @@ struct LoaderState {
                 visiting.erase(canon);
                 return std::unexpected(parsed.error());
             }
-            pkg.files.push_back(LoadedFile{editor_file.string(), std::move(*parsed), is_test_filename(editor_file)});
+            pkg.files.push_back(std::move(*parsed));
         }
 
         std::optional<std::string> sibling_error;
@@ -200,7 +208,7 @@ struct LoaderState {
                 visiting.erase(canon);
                 return std::unexpected(parsed.error());
             }
-            pkg.files.push_back(LoadedFile{fp.string(), std::move(*parsed), is_test_filename(fp)});
+            pkg.files.push_back(std::move(*parsed));
         }
         // An editor can check one of several standalone programs in the same directory.
         bool standalone = !editor_file.empty() &&
@@ -232,7 +240,7 @@ struct LoaderState {
 
         LoadedPackage pkg;
         pkg.dir = dir_str;
-        pkg.files.push_back(LoadedFile{abs.string(), std::move(*parsed), is_test_filename(abs)});
+        pkg.files.push_back(std::move(*parsed));
 
         // When testing or benchmarking a single file, also load the ordinary source files.
         if (include_tests) {
@@ -251,7 +259,10 @@ struct LoaderState {
                 if (!sib_parsed) {
                     return std::unexpected(sib_parsed.error());
                 }
-                pkg.files.push_back(LoadedFile{sp.string(), std::move(*sib_parsed), false});
+                // The original directory entry is an ordinary source file, even if its
+                // canonical path is a symlink to a filename with the test suffix.
+                sib_parsed->is_test_file = false;
+                pkg.files.push_back(std::move(*sib_parsed));
             }
         }
 
