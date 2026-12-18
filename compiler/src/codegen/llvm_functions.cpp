@@ -1,5 +1,6 @@
 #include "codegen/llvm_codegen_internal.hpp"
 
+#include <algorithm>
 #include <format>
 
 namespace baf_lang::codegen_detail {
@@ -228,7 +229,8 @@ llvm::Value* CodegenImpl::emit_tests() {
         arr_ty, builder_.CreateStructGEP(frame_ty, frame, 2), 0, 0);
 
     for (const auto& tf : sema_.test_funcs) {
-        llvm::Constant* name_str = create_global_string(tf.func->name, "__baf_testname_" + tf.func->name);
+        const auto label = std::string_view(tf.func->name).substr(std::string_view("test_").size());
+        llvm::Constant* name_str = create_global_string(label, "__baf_testname_" + tf.func->name);
 
         llvm::Function* test_fn = get_llvm_func(tf.func);
         if (tf.takes_t) {
@@ -269,9 +271,16 @@ void CodegenImpl::emit_benchmarks() {
         return;
     }
 
+    constexpr std::string_view prefix = "bench_";
+    size_t name_width = 0;
+    for (const auto* fn : sema_.benchmark_funcs) {
+        name_width = std::max(name_width, fn->name.size() - prefix.size());
+    }
+
     auto* runner = get_llvm_func(sema_.benchmark_runner);
     for (const auto* fn : sema_.benchmark_funcs) {
-        const auto label = std::string_view(fn->name).substr(std::string_view("bench_").size());
+        auto label = fn->name.substr(prefix.size());
+        label.resize(name_width, ' ');
         auto* name = llvm::ConstantStruct::get(
             baf_string_ty_, {create_global_string(label, "__baf_benchname_" + fn->name),
                              llvm::ConstantInt::get(i64_ty_, label.size())});
