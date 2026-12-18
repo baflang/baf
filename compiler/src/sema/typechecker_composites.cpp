@@ -112,31 +112,16 @@ const Type* TypeChecker::check_struct_lit(const StructLitExpr& lit, SourceSpan s
 
     bool is_named = lit.fields[0].name.has_value();
     if (!is_named) {
-        if (is_foreign) {
-            for (const auto& sf : sinfo->fields) {
-                if (!sf.is_public) {
-                    diag_.report_error(span,
-                                       std::format("cannot use positional struct literal on '{}' with private field '{}'",
-                                                   written_name, sf.name));
-                    break;
-                }
-            }
+        // Struct literals name their fields, so reordering or inserting a field
+        // cannot silently change what a literal means.
+        std::string suggestion;
+        for (size_t i = 0; i < sinfo->fields.size() && i < lit.fields.size(); ++i) {
+            suggestion += std::format("{}{}: ...", i == 0 ? "" : ", ", sinfo->fields[i].name);
         }
-        if (lit.fields.size() != sinfo->fields.size()) {
-            diag_.report_error(span,
-                               std::format("struct literal '{}' has {} fields, expected {}",
-                                           sinfo->name, lit.fields.size(), sinfo->fields.size()));
-            return st_ty;
-        }
-        for (size_t i = 0; i < lit.fields.size(); ++i) {
-            const Type* expected = sinfo->fields[i].type;
-            const Type* actual = check_expr(lit.fields[i].value.get(), res, expected);
-            if (actual && expected && !is_assignable(expected, lit.fields[i].value.get(), res)) {
-                diag_.report_error(lit.fields[i].span,
-                                   std::format("cannot use '{}' as field '{}' of type '{}'",
-                                               actual->name, sinfo->fields[i].name, expected->name));
-            }
-        }
+        diag_.report_error(span, std::format("struct literal of '{}' must name its fields: write `{}{{{}}}`",
+                                             written_name, lit.type_name.empty() ? "" : written_name,
+                                             suggestion));
+        return st_ty;
     } else {
         std::unordered_set<std::string> seen;
         for (const auto& f : lit.fields) {

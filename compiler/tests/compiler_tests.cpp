@@ -2041,13 +2041,18 @@ void test_inferred_struct_literals() {
         {"var p *P = {1, 2}\n_ = p", "is a pointer; write `&P{...}`"},
         {"var p *P = &{1, 2}\n_ = p", "behind '&'; write `&P{...}`"},
         {"_ = id({1, 2})", "cannot infer type argument 'T'"},
-        {"_ = take({1})", "struct literal 'P' has 1 fields, expected 2"},
         {"_ = take({z: 1})", "unknown field 'z' in struct 'P'"},
-        {"_ = take({1, \"a\"})", "cannot use 'str' as field 'y' of type 'i64'"},
+        {"_ = take({x: 1, y: \"a\"})", "cannot use 'str' as field 'y' of type 'i64'"},
         {"_ = take({x: 1, 2})", "cannot mix named and positional fields"},
-        {"_ = []P{{1, 2}, {{3}, 4}}", "expected type 'i64' is not a struct"},
-        {"_ = [][]P{{{1, 2}}}", "expected type '[]P' is not a struct"},
-        {"p := P{}\nif p.x == {1} {\n}", "expected expression, got '{'"},
+        {"_ = []P{{x: 1}, {x: {3}}}", "expected type 'i64' is not a struct"},
+        {"_ = [][]P{{{x: 1}}}", "expected type '[]P' is not a struct"},
+        {"p := P{}\nif p.x == {x: 1} {\n}", "expected expression, got '{'"},
+        // Fields are always named, so reordering a struct's fields cannot change a literal.
+        {"_ = take({1, 2})", "struct literal of 'P' must name its fields: write `{x: ..., y: ...}`"},
+        {"_ = take({1})", "struct literal of 'P' must name its fields: write `{x: ...}`"},
+        {"_ = P{1, 2}", "struct literal of 'P' must name its fields: write `P{x: ..., y: ...}`"},
+        {"_ = []P{{1, 2}}", "must name its fields"},
+        {"_ = L{a: {1, 2}}", "must name its fields"},
     };
     for (const auto& c : rejected) {
         const std::string source = std::format("{}fn f() void {{\n{}\n}}\n", prelude, c.body);
@@ -2068,14 +2073,14 @@ void test_inferred_struct_literals() {
     }
 
     constexpr std::string_view accepted[] = {
-        "_ = []P{{1, 2}, {x: 3}, {}}\n_ = [2]P{{1, 2}}",
-        "_ = map[str]P{\"a\": {1, 2}, \"b\": {y: 3}}",
-        "_ = L{{1, 2}, {x: 3}}\n_ = L{b: {}}",
-        "_ = take({1, 2}) + take({x: 1, y: 2})",
-        "var p P = {1, 2}\np = {x: 3}\nps := []P{{}}\nps[0] = {y: 4}\nps = append(ps, {5, 6})\n_ = p",
-        "g := (n i64) P => {\n    return {n, n}\n}\n_ = g",
-        "_ = id(P{1, 2})\n_ = id<P>({1, 2})",
-        "x := 1\nif x > 0 {\n    _ = take({x, x})\n}\nfor i := 0; i < 2; i++ {\n}\nswitch x {\ncase 1:\n}",
+        "_ = []P{{x: 1, y: 2}, {x: 3}, {}}\n_ = [2]P{{y: 2}}\n_ = []i64{1, 2}\n_ = [2]u8{1, 2}",
+        "_ = map[str]P{\"a\": {x: 1, y: 2}, \"b\": {y: 3}}",
+        "_ = L{a: {x: 1, y: 2}, b: {x: 3}}\n_ = L{b: {}}",
+        "_ = take({x: 1, y: 2}) + take({})",
+        "var p P = {x: 1, y: 2}\np = {x: 3}\nps := []P{{}}\nps[0] = {y: 4}\nps = append(ps, {x: 5})\n_ = p",
+        "g := (n i64) P => {\n    return {x: n, y: n}\n}\n_ = g",
+        "_ = id(P{x: 1})\n_ = id<P>({y: 2})",
+        "x := 1\nif x > 0 {\n    _ = take({x: x, y: x})\n}\nfor i := 0; i < 2; i++ {\n}\nswitch x {\ncase 1:\n}",
         "{\n    _ = take({})\n}",
     };
     for (std::string_view body : accepted) {
@@ -2087,10 +2092,10 @@ void test_inferred_struct_literals() {
         }
     }
     for (std::string_view source : {
-             "type P struct { x i64\n y i64 }\nfn f() (P, P) { return {1, 2}, {} }\n",
+             "type P struct { x i64\n y i64 }\nfn f() (P, P) { return {x: 1, y: 2}, {} }\n",
              "type P struct { x i64 }\nfn f() P { return {x: 1} }\n",
-             "type P struct { x i64 }\nconst C P = {1}\nvar g = [2]P{{1}, {x: 2}}\n",
-             "type Box<T> struct { v T }\ntype P struct { x i64 }\nfn f() Box<P> { return {{1}} }\n",
+             "type P struct { x i64 }\nconst C P = {x: 1}\nvar g = [2]P{{}, {x: 2}}\n",
+             "type Box<T> struct { v T }\ntype P struct { x i64 }\nfn f() Box<P> { return {v: {x: 1}} }\n",
          }) {
         const std::string errors = check(source);
         if (!errors.empty()) {
