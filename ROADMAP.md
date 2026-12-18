@@ -7,17 +7,17 @@
 - [x] `encoding/base64` — Standard and URL-safe Base64 with padded and unpadded variants.
 - [ ] `encoding/csv` — Streaming CSV readers and writers.
 - [x] `encoding/hex` — Hexadecimal encoding and decoding of bytes.
-- [ ] `encoding/toml` — Read and write TOML configuration files.
+- [x] `encoding/toml` — Read and write TOML configuration files.
 - [x] `encoding/utf8` — Validate, encode, and decode UTF-8 and iterate over code points.
 - [ ] `flag` — Typed command-line flags, argument parsing, and usage text.
 - [ ] `io/fs` — Read-only filesystem interfaces for opening, listing, and walking files on disk or in memory.
 - [ ] `log` — Structured logging with levels, fields, and text and JSON output.
 - [ ] `maps` — Generic helpers for cloning and merging maps and collecting keys and values.
-- [ ] `math/rand` — Seedable pseudorandom generators and shuffling for tests and simulations.
+- [x] `math/rand` — Seeded pseudorandom generators and shuffling for tests, simulations, and benchmarks. `crypto/rand` has the same helpers without a seed.
 - [x] `net/url` — URL parsing, percent escaping for path segments and query parameters, and repeated query values.
 - [ ] `os/signal` — Handle process signals such as `SIGINT` and `SIGTERM` for graceful shutdown.
 - [ ] `path/filepath` — OS-aware path joining, cleaning, relative paths, and globbing.
-- [ ] `regexp` — Regular expression matching, capture groups, splitting, and replacement.
+- [x] `regexp` — Regular expression matching, capture groups, splitting, and replacement.
 - [ ] `unicode` — Unicode character properties and case mapping.
 
 ### P2 — Applications and services
@@ -30,7 +30,7 @@
 - [ ] `crypto/sha256` — SHA-256 digests for interoperability and integrity checks.
 - [ ] `crypto/x509` — Parse certificates and verify certificate chains against trust stores.
 - [ ] `database/sql` — Driver interfaces, connection pooling, parameterized queries, and transactions.
-- [ ] `encoding/pem` — Read and write PEM blocks used by certificates and keys.
+- [x] `encoding/pem` — Read and write PEM blocks used by certificates and keys.
 - [ ] `hash` — Shared interfaces for incremental digests and checksums.
 - [ ] `hash/crc32` — CRC-32 checksums for archives and binary formats.
 - [ ] `html/template` — HTML rendering with context-aware escaping.

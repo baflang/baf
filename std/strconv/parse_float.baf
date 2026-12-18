@@ -1,0 +1,452 @@
+import (
+    "errors"
+    "math"
+    "unsafe"
+)
+
+// Powers of ten that f64 represents exactly.
+const exact_pow10 [23]f64 = [23]f64{
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+    1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22,
+}
+
+const sign_bit u64 = u64(1) << 63
+const hidden_bit u64 = u64(1) << 52
+const inf_bits u64 = 0x7ff0000000000000
+
+fn f64_from_bits(bits u64) f64 {
+    return unsafe.ptr_of(&bits).cast<f64>().load()
+}
+
+fn f64_to_bits(v f64) u64 {
+    return unsafe.ptr_of(&v).cast<u64>().load()
+}
+
+fn signed(bits u64, neg bool) f64 {
+    if neg {
+        bits = bits | sign_bit
+    }
+    return f64_from_bits(bits)
+}
+
+fn leading_zeros(x u64) u64 {
+    n := u64(0)
+    if (x >> 32) == 0 {
+        n += 32
+        x = x << 32
+    }
+    if (x >> 48) == 0 {
+        n += 16
+        x = x << 16
+    }
+    if (x >> 56) == 0 {
+        n += 8
+        x = x << 8
+    }
+    if (x >> 60) == 0 {
+        n += 4
+        x = x << 4
+    }
+    if (x >> 62) == 0 {
+        n += 2
+        x = x << 2
+    }
+    if (x >> 63) == 0 {
+        n += 1
+    }
+    return n
+}
+
+// f64_from_parts returns mant * 10^exp10, negated if neg, correctly rounded
+// to the nearest f64 with ties to even. Results beyond the f64 range are
+// infinite. ok is false in the rare cases the fast algorithms cannot decide;
+// convert the full decimal text with `parse_f64` instead.
+//
+// Parsers that read at most 19 significant digits into mant can call this
+// directly. If they dropped nonzero digits, they must also check that
+// mant + 1 gives the same result, and otherwise fall back to `parse_f64`.
+pub fn f64_from_parts(neg bool, mant u64, exp10 i64) (f64, bool) {
+    if mant == 0 {
+        return signed(0, neg), true
+    }
+    // Clinger's fast path: both operands are exact, so the one operation
+    // rounds correctly.
+    if mant <= hidden_bit * 2 && exp10 >= -22 && exp10 <= 22 {
+        f := f64(mant)
+        if exp10 < 0 {
+            f = f / exact_pow10[-exp10]
+        } else {
+            f = f * exact_pow10[exp10]
+        }
+        if neg {
+            f = -f
+        }
+        return f, true
+    }
+    if exp10 < pow10_min_exp {
+        // Below 1.9e-329, which rounds to zero.
+        return signed(0, neg), true
+    }
+    if exp10 > pow10_max_exp {
+        return signed(inf_bits, neg), true
+    }
+    return eisel_lemire(neg, mant, exp10)
+}
+
+// Daniel Lemire's "Number Parsing at a Gigabyte per Second" (2021), after
+// Michael Eisel. Multiplies the normalized mantissa by a 128-bit
+// approximation of 10^exp10 and rejects products too close to a rounding
+// boundary to decide.
+fn eisel_lemire(neg bool, mant u64, exp10 i64) (f64, bool) {
+    clz := leading_zeros(mant)
+    mant = mant << clz
+    // 217706 / 2^16 approximates log2(10).
+    exp2 := u64(((217706 * exp10) >> 16) + 64 + 1023) - clz
+
+    row := (exp10 - pow10_min_exp) * 2
+    high_pow := pow10_table[row+1]
+    x_hi := math.mul_high(mant, high_pow)
+    x_lo := mant * high_pow
+    if (x_hi & 0x1ff) == 0x1ff && x_lo + mant < mant {
+        // The truncated power may have cost a carry. Add the next 64 bits.
+        low_pow := pow10_table[row]
+        y_hi := math.mul_high(mant, low_pow)
+        y_lo := mant * low_pow
+        merged_hi := x_hi
+        merged_lo := x_lo + y_hi
+        if merged_lo < x_lo {
+            merged_hi++
+        }
+        if (merged_hi & 0x1ff) == 0x1ff && merged_lo + 1 == 0 && y_lo + mant < mant {
+            return 0.0, false
+        }
+        x_hi = merged_hi
+        x_lo = merged_lo
+    }
+
+    msb := x_hi >> 63
+    result := x_hi >> (msb + 9)
+    exp2 -= 1 ^ msb
+    // An exact halfway point between two f64 values: ties need the exact
+    // input to break.
+    if x_lo == 0 && (x_hi & 0x1ff) == 0 && (result & 3) == 1 {
+        return 0.0, false
+    }
+    result += result & 1
+    result = result >> 1
+    if (result >> 53) > 0 {
+        result = result >> 1
+        exp2++
+    }
+    // Subnormal and overflowing results go to the exact path.
+    if exp2 - 1 >= 0x7ff - 1 {
+        return 0.0, false
+    }
+    return signed((exp2 << 52) | (result & (hidden_bit - 1)), neg), true
+}
+
+// parse_f64 parses a decimal number such as `3.25`, `-.5` or `6.02e23` and
+// returns the nearest f64, with ties to even. If the value is too large for
+// f64, it returns the infinity of the same sign and an error.
+pub fn parse_f64(s str) (f64, error) {
+    if len(s) == 0 {
+        return 0.0, errors.new("strconv: empty float string")
+    }
+    i := 0
+    neg := false
+    if s[i] == '-' {
+        neg = true
+        i++
+    } else if s[i] == '+' {
+        i++
+    }
+    start := i
+    if i >= len(s) {
+        return 0.0, errors.new("strconv: invalid float syntax")
+    }
+
+    mant := u64(0)
+    sig_digits := 0
+    frac_digits := 0
+    extra_int_digits := 0
+    truncated := false
+    saw_digit := false
+    saw_dot := false
+    for i < len(s) {
+        c := s[i]
+        if c >= '0' && c <= '9' {
+            saw_digit = true
+            d := u64(c - '0')
+            if sig_digits < 19 {
+                if d != 0 || mant != 0 {
+                    mant = mant * 10 + d
+                    sig_digits++
+                }
+                if saw_dot {
+                    frac_digits++
+                }
+            } else {
+                if !saw_dot {
+                    extra_int_digits++
+                }
+                if d != 0 {
+                    truncated = true
+                }
+            }
+            i++
+        } else if c == '.' && !saw_dot {
+            saw_dot = true
+            i++
+        } else {
+            break
+        }
+    }
+    if !saw_digit {
+        return 0.0, errors.new("strconv: invalid float syntax")
+    }
+
+    exp_val := 0
+    if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+        i++
+        if i >= len(s) {
+            return 0.0, errors.new("strconv: invalid float exponent")
+        }
+        exp_neg := false
+        if s[i] == '-' {
+            exp_neg = true
+            i++
+        } else if s[i] == '+' {
+            i++
+        }
+        if i >= len(s) || s[i] < '0' || s[i] > '9' {
+            return 0.0, errors.new("strconv: invalid float exponent")
+        }
+        for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+            if exp_val < 100000 {
+                exp_val = exp_val * 10 + i64(s[i] - '0')
+            }
+            i++
+        }
+        if exp_neg {
+            exp_val = -exp_val
+        }
+    }
+    if i != len(s) {
+        return 0.0, errors.new("strconv: invalid float syntax")
+    }
+
+    f, ok := f64_from_parts(neg, mant, exp_val + extra_int_digits - frac_digits)
+    if ok && truncated {
+        up, up_ok := f64_from_parts(neg, mant + 1, exp_val + extra_int_digits - frac_digits)
+        ok = up_ok && f64_to_bits(up) == f64_to_bits(f)
+    }
+    if !ok {
+        f = decimal_to_f64(s, start, neg)
+    }
+    if math.is_inf(f) {
+        return f, errors.new("strconv: float out of range")
+    }
+    return f, nil
+}
+
+// Every f64 rounding midpoint has fewer than 800 significant decimal digits.
+// Keep this many digits plus a flag for any discarded nonzero tail, so a
+// midpoint can be told apart from a value just above it.
+const decimal_digits i64 = 800
+
+type Decimal struct {
+    digits []u8
+    // Number of digit positions before the decimal point, including any
+    // trailing zeros that are not stored in digits.
+    point i64
+    truncated bool
+}
+
+// Converts validated decimal text, starting after any sign, to the nearest
+// f64 with ties to even. All scaling before rounding is exact decimal
+// arithmetic, so this is slow but always correct.
+fn decimal_to_f64(s str, start i64, neg bool) f64 {
+    var d Decimal
+    d.read(s, start)
+    if len(d.digits) == 0 || d.point < -323 {
+        return signed(0, neg)
+    }
+    if d.point > 309 {
+        return signed(inf_bits, neg)
+    }
+
+    // Normalize to [1, 2), using that three binary places scale by eight.
+    exp := 0
+    for d.point <= 0 {
+        shift := min_shift_bits(1 - 3*d.point)
+        d.shift_up(shift)
+        exp -= shift
+    }
+    for d.point > 1 {
+        shift := min_shift_bits(3*(d.point-1))
+        d.shift_down(shift)
+        exp += shift
+    }
+    for d.digits[0] >= 2 {
+        d.shift_down(1)
+        exp++
+    }
+
+    if exp < -1075 {
+        return signed(0, neg)
+    }
+    if exp < -1022 {
+        d.shift_down(-1022 - exp)
+        exp = -1022
+    }
+    d.shift_up(52)
+    mantissa := d.round_integer()
+    if mantissa == hidden_bit * 2 {
+        mantissa = mantissa >> 1
+        exp++
+    }
+    if exp > 1023 {
+        return signed(inf_bits, neg)
+    }
+    if mantissa < hidden_bit {
+        return signed(mantissa, neg)
+    }
+    exponent := u64(exp + 1023) << 52
+    return signed(exponent | (mantissa - hidden_bit), neg)
+}
+
+fn min_shift_bits(bits i64) i64 {
+    if bits > 27 {
+        return 27
+    }
+    return bits
+}
+
+fn (d *Decimal) read(s str, start i64) void {
+    whole := true
+    i := start
+    for i < len(s) {
+        c := s[i]
+        if c == '.' {
+            whole = false
+        } else if c == 'e' || c == 'E' {
+            break
+        } else {
+            if whole {
+                d.point++
+            }
+            if len(d.digits) == 0 && c == '0' {
+                d.point--
+            } else if len(d.digits) < decimal_digits {
+                d.digits = append(d.digits, c - '0')
+            } else if c != '0' {
+                d.truncated = true
+            }
+        }
+        i++
+    }
+    if i < len(s) {
+        i++
+        negative := s[i] == '-'
+        if s[i] == '-' || s[i] == '+' {
+            i++
+        }
+        exponent := 0
+        // The exponent can cancel at most len(s) positions in the significand.
+        for i < len(s) && exponent < len(s) + 400 {
+            exponent = exponent * 10 + i64(s[i] - '0')
+            i++
+        }
+        if negative {
+            exponent = -exponent
+        }
+        d.point += exponent
+    }
+    d.trim()
+}
+
+fn (d *Decimal) trim() void {
+    end := len(d.digits)
+    for end > 0 && d.digits[end-1] == 0 {
+        end--
+    }
+    d.digits = d.digits[:end]
+}
+
+fn (d *Decimal) shift_up(bits i64) void {
+    // Multiplication produces at most 16 extra decimal digits for the
+    // shifts used here. Reserve those slots before writing right to left.
+    length := len(d.digits)
+    product := make([]u8, length + 16)
+    write := len(product)
+    carry := u64(0)
+    for i := length - 1; i >= 0; i-- {
+        n := (u64(d.digits[i]) << u64(bits)) + carry
+        write--
+        product[write] = u8(n % u64(10))
+        carry = n / u64(10)
+    }
+    for carry > 0 {
+        write--
+        product[write] = u8(carry % u64(10))
+        carry /= u64(10)
+    }
+    digits := product[write:]
+    d.point += len(digits) - length
+    if len(digits) > decimal_digits {
+        for _, digit := range digits[decimal_digits:] {
+            if digit != 0 {
+                d.truncated = true
+            }
+        }
+        digits = digits[:decimal_digits]
+    }
+    d.digits = digits
+    d.trim()
+}
+
+fn (d *Decimal) shift_down(bits i64) void {
+    mask := (u64(1) << u64(bits)) - u64(1)
+    remainder := u64(0)
+    quotient := make([]u8, 0, len(d.digits))
+    i := 0
+    for i < len(d.digits) || remainder != 0 {
+        if len(quotient) == decimal_digits {
+            // d.digits was trimmed, so unread digits include a nonzero tail.
+            d.truncated = true
+            break
+        }
+        n := remainder * u64(10)
+        if i < len(d.digits) {
+            n += u64(d.digits[i])
+        }
+        digit := u8(n >> u64(bits))
+        remainder = n & mask
+        if digit == 0 && len(quotient) == 0 {
+            d.point--
+        } else {
+            quotient = append(quotient, digit)
+        }
+        i++
+    }
+    d.digits = quotient
+    d.trim()
+}
+
+fn (d *Decimal) round_integer() u64 {
+    integer := u64(0)
+    for i := 0; i < d.point; i++ {
+        integer *= u64(10)
+        if i < len(d.digits) {
+            integer += u64(d.digits[i])
+        }
+    }
+    if d.point >= 0 && d.point < len(d.digits) {
+        next := d.digits[d.point]
+        if next > 5 || (next == 5 && (d.point + 1 < len(d.digits) ||
+                                      d.truncated || integer % u64(2) != 0)) {
+            integer++
+        }
+    }
+    return integer
+}

@@ -127,8 +127,9 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "printf") return ResolvedCall::Kind::BuiltinFmtPrintf;
         if (fn.name == "sprintf") return ResolvedCall::Kind::BuiltinFmtSprintf;
     }
-    if (pkg.std_package_path == "math" && fn.name == "sqrt_f64") {
-        return ResolvedCall::Kind::IntrinsicSqrtF64;
+    if (pkg.std_package_path == "math") {
+        if (fn.name == "sqrt_f64") return ResolvedCall::Kind::IntrinsicSqrtF64;
+        if (fn.name == "mul_high") return ResolvedCall::Kind::IntrinsicMulHigh;
     }
     if (pkg.std_package_path == "sys") {
         if (fn.name == "syscall1") return ResolvedCall::Kind::IntrinsicSyscall1;
@@ -342,7 +343,7 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
         case ResolvedCall::Kind::IntrinsicMulHigh: {
             const auto is_u64 = [](const Type* ty) { return ty != nullptr && ty->kind == TypeKind::U64; };
             if (sig.params.size() != 2 || !is_u64(sig.params[0]) || !is_u64(sig.params[1]) || !is_u64(sig.return_type)) {
-                diag.report_error(fn.span, "intrinsic 'runtime.mul_high' must have signature '(a u64, b u64) u64'");
+                diag.report_error(fn.span, "intrinsic 'mul_high' must have signature '(a u64, b u64) u64'");
             }
             break;
         }
