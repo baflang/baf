@@ -652,10 +652,14 @@ pub fn lstat(path str) (FileInfo, error) {
 
 // Returns the target of the named symbolic link.
 pub fn readlink(path str) (str, error) {
+    return readlink_in(at_fdcwd, path, path)
+}
+
+fn readlink_in(dirfd i64, name str, path str) (str, error) {
     size := i64(256)
     for {
         buf := make([]u8, size)
-        n := raw_readlink(path, buf)
+        n := raw_readlinkat(dirfd, name, buf)
         if n < 0 {
             return "", path_error("readlink", path, -n)
         }
@@ -756,15 +760,98 @@ pub fn read_dir(path str) ([]DirEntry, error) {
 // Reads the named directory and returns its entries in the order the file
 // system lists them, without "." and "..".
 pub fn read_dir_unsorted(path str) ([]DirEntry, error) {
-    f := try open(path)
+    f := try open_file(path, o_rdonly | o_directory, u32(0))
     defer f.close()
+    return f.read_dir_unsorted()
+}
+
+// Returns the path of name relative to the directory open as f, for errors
+// and for the name of a File opened from it.
+fn (f *File) path_of(name str) str {
+    if len(name) > 0 && name[0] == '/' {
+        return name
+    }
+    return join_path(f.path, name)
+}
+
+// Checks that f is open, for a method that resolves names relative to it.
+fn (f *File) dir_fd(op str, name str) (i64, error) {
+    if f == nil || f.raw_fd < 0 {
+        return -1, path_error(op, name, err_ebadf)
+    }
+    return f.raw_fd, nil
+}
+
+// Opens name relative to the directory open as f, with the specified o_*
+// flags and permission bits. An absolute name ignores f. Looking a name up
+// in an open directory costs the kernel one path component rather than the
+// whole path, which matters when walking a deep tree.
+pub fn (f *File) open_at(name str, flags i64, perm u32) (*File, error) {
+    dirfd := try f.dir_fd("open", name)
+    fd := raw_openat(dirfd, name, flags, perm)
+    if fd < 0 {
+        return nil, path_error("open", f.path_of(name), -fd)
+    }
+    child := new(File)
+    child.raw_fd = fd
+    child.path = f.path_of(name)
+    return child, nil
+}
+
+// Returns the FileInfo describing name relative to the directory open as f,
+// following symbolic links.
+pub fn (f *File) stat_at(name str) (FileInfo, error) {
+    dirfd := try f.dir_fd("stat", name)
+    var raw RawStat
+    rc := raw_statat(dirfd, name, &raw, 0)
+    if rc < 0 {
+        return FileInfo{}, path_error("stat", f.path_of(name), -rc)
+    }
+    return info_from_raw(name, &raw), nil
+}
+
+// Returns the FileInfo describing name relative to the directory open as f.
+// If it is a symbolic link, the result describes the link itself.
+pub fn (f *File) lstat_at(name str) (FileInfo, error) {
+    dirfd := try f.dir_fd("lstat", name)
+    var raw RawStat
+    rc := raw_statat(dirfd, name, &raw, at_symlink_nofollow)
+    if rc < 0 {
+        return FileInfo{}, path_error("lstat", f.path_of(name), -rc)
+    }
+    return info_from_raw(name, &raw), nil
+}
+
+// Returns the target of the symbolic link name relative to the directory
+// open as f.
+pub fn (f *File) readlink_at(name str) (str, error) {
+    dirfd := try f.dir_fd("readlink", name)
+    return readlink_in(dirfd, name, f.path_of(name))
+}
+
+// Lists the directory open as f and returns its entries sorted by name.
+pub fn (f *File) read_dir() ([]DirEntry, error) {
+    entries := try f.read_dir_unsorted()
+    slices.sort_func(entries, (a DirEntry, b DirEntry) => strings.compare(a.name, b.name))
+    return entries, nil
+}
+
+// Lists the directory open as f and returns its entries in the order the
+// file system lists them, without "." and "..". Each call lists the whole
+// directory from the start.
+pub fn (f *File) read_dir_unsorted() ([]DirEntry, error) {
+    dirfd := try f.dir_fd("readdir", f.name())
+    rc := raw_lseek(dirfd, 0, seek_start)
+    if rc < 0 {
+        return nil, path_error("readdir", f.path, -rc)
+    }
 
     entries := make([]DirEntry, 0, 16)
     kbuf := make([]u8, 4096)
     for {
-        n := raw_getdents(f.raw_fd, kbuf)
+        n := raw_getdents(dirfd, kbuf)
         if n < 0 {
-            return nil, path_error("readdir", path, -n)
+            return nil, path_error("readdir", f.path, -n)
         }
         if n == 0 {
             break
@@ -779,9 +866,9 @@ pub fn read_dir_unsorted(path str) ([]DirEntry, error) {
             // A dirent type, shifted into place, equals the mode's type bits.
             kind := u32(dtype) << 12
             if dtype == dirent_unknown {
-                st, serr := lstat(join_path(path, name))
-                if serr == nil {
-                    kind = st.mode & mode_type_mask
+                var raw RawStat
+                if raw_statat(dirfd, name, &raw, at_symlink_nofollow) == 0 {
+                    kind = raw.mode & mode_type_mask
                 }
             }
             entries = append(entries, DirEntry{
