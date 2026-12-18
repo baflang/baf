@@ -6,6 +6,7 @@
 #include <linux/sched.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
 
@@ -29,12 +30,31 @@ namespace {
 using namespace baf_thread_detail;
 using baf_sys_detail::syscall;
 
-constexpr uint64_t kTaskStackBytes = 128 * 1024;
+// Task stacks grow on demand. Each reserves kTaskStackBytes of address space
+// but starts with only its top kTaskWarmBytes accessible; the rest faults like
+// a guard page. When a task touches the next page down, the fault handler
+// opens kTaskGrowBytes more and the task carries on. Compiled code probes each
+// page of a large frame, so a task always grows one page at a time and running
+// past the limit lands in the bottom kGuardBytes, which report a stack
+// overflow. A finished task gives the pages it grew back to the kernel, so a
+// cached stack holds no more than a shallow task touches, and a task that
+// stays shallow costs no system call beyond its first mapping.
+//
+// Stacks never move: GC frames and stack-allocated values point into them.
+constexpr uint64_t kTaskStackBytes = 64 * 1024 * 1024;
 constexpr uint64_t kGuardBytes = 4 * 1024;
 constexpr uint64_t kTaskMappingBytes = kTaskStackBytes + kGuardBytes;
+constexpr uint64_t kTaskWarmBytes = 64 * 1024;
+constexpr uint64_t kTaskGrowBytes = 1024 * 1024;
+static_assert(kTaskWarmBytes < kTaskStackBytes, "warm region must fit in the stack");
 
 constexpr uint64_t kWorkerStackBytes = 64 * 1024;
 constexpr uint64_t kWorkerMappingBytes = kWorkerStackBytes + kGuardBytes;
+
+// Room for the kernel's signal frame, which holds the full vector register
+// state (several KiB with AVX-512 or AMX), plus the handler.
+constexpr uint64_t kSigStackBytes = 64 * 1024;
+constexpr uint64_t kSigMappingBytes = kSigStackBytes + kGuardBytes;
 
 constexpr uint64_t kCloneFlags = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
                                  CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
@@ -101,6 +121,9 @@ struct Task {
     // Head of the task's immutable task-local binding list (a managed object).
     // Spawned children copy it; the list is never mutated in place.
     void* locals;
+    // Lowest accessible address of the stack; below it the stack faults
+    // until the overflow handler opens more.
+    uintptr_t stack_low;
 };
 
 struct Worker {
@@ -113,6 +136,7 @@ struct Worker {
     int32_t parked;
     void* sched_sp;
     void* sched_stack;
+    void* sig_stack; // Alternate stack the overflow handler runs on.
     Task* park_task;
     void (*park_fn)(Task*, void*);
     void* park_arg;
@@ -348,6 +372,7 @@ void spawn_os_worker_locked(bool is_spare) {
     w->parked = 0;
     w->sched_sp = nullptr;
     w->sched_stack = stack;
+    w->sig_stack = nullptr;
     w->park_task = nullptr;
     w->park_fn = nullptr;
     w->park_arg = nullptr;
@@ -823,13 +848,14 @@ Task* alloc_task_and_stack(Worker* w) {
     if (t == nullptr) {
         return nullptr;
     }
-    void* stack = map_stack(kTaskMappingBytes, kGuardBytes);
+    void* stack = map_stack(kTaskMappingBytes, kTaskMappingBytes - kTaskWarmBytes, true);
     if (stack == nullptr) {
         baf_os_free(t);
         return nullptr;
     }
     *t = Task{};
     t->stack = stack;
+    t->stack_low = reinterpret_cast<uintptr_t>(stack) + kTaskMappingBytes - kTaskWarmBytes;
     {
         Lock lock(tasks_mutex);
         t->all_prev = nullptr;
@@ -922,6 +948,186 @@ void task_exit_cb(Task* t, void*) {
     }
 }
 
+// Stack overflow reporting.
+//
+// A task that recurses past its stack runs into the guard page and faults.
+// SIGSEGV is handled on a per-thread alternate stack: a fault in the guard
+// page of the running task's stack, or just below the main thread's stack,
+// prints a panic. Any other fault restores the default action and returns,
+// so the instruction faults again and the process dies as it did before.
+
+constexpr uint64_t kSigSegv = 11;
+constexpr uint64_t kSigBus = 7;
+constexpr uint64_t kSaSiginfo = 4;
+constexpr uint64_t kSaOnstack = 0x08000000;
+constexpr uint64_t kSaRestorer = 0x04000000;
+constexpr uint64_t kSigDfl = 0;
+// How far from the main stack's estimated rlimit bound a fault still counts
+// as an overflow. The estimate is low by however much of the stack was in use
+// at startup (arguments, environment, startup frames).
+constexpr uint64_t kMainOverflowSlack = 1024 * 1024;
+
+struct KernelSigaction {
+    uint64_t handler;
+    uint64_t flags;
+    uint64_t restorer;
+    uint64_t mask;
+};
+
+struct KernelStack {
+    void* sp;
+    int32_t flags;
+    uint64_t size;
+};
+
+struct KernelRlimit {
+    uint64_t cur;
+    uint64_t max;
+};
+
+// Lowest address the main thread's stack may grow to, or 0 if unbounded.
+uintptr_t main_stack_low = 0;
+
+extern "C" void baf_overflow_restorer();
+
+#if defined(__x86_64__)
+asm(".text\n"
+    ".p2align 4\n"
+    "baf_overflow_restorer:\n"
+    "    mov $15, %rax\n"
+    "    syscall\n"
+    "    ud2\n");
+#elif defined(__aarch64__)
+asm(".text\n"
+    ".p2align 2\n"
+    "baf_overflow_restorer:\n"
+    "    mov x8, #139\n"
+    "    svc #0\n"
+    "    brk #0\n");
+#endif
+
+void write_overflow(const char* msg) {
+    int64_t len = 0;
+    while (msg[len] != '\0') {
+        ++len;
+    }
+    (void)baf_sys_write(2, msg, len);
+}
+
+bool is_known_worker(Worker* w) {
+    if (w == &main_worker) {
+        return true;
+    }
+    const uint32_t n = __atomic_load_n(&worker_vec_len, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < n; ++i) {
+        if (__atomic_load_n(&worker_vec[i], __ATOMIC_ACQUIRE) == w) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Opens the stack of the running task t down past addr. Returns false if
+// the kernel refused.
+bool grow_stack(Task* t, uintptr_t addr) {
+    const uintptr_t floor = reinterpret_cast<uintptr_t>(t->stack) + kGuardBytes;
+    uintptr_t low = addr & ~uintptr_t(kGuardBytes - 1);
+    low = low - floor > kTaskGrowBytes ? low - kTaskGrowBytes : floor;
+    if (syscall(SYS_mprotect, low, t->stack_low - low, PROT_READ | PROT_WRITE) != 0) {
+        return false;
+    }
+    t->stack_low = low;
+    return true;
+}
+
+void overflow_handler(int sig, void* info, void*) {
+    // si_addr follows si_signo, si_errno, si_code and padding on 64-bit Linux.
+    const uintptr_t addr = *reinterpret_cast<uintptr_t*>(static_cast<uint8_t*>(info) + 16);
+    // Only threads that run tasks set an alternate stack; on any other
+    // thread the thread pointer is not a Worker.
+    Worker* w = current_worker();
+    Task* t = (w != nullptr && is_known_worker(w)) ? w->current : nullptr;
+    if (t != nullptr && sig == static_cast<int>(kSigSegv)) {
+        if (!t->is_main && t->stack != nullptr) {
+            const uintptr_t base = reinterpret_cast<uintptr_t>(t->stack);
+            if (addr >= base && addr < base + kGuardBytes) {
+                write_overflow("panic: stack overflow (task stack limit is 64 MiB)\n");
+                baf_sys_exit(1);
+            }
+            if (addr >= base + kGuardBytes && addr < t->stack_low) {
+                if (grow_stack(t, addr)) {
+                    return;
+                }
+                write_overflow("panic: out of memory growing task stack\n");
+                baf_sys_exit(1);
+            }
+        } else if (t->is_main && main_stack_low != 0 && addr < main_stack_low + kMainOverflowSlack &&
+                   addr + kMainOverflowSlack >= main_stack_low) {
+            write_overflow("panic: stack overflow in main (limit set by ulimit -s)\n");
+            baf_sys_exit(1);
+        }
+    }
+    // Not ours: restore the default action and return, so the instruction
+    // faults again and the process dies as it would have without a handler.
+    KernelSigaction dfl{};
+    dfl.handler = kSigDfl;
+    (void)syscall(SYS_rt_sigaction, static_cast<uint64_t>(sig), reinterpret_cast<uint64_t>(&dfl), 0,
+                  sizeof(uint64_t));
+}
+
+// Gives the calling thread an alternate signal stack, so the overflow handler
+// can run when the thread's own stack is exhausted.
+// Task stacks cannot grow without it.
+void install_sig_stack(Worker* w) {
+    void* mem = map_stack(kSigMappingBytes, kGuardBytes);
+    if (mem == nullptr) {
+        baf_gc_detail::panic_gc("panic: out of memory allocating signal stack", 0, false);
+    }
+    KernelStack ss{};
+    ss.sp = static_cast<uint8_t*>(mem) + kGuardBytes;
+    ss.flags = 0;
+    ss.size = kSigStackBytes;
+    const int64_t rc = syscall(SYS_sigaltstack, reinterpret_cast<uint64_t>(&ss), 0);
+    if (rc != 0) {
+        baf_gc_detail::panic_gc("panic: could not set signal stack, Linux errno ", -rc, true);
+    }
+    w->sig_stack = mem;
+}
+
+void install_overflow_handler() {
+    KernelRlimit lim{};
+    if (syscall(SYS_prlimit64, 0, 3 /* RLIMIT_STACK */, 0, reinterpret_cast<uint64_t>(&lim)) == 0 &&
+        lim.cur != ~uint64_t(0)) {
+        uint8_t here = 0;
+        const uintptr_t sp = reinterpret_cast<uintptr_t>(&here);
+        // The stack's top lies above sp, so this bound is a little low.
+        if (lim.cur < sp) {
+            main_stack_low = sp - lim.cur;
+        }
+    }
+    KernelSigaction act{};
+    act.handler = reinterpret_cast<uint64_t>(&overflow_handler);
+    act.flags = kSaSiginfo | kSaOnstack | kSaRestorer;
+    act.restorer = reinterpret_cast<uint64_t>(&baf_overflow_restorer);
+    act.mask = 0;
+    (void)syscall(SYS_rt_sigaction, kSigSegv, reinterpret_cast<uint64_t>(&act), 0, sizeof(uint64_t));
+    (void)syscall(SYS_rt_sigaction, kSigBus, reinterpret_cast<uint64_t>(&act), 0, sizeof(uint64_t));
+}
+
+// Gives the pages a finished task grew back to the kernel and closes them
+// again. Runs on that stack, whose live frames all sit in the warm region.
+void release_grown_stack(Task* t) {
+    const uintptr_t warm = reinterpret_cast<uintptr_t>(t->stack) + kTaskMappingBytes - kTaskWarmBytes;
+    if (t->stack_low >= warm) {
+        return;
+    }
+    const uint64_t len = warm - t->stack_low;
+    (void)syscall(SYS_madvise, t->stack_low, len, MADV_DONTNEED);
+    if (syscall(SYS_mprotect, t->stack_low, len, PROT_NONE) == 0) {
+        t->stack_low = warm;
+    }
+}
+
 [[noreturn]] void task_entry() {
     Task* t = current_worker()->current;
     if (t->child_runner != nullptr) {
@@ -929,6 +1135,7 @@ void task_exit_cb(Task* t, void*) {
     } else {
         t->fn(t->env);
     }
+    release_grown_stack(t);
     t->child_runner = nullptr;
     t->scope_state = nullptr;
     t->child_fn = nullptr;
@@ -948,6 +1155,7 @@ void worker0_sched_entry() {
 
 void worker_thread_entry() {
     Worker* w = current_worker();
+    install_sig_stack(w);
     __atomic_store_n(&w->state, kWorkerRunning, __ATOMIC_SEQ_CST);
     if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
         park_worker_for_gc(w);
@@ -2213,6 +2421,9 @@ void shutdown_task_resources_impl() {
             if (w->sched_stack != nullptr) {
                 baf_sys_munmap(w->sched_stack, kWorkerMappingBytes);
             }
+            if (w->sig_stack != nullptr) {
+                baf_sys_munmap(w->sig_stack, kSigMappingBytes);
+            }
             while (w->local_free_head != nullptr) {
                 Task* t = w->local_free_head;
                 w->local_free_head = t->queue_next;
@@ -2558,6 +2769,15 @@ void baf_task_init(void* const* const* roots, uint64_t count) {
     if (!set_thread_pointer(&main_worker)) {
         baf_gc_detail::panic_gc("panic: could not initialize native tasks", 0, false);
     }
+    // The main thread keeps its alternate stack for the life of the process,
+    // since the runtime may be initialized again after a shutdown.
+    static void* main_sig_stack = nullptr;
+    if (main_sig_stack == nullptr) {
+        install_sig_stack(&main_worker);
+        main_sig_stack = main_worker.sig_stack;
+    }
+    main_worker.sig_stack = nullptr;
+    install_overflow_handler();
     baf_thread_detail::hooks = TaskHooks{
         heap_access_enter_impl,
         heap_access_exit_impl,

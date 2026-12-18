@@ -9,6 +9,7 @@ namespace {
 constexpr uint64_t kPageSize = 4096;
 constexpr uint64_t kProtReadWrite = 3;      // PROT_READ | PROT_WRITE
 constexpr uint64_t kMapPrivAnon = 0x22;   // MAP_PRIVATE | MAP_ANONYMOUS
+constexpr uint64_t kMapNoReserve = 0x4000; // MAP_NORESERVE
 
 #if defined(__x86_64__)
 constexpr int64_t kSysWrite = 1;
@@ -127,8 +128,19 @@ int64_t baf_sys_detail::syscall(int64_t number, uint64_t a1, uint64_t a2, uint64
 
 namespace baf_thread_detail {
 
-void* map_stack(uint64_t size, uint64_t guard_size) {
-    void* base = baf_sys_mmap(size);
+void* map_stack(uint64_t size, uint64_t guard_size, bool lazy) {
+    void* base = nullptr;
+    if (lazy) {
+        // The kernel backs a page only once it is touched, so a large stack
+        // costs address space until a task recurses into it.
+        const int64_t res = raw_syscall6(kSysMmap, 0, align_up_page(size), kProtReadWrite,
+                                         kMapPrivAnon | kMapNoReserve, static_cast<uint64_t>(-1), 0);
+        if (static_cast<uint64_t>(res) < static_cast<uint64_t>(-4095LL)) {
+            base = reinterpret_cast<void*>(res);
+        }
+    } else {
+        base = baf_sys_mmap(size);
+    }
     if (base == nullptr) {
         return nullptr;
     }

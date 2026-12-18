@@ -59,7 +59,7 @@ DEFER_SWITCH_EXPECTED=$'clos:last\nloop:2\nloop:1\nloop:0\nd2:20\nd1:10\nreturni
 GENERICS_EXPECTED=$'id=42,hello\nswap=abc,123\nbox=15,45\nbox_recv=4\nnested=88\npair=yes,true\nmap_slice=4,2,8\nfnval=99\nset=true,false\nnode=2,2\nlive=0'
 INFERRED_STRUCT_LIT_EXPECTED=$'slice=3,3,4,0\narray=2,2,0\nnested_slices=2,6\nmap=3,9\nnested=2,3,l1,5,0\ncall=3,30\nmethod=3,4\nvariadic=7\npkg=22\nreturn=0,2\ntuple=15,true,true\nassign=7,0,9,100,11\ngeneric_struct=7\ngeneric_call=100,8\ngeneric_fixed=42\nappend=6,1\nglobals=0,4,3,5\nclosure=42'
 VARIADIC_EXPECTED=$'sum=0,1,6\nspread=15\njoin=[a, b, c],[]\nany=3,0\nnil=true,false\ngeneric=7,y,4\nmethod=48\nvalues=3,15,103\nshared=99\nappend=10,5,4,7,abcd\nappend_gc=w0,w49\nlog:n=42,true,1.5,200,-3,<Point>,<nil>\nsprintf=a/ff,%d\ngc=321\nlive=0'
-SOURCE_LOCATION_EXPECTED=$'here=baf/tests/e2e/source_location.baf:49:18:main\ndirect=baf/tests/e2e/source_location.baf:50:5:main\nchain=baf/tests/e2e/source_location.baf:51:5:main\nvalue=baf/tests/e2e/source_location.baf:52:10:main\nlog_method=baf/tests/e2e/source_location.baf:56:5:main\nlog_bound=baf/tests/e2e/source_location.baf:57:10:main\nlog_iface=baf/tests/e2e/source_location.baf:26:1:Logger.info\ngeneric=baf/tests/e2e/source_location.baf:61:5:main\ngeneric=baf/tests/e2e/source_location.baf:62:5:main\ndefer=baf/tests/e2e/source_location.baf:40:11:deferred\ntracked_defer=baf/tests/e2e/source_location.baf:64:5:main\nclosure=baf/tests/e2e/source_location.baf:65:18:main'
+SOURCE_LOCATION_EXPECTED=$'here=baf/tests/e2e/source_location.baf:49:15:main\ndirect=baf/tests/e2e/source_location.baf:50:2:main\nchain=baf/tests/e2e/source_location.baf:51:2:main\nvalue=baf/tests/e2e/source_location.baf:52:7:main\nlog_method=baf/tests/e2e/source_location.baf:56:2:main\nlog_bound=baf/tests/e2e/source_location.baf:57:7:main\nlog_iface=baf/tests/e2e/source_location.baf:26:1:Logger.info\ngeneric=baf/tests/e2e/source_location.baf:61:2:main\ngeneric=baf/tests/e2e/source_location.baf:62:2:main\ndefer=baf/tests/e2e/source_location.baf:40:8:deferred\ntracked_defer=baf/tests/e2e/source_location.baf:64:2:main\nclosure=baf/tests/e2e/source_location.baf:66:3:main'
 GENERICS_PKG_EXPECTED=$'xpkg=21,42'
 INTERFACES_EXPECTED=$'shapes=rect:12,circle:12,sum=24\nmapper=14,18\nwiden=3,abc,0,eof\nnil_widen=true,true\nbefore_close\nclosed:res1\nafter_close=true\ngc_kept=555,4,keep\nlive=0'
 DYNAMIC_INTERFACES_EXPECTED=$'widen=40,4,true,7,true\nany=true,bad,true,true\nunbox=WOOF rex,cat tom,WOOF rex,true,false,false,bad,true,false,true\nkind=nil|i64 42|str-or-bool true|str-or-bool true|WOOF rex|named tom|big|error EOF|other\nnarrow=dog,someone,nobody,42\ngeneric=true,true,false\ncaptured=2,rex,kit'
@@ -120,20 +120,27 @@ for mode in "debug" "optimized"; do
             exit 1
         fi
     done <<'PANICS'
-index|index out of range [3] with length 3|37:13
-slice|slice bounds out of range [2:1] with capacity/length 3|39:13
-nil|nil pointer dereference|41:13
-div|integer divide by zero|43:13
-shift|negative shift amount|45:13
-iface|call on nil interface|47:13
-str|boom|49:9
-int|42|51:9
-error|bad thing|53:9
-tracked|check failed|55:9
-deferred|late|57:15
+index|index out of range [3] with length 3|37:7
+slice|slice bounds out of range [2:1] with capacity/length 3|39:7
+nil|nil pointer dereference|41:7
+div|integer divide by zero|43:7
+shift|negative shift amount|45:7
+iface|call on nil interface|47:7
+str|boom|49:3
+int|42|51:3
+error|bad thing|53:3
+tracked|check failed|55:3
+deferred|late|57:9
 PANICS
     echo "PASS ($mode) panic_location.baf"
     run_case "$E2E_DIR/void_symmetry.baf" "$VOID_SYMMETRY_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/task_stack_growth.baf" "168226 704679 314033 142099 24168192" "$flag" "$mode"
+    overflow_err="$("$BAF_BIN" run "$E2E_DIR/task_stack_growth.baf" ${flag:+"$flag"} -- overflow 2>&1 >/dev/null || true)"
+    if [[ "$overflow_err" != "panic: stack overflow (task stack limit is 64 MiB)" ]]; then
+        echo "FAIL ($mode) task_stack_growth.baf overflow:"
+        printf '%s\n' "$overflow_err"
+        exit 1
+    fi
     run_case "$E2E_DIR/atomic.baf" "atomic ok" "$flag" "$mode"
     run_case "$E2E_DIR/hints.baf" "total=200 twice=6 value=42 pick=2" "$flag" "$mode"
     run_case "$E2E_DIR/gc_sync_stress.baf" "stress_ok=true,mu=1200,rw=600,once=1" "$flag" "$mode"

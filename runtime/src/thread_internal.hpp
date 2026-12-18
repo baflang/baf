@@ -22,7 +22,9 @@ inline void cpu_relax() {
 #endif
 }
 
-void* map_stack(uint64_t size, uint64_t guard_size);
+// Maps a stack whose lowest guard_size bytes fault on access. A lazy stack
+// reserves its pages without charging them to the commit limit.
+void* map_stack(uint64_t size, uint64_t guard_size, bool lazy = false);
 bool set_thread_pointer(void* ptr);
 int64_t clone_thread(uint64_t flags, void* stack, int32_t* tid, void* tls, void (*entry)());
 void ctx_switch(void** from_sp, void* to_sp);
