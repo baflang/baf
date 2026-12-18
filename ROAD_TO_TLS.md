@@ -28,9 +28,9 @@ Key agreement and authentication have separate migration paths. Hybrid key agree
 
 ## 1. Cryptographic foundations
 
-- [ ] `hash` — A shared interface for incremental hashes with `write`, `sum`, `reset`, `size`, and `block_size` operations. Support hashing a handshake transcript without losing its state.
-- [ ] `crypto/sha256` — SHA-256 with one-shot and incremental APIs. [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)
-- [ ] `crypto/sha512` — SHA-384 and SHA-512 for additional cipher suites and certificate signatures.
+- [x] `hash` — A shared interface for incremental hashes with `write`, `sum`, `reset`, `size`, and `block_size` operations. Support hashing a handshake transcript without losing its state. [Package](std/hash/hash.baf)
+- [x] `crypto/sha256` — SHA-256 with one-shot and incremental APIs. [Package](std/crypto/sha256/sha256.baf) · [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)
+- [x] `crypto/sha512` — SHA-384 and SHA-512 for additional cipher suites and certificate signatures. [Package](std/crypto/sha512/sha512.baf)
 - [ ] `crypto/sha3` — SHA3-256, SHA3-512, SHAKE128, and SHAKE256 for ML-KEM and ML-DSA. Provide a streaming extendable-output API for SHAKE. [FIPS 202](https://csrc.nist.gov/pubs/fips/202/final)
 - [ ] `crypto/subtle` — Constant-time comparison and selection for secrets, MACs, and authentication tags.
 - [ ] `crypto/hmac` — Incremental and one-shot HMAC over `hash`, with constant-time MAC verification. Used for TLS Finished messages.

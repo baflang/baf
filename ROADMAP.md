@@ -28,11 +28,12 @@
 - [ ] `compress/flate` — Streaming DEFLATE for gzip and ZIP.
 - [ ] `compress/gzip` — Streaming gzip readers and writers for files and HTTP bodies.
 - [ ] `crypto/hmac` — Keyed message authentication over cryptographic hashes.
-- [ ] `crypto/sha256` — SHA-256 digests for interoperability and integrity checks.
+- [x] `crypto/sha256` — SHA-256 digests for interoperability and integrity checks.
+- [x] `crypto/sha512` — SHA-384 and SHA-512 digests.
 - [ ] `crypto/x509` — Parse certificates and verify certificate chains against trust stores.
 - [ ] `database/sql` — Driver interfaces, connection pooling, parameterized queries, and transactions.
 - [x] `encoding/pem` — Read and write PEM blocks used by certificates and keys.
-- [ ] `hash` — Shared interfaces for incremental digests and checksums.
+- [x] `hash` — Shared interfaces for incremental digests and checksums.
 - [ ] `hash/crc32` — CRC-32 checksums for archives and binary formats.
 - [ ] `html/template` — HTML rendering with context-aware escaping.
 - [ ] `mime` — Parse and format media types and parameters.
