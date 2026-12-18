@@ -70,6 +70,7 @@ struct ResolvedCall {
         IntrinsicSyscall6,
         IntrinsicStrDataAddr,
         IntrinsicSliceDataAddr,
+        IntrinsicStrFromBytes,
         IntrinsicTaskStart,
         IntrinsicSizeOf,
         IntrinsicAlignOf,

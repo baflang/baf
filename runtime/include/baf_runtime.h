@@ -150,7 +150,6 @@ void baf_gc_set_threshold(int64_t bytes);
 void baf_slice_make_into(const BafTypeDesc* elem_desc, int64_t len, int64_t cap, BafSlice* out);
 void baf_slice_append_into(const BafSlice* s, const BafTypeDesc* elem_desc, const void* elem_ptr, BafSlice* out);
 void baf_str_from_bytes_into(const BafSlice* bytes, const BafTypeDesc* u8_desc, BafString* out);
-BafString baf_rt_ascii_lower(BafString s);
 void baf_bytes_from_str_into(const BafString* s, const BafTypeDesc* u8_desc, BafSlice* out);
 void baf_str_concat_into(const BafString* a, const BafString* b, const BafTypeDesc* u8_desc, BafString* out);
 int64_t baf_slice_copy(const BafSlice* dst, const void* src_data, int64_t src_len, uint64_t elem_size);

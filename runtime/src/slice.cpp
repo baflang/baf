@@ -6,8 +6,6 @@ extern "C" uint8_t baf_empty_slice_sentinel;
 
 namespace {
 
-constexpr BafTypeDesc kByteDesc{"u8", 1, 0, nullptr, nullptr};
-
 struct LocalFrame1 {
     BafGcFrame* prev;
     uint64_t root_count;
@@ -121,27 +119,6 @@ void baf_str_from_bytes_into(const BafSlice* bytes, const BafTypeDesc* u8_desc, 
     baf_rt_memcpy(data, bytes->data, static_cast<uint64_t>(bytes->len));
     baf_gc_pop_frame(reinterpret_cast<BafGcFrame*>(&frame));
     *out = BafString{static_cast<const char*>(data), bytes->len};
-}
-
-BafString baf_rt_ascii_lower(BafString s) {
-    int64_t first = 0;
-    while (first < s.len && !(s.data[first] >= 'A' && s.data[first] <= 'Z')) {
-        ++first;
-    }
-    if (first == s.len) {
-        return s;
-    }
-
-    LocalFrame1 frame{nullptr, 1, {const_cast<char*>(s.data)}};
-    baf_gc_push_frame(reinterpret_cast<BafGcFrame*>(&frame));
-    auto* data = static_cast<char*>(baf_gc_alloc_array_uninit(&kByteDesc, s.len));
-    baf_rt_memcpy(data, s.data, first);
-    for (int64_t i = first; i < s.len; ++i) {
-        const char c = s.data[i];
-        data[i] = c >= 'A' && c <= 'Z' ? static_cast<char>(c + ('a' - 'A')) : c;
-    }
-    baf_gc_pop_frame(reinterpret_cast<BafGcFrame*>(&frame));
-    return BafString{data, s.len};
 }
 
 void baf_bytes_from_str_into(const BafString* s, const BafTypeDesc* u8_desc, BafSlice* out) {

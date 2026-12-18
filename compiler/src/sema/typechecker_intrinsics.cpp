@@ -146,6 +146,7 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "align_of") return ResolvedCall::Kind::IntrinsicAlignOf;
         if (fn.name == "ref_addr") return ResolvedCall::Kind::IntrinsicRefAddr;
         if (fn.name == "slice_addr") return ResolvedCall::Kind::IntrinsicSliceDataAddr;
+        if (fn.name == "str_from_bytes") return ResolvedCall::Kind::IntrinsicStrFromBytes;
         if (fn.name == "raw_load") return ResolvedCall::Kind::IntrinsicRawLoad;
         if (fn.name == "raw_store") return ResolvedCall::Kind::IntrinsicRawStore;
         if (fn.name == "raw_load_unaligned") return ResolvedCall::Kind::IntrinsicRawLoadUnaligned;
@@ -281,6 +282,16 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
         auto kind = classify_intrinsic(pkg_sema, fn);
         if (!kind) {
             diag.report_error(fn.span, std::format("unknown compiler intrinsic '{}'", fn.name));
+            return;
+        }
+        if (*kind == ResolvedCall::Kind::IntrinsicStrFromBytes) {
+            const bool ok = fn.type_params.empty() && sig.params.size() == 1 && !fn.params[0].is_variadic &&
+                            sig.params[0] != nullptr && sig.params[0]->is_slice() &&
+                            sig.params[0]->elem != nullptr && sig.params[0]->elem->kind == TypeKind::U8 &&
+                            sig.return_type != nullptr && sig.return_type->is_string();
+            if (!ok) {
+                diag.report_error(fn.span, "intrinsic 'unsafe.str_from_bytes' must have signature 'str_from_bytes(b []u8) str'");
+            }
             return;
         }
         if (pkg_sema.std_package_path == "unsafe") {

@@ -440,6 +440,15 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         return builder_.CreatePtrToInt(data_ptr, i64_ty_, "data.addr");
     }
 
+    if (rc.kind == ResolvedCall::Kind::IntrinsicStrFromBytes) {
+        // The string shares the slice's bytes. Escape analysis follows the data
+        // pointer through these instructions, as it does for a slice expression.
+        llvm::Value* bytes = argument(0);
+        llvm::Value* s = llvm::UndefValue::get(baf_string_ty_);
+        s = builder_.CreateInsertValue(s, builder_.CreateExtractValue(bytes, 0, "bytes.ptr"), 0);
+        return builder_.CreateInsertValue(s, builder_.CreateExtractValue(bytes, 1, "bytes.len"), 1, "str");
+    }
+
     if (llvm::Constant* value = emit_layout_query(rc)) {
         return value;
     }
