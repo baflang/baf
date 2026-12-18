@@ -702,12 +702,31 @@ void load_debug() {
 
 // Steps from one frame record (saved frame pointer, return address) to the
 // caller's. The records must move up the stack, by a sane amount.
+#if defined(__x86_64__)
+extern "C" void __morestack();
+extern "C" char baf_morestack_end[];
+
+// Whether pc is in __morestack, whose frame record lies on the previous
+// segment of a segmented task stack: anywhere relative to the frame above.
+bool in_morestack(uintptr_t pc) {
+    return pc >= reinterpret_cast<uintptr_t>(&__morestack) && pc < reinterpret_cast<uintptr_t>(baf_morestack_end);
+}
+#else
+bool in_morestack(uintptr_t) {
+    return false;
+}
+#endif
+
 bool next_frame(uintptr_t& fp, uintptr_t& ret) {
     if (fp == 0 || (fp & 7) != 0) return false;
     const auto* record = reinterpret_cast<const uintptr_t*>(fp);
     const uintptr_t caller_fp = record[0];
     ret = record[1];
     if (ret == 0) return false;
+    if (in_morestack(ret)) {
+        fp = caller_fp;
+        return true;
+    }
     if (caller_fp != 0 && (caller_fp <= fp || caller_fp - fp > (uintptr_t{1} << 26))) {
         fp = 0; // report this return address, then stop
         return true;
@@ -733,7 +752,9 @@ uint64_t walk(const Trace& t, Visit visit) {
     if (t.first_pc != 0) visit(index++, t.first_pc);
     uintptr_t fp = t.fp;
     uintptr_t ret = 0;
-    while (next_frame(fp, ret)) visit(index++, ret - 1);
+    while (next_frame(fp, ret)) {
+        if (!in_morestack(ret)) visit(index++, ret - 1);
+    }
     return index;
 }
 

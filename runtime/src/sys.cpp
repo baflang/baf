@@ -163,7 +163,7 @@ bool set_thread_pointer(void* ptr) {
 
 // The child resumes after the syscall with a new stack, so it must enter
 // compiled code through a fresh call. Only the parent returns to the caller.
-[[gnu::naked, gnu::noinline]] int64_t clone_thread(uint64_t, void*, int32_t*, void*, void (*)()) {
+BAF_NO_SPLIT_STACK [[gnu::naked, gnu::noinline]] int64_t clone_thread(uint64_t, void*, int32_t*, void*, void (*)()) {
 #if defined(__x86_64__)
     asm volatile(
         "mov %%r8, %%r9\n"
@@ -193,7 +193,7 @@ bool set_thread_pointer(void* ptr) {
 #endif
 }
 
-[[gnu::naked, gnu::noinline]] void ctx_switch(void**, void*) {
+BAF_NO_SPLIT_STACK [[gnu::naked, gnu::noinline]] void ctx_switch(void**, void*) {
 #if defined(__x86_64__)
     asm volatile(
         "push %%rbp\n"

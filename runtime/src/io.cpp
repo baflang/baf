@@ -1,5 +1,6 @@
 #include "baf_runtime.h"
 #include "format_internal.hpp"
+#include "gc_internal.hpp"
 #include "thread_internal.hpp"
 
 #include <cstdint>
@@ -485,11 +486,52 @@ BafString baf_rt_sprintf(const char* fmt_data, int64_t fmt_len, const BafFmtArg*
     return BafString{data, len};
 }
 
-void baf_rt_fmt_args_from_any(const BafSlice* values, const BafTypeDesc* const* descs, BafFmtArg* out) {
-    const auto* boxes = static_cast<const BoxedAny*>(values->data);
-    for (int64_t i = 0; i < values->len; ++i) {
-        out[i] = fmt_arg_from_any(boxes[i].type, boxes[i].data, descs);
+} // extern "C"
+
+namespace {
+
+// Converts the boxed values of an []any to format arguments and calls f with
+// them: in a buffer on the stack for a few, else in one from the OS allocator.
+template <typename F>
+auto with_any_args(const BafSlice* values, const BafTypeDesc* const* descs, F f) {
+    constexpr int64_t kStackArgs = 16;
+    BafFmtArg local[kStackArgs] = {};
+    const int64_t count = values->len;
+    BafFmtArg* args = local;
+    if (count > kStackArgs) {
+        args = static_cast<BafFmtArg*>(baf_os_alloc(static_cast<uint64_t>(count) * sizeof(BafFmtArg)));
+        if (args == nullptr) {
+            baf_gc_detail::panic_gc("panic: out of memory formatting", 0, false);
+        }
     }
+    const auto* boxes = static_cast<const BoxedAny*>(values->data);
+    for (int64_t i = 0; i < count; ++i) {
+        args[i] = fmt_arg_from_any(boxes[i].type, boxes[i].data, descs);
+    }
+    auto result = f(args, count);
+    if (args != local) {
+        baf_os_free(args);
+    }
+    return result;
+}
+
+} // namespace
+
+extern "C" {
+
+void baf_rt_printf_any(const char* fmt_data, int64_t fmt_len, const BafSlice* values,
+                       const BafTypeDesc* const* descs) {
+    (void)with_any_args(values, descs, [&](const BafFmtArg* args, int64_t count) {
+        baf_rt_printf(fmt_data, fmt_len, args, count);
+        return 0;
+    });
+}
+
+BafString baf_rt_sprintf_any(const char* fmt_data, int64_t fmt_len, const BafSlice* values,
+                             const BafTypeDesc* const* descs) {
+    return with_any_args(values, descs, [&](const BafFmtArg* args, int64_t count) {
+        return baf_rt_sprintf(fmt_data, fmt_len, args, count);
+    });
 }
 
 void baf_rt_write_stdout(BafString s, bool newline) {

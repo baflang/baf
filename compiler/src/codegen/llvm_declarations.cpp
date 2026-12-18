@@ -108,7 +108,8 @@ void CodegenImpl::declare_runtime_functions() {
     rt_test_summary_ = decl_fn("baf_rt_test_summary", i32_ty_, {});
     rt_printf_ = decl_fn("baf_rt_printf", void_ty_, {ptr_ty_, i64_ty_, ptr_ty_, i64_ty_});
     rt_sprintf_ = decl_fn("baf_rt_sprintf", baf_string_ty_, {ptr_ty_, i64_ty_, ptr_ty_, i64_ty_});
-    rt_fmt_args_from_any_ = decl_fn("baf_rt_fmt_args_from_any", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_});
+    rt_printf_any_ = decl_fn("baf_rt_printf_any", void_ty_, {ptr_ty_, i64_ty_, ptr_ty_, ptr_ty_});
+    rt_sprintf_any_ = decl_fn("baf_rt_sprintf_any", baf_string_ty_, {ptr_ty_, i64_ty_, ptr_ty_, ptr_ty_});
     rt_panic_str_ = decl_fn("baf_rt_panic_str", void_ty_, {ptr_ty_, i64_ty_, ptr_ty_});
     rt_panic_arg_ = decl_fn("baf_rt_panic_arg", void_ty_, {ptr_ty_, ptr_ty_});
     for (llvm::FunctionCallee fc : {rt_panic_str_, rt_panic_arg_}) {

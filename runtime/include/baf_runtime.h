@@ -199,9 +199,11 @@ typedef struct BafFmtArg {
 void baf_rt_printf(const char* fmt_data, int64_t fmt_len, const BafFmtArg* args, int64_t arg_count);
 /* The caller roots the format and string arguments across this allocation. */
 BafString baf_rt_sprintf(const char* fmt_data, int64_t fmt_len, const BafFmtArg* args, int64_t arg_count);
-/* Converts the boxed values of an []any to format arguments in out, which holds values->len entries.
-   descs lists the descriptors of bool, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64 and str. */
-void baf_rt_fmt_args_from_any(const BafSlice* values, const BafTypeDesc* const* descs, BafFmtArg* out);
+/* printf and sprintf with the boxed values of an []any as arguments. descs lists the descriptors of
+   bool, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64 and str. */
+void baf_rt_printf_any(const char* fmt_data, int64_t fmt_len, const BafSlice* values, const BafTypeDesc* const* descs);
+BafString baf_rt_sprintf_any(const char* fmt_data, int64_t fmt_len, const BafSlice* values,
+                             const BafTypeDesc* const* descs);
 int64_t baf_rt_format_f64(double val, uint8_t verb, int64_t prec, uint64_t dst_addr, int64_t dst_cap);
 void baf_rt_write_stdout(BafString s, bool newline);
 /* A source.Location. The compiler emits these as constants; loc may be null where no position is known. */

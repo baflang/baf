@@ -386,6 +386,13 @@ bool CodegenImpl::link_embedded_runtime() {
         return false;
     }
     std::unique_ptr<llvm::Module> rt_mod = std::move(*rt_mod_or_err);
+    // The runtime is built with split-stack prologues; a function without one
+    // was marked no_split_stack and must stay so.
+    for (llvm::Function& fn : *rt_mod) {
+        if (!fn.isDeclaration() && !fn.hasFnAttribute("split-stack")) {
+            fn.addFnAttr("baf-no-split-stack");
+        }
+    }
     rt_mod->setTargetTriple(mod_->getTargetTriple());
     rt_mod->setDataLayout(mod_->getDataLayout());
 
@@ -554,11 +561,64 @@ std::string CodegenImpl::dump_ir() const {
     return ir;
 }
 
+// A split-stack prologue that finds no room sets r10 before it calls
+// __morestack, but the callers of a preserve_most or preserve_all function
+// keep values in r10 (and __morestack uses other registers they keep). So
+// such a function becomes a shim without the prologue, whose frame only saves
+// registers, around a C-convention body that has one.
+void CodegenImpl::split_preserving_functions(llvm::Module& mod) {
+    std::vector<llvm::Function*> preserving;
+    for (llvm::Function& fn : mod) {
+        const llvm::CallingConv::ID conv = fn.getCallingConv();
+        if (!fn.isDeclaration() && !fn.hasFnAttribute("baf-no-split-stack") &&
+            (conv == llvm::CallingConv::PreserveMost || conv == llvm::CallingConv::PreserveAll)) {
+            preserving.push_back(&fn);
+        }
+    }
+    for (llvm::Function* shim : preserving) {
+        auto* body = llvm::Function::Create(shim->getFunctionType(), llvm::GlobalValue::InternalLinkage,
+                                            shim->getName() + ".body", mod);
+        body->copyAttributesFrom(shim);
+        body->setCallingConv(llvm::CallingConv::C);
+        body->setVisibility(llvm::GlobalValue::DefaultVisibility);
+        body->addFnAttr(llvm::Attribute::NoInline);
+        body->splice(body->end(), shim);
+        for (auto [from, to] : llvm::zip(shim->args(), body->args())) {
+            to.takeName(&from);
+            from.replaceAllUsesWith(&to);
+        }
+        body->setSubprogram(shim->getSubprogram());
+        shim->setSubprogram(nullptr);
+
+        llvm::IRBuilder<> ir(llvm::BasicBlock::Create(mod.getContext(), "entry", shim));
+        std::vector<llvm::Value*> args;
+        for (llvm::Argument& arg : shim->args()) args.push_back(&arg);
+        llvm::CallInst* call = ir.CreateCall(body, args);
+        call->setCallingConv(llvm::CallingConv::C);
+        call->setAttributes(body->getAttributes());
+        if (shim->getReturnType()->isVoidTy()) {
+            ir.CreateRetVoid();
+        } else {
+            ir.CreateRet(call);
+        }
+        shim->addFnAttr("baf-no-split-stack");
+    }
+}
+
 bool CodegenImpl::write_objects(const std::string& path, const std::string& runtime_path) {
     const auto write = [&](llvm::Module& mod, llvm::TargetMachine& tm, const std::string& object_path) {
-        // Stack traces walk the chain of frame pointers.
+        // Stack traces walk the chain of frame pointers. On x86-64, task stacks
+        // are segmented: each function checks for room and continues on a new
+        // segment when its frame does not fit (see the runtime's __morestack).
+        const bool split_stack = mod.getTargetTriple().getArch() == llvm::Triple::x86_64;
+        if (split_stack) split_preserving_functions(mod);
         for (llvm::Function& fn : mod) {
-            if (!fn.isDeclaration()) fn.addFnAttr("frame-pointer", "all");
+            if (fn.isDeclaration()) continue;
+            fn.addFnAttr("frame-pointer", "all");
+            if (split_stack && !fn.isVarArg() && !fn.hasFnAttribute(llvm::Attribute::Naked) &&
+                !fn.hasFnAttribute("baf-no-split-stack")) {
+                fn.addFnAttr("split-stack");
+            }
         }
         std::error_code ec;
         llvm::raw_fd_ostream dest(object_path, ec, llvm::sys::fs::OF_None);

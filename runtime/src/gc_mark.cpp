@@ -759,7 +759,10 @@ extern "C" {
 
 // Shade every word about to be overwritten. Reading the destination object's
 // words without their types only risks keeping an object for one extra cycle.
-void baf_gc_write_barrier(void* dst, uint64_t bytes) {
+// Without a split-stack prologue: one would clobber r10, which callers of a
+// preserve_most function keep live. Its frame is small, and the functions it
+// calls check for room themselves.
+BAF_NO_SPLIT_STACK void baf_gc_write_barrier(void* dst, uint64_t bytes) {
     const uintptr_t entry = find_page(reinterpret_cast<uintptr_t>(dst));
     if (entry == 0) {
         return; // Stack or global storage, which the root snapshot covers.

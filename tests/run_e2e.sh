@@ -166,6 +166,7 @@ TRACES
         printf '%s\n' "$overflow_err"
         exit 1
     fi
+    run_case "$E2E_DIR/task_stack_segments.baf" "67961066 0.003428571 0.003428571" "$flag" "$mode"
     run_case "$E2E_DIR/atomic.baf" "atomic ok" "$flag" "$mode"
     run_case "$E2E_DIR/hints.baf" "total=200 twice=6 value=42 pick=2" "$flag" "$mode"
     run_case "$E2E_DIR/gc_sync_stress.baf" "stress_ok=true,mu=1200,rw=600,once=1" "$flag" "$mode"

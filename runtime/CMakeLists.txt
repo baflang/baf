@@ -24,6 +24,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     # The freestanding runtime cannot call the compiler's outlined atomic helpers.
     set(BAF_RUNTIME_ARCH_OPTIONS -mno-outline-atomics)
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+    # Task stacks are segmented: every function checks its frame against the
+    # stack limit at %fs:112 and continues on a new segment when it is full.
+    set(BAF_RUNTIME_PROGRAM_OPTIONS -fsplit-stack)
 else()
     message(FATAL_ERROR "Baf runtime does not support ${CMAKE_SYSTEM_PROCESSOR}")
 endif()
@@ -89,6 +92,7 @@ foreach(src_rel IN LISTS BAF_RUNTIME_INLINE_SOURCES)
             -fno-omit-frame-pointer
             -fPIC
             ${BAF_RUNTIME_ARCH_OPTIONS}
+            ${BAF_RUNTIME_PROGRAM_OPTIONS}
             -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
             -MMD -MF "${bc_out}.d" -MT "${bc_out}"
             -c -emit-llvm
@@ -139,6 +143,7 @@ foreach(src_rel IN LISTS BAF_RUNTIME_SOURCES)
             -ffunction-sections
             -fdata-sections
             ${BAF_RUNTIME_ARCH_OPTIONS}
+            ${BAF_RUNTIME_PROGRAM_OPTIONS}
             -I "${CMAKE_CURRENT_SOURCE_DIR}/include"
             -MMD -MF "${obj_out}.d" -MT "${obj_out}"
             -c

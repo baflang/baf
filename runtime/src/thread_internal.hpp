@@ -6,6 +6,14 @@
 
 extern "C" bool baf_rt_threaded;
 
+// Leaves a function without a split-stack prologue (see WorkerHeader). Only
+// the clang build of the runtime that programs link has those prologues.
+#if defined(__clang__)
+#define BAF_NO_SPLIT_STACK [[gnu::no_split_stack]]
+#else
+#define BAF_NO_SPLIT_STACK
+#endif
+
 namespace baf_gc_detail {
 struct ThreadGcCache;
 }
@@ -121,11 +129,31 @@ struct __attribute__((visibility("hidden"))) TaskHeader {
     BafGcFrame* roots;
 };
 
+// The thread pointer of every runtime thread refers to a WorkerHeader.
+// On x86-64 the stack check that compiled code runs at function entry reads
+// the stack limit at %fs:112 (the slot GCC and LLVM use for split stacks), so
+// every thread pointer must refer to at least that much memory. The limit is
+// 0, which no check fails, except while a task runs on a stack segment.
+constexpr uint64_t kStackGuardOffset = 112;
+
 struct __attribute__((visibility("hidden"))) WorkerHeader {
     WorkerHeader* self;
     TaskHeader* current;
     baf_gc_detail::ThreadGcCache* gc_cache;
+    uint64_t reserved[11];
+    uintptr_t stack_guard;
 };
+static_assert(__builtin_offsetof(WorkerHeader, stack_guard) == kStackGuardOffset,
+              "WorkerHeader::stack_guard must sit at the split-stack limit slot");
+
+// Sets the running thread's stack limit.
+[[gnu::always_inline]] inline void set_stack_guard(uintptr_t guard) {
+#if defined(__x86_64__)
+    asm volatile("movq %0, %%fs:112" : : "r"(guard) : "memory");
+#else
+    (void)guard;
+#endif
+}
 
 struct __attribute__((visibility("hidden"))) TaskHooks {
     void (*heap_access_enter)();

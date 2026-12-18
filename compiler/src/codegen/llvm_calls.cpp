@@ -386,21 +386,17 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         llvm::Value* fmt_len = builder_.CreateExtractValue(fmt_val, 1, "fmt.len");
 
         if (call.spread) {
-            // The arguments are a []any, converted to format arguments in stack space freed after the call.
+            // The arguments are a []any, which the runtime converts to format arguments.
             llvm::Value* values = format_argument(1);
             llvm::AllocaInst* values_tmp = create_entry_alloca(fctx, baf_slice_ty_, "fmt.values");
             builder_.CreateStore(values, values_tmp);
-            llvm::Value* count = builder_.CreateExtractValue(values, 1, "fmt.count");
-            llvm::Value* stack = builder_.CreateStackSave("fmt.stack");
-            llvm::Value* args = builder_.CreateAlloca(baf_fmt_arg_ty_, count, "fmt.args");
-            builder_.CreateCall(rt_fmt_args_from_any_, {values_tmp, fmt_any_descs(), args});
             llvm::Value* result = nullptr;
             if (returns_string) {
-                result = builder_.CreateCall(rt_sprintf_, {fmt_data, fmt_len, args, count}, "sprintf.res");
+                result = builder_.CreateCall(rt_sprintf_any_, {fmt_data, fmt_len, values_tmp, fmt_any_descs()},
+                                             "sprintf.res");
             } else {
-                builder_.CreateCall(rt_printf_, {fmt_data, fmt_len, args, count});
+                builder_.CreateCall(rt_printf_any_, {fmt_data, fmt_len, values_tmp, fmt_any_descs()});
             }
-            builder_.CreateStackRestore(stack);
             if (!returns_string) {
                 return llvm::UndefValue::get(void_ty_);
             }

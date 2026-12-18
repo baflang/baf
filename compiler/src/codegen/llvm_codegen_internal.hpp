@@ -39,6 +39,7 @@ public:
     bool compile(bool link_runtime = false, bool escapes_only = false);
     std::string dump_ir() const;
     // runtime_path is only written in debug builds.
+    void split_preserving_functions(llvm::Module& mod);
     bool write_objects(const std::string& path, const std::string& runtime_path);
 
 private:
@@ -225,7 +226,7 @@ private:
     llvm::Constant* get_defer_node_desc();
     llvm::Constant* get_or_create_eq_fn(const Type* ty);
     llvm::Constant* get_or_create_type_desc(const Type* ty);
-    // The descriptors baf_rt_fmt_args_from_any recognizes, in its order.
+    // The descriptors baf_rt_printf_any recognizes, in its order.
     llvm::GlobalVariable* fmt_any_descs();
     llvm::Constant* get_or_create_itable(const Type* src_ty, const Type* iface_ty);
     llvm::Value* emit_box_interface(llvm::Value* val, const Type* src_ty, const Type* dst_iface,
@@ -457,7 +458,8 @@ private:
     llvm::FunctionCallee rt_test_summary_;
     llvm::FunctionCallee rt_printf_;
     llvm::FunctionCallee rt_sprintf_;
-    llvm::FunctionCallee rt_fmt_args_from_any_;
+    llvm::FunctionCallee rt_printf_any_;
+    llvm::FunctionCallee rt_sprintf_any_;
     llvm::GlobalVariable* fmt_any_descs_ = nullptr; // see fmt_any_descs()
     llvm::FunctionCallee rt_panic_str_;
     llvm::FunctionCallee rt_panic_arg_;

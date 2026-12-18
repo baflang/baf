@@ -31,7 +31,32 @@ namespace {
 using namespace baf_thread_detail;
 using baf_sys_detail::syscall;
 
-// Task stacks grow on demand. Each reserves kTaskStackBytes of address space
+#if defined(__x86_64__)
+#define BAF_SEGMENTED_STACKS 1
+#else
+#define BAF_SEGMENTED_STACKS 0
+#endif
+
+// On x86-64, task stacks are chains of segments. Every compiled function
+// (Baf code and the runtime alike, built with LLVM's split-stack prologue)
+// starts by comparing its stack pointer, less its frame, with the limit at
+// %fs:112. When the frame would not fit, the prologue calls __morestack,
+// which runs the rest of the function on the next segment and switches back
+// when it returns. A task starts on one small segment. Each new segment is at
+// least twice the size of the one before, and stays cached on the task after
+// the call that needed it returns, so a call that crosses the same boundary
+// again only switches the stack pointer. Spare segments go back to the
+// worker's pool when the task parks. Segments need no guard pages and no
+// memory mappings of their own.
+//
+// The bottom kSegReserve bytes of a segment lie below its limit. They hold
+// the segment header and leave room for the frames LLVM lets a small function
+// place below the limit, for __morestack's frame record, and for the few
+// routines that run without a check (context switches, signal handlers,
+// functions that preserve r10 for their callers).
+//
+// On aarch64, where LLVM has no split-stack prologues, task stacks grow on
+// demand instead. Each reserves kTaskStackBytes of address space
 // but starts with only its top kTaskWarmBytes accessible; the rest faults like
 // a guard page. When a task touches the next page down, the fault handler
 // opens kTaskGrowBytes more and the task carries on. Compiled code probes each
@@ -44,10 +69,41 @@ using baf_sys_detail::syscall;
 // Stacks never move: GC frames and stack-allocated values point into them.
 constexpr uint64_t kTaskStackBytes = 64 * 1024 * 1024;
 constexpr uint64_t kGuardBytes = 4 * 1024;
-constexpr uint64_t kTaskMappingBytes = kTaskStackBytes + kGuardBytes;
+[[maybe_unused]] constexpr uint64_t kTaskMappingBytes = kTaskStackBytes + kGuardBytes;
 constexpr uint64_t kTaskWarmBytes = 64 * 1024;
 constexpr uint64_t kTaskGrowBytes = 1024 * 1024;
 static_assert(kTaskWarmBytes < kTaskStackBytes, "warm region must fit in the stack");
+
+struct StackSeg {
+    StackSeg* prev;    // 0: the segment the stack continues from, or null
+    StackSeg* next;    // 8: cached segment the stack continues on, or null
+    uintptr_t guard;   // 16: the stack limit while running on this segment
+    uintptr_t top;     // 24: one past the highest byte
+    uintptr_t old_sp;  // 32: __morestack's frame record on prev
+    uint64_t size;     // 40
+    uint32_t cls;      // 48
+    uint32_t pad;
+    uint64_t pad2;
+};
+static_assert(sizeof(StackSeg) == 64, "StackSeg is a 64-byte header");
+static_assert(__builtin_offsetof(StackSeg, next) == 8 && __builtin_offsetof(StackSeg, guard) == 16 &&
+                  __builtin_offsetof(StackSeg, top) == 24 && __builtin_offsetof(StackSeg, old_sp) == 32,
+              "__morestack uses these offsets");
+
+constexpr uint32_t kSegMinShift = 10; // 1 KiB, the smallest class
+constexpr uint32_t kSegMaxShift = 26; // 64 MiB
+constexpr uint32_t kSegClasses = kSegMaxShift - kSegMinShift + 1;
+#if BAF_SEGMENTED_STACKS
+constexpr uint64_t kSegReserve = 512;
+// A new task's first segment.
+constexpr uint32_t kFirstSegShift = 11;
+// Classes below this are carved from shared chunks and never unmapped.
+constexpr uint32_t kSegMappedShift = 16;
+constexpr uint64_t kSegChunkBytes = 256 * 1024;
+constexpr uint16_t kSegCacheSmall = 32;
+constexpr uint16_t kSegCacheLarge = 2;
+constexpr uint32_t kSegGlobalLarge = 4;
+#endif
 
 constexpr uint64_t kWorkerStackBytes = 64 * 1024;
 constexpr uint64_t kWorkerMappingBytes = kWorkerStackBytes + kGuardBytes;
@@ -125,6 +181,13 @@ struct Task {
     // Lowest accessible address of the stack; below it the stack faults
     // until the overflow handler opens more.
     uintptr_t stack_low;
+    // Segmented stacks: the segment the task runs on, its limit, the first
+    // segment (kept while the task is cached) and the bytes of all its
+    // segments. The main task runs on the thread's stack: no segments, limit 0.
+    StackSeg* seg;
+    uintptr_t stack_guard;
+    StackSeg* first_seg;
+    uint64_t stack_bytes;
 };
 
 struct Worker {
@@ -143,6 +206,9 @@ struct Worker {
     void* park_arg;
     Task* deferred_main;
     uint32_t deferred_main_ticks;
+    uintptr_t stack_guard; // %fs:112, see WorkerHeader.
+    StackSeg* seg_free[kSegClasses];
+    uint16_t seg_free_count[kSegClasses];
     alignas(64) uint32_t q_head;
     alignas(64) uint32_t q_tail;
     Task* q_ring[kLocalQueueCap];
@@ -166,6 +232,8 @@ static_assert(__builtin_offsetof(Worker, current) == __builtin_offsetof(WorkerHe
               "Worker::current offset must match WorkerHeader");
 static_assert(__builtin_offsetof(Worker, gc_cache) == __builtin_offsetof(WorkerHeader, gc_cache),
               "Worker::gc_cache offset must match WorkerHeader");
+static_assert(__builtin_offsetof(Worker, stack_guard) == kStackGuardOffset,
+              "Worker::stack_guard must sit at the split-stack limit slot");
 
 struct WaitBucket {
     Mutex lock;
@@ -263,6 +331,120 @@ inline void cpu_pause_sched() {
     asm volatile("yield");
 #endif
 }
+
+// --- Stack segment pool ---
+
+#if BAF_SEGMENTED_STACKS
+
+Mutex seg_mutex;
+StackSeg* seg_global[kSegClasses] = {};
+uint32_t seg_global_count[kSegClasses] = {};
+uint8_t* seg_chunk = nullptr;
+uint64_t seg_chunk_left = 0;
+
+inline uint16_t seg_cache_cap(uint32_t cls) {
+    return cls + kSegMinShift < kSegMappedShift ? kSegCacheSmall : kSegCacheLarge;
+}
+
+// The smallest class that holds bytes, or kSegClasses if none does.
+inline uint32_t seg_class_for(uint64_t bytes) {
+    uint32_t shift = kSegMinShift;
+    while (shift <= kSegMaxShift && (uint64_t{1} << shift) < bytes) {
+        ++shift;
+    }
+    return shift - kSegMinShift;
+}
+
+StackSeg* alloc_seg(Worker* w, uint32_t cls) {
+    StackSeg* s = nullptr;
+    if (w != nullptr && w->seg_free[cls] != nullptr) {
+        s = w->seg_free[cls];
+        w->seg_free[cls] = s->next;
+        --w->seg_free_count[cls];
+    } else {
+        const uint64_t size = uint64_t{1} << (cls + kSegMinShift);
+        bool mapped = cls + kSegMinShift >= kSegMappedShift;
+        {
+            Lock lock(seg_mutex);
+            if (seg_global[cls] != nullptr) {
+                s = seg_global[cls];
+                seg_global[cls] = s->next;
+                --seg_global_count[cls];
+            } else if (!mapped) {
+                if (seg_chunk_left < size) {
+                    seg_chunk = static_cast<uint8_t*>(baf_sys_mmap(kSegChunkBytes));
+                    seg_chunk_left = seg_chunk != nullptr ? kSegChunkBytes : 0;
+                }
+                if (seg_chunk_left >= size) {
+                    s = reinterpret_cast<StackSeg*>(seg_chunk);
+                    seg_chunk += size;
+                    seg_chunk_left -= size;
+                }
+            }
+        }
+        if (s == nullptr && mapped) {
+            s = static_cast<StackSeg*>(baf_sys_mmap(size));
+        }
+        if (s == nullptr) {
+            return nullptr;
+        }
+        s->size = size;
+        s->cls = cls;
+        s->guard = reinterpret_cast<uintptr_t>(s) + kSegReserve;
+        s->top = reinterpret_cast<uintptr_t>(s) + size;
+    }
+    s->prev = nullptr;
+    s->next = nullptr;
+    s->old_sp = 0;
+    return s;
+}
+
+void free_seg(Worker* w, StackSeg* s) {
+    const uint32_t cls = s->cls;
+    if (w != nullptr && w->seg_free_count[cls] < seg_cache_cap(cls)) {
+        s->next = w->seg_free[cls];
+        w->seg_free[cls] = s;
+        ++w->seg_free_count[cls];
+        return;
+    }
+    {
+        Lock lock(seg_mutex);
+        if (cls + kSegMinShift < kSegMappedShift || seg_global_count[cls] < kSegGlobalLarge) {
+            s->next = seg_global[cls];
+            seg_global[cls] = s;
+            ++seg_global_count[cls];
+            return;
+        }
+    }
+    baf_sys_munmap(s, s->size);
+}
+
+// Gives back the segments cached beyond the one t runs on.
+inline void release_spare_segs(Worker* w, Task* t) {
+    StackSeg* spare = t->seg->next;
+    t->seg->next = nullptr;
+    while (spare != nullptr) {
+        StackSeg* next = spare->next;
+        t->stack_bytes -= spare->size;
+        free_seg(w, spare);
+        spare = next;
+    }
+}
+
+// Returns a worker's cached segments to the global pool.
+void flush_seg_cache(Worker* w) {
+    for (uint32_t cls = 0; cls < kSegClasses; ++cls) {
+        while (w->seg_free[cls] != nullptr) {
+            StackSeg* s = w->seg_free[cls];
+            w->seg_free[cls] = s->next;
+            --w->seg_free_count[cls];
+            free_seg(nullptr, s);
+        }
+    }
+}
+#else
+void flush_seg_cache(Worker*) {}
+#endif
 
 inline int64_t total_live_tasks() {
     int64_t sum = 0;
@@ -753,6 +935,9 @@ void park_current(void (*fn)(Task*, void*), void* arg) {
     w->park_task = t;
     w->park_fn = fn;
     w->park_arg = arg;
+    // The scheduler's stack has no limit; the scheduler sets t's again
+    // before it resumes t.
+    set_stack_guard(0);
     ctx_switch(&t->sp, w->sched_sp);
 }
 
@@ -762,6 +947,12 @@ inline void finish_park(Worker* w) {
     if (fn != nullptr) {
         Task* t = w->park_task;
         void* arg = w->park_arg;
+#if BAF_SEGMENTED_STACKS
+        // Before fn: once it hands t on, t may run elsewhere.
+        if (t->seg != nullptr && t->seg->next != nullptr) {
+            release_spare_segs(w, t);
+        }
+#endif
         w->park_fn = nullptr;
         w->park_task = nullptr;
         w->park_arg = nullptr;
@@ -769,7 +960,32 @@ inline void finish_park(Worker* w) {
     }
 }
 
-void destroy_task(Task* t) {
+// The top of t's stack, where it starts.
+inline void* task_stack_top(Task* t) {
+#if BAF_SEGMENTED_STACKS
+    return reinterpret_cast<void*>(t->first_seg->top);
+#else
+    return static_cast<uint8_t*>(t->stack) + kTaskMappingBytes;
+#endif
+}
+
+void free_task_stack(Worker* w, Task* t) {
+#if BAF_SEGMENTED_STACKS
+    if (t->first_seg != nullptr) {
+        release_spare_segs(w, t);
+        free_seg(w, t->first_seg);
+        t->first_seg = nullptr;
+        t->seg = nullptr;
+    }
+#else
+    (void)w;
+    if (t->stack != nullptr) {
+        baf_sys_munmap(t->stack, kTaskMappingBytes);
+    }
+#endif
+}
+
+void destroy_task(Worker* w, Task* t) {
     {
         Lock lock(tasks_mutex);
         if (t->all_prev != nullptr) {
@@ -783,9 +999,7 @@ void destroy_task(Task* t) {
         t->all_prev = nullptr;
         t->all_next = nullptr;
     }
-    if (t->stack != nullptr) {
-        baf_sys_munmap(t->stack, kTaskMappingBytes);
-    }
+    free_task_stack(w, t);
     baf_os_free(t);
 }
 
@@ -842,6 +1056,10 @@ Task* alloc_task_and_stack(Worker* w) {
         t->scope_state = nullptr;
         t->child_fn = nullptr;
         t->locals = nullptr;
+#if BAF_SEGMENTED_STACKS
+        t->seg = t->first_seg;
+        t->stack_guard = t->first_seg->guard;
+#endif
         return t;
     }
 
@@ -849,14 +1067,26 @@ Task* alloc_task_and_stack(Worker* w) {
     if (t == nullptr) {
         return nullptr;
     }
+    *t = Task{};
+#if BAF_SEGMENTED_STACKS
+    StackSeg* first = alloc_seg(w, kFirstSegShift - kSegMinShift);
+    if (first == nullptr) {
+        baf_os_free(t);
+        return nullptr;
+    }
+    t->first_seg = first;
+    t->seg = first;
+    t->stack_guard = first->guard;
+    t->stack_bytes = first->size;
+#else
     void* stack = map_stack(kTaskMappingBytes, kTaskMappingBytes - kTaskWarmBytes, true);
     if (stack == nullptr) {
         baf_os_free(t);
         return nullptr;
     }
-    *t = Task{};
     t->stack = stack;
     t->stack_low = reinterpret_cast<uintptr_t>(stack) + kTaskMappingBytes - kTaskWarmBytes;
+#endif
     {
         Lock lock(tasks_mutex);
         t->all_prev = nullptr;
@@ -910,7 +1140,7 @@ void recycle_task(Worker* w, Task* t) {
         }
         while (destroy_list != nullptr) {
             Task* next = destroy_list->queue_next;
-            destroy_task(destroy_list);
+            destroy_task(w, destroy_list);
             destroy_list = next;
         }
         return;
@@ -924,7 +1154,7 @@ void recycle_task(Worker* w, Task* t) {
             return;
         }
     }
-    destroy_task(t);
+    destroy_task(w, t);
 }
 
 void task_exit_cb(Task* t, void*) {
@@ -1055,7 +1285,10 @@ void trace_fault(void* ucontext) {
 #endif
 }
 
-void overflow_handler(int sig, void* info, void* ucontext) {
+// Runs on the alternate signal stack, which the interrupted code's stack
+// limit does not describe: it clears the limit before calling anything.
+BAF_NO_SPLIT_STACK void overflow_handler(int sig, void* info, void* ucontext) {
+    set_stack_guard(0);
     // si_addr follows si_signo, si_errno, si_code and padding on 64-bit Linux.
     const uintptr_t addr = *reinterpret_cast<uintptr_t*>(static_cast<uint8_t*>(info) + 16);
     // Only threads that run tasks set an alternate stack; on any other
@@ -1063,7 +1296,9 @@ void overflow_handler(int sig, void* info, void* ucontext) {
     Worker* w = current_worker();
     Task* t = (w != nullptr && is_known_worker(w)) ? w->current : nullptr;
     if (t != nullptr && sig == static_cast<int>(kSigSegv)) {
-        if (!t->is_main && t->stack != nullptr) {
+        if (BAF_SEGMENTED_STACKS && !t->is_main) {
+            // Segments have no guard pages; this fault is not an overflow.
+        } else if (!t->is_main && t->stack != nullptr) {
             const uintptr_t base = reinterpret_cast<uintptr_t>(t->stack);
             if (addr >= base && addr < base + kGuardBytes) {
                 write_overflow("panic: stack overflow (task stack limit is 64 MiB)\n");
@@ -1133,6 +1368,7 @@ void install_overflow_handler() {
 
 // Gives the pages a finished task grew back to the kernel and closes them
 // again. Runs on that stack, whose live frames all sit in the warm region.
+#if !BAF_SEGMENTED_STACKS
 void release_grown_stack(Task* t) {
     const uintptr_t warm = reinterpret_cast<uintptr_t>(t->stack) + kTaskMappingBytes - kTaskWarmBytes;
     if (t->stack_low >= warm) {
@@ -1144,6 +1380,7 @@ void release_grown_stack(Task* t) {
         t->stack_low = warm;
     }
 }
+#endif
 
 [[noreturn]] void task_entry() {
     Task* t = current_worker()->current;
@@ -1152,7 +1389,9 @@ void release_grown_stack(Task* t) {
     } else {
         t->fn(t->env);
     }
+#if !BAF_SEGMENTED_STACKS
     release_grown_stack(t);
+#endif
     t->child_runner = nullptr;
     t->scope_state = nullptr;
     t->child_fn = nullptr;
@@ -1178,6 +1417,7 @@ void worker_thread_entry() {
         park_worker_for_gc(w);
     }
     worker_sched_loop(w);
+    flush_seg_cache(w);
 
     __atomic_store_n(&w->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
     notify_world();
@@ -2051,6 +2291,7 @@ void worker_sched_loop(Worker* w) {
         }
         hand_off_poller();
         w->current = next;
+        set_stack_guard(next->stack_guard);
         ctx_switch(&w->sched_sp, next->sp);
         finish_park(w);
     }
@@ -2441,12 +2682,11 @@ void shutdown_task_resources_impl() {
             if (w->sig_stack != nullptr) {
                 baf_sys_munmap(w->sig_stack, kSigMappingBytes);
             }
+            flush_seg_cache(w);
             while (w->local_free_head != nullptr) {
                 Task* t = w->local_free_head;
                 w->local_free_head = t->queue_next;
-                if (t->stack != nullptr) {
-                    baf_sys_munmap(t->stack, kTaskMappingBytes);
-                }
+                free_task_stack(nullptr, t);
                 baf_os_free(t);
             }
             baf_os_free(w);
@@ -2470,19 +2710,16 @@ void shutdown_task_resources_impl() {
     while (main_worker.local_free_head != nullptr) {
         Task* t = main_worker.local_free_head;
         main_worker.local_free_head = t->queue_next;
-        if (t->stack != nullptr) {
-            baf_sys_munmap(t->stack, kTaskMappingBytes);
-        }
+        free_task_stack(nullptr, t);
         baf_os_free(t);
     }
     while (global_free_tasks != nullptr) {
         Task* t = global_free_tasks;
         global_free_tasks = t->queue_next;
-        if (t->stack != nullptr) {
-            baf_sys_munmap(t->stack, kTaskMappingBytes);
-        }
+        free_task_stack(nullptr, t);
         baf_os_free(t);
     }
+    flush_seg_cache(&main_worker);
     global_free_count = 0;
 
     if (main_worker.sched_stack != nullptr) {
@@ -2848,7 +3085,7 @@ void baf_task_spawn_scoped(BafTaskFn fn, void* env, uint64_t cancel_handle) {
     t->roots = nullptr;
     t->locals = (w != nullptr && w->current != nullptr) ? w->current->locals : nullptr;
     __atomic_store_n(&t->cancel_node, reinterpret_cast<CancelNode*>(cancel_handle), __ATOMIC_RELEASE);
-    t->sp = init_context(static_cast<uint8_t*>(t->stack) + kTaskMappingBytes, task_entry);
+    t->sp = init_context(task_stack_top(t), task_entry);
     if (w != nullptr) {
         __atomic_store_n(&w->live_delta, w->live_delta + 1, __ATOMIC_RELEASE);
     }
@@ -2870,7 +3107,7 @@ void baf_task_spawn_child(BafTaskChildFn runner, void* state, void* fn_ptr, void
     t->roots = nullptr;
     t->locals = (w != nullptr && w->current != nullptr) ? w->current->locals : nullptr;
     __atomic_store_n(&t->cancel_node, reinterpret_cast<CancelNode*>(cancel_handle), __ATOMIC_RELEASE);
-    t->sp = init_context(static_cast<uint8_t*>(t->stack) + kTaskMappingBytes, task_entry);
+    t->sp = init_context(task_stack_top(t), task_entry);
     if (w != nullptr) {
         __atomic_store_n(&w->live_delta, w->live_delta + 1, __ATOMIC_RELEASE);
     }
@@ -3062,3 +3299,173 @@ void baf_task_drain(void) {
 }
 
 } // extern "C"
+
+#if BAF_SEGMENTED_STACKS
+
+// The thread pointer from process start until baf_task_init, so the stack
+// check in every function reads a limit of 0. _start installs it.
+extern "C" baf_thread_detail::WorkerHeader baf_boot_tls;
+baf_thread_detail::WorkerHeader baf_boot_tls{};
+
+// Finds or makes the segment a function that needs `need` bytes past the
+// limit continues on, after the one task t runs on. Runs on the worker's
+// scheduler stack, with the stack limit 0. fp and ra are the frame record and
+// the return address of __morestack's caller, for the overflow trace.
+extern "C" [[gnu::used]] void* baf_morestack_slow(void* raw_task, uint64_t need, uintptr_t fp, uintptr_t ra) {
+    auto* t = static_cast<Task*>(raw_task);
+    Worker* w = current_worker();
+    StackSeg* cur = t->seg;
+    if (cur->next != nullptr) {
+        // Cached, but too small for this frame.
+        release_spare_segs(w, t);
+    }
+    uint64_t want = need + kSegReserve;
+    if (want < cur->size * 2) {
+        want = cur->size * 2;
+    }
+    const uint32_t cls = seg_class_for(want);
+    const uint64_t size = uint64_t{1} << (cls + kSegMinShift);
+    if (cls >= kSegClasses || t->stack_bytes + size > kTaskStackBytes) {
+        write_overflow("panic: stack overflow (task stack limit is 64 MiB)\n");
+        baf_trace_detail::print_trace_from(ra, fp);
+        baf_sys_exit(1);
+    }
+    StackSeg* s = alloc_seg(w, cls);
+    if (s == nullptr) {
+        write_overflow("panic: out of memory growing task stack\n");
+        baf_sys_exit(1);
+    }
+    s->prev = cur;
+    cur->next = s;
+    t->stack_bytes += s->size;
+    return s;
+}
+
+// Called by a function's prologue when its frame does not fit above the
+// stack limit, with the frame size in r10 and the size of its stack
+// arguments in r11. The return address points at a ret that follows the
+// call; the function's body starts one byte later.
+//
+// On the current segment, __morestack leaves a frame record whose return
+// address is the function's caller, so frame-pointer walks pass through.
+// It copies the stack arguments to the top of the next segment and calls the
+// body there. When the body returns, it switches back and returns through
+// the function's ret, which keeps call and return predictions paired.
+//
+// Only rax, r10 and r11 are free on entry; the argument registers are kept.
+extern "C" BAF_NO_SPLIT_STACK [[gnu::naked, gnu::used]] void __morestack() {
+    asm volatile(
+        "pop %%rax\n"                    // RA, the function's ret
+        "push %%rbp\n"                   // frame record: caller's rbp, caller's return address
+        "mov %%rsp, %%rbp\n"
+        "push %%rax\n"                   // -8(%%rbp): RA
+        "push %%rdi\n"                   // -16
+        "push %%rsi\n"                   // -24
+        "push %%rdx\n"                   // -32
+        "push %%rcx\n"                   // -40
+        "mov %%fs:8, %%rdi\n"            // Task*
+        "mov %c[seg](%%rdi), %%rsi\n"    // current segment
+        "mov 8(%%rsi), %%rdx\n"          // cached next segment
+        "lea 32(%%r10,%%r11), %%rcx\n"   // bytes needed above the next limit
+        "test %%rdx, %%rdx\n"
+        "jz 2f\n"
+        "mov 24(%%rdx), %%rax\n"
+        "sub 16(%%rdx), %%rax\n"
+        "cmp %%rcx, %%rax\n"
+        "jae 3f\n"
+        // Slow path, on the scheduler stack, which is idle while a task runs.
+        "2:\n"
+        "movq $0, %%fs:112\n"
+        "mov %%fs:0, %%rax\n"
+        "mov %c[sched_sp](%%rax), %%rax\n"
+        "sub $256, %%rax\n"
+        "and $-16, %%rax\n"
+        "mov %%rax, %%rsp\n"
+        "push %%r8\n"
+        "push %%r9\n"
+        "push %%r10\n"
+        "push %%r11\n"
+        "sub $128, %%rsp\n"
+        "movdqu %%xmm0, 0(%%rsp)\n"
+        "movdqu %%xmm1, 16(%%rsp)\n"
+        "movdqu %%xmm2, 32(%%rsp)\n"
+        "movdqu %%xmm3, 48(%%rsp)\n"
+        "movdqu %%xmm4, 64(%%rsp)\n"
+        "movdqu %%xmm5, 80(%%rsp)\n"
+        "movdqu %%xmm6, 96(%%rsp)\n"
+        "movdqu %%xmm7, 112(%%rsp)\n"
+        "mov %%rcx, %%rsi\n"
+        "mov %%rbp, %%rdx\n"
+        "mov -8(%%rbp), %%rcx\n"
+        "call baf_morestack_slow\n"
+        "movdqu 0(%%rsp), %%xmm0\n"
+        "movdqu 16(%%rsp), %%xmm1\n"
+        "movdqu 32(%%rsp), %%xmm2\n"
+        "movdqu 48(%%rsp), %%xmm3\n"
+        "movdqu 64(%%rsp), %%xmm4\n"
+        "movdqu 80(%%rsp), %%xmm5\n"
+        "movdqu 96(%%rsp), %%xmm6\n"
+        "movdqu 112(%%rsp), %%xmm7\n"
+        "add $128, %%rsp\n"
+        "pop %%r11\n"
+        "pop %%r10\n"
+        "pop %%r9\n"
+        "pop %%r8\n"
+        "mov %%rax, %%rdx\n"
+        "mov %%fs:8, %%rdi\n"
+        "lea -40(%%rbp), %%rsp\n"
+        // Switch to segment rdx for task rdi.
+        "3:\n"
+        "mov %%rbp, 32(%%rdx)\n"         // old_sp: the frame record
+        "mov %%rdx, %c[seg](%%rdi)\n"
+        "mov 16(%%rdx), %%rax\n"
+        "mov %%rax, %c[guard](%%rdi)\n"
+        "mov %%rax, %%fs:112\n"
+        "mov 24(%%rdx), %%rax\n"
+        "sub %%r11, %%rax\n"
+        "and $-16, %%rax\n"              // where the stack arguments go
+        "xor %%ecx, %%ecx\n"
+        "4:\n"
+        "cmp %%r11, %%rcx\n"
+        "jae 5f\n"
+        "mov 16(%%rbp,%%rcx), %%rsi\n"
+        "mov %%rsi, (%%rax,%%rcx)\n"
+        "add $8, %%rcx\n"
+        "jmp 4b\n"
+        "5:\n"
+        "mov -8(%%rbp), %%r10\n"
+        "inc %%r10\n"                    // the body, after the ret
+        "mov -16(%%rbp), %%rdi\n"
+        "mov -24(%%rbp), %%rsi\n"
+        "mov -32(%%rbp), %%rdx\n"
+        "mov -40(%%rbp), %%rcx\n"
+        "mov %%rax, %%rsp\n"
+        "call *%%r10\n"
+        // The body returned. Its results may be in rax, rdx, rcx and r8
+        // (LLVM returns aggregates of up to four words in registers) and in
+        // xmm0 to xmm3, so only rsi, rdi, r10 and r11 are free. The task may
+        // have moved to another worker meanwhile.
+        "mov %%fs:8, %%r10\n"
+        "mov %c[seg](%%r10), %%rsi\n"
+        "mov (%%rsi), %%rdi\n"
+        "mov %%rdi, %c[seg](%%r10)\n"
+        "mov 16(%%rdi), %%r11\n"
+        "mov %%r11, %c[guard](%%r10)\n"
+        "mov %%r11, %%fs:112\n"
+        "mov 32(%%rsi), %%rsp\n"
+        "mov -8(%%rsp), %%r11\n"         // RA
+        "pop %%rbp\n"
+        "push %%r11\n"
+        "ret\n"
+        ".globl baf_morestack_end\n"
+        "baf_morestack_end:\n"
+        // lld requires this whenever it links split-stack objects. It would
+        // route a function that calls code without split-stack prologues here.
+        ".globl __morestack_non_split\n"
+        ".set __morestack_non_split, __morestack\n"
+        :
+        : [seg] "i"(__builtin_offsetof(Task, seg)), [guard] "i"(__builtin_offsetof(Task, stack_guard)),
+          [sched_sp] "i"(__builtin_offsetof(Worker, sched_sp)));
+}
+
+#endif

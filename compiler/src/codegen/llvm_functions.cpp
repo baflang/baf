@@ -122,6 +122,12 @@ void CodegenImpl::emit_start_asm() {
         ".globl _start\n"
         ".type _start, @function\n"
         "_start:\n"
+        // Point the thread pointer at a block whose stack limit (%fs:112) is
+        // 0, before the first function's split-stack check reads it.
+        "    mov $158, %eax\n" // arch_prctl
+        "    mov $0x1002, %edi\n" // ARCH_SET_FS
+        "    lea baf_boot_tls(%rip), %rsi\n"
+        "    syscall\n"
         "    xor %rbp, %rbp\n"
         "    mov %rsp, %rdi\n"
         "    and $-16, %rsp\n"

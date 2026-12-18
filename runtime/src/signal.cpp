@@ -27,6 +27,7 @@ constexpr int64_t kSlotCount = 128;
 constexpr uint64_t kSigIgn = 1;
 constexpr uint64_t kSaRestart = 0x10000000;
 constexpr uint64_t kSaRestorer = 0x04000000;
+constexpr uint64_t kSaOnstack = 0x08000000;
 constexpr uint64_t kEfdNonblock = 04000;
 constexpr uint64_t kEfdCloexec = 02000000;
 constexpr int16_t kPollIn = 1;
@@ -90,7 +91,24 @@ asm(".text\n"
 #error "unsupported architecture"
 #endif
 
-void handle_signal(int sig) {
+void handle_signal_body(int sig);
+
+// Runs on the thread's alternate signal stack where it has one, so a signal
+// frame never lands on a small task stack segment. The stack limit describes
+// the interrupted stack, not this one, so it is cleared while the handler runs.
+BAF_NO_SPLIT_STACK void handle_signal(int sig) {
+#if defined(__x86_64__)
+    uintptr_t guard;
+    asm volatile("movq %%fs:112, %0" : "=r"(guard));
+    baf_thread_detail::set_stack_guard(0);
+    handle_signal_body(sig);
+    baf_thread_detail::set_stack_guard(guard);
+#else
+    handle_signal_body(sig);
+#endif
+}
+
+void handle_signal_body(int sig) {
     if (sig < 1 || sig > kMaxSignal) {
         return;
     }
@@ -138,7 +156,7 @@ int64_t update_dispositions_locked(uint64_t mask) {
             act.handler = kSigIgn;
         } else if ((wanted & b) != 0) {
             act.handler = reinterpret_cast<uint64_t>(&handle_signal);
-            act.flags = kSaRestart | kSaRestorer;
+            act.flags = kSaRestart | kSaRestorer | kSaOnstack;
             act.restorer = reinterpret_cast<uint64_t>(&baf_signal_restorer);
             // Block every signal while the handler runs, so it never nests.
             act.mask = ~uint64_t(0);
