@@ -261,7 +261,8 @@ std::expected<void, std::string> compile_program(const Program& prog, const Comp
 
 namespace {
 
-std::expected<void, std::string> compile_loaded(const Program& prog, const CompileOptions& opts) {
+// strip leaves debug info out of the linked binary.
+std::expected<void, std::string> compile_loaded(const Program& prog, const CompileOptions& opts, bool strip) {
     if (opts.check_only || opts.emit_ir) return compile_program(prog, opts, {}, {});
 
     TempFileGuard obj_guard{make_temp_path("baf_obj", ".o")};
@@ -313,6 +314,9 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
     if (!runtime_obj_guard.path.empty()) {
         link_args.push_back(runtime_obj_guard.path.c_str());
     }
+    if (strip) {
+        link_args.push_back("--strip-debug");
+    }
     std::string lld_stdout;
     std::string lld_stderr;
     llvm::raw_string_ostream out_os(lld_stdout);
@@ -340,7 +344,7 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
 std::expected<void, std::string> compile_file(const CompileOptions& opts) {
     auto prog = ProgramLoader::load_entry(opts.input_path, opts.entry_mode);
     if (!prog) return std::unexpected(prog.error());
-    return compile_loaded(*prog, opts);
+    return compile_loaded(*prog, opts, opts.strip.value_or(prog->build.strip));
 }
 
 std::expected<std::string, std::string> check_editor_file(
@@ -417,7 +421,8 @@ std::expected<int, std::string> run_compiled(
     auto prog = ProgramLoader::load_entry(build_opts.input_path, entry_mode);
     if (!prog) return std::unexpected(prog.error());
     if (should_run && !should_run(*prog)) return 0;
-    auto compiled = compile_loaded(*prog, build_opts);
+    // Never stripped: a failing run or test needs its stack trace.
+    auto compiled = compile_loaded(*prog, build_opts, false);
     if (!compiled) {
         return std::unexpected(compiled.error());
     }

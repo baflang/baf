@@ -3,6 +3,7 @@
 #include "codegen/llvm_codegen.hpp"
 
 #include <expected>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -16,6 +17,8 @@ struct CompileOptions {
     bool report_escapes = false;
     bool check_only = false;
     bool recursive = true;
+    // baf build --strip / --no-strip; unset uses [build] strip from baf.toml.
+    std::optional<bool> strip;
     EntryMode entry_mode = EntryMode::Main;
     int test_results_fd = -1;
     std::vector<std::string> program_args;

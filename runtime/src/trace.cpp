@@ -130,6 +130,7 @@ struct Reader {
 struct Debug {
     bool loaded = false;
     bool usable = false;
+    const char* unavailable = "the program file cannot be read"; // why, when not usable
     uintptr_t bias = 0; // run-time address minus link-time address
     Span info, abbrev, line, str, ranges;
 };
@@ -656,6 +657,7 @@ void load_debug() {
     }
     (void)syscall(SYS_close, static_cast<uint64_t>(fd));
     if (addr < 0) return; // an error, or the file was too small
+    debug.unavailable = "the program file is not a readable ELF file";
     const auto* file = reinterpret_cast<const uint8_t*>(addr);
     const uint64_t file_size = static_cast<uint64_t>(size);
     const auto* ehdr = reinterpret_cast<const Elf64_Ehdr*>(file);
@@ -693,6 +695,7 @@ void load_debug() {
         else if (bytes_equal(name, len, ".debug_ranges", 13)) debug.ranges = span;
     }
     debug.usable = debug.info.size > 0 && debug.abbrev.size > 0 && debug.line.size > 0;
+    debug.unavailable = "the program was built without debug info";
 }
 
 // ---- Walking the stack
@@ -787,7 +790,13 @@ void print_trace(const Trace& t, const BafLocation* loc) {
         }
     }
     load_debug();
-    if (!debug.usable) return;
+    if (!debug.usable) {
+        // Say so, so that a missing trace does not read as a stack of one frame.
+        write_cstr("    (no stack trace: ");
+        write_cstr(debug.unavailable);
+        write_cstr(")\n");
+        return;
+    }
     const uint64_t total = walk(t, [](uint64_t, uintptr_t) {});
 
     // Frames up to and including the place the panic message already named

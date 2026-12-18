@@ -253,6 +253,51 @@ if ! test_out="$(env -u BAF_STD_DIR "$install_dir/bin/baf" test std 2>&1)" ||
 fi
 echo "PASS installed baf test std from its source checkout"
 
+# baf build --strip, or [build] strip in the root baf.toml, leaves out debug info,
+# and a panic says why there is no trace. --no-strip and baf run keep it.
+strip_dir="$tmp_dir/strip"
+mkdir -p "$strip_dir"
+cp "$E2E_DIR/panic_trace.baf" "$strip_dir/main.baf"
+strip_want=$'panic: index out of range [-1] with length 0\n    at strip_demo/main.baf:14:9 in Stack.top'
+strip_want+=$'\n    (no stack trace: the program was built without debug info)'
+has_debug_info() { readelf -S "$1" | grep -q '\.debug_info'; }
+strip_check() {
+    local label="$1" bin="$2" stripped="$3"
+    if [[ "$stripped" == yes ]]; then
+        local err
+        err="$("$bin" method 2>&1 >/dev/null || true)"
+        if has_debug_info "$bin" || [[ "$err" != "$strip_want" ]]; then
+            printf 'FAIL %s should strip debug info:\n%s\n' "$label" "$err"
+            exit 1
+        fi
+    elif ! has_debug_info "$bin"; then
+        echo "FAIL $label should keep debug info"
+        exit 1
+    fi
+    echo "PASS $label"
+}
+printf 'name = "strip_demo"\n' > "$strip_dir/baf.toml"
+(cd "$strip_dir" && "$BAF_BIN" build main.baf -o plain && "$BAF_BIN" build main.baf --strip -o flag)
+strip_check "baf build keeps debug info" "$strip_dir/plain" no
+strip_check "baf build --strip" "$strip_dir/flag" yes
+printf 'name = "strip_demo"\n\n[build]\nstrip = true\n' > "$strip_dir/baf.toml"
+(cd "$strip_dir" && "$BAF_BIN" build main.baf -o manifest && "$BAF_BIN" build main.baf --no-strip -o kept)
+strip_check "[build] strip = true" "$strip_dir/manifest" yes
+strip_check "baf build --no-strip overrides [build] strip" "$strip_dir/kept" no
+strip_run="$(cd "$strip_dir" && "$BAF_BIN" run main.baf -- method 2>&1 >/dev/null || true)"
+if [[ "$strip_run" != *"in main"* ]]; then
+    printf 'FAIL baf run ignores [build] strip:\n%s\n' "$strip_run"
+    exit 1
+fi
+echo "PASS baf run ignores [build] strip"
+printf 'name = "strip_demo"\n\n[build]\nstrip = "yes"\n' > "$strip_dir/baf.toml"
+if strip_err="$(cd "$strip_dir" && "$BAF_BIN" build main.baf -o bad 2>&1)" ||
+    [[ "$strip_err" != *"[build] 'strip' must be true or false"* ]]; then
+    printf 'FAIL [build] strip must be a boolean:\n%s\n' "$strip_err"
+    exit 1
+fi
+echo "PASS [build] strip must be a boolean"
+
 if manifest_diag="$(cd "$tmp_dir" && "$BAF_BIN" check "$E2E_DIR/fibonacci.baf" 2>&1)" ||
     [[ "$manifest_diag" != *"baf.toml not found"* ]]; then
     echo "FAIL manifest lookup should start from the working directory: $manifest_diag"

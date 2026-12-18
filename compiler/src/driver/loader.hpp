@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ast/ast.hpp"
+#include "driver/project.hpp"
 
 #include <array>
 #include <cstdint>
@@ -46,6 +47,7 @@ struct Program {
     std::vector<LoadedPackage> packages; // Topologically ordered, dependencies first
     size_t root_pkg_id = 0;
     EntryMode entry_mode = EntryMode::Main;
+    BuildSettings build; // from the baf.toml of the project being built
 };
 
 using SourceOverlays = std::unordered_map<std::string, std::string>;

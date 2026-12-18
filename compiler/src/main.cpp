@@ -13,7 +13,8 @@ namespace {
 void print_usage() {
     std::println(stderr,
                  "Usage:\n"
-                 "  baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir] [--report-escapes]\n"
+                 "  baf build <path> [-o <out>] [--debug | --optimized | -O] [--strip | --no-strip] [--emit-ir]\n"
+                 "            [--report-escapes]\n"
                  "  baf run <path> [--debug | --optimized | -O] [-- <args>...]\n"
                  "  baf test [path] [--debug | --optimized | -O] [--no-recursive]\n"
                  "  baf bench [path] [--debug | --optimized | -O] [--no-recursive]\n"
@@ -25,6 +26,8 @@ void print_usage() {
                  "Baf finds baf.toml in the working directory or its nearest parent.\n"
                  "baf test, baf bench and baf fmt search a directory tree, starting at '.' when no path is given.\n"
                  "baf build and baf bench default to optimized code for the host CPU.\n"
+                 "baf build --strip leaves out debug info, and with it panic stack traces; --no-strip keeps it.\n"
+                 "Without either, baf build follows 'strip' in the [build] table of baf.toml (default false).\n"
                  "baf run and baf test default to debug builds for a generic CPU.\n"
                  "Use --no-recursive to limit tests or benchmarks to one package.\n"
                  "baf build and baf check --report-escapes report heap escapes to stderr.\n"
@@ -105,6 +108,8 @@ int main(int argc, char** argv) {
             opts.profile = baf_lang::BuildProfile::Optimized;
         } else if (arg == "--debug") {
             opts.profile = baf_lang::BuildProfile::Debug;
+        } else if ((arg == "--strip" || arg == "--no-strip") && cmd == "build") {
+            opts.strip = arg == "--strip";
         } else if (arg == "--emit-ir") {
             opts.emit_ir = true;
         } else if (arg == "--report-escapes" && (cmd == "build" || cmd == "check")) {

@@ -8,10 +8,17 @@
 
 namespace baf_lang {
 
+// The [build] table. Only the root project's applies: dependencies are
+// compiled into the root project's binary.
+struct BuildSettings {
+    bool strip = false; // baf build leaves out debug info (and so panic stack traces)
+};
+
 struct ProjectManifest {
     std::filesystem::path root;
     std::string name;
     std::map<std::string, std::string> dependencies;
+    BuildSettings build;
 
     [[nodiscard]] std::expected<void, std::string> check_project_directory(
         const std::filesystem::path& dir) const;

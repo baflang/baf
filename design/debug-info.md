@@ -115,9 +115,11 @@ Measured on the benchmarks at `--optimized` against the previous compiler
 
 - **Code:** about 10.8 KB of trace reader, built with `-Os`. On top of that,
   frame pointers and unmerged panic calls add 1–2% of a program's own code.
-- **Debug sections** are not loaded at run time, and `strip` removes them.
-  A stripped binary still panics with its message and location, without the
-  trace.
+- **Debug sections** are not loaded at run time. `baf build --strip`, or
+  `strip = true` in the root project's `[build]` table, leaves them out
+  (lld `--strip-debug`), as does the `strip` tool. A stripped binary still
+  panics with its message and location, then
+  `(no stack trace: the program was built without debug info)`.
 - **Run time:** no consistent change. Medians across the benchmarks were
   within −2% to +3.4%. Repeated runs on this machine vary by about ±5%, with
   or without frame pointers.

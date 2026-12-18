@@ -113,7 +113,20 @@ std::expected<ProjectManifest, std::string> read_manifest(const fs::path& root) 
         return std::unexpected(std::format("{}: expected 'name' to be a valid package path", path));
     }
 
-    ProjectManifest manifest{root, *name, {}};
+    ProjectManifest manifest{root, *name, {}, {}};
+    if (const auto* build = config.get("build")) {
+        const auto* table = build->as_table();
+        if (!table) return std::unexpected(std::format("{}: expected a [build] table", path));
+        for (const auto& [key, value] : *table) {
+            const auto location = std::format("{}:{}:{}: [build] '{}'", path,
+                static_cast<unsigned>(key.source().begin.line), static_cast<unsigned>(key.source().begin.column),
+                key.str());
+            if (key.str() != "strip") return std::unexpected(std::format("{} is not a known setting", location));
+            const auto strip = value.value<bool>();
+            if (!strip || !value.is_boolean()) return std::unexpected(std::format("{} must be true or false", location));
+            manifest.build.strip = *strip;
+        }
+    }
     const auto* dependencies = config.get("dependencies");
     if (!dependencies) return manifest;
     const auto* table = dependencies->as_table();

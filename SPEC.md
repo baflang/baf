@@ -375,6 +375,15 @@ name = "myapp"
 
 Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at the root project. Each dependency must contain `baf.toml` at its root with matching `name`. If a tag and branch share a name, the tag takes precedence; use `refs/heads/...` or `refs/tags/...` to disambiguate.
 
+- Optional `[build]` settings apply to `baf build`. Only the root project's `baf.toml` counts. Dependencies are compiled into the root project's binary, so their `[build]` tables are ignored.
+
+```toml
+[build]
+strip = true # leave debug info out of the binary (default false)
+```
+
+`strip = true` removes the DWARF sections, which gdb and panic stack traces need. Code and run-time behavior do not change: a panic still prints its message and location, followed by `(no stack trace: the program was built without debug info)`. `baf build --strip` and `--no-strip` override the setting for one build. `baf run`, `baf test` and `baf bench` never strip.
+
 ---
 
 ## 13. Tooling, Build Profiles, Tests & Benchmarks
@@ -383,7 +392,7 @@ Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at
 - **`debug`** (`--debug`): Targets a generic CPU (`CodeGenOptLevel::None`, `-O0`). Default for `baf run` and `baf test`.
 - **`optimized`** (`--optimized` / `-O`): Targets the host CPU (`OptimizationLevel::O3`, `CodeGenOptLevel::Aggressive`). Default for `baf build` and `baf bench`.
 - **Commands:**
-  - `baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir] [--report-escapes]`
+  - `baf build <path> [-o <out>] [--debug | --optimized | -O] [--strip | --no-strip] [--emit-ir] [--report-escapes]`
   - `baf run <path> [--debug | --optimized | -O] [-- <args>...]`
   - `baf test [path] [--debug | --optimized | -O] [--no-recursive]`
   - `baf bench [path] [--debug | --optimized | -O] [--no-recursive]`
@@ -392,6 +401,8 @@ Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at
   - `baf version`
 
 For `baf build`, `baf run`, and `baf check`, pass a directory to compile the package or a `.baf` file to compile it standalone.
+
+`baf build --strip` leaves debug info out of the executable, and `--no-strip` keeps it. Without either flag, `baf build` follows `strip` in the `[build]` table of `baf.toml` (§12).
 
 `baf build --report-escapes` prints source locations and reasons for heap escapes to stderr, including those in imported packages. It reports boxed locals, `new(T)` allocations that remain on the heap, closure environments, method receivers, interface boxes, and captured defer arguments. Reports reflect the selected build profile's stack promotion decisions.
 
