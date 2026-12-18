@@ -436,7 +436,9 @@ private:
     const Type* check_fmt_call(const CallExpr& call, const Expr* call_expr, ResolvedCall::Kind kind,
                                SemaResult& res);
     const Type* check_field(const FieldExpr& field, const Expr* field_expr, SemaResult& res);
-    const Type* check_struct_lit(const StructLitExpr& lit, SourceSpan span, SemaResult& res);
+    // `hint` types a literal written without a type name, `{...}`.
+    const Type* check_struct_lit(const StructLitExpr& lit, SourceSpan span, SemaResult& res,
+                                 const Type* hint = nullptr);
     const Type* check_slice_lit(const SliceLitExpr& lit, SourceSpan span, SemaResult& res);
     const Type* check_array_lit(const ArrayLitExpr& lit, SourceSpan span, SemaResult& res);
     std::optional<int64_t> const_index_value(const Expr* e, SemaResult& res);

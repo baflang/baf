@@ -508,7 +508,7 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
         return cv;
     }
     if (const auto* slit = std::get_if<StructLitExpr>(&e->node)) {
-        const Type* st_ty = check_struct_lit(*slit, e->span, res);
+        const Type* st_ty = check_struct_lit(*slit, e->span, res, expected_ty);
         if (!st_ty || !st_ty->is_struct()) return std::nullopt;
         res.expr_types[e] = st_ty;
         const StructInfo* sinfo = st_ty->struct_info;

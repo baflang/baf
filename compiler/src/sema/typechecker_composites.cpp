@@ -5,8 +5,11 @@
 
 namespace baf_lang {
 
-const Type* TypeChecker::check_struct_lit(const StructLitExpr& lit, SourceSpan span, SemaResult& res) {
+const Type* TypeChecker::check_struct_lit(const StructLitExpr& lit, SourceSpan span, SemaResult& res,
+                                          const Type* hint) {
     const Type* st_ty = nullptr;
+    // How the literal names its type in diagnostics: `pkg.Name` as written, or the inferred type.
+    std::string written_name = lit.pkg_alias.empty() ? lit.type_name : lit.pkg_alias + "." + lit.type_name;
     std::vector<const Type*> resolved_targs;
     if (!lit.type_args.empty()) {
         resolved_targs.reserve(lit.type_args.size());
@@ -17,7 +20,28 @@ const Type* TypeChecker::check_struct_lit(const StructLitExpr& lit, SourceSpan s
         }
     }
 
-    if (!lit.pkg_alias.empty()) {
+    if (lit.type_name.empty()) {
+        // `{...}` takes its struct type from the position it is written in.
+        if (hint == nullptr || !hint->is_struct()) {
+            if (hint == nullptr) {
+                diag_.report_error(span, "cannot infer type of struct literal; write `Name{...}`");
+            } else if (hint->is_pointer() && hint->elem->is_struct()) {
+                diag_.report_error(span, std::format("cannot infer type of struct literal: expected type '{}' "
+                                                     "is a pointer; write `&{}{{...}}`",
+                                                     hint->name, hint->elem->name));
+            } else {
+                diag_.report_error(span, std::format("cannot infer type of struct literal: expected type '{}' "
+                                                     "is not a struct; write `Name{{...}}`", hint->name));
+            }
+            return nullptr;
+        }
+        st_ty = hint;
+        written_name = hint->name;
+        if (st_ty->struct_info->owner_pkg_id != current_pkg_id_ && !st_ty->struct_info->is_public) {
+            diag_.report_error(span, std::format("cannot access private struct '{}'", hint->name));
+            return nullptr;
+        }
+    } else if (!lit.pkg_alias.empty()) {
         auto dep_id = lookup_import(lit.pkg_alias);
         if (!dep_id) {
             diag_.report_error(span, std::format("undefined package '{}'", lit.pkg_alias));
@@ -92,8 +116,8 @@ const Type* TypeChecker::check_struct_lit(const StructLitExpr& lit, SourceSpan s
             for (const auto& sf : sinfo->fields) {
                 if (!sf.is_public) {
                     diag_.report_error(span,
-                                       std::format("cannot use positional struct literal on '{}.{}' with private field '{}'",
-                                                   lit.pkg_alias, sinfo->name, sf.name));
+                                       std::format("cannot use positional struct literal on '{}' with private field '{}'",
+                                                   written_name, sf.name));
                     break;
                 }
             }

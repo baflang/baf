@@ -2005,6 +2005,98 @@ void test_redeclared_types() {
         EXPECT_EQ(msgs.size(), size_t{2});
         EXPECT_TRUE(msgs.size() == 2 && msgs[0] == "redeclaration of top-level symbol 'P'");
         EXPECT_TRUE(msgs.size() == 2 && msgs[1].find("'y'") != std::string::npos);
+void test_inferred_struct_literals() {
+    using namespace baf_lang;
+    const auto check = [](std::string_view source) {
+        DiagnosticEngine diag;
+        const std::string text(source);
+        Lexer lexer(text, diag);
+        const auto tokens = lexer.tokenize();
+        Parser parser(tokens, diag);
+        auto file = parser.parse_file();
+        if (file && !diag.has_errors()) {
+            TypeChecker checker(diag);
+            (void)checker.check(*file, "");
+        }
+        return diag.format_all("lit.baf");
+    };
+    constexpr std::string_view prelude =
+        "type P struct {\n    x i64\n    y i64\n}\n"
+        "type L struct {\n    a P\n    b P\n}\n"
+        "type I interface { f() void }\n"
+        "fn take(p P) i64 { return p.x }\n"
+        "fn take_i(i I) void {}\n"
+        "fn take_any(a any) void {}\n"
+        "fn id<T>(v T) T { return v }\n";
+
+    const struct {
+        std::string_view body;
+        std::string_view error;
+    } rejected[] = {
+        {"x := {1, 2}\n_ = x", "cannot infer type of struct literal; write `Name{...}`"},
+        {"var a any = {1, 2}\n_ = a", "expected type 'any' is not a struct"},
+        {"take_any({})", "expected type 'any' is not a struct"},
+        {"take_i({})", "expected type 'I' is not a struct"},
+        {"var n i64 = {1}\n_ = n", "expected type 'i64' is not a struct"},
+        {"var p *P = {1, 2}\n_ = p", "is a pointer; write `&P{...}`"},
+        {"var p *P = &{1, 2}\n_ = p", "behind '&'; write `&P{...}`"},
+        {"_ = id({1, 2})", "cannot infer type argument 'T'"},
+        {"_ = take({1})", "struct literal 'P' has 1 fields, expected 2"},
+        {"_ = take({z: 1})", "unknown field 'z' in struct 'P'"},
+        {"_ = take({1, \"a\"})", "cannot use 'str' as field 'y' of type 'i64'"},
+        {"_ = take({x: 1, 2})", "cannot mix named and positional fields"},
+        {"_ = []P{{1, 2}, {{3}, 4}}", "expected type 'i64' is not a struct"},
+        {"_ = [][]P{{{1, 2}}}", "expected type '[]P' is not a struct"},
+        {"p := P{}\nif p.x == {1} {\n}", "expected expression, got '{'"},
+    };
+    for (const auto& c : rejected) {
+        const std::string source = std::format("{}fn f() void {{\n{}\n}}\n", prelude, c.body);
+        const std::string errors = check(source);
+        if (!errors.contains(c.error)) {
+            std::println(stderr, "inferred struct literal check missed '{}' in:\n{}got: {}", c.error, source, errors);
+            ++g_failures;
+        }
+    }
+    // Package-level initializers need a declared type too.
+    for (std::string_view source : {"type P struct { x i64 }\nvar g = {1}\n",
+                                    "type P struct { x i64 }\nconst C = {x: 1}\n"}) {
+        const std::string errors = check(source);
+        if (!errors.contains("cannot infer type of struct literal")) {
+            std::println(stderr, "inferred struct literal check missed package-level case:\n{}got: {}", source, errors);
+            ++g_failures;
+        }
+    }
+
+    constexpr std::string_view accepted[] = {
+        "_ = []P{{1, 2}, {x: 3}, {}}\n_ = [2]P{{1, 2}}",
+        "_ = map[str]P{\"a\": {1, 2}, \"b\": {y: 3}}",
+        "_ = L{{1, 2}, {x: 3}}\n_ = L{b: {}}",
+        "_ = take({1, 2}) + take({x: 1, y: 2})",
+        "var p P = {1, 2}\np = {x: 3}\nps := []P{{}}\nps[0] = {y: 4}\nps = append(ps, {5, 6})\n_ = p",
+        "g := (n i64) P => {\n    return {n, n}\n}\n_ = g",
+        "_ = id(P{1, 2})\n_ = id<P>({1, 2})",
+        "x := 1\nif x > 0 {\n    _ = take({x, x})\n}\nfor i := 0; i < 2; i++ {\n}\nswitch x {\ncase 1:\n}",
+        "{\n    _ = take({})\n}",
+    };
+    for (std::string_view body : accepted) {
+        const std::string source = std::format("{}fn f() void {{\n{}\n}}\n", prelude, body);
+        const std::string errors = check(source);
+        if (!errors.empty()) {
+            std::println(stderr, "inferred struct literal check rejected:\n{}got: {}", source, errors);
+            ++g_failures;
+        }
+    }
+    for (std::string_view source : {
+             "type P struct { x i64\n y i64 }\nfn f() (P, P) { return {1, 2}, {} }\n",
+             "type P struct { x i64 }\nfn f() P { return {x: 1} }\n",
+             "type P struct { x i64 }\nconst C P = {1}\nvar g = [2]P{{1}, {x: 2}}\n",
+             "type Box<T> struct { v T }\ntype P struct { x i64 }\nfn f() Box<P> { return {{1}} }\n",
+         }) {
+        const std::string errors = check(source);
+        if (!errors.empty()) {
+            std::println(stderr, "inferred struct literal check rejected:\n{}got: {}", source, errors);
+            ++g_failures;
+        }
     }
 }
 
@@ -2035,6 +2127,7 @@ int main() {
     test_runtime_safety_checks();
     test_array_types();
     test_redeclared_types();
+    test_inferred_struct_literals();
 
     if (g_failures == 0) {
         std::println("All compiler unit tests passed.");

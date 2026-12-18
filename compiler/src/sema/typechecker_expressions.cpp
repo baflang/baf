@@ -63,6 +63,15 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
             return nullptr;
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {
             if (node.op == TokenKind::Amp) {
+                if (const auto* slit = std::get_if<StructLitExpr>(&node.operand->node);
+                    slit != nullptr && slit->type_name.empty()) {
+                    diag_.report_error(expr->span,
+                                       hint != nullptr && hint->is_pointer() && hint->elem->is_struct()
+                                           ? std::format("cannot infer type of struct literal behind '&'; write `&{}{{...}}`",
+                                                         hint->elem->name)
+                                           : std::string("cannot infer type of struct literal behind '&'; write `&Name{...}`"));
+                    return nullptr;
+                }
                 const Type* op_ty = check_expr(node.operand.get(), res);
                 if (!op_ty) return nullptr;
                 if (op_ty->is_tuple()) {
@@ -219,7 +228,7 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
         } else if constexpr (std::is_same_v<T, FieldExpr>) {
             return check_field(node, expr, res);
         } else if constexpr (std::is_same_v<T, StructLitExpr>) {
-            return check_struct_lit(node, expr->span, res);
+            return check_struct_lit(node, expr->span, res, hint);
         } else if constexpr (std::is_same_v<T, SliceLitExpr>) {
             return check_slice_lit(node, expr->span, res);
         } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {

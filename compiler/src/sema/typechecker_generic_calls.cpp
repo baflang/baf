@@ -234,6 +234,12 @@ bool TypeChecker::check_and_infer_generic_call_args(
         if (std::holds_alternative<FuncLitExpr>(call.args[i]->node)) {
             continue;
         }
+        // An untyped `{...}` does not bind type parameters: it is checked against
+        // the instantiated parameter type once the other arguments have fixed it.
+        if (const auto* slit = std::get_if<StructLitExpr>(&call.args[i]->node);
+            slit != nullptr && slit->type_name.empty()) {
+            continue;
+        }
         // An earlier argument may fix the type of a numeric literal here.
         const Type* hint = nullptr;
         if (const auto* name = std::get_if<NamedTypeExpr>(&pattern(i)->node);

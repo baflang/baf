@@ -375,6 +375,13 @@ std::unique_ptr<Expr> Parser::parse_primary() {
         expect(TokenKind::RParen, "expected ')'");
         return inner;
     }
+    case TokenKind::LBrace:
+        // `{...}` with no type name: a struct literal typed by its context. Where a
+        // block may follow (an `if`, `for` or `switch` header) `{` opens that block.
+        if (allow_struct_lit_) {
+            return parse_struct_lit("", "", {}, t.span.start);
+        }
+        [[fallthrough]];
     default:
         diag_.report_error(t.span,
                            std::format("expected expression, got '{}'",

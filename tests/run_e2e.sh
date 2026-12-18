@@ -57,6 +57,7 @@ CLOSURES_EXPECTED=$'double=12\nnil=true,true\ncnt=15,17,101\nnest=34,35\niife=47
 MULTI_RETURN_EXPECTED=$'div=3,2\nfwd=4,5\nredecl=4,3\nswap=20,10\npipe=7,1\nclos=49,51\ngc=42,ok\nlive=0\nok=10,true'
 DEFER_SWITCH_EXPECTED=$'clos:last\nloop:2\nloop:1\nloop:0\nd2:20\nd1:10\nreturning\nholder=123\nlive=0\nsw_num=zero,small,other\nsw_str=1,2,9\nsw_tagless=neg,zero,pos\nloop_sw=417\nsw_wide_short=0,1,3,8,-1\nsw_wide_long=0,9,16,17,-1\nsw_comptime=11,33,-1'
 GENERICS_EXPECTED=$'id=42,hello\nswap=abc,123\nbox=15,45\nbox_recv=4\nnested=88\npair=yes,true\nmap_slice=4,2,8\nfnval=99\nset=true,false\nnode=2,2\nlive=0'
+INFERRED_STRUCT_LIT_EXPECTED=$'slice=3,3,4,0\narray=2,2,0\nnested_slices=2,6\nmap=3,9\nnested=2,3,l1,5,0\ncall=3,30\nmethod=3,4\nvariadic=7\npkg=22\nreturn=0,2\ntuple=15,true,true\nassign=7,0,9,100,11\ngeneric_struct=7\ngeneric_call=100,8\ngeneric_fixed=42\nappend=6,1\nglobals=0,4,3,5\nclosure=42'
 VARIADIC_EXPECTED=$'sum=0,1,6\nspread=15\njoin=[a, b, c],[]\nany=3,0\nnil=true,false\ngeneric=7,y,4\nmethod=48\nvalues=3,15,103\nshared=99\nappend=10,5,4,7,abcd\nappend_gc=w0,w49\nlog:n=42,true,1.5,200,-3,<Point>,<nil>\nsprintf=a/ff,%d\ngc=321\nlive=0'
 SOURCE_LOCATION_EXPECTED=$'here=baf/tests/e2e/source_location.baf:49:18:main\ndirect=baf/tests/e2e/source_location.baf:50:5:main\nchain=baf/tests/e2e/source_location.baf:51:5:main\nvalue=baf/tests/e2e/source_location.baf:52:10:main\nlog_method=baf/tests/e2e/source_location.baf:56:5:main\nlog_bound=baf/tests/e2e/source_location.baf:57:10:main\nlog_iface=baf/tests/e2e/source_location.baf:26:1:Logger.info\ngeneric=baf/tests/e2e/source_location.baf:61:5:main\ngeneric=baf/tests/e2e/source_location.baf:62:5:main\ndefer=baf/tests/e2e/source_location.baf:40:11:deferred\ntracked_defer=baf/tests/e2e/source_location.baf:64:5:main\nclosure=baf/tests/e2e/source_location.baf:65:18:main'
 GENERICS_PKG_EXPECTED=$'xpkg=21,42'
@@ -85,6 +86,7 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/structs_and_gc.baf" "$GC_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/nested_struct_gc.baf" "$NESTED_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/imports_pkg/main.baf" "$IMPORTS_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/inferred_struct_lit/main.baf" "$INFERRED_STRUCT_LIT_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/slices.baf" "$SLICES_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/arrays.baf" "$ARRAYS_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/maps.baf" "$MAPS_EXPECTED" "$flag" "$mode"
@@ -836,6 +838,15 @@ fn hidden() i64 {
 fn (b *Box) hidden_m() i64 {
     return b.secret
 }
+pub fn take_box(b Box) i64 {
+    return 0
+}
+type Hidden struct {
+    pub n i64
+}
+pub fn take_hidden(h Hidden) i64 {
+    return h.n
+}
 EOF
 
 cat > "$tmp_dir/call_priv_fn.baf" <<'EOF'
@@ -872,6 +883,18 @@ if "$BAF_BIN" check "$tmp_dir/call_priv_method.baf" >/dev/null 2>&1; then
     echo "FAIL private method access was not rejected"
     exit 1
 fi
+for lit_case in "priv.take_box({secret: 1})" "priv.take_box({1})" "priv.take_hidden({n: 1})"; do
+    cat > "$tmp_dir/priv_inferred_lit.baf" <<EOF
+import "baf_e2e/priv"
+fn main() void {
+    _ = $lit_case
+}
+EOF
+    if "$BAF_BIN" check "$tmp_dir/priv_inferred_lit.baf" >/dev/null 2>&1; then
+        echo "FAIL private struct or field in an inferred struct literal was not rejected: $lit_case"
+        exit 1
+    fi
+done
 echo "PASS cross-package private visibility rejection"
 
 # Verify the old suffix is ordinary source and the new suffix runs a failing test.
