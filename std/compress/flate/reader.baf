@@ -1,0 +1,393 @@
+import (
+	"bufio"
+	"errors"
+	"io"
+)
+
+type ByteInput interface {
+	read(buf []u8) (i64, error)
+	read_byte() (u8, error)
+}
+
+type BitReader struct {
+	input ByteInput
+	bits  u32
+	count i64
+}
+
+fn (b *BitReader) more() error {
+	c, err := b.input.read_byte()
+	if err != nil {
+		if io.is_eof(err) {
+			return io.unexpected_eof()
+		}
+		return err
+	}
+	b.bits = b.bits | u32(c) << u32(b.count)
+	b.count += 8
+	return nil
+}
+
+fn (b *BitReader) read_bits(n i64) (u32, error) {
+	for b.count < n {
+		try b.more()
+	}
+	value := b.bits & ((1 << u32(n)) - 1)
+	b.bits = b.bits >> u32(n)
+	b.count -= n
+	return value, nil
+}
+
+fn (b *BitReader) symbol(h *Huffman) (i64, error) {
+	if h.max_bits == 0 {
+		return 0, corrupt()
+	}
+	// Only fetch another byte when the available bits cannot resolve the
+	// symbol. In particular, never read into a gzip or zlib trailer.
+	for {
+		entry := h.table[b.bits & u32(lookup_size - 1)]
+		length := i64(entry >> 9)
+		if length != 0 && length <= b.count {
+			b.bits = b.bits >> u32(length)
+			b.count -= length
+			return i64(entry & 511), nil
+		}
+		if b.count >= lookup_bits || b.count >= h.max_bits {
+			break
+		}
+		try b.more()
+	}
+
+	// Longer canonical codes are uncommon. Resolve them by length using
+	// the first code and first symbol of each length.
+	var code i64
+	for length := 1; length <= h.max_bits; length++ {
+		bit := try b.read_bits(1)
+		code = (code << 1) | i64(bit)
+		index := code - h.first[length]
+		if index >= 0 && index < h.count[length] {
+			return i64(h.symbols[h.offset[length] + index]), nil
+		}
+	}
+	return 0, corrupt()
+}
+
+const state_header i64 = 0
+const state_stored i64 = 1
+const state_codes i64 = 2
+const state_done i64 = 3
+
+// A streaming raw DEFLATE decoder. Its memory use is independent of stream size.
+pub type Reader struct {
+	bits             BitReader
+	fixed_tables     *FixedTables
+	dynamic_literal  Huffman
+	dynamic_distance Huffman
+	code_lengths     Huffman
+	lengths          [318]u8
+	literal          *Huffman
+	distance         *Huffman
+	history          []u8
+	pos              i64
+	available        i64
+	state            i64
+	final_block      bool
+	stored           i64
+	match_left       i64
+	match_distance   i64
+	err              error
+	is_closed        bool
+}
+
+// Returns a decoder for a raw DEFLATE stream. If input also implements
+// read_byte, the decoder leaves bytes following the final block unread.
+// Otherwise it buffers input and may read beyond the end of the stream.
+pub fn new_reader(input io.Reader) *Reader {
+	return new_reader_dict(input, nil)
+}
+
+// Returns a decoder initialized with a preset dictionary. Only its last
+// 32 KiB are used. The caller must supply the same dictionary as the encoder.
+pub fn new_reader_dict(input io.Reader, dict []u8) *Reader {
+	r := new(Reader)
+	r.history = make([]u8, window_size)
+	r.fixed_tables = fixed()
+	r.reset_dict(input, dict)
+	return r
+}
+
+// Reuses the decoder for another stream without a preset dictionary.
+pub fn (r *Reader) reset(input io.Reader) void {
+	r.reset_dict(input, nil)
+}
+
+// Reuses the decoder for another stream with the specified dictionary.
+pub fn (r *Reader) reset_dict(input io.Reader, dict []u8) void {
+	if source, ok := unbox<ByteInput>(input); ok {
+		r.bits.input = source
+	} else {
+		r.bits.input = bufio.new_reader(input)
+	}
+	r.bits.bits = 0
+	r.bits.count = 0
+	dict = dictionary_tail(dict)
+	_ = copy(r.history, dict)
+	r.pos = len(dict) & window_mask
+	r.available = len(dict)
+	r.state = state_header
+	r.final_block = false
+	r.stored = 0
+	r.match_left = 0
+	r.match_distance = 0
+	r.err = nil
+	r.is_closed = false
+}
+
+// Reads decompressed bytes. Truncated streams return io.unexpected_eof()
+// and malformed streams return an error. After an error, reset is required
+// to use the decoder again.
+pub fn (r *Reader) read(dst []u8) (i64, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	if r.is_closed {
+		return 0, closed()
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	n, err := r.decode(dst)
+	r.err = err
+	return n, err
+}
+
+// Stops reading without closing the underlying input.
+// Call reset to reuse its buffers.
+pub fn (r *Reader) close() error {
+	r.is_closed = true
+	r.bits.input = nil
+	if r.err != nil && !io.is_eof(r.err) {
+		return r.err
+	}
+	return nil
+}
+
+fn (r *Reader) next_block() error {
+	header := try r.bits.read_bits(3)
+	r.final_block = header & 1 != 0
+	switch header >> 1 {
+	case 0:
+		// Stored blocks begin at the next byte boundary.
+		r.bits.bits = 0
+		r.bits.count = 0
+		length := try r.bits.read_bits(16)
+		complement := try r.bits.read_bits(16)
+		if length ^ complement != 0xffff {
+			return corrupt()
+		}
+		r.stored = i64(length)
+		r.state = state_stored
+	case 1:
+		r.literal = &r.fixed_tables.literal
+		r.distance = &r.fixed_tables.distance
+		r.state = state_codes
+	case 2:
+		try r.dynamic_block()
+		r.literal = &r.dynamic_literal
+		r.distance = &r.dynamic_distance
+		r.state = state_codes
+	default:
+		return corrupt()
+	}
+	return nil
+}
+
+fn (r *Reader) dynamic_block() error {
+	hlit := i64(try r.bits.read_bits(5)) + 257
+	hdist := i64(try r.bits.read_bits(5)) + 1
+	hclen := i64(try r.bits.read_bits(4)) + 4
+	if hlit > 286 {
+		return corrupt()
+	}
+	var alphabet [19]u8
+	for i := 0; i < hclen; i++ {
+		alphabet[code_length_order[i]] = u8(try r.bits.read_bits(3))
+	}
+	if !r.code_lengths.init(alphabet[:], false) {
+		return corrupt()
+	}
+	lengths := r.lengths[:]
+	total := hlit + hdist
+	for i := 0; i < total; {
+		symbol := try r.bits.symbol(&r.code_lengths)
+		if symbol <= 15 {
+			lengths[i] = u8(symbol)
+			i++
+			continue
+		}
+		var repeat i64
+		var value u8
+		switch symbol {
+		case 16:
+			if i == 0 {
+				return corrupt()
+			}
+			repeat = i64(try r.bits.read_bits(2)) + 3
+			value = lengths[i - 1]
+		case 17:
+			repeat = i64(try r.bits.read_bits(3)) + 3
+		case 18:
+			repeat = i64(try r.bits.read_bits(7)) + 11
+		default:
+			return corrupt()
+		}
+		if repeat > total - i {
+			return corrupt()
+		}
+		for j := 0; j < repeat; j++ {
+			lengths[i] = value
+			i++
+		}
+	}
+	if lengths[end_block] == 0 || !r.dynamic_literal.init(lengths[:hlit], true) ||
+		!r.dynamic_distance.init(lengths[hlit:total], true) {
+		return corrupt()
+	}
+	return nil
+}
+
+fn (r *Reader) finish_block() void {
+	r.state = state_header
+	if r.final_block {
+		r.state = state_done
+	}
+}
+
+fn (r *Reader) remember(data []u8) void {
+	// At most the last window of a stored block can be referenced later.
+	data = dictionary_tail(data)
+	for len(data) > 0 {
+		n := copy(r.history[r.pos:], data)
+		r.pos = (r.pos + n) & window_mask
+		r.available += n
+		if r.available > window_size {
+			r.available = window_size
+		}
+		data = data[n:]
+	}
+}
+
+fn (r *Reader) read_stored(dst []u8) (i64, error) {
+	if len(dst) > r.stored {
+		dst = dst[:r.stored]
+	}
+	for retries := 0; retries < 100; retries++ {
+		n, err := r.bits.input.read(dst)
+		if n == 0 && err == nil {
+			continue
+		}
+		r.remember(dst[:n])
+		r.stored -= n
+		if r.stored == 0 {
+			r.finish_block()
+		}
+		if err != nil {
+			if io.is_eof(err) {
+				if r.state == state_done {
+					return n, nil
+				}
+				return n, io.unexpected_eof()
+			}
+			return n, err
+		}
+		return n, nil
+	}
+	return 0, errors.new("flate: reader returned zero bytes without error")
+}
+
+fn (r *Reader) read_match(symbol i64) error {
+	index := symbol - 257
+	if index < 0 || index >= len(length_base) {
+		return corrupt()
+	}
+	length := length_base[index] + i64(try r.bits.read_bits(length_extra[index]))
+	distance := try r.bits.symbol(r.distance)
+	if distance >= len(distance_base) {
+		return corrupt()
+	}
+	offset := distance_base[distance] + i64(try r.bits.read_bits(distance_extra[distance]))
+	if offset > r.available {
+		return corrupt()
+	}
+	r.match_left = length
+	r.match_distance = offset
+	return nil
+}
+
+fn (r *Reader) decode(dst []u8) (i64, error) {
+	n := 0
+	for n < len(dst) {
+		if r.match_left > 0 {
+			// The source can overlap the output as bytes are added to history.
+			count := r.match_left
+			if count > len(dst) - n {
+				count = len(dst) - n
+			}
+			for i := 0; i < count; i++ {
+				value := r.history[(r.pos - r.match_distance) & window_mask]
+				dst[n] = value
+				r.history[r.pos] = value
+				r.pos = (r.pos + 1) & window_mask
+				n++
+			}
+			r.available += count
+			if r.available > window_size {
+				r.available = window_size
+			}
+			r.match_left -= count
+			continue
+		}
+		switch r.state {
+		case state_done:
+			return n, io.eof()
+		case state_header:
+			err := r.next_block()
+			if err != nil {
+				return n, err
+			}
+		case state_stored:
+			if r.stored == 0 {
+				r.finish_block()
+				continue
+			}
+			count, err := r.read_stored(dst[n:])
+			n += count
+			if err != nil {
+				return n, err
+			}
+		case state_codes:
+			symbol, err := r.bits.symbol(r.literal)
+			if err != nil {
+				return n, err
+			}
+			if symbol < end_block {
+				value := u8(symbol)
+				dst[n] = value
+				n++
+				r.history[r.pos] = value
+				r.pos = (r.pos + 1) & window_mask
+				if r.available < window_size {
+					r.available++
+				}
+			} else if symbol == end_block {
+				r.finish_block()
+			} else {
+				err = r.read_match(symbol)
+				if err != nil {
+					return n, err
+				}
+			}
+		}
+	}
+	return n, nil
+}

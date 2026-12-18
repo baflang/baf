@@ -31,7 +31,12 @@ Done: fixed-length arrays, user-defined variadic functions, type switches (`swit
 - [x] **`crypto/x509` (parsing and identity).** DER and PEM certificates, public key metadata, certificate pools, and DNS/IP subject alternative name matching. [Package](std/crypto/x509)
 - [x] **`net/http/httptest` (HTTP).** Synthetic requests, response recorders, and task-scoped loopback HTTP servers. [Package](std/net/http/httptest)
 - [ ] **TLS support follow-ups.** X.509 key decoding, certificate chain verification, system trust stores, and HTTPS test servers. See [ROAD_TO_TLS.md](ROAD_TO_TLS.md).
-- [ ] **HTTP compression.** Implement `compress/flate` and `compress/gzip` for compressed HTTP bodies.
+- [x] **P1: `compress/flate`.** Streaming raw DEFLATE encoding and decoding, stored and Huffman-coded blocks, compression levels 0–9, preset dictionaries, flush and reusable state. Verified against zlib and benchmarked for HTTP and incompressible data. Foundation for gzip, zlib, and ZIP. [Package](std/compress/flate)
+- [ ] **P1: `compress/gzip`.** Stream gzip bodies and files over DEFLATE with CRC-32 validation for HTTP and archive interoperability.
+- [ ] **HTTP content negotiation.** Select a supported coding using `Accept-Encoding` preferences, emit `Content-Encoding` and `Vary: Accept-Encoding`, and support streaming compression and decompression. Start with gzip, then prefer Zstandard for dynamic responses and Brotli for precompressed static assets when accepted.
+- [ ] **P2: `compress/zstd`.** Streaming Zstandard for fast general-purpose compression, dynamic HTTP responses, and archives. Supported by current Chromium, Firefox, and Safari.
+- [ ] **P2: `compress/zlib`.** Read and write zlib streams over DEFLATE with Adler-32 validation for HTTP deflate, PNG, and other formats.
+- [ ] **P3: `compress/brotli`.** Streaming Brotli for high-ratio compression of web content and precompressed static assets.
 
 ## 4. Tooling and dependency hygiene
 
@@ -43,11 +48,10 @@ Done: fixed-length arrays, user-defined variadic functions, type switches (`swit
 
 ### Remaining standard library
 
-Done — **P1 (all complete):** `encoding/base64`, `encoding/csv`, `encoding/hex`, `encoding/toml`, `encoding/utf8`, `flag`, `io/fs`, `log`, `maps`, `math/rand`, `net/url`, `os/env`, `os/signal`, `path/filepath`, `regexp`, and `unicode`. **P2:** `crypto/hkdf`, `crypto/hmac`, `crypto/sha256`, `crypto/sha3`, `crypto/sha512`, `crypto/subtle`, `encoding/pem`, `hash`, and `hash/crc32`.
+Done — **Earlier P1 packages:** `encoding/base64`, `encoding/csv`, `encoding/hex`, `encoding/toml`, `encoding/utf8`, `flag`, `io/fs`, `log`, `maps`, `math/rand`, `net/url`, `os/env`, `os/signal`, `path/filepath`, `regexp`, and `unicode`. **Earlier P2 packages:** `crypto/hkdf`, `crypto/hmac`, `crypto/sha256`, `crypto/sha3`, `crypto/sha512`, `crypto/subtle`, `encoding/pem`, `hash`, and `hash/crc32`.
 
 - [ ] `archive/tar` — Stream TAR archives for backups and packaging.
 - [ ] `archive/zip` — Read and write ZIP archives.
-- [ ] `compress/zlib` — Read and write zlib streams on top of DEFLATE.
 - [ ] `container/deque` — Generic double-ended queues.
 - [ ] `container/heap` — Generic priority queues.
 - [ ] `database/sql` — Driver interfaces, connection pooling, parameterized queries, and transactions.

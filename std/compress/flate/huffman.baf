@@ -1,0 +1,222 @@
+// Canonical Huffman coding shared by the compressor and decompressor.
+
+const lookup_bits i64 = 9
+const lookup_size i64 = 1 << lookup_bits
+
+type Code struct {
+	bits   u16
+	length u8
+}
+
+fn reverse_code(bits u32, length i64) u32 {
+	var result u32
+	for i := 0; i < length; i++ {
+		result = (result << 1) | (bits & 1)
+		bits = bits >> 1
+	}
+	return result
+}
+
+fn make_codes(lengths []u8, codes []Code) void {
+	var count [16]u32
+	var next_code [16]u32
+	for _, length := range lengths {
+		if length != 0 {
+			count[length]++
+		}
+	}
+	for i := 1; i <= max_code_bits; i++ {
+		next_code[i] = (next_code[i - 1] + count[i - 1]) << 1
+	}
+	for symbol, length := range lengths {
+		codes[symbol].length = length
+		if length != 0 {
+			codes[symbol].bits = u16(reverse_code(next_code[length], i64(length)))
+			next_code[length]++
+		}
+	}
+}
+
+type Huffman struct {
+	// Entries pack the symbol in the low nine bits and the length above it.
+	// A zero entry indicates that the code needs more than nine bits, or
+	// that the prefix is invalid.
+	table    [lookup_size]u16
+	count    [16]i64
+	first    [16]i64
+	offset   [16]i64
+	symbols  [288]u16
+	max_bits i64
+}
+
+// Validates and installs an alphabet, including the special one-symbol and
+// empty distance alphabets permitted for dynamic blocks.
+fn (h *Huffman) init(lengths []u8, allow_incomplete bool) bool {
+	for i := range h.table {
+		h.table[i] = 0
+	}
+	for i := range h.count {
+		h.count[i] = 0
+	}
+	h.max_bits = 0
+	for _, length := range lengths {
+		if i64(length) > max_code_bits {
+			return false
+		}
+		if length != 0 {
+			h.count[length]++
+			if i64(length) > h.max_bits {
+				h.max_bits = i64(length)
+			}
+		}
+	}
+
+	left := 1
+	for i := 1; i <= max_code_bits; i++ {
+		left = left * 2 - h.count[i]
+		if left < 0 {
+			return false
+		}
+	}
+	if left != 0 && !(allow_incomplete && h.max_bits <= 1) {
+		return false
+	}
+
+	var next [16]i64
+	h.first[0] = 0
+	h.offset[0] = 0
+	for i := 1; i <= max_code_bits; i++ {
+		h.first[i] = (h.first[i - 1] + h.count[i - 1]) << 1
+		h.offset[i] = h.offset[i - 1] + h.count[i - 1]
+		next[i] = h.offset[i]
+	}
+	for symbol, length := range lengths {
+		if length == 0 {
+			continue
+		}
+		index := next[length]
+		h.symbols[index] = u16(symbol)
+		next[length]++
+		if i64(length) <= lookup_bits {
+			code := h.first[length] + index - h.offset[length]
+			prefix := i64(reverse_code(u32(code), i64(length)))
+			entry := (u16(length) << 9) | u16(symbol)
+			for i := prefix; i < lookup_size; i += 1 << i64(length) {
+				h.table[i] = entry
+			}
+		}
+	}
+	return true
+}
+
+type LengthBuilder struct {
+	weights [576]i64
+	parents [576]i64
+	heap    [288]i64
+}
+
+// Builds a length-limited Huffman tree. If the unconstrained tree is too
+// deep, rescale the nonzero weights until it fits. This preserves their
+// ordering and guarantees a complete tree within the format's limit.
+fn (b *LengthBuilder) build(frequencies []i64, lengths []u8, limit i64) void {
+	weights := b.weights[:]
+	parents := b.parents[:]
+	heap := b.heap[:]
+	n := len(frequencies)
+	var active i64
+	for symbol, frequency := range frequencies {
+		lengths[symbol] = 0
+		weights[symbol] = frequency
+		if frequency != 0 {
+			active++
+		}
+	}
+	if active < 2 {
+		for symbol, frequency := range frequencies {
+			if frequency != 0 {
+				lengths[symbol] = 1
+			}
+		}
+		return
+	}
+
+	for {
+		count := 0
+		for symbol := 0; symbol < n; symbol++ {
+			if weights[symbol] != 0 {
+				heap_push(heap[:], weights[:], count, symbol)
+				count++
+			}
+		}
+		node := n
+		for count > 1 {
+			a := heap_pop(heap[:count], weights[:])
+			count--
+			b := heap_pop(heap[:count], weights[:])
+			count--
+			parents[a] = node
+			parents[b] = node
+			weights[node] = weights[a] + weights[b]
+			heap_push(heap[:], weights[:], count, node)
+			count++
+			node++
+		}
+		root := node - 1
+		deepest := 0
+		for symbol := 0; symbol < n; symbol++ {
+			if weights[symbol] == 0 {
+				continue
+			}
+			depth := 0
+			for p := symbol; p != root; p = parents[p] {
+				depth++
+			}
+			lengths[symbol] = u8(depth)
+			if depth > deepest {
+				deepest = depth
+			}
+		}
+		if deepest <= limit {
+			return
+		}
+		for symbol := 0; symbol < n; symbol++ {
+			weights[symbol] = (weights[symbol] + 1) / 2
+		}
+	}
+}
+
+fn heap_push(heap []i64, weights []i64, count i64, node i64) void {
+	i := count
+	for i > 0 {
+		parent := (i - 1) / 2
+		if weights[heap[parent]] <= weights[node] {
+			break
+		}
+		heap[i] = heap[parent]
+		i = parent
+	}
+	heap[i] = node
+}
+
+fn heap_pop(heap []i64, weights []i64) i64 {
+	root := heap[0]
+	count := len(heap) - 1
+	node := heap[count]
+	i := 0
+	for {
+		child := i * 2 + 1
+		if child >= count {
+			break
+		}
+		if child + 1 < count && weights[heap[child + 1]] < weights[heap[child]] {
+			child++
+		}
+		if weights[node] <= weights[heap[child]] {
+			break
+		}
+		heap[i] = heap[child]
+		i = child
+	}
+	heap[i] = node
+	return root
+}

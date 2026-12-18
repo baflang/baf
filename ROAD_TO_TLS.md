@@ -117,6 +117,7 @@ The DNS resolver and HTTP client can be developed alongside the cryptographic pa
 - [ ] `net/http` (client) — Restore HTTP/1.1 requests and responses, streaming bodies, keep-alive, connection pooling, and cancellation over `net.Conn`.
 - [ ] `net/http` (HTTPS client) — Select TLS from the URL scheme, verify the URL hostname or IP address, send SNI for DNS names, negotiate HTTP/1.1 with ALPN, and pool connections by origin and TLS configuration. Propagate verification failures and never fall back to plaintext after a TLS error.
 - [ ] `net/http` (HTTPS server) — Accept a TLS listener through the existing `Server.serve` API and provide a `listen_and_serve_tls` convenience function. Apply handshake deadlines and integrate with graceful shutdown. [Current server](std/net/http/http.baf)
+- **HTTP body compression.** Follow the compression priorities in [ROADMAP.md](ROADMAP.md#3-networking-and-tls). DEFLATE and gzip provide the interoperability foundation, Zstandard is the next priority for dynamic responses, and Brotli follows for static assets.
 - [x] `net/http/httptest` (HTTP) — Synthetic server requests, response recorders with committed header snapshots, and task-scoped loopback HTTP servers. [Package](std/net/http/httptest/httptest.baf)
 - [ ] `net/http/httptest` (HTTPS) — Start local TLS test servers with a test CA and preconfigured trust in the client for reproducible HTTPS tests.
 

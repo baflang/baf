@@ -1,0 +1,128 @@
+//! Raw DEFLATE compression and decompression (RFC 1951).
+//!
+//! Readers and writers operate incrementally on io.Reader and io.Writer.
+//! DEFLATE streams have no checksum or file header; formats such as gzip and
+//! zlib add their own framing and integrity checks.
+
+import (
+	"errors"
+	"sync"
+)
+
+// Emit uncompressed DEFLATE blocks.
+pub const no_compression i64 = 0
+// Favor compression speed.
+pub const best_speed i64 = 1
+// Favor compression ratio.
+pub const best_compression i64 = 9
+// Balance speed and compression ratio.
+pub const default_compression i64 = -1
+// Encode literals with Huffman codes without searching for matches.
+pub const huffman_only i64 = -2
+
+const window_size i64 = 32768
+const window_mask i64 = window_size - 1
+const block_size i64 = 32768
+const max_match i64 = 258
+const end_block i64 = 256
+const max_code_bits i64 = 15
+
+const length_base [29]i64 = [29]i64{
+	3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31,
+	35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258,
+}
+const length_extra [29]i64 = [29]i64{
+	0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2,
+	3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+}
+const distance_base [30]i64 = [30]i64{
+	1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193,
+	257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+}
+const distance_extra [30]i64 = [30]i64{
+	0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6,
+	7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13,
+}
+const code_length_order [19]i64 = [19]i64{
+	16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+}
+
+fn corrupt() error {
+	return errors.new("flate: corrupt DEFLATE stream")
+}
+
+fn closed() error {
+	return errors.new("flate: stream is closed")
+}
+
+fn dictionary_tail(dict []u8) []u8 {
+	if len(dict) > window_size {
+		return dict[len(dict) - window_size:]
+	}
+	return dict
+}
+
+type FixedTables struct {
+	literal         Huffman
+	distance        Huffman
+	literal_codes   [288]Code
+	distance_codes  [32]Code
+	length_symbol   [259]u8
+	// Distances above 256 have at least six extra bits. A two-part lookup
+	// covers all distances with only 768 entries.
+	distance_symbol [768]u8
+}
+
+var fixed_once sync.Once
+var fixed_tables *FixedTables
+
+fn fixed() *FixedTables {
+	fixed_once.do(() => {
+		t := new(FixedTables)
+		var lengths [288]u8
+		for i := range lengths {
+			switch {
+			case i < 144:
+				lengths[i] = 8
+			case i < 256:
+				lengths[i] = 9
+			case i < 280:
+				lengths[i] = 7
+			default:
+				lengths[i] = 8
+			}
+		}
+		_ = t.literal.init(lengths[:], false)
+		make_codes(lengths[:], t.literal_codes[:])
+		var distances [32]u8
+		for i := range distances {
+			distances[i] = 5
+		}
+		_ = t.distance.init(distances[:], false)
+		make_codes(distances[:], t.distance_codes[:])
+		for i := 0; i < len(length_base); i++ {
+			end := max_match + 1
+			if i + 1 < len(length_base) {
+				end = length_base[i + 1]
+			}
+			for n := length_base[i]; n < end; n++ {
+				t.length_symbol[n] = u8(i)
+			}
+		}
+		for i := 0; i < len(distance_base); i++ {
+			end := distance_base[i] + (1 << distance_extra[i])
+			for n := distance_base[i]; n < end; n++ {
+				t.distance_symbol[distance_index(n)] = u8(i)
+			}
+		}
+		fixed_tables = t
+	})
+	return fixed_tables
+}
+
+fn distance_index(distance i64) i64 {
+	if distance <= 256 {
+		return distance - 1
+	}
+	return 256 + ((distance - 1) >> 6)
+}
