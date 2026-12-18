@@ -2,44 +2,27 @@
 
 ## Standard library
 
-### P1 — Everyday programs
+### P1 — Everyday programs (done)
 
-- [x] `encoding/base64` — Standard and URL-safe Base64 with padded and unpadded variants.
-- [x] `encoding/csv` — Streaming CSV readers and writers.
-- [x] `encoding/hex` — Hexadecimal encoding and decoding of bytes.
-- [x] `encoding/toml` — Read and write TOML configuration files.
-- [x] `encoding/utf8` — Validate, encode, and decode UTF-8 and iterate over code points.
-- [x] `flag` — Typed command-line flags, argument parsing, and usage text.
-- [x] `io/fs` — Read-only filesystem interfaces for opening, listing, and walking files on disk or in memory.
-- [x] `log` — Structured logging with levels, fields, and text and JSON output.
-- [x] `maps` — Generic helpers for cloning, merging, comparing, and filtering maps and collecting keys and values.
-- [x] `math/rand` — Seeded pseudorandom generators and shuffling for tests, simulations, and benchmarks. `crypto/rand` has the same helpers without a seed.
-- [x] `net/url` — URL parsing, percent escaping for path segments and query parameters, and repeated query values.
-- [x] `os/env` — Load typed configuration from environment variables into annotated structs.
-- [x] `os/signal` — Handle process signals such as `SIGINT` and `SIGTERM` for graceful shutdown.
-- [x] `path/filepath` — OS-aware path joining, cleaning, relative paths, matching, globbing, and directory walks.
-- [x] `regexp` — Regular expression matching, capture groups, splitting, and replacement.
-- [x] `unicode` — Unicode character properties and case mapping.
+All P1 packages are complete: `encoding/base64`, `encoding/csv`, `encoding/hex`, `encoding/toml`, `encoding/utf8`, `flag`, `io/fs`, `log`, `maps`, `math/rand`, `net/url`, `os/env`, `os/signal`, `path/filepath`, `regexp`, and `unicode`.
 
 ### P2 — Applications and services
+
+Done: `crypto/sha256`, `crypto/sha512`, `encoding/pem`, and `hash`.
 
 - [ ] `archive/tar` — Stream TAR archives for backups and packaging.
 - [ ] `archive/zip` — Read and write ZIP archives.
 - [ ] `compress/flate` — Streaming DEFLATE for gzip and ZIP.
 - [ ] `compress/gzip` — Streaming gzip readers and writers for files and HTTP bodies.
 - [ ] `crypto/hmac` — Keyed message authentication over cryptographic hashes.
-- [x] `crypto/sha256` — SHA-256 digests for interoperability and integrity checks.
-- [x] `crypto/sha512` — SHA-384 and SHA-512 digests.
 - [ ] `crypto/x509` — Parse certificates and verify certificate chains against trust stores.
 - [ ] `database/sql` — Driver interfaces, connection pooling, parameterized queries, and transactions.
-- [x] `encoding/pem` — Read and write PEM blocks used by certificates and keys.
-- [x] `hash` — Shared interfaces for incremental digests and checksums.
 - [ ] `hash/crc32` — CRC-32 checksums for archives and binary formats.
 - [ ] `html/template` — HTML rendering with context-aware escaping.
 - [ ] `mime` — Parse and format media types and parameters.
 - [ ] `mime/multipart` — Stream multipart messages and HTTP file uploads.
 - [ ] `net/http/httptest` — Record handler responses and run local test servers.
-- [ ] `net/tls` — TLS client and server connections with certificate verification and task-aware I/O.
+- [ ] `net/tls` — TLS 1.3 client and server connections with certificate verification and task-aware I/O. See [ROAD_TO_TLS.md](ROAD_TO_TLS.md) for the crypto, ASN.1, and X.509 milestones.
 - [ ] `text/template` — Render plain-text templates with substitutions, conditions, and loops.
 
 ### P3 — Additional formats and data structures
@@ -56,60 +39,50 @@
 - [ ] Extend `net.lookup_ip` to resolve IPv4 and IPv6 addresses via DNS with task cancellation and deadlines. [Current resolver](std/net/resolve.baf)
 - [ ] Restore the `net/http` client with streaming bodies and connection reuse. Add HTTPS once `net/tls` is available.
 
-## Low-level foundations
-
-`runtime/` will be replaced with Baf. The `unsafe`, `atomic`, and `sys` packages already cover raw memory, atomic operations, and system calls. Runtime-mode functions and machine-level operations cover the rest.
-
-### Done: runtime-mode functions
-
-Code inside the allocator, collector, or scheduler cannot use the services it implements. If the allocator allocated, or the scheduler reached a point where its own task could be paused, it would re-enter itself while its state is inconsistent. A `runtime fn` is a function in which the compiler guarantees that none of this happens. [Rules](SPEC.md) · [Checks](compiler/src/sema/typechecker_runtime_mode.cpp)
-
-- [x] **Annotation.** `runtime fn` marks a runtime-mode function. Only the standard library may use it.
-- [x] **Checks.** Reject allocations, including implicit ones, stores that need a write barrier, and calls to functions that are not runtime-mode.
-- [x] **Code generation.** Emit no GC frame and no safepoint poll, also when the function is inlined into an ordinary one.
-- [x] **External functions.** `extern runtime fn` promises that a C++ implementation follows the same rules.
-- [x] **Exported symbols.** In `std/runtime`, an `extern fn` with a body defines a `baf_*` symbol for compiler-generated code and the remaining C++. The package is compiled into every program, and optimized in debug builds too. [Package](std/runtime/runtime.baf)
-- [x] **Static globals.** Globals used by runtime-mode functions hold no traced references. Their initial values are compile-time constants, like those of all globals.
-
-### Next: machine-level operations
-
-- [ ] **Threads and contexts.** Add intrinsics to read and set the thread pointer, switch task contexts, and create threads. Add naked functions or module-level assembly. [Current assembly](runtime/src/sys.cpp)
-- [x] **Code generation hints.** `std/hint` provides `@hint.Cold{}`, `@hint.NoInline{}` and `@hint.PreserveMost{}` for functions, and `hint.likely` and `hint.unlikely` for branch conditions. The slow paths of `sync` use `@hint.Cold{}` in place of the rule that never inlined functions whose names end in `_slow`. [Hints](std/hint/hint.baf)
-- [ ] **SIMD vector types.** Needed by the byte search and other vectorized helpers.
-
 ## Runtime in Baf
 
-Port one group of `baf_*` functions at a time. Each port deletes the C++ implementation, and passes the end-to-end tests and the relevant benchmarks before and after. Once the last port lands, remove the list of runtime functions to inline and the adapter for C++ struct arguments. [Runtime link step](compiler/src/codegen/llvm_codegen.cpp) · [Runtime C API](runtime/include/baf_runtime.h)
+`runtime/` will be replaced with Baf on top of `unsafe`, `atomic`, `sys`, `std/hint`, and `runtime fn`. Runtime-mode functions are done: the compiler enforces no allocation, write barriers, GC frames, safepoints, or calls to non-runtime functions, supports `extern runtime fn`, compiles `std/runtime` into every program (optimized even in debug builds), and lets `extern fn` definitions there export C-ABI symbols. [Rules](SPEC.md) · [Checks](compiler/src/sema/typechecker_runtime_mode.cpp) · [Hints](std/hint/hint.baf)
 
 Done:
+- **Comparison and pointer equality.** `baf_rt_memcmp`, `baf_rt_compare_strings`, and `baf_rt_ptr_eq`. [runtime.baf](std/runtime/runtime.baf)
+- **Check panics.** Bounds, slice bounds, nil interface, nil pointer, divide-by-zero, and negative-shift panics with source locations. [panic.baf](std/runtime/panic.baf)
+- **String switches.** `baf_str_switch_short` and `baf_str_switch_long`. [switch.baf](std/runtime/switch.baf)
+- **Interface method table lookups.** `baf_rt_itab_find`. [iface.baf](std/runtime/iface.baf)
+- **Test hooks.** `baf_rt_test_begin`, `baf_rt_test_end`, and `baf_rt_test_summary`. [testing.baf](std/runtime/testing.baf)
+- **Maps.** Compiler-specialized generic Baf maps. Small (~4-entry) maps are slower than the old C++ implementation, which stored small tables inline. [map.baf](std/runtime/map.baf)
+- **Sockets.** Socket calls and descriptor lifecycle in `std/net` over `sys`; the netpoller stays in C++ behind `baf_netpoll_*`. [socket.linux.baf](std/net/socket.linux.baf)
 
-- [x] **Comparison.** `baf_rt_memcmp` and string ordering. [Package](std/runtime/runtime.baf)
-- [x] **Maps.** The compiler specializes a generic Baf map for each key and value type and lowers map syntax to it. Building maps of about four entries is slower than in C++, which stored small tables inside the map object. [Maps](std/runtime/map.baf)
-- [x] **Sockets.** The socket calls and the descriptor lifecycle are in `std/net` on top of `sys`. The netpoller stays in C++ behind a few `baf_netpoll_*` functions. [Sockets](std/net/socket.linux.baf)
+Port one remaining group at a time, deleting its C++ implementation once e2e tests and benchmarks pass. After the last port, remove the inline fast-path list and the C++ 2-field struct argument adapter. [Runtime link step](compiler/src/codegen/llvm_codegen.cpp) · [Runtime C API](runtime/include/baf_runtime.h)
 
-Possible now:
+### Prerequisites: machine-level operations
 
-- [ ] **String and slice helpers.** Port memory copying, string concatenation, conversion between strings and bytes, slice growth, and interface equality from `slice.cpp` and `mem.cpp`. Keep the SIMD paths in C++ until vector types land.
-- [ ] **Formatting.** Port `printf`, `sprintf`, float formatting and panic messages. The functions behind `baf test` are already in `std/runtime`. [Current formatting](runtime/src/io.cpp)
-- [ ] **Process startup and spawning.** Port argument and environment access, the vDSO clock lookup, and `baf_os_spawn`. The child of a spawn runs between `clone` and `execve`, where it must not allocate or pause. [Current code](runtime/src/os.cpp)
+- [ ] **Threads and contexts.** Intrinsics for thread pointer access, task context switching, and thread creation, plus naked functions or module-level assembly. [sys.cpp](runtime/src/sys.cpp) · [signal.cpp](runtime/src/signal.cpp)
+- [ ] **SIMD vector types.** Needed for byte search and JSON scanning.
 
-After machine-level operations:
+### Possible now
 
-- [ ] **JSON scanning.** Port the string scanner, which needs SIMD vectors to keep its speed, and the key comparison. [Current scanner](runtime/src/json.cpp)
-- [ ] **Scheduler and netpoller.** Port task creation, parking, timers, cancellation, and the netpoller. [Current scheduler](runtime/src/tasks.cpp)
+- [ ] **String and slice helpers.** Port memory copy/move/set, trailing-zero count, string concat, `str`/`[]u8` conversions, slice growth, interface equality, and `baf_rt_uncomparable_panic`. Keep SIMD byte-search paths in C++ until vector types land, and keep weak `memcpy`/`memmove`/`memset`/`memcmp` stubs for LLVM-generated calls until replaced. [slice.cpp](runtime/src/slice.cpp) · [mem.cpp](runtime/src/mem.cpp) · [mem_stubs.cpp](runtime/src/mem_stubs.cpp)
+- [ ] **Formatting and remaining panics.** Port `printf`, `sprintf`, `baf_rt_fmt_args_from_any`, `baf_rt_write_stdout`, float formatting, `baf_rt_panic_str`, and `baf_rt_panic_arg`. [io.cpp](runtime/src/io.cpp) · [format_float.cpp](runtime/src/format_float.cpp)
+- [ ] **Process startup, time, and spawning.** Port argv/env access, vDSO clock lookup, wall-clock/sleep helpers, and `baf_os_spawn` (which must not allocate or pause between `clone` and `execve`). [os.cpp](runtime/src/os.cpp) · [time.cpp](runtime/src/time.cpp)
+
+### After machine-level operations
+
+- [ ] **JSON scanning.** Port `baf_json_scan_string` once SIMD vector types land. [json.cpp](runtime/src/json.cpp)
+- [ ] **Signals.** Port signal subscription and the `baf_signal_restorer` assembly trampoline. [signal.cpp](runtime/src/signal.cpp)
+- [ ] **Scheduler, netpoller, and OS slab allocator.** Port task creation, parking, timers, cancellation, netpoller, shared threading hooks, and `baf_os_alloc`/`baf_os_free`. [tasks.cpp](runtime/src/tasks.cpp) · [thread_state.cpp](runtime/src/thread_state.cpp) · [alloc.cpp](runtime/src/alloc.cpp)
 - [ ] **Garbage collector.** Port allocation, spans, marking, and sweeping last, with `BAF_GC_VERIFY` coverage throughout. [GC design](design/gc.md)
 
 ## Language features
 
-- [x] **Array types.** Support for `var x [8]u8` types.
-- [ ] **Array follow-ups.** `[...]T{}` literals, `==` and map keys, generics over the length, and arrays of `str`, pointers and other GC references.
-- [ ] **Typed channels.** Support buffered and unbuffered communication between tasks, define close semantics, and park blocked senders and receivers on the task scheduler so they can respond to scope cancellation.
-- [ ] **Channel selection.** Add `select` or an equivalent mechanism for waiting on multiple channel operations. Define how it handles cancellation, deadlines, and multiple ready cases.
-- [x] **User-defined variadic functions.** Allow ordinary functions to accept a variable number of typed arguments and forward a slice as variadic arguments.
-- [ ] **Tagged unions.** Explore types with a closed set of variants, typed payloads, and exhaustive `switch` handling.
-- [ ] **Primitive-backed unions.** Explore simple enums with exhaustive `switch` handling.
+Done: fixed-length arrays, user-defined variadic functions, type switches (`switch type`), context-typed struct literals with required field names, and `@source.TrackCaller{}`.
+
+- [ ] **Array follow-ups.** `[...]T{}` literals, `==` and map keys, generics over the length, and arrays of `str`, pointers, and other GC references.
+- [ ] **Typed channels.** Buffered and unbuffered task communication, close semantics, and cancellation-aware parking on the scheduler.
+- [ ] **Channel selection.** `select` (or equivalent) across multiple channel operations, with cancellation, deadlines, and multiple ready cases.
+- [ ] **Tagged unions.** Closed sets of variants with typed payloads and exhaustive `switch`.
+- [ ] **Primitive-backed unions.** Simple enums with exhaustive `switch`.
 
 ## Compiler
 
-- [ ] **Growable task stacks.** Replace the fixed 128 KiB task stacks so deep recursion can continue past the current limit without hitting the 4 KiB guard page and crashing with `SIGSEGV`. [Current stack allocation](runtime/src/tasks.cpp)
-- [ ] **Debug information.** Emit DWARF from LLVM codegen so debuggers can show Baf source locations and local variables.
+- [ ] **Growable task stacks.** Replace the fixed 128 KiB task stacks (with 4 KiB guard page) so deep recursion does not crash with `SIGSEGV`. [tasks.cpp](runtime/src/tasks.cpp)
+- [ ] **Debug information.** Emit DWARF from LLVM codegen for source locations and local variables in debuggers.
