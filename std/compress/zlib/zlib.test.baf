@@ -1,0 +1,348 @@
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"hash/adler32"
+	"io"
+	"math/rand"
+	"strings"
+	"testing"
+)
+
+// Independent Python zlib fixtures for different block and window types.
+const empty_stream str = "789c030000000001"
+const stored_stream str = "7801010b00f4ff68656c6c6f20776f726c641a0b045d"
+const hello_stream str = "789ccb48cdc9c95728cf2fca4901001a0b045d"
+const dynamic_stream str = "789cedcc310a80300c85e1dd63642eb63876172fe005420d04412c269d8a77b7f7f08def87f775bac4f53e28d3b6ee14a8b2eb1891cdc42d72adf369a39bb337a3bca414a87051191f7f9abc53870103060c183060c0800103068c1f191fd2bd394b"
+const small_window_stream str = "18954b4c4a4e4935343236314d1c942c00e3222ee1"
+const dictionary_stream str = "78bb2f0b1426c32e8a433100635a0ff9"
+const sample_dict str = "common shared dictionary phrase GET /assets/index.html"
+const dict_data str = "GET /assets/index.html GET /assets/index.html"
+
+fn from_hex(value str) []u8 {
+	data, err := hex.decode_string(value)
+	if err != nil {
+		panic("invalid zlib test fixture")
+	}
+	return data
+}
+
+fn expect_decode(t *testing.T, encoded str, expected str) void {
+	r, err := new_reader(bytes.new_buffer(from_hex(encoded)))
+	t.assert(err == nil, "read reference header")
+	if err != nil {
+		return
+	}
+	var reader io.ReadCloser = r
+	output := bytes.new_buffer(nil)
+	var dst [1]u8
+	for {
+		n, err := reader.read(dst[:])
+		_, _ = output.write(dst[:n])
+		if err != nil {
+			t.assert(io.is_eof(err), "valid stream ends with EOF")
+			break
+		}
+		if n == 0 {
+			t.error("reader made no progress")
+			break
+		}
+	}
+	t.assert(output.string() == expected && reader.close() == nil, "reference stream decoded one byte at a time")
+}
+
+fn test_reference_streams(t *testing.T) void {
+	expect_decode(t, empty_stream, "")
+	expect_decode(t, stored_stream, "hello world")
+	expect_decode(t, hello_stream, "hello world")
+	expect_decode(t, dynamic_stream, strings.repeat("{\"method\":\"GET\",\"path\":\"/assets/app.js\",\"status\":200,\"cached\":true}\n", 50))
+	expect_decode(t, small_window_stream, strings.repeat("abcde12345", 16))
+	// A 256-byte advertised window is valid too.
+	expect_decode(t, "081d" + hello_stream[4:], "hello world")
+}
+
+fn test_writer_levels_and_wire_format(t *testing.T) void {
+	for level := huffman_only; level <= best_compression; level++ {
+		output := bytes.new_buffer(nil)
+		w, err := new_writer_level(output, level)
+		t.assert(err == nil, "valid level")
+		if err != nil {
+			return
+		}
+		t.assert(output.len() == 0, "header is lazy")
+		var writer io.WriteCloser = w
+		n, err := writer.write([]u8("hello "))
+		t.assert(n == 6 && err == nil, "first write")
+		n, err = writer.write([]u8("world"))
+		t.assert(n == 5 && err == nil, "second write")
+		t.assert(writer.close() == nil && writer.close() == nil, "idempotent close")
+		order := binary.big_endian()
+		t.assert(output.bytes()[0] == 0x78 && order.u16(output.bytes()[:2]) % 31 == 0, "CMF and FCHECK")
+		var flevel u8
+		switch {
+		case level == default_compression || level == 6:
+			flevel = 2
+		case level >= 7:
+			flevel = 3
+		case level >= 2:
+			flevel = 1
+		}
+		t.assert(output.bytes()[1] >> 6 == flevel, "FLEVEL hint")
+		if level == no_compression {
+			t.assert(bytes.equal(output.bytes(), from_hex(stored_stream)), "matches independently generated stored stream")
+		}
+		r, err := new_reader(output)
+		t.assert(err == nil, "written header")
+		if err != nil {
+			return
+		}
+		data, err := io.read_all(r)
+		t.assert(err == nil && str(data) == "hello world", "round trip at every level")
+	}
+	output := bytes.new_buffer(nil)
+	w := new_writer(output)
+	t.assert(w.close() == nil && bytes.equal(output.bytes(), from_hex(empty_stream)), "close an unwritten stream")
+	_, err := new_writer_level(output, best_compression + 1)
+	t.assert(err != nil, "invalid positive level")
+	_, err = new_writer_level(output, huffman_only - 1)
+	t.assert(err != nil, "invalid negative level")
+}
+
+fn test_reference_dictionary(t *testing.T) void {
+	dict := []u8(sample_dict)
+	_, err := new_reader(bytes.new_buffer(from_hex(dictionary_stream)))
+	t.assert(err == err_dictionary(), "missing dictionary")
+	_, err = new_reader_dict(bytes.new_buffer(from_hex(dictionary_stream)), []u8("wrong dictionary"))
+	t.assert(err == err_dictionary(), "wrong dictionary")
+	r, err := new_reader_dict(bytes.new_buffer(from_hex(dictionary_stream)), dict)
+	t.assert(err == nil, "reference dictionary ID")
+	if err != nil {
+		return
+	}
+	data, err := io.read_all(r)
+	t.assert(err == nil && str(data) == dict_data, "dictionary reference fixture")
+	// Remove the dictionary flag and ID from a stream whose matches require it.
+	// Supplying a dictionary cannot make such a stream valid, even on reset.
+	t.assert(r.reset_dict(bytes.new_buffer(from_hex("789c" + dictionary_stream[12:])), dict) == nil, "header without dictionary ID")
+	_, err = io.read_all(r)
+	t.assert(err != nil && !io.is_eof(err), "ignore dictionary without FDICT")
+	t.assert(r.reset_dict(bytes.new_buffer(from_hex(hello_stream)), dict) == nil, "reset without dictionary flag")
+	data, err = io.read_all(r)
+	t.assert(err == nil && str(data) == "hello world", "decode ordinary stream with unused dictionary")
+	// An explicit empty dictionary has an ID of 1 and is still signaled by FDICT.
+	empty := make([]u8, 0, 1)
+	encoded := from_hex("78bb00000001cb48cdc9c90700062c0215")
+	_, err = new_reader(bytes.new_buffer(encoded))
+	t.assert(err == err_dictionary(), "missing explicit empty dictionary")
+	t.assert(r.reset_dict(bytes.new_buffer(encoded), empty) == nil, "accept explicit empty dictionary")
+	data, err = io.read_all(r)
+	t.assert(err == nil && str(data) == "hello", "empty dictionary fixture")
+	output := bytes.new_buffer(nil)
+	w, err := new_writer_dict(output, default_compression, empty)
+	t.assert(err == nil && w.close() == nil, "write an explicit empty dictionary")
+	t.assert(bytes.equal(output.bytes(), from_hex("78bb00000001030000000001")), "empty dictionary ID and independent data checksum")
+}
+
+fn test_window_limits(t *testing.T) void {
+	const phrase str = "far dictionary phrase, unique enough for a match!"
+	const payload str = "4b4b2c5248c94c2ec9cccf4b2caa5428c8284a2c4ed55128cdcb2c2c4d5548cdcb2f4dcf5048cb2f524854c84d2c49ce508c18054483345203170073998b03"
+	expected := phrase + strings.repeat("X", 300) + phrase
+	r, err := new_reader(bytes.new_buffer(from_hex("1895" + payload)))
+	t.assert(err == nil, "512-byte window header")
+	if err != nil {
+		return
+	}
+	data, err := io.read_all(r)
+	t.assert(err == nil && str(data) == expected, "decode matches within advertised window")
+	t.assert(r.reset(bytes.new_buffer(from_hex("0899" + payload))) == nil, "256-byte window header")
+	_, err = io.read_all(r)
+	t.assert(err != nil && !io.is_eof(err), "reject a match outside the advertised window")
+	t.assert(r.reset(bytes.new_buffer(from_hex("789c" + payload))) == nil, "reset restores larger window")
+	data, err = io.read_all(r)
+	t.assert(err == nil && str(data) == expected, "larger window after reset")
+	// The same limit applies to back-references into a preset dictionary.
+	dict := []u8(phrase + strings.repeat("X", 300))
+	const dict_payload str = "795379124b23357001cc9d11f2"
+	t.assert(r.reset_dict(bytes.new_buffer(from_hex("18b4" + dict_payload)), dict) == nil, "512-byte window with dictionary")
+	data, err = io.read_all(r)
+	t.assert(err == nil && str(data) == phrase, "dictionary match within window")
+	t.assert(r.reset_dict(bytes.new_buffer(from_hex("08b8" + dict_payload)), dict) == nil, "256-byte window with dictionary")
+	_, err = io.read_all(r)
+	t.assert(err != nil && !io.is_eof(err), "reject a dictionary reference outside the window")
+}
+
+fn test_dictionary_writer_and_reset(t *testing.T) void {
+	// The dictionary checksum covers the entire dictionary, but the DEFLATE
+	// match begins at the oldest byte of the retained 32 KiB window.
+	rng := rand.seeded(19)
+	dict := make([]u8, 32768 + 13)
+	for i := range dict {
+		dict[i] = u8(rng.next_u64())
+	}
+	original := make([]u8, len(dict))
+	_ = copy(original, dict)
+	data := make([]u8, 258)
+	_ = copy(data, original[13:])
+	output := bytes.new_buffer(nil)
+	w, err := new_writer_dict(output, best_compression, dict)
+	t.assert(err == nil, "dictionary writer")
+	if err != nil {
+		return
+	}
+	// Both the full dictionary ID and retained history must survive mutation.
+	dict[0] = dict[0] ^ 255
+	dict[13] = dict[13] ^ 255
+	var r Reader
+	for i := 0; i < 2; i++ {
+		output.reset()
+		w.reset(output)
+		n, err := w.write(data)
+		t.assert(n == len(data) && err == nil && w.close() == nil, "dictionary compression")
+		t.assert(output.len() < 22, "maximum-distance dictionary match")
+		order := binary.big_endian()
+		t.assert(output.bytes()[1] & flag_dictionary != 0 && order.u32(output.bytes()[2:6]) == adler32.checksum(original), "FDICT and whole dictionary ID")
+		wrong := make([]u8, len(original))
+		_ = copy(wrong, original)
+		wrong[0] = wrong[0] ^ 255
+		t.assert(r.reset_dict(bytes.new_buffer(output.bytes()), wrong) == err_dictionary(), "reject mismatched dictionary prefix outside window")
+		t.assert(r.reset_dict(bytes.new_buffer(output.bytes()), original) == nil, "reset with correct dictionary")
+		got, err := io.read_all(&r)
+		t.assert(err == nil && bytes.equal(got, data) && r.close() == nil, "dictionary round trip and reuse")
+	}
+}
+
+fn test_flush_and_stream_boundary(t *testing.T) void {
+	output := bytes.new_buffer(nil)
+	w := new_writer(output)
+	_, _ = w.write([]u8("first part"))
+	t.assert(w.flush() == nil, "flush")
+	r, err := new_reader(output)
+	t.assert(err == nil, "header available after flush")
+	if err != nil {
+		return
+	}
+	var dst [10]u8
+	n, err := io.read_full(r, dst[:])
+	t.assert(n == 10 && err == nil && str(dst[:]) == "first part", "flushed bytes available")
+	large := strings.repeat("0123456789abcdef", 2200)
+	n, err = w.write([]u8(large))
+	t.assert(n == len(large) && err == nil, "write spanning DEFLATE blocks")
+	t.assert(w.flush() == nil && w.flush() == nil, "repeated flush")
+	t.assert(w.close() == nil, "finish stream")
+	_, _ = output.write(from_hex(empty_stream))
+	_, _ = output.write_string("trailer")
+	data, err := io.read_all(r)
+	t.assert(err == nil && str(data) == large, "resume after flush and verify checksum")
+	t.assert(output.string() == str(from_hex(empty_stream)) + "trailer", "leaves the next stream unread")
+	t.assert(r.reset(output) == nil, "reset at stream boundary")
+	data, err = io.read_all(r)
+	t.assert(err == nil && len(data) == 0 && output.string() == "trailer", "empty stream preserves following bytes")
+	_, err = w.write([]u8("late"))
+	t.assert(err != nil && w.flush() != nil, "write and flush after close")
+}
+
+type FragmentReader struct {
+	source *strings.Reader
+}
+
+fn (r *FragmentReader) read(dst []u8) (i64, error) {
+	if len(dst) > 1 {
+		dst = dst[:1]
+	}
+	n, err := r.source.read(dst)
+	if err == nil && r.source.len() == 0 {
+		return n, io.eof()
+	}
+	return n, err
+}
+
+fn test_fragmented_input(t *testing.T) void {
+	source := new(FragmentReader)
+	source.source = strings.new_reader(str(from_hex(dictionary_stream)))
+	r, err := new_reader_dict(source, []u8(sample_dict))
+	t.assert(err == nil, "fragmented dictionary header")
+	if err != nil {
+		return
+	}
+	data, err := io.read_all(r)
+	t.assert(err == nil && str(data) == dict_data, "fragmented input with EOF on the last trailer byte")
+	source.source = strings.new_reader(str(from_hex(stored_stream)))
+	t.assert(r.reset(source) == nil, "reset to fragmented stored stream")
+	data, err = io.read_all(r)
+	t.assert(err == nil && str(data) == "hello world", "fragmented stored blocks")
+}
+
+fn test_invalid_and_truncated_streams(t *testing.T) void {
+	for _, header := range []str{"7709", "881c", "789d"} {
+		_, err := new_reader(bytes.new_buffer(from_hex(header + hello_stream[4:])))
+		t.assert(err == err_header(), "reject invalid CM, CINFO, or FCHECK")
+	}
+	fixture := from_hex(dictionary_stream)
+	for n := 0; n < len(fixture); n++ {
+		r, err := new_reader_dict(bytes.new_buffer(fixture[:n]), []u8(sample_dict))
+		if err == nil {
+			_, err = io.read_all(r)
+		}
+		t.assert(err == io.unexpected_eof(), "truncation at every header, dictionary ID, payload, and trailer position")
+	}
+	encoded := from_hex(hello_stream)
+	encoded[len(encoded) - 1] = encoded[len(encoded) - 1] ^ 1
+	r, err := new_reader(bytes.new_buffer(encoded))
+	t.assert(err == nil, "checksum fixture header")
+	if err != nil {
+		return
+	}
+	data, err := io.read_all(r)
+	t.assert(err == err_checksum() && str(data) == "hello world", "detect invalid Adler-32")
+	var dst [1]u8
+	n, again := r.read(dst[:])
+	t.assert(n == 0 && again == err && r.close() == err, "sticky checksum error")
+	encoded = from_hex(hello_stream)
+	encoded[2] = encoded[2] | 6
+	t.assert(r.reset(bytes.new_buffer(encoded)) == nil, "valid header with invalid DEFLATE payload")
+	_, err = io.read_all(r)
+	t.assert(err != nil && !io.is_eof(err), "reject malformed DEFLATE payload")
+	t.assert(r.reset(bytes.new_buffer(from_hex(hello_stream))) == nil, "reader resets after payload error")
+	data, err = io.read_all(r)
+	t.assert(err == nil && str(data) == "hello world", "reader recovers after error")
+}
+
+type FailingWriter struct {
+	writes i64
+	fail   i64
+	err    error
+}
+
+fn (w *FailingWriter) write(data []u8) (i64, error) {
+	w.writes++
+	if w.writes == w.fail {
+		return len(data) / 2, w.err
+	}
+	return len(data), nil
+}
+
+fn test_writer_errors(t *testing.T) void {
+	output := bytes.new_buffer(nil)
+	w := new_writer(output)
+	// Fail separately during the header, compressed stream, and trailer.
+	for fail := 1; fail <= 3; fail++ {
+		sink := new(FailingWriter)
+		sink.fail = fail
+		w.reset(sink)
+		n, err := w.write([]u8("pending"))
+		if fail == 1 {
+			t.assert(n == 0 && err == io.short_write(), "header short write")
+		} else {
+			t.assert(n == 7 && err == nil, "accept pending input")
+		}
+		t.assert(w.close() == io.short_write() && w.flush() == io.short_write(), "short write is sticky")
+	}
+	sink := new(FailingWriter)
+	sink.fail = 1
+	sink.err = errors.new("failed output")
+	w.reset(sink)
+	t.assert(w.flush() == sink.err && w.close() == sink.err, "preserve underlying error")
+	w.reset(output)
+	t.assert(w.close() == nil, "reset recovers after error")
+}
