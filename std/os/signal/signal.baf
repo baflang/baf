@@ -1,0 +1,420 @@
+//! Receive Unix signals sent to the process.
+//!
+//! `notify` starts delivering signals to a Notifier instead of applying their
+//! default action, and `Notifier.wait` blocks until one arrives. In a task, the
+//! wait parks only that task and ends early when the task is canceled. This
+//! makes graceful shutdown a child task that waits for a signal and cancels its
+//! scope:
+//!
+//! ```baf
+//! import (
+//!     "os/signal"
+//!     "task"
+//!     "time"
+//! )
+//!
+//! fn main() error {
+//!     err := task.scope((s task.Scope) error => {
+//!         s.spawn(() error => {
+//!             _, err := signal.wait([]i64{signal.sigint, signal.sigterm})
+//!             s.cancel()
+//!             return err
+//!         })
+//!         s.spawn(serve)
+//!         return nil
+//!     })
+//!     // Canceling the scope on a signal is the normal way out.
+//!     if task.is_canceled(err) {
+//!         return nil
+//!     }
+//!     return err
+//! }
+//!
+//! // Runs until canceled.
+//! fn serve() error {
+//!     return task.sleep(time.hours(24))
+//! }
+//! ```
+//!
+//! A Notifier records which signals arrived, not how many times. The kernel
+//! likewise merges repeats of a standard signal that is already pending.
+//! Every Notifier that wants a signal receives it. When the last Notifier for
+//! a signal stops, the signal's disposition returns to what it was at startup.
+//!
+//! Signals are numbered as on Linux. Signals that cannot be caught (`sigkill`,
+//! `sigstop`) or that report a fault in the running code (`sigill`, `sigbus`,
+//! `sigfpe`, `sigsegv`) are rejected.
+
+import (
+    "atomic"
+    "errors"
+    "os"
+    "strconv"
+    "sys"
+    "task"
+)
+
+extern runtime fn baf_rt_is_threaded() bool
+extern runtime fn baf_signal_subscribe(mask u64) i64
+extern runtime fn baf_signal_unsubscribe(slot i64) void
+extern runtime fn baf_signal_fd(slot i64) i64
+extern runtime fn baf_signal_take(slot i64) u64
+extern fn baf_signal_block(slot i64) i64
+extern runtime fn baf_signal_ignore(mask u64) i64
+extern runtime fn baf_signal_reset(mask u64) i64
+extern runtime fn baf_signal_ignored(sig i64) bool
+
+extern runtime fn baf_netpoll_open(fd i64, want_write bool) u64
+extern fn baf_netpoll_wait_read(pd u64) i32
+extern runtime fn baf_netpoll_close(pd u64, fd i64) void
+extern runtime fn baf_netpoll_free(pd u64) void
+
+// Hangup of the controlling terminal, or a request to reload configuration.
+pub const sighup    i64 = 1
+// Interrupt from the keyboard, usually Ctrl-C.
+pub const sigint    i64 = 2
+// Quit from the keyboard, usually Ctrl-\.
+pub const sigquit   i64 = 3
+// Illegal instruction. Cannot be received.
+pub const sigill    i64 = 4
+// Trace or breakpoint trap.
+pub const sigtrap   i64 = 5
+// Abort.
+pub const sigabrt   i64 = 6
+// Bus error. Cannot be received.
+pub const sigbus    i64 = 7
+// Arithmetic fault. Cannot be received.
+pub const sigfpe    i64 = 8
+// Kill. Cannot be caught or ignored.
+pub const sigkill   i64 = 9
+// User-defined signal 1.
+pub const sigusr1   i64 = 10
+// Invalid memory reference. Cannot be received.
+pub const sigsegv   i64 = 11
+// User-defined signal 2.
+pub const sigusr2   i64 = 12
+// Write to a pipe with no readers.
+pub const sigpipe   i64 = 13
+// Timer set by alarm.
+pub const sigalrm   i64 = 14
+// Termination request.
+pub const sigterm   i64 = 15
+// Child process stopped or terminated.
+pub const sigchld   i64 = 17
+// Continue if stopped.
+pub const sigcont   i64 = 18
+// Stop. Cannot be caught or ignored.
+pub const sigstop   i64 = 19
+// Stop from the keyboard, usually Ctrl-Z.
+pub const sigtstp   i64 = 20
+// Background read from the terminal.
+pub const sigttin   i64 = 21
+// Background write to the terminal.
+pub const sigttou   i64 = 22
+// Urgent data on a socket.
+pub const sigurg    i64 = 23
+// CPU time limit exceeded.
+pub const sigxcpu   i64 = 24
+// File size limit exceeded.
+pub const sigxfsz   i64 = 25
+// Virtual timer expired.
+pub const sigvtalrm i64 = 26
+// Profiling timer expired.
+pub const sigprof   i64 = 27
+// Terminal window size changed.
+pub const sigwinch  i64 = 28
+// I/O is possible on a descriptor.
+pub const sigio     i64 = 29
+// Power failure.
+pub const sigpwr    i64 = 30
+// Bad system call.
+pub const sigsys    i64 = 31
+// First real-time signal.
+pub const sigrtmin  i64 = 32
+// Last real-time signal.
+pub const sigrtmax  i64 = 64
+
+const max_signal i64 = 64
+const err_einval i64 = 22
+const cancel_none i32 = 0
+const cancel_deadline i32 = 2
+
+// Bit 0 of Notifier.users marks the Notifier as stopped. The bits above it
+// count references, one for the Notifier itself and one for each wait.
+const users_stopped i64 = 1
+const users_one     i64 = 2
+
+// Receives the signals given to `notify`.
+pub type Notifier struct {
+    slot    i64
+    // The netpoller descriptor of the slot's eventfd, or 0 before tasks run.
+    pd      u64
+    users   i64
+    // Signals taken from the slot that no wait has returned yet.
+    pending u64
+}
+
+// Names of the standard signals, indexed by number.
+fn standard_names() []str {
+    return []str{
+        "", "SIGHUP", "SIGINT", "SIGQUIT", "SIGILL", "SIGTRAP", "SIGABRT", "SIGBUS", "SIGFPE",
+        "SIGKILL", "SIGUSR1", "SIGSEGV", "SIGUSR2", "SIGPIPE", "SIGALRM", "SIGTERM", "SIGSTKFLT",
+        "SIGCHLD", "SIGCONT", "SIGSTOP", "SIGTSTP", "SIGTTIN", "SIGTTOU", "SIGURG", "SIGXCPU",
+        "SIGXFSZ", "SIGVTALRM", "SIGPROF", "SIGWINCH", "SIGIO", "SIGPWR", "SIGSYS",
+    }
+}
+
+// Returns the conventional name of sig, such as "SIGINT", "SIGRTMIN+3" for a
+// real-time signal, or "signal 99" for a number outside the Linux range.
+pub fn name(sig i64) str {
+    names := standard_names()
+    if sig >= 1 && sig < len(names) {
+        return names[sig]
+    }
+    if sig >= sigrtmin && sig <= sigrtmax {
+        if sig == sigrtmin {
+            return "SIGRTMIN"
+        }
+        return "SIGRTMIN+" + strconv.itoa(sig - sigrtmin)
+    }
+    return "signal " + strconv.itoa(sig)
+}
+
+fn signal_error(op str, sigs []i64, code i64) error {
+    if code == err_einval {
+        for _, sig := range sigs {
+            if sig < 1 || sig > max_signal {
+                return errors.new("signal: " + op + ": invalid signal number " + strconv.itoa(sig))
+            }
+            if sig == sigkill || sig == sigstop {
+                return errors.new("signal: " + op + ": " + name(sig) + " cannot be caught or ignored")
+            }
+            if sig == sigill || sig == sigbus || sig == sigfpe || sig == sigsegv {
+                return errors.new("signal: " + op + ": " + name(sig) + " reports a fault and cannot be received")
+            }
+        }
+        if len(sigs) == 0 {
+            return errors.new("signal: " + op + ": no signals given")
+        }
+    }
+    return errors.new("signal: " + op + ": " + os.strerror(code))
+}
+
+fn mask_of(op str, sigs []i64) (u64, error) {
+    mask := u64(0)
+    for _, sig := range sigs {
+        if sig < 1 || sig > max_signal {
+            return 0, signal_error(op, sigs, err_einval)
+        }
+        mask = mask | (u64(1) << u64(sig - 1))
+    }
+    if mask == 0 {
+        return 0, signal_error(op, sigs, err_einval)
+    }
+    return mask, nil
+}
+
+// Starts delivering sigs to a new Notifier instead of applying their default
+// action. Call `stop` when the Notifier is no longer needed.
+pub fn notify(sigs []i64) (*Notifier, error) {
+    mask, err := mask_of("notify", sigs)
+    if err != nil {
+        return nil, err
+    }
+    slot := baf_signal_subscribe(mask)
+    if slot < 0 {
+        return nil, signal_error("notify", sigs, -slot)
+    }
+    n := new(Notifier)
+    n.slot = slot
+    n.users = users_one
+    if baf_rt_is_threaded() {
+        n.pd = baf_netpoll_open(baf_signal_fd(slot), false)
+        if n.pd == 0 {
+            baf_signal_unsubscribe(slot)
+            return nil, errors.new("signal: notify: could not register with the netpoller")
+        }
+    }
+    return n, nil
+}
+
+// Waits for one of sigs and returns it. The signals keep their handling for
+// the duration of the call and get back their previous disposition after it.
+pub fn wait(sigs []i64) (i64, error) {
+    n, err := notify(sigs)
+    if err != nil {
+        return 0, err
+    }
+    defer n.stop()
+    return n.wait()
+}
+
+// Takes a reference unless n has stopped.
+fn (n *Notifier) acquire() bool {
+    for {
+        users := atomic.load(&n.users, atomic.seq_cst)
+        if users & users_stopped != 0 {
+            return false
+        }
+        if atomic.compare_and_swap(&n.users, users, users + users_one, atomic.seq_cst, atomic.seq_cst) {
+            return true
+        }
+    }
+    return false
+}
+
+// Drops a reference, and frees the slot when the last one goes.
+fn (n *Notifier) release() void {
+    if atomic.add(&n.users, -users_one, atomic.seq_cst) == users_stopped {
+        if n.pd != 0 {
+            baf_netpoll_free(n.pd)
+        }
+        baf_signal_unsubscribe(n.slot)
+    }
+}
+
+// Removes and returns the lowest-numbered signal in n.pending, or 0.
+fn (n *Notifier) pop() i64 {
+    for {
+        p := atomic.load(&n.pending, atomic.seq_cst)
+        if p == 0 {
+            return 0
+        }
+        sig := i64(1)
+        for p & (u64(1) << u64(sig - 1)) == 0 {
+            sig = sig + 1
+        }
+        if atomic.compare_and_swap(&n.pending, p, p ^ (u64(1) << u64(sig - 1)), atomic.seq_cst, atomic.seq_cst) {
+            return sig
+        }
+    }
+    return 0
+}
+
+// Returns a signal that arrived since the last wait or poll, or 0 if none
+// has. Does not block.
+pub fn (n *Notifier) poll() i64 {
+    if n == nil || !n.acquire() {
+        return 0
+    }
+    sig := n.take()
+    n.release()
+    return sig
+}
+
+fn (n *Notifier) take() i64 {
+    sig := n.pop()
+    if sig != 0 {
+        return sig
+    }
+    arrived := baf_signal_take(n.slot)
+    if arrived == 0 {
+        return 0
+    }
+    for {
+        p := atomic.load(&n.pending, atomic.seq_cst)
+        if atomic.compare_and_swap(&n.pending, p, p | arrived, atomic.seq_cst, atomic.seq_cst) {
+            break
+        }
+    }
+    return n.pop()
+}
+
+// Blocks until a signal arrives and returns it. Returns a signal that arrived
+// before the call at once. In a task, returns `task.err_canceled()` or
+// `task.err_deadline_exceeded()` if the task is canceled first. Returns an
+// error if n stops.
+pub fn (n *Notifier) wait() (i64, error) {
+    if n == nil || !n.acquire() {
+        return 0, errors.new("signal: wait on stopped notifier")
+    }
+    defer n.release()
+    for {
+        sig := n.take()
+        if sig != 0 {
+            return sig, nil
+        }
+        if atomic.load(&n.users, atomic.seq_cst) & users_stopped != 0 {
+            return 0, errors.new("signal: wait on stopped notifier")
+        }
+        if n.pd == 0 {
+            rc := baf_signal_block(n.slot)
+            if rc < 0 {
+                return 0, errors.new("signal: wait: " + os.strerror(-rc))
+            }
+            continue
+        }
+        reason := baf_netpoll_wait_read(n.pd)
+        if reason == cancel_deadline {
+            return 0, task.err_deadline_exceeded()
+        }
+        if reason != cancel_none {
+            return 0, task.err_canceled()
+        }
+    }
+    return 0, nil
+}
+
+// Stops delivering signals to n and wakes any task waiting on it. A signal
+// whose last Notifier stops gets back its disposition from startup.
+// Calling stop more than once has no effect.
+pub fn (n *Notifier) stop() void {
+    if n == nil {
+        return
+    }
+    for {
+        users := atomic.load(&n.users, atomic.seq_cst)
+        if users & users_stopped != 0 {
+            return
+        }
+        if atomic.compare_and_swap(&n.users, users, users | users_stopped, atomic.seq_cst, atomic.seq_cst) {
+            break
+        }
+    }
+    if n.pd != 0 {
+        baf_netpoll_close(n.pd, baf_signal_fd(n.slot))
+    }
+    n.release()
+}
+
+// Ignores sigs, so they neither reach a Notifier nor apply their default action.
+pub fn ignore(sigs []i64) error {
+    mask, err := mask_of("ignore", sigs)
+    if err != nil {
+        return err
+    }
+    rc := baf_signal_ignore(mask)
+    if rc < 0 {
+        return signal_error("ignore", sigs, -rc)
+    }
+    return nil
+}
+
+// Undoes `notify` and `ignore` for sigs. Every Notifier stops receiving them,
+// and they get back their disposition from startup.
+pub fn reset(sigs []i64) error {
+    mask, err := mask_of("reset", sigs)
+    if err != nil {
+        return err
+    }
+    rc := baf_signal_reset(mask)
+    if rc < 0 {
+        return signal_error("reset", sigs, -rc)
+    }
+    return nil
+}
+
+// Reports whether sig is ignored, by `ignore` or since the process started.
+// A program started with `nohup`, for example, ignores `sighup`.
+pub fn ignored(sig i64) bool {
+    return baf_signal_ignored(sig)
+}
+
+// Sends sig to the current process.
+pub fn raise(sig i64) error {
+    rc := sys.syscall3(sys.sys_kill, u64(os.getpid()), u64(sig), 0)
+    if rc < 0 {
+        return errors.new("signal: raise: " + os.strerror(-rc))
+    }
+    return nil
+}

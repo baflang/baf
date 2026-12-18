@@ -16,7 +16,7 @@
 - [x] `math/rand` — Seeded pseudorandom generators and shuffling for tests, simulations, and benchmarks. `crypto/rand` has the same helpers without a seed.
 - [x] `net/url` — URL parsing, percent escaping for path segments and query parameters, and repeated query values.
 - [x] `os/env` — Load typed configuration from environment variables into annotated structs.
-- [ ] `os/signal` — Handle process signals such as `SIGINT` and `SIGTERM` for graceful shutdown.
+- [x] `os/signal` — Handle process signals such as `SIGINT` and `SIGTERM` for graceful shutdown.
 - [x] `path/filepath` — OS-aware path joining, cleaning, relative paths, matching, globbing, and directory walks.
 - [x] `regexp` — Regular expression matching, capture groups, splitting, and replacement.
 - [x] `unicode` — Unicode character properties and case mapping.

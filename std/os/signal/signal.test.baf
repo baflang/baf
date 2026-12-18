@@ -1,0 +1,163 @@
+import (
+    "task"
+    "testing"
+    "time"
+)
+
+fn test_name(t *testing.T) void {
+    t.assert(name(sigint) == "SIGINT", "name of sigint")
+    t.assert(name(sigsys) == "SIGSYS", "name of sigsys")
+    t.assert(name(sigrtmin) == "SIGRTMIN", "name of sigrtmin")
+    t.assert(name(sigrtmin + 3) == "SIGRTMIN+3", "name of a real-time signal")
+    t.assert(name(99) == "signal 99", "name of an unknown signal")
+}
+
+fn test_notify_rejects_bad_signals(t *testing.T) void {
+    _, err := notify([]i64{sigkill})
+    t.assert(err != nil && err.error() == "signal: notify: SIGKILL cannot be caught or ignored", "sigkill rejected")
+    _, err = notify([]i64{sigusr1, sigsegv})
+    t.assert(err != nil && err.error() == "signal: notify: SIGSEGV reports a fault and cannot be received",
+             "sigsegv rejected")
+    _, err = notify([]i64{0})
+    t.assert(err != nil && err.error() == "signal: notify: invalid signal number 0", "signal 0 rejected")
+    _, err = notify([]i64{65})
+    t.assert(err != nil, "signal 65 rejected")
+    _, err = notify([]i64{})
+    t.assert(err != nil && err.error() == "signal: notify: no signals given", "empty list rejected")
+    t.assert(ignore([]i64{sigstop}) != nil, "sigstop cannot be ignored")
+}
+
+fn test_raise_and_wait(t *testing.T) void {
+    n, err := notify([]i64{sigusr1})
+    t.assert(err == nil, "notify sigusr1")
+    defer n.stop()
+    t.assert(n.poll() == 0, "nothing pending before raise")
+
+    t.assert(raise(sigusr1) == nil, "raise sigusr1")
+    sig, werr := n.wait()
+    t.assert(werr == nil && sig == sigusr1, "wait returns sigusr1")
+    t.assert(n.poll() == 0, "nothing pending after wait")
+}
+
+fn test_repeats_coalesce_and_order(t *testing.T) void {
+    n, err := notify([]i64{sigusr1, sigusr2})
+    t.assert(err == nil, "notify")
+    defer n.stop()
+    _ = raise(sigusr2)
+    _ = raise(sigusr2)
+    _ = raise(sigusr1)
+    first, _ := n.wait()
+    second, _ := n.wait()
+    t.assert(first == sigusr1 && second == sigusr2, "lower signal first, repeats merged")
+    t.assert(n.poll() == 0, "repeats merged into one delivery")
+}
+
+fn test_every_notifier_receives(t *testing.T) void {
+    a, _ := notify([]i64{sigusr1})
+    b, _ := notify([]i64{sigusr1, sigusr2})
+    c, _ := notify([]i64{sigusr2})
+    defer a.stop()
+    defer b.stop()
+    defer c.stop()
+    _ = raise(sigusr1)
+    sa, _ := a.wait()
+    sb, _ := b.wait()
+    t.assert(sa == sigusr1 && sb == sigusr1, "both notifiers for sigusr1 receive it")
+    t.assert(c.poll() == 0, "notifier for sigusr2 does not")
+}
+
+fn test_stop_and_reset(t *testing.T) void {
+    n, _ := notify([]i64{sigusr1})
+    n.stop()
+    n.stop()
+    _, err := n.wait()
+    t.assert(err != nil, "wait after stop fails")
+    t.assert(n.poll() == 0, "poll after stop returns 0")
+
+    m, _ := notify([]i64{sigusr1})
+    t.assert(reset([]i64{sigusr1}) == nil, "reset")
+    // With the handler gone and no Notifier, sigusr1 would kill the process,
+    // so only check that m no longer receives by ignoring it meanwhile.
+    t.assert(ignore([]i64{sigusr1}) == nil, "ignore")
+    _ = raise(sigusr1)
+    t.assert(m.poll() == 0, "reset stops delivery")
+    m.stop()
+    t.assert(reset([]i64{sigusr1}) == nil, "reset again")
+}
+
+fn test_ignore(t *testing.T) void {
+    t.assert(!ignored(sigusr2), "sigusr2 not ignored at start")
+    t.assert(ignore([]i64{sigusr2}) == nil, "ignore sigusr2")
+    t.assert(ignored(sigusr2), "sigusr2 ignored")
+    n, _ := notify([]i64{sigusr2})
+    _ = raise(sigusr2)
+    t.assert(n.poll() == 0, "ignored signal does not reach a notifier")
+    n.stop()
+    t.assert(reset([]i64{sigusr2}) == nil, "reset sigusr2")
+    t.assert(!ignored(sigusr2), "sigusr2 no longer ignored")
+}
+
+fn test_wait_in_task(t *testing.T) void {
+    // When wait returns, sigusr1 would get back its default action and a late
+    // raise would end the test process. This Notifier keeps it handled.
+    keep, _ := notify([]i64{sigusr1})
+    defer keep.stop()
+    var got i64
+    err := task.scope((s task.Scope) error => {
+        s.spawn(() error => {
+            sig, err := wait([]i64{sigusr1})
+            got = sig
+            return err
+        })
+        s.spawn(() error => {
+            // Keep raising until the waiter has subscribed and returned.
+            for i := 0; i < 500 && got == 0; i++ {
+                _ = raise(sigusr1)
+                _ = task.sleep(time.milliseconds(2))
+            }
+            return nil
+        })
+        return nil
+    })
+    t.assert(err == nil && got == sigusr1, "wait in a task receives the signal")
+}
+
+fn test_wait_canceled(t *testing.T) void {
+    n, _ := notify([]i64{sigusr1})
+    defer n.stop()
+    started := time.monotonic_now()
+    var werr error
+    err := task.with_timeout(time.milliseconds(30), (s task.Scope) error => {
+        s.spawn(() error => {
+            _, werr = n.wait()
+            return werr
+        })
+        return nil
+    })
+    elapsed_ms := (time.monotonic_now() - started) / time.millisecond
+    t.assert(task.is_deadline_exceeded(err) && task.is_deadline_exceeded(werr), "wait ends at the deadline")
+    t.assert(elapsed_ms < 1000, "wait woke promptly")
+
+    // The notifier still works after a canceled wait.
+    _ = raise(sigusr1)
+    sig, _ := n.wait()
+    t.assert(sig == sigusr1, "notifier usable after canceled wait")
+}
+
+fn test_stop_wakes_waiter(t *testing.T) void {
+    n, _ := notify([]i64{sigusr2})
+    var werr error
+    err := task.scope((s task.Scope) error => {
+        s.spawn(() error => {
+            _, werr = n.wait()
+            return nil
+        })
+        s.spawn(() error => {
+            _ = task.sleep(time.milliseconds(20))
+            n.stop()
+            return nil
+        })
+        return nil
+    })
+    t.assert(err == nil && werr != nil, "stop wakes a waiting task with an error")
+}

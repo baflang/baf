@@ -79,6 +79,17 @@ int32_t baf_netpoll_wait_write(uint64_t pd);
 void baf_netpoll_close(uint64_t pd, int64_t fd);
 void baf_netpoll_free(uint64_t pd);
 
+/* Signal delivery, for std/os/signal. A mask holds signal n in bit n-1.
+   Functions returning int64_t report failure as a negated errno. */
+int64_t baf_signal_subscribe(uint64_t mask);
+void baf_signal_unsubscribe(int64_t slot);
+int64_t baf_signal_fd(int64_t slot);
+uint64_t baf_signal_take(int64_t slot);
+int64_t baf_signal_block(int64_t slot);
+int64_t baf_signal_ignore(uint64_t mask);
+int64_t baf_signal_reset(uint64_t mask);
+bool baf_signal_ignored(int64_t sig);
+
 void* baf_rt_memcpy(void* dst, const void* src, uint64_t n);
 void* baf_rt_memmove(void* dst, const void* src, uint64_t n);
 void* baf_rt_memset(void* dst, int32_t c, uint64_t n);

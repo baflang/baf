@@ -12,6 +12,7 @@ set(BAF_RUNTIME_SOURCES
     src/tasks.cpp
     src/time.cpp
     src/os.cpp
+    src/signal.cpp
     src/io.cpp
     src/format_float.cpp
     src/json.cpp
