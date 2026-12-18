@@ -325,8 +325,6 @@ private:
     llvm::FunctionCallee bytes_from_str_into_;
     llvm::FunctionCallee str_concat_into_;
     llvm::FunctionCallee slice_copy_;
-    llvm::FunctionCallee bounds_check_;
-    llvm::FunctionCallee slice_bounds_check_;
     llvm::FunctionCallee bounds_panic_;
     llvm::FunctionCallee slice_bounds_panic_;
     llvm::FunctionCallee nil_iface_panic_;
@@ -336,7 +334,6 @@ private:
     llvm::FunctionCallee rt_ptr_eq_;
     llvm::FunctionCallee rt_iface_eq_;
     llvm::FunctionCallee rt_test_begin_;
-    llvm::FunctionCallee rt_test_start_;
     llvm::FunctionCallee rt_test_end_;
     llvm::FunctionCallee rt_test_summary_;
     llvm::FunctionCallee rt_printf_;

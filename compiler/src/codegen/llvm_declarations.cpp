@@ -75,8 +75,6 @@ void CodegenImpl::declare_runtime_functions() {
     bytes_from_str_into_ = decl_fn("baf_bytes_from_str_into", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_});
     str_concat_into_ = decl_fn("baf_str_concat_into", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_, ptr_ty_});
     slice_copy_ = decl_fn("baf_slice_copy", i64_ty_, {ptr_ty_, ptr_ty_, i64_ty_, i64_ty_});
-    bounds_check_ = decl_fn("baf_rt_bounds_check", void_ty_, {i64_ty_, i64_ty_});
-    slice_bounds_check_ = decl_fn("baf_rt_slice_bounds_check", void_ty_, {i64_ty_, i64_ty_, i64_ty_});
     bounds_panic_ = decl_fn("baf_rt_bounds_panic", void_ty_, {i64_ty_, i64_ty_});
     slice_bounds_panic_ = decl_fn("baf_rt_slice_bounds_panic", void_ty_, {i64_ty_, i64_ty_, i64_ty_});
     nil_iface_panic_ = decl_fn("baf_rt_nil_iface_panic", void_ty_, {});
@@ -97,7 +95,6 @@ void CodegenImpl::declare_runtime_functions() {
 
 
     rt_test_begin_ = decl_fn("baf_rt_test_begin", void_ty_, {i64_ty_});
-    rt_test_start_ = decl_fn("baf_rt_test_start", void_ty_, {ptr_ty_});
     rt_test_end_ = decl_fn("baf_rt_test_end", void_ty_, {ptr_ty_, bool_ty_});
     rt_test_summary_ = decl_fn("baf_rt_test_summary", i32_ty_, {});
     rt_printf_ = decl_fn("baf_rt_printf", void_ty_, {ptr_ty_, i64_ty_, ptr_ty_, i64_ty_});

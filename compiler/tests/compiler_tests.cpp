@@ -344,13 +344,14 @@ void test_runtime_slice_gc() {
     baf_gc_push_frame(reinterpret_cast<BafGcFrame*>(&frame));
 
     // Test slice interior pointer keeping backing array and elements alive
-    BafSlice s = baf_slice_make(&ptr_desc, 0, 0);
+    BafSlice s;
+    baf_slice_make_into(&ptr_desc, 0, 0, &s);
     for (int i = 0; i < 6; ++i) {
         auto* b = static_cast<Box*>(baf_gc_alloc(&box_desc));
         b->v = i * 10;
         frame.roots[0] = s.data;
         frame.roots[1] = b;
-        s = baf_slice_append(s, &ptr_desc, &b);
+        baf_slice_append_into(&s, &ptr_desc, &b, &s);
     }
     // Create sub-slice starting at index 2 (interior pointer!)
     void* sub_ptr = static_cast<uint8_t*>(s.data) + 2 * sizeof(void*);

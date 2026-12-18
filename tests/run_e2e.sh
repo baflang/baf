@@ -170,8 +170,8 @@ echo "PASS baf bench std/encoding/json"
 
 # Verify --emit-ir emits the requested debug profile.
 ir_out="$("$BAF_BIN" build "$E2E_DIR/fibonacci.baf" --debug --emit-ir)"
-if [[ "$ir_out" != *"baf_fn_p0_fib_rec"* ]]; then
-    echo "FAIL --emit-ir did not contain baf_fn_p0_fib_rec"
+if [[ "$ir_out" != *baf_fn_p[0-9]*_fib_rec* ]]; then
+    echo "FAIL --emit-ir did not contain fib_rec"
     exit 1
 fi
 echo "PASS --emit-ir"
@@ -1405,7 +1405,8 @@ for flag in "" "--optimized"; do
     fi
 done
 cat > "$tmp_dir/guarded_ub_ops.baf" <<'EOF'
-extern fn baf_rt_print_i64(v i64) void
+import "fmt"
+
 fn sdiv(a i64, b i64) i64 { return a / b }
 fn srem(a i64, b i64) i64 { return a % b }
 fn shl_i(a i64, b i64) i64 { return a << b }
@@ -1415,14 +1416,14 @@ fn shr_u(a u64, b u64) u64 { return a >> b }
 fn shl_u8(a u8, b u8) u8 { return a << b }
 fn main() void {
     min_i64 := i64(-9223372036854775807) - i64(1)
-    baf_rt_print_i64(sdiv(min_i64, -1))
-    baf_rt_print_i64(srem(min_i64, -1))
-    baf_rt_print_i64(shl_i(1, 64))
-    baf_rt_print_i64(shr_i(8, 64))
-    baf_rt_print_i64(shr_i(-8, 64))
-    baf_rt_print_i64(i64(shl_u(u64(1), u64(64))))
-    baf_rt_print_i64(i64(shr_u(u64(8), u64(64))))
-    baf_rt_print_i64(i64(shl_u8(u8(1), u8(8))))
+    fmt.printf("%d\n", sdiv(min_i64, -1))
+    fmt.printf("%d\n", srem(min_i64, -1))
+    fmt.printf("%d\n", shl_i(1, 64))
+    fmt.printf("%d\n", shr_i(8, 64))
+    fmt.printf("%d\n", shr_i(-8, 64))
+    fmt.printf("%d\n", i64(shl_u(u64(1), u64(64))))
+    fmt.printf("%d\n", i64(shr_u(u64(8), u64(64))))
+    fmt.printf("%d\n", i64(shl_u8(u8(1), u8(8))))
 }
 EOF
 GUARDED_EXPECTED=$'-9223372036854775808\n0\n0\n0\n-1\n0\n0\n0'

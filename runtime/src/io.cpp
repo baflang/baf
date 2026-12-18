@@ -436,35 +436,6 @@ BafString baf_rt_sprintf(const char* fmt_data, int64_t fmt_len, const BafFmtArg*
     return BafString{data, len};
 }
 
-void baf_rt_print_i64(int64_t v) {
-    StdoutWrite write;
-    FmtOutput output;
-    FmtSpec plain;
-    format_i64(output, v, plain);
-    (void)baf_sys_write(1, "\n", 1);
-}
-
-void baf_rt_print_f64(double v) {
-    StdoutWrite write;
-    FmtOutput output;
-    FmtSpec plain;
-    format_double(output, v, 'g', plain);
-    (void)baf_sys_write(1, "\n", 1);
-}
-
-void baf_rt_print_bool(bool v) {
-    StdoutWrite write;
-    if (v) {
-        (void)baf_sys_write(1, "true\n", 5);
-    } else {
-        (void)baf_sys_write(1, "false\n", 6);
-    }
-}
-
-void baf_rt_print_str(BafString s) {
-    baf_rt_write_stdout(s, true);
-}
-
 void baf_rt_write_stdout(BafString s, bool newline) {
     StdoutWrite write;
     if (s.data != nullptr && s.len > 0) {

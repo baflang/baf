@@ -51,11 +51,7 @@ void write_i64(int64_t fd, int64_t v) {
     (void)baf_sys_write(fd, buf + pos, 32 - pos);
 }
 
-} // namespace
-
-extern "C" {
-
-BafSlice baf_slice_make(const BafTypeDesc* elem_desc, int64_t len, int64_t cap) {
+BafSlice slice_make(const BafTypeDesc* elem_desc, int64_t len, int64_t cap) {
     if (len < 0 || cap < len) {
         write_cstr(2, "panic: invalid slice make(len=");
         write_i64(2, len);
@@ -71,11 +67,7 @@ BafSlice baf_slice_make(const BafTypeDesc* elem_desc, int64_t len, int64_t cap) 
     return BafSlice{data, len, cap};
 }
 
-void baf_slice_make_into(const BafTypeDesc* elem_desc, int64_t len, int64_t cap, BafSlice* out) {
-    *out = baf_slice_make(elem_desc, len, cap);
-}
-
-BafSlice baf_slice_append(BafSlice s, const BafTypeDesc* elem_desc, const void* elem_ptr) {
+BafSlice slice_append(BafSlice s, const BafTypeDesc* elem_desc, const void* elem_ptr) {
     const uint64_t elem_size = (elem_desc != nullptr) ? elem_desc->size : 0;
     if (s.len < s.cap && s.data != nullptr && s.data != &baf_empty_slice_sentinel) {
         if (elem_size > 0) {
@@ -106,8 +98,16 @@ BafSlice baf_slice_append(BafSlice s, const BafTypeDesc* elem_desc, const void* 
     return BafSlice{new_data, s.len + 1, new_cap};
 }
 
+} // namespace
+
+extern "C" {
+
+void baf_slice_make_into(const BafTypeDesc* elem_desc, int64_t len, int64_t cap, BafSlice* out) {
+    *out = slice_make(elem_desc, len, cap);
+}
+
 void baf_slice_append_into(const BafSlice* s, const BafTypeDesc* elem_desc, const void* elem_ptr, BafSlice* out) {
-    *out = baf_slice_append(*s, elem_desc, elem_ptr);
+    *out = slice_append(*s, elem_desc, elem_ptr);
 }
 
 void baf_str_from_bytes_into(const BafSlice* bytes, const BafTypeDesc* u8_desc, BafString* out) {
@@ -146,7 +146,7 @@ BafString baf_rt_ascii_lower(BafString s) {
 
 void baf_bytes_from_str_into(const BafString* s, const BafTypeDesc* u8_desc, BafSlice* out) {
     if (s == nullptr || s->len <= 0 || s->data == nullptr) {
-        *out = baf_slice_make(u8_desc, 0, 0);
+        *out = slice_make(u8_desc, 0, 0);
         return;
     }
     LocalFrame1 frame{nullptr, 1, {const_cast<char*>(s->data)}};
@@ -192,62 +192,6 @@ int64_t baf_slice_copy(const BafSlice* dst, const void* src_data, int64_t src_le
         baf_rt_memmove(dst->data, src_data, static_cast<uint64_t>(n) * elem_size);
     }
     return n;
-}
-
-void baf_rt_nil_iface_panic(void) {
-    write_cstr(2, "panic: call on nil interface\n");
-    baf_sys_exit(1);
-}
-
-void baf_rt_nil_ptr_panic(void) {
-    write_cstr(2, "panic: nil pointer dereference\n");
-    baf_sys_exit(1);
-}
-
-void baf_rt_div_zero_panic(void) {
-    write_cstr(2, "panic: integer divide by zero\n");
-    baf_sys_exit(1);
-}
-
-void baf_rt_neg_shift_panic(void) {
-    write_cstr(2, "panic: negative shift amount\n");
-    baf_sys_exit(1);
-}
-
-void baf_rt_bounds_panic(int64_t idx, int64_t len) {
-    write_cstr(2, "panic: index out of range [");
-    write_i64(2, idx);
-    write_cstr(2, "] with length ");
-    write_i64(2, len);
-    write_cstr(2, "\n");
-    baf_sys_exit(1);
-}
-
-void baf_rt_bounds_check(int64_t idx, int64_t len) {
-    if (idx < 0 || idx >= len) {
-        baf_rt_bounds_panic(idx, len);
-    }
-}
-
-void baf_rt_slice_bounds_panic(int64_t low, int64_t high, int64_t max_len) {
-    write_cstr(2, "panic: slice bounds out of range [");
-    write_i64(2, low);
-    write_cstr(2, ":");
-    write_i64(2, high);
-    write_cstr(2, "] with capacity/length ");
-    write_i64(2, max_len);
-    write_cstr(2, "\n");
-    baf_sys_exit(1);
-}
-
-void baf_rt_slice_bounds_check(int64_t low, int64_t high, int64_t max_len) {
-    if (low < 0 || high < low || high > max_len) {
-        baf_rt_slice_bounds_panic(low, high, max_len);
-    }
-}
-
-bool baf_rt_ptr_eq(const void* a, const void* b) {
-    return a == b;
 }
 
 void baf_rt_uncomparable_panic(const char* type_name) {

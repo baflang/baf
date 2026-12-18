@@ -312,7 +312,7 @@ extern "C" int64_t baf_net_addr6(int64_t fd, bool peer, uint8_t* ip, uint32_t* s
     return network_order(addr.sin6_port);
 }
 
-int64_t pack_ipv4(const sockaddr_in& addr) {
+static int64_t pack_ipv4(const sockaddr_in& addr) {
     return (static_cast<int64_t>(network_order(addr.sin_addr.s_addr)) << 16) |
            network_order(addr.sin_port);
 }

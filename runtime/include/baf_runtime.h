@@ -92,23 +92,6 @@ int32_t baf_rt_memcmp(const void* a, const void* b, uint64_t n);
 int64_t baf_rt_count_trailing_zeros(uint64_t bits);
 int64_t baf_rt_index_byte(uint64_t addr, int64_t len, uint8_t needle);
 
-typedef struct BafStrSwitchShortEntry {
-    uint64_t key_bits;
-    uint32_t len;
-    int32_t case_id;
-} BafStrSwitchShortEntry;
-
-typedef struct BafStrSwitchLongEntry {
-    const uint8_t* ptr;
-    uint32_t len;
-    int32_t case_id;
-} BafStrSwitchLongEntry;
-
-int32_t baf_str_switch_short(const uint8_t* ptr, int64_t len,
-                             const BafStrSwitchShortEntry* table, uint64_t mask);
-int32_t baf_str_switch_long(const uint8_t* ptr, int64_t len,
-                            const BafStrSwitchLongEntry* table, uint64_t mask);
-
 void* baf_os_alloc(uint64_t size);
 void baf_os_free(void* ptr);
 
@@ -164,34 +147,17 @@ void baf_gc_last_cycle(BafGcCycleStats* out);
 void baf_gc_set_threshold(int64_t bytes);
 
 /* Slices & bounds checks */
-BafSlice baf_slice_make(const BafTypeDesc* elem_desc, int64_t len, int64_t cap);
 void baf_slice_make_into(const BafTypeDesc* elem_desc, int64_t len, int64_t cap, BafSlice* out);
-BafSlice baf_slice_append(BafSlice s, const BafTypeDesc* elem_desc, const void* elem_ptr);
 void baf_slice_append_into(const BafSlice* s, const BafTypeDesc* elem_desc, const void* elem_ptr, BafSlice* out);
 void baf_str_from_bytes_into(const BafSlice* bytes, const BafTypeDesc* u8_desc, BafString* out);
 BafString baf_rt_ascii_lower(BafString s);
 void baf_bytes_from_str_into(const BafString* s, const BafTypeDesc* u8_desc, BafSlice* out);
 void baf_str_concat_into(const BafString* a, const BafString* b, const BafTypeDesc* u8_desc, BafString* out);
 int64_t baf_slice_copy(const BafSlice* dst, const void* src_data, int64_t src_len, uint64_t elem_size);
-void baf_rt_bounds_check(int64_t idx, int64_t len);
-void baf_rt_bounds_panic(int64_t idx, int64_t len);
-void baf_rt_slice_bounds_check(int64_t low, int64_t high, int64_t max_len);
-void baf_rt_slice_bounds_panic(int64_t low, int64_t high, int64_t max_len);
-void baf_rt_nil_iface_panic(void);
-void baf_rt_nil_ptr_panic(void);
-void baf_rt_div_zero_panic(void);
-void baf_rt_neg_shift_panic(void);
-bool baf_rt_ptr_eq(const void* a, const void* b);
 bool baf_rt_iface_eq(const void* lhs_itab, const void* lhs_data,
                      const void* rhs_itab, const void* rhs_data,
                      bool is_any);
 void baf_rt_uncomparable_panic(const char* type_name);
-
-/* Testing runner hooks */
-void baf_rt_test_begin(int64_t results_fd);
-void baf_rt_test_start(const char* name);
-void baf_rt_test_end(const char* name, bool failed);
-int32_t baf_rt_test_summary(void);
 
 /* Low-level I/O & process hooks */
 typedef enum BafFmtTag {
@@ -213,10 +179,6 @@ void baf_rt_printf(const char* fmt_data, int64_t fmt_len, const BafFmtArg* args,
 /* The caller roots the format and string arguments across this allocation. */
 BafString baf_rt_sprintf(const char* fmt_data, int64_t fmt_len, const BafFmtArg* args, int64_t arg_count);
 int64_t baf_rt_format_f64(double val, uint8_t verb, int64_t prec, uint64_t dst_addr, int64_t dst_cap);
-void baf_rt_print_i64(int64_t v);
-void baf_rt_print_f64(double v);
-void baf_rt_print_bool(bool v);
-void baf_rt_print_str(BafString s);
 void baf_rt_write_stdout(BafString s, bool newline);
 void baf_rt_panic_str(const char* data, int64_t len);
 void baf_rt_panic_arg(const BafFmtArg* arg);

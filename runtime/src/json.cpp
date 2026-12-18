@@ -38,7 +38,3 @@ extern "C" int64_t baf_json_scan_string(uint64_t addr, int64_t len) {
     }
     return i;
 }
-
-extern "C" bool baf_json_key_eq(uint64_t addr, BafString key) {
-    return __builtin_memcmp(reinterpret_cast<const void*>(addr), key.data, key.len) == 0;
-}

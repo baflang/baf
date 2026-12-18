@@ -227,7 +227,6 @@ llvm::Value* CodegenImpl::emit_tests() {
 
     for (const auto& tf : sema_.test_funcs) {
         llvm::Constant* name_str = create_global_string(tf.func->name, "__baf_testname_" + tf.func->name);
-        builder_.CreateCall(rt_test_start_, {name_str});
 
         llvm::Function* test_fn = get_llvm_func(tf.func);
         if (tf.takes_t) {
