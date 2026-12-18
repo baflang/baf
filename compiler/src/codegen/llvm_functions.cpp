@@ -7,6 +7,7 @@ namespace baf_lang::codegen_detail {
 void CodegenImpl::emit_function(size_t pkg_id, const FuncDecl& fn) {
     llvm::Function* lfn = get_llvm_func(&fn);
     const FuncSig& sig = sema_.func_sigs.at(&fn);
+    DiagnosticEngine::FileScope file_scope(diag_, sig.source_file);
 
     FuncCtx fctx;
     fctx.pkg_id = pkg_id;
@@ -46,7 +47,8 @@ void CodegenImpl::emit_function(size_t pkg_id, const FuncDecl& fn) {
     auto arg_it = lfn->arg_begin();
     if (fn.receiver.has_value() && sig.receiver_type != nullptr) {
         arg_it->setName(fn.receiver->name);
-        VarStorage vs = alloc_local_var(fctx, fn.receiver->name, sig.receiver_type, &fn.receiver.value());
+        VarStorage vs = alloc_local_var(fctx, fn.receiver->name, sig.receiver_type,
+                                        &fn.receiver.value(), fn.receiver->span);
         builder_.CreateStore(&*arg_it, get_var_addr(vs));
         sync_struct_roots(fctx, vs);
         fctx.scopes.back().emplace(fn.receiver->name, vs);
@@ -56,7 +58,7 @@ void CodegenImpl::emit_function(size_t pkg_id, const FuncDecl& fn) {
         const auto& p = fn.params[i];
         const Type* pty = sig.params[i];
         arg_it->setName(p.name);
-        VarStorage vs = alloc_local_var(fctx, p.name, pty, &p);
+        VarStorage vs = alloc_local_var(fctx, p.name, pty, &p, p.span);
         builder_.CreateStore(&*arg_it, get_var_addr(vs));
         sync_struct_roots(fctx, vs);
         fctx.scopes.back().emplace(p.name, vs);
@@ -326,6 +328,7 @@ llvm::Value* CodegenImpl::emit_bound_method(const FieldExpr& fe, const BoundMeth
     }
 
     llvm::Constant* recv_desc = get_or_create_type_desc(recv_ty);
+    report_heap_escape(diag_.file(), expr->span, "bound method receiver", "stored in method value");
     llvm::Value* env_ptr = emit_gc_alloc_inline(fctx, recv_ty, recv_desc, "bm.env");
     builder_.CreateStore(recv_val, env_ptr);
 
@@ -418,7 +421,7 @@ llvm::Value* CodegenImpl::emit_func_lit(const FuncLitExpr& lit, const Expr* expr
             const auto& p = lit.params[i];
             const Type* pty = fn_ty->func_params[i];
             arg_it->setName(p.name);
-            VarStorage vs = alloc_local_var(child_fctx, p.name, pty, &p);
+            VarStorage vs = alloc_local_var(child_fctx, p.name, pty, &p, p.span);
             builder_.CreateStore(&*arg_it, get_var_addr(vs));
             sync_struct_roots(child_fctx, vs);
             child_fctx.scopes.back().emplace(p.name, vs);
@@ -479,6 +482,7 @@ llvm::Value* CodegenImpl::emit_func_lit(const FuncLitExpr& lit, const Expr* expr
     uint64_t env_sz = mod_->getDataLayout().getTypeAllocSize(env_st);
     llvm::Constant* env_desc = create_type_desc_from_offsets(
         std::format("ClosEnv_{}", cid), env_sz, offsets);
+    report_heap_escape(diag_.file(), expr->span, "closure environment", "captures local variables");
     llvm::Value* env_ptr = emit_gc_alloc_size(fctx, env_sz, env_desc, "clos.env");
     for (size_t i = 0; i < captures.size(); ++i) {
         const VarStorage& outer_vs = fctx.decl_storage.at(captures[i].decl_node);

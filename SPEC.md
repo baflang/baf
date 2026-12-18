@@ -344,7 +344,7 @@ Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at
 - **`debug`** (`--debug`): Targets a generic CPU (`CodeGenOptLevel::None`, `-O0`). Default for `baf run` and `baf test`.
 - **`optimized`** (`--optimized` / `-O`): Targets the host CPU (`OptimizationLevel::O3`, `CodeGenOptLevel::Aggressive`). Default for `baf build` and `baf bench`.
 - **Commands:**
-  - `baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir]`
+  - `baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir] [--report-escapes]`
   - `baf run <path> [--debug | --optimized | -O] [-- <args>...]`
   - `baf test [path] [--debug | --optimized | -O]`
   - `baf bench [path] [--debug | --optimized | -O]`
@@ -353,6 +353,8 @@ Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at
   - `baf version`
 
 For `baf build`, `baf run`, and `baf check`, pass a directory to compile the package or a `.baf` file to compile it standalone.
+
+`baf build --report-escapes` prints source locations and reasons for heap escapes to stderr, including those in imported packages. It reports boxed locals, `new(T)` allocations that remain on the heap, closure environments, method receivers, interface boxes, and captured defer arguments. Reports reflect the selected build profile's stack promotion decisions.
 
 `baf run` forwards arguments following `--` to the executable. They are available in `os.args()[1:]`, in their original order.
 

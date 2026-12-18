@@ -592,6 +592,13 @@ void CodegenImpl::optimize_gc_storage() {
             promotions.push_back({candidate, std::move(spills)});
         } else {
             heap_allocations.push_back(candidate);
+            std::string_view reason = "stack lifetime could not be proven";
+            if (used + size > 8192) {
+                reason = "function stack allocation budget exceeded";
+            } else if (candidate.has_refs && !gc_frames_.contains(candidate.allocation->getFunction())) {
+                reason = "GC frame unavailable for stack promotion";
+            }
+            report_heap_escape(candidate.file, candidate.span, candidate.description, reason);
         }
     }
 

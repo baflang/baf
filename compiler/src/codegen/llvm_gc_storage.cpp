@@ -170,7 +170,8 @@ llvm::Value* CodegenImpl::emit_gc_alloc_inline(FuncCtx& fctx, const Type* elem_t
     return emit_gc_alloc_size(fctx, sz, desc, name);
 }
 
-llvm::Value* CodegenImpl::emit_local_gc_alloc(FuncCtx& fctx, const Type* elem_ty, const std::string& name) {
+llvm::Value* CodegenImpl::emit_local_gc_alloc(FuncCtx& fctx, const Type* elem_ty, const std::string& name,
+                                             SourceSpan span, std::string description) {
     llvm::Type* type = to_llvm_type(elem_ty);
     uint64_t size = mod_->getDataLayout().getTypeAllocSize(type);
     llvm::Constant* desc = get_or_create_type_desc(elem_ty);
@@ -182,14 +183,23 @@ llvm::Value* CodegenImpl::emit_local_gc_alloc(FuncCtx& fctx, const Type* elem_ty
         const uint64_t align = mod_->getDataLayout().getABITypeAlign(type).value();
         if (!has_refs || (size <= 512 && align <= 8 && fctx.gc_frame != nullptr)) {
             auto* allocation = builder_.CreateCall(gc_alloc_, {desc}, name);
-            stack_candidates_.push_back({allocation, type, has_refs});
+            stack_candidates_.push_back({allocation, type, has_refs, span, diag_.file(),
+                                         std::move(description)});
             return allocation;
         }
     }
+    std::string_view reason = "ineligible for stack promotion";
+    if (profile_ == BuildProfile::Debug) {
+        reason = "debug build";
+    } else if (size > 4096) {
+        reason = "object exceeds stack promotion size limit";
+    }
+    report_heap_escape(diag_.file(), span, description, reason);
     return emit_gc_alloc_size(fctx, size, desc, name);
 }
 
-CodegenImpl::VarStorage CodegenImpl::alloc_local_var(FuncCtx& fctx, const std::string& name, const Type* ty, const void* decl_node) {
+CodegenImpl::VarStorage CodegenImpl::alloc_local_var(FuncCtx& fctx, const std::string& name, const Type* ty,
+                                                    const void* decl_node, SourceSpan span) {
     if (fctx.gc_frame == nullptr) {
         llvm::AllocaInst* alloca = create_entry_alloca(fctx, to_llvm_type(ty), name);
         return VarStorage{ty, alloca, false, false, 0, 0, false};
@@ -198,7 +208,8 @@ CodegenImpl::VarStorage CodegenImpl::alloc_local_var(FuncCtx& fctx, const std::s
     if (escaped) {
         uint64_t slot = fctx.next_slot++;
         llvm::Value* slot_ptr = get_root_slot_ptr(fctx, slot);
-        llvm::Value* box = emit_local_gc_alloc(fctx, ty, name + ".box");
+        llvm::Value* box = emit_local_gc_alloc(fctx, ty, name + ".box", span,
+                                              report_escapes_ ? std::format("variable '{}'", name) : std::string{});
         builder_.CreateStore(box, slot_ptr);
         VarStorage vs{ty, slot_ptr, false, true, 0, 0, false};
         fctx.decl_storage[decl_node] = vs;

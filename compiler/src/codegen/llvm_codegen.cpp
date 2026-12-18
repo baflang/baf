@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <format>
 #include <mutex>
+#include <print>
 #include <unordered_set>
 #include <utility>
 
@@ -51,18 +52,29 @@ void ensure_llvm_targets_initialized() {
 
 CodegenImpl::CodegenImpl(std::vector<PackageView> packages, EntryMode entry_mode,
                          const SemaResult& sema, BuildProfile profile,
-                         DiagnosticEngine& diag, std::string_view module_name, int test_results_fd)
+                         DiagnosticEngine& diag, std::string_view module_name, bool report_escapes,
+                         int test_results_fd)
     : packages_(std::move(packages)),
       entry_mode_(entry_mode),
       test_results_fd_(test_results_fd),
       sema_(sema),
       profile_(profile),
       diag_(diag),
+      report_escapes_(report_escapes),
       ctx_(std::make_unique<llvm::LLVMContext>()),
       mod_(std::make_unique<llvm::Module>(std::string(module_name), *ctx_)),
       builder_(*ctx_) {}
 
 CodegenImpl::~CodegenImpl() = default;
+
+void CodegenImpl::report_heap_escape(std::string_view file, SourceSpan span, std::string_view description,
+                                    std::string_view reason) {
+    if (!report_escapes_) return;
+    if (file.empty()) file = mod_->getModuleIdentifier();
+    heap_escapes_.try_emplace(
+        std::make_tuple(std::string(file), span.start.line, span.start.col, std::string(description)),
+        reason);
+}
 
 bool CodegenImpl::compile(bool link_runtime) {
     ensure_llvm_targets_initialized();
@@ -153,6 +165,10 @@ bool CodegenImpl::compile(bool link_runtime) {
     align_packed_accesses();
     if (profile_ == BuildProfile::Optimized) {
         optimize_gc_storage();
+    }
+    for (const auto& [site, reason] : heap_escapes_) {
+        const auto& [file, line, col, description] = site;
+        std::println(stderr, "{}:{}:{}: {} escapes to heap ({})", file, line, col, description, reason);
     }
     insert_write_barriers();
 
@@ -559,13 +575,13 @@ std::vector<PackageView> make_views(const Program& prog) {
 
 } // namespace
 
-LLVMCodegen::LLVMCodegen(DiagnosticEngine& diag, BuildProfile profile)
-    : diag_(diag), profile_(profile) {}
+LLVMCodegen::LLVMCodegen(DiagnosticEngine& diag, BuildProfile profile, bool report_escapes)
+    : diag_(diag), profile_(profile), report_escapes_(report_escapes) {}
 
 std::expected<std::string, std::string> LLVMCodegen::emit_ir(
     const File& file, const SemaResult& sema, std::string_view module_name) {
     std::vector<PackageView> views{PackageView{0, {&file}}};
-    CodegenImpl impl(std::move(views), EntryMode::Main, sema, profile_, diag_, module_name);
+    CodegenImpl impl(std::move(views), EntryMode::Main, sema, profile_, diag_, module_name, report_escapes_);
     if (!impl.compile(false)) {
         return std::unexpected("codegen failed");
     }
@@ -574,7 +590,7 @@ std::expected<std::string, std::string> LLVMCodegen::emit_ir(
 
 std::expected<std::string, std::string> LLVMCodegen::emit_ir(
     const Program& prog, const SemaResult& sema, std::string_view module_name) {
-    CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name);
+    CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name, report_escapes_);
     if (!impl.compile(false)) {
         return std::unexpected("codegen failed");
     }
@@ -585,7 +601,7 @@ std::expected<void, std::string> LLVMCodegen::emit_object(
     const File& file, const SemaResult& sema, std::string_view module_name,
     const std::string& obj_path, const std::string& runtime_obj_path) {
     std::vector<PackageView> views{PackageView{0, {&file}}};
-    CodegenImpl impl(std::move(views), EntryMode::Main, sema, profile_, diag_, module_name);
+    CodegenImpl impl(std::move(views), EntryMode::Main, sema, profile_, diag_, module_name, report_escapes_);
     if (!impl.compile(true) || !impl.write_objects(obj_path, runtime_obj_path)) {
         return std::unexpected("codegen failed");
     }
@@ -595,7 +611,8 @@ std::expected<void, std::string> LLVMCodegen::emit_object(
 std::expected<void, std::string> LLVMCodegen::emit_object(
     const Program& prog, const SemaResult& sema, std::string_view module_name,
     const std::string& obj_path, const std::string& runtime_obj_path, int test_results_fd) {
-    CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name, test_results_fd);
+    CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name,
+                     report_escapes_, test_results_fd);
     if (!impl.compile(true) || !impl.write_objects(obj_path, runtime_obj_path)) {
         return std::unexpected("codegen failed");
     }

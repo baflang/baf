@@ -220,7 +220,7 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
         return {};
     }
 
-    LLVMCodegen codegen(diag, opts.profile);
+    LLVMCodegen codegen(diag, opts.profile, opts.report_escapes);
     if (opts.emit_ir) {
         auto ir = codegen.emit_ir(*prog, *sema, opts.input_path);
         if (!ir) {

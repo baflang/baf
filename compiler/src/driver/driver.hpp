@@ -13,6 +13,7 @@ struct CompileOptions {
     std::string output_path;
     BuildProfile profile = BuildProfile::Debug;
     bool emit_ir = false;
+    bool report_escapes = false;
     bool check_only = false;
     EntryMode entry_mode = EntryMode::Main;
     int test_results_fd = -1;

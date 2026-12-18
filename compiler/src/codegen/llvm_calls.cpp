@@ -612,7 +612,7 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
             for (size_t i = 0; i < param_tys.size(); ++i) {
                 llvm::Value* ev = builder_.CreateExtractValue(tup, static_cast<unsigned>(i));
                 if (param_tys[i]->is_interface() && tup_ty->tuple_elems[i] != param_tys[i]) {
-                    ev = emit_box_interface(ev, tup_ty->tuple_elems[i], param_tys[i], fctx);
+                    ev = emit_box_interface(ev, tup_ty->tuple_elems[i], param_tys[i], fctx, call.args[0]->span);
                 }
                 args.push_back(ev);
             }

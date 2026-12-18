@@ -18,7 +18,7 @@ enum class BuildProfile {
 
 class LLVMCodegen {
 public:
-    LLVMCodegen(DiagnosticEngine& diag, BuildProfile profile);
+    LLVMCodegen(DiagnosticEngine& diag, BuildProfile profile, bool report_escapes = false);
 
     [[nodiscard]] std::expected<std::string, std::string> emit_ir(
         const File& file, const SemaResult& sema, std::string_view module_name);
@@ -38,6 +38,7 @@ public:
 private:
     DiagnosticEngine& diag_;
     BuildProfile profile_;
+    bool report_escapes_;
 };
 
 } // namespace baf_lang

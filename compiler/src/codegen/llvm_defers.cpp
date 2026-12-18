@@ -91,6 +91,7 @@ void CodegenImpl::emit_delayed_call(const Expr& expr, FuncCtx& fctx) {
         }
         const uint64_t size = layout->getSizeInBytes();
         llvm::Constant* desc = create_type_desc_from_offsets(std::format("{}Env_{}", name, id), size, offsets);
+        report_heap_escape(diag_.file(), expr.span, "deferred call environment", "retained until defer runs");
         env = emit_gc_alloc_size(fctx, size, desc, "call.env");
         builder_.CreateStore(env, fctx.call_env_root);
 
@@ -108,7 +109,7 @@ void CodegenImpl::emit_delayed_call(const Expr& expr, FuncCtx& fctx) {
             for (size_t i = 0; i < params.size(); ++i) {
                 llvm::Value* value = builder_.CreateExtractValue(tuple, i);
                 if (params[i]->is_interface() && tuple_type->tuple_elems[i] != params[i]) {
-                    value = emit_box_interface(value, tuple_type->tuple_elems[i], params[i], fctx);
+                    value = emit_box_interface(value, tuple_type->tuple_elems[i], params[i], fctx, call.args[0]->span);
                 }
                 capture(value);
             }

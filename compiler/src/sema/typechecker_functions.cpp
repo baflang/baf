@@ -78,7 +78,8 @@ void TypeChecker::check_func_hints(const FuncDecl& fn, SemaResult& res) {
 }
 
 void TypeChecker::check_function(const FuncDecl& fn, SemaResult& res) {
-    const FuncSig& sig = res.func_sigs.at(&fn);
+    FuncSig& sig = res.func_sigs.at(&fn);
+    sig.source_file = diag_.file();
     FuncScopeFrame frame;
     frame.scope_base = scopes_.size();
     frame.return_type = sig.return_type;

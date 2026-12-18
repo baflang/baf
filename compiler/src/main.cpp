@@ -12,7 +12,7 @@ namespace {
 void print_usage() {
     std::println(stderr,
                  "Usage:\n"
-                 "  baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir]\n"
+                 "  baf build <path> [-o <out>] [--debug | --optimized | -O] [--emit-ir] [--report-escapes]\n"
                  "  baf run <path> [--debug | --optimized | -O] [-- <args>...]\n"
                  "  baf test [path] [--debug | --optimized | -O]\n"
                  "  baf bench [path] [--debug | --optimized | -O]\n"
@@ -23,6 +23,7 @@ void print_usage() {
                  "baf test and baf bench search a directory tree, starting at '.' when no path is given.\n"
                  "baf build and baf bench default to optimized code for the host CPU.\n"
                  "baf run and baf test default to debug builds for a generic CPU.\n"
+                 "baf build --report-escapes reports heap escapes to stderr.\n"
                  "baf check --overlay checks the package using a JSON object of path-to-source overrides from stdin.\n"
                  "Use --hover-info with --overlay to print JSON hover information for lambda parameters and arrows.");
 }
@@ -97,6 +98,8 @@ int main(int argc, char** argv) {
             opts.profile = baf_lang::BuildProfile::Debug;
         } else if (arg == "--emit-ir") {
             opts.emit_ir = true;
+        } else if (arg == "--report-escapes" && cmd == "build") {
+            opts.report_escapes = true;
         } else if (arg == "--overlay" && cmd == "check") {
             use_overlay = true;
         } else if (arg == "--hover-info" && cmd == "check") {

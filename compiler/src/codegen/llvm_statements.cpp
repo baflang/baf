@@ -30,7 +30,7 @@ void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
                 clear_temp_roots(fctx);
                 return;
             }
-            VarStorage vs = alloc_local_var(fctx, node.name, ty, &stmt);
+            VarStorage vs = alloc_local_var(fctx, node.name, ty, &stmt, stmt.span);
             llvm::Value* val = node.init
                                    ? emit_expr(node.init.get(), fctx)
                                    : llvm::Constant::getNullValue(to_llvm_type(ty));
@@ -52,7 +52,7 @@ void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
                     fctx.scopes.back().emplace(node.name, vs);
                 }
             } else {
-                VarStorage vs = alloc_local_var(fctx, node.name, ty, &stmt);
+                VarStorage vs = alloc_local_var(fctx, node.name, ty, &stmt, stmt.span);
                 builder_.CreateStore(val, get_var_addr(vs));
                 sync_struct_roots(fctx, vs);
                 if (node.name != "_") {
@@ -62,7 +62,7 @@ void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
             clear_temp_roots(fctx);
         } else if constexpr (std::is_same_v<T, ShortVarStmt>) {
             const Type* ty = sema_.stmt_types.at(&stmt);
-            VarStorage vs = alloc_local_var(fctx, node.name, ty, &stmt);
+            VarStorage vs = alloc_local_var(fctx, node.name, ty, &stmt, stmt.span);
             llvm::Value* val = emit_expr(node.init.get(), fctx);
             builder_.CreateStore(val, get_var_addr(vs));
             sync_struct_roots(fctx, vs);
@@ -76,7 +76,7 @@ void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
 
             if (node.is_short_decl) {
                 if (node.val_name != "_") {
-                    VarStorage vs = alloc_local_var(fctx, node.val_name, mty->val, &stmt);
+                    VarStorage vs = alloc_local_var(fctx, node.val_name, mty->val, &stmt, stmt.span);
                     builder_.CreateStore(loaded_val, get_var_addr(vs));
                     sync_struct_roots(fctx, vs);
                     fctx.scopes.back().emplace(node.val_name, vs);
@@ -352,7 +352,7 @@ void CodegenImpl::emit_multi_assign(const Stmt& stmt, const MultiAssignStmt& nod
                 dst_ty = sema_.expr_types.at(node.targets[i].get());
             }
             if (dst_ty && dst_ty->is_interface() && tup_ty->tuple_elems[i] != dst_ty) {
-                ev = emit_box_interface(ev, tup_ty->tuple_elems[i], dst_ty, fctx);
+                ev = emit_box_interface(ev, tup_ty->tuple_elems[i], dst_ty, fctx, node.values[0]->span);
             }
             rhs_vals.push_back(ev);
         }
@@ -373,7 +373,8 @@ void CodegenImpl::emit_multi_assign(const Stmt& stmt, const MultiAssignStmt& nod
                 builder_.CreateStore(rhs_vals[i], get_var_addr(*vs));
                 sync_struct_roots(fctx, *vs);
             } else {
-                VarStorage vs = alloc_local_var(fctx, id.name, rhs_tys[i], node.targets[i].get());
+                VarStorage vs = alloc_local_var(fctx, id.name, rhs_tys[i],
+                                                node.targets[i].get(), node.targets[i]->span);
                 builder_.CreateStore(rhs_vals[i], get_var_addr(vs));
                 sync_struct_roots(fctx, vs);
                 fctx.scopes.back().emplace(id.name, vs);

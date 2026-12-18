@@ -504,12 +504,20 @@ void CodegenImpl::emit_for_range(const Stmt& stmt, const ForRangeStmt& node, Fun
     std::optional<VarStorage> key_vs;
     std::optional<VarStorage> val_vs;
     if (node.key_name != "_") {
-        key_vs = alloc_local_var(fctx, node.key_name, k_ty, &stmt);
+        key_vs = alloc_local_var(fctx, node.key_name, k_ty, &stmt, stmt.span);
+        if (key_vs->is_escaped_box && report_escapes_) {
+            report_heap_escape(diag_.file(), stmt.span, std::format("variable '{}'", node.key_name),
+                               "per-iteration box");
+        }
         fctx.scopes.back().emplace(node.key_name, *key_vs);
         fctx.decl_storage[&stmt] = *key_vs;
     }
     if (node.val_name.has_value() && *node.val_name != "_") {
-        val_vs = alloc_local_var(fctx, *node.val_name, v_ty, &node.val_name);
+        val_vs = alloc_local_var(fctx, *node.val_name, v_ty, &node.val_name, stmt.span);
+        if (val_vs->is_escaped_box && report_escapes_) {
+            report_heap_escape(diag_.file(), stmt.span, std::format("variable '{}'", *node.val_name),
+                               "per-iteration box");
+        }
         fctx.scopes.back().emplace(*node.val_name, *val_vs);
         fctx.decl_storage[&node.val_name] = *val_vs;
     }

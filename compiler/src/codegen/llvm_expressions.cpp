@@ -329,7 +329,7 @@ llvm::Constant* CodegenImpl::get_or_create_itable(const Type* src_ty, const Type
 }
 
 llvm::Value* CodegenImpl::emit_box_interface(llvm::Value* val, const Type* src_ty, const Type* dst_iface,
-                                             FuncCtx& fctx) {
+                                             FuncCtx& fctx, SourceSpan span) {
     if (src_ty == dst_iface) {
         return val;
     }
@@ -341,6 +341,10 @@ llvm::Value* CodegenImpl::emit_box_interface(llvm::Value* val, const Type* src_t
         out = builder_.CreateInsertValue(out, itab, 0);
         out = builder_.CreateInsertValue(out, val, 1);
         return out;
+    }
+    if (report_escapes_) {
+        report_heap_escape(diag_.file(), span, std::format("value of type '{}'", src_ty->name),
+                           dst_iface->is_any() ? "boxed as any" : "boxed as interface");
     }
     if (src_ty->is_interface() && !dst_iface->is_any()) {
         llvm::Value* src_itab = builder_.CreateExtractValue(val, 0, "widen.itab");
@@ -395,7 +399,7 @@ llvm::Value* CodegenImpl::emit_string_concat(llvm::Value* lhs, llvm::Value* rhs,
 llvm::Value* CodegenImpl::emit_expr(const Expr* e, FuncCtx& fctx) {
     llvm::Value* val = emit_expr_raw(e, fctx);
     if (auto cit = sema_.iface_coercions.find(e); cit != sema_.iface_coercions.end()) {
-        val = emit_box_interface(val, sema_.expr_types.at(e), cit->second, fctx);
+        val = emit_box_interface(val, sema_.expr_types.at(e), cit->second, fctx, e->span);
         if (auto sit = fctx.iface_temp_root_slots.find(e); sit != fctx.iface_temp_root_slots.end()) {
             uint64_t slot = fctx.var_root_count + sit->second;
             llvm::Value* data_ptr = builder_.CreateExtractValue(val, 1, "iface.temp.root");
@@ -411,7 +415,7 @@ llvm::Value* CodegenImpl::emit_expr(const Expr* e, FuncCtx& fctx) {
         for (unsigned i = 0; i < original.size(); ++i) {
             llvm::Value* element = builder_.CreateExtractValue(val, i);
             if (original[i] != coerced[i]) {
-                element = emit_box_interface(element, original[i], coerced[i], fctx);
+                element = emit_box_interface(element, original[i], coerced[i], fctx, e->span);
                 builder_.CreateStore(builder_.CreateExtractValue(element, 1), get_root_slot_ptr(fctx, slot));
                 fctx.active_temp_slots.push_back(slot++);
             }
@@ -742,7 +746,8 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             }
             return m;
         } else if constexpr (std::is_same_v<T, NewExpr>) {
-            llvm::Value* ptr = emit_local_gc_alloc(fctx, ty->elem, "new.ptr");
+            llvm::Value* ptr = emit_local_gc_alloc(fctx, ty->elem, "new.ptr", e->span,
+                                                  report_escapes_ ? std::format("new({})", ty->elem->name) : std::string{});
             record_temp_root(fctx, e, ty, ptr);
             return ptr;
         } else if constexpr (std::is_same_v<T, MakeExpr>) {
@@ -934,7 +939,7 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             builder_.SetInsertPoint(fail_bb);
             fctx.scopes.emplace_back();
             if (!info.err_binding.empty() && info.err_binding != "_") {
-                VarStorage vs = alloc_local_var(fctx, info.err_binding, sema_.types.error_t(), e);
+                VarStorage vs = alloc_local_var(fctx, info.err_binding, sema_.types.error_t(), e, e->span);
                 builder_.CreateStore(err_val, get_var_addr(vs));
                 sync_struct_roots(fctx, vs);
                 fctx.scopes.back().emplace(info.err_binding, vs);

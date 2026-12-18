@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -30,7 +31,8 @@ class CodegenImpl {
 public:
     CodegenImpl(std::vector<PackageView> packages, EntryMode entry_mode,
                 const SemaResult& sema, BuildProfile profile,
-                DiagnosticEngine& diag, std::string_view module_name, int test_results_fd = -1);
+                DiagnosticEngine& diag, std::string_view module_name, bool report_escapes,
+                int test_results_fd = -1);
     ~CodegenImpl();
 
     bool compile(bool link_runtime = false);
@@ -85,6 +87,9 @@ private:
         llvm::CallInst* allocation;
         llvm::Type* type;
         bool has_refs = false;
+        SourceSpan span;
+        std::string_view file;
+        std::string description;
     };
 
     struct FuncCtx {
@@ -141,7 +146,8 @@ private:
     llvm::Constant* get_or_create_eq_fn(const Type* ty);
     llvm::Constant* get_or_create_type_desc(const Type* ty);
     llvm::Constant* get_or_create_itable(const Type* src_ty, const Type* iface_ty);
-    llvm::Value* emit_box_interface(llvm::Value* val, const Type* src_ty, const Type* dst_iface, FuncCtx& fctx);
+    llvm::Value* emit_box_interface(llvm::Value* val, const Type* src_ty, const Type* dst_iface,
+                                    FuncCtx& fctx, SourceSpan span);
     llvm::Value* emit_string_concat(llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx);
 
     void scan_expr_may_gc(const Expr* e, bool& direct_gc, std::vector<const FuncDecl*>& fn_callees);
@@ -161,6 +167,8 @@ private:
     void split_runtime_module();
     void optimize_module(llvm::Module& mod, llvm::TargetMachine& tm);
     void optimize_gc_storage();
+    void report_heap_escape(std::string_view file, SourceSpan span, std::string_view description,
+                            std::string_view reason);
 
     // Marks a bulk move whose destination holds references.
     static constexpr const char* kMovesReferences = "baf.refs";
@@ -185,8 +193,10 @@ private:
                                     const std::string& name);
     llvm::Value* emit_gc_alloc_inline(FuncCtx& fctx, const Type* elem_ty, llvm::Constant* desc,
                                       const std::string& name);
-    llvm::Value* emit_local_gc_alloc(FuncCtx& fctx, const Type* elem_ty, const std::string& name);
-    VarStorage alloc_local_var(FuncCtx& fctx, const std::string& name, const Type* ty, const void* decl_node);
+    llvm::Value* emit_local_gc_alloc(FuncCtx& fctx, const Type* elem_ty, const std::string& name,
+                                    SourceSpan span, std::string description);
+    VarStorage alloc_local_var(FuncCtx& fctx, const std::string& name, const Type* ty,
+                               const void* decl_node, SourceSpan span = {});
     llvm::Value* get_var_addr(const VarStorage& vs);
     const VarStorage* lookup_storage(FuncCtx& fctx, const std::string& name) const;
     void emit_pop_frame_if_needed(FuncCtx& fctx);
@@ -264,6 +274,8 @@ private:
     const SemaResult& sema_;
     BuildProfile profile_;
     DiagnosticEngine& diag_;
+    bool report_escapes_;
+    std::map<std::tuple<std::string, uint32_t, uint32_t, std::string>, std::string_view> heap_escapes_;
 
     std::unique_ptr<llvm::LLVMContext> ctx_;
     std::unique_ptr<llvm::Module> mod_;

@@ -259,14 +259,52 @@ fi
 echo "PASS recursive test and benchmark discovery"
 
 # Verify build defaults to optimized and accepts an explicit debug profile.
-"$BAF_BIN" build "$E2E_DIR/gc_optimization.baf" -o "$tmp_dir/build_optimized"
-"$BAF_BIN" build "$E2E_DIR/gc_optimization.baf" --debug -o "$tmp_dir/build_debug"
+"$BAF_BIN" build "$E2E_DIR/gc_optimization.baf" --report-escapes -o "$tmp_dir/build_optimized" 2> "$tmp_dir/optimized_escapes"
+"$BAF_BIN" build "$E2E_DIR/gc_optimization.baf" --debug --report-escapes -o "$tmp_dir/build_debug" 2> "$tmp_dir/debug_escapes"
 if [[ "$("$tmp_dir/build_optimized")" != "$GC_OPT_EXPECTED" ||
       "$("$tmp_dir/build_debug")" != "$GC_OPT_DEBUG_EXPECTED" ]]; then
     echo "FAIL baf build profile selection"
     exit 1
 fi
 echo "PASS baf build profile selection"
+
+# Escapes are reported after stack promotion, with a source location.
+optimized_escapes="$(< "$tmp_dir/optimized_escapes")"
+debug_escapes="$(< "$tmp_dir/debug_escapes")"
+if [[ "$optimized_escapes" != *"gc_optimization.baf:70:"*"new(i64) escapes to heap"* ||
+      "$optimized_escapes" != *"gc_optimization.baf:126:"*"variable 'current' escapes to heap"* ||
+      "$optimized_escapes" == *"gc_optimization.baf:58:"* ||
+      "$optimized_escapes" == *"gc_optimization.baf:61:"* ||
+      "$debug_escapes" != *"gc_optimization.baf:58:"*"new(i64) escapes to heap (debug build)"* ||
+      "$debug_escapes" != *"gc_optimization.baf:61:"*"variable 'x' escapes to heap (debug build)"* ]]; then
+    printf 'FAIL --report-escapes profile selection\n%s\n%s\n' "$optimized_escapes" "$debug_escapes"
+    exit 1
+fi
+
+escape_dir="$tmp_dir/escape-report"
+mkdir -p "$escape_dir/lib"
+cat > "$escape_dir/main.baf" <<'EOF'
+import "baf_e2e/escape-report/lib"
+fn main() void {
+    p := lib.pointer(i64(42))
+    if *p != 42 { panic("wrong result") }
+}
+EOF
+cat > "$escape_dir/lib/lib.baf" <<'EOF'
+pub fn pointer<T>(value T) *T {
+    return &value
+}
+EOF
+"$BAF_BIN" build "$escape_dir" --emit-ir --report-escapes > "$tmp_dir/escape_ir" 2> "$tmp_dir/escapes"
+"$BAF_BIN" build "$escape_dir" --emit-ir > "$tmp_dir/plain_ir" 2> "$tmp_dir/plain_stderr"
+if [[ "$(< "$tmp_dir/escapes")" != *"$escape_dir/lib/lib.baf:1:"*"variable 'value' escapes to heap"* ||
+      -s "$tmp_dir/plain_stderr" ]] ||
+   ! cmp -s "$tmp_dir/escape_ir" "$tmp_dir/plain_ir"; then
+    echo "FAIL --report-escapes imported generic or IR output"
+    cat "$tmp_dir/escapes"
+    exit 1
+fi
+echo "PASS --report-escapes"
 
 # Check directory builds and both default and explicit import aliases.
 app_dir="$tmp_dir/folder-app"

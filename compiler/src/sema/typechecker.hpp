@@ -37,6 +37,7 @@ struct FuncSig {
     const Type* return_type = nullptr;
     std::vector<const Type*> type_args; // for instances of generic functions
     FuncHints hints;                    // from std/hint attributes
+    std::string_view source_file;
 };
 
 struct GlobalSymbol {
