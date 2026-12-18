@@ -135,6 +135,7 @@ test("rename follows public declarations across aliases and unopened files", asy
     "main.baf": 'import "pkg"\nfn main() void { pkg.hello() }\n',
     "pkg/api.baf": 'pub fn hello() void {}\n',
     "pkg/api.test.baf": 'fn test_hello() void { hello() }\n',
+    "pkg/api.bench.baf": 'fn bench_hello() void { hello() }\n',
     "client/client.baf": 'import lib "pkg"\nfn run() void { lib.hello() }\n',
     "other/other.baf": 'pub fn hello() void {}\nfn use() void { hello() }\n',
   });
@@ -142,6 +143,7 @@ test("rename follows public declarations across aliases and unopened files", asy
   assert.equal(changed(edit, "main.baf"), 'import "pkg"\nfn main() void { pkg.greet() }\n');
   assert.equal(changed(edit, "pkg/api.baf"), 'pub fn greet() void {}\n');
   assert.equal(changed(edit, "pkg/api.test.baf"), 'fn test_hello() void { greet() }\n');
+  assert.equal(changed(edit, "pkg/api.bench.baf"), 'fn bench_hello() void { greet() }\n');
   assert.equal(changed(edit, "client/client.baf"), 'import lib "pkg"\nfn run() void { lib.greet() }\n');
   assert.equal(changed(edit, "other/other.baf"), files.get("other/other.baf").getText());
 

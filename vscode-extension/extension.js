@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 
 const { parseDiagnosticLine, parseDiagnostics, registerDiagnostics } = require("./diagnostics");
-const { registerLanguageFeatures } = require("./language");
+const { registerLanguageFeatures, suiteKind } = require("./language");
 
 /**
  * Resolve compiler binary and optional BAF_STD_DIR / BAF_RUNTIME_LIB environment
@@ -83,28 +83,28 @@ function registerSuiteFeatures(vscode) {
     { command: "baf.benchFile", title: "run file benchmarks", kind: "bench", fileOnly: true },
     { command: "baf.bench", title: "run package benchmarks", kind: "bench", fileOnly: false },
   ];
-  const isSuiteFile = (file) => path.basename(file).length > ".test.baf".length && file.endsWith(".test.baf");
-
   const lenses = vscode.languages.registerCodeLensProvider({ language: "baf", scheme: "file" }, {
     provideCodeLenses(document) {
-      if (!isSuiteFile(document.uri.fsPath)) return [];
-      return suites.map(({ command, title }) => new vscode.CodeLens(new vscode.Range(0, 0, 0, 0), {
-        command, title, arguments: [document.uri],
-      }));
+      const kind = suiteKind(document.uri.fsPath);
+      return suites.filter((suite) => suite.kind === kind).map(({ command, title }) =>
+        new vscode.CodeLens(new vscode.Range(0, 0, 0, 0), { command, title, arguments: [document.uri] }));
     },
   });
 
   return [lenses, ...suites.map(({ command, kind, fileOnly }) =>
     vscode.commands.registerCommand(command, async (uri = vscode.window.activeTextEditor?.document.uri) => {
-      if (uri?.scheme !== "file" || !uri.fsPath.endsWith(".baf") || (fileOnly && !isSuiteFile(uri.fsPath))) {
-        vscode.window.showInformationMessage(fileOnly ? "Open a .test.baf file." : "Open a .baf file in a package.");
+      const fileKind = uri?.scheme === "file" ? suiteKind(uri.fsPath) : undefined;
+      const supportsFile = fileKind === kind || (kind === "bench" && fileKind === "test");
+      if (uri?.scheme !== "file" || !uri.fsPath.endsWith(".baf") || (fileOnly && !supportsFile)) {
+        vscode.window.showInformationMessage(fileOnly ? `Open a .${kind}.baf file.` : "Open a .baf file in a package.");
         return;
       }
       const { compilerPath, env, cwd } = resolveTooling(uri, vscode);
       for (const doc of vscode.workspace.textDocuments) {
         if (doc.languageId !== "baf" || doc.uri.scheme !== "file" || !doc.isDirty ||
             path.dirname(doc.uri.fsPath) !== cwd) continue;
-        if (fileOnly && isSuiteFile(doc.uri.fsPath) && doc.uri.fsPath !== uri.fsPath) continue;
+        const docKind = suiteKind(doc.uri.fsPath);
+        if (docKind && (fileOnly ? doc.uri.fsPath !== uri.fsPath : kind === "test" && docKind === "bench")) continue;
         if (!await doc.save()) return;
       }
       const args = fileOnly ? [kind, uri.fsPath] : [kind, cwd, "--no-recursive"];

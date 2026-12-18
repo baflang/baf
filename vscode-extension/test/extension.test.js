@@ -27,6 +27,8 @@ test("suite CodeLens commands run the selected file or its package", async () =>
   }
   const selected = document("suite.test.baf");
   const sibling = document("other.test.baf");
+  const benchmark = document("suite.bench.baf");
+  const benchmarkSibling = document("other.bench.baf");
   const source = document("source.baf");
   const commands = new Map();
   const terminals = [];
@@ -37,7 +39,7 @@ test("suite CodeLens commands run the selected file or its package", async () =>
     languages: { registerCodeLensProvider(_, value) { provider = value; } },
     commands: { registerCommand(name, handler) { commands.set(name, handler); } },
     workspace: {
-      textDocuments: [source, selected, sibling],
+      textDocuments: [source, selected, sibling, benchmark, benchmarkSibling],
       getConfiguration: () => ({ get: (_, fallback) => fallback }),
       getWorkspaceFolder: () => undefined,
     },
@@ -52,19 +54,21 @@ test("suite CodeLens commands run the selected file or its package", async () =>
   };
   registerSuiteFeatures(vscode);
   assert.deepEqual(provider.provideCodeLenses(source), []);
-  const lenses = provider.provideCodeLenses(selected);
-  assert.equal(lenses.length, 4);
-  for (const { command } of lenses) {
+  const tests = provider.provideCodeLenses(selected);
+  const benchmarks = provider.provideCodeLenses(benchmark);
+  assert.deepEqual(tests.map(({ command }) => command.command), ["baf.testFile", "baf.test"]);
+  assert.deepEqual(benchmarks.map(({ command }) => command.command), ["baf.benchFile", "baf.bench"]);
+  for (const { command } of [...tests, ...benchmarks]) {
     await commands.get(command.command)(...command.arguments);
   }
   assert.deepEqual(terminals.map(({ text }) => text), [
     `baf test "${selected.uri.fsPath}"`,
     `baf test "${pkg}" --no-recursive`,
-    `baf bench "${selected.uri.fsPath}"`,
+    `baf bench "${benchmark.uri.fsPath}"`,
     `baf bench "${pkg}" --no-recursive`,
   ]);
   assert.ok(terminals.every(({ cwd }) => cwd === pkg));
-  assert.deepEqual(saved, ["source.baf", "suite.test.baf", "other.test.baf"]);
+  assert.deepEqual(saved, ["source.baf", "suite.test.baf", "other.test.baf", "suite.bench.baf", "other.bench.baf"]);
 });
 
 test("heap escape reports use the hint severity alongside warnings and errors", () => {

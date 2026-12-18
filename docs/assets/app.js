@@ -19,7 +19,7 @@
     { title: "Attributes & comptime", page: "Guide", url: "./guide.html#comptime", desc: "attr type structs, @Attr annotations, comptime if, comptime for fields_of<T>()." },
     { title: "Structured Concurrency (task)", page: "Guide", url: "./guide.html#concurrency", desc: "task.scope, task.with_timeout, task.supervise, task.shield, s.spawn, M:N netpoller." },
     { title: "Memory & Garbage Collection", page: "Guide", url: "./guide.html#gc", desc: "Precise shadow-stack mark-and-sweep GC, escape analysis, BafGcFrame." },
-    { title: "Testing & Benchmarking", page: "Guide", url: "./guide.html#testing", desc: "xxx.test.baf files, testing.T, bench.B, baf test, baf bench." },
+    { title: "Testing & Benchmarking", page: "Guide", url: "./guide.html#testing", desc: "xxx.test.baf and xxx.bench.baf files, testing.T, bench.B, baf test, baf bench." },
     { title: "Language Specification", page: "Spec", url: "./spec.html", desc: "Formal specification of Baf lexical rules, types, operators, runtime, and CLI." },
     ...(globalThis.BAF_STDLIB_SEARCH || [])
   ];

@@ -603,12 +603,12 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
                     check_function(*fn, res);
                 }
                 check_runtime_mode(*fn, res);
-                if (!is_root_pkg || !lf.is_test_file || fn->receiver || fn->is_extern || fn->is_intrinsic) {
+                if (!is_root_pkg || lf.kind == SourceKind::Ordinary || fn->receiver || fn->is_extern || fn->is_intrinsic) {
                     continue;
                 }
                 if (entry_mode == EntryMode::Benchmark && fn->name.starts_with("bench_")) {
                     check_benchmark(*fn, res);
-                } else if (entry_mode == EntryMode::Test && fn->name.starts_with("test_")) {
+                } else if (entry_mode == EntryMode::Test && lf.kind == SourceKind::Test && fn->name.starts_with("test_")) {
                     if (!fn->type_params.empty()) {
                         diag_.report_error(fn->span, "test function cannot be generic");
                         continue;

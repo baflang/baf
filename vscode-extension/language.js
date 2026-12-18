@@ -5,10 +5,8 @@ const { BUILTINS, indexSource, isName, tokenize, typeEnd, visibleSymbols } = req
 
 const TYPES = new Set(["Struct", "Interface"]);
 const TYPE_SYMBOLS = new Set([...TYPES, "TypeParameter", "Module"]);
-const TEST_SUFFIX = ".test.baf";
-function isTest(file) {
-  const name = path.basename(file);
-  return name.length > TEST_SUFFIX.length && name.endsWith(TEST_SUFFIX);
+function suiteKind(file) {
+  return /^.+\.(test|bench)\.baf$/.exec(path.basename(file))?.[1];
 }
 
 function sameSymbol(a, b) {
@@ -17,7 +15,7 @@ function sameSymbol(a, b) {
 
 // Target-specific files may declare the same API for different platforms.
 function targetOf(file) {
-  return /\.(linux|darwin|windows)(?:_(x86_64|aarch64))?(?:\.test)?\.baf$/.exec(file);
+  return /\.(linux|darwin|windows)(?:_(x86_64|aarch64))?(?:\.(?:test|bench))?\.baf$/.exec(file);
 }
 
 function matchesTarget(file, from) {
@@ -39,7 +37,7 @@ function sameRenameSymbol(a, b) {
   // versions of the same source file must keep their shared name.
   return Boolean(aTarget && bTarget && aTarget[0] !== bTarget[0] &&
     a.index.file.slice(0, aTarget.index) === b.index.file.slice(0, bTarget.index) &&
-    isTest(a.index.file) === isTest(b.index.file));
+    suiteKind(a.index.file) === suiteKind(b.index.file));
 }
 
 function registerLanguageFeatures(vscode, resolveTooling) {
@@ -129,7 +127,7 @@ function registerLanguageFeatures(vscode, resolveTooling) {
 
     async function importPackage(symbol) {
       const dir = await importDirectory(symbol);
-      return dir ? (await loadDirectory(dir)).filter((file) => !isTest(file.file) &&
+      return dir ? (await loadDirectory(dir)).filter((file) => !suiteKind(file.file) &&
         matchesTarget(file.file, symbol.index.file)) : [];
     }
 
@@ -147,8 +145,12 @@ function registerLanguageFeatures(vscode, resolveTooling) {
 
     async function packageFiles(index) {
       const files = await loadDirectory(path.dirname(index.file));
-      const siblings = files.filter((file) => file.file !== index.file &&
-        (isTest(index.file) || !isTest(file.file)) && matchesTarget(file.file, index.file));
+      const kind = suiteKind(index.file);
+      const siblings = files.filter((file) => {
+        const siblingKind = suiteKind(file.file);
+        return file.file !== index.file && (!siblingKind || kind === siblingKind || kind === "bench") &&
+          matchesTarget(file.file, index.file);
+      });
       const hasMain = (file) => file.symbols.some((symbol) => symbol.name === "main" &&
         symbol.kind === "Function" && symbol.scopeStart === undefined);
       if ([index, ...siblings].filter(hasMain).length > 1) return [index];
@@ -635,4 +637,4 @@ function registerLanguageFeatures(vscode, resolveTooling) {
   ];
 }
 
-module.exports = { registerLanguageFeatures };
+module.exports = { registerLanguageFeatures, suiteKind };

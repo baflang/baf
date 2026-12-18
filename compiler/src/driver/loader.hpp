@@ -17,10 +17,16 @@ enum class EntryMode {
     Benchmark,
 };
 
+enum class SourceKind {
+    Ordinary,
+    Test,
+    Benchmark,
+};
+
 struct LoadedFile {
     std::string path;
     File ast;
-    bool is_test_file = false;
+    SourceKind kind = SourceKind::Ordinary;
     std::array<uint8_t, 32> source_hash{};
 };
 
@@ -45,7 +51,7 @@ using SourceOverlays = std::unordered_map<std::string, std::string>;
 class ProgramLoader {
 public:
     [[nodiscard]] static std::expected<std::vector<std::string>, std::string> discover_test_packages(
-        const std::string& directory);
+        const std::string& directory, EntryMode entry_mode);
     [[nodiscard]] static std::expected<Program, std::string> load_entry(
         const std::string& entry_path, EntryMode entry_mode, const SourceOverlays* overlays = nullptr,
         bool include_runtime = false);

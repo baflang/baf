@@ -34,16 +34,25 @@ std::expected<std::string, std::string> read_file_text(const std::string& path) 
     return oss.str();
 }
 
-bool is_test_filename(const fs::path& p) {
-    constexpr std::string_view suffix = ".test.baf";
+SourceKind source_kind(const fs::path& p) {
+    constexpr std::string_view test_suffix = ".test.baf";
+    constexpr std::string_view bench_suffix = ".bench.baf";
     const auto name = p.filename().string();
-    return name.size() > suffix.size() && name.ends_with(suffix);
+    if (name.size() > test_suffix.size() && name.ends_with(test_suffix)) return SourceKind::Test;
+    if (name.size() > bench_suffix.size() && name.ends_with(bench_suffix)) return SourceKind::Benchmark;
+    return SourceKind::Ordinary;
+}
+
+bool includes_file(SourceKind kind, EntryMode mode) {
+    return kind == SourceKind::Ordinary || mode == EntryMode::Benchmark ||
+           (mode == EntryMode::Test && kind == SourceKind::Test);
 }
 
 bool matches_target(const fs::path& path, const llvm::Triple& target) {
     const auto filename = path.stem().string();
     std::string_view stem(filename);
     if (stem.ends_with(".test")) stem.remove_suffix(5);
+    if (stem.ends_with(".bench")) stem.remove_suffix(6);
     const auto dot = stem.rfind('.');
     if (dot == std::string_view::npos || dot == 0) return true;
 
@@ -101,7 +110,7 @@ struct LoaderState {
             if (!ast) return std::unexpected(ast.error());
             llvm::SHA256 hash;
             hash.update(source);
-            return LoadedFile{path, std::move(*ast), is_test_filename(path), hash.final()};
+            return LoadedFile{path, std::move(*ast), source_kind(path), hash.final()};
         };
         if (auto it = overlays.find(path); it != overlays.end()) {
             return parse(it->second);
@@ -123,7 +132,7 @@ struct LoaderState {
                     return std::unexpected(std::format("{}:{}:{}: error: {}", file.path, loc.line, loc.col,
                                                        dependency.error()));
                 }
-                auto dep_id = load_package_dir(dependency->dir.string(), imp.path, false, dependency->manifest);
+                auto dep_id = load_package_dir(dependency->dir.string(), imp.path, EntryMode::Main, dependency->manifest);
                 if (!dep_id) return std::unexpected(dep_id.error());
 
                 const auto& alias = imp.alias ? *imp.alias : packages[*dep_id].name;
@@ -145,10 +154,10 @@ struct LoaderState {
     }
 
     std::expected<size_t, std::string> load_package_dir(
-        const std::string& dir_str, const std::string& import_label, bool include_tests, const ProjectManifest* manifest,
+        const std::string& dir_str, const std::string& import_label, EntryMode entry_mode, const ProjectManifest* manifest,
         const fs::path& editor_file = {}) {
         std::string canon = fs::weakly_canonical(fs::path(dir_str)).string();
-        std::string cache_key = include_tests ? ("test:" + canon) : canon;
+        std::string cache_key = std::format("{}:{}", static_cast<int>(entry_mode), canon);
         if (auto it = key_to_id.find(cache_key); it != key_to_id.end()) {
             return it->second;
         }
@@ -163,7 +172,7 @@ struct LoaderState {
             if (!entry.is_regular_file()) continue;
             const fs::path& p = entry.path();
             if (p.extension() != ".baf") continue;
-            if (!include_tests && is_test_filename(p)) continue;
+            if (!includes_file(source_kind(p), entry_mode)) continue;
             if (matches_target(p, target)) file_paths.push_back(fs::weakly_canonical(p));
         }
         if (ec) {
@@ -173,7 +182,7 @@ struct LoaderState {
         for (const auto& [file, source] : overlays) {
             fs::path p(file);
             if (p.parent_path() == canon && p.extension() == ".baf" &&
-                (include_tests || !is_test_filename(p)) && matches_target(p, target)) {
+                includes_file(source_kind(p), entry_mode) && matches_target(p, target)) {
                 file_paths.push_back(std::move(p));
             }
         }
@@ -249,7 +258,8 @@ struct LoaderState {
             for (const auto& entry : fs::directory_iterator(dir_str, ec)) {
                 if (!entry.is_regular_file()) continue;
                 const auto& path = entry.path();
-                if (path.extension() != ".baf" || is_test_filename(path) || !matches_target(path, target)) continue;
+                if (path.extension() != ".baf" || source_kind(path) != SourceKind::Ordinary ||
+                    !matches_target(path, target)) continue;
                 fs::path p = fs::weakly_canonical(path);
                 if (p != abs) siblings.push_back(std::move(p));
             }
@@ -260,8 +270,8 @@ struct LoaderState {
                     return std::unexpected(sib_parsed.error());
                 }
                 // The original directory entry is an ordinary source file, even if its
-                // canonical path is a symlink to a filename with the test suffix.
-                sib_parsed->is_test_file = false;
+                // canonical path is a symlink to a filename with a suite suffix.
+                sib_parsed->kind = SourceKind::Ordinary;
                 pkg.files.push_back(std::move(*sib_parsed));
             }
         }
@@ -273,7 +283,7 @@ struct LoaderState {
 } // namespace
 
 std::expected<std::vector<std::string>, std::string> ProgramLoader::discover_test_packages(
-    const std::string& directory) {
+    const std::string& directory, EntryMode entry_mode) {
     auto project = Project::load();
     if (!project) return std::unexpected(project.error());
 
@@ -295,8 +305,12 @@ std::expected<std::vector<std::string>, std::string> ProgramLoader::discover_tes
             if (path.filename().string().starts_with('.') || fs::is_regular_file(path / "baf.toml", ec)) {
                 entry.disable_recursion_pending();
             }
-        } else if (!ec && is_test_filename(path) && matches_target(path, target) && entry->is_regular_file(ec)) {
-            packages.insert(path.parent_path().string());
+        } else if (!ec) {
+            const auto kind = source_kind(path);
+            if (kind != SourceKind::Ordinary && includes_file(kind, entry_mode) &&
+                matches_target(path, target) && entry->is_regular_file(ec)) {
+                packages.insert(path.parent_path().string());
+            }
         }
         if (ec == std::errc::no_such_file_or_directory) ec.clear();
         if (ec) return std::unexpected(std::format("cannot inspect '{}': {}", path.string(), ec.message()));
@@ -333,15 +347,17 @@ std::expected<Program, std::string> ProgramLoader::load_entry(
     }
 
     std::expected<size_t, std::string> root_id;
-    const bool include_tests = entry_mode != EntryMode::Main;
     if (fs::is_directory(p)) {
-        root_id = state.load_package_dir(p.string(), entry_path, include_tests, manifest);
+        root_id = state.load_package_dir(p.string(), entry_path, entry_mode, manifest);
     } else if (overlays) {
-        const bool is_test_file = is_test_filename(p);
-        if (is_test_file && entry_mode == EntryMode::Main) entry_mode = EntryMode::Test;
-        root_id = state.load_package_dir(p.parent_path().string(), entry_path, is_test_file || include_tests, manifest, p);
+        if (entry_mode == EntryMode::Main) {
+            const auto kind = source_kind(p);
+            if (kind == SourceKind::Test) entry_mode = EntryMode::Test;
+            if (kind == SourceKind::Benchmark) entry_mode = EntryMode::Benchmark;
+        }
+        root_id = state.load_package_dir(p.parent_path().string(), entry_path, entry_mode, manifest, p);
     } else {
-        root_id = state.load_single_file(p.string(), include_tests, manifest);
+        root_id = state.load_single_file(p.string(), entry_mode != EntryMode::Main, manifest);
     }
     if (!root_id) {
         return std::unexpected(root_id.error());
@@ -354,7 +370,7 @@ std::expected<Program, std::string> ProgramLoader::load_entry(
         auto runtime = project->resolve_import("runtime", nullptr);
         if (!runtime) return std::unexpected(std::format("standard library: {}", runtime.error()));
         if (fs::path(state.packages[*root_id].dir) != fs::weakly_canonical(runtime->dir)) {
-            auto id = state.load_package_dir(runtime->dir.string(), "runtime", false, nullptr);
+            auto id = state.load_package_dir(runtime->dir.string(), "runtime", EntryMode::Main, nullptr);
             if (!id) return std::unexpected(id.error());
         }
     }

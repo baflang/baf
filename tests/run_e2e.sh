@@ -253,7 +253,7 @@ EOF
 echo "PASS compiled object cache and invalidation"
 
 suite_dir="$tmp_dir/suite"
-mkdir -p "$suite_dir/group/child" "$suite_dir/.baf/deps" "$suite_dir/nested" "$suite_dir/other-target"
+mkdir -p "$suite_dir/group/child" "$suite_dir/.baf/deps" "$suite_dir/nested" "$suite_dir/other-target" "$suite_dir/bench-only"
 for scope in root child; do
     package_dir="$suite_dir"
     if [[ "$scope" == "child" ]]; then
@@ -265,16 +265,28 @@ fn test_${scope}_suite() void {}
 fn bench_${scope}_suite(b *bench.B) void {}
 EOF
 done
+printf 'fn helper() void {}\n' > "$suite_dir/source.baf"
+cat > "$suite_dir/dedicated.bench.baf" <<'EOF'
+import "bench"
+fn bench_dedicated(b *bench.B) void { helper() }
+fn test_benchmark_helper() void { panic("benchmark helper is not a test") }
+EOF
+cat > "$suite_dir/bench-only/only.linux.bench.baf" <<'EOF'
+import "bench"
+fn bench_only(b *bench.B) void {}
+EOF
 printf 'name = "nested"\n' > "$suite_dir/nested/baf.toml"
 printf 'invalid source\n' > "$suite_dir/nested/ignored.test.baf"
 printf 'invalid source\n' > "$suite_dir/.baf/deps/ignored.test.baf"
 printf 'invalid source\n' > "$suite_dir/other-target/ignored.darwin.test.baf"
+printf 'invalid source\n' > "$suite_dir/other-target/ignored.darwin.bench.baf"
 ln -s group/child "$suite_dir/linked-child"
 
 test_out="$(cd "$suite_dir" && "$BAF_BIN" test)"
 bench_out="$(cd "$suite_dir" && "$BAF_BIN" bench)"
 if [[ "$test_out" != $'✓ test_root_suite\n✓ test_child_suite\n2 passed, 0 failed' ||
-      "$bench_out" != *$'root_suite\t'*$'child_suite\t'* ||
+      "$bench_out" != *$'root_suite\t'* || "$bench_out" != *$'child_suite\t'* ||
+      "$bench_out" != *$'dedicated\t'* || "$bench_out" != *$'only\t'* ||
       "$bench_out" == *"linked-child"* ]]; then
     printf 'FAIL recursive discovery from the working directory\n%s\n%s\n' "$test_out" "$bench_out"
     exit 1
@@ -293,12 +305,27 @@ if [[ "$test_out" != $'✓ test_root_suite\n1 passed, 0 failed' ]]; then
     printf 'FAIL test discovery for an explicit file\n%s\n' "$test_out"
     exit 1
 fi
+bench_out="$("$BAF_BIN" bench "$suite_dir/dedicated.bench.baf")"
+if [[ "$bench_out" != dedicated$'\t'* || "$bench_out" == *$'root_suite\t'* ]]; then
+    printf 'FAIL benchmark discovery for an explicit file\n%s\n' "$bench_out"
+    exit 1
+fi
+printf '{}' | "$BAF_BIN" check "$suite_dir/dedicated.bench.baf" --overlay --report-escapes
 
 test_out="$("$BAF_BIN" test "$suite_dir" --no-recursive)"
 bench_out="$("$BAF_BIN" bench "$suite_dir" --no-recursive)"
 if [[ "$test_out" != $'✓ test_root_suite\n1 passed, 0 failed' ||
-      "$bench_out" != *$'root_suite\t'* || "$bench_out" == *$'child_suite\t'* ]]; then
+      "$bench_out" != *$'root_suite\t'* || "$bench_out" != *$'dedicated\t'* ||
+      "$bench_out" == *$'child_suite\t'* || "$bench_out" == *$'only\t'* ]]; then
     printf 'FAIL package-only suite discovery\n%s\n%s\n' "$test_out" "$bench_out"
+    exit 1
+fi
+
+printf 'invalid source\n' > "$suite_dir/broken.bench.baf"
+"$BAF_BIN" check "$suite_dir"
+test_out="$("$BAF_BIN" test "$suite_dir" --no-recursive)"
+if [[ "$test_out" != $'✓ test_root_suite\n1 passed, 0 failed' ]]; then
+    printf 'FAIL test suite should exclude benchmark files\n%s\n' "$test_out"
     exit 1
 fi
 
@@ -859,7 +886,7 @@ if bench_out="$("$BAF_BIN" bench "$tmp_dir/bench_pkg/invalid.test.baf" --debug 2
 fi
 echo "PASS benchmark discovery and signature validation"
 
-cat > "$tmp_dir/bench_pkg/allocs.test.baf" <<'EOF'
+cat > "$tmp_dir/bench_pkg/allocs.bench.baf" <<'EOF'
 import "bench"
 
 extern fn baf_gc_collect() void
@@ -873,7 +900,7 @@ fn bench_allocs(b *bench.B) void {
     baf_gc_collect()
 }
 EOF
-bench_out="$("$BAF_BIN" bench "$tmp_dir/bench_pkg/allocs.test.baf")"
+bench_out="$("$BAF_BIN" bench "$tmp_dir/bench_pkg/allocs.bench.baf")"
 if [[ "$bench_out" != allocs$'\t'*" ns/op"$'\t32.00 B/op\t1.00 allocs/op' ]]; then
     echo "FAIL benchmark allocation totals after reset and collection: $bench_out"
     exit 1

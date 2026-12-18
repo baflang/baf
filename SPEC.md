@@ -19,7 +19,7 @@
 | **Concurrency** | Structured task scopes on an M:N scheduler with integrated netpoller & timer heap |
 | **Memory management** | Precise shadow-stack mark-and-sweep GC with escape analysis |
 | **Linking & runtime** | Freestanding runtime (`no libc`, `no libstdc++`), `_start` entry point, static `ld.lld` |
-| **Testing & benchmarks** | `xxx.test.baf` (`test_` and `bench_` functions) |
+| **Testing & benchmarks** | `xxx.test.baf` (`test_` functions), `xxx.bench.baf` (`bench_` functions) |
 
 ---
 
@@ -360,18 +360,18 @@ For `baf build`, `baf run`, and `baf check`, pass a directory to compile the pac
 
 `baf run` forwards arguments following `--` to the executable. They are available in `os.args()[1:]`, in their original order.
 
-The package loader includes ordinary files alongside files that match the build target. For example, `clock.baf` is shared, `clock.linux.baf` is shared by Linux targets, and `clock.linux_x86_64.baf` is specific to Linux x86-64. Target-specific tests put the target before `.test.baf`, as in `clock.linux_aarch64.test.baf`. An explicitly named file for a different target produces an error.
+The package loader includes ordinary files alongside files that match the build target. For example, `clock.baf` is shared, `clock.linux.baf` is shared by Linux targets, and `clock.linux_x86_64.baf` is specific to Linux x86-64. Target-specific tests and benchmarks put the target before `.test.baf` or `.bench.baf`, as in `clock.linux_aarch64.test.baf`. An explicitly named file for a different target produces an error.
 
 Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally followed by `_x86_64` or `_aarch64`. Baf builds native executables on Linux x86-64 and AArch64. The runtime assumes 4 KiB memory pages.
 
 ### 13.2 Tests & Benchmarks
 
-`baf test` and `baf bench` search the working directory by default. A directory argument sets the starting directory. Baf runs each package with a matching `*.test.baf` file in that directory tree, skipping hidden subdirectories, directory symlinks, and nested projects. An explicit `.baf` file selects that file's suite, and an import path selects its package. The command exits with a nonzero status if any selected package fails to compile or run.
+`baf test` and `baf bench` search the working directory by default. A directory argument sets the starting directory. Baf runs each package with matching suite files in that directory tree, skipping hidden subdirectories, directory symlinks, and nested projects. An explicit `.baf` file selects that file's suite, and an import path selects its package. The command exits with a nonzero status if any selected package fails to compile or run.
 
 Pass `--no-recursive` to run the suite in a single package directory without searching its subdirectories.
 
-- `baf test` runs non-generic `test_` functions that return `void`. A test can take a test context or declare no parameters.
-- `baf bench` runs non-generic `bench_` functions that take a benchmark context and return `void`. Results report elapsed nanoseconds, bytes allocated, and allocations per operation using cumulative Baf heap accounting.
+- `baf test` runs non-generic `test_` functions in `*.test.baf` that return `void`. A test can take a test context or declare no parameters.
+- `baf bench` runs non-generic `bench_` functions in `*.bench.baf` that take a benchmark context and return `void`. It also supports existing benchmarks in `*.test.baf`. Results report elapsed nanoseconds, bytes allocated, and allocations per operation using cumulative Baf heap accounting.
 
 ---
 

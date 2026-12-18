@@ -405,7 +405,7 @@ std::expected<SuiteResult, std::string> run_test_packages(
     std::vector<std::string> packages;
     std::error_code ec;
     if (opts.recursive && std::filesystem::is_directory(opts.input_path, ec)) {
-        auto discovered = ProgramLoader::discover_test_packages(opts.input_path);
+        auto discovered = ProgramLoader::discover_test_packages(opts.input_path, entry_mode);
         if (!discovered) return std::unexpected(discovered.error());
         packages = std::move(*discovered);
     } else {

@@ -90,7 +90,7 @@ def read_packages(executable):
     packages = defaultdict(lambda: {"docs": defaultdict(list), "symbols": defaultdict(list)})
     revision = quote(os.environ.get("GITHUB_SHA", "master"), safe="")
     for path in sorted(STD.rglob("*.baf")):
-        if path.name.endswith(".test.baf"):
+        if path.name.endswith((".test.baf", ".bench.baf")):
             continue
 
         package = packages[path.parent.relative_to(STD).as_posix()]

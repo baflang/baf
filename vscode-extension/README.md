@@ -14,7 +14,7 @@ Language support for the [Baf programming language](https://baflang.dev) (`.baf`
 - **Diagnostics & Commands**:
   - Compiler diagnostics update as you edit, including unsaved changes in other open Baf files. Diagnostics also run on open and save. Live diagnostics require a compiler that supports `baf check --overlay`. Older compilers still check saved files.
   - Heap escapes are reported as hints using `baf check --report-escapes`, based on the optimized build profile.
-  - Test and benchmark files (`*.test.baf`) have CodeLens links at the top to run file or package tests and benchmarks. Package actions run only the current package.
+  - Test files (`*.test.baf`) have CodeLens links to run file or package tests. Benchmark files (`*.bench.baf`) have links to run file or package benchmarks. Package actions run only the current package.
   - `Baf: Check Current File` (`baf.check`)
   - `Baf: Run Current File` (`baf.run`)
   - `Baf: Run Package Tests` (`baf.test`)
