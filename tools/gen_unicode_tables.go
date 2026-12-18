@@ -134,7 +134,7 @@ func writeCaseTables() {
 	fmt.Println("\n// Sorted ranges for each simple case mapping.")
 	fmt.Printf("var case_ranges [%d]CaseRange = [%d]CaseRange{\n", len(ranges), len(ranges))
 	for _, r := range ranges {
-		fmt.Printf("    CaseRange{0x%x, 0x%x, %d, %d},\n", r.low, r.high, r.stride, r.delta)
+		fmt.Printf("    {low: 0x%x, high: 0x%x, stride: %d, delta: %d},\n", r.low, r.high, r.stride, r.delta)
 	}
 	fmt.Println("}")
 }
