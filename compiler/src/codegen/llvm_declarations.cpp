@@ -71,6 +71,8 @@ void CodegenImpl::declare_runtime_functions() {
 
     slice_make_into_ = decl_fn("baf_slice_make_into", void_ty_, {ptr_ty_, i64_ty_, i64_ty_, ptr_ty_});
     slice_append_into_ = decl_fn("baf_slice_append_into", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_, ptr_ty_});
+    slice_append_slice_into_ =
+        decl_fn("baf_slice_append_slice_into", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_, i64_ty_, ptr_ty_});
     str_from_bytes_into_ = decl_fn("baf_str_from_bytes_into", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_});
     bytes_from_str_into_ = decl_fn("baf_bytes_from_str_into", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_});
     str_concat_into_ = decl_fn("baf_str_concat_into", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_, ptr_ty_});
@@ -99,6 +101,7 @@ void CodegenImpl::declare_runtime_functions() {
     rt_test_summary_ = decl_fn("baf_rt_test_summary", i32_ty_, {});
     rt_printf_ = decl_fn("baf_rt_printf", void_ty_, {ptr_ty_, i64_ty_, ptr_ty_, i64_ty_});
     rt_sprintf_ = decl_fn("baf_rt_sprintf", baf_string_ty_, {ptr_ty_, i64_ty_, ptr_ty_, i64_ty_});
+    rt_fmt_args_from_any_ = decl_fn("baf_rt_fmt_args_from_any", void_ty_, {ptr_ty_, ptr_ty_, ptr_ty_});
     rt_panic_str_ = decl_fn("baf_rt_panic_str", void_ty_, {ptr_ty_, i64_ty_});
     rt_panic_arg_ = decl_fn("baf_rt_panic_arg", void_ty_, {ptr_ty_});
     for (llvm::FunctionCallee fc : {rt_panic_str_, rt_panic_arg_}) {

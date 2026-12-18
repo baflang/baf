@@ -128,7 +128,11 @@ std::unique_ptr<TypeExpr> Parser::parse_type() {
             return nullptr;
         }
         std::vector<std::unique_ptr<TypeExpr>> params;
+        bool is_variadic = false;
         while (!at_end() && !check(TokenKind::RParen)) {
+            if (is_variadic) {
+                diag_.report_error(peek().span, "variadic parameter must be the last parameter");
+            }
             size_t k = 0;
             size_t name_count = 0;
             bool is_named = false;
@@ -139,7 +143,7 @@ std::unique_ptr<TypeExpr> Parser::parse_type() {
                     k += 2;
                     ++name_count;
                 }
-                if (can_start_type(peek(k).kind)) {
+                if (can_start_type(peek(k).kind) || peek(k).kind == TokenKind::Ellipsis) {
                     is_named = true;
                 }
             }
@@ -147,12 +151,19 @@ std::unique_ptr<TypeExpr> Parser::parse_type() {
                 for (size_t i = 0; i < k; ++i) {
                     advance();
                 }
+                if (match(TokenKind::Ellipsis)) {
+                    is_variadic = true;
+                    if (name_count > 1) {
+                        diag_.report_error(prev().span, "variadic parameter cannot share a type with multiple names");
+                    }
+                }
                 auto pty = parse_type();
                 if (!pty) return nullptr;
                 for (size_t i = 0; i < name_count; ++i) {
                     params.push_back((i + 1 == name_count) ? std::move(pty) : clone_type_expr(pty.get()));
                 }
             } else {
+                is_variadic = match(TokenKind::Ellipsis) || is_variadic;
                 auto pty = parse_type();
                 if (!pty) return nullptr;
                 params.push_back(std::move(pty));
@@ -179,7 +190,7 @@ std::unique_ptr<TypeExpr> Parser::parse_type() {
         }
         SourceLoc end_loc = ret_ty ? ret_ty->span.end : prev().span.end;
         return std::make_unique<TypeExpr>(
-            TypeExpr{SourceSpan{start, end_loc}, FuncTypeExpr{std::move(params), std::move(ret_ty)}});
+            TypeExpr{SourceSpan{start, end_loc}, FuncTypeExpr{std::move(params), std::move(ret_ty), is_variadic}});
     }
     if (check(TokenKind::Ident)) {
         Token first = advance();

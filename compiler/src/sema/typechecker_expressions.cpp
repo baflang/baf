@@ -51,7 +51,7 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
                     return nullptr;
                 }
                 res.func_values[expr] = fn;
-                return res.types.func_of(sig.params, sig.return_type);
+                return res.types.func_of(sig.params, sig.return_type, sig.is_variadic);
             }
             if (cur.generic_funcs.contains(node.name)) {
                 diag_.report_error(expr->span,
@@ -486,7 +486,7 @@ const Type* TypeChecker::check_field(const FieldExpr& field, const Expr* field_e
                         return nullptr;
                     }
                     res.func_values[field_expr] = fn;
-                    return res.types.func_of(sig.params, sig.return_type);
+                    return res.types.func_of(sig.params, sig.return_type, sig.is_variadic);
                 }
                 if (dep.generic_funcs.contains(field.field)) {
                     diag_.report_error(field_expr->span,
@@ -555,7 +555,7 @@ const Type* TypeChecker::check_field(const FieldExpr& field, const Expr* field_e
             m_auto_deref = true;
         }
         res.bound_methods[&field] = BoundMethodInfo{mfn, m_auto_addr, m_auto_deref};
-        return res.types.func_of(sig.params, sig.return_type);
+        return res.types.func_of(sig.params, sig.return_type, sig.is_variadic);
     }
     if (generic_methods_.contains(std::make_pair(sinfo, field.field))) {
         diag_.report_error(field_expr->span,

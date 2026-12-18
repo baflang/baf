@@ -235,9 +235,10 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
                 InterfaceMethodSig msig;
                 msig.name = m.name;
                 for (const auto& p : m.params) {
-                    const Type* pty = resolve_type_expr(p.type.get(), res);
+                    const Type* pty = resolve_param_type(p, res);
                     validate_interface_method_param(diag_, p, pty);
                     msig.params.push_back(pty);
+                    msig.is_variadic = msig.is_variadic || p.is_variadic;
                 }
                 msig.return_type = m.return_type ? resolve_type_expr(m.return_type.get(), res) : res.types.void_t();
                 size_t idx = info->methods.size();
@@ -295,7 +296,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
                 sig.is_extern = fn->is_extern;
                 sig.receiver_type = recv_ty;
                 for (const auto& p : fn->params) {
-                    sig.params.push_back(resolve_type_expr(p.type.get(), res));
+                    sig.params.push_back(resolve_param_type(p, res));
                 }
                 sig.return_type = fn->return_type ? resolve_type_expr(fn->return_type.get(), res) : res.types.void_t();
                 validate_func_params_and_intrinsic(diag_, res.packages[0], *fn, sig);
@@ -317,7 +318,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
                 sig.is_public = fn->is_public;
                 sig.is_extern = fn->is_extern;
                 for (const auto& p : fn->params) {
-                    sig.params.push_back(resolve_type_expr(p.type.get(), res));
+                    sig.params.push_back(resolve_param_type(p, res));
                 }
                 sig.return_type = fn->return_type ? resolve_type_expr(fn->return_type.get(), res) : res.types.void_t();
                 validate_func_params_and_intrinsic(diag_, res.packages[0], *fn, sig);

@@ -57,6 +57,7 @@ CLOSURES_EXPECTED=$'double=12\nnil=true,true\ncnt=15,17,101\nnest=34,35\niife=47
 MULTI_RETURN_EXPECTED=$'div=3,2\nfwd=4,5\nredecl=4,3\nswap=20,10\npipe=7,1\nclos=49,51\ngc=42,ok\nlive=0\nok=10,true'
 DEFER_SWITCH_EXPECTED=$'clos:last\nloop:2\nloop:1\nloop:0\nd2:20\nd1:10\nreturning\nholder=123\nlive=0\nsw_num=zero,small,other\nsw_str=1,2,9\nsw_tagless=neg,zero,pos\nloop_sw=417\nsw_wide_short=0,1,3,8,-1\nsw_wide_long=0,9,16,17,-1\nsw_comptime=11,33,-1'
 GENERICS_EXPECTED=$'id=42,hello\nswap=abc,123\nbox=15,45\nbox_recv=4\nnested=88\npair=yes,true\nmap_slice=4,2,8\nfnval=99\nset=true,false\nnode=2,2\nlive=0'
+VARIADIC_EXPECTED=$'sum=0,1,6\nspread=15\njoin=[a, b, c],[]\nany=3,0\nnil=true,false\ngeneric=7,y,4\nmethod=48\nvalues=3,15,103\nshared=99\nappend=10,5,4,7,abcd\nappend_gc=w0,w49\nlog:n=42,true,1.5,200,-3,<Point>,<nil>\nsprintf=a/ff,%d\ngc=321\nlive=0'
 GENERICS_PKG_EXPECTED=$'xpkg=21,42'
 INTERFACES_EXPECTED=$'shapes=rect:12,circle:12,sum=24\nmapper=14,18\nwiden=3,abc,0,eof\nnil_widen=true,true\nbefore_close\nclosed:res1\nafter_close=true\ngc_kept=555,4,keep\nlive=0'
 STRINGS_BYTES_EXPECTED=$'chars=97,65,nl,sq,A\nconv=Xi!,hi!,hO!\nconcat=baf-lang,f-la\ncopy=3,1,2,3,4,hell\nlive=0'
@@ -97,6 +98,7 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/spawn_output.baf" "$SPAWN_OUTPUT_EXPECTED" "$flag" "$mode" "unordered"
     run_case "$E2E_DIR/generics.baf" "$GENERICS_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/generics_pkg/main.baf" "$GENERICS_PKG_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/variadic.baf" "$VARIADIC_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/interfaces.baf" "$INTERFACES_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/strings_bytes.baf" "$STRINGS_BYTES_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/comptime_attrs.baf" "$COMPTIME_ATTRS_EXPECTED" "$flag" "$mode"

@@ -54,6 +54,7 @@ struct MapTypeExpr {
 struct FuncTypeExpr {
     std::vector<std::unique_ptr<TypeExpr>> params;
     std::unique_ptr<TypeExpr> return_type; // nullable => void; may be TupleTypeExpr
+    bool is_variadic = false; // the last parameter is written `...T`
 };
 
 struct TupleTypeExpr {
@@ -113,7 +114,13 @@ struct BinaryExpr {
 
 struct CallExpr {
     std::unique_ptr<Expr> callee;
-    std::vector<std::unique_ptr<Expr>> args;
+    // Sema packs the trailing arguments of a call to a variadic function into
+    // one slice argument in place, so later passes see an ordinary call.
+    mutable std::vector<std::unique_ptr<Expr>> args;
+    // The last argument was written `...xs` and passes a slice as the variadic parameter.
+    bool spread = false;
+    // Sema replaced the variadic arguments with one slice literal, or with nil when there were none.
+    mutable bool packed = false;
 };
 
 struct FieldExpr {

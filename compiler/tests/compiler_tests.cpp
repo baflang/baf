@@ -545,6 +545,97 @@ void test_builtin_type_set() {
     }
 }
 
+void test_user_variadic_functions() {
+    using namespace baf_lang;
+    const auto parse = [](std::string_view src, DiagnosticEngine& diag) {
+        Lexer lex(src, diag);
+        auto toks = lex.tokenize();
+        Parser parser(toks, diag);
+        return parser.parse_file();
+    };
+    {
+        DiagnosticEngine diag;
+        std::string_view src =
+            "fn sum(base i64, xs ...i64) i64 { return base + len(xs) }\n"
+            "fn main() void {\n"
+            "    _ = sum(1)\n"
+            "    _ = sum(1, 2, 3)\n"
+            "    nums := []i64{2, 3}\n"
+            "    _ = sum(1, ...nums)\n"
+            "    f := sum\n"
+            "    _ = f(1, 2)\n"
+            "    g := (xs ...str) => len(xs)\n"
+            "    _ = g(\"a\", \"b\")\n"
+            "}\n";
+        auto file = parse(src, diag);
+        EXPECT_TRUE(file.has_value());
+        EXPECT_TRUE(!diag.has_errors());
+        TypeChecker tc(diag);
+        auto sema = tc.check(*file);
+        EXPECT_TRUE(sema.has_value());
+        EXPECT_TRUE(!diag.has_errors());
+        const auto* sum = std::get_if<FuncDecl>(&file->decls[0].node);
+        const FuncSig& sig = sema->func_sigs.at(sum);
+        EXPECT_TRUE(sig.is_variadic);
+        EXPECT_TRUE(sig.params[1]->is_slice());
+        EXPECT_EQ(sema->types.func_of(sig.params, sig.return_type, true)->name, std::string("fn(i64, ...i64) i64"));
+
+        // Each call passes the variadic arguments as one slice: nil, a literal, or the spread slice.
+        const auto* main = std::get_if<FuncDecl>(&file->decls[1].node);
+        std::vector<const CallExpr*> calls;
+        for (const auto& stmt : main->body->stmts) {
+            if (const auto* assign = std::get_if<AssignStmt>(&stmt->node)) {
+                if (const auto* call = std::get_if<CallExpr>(&assign->value->node)) {
+                    calls.push_back(call);
+                }
+            }
+        }
+        EXPECT_EQ(calls.size(), size_t{5});
+        EXPECT_TRUE(calls[0]->packed && std::holds_alternative<NilExpr>(calls[0]->args[1]->node));
+        EXPECT_TRUE(calls[1]->packed && calls[1]->args.size() == 2);
+        EXPECT_EQ(std::get<SliceLitExpr>(calls[1]->args[1]->node).elems.size(), size_t{2});
+        EXPECT_TRUE(!calls[2]->packed && calls[2]->spread);
+        EXPECT_TRUE(calls[3]->packed && calls[4]->packed);
+    }
+
+    const char* bad_sema_cases[] = {
+        "fn sum(xs ...i64) i64 { return 0 }\nfn main() void { _ = sum(\"a\") }\n",
+        "fn sum(a i64, xs ...i64) i64 { return 0 }\nfn main() void { _ = sum() }\n",
+        "fn sum(xs ...i64) i64 { return 0 }\nfn main() void { n := []i64{}; _ = sum(1, ...n) }\n",
+        "fn sum(xs ...i64) i64 { return 0 }\nfn main() void { n := []str{}; _ = sum(...n) }\n",
+        "fn plain(xs []i64) i64 { return 0 }\nfn main() void { n := []i64{}; _ = plain(...n) }\n",
+        "fn main() void { n := []i64{}; _ = len(...n) }\n",
+        "fn sum(xs ...i64) i64 { return 0 }\nfn main() void { var f fn([]i64) i64 = sum; _ = f }\n",
+        "type I interface { f(xs ...i64) void }\ntype S struct {}\nfn (s S) f(xs []i64) void {}\n"
+        "fn main() void { var i I = S{}; _ = i }\n",
+        "fn first<T>(a T, xs ...T) T { return a }\nfn main() void { _ = first(1, \"a\") }\n",
+        "fn main() void { s := []i64{}; s = append(s, 1, ...s) }\n",
+        "fn main() void { s := []i64{}; t := []str{}; s = append(s, ...t) }\n",
+    };
+    for (const char* src : bad_sema_cases) {
+        DiagnosticEngine diag;
+        auto file = parse(src, diag);
+        EXPECT_TRUE(file.has_value());
+        EXPECT_TRUE(!diag.has_errors());
+        TypeChecker tc(diag);
+        auto sema = tc.check(*file);
+        EXPECT_TRUE(!sema.has_value());
+        EXPECT_TRUE(diag.has_errors());
+    }
+
+    const char* bad_parse_cases[] = {
+        "fn main() void { f(...xs, 1) }\n",
+        "fn main() void { f(xs...) }\n",
+        "fn main() void { g := (xs ...i64, y i64) => y }\n",
+        "fn main() void { var f fn(...i64, i64) void }\n",
+    };
+    for (const char* src : bad_parse_cases) {
+        DiagnosticEngine diag;
+        auto file = parse(src, diag);
+        EXPECT_TRUE(!file.has_value() || diag.has_errors());
+    }
+}
+
 void test_intrinsic_and_variadic_any() {
     using namespace baf_lang;
     // Valid intrinsic declaration in package fmt
@@ -613,7 +704,10 @@ void test_intrinsic_and_variadic_any() {
     } bad_sema_cases[] = {
         {"pub intrinsic fn bogus() void\n"},
         {"pub intrinsic fn printf(format str) void\n", "fmt"},
-        {"fn foo(args ...i64) void {}\n"},
+        {"pub intrinsic fn printf(format str, args ...any) void\nfn f(xs []i64) void { printf(\"\", ...xs) }\n", "fmt"},
+        {"pub intrinsic fn printf(format str, args ...any) void\nfn f(xs []any) void { printf(\"\", 1, ...xs) }\n",
+         "fmt"},
+        {"extern fn foo(args ...i64) void\n"},
         {"fn main() void { _ = map[any]i64{} }\n"},
         {"fn main() void { value, ok := unbox<void>(nil); _ = value; _ = ok }\n"},
         {"pub intrinsic fn syscall1(num i64, a1 i64) i64\n", "sys"},
@@ -1854,6 +1948,7 @@ int main() {
     test_interface_decls();
     test_builtin_type_set();
     test_intrinsic_and_variadic_any();
+    test_user_variadic_functions();
     test_typechecker_valid_and_errors();
     test_new_language_features();
     test_arrow_closures();

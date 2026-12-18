@@ -126,7 +126,7 @@ bool TypeChecker::satisfies_interface(const Type* concrete, const Type* iface, c
                 return false;
             }
             const InterfaceMethodSig& cm = src_info->methods[mit->second];
-            if (cm.params != im.params || cm.return_type != im.return_type) {
+            if (cm.params != im.params || cm.return_type != im.return_type || cm.is_variadic != im.is_variadic) {
                 if (reason) {
                     *reason = std::format("method '{}' on '{}' has incompatible signature for '{}'",
                                           im.name, concrete->name, iface->name);
@@ -172,7 +172,8 @@ bool TypeChecker::satisfies_interface(const Type* concrete, const Type* iface, c
             }
             return false;
         }
-        if (msig.params != im.params || msig.return_type != im.return_type) {
+        if (msig.params != im.params || msig.return_type != im.return_type ||
+            msig.is_variadic != im.is_variadic) {
             if (reason) {
                 *reason = std::format("method '{}' on '{}' has incompatible signature for '{}'",
                                       im.name, concrete->name, iface->name);

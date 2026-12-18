@@ -108,6 +108,39 @@ void baf_slice_append_into(const BafSlice* s, const BafTypeDesc* elem_desc, cons
     *out = slice_append(*s, elem_desc, elem_ptr);
 }
 
+void baf_slice_append_slice_into(const BafSlice* s, const BafTypeDesc* elem_desc, const void* src, int64_t n,
+                                 BafSlice* out) {
+    const BafSlice base = *s;
+    const uint64_t elem_size = (elem_desc != nullptr) ? elem_desc->size : 0;
+    if (n <= 0) {
+        *out = base;
+        return;
+    }
+    const uint64_t bytes = static_cast<uint64_t>(n) * elem_size;
+    if (n <= base.cap - base.len && base.data != nullptr && base.data != &baf_empty_slice_sentinel) {
+        auto* dst = static_cast<uint8_t*>(base.data) + static_cast<uint64_t>(base.len) * elem_size;
+        before_overwrite(dst, elem_desc->ptr_count != 0 ? bytes : 0);
+        baf_rt_memmove(dst, src, bytes);
+        *out = BafSlice{base.data, base.len + n, base.cap};
+        return;
+    }
+
+    // src may be part of the old backing array, so both stay alive across the allocation.
+    LocalFrame2 frame{nullptr, 2, {base.data, const_cast<void*>(src)}};
+    baf_gc_push_frame(reinterpret_cast<BafGcFrame*>(&frame));
+    int64_t new_cap = (base.cap > 0) ? (base.cap * 2) : 4;
+    if (new_cap < base.len + n) {
+        new_cap = base.len + n;
+    }
+    void* new_data = baf_gc_alloc_array(elem_desc, new_cap);
+    if (base.len > 0 && base.data != &baf_empty_slice_sentinel && elem_size > 0) {
+        baf_rt_memcpy(new_data, base.data, static_cast<uint64_t>(base.len) * elem_size);
+    }
+    baf_rt_memcpy(static_cast<uint8_t*>(new_data) + static_cast<uint64_t>(base.len) * elem_size, src, bytes);
+    baf_gc_pop_frame(reinterpret_cast<BafGcFrame*>(&frame));
+    *out = BafSlice{new_data, base.len + n, new_cap};
+}
+
 void baf_str_from_bytes_into(const BafSlice* bytes, const BafTypeDesc* u8_desc, BafString* out) {
     if (bytes == nullptr || bytes->len <= 0 || bytes->data == nullptr) {
         *out = BafString{"", 0};

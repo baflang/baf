@@ -257,8 +257,57 @@ void write_value_v(FmtOutput& output, const BafFmtArg& arg) {
             output.write(arg.str_data, arg.i64_val);
         }
         break;
+    case BAF_FMT_NAME:
+        output.write("<", 1);
+        output.write(arg.str_data, static_cast<int64_t>(cstr_len(arg.str_data)));
+        output.write(">", 1);
+        break;
     default:
         break;
+    }
+}
+
+// An `any` value: its type's descriptor and a pointer to the boxed value.
+struct BoxedAny {
+    const BafTypeDesc* type;
+    const void* data;
+};
+
+template <typename T>
+T load_boxed(const void* data) {
+    T value;
+    baf_rt_memcpy(&value, data, sizeof(T));
+    return value;
+}
+
+// Converts one boxed value, whose type is descs[index] or none of them.
+BafFmtArg fmt_arg_from_any(const BafTypeDesc* type, const void* data, const BafTypeDesc* const* descs) {
+    BafFmtArg arg{BAF_FMT_NAME, 0, 0.0, "nil"};
+    if (type == nullptr) {
+        return arg;
+    }
+    arg.str_data = type->name;
+    int index = 0;
+    while (index < 12 && descs[index] != type) {
+        ++index;
+    }
+    switch (index) {
+    case 0: return BafFmtArg{BAF_FMT_BOOL, load_boxed<uint8_t>(data) != 0, 0.0, nullptr};
+    case 1: return BafFmtArg{BAF_FMT_I64, load_boxed<int8_t>(data), 0.0, nullptr};
+    case 2: return BafFmtArg{BAF_FMT_I64, load_boxed<int16_t>(data), 0.0, nullptr};
+    case 3: return BafFmtArg{BAF_FMT_I64, load_boxed<int32_t>(data), 0.0, nullptr};
+    case 4: return BafFmtArg{BAF_FMT_I64, load_boxed<int64_t>(data), 0.0, nullptr};
+    case 5: return BafFmtArg{BAF_FMT_U64, load_boxed<uint8_t>(data), 0.0, nullptr};
+    case 6: return BafFmtArg{BAF_FMT_U64, load_boxed<uint16_t>(data), 0.0, nullptr};
+    case 7: return BafFmtArg{BAF_FMT_U64, load_boxed<uint32_t>(data), 0.0, nullptr};
+    case 8: return BafFmtArg{BAF_FMT_U64, static_cast<int64_t>(load_boxed<uint64_t>(data)), 0.0, nullptr};
+    case 9: return BafFmtArg{BAF_FMT_F64, 0, load_boxed<float>(data), nullptr};
+    case 10: return BafFmtArg{BAF_FMT_F64, 0, load_boxed<double>(data), nullptr};
+    case 11: {
+        const auto s = load_boxed<BafString>(data);
+        return BafFmtArg{BAF_FMT_STR, s.len, 0.0, s.data};
+    }
+    default: return arg;
     }
 }
 
@@ -434,6 +483,13 @@ BafString baf_rt_sprintf(const char* fmt_data, int64_t fmt_len, const BafFmtArg*
     FmtOutput output(data);
     format(output, fmt_data, fmt_len, args, arg_count);
     return BafString{data, len};
+}
+
+void baf_rt_fmt_args_from_any(const BafSlice* values, const BafTypeDesc* const* descs, BafFmtArg* out) {
+    const auto* boxes = static_cast<const BoxedAny*>(values->data);
+    for (int64_t i = 0; i < values->len; ++i) {
+        out[i] = fmt_arg_from_any(boxes[i].type, boxes[i].data, descs);
+    }
 }
 
 void baf_rt_write_stdout(BafString s, bool newline) {

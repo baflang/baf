@@ -258,9 +258,12 @@ const Type* TypeChecker::resolve_type_expr(const TypeExpr* te, SemaResult& res) 
                 }
                 params.push_back(pty);
             }
+            if (node.is_variadic && !params.empty()) {
+                params.back() = res.types.slice_of(params.back());
+            }
             const Type* ret = node.return_type ? resolve_type_expr(node.return_type.get(), res) : res.types.void_t();
             if (!ret) return nullptr;
-            return res.types.func_of(std::move(params), ret);
+            return res.types.func_of(std::move(params), ret, node.is_variadic);
         } else {
             std::vector<const Type*> elems;
             elems.reserve(node.elems.size());
@@ -280,6 +283,11 @@ const Type* TypeChecker::resolve_type_expr(const TypeExpr* te, SemaResult& res) 
             return res.types.tuple_of(std::move(elems));
         }
     }, te->node);
+}
+
+const Type* TypeChecker::resolve_param_type(const Param& param, SemaResult& res) {
+    const Type* type = resolve_type_expr(param.type.get(), res);
+    return type != nullptr && param.is_variadic ? res.types.slice_of(type) : type;
 }
 
 } // namespace baf_lang

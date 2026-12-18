@@ -377,12 +377,12 @@ const Type* TypeChecker::check_func_lit(const FuncLitExpr& lit, const Expr* expr
     param_types.reserve(lit.params.size());
     for (size_t i = 0; i < lit.params.size(); ++i) {
         const auto& p = lit.params[i];
-        if (p.is_variadic) {
-            diag_.report_error(p.span, "variadic parameters are not supported in function literals");
-        }
         const Type* pty = nullptr;
         if (p.type != nullptr) {
             pty = resolve_type_expr(p.type.get(), res);
+            if (pty != nullptr && p.is_variadic) {
+                pty = res.types.slice_of(pty);
+            }
         } else if (hint && hint->has_param_hints && i < hint->param_types.size() && hint->param_types[i] != nullptr) {
             pty = hint->param_types[i];
         } else {
@@ -478,7 +478,8 @@ const Type* TypeChecker::check_func_lit(const FuncLitExpr& lit, const Expr* expr
     }
     pop_scope();
 
-    const Type* fn_ty = res.types.func_of(param_types, ret_ty);
+    const bool variadic = !lit.params.empty() && lit.params.back().is_variadic;
+    const Type* fn_ty = res.types.func_of(param_types, ret_ty, variadic);
     res.closure_types[&lit] = fn_ty;
     if (!editor_file_.empty() && editor_file_ == diag_.file()) {
         res.editor_closures.push_back(&lit);

@@ -95,9 +95,16 @@ bool unify_type_pattern(const TypeExpr* pat, const Type* actual,
             return unify_type_pattern(node.key.get(), actual->key, param_names, out_bindings) &&
                    unify_type_pattern(node.val.get(), actual->val, param_names, out_bindings);
         } else if constexpr (std::is_same_v<T, FuncTypeExpr>) {
-            if (!actual->is_func() || actual->func_params.size() != node.params.size()) return true;
+            if (!actual->is_func() || actual->func_params.size() != node.params.size() ||
+                actual->func_variadic != node.is_variadic) {
+                return true;
+            }
             for (size_t i = 0; i < node.params.size(); ++i) {
-                if (!unify_type_pattern(node.params[i].get(), actual->func_params[i], param_names, out_bindings)) {
+                const Type* param = actual->func_params[i];
+                if (node.is_variadic && i + 1 == node.params.size()) {
+                    param = param->elem; // the pattern names the element type
+                }
+                if (!unify_type_pattern(node.params[i].get(), param, param_names, out_bindings)) {
                     return false;
                 }
             }
@@ -170,7 +177,11 @@ TypeChecker::ClosureHint TypeChecker::build_closure_hint(
     ch.param_types.reserve(fte->params.size());
     for (const auto& p : fte->params) {
         if (!type_expr_has_unbound_tparam(p.get(), tparam_names, bindings)) {
-            ch.param_types.push_back(resolve_type_expr(p.get(), res));
+            const Type* param = resolve_type_expr(p.get(), res);
+            if (fte->is_variadic && &p == &fte->params.back() && param != nullptr) {
+                param = res.types.slice_of(param);
+            }
+            ch.param_types.push_back(param);
         } else {
             ch.param_types.push_back(nullptr);
         }
@@ -202,15 +213,31 @@ bool TypeChecker::check_and_infer_generic_call_args(
         param_names.insert(tp.name);
     }
 
+    // Each argument binds to a parameter's type pattern. The arguments past the
+    // fixed parameters of a variadic template bind to its element type, and a
+    // spread `...xs` argument binds its element type to it.
+    const bool variadic = !tmpl->params.empty() && tmpl->params.back().is_variadic;
+    const auto pattern = [&](size_t i) -> const TypeExpr* {
+        if (i < tmpl->params.size()) {
+            return tmpl->params[i].type.get();
+        }
+        return variadic && !call.spread ? tmpl->params.back().type.get() : nullptr;
+    };
+    const auto spread_at = [&](size_t i) { return call.spread && i + 1 == call.args.size(); };
+    const auto bound_type = [&](size_t i, const Type* aty) {
+        return spread_at(i) && variadic && aty->is_slice() ? aty->elem : aty;
+    };
+
     // Pass 1: check all non-closure arguments and unify their types
-    for (size_t i = 0; i < tmpl->params.size() && i < call.args.size(); ++i) {
+    for (size_t i = 0; i < call.args.size(); ++i) {
+        if (pattern(i) == nullptr) continue;
         if (std::holds_alternative<FuncLitExpr>(call.args[i]->node)) {
             continue;
         }
         // An earlier argument may fix the type of a numeric literal here.
         const Type* hint = nullptr;
-        if (const auto* name = std::get_if<NamedTypeExpr>(&tmpl->params[i].type->node);
-            name != nullptr && name->pkg_alias.empty() && name->type_args.empty()) {
+        if (const auto* name = std::get_if<NamedTypeExpr>(&pattern(i)->node);
+            !spread_at(i) && name != nullptr && name->pkg_alias.empty() && name->type_args.empty()) {
             if (auto bound = out_bindings.find(name->name);
                 bound != out_bindings.end() && bound->second != nullptr && bound->second->is_numeric()) {
                 hint = bound->second;
@@ -218,7 +245,7 @@ bool TypeChecker::check_and_infer_generic_call_args(
         }
         const Type* aty = check_expr(call.args[i].get(), res, hint);
         if (!aty) return false;
-        if (!unify_type_pattern(tmpl->params[i].type.get(), aty, param_names, out_bindings)) {
+        if (!unify_type_pattern(pattern(i), bound_type(i, aty), param_names, out_bindings)) {
             diag_.report_error(call_span, "conflicting inferred type arguments in generic call");
             return false;
         }
@@ -228,13 +255,14 @@ bool TypeChecker::check_and_infer_generic_call_args(
     bool progress = true;
     while (progress) {
         progress = false;
-        for (size_t i = 0; i < tmpl->params.size() && i < call.args.size(); ++i) {
+        for (size_t i = 0; i < call.args.size(); ++i) {
+            if (pattern(i) == nullptr) continue;
             if (out_checked[i]) continue;
             const auto* lit = std::get_if<FuncLitExpr>(&call.args[i]->node);
             if (!lit) continue;
 
             ClosureHint ch = build_closure_hint(
-                tmpl->params[i].type.get(), tmpl_pkg_id, tmpl_imports, param_names, out_bindings, res);
+                pattern(i), tmpl_pkg_id, tmpl_imports, param_names, out_bindings, res);
             bool ready = true;
             for (size_t j = 0; j < lit->params.size(); ++j) {
                 if (lit->params[j].type == nullptr) {
@@ -252,7 +280,7 @@ bool TypeChecker::check_and_infer_generic_call_args(
             out_checked[i] = true;
             progress = true;
             if (!fn_ty) return false;
-            if (!unify_type_pattern(tmpl->params[i].type.get(), fn_ty, param_names, out_bindings)) {
+            if (!unify_type_pattern(pattern(i), fn_ty, param_names, out_bindings)) {
                 diag_.report_error(call_span, "conflicting inferred type arguments in generic call");
                 return false;
             }
@@ -260,19 +288,20 @@ bool TypeChecker::check_and_infer_generic_call_args(
     }
 
     // Fallback: check any remaining closure arguments (emits clear untyped-param diagnostics)
-    for (size_t i = 0; i < tmpl->params.size() && i < call.args.size(); ++i) {
+    for (size_t i = 0; i < call.args.size(); ++i) {
+        if (pattern(i) == nullptr) continue;
         if (out_checked[i]) continue;
         const auto* lit = std::get_if<FuncLitExpr>(&call.args[i]->node);
         if (!lit) continue;
 
         ClosureHint ch = build_closure_hint(
-            tmpl->params[i].type.get(), tmpl_pkg_id, tmpl_imports, param_names, out_bindings, res);
+            pattern(i), tmpl_pkg_id, tmpl_imports, param_names, out_bindings, res);
         const ClosureHint* ch_ptr = (ch.has_param_hints || ch.has_return_hint) ? &ch : nullptr;
         const Type* fn_ty = check_func_lit(*lit, call.args[i].get(), res, ch_ptr);
         res.expr_types[call.args[i].get()] = fn_ty;
         out_checked[i] = true;
         if (!fn_ty || diag_.has_errors()) return false;
-        if (!unify_type_pattern(tmpl->params[i].type.get(), fn_ty, param_names, out_bindings)) {
+        if (!unify_type_pattern(pattern(i), fn_ty, param_names, out_bindings)) {
             diag_.report_error(call_span, "conflicting inferred type arguments in generic call");
             return false;
         }
@@ -349,10 +378,10 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
                 return nullptr;
             }
             res.func_values[gi_expr] = inst;
-            res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type);
+            res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type, sig.is_variadic);
             return res.expr_types[gi_expr];
         }
-        res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type);
+        res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type, sig.is_variadic);
         return sig.return_type;
     }
 
@@ -405,10 +434,10 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
                             return nullptr;
                         }
                         res.func_values[gi_expr] = inst;
-                        res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type);
+                        res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type, sig.is_variadic);
                         return res.expr_types[gi_expr];
                     }
-                    res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type);
+                    res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type, sig.is_variadic);
                     return sig.return_type;
                 }
             }
@@ -480,10 +509,10 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
         if (out_auto_deref) *out_auto_deref = auto_deref;
         if (!for_call) {
             res.bound_methods[fe] = BoundMethodInfo{inst, auto_addr, auto_deref};
-            res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type);
+            res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type, sig.is_variadic);
             return res.expr_types[gi_expr];
         }
-        res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type);
+        res.expr_types[gi_expr] = res.types.func_of(sig.params, sig.return_type, sig.is_variadic);
         return sig.return_type;
     }
 

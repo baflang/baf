@@ -145,6 +145,8 @@ private:
     llvm::Constant* get_defer_node_desc();
     llvm::Constant* get_or_create_eq_fn(const Type* ty);
     llvm::Constant* get_or_create_type_desc(const Type* ty);
+    // The descriptors baf_rt_fmt_args_from_any recognizes, in its order.
+    llvm::GlobalVariable* fmt_any_descs();
     llvm::Constant* get_or_create_itable(const Type* src_ty, const Type* iface_ty);
     llvm::Value* emit_box_interface(llvm::Value* val, const Type* src_ty, const Type* dst_iface,
                                     FuncCtx& fctx, SourceSpan span);
@@ -333,6 +335,7 @@ private:
     llvm::GlobalVariable* gc_fast_global_ = nullptr;
     llvm::FunctionCallee slice_make_into_;
     llvm::FunctionCallee slice_append_into_;
+    llvm::FunctionCallee slice_append_slice_into_;
     llvm::FunctionCallee str_from_bytes_into_;
     llvm::FunctionCallee bytes_from_str_into_;
     llvm::FunctionCallee str_concat_into_;
@@ -350,6 +353,8 @@ private:
     llvm::FunctionCallee rt_test_summary_;
     llvm::FunctionCallee rt_printf_;
     llvm::FunctionCallee rt_sprintf_;
+    llvm::FunctionCallee rt_fmt_args_from_any_;
+    llvm::GlobalVariable* fmt_any_descs_ = nullptr; // see fmt_any_descs()
     llvm::FunctionCallee rt_panic_str_;
     llvm::FunctionCallee rt_panic_arg_;
 

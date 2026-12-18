@@ -121,6 +121,24 @@ llvm::Value* CodegenImpl::emit_atomic(FuncCtx& fctx, const ResolvedCall& rc, con
     }
 }
 
+llvm::GlobalVariable* CodegenImpl::fmt_any_descs() {
+    if (fmt_any_descs_ != nullptr) {
+        return fmt_any_descs_;
+    }
+    const TypeRegistry& types = sema_.types;
+    const Type* order[] = {types.bool_t(), types.i8_t(),  types.i16_t(), types.i32_t(),
+                           types.i64_t(),  types.u8_t(),  types.u16_t(), types.u32_t(),
+                           types.u64_t(),  types.f32_t(), types.f64_t(), types.string_t()};
+    std::vector<llvm::Constant*> descs;
+    for (const Type* type : order) {
+        descs.push_back(get_or_create_type_desc(type));
+    }
+    auto* array_ty = llvm::ArrayType::get(ptr_ty_, descs.size());
+    fmt_any_descs_ = new llvm::GlobalVariable(*mod_, array_ty, true, llvm::GlobalValue::PrivateLinkage,
+                                              llvm::ConstantArray::get(array_ty, descs), "__baf_fmt_any_descs");
+    return fmt_any_descs_;
+}
+
 llvm::Value* CodegenImpl::pack_fmt_arg(const Type* aty, llvm::Value* aval) {
     llvm::Value* entry = llvm::Constant::getNullValue(baf_fmt_arg_ty_);
     if (aty->is_signed()) {
@@ -207,6 +225,23 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         result = builder_.CreateInsertValue(result, value, 0);
         result = builder_.CreateInsertValue(result, matches, 1);
         record_temp_root(fctx, call_expr, result_type, result);
+        return result;
+    }
+
+    if (rc.kind == ResolvedCall::Kind::BuiltinAppend && call.spread) {
+        const Type* slice_ty = sema_.expr_types.at(call.args[0].get());
+        llvm::AllocaInst* s_tmp = create_entry_alloca(fctx, baf_slice_ty_, "app.s");
+        llvm::Value* s_val = emit_expr(call.args[0].get(), fctx);
+        record_temp_root(fctx, call_expr, slice_ty, s_val);
+        // A str source has the same data and length fields as a slice.
+        llvm::Value* src = emit_expr(call.args[1].get(), fctx);
+        llvm::Value* src_data = builder_.CreateExtractValue(src, 0, "app.src_data");
+        llvm::Value* src_len = builder_.CreateExtractValue(src, 1, "app.src_len");
+        builder_.CreateStore(s_val, s_tmp);
+        builder_.CreateCall(slice_append_slice_into_,
+                            {s_tmp, get_or_create_type_desc(slice_ty->elem), src_data, src_len, s_tmp});
+        llvm::Value* result = builder_.CreateLoad(baf_slice_ty_, s_tmp, "app.res");
+        record_temp_root(fctx, call_expr, slice_ty, result);
         return result;
     }
 
@@ -326,6 +361,29 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         llvm::Value* fmt_val = format_argument(0);
         llvm::Value* fmt_data = builder_.CreateExtractValue(fmt_val, 0, "fmt.data");
         llvm::Value* fmt_len = builder_.CreateExtractValue(fmt_val, 1, "fmt.len");
+
+        if (call.spread) {
+            // The arguments are a []any, converted to format arguments in stack space freed after the call.
+            llvm::Value* values = format_argument(1);
+            llvm::AllocaInst* values_tmp = create_entry_alloca(fctx, baf_slice_ty_, "fmt.values");
+            builder_.CreateStore(values, values_tmp);
+            llvm::Value* count = builder_.CreateExtractValue(values, 1, "fmt.count");
+            llvm::Value* stack = builder_.CreateStackSave("fmt.stack");
+            llvm::Value* args = builder_.CreateAlloca(baf_fmt_arg_ty_, count, "fmt.args");
+            builder_.CreateCall(rt_fmt_args_from_any_, {values_tmp, fmt_any_descs(), args});
+            llvm::Value* result = nullptr;
+            if (returns_string) {
+                result = builder_.CreateCall(rt_sprintf_, {fmt_data, fmt_len, args, count}, "sprintf.res");
+            } else {
+                builder_.CreateCall(rt_printf_, {fmt_data, fmt_len, args, count});
+            }
+            builder_.CreateStackRestore(stack);
+            if (!returns_string) {
+                return llvm::UndefValue::get(void_ty_);
+            }
+            record_temp_root(fctx, call_expr, sema_.types.string_t(), result);
+            return result;
+        }
 
         const size_t n_args = call.args.size() - 1;
         llvm::Value* args = llvm::ConstantPointerNull::get(ptr_ty_);

@@ -131,6 +131,15 @@ fn (u *User) rename(name str) void {
 ```
 
 - Calling a method on a value or pointer auto-takes the address or auto-dereferences the receiver as needed when addressable.
+- **Variadic parameters:** the last parameter of a function, method, interface method, or closure can be written `name ...T`. It accepts any number of `T` arguments, and the function receives them as `[]T`. A call with no variadic arguments passes `nil`. To pass an existing slice as the variadic arguments, spread it with `...` before the last argument: `sum(...nums)`. The function then receives that slice itself, not a copy, and the call cannot pass other variadic arguments. The type of a variadic function is written `fn(...T)` and differs from `fn([]T)`. `extern` functions cannot be variadic. `fmt.printf` and `fmt.sprintf` accept a spread `[]any`, as in `fmt.printf(format, ...args)`, so a variadic function can pass its arguments on.
+
+```baf
+fn join(sep str, parts ...str) str { ... }
+
+join(", ", "a", "b")   // parts is []str{"a", "b"}
+join(", ")             // parts is nil
+join(", ", ...names)   // parts is names
+```
 - Bound method values (`u.rename`, `rect.area`) produce first-class `fn(...)` values that capture the receiver.
 - `extern fn` declares an external C-ABI symbol provided by the runtime or a linked object. `intrinsic fn` declares a function implemented by the compiler and is reserved for the standard library.
 - `runtime fn` declares a function that is safe to call inside the allocator, collector, and scheduler. It never allocates, emits a write barrier, or pauses for garbage collection, and it can only call other `runtime` functions. The compiler rejects operations that break these rules, including implicit allocations such as escaping variables, closures, and interface conversions. Panics are allowed. On `extern runtime fn`, the modifier is a promise about the external implementation. `runtime` is reserved for the standard library, and it is a keyword only directly before `fn`.
@@ -282,7 +291,7 @@ pub type Account struct {
 | `cap(s)` | Returns capacity (`i64`) of slice `[]T`. |
 | `new(T)` | Allocates a zero-initialized `T` on the GC heap and returns `*T`. |
 | `make(T, ...)` | Allocates `[]T` (`make([]T, len)` or `make([]T, len, cap)`) or `map[K]V` (`make(map[K]V)` or `make(map[K]V, cap)`). |
-| `append(s, x...)` | Appends one or more elements to slice `s` and returns the resulting slice. |
+| `append(s, x, ...)` | Appends one or more elements to slice `s` and returns the resulting slice. `append(s, ...t)` appends every element of slice `t`, or the bytes of a `str` when `s` is a `[]u8`. |
 | `copy(dst, src)` | Copies elements from `src` (`[]T` or `str` when `dst` is `[]u8`) into `dst` and returns element count (`i64`). |
 | `delete(m, k)` | Removes key `k` from map `m` (`void`). |
 | `panic(v)` | Terminates with a runtime panic (`str`, `error`, numeric, `bool`, or `nil`). |
@@ -379,4 +388,3 @@ Pass `--no-recursive` to run the suite in a single package directory without sea
 - Arrays: `[...]T{}` literals, `==`, map keys, generics over the length, and elements holding garbage-collected references
 - Typed channels and `select` on the task scheduler
 - DWARF debug info emission in LLVM codegen
-- User-defined variadic functions (beyond `intrinsic fn`)

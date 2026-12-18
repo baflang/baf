@@ -121,14 +121,23 @@ std::unique_ptr<Expr> Parser::parse_postfix() {
     while (true) {
         if (match(TokenKind::LParen)) {
             std::vector<std::unique_ptr<Expr>> args;
+            bool spread = false;
             bool saved_allow = allow_struct_lit_;
             allow_struct_lit_ = true;
             if (!check(TokenKind::RParen)) {
                 do {
+                    if (spread) {
+                        diag_.report_error(peek().span, "only the last argument can be spread with '...'");
+                    }
+                    spread = match(TokenKind::Ellipsis) || spread;
                     auto arg = parse_expr();
                     if (!arg) {
                         allow_struct_lit_ = saved_allow;
                         return nullptr;
+                    }
+                    if (check(TokenKind::Ellipsis)) {
+                        diag_.report_error(peek().span, "write '...' before the argument to spread it, as in 'f(...xs)'");
+                        advance();
                     }
                     args.push_back(std::move(arg));
                 } while (match(TokenKind::Comma) && !check(TokenKind::RParen));
@@ -138,7 +147,9 @@ std::unique_ptr<Expr> Parser::parse_postfix() {
                 return nullptr;
             }
             SourceSpan span{expr->span.start, prev().span.end};
-            expr = std::make_unique<Expr>(Expr{span, CallExpr{std::move(expr), std::move(args)}});
+            CallExpr call{std::move(expr), std::move(args)};
+            call.spread = spread;
+            expr = std::make_unique<Expr>(Expr{span, std::move(call)});
         } else if (match(TokenKind::LBracket)) {
             bool saved_allow = allow_struct_lit_;
             allow_struct_lit_ = true;

@@ -35,6 +35,10 @@ typedef struct BafSlice {
     int64_t cap;
 } BafSlice;
 
+/* Appends n elements at src to s, growing it as needed. src may point into s's own backing array. */
+void baf_slice_append_slice_into(const BafSlice* s, const BafTypeDesc* elem_desc, const void* src, int64_t n,
+                                 BafSlice* out);
+
 /* Runtime lifecycle */
 void baf_rt_init(void);
 void baf_rt_shutdown(void);
@@ -175,6 +179,7 @@ typedef enum BafFmtTag {
     BAF_FMT_F64  = 2,
     BAF_FMT_BOOL = 3,
     BAF_FMT_STR  = 4,
+    BAF_FMT_NAME = 5, /* a value printf cannot format, shown as its type name in str_data */
 } BafFmtTag;
 
 typedef struct BafFmtArg {
@@ -187,6 +192,9 @@ typedef struct BafFmtArg {
 void baf_rt_printf(const char* fmt_data, int64_t fmt_len, const BafFmtArg* args, int64_t arg_count);
 /* The caller roots the format and string arguments across this allocation. */
 BafString baf_rt_sprintf(const char* fmt_data, int64_t fmt_len, const BafFmtArg* args, int64_t arg_count);
+/* Converts the boxed values of an []any to format arguments in out, which holds values->len entries.
+   descs lists the descriptors of bool, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64 and str. */
+void baf_rt_fmt_args_from_any(const BafSlice* values, const BafTypeDesc* const* descs, BafFmtArg* out);
 int64_t baf_rt_format_f64(double val, uint8_t verb, int64_t prec, uint64_t dst_addr, int64_t dst_cap);
 void baf_rt_write_stdout(BafString s, bool newline);
 void baf_rt_panic_str(const char* data, int64_t len);

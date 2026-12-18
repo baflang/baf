@@ -6,6 +6,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -89,6 +90,7 @@ struct InterfaceMethodSig {
     std::string name;
     std::vector<const Type*> params;
     const Type* return_type = nullptr;
+    bool is_variadic = false; // the last parameter is `...T`, held as `[]T`
 };
 
 struct InterfaceInfo {
@@ -113,6 +115,7 @@ struct Type {
     InterfaceInfo* interface_info = nullptr; // for Interface
     std::vector<const Type*> func_params;
     const Type* func_return = nullptr;  // for Func (void_t(), single, or Tuple)
+    bool func_variadic = false;         // for Func: the last parameter is `...T`, held as `[]T`
     std::vector<const Type*> tuple_elems; // for Tuple
 
     [[nodiscard]] bool is_void() const noexcept { return kind == TypeKind::Void; }
@@ -354,9 +357,11 @@ public:
         return raw;
     }
 
-    [[nodiscard]] const Type* func_of(std::vector<const Type*> params, const Type* ret) {
+    // A variadic function type holds its last parameter as a slice `[]T`.
+    [[nodiscard]] const Type* func_of(std::vector<const Type*> params, const Type* ret, bool variadic = false) {
         const Type* effective_ret = ret ? ret : void_ty_;
-        auto key = std::make_pair(params, effective_ret);
+        variadic = variadic && !params.empty();
+        auto key = std::make_tuple(params, effective_ret, variadic);
         if (auto it = func_cache_.find(key); it != func_cache_.end()) {
             return it->second;
         }
@@ -365,7 +370,10 @@ public:
         std::string nm = "fn(";
         for (size_t i = 0; i < params.size(); ++i) {
             if (i > 0) nm += ", ";
-            nm += params[i] ? params[i]->name : "<err>";
+            const bool rest = variadic && i + 1 == params.size() && params[i] && params[i]->is_slice();
+            if (rest) nm += "...";
+            const Type* shown = rest ? params[i]->elem : params[i];
+            nm += shown ? shown->name : "<err>";
         }
         nm += ")";
         if (!effective_ret->is_void()) {
@@ -375,8 +383,9 @@ public:
         ty->name = std::move(nm);
         ty->func_params = std::move(params);
         ty->func_return = effective_ret;
+        ty->func_variadic = variadic;
         const Type* raw = ty.get();
-        func_cache_.emplace(std::make_pair(raw->func_params, raw->func_return), raw);
+        func_cache_.emplace(std::make_tuple(raw->func_params, raw->func_return, variadic), raw);
         owned_types_.push_back(std::move(ty));
         return raw;
     }
@@ -400,7 +409,7 @@ private:
     std::unordered_map<const Type*, std::unordered_map<const Type*, const Type*>> map_cache_;
     std::vector<const Type*> map_types_;
     std::map<std::vector<const Type*>, const Type*> tuple_cache_;
-    std::map<std::pair<std::vector<const Type*>, const Type*>, const Type*> func_cache_;
+    std::map<std::tuple<std::vector<const Type*>, const Type*, bool>, const Type*> func_cache_;
 
     const Type* void_ty_ = nullptr;
     const Type* bool_ty_ = nullptr;

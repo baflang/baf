@@ -41,9 +41,6 @@ bool extract_generic_receiver(const Receiver& rec, std::string& out_struct_name,
 }
 
 void validate_interface_method_param(DiagnosticEngine& diag, const Param& p, const Type* pty) {
-    if (p.is_variadic) {
-        diag.report_error(p.span, "variadic parameters are not yet supported in interface methods");
-    }
     if (pty && pty->is_void()) {
         diag.report_error(p.span, "parameter cannot have type 'void'");
     }
@@ -300,9 +297,10 @@ void TypeChecker::register_package_declarations(const LoadedPackage& pkg, SemaRe
                     InterfaceMethodSig msig;
                     msig.name = m.name;
                     for (const auto& p : m.params) {
-                        const Type* pty = resolve_type_expr(p.type.get(), res);
+                        const Type* pty = resolve_param_type(p, res);
                         validate_interface_method_param(diag_, p, pty);
                         msig.params.push_back(pty);
+                        msig.is_variadic = msig.is_variadic || p.is_variadic;
                     }
                     msig.return_type = m.return_type ? resolve_type_expr(m.return_type.get(), res) : res.types.void_t();
                     size_t idx = info->methods.size();
@@ -376,7 +374,7 @@ void TypeChecker::register_package_declarations(const LoadedPackage& pkg, SemaRe
                     sig.is_extern = fn->is_extern;
                     sig.receiver_type = recv_ty;
                     for (const auto& p : fn->params) {
-                        sig.params.push_back(resolve_type_expr(p.type.get(), res));
+                        sig.params.push_back(resolve_param_type(p, res));
                     }
                     sig.return_type = fn->return_type ? resolve_type_expr(fn->return_type.get(), res)
                                                       : res.types.void_t();
@@ -401,7 +399,7 @@ void TypeChecker::register_package_declarations(const LoadedPackage& pkg, SemaRe
                     sig.is_public = fn->is_public;
                     sig.is_extern = fn->is_extern;
                     for (const auto& p : fn->params) {
-                        sig.params.push_back(resolve_type_expr(p.type.get(), res));
+                        sig.params.push_back(resolve_param_type(p, res));
                     }
                     sig.return_type = fn->return_type ? resolve_type_expr(fn->return_type.get(), res)
                                                       : res.types.void_t();

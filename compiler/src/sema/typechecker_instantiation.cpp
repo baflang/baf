@@ -328,9 +328,10 @@ const Type* TypeChecker::instantiate_generic_interface(size_t pkg_id, const std:
             InterfaceMethodSig msig;
             msig.name = m.name;
             for (const auto& p : m.params) {
-                const Type* pty = resolve_type_expr(p.type.get(), res);
+                const Type* pty = resolve_param_type(p, res);
                 validate_interface_method_param(diag_, p, pty);
                 msig.params.push_back(pty);
+                msig.is_variadic = msig.is_variadic || p.is_variadic;
             }
             msig.return_type = m.return_type ? resolve_type_expr(m.return_type.get(), res) : res.types.void_t();
             size_t idx = info->methods.size();
@@ -393,7 +394,7 @@ const FuncDecl* TypeChecker::instantiate_generic_func(
             sig.receiver_type = resolve_type_expr(cloned->receiver->type.get(), res);
         }
         for (const auto& p : cloned->params) {
-            sig.params.push_back(resolve_type_expr(p.type.get(), res));
+            sig.params.push_back(resolve_param_type(p, res));
         }
         sig.return_type = cloned->return_type ? resolve_type_expr(cloned->return_type.get(), res)
                                               : res.types.void_t();

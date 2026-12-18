@@ -28,15 +28,19 @@ std::vector<Param> Parser::parse_arrow_param_list() {
         Token name_tok = advance();
         group.push_back(PendingName{name_tok.lexeme, name_tok.span});
 
-        if (can_start_type(peek().kind)) {
+        if (can_start_type(peek().kind) || check(TokenKind::Ellipsis)) {
+            const bool is_variadic = match(TokenKind::Ellipsis);
+            if (is_variadic && group.size() > 1) {
+                diag_.report_error(prev().span, "variadic parameter cannot share a type with multiple names");
+            }
             auto type = parse_type();
             if (!type) {
                 return params;
             }
             for (size_t i = 0; i < group.size(); ++i) {
-                std::unique_ptr<TypeExpr> ty_copy =
-                    (i + 1 == group.size()) ? std::move(type) : clone_type_expr(type.get());
-                params.push_back(Param{group[i].span, std::move(group[i].name), std::move(ty_copy), false});
+                const bool last = i + 1 == group.size();
+                std::unique_ptr<TypeExpr> ty_copy = last ? std::move(type) : clone_type_expr(type.get());
+                params.push_back(Param{group[i].span, std::move(group[i].name), std::move(ty_copy), is_variadic && last});
             }
             group.clear();
             if (!match(TokenKind::Comma)) {
@@ -44,6 +48,9 @@ std::vector<Param> Parser::parse_arrow_param_list() {
             }
             if (check(TokenKind::RParen)) {
                 break;
+            }
+            if (is_variadic) {
+                diag_.report_error(prev().span, "variadic parameter must be the last parameter");
             }
         } else if (match(TokenKind::Comma)) {
             if (check(TokenKind::RParen)) {

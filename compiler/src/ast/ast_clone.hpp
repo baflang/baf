@@ -40,8 +40,8 @@ inline std::unique_ptr<TypeExpr> clone_type_expr(const TypeExpr* t) {
             for (const auto& p : node.params) {
                 params.push_back(clone_type_expr(p.get()));
             }
-            return std::make_unique<TypeExpr>(
-                TypeExpr{t->span, FuncTypeExpr{std::move(params), clone_type_expr(node.return_type.get())}});
+            return std::make_unique<TypeExpr>(TypeExpr{
+                t->span, FuncTypeExpr{std::move(params), clone_type_expr(node.return_type.get()), node.is_variadic}});
         } else {
             std::vector<std::unique_ptr<TypeExpr>> elems;
             elems.reserve(node.elems.size());
@@ -86,9 +86,20 @@ inline std::unique_ptr<Expr> clone_expr(const Expr* e) {
             std::vector<std::unique_ptr<Expr>> args;
             args.reserve(node.args.size());
             for (const auto& a : node.args) {
+                // Undo sema's packing of variadic arguments, which the clone is checked again for.
+                if (node.packed && &a == &node.args.back()) {
+                    if (const auto* pack = std::get_if<SliceLitExpr>(&a->node)) {
+                        for (const auto& el : pack->elems) {
+                            args.push_back(clone_expr(el.get()));
+                        }
+                    }
+                    continue;
+                }
                 args.push_back(clone_expr(a.get()));
             }
-            return std::make_unique<Expr>(Expr{e->span, CallExpr{clone_expr(node.callee.get()), std::move(args)}});
+            CallExpr call{clone_expr(node.callee.get()), std::move(args)};
+            call.spread = node.spread;
+            return std::make_unique<Expr>(Expr{e->span, std::move(call)});
         } else if constexpr (std::is_same_v<T, FieldExpr>) {
             return std::make_unique<Expr>(Expr{e->span, FieldExpr{clone_expr(node.base.get()), node.field}});
         } else if constexpr (std::is_same_v<T, StructLitExpr>) {

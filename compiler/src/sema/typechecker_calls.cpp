@@ -9,9 +9,134 @@ using sema_detail::classify_intrinsic;
 using sema_detail::direct_call_kind;
 using sema_detail::method_cache_args;
 
-bool TypeChecker::check_call_args(const std::vector<const Type*>& param_types, const CallExpr& call,
+namespace {
+
+// Restores the arguments a call was written with, after an earlier check packed them.
+void unpack_variadic_args(const CallExpr& call) {
+    if (!call.packed) {
+        return;
+    }
+    std::unique_ptr<Expr> pack = std::move(call.args.back());
+    call.args.pop_back();
+    if (auto* lit = std::get_if<SliceLitExpr>(&pack->node)) {
+        for (auto& el : lit->elems) {
+            call.args.push_back(std::move(el));
+        }
+    }
+    call.packed = false;
+}
+
+} // namespace
+
+const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr, SemaResult& res) {
+    unpack_variadic_args(call);
+    const Type* type = check_call_target(call, call_expr, res);
+    if (call.spread && !spread_checked_.contains(&call)) {
+        diag_.report_error(call.args.back()->span, "'...' can only pass a slice to a variadic parameter");
+    }
+    return type;
+}
+
+bool TypeChecker::check_generic_arg_count(const FuncDecl& tmpl, const CallExpr& call, const Expr* call_expr,
+                                          std::string_view target_name) {
+    const bool variadic = !tmpl.params.empty() && tmpl.params.back().is_variadic;
+    if (variadic && !call.spread) {
+        if (call.args.size() + 1 >= tmpl.params.size()) {
+            return true;
+        }
+        diag_.report_error(call_expr->span, std::format("{} expects at least {} arguments, got {}", target_name,
+                                                        tmpl.params.size() - 1, call.args.size()));
+        return false;
+    }
+    if (call.args.size() == tmpl.params.size()) {
+        return true;
+    }
+    diag_.report_error(call_expr->span, std::format("{} expects {} arguments, got {}", target_name,
+                                                    tmpl.params.size(), call.args.size()));
+    return false;
+}
+
+bool TypeChecker::check_variadic_call_args(const std::vector<const Type*>& param_types, const CallExpr& call,
+                                           const Expr* call_expr, std::string_view target_name, SemaResult& res,
+                                           const std::vector<bool>* already_checked) {
+    const size_t fixed = param_types.size() - 1;
+    const Type* slice_ty = param_types.back();
+    const auto checked = [&](size_t i) {
+        return already_checked != nullptr && i < already_checked->size() && (*already_checked)[i];
+    };
+    // index counts the arguments as written, from 0.
+    const auto check_arg = [&](const Expr* arg, const Type* want, size_t index) {
+        const Type* aty = checked(index) ? res.expr_types[arg] : check_expr(arg, res, want);
+        if (aty && aty->is_tuple()) {
+            diag_.report_error(arg->span, "multiple-value expression cannot be used as single argument");
+        } else if (aty && want && !is_assignable(want, arg, res)) {
+            diag_.report_error(arg->span, std::format("argument {} to {} has type '{}', expected '{}'",
+                                                      index + 1, target_name, aty->name, want->name));
+        }
+    };
+
+    if (call.spread) {
+        spread_checked_.insert(&call);
+        if (call.args.size() > param_types.size()) {
+            diag_.report_error(call.args[fixed]->span,
+                               std::format("cannot pass other variadic arguments with '...' in call to {}",
+                                           target_name));
+            return false;
+        }
+        if (call.args.size() < param_types.size()) {
+            diag_.report_error(call_expr->span, std::format("{} expects {} arguments, got {}", target_name,
+                                                            param_types.size(), call.args.size()));
+            return false;
+        }
+        for (size_t i = 0; i < call.args.size(); ++i) {
+            check_arg(call.args[i].get(), param_types[i], i);
+        }
+        return true;
+    }
+    if (call.args.size() < fixed) {
+        diag_.report_error(call_expr->span, std::format("{} expects at least {} arguments, got {}", target_name,
+                                                        fixed, call.args.size()));
+        return false;
+    }
+    for (size_t i = 0; i < fixed; ++i) {
+        check_arg(call.args[i].get(), param_types[i], i);
+    }
+    const Type* elem_ty = slice_ty ? slice_ty->elem : nullptr;
+    for (size_t i = fixed; i < call.args.size(); ++i) {
+        check_arg(call.args[i].get(), elem_ty, i);
+    }
+
+    // Pack the variadic arguments into one slice, or pass nil when there are none.
+    std::vector<std::unique_ptr<Expr>> rest;
+    for (size_t i = fixed; i < call.args.size(); ++i) {
+        rest.push_back(std::move(call.args[i]));
+    }
+    call.args.resize(fixed);
+    std::unique_ptr<Expr> pack;
+    if (rest.empty()) {
+        const SourceLoc end = call_expr->span.end;
+        pack = std::make_unique<Expr>(Expr{SourceSpan{end, end}, NilExpr{}});
+    } else {
+        const SourceSpan span{rest.front()->span.start, rest.back()->span.end};
+        pack = std::make_unique<Expr>(Expr{span, SliceLitExpr{nullptr, std::move(rest)}});
+    }
+    res.expr_types[pack.get()] = slice_ty;
+    call.args.push_back(std::move(pack));
+    call.packed = true;
+    return true;
+}
+
+bool TypeChecker::check_call_args(const std::vector<const Type*>& param_types, bool variadic, const CallExpr& call,
                                   const Expr* call_expr, std::string_view target_name, SemaResult& res,
                                   const std::vector<bool>* already_checked) {
+    if (variadic && !param_types.empty()) {
+        return check_variadic_call_args(param_types, call, call_expr, target_name, res, already_checked);
+    }
+    if (call.spread) {
+        spread_checked_.insert(&call);
+        diag_.report_error(call.args.back()->span,
+                           std::format("cannot use '...' in call to {}, which is not variadic", target_name));
+    }
     if (call.args.size() == 1 && param_types.size() > 1) {
         const Type* aty = (already_checked && !already_checked->empty() && (*already_checked)[0])
                               ? res.expr_types[call.args[0].get()]
@@ -62,7 +187,7 @@ bool TypeChecker::check_call_args(const std::vector<const Type*>& param_types, c
     return true;
 }
 
-const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr, SemaResult& res) {
+const Type* TypeChecker::check_call_target(const CallExpr& call, const Expr* call_expr, SemaResult& res) {
     if (auto cty = try_check_comptime_call(call, call_expr, res)) {
         return *cty;
     }
@@ -132,6 +257,22 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                 diag_.report_error(call.args[0]->span,
                                    std::format("first argument to 'append' must be a slice, got '{}'", slice_ty->name));
                 return nullptr;
+            }
+            if (call.spread) {
+                spread_checked_.insert(&call);
+                if (call.args.size() > 2) {
+                    diag_.report_error(call.args[2]->span,
+                                       "cannot pass other elements with '...' in call to 'append'");
+                    return nullptr;
+                }
+                // Like copy, append takes the bytes of a str into a []u8.
+                const Type* src_ty = check_expr(call.args[1].get(), res, slice_ty);
+                if (src_ty && src_ty != slice_ty && !(slice_ty->elem == res.types.u8_t() && src_ty->is_string())) {
+                    diag_.report_error(call.args[1]->span,
+                                       std::format("cannot append '{}' to '{}'", src_ty->name, slice_ty->name));
+                }
+                res.calls[&call] = ResolvedCall{ResolvedCall::Kind::BuiltinAppend, nullptr, false, false, nullptr};
+                return slice_ty;
             }
             for (size_t i = 1; i < call.args.size(); ++i) {
                 const Type* ety = check_expr(call.args[i].get(), res, slice_ty->elem);
@@ -259,7 +400,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                                    std::format("cannot call non-function of type '{}'", callee_ty->name));
                 return nullptr;
             }
-            check_call_args(callee_ty->func_params, call, call_expr, id->name, res);
+            check_call_args(callee_ty->func_params, callee_ty->func_variadic, call, call_expr, id->name, res);
             res.calls[&call] = ResolvedCall{ResolvedCall::Kind::ClosureCall, nullptr, false, false, nullptr};
             return callee_ty->func_return;
         }
@@ -273,10 +414,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                 return nullptr;
             }
             const FuncDecl* tmpl = g_it->second;
-            if (call.args.size() != tmpl->params.size()) {
-                diag_.report_error(call_expr->span,
-                                   std::format("function '{}' expects {} arguments, got {}",
-                                               id->name, tmpl->params.size(), call.args.size()));
+            if (!check_generic_arg_count(*tmpl, call, call_expr, std::format("function '{}'", id->name))) {
                 return nullptr;
             }
             const std::unordered_map<std::string, size_t>* f_imps = nullptr;
@@ -298,7 +436,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
             const FuncDecl* inst = instantiate_generic_func(
                 tmpl, current_pkg_id_, f_imps, std::move(bindings), ordered_args, "", call_expr->span, res);
             const FuncSig& sig = res.func_sigs.at(inst);
-            check_call_args(sig.params, call, call_expr, id->name, res, &checked_args);
+            check_call_args(sig.params, sig.is_variadic, call, call_expr, id->name, res, &checked_args);
             res.calls[&call] = ResolvedCall{direct_call_kind(cur, *inst), inst, false, false, nullptr};
             return sig.return_type;
         }
@@ -320,7 +458,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
             }
             call_kind = *ikind;
         }
-        check_call_args(sig.params, call, call_expr, id->name, res);
+        check_call_args(sig.params, sig.is_variadic, call, call_expr, id->name, res);
         res.calls[&call] = ResolvedCall{call_kind, fn, false, false, nullptr};
         return sig.return_type;
     }
@@ -340,7 +478,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                                                            pkg_id_expr->name, fe->field, callee_ty->name));
                             return nullptr;
                         }
-                        check_call_args(callee_ty->func_params, call, call_expr, fe->field, res);
+                        check_call_args(callee_ty->func_params, callee_ty->func_variadic, call, call_expr, fe->field, res);
                         res.calls[&call] = ResolvedCall{ResolvedCall::Kind::ClosureCall, nullptr, false, false, nullptr};
                         return callee_ty->func_return;
                     }
@@ -360,11 +498,9 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                                                            pkg_id_expr->name, fe->field));
                             return nullptr;
                         }
-                        if (call.args.size() != tmpl->params.size()) {
-                            diag_.report_error(call_expr->span,
-                                               std::format("function '{}.{}' expects {} arguments, got {}",
-                                                           pkg_id_expr->name, fe->field,
-                                                           tmpl->params.size(), call.args.size()));
+                        if (!check_generic_arg_count(
+                                *tmpl, call, call_expr,
+                                std::format("function '{}.{}'", pkg_id_expr->name, fe->field))) {
                             return nullptr;
                         }
                         const std::unordered_map<std::string, size_t>* f_imps = nullptr;
@@ -384,7 +520,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                         const FuncDecl* inst = instantiate_generic_func(
                             tmpl, *dep_id, f_imps, std::move(bindings), ordered_args, "", call_expr->span, res);
                         const FuncSig& sig = res.func_sigs.at(inst);
-                        check_call_args(sig.params, call, call_expr, fe->field, res, &checked_args);
+                        check_call_args(sig.params, sig.is_variadic, call, call_expr, fe->field, res, &checked_args);
                         res.calls[&call] = ResolvedCall{direct_call_kind(dep, *inst), inst, false, false, nullptr};
                         return sig.return_type;
                     }
@@ -414,7 +550,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                         }
                         call_kind = *ikind;
                     }
-                    check_call_args(sig.params, call, call_expr, fe->field, res);
+                    check_call_args(sig.params, sig.is_variadic, call, call_expr, fe->field, res);
                     res.calls[&call] = ResolvedCall{call_kind, fn, false, false, nullptr};
                     return sig.return_type;
                 }
@@ -435,7 +571,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
             }
             size_t midx = imit->second;
             const InterfaceMethodSig& msig = iinfo->methods[midx];
-            check_call_args(msig.params, call, call_expr, fe->field, res);
+            check_call_args(msig.params, msig.is_variadic, call, call_expr, fe->field, res);
             res.calls[&call] = ResolvedCall{ResolvedCall::Kind::InterfaceCall, nullptr, false, false, nullptr,
                                             recv_ty, midx};
             return msig.return_type;
@@ -467,7 +603,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                                                fe->field, fty->name));
                 return nullptr;
             }
-            check_call_args(fty->func_params, call, call_expr, fe->field, res);
+            check_call_args(fty->func_params, fty->func_variadic, call, call_expr, fe->field, res);
             res.calls[&call] = ResolvedCall{ResolvedCall::Kind::ClosureCall, nullptr, false, false, nullptr};
             return fty->func_return;
         }
@@ -487,10 +623,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                                    std::format("cannot call private generic method '{}' on struct '{}'",
                                                fe->field, sinfo->name));
             }
-            if (call.args.size() != tmpl->params.size()) {
-                diag_.report_error(call_expr->span,
-                                   std::format("method '{}' expects {} arguments, got {}",
-                                               fe->field, tmpl->params.size(), call.args.size()));
+            if (!check_generic_arg_count(*tmpl, call, call_expr, std::format("method '{}'", fe->field))) {
                 return nullptr;
             }
             const std::unordered_map<std::string, size_t>* f_imps = nullptr;
@@ -528,7 +661,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
             } else if (!sig.receiver_type->is_pointer() && recv_ty->is_pointer()) {
                 auto_deref = true;
             }
-            check_call_args(sig.params, call, call_expr, fe->field, res, &checked_args);
+            check_call_args(sig.params, sig.is_variadic, call, call_expr, fe->field, res, &checked_args);
             res.calls[&call] = ResolvedCall{ResolvedCall::Kind::Method, inst, auto_addr, auto_deref, nullptr};
             return sig.return_type;
         }
@@ -554,7 +687,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
             auto_deref = true;
         }
 
-        check_call_args(sig.params, call, call_expr, fe->field, res);
+        check_call_args(sig.params, sig.is_variadic, call, call_expr, fe->field, res);
         res.calls[&call] = ResolvedCall{ResolvedCall::Kind::Method, mfn, auto_addr, auto_deref, nullptr};
         return sig.return_type;
     }
@@ -568,7 +701,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                                                   &fn, &is_method, &auto_addr, &auto_deref);
         if (!ret || !fn) return nullptr;
         const FuncSig& sig = res.func_sigs.at(fn);
-        check_call_args(sig.params, call, call_expr, fn->name, res);
+        check_call_args(sig.params, sig.is_variadic, call, call_expr, fn->name, res);
         res.calls[&call] = ResolvedCall{
             is_method ? ResolvedCall::Kind::Method : direct_call_kind(res.packages[sig.pkg_id], *fn),
             fn, auto_addr, auto_deref, nullptr};
@@ -583,7 +716,7 @@ const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr,
                            std::format("expression of type '{}' is not callable", callee_ty->name));
         return nullptr;
     }
-    check_call_args(callee_ty->func_params, call, call_expr, "function", res);
+    check_call_args(callee_ty->func_params, callee_ty->func_variadic, call, call_expr, "function", res);
     res.calls[&call] = ResolvedCall{ResolvedCall::Kind::ClosureCall, nullptr, false, false, nullptr};
     return callee_ty->func_return;
 }

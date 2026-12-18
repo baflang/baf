@@ -268,8 +268,8 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
         const Type* pty = sig.params[i];
         if (p.is_variadic) {
             sig.is_variadic = true;
-            if (!fn.is_intrinsic) {
-                diag.report_error(p.span, "variadic parameters are currently only supported on intrinsic functions");
+            if (fn.is_extern || fn.is_exported) {
+                diag.report_error(p.span, "'extern' functions cannot have a variadic parameter");
             }
         }
         if (pty && pty->is_void()) {
@@ -322,7 +322,7 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
             bool ok = fn.params.size() == 2 &&
                       sig.params[0] != nullptr && sig.params[0]->is_string() &&
                       fn.params[1].is_variadic &&
-                      sig.params[1] != nullptr && sig.params[1]->is_any() &&
+                      sig.params[1] != nullptr && sig.params[1]->is_slice() && sig.params[1]->elem->is_any() &&
                       sig.return_type != nullptr &&
                       (returns_string ? sig.return_type->is_string() : sig.return_type->is_void());
             if (!ok) {
@@ -474,6 +474,29 @@ const Type* TypeChecker::check_fmt_call(const CallExpr& call, const Expr* call_e
     const bool returns_string = kind == ResolvedCall::Kind::BuiltinFmtSprintf;
     const char* name = returns_string ? "fmt.sprintf" : "fmt.printf";
     const Type* ret_ty = returns_string ? res.types.string_t() : res.types.void_t();
+    if (call.spread) {
+        // The format and a spread []any, whose values are formatted by their dynamic types.
+        spread_checked_.insert(&call);
+        const Type* any_slice = res.types.slice_of(res.types.any_t());
+        if (call.args.size() != 2) {
+            diag_.report_error(call_expr->span,
+                               std::format("{} takes a format and one '...' slice of 'any', got {} arguments", name,
+                                           call.args.size()));
+            return ret_ty;
+        }
+        const Type* fmt_ty = check_expr(call.args[0].get(), res, res.types.string_t());
+        if (fmt_ty && !fmt_ty->is_string()) {
+            diag_.report_error(call.args[0]->span,
+                               std::format("first argument to '{}' must be 'str', got '{}'", name, fmt_ty->name));
+        }
+        const Type* args_ty = check_expr(call.args[1].get(), res, any_slice);
+        if (args_ty && args_ty != any_slice) {
+            diag_.report_error(call.args[1]->span,
+                               std::format("{} can only spread a '[]any', got '{}'", name, args_ty->name));
+        }
+        res.calls[&call] = ResolvedCall{kind, nullptr, false, false, nullptr};
+        return ret_ty;
+    }
     if (call.args.empty()) {
         diag_.report_error(call_expr->span,
                            std::format("{} requires at least 1 format string argument", name));

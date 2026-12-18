@@ -318,6 +318,8 @@ private:
     };
 
     const Type* resolve_type_expr(const TypeExpr* te, SemaResult& res);
+    // A variadic parameter `xs ...T` has type `[]T` in the function.
+    const Type* resolve_param_type(const Param& param, SemaResult& res);
     std::optional<uint64_t> eval_array_len(const Expr* len, SemaResult& res);
     // Evaluates the package's constants that need no declared type, so that
     // array lengths in its declarations can use them.
@@ -412,10 +414,19 @@ private:
                                         bool* out_auto_addr = nullptr,
                                         bool* out_auto_deref = nullptr);
     const Type* check_call(const CallExpr& call, const Expr* call_expr, SemaResult& res);
+    const Type* check_call_target(const CallExpr& call, const Expr* call_expr, SemaResult& res);
     void check_atomic_call(const CallExpr& call, const Expr* call_expr, SemaResult& res);
-    bool check_call_args(const std::vector<const Type*>& param_types, const CallExpr& call,
+    // A variadic callee takes its last parameter as a slice `[]T`. Its trailing
+    // arguments are packed into one slice literal, unless the call spreads a slice.
+    bool check_call_args(const std::vector<const Type*>& param_types, bool variadic, const CallExpr& call,
                          const Expr* call_expr, std::string_view target_name, SemaResult& res,
                          const std::vector<bool>* already_checked = nullptr);
+    bool check_variadic_call_args(const std::vector<const Type*>& param_types, const CallExpr& call,
+                                  const Expr* call_expr, std::string_view target_name, SemaResult& res,
+                                  const std::vector<bool>* already_checked);
+    // Whether a call passes as many arguments as generic function `tmpl` takes, reporting it if not.
+    bool check_generic_arg_count(const FuncDecl& tmpl, const CallExpr& call, const Expr* call_expr,
+                                 std::string_view target_name);
     const Type* check_fmt_call(const CallExpr& call, const Expr* call_expr, ResolvedCall::Kind kind,
                                SemaResult& res);
     const Type* check_field(const FieldExpr& field, const Expr* field_expr, SemaResult& res);
@@ -470,6 +481,8 @@ private:
     std::map<std::pair<const FuncDecl*, std::vector<const Type*>>, const FuncDecl*> mono_func_cache_;
     std::map<std::pair<const StructInfo*, std::string>, GenericMethodTemplate> generic_methods_;
     std::vector<MonoWorkItem> mono_worklist_;
+    // Calls whose `...xs` argument was matched against a parameter, rightly or not.
+    std::unordered_set<const CallExpr*> spread_checked_;
     std::vector<UntracedCheck> untraced_checks_;
     std::vector<const void*> large_locals_; // locals of the function being checked that are too large for its stack
     std::optional<SourceSite> unsafe_use_site_; // caller of the 'unsafe' function being instantiated
