@@ -16,6 +16,9 @@ jobs:
   build:
     name: Build Linux (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
     strategy:
       fail-fast: false
       matrix:
@@ -44,77 +47,46 @@ jobs:
           fi
           echo "BAF_BUILD_VERSION=$version" >> "$GITHUB_ENV"
 
-      - name: Cache static LLVM+LLD toolchain
-        uses: actions/cache@v4
-        with:
-          path: ${{ runner.temp }}/llvm-static
-          key: llvm-static-${{ env.LLVM_VERSION }}-alpine3.25-${{ matrix.arch }}-${{ matrix.llvm_target }}-v2
+      - name: Prepare static LLVM+LLD build image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+          LLVM_TARGET: ${{ matrix.llvm_target }}
+        run: |
+          dockerfile=.github/docker/llvm-static.Dockerfile
+          dockerfile_hash="$(sha256sum "$dockerfile" | cut -d ' ' -f 1)"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-llvm-static:${LLVM_VERSION}-${ARCH}-${LLVM_TARGET}-${dockerfile_hash}"
+
+          if ! printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin; then
+            echo "::warning::Could not authenticate to GitHub Container Registry."
+          fi
+          if ! docker pull "$image"; then
+            docker build --tag "$image" \
+              --file "$dockerfile" \
+              --build-arg LLVM_VERSION="$LLVM_VERSION" \
+              --build-arg LLVM_TARGET="$LLVM_TARGET" \
+              --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              .github/docker
+
+            # Publish the toolchain before building Baf so retries and future releases can reuse it.
+            if ! docker push "$image"; then
+              echo "::warning::Could not publish the LLVM build image. Continuing with the local image."
+            fi
+          fi
+          echo "BAF_BUILD_IMAGE=$image" >> "$GITHUB_ENV"
 
       - name: Build static baf tarball in Alpine (musl)
         run: |
-          mkdir -p "${{ runner.temp }}/llvm-static" "$PWD/dist"
+          mkdir -p "$PWD/dist"
           # Keep the compiler's source checkout path identical on the host and in Docker.
           docker run --rm \
-            -e LLVM_VERSION="${{ env.LLVM_VERSION }}" \
-            -e LLVM_TARGET="${{ matrix.llvm_target }}" \
             -e BAF_BUILD_VERSION="$BAF_BUILD_VERSION" \
             -e HOST_UID="$(id -u)" \
             -e HOST_GID="$(id -g)" \
             -v "$PWD:$PWD" \
-            -v "${{ runner.temp }}/llvm-static:/opt/llvm-static" \
             -w "$PWD" \
-            alpine:3.25 \
-            sh -eu -c '
-              apk add --no-cache \
-                bash build-base cmake samurai clang23 python3 tomlplusplus-dev linux-headers curl tar xz
-              exec bash -euo pipefail -c '\''
-              if [ ! -f /opt/llvm-static/lib/cmake/llvm/LLVMConfig.cmake ]; then
-                echo "Building static LLVM+LLD ${LLVM_VERSION} (${LLVM_TARGET})..."
-                mkdir -p /tmp/llvm-src /tmp/llvm-build
-                curl -fsSL "https://github.com/llvm/llvm-project/archive/refs/tags/llvmorg-${LLVM_VERSION}.tar.gz" \
-                  | tar -xz -C /tmp/llvm-src --strip-components=1
-
-                cmake -G Ninja -S /tmp/llvm-src/llvm -B /tmp/llvm-build \
-                  -DCMAKE_BUILD_TYPE=Release \
-                  -DCMAKE_INSTALL_PREFIX=/opt/llvm-static \
-                  -DLLVM_ENABLE_PROJECTS="lld" \
-                  -DLLVM_TARGETS_TO_BUILD="${LLVM_TARGET}" \
-                  -DBUILD_SHARED_LIBS=OFF \
-                  -DLLVM_BUILD_LLVM_DYLIB=OFF \
-                  -DLLVM_LINK_LLVM_DYLIB=OFF \
-                  -DLLVM_ENABLE_ZLIB=OFF \
-                  -DLLVM_ENABLE_ZSTD=OFF \
-                  -DLLVM_ENABLE_LIBXML2=OFF \
-                  -DLLVM_ENABLE_LIBEDIT=OFF \
-                  -DLLVM_ENABLE_CURL=OFF \
-                  -DLLVM_ENABLE_HTTPLIB=OFF \
-                  -DLLVM_INCLUDE_TESTS=OFF \
-                  -DLLVM_INCLUDE_UTILS=OFF \
-                  -DLLVM_INCLUDE_EXAMPLES=OFF \
-                  -DLLVM_INCLUDE_BENCHMARKS=OFF \
-                  -DLLVM_INCLUDE_DOCS=OFF \
-                  -DLLVM_ENABLE_OCAMLDOC=OFF \
-                  -DLLVM_ENABLE_BINDINGS=OFF \
-                  -DLLVM_TOOL_LLVM_EXEGESIS_BUILD=OFF \
-                  -DLLVM_TOOL_LLVM_MCA_BUILD=OFF \
-                  -DLLVM_TOOL_LLI_BUILD=OFF \
-                  -DLLVM_TOOL_OPT_BUILD=OFF \
-                  -DLLVM_TOOL_LLC_BUILD=OFF \
-                  -DLLVM_TOOL_LLVM_LTO_BUILD=OFF \
-                  -DLLVM_TOOL_LLVM_LTO2_BUILD=OFF \
-                  -DLLVM_TOOL_LTO_BUILD=OFF \
-                  -DLLVM_TOOL_LLVM_DWARFDUMP_BUILD=OFF \
-                  -DLLVM_TOOL_LLVM_OBJDUMP_BUILD=OFF \
-                  -DLLVM_TOOL_LLVM_READOBJ_BUILD=OFF \
-                  -DLLVM_TOOL_DSYMUTIL_BUILD=OFF \
-                  -DLLVM_TOOL_LLVM_JITLINK_BUILD=OFF \
-                  -DLLVM_TOOL_LLVM_RTDYLD_BUILD=OFF
-
-                cmake --build /tmp/llvm-build --parallel
-                cmake --install /tmp/llvm-build
-                rm -rf /tmp/llvm-src /tmp/llvm-build
-              fi
-
+            "$BAF_BUILD_IMAGE" \
+            bash -euo pipefail -c '
               BAF_STATIC_LLVM=ON \
               BAF_STATIC_EXE=ON \
               LLVM_DIR=/opt/llvm-static/lib/cmake/llvm \
@@ -122,8 +94,7 @@ jobs:
               BUILD_DIR=/tmp/baf-build \
               OUT_DIR="$PWD/dist" \
               ./compiler/package.sh
-              chown -R "${HOST_UID}:${HOST_GID}" /opt/llvm-static "$PWD/dist"
-            '\''
+              chown -R "${HOST_UID}:${HOST_GID}" "$PWD/dist"
             '
 
       - name: Verify static binary and relocatable stdlib on Ubuntu host
