@@ -25,6 +25,13 @@
 extern "C" {
 // The ELF header, as mapped; lld defines it.
 extern const char __ehdr_start[] __attribute__((weak, visibility("hidden")));
+#if defined(__x86_64__)
+// The bounds of __morestack (tasks.cpp). Declared here, outside the unnamed
+// namespace: GCC gives an extern "C" variable declared inside it internal
+// linkage, so the reference would not resolve.
+void __morestack();
+extern char baf_morestack_end[];
+#endif
 }
 
 namespace {
@@ -703,9 +710,6 @@ void load_debug() {
 // Steps from one frame record (saved frame pointer, return address) to the
 // caller's. The records must move up the stack, by a sane amount.
 #if defined(__x86_64__)
-extern "C" void __morestack();
-extern "C" char baf_morestack_end[];
-
 // Whether pc is in __morestack, whose frame record lies on the previous
 // segment of a segmented task stack: anywhere relative to the frame above.
 bool in_morestack(uintptr_t pc) {
