@@ -39,6 +39,38 @@ func spawnBatches(samples []int64) int64 {
 	return checksum
 }
 
+// Spawns every goroutine before any finishes: each one parks until all have
+// started, so the peak memory holds one parked goroutine per spawn.
+func idleBatches(samples []int64) int64 {
+	total := spawnBatchCount * tasksPerBatch
+	results := make([]int64, total)
+	var ready, done sync.WaitGroup
+	release := make(chan struct{})
+	ready.Add(total)
+	done.Add(total)
+	for batch := range spawnBatchCount {
+		started := time.Now()
+		for i := range tasksPerBatch {
+			idx := batch*tasksPerBatch + i
+			go func() {
+				ready.Done()
+				<-release
+				results[idx] = int64(idx % 97)
+				done.Done()
+			}()
+		}
+		samples[batch] = time.Since(started).Nanoseconds()
+	}
+	ready.Wait()
+	close(release)
+	done.Wait()
+	var checksum int64
+	for _, value := range results {
+		checksum += value
+	}
+	return checksum
+}
+
 func mutexBatches(samples []int64) int64 {
 	var counter int64
 	var lock sync.Mutex
@@ -70,8 +102,8 @@ func mutexBatches(samples []int64) int64 {
 }
 
 func main() {
-	if len(os.Args) != 3 || (os.Args[1] != "spawn" && os.Args[1] != "mutex") {
-		panic("usage: task_runtime spawn|mutex cpus")
+	if len(os.Args) != 3 || (os.Args[1] != "spawn" && os.Args[1] != "idle" && os.Args[1] != "mutex") {
+		panic("usage: task_runtime spawn|idle|mutex cpus")
 	}
 	cpus, err := strconv.Atoi(os.Args[2])
 	if err != nil || cpus < 1 {
@@ -81,6 +113,9 @@ func main() {
 
 	sampleCount, work := spawnBatchCount, spawnBatchCount*tasksPerBatch
 	measure := spawnBatches
+	if os.Args[1] == "idle" {
+		measure = idleBatches
+	}
 	if os.Args[1] == "mutex" {
 		sampleCount = mutexWorkers * mutexBatchCount
 		work = sampleCount * locksPerBatch

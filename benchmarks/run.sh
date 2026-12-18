@@ -55,7 +55,9 @@ class RuntimeBenchmark:
 
 
 RUNTIME_BENCHMARKS = {
-    "task_runtime": RuntimeBenchmark({"spawn": ("spawn",), "mutex": ("mutex",)}, scale_cpus=True),
+    "task_runtime": RuntimeBenchmark(
+        {"spawn": ("spawn",), "idle": ("idle",), "mutex": ("mutex",)}, scale_cpus=True,
+    ),
     "gc_alloc": RuntimeBenchmark({"": ()}, scale_cpus=True),
     "hashmap_churn": RuntimeBenchmark({"reuse": ("reuse", "8192"), "rotate": ("rotate", "8192")}),
     "json": RuntimeBenchmark({"": ("20000",)}, sample_unit="round trip"),
@@ -81,7 +83,7 @@ GC_PAUSE_HEAPS_MIB = (16, 256)
 GC_PAUSE_COLLECTIONS = 5
 HTTP_BENCHMARK = "http_sustained"
 HTTP_SERVER = "http_server"
-HTTP_CONCURRENCIES = (16, 2048)
+HTTP_CONCURRENCIES = (16, 2048, 10000)
 HTTP_DURATION = 10
 LANGUAGES = {"baf": "Baf", "go": "Go", "rust": "Rust"}
 
