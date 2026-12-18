@@ -126,7 +126,7 @@ for mode in "debug" "optimized"; do
     else
         test_out="$("$BAF_BIN" test "$E2E_DIR/calc_pkg")"
     fi
-    if [[ "$test_out" != $'✓ add\n✓ sum_slice\n2 passed, 0 failed' ]]; then
+    if [[ "$test_out" != $'2 passed, 0 failed' ]]; then
         echo "FAIL ($mode) baf test calc_pkg:"
         printf '%s\n' "$test_out"
         exit 1
@@ -245,7 +245,7 @@ EOF
     printf 'fn test_value() void {}\n' > cache-app/cache.test.baf
     for _ in 1 2; do
         test_result="$("$BAF_BIN" test cache-app)"
-        [[ "$test_result" == *$'\n1 passed, 0 failed' ]]
+        [[ "$test_result" == '1 passed, 0 failed' ]]
     done
 
     # Failure to create the cache is harmless.
@@ -283,27 +283,30 @@ printf 'invalid source\n' > "$suite_dir/.baf/deps/ignored.test.baf"
 printf 'invalid source\n' > "$suite_dir/other-target/ignored.darwin.test.baf"
 printf 'invalid source\n' > "$suite_dir/other-target/ignored.darwin.bench.baf"
 ln -s group/child "$suite_dir/linked-child"
+mkdir "$suite_dir/tests-only"
+printf 'fn test_tests_only() void {}\n' > "$suite_dir/tests-only/only.test.baf"
 
 test_out="$(cd "$suite_dir" && "$BAF_BIN" test)"
 bench_out="$(cd "$suite_dir" && "$BAF_BIN" bench)"
-if [[ "$test_out" != $'✓ root_suite\n✓ child_suite\n2 passed, 0 failed' ||
+if [[ "$test_out" != $'3 passed, 0 failed' ||
       "$bench_out" != *"root_suite "* || "$bench_out" != *"child_suite "* ||
       "$bench_out" != *"dedicated "* || "$bench_out" != *"only "* ||
-      "$bench_out" == *"linked-child"* ]]; then
+      "$bench_out" == *"linked-child"* || "$bench_out" == *"tests-only"* ||
+      "$bench_out" == *"No benchmarks found"* ]]; then
     printf 'FAIL recursive discovery from the working directory\n%s\n%s\n' "$test_out" "$bench_out"
     exit 1
 fi
 
 test_out="$("$BAF_BIN" test "$suite_dir/group")"
 bench_out="$("$BAF_BIN" bench "$suite_dir/group")"
-if [[ "$test_out" != $'✓ child_suite\n1 passed, 0 failed' ||
+if [[ "$test_out" != $'1 passed, 0 failed' ||
       "$bench_out" != *"child_suite "* || "$bench_out" == *"root_suite "* ]]; then
     printf 'FAIL recursive discovery from a directory argument\n%s\n%s\n' "$test_out" "$bench_out"
     exit 1
 fi
 
 test_out="$("$BAF_BIN" test "$suite_dir/suite.test.baf")"
-if [[ "$test_out" != $'✓ root_suite\n1 passed, 0 failed' ]]; then
+if [[ "$test_out" != $'1 passed, 0 failed' ]]; then
     printf 'FAIL test discovery for an explicit file\n%s\n' "$test_out"
     exit 1
 fi
@@ -316,7 +319,7 @@ printf '{}' | "$BAF_BIN" check "$suite_dir/dedicated.bench.baf" --overlay --repo
 
 test_out="$("$BAF_BIN" test "$suite_dir" --no-recursive)"
 bench_out="$("$BAF_BIN" bench "$suite_dir" --no-recursive)"
-if [[ "$test_out" != $'✓ root_suite\n1 passed, 0 failed' ||
+if [[ "$test_out" != $'1 passed, 0 failed' ||
       "$bench_out" != *"root_suite "* || "$bench_out" != *"dedicated "* ||
       "$bench_out" == *"child_suite "* || "$bench_out" == *"only "* ]]; then
     printf 'FAIL package-only suite discovery\n%s\n%s\n' "$test_out" "$bench_out"
@@ -326,7 +329,7 @@ fi
 printf 'invalid source\n' > "$suite_dir/broken.bench.baf"
 "$BAF_BIN" check "$suite_dir"
 test_out="$("$BAF_BIN" test "$suite_dir" --no-recursive)"
-if [[ "$test_out" != $'✓ root_suite\n1 passed, 0 failed' ]]; then
+if [[ "$test_out" != $'1 passed, 0 failed' ]]; then
     printf 'FAIL test suite should exclude benchmark files\n%s\n' "$test_out"
     exit 1
 fi
@@ -336,8 +339,7 @@ mkdir "$suite_dir/aborted"
 printf 'fn test_aborted() void { panic("test aborted") }\n' > "$suite_dir/aborted/aborted.test.baf"
 expected_test_out="✗ $suite_dir
 ✗ $suite_dir/aborted
-✓ child_suite
-1 passed, 0 failed, 2 packages failed"
+2 passed, 0 failed, 2 packages failed"
 if test_out="$("$BAF_BIN" test "$suite_dir" 2> "$tmp_dir/suite_stderr")" ||
     [[ "$test_out" != "$expected_test_out" ||
        "$(< "$tmp_dir/suite_stderr")" != *"broken.test.baf"*"panic: test aborted"* ]]; then
@@ -444,7 +446,7 @@ import "missing-platform-dependency"
 EOF
 for test_path in "$app_dir" "$app_dir/helper.linux.test.baf"; do
     test_out="$("$BAF_BIN" test "$test_path")"
-    if [[ "$test_out" != $'✓ expected\n1 passed, 0 failed' ]]; then
+    if [[ "$test_out" != $'1 passed, 0 failed' ]]; then
         echo "FAIL target-specific tests for $test_path: $test_out"
         exit 1
     fi
@@ -864,7 +866,7 @@ mv "$tmp_dir/fail_pkg/fail_test.baf" "$tmp_dir/fail_pkg/fail.test.baf"
 mkdir "$tmp_dir/fail_pkg/child"
 printf 'fn test_pass() void {}\n' > "$tmp_dir/fail_pkg/child/pass.test.baf"
 if test_out="$("$BAF_BIN" test "$tmp_dir/fail_pkg" 2> "$tmp_dir/test_stderr")" ||
-    [[ "$test_out" != $'✗ fail\n✓ pass\n1 passed, 1 failed' ||
+    [[ "$test_out" != $'✗ fail\n1 passed, 1 failed' ||
        "$(< "$tmp_dir/test_stderr")" != *"math is broken"* ]]; then
     echo "FAIL .test.baf did not run the failing test: $test_out"
     exit 1

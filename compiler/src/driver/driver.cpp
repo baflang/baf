@@ -18,6 +18,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -258,22 +259,20 @@ std::expected<void, std::string> compile_program(const Program& prog, const Comp
 
 } // namespace
 
-std::expected<void, std::string> compile_file(const CompileOptions& opts) {
-    auto prog = ProgramLoader::load_entry(opts.input_path, opts.entry_mode);
-    if (!prog) {
-        return std::unexpected(prog.error());
-    }
-    if (opts.check_only || opts.emit_ir) return compile_program(*prog, opts, {}, {});
+namespace {
+
+std::expected<void, std::string> compile_loaded(const Program& prog, const CompileOptions& opts) {
+    if (opts.check_only || opts.emit_ir) return compile_program(prog, opts, {}, {});
 
     TempFileGuard obj_guard{make_temp_path("baf_obj", ".o")};
     TempFileGuard runtime_obj_guard;
     if (opts.profile == BuildProfile::Debug) {
         runtime_obj_guard.path = make_temp_path("baf_rt_obj", ".o");
     }
-    const auto cache_entry = build_cache_entry(*prog, opts);
+    const auto cache_entry = build_cache_entry(prog, opts);
     const bool cached = restore_cached_objects(cache_entry, obj_guard.path, runtime_obj_guard.path);
     if (!cached) {
-        auto compiled = compile_program(*prog, opts, obj_guard.path, runtime_obj_guard.path);
+        auto compiled = compile_program(prog, opts, obj_guard.path, runtime_obj_guard.path);
         if (!compiled) return compiled;
     }
 
@@ -336,6 +335,14 @@ std::expected<void, std::string> compile_file(const CompileOptions& opts) {
     return {};
 }
 
+} // namespace
+
+std::expected<void, std::string> compile_file(const CompileOptions& opts) {
+    auto prog = ProgramLoader::load_entry(opts.input_path, opts.entry_mode);
+    if (!prog) return std::unexpected(prog.error());
+    return compile_loaded(*prog, opts);
+}
+
 std::expected<std::string, std::string> check_editor_file(
     const CompileOptions& opts, std::string_view overlay_json, bool hover_info) {
     const auto& path = opts.input_path;
@@ -376,8 +383,30 @@ std::expected<std::string, std::string> check_editor_file(
 
 namespace {
 
+// Mirrors the typechecker's rule for benchmark functions: free, non-extern
+// functions named bench_* in the root package's test or bench files.
+bool has_benchmarks(const Program& prog) {
+    for (const auto& pkg : prog.packages) {
+        if (pkg.id != prog.root_pkg_id) continue;
+        for (const auto& file : pkg.files) {
+            if (file.kind == SourceKind::Ordinary) continue;
+            for (const auto& decl : file.ast.decls) {
+                const auto* fn = std::get_if<FuncDecl>(&decl.node);
+                if (fn && !fn->receiver && !fn->is_extern && !fn->is_intrinsic &&
+                    fn->name.starts_with("bench_")) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+// should_run, when given, sees the loaded program before it is built; returning
+// false skips the package, which counts as success.
 std::expected<int, std::string> run_compiled(
-    const CompileOptions& opts, EntryMode entry_mode, std::string_view temp_prefix) {
+    const CompileOptions& opts, EntryMode entry_mode, std::string_view temp_prefix,
+    const std::function<bool(const Program&)>& should_run = {}) {
     CompileOptions build_opts = opts;
     TempFileGuard bin_guard{make_temp_path(temp_prefix, "")};
     build_opts.output_path = bin_guard.path;
@@ -385,7 +414,10 @@ std::expected<int, std::string> run_compiled(
     build_opts.check_only = false;
     build_opts.entry_mode = entry_mode;
 
-    auto compiled = compile_file(build_opts);
+    auto prog = ProgramLoader::load_entry(build_opts.input_path, entry_mode);
+    if (!prog) return std::unexpected(prog.error());
+    if (should_run && !should_run(*prog)) return 0;
+    auto compiled = compile_loaded(*prog, build_opts);
     if (!compiled) {
         return std::unexpected(compiled.error());
     }
@@ -420,24 +452,42 @@ std::expected<SuiteResult, std::string> run_test_packages(
 
     CompileOptions package_opts = opts;
     SuiteResult suite_result;
+    size_t announced_packages = 0;
     for (const auto& package : packages) {
-        if (benchmarking && packages.size() > 1) {
+        // Across several packages, name each one that has benchmarks and skip the rest.
+        bool announced = false;
+        auto announce = [&] {
+            if (announced) return;
+            announced = true;
+            ++announced_packages;
             std::cout << "==> " << package << '\n' << std::flush;
+        };
+        std::function<bool(const Program&)> should_run;
+        if (benchmarking && packages.size() > 1) {
+            should_run = [&](const Program& prog) {
+                if (!has_benchmarks(prog)) return false;
+                announce();
+                return true;
+            };
         }
         package_opts.input_path = package;
-        auto result = run_compiled(package_opts, entry_mode, temp_prefix);
+        auto result = run_compiled(package_opts, entry_mode, temp_prefix, should_run);
         const int status = result.value_or(1);
         if (status == 0) continue;
 
         if (benchmarking && packages.size() == 1 && !result) {
             return std::unexpected(result.error());
         }
+        if (benchmarking && packages.size() > 1) announce();
         if (!benchmarking) {
             std::cout << "✗ " << package << '\n' << std::flush;
         }
         if (!result) print_diagnostic(result.error());
         ++suite_result.failed_packages;
         if (suite_result.exit_status == 0) suite_result.exit_status = status;
+    }
+    if (benchmarking && packages.size() > 1 && announced_packages == 0) {
+        std::cout << "No benchmarks found\n";
     }
     return suite_result;
 }
