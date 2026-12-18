@@ -5,6 +5,7 @@
 #include "lexer/token.hpp"
 
 #include <expected>
+#include <optional>
 #include <span>
 #include <string>
 
@@ -63,6 +64,7 @@ private:
     std::unique_ptr<Stmt> parse_if_stmt();
     std::unique_ptr<Stmt> parse_for_stmt();
     std::unique_ptr<Stmt> parse_switch_stmt();
+    std::unique_ptr<Stmt> parse_type_switch_stmt(SourceLoc start);
     bool looks_like_comptime_switch_clause(size_t idx) const noexcept;
     bool parse_switch_clauses(std::vector<SwitchClauseVariant>& out);
     std::unique_ptr<ComptimeSwitchIf> parse_comptime_switch_if();
@@ -97,6 +99,14 @@ private:
     size_t pos_ = 0;
     int pending_gt_ = 0;
     bool allow_struct_lit_ = true;
+    // While parsing the cases of a `switch type`: the hidden variable that
+    // holds its value, and the name its cases bind (empty for none).
+    struct TypeSwitchContext {
+        std::string value_name;
+        std::string bind_name;
+    };
+    std::optional<TypeSwitchContext> type_switch_;
+    uint64_t type_switch_count_ = 0;
 };
 
 } // namespace baf_lang

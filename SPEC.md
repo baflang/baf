@@ -175,6 +175,7 @@ An executable starts in the root package's `fn main() void` or `fn main() error`
 - **`switch`:**
   - Value switch with optional init: `switch tag { case 1, 2: ... default: ... }`
   - Tagless switch: `switch y := x * 2; { case y < 0: ... default: ... }`
+  - Type switch: `switch type v := x { case *File: ... case error, Stringer: ... case nil: ... default: ... }` tests the dynamic type of `x`, which must have an interface type or `any`. See [Type switches](#64-type-switches).
   - Cases do **not** fall through implicitly. `break` exits the `switch` (or enclosing `for` if outside `switch`); `continue` continues the enclosing `for` loop.
   - `comptime if` and `comptime for` are supported inside `switch` to generate `case` clauses at compile time.
 - **`defer`:** `defer call_expr(...)` schedules a function or method call to execute in LIFO order when the enclosing function returns (before the return completes). Arguments are evaluated when `defer` executes.
@@ -208,8 +209,9 @@ Interfaces define a set of method signatures. Any concrete type (or pointer type
 
 - **Method generics + implicit interfaces rule:** Generic methods use static dispatch only and do **not** participate in implicit interface satisfaction. Non-generic methods (including non-generic methods on a generic type such as `Box<i64>`) participate in implicit interface satisfaction.
 - Generic interfaces (`type Mapper<T> interface { map_val(x T) T }`) are supported.
-- Interface-to-interface widening (assigning a richer interface such as `io.ReadWriter` to `io.Reader`) is supported, preserving `nil` interfaces.
-- Interface values can be compared against `nil` and against other interface values in `switch` / `==` (e.g., `err == io.eof()`).
+- Interface-to-interface widening (assigning a richer interface such as `io.ReadWriter` to `io.Reader`) is supported, preserving `nil` interfaces. Widening, and converting an interface value to `any`, keep the value's dynamic type and do not allocate.
+- Interface values can be compared against `nil` and against other interface values in `switch` / `==` (e.g., `err == io.eof()`). Two non-`nil` values are equal when their dynamic types are identical and their values are equal, however each was converted.
+- `unbox<I>(v)` and `switch type` test at run time whether the dynamic type of an interface or `any` value implements another interface `I`. A private method counts only when the test is made in the package that declares it, as for a conversion at compile time.
 
 ### 6.3 Dynamic Values (`any`) & `unbox<T>`
 `any` can hold a value of any storable Baf type. Assignment to `any` and explicit conversion `any(v)` preserve the source type identity.
@@ -219,9 +221,34 @@ payload := map[str]any{"msg": "foo", "code": 4}
 code, ok := unbox<i64>(payload["code"])
 ```
 
-- `unbox<T>(v)` returns `(T, bool)`. It succeeds when the stored runtime type is exactly `T`; on failure it returns the zero value of `T` and `false`.
+- `unbox<T>(v)` returns `(T, bool)`. `v` may have any interface type or `any`. For a non-interface `T`, it succeeds when the dynamic type of `v` is exactly `T`. For an interface `T`, it succeeds when the dynamic type implements `T`, and the result holds the same dynamic type and value. A `nil` `v` never succeeds. On failure it returns the zero value of `T` and `false`.
+- It is a compile-time error when `unbox<T>` can never succeed: when `v` has an interface type that a non-interface `T` does not implement. Instances of generic code are exempt.
 - The zero value of `any` is `nil`. A typed `nil` (such as `any(var p *Item = nil)`) retains its type and can be unboxed to `*Item`, while `v == nil` is `false` for a typed `nil` and `true` for an untyped `nil`.
 - Package-level `any` initializers accept [compile-time values](#35-variable--constant-declarations) and `nil`. Boxing a non-pointer value at runtime can allocate.
+
+### 6.4 Type Switches
+`switch type` runs the first case that lists the dynamic type of a value:
+
+```baf
+switch type v := x {
+case nil:
+    fmt.println("nothing")
+case *File:
+    v.close()                    // v is *File
+case Marshaler:
+    data := try v.marshal_json() // v is Marshaler
+case i64, u64:
+    // v has the type of x
+default:
+    // v has the type of x
+}
+```
+
+- `x` must have an interface type or `any`. The form `switch type x { ... }` binds no variable, and an init statement may come first: `switch type r := open(); v := r { ... }`.
+- A case lists types, `nil`, or both. A non-interface type matches exactly that dynamic type. An interface type matches when the dynamic type implements it. `nil` matches only a `nil` value; a typed `nil` pointer matches its own type.
+- Cases are tested in order and the first match runs. In a case that lists one type, `v` has that type. In a case that lists several, in a `nil` case, and in `default`, `v` has the type of `x`.
+- It is a compile-time error to list a type twice, to list `nil` twice, to list a non-interface type that `x` can never hold, or to list a non-interface type after an interface case that it implements. Instances of generic code are exempt, so `case T:` may coincide with another case.
+- Otherwise a type switch behaves like a value switch: cases do not fall through, `break` exits it, and `comptime if` / `comptime for` can generate cases.
 
 ---
 
@@ -297,7 +324,7 @@ pub type Account struct {
 | `copy(dst, src)` | Copies elements from `src` (`[]T` or `str` when `dst` is `[]u8`) into `dst` and returns element count (`i64`). |
 | `delete(m, k)` | Removes key `k` from map `m` (`void`). |
 | `panic(v)` | Terminates with a runtime panic (`str`, `error`, numeric, `bool`, or `nil`). Writes `panic: <v>` and the panic's source location to standard error. |
-| `unbox<T>(a)` | Unboxes `any` to `(T, bool)`. |
+| `unbox<T>(a)` | Unboxes an interface or `any` value to `(T, bool)`; `T` may be an interface. |
 
 ---
 

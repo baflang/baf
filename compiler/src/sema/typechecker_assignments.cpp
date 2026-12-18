@@ -1,5 +1,6 @@
 #include "sema/typechecker_internal.hpp"
 
+#include <algorithm>
 #include <format>
 
 namespace baf_lang {
@@ -107,6 +108,25 @@ void TypeChecker::note_address_taken(const Expr* expr, SemaResult& res) {
 
 bool TypeChecker::satisfies_interface(const Type* concrete, const Type* iface, const SemaResult& res,
                                         std::string* reason) const {
+    return type_satisfies_interface(concrete, iface, res, current_pkg_id_, reason);
+}
+
+bool TypeChecker::in_generic_instance() const noexcept {
+    return std::ranges::any_of(type_param_scopes_, [](const auto& scope) { return !scope.empty(); });
+}
+
+bool TypeChecker::dynamic_type_possible(const Type* target, const Type* source, const SemaResult& res,
+                                        std::string* reason) const {
+    // Any type might implement another interface as well, and an instance of
+    // generic code may test types that the source can never hold.
+    if (source->is_any() || target->is_interface() || in_generic_instance()) {
+        return true;
+    }
+    return satisfies_interface(target, source, res, reason);
+}
+
+bool type_satisfies_interface(const Type* concrete, const Type* iface, const SemaResult& res,
+                              size_t from_pkg_id, std::string* reason) {
     if (concrete == nullptr || iface == nullptr || !iface->is_interface()) {
         return false;
     }
@@ -158,7 +178,7 @@ bool TypeChecker::satisfies_interface(const Type* concrete, const Type* iface, c
             return false;
         }
         const FuncSig& msig = res.func_sigs.at(mit->second);
-        if (sinfo->owner_pkg_id != current_pkg_id_ && !msig.is_public) {
+        if (from_pkg_id != any_package_id && sinfo->owner_pkg_id != from_pkg_id && !msig.is_public) {
             if (reason) {
                 *reason = std::format("method '{}' on '{}' is private and cannot satisfy '{}'",
                                       im.name, concrete->name, iface->name);

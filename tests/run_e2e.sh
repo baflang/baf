@@ -62,6 +62,7 @@ VARIADIC_EXPECTED=$'sum=0,1,6\nspread=15\njoin=[a, b, c],[]\nany=3,0\nnil=true,f
 SOURCE_LOCATION_EXPECTED=$'here=baf/tests/e2e/source_location.baf:49:18:main\ndirect=baf/tests/e2e/source_location.baf:50:5:main\nchain=baf/tests/e2e/source_location.baf:51:5:main\nvalue=baf/tests/e2e/source_location.baf:52:10:main\nlog_method=baf/tests/e2e/source_location.baf:56:5:main\nlog_bound=baf/tests/e2e/source_location.baf:57:10:main\nlog_iface=baf/tests/e2e/source_location.baf:26:1:Logger.info\ngeneric=baf/tests/e2e/source_location.baf:61:5:main\ngeneric=baf/tests/e2e/source_location.baf:62:5:main\ndefer=baf/tests/e2e/source_location.baf:40:11:deferred\ntracked_defer=baf/tests/e2e/source_location.baf:64:5:main\nclosure=baf/tests/e2e/source_location.baf:65:18:main'
 GENERICS_PKG_EXPECTED=$'xpkg=21,42'
 INTERFACES_EXPECTED=$'shapes=rect:12,circle:12,sum=24\nmapper=14,18\nwiden=3,abc,0,eof\nnil_widen=true,true\nbefore_close\nclosed:res1\nafter_close=true\ngc_kept=555,4,keep\nlive=0'
+DYNAMIC_INTERFACES_EXPECTED=$'widen=40,4,true,7,true\nany=true,bad,true,true\nunbox=WOOF rex,cat tom,WOOF rex,true,false,false,bad,true,false,true\nkind=nil|i64 42|str-or-bool true|str-or-bool true|WOOF rex|named tom|big|error EOF|other\nnarrow=dog,someone,nobody,42\ngeneric=true,true,false\ncaptured=2,rex,kit'
 STRINGS_BYTES_EXPECTED=$'chars=97,65,nl,sq,A\nconv=Xi!,hi!,hO!\nconcat=baf-lang,f-la\ncopy=3,1,2,3,4,hell\nlive=0'
 COMPTIME_ATTRS_EXPECTED=$'table=accounts,none\nbad=true,out of range: id\ngood=true\njson=true,{"account_id":42}\ndec=true,777,neo,\nkept={"account_id":123,"nick":"kept"}\nlive=0'
 TRY_OR_EXPECTED=$'res=14,true,true,neg,custom-err\npair=10,pair\nor_expr=8,77,1\nmap=0,2,99\nif_or=yes\nvoid=true,true,true,true,151\nopt_none=true,opt=99,false\nptr_or=12,34,88,true,55,1\nloop=12\npanic_ok=12\ncap=custom-err\ngc_res=55\nlive=0'
@@ -103,6 +104,7 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/generics_pkg/main.baf" "$GENERICS_PKG_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/variadic.baf" "$VARIADIC_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/interfaces.baf" "$INTERFACES_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/dynamic_interfaces.baf" "$DYNAMIC_INTERFACES_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/strings_bytes.baf" "$STRINGS_BYTES_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/comptime_attrs.baf" "$COMPTIME_ATTRS_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/panic_error.baf" "e1=true,e2=custom-7,e3=boom,fn=42,even=8" "$flag" "$mode"
@@ -1057,6 +1059,70 @@ for bad_ic in bad_iface_missing bad_iface_ptr_recv bad_iface_priv bad_conv_slice
     fi
 done
 echo "PASS negative checks for interfaces, conversions, copy, and char literals"
+
+# Verify negative checks for unbox and switch type
+cat > "$tmp_dir/bad_tsw_impossible.baf" <<'EOF'
+import "io"
+fn f(r io.Reader) void {
+    switch type r {
+    case i64:
+    }
+}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_tsw_duplicate.baf" <<'EOF'
+fn f(x any) void {
+    switch type x {
+    case i64, str:
+    case i64:
+    }
+}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_tsw_unreachable.baf" <<'EOF'
+type I interface { m() i64 }
+type A struct {}
+fn (a A) m() i64 { return 1 }
+fn f(i I) void {
+    switch type i {
+    case I:
+    case A:
+    }
+}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_tsw_nil_twice.baf" <<'EOF'
+fn f(x any) void {
+    switch type x {
+    case nil:
+    case nil:
+    }
+}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_tsw_concrete.baf" <<'EOF'
+fn f(x i64) void {
+    switch type v := x {
+    }
+}
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_unbox_impossible.baf" <<'EOF'
+import "io"
+fn f(r io.Reader) void { _, _ = unbox<i64>(r) }
+fn main() void {}
+EOF
+cat > "$tmp_dir/bad_unbox_concrete.baf" <<'EOF'
+fn f(x i64) void { _, _ = unbox<i64>(x) }
+fn main() void {}
+EOF
+for bad_dyn in bad_tsw_impossible bad_tsw_duplicate bad_tsw_unreachable bad_tsw_nil_twice bad_tsw_concrete bad_unbox_impossible bad_unbox_concrete; do
+    if "$BAF_BIN" check "$tmp_dir/${bad_dyn}.baf" >/dev/null 2>&1; then
+        echo "FAIL ${bad_dyn}.baf was unexpectedly accepted"
+        exit 1
+    fi
+done
+echo "PASS negative checks for unbox and switch type"
 
 # Verify negative checks for attributes and comptime introspection
 cat > "$tmp_dir/bad_attr_non_attr.baf" <<'EOF'

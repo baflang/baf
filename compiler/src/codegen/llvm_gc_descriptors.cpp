@@ -97,6 +97,7 @@ llvm::Constant* CodegenImpl::create_type_desc_from_offsets(std::string_view labe
             llvm::ConstantInt::get(i64_ty_, offsets.size()),
             offsets_ptr,
             llvm::ConstantPointerNull::get(ptr_ty_),
+            llvm::ConstantPointerNull::get(ptr_ty_),
         });
     auto* desc_gv = new llvm::GlobalVariable(
         *mod_, baf_type_desc_ty_, true, llvm::GlobalValue::PrivateLinkage,
@@ -238,6 +239,7 @@ llvm::Constant* CodegenImpl::get_or_create_type_desc(const Type* ty) {
             llvm::ConstantInt::get(i64_ty_, offsets.size()),
             offsets_ptr,
             eq_fn,
+            llvm::ConstantPointerNull::get(ptr_ty_),
         });
     auto* desc_gv = new llvm::GlobalVariable(
         *mod_, baf_type_desc_ty_, true, llvm::GlobalValue::PrivateLinkage,

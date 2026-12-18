@@ -94,6 +94,8 @@ private:
 
     struct FuncCtx {
         size_t pkg_id = 0;
+        // For a `switch type` case binding an interface it found by lookup, the method table found.
+        std::unordered_map<const Stmt*, llvm::Value*> type_switch_itabs;
         llvm::Function* fn = nullptr;
         const FuncDecl* decl = nullptr; // null for closures
         const Type* return_type = nullptr;
@@ -182,6 +184,24 @@ private:
     llvm::Constant* get_or_create_itable(const Type* src_ty, const Type* iface_ty);
     llvm::Value* emit_box_interface(llvm::Value* val, const Type* src_ty, const Type* dst_iface,
                                     FuncCtx& fctx, SourceSpan span);
+    // Converts an interface value to another interface or to any. The result
+    // holds the same dynamic type and data, so nothing is allocated.
+    llvm::Value* emit_convert_interface(llvm::Value* val, const Type* src_ty, const Type* dst_ty);
+    // The descriptor of the dynamic type of an interface or any value, or null if it is nil.
+    llvm::Value* emit_dynamic_type_desc(llvm::Value* val, const Type* ty);
+    // The method table that the type described by desc has for iface, or null
+    // if desc is null or the type does not implement iface. Private methods
+    // count only for a check made in their own package, pkg_id, unless pkg_id
+    // is any_package_id.
+    llvm::Value* emit_find_itab(llvm::Value* desc, const Type* iface, size_t pkg_id);
+    // The address that identifies (iface, pkg_id) in type descriptor itab lists.
+    llvm::Constant* get_or_create_iface_key(const Type* iface, size_t pkg_id);
+    void note_boxed_type(const Type* ty);
+    // Builds the itabs of every boxed type for every runtime conversion target,
+    // and reports whether that added functions to emit.
+    bool add_runtime_itabs();
+    // Stores each boxed type's itab list in its descriptor.
+    void finish_runtime_itabs();
     llvm::Value* emit_string_concat(llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx);
 
     void scan_expr_may_gc(const Expr* e, bool& direct_gc, std::vector<const FuncDecl*>& fn_callees);
@@ -382,6 +402,7 @@ private:
     llvm::FunctionCallee neg_shift_panic_;
     llvm::FunctionCallee rt_ptr_eq_;
     llvm::FunctionCallee rt_iface_eq_;
+    llvm::FunctionCallee rt_itab_find_;
     llvm::FunctionCallee rt_test_begin_;
     llvm::FunctionCallee rt_test_end_;
     llvm::FunctionCallee rt_test_summary_;
@@ -398,6 +419,19 @@ private:
     std::unordered_map<const Type*, llvm::Constant*> type_descs_;
     std::unordered_map<const Type*, llvm::Constant*> type_eq_fns_;
     std::map<std::pair<const Type*, const Type*>, llvm::Constant*> itables_;
+    // Concrete types stored in an interface or any, and interfaces converted
+    // to at run time, in the order first seen.
+    std::map<std::pair<const Type*, std::string>, llvm::Function*> ithunks_;
+    std::vector<const Type*> boxed_types_;
+    std::unordered_set<const Type*> boxed_type_set_;
+    std::vector<std::pair<const Type*, size_t>> runtime_iface_targets_;
+    std::map<std::pair<const Type*, size_t>, llvm::GlobalVariable*> iface_keys_;
+    // How many boxed types and targets add_runtime_itabs has paired so far.
+    size_t paired_types_ = 0;
+    size_t paired_targets_ = 0;
+    // Each boxed type's (key, itab) pairs.
+    std::unordered_map<const Type*, std::vector<std::pair<llvm::Constant*, llvm::Constant*>>> runtime_itabs_;
+    llvm::GlobalVariable* null_itab_slot_ = nullptr;
     std::unordered_map<const FuncDecl*, llvm::Function*> llvm_funcs_;
     std::vector<std::pair<size_t, const FuncDecl*>> pending_funcs_;
     std::map<std::pair<const FuncDecl*, llvm::Constant*>, llvm::Function*> fn_wrappers_;

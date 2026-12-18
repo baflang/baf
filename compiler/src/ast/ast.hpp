@@ -343,6 +343,11 @@ struct SwitchCase {
     bool is_default = false;
     std::vector<std::unique_ptr<Expr>> exprs;
     std::vector<std::unique_ptr<Stmt>> body;
+    // In a `switch type`, the types the case lists, and whether it lists `nil`.
+    std::vector<std::unique_ptr<TypeExpr>> types;
+    bool has_nil = false;
+    // The first statement of body declares the switch's bound variable.
+    bool binds = false;
 };
 
 using SwitchClauseVariant = std::variant<
@@ -369,6 +374,8 @@ struct SwitchStmt {
     std::unique_ptr<Stmt> init;  // nullable
     std::unique_ptr<Expr> tag;   // nullable (tagless switch)
     std::vector<SwitchClauseVariant> clauses;
+    // `switch type`: cases list types that the tag's dynamic type is tested against.
+    bool is_type_switch = false;
 };
 
 struct BreakStmt {};

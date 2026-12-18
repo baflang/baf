@@ -228,6 +228,11 @@ struct SemaResult {
         std::vector<const SwitchCase*> cases;
     };
     std::unordered_map<const Stmt*, ResolvedSwitchCases> resolved_switch_cases;
+    // The types each case of a `switch type` lists, in order.
+    std::unordered_map<const SwitchCase*, std::vector<const Type*>> type_switch_cases;
+    // A `switch type` case's binding of its one listed type: its `v := value`
+    // statement, which converts the switch's value to that type.
+    std::unordered_map<const Stmt*, const Type*> type_switch_bindings;
     const FuncDecl* entry_main = nullptr;
     std::vector<TestFuncInfo> test_funcs;
     const FuncDecl* benchmark_runner = nullptr;
@@ -236,6 +241,14 @@ struct SemaResult {
     // The path that source locations show for each loaded file, keyed by its full path.
     std::unordered_map<std::string, std::string> source_paths;
 };
+
+// Passed as from_pkg_id when private methods count wherever the check is made.
+inline constexpr size_t any_package_id = static_cast<size_t>(-1);
+
+// Reports whether concrete implements iface. A private method counts only when
+// the check is made from the package that declares it.
+bool type_satisfies_interface(const Type* concrete, const Type* iface, const SemaResult& res,
+                              size_t from_pkg_id, std::string* reason = nullptr);
 
 class TypeChecker {
 public:
@@ -381,6 +394,7 @@ private:
     void check_block(const BlockStmt& blk, SemaResult& res);
     void check_stmt(const Stmt& stmt, SemaResult& res);
     void check_switch_stmt(const SwitchStmt& sw, const Stmt& stmt, SemaResult& res);
+    void check_type_switch_case(const SwitchCase& sc, SemaResult& res);
     void expand_switch_clauses(const std::vector<SwitchClauseVariant>& clauses,
                                const Type* tag_ty, bool& seen_default,
                                SemaResult::ResolvedSwitchCases& out, SemaResult& res);
@@ -450,6 +464,12 @@ private:
 
     bool satisfies_interface(const Type* concrete, const Type* iface, const SemaResult& res,
                              std::string* reason = nullptr) const;
+    // Reports whether a value of interface or any type source can hold a
+    // dynamic type that target matches, as unbox<target> and `switch type` test.
+    bool dynamic_type_possible(const Type* target, const Type* source, const SemaResult& res,
+                               std::string* reason) const;
+    // Reports whether the function being checked is an instance of generic code.
+    bool in_generic_instance() const noexcept;
     bool is_assignable(const Type* target, const Expr* rhs, SemaResult& res);
     bool is_lvalue(const Expr* expr, const SemaResult& res) const noexcept;
     bool is_addressable(const Expr* expr, const SemaResult& res) const noexcept;
@@ -496,6 +516,15 @@ private:
     std::vector<const void*> large_locals_; // locals of the function being checked that are too large for its stack
     std::optional<SourceSite> unsafe_use_site_; // caller of the 'unsafe' function being instantiated
     uint64_t mono_counter_ = 0;
+    // The `switch type` whose cases are being checked, if any.
+    struct TypeSwitchState {
+        const Type* tag = nullptr;
+        std::vector<const Type*> seen;
+        bool seen_nil = false;
+    };
+    TypeSwitchState* type_switch_ = nullptr;
+    // Bindings of `switch type` cases to check next, with the type each binds.
+    std::unordered_map<const Stmt*, const Type*> pending_type_switch_bindings_;
     size_t current_pkg_id_ = 0;
     const std::unordered_map<std::string, size_t>* current_file_imports_ = nullptr;
 };

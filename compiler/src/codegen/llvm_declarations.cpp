@@ -19,9 +19,9 @@ void CodegenImpl::init_builtin_types() {
     baf_string_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, i64_ty_}, "BafString");
     // { ptr data, i64 len, i64 cap }
     baf_slice_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, i64_ty_, i64_ty_}, "BafSlice");
-    // { ptr name, i64 size, i64 ptr_count, ptr offsets, ptr eq_fn }
+    // { ptr name, i64 size, i64 ptr_count, ptr offsets, ptr eq_fn, ptr itabs }
     baf_type_desc_ty_ = llvm::StructType::create(
-        *ctx_, {ptr_ty_, i64_ty_, i64_ty_, ptr_ty_, ptr_ty_}, "BafTypeDesc");
+        *ctx_, {ptr_ty_, i64_ty_, i64_ty_, ptr_ty_, ptr_ty_, ptr_ty_}, "BafTypeDesc");
     // { ptr type_info, ptr data }
     baf_iface_ty_ = llvm::StructType::create(*ctx_, {ptr_ty_, ptr_ty_}, "BafInterface");
     // { i64 tag, i64 i64_val, double f64_val, ptr str_data }
@@ -89,6 +89,7 @@ void CodegenImpl::declare_runtime_functions() {
     neg_shift_panic_ = decl_fn("baf_rt_neg_shift_panic", void_ty_, {ptr_ty_});
     rt_ptr_eq_ = decl_fn("baf_rt_ptr_eq", bool_ty_, {ptr_ty_, ptr_ty_});
     rt_iface_eq_ = decl_fn("baf_rt_iface_eq", bool_ty_, {ptr_ty_, ptr_ty_, ptr_ty_, ptr_ty_, bool_ty_});
+    rt_itab_find_ = decl_fn("baf_rt_itab_find", i64_ty_, {ptr_ty_, ptr_ty_});
     for (llvm::FunctionCallee fc :
          {bounds_panic_, slice_bounds_panic_, nil_iface_panic_,
           nil_ptr_panic_, div_zero_panic_, neg_shift_panic_}) {
@@ -253,6 +254,7 @@ llvm::Constant* CodegenImpl::emit_global_init(const Expr* e, const Type* ty) {
         return llvm::Constant::getNullValue(baf_iface_ty_);
     }
     const ConstVal& value = sema_.comptime_expr_values.at(e);
+    note_boxed_type(value.type);
     llvm::Constant* data = emit_const_val(value);
     auto* payload = new llvm::GlobalVariable(*mod_, data->getType(), true,
                                              llvm::GlobalValue::PrivateLinkage, data, ".any.payload");

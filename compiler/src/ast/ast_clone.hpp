@@ -223,7 +223,10 @@ inline SwitchCase clone_switch_case(const SwitchCase& c) {
     std::vector<std::unique_ptr<Stmt>> body;
     body.reserve(c.body.size());
     for (const auto& bs : c.body) body.push_back(clone_stmt(bs.get()));
-    return SwitchCase{c.span, c.is_default, std::move(exprs), std::move(body)};
+    std::vector<std::unique_ptr<TypeExpr>> types;
+    types.reserve(c.types.size());
+    for (const auto& t : c.types) types.push_back(clone_type_expr(t.get()));
+    return SwitchCase{c.span, c.is_default, std::move(exprs), std::move(body), std::move(types), c.has_nil, c.binds};
 }
 
 inline SwitchClauseVariant clone_switch_clause(const SwitchClauseVariant& clause) {
@@ -309,7 +312,8 @@ inline std::unique_ptr<Stmt> clone_stmt(const Stmt* s) {
                 clauses.push_back(clone_switch_clause(c));
             }
             return std::make_unique<Stmt>(
-                Stmt{s->span, SwitchStmt{clone_stmt(node.init.get()), clone_expr(node.tag.get()), std::move(clauses)}});
+                Stmt{s->span, SwitchStmt{clone_stmt(node.init.get()), clone_expr(node.tag.get()), std::move(clauses),
+                                         node.is_type_switch}});
         } else if constexpr (std::is_same_v<T, DeferStmt>) {
             return std::make_unique<Stmt>(Stmt{s->span, DeferStmt{clone_expr(node.call.get())}});
         } else if constexpr (std::is_same_v<T, ReturnStmt>) {

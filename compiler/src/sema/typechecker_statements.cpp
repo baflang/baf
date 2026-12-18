@@ -1,6 +1,7 @@
 #include "sema/typechecker_internal.hpp"
 #include "ast/ast_clone.hpp"
 
+#include <algorithm>
 #include <format>
 #include <type_traits>
 #include <utility>
@@ -89,6 +90,12 @@ void TypeChecker::check_stmt(const Stmt& stmt, SemaResult& res) {
             if (init_ty->is_nil()) {
                 diag_.report_error(stmt.span, "cannot infer type from 'nil' in ':='");
                 return;
+            }
+            if (auto bit = pending_type_switch_bindings_.find(&stmt); bit != pending_type_switch_bindings_.end()) {
+                // A `switch type` case that lists one type binds the value as that type.
+                init_ty = bit->second;
+                pending_type_switch_bindings_.erase(bit);
+                res.type_switch_bindings[&stmt] = init_ty;
             }
             declare_local(node.name, init_ty, false, &stmt, stmt.span);
             res.stmt_types[&stmt] = init_ty;
@@ -406,6 +413,8 @@ void TypeChecker::expand_switch_clauses(const std::vector<SwitchClauseVariant>& 
                     diag_.report_error(sc->span, "multiple default cases in switch statement");
                 }
                 seen_default = true;
+            } else if (type_switch_ != nullptr) {
+                check_type_switch_case(*sc, res);
             } else {
                 const Type* hint = tag_ty ? tag_ty : res.types.bool_t();
                 for (const auto& ce : sc->exprs) {
@@ -493,19 +502,83 @@ void TypeChecker::check_switch_stmt(const SwitchStmt& sw, const Stmt& stmt, Sema
     const Type* tag_ty = nullptr;
     if (sw.tag) {
         tag_ty = check_expr(sw.tag.get(), res);
-        if (tag_ty && (tag_ty->is_void() || tag_ty->is_tuple() || tag_ty->is_struct() || tag_ty->is_array())) {
+        if (sw.is_type_switch) {
+            if (tag_ty && !tag_ty->is_interface() && !tag_ty->is_any()) {
+                diag_.report_error(sw.tag->span,
+                                   std::format("'switch type' requires an interface or 'any' value, not '{}'",
+                                               tag_ty->name));
+                tag_ty = nullptr;
+            }
+        } else if (tag_ty && (tag_ty->is_void() || tag_ty->is_tuple() || tag_ty->is_struct() || tag_ty->is_array())) {
             diag_.report_error(sw.tag->span,
                                std::format("cannot switch on value of type '{}'", tag_ty->name));
         }
     }
+    if (sw.is_type_switch && tag_ty == nullptr) {
+        // Check the case bodies against any, so one bad value does not hide their errors.
+        tag_ty = res.types.any_t();
+    }
     res.stmt_types[&stmt] = tag_ty ? tag_ty : res.types.bool_t();
 
+    TypeSwitchState state{tag_ty};
+    TypeSwitchState* saved_state = std::exchange(type_switch_, sw.is_type_switch ? &state : nullptr);
     bool seen_default = false;
     auto& resolved = res.resolved_switch_cases[&stmt];
     resolved.owned_clause_lists.clear();
     resolved.cases.clear();
     expand_switch_clauses(sw.clauses, tag_ty, seen_default, resolved, res);
+    type_switch_ = saved_state;
     pop_scope();
+}
+
+void TypeChecker::check_type_switch_case(const SwitchCase& sc, SemaResult& res) {
+    TypeSwitchState& state = *type_switch_;
+    if (sc.has_nil) {
+        if (state.seen_nil) {
+            diag_.report_error(sc.span, "duplicate case 'nil' in 'switch type'");
+        }
+        state.seen_nil = true;
+    }
+    // Generic code may list types that coincide or never match once instantiated.
+    const bool generic = in_generic_instance();
+    auto& listed = res.type_switch_cases[&sc];
+    listed.clear();
+    for (const auto& te : sc.types) {
+        const Type* ty = resolve_type_expr(te.get(), res);
+        if (ty == nullptr) {
+            continue;
+        }
+        if (ty->is_void() || ty->is_tuple() || ty->is_any() || ty->is_nil()) {
+            diag_.report_error(te->span, std::format("'{}' cannot be a 'switch type' case", ty->name));
+            continue;
+        }
+        listed.push_back(ty);
+        if (generic) {
+            continue;
+        }
+        if (std::string reason; !dynamic_type_possible(ty, state.tag, res, &reason)) {
+            diag_.report_error(te->span, std::format("case '{}' can never match: {}", ty->name, reason));
+            continue;
+        }
+        if (std::ranges::find(state.seen, ty) != state.seen.end()) {
+            diag_.report_error(te->span, std::format("duplicate case '{}' in 'switch type'", ty->name));
+            continue;
+        }
+        if (!ty->is_interface()) {
+            for (const Type* earlier : state.seen) {
+                if (earlier->is_interface() && satisfies_interface(ty, earlier, res)) {
+                    diag_.report_error(te->span,
+                                       std::format("case '{}' can never match: the earlier case '{}' matches it",
+                                                   ty->name, earlier->name));
+                    break;
+                }
+            }
+        }
+        state.seen.push_back(ty);
+    }
+    if (sc.binds && sc.types.size() == 1 && !sc.has_nil && listed.size() == 1) {
+        pending_type_switch_bindings_[sc.body.front().get()] = listed.front();
+    }
 }
 
 void TypeChecker::check_delayed_call(const Expr& expr, std::string_view keyword, SemaResult& res) {

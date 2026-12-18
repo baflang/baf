@@ -1,5 +1,6 @@
 #include "parser/parser.hpp"
 
+#include <format>
 #include <utility>
 
 namespace baf_lang {
@@ -435,6 +436,9 @@ std::unique_ptr<Stmt> Parser::parse_for_stmt() {
 
 std::unique_ptr<Stmt> Parser::parse_switch_stmt() {
     SourceLoc start = prev().span.start;
+    if (match(TokenKind::KwType)) {
+        return parse_type_switch_stmt(start);
+    }
     bool saved_allow = allow_struct_lit_;
     allow_struct_lit_ = false;
 
@@ -482,7 +486,10 @@ std::unique_ptr<Stmt> Parser::parse_switch_stmt() {
     consume_semicolons();
 
     std::vector<SwitchClauseVariant> clauses;
-    if (!parse_switch_clauses(clauses)) {
+    auto saved_type_switch = std::exchange(type_switch_, std::nullopt);
+    const bool clauses_ok = parse_switch_clauses(clauses);
+    type_switch_ = std::move(saved_type_switch);
+    if (!clauses_ok) {
         return nullptr;
     }
 
@@ -492,6 +499,73 @@ std::unique_ptr<Stmt> Parser::parse_switch_stmt() {
         SourceSpan{start, prev().span.end},
         SwitchStmt{std::move(init), std::move(tag), std::move(clauses)},
     });
+}
+
+// Parses `switch type [init;] [v :=] x { ... }` after `switch type`. The value
+// of x goes in a hidden variable, the switch's tag, and each case that binds v
+// starts with `v := <hidden variable>`, which the checker gives the case's type.
+std::unique_ptr<Stmt> Parser::parse_type_switch_stmt(SourceLoc start) {
+    bool saved_allow = allow_struct_lit_;
+    allow_struct_lit_ = false;
+    std::unique_ptr<Stmt> init;
+    std::unique_ptr<Stmt> head = parse_simple_stmt(true);
+    if (head && match(TokenKind::Semicolon)) {
+        init = std::move(head);
+        head = parse_simple_stmt(true);
+    }
+    allow_struct_lit_ = saved_allow;
+    if (!head) {
+        return nullptr;
+    }
+
+    TypeSwitchContext ctx;
+    std::unique_ptr<Expr> subject;
+    if (auto* sv = std::get_if<ShortVarStmt>(&head->node)) {
+        if (sv->name != "_") {
+            ctx.bind_name = sv->name;
+        }
+        subject = std::move(sv->init);
+    } else if (auto* es = std::get_if<ExprStmt>(&head->node)) {
+        subject = std::move(es->expr);
+    } else {
+        diag_.report_error(head->span, "expected 'name := value' or a value after 'switch type'");
+        return nullptr;
+    }
+    // A space keeps the name from clashing with any identifier.
+    ctx.value_name = std::format("switch type {}", type_switch_count_++);
+    const SourceSpan subject_span = subject->span;
+    auto value_decl = std::make_unique<Stmt>(Stmt{subject_span, ShortVarStmt{ctx.value_name, std::move(subject)}});
+    auto tag = std::make_unique<Expr>(Expr{subject_span, IdentExpr{ctx.value_name}});
+
+    if (!expect(TokenKind::LBrace, "expected '{' in switch statement")) {
+        return nullptr;
+    }
+    consume_semicolons();
+
+    std::vector<SwitchClauseVariant> clauses;
+    auto saved_type_switch = std::exchange(type_switch_, std::move(ctx));
+    const bool clauses_ok = parse_switch_clauses(clauses);
+    type_switch_ = std::move(saved_type_switch);
+    if (!clauses_ok) {
+        return nullptr;
+    }
+
+    expect(TokenKind::RBrace, "expected '}' closing switch");
+    expect_semicolon_or_rbrace();
+    const SourceSpan span{start, prev().span.end};
+    auto sw = std::make_unique<Stmt>(Stmt{
+        span,
+        SwitchStmt{std::move(value_decl), std::move(tag), std::move(clauses), true},
+    });
+    if (!init) {
+        return sw;
+    }
+    // The init statement's scope is the switch's, so both go in a block.
+    auto block = std::make_unique<BlockStmt>();
+    block->span = span;
+    block->stmts.push_back(std::move(init));
+    block->stmts.push_back(std::move(sw));
+    return std::make_unique<Stmt>(Stmt{span, std::move(block)});
 }
 
 bool Parser::looks_like_comptime_switch_clause(size_t idx) const noexcept {
@@ -563,7 +637,21 @@ bool Parser::parse_switch_clauses(std::vector<SwitchClauseVariant>& out) {
 
         SourceLoc c_start = peek().span.start;
         SwitchCase sc;
-        if (match(TokenKind::KwCase)) {
+        if (type_switch_ && match(TokenKind::KwCase)) {
+            do {
+                if (check(TokenKind::KwNil)) {
+                    if (sc.has_nil) {
+                        diag_.report_error(peek().span, "duplicate 'nil' in switch type case");
+                    }
+                    advance();
+                    sc.has_nil = true;
+                    continue;
+                }
+                auto ct = parse_type();
+                if (!ct) return false;
+                sc.types.push_back(std::move(ct));
+            } while (match(TokenKind::Comma));
+        } else if (match(TokenKind::KwCase)) {
             do {
                 auto ce = parse_expr();
                 if (!ce) return false;
@@ -579,6 +667,15 @@ bool Parser::parse_switch_clauses(std::vector<SwitchClauseVariant>& out) {
             return false;
         }
         consume_semicolons();
+        if (type_switch_ && !type_switch_->bind_name.empty()) {
+            const SourceSpan bind_span{c_start, prev().span.end};
+            sc.body.push_back(std::make_unique<Stmt>(Stmt{
+                bind_span,
+                ShortVarStmt{type_switch_->bind_name,
+                             std::make_unique<Expr>(Expr{bind_span, IdentExpr{type_switch_->value_name}})},
+            }));
+            sc.binds = true;
+        }
 
         while (!at_end() && !check(TokenKind::RBrace) &&
                !check(TokenKind::KwCase) && !check(TokenKind::KwDefault) &&

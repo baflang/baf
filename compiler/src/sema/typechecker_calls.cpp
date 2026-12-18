@@ -199,14 +199,21 @@ const Type* TypeChecker::check_call_target(const CallExpr& call, const Expr* cal
                 return nullptr;
             }
             const Type* target = resolve_type_expr(gi->type_args[0].get(), res);
-            const Type* source = check_expr(call.args[0].get(), res, res.types.any_t());
+            const Type* source = check_expr(call.args[0].get(), res);
             if (!target || !source) return nullptr;
             if (target->is_void() || target->is_tuple() || target->is_any()) {
                 diag_.report_error(gi->type_args[0]->span, "'unbox<T>' requires a storable type other than 'any'");
                 return nullptr;
             }
-            if (!source->is_any()) {
-                diag_.report_error(call.args[0]->span, "'unbox<T>' requires a value of type 'any'");
+            if (!source->is_any() && !source->is_interface()) {
+                diag_.report_error(call.args[0]->span,
+                                   std::format("'unbox<T>' requires an interface or 'any' value, not '{}'",
+                                               source->name));
+                return nullptr;
+            }
+            if (std::string reason; !dynamic_type_possible(target, source, res, &reason)) {
+                diag_.report_error(gi->type_args[0]->span,
+                                   std::format("'unbox<{}>' can never succeed: {}", target->name, reason));
                 return nullptr;
             }
             res.calls[&call] = ResolvedCall{ResolvedCall::Kind::BuiltinUnbox, nullptr, false, false, target};

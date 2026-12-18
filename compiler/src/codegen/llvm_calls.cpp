@@ -203,16 +203,34 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
     if (rc.kind == ResolvedCall::Kind::BuiltinUnbox) {
         const Type* target = rc.conversion_target;
         const Type* result_type = sema_.expr_types.at(call_expr);
+        const Type* source = sema_.expr_types.at(call.args[0].get());
         llvm::Value* boxed = argument(0);
-        llvm::Value* tag = builder_.CreateExtractValue(boxed, 0, "any.type");
         llvm::Value* data = builder_.CreateExtractValue(boxed, 1, "any.data");
-        llvm::Value* matches = builder_.CreateICmpEQ(tag, get_or_create_type_desc(target), "any.matches");
         llvm::Type* value_type = to_llvm_type(target);
         llvm::Value* zero = llvm::Constant::getNullValue(value_type);
+        llvm::Value* matches;
         llvm::Value* value;
-        if (target->is_pointer()) {
+        if (target->is_interface()) {
+            llvm::Value* itab;
+            if (!source->is_any() && type_satisfies_interface(source, target, sema_, any_package_id)) {
+                // Every value of the source type implements target, so only nil fails.
+                value = emit_convert_interface(boxed, source, target);
+                itab = builder_.CreateExtractValue(value, 0, "unbox.itab");
+            } else {
+                itab = emit_find_itab(emit_dynamic_type_desc(boxed, source), target, fctx.pkg_id);
+                value = llvm::UndefValue::get(baf_iface_ty_);
+                value = builder_.CreateInsertValue(value, itab, 0);
+                value = builder_.CreateInsertValue(value, data, 1);
+            }
+            matches = builder_.CreateICmpNE(itab, llvm::ConstantPointerNull::get(ptr_ty_), "unbox.matches");
+            value = builder_.CreateSelect(matches, value, zero, "unbox.value");
+        } else if (target->is_pointer()) {
+            matches = builder_.CreateICmpEQ(emit_dynamic_type_desc(boxed, source), get_or_create_type_desc(target),
+                                            "any.matches");
             value = builder_.CreateSelect(matches, data, zero);
         } else {
+            matches = builder_.CreateICmpEQ(emit_dynamic_type_desc(boxed, source), get_or_create_type_desc(target),
+                                            "any.matches");
             auto* from = builder_.GetInsertBlock();
             auto* load = llvm::BasicBlock::Create(*ctx_, "unbox.load", fctx.fn);
             auto* done = llvm::BasicBlock::Create(*ctx_, "unbox.done", fctx.fn);

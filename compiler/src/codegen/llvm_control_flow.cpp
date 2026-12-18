@@ -418,6 +418,50 @@ void CodegenImpl::emit_switch_stmt(const Stmt& stmt, const SwitchStmt& node, Fun
         }
     }
 
+    if (!emitted_dispatch && node.is_type_switch) {
+        // Test each listed type in order against the dynamic type of the tag.
+        llvm::Value* tag_val = emit_expr(node.tag.get(), fctx);
+        llvm::Value* desc = emit_dynamic_type_desc(tag_val, tag_ty);
+        llvm::Value* null_ptr = llvm::ConstantPointerNull::get(ptr_ty_);
+        for (size_t i = 0; i < cases.size(); ++i) {
+            if (cases[i]->is_default) continue;
+            const SwitchCase& sc = *cases[i];
+            std::vector<llvm::Value*> conds;
+            if (sc.has_nil) {
+                conds.push_back(builder_.CreateICmpEQ(desc, null_ptr, "tsw.nil"));
+            }
+            for (const Type* ty : sema_.type_switch_cases.at(&sc)) {
+                if (!ty->is_interface()) {
+                    conds.push_back(builder_.CreateICmpEQ(desc, get_or_create_type_desc(ty), "tsw.is"));
+                } else if (!tag_ty->is_any() && type_satisfies_interface(tag_ty, ty, sema_, any_package_id)) {
+                    // Every value of the tag's type implements ty, so only nil fails.
+                    conds.push_back(builder_.CreateICmpNE(desc, null_ptr, "tsw.impl"));
+                } else {
+                    llvm::Value* itab = emit_find_itab(desc, ty, fctx.pkg_id);
+                    conds.push_back(builder_.CreateICmpNE(itab, null_ptr, "tsw.impl"));
+                    if (sc.binds && !sc.has_nil && sc.types.size() == 1) {
+                        fctx.type_switch_itabs[sc.body.front().get()] = itab;
+                    }
+                }
+            }
+            auto* next_case_bb = llvm::BasicBlock::Create(*ctx_, "tsw.next", fctx.fn);
+            for (size_t j = 0; j < conds.size(); ++j) {
+                const bool is_last = j + 1 == conds.size();
+                llvm::BasicBlock* false_bb = is_last ? next_case_bb : llvm::BasicBlock::Create(*ctx_, "tsw.or", fctx.fn);
+                builder_.CreateCondBr(conds[j], case_bbs[i], false_bb);
+                if (!is_last) {
+                    builder_.SetInsertPoint(false_bb);
+                }
+            }
+            if (conds.empty()) {
+                builder_.CreateBr(next_case_bb);
+            }
+            builder_.SetInsertPoint(next_case_bb);
+        }
+        builder_.CreateBr(default_bb);
+        emitted_dispatch = true;
+    }
+
     if (!emitted_dispatch) {
         llvm::Value* tag_val = node.tag ? emit_expr(node.tag.get(), fctx) : nullptr;
         for (size_t i = 0; i < cases.size(); ++i) {

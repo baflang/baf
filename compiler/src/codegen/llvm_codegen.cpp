@@ -155,10 +155,16 @@ bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
         }
     }
 
-    for (size_t i = 0; i < pending_funcs_.size(); ++i) {
-        auto [pkg_id, fn] = pending_funcs_[i];
-        emit_function(pkg_id, *fn);
-    }
+    // A runtime itab can call methods not yet emitted, and their bodies can box
+    // more types or convert to more interfaces, so repeat until nothing is new.
+    size_t emitted = 0;
+    do {
+        for (; emitted < pending_funcs_.size(); ++emitted) {
+            auto [pkg_id, fn] = pending_funcs_[emitted];
+            emit_function(pkg_id, *fn);
+        }
+    } while (add_runtime_itabs());
+    finish_runtime_itabs();
 
     match_calling_conventions();
     lower_large_values();

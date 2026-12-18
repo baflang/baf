@@ -214,15 +214,20 @@ void baf_rt_uncomparable_panic(const char* type_name) {
 bool baf_rt_iface_eq(const void* lhs_itab, const void* lhs_data,
                      const void* rhs_itab, const void* rhs_data,
                      bool is_any) {
-    if (lhs_itab != rhs_itab) {
-        return false;
+    if (lhs_itab == nullptr || rhs_itab == nullptr) {
+        return lhs_itab == rhs_itab;
     }
-    if (lhs_itab == nullptr) {
-        return true;
-    }
+    // Values of one type can hold different method tables for the same
+    // interface, so compare the descriptors in slot 0 of the tables.
     const BafTypeDesc* desc = is_any
         ? static_cast<const BafTypeDesc*>(lhs_itab)
         : *static_cast<const BafTypeDesc* const*>(lhs_itab);
+    const BafTypeDesc* rhs_desc = is_any
+        ? static_cast<const BafTypeDesc*>(rhs_itab)
+        : *static_cast<const BafTypeDesc* const*>(rhs_itab);
+    if (desc != rhs_desc) {
+        return false;
+    }
     if (desc == nullptr || desc->eq_fn == nullptr) {
         baf_rt_uncomparable_panic(desc != nullptr ? desc->name : nullptr);
     }

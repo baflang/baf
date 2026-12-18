@@ -16,6 +16,8 @@ typedef struct BafTypeDesc {
     uint64_t ptr_count;
     const uint64_t* ptr_offsets;
     BafEqFn eq_fn;
+    /* (interface key, method table) pairs ended by a null key; see std/runtime/iface.baf. */
+    const void* const* itabs;
 } BafTypeDesc;
 
 typedef struct BafGcFrame {

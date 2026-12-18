@@ -65,6 +65,24 @@ void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
             const Type* ty = sema_.stmt_types.at(&stmt);
             VarStorage vs = alloc_local_var(fctx, node.name, ty, &stmt, stmt.span);
             llvm::Value* val = emit_expr(node.init.get(), fctx);
+            if (sema_.type_switch_bindings.contains(&stmt)) {
+                // The case's test already matched the dynamic type against ty.
+                const Type* tag_ty = sema_.expr_types.at(node.init.get());
+                llvm::Value* data = builder_.CreateExtractValue(val, 1, "tsw.data");
+                if (ty->is_interface()) {
+                    if (auto it = fctx.type_switch_itabs.find(&stmt); it != fctx.type_switch_itabs.end()) {
+                        val = llvm::UndefValue::get(baf_iface_ty_);
+                        val = builder_.CreateInsertValue(val, it->second, 0);
+                        val = builder_.CreateInsertValue(val, data, 1);
+                    } else {
+                        val = emit_convert_interface(val, tag_ty, ty);
+                    }
+                } else if (ty->is_pointer()) {
+                    val = data;
+                } else {
+                    val = builder_.CreateLoad(to_llvm_type(ty), data, "tsw.value");
+                }
+            }
             builder_.CreateStore(val, get_var_addr(vs));
             sync_struct_roots(fctx, vs);
             fctx.scopes.back().emplace(node.name, vs);

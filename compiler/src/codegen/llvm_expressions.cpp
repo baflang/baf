@@ -261,6 +261,12 @@ llvm::Constant* CodegenImpl::get_or_create_itable(const Type* src_ty, const Type
     const uint64_t id = itable_counter_++;
     for (size_t k = 0; k < iinfo->methods.size(); ++k) {
         const InterfaceMethodSig& im = iinfo->methods[k];
+        // A method's thunk is the same in every table of src_ty.
+        llvm::Function*& shared = ithunks_[{src_ty, im.name}];
+        if (shared != nullptr) {
+            entries.push_back(shared);
+            continue;
+        }
         std::vector<llvm::Type*> p_tys{ptr_ty_};
         for (const Type* pt : im.params) {
             p_tys.push_back(to_llvm_type(pt));
@@ -269,6 +275,7 @@ llvm::Constant* CodegenImpl::get_or_create_itable(const Type* src_ty, const Type
         auto* thunk = llvm::Function::Create(
             thunk_fty, llvm::Function::InternalLinkage,
             std::format("__baf_ithunk_{}_{}_{}", id, k, im.name), *mod_);
+        shared = thunk;
 
         {
             llvm::IRBuilderBase::InsertPointGuard guard(builder_);
@@ -279,20 +286,7 @@ llvm::Constant* CodegenImpl::get_or_create_itable(const Type* src_ty, const Type
             data_ptr->setName("data");
 
             llvm::Value* call_res = nullptr;
-            if (src_ty->is_interface()) {
-                llvm::Value* src_iface = builder_.CreateLoad(baf_iface_ty_, data_ptr, "src.iface");
-                llvm::Value* src_itab = builder_.CreateExtractValue(src_iface, 0, "src.itab");
-                llvm::Value* src_data = builder_.CreateExtractValue(src_iface, 1, "src.data");
-                size_t src_idx = src_ty->interface_info->method_map.at(im.name);
-                llvm::Value* fn_slot = builder_.CreateConstInBoundsGEP1_64(
-                    ptr_ty_, src_itab, 1 + src_idx, "src.fn_slot");
-                llvm::Value* fn_ptr = builder_.CreateLoad(ptr_ty_, fn_slot, "src.fn");
-                std::vector<llvm::Value*> fwd_args{src_data};
-                for (; ait != thunk->arg_end(); ++ait) {
-                    fwd_args.push_back(&*ait);
-                }
-                call_res = builder_.CreateCall(thunk_fty, fn_ptr, fwd_args);
-            } else {
+            {
                 const StructInfo* sinfo = src_ty->is_pointer() ? src_ty->elem->struct_info : src_ty->struct_info;
                 const FuncDecl* mfn = sinfo->methods.at(im.name);
                 const FuncSig& msig = sema_.func_sigs.at(mfn);
@@ -336,6 +330,10 @@ llvm::Value* CodegenImpl::emit_box_interface(llvm::Value* val, const Type* src_t
     if (src_ty == dst_iface) {
         return val;
     }
+    if (src_ty->is_interface() || src_ty->is_any()) {
+        return emit_convert_interface(val, src_ty, dst_iface);
+    }
+    note_boxed_type(src_ty);
     // An any uses the interface layout with a type descriptor in place of the method table.
     llvm::Constant* itab = dst_iface->is_any() ? get_or_create_type_desc(src_ty)
                                               : get_or_create_itable(src_ty, dst_iface);
@@ -349,36 +347,6 @@ llvm::Value* CodegenImpl::emit_box_interface(llvm::Value* val, const Type* src_t
         report_heap_escape(diag_.file(), span, std::format("value of type '{}'", src_ty->name),
                            dst_iface->is_any() ? "boxed as any" : "boxed as interface");
     }
-    if (src_ty->is_interface() && !dst_iface->is_any()) {
-        llvm::Value* src_itab = builder_.CreateExtractValue(val, 0, "widen.itab");
-        llvm::Value* is_nil = builder_.CreateICmpEQ(
-            src_itab, llvm::ConstantPointerNull::get(ptr_ty_), "widen.is_nil");
-        auto* nil_bb = llvm::BasicBlock::Create(*ctx_, "widen.nil", fctx.fn);
-        auto* box_bb = llvm::BasicBlock::Create(*ctx_, "widen.box", fctx.fn);
-        auto* merge_bb = llvm::BasicBlock::Create(*ctx_, "widen.merge", fctx.fn);
-        builder_.CreateCondBr(is_nil, nil_bb, box_bb);
-
-        builder_.SetInsertPoint(nil_bb);
-        llvm::Value* nil_iface = llvm::Constant::getNullValue(baf_iface_ty_);
-        llvm::BasicBlock* nil_end = builder_.GetInsertBlock();
-        builder_.CreateBr(merge_bb);
-
-        builder_.SetInsertPoint(box_bb);
-        llvm::Constant* desc = get_or_create_type_desc(src_ty);
-        llvm::Value* box = emit_gc_alloc_inline(fctx, src_ty, desc, "iface.wrap");
-        builder_.CreateStore(val, box);
-        llvm::Value* boxed_iface = llvm::UndefValue::get(baf_iface_ty_);
-        boxed_iface = builder_.CreateInsertValue(boxed_iface, itab, 0);
-        boxed_iface = builder_.CreateInsertValue(boxed_iface, box, 1);
-        llvm::BasicBlock* box_end = builder_.GetInsertBlock();
-        builder_.CreateBr(merge_bb);
-
-        builder_.SetInsertPoint(merge_bb);
-        llvm::PHINode* phi = builder_.CreatePHI(baf_iface_ty_, 2, "widen.res");
-        phi->addIncoming(nil_iface, nil_end);
-        phi->addIncoming(boxed_iface, box_end);
-        return phi;
-    }
     llvm::Constant* desc = get_or_create_type_desc(src_ty);
     llvm::Value* box = emit_gc_alloc_inline(fctx, src_ty, desc, "iface.box");
     builder_.CreateStore(val, box);
@@ -386,6 +354,129 @@ llvm::Value* CodegenImpl::emit_box_interface(llvm::Value* val, const Type* src_t
     out = builder_.CreateInsertValue(out, itab, 0);
     out = builder_.CreateInsertValue(out, box, 1);
     return out;
+}
+
+void CodegenImpl::note_boxed_type(const Type* ty) {
+    if (boxed_type_set_.insert(ty).second) {
+        boxed_types_.push_back(ty);
+    }
+}
+
+llvm::Constant* CodegenImpl::get_or_create_iface_key(const Type* iface, size_t pkg_id) {
+    if (auto it = iface_keys_.find({iface, pkg_id}); it != iface_keys_.end()) {
+        return it->second;
+    }
+    // Not unnamed_addr: the key's address must be distinct from every other key's.
+    auto* key = new llvm::GlobalVariable(*mod_, llvm::Type::getInt8Ty(*ctx_), true,
+                                         llvm::GlobalValue::PrivateLinkage,
+                                         llvm::ConstantInt::get(llvm::Type::getInt8Ty(*ctx_), 0),
+                                         "__baf_ikey_" + iface->name);
+    key->setAlignment(llvm::Align(1));
+    iface_keys_.emplace(std::pair{iface, pkg_id}, key);
+    runtime_iface_targets_.emplace_back(iface, pkg_id);
+    return key;
+}
+
+llvm::Value* CodegenImpl::emit_dynamic_type_desc(llvm::Value* val, const Type* ty) {
+    llvm::Value* tag = builder_.CreateExtractValue(val, 0, "dyn.tag");
+    if (ty->is_any()) {
+        return tag;
+    }
+    // Slot 0 of a method table is the descriptor. A nil interface reads a null slot instead.
+    if (null_itab_slot_ == nullptr) {
+        null_itab_slot_ = new llvm::GlobalVariable(*mod_, ptr_ty_, true, llvm::GlobalValue::PrivateLinkage,
+                                                   llvm::ConstantPointerNull::get(ptr_ty_), "__baf_null_itab");
+        null_itab_slot_->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+    }
+    llvm::Value* is_nil = builder_.CreateICmpEQ(tag, llvm::ConstantPointerNull::get(ptr_ty_), "dyn.is_nil");
+    llvm::Value* slot = builder_.CreateSelect(is_nil, null_itab_slot_, tag, "dyn.slot");
+    auto* load = builder_.CreateLoad(ptr_ty_, slot, "dyn.desc");
+    load->setMetadata(llvm::LLVMContext::MD_invariant_load, llvm::MDNode::get(*ctx_, {}));
+    return load;
+}
+
+llvm::Value* CodegenImpl::emit_find_itab(llvm::Value* desc, const Type* iface, size_t pkg_id) {
+    llvm::Value* addr = builder_.CreateCall(rt_itab_find_, {desc, get_or_create_iface_key(iface, pkg_id)},
+                                            "itab.addr");
+    return builder_.CreateIntToPtr(addr, ptr_ty_, "itab");
+}
+
+llvm::Value* CodegenImpl::emit_convert_interface(llvm::Value* val, const Type* src_ty, const Type* dst_ty) {
+    if (src_ty == dst_ty) {
+        return val;
+    }
+    llvm::Value* data = builder_.CreateExtractValue(val, 1, "conv.data");
+    llvm::Value* tag;
+    if (dst_ty->is_any()) {
+        tag = emit_dynamic_type_desc(val, src_ty);
+    } else {
+        // A table whose leading methods match dst's can serve as dst's table too.
+        const auto& src_methods = src_ty->interface_info->methods;
+        const auto& dst_methods = dst_ty->interface_info->methods;
+        bool prefix = !src_ty->is_any() && dst_methods.size() <= src_methods.size();
+        for (size_t k = 0; prefix && k < dst_methods.size(); ++k) {
+            prefix = src_methods[k].name == dst_methods[k].name;
+        }
+        if (prefix) {
+            return val;
+        }
+        // The source's methods were checked when the value was stored, so privacy does not apply.
+        tag = emit_find_itab(emit_dynamic_type_desc(val, src_ty), dst_ty, any_package_id);
+    }
+    llvm::Value* out = llvm::UndefValue::get(baf_iface_ty_);
+    out = builder_.CreateInsertValue(out, tag, 0);
+    out = builder_.CreateInsertValue(out, data, 1);
+    return out;
+}
+
+bool CodegenImpl::add_runtime_itabs() {
+    const size_t pending_before = pending_funcs_.size();
+    const size_t type_count = boxed_types_.size();
+    const size_t target_count = runtime_iface_targets_.size();
+    for (size_t ti = 0; ti < type_count; ++ti) {
+        for (size_t di = 0; di < target_count; ++di) {
+            if (ti < paired_types_ && di < paired_targets_) {
+                continue;
+            }
+            const Type* ty = boxed_types_[ti];
+            const auto [iface, pkg_id] = runtime_iface_targets_[di];
+            if (type_satisfies_interface(ty, iface, sema_, pkg_id)) {
+                runtime_itabs_[ty].emplace_back(iface_keys_.at({iface, pkg_id}), get_or_create_itable(ty, iface));
+            }
+        }
+    }
+    paired_types_ = type_count;
+    paired_targets_ = target_count;
+    return pending_funcs_.size() != pending_before || boxed_types_.size() != type_count ||
+           runtime_iface_targets_.size() != target_count;
+}
+
+void CodegenImpl::finish_runtime_itabs() {
+    for (const Type* ty : boxed_types_) {
+        auto it = runtime_itabs_.find(ty);
+        if (it == runtime_itabs_.end()) {
+            continue;
+        }
+        std::vector<llvm::Constant*> entries;
+        for (const auto& [key, itab] : it->second) {
+            entries.push_back(key);
+            entries.push_back(itab);
+        }
+        entries.push_back(llvm::ConstantPointerNull::get(ptr_ty_));
+        auto* arr_ty = llvm::ArrayType::get(ptr_ty_, entries.size());
+        auto* list = new llvm::GlobalVariable(*mod_, arr_ty, true, llvm::GlobalValue::PrivateLinkage,
+                                              llvm::ConstantArray::get(arr_ty, entries),
+                                              "__baf_itabs_" + ty->name);
+        list->setUnnamedAddr(llvm::GlobalValue::UnnamedAddr::Global);
+        auto* desc = llvm::cast<llvm::GlobalVariable>(get_or_create_type_desc(ty));
+        auto* init = llvm::cast<llvm::ConstantStruct>(desc->getInitializer());
+        std::vector<llvm::Constant*> fields;
+        for (unsigned i = 0; i < init->getNumOperands(); ++i) {
+            fields.push_back(init->getOperand(i));
+        }
+        fields[5] = list;
+        desc->setInitializer(llvm::ConstantStruct::get(baf_type_desc_ty_, fields));
+    }
 }
 
 llvm::Value* CodegenImpl::emit_string_concat(llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx) {
