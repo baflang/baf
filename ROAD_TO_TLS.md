@@ -31,13 +31,13 @@ Key agreement and authentication have separate migration paths. Hybrid key agree
 - [x] `hash` — A shared interface for incremental hashes with `write`, `sum`, `reset`, `size`, and `block_size` operations. Support hashing a handshake transcript without losing its state. [Package](std/hash/hash.baf)
 - [x] `crypto/sha256` — SHA-256 with one-shot and incremental APIs. [Package](std/crypto/sha256/sha256.baf) · [FIPS 180-4](https://csrc.nist.gov/pubs/fips/180-4/upd1/final)
 - [x] `crypto/sha512` — SHA-384 and SHA-512 for additional cipher suites and certificate signatures. [Package](std/crypto/sha512/sha512.baf)
-- [ ] `crypto/sha3` — SHA3-256, SHA3-512, SHAKE128, and SHAKE256 for ML-KEM and ML-DSA. Provide a streaming extendable-output API for SHAKE. [FIPS 202](https://csrc.nist.gov/pubs/fips/202/final)
-- [ ] `crypto/subtle` — Constant-time comparison and selection for secrets, MACs, and authentication tags.
-- [ ] `crypto/hmac` — Incremental and one-shot HMAC over `hash`, with constant-time MAC verification. Used for TLS Finished messages.
-- [ ] `crypto/hkdf` — HKDF extract and expand for deriving traffic secrets and keys. Test against the published vectors. [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869.html)
+- [x] `crypto/sha3` — SHA3-224, SHA3-256, SHA3-384, SHA3-512, SHAKE128, and SHAKE256 for ML-KEM and ML-DSA. Provides one-shot and incremental hashes, streaming extendable output, and SHAKE state cloning and reset. [Package](std/crypto/sha3) · [FIPS 202](https://csrc.nist.gov/pubs/fips/202/final)
+- [x] `crypto/subtle` — Constant-time comparison, integer selection, conditional copy, and byte-wise XOR for secrets, MACs, and authentication tags. HMAC uses the shared comparison. [Package](std/crypto/subtle/subtle.baf)
+- [x] `crypto/hmac` — Incremental and one-shot HMAC over `hash`, with constant-time MAC comparison and known-answer tests for SHA-256, SHA-384, and SHA-512. Used for TLS Finished messages. [Package](std/crypto/hmac/hmac.baf) · [Tests](std/crypto/hmac/hmac.test.baf)
+- [x] `crypto/hkdf` — HKDF extract, expand, and combined key derivation for traffic secrets and keys, with the 255-block output limit and published SHA-256 test vectors. [Package](std/crypto/hkdf/hkdf.baf) · [RFC 5869](https://www.rfc-editor.org/rfc/rfc5869.html)
 - [ ] **Secret arithmetic and storage.** Use fixed-size limbs and controlled carry propagation for secret-dependent calculations. Review optimized machine code for secret-dependent branches and memory accesses. Add targeted compiler intrinsics where needed for constant-time operations and clearing owned key buffers without optimization removing the stores. Minimize copies of sensitive values and document the limits of erasure under the GC.
 
-First milestone — SHA-2, SHA-3, SHAKE, HMAC, and HKDF pass known-answer tests, providing the foundations for the TLS key schedule and post-quantum primitives.
+First milestone — **Complete.** SHA-2, SHA-3, SHAKE, HMAC, and HKDF pass known-answer tests, providing the foundations for the TLS key schedule and post-quantum primitives.
 
 ## 2. Record encryption and public-key cryptography
 
@@ -63,14 +63,16 @@ Second milestone — ML-KEM, ML-DSA, X25519, the AEADs, and the required classic
 
 ## 3. Certificates and trust
 
-- [ ] `encoding/asn1` — Strict DER decoding for tag-length-value fields, integers, sequences, sets, bit strings, object identifiers, and ASN.1 time values. Bound nesting and input sizes and reject malformed lengths or encodings. Add encoding where needed for keys and signatures.
-- [ ] `crypto/x509` (certificates) — Parse DER certificates and PEM chains, including subject and issuer, validity, public keys, signature algorithms, extensions, and the original signed bytes.
-- [ ] `crypto/x509` (keys) — Parse SubjectPublicKeyInfo and unencrypted PKCS#8, PKCS#1 RSA, and SEC1 EC private keys. Validate key parameters and check that the selected server private key matches its leaf certificate.
+- [ ] `encoding/asn1` — General-purpose strict DER decoding for tag-length-value fields, integers, sequences, sets, bit strings, object identifiers, and ASN.1 time values. Bound nesting and input sizes, reject malformed lengths and encodings, and add encoding where needed for keys and signatures. X.509 currently uses a bounded internal DER reader. [Current reader](std/crypto/x509/der.baf)
+- [x] `crypto/x509` (certificates) — Parse DER certificates and PEM chains, including subject and issuer, validity, public key metadata, signature algorithms, extensions, and the original signed bytes. [Package](std/crypto/x509/x509.baf)
+- [x] `crypto/x509` (public key metadata) — Parse standalone SubjectPublicKeyInfo and preserve algorithm identifiers, parameters, and key bytes. [Package](std/crypto/x509/x509.baf)
+- [ ] `crypto/x509` (keys) — Decode and validate algorithm-specific public keys and unencrypted PKCS#8, PKCS#1 RSA, and SEC1 EC private keys. Check that the selected server private key matches its leaf certificate.
 - [ ] `crypto/x509` (post-quantum keys and certificates) — Support ML-DSA algorithm identifiers, public and private key formats, and signature verification in X.509 chains per RFC 9881. Keep certificate parsing and path building independent of individual signature algorithms. Prepare for larger keys, signatures, and certificate chains. [RFC 9881](https://www.rfc-editor.org/rfc/rfc9881.html)
 - [ ] `crypto/x509` (verification) — Build a bounded chain to a trusted root using peer-supplied intermediates. Verify signatures, validity, basic constraints, path length, key usage, extended key usage, name constraints, certificate policies, and critical extensions. Reject chains using unsupported critical features or disallowed algorithms. [RFC 5280](https://www.rfc-editor.org/rfc/rfc5280.html)
 - [ ] **Authentication policy.** Support independent constraints on leaf handshake signatures, certificate signatures along the verified chain, and trust anchor public keys. A policy requiring post-quantum authentication must reject any path that relies on a classical-only signing key or signature. A post-quantum leaf alone is insufficient when a classical CA can issue an impersonating certificate.
-- [ ] `crypto/x509` (identity) — Verify the original requested DNS name or IP address against the subject alternative names. Support valid DNS wildcard matching and exact IP address matching. Follow the service identity rules for normalized DNS names, with no Common Name fallback. [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html)
-- [ ] **Trust stores.** Load root certificates from common Linux distribution CA bundles and directories, with an explicit custom trust store option. Keep intermediates supplied by peers separate from trusted roots. Return a verification error if the required trust store is unavailable or no trust path exists. Document the certificate revocation policy and its limitations.
+- [x] `crypto/x509` (identity) — Match the original requested DNS name or IP address against the subject alternative names. Support ASCII DNS names and internationalized A-labels, case-insensitive DNS matching, a wildcard for one entire leftmost label, and exact binary IP matching, with no Common Name fallback. [Package](std/crypto/x509/identity.baf) · [RFC 9525](https://www.rfc-editor.org/rfc/rfc9525.html)
+- [x] `crypto/x509` (certificate pools) — Store explicitly supplied certificates, deduplicate by DER fingerprint, and import PEM bundles. [Package](std/crypto/x509/pool.baf)
+- [ ] **System trust stores.** Load root certificates from common Linux distribution CA bundles and directories. Integrate custom certificate pools and keep intermediates supplied by peers separate from trusted roots. Return a verification error if the required trust store is unavailable or no trust path exists. Document the certificate revocation policy and its limitations.
 
 Third milestone — Verify real RSA and ECDSA certificate chains using Linux trust roots and a local test CA. Verify ML-DSA chains under a dedicated post-quantum test CA. Reject untrusted, expired, incorrectly issued, wrong-host, and malformed chains, and reject classical-only or mixed vulnerable paths when post-quantum authentication is required.
 
@@ -115,7 +117,8 @@ The DNS resolver and HTTP client can be developed alongside the cryptographic pa
 - [ ] `net/http` (client) — Restore HTTP/1.1 requests and responses, streaming bodies, keep-alive, connection pooling, and cancellation over `net.Conn`.
 - [ ] `net/http` (HTTPS client) — Select TLS from the URL scheme, verify the URL hostname or IP address, send SNI for DNS names, negotiate HTTP/1.1 with ALPN, and pool connections by origin and TLS configuration. Propagate verification failures and never fall back to plaintext after a TLS error.
 - [ ] `net/http` (HTTPS server) — Accept a TLS listener through the existing `Server.serve` API and provide a `listen_and_serve_tls` convenience function. Apply handshake deadlines and integrate with graceful shutdown. [Current server](std/net/http/http.baf)
-- [ ] `net/http/httptest` — Start local TLS test servers with a test CA and preconfigured trust in the client for reproducible HTTPS tests.
+- [x] `net/http/httptest` (HTTP) — Synthetic server requests, response recorders with committed header snapshots, and task-scoped loopback HTTP servers. [Package](std/net/http/httptest/httptest.baf)
+- [ ] `net/http/httptest` (HTTPS) — Start local TLS test servers with a test CA and preconfigured trust in the client for reproducible HTTPS tests.
 
 Sixth milestone — A Baf HTTP client can fetch a public HTTPS URL with system roots and a valid hostname, and curl can fetch an HTTPS response served by Baf. Keep the automated equivalents local and deterministic using a test CA.
 

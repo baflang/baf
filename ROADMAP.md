@@ -27,6 +27,7 @@ Done: fixed-length arrays, user-defined variadic functions, type switches (`swit
 - [ ] **`net/http` client.** Restore the HTTP/1.1 client with streaming bodies and connection reuse. Add HTTPS once `net/tls` is available.
 - [ ] **`net/tls`.** TLS 1.3 client and server connections with certificate verification and task-aware I/O. Ship hybrid key agreement (`X25519MLKEM768`) and classical compatibility without gating initial HTTPS on ML-DSA. See [ROAD_TO_TLS.md](ROAD_TO_TLS.md) for crypto, ASN.1, and X.509 milestones.
 - [x] **`crypto/hmac` and `hash/crc32`.** Incremental and one-shot HMAC with constant-time MAC comparison, plus IEEE, Castagnoli, and Koopman CRC-32. [HMAC](std/crypto/hmac) · [CRC-32](std/hash/crc32)
+- [x] **Cryptographic foundations.** `crypto/hkdf` for key derivation, `crypto/subtle` for constant-time operations, and `crypto/sha3` for SHA-3 and streaming SHAKE. The first milestone in [ROAD_TO_TLS.md](ROAD_TO_TLS.md) is complete.
 - [x] **`crypto/x509` (parsing and identity).** DER and PEM certificates, public key metadata, certificate pools, and DNS/IP subject alternative name matching. [Package](std/crypto/x509)
 - [x] **`net/http/httptest` (HTTP).** Synthetic requests, response recorders, and task-scoped loopback HTTP servers. [Package](std/net/http/httptest)
 - [ ] **TLS support follow-ups.** X.509 key decoding, certificate chain verification, system trust stores, and HTTPS test servers. See [ROAD_TO_TLS.md](ROAD_TO_TLS.md).
@@ -42,7 +43,7 @@ Done: fixed-length arrays, user-defined variadic functions, type switches (`swit
 
 ### Remaining standard library
 
-Done — **P1 (all complete):** `encoding/base64`, `encoding/csv`, `encoding/hex`, `encoding/toml`, `encoding/utf8`, `flag`, `io/fs`, `log`, `maps`, `math/rand`, `net/url`, `os/env`, `os/signal`, `path/filepath`, `regexp`, and `unicode`. **P2:** `crypto/hmac`, `crypto/sha256`, `crypto/sha512`, `encoding/pem`, `hash`, and `hash/crc32`.
+Done — **P1 (all complete):** `encoding/base64`, `encoding/csv`, `encoding/hex`, `encoding/toml`, `encoding/utf8`, `flag`, `io/fs`, `log`, `maps`, `math/rand`, `net/url`, `os/env`, `os/signal`, `path/filepath`, `regexp`, and `unicode`. **P2:** `crypto/hkdf`, `crypto/hmac`, `crypto/sha256`, `crypto/sha3`, `crypto/sha512`, `crypto/subtle`, `encoding/pem`, `hash`, and `hash/crc32`.
 
 - [ ] `archive/tar` — Stream TAR archives for backups and packaging.
 - [ ] `archive/zip` — Read and write ZIP archives.
