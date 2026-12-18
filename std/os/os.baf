@@ -28,6 +28,25 @@ pub const o_trunc  i64 = 512
 // Appends writes to the end of the file.
 pub const o_append i64 = 1024
 
+// Mask of the file type bits in a mode.
+pub const mode_type_mask    u32 = 0xf000
+// File type bits of a named pipe.
+pub const mode_fifo         u32 = 0x1000
+// File type bits of a character device.
+pub const mode_char_device  u32 = 0x2000
+// File type bits of a directory.
+pub const mode_dir          u32 = 0x4000
+// File type bits of a block device.
+pub const mode_block_device u32 = 0x6000
+// File type bits of a regular file.
+pub const mode_regular      u32 = 0x8000
+// File type bits of a symbolic link.
+pub const mode_symlink      u32 = 0xa000
+// File type bits of a Unix domain socket.
+pub const mode_socket       u32 = 0xc000
+// Mask of the permission, setuid, setgid and sticky bits in a mode.
+pub const mode_perm_mask    u32 = 0xfff
+
 // Seeks relative to the beginning of the file.
 pub const seek_start   i64 = 0
 // Seeks relative to the current file offset.
@@ -62,9 +81,10 @@ pub type PathError struct {
     pub code i64
 }
 
-// Returns the formatted error message for e.
+// Returns the formatted error message for e, such as
+// "open /x: no such file or directory (errno 2)".
 pub fn (e *PathError) error() str {
-    return e.op + " " + e.path + ": errno " + strconv.itoa(e.code)
+    return e.op + " " + e.path + ": " + strerror(e.code) + " (errno " + strconv.itoa(e.code) + ")"
 }
 
 fn path_error(op str, path str, errno_pos i64) error {
@@ -80,7 +100,7 @@ pub fn is_not_exist(err error) bool {
     if err == nil {
         return false
     }
-    return strings.contains(err.error(), ": errno 2")
+    return strings.contains(err.error(), "(errno 2)")
 }
 
 // Reports whether err indicates a file or directory already exists (EEXIST).
@@ -88,7 +108,7 @@ pub fn is_exist(err error) bool {
     if err == nil {
         return false
     }
-    return strings.contains(err.error(), ": errno 17")
+    return strings.contains(err.error(), "(errno 17)")
 }
 
 // Reports whether err indicates a permission failure (EPERM or EACCES).
@@ -97,8 +117,7 @@ pub fn is_permission(err error) bool {
         return false
     }
     msg := err.error()
-    return strings.contains(msg, ": errno 1") && !strings.contains(msg, ": errno 17") ||
-           strings.contains(msg, ": errno 13")
+    return strings.contains(msg, "(errno 1)") || strings.contains(msg, "(errno 13)")
 }
 
 // Returns the command-line arguments, starting with the program name.
@@ -259,23 +278,55 @@ pub fn temp_dir() str {
 // Metadata describing a file or directory.
 pub type FileInfo struct {
     // Base name of the file.
-    pub name     str
+    pub name       str
     // File size in bytes.
-    pub size     i64
-    // File mode and permission bits.
-    pub mode     u32
+    pub size       i64
+    // File type and permission bits. Compare mode & mode_type_mask with the
+    // mode_* type constants.
+    pub mode       u32
     // Last modification time.
-    pub mod_time time.Time
+    pub mod_time   time.Time
     // Whether the entry is a directory.
-    pub is_dir   bool
+    pub is_dir     bool
+    // Whether the entry is a symbolic link. Only lstat reports links;
+    // stat follows them.
+    pub is_symlink bool
+    // ID of the device holding the file.
+    pub dev        u64
+    // Inode number. Together with dev it identifies the file, so hard links
+    // to one file share both.
+    pub ino        u64
+    // Number of hard links.
+    pub nlink      u64
+    // Owner user ID.
+    pub uid        u32
+    // Owner group ID.
+    pub gid        u32
+    // Device ID, for a character or block device.
+    pub rdev       u64
+    // Allocated storage in 512-byte units, whatever the file system's block size.
+    pub blocks     i64
+    // Preferred block size for I/O.
+    pub blksize    i64
+    // Last access time.
+    pub access_time time.Time
+    // Last status change time.
+    pub change_time time.Time
 }
 
 // Summary entry returned when reading a directory.
 pub type DirEntry struct {
     // Entry name within the parent directory.
-    pub name   str
-    // Whether the entry is a directory.
-    pub is_dir bool
+    pub name       str
+    // Whether the entry is a directory. A symbolic link to a directory is not.
+    pub is_dir     bool
+    // Whether the entry is a symbolic link.
+    pub is_symlink bool
+    // File type bits, comparable with the mode_* type constants. Zero if
+    // the type could not be determined.
+    pub kind       u32
+    // Inode number.
+    pub ino        u64
 }
 
 // Represents an open file descriptor.
@@ -433,13 +484,35 @@ fn base_name(path str) str {
 }
 
 fn info_from_raw(path str, st *RawStat) FileInfo {
+    kind := st.mode & mode_type_mask
     return FileInfo{
         name: base_name(path),
         size: st.size,
         mode: st.mode,
-        mod_time: time.unix(st.mtime, 0),
-        is_dir: st.mode & mode_type_mask == mode_dir,
+        mod_time: time.unix(st.mtime, st.mtime_nsec),
+        is_dir: kind == mode_dir,
+        is_symlink: kind == mode_symlink,
+        dev: st.dev,
+        ino: st.ino,
+        nlink: u64(st.nlink),
+        uid: st.uid,
+        gid: st.gid,
+        rdev: st.rdev,
+        blocks: st.blocks,
+        blksize: i64(st.blksize),
+        access_time: time.unix(st.atime, st.atime_nsec),
+        change_time: time.unix(st.ctime, st.ctime_nsec),
     }
+}
+
+// Reports whether file descriptor fd refers to a terminal.
+pub fn isatty(fd i64) bool {
+    return fd >= 0 && raw_isatty(fd)
+}
+
+// Reports whether the file refers to a terminal.
+pub fn (f *File) is_terminal() bool {
+    return f != nil && isatty(f.raw_fd)
 }
 
 // Returns the FileInfo describing the open file.
@@ -555,14 +628,44 @@ pub fn write_file(path str, data []u8, perm u32) error {
     return cerr
 }
 
-// Returns the FileInfo describing the named file or directory.
+// Returns the FileInfo describing the named file or directory, following
+// symbolic links.
 pub fn stat(path str) (FileInfo, error) {
     var raw RawStat
-    rc := raw_stat(path, &raw)
+    rc := raw_stat(path, &raw, 0)
     if rc < 0 {
         return FileInfo{}, path_error("stat", path, -rc)
     }
     return info_from_raw(path, &raw), nil
+}
+
+// Returns the FileInfo describing the named file. If it is a symbolic link,
+// the result describes the link itself rather than its target.
+pub fn lstat(path str) (FileInfo, error) {
+    var raw RawStat
+    rc := raw_stat(path, &raw, at_symlink_nofollow)
+    if rc < 0 {
+        return FileInfo{}, path_error("lstat", path, -rc)
+    }
+    return info_from_raw(path, &raw), nil
+}
+
+// Returns the target of the named symbolic link.
+pub fn readlink(path str) (str, error) {
+    size := i64(256)
+    for {
+        buf := make([]u8, size)
+        n := raw_readlink(path, buf)
+        if n < 0 {
+            return "", path_error("readlink", path, -n)
+        }
+        if n < size {
+            return unsafe.str_from_bytes(buf[:n]), nil
+        }
+        // The target may have been truncated.
+        size *= 2
+    }
+    return "", nil
 }
 
 // Reports whether stat succeeds for path.
@@ -645,6 +748,14 @@ fn join_path(dir str, name str) str {
 
 // Reads the named directory and returns its entries sorted by name.
 pub fn read_dir(path str) ([]DirEntry, error) {
+    entries := try read_dir_unsorted(path)
+    slices.sort_func(entries, (a DirEntry, b DirEntry) => strings.compare(a.name, b.name))
+    return entries, nil
+}
+
+// Reads the named directory and returns its entries in the order the file
+// system lists them, without "." and "..".
+pub fn read_dir_unsorted(path str) ([]DirEntry, error) {
     f := try open(path)
     defer f.close()
 
@@ -660,23 +771,25 @@ pub fn read_dir(path str) ([]DirEntry, error) {
         }
         off := 0
         for off < n {
-            name, kind, reclen := parse_dirent(kbuf[off:n])
+            name, dtype, ino, reclen := parse_dirent(kbuf[off:n])
             off += reclen
             if name == "." || name == ".." {
                 continue
             }
-            is_d := kind == dirent_dir
-            if kind == dirent_unknown {
-                st, serr := stat(join_path(path, name))
+            // A dirent type, shifted into place, equals the mode's type bits.
+            kind := u32(dtype) << 12
+            if dtype == dirent_unknown {
+                st, serr := lstat(join_path(path, name))
                 if serr == nil {
-                    is_d = st.is_dir
+                    kind = st.mode & mode_type_mask
                 }
             }
-            entries = append(entries, DirEntry{name: name, is_dir: is_d})
+            entries = append(entries, DirEntry{
+                name: name, is_dir: kind == mode_dir, is_symlink: kind == mode_symlink,
+                kind: kind, ino: ino,
+            })
         }
     }
-
-    slices.sort_func(entries, (a DirEntry, b DirEntry) => strings.compare(a.name, b.name))
     return entries, nil
 }
 
@@ -716,6 +829,24 @@ pub fn rename(oldpath str, newpath str) error {
     rc := raw_rename(oldpath, newpath)
     if rc < 0 {
         return path_error("rename", oldpath, -rc)
+    }
+    return nil
+}
+
+// Creates newpath as a symbolic link to target. The target need not exist.
+pub fn symlink(target str, newpath str) error {
+    rc := raw_symlink(target, newpath)
+    if rc < 0 {
+        return path_error("symlink", newpath, -rc)
+    }
+    return nil
+}
+
+// Creates newpath as a hard link to the file oldpath.
+pub fn link(oldpath str, newpath str) error {
+    rc := raw_link(oldpath, newpath)
+    if rc < 0 {
+        return path_error("link", newpath, -rc)
     }
     return nil
 }

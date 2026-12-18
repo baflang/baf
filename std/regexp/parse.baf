@@ -14,9 +14,16 @@ const node_concat i64 = 5
 const node_alt i64 = 6
 const node_group i64 = 7
 const node_repeat i64 = 8
+const node_backref i64 = 9
 
 const flag_multiline i64 = 1
 const flag_dot_all i64 = 2
+const flag_fold i64 = 4
+
+const tok_none i64 = 0
+const tok_open i64 = 1
+const tok_close i64 = 2
+const tok_alt i64 = 3
 
 type Node struct {
     kind i64
@@ -34,11 +41,13 @@ type Node struct {
 
 type Parser struct {
     pattern str
+    syntax i64
     pos i64
     groups i64
     flags i64
     nodes []Node
     names map[str]i64
+    backrefs bool
 }
 
 type ParseFrame struct {
@@ -91,16 +100,56 @@ fn (p *Parser) take(ch u8) bool {
     return true
 }
 
+// Consumes a grouping or alternation operator and returns its token, or
+// returns tok_none without consuming anything.
+fn (p *Parser) operator() i64 {
+    if p.syntax == syntax_bre {
+        if p.peek() != '\\' || p.pos + 1 == len(p.pattern) {
+            return tok_none
+        }
+        token := tok_none
+        switch p.pattern[p.pos+1] {
+        case '(':
+            token = tok_open
+        case ')':
+            token = tok_close
+        case '|':
+            token = tok_alt
+        }
+        if token != tok_none {
+            p.pos += 2
+        }
+        return token
+    }
+    token := tok_none
+    switch p.peek() {
+    case '(':
+        token = tok_open
+    case ')':
+        token = tok_close
+    case '|':
+        token = tok_alt
+    }
+    if token != tok_none {
+        p.pos++
+    }
+    return token
+}
+
 fn (p *Parser) expression() (i64, error) {
     frames := []ParseFrame{ParseFrame{}}
     for p.pos < len(p.pattern) {
         last := len(frames) - 1
         start := p.pos
-        switch p.peek() {
-        case '(':
-            p.pos++
+        switch p.operator() {
+        case tok_open:
             flags := p.flags
-            group := try p.open_group(start)
+            group := 0
+            if p.syntax == syntax_perl {
+                group = try p.open_group(start)
+            } else {
+                group = try p.new_group(start, "")
+            }
             if group < 0 {
                 continue
             }
@@ -110,18 +159,16 @@ fn (p *Parser) expression() (i64, error) {
             frames = append(frames, ParseFrame{
                 opening: start, sequence_start: p.pos, group: group, saved_flags: flags,
             })
-        case '|':
-            p.pos++
+        case tok_alt:
             frame := &frames[last]
             sequence := p.finish_sequence(frame)
             frame.alternatives = append(frame.alternatives, sequence)
             frame.sequence = nil
             frame.sequence_start = p.pos
-        case ')':
+        case tok_close:
             if last == 0 {
                 return 0, compile_error(start, "unexpected closing parenthesis")
             }
-            p.pos++
             frame := &frames[last]
             child := p.finish_frame(frame)
             if frame.group != 0 {
@@ -134,8 +181,14 @@ fn (p *Parser) expression() (i64, error) {
             frames = frames[:last]
             try p.add_term(&frames[last-1], child)
         default:
-            child := try p.atom()
-            try p.add_term(&frames[last], child)
+            frame := &frames[last]
+            child := 0
+            if p.syntax == syntax_perl {
+                child = try p.atom()
+            } else {
+                child = try p.posix_atom(len(frame.sequence) == 0)
+            }
+            try p.add_term(frame, child)
         }
     }
     if len(frames) != 1 {
@@ -145,7 +198,12 @@ fn (p *Parser) expression() (i64, error) {
 }
 
 fn (p *Parser) add_term(frame *ParseFrame, child i64) error {
-    term := try p.quantify(child)
+    term := 0
+    if p.syntax == syntax_perl {
+        term = try p.quantify(child)
+    } else {
+        term = try p.posix_quantify(child)
+    }
     frame.sequence = append(frame.sequence, term)
     return nil
 }
@@ -201,6 +259,9 @@ fn (p *Parser) atom() (i64, error) {
         return p.add(Node{kind: node_assert, offset: start, value: assertion, nullable: true}), nil
     case '\\':
         node := try p.escape(start, false)
+        if node.kind == node_literal {
+            return p.literal(start, node.value), nil
+        }
         return p.add(node), nil
     case '*', '+', '?', '{':
         return 0, compile_error(start, "repetition has no operand")
@@ -210,7 +271,30 @@ fn (p *Parser) atom() (i64, error) {
 
     cp, width := utf8.decode_string(p.pattern[start:])
     p.pos = start + width
-    return p.add(Node{kind: node_literal, offset: start, value: cp}), nil
+    return p.literal(start, cp), nil
+}
+
+// Adds a node matching cp, or its other cases too under case folding.
+fn (p *Parser) literal(start i64, cp i64) i64 {
+    if (p.flags & flag_fold) != 0 {
+        a, b := fold_others(cp)
+        if a >= 0 {
+            ranges := []CodeRange{CodeRange{cp, cp}, CodeRange{a, a}}
+            if b >= 0 {
+                ranges = append(ranges, CodeRange{b, b})
+            }
+            return p.add(Node{kind: node_class, offset: start, ranges: merge_ranges(ranges)})
+        }
+    }
+    return p.add(Node{kind: node_literal, offset: start, value: cp})
+}
+
+fn (p *Parser) backref(start i64, group i64) (Node, error) {
+    if group > p.groups {
+        return Node{}, compile_error(start, "backreference to an undefined group")
+    }
+    p.backrefs = true
+    return Node{kind: node_backref, offset: start, value: group, negated: (p.flags & flag_fold) != 0, nullable: true}, nil
 }
 
 fn (p *Parser) open_group(start i64) (i64, error) {
@@ -240,6 +324,10 @@ fn (p *Parser) open_group(start i64) (i64, error) {
     if !capture {
         return 0, nil
     }
+    return p.new_group(start, name)
+}
+
+fn (p *Parser) new_group(start i64, name str) (i64, error) {
     if p.groups >= max_groups {
         return 0, compile_error(start, "capture limit exceeded")
     }
@@ -283,6 +371,8 @@ fn (p *Parser) read_flags() error {
             flag = flag_multiline
         case 's':
             flag = flag_dot_all
+        case 'i':
+            flag = flag_fold
         case '-':
             if clearing {
                 return compile_error(p.pos, "unexpected '-' in flags")
@@ -412,9 +502,28 @@ fn (p *Parser) escape(start i64, in_class bool) (Node, error) {
             return Node{}, compile_error(start, "octal escapes are unsupported")
         }
         node.value = 0
+    case 'k':
+        if in_class {
+            return Node{}, compile_error(start, "backreference inside character class")
+        }
+        if !p.take('<') {
+            return Node{}, compile_error(p.pos, "expected '<' after \\k")
+        }
+        name := try p.group_name()
+        if p.names == nil {
+            return Node{}, compile_error(start, "backreference to an undefined group")
+        }
+        group, ok := p.names[name]
+        if !ok {
+            return Node{}, compile_error(start, "backreference to an undefined group")
+        }
+        return p.backref(start, group)
     default:
         if ascii_digit(ch) {
-            return Node{}, compile_error(start, "backreferences are unsupported")
+            if in_class {
+                return Node{}, compile_error(start, "backreference inside character class")
+            }
+            return p.backref(start, i64(ch - '0'))
         }
         if ch < ' ' || ch > '~' || ascii_letter(ch) {
             return Node{}, compile_error(start, "unsupported escape")

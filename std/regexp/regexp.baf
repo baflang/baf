@@ -1,27 +1,34 @@
 //! Regular expressions with leftmost-first matching. Alternatives are tried
 //! in written order, and repetitions are greedy unless followed by `?`.
+//! compile_with also offers POSIX basic and extended syntax, case-insensitive
+//! matching, and leftmost-longest matching.
 //!
 //! Patterns support literals, `.`, character classes and ranges, `|`, groups
 //! `(...)`, `(?:...)` and `(?<name>...)`, and repetitions `?`, `*`, `+`,
 //! `{n}`, `{n,}` and `{n,m}`. The escape sequences `\d`, `\s` and `\w`
-//! and their uppercase complements use ASCII definitions.
+//! and their uppercase complements use ASCII definitions, as do the POSIX
+//! classes such as `[[:alpha:]]` and `[[:^space:]]` inside brackets.
 //!
 //! The assertions `^` and `$` match the start and end of the input. The
 //! `m` flag also enables line boundaries, based on LF. The `s` flag makes
-//! `.` match LF. Set flags with `(?ms)` or scope them with `(?ms:...)`.
-//! Use `-` to clear flags. `\A` and `\z` always refer to the entire input,
-//! and `\b` and `\B` use ASCII word boundaries.
+//! `.` match LF, and the `i` flag folds case. Set flags with `(?msi)` or
+//! scope them with `(?msi:...)`. Use `-` to clear flags. `\A` and `\z`
+//! always refer to the entire input, and `\b` and `\B` use ASCII word
+//! boundaries.
 //!
 //! Use `\xHH` or `\x{...}` for a hexadecimal code point. Capture names
 //! use ASCII letters, digits and underscores, begin with a letter or
-//! underscore, and must be unique. Backreferences, lookaround, Unicode
-//! property classes and case-insensitive matching are unsupported.
+//! underscore, and must be unique. `\1` to `\9` and `\k<name>` match the
+//! text a group captured; they fail if the group did not participate.
+//! Lookaround and Unicode property classes are unsupported. Case folding
+//! covers Latin, Greek, Cyrillic, Armenian and fullwidth Latin letters.
 //!
 //! Patterns must be valid UTF-8. Each malformed input byte is read as U+FFFD.
-//! All offsets count bytes in the original string. A single search takes
-//! linear time in the input size for a fixed pattern. Operations that find
-//! successive matches can revisit input when a higher-priority alternative
-//! reads past the selected match.
+//! All offsets count bytes in the original string. Without backreferences,
+//! a single search takes linear time in the input size for a fixed pattern.
+//! Operations that find successive matches can revisit input when a
+//! higher-priority alternative reads past the selected match. A pattern with
+//! backreferences is matched by backtracking, which can take exponential time.
 //!
 //! ```baf
 //! import (
@@ -59,11 +66,47 @@ pub fn (e CompileError) error() str {
     return fmt.sprintf("regexp: %s at byte %d", e.message, e.offset)
 }
 
+// The pattern syntax for compile_with.
+// Perl-like syntax, as accepted by compile.
+pub const syntax_perl i64 = 0
+// POSIX extended syntax (ERE), as used by `grep -E`. GNU extensions are
+// accepted: `\w`, `\W`, `\s`, `\S`, `\b`, `\B`, `\<`, `\>`, `\``,
+// `\'` and backreferences `\1` to `\9`. Another escaped character stands
+// for itself. In brackets a backslash is an ordinary character. A repetition
+// operator with nothing to repeat, or a '{' that does not begin an interval,
+// is a literal character.
+pub const syntax_ere i64 = 1
+// POSIX basic syntax (BRE), as used by `grep`. Groups, intervals and
+// alternation are written `\(...\)`, `\{m,n\}` and `\|`, and `\+` and
+// `\?` are repetitions. `^` and `$` are anchors only at the beginning and
+// end of an expression, and `*` at the beginning is a literal. The GNU
+// escapes of syntax_ere are accepted.
+pub const syntax_bre i64 = 2
+
+// Settings for compile_with. The zero value gives the behavior of compile.
+pub type Options struct {
+    // One of syntax_perl, syntax_ere or syntax_bre.
+    pub syntax i64
+    // Folds case throughout the pattern, as if it began with `(?i)`.
+    pub case_insensitive bool
+    // Makes `^` and `$` also match at line boundaries, as if the pattern
+    // began with `(?m)`.
+    pub multiline bool
+    // Selects leftmost-longest matching, as POSIX requires: of the matches
+    // that start earliest, the longest is chosen. Otherwise alternatives and
+    // repetitions are tried in priority order. Captures still follow priority
+    // order among matches of the chosen length.
+    pub longest bool
+}
+
 // A compiled expression. Obtain one with compile and share it across tasks.
 pub type Regexp struct {
     program []Instruction
     entry i64
     groups i64
+    longest bool
+    has_backrefs bool
+    loops i64
     names map[str]i64
     anchored bool
     has_assertions bool
@@ -106,12 +149,29 @@ fn (re *Regexp) release(vm *Machine) void {
 // Compiles a UTF-8 pattern. Reports syntax and size errors as CompileError.
 // Each explicit repetition bound must be at most 1000.
 pub fn compile(pattern str) (*Regexp, error) {
-    p := Parser{pattern: pattern}
+    return compile_with(pattern, Options{})
+}
+
+// Compiles a UTF-8 pattern with the given syntax and matching options.
+pub fn compile_with(pattern str, options Options) (*Regexp, error) {
+    if options.syntax < syntax_perl || options.syntax > syntax_bre {
+        return nil, compile_error(0, "unknown syntax")
+    }
+    p := Parser{pattern: pattern, syntax: options.syntax}
+    if options.case_insensitive {
+        p.flags = p.flags | flag_fold
+    }
+    if options.multiline {
+        p.flags = p.flags | flag_multiline
+    }
     root := try p.parse()
     c := Compiler{nodes: p.nodes}
     accept := try c.emit(Instruction{op: op_match}, 0)
     entry := try c.build(root, accept)
-    re := Regexp{program: c.program, entry: entry, groups: p.groups, names: p.names}
+    re := Regexp{
+        program: c.program, entry: entry, groups: p.groups, names: p.names,
+        longest: options.longest, has_backrefs: p.backrefs, loops: c.loops,
+    }
     re.prepare_search()
     return &re, nil
 }
