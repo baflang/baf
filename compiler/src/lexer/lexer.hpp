@@ -10,7 +10,8 @@ namespace baf_lang {
 
 class Lexer {
 public:
-    Lexer(std::string_view source, DiagnosticEngine& diag);
+    Lexer(std::string_view source, DiagnosticEngine& diag,
+          std::vector<SourceSpan>* comments = nullptr);
 
     [[nodiscard]] std::vector<Token> tokenize();
     [[nodiscard]] static bool is_identifier(std::string_view text) noexcept;
@@ -32,6 +33,7 @@ private:
 
     std::string_view src_;
     DiagnosticEngine& diag_;
+    std::vector<SourceSpan>* comments_;
     size_t pos_ = 0;
     uint32_t line_ = 1;
     uint32_t col_ = 1;

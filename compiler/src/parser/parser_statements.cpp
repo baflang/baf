@@ -10,6 +10,7 @@ std::unique_ptr<BlockStmt> Parser::parse_block() {
     if (!expect(TokenKind::LBrace, "expected '{'")) {
         return nullptr;
     }
+    mark(SyntaxRole::Block);
     bool saved_allow = allow_struct_lit_;
     allow_struct_lit_ = true;
     auto block = std::make_unique<BlockStmt>();
@@ -284,6 +285,7 @@ std::unique_ptr<Stmt> Parser::parse_if_stmt() {
     std::unique_ptr<Expr> cond;
 
     if (match(TokenKind::Semicolon)) {
+        mark(SyntaxRole::HeaderSemicolon);
         init = std::move(first);
         cond = parse_expr();
     } else if (auto* es = std::get_if<ExprStmt>(&first->node)) {
@@ -368,6 +370,7 @@ std::unique_ptr<Stmt> Parser::parse_for_stmt() {
         allow_struct_lit_ = false;
 
         if (match(TokenKind::Semicolon)) {
+            mark(SyntaxRole::HeaderSemicolon);
             if (!check(TokenKind::Semicolon)) {
                 cond = parse_expr();
                 if (!cond) {
@@ -379,6 +382,7 @@ std::unique_ptr<Stmt> Parser::parse_for_stmt() {
                 allow_struct_lit_ = saved_allow;
                 return nullptr;
             }
+            mark(SyntaxRole::HeaderSemicolon);
             if (!check(TokenKind::LBrace)) {
                 post = parse_simple_stmt(false);
                 if (!post) {
@@ -393,6 +397,7 @@ std::unique_ptr<Stmt> Parser::parse_for_stmt() {
                 return nullptr;
             }
             if (match(TokenKind::Semicolon)) {
+                mark(SyntaxRole::HeaderSemicolon);
                 init = std::move(first);
                 if (!check(TokenKind::Semicolon)) {
                     cond = parse_expr();
@@ -405,6 +410,7 @@ std::unique_ptr<Stmt> Parser::parse_for_stmt() {
                     allow_struct_lit_ = saved_allow;
                     return nullptr;
                 }
+                mark(SyntaxRole::HeaderSemicolon);
                 if (!check(TokenKind::LBrace)) {
                     post = parse_simple_stmt(false);
                     if (!post) {
@@ -447,6 +453,7 @@ std::unique_ptr<Stmt> Parser::parse_switch_stmt() {
 
     if (!check(TokenKind::LBrace)) {
         if (match(TokenKind::Semicolon)) {
+            mark(SyntaxRole::HeaderSemicolon);
             if (!check(TokenKind::LBrace)) {
                 tag = parse_expr();
                 if (!tag) {
@@ -461,6 +468,7 @@ std::unique_ptr<Stmt> Parser::parse_switch_stmt() {
                 return nullptr;
             }
             if (match(TokenKind::Semicolon)) {
+                mark(SyntaxRole::HeaderSemicolon);
                 init = std::move(first);
                 if (!check(TokenKind::LBrace)) {
                     tag = parse_expr();
@@ -483,6 +491,7 @@ std::unique_ptr<Stmt> Parser::parse_switch_stmt() {
     if (!expect(TokenKind::LBrace, "expected '{' in switch statement")) {
         return nullptr;
     }
+    mark(SyntaxRole::SwitchBlock);
     consume_semicolons();
 
     std::vector<SwitchClauseVariant> clauses;
@@ -510,6 +519,7 @@ std::unique_ptr<Stmt> Parser::parse_type_switch_stmt(SourceLoc start) {
     std::unique_ptr<Stmt> init;
     std::unique_ptr<Stmt> head = parse_simple_stmt(true);
     if (head && match(TokenKind::Semicolon)) {
+        mark(SyntaxRole::HeaderSemicolon);
         init = std::move(head);
         head = parse_simple_stmt(true);
     }
@@ -540,6 +550,7 @@ std::unique_ptr<Stmt> Parser::parse_type_switch_stmt(SourceLoc start) {
     if (!expect(TokenKind::LBrace, "expected '{' in switch statement")) {
         return nullptr;
     }
+    mark(SyntaxRole::SwitchBlock);
     consume_semicolons();
 
     std::vector<SwitchClauseVariant> clauses;
@@ -619,6 +630,7 @@ bool Parser::parse_switch_clauses(std::vector<SwitchClauseVariant>& out) {
     while (!at_end() && !check(TokenKind::RBrace)) {
         if (check(TokenKind::KwComptime)) {
             advance();
+            mark(SyntaxRole::CaseStart);
             if (match(TokenKind::KwIf)) {
                 auto cif = parse_comptime_switch_if();
                 if (!cif) return false;
@@ -638,6 +650,7 @@ bool Parser::parse_switch_clauses(std::vector<SwitchClauseVariant>& out) {
         SourceLoc c_start = peek().span.start;
         SwitchCase sc;
         if (type_switch_ && match(TokenKind::KwCase)) {
+            mark(SyntaxRole::CaseStart);
             do {
                 if (check(TokenKind::KwNil)) {
                     if (sc.has_nil) {
@@ -652,12 +665,14 @@ bool Parser::parse_switch_clauses(std::vector<SwitchClauseVariant>& out) {
                 sc.types.push_back(std::move(ct));
             } while (match(TokenKind::Comma));
         } else if (match(TokenKind::KwCase)) {
+            mark(SyntaxRole::CaseStart);
             do {
                 auto ce = parse_expr();
                 if (!ce) return false;
                 sc.exprs.push_back(std::move(ce));
             } while (match(TokenKind::Comma));
         } else if (match(TokenKind::KwDefault)) {
+            mark(SyntaxRole::CaseStart);
             sc.is_default = true;
         } else {
             diag_.report_error(peek().span, "expected 'case', 'default', or 'comptime' in switch body");
@@ -666,6 +681,7 @@ bool Parser::parse_switch_clauses(std::vector<SwitchClauseVariant>& out) {
         if (!expect(TokenKind::Colon, "expected ':' after switch case")) {
             return false;
         }
+        mark(SyntaxRole::CaseColon);
         consume_semicolons();
         if (type_switch_ && !type_switch_->bind_name.empty()) {
             const SourceSpan bind_span{c_start, prev().span.end};
@@ -709,6 +725,7 @@ std::unique_ptr<ComptimeSwitchIf> Parser::parse_comptime_switch_if() {
     if (!expect(TokenKind::LBrace, "expected '{' after 'comptime if' condition in switch")) {
         return nullptr;
     }
+    mark(SyntaxRole::ClauseBlock);
     consume_semicolons();
     std::vector<SwitchClauseVariant> then_clauses;
     if (!parse_switch_clauses(then_clauses)) {
@@ -731,6 +748,7 @@ std::unique_ptr<ComptimeSwitchIf> Parser::parse_comptime_switch_if() {
             if (!expect(TokenKind::LBrace, "expected '{' after 'else' in switch")) {
                 return nullptr;
             }
+            mark(SyntaxRole::ClauseBlock);
             consume_semicolons();
             if (!parse_switch_clauses(else_clauses)) {
                 return nullptr;
@@ -765,20 +783,24 @@ std::unique_ptr<ComptimeSwitchFor> Parser::parse_comptime_switch_for() {
     if (!expect(TokenKind::Lt, "expected '<' after 'fields_of'")) {
         return nullptr;
     }
+    mark(SyntaxRole::GenericList);
     auto target_type = parse_type();
     if (!target_type) return nullptr;
+    match(TokenKind::Comma);
     if (!expect_gt("expected '>' closing 'fields_of<...>'")) {
         return nullptr;
     }
     if (!expect(TokenKind::LParen, "expected '(' after 'fields_of<...>'")) {
         return nullptr;
     }
+    mark(SyntaxRole::AttachedList);
     if (!expect(TokenKind::RParen, "expected ')' after 'fields_of<...>('")) {
         return nullptr;
     }
     if (!expect(TokenKind::LBrace, "expected '{' in 'comptime for' switch body")) {
         return nullptr;
     }
+    mark(SyntaxRole::ClauseBlock);
     consume_semicolons();
     std::vector<SwitchClauseVariant> body_clauses;
     if (!parse_switch_clauses(body_clauses)) {
@@ -850,14 +872,17 @@ std::unique_ptr<Stmt> Parser::parse_comptime_for_stmt() {
     if (!expect(TokenKind::Lt, "expected '<' after 'fields_of'")) {
         return nullptr;
     }
+    mark(SyntaxRole::GenericList);
     auto target_type = parse_type();
     if (!target_type) return nullptr;
+    match(TokenKind::Comma);
     if (!expect_gt("expected '>' closing 'fields_of<...>'")) {
         return nullptr;
     }
     if (!expect(TokenKind::LParen, "expected '(' after 'fields_of<...>'")) {
         return nullptr;
     }
+    mark(SyntaxRole::AttachedList);
     if (!expect(TokenKind::RParen, "expected ')' after 'fields_of<...>('")) {
         return nullptr;
     }

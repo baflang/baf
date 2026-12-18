@@ -3,6 +3,7 @@ const path = require("path");
 
 const { parseDiagnosticLine, parseDiagnostics, registerDiagnostics } = require("./diagnostics");
 const { registerLanguageFeatures, suiteKind } = require("./language");
+const { registerFormatting } = require("./formatting");
 
 /**
  * Resolve compiler binary and optional BAF_STD_DIR / BAF_RUNTIME_LIB environment
@@ -116,7 +117,8 @@ function registerSuiteFeatures(vscode) {
 function activate(context) {
   const vscode = require("vscode");
   const diagnostics = registerDiagnostics(vscode, resolveTooling);
-  context.subscriptions.push(diagnostics, ...registerLanguageFeatures(vscode, resolveTooling),
+  context.subscriptions.push(diagnostics, registerFormatting(vscode, resolveTooling),
+    ...registerLanguageFeatures(vscode, resolveTooling),
     ...registerSuiteFeatures(vscode));
 
   context.subscriptions.push(

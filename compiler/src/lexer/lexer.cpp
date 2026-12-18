@@ -68,8 +68,8 @@ TokenKind keyword_or_ident(std::string_view s) noexcept {
 
 } // namespace
 
-Lexer::Lexer(std::string_view source, DiagnosticEngine& diag)
-    : src_(source), diag_(diag) {}
+Lexer::Lexer(std::string_view source, DiagnosticEngine& diag, std::vector<SourceSpan>* comments)
+    : src_(source), diag_(diag), comments_(comments) {}
 
 bool Lexer::is_identifier(std::string_view text) noexcept {
     return !text.empty() && is_ident_start(text.front()) &&
@@ -139,11 +139,13 @@ void Lexer::skip_spaces_and_comments(bool& saw_newline) {
             saw_newline = true;
             advance();
         } else if (c == '/' && peek(1) == '/') {
+            SourceLoc start = loc();
             advance();
             advance();
             while (!at_end() && peek() != '\n') {
                 advance();
             }
+            if (comments_) comments_->push_back({start, loc()});
             if (!at_end() && peek() == '\n') {
                 saw_newline = true;
                 advance();
@@ -165,6 +167,7 @@ void Lexer::skip_spaces_and_comments(bool& saw_newline) {
                 }
                 advance();
             }
+            if (comments_) comments_->push_back({start, loc()});
             if (!closed) {
                 diag_.report_error(start, "unterminated block comment");
             }

@@ -5,8 +5,14 @@
 
 namespace baf_lang {
 
-Parser::Parser(std::span<const Token> tokens, DiagnosticEngine& diag)
-    : tokens_(tokens), diag_(diag) {}
+Parser::Parser(std::span<const Token> tokens, DiagnosticEngine& diag, std::span<SyntaxRole> syntax)
+    : tokens_(tokens), diag_(diag), syntax_(syntax) {}
+
+void Parser::mark(SyntaxRole role) noexcept {
+    if (!syntax_.empty()) {
+        syntax_[pos_ - 1] = role;
+    }
+}
 
 const Token& Parser::peek(size_t ahead) const noexcept {
     if (pos_ + ahead >= tokens_.size()) {
@@ -66,9 +72,11 @@ bool Parser::match_gt() noexcept {
         return true;
     }
     if (match(TokenKind::Gt)) {
+        mark(SyntaxRole::GenericClose);
         return true;
     }
     if (match(TokenKind::Shr)) {
+        mark(SyntaxRole::GenericClose);
         pending_gt_ = 1;
         return true;
     }

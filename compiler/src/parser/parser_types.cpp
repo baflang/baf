@@ -14,6 +14,7 @@ std::vector<std::unique_ptr<TypeExpr>> Parser::parse_type_arg_list() {
     if (!expect(TokenKind::Lt, "expected '<' starting type argument list")) {
         return args;
     }
+    mark(SyntaxRole::GenericList);
     while (!at_end() && !check_gt()) {
         auto ty = parse_type();
         if (!ty) return args;
@@ -44,6 +45,7 @@ bool Parser::can_start_type(TokenKind k) noexcept {
 
 std::unique_ptr<TypeExpr> Parser::parse_return_types() {
     if (match(TokenKind::LParen)) {
+        mark(SyntaxRole::List);
         SourceLoc start = prev().span.start;
         if (match(TokenKind::RParen)) {
             diag_.report_error(SourceSpan{start, prev().span.end},
@@ -87,6 +89,7 @@ std::shared_ptr<Expr> Parser::parse_array_len() {
 std::unique_ptr<TypeExpr> Parser::parse_type() {
     SourceLoc start = peek().span.start;
     if (match(TokenKind::Star)) {
+        mark(SyntaxRole::Prefix);
         auto elem = parse_type();
         if (!elem) return nullptr;
         SourceSpan span{start, elem->span.end};
@@ -101,6 +104,7 @@ std::unique_ptr<TypeExpr> Parser::parse_type() {
         if (!expect(TokenKind::RBracket, len ? "expected ']' after array length" : "expected ']' in slice type")) {
             return nullptr;
         }
+        mark(SyntaxRole::TypeBracketClose);
         auto elem = parse_type();
         if (!elem) return nullptr;
         SourceSpan span{start, elem->span.end};
@@ -118,6 +122,7 @@ std::unique_ptr<TypeExpr> Parser::parse_type() {
         if (!expect(TokenKind::RBracket, "expected ']' after map key type")) {
             return nullptr;
         }
+        mark(SyntaxRole::TypeBracketClose);
         auto val = parse_type();
         if (!val) return nullptr;
         SourceSpan span{start, val->span.end};
@@ -127,6 +132,7 @@ std::unique_ptr<TypeExpr> Parser::parse_type() {
         if (!expect(TokenKind::LParen, "expected '(' in function type")) {
             return nullptr;
         }
+        mark(SyntaxRole::AttachedList);
         std::vector<std::unique_ptr<TypeExpr>> params;
         bool is_variadic = false;
         while (!at_end() && !check(TokenKind::RParen)) {

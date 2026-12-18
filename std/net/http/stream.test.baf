@@ -1,238 +1,248 @@
 import (
-    "atomic"
-    "bufio"
-    "errors"
-    "io"
-    "net"
-    "strings"
-    "sync"
-    "task"
-    "testing"
-    "time"
+	"atomic"
+	"bufio"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
 )
 
 fn test_chunked_request_and_streaming_response(t *testing.T) void {
-    listener := try_test_listener(t)
-    if listener == nil {
-        return
-    }
-    err := task.with_timeout(time.seconds(3), (scope task.Scope) error => {
-        defer listener.close()
-        scope.spawn(() error => {
-            _ = serve(listener, handler_func((w, r) => {
-                if r.url.path == "/next" {
-                    _, _ = io.write_string(w, "next")
-                    return
-                }
-                _, _ = io.write_string(w, "first")
-                t.assert(r.flush() == nil, "flush before reading the whole upload")
-                n, err := io.copy(w, r.body)
-                t.assert(n == 5 && err == nil, "stream decoded chunks into the response")
-            }))
-            return nil
-        })
-        conn := try net.dial("tcp", listener.addr().string())
-        defer conn.close()
-        _ = try io.write_string(conn, "POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n")
-        reader := new_conn_reader(conn)
-        raw, _, status := reader.read_request_head()
-        t.assert(status == 0 && strings.contains(raw, "\r\nTransfer-Encoding: chunked"), "stream sent chunked headers before upload")
-        first := make([]u8, 10)
-        try reader.read_exact(first)
-        t.assert(str(first) == "5\r\nfirst\r\n", "first chunk is observable before uploading")
-        _ = try io.write_string(conn, "2\r\nhe\r\n3\r\nllo\r\n0\r\nX-Trailer: ok\r\n\r\n" +
-            "GET /next HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n")
-        reply := try io.read_all(&reader)
-        t.assert(strings.has_prefix(str(reply), "2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\nHTTP/1.1 200 OK") &&
-                 strings.has_suffix(str(reply), "\r\n\r\nnext"), "finish chunking and reuse the connection")
-        return nil
-    })
-    if err != nil {
-        t.error(err.error())
-    }
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	err := task.with_timeout(time.seconds(3), (scope task.Scope) error => {
+		defer listener.close()
+		scope.spawn(() error => {
+			_ = serve(listener, handler_func((w, r) => {
+				if r.url.path == "/next" {
+					_, _ = io.write_string(w, "next")
+					return
+				}
+				_, _ = io.write_string(w, "first")
+				t.assert(r.flush() == nil, "flush before reading the whole upload")
+				n, err := io.copy(w, r.body)
+				t.assert(n == 5 && err == nil, "stream decoded chunks into the response")
+			}))
+			return nil
+		})
+		conn := try net.dial("tcp", listener.addr().string())
+		defer conn.close()
+		_ = try io.write_string(conn, "POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n")
+		reader := new_conn_reader(conn)
+		raw, _, status := reader.read_request_head()
+		t.assert(status == 0 && strings.contains(raw, "\r\nTransfer-Encoding: chunked"), "stream sent chunked headers before upload")
+		first := make([]u8, 10)
+		try reader.read_exact(first)
+		t.assert(str(first) == "5\r\nfirst\r\n", "first chunk is observable before uploading")
+		_ = try io.write_string(
+			conn, "2\r\nhe\r\n3\r\nllo\r\n0\r\nX-Trailer: ok\r\n\r\n" +
+			"GET /next HTTP/1.1\r\nHost: local\r\nConnection: close\r\n\r\n",
+		)
+		reply := try io.read_all(&reader)
+		t.assert(
+			strings.has_prefix(str(reply), "2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\nHTTP/1.1 200 OK") &&
+			strings.has_suffix(str(reply), "\r\n\r\nnext"), "finish chunking and reuse the connection",
+		)
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
 }
 
 fn try_test_listener(t *testing.T) net.Listener {
-    listener, err := net.listen("tcp", "127.0.0.1:0")
-    if err != nil {
-        t.error(err.error())
-    }
-    return listener
+	listener, err := net.listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+	}
+	return listener
 }
 
 fn test_http_server_round_trip(t *testing.T) void {
-    listener := try_test_listener(t)
-    if listener == nil {
-        return
-    }
-    err := task.with_timeout(time.seconds(3), (scope task.Scope) error => {
-        defer listener.close()
-        scope.spawn(() error => {
-            _ = serve(listener, handler_func((w, req) => {
-                q, qerr := req.url.query()
-                t.assert(qerr == nil && q.get("q") == "a b", "server decodes URL query")
-                t.assert(req.header.get("Content-Type") == "text/plain", "client sends its headers")
-                w.header().set("X-Reply", "echo")
-                w.write_header(status_created)
-                _ = req.flush()
-                _, _ = io.copy(w, req.body)
-            }))
-            return nil
-        })
-        conn := try net.dial("tcp", listener.addr().string())
-        defer conn.close()
-        request := "POST /echo?q=a+b HTTP/1.1\r\nHost: test\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
-        _ = try conn.write([]u8(request))
-        raw := str(try io.read_all(conn))
-        t.assert(strings.has_prefix(raw, "HTTP/1.1 201 "), "server writes the status line")
-        t.assert(strings.contains(strings.to_lower(raw), "x-reply: echo"), "server writes response headers")
-        t.assert(strings.has_suffix(raw, "0\r\n\r\n") && strings.contains(raw, "5\r\nhello\r\n"), "server streams a chunked response")
-        return nil
-    })
-    if err != nil {
-        t.error(err.error())
-    }
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	err := task.with_timeout(time.seconds(3), (scope task.Scope) error => {
+		defer listener.close()
+		scope.spawn(() error => {
+			_ = serve(listener, handler_func((w, req) => {
+				q, qerr := req.url.query()
+				t.assert(qerr == nil && q.get("q") == "a b", "server decodes URL query")
+				t.assert(req.header.get("Content-Type") == "text/plain", "client sends its headers")
+				w.header().set("X-Reply", "echo")
+				w.write_header(status_created)
+				_ = req.flush()
+				_, _ = io.copy(w, req.body)
+			}))
+			return nil
+		})
+		conn := try net.dial("tcp", listener.addr().string())
+		defer conn.close()
+		request := "POST /echo?q=a+b HTTP/1.1\r\nHost: test\r\nContent-Type: text/plain\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+		_ = try conn.write([]u8(request))
+		raw := str(try io.read_all(conn))
+		t.assert(strings.has_prefix(raw, "HTTP/1.1 201 "), "server writes the status line")
+		t.assert(strings.contains(strings.to_lower(raw), "x-reply: echo"), "server writes response headers")
+		t.assert(strings.has_suffix(raw, "0\r\n\r\n") && strings.contains(raw, "5\r\nhello\r\n"), "server streams a chunked response")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
 }
 
 fn test_graceful_shutdown_drains_handler(t *testing.T) void {
-    listener := try_test_listener(t)
-    if listener == nil {
-        return
-    }
-    var entered sync.WaitGroup
-    var release sync.WaitGroup
-    var release_once sync.Once
-    entered.add(1)
-    release.add(1)
-    preface := "GET / HTTP/1.1\r\nHost: local\r\n"
-    server := Server{handler: handler_func((w, req) => {
-        entered.done()
-        release.wait()
-        _, _ = io.write_string(w, "drained")
-    })}
-    err := task.with_timeout(time.seconds(3), (scope task.Scope) error => {
-        defer listener.close()
-        scope.spawn(() error => {
-            return server.serve(listener)
-        })
-        active := try net.dial("tcp", listener.addr().string())
-        defer active.close()
-        _ = try io.write_string(active, preface + "\r\n")
-        entered.wait()
-        defer release_once.do(() => { release.done() })
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	var entered sync.WaitGroup
+	var release sync.WaitGroup
+	var release_once sync.Once
+	entered.add(1)
+	release.add(1)
+	preface := "GET / HTTP/1.1\r\nHost: local\r\n"
+	server := Server{handler: handler_func((w, req) => {
+		entered.done()
+		release.wait()
+		_, _ = io.write_string(w, "drained")
+	})}
+	err := task.with_timeout(time.seconds(3), (scope task.Scope) error => {
+		defer listener.close()
+		scope.spawn(() error => {
+			return server.serve(listener)
+		})
+		active := try net.dial("tcp", listener.addr().string())
+		defer active.close()
+		_ = try io.write_string(active, preface + "\r\n")
+		entered.wait()
+		defer release_once.do(() => {
+			release.done()
+		})
 
-        idle := try net.dial("tcp", listener.addr().string())
-        defer idle.close()
-        _ = try io.write_string(idle, preface)
-        scope.spawn(() error => {
-            return server.shutdown()
-        })
+		idle := try net.dial("tcp", listener.addr().string())
+		defer idle.close()
+		_ = try io.write_string(idle, preface)
+		scope.spawn(() error => {
+			return server.shutdown()
+		})
 
-        // The incomplete request is closed while the active handler is still waiting.
-        data := make([]u8, 1)
-        _, idle_err := idle.read(data)
-        release_once.do(() => { release.done() })
-        response := try io.read_all(active)
-        t.assert(idle_err != nil, "shutdown closes connections waiting on headers")
-        t.assert(strings.contains(str(response), "Connection: close") &&
-                 strings.has_suffix(str(response), "drained"), "shutdown finishes active responses")
-        return nil
-    })
-    if err != nil {
-        t.error(err.error())
-    }
+		// The incomplete request is closed while the active handler is still waiting.
+		data := make([]u8, 1)
+		_, idle_err := idle.read(data)
+		release_once.do(() => {
+			release.done()
+		})
+		response := try io.read_all(active)
+		t.assert(idle_err != nil, "shutdown closes connections waiting on headers")
+		t.assert(
+			strings.contains(str(response), "Connection: close") &&
+			strings.has_suffix(str(response), "drained"), "shutdown finishes active responses",
+		)
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
 }
 
 fn test_configured_http_timeouts_and_limit(t *testing.T) void {
-    listener := try_test_listener(t)
-    if listener == nil {
-        return
-    }
-    server := Server{
-        read_header_timeout: time.milliseconds(50),
-        read_timeout: time.milliseconds(50),
-        idle_timeout: time.milliseconds(50),
-        max_request_body_bytes: 3,
-        handler: handler_func((w, req) => {
-            if req.method == method_post {
-                _, err := io.read_all(req.body)
-                if err != nil {
-                    error(w, "read timeout", status_bad_request)
-                    return
-                }
-            }
-            _, _ = io.write_string(w, "ok")
-        }),
-    }
-    addr := listener.addr().string()
-    err := task.with_timeout(time.seconds(3), (scope task.Scope) error => {
-        defer server.shutdown()
-        scope.spawn(() error => {
-            return server.serve(listener)
-        })
-        const request = "POST / HTTP/1.1\r\nHost: local\r\n"
-        oversized, _ := http_exchange(t, addr, request + "Content-Length: 4\r\n\r\n")
-        t.assert(strings.has_prefix(oversized, "HTTP/1.1 413"), "configured body limit")
-        body_wait, _ := http_exchange(t, addr, request + "Content-Length: 3\r\n\r\na")
-        t.assert(strings.has_prefix(body_wait, "HTTP/1.1 400"), "body read deadline")
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	server := Server{
+		read_header_timeout: time.milliseconds(50),
+		read_timeout: time.milliseconds(50),
+		idle_timeout: time.milliseconds(50),
+		max_request_body_bytes: 3,
+		handler: handler_func((w, req) => {
+			if req.method == method_post {
+				_, err := io.read_all(req.body)
+				if err != nil {
+					error(w, "read timeout", status_bad_request)
+					return
+				}
+			}
+			_, _ = io.write_string(w, "ok")
+		}),
+	}
+	addr := listener.addr().string()
+	err := task.with_timeout(time.seconds(3), (scope task.Scope) error => {
+		defer server.shutdown()
+		scope.spawn(() error => {
+			return server.serve(listener)
+		})
+		const request = "POST / HTTP/1.1\r\nHost: local\r\n"
+		oversized, _ := http_exchange(t, addr, request + "Content-Length: 4\r\n\r\n")
+		t.assert(strings.has_prefix(oversized, "HTTP/1.1 413"), "configured body limit")
+		body_wait, _ := http_exchange(t, addr, request + "Content-Length: 3\r\n\r\na")
+		t.assert(strings.has_prefix(body_wait, "HTTP/1.1 400"), "body read deadline")
 
-        pending := try net.dial("tcp", addr)
-        defer pending.close()
-        _ = try io.write_string(pending, "GET / HTTP/1.1\r\n")
-        buf := make([]u8, 1)
-        _, read_err := pending.read(buf)
-        t.assert(io.is_eof(read_err), "header read deadline closes a stalled connection")
+		pending := try net.dial("tcp", addr)
+		defer pending.close()
+		_ = try io.write_string(pending, "GET / HTTP/1.1\r\n")
+		buf := make([]u8, 1)
+		_, read_err := pending.read(buf)
+		t.assert(io.is_eof(read_err), "header read deadline closes a stalled connection")
 
-        idle := try net.dial("tcp", addr)
-        defer idle.close()
-        _ = try io.write_string(idle, "GET / HTTP/1.1\r\nHost: local\r\n\r\n")
-        reader := bufio.new_reader(idle)
-        var headers bool
-        for i := 0; i < 10; i++ {
-            line := try reader.read_slice('\n')
-            if str(line) == "\r\n" {
-                headers = true
-                break
-            }
-        }
-        if !headers {
-            return errors.new("test: no HTTP response headers")
-        }
-        body := try io.read_all(reader)
-        t.assert(str(body) == "ok", "idle deadline closes a reusable connection")
-        return nil
-    })
-    if err != nil {
-        t.error(err.error())
-    }
+		idle := try net.dial("tcp", addr)
+		defer idle.close()
+		_ = try io.write_string(idle, "GET / HTTP/1.1\r\nHost: local\r\n\r\n")
+		reader := bufio.new_reader(idle)
+		var headers bool
+		for i := 0; i < 10; i++ {
+			line := try reader.read_slice('\n')
+			if str(line) == "\r\n" {
+				headers = true
+				break
+			}
+		}
+		if !headers {
+			return errors.new("test: no HTTP response headers")
+		}
+		body := try io.read_all(reader)
+		t.assert(str(body) == "ok", "idle deadline closes a reusable connection")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
 }
 
 fn test_write_deadline_applies_to_flush(t *testing.T) void {
-    listener := try_test_listener(t)
-    if listener == nil {
-        return
-    }
-    var timed_out atomic.Bool
-    server := Server{
-        write_timeout: time.milliseconds(20),
-        handler: handler_func((w, req) => {
-            _ = task.sleep(time.milliseconds(50))
-            timed_out.store(task.is_deadline_exceeded(req.flush()))
-        }),
-    }
-    err := task.with_timeout(time.seconds(2), (scope task.Scope) error => {
-        defer server.shutdown()
-        scope.spawn(() error => {
-            return server.serve(listener)
-        })
-        conn := try net.dial("tcp", listener.addr().string())
-        defer conn.close()
-        _ = try io.write_string(conn, "GET / HTTP/1.1\r\nHost: local\r\n\r\n")
-        response := try io.read_all(conn)
-        t.assert(timed_out.load() && len(response) == 0, "a configured write deadline stops a late flush")
-        return nil
-    })
-    if err != nil {
-        t.error(err.error())
-    }
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	var timed_out atomic.Bool
+	server := Server{
+		write_timeout: time.milliseconds(20),
+		handler: handler_func((w, req) => {
+			_ = task.sleep(time.milliseconds(50))
+			timed_out.store(task.is_deadline_exceeded(req.flush()))
+		}),
+	}
+	err := task.with_timeout(time.seconds(2), (scope task.Scope) error => {
+		defer server.shutdown()
+		scope.spawn(() error => {
+			return server.serve(listener)
+		})
+		conn := try net.dial("tcp", listener.addr().string())
+		defer conn.close()
+		_ = try io.write_string(conn, "GET / HTTP/1.1\r\nHost: local\r\n\r\n")
+		response := try io.read_all(conn)
+		t.assert(timed_out.load() && len(response) == 0, "a configured write deadline stops a late flush")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
 }

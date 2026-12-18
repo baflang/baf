@@ -2,6 +2,8 @@ find_path(BAF_TOMLPLUSPLUS_INCLUDE_DIR toml++/toml.hpp REQUIRED)
 
 add_library(baf_compiler STATIC
     src/lexer/lexer.cpp
+    src/format/formatter.cpp
+    src/format/format_command.cpp
     src/parser/parser.cpp
     src/parser/parser_declarations.cpp
     src/parser/parser_expressions.cpp

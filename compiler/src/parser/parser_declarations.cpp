@@ -21,6 +21,7 @@ std::optional<ImportSpec> Parser::parse_import_spec() {
 
 void Parser::parse_import_decl(std::vector<ImportSpec>& imports) {
     if (match(TokenKind::LParen)) {
+        mark(SyntaxRole::Block);
         consume_semicolons();
         while (!at_end() && !check(TokenKind::RParen)) {
             if (auto spec = parse_import_spec()) {
@@ -80,6 +81,7 @@ std::vector<AttrSpec> Parser::parse_attrs() {
         if (!lit) return attrs;
         SourceSpan span{start, lit->span.end};
         attrs.push_back(AttrSpec{span, std::move(lit)});
+        mark(SyntaxRole::AttributeEnd);
         consume_semicolons();
     }
     return attrs;
@@ -167,6 +169,7 @@ std::vector<TypeParam> Parser::parse_type_param_list() {
     if (!expect(TokenKind::Lt, "expected '<' starting type parameter list")) {
         return tparams;
     }
+    mark(SyntaxRole::GenericList);
     while (!at_end() && !check_gt()) {
         if (!check(TokenKind::Ident)) {
             diag_.report_error(peek().span, "expected type parameter name");
@@ -199,6 +202,7 @@ std::vector<Param> Parser::parse_param_list() {
     if (!expect(TokenKind::LParen, "expected '('")) {
         return params;
     }
+    mark(SyntaxRole::AttachedList);
     if (check(TokenKind::RParen)) {
         advance();
         return params;
@@ -381,6 +385,7 @@ std::optional<StructDecl> Parser::parse_struct_decl(bool is_public, bool is_attr
     if (!expect(TokenKind::LBrace, "expected '{' in struct declaration")) {
         return std::nullopt;
     }
+    mark(SyntaxRole::Block);
     consume_semicolons();
 
     while (!at_end() && !check(TokenKind::RBrace)) {
@@ -428,6 +433,7 @@ std::optional<InterfaceDecl> Parser::parse_interface_decl(bool is_public, std::s
     if (!expect(TokenKind::LBrace, "expected '{' in interface declaration")) {
         return std::nullopt;
     }
+    mark(SyntaxRole::Block);
     consume_semicolons();
 
     while (!at_end() && !check(TokenKind::RBrace)) {

@@ -9,6 +9,7 @@ std::vector<Param> Parser::parse_arrow_param_list() {
     if (!expect(TokenKind::LParen, "expected '('")) {
         return params;
     }
+    mark(SyntaxRole::List);
     if (check(TokenKind::RParen)) {
         advance();
         return params;
@@ -121,6 +122,7 @@ std::unique_ptr<Expr> Parser::parse_arrow_closure() {
 std::unique_ptr<Expr> Parser::parse_struct_lit(std::string pkg_alias, std::string name,
                                                std::vector<std::unique_ptr<TypeExpr>> type_args, SourceLoc start) {
     expect(TokenKind::LBrace, "expected '{'");
+    mark(name.empty() ? SyntaxRole::Literal : SyntaxRole::AttachedLiteral);
     std::vector<StructLitField> fields;
     bool saved_allow = allow_struct_lit_;
     allow_struct_lit_ = true;
@@ -167,6 +169,7 @@ std::unique_ptr<Expr> Parser::parse_slice_lit(std::unique_ptr<TypeExpr> elem_typ
     if (!expect(TokenKind::LBrace, "expected '{' in slice literal")) {
         return nullptr;
     }
+    mark(SyntaxRole::AttachedLiteral);
     std::vector<std::unique_ptr<Expr>> elems;
     bool saved_allow = allow_struct_lit_;
     allow_struct_lit_ = true;
@@ -210,6 +213,7 @@ std::unique_ptr<Expr> Parser::parse_map_lit(std::unique_ptr<TypeExpr> key_type,
     if (!expect(TokenKind::LBrace, "expected '{' in map literal")) {
         return nullptr;
     }
+    mark(SyntaxRole::AttachedLiteral);
     std::vector<MapLitEntry> entries;
     bool saved_allow = allow_struct_lit_;
     allow_struct_lit_ = true;

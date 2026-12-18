@@ -1,5 +1,6 @@
 #include "driver/driver.hpp"
 #include "driver/project.hpp"
+#include "format/format_command.hpp"
 
 #include <iostream>
 #include <print>
@@ -17,10 +18,12 @@ void print_usage() {
                  "  baf test [path] [--debug | --optimized | -O] [--no-recursive]\n"
                  "  baf bench [path] [--debug | --optimized | -O] [--no-recursive]\n"
                  "  baf check <path> [--overlay [--hover-info]] [--report-escapes]\n"
+                 "  baf fmt [--check] [path ...]\n"
+                 "  baf fmt --stdin [filename]\n"
                  "  baf resolve-import <import-path>\n"
                  "  baf version\n\n"
                  "Baf finds baf.toml in the working directory or its nearest parent.\n"
-                 "baf test and baf bench search a directory tree, starting at '.' when no path is given.\n"
+                 "baf test, baf bench and baf fmt search a directory tree, starting at '.' when no path is given.\n"
                  "baf build and baf bench default to optimized code for the host CPU.\n"
                  "baf run and baf test default to debug builds for a generic CPU.\n"
                  "Use --no-recursive to limit tests or benchmarks to one package.\n"
@@ -46,6 +49,10 @@ int main(int argc, char** argv) {
     if (cmd == "help" || cmd == "--help" || cmd == "-h") {
         print_usage();
         return 0;
+    }
+
+    if (cmd == "fmt") {
+        return baf_lang::format_command(argc - 2, argv + 2);
     }
 
     if (cmd == "resolve-import") {

@@ -6,7 +6,7 @@ Prioritized to move Baf from a strong core language into one ready for real CLI 
 
 - [ ] **Growable task stacks.** Replace the fixed 128 KiB task stacks (with 4 KiB guard page) so deep recursion does not crash with `SIGSEGV`. [tasks.cpp](runtime/src/tasks.cpp)
 - [ ] **Debug information and stack traces.** Emit DWARF from LLVM codegen for source locations, local variables, and full panic stack traces.
-- [ ] **Code formatter (`baf fmt`).** Establish a canonical style before more stdlib and user code accumulates.
+- [x] **Code formatter (`baf fmt`).** Establish a canonical style before more stdlib and user code accumulates.
 
 ## 2. API-shaping language features
 

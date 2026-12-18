@@ -11,9 +11,34 @@
 
 namespace baf_lang {
 
+// Optional token annotations for source formatting, where punctuation alone
+// cannot distinguish constructs such as generic arguments and comparisons.
+enum class SyntaxRole {
+    None,
+    Block,
+    SwitchBlock,
+    ClauseBlock,
+    List,
+    AttachedList,
+    GenericList,
+    GenericClose,
+    Literal,
+    AttachedLiteral,
+    AttachedParen,
+    TypeBracketClose,
+    IndexBracket,
+    SliceColon,
+    Prefix,
+    HeaderSemicolon,
+    CaseStart,
+    CaseColon,
+    AttributeEnd,
+};
+
 class Parser {
 public:
-    Parser(std::span<const Token> tokens, DiagnosticEngine& diag);
+    Parser(std::span<const Token> tokens, DiagnosticEngine& diag,
+           std::span<SyntaxRole> syntax = {});
 
     [[nodiscard]] std::expected<File, std::string> parse_file();
 
@@ -28,6 +53,7 @@ private:
     bool check_gt() const noexcept;
     bool match_gt() noexcept;
     bool expect_gt(std::string_view msg);
+    void mark(SyntaxRole role) noexcept;
     void consume_semicolons() noexcept;
     bool expect_semicolon_or_rbrace();
     void synchronize_decl() noexcept;
@@ -96,6 +122,7 @@ private:
 
     std::span<const Token> tokens_;
     DiagnosticEngine& diag_;
+    std::span<SyntaxRole> syntax_;
     size_t pos_ = 0;
     int pending_gt_ = 0;
     bool allow_struct_lit_ = true;

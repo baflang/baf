@@ -1,6 +1,7 @@
 #include "diag/diagnostic.hpp"
 #include "baf_runtime.h"
 #include "driver/driver.hpp"
+#include "format/formatter.hpp"
 #include "lexer/lexer.hpp"
 #include "parser/parser.hpp"
 #include "sema/typechecker.hpp"
@@ -94,6 +95,117 @@ void test_lexer_asi_and_keywords() {
     EXPECT_TRUE(saw_or);
     EXPECT_TRUE(saw_asi_semi);
     EXPECT_TRUE(saw_hex);
+}
+
+void test_formatter() {
+    using namespace baf_lang;
+    const std::string_view input =
+        "  // keep this comment  \r\n"
+        "import( \"fmt\"; \"time\" )\n"
+        "type Box<T> struct{pub x * T;longer [] T\n"
+        "\n"
+        "@Field{} x2 map [str] T; ab fn (T) (T,error)}\n"
+        "fn run( ) void { v:=Box<Box<i64>>{x:nil}; x:=3*- -2\n"
+        "    fmt.printf( \"// literal  \",\n"
+        "      x)\n"
+        "    p:=new(\n"
+        "       Box<i64>)\n"
+        "    q:=make([]i64,\n"
+        "      3)\n"
+        "    if x<5{ _=x[0:1];}else{_=&p}\n"
+        "    switch x{case 1: x++; default: x--}\n"
+        "    for i:=0;i<4;i++{ x+=i }\n"
+        "    a:=[]i64{1,2,\n"
+        "      3}; f:=(x i64,)=>{return x}\n"
+        "}  ";
+    const std::string_view expected =
+        "// keep this comment\n"
+        "import (\n"
+        "\t\"fmt\"\n"
+        "\t\"time\"\n"
+        ")\n"
+        "type Box<T> struct {\n"
+        "\tpub x  *T\n"
+        "\tlonger []T\n"
+        "\n"
+        "\t@Field{}\n"
+        "\tx2 map[str]T\n"
+        "\tab fn(T) (T, error)\n"
+        "}\n"
+        "fn run() void {\n"
+        "\tv := Box<Box<i64>>{x: nil}\n"
+        "\tx := 3 * - -2\n"
+        "\tfmt.printf(\n"
+        "\t\t\"// literal  \",\n"
+        "\t\tx,\n"
+        "\t)\n"
+        "\tp := new(\n"
+        "\t\tBox<i64>,\n"
+        "\t)\n"
+        "\tq := make(\n"
+        "\t\t[]i64,\n"
+        "\t\t3,\n"
+        "\t)\n"
+        "\tif x < 5 {\n"
+        "\t\t_ = x[0:1]\n"
+        "\t} else {\n"
+        "\t\t_ = &p\n"
+        "\t}\n"
+        "\tswitch x {\n"
+        "\tcase 1:\n"
+        "\t\tx++\n"
+        "\tdefault:\n"
+        "\t\tx--\n"
+        "\t}\n"
+        "\tfor i := 0; i < 4; i++ {\n"
+        "\t\tx += i\n"
+        "\t}\n"
+        "\ta := []i64{\n"
+        "\t\t1, 2,\n"
+        "\t\t3,\n"
+        "\t}\n"
+        "\tf := (x i64) => {\n"
+        "\t\treturn x\n"
+        "\t}\n"
+        "}\n";
+    auto formatted = format_source(input);
+    if (!formatted) {
+        std::println(stderr, "formatter rejected valid source: {}", formatted.error());
+        ++g_failures;
+        return;
+    }
+    if (*formatted != expected) {
+        std::println(stderr, "formatter result differs from expected:\n{}", *formatted);
+        ++g_failures;
+    }
+    EXPECT_EQ(format_source(*formatted), formatted);
+    const auto empty = format_source(" \n\t");
+    EXPECT_TRUE(empty.has_value() && *empty == "\n");
+
+    auto invalid = format_source("fn broken( void {", "broken.baf");
+    EXPECT_TRUE(!invalid.has_value());
+    if (!invalid) EXPECT_TRUE(invalid.error().contains("broken.baf:"));
+
+    const std::string_view multiline =
+        "fn f() void {\n"
+        "    x := f(\n"
+        "        1 /* keep */)\n"
+        "    y := g(x => {\n"
+        "        return x\n"
+        "    })\n"
+        "    if x > 0 &&\n"
+        "        y < 10 {\n"
+        "        return\n"
+        "    }\n"
+        "}\n";
+    auto other = format_source(multiline);
+    EXPECT_TRUE(other.has_value());
+    if (other) {
+        EXPECT_TRUE(other->contains("\t\t1, /* keep */\n\t)"));
+        EXPECT_TRUE(other->contains("\ty := g(x => {\n\t\treturn x\n\t})"));
+        EXPECT_TRUE(other->contains("\t\ty < 10 {\n\t\treturn\n\t}"));
+        EXPECT_EQ(format_source(*other), other);
+    }
 }
 
 void test_parser_disambiguation_and_methods() {
@@ -2110,6 +2222,7 @@ void test_inferred_struct_literals() {
 
 int main() {
     test_lexer_asi_and_keywords();
+    test_formatter();
     test_parser_disambiguation_and_methods();
     test_interface_decls();
     test_builtin_type_set();

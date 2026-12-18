@@ -106,6 +106,7 @@ std::unique_ptr<Expr> Parser::parse_unary() {
     if (check(TokenKind::Minus) || check(TokenKind::Bang) ||
         check(TokenKind::Star) || check(TokenKind::Amp) || check(TokenKind::Plus)) {
         Token op = advance();
+        mark(SyntaxRole::Prefix);
         auto operand = parse_unary();
         if (!operand) return nullptr;
         SourceSpan span{op.span.start, operand->span.end};
@@ -120,6 +121,7 @@ std::unique_ptr<Expr> Parser::parse_postfix() {
 
     while (true) {
         if (match(TokenKind::LParen)) {
+            mark(SyntaxRole::AttachedList);
             std::vector<std::unique_ptr<Expr>> args;
             bool spread = false;
             bool saved_allow = allow_struct_lit_;
@@ -151,9 +153,11 @@ std::unique_ptr<Expr> Parser::parse_postfix() {
             call.spread = spread;
             expr = std::make_unique<Expr>(Expr{span, std::move(call)});
         } else if (match(TokenKind::LBracket)) {
+            mark(SyntaxRole::IndexBracket);
             bool saved_allow = allow_struct_lit_;
             allow_struct_lit_ = true;
             if (match(TokenKind::Colon)) {
+                mark(SyntaxRole::SliceColon);
                 std::unique_ptr<Expr> high;
                 if (!check(TokenKind::RBracket)) {
                     high = parse_expr();
@@ -175,6 +179,7 @@ std::unique_ptr<Expr> Parser::parse_postfix() {
                     return nullptr;
                 }
                 if (match(TokenKind::Colon)) {
+                    mark(SyntaxRole::SliceColon);
                     std::unique_ptr<Expr> high;
                     if (!check(TokenKind::RBracket)) {
                         high = parse_expr();
@@ -297,6 +302,7 @@ std::unique_ptr<Expr> Parser::parse_primary() {
         }
         auto elem_ty = std::move(std::get<SliceTypeExpr>(lit_ty->node).elem);
         if (match(TokenKind::LParen)) {
+            mark(SyntaxRole::AttachedParen);
             bool saved_allow = allow_struct_lit_;
             allow_struct_lit_ = true;
             auto arg = parse_expr();
@@ -324,6 +330,7 @@ std::unique_ptr<Expr> Parser::parse_primary() {
         if (!expect(TokenKind::RBracket, "expected ']' after map key type")) {
             return nullptr;
         }
+        mark(SyntaxRole::TypeBracketClose);
         auto val_ty = parse_type();
         if (!val_ty) return nullptr;
         return parse_map_lit(std::move(key_ty), std::move(val_ty), start);
@@ -332,8 +339,10 @@ std::unique_ptr<Expr> Parser::parse_primary() {
         if (t.lexeme == "new" && peek(1).kind == TokenKind::LParen) {
             SourceLoc start = advance().span.start;
             advance(); // '('
+            mark(SyntaxRole::AttachedList);
             auto ty = parse_type();
             if (!ty) return nullptr;
+            match(TokenKind::Comma);
             if (!expect(TokenKind::RParen, "expected ')' after type in new(...)")) {
                 return nullptr;
             }
@@ -342,12 +351,13 @@ std::unique_ptr<Expr> Parser::parse_primary() {
         if (t.lexeme == "make" && peek(1).kind == TokenKind::LParen) {
             SourceLoc start = advance().span.start;
             advance(); // '('
+            mark(SyntaxRole::AttachedList);
             auto ty = parse_type();
             if (!ty) return nullptr;
             std::vector<std::unique_ptr<Expr>> args;
             bool saved_allow = allow_struct_lit_;
             allow_struct_lit_ = true;
-            while (match(TokenKind::Comma)) {
+            while (match(TokenKind::Comma) && !check(TokenKind::RParen)) {
                 auto arg = parse_expr();
                 if (!arg) {
                     allow_struct_lit_ = saved_allow;

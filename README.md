@@ -32,6 +32,23 @@ export PATH="$HOME/.local/bin:$PATH"
 baf version
 ```
 
+## Formatting
+
+Run `baf fmt` to format the current directory recursively in place, or pass
+specific files and directories. Use `baf fmt --check` to check formatting
+without changing files.
+
+```sh
+baf fmt
+baf fmt std/log tests/e2e/fibonacci.baf
+baf fmt --check std
+baf fmt --stdin < tests/e2e/fibonacci.baf
+```
+
+The formatter uses tabs for indentation, aligns struct fields within sections,
+adds trailing commas to multiline lists, and ensures each file ends with a
+newline. The VS Code extension formats Baf files on save by default.
+
 ## Build cache
 
 Both build profiles reuse compiled object files from previous successful builds when the resolved sources, dependencies, compiler, and target are unchanged. The linker still produces the requested executable, and `baf run`, `baf test` and `baf bench` still execute it normally.

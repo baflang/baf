@@ -28,6 +28,7 @@
 ### 2.1 Comments & Semicolons
 - Line comments start with `//` and extend to the end of the line.
 - Block comments are delimited by `/* ... */` (non-nesting).
+- **Trailing commas:** Comma-separated parameter, argument, return type, generic parameter/argument, and composite literal lists may have a trailing comma. Multiline lists use trailing commas.
 - **Automatic Semicolon Insertion (ASI):** Semicolons are optional in source. The lexer inserts a semicolon at a newline after an identifier, numeric/string/char literal, `true`, `false`, `nil`, `map`, `return`, `break`, `continue`, `++`, `--`, `)`, `]`, `}`, `>`, or `>>`. Explicit `;` is accepted as a statement separator (for example in `for` headers and `if`/`switch` init clauses).
 
 ### 2.2 Identifiers & Keywords
