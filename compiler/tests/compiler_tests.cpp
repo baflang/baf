@@ -1589,6 +1589,32 @@ void test_array_slice_promotion() {
     }
 }
 
+void test_mem_intrinsic_promotion() {
+    using namespace baf_lang;
+    // Zeroing a large local, copying it whole and copy() lower to memset and
+    // memmove, which must not keep the local on the heap.
+    constexpr std::string_view source =
+        "type State struct {\n    buf [64]u8\n    n i64\n}\n"
+        "fn (s *State) put(data []u8) void {\n    s.n = copy(s.buf[:], data)\n}\n"
+        "fn (s *State) reset() void {\n    *s = State{n: 1}\n}\n"
+        "fn filled(data []u8) i64 {\n"
+        "    var s State\n    s.reset()\n    s.put(data)\n"
+        "    snapshot := s\n    snapshot.put(data[:1])\n"
+        "    return s.n + i64(snapshot.buf[0])\n"
+        "}\n"
+        "fn copied_out(dst []u8) i64 {\n    var b [16]u8\n    b[0] = 1\n    return copy(dst, b[:])\n}\n"
+        "extern fn keep(f fn([]u8) i64) void\n"
+        "fn main() void {\n    keep(filled)\n    keep(copied_out)\n}\n";
+    const auto ir = compile_source_to_ir(source, "mem.baf", BuildProfile::Optimized, "mem");
+    EXPECT_TRUE(ir.has_value());
+    if (!ir) return;
+    for (std::string_view name : {"baf_fn_p0_filled", "baf_fn_p0_copied_out"}) {
+        const std::string_view fn = ir_function(*ir, name);
+        EXPECT_TRUE(!fn.empty());
+        EXPECT_TRUE(!fn.contains("baf_gc_alloc"));
+    }
+}
+
 void test_runtime_mode_checks() {
     using namespace baf_lang;
     constexpr std::string_view prelude =
@@ -2241,6 +2267,7 @@ int main() {
     test_demand_driven_codegen();
     test_gc_frame_sinking();
     test_array_slice_promotion();
+    test_mem_intrinsic_promotion();
     test_runtime_mode_checks();
     test_runtime_mode_codegen();
     test_exported_functions();

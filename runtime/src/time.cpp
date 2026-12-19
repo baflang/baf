@@ -9,19 +9,14 @@
 
 extern "C" {
 
-void baf_time_realtime(int64_t* sec_out, int64_t* nsec_out) {
+int64_t baf_time_realtime_ns(void) {
     struct timespec ts{};
     if (__builtin_expect(baf_vdso_clock_gettime == nullptr ||
                          baf_vdso_clock_gettime(CLOCK_REALTIME, &ts) != 0, 0)) {
         (void)baf_sys_detail::syscall(SYS_clock_gettime, CLOCK_REALTIME,
                                       reinterpret_cast<uint64_t>(&ts));
     }
-    if (sec_out != nullptr) {
-        *sec_out = static_cast<int64_t>(ts.tv_sec);
-    }
-    if (nsec_out != nullptr) {
-        *nsec_out = static_cast<int64_t>(ts.tv_nsec);
-    }
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
 }
 
 void baf_time_sleep_ns(int64_t ns) {

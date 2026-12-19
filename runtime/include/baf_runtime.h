@@ -230,7 +230,7 @@ bool baf_task_can_spin(void);
 
 /* Time (std/time) */
 int64_t baf_time_monotonic_ns(void);
-void baf_time_realtime(int64_t* sec_out, int64_t* nsec_out);
+int64_t baf_time_realtime_ns(void);
 void baf_time_sleep_ns(int64_t ns);
 
 /* OS & filesystem (std/os) */

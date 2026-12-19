@@ -229,6 +229,14 @@ private:
                     if (borrowing_.contains(callee)) {
                         continue;
                     }
+                    // memset, memcpy and memmove read or write the bytes
+                    // behind the reference but keep no copy of it. Root
+                    // tracking must still see a copy of an object's
+                    // contents, since it may carry the object's references.
+                    if (auto* mem = llvm::dyn_cast<llvm::MemIntrinsic>(call);
+                        mem && !mem->isVolatile() && !follow_loaded_refs) {
+                        continue;
+                    }
                     unsigned index = call->getArgOperandNo(&operand);
                     if (callee->isDeclaration() || index >= callee->arg_size()) {
                         return false;
