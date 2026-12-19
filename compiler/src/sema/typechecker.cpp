@@ -124,6 +124,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     generic_methods_.clear();
     mono_worklist_.clear();
     untraced_checks_.clear();
+    bit_cast_checks_.clear();
     large_locals_.clear();
     unsafe_use_site_.reset();
     mono_counter_ = 0;
@@ -469,6 +470,7 @@ SemaResult TypeChecker::analyze_program(const Program& prog) {
     generic_methods_.clear();
     mono_worklist_.clear();
     untraced_checks_.clear();
+    bit_cast_checks_.clear();
     large_locals_.clear();
     unsafe_use_site_.reset();
     mono_counter_ = 0;

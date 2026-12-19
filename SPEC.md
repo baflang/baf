@@ -436,6 +436,7 @@ Pass `--no-recursive` to run the suite in a single package directory without sea
 
 - `baf test` runs non-generic `test_` functions in `*.test.baf` that return `void`. A test can take a test context or declare no parameters.
 - `baf bench` runs non-generic `bench_` functions in `*.bench.baf` that take a benchmark context and return `void`. It also supports existing benchmarks in `*.test.baf`. Results report elapsed nanoseconds, bytes allocated, and allocations per operation using cumulative Baf heap accounting.
+- By convention, a suite file is named after the file that holds the code it tests or benchmarks and sits beside it in the same package: tests of `parse_float.baf` go in `parse_float.test.baf`, and its benchmarks in `parse_float.bench.baf`.
 
 ---
 

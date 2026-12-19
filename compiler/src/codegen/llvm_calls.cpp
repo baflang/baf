@@ -579,6 +579,19 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
     }
     case ResolvedCall::Kind::IntrinsicRefAddr:
         return builder_.CreatePtrToInt(argument(0), i64_ty_, "ref.addr");
+    case ResolvedCall::Kind::IntrinsicBitCast: {
+        // Sema checked that both types have the same size and hold no
+        // references. A round trip through memory works for every such pair,
+        // and LLVM folds it into a bitcast or register move.
+        const auto& type_args = sema_.func_sigs.at(rc.func).type_args;
+        llvm::Type* to = to_llvm_type(type_args[0]);
+        llvm::Type* from = to_llvm_type(type_args[1]);
+        const llvm::DataLayout& layout = mod_->getDataLayout();
+        llvm::AllocaInst* slot = create_entry_alloca(fctx, from, "bitcast.slot");
+        slot->setAlignment(std::max(layout.getABITypeAlign(from), layout.getABITypeAlign(to)));
+        builder_.CreateStore(argument(0), slot);
+        return builder_.CreateLoad(to, slot, "bitcast");
+    }
     case ResolvedCall::Kind::IntrinsicRawLoad:
     case ResolvedCall::Kind::IntrinsicRawLoadUnaligned:
     case ResolvedCall::Kind::IntrinsicRawStore:

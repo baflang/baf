@@ -81,6 +81,7 @@ struct ResolvedCall {
         IntrinsicRawStore,
         IntrinsicRawLoadUnaligned,
         IntrinsicRawStoreUnaligned,
+        IntrinsicBitCast,
         IntrinsicKeyBits,
         IntrinsicMulHigh,
         IntrinsicAtomicLoad,
@@ -334,6 +335,11 @@ private:
         std::string message;
         SourceSite site;
     };
+    struct BitCastCheck {
+        const Type* to = nullptr;
+        const Type* from = nullptr;
+        SourceSite site;
+    };
 
     const Type* resolve_type_expr(const TypeExpr* te, SemaResult& res);
     // A variadic parameter `xs ...T` has type `[]T` in the function.
@@ -513,6 +519,7 @@ private:
     // Calls whose `...xs` argument was matched against a parameter, rightly or not.
     std::unordered_set<const CallExpr*> spread_checked_;
     std::vector<UntracedCheck> untraced_checks_;
+    std::vector<BitCastCheck> bit_cast_checks_;
     std::vector<const void*> large_locals_; // locals of the function being checked that are too large for its stack
     std::optional<SourceSite> unsafe_use_site_; // caller of the 'unsafe' function being instantiated
     uint64_t mono_counter_ = 0;

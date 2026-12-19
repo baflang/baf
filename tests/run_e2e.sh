@@ -1476,6 +1476,13 @@ EOF
 check_unsafe_error bad_unsafe_void "2:22: error: type argument of 'unsafe.size_of' cannot be 'void'" <<'EOF'
 fn main() void { _ = unsafe.size_of<void>() }
 EOF
+check_unsafe_error bad_bit_cast_size "2:22: error: 'unsafe.bit_cast' needs types of the same size, but 'f64' has 8 bytes and 'u32' has 4" <<'EOF'
+fn main() void { _ = unsafe.bit_cast<u32, f64>(1.0) }
+EOF
+check_unsafe_error bad_bit_cast_refs "3:22: error: 'unsafe.bit_cast' cannot convert 'S', which contains garbage-collected references" <<'EOF'
+type S struct { name str }
+fn main() void { _ = unsafe.bit_cast<[2]u64, S>(S{}) }
+EOF
 check_unsafe_error bad_unsafe_value "2:23: error: cannot use compiler intrinsic 'unsafe.size_of' as a value" <<'EOF'
 fn main() void { f := unsafe.size_of<i64>; _ = f }
 EOF

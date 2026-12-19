@@ -1,6 +1,7 @@
 #include "sema/typechecker_internal.hpp"
 #include "ast/ast_clone.hpp"
 
+#include <algorithm>
 #include <format>
 #include <set>
 #include <tuple>
@@ -374,8 +375,10 @@ const FuncDecl* TypeChecker::instantiate_generic_func(
     const auto outer_use_site = unsafe_use_site_;
     if (current_pkg_id_ != pkg_id && res.packages[pkg_id].std_package_path == "unsafe") {
         unsafe_use_site_ = SourceSite{span, diag_.file()};
-        if (tmpl->is_intrinsic && cache_key_args[0]->is_void()) {
+        if (tmpl->is_intrinsic && std::ranges::any_of(cache_key_args, [](const Type* t) { return t->is_void(); })) {
             diag_.report_error(span, std::format("type argument of 'unsafe.{}' cannot be 'void'", tmpl->name));
+        } else if (tmpl->is_intrinsic && tmpl->name == "bit_cast" && cache_key_args.size() == 2) {
+            bit_cast_checks_.push_back(BitCastCheck{cache_key_args[0], cache_key_args[1], *unsafe_use_site_});
         }
     }
     {
@@ -470,6 +473,25 @@ void TypeChecker::check_untraced_types() {
         }
     }
     untraced_checks_.clear();
+    for (const BitCastCheck& check : bit_cast_checks_) {
+        DiagnosticEngine::FileScope file_scope(diag_, check.site.file);
+        for (const Type* type : {check.to, check.from}) {
+            if (sema_detail::contains_traced_refs(type)) {
+                diag_.report_error(check.site.span,
+                                   std::format("'unsafe.bit_cast' cannot convert '{}', which contains "
+                                               "garbage-collected references", type->name));
+            }
+        }
+        const uint64_t to_size = sema_detail::layout_of(check.to).size;
+        const uint64_t from_size = sema_detail::layout_of(check.from).size;
+        if (to_size != from_size) {
+            diag_.report_error(check.site.span,
+                               std::format("'unsafe.bit_cast' needs types of the same size, but '{}' has {} "
+                                           "bytes and '{}' has {}", check.from->name, from_size,
+                                           check.to->name, to_size));
+        }
+    }
+    bit_cast_checks_.clear();
 }
 
 void TypeChecker::instantiate_map_funcs(const Type* map, SemaResult& res) {

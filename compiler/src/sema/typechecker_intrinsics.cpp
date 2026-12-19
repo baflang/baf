@@ -26,6 +26,16 @@ bool check_syscall_sig(const FuncDecl& fn, const FuncSig& sig, size_t arg_count)
 void check_unsafe_intrinsic(DiagnosticEngine& diag, const FuncDecl& fn, const FuncSig& sig,
                             ResolvedCall::Kind kind) {
     using Kind = ResolvedCall::Kind;
+    if (kind == Kind::IntrinsicBitCast) {
+        // Sizes and references are checked at each use, once types are complete.
+        const bool ok = sig.type_args.size() == 2 && sig.params.size() == 1 &&
+                        sig.params[0] == sig.type_args[1] && sig.return_type == sig.type_args[0];
+        if (!ok) {
+            diag.report_error(fn.span, "intrinsic 'unsafe.bit_cast' must have signature "
+                                       "'bit_cast<To, From>(value From) To'");
+        }
+        return;
+    }
     const Type* t = sig.type_args.size() == 1 ? sig.type_args[0] : nullptr;
     const Type* ret = sig.return_type;
     const auto param = [&](size_t i) { return sig.params[i]; };
@@ -151,6 +161,7 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "raw_store") return ResolvedCall::Kind::IntrinsicRawStore;
         if (fn.name == "raw_load_unaligned") return ResolvedCall::Kind::IntrinsicRawLoadUnaligned;
         if (fn.name == "raw_store_unaligned") return ResolvedCall::Kind::IntrinsicRawStoreUnaligned;
+        if (fn.name == "bit_cast") return ResolvedCall::Kind::IntrinsicBitCast;
     }
     if (pkg.std_package_path == "runtime") {
         if (fn.name == "key_bits") return ResolvedCall::Kind::IntrinsicKeyBits;
