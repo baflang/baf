@@ -1,0 +1,175 @@
+import (
+	"encoding/binary"
+	"math"
+)
+
+// The Poly1305 key and tag sizes in bytes.
+const poly_key_size i64 = 32
+const poly_tag_size i64 = 16
+
+// Poly1305 one-time authenticator state (RFC 8439, section 2.5). The
+// accumulator h is h0 + h1·2^64 + h2·2^128 with h2 below 8 between blocks,
+// so every operation runs in fixed time over 64-bit limbs.
+type Poly1305 struct {
+	r0   u64
+	r1   u64
+	s0   u64
+	s1   u64
+	h0   u64
+	h1   u64
+	h2   u64
+	buf  [16]u8
+	used i64
+}
+
+// Returns x + y + carry and the carry out, which is 0 or 1.
+fn add64(x u64, y u64, carry u64) (u64, u64) {
+	sum := x + y + carry
+	carry_out := ((x & y) | ((x | y) & (sum ^ 0xffffffffffffffff))) >> 63
+	return sum, carry_out
+}
+
+// Returns x - y - borrow and the borrow out, which is 0 or 1.
+fn sub64(x u64, y u64, borrow u64) (u64, u64) {
+	diff := x - y - borrow
+	borrow_out := (((x ^ 0xffffffffffffffff) & y) | ((x ^ y ^ 0xffffffffffffffff) & diff)) >> 63
+	return diff, borrow_out
+}
+
+fn poly_init(p *Poly1305, key []u8) void {
+	le := binary.little_endian()
+	*p = Poly1305{
+		r0: le.u64(key[0:]) & 0x0ffffffc0fffffff,
+		r1: le.u64(key[8:]) & 0x0ffffffc0ffffffc,
+		s0: le.u64(key[16:]),
+		s1: le.u64(key[24:]),
+	}
+}
+
+// Absorbs one 16-byte block. final_bit is 1 for full blocks and 0 for the
+// last partial block, which carries its own padding bit.
+fn (p *Poly1305) block(m []u8, final_bit u64) void {
+	le := binary.little_endian()
+	var c u64
+	h0, c := add64(p.h0, le.u64(m[0:]), 0)
+	h1, c := add64(p.h1, le.u64(m[8:]), c)
+	h2 := p.h2 + c + final_bit
+
+	r0 := p.r0
+	r1 := p.r1
+
+	// h · r, where h2 < 8 and r0, r1 < 2^60, so no product overflows its
+	// 128-bit sum.
+	h0r0_lo := h0 * r0
+	h0r0_hi := math.mul_high(h0, r0)
+	h1r0_lo := h1 * r0
+	h1r0_hi := math.mul_high(h1, r0)
+	h2r0_lo := h2 * r0
+	h0r1_lo := h0 * r1
+	h0r1_hi := math.mul_high(h0, r1)
+	h1r1_lo := h1 * r1
+	h1r1_hi := math.mul_high(h1, r1)
+	h2r1_lo := h2 * r1
+
+	m1_lo, c := add64(h1r0_lo, h0r1_lo, 0)
+	m1_hi, _ := add64(h1r0_hi, h0r1_hi, c)
+	m2_lo, c := add64(h2r0_lo, h1r1_lo, 0)
+	m2_hi, _ := add64(0, h1r1_hi, c)
+	m3 := h2r1_lo
+
+	t0 := h0r0_lo
+	t1, c := add64(m1_lo, h0r0_hi, 0)
+	t2, c := add64(m2_lo, m1_hi, c)
+	t3, _ := add64(m3, m2_hi, c)
+
+	// Reduce modulo 2^130 - 5: the bits above 2^130 are multiplied by 5,
+	// added once as cc (4·top) and once as cc >> 2 (top).
+	h0 = t0
+	h1 = t1
+	h2 = t2 & 3
+	cc_lo := t2 & 0xfffffffffffffffc
+	cc_hi := t3
+	h0, c = add64(h0, cc_lo, 0)
+	h1, c = add64(h1, cc_hi, c)
+	h2 += c
+	cc_lo = (cc_lo >> 2) | (cc_hi << 62)
+	cc_hi = cc_hi >> 2
+	h0, c = add64(h0, cc_lo, 0)
+	h1, c = add64(h1, cc_hi, c)
+	h2 += c
+
+	p.h0 = h0
+	p.h1 = h1
+	p.h2 = h2
+}
+
+fn (p *Poly1305) write(data []u8) void {
+	if p.used != 0 {
+		n := copy(p.buf[p.used:], data)
+		p.used += n
+		data = data[n:]
+		if p.used < 16 {
+			return
+		}
+		p.block(p.buf[:], 1)
+		p.used = 0
+	}
+	for len(data) >= 16 {
+		p.block(data[:16], 1)
+		data = data[16:]
+	}
+	if len(data) > 0 {
+		p.used = copy(p.buf[:], data)
+	}
+}
+
+// Absorbs zero bytes up to the next 16-byte boundary of the input so far.
+fn (p *Poly1305) pad16() void {
+	if p.used != 0 {
+		for i := p.used; i < 16; i++ {
+			p.buf[i] = 0
+		}
+		p.block(p.buf[:], 1)
+		p.used = 0
+	}
+}
+
+// Writes the 16-byte tag to out and clears the key and accumulator.
+fn (p *Poly1305) finish(out []u8) void {
+	if p.used != 0 {
+		p.buf[p.used] = 1
+		for i := p.used + 1; i < 16; i++ {
+			p.buf[i] = 0
+		}
+		p.block(p.buf[:], 0)
+	}
+
+	// Subtract p = 2^130 - 5 and keep the difference if it did not borrow.
+	h0 := p.h0
+	h1 := p.h1
+	t0, b := sub64(h0, 0xfffffffffffffffb, 0)
+	t1, b := sub64(h1, 0xffffffffffffffff, b)
+	_, b = sub64(p.h2, 3, b)
+	keep := u64(0) - b
+	h0 = (h0 & keep) | (t0 & (keep ^ 0xffffffffffffffff))
+	h1 = (h1 & keep) | (t1 & (keep ^ 0xffffffffffffffff))
+
+	var c u64
+	h0, c = add64(h0, p.s0, 0)
+	h1, _ = add64(h1, p.s1, c)
+
+	le := binary.little_endian()
+	le.put_u64(out[0:], h0)
+	le.put_u64(out[8:], h1)
+	*p = Poly1305{}
+}
+
+// Returns the Poly1305 tag of msg under a one-time 32-byte key.
+fn poly1305_sum(key []u8, msg []u8) [poly_tag_size]u8 {
+	var p Poly1305
+	poly_init(&p, key)
+	p.write(msg)
+	var tag [poly_tag_size]u8
+	p.finish(tag[:])
+	return tag
+}

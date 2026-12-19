@@ -21,14 +21,15 @@ Done: fixed-length arrays, user-defined variadic functions, type switches (`swit
 - [ ] **`net/tls`.** TLS 1.3 client and server connections with certificate verification and task-aware I/O. Ship hybrid key agreement (`X25519MLKEM768`) and classical compatibility without gating initial HTTPS on ML-DSA. See [ROAD_TO_TLS.md](ROAD_TO_TLS.md) for crypto, ASN.1, and X.509 milestones.
 - [x] **`crypto/hmac` and `hash/crc32`.** Incremental and one-shot HMAC with constant-time MAC comparison, plus IEEE, Castagnoli, and Koopman CRC-32. [HMAC](std/crypto/hmac) · [CRC-32](std/hash/crc32)
 - [x] **Cryptographic foundations.** `crypto/hkdf` for key derivation, `crypto/subtle` for constant-time operations, and `crypto/sha3` for SHA-3 and streaming SHAKE. The first milestone in [ROAD_TO_TLS.md](ROAD_TO_TLS.md) is complete.
+- [x] **`crypto/cipher` and `crypto/chacha20poly1305`.** The AEAD interface for TLS records and its first implementation, verified with RFC 8439 vectors and against OpenSSL. [AEAD](std/crypto/cipher) · [ChaCha20-Poly1305](std/crypto/chacha20poly1305)
 - [x] **`crypto/x509` (parsing and identity).** DER and PEM certificates, public key metadata, certificate pools, and DNS/IP subject alternative name matching. [Package](std/crypto/x509)
 - [x] **`net/http/httptest` (HTTP).** Synthetic requests, response recorders, and task-scoped loopback HTTP servers. [Package](std/net/http/httptest)
-- [ ] **TLS support follow-ups.** X.509 key decoding, certificate chain verification, system trust stores, and HTTPS test servers. See [ROAD_TO_TLS.md](ROAD_TO_TLS.md).
+- [ ] **TLS support follow-ups.** AES-GCM, X25519, ML-KEM, X.509 key decoding, certificate chain verification, system trust stores, and HTTPS test servers. See [ROAD_TO_TLS.md](ROAD_TO_TLS.md).
 - [x] **P1: `compress/flate`.** Streaming raw DEFLATE encoding and decoding, stored and Huffman-coded blocks, compression levels 0–9, preset dictionaries, flush and reusable state. Verified against zlib and benchmarked for HTTP and incompressible data. Foundation for gzip, zlib, and ZIP. [Package](std/compress/flate)
 - [x] **P1: `compress/gzip`.** Streaming gzip encoding and decoding over DEFLATE, CRC-32 and uncompressed size validation, metadata headers, concatenated members, flush, and reusable state. Verified against Python gzip and zlib. [Package](std/compress/gzip)
 - [ ] **HTTP content negotiation.** Select a supported coding using `Accept-Encoding` preferences, emit `Content-Encoding` and `Vary: Accept-Encoding`, and support streaming compression and decompression. Start with gzip, then prefer Zstandard for dynamic responses and Brotli for precompressed static assets when accepted.
 - [ ] **P2: `compress/zstd`.** Streaming Zstandard for fast general-purpose compression, dynamic HTTP responses, and archives. Supported by current Chromium, Firefox, and Safari.
-- [ ] **P2: `compress/zlib`.** Read and write zlib streams over DEFLATE with Adler-32 validation for HTTP deflate, PNG, and other formats.
+- [x] **P2: `compress/zlib`.** Streaming zlib encoding and decoding over DEFLATE with `hash/adler32` validation, preset dictionaries, and window-size headers, for HTTP deflate, PNG, and other formats. [Package](std/compress/zlib) · [Adler-32](std/hash/adler32)
 - [ ] **P3: `compress/brotli`.** Streaming Brotli for high-ratio compression of web content and precompressed static assets.
 
 ## 3. Tooling and dependency hygiene
@@ -41,7 +42,7 @@ Done: fixed-length arrays, user-defined variadic functions, type switches (`swit
 
 ### Remaining standard library
 
-Done — **Earlier P1 packages:** `encoding/base64`, `encoding/csv`, `encoding/hex`, `encoding/toml`, `encoding/utf8`, `flag`, `io/fs`, `log`, `maps`, `math/rand`, `net/url`, `os/env`, `os/signal`, `path/filepath`, `regexp`, and `unicode`. **Earlier P2 packages:** `crypto/hkdf`, `crypto/hmac`, `crypto/sha256`, `crypto/sha3`, `crypto/sha512`, `crypto/subtle`, `encoding/pem`, `hash`, and `hash/crc32`.
+Done — **Earlier P1 packages:** `encoding/base64`, `encoding/csv`, `encoding/hex`, `encoding/toml`, `encoding/utf8`, `flag`, `io/fs`, `log`, `maps`, `math/rand`, `net/url`, `os/env`, `os/signal`, `path/filepath`, `regexp`, and `unicode`. **Earlier P2 packages:** `crypto/chacha20poly1305`, `crypto/cipher`, `crypto/hkdf`, `crypto/hmac`, `crypto/sha256`, `crypto/sha3`, `crypto/sha512`, `crypto/subtle`, `encoding/pem`, `hash`, `hash/adler32`, and `hash/crc32`.
 
 - [ ] `archive/tar` — Stream TAR archives for backups and packaging.
 - [ ] `archive/zip` — Read and write ZIP archives.

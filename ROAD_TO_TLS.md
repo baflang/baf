@@ -43,10 +43,10 @@ First milestone — **Complete.** SHA-2, SHA-3, SHAKE, HMAC, and HKDF pass known
 
 ### Authenticated encryption
 
-- [ ] `crypto/cipher` — An AEAD interface for sealing and opening messages with associated data. Authentication failures must withhold plaintext. Define buffer overlap, nonce size, and message size limits.
+- [x] `crypto/cipher` — An AEAD interface for sealing and opening messages with associated data. `open` verifies the tag before writing any plaintext and returns a shared authentication error. Output appends to a destination slice. In-place operation is allowed and inexact overlap panics. Wrong nonce sizes and oversized plaintexts panic in `seal`. [Package](std/crypto/cipher/cipher.baf)
 - [ ] `crypto/aes` — AES-128 and AES-256 encryption with a constant-time portable implementation. [FIPS 197](https://csrc.nist.gov/pubs/fips/197/final)
 - [ ] `crypto/cipher` (GCM) — Authenticated encryption using AES and GHASH, including authentication of record headers and correct handling of nonces and length limits. [SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final)
-- [ ] `crypto/chacha20poly1305` — ChaCha20-Poly1305 AEAD, including the underlying ChaCha20 and Poly1305 primitives. [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439.html)
+- [x] `crypto/chacha20poly1305` — ChaCha20-Poly1305 AEAD, including the underlying ChaCha20 and Poly1305 primitives, with branch-free 64-bit-limb Poly1305. Passes the RFC 8439 vectors, Poly1305 carry edge cases, and a length and associated-data sweep against OpenSSL. Seals about 400 MB/s for 16 KiB records on x86-64 without SIMD. [Package](std/crypto/chacha20poly1305) · [RFC 8439](https://www.rfc-editor.org/rfc/rfc8439.html)
 
 Implement `TLS_AES_256_GCM_SHA384` for the initial hybrid handshake and support `TLS_CHACHA20_POLY1305_SHA256` and mandatory `TLS_AES_128_GCM_SHA256` for the release.
 
