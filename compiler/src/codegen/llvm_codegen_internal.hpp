@@ -335,6 +335,10 @@ private:
     llvm::Value* emit_compound_op(TokenKind op, const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx);
 
     llvm::Value* emit_value_eq(const Type* ty, llvm::Value* lhs, llvm::Value* rhs, llvm::Function* fn);
+    llvm::Value* emit_string_order(TokenKind op, llvm::Value* lhs, llvm::Value* rhs);
+    static bool is_struct_lit_addr(const UnaryExpr& node) noexcept {
+        return node.op == TokenKind::Amp && std::holds_alternative<StructLitExpr>(node.operand->node);
+    }
     llvm::Value* emit_eq_comparison(const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx);
     void emit_switch_stmt(const Stmt& stmt, const SwitchStmt& node, FuncCtx& fctx);
     void emit_for_range(const Stmt& stmt, const ForRangeStmt& node, FuncCtx& fctx);

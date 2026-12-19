@@ -78,6 +78,10 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
                     diag_.report_error(expr->span, "cannot take address of multiple-value expression");
                     return nullptr;
                 }
+                // `&Name{...}` allocates a new struct initialized from the literal.
+                if (std::holds_alternative<StructLitExpr>(node.operand->node)) {
+                    return res.types.ptr_to(op_ty);
+                }
                 if (!is_addressable(node.operand.get(), res)) {
                     diag_.report_error(expr->span, "cannot take address of non-addressable expression");
                     return nullptr;
@@ -172,9 +176,9 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
             case TokenKind::Le:
             case TokenKind::Gt:
             case TokenKind::Ge:
-                if (lty != rty || !lty->is_numeric()) {
+                if (lty != rty || !(lty->is_numeric() || lty->is_string())) {
                     diag_.report_error(expr->span,
-                                       std::format("relational comparison requires matching numeric types, got '{}' and '{}'",
+                                       std::format("relational comparison requires matching numeric or string types, got '{}' and '{}'",
                                                    lty->name, rty->name));
                     return nullptr;
                 }

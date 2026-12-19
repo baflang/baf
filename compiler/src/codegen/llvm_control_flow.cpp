@@ -196,6 +196,28 @@ llvm::Value* CodegenImpl::emit_value_eq(const Type* ty, llvm::Value* lhs, llvm::
     return builder_.CreateICmpEQ(lhs, rhs);
 }
 
+// Orders strings by unsigned bytes, then by length, matching strings.compare.
+llvm::Value* CodegenImpl::emit_string_order(TokenKind op, llvm::Value* lhs, llvm::Value* rhs) {
+    llvm::Value* ldata = builder_.CreateExtractValue(lhs, 0);
+    llvm::Value* llen = builder_.CreateExtractValue(lhs, 1);
+    llvm::Value* rdata = builder_.CreateExtractValue(rhs, 0);
+    llvm::Value* rlen = builder_.CreateExtractValue(rhs, 1);
+    llvm::Value* shared = builder_.CreateSelect(builder_.CreateICmpSLT(llen, rlen), llen, rlen);
+    llvm::Value* bytes = builder_.CreateCall(rt_memcmp_, {ldata, rdata, shared});
+    llvm::Value* zero = llvm::ConstantInt::get(i32_ty_, 0);
+    auto pred = [&] {
+        switch (op) {
+        case TokenKind::Lt: return llvm::CmpInst::ICMP_SLT;
+        case TokenKind::Le: return llvm::CmpInst::ICMP_SLE;
+        case TokenKind::Gt: return llvm::CmpInst::ICMP_SGT;
+        default: return llvm::CmpInst::ICMP_SGE;
+        }
+    }();
+    llvm::Value* by_bytes = builder_.CreateICmp(pred, bytes, zero);
+    llvm::Value* by_len = builder_.CreateICmp(pred, llen, rlen);
+    return builder_.CreateSelect(builder_.CreateICmpNE(bytes, zero), by_bytes, by_len);
+}
+
 llvm::Value* CodegenImpl::emit_eq_comparison(const Type* ty, llvm::Value* lhs, llvm::Value* rhs, FuncCtx& fctx) {
     return emit_value_eq(ty, lhs, rhs, fctx.fn);
 }

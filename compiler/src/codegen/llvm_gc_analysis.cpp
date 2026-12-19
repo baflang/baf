@@ -26,6 +26,7 @@ void CodegenImpl::scan_expr_may_gc(const Expr* e, bool& direct_gc, std::vector<c
     std::visit([&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, UnaryExpr>) {
+            if (is_struct_lit_addr(node)) direct_gc = true;
             scan_expr_may_gc(node.operand.get(), direct_gc, fn_callees);
         } else if constexpr (std::is_same_v<T, BinaryExpr>) {
             scan_expr_may_gc(node.lhs.get(), direct_gc, fn_callees);
@@ -434,6 +435,14 @@ void CodegenImpl::count_roots_in_expr(const Expr* e, FuncCtx& fctx, bool need_se
     std::visit([&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, UnaryExpr>) {
+            if (is_struct_lit_addr(node)) {
+                // The literal's value stays rooted while its box is allocated.
+                count_roots_in_expr(node.operand.get(), fctx, true);
+                if (raw_need_root) {
+                    add_temp_root_range(fctx, e, sema_.expr_types.at(e));
+                }
+                return;
+            }
             count_roots_in_expr(node.operand.get(), fctx);
             if (raw_need_root && node.op == TokenKind::Star) {
                 add_temp_root_range(fctx, e, sema_.expr_types.at(e));

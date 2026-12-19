@@ -192,6 +192,9 @@ private:
                     check_global(global->second, expr.span);
                 }
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
+                if (node.op == TokenKind::Amp && std::holds_alternative<StructLitExpr>(node.operand->node)) {
+                    reject(expr.span, "cannot take the address of a struct literal, which allocates");
+                }
                 visit(*node.operand);
             } else if constexpr (std::is_same_v<T, BinaryExpr>) {
                 visit(*node.lhs);

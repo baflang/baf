@@ -641,6 +641,16 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
             return val;
         } else if constexpr (std::is_same_v<T, UnaryExpr>) {
             if (node.op == TokenKind::Amp) {
+                if (is_struct_lit_addr(node)) {
+                    const Type* elem_ty = ty->elem;
+                    llvm::Value* val = emit_expr(node.operand.get(), fctx);
+                    llvm::Value* ptr = emit_local_gc_alloc(
+                        fctx, elem_ty, "lit.ptr", e->span,
+                        report_escapes_ ? std::format("&{}{{...}}", elem_ty->name) : std::string{});
+                    builder_.CreateStore(val, ptr);
+                    record_temp_root(fctx, e, ty, ptr);
+                    return ptr;
+                }
                 return emit_lvalue(node.operand.get(), fctx);
             }
             if (node.op == TokenKind::Star) {
@@ -710,6 +720,10 @@ llvm::Value* CodegenImpl::emit_expr_raw(const Expr* e, FuncCtx& fctx) {
                     llvm::Value* res = emit_string_concat(lhs, rhs, fctx);
                     record_temp_root(fctx, e, ty, res);
                     return res;
+                }
+                if (node.op == TokenKind::Lt || node.op == TokenKind::Le || node.op == TokenKind::Gt ||
+                    node.op == TokenKind::Ge) {
+                    return emit_string_order(node.op, lhs, rhs);
                 }
             } else {
                 bool is_signed = op_ty->is_signed();

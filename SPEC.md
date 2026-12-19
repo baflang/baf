@@ -54,6 +54,10 @@ From lowest to highest binary precedence:
 6. `catch`, `or` (error and fallback handling)
 
 Unary prefix operators: `+`, `-`, `!`, `*` (dereference), `&` (address-of), `try`.
+
+`<`, `<=`, `>` and `>=` apply to two operands of the same numeric type or to two `str` values. Strings order lexicographically by unsigned byte value, and a string orders before any longer string it is a prefix of, matching `strings.compare`.
+
+`&` takes the address of an addressable operand (a variable, field, slice element or element of an addressable array). `&Name{...}` is also allowed: it allocates a new `Name` initialized from the literal and yields `*Name`, the same as `new(Name)` followed by assigning each field. Escape analysis keeps it on the stack when the pointer does not outlive the function.
 Postfix statement forms: `++`, `--`, and compound assignments `=`, `:=`, `+=`, `-=`, `*=`, `/=`, `%=`.
 
 ---
@@ -414,7 +418,7 @@ For `baf build`, `baf run`, and `baf check`, pass a directory to compile the pac
 
 `baf build --strip` leaves debug info out of the executable, and `--no-strip` keeps it. Without either flag, `baf build` follows `strip` in the `[build]` table of `baf.toml` (§12).
 
-`baf build --report-escapes` prints source locations and reasons for heap escapes to stderr, including those in imported packages. It reports boxed locals, `new(T)` allocations that remain on the heap, closure environments, method receivers, interface boxes, and captured defer arguments. Reports reflect the selected build profile's stack promotion decisions.
+`baf build --report-escapes` prints source locations and reasons for heap escapes to stderr, including those in imported packages. It reports boxed locals, `new(T)` and `&T{...}` allocations that remain on the heap, closure environments, method receivers, interface boxes, and captured defer arguments. Reports reflect the selected build profile's stack promotion decisions.
 
 `baf check --report-escapes` reports heap escapes as hints without producing an executable. It defaults to the optimized profile and supports unsaved source overlays.
 

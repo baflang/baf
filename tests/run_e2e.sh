@@ -70,6 +70,7 @@ SOURCE_LOCATION_EXPECTED=$'here=baf/tests/e2e/source_location.baf:49:15:main\ndi
 GENERICS_PKG_EXPECTED=$'xpkg=21,42'
 INTERFACES_EXPECTED=$'shapes=rect:12,circle:12,sum=24\nmapper=14,18\nwiden=3,abc,0,eof\nnil_widen=true,true\nbefore_close\nclosed:res1\nafter_close=true\ngc_kept=555,4,keep\nlive=0'
 DYNAMIC_INTERFACES_EXPECTED=$'widen=40,4,true,7,true\nany=true,bad,true,true\nunbox=WOOF rex,cat tom,WOOF rex,true,false,false,bad,true,false,true\nkind=nil|i64 42|str-or-bool true|str-or-bool true|WOOF rex|named tom|big|error EOF|other\nnarrow=dog,someone,nobody,42\ngeneric=true,true,false\ncaptured=2,rex,kit'
+STRUCT_LIT_ADDR_EXPECTED=$'pair=10,1,2,true\nlist=50,item-49,item-47\nnested=outer,inneritem-3,2\nmade=5,made global=7,global items=3,4\nabc/abd=truetruefalsefalsefalsetrue\nabd/abc=falsefalsetruetruefalsetrue\nabc/abc=falsetruefalsetruetruefalse\nab/abc=truetruefalsefalsefalsetrue\nempty=truetruefalsefalsefalsetrue,falsetruefalsetruetruefalse\nhigh=falsefalsetruetruefalsetrue\nslices=truetruefalsefalsefalsetrue,truetruefalsefalsefalsetrue\nsorted=alpha<zeta'
 STRINGS_BYTES_EXPECTED=$'chars=97,65,nl,sq,A\nconv=Xi!,hi!,hO!\nconcat=baf-lang,f-la\ncopy=3,1,2,3,4,hell\nlive=0'
 COMPTIME_ATTRS_EXPECTED=$'table=accounts,none\nbad=true,out of range: id\ngood=true\njson=true,{"account_id":42}\ndec=true,777,neo,\nkept={"account_id":123,"nick":"kept"}\nlive=0'
 TRY_OR_EXPECTED=$'res=14,true,true,neg,custom-err\npair=10,pair\nor_expr=8,77,1\nmap=0,2,99\nif_or=yes\nvoid=true,true,true,true,151\nopt_none=true,opt=99,false\nptr_or=12,34,88,true,55,1\nloop=12\npanic_ok=12\ncap=custom-err\ngc_res=55\nlive=0'
@@ -113,6 +114,7 @@ for mode in "debug" "optimized"; do
     run_case "$E2E_DIR/interfaces.baf" "$INTERFACES_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/dynamic_interfaces.baf" "$DYNAMIC_INTERFACES_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/strings_bytes.baf" "$STRINGS_BYTES_EXPECTED" "$flag" "$mode"
+    run_case "$E2E_DIR/struct_lit_addr_string_order.baf" "$STRUCT_LIT_ADDR_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/comptime_attrs.baf" "$COMPTIME_ATTRS_EXPECTED" "$flag" "$mode"
     run_case "$E2E_DIR/panic_error.baf" "e1=true,e2=custom-7,e3=boom,fn=42,even=8" "$flag" "$mode"
     run_case "$E2E_DIR/try_or.baf" "$TRY_OR_EXPECTED" "$flag" "$mode"
