@@ -49,6 +49,7 @@ struct Program {
     EntryMode entry_mode = EntryMode::Main;
     BuildSettings build; // from the baf.toml of the project being built
     GcSettings gc;       // likewise
+    std::string output_name; // Default executable name: project name, package directory or file stem
 };
 
 using SourceOverlays = std::unordered_map<std::string, std::string>;

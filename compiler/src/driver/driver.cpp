@@ -277,13 +277,7 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
         if (!compiled) return compiled;
     }
 
-    std::string out_bin = opts.output_path;
-    if (out_bin.empty()) {
-        out_bin = std::filesystem::path(opts.input_path).stem().string();
-        if (out_bin.empty() || out_bin == ".") {
-            out_bin = "a.out";
-        }
-    }
+    const std::string out_bin = opts.output_path.empty() ? prog.output_name : opts.output_path;
 
     TempFileGuard rt_archive_guard{make_temp_path("baf_rt", ".a")};
     {

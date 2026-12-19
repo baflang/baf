@@ -13,18 +13,21 @@ namespace {
 void print_usage() {
     std::println(stderr,
                  "Usage:\n"
-                 "  baf build <path> [-o <out>] [--debug | --optimized | -O] [--strip | --no-strip] [--emit-ir]\n"
+                 "  baf build [path] [-o <out>] [--debug | --optimized | -O] [--strip | --no-strip] [--emit-ir]\n"
                  "            [--report-escapes]\n"
-                 "  baf run <path> [--debug | --optimized | -O] [-- <args>...]\n"
+                 "  baf run [path] [--debug | --optimized | -O] [-- <args>...]\n"
                  "  baf test [path] [--debug | --optimized | -O] [--no-recursive]\n"
                  "  baf bench [path] [--debug | --optimized | -O] [--no-recursive]\n"
-                 "  baf check <path> [--overlay [--hover-info]] [--report-escapes]\n"
+                 "  baf check [path] [--overlay [--hover-info]] [--report-escapes]\n"
                  "  baf fmt [--check] [path ...]\n"
                  "  baf fmt --stdin [filename]\n"
                  "  baf resolve-import <import-path>\n"
                  "  baf version\n\n"
                  "Baf finds baf.toml in the working directory or its nearest parent.\n"
+                 "baf build, run, check, test and bench use the package in '.' when no path is given.\n"
                  "baf test, baf bench and baf fmt search a directory tree, starting at '.' when no path is given.\n"
+                 "Without -o, baf build names the executable after the last element of the project name in baf.toml\n"
+                 "when building the project root, otherwise after the package directory or the file.\n"
                  "baf build and baf bench default to optimized code for the host CPU.\n"
                  "baf build --strip leaves out debug info, and with it panic stack traces; --no-strip keeps it.\n"
                  "Without either, baf build follows 'strip' in the [build] table of baf.toml (default false).\n"
@@ -132,13 +135,7 @@ int main(int argc, char** argv) {
     }
 
     if (opts.input_path.empty()) {
-        if (cmd == "test" || cmd == "bench") {
-            opts.input_path = ".";
-        } else {
-            std::println(stderr, "missing input .baf file or package directory");
-            print_usage();
-            return 1;
-        }
+        opts.input_path = ".";
     }
 
     if (cmd == "run" || cmd == "test" || cmd == "bench") {

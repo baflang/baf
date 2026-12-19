@@ -334,6 +334,32 @@ std::expected<std::vector<std::string>, std::string> ProgramLoader::discover_tes
     return std::vector(packages.begin(), packages.end());
 }
 
+namespace {
+
+// The executable name baf build uses without -o: the last element of the
+// project's name for a project root, the directory name for any other
+// package, and the file stem for a single file.
+std::string default_output_name(const fs::path& entry, const ProjectManifest* manifest) {
+    std::string name;
+    if (fs::is_directory(entry)) {
+        std::error_code ec;
+        if (manifest && fs::equivalent(entry, manifest->root, ec)) {
+            const std::string_view project = manifest->name;
+            name = project.substr(project.find_last_of('/') + 1);
+        } else {
+            auto dir = entry.lexically_normal();
+            if (!dir.has_filename()) dir = dir.parent_path();
+            name = dir.filename().string();
+        }
+    } else {
+        name = entry.stem().string();
+    }
+    if (name.empty() || name == "." || name == "..") name = "a.out";
+    return name;
+}
+
+} // namespace
+
 std::expected<Program, std::string> ProgramLoader::load_entry(
     const std::string& entry_path, EntryMode entry_mode, const SourceOverlays* overlays, bool include_runtime) {
     auto project = Project::load();
@@ -396,6 +422,7 @@ std::expected<Program, std::string> ProgramLoader::load_entry(
     prog.entry_mode = entry_mode;
     prog.build = project->manifest().build;
     prog.gc = project->manifest().gc;
+    prog.output_name = default_output_name(p, manifest);
     return prog;
 }
 
