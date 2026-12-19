@@ -129,6 +129,7 @@ static inline void flush_pending_large(ThreadGcCache* tc) {
     }
     for (LargeObj* obj = tc->pending_large_head; obj != nullptr; obj = obj->next) {
         ++g_large_count;
+        g_large_mapped_bytes += obj->mmap_bytes;
     }
     tc->pending_large_tail->next = g_large_objects;
     g_large_objects = tc->pending_large_head;
@@ -174,7 +175,7 @@ void flush_thread_cache(ThreadGcCache* cache) {
         LargeObj* obj = cache->large_cache_bins[p];
         while (obj != nullptr) {
             LargeObj* next = obj->next;
-            if (g_large_cache_bytes + obj->mmap_bytes <= kMaxLargeCacheTotalBytes) {
+            if (g_large_cache_bytes + obj->mmap_bytes <= g_large_cache_cap) {
                 obj->next = g_large_cache_bins[p];
                 g_large_cache_bins[p] = obj;
                 g_large_cache_bytes += obj->mmap_bytes;
@@ -237,6 +238,15 @@ uint64_t g_gc_threshold = kMinThresholdBytes;
 uint64_t g_sweep_live_bytes = 0;
 uint64_t g_reclaimed_objects = 0;
 uint64_t g_reclaimed_bytes = 0;
+
+// Settings. The heap may grow by goal percent of what the last cycle traced
+// before the next cycle completes, or without bound when it is kGoalOff. A
+// memory limit caps the goal so that committed memory stays under it, as long
+// as the live heap leaves room.
+constexpr int64_t kDefaultGoalPercent = 100;
+int64_t g_goal_percent = kDefaultGoalPercent;
+uint64_t g_memory_limit = 0; // 0: none
+uint64_t g_overhead_bytes = 0; // Committed bytes beyond those counted as allocated, at the last cycle close.
 
 inline void set_bit_range(uint64_t* bits, uint32_t lo, uint32_t hi) {
     if (lo >= hi) {
@@ -316,15 +326,59 @@ inline uint64_t compute_thread_budget() {
 }
 
 void set_gc_thresholds(uint64_t live_bytes) {
-    // Aim for twice what was proven reachable. Newborn storage may be mostly
-    // garbage, so count it only as far as needed to leave room to allocate.
-    const uint64_t traced = live_bytes > g_newborn_bytes ? live_bytes - g_newborn_bytes : 0;
-    const uint64_t doubled = traced * 2;
-    const uint64_t floor = live_bytes + live_bytes / 2;
-    const uint64_t goal = doubled > floor ? doubled : floor;
-    g_gc_goal = goal > kMinThresholdBytes ? goal : kMinThresholdBytes;
-    const uint64_t headroom = g_gc_goal - live_bytes;
-    g_gc_threshold = g_gc_goal - headroom / 1000 * g_runway_permille;
+    uint64_t goal = UINT64_MAX;
+    if (g_goal_percent != kGoalOff) {
+        // Grow by the goal percent of what was proven reachable. Newborn storage
+        // may be mostly garbage, so count it only as far as needed to leave room
+        // to allocate.
+        const uint64_t pct = static_cast<uint64_t>(g_goal_percent);
+        const uint64_t traced = live_bytes > g_newborn_bytes ? live_bytes - g_newborn_bytes : 0;
+        const uint64_t grown = traced + traced / 100 * pct;
+        const uint64_t floor = live_bytes + live_bytes / 200 * pct;
+        goal = grown > floor ? grown : floor;
+        uint64_t min_heap = kMinThresholdBytes / 100 * pct;
+        min_heap = min_heap > kMinRunwayBytes ? min_heap : kMinRunwayBytes;
+        goal = goal > min_heap ? goal : min_heap;
+    }
+    if (g_memory_limit != 0) {
+        const uint64_t budget = g_memory_limit > g_overhead_bytes ? g_memory_limit - g_overhead_bytes : 0;
+        // Past the limit, keep enough room that collection does not run continuously.
+        const uint64_t runway = live_bytes / 16 > kMinRunwayBytes ? live_bytes / 16 : kMinRunwayBytes;
+        const uint64_t cap = budget > live_bytes + runway ? budget : live_bytes + runway;
+        goal = goal < cap ? goal : cap;
+    }
+    g_gc_goal = goal;
+    const uint64_t headroom = goal > live_bytes ? goal - live_bytes : 0;
+    g_gc_threshold = goal - headroom / 1000 * g_runway_permille;
+    // Cache freed storage for reuse in proportion to the room the goal leaves,
+    // so that caches shrink with a small heap or a tight memory limit. Reuse
+    // spares page faults: at 1x headroom, gc_alloc ran 47% slower.
+    const auto cap = [headroom](uint64_t most) {
+        // Without a goal or a limit, the headroom is unbounded.
+        uint64_t room = headroom > most ? most : headroom * kCacheHeadroomFactor;
+        room = room > kMinCacheBytes ? room : kMinCacheBytes;
+        return room < most ? room : most;
+    };
+    g_large_cache_cap = cap(kMaxLargeCacheTotalBytes);
+    g_span_cache_cap = cap(kMaxEmptySpanCacheBytes);
+}
+
+uint64_t committed_heap_bytes() {
+    return active_span_count() * kSpanSize + empty_span_cache_bytes() + g_large_mapped_bytes + g_large_cache_bytes +
+           g_thread_large_cache_bytes + retired_mapping_bytes();
+}
+
+// Hands cached mappings back for unmapping. Thread caches keep theirs.
+void trim_heap_caches() {
+    trim_empty_span_cache();
+    for (LargeObj*& bin : g_large_cache_bins) {
+        while (bin != nullptr) {
+            LargeObj* next = bin->next;
+            retire_mapping(bin, bin->mmap_bytes);
+            bin = next;
+        }
+    }
+    g_large_cache_bytes = 0;
 }
 
 void account_lazy_sweep(uint64_t objects_before, uint64_t bytes_before) {
@@ -412,6 +466,11 @@ void close_cycle_paused() {
     g_runway_permille = (g_runway_permille + wanted) / 2;
 
     record_cycle_footprint(g_collections + 1, g_gc_goal);
+    const uint64_t committed = committed_heap_bytes();
+    g_overhead_bytes = committed > g_bytes_allocated ? committed - g_bytes_allocated : 0;
+    if (g_memory_limit != 0 && committed > g_memory_limit) {
+        trim_heap_caches();
+    }
 
     const uint64_t objects_before = g_live_objects;
     const uint64_t bytes_before = g_bytes_allocated;
@@ -674,6 +733,7 @@ void* alloc_large_object_unlocked(const BafTypeDesc* desc, uint64_t elem_count, 
     } else {
         baf_thread_detail::HeapAccess access;
         ++g_large_count;
+        g_large_mapped_bytes += obj->mmap_bytes;
         obj->next = g_large_objects;
         g_large_objects = obj;
         ++g_live_objects;
@@ -895,6 +955,7 @@ void baf_rt_shutdown(void) {
     }
     g_large_objects = nullptr;
     g_large_count = 0;
+    g_large_mapped_bytes = 0;
 
     for (uint64_t p = 0; p <= kMaxLargeCachePages; ++p) {
         LargeObj* cached = g_large_cache_bins[p];
@@ -923,6 +984,7 @@ void baf_rt_shutdown(void) {
     g_main_shaded.count = 0;
     g_gc_goal = kMinThresholdBytes;
     g_gc_threshold = kMinThresholdBytes;
+    g_overhead_bytes = 0;
     baf_gc_top = nullptr;
 }
 
@@ -1068,6 +1130,50 @@ void baf_gc_allocation_totals(uint64_t* allocs_out, uint64_t* bytes_out) {
     *allocs_out = g_live_objects + g_reclaimed_objects + pending_objects;
     *bytes_out = g_bytes_allocated + g_reclaimed_bytes + pending_bytes;
     baf_thread_detail::resume_world();
+}
+
+namespace {
+
+void apply_settings_locked(int64_t goal_percent, uint64_t memory_limit) {
+    g_goal_percent = goal_percent;
+    g_memory_limit = memory_limit;
+    if (baf_gc_marking == 0 && !has_pending_sweep()) {
+        set_gc_thresholds(g_sweep_live_bytes);
+    }
+}
+
+} // namespace
+
+void baf_gc_configure(int64_t goal_percent, int64_t memory_limit) {
+    int64_t goal = goal_percent >= kGoalOff ? goal_percent : kDefaultGoalPercent;
+    uint64_t limit = memory_limit > 0 ? static_cast<uint64_t>(memory_limit) : 0;
+    char value[64];
+    if (read_env("BAF_GC_GOAL", value, sizeof(value)) >= 0) {
+        if (!parse_goal_percent(value, &goal)) {
+            warn_setting("BAF_GC_GOAL", value);
+        }
+    }
+    if (read_env("BAF_MEMORY_LIMIT", value, sizeof(value)) >= 0) {
+        if (!parse_byte_size(value, &limit)) {
+            warn_setting("BAF_MEMORY_LIMIT", value);
+        }
+    }
+    baf_thread_detail::HeapAccess access;
+    apply_settings_locked(goal, limit);
+}
+
+int64_t baf_gc_set_goal_percent(int64_t percent) {
+    baf_thread_detail::HeapAccess access;
+    const int64_t previous = g_goal_percent;
+    apply_settings_locked(percent < 0 ? kGoalOff : percent, g_memory_limit);
+    return previous;
+}
+
+int64_t baf_gc_set_memory_limit(int64_t bytes) {
+    baf_thread_detail::HeapAccess access;
+    const int64_t previous = static_cast<int64_t>(g_memory_limit);
+    apply_settings_locked(g_goal_percent, bytes > 0 ? static_cast<uint64_t>(bytes) : 0);
+    return previous;
 }
 
 void baf_gc_footprint(BafGcFootprint* out) {

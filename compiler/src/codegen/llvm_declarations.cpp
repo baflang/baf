@@ -45,6 +45,7 @@ void CodegenImpl::declare_runtime_functions() {
     rt_init_ = decl_fn("baf_rt_init", void_ty_, {});
     rt_shutdown_ = decl_fn("baf_rt_shutdown", void_ty_, {});
     os_init_args_ = decl_fn("baf_os_init_args", void_ty_, {ptr_ty_});
+    gc_configure_ = decl_fn("baf_gc_configure", void_ty_, {i64_ty_, i64_ty_});
     task_init_ = decl_fn("baf_task_init", void_ty_, {ptr_ty_, i64_ty_});
     gc_register_globals_ = decl_fn("baf_gc_register_globals", void_ty_, {ptr_ty_, i64_ty_});
     task_spawn_scoped_ = decl_fn("baf_task_spawn_scoped", void_ty_, {ptr_ty_, ptr_ty_, i64_ty_});

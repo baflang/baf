@@ -98,6 +98,50 @@ bool is_git_ref(std::string_view ref) {
     });
 }
 
+std::optional<int64_t> parse_gc_goal(const toml::node& value) {
+    if (const auto text = value.value_exact<std::string>()) {
+        if (*text == "off") return GcSettings::kGoalOff;
+        return std::nullopt;
+    }
+    const auto pct = value.value_exact<int64_t>();
+    if (!pct || *pct < 0 || *pct > 1000000) return std::nullopt;
+    return *pct;
+}
+
+// A byte count, or a string with a binary (KiB..TiB) or decimal (KB..TB) unit.
+std::optional<int64_t> parse_memory_limit(const toml::node& value) {
+    if (const auto bytes = value.value_exact<int64_t>()) {
+        if (*bytes < 0) return std::nullopt;
+        return *bytes;
+    }
+    const auto text = value.value_exact<std::string>();
+    if (!text) return std::nullopt;
+    if (*text == "off") return 0;
+    std::string_view rest = *text;
+    uint64_t number = 0;
+    size_t digits = 0;
+    while (digits < rest.size() && rest[digits] >= '0' && rest[digits] <= '9') {
+        if (number > (static_cast<uint64_t>(INT64_MAX) - 9) / 10) return std::nullopt;
+        number = number * 10 + static_cast<uint64_t>(rest[digits] - '0');
+        ++digits;
+    }
+    if (digits == 0) return std::nullopt;
+    rest.remove_prefix(digits);
+    static constexpr std::pair<std::string_view, uint64_t> units[] = {
+        {"", 1}, {"B", 1},
+        {"KiB", 1ULL << 10}, {"MiB", 1ULL << 20}, {"GiB", 1ULL << 30}, {"TiB", 1ULL << 40},
+        {"KB", 1000ULL}, {"MB", 1000ULL * 1000}, {"GB", 1000ULL * 1000 * 1000},
+        {"TB", 1000ULL * 1000 * 1000 * 1000},
+    };
+    for (const auto& [unit, scale] : units) {
+        if (rest == unit) {
+            if (number > static_cast<uint64_t>(INT64_MAX) / scale) return std::nullopt;
+            return static_cast<int64_t>(number * scale);
+        }
+    }
+    return std::nullopt;
+}
+
 std::expected<ProjectManifest, std::string> read_manifest(const fs::path& root) {
     const auto path = (root / manifest_name).string();
     toml::table config;
@@ -125,6 +169,29 @@ std::expected<ProjectManifest, std::string> read_manifest(const fs::path& root) 
             const auto strip = value.value<bool>();
             if (!strip || !value.is_boolean()) return std::unexpected(std::format("{} must be true or false", location));
             manifest.build.strip = *strip;
+        }
+    }
+    if (const auto* gc = config.get("gc")) {
+        const auto* table = gc->as_table();
+        if (!table) return std::unexpected(std::format("{}: expected a [gc] table", path));
+        for (const auto& [key, value] : *table) {
+            const auto location = std::format("{}:{}:{}: [gc] '{}'", path,
+                static_cast<unsigned>(key.source().begin.line), static_cast<unsigned>(key.source().begin.column),
+                key.str());
+            if (key.str() == "goal") {
+                const auto goal = parse_gc_goal(value);
+                if (!goal) return std::unexpected(std::format("{} must be a percentage such as 100, or \"off\"", location));
+                manifest.gc.goal_percent = *goal;
+            } else if (key.str() == "memory_limit") {
+                const auto limit = parse_memory_limit(value);
+                if (!limit) {
+                    return std::unexpected(std::format(
+                        "{} must be a byte count or a size such as \"512MiB\" or \"2GB\", or \"off\"", location));
+                }
+                manifest.gc.memory_limit = *limit;
+            } else {
+                return std::unexpected(std::format("{} is not a known setting", location));
+            }
         }
     }
     const auto* dependencies = config.get("dependencies");

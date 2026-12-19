@@ -384,6 +384,16 @@ strip = true # leave debug info out of the binary (default false)
 
 `strip = true` removes the DWARF sections, which gdb and panic stack traces need. Code and run-time behavior do not change: a panic still prints its message and location, followed by `(no stack trace: the program was built without debug info)`. `baf build --strip` and `--no-strip` override the setting for one build. `baf run`, `baf test` and `baf bench` never strip.
 
+- Optional `[gc]` settings are compiled into the program as the collector's starting values. As with `[build]`, only the root project's table counts.
+
+```toml
+[gc]
+goal = 100              # heap growth between collections, in percent of the live heap, or "off"
+memory_limit = "512MiB" # soft cap on committed heap memory: bytes, a size with KiB..TiB or KB..TB, or "off"
+```
+
+A goal of 100 lets the heap reach about twice its live size before a collection finishes. Lower goals use less memory and collect more often. The memory limit lowers the goal as committed heap memory approaches it, and shrinks the caches of freed memory along with it. It stays soft: a live heap above the limit still gets room to allocate. A goal of `"off"` leaves only the limit to start collections. The defaults are a goal of 100 with a 4 MiB minimum heap, and no limit. At run time, the `BAF_GC_GOAL` and `BAF_MEMORY_LIMIT` environment variables override the table in the same forms, and `gc.set_goal` and `gc.set_memory_limit` override both.
+
 ---
 
 ## 13. Tooling, Build Profiles, Tests & Benchmarks

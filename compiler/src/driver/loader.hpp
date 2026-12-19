@@ -48,6 +48,7 @@ struct Program {
     size_t root_pkg_id = 0;
     EntryMode entry_mode = EntryMode::Main;
     BuildSettings build; // from the baf.toml of the project being built
+    GcSettings gc;       // likewise
 };
 
 using SourceOverlays = std::unordered_map<std::string, std::string>;

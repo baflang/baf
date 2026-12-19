@@ -3,11 +3,12 @@
 namespace baf_gc_detail {
 
 GcSpan* g_all_spans = nullptr;
+uint64_t g_large_cache_cap = kMaxLargeCacheTotalBytes;
+uint64_t g_span_cache_cap = kMaxEmptySpanCacheBytes;
 uintptr_t* g_page_root[1ULL << kPageRootBits] = {};
 
 namespace {
 
-constexpr uint64_t kMaxCachedEmptySpans = 512;         // 8 MiB empty span reuse cache
 constexpr uint64_t kTypeTableInitCap = 64;
 
 struct TypeBucketEntry {
@@ -59,7 +60,7 @@ GcSpan* acquire_empty_span(bool zero_data) {
 }
 
 void release_empty_span(GcSpan* s) {
-    if (g_empty_span_count < kMaxCachedEmptySpans) {
+    if (g_empty_span_count * kSpanSize < g_span_cache_cap) {
         s->all_next = g_empty_span_cache;
         g_empty_span_cache = s;
         ++g_empty_span_count;
@@ -312,6 +313,15 @@ void release_span(GcSpan* span) {
 
 uint64_t active_span_count() {
     return g_span_count;
+}
+
+void trim_empty_span_cache() {
+    while (g_empty_span_cache != nullptr) {
+        GcSpan* next = g_empty_span_cache->all_next;
+        retire_mapping(g_empty_span_cache, kSpanSize);
+        g_empty_span_cache = next;
+    }
+    g_empty_span_count = 0;
 }
 
 uint64_t empty_span_cache_bytes() {

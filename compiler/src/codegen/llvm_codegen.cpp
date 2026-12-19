@@ -687,6 +687,7 @@ std::expected<std::string, std::string> LLVMCodegen::emit_ir(
 std::expected<std::string, std::string> LLVMCodegen::emit_ir(
     const Program& prog, const SemaResult& sema, std::string_view module_name) {
     CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name, report_escapes_);
+    impl.set_gc_settings(prog.gc);
     if (!impl.compile(false)) {
         return std::unexpected("codegen failed");
     }
@@ -709,6 +710,7 @@ std::expected<void, std::string> LLVMCodegen::emit_object(
     const std::string& obj_path, const std::string& runtime_obj_path, int test_results_fd) {
     CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name,
                      report_escapes_, test_results_fd);
+    impl.set_gc_settings(prog.gc);
     if (!impl.compile(true) || !impl.write_objects(obj_path, runtime_obj_path)) {
         return std::unexpected("codegen failed");
     }

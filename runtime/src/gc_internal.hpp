@@ -82,7 +82,14 @@ struct alignas(16) LargeObj {
 static_assert(sizeof(LargeObj) % 16 == 0, "LargeObj must preserve 16-byte payload alignment");
 
 constexpr uint64_t kMaxLargeCachePages = 64; // Up to 256 KiB
+// Freed large mappings and empty spans are cached for reuse, up to the heap
+// goal's headroom, within these bounds.
 constexpr uint64_t kMaxLargeCacheTotalBytes = 16 * 1024 * 1024;
+constexpr uint64_t kMaxEmptySpanCacheBytes = 8 * 1024 * 1024;
+constexpr uint64_t kMinCacheBytes = 1024 * 1024;
+constexpr uint64_t kCacheHeadroomFactor = 3;
+extern uint64_t g_large_cache_cap;
+extern uint64_t g_span_cache_cap;
 
 extern uint8_t g_fast_slot_shift;
 extern GcSpan* g_all_spans;
@@ -178,6 +185,7 @@ inline uintptr_t find_page(uintptr_t addr) {
 }
 
 extern uint64_t g_large_count;
+extern uint64_t g_large_mapped_bytes; // Mapped bytes of large objects in use.
 uint64_t active_large_count();
 
 void panic_gc(const char* msg, int64_t val, bool has_val);
@@ -190,7 +198,17 @@ void unlink_partial_span(GcSpan* span);
 void release_span(GcSpan* span);
 uint64_t active_span_count();
 uint64_t empty_span_cache_bytes();
+void trim_empty_span_cache();
 uint64_t span_table_bytes();
+
+// Settings (gc_settings.cpp).
+constexpr int64_t kGoalOff = -1;
+// Copies the value of an environment variable into out, NUL-terminated.
+// Returns its length, -1 when unset, or -2 when cap is too small.
+int64_t read_env(const char* key, char* out, int64_t cap);
+bool parse_goal_percent(const char* s, int64_t* out);
+bool parse_byte_size(const char* s, uint64_t* out);
+void warn_setting(const char* key, const char* value);
 
 // Footprint snapshots (gc_footprint.cpp). The caller holds the heap with the
 // world stopped and fast allocation synced. at_close reads the marks of the

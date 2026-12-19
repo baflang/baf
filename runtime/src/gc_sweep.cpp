@@ -5,6 +5,7 @@ namespace baf_gc_detail {
 
 uint64_t g_sweep_epoch = 0;
 uint64_t g_large_count = 0;
+uint64_t g_large_mapped_bytes = 0;
 
 namespace {
 
@@ -90,6 +91,7 @@ bool sweep_large_object(LargeObj* obj) {
     }
 
     --g_large_count;
+    g_large_mapped_bytes -= obj->mmap_bytes;
     publish_pages(obj, obj->mmap_bytes, 0);
     const uint64_t bytes = obj->payload_bytes;
     g_bytes_allocated = g_bytes_allocated >= bytes ? g_bytes_allocated - bytes : 0;
@@ -98,7 +100,7 @@ bool sweep_large_object(LargeObj* obj) {
     }
     const uint64_t pages = obj->mmap_bytes >> 12;
     if (pages >= 1 && pages <= kMaxLargeCachePages &&
-        g_large_cache_bytes + g_thread_large_cache_bytes + obj->mmap_bytes <= kMaxLargeCacheTotalBytes) {
+        g_large_cache_bytes + g_thread_large_cache_bytes + obj->mmap_bytes <= g_large_cache_cap) {
         obj->next = g_large_cache_bins[pages];
         g_large_cache_bins[pages] = obj;
         g_large_cache_bytes += obj->mmap_bytes;

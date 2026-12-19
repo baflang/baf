@@ -138,6 +138,9 @@ void CodegenImpl::emit_start_asm() {
 void CodegenImpl::emit_runtime_init(llvm::Value* init_sp) {
     builder_.CreateCall(rt_init_);
     builder_.CreateCall(os_init_args_, {init_sp});
+    // After the environment is known, which may override these.
+    builder_.CreateCall(gc_configure_, {llvm::ConstantInt::get(i64_ty_, gc_settings_.goal_percent),
+                                        llvm::ConstantInt::get(i64_ty_, gc_settings_.memory_limit)});
     std::vector<llvm::Constant*> roots;
     for (const auto& [pkg, globals] : globals_) {
         for (const auto& [name, storage] : globals) {

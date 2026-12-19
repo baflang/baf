@@ -37,6 +37,8 @@ public:
     ~CodegenImpl();
 
     bool compile(bool link_runtime = false, bool escapes_only = false);
+    // The [gc] table of baf.toml, passed to the runtime at startup.
+    void set_gc_settings(const GcSettings& settings) { gc_settings_ = settings; }
     std::string dump_ir() const;
     // runtime_path is only written in debug builds.
     void split_preserving_functions(llvm::Module& mod);
@@ -374,6 +376,7 @@ private:
                            const CallInputs* captured = nullptr);
 
     std::vector<PackageView> packages_;
+    GcSettings gc_settings_;
     EntryMode entry_mode_;
     int test_results_fd_;
     const SemaResult& sema_;
@@ -417,6 +420,7 @@ private:
     llvm::FunctionCallee rt_init_;
     llvm::FunctionCallee rt_shutdown_;
     llvm::FunctionCallee os_init_args_;
+    llvm::FunctionCallee gc_configure_;
     llvm::FunctionCallee task_init_;
     llvm::FunctionCallee gc_register_globals_;
     llvm::FunctionCallee task_spawn_scoped_;

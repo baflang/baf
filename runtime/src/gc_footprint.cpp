@@ -180,29 +180,14 @@ bool footprint_report_enabled() {
     if (g_report_state >= 0) {
         return g_report_state == 1;
     }
-    static constexpr char kKey[] = "BAF_GC_FOOTPRINT=";
-    constexpr int64_t kKeyLen = sizeof(kKey) - 1;
-    int state = 0;
-    const int64_t envc = baf_os_envc();
-    for (int64_t i = 0; i < envc; ++i) {
-        uint8_t entry[kKeyLen + 2] = {};
-        const int64_t n = baf_os_env_copy(i, entry, sizeof(entry));
-        if (n <= kKeyLen) {
-            continue;
-        }
-        bool match = true;
-        for (int64_t k = 0; k < kKeyLen && match; ++k) {
-            match = entry[k] == static_cast<uint8_t>(kKey[k]);
-        }
-        if (match) {
-            state = (n == kKeyLen + 1 && entry[kKeyLen] == '0') ? 0 : 1;
-        }
-    }
+    char value[16];
+    const int64_t len = read_env("BAF_GC_FOOTPRINT", value, sizeof(value));
+    const bool on = len > 0 && !(len == 1 && value[0] == '0');
     // The environment is read once the program has started. Before that, ask again later.
-    if (envc > 0) {
-        g_report_state = state;
+    if (baf_os_envc() > 0) {
+        g_report_state = on ? 1 : 0;
     }
-    return state == 1;
+    return on;
 }
 
 void collect_footprint(BafGcFootprint* out, bool at_close) {

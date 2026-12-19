@@ -10,6 +10,7 @@ set(BAF_RUNTIME_SOURCES
     src/gc_sweep.cpp
     src/gc_spans.cpp
     src/gc_footprint.cpp
+    src/gc_settings.cpp
     src/tasks.cpp
     src/time.cpp
     src/os.cpp

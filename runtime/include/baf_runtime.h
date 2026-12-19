@@ -199,6 +199,18 @@ typedef struct BafGcFootprint {
 } BafGcFootprint;
 void baf_gc_footprint(BafGcFootprint* out);
 
+/* Pacing. The heap may grow by goal_percent of the live heap the last cycle
+ * traced before the next cycle finishes (100 doubles it), or without bound when
+ * it is -1 ("off"). A nonzero memory limit caps committed heap memory, softly:
+ * a live heap larger than the limit still gets room to allocate.
+ * The compiler calls baf_gc_configure at startup with the [gc] table of
+ * baf.toml: goal_percent below -1 and memory_limit 0 leave the defaults.
+ * BAF_GC_GOAL and BAF_MEMORY_LIMIT in the environment override both. The
+ * setters return the previous value. */
+void baf_gc_configure(int64_t goal_percent, int64_t memory_limit);
+int64_t baf_gc_set_goal_percent(int64_t percent);
+int64_t baf_gc_set_memory_limit(int64_t bytes);
+
 /* Slices & bounds checks */
 void baf_slice_make_into(const BafTypeDesc* elem_desc, int64_t len, int64_t cap, BafSlice* out);
 void baf_slice_append_into(const BafSlice* s, const BafTypeDesc* elem_desc, const void* elem_ptr, BafSlice* out);

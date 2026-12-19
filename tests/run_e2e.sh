@@ -315,6 +315,47 @@ if strip_err="$(cd "$strip_dir" && "$BAF_BIN" build main.baf -o bad 2>&1)" ||
 fi
 echo "PASS [build] strip must be a boolean"
 
+# [gc] in baf.toml sets the collector's starting goal and memory limit, and
+# BAF_GC_GOAL and BAF_MEMORY_LIMIT override them at run time.
+gc_dir="$tmp_dir/gc_settings"
+mkdir -p "$gc_dir"
+cat > "$gc_dir/main.baf" <<'BAF'
+import (
+	"fmt"
+	"gc"
+)
+
+fn main() void {
+	fmt.printf("goal=%d limit=%d\n", gc.set_goal(100), gc.set_memory_limit(0))
+}
+BAF
+gc_expect() {
+    local label="$1" want="$2" got="$3"
+    if [[ "$got" != "$want" ]]; then
+        printf 'FAIL %s: want %q, got %q\n' "$label" "$want" "$got"
+        exit 1
+    fi
+    echo "PASS $label"
+}
+printf 'name = "gc_demo"\n' > "$gc_dir/baf.toml"
+(cd "$gc_dir" && "$BAF_BIN" build main.baf -o defaults)
+gc_expect "[gc] defaults" "goal=100 limit=0" "$("$gc_dir/defaults")"
+printf 'name = "gc_demo"\n\n[gc]\ngoal = 50\nmemory_limit = "64MiB"\n' > "$gc_dir/baf.toml"
+(cd "$gc_dir" && "$BAF_BIN" build main.baf -o tuned)
+gc_expect "[gc] goal and memory_limit" "goal=50 limit=67108864" "$("$gc_dir/tuned")"
+gc_expect "BAF_GC_GOAL and BAF_MEMORY_LIMIT override [gc]" "goal=-1 limit=2000000000" \
+    "$(BAF_GC_GOAL=off BAF_MEMORY_LIMIT=2GB "$gc_dir/tuned")"
+gc_expect "an invalid BAF_GC_GOAL is ignored with a warning" \
+    $'baf: ignoring BAF_GC_GOAL=lots: expected a percentage or \'off\'\ngoal=50 limit=67108864' \
+    "$(BAF_GC_GOAL=lots "$gc_dir/tuned" 2>&1)"
+printf 'name = "gc_demo"\n\n[gc]\nmemory_limit = "64 megs"\n' > "$gc_dir/baf.toml"
+if gc_err="$(cd "$gc_dir" && "$BAF_BIN" build main.baf -o bad 2>&1)" ||
+    [[ "$gc_err" != *"[gc] 'memory_limit' must be a byte count"* ]]; then
+    printf 'FAIL [gc] memory_limit must be a size:\n%s\n' "$gc_err"
+    exit 1
+fi
+echo "PASS [gc] memory_limit must be a size"
+
 if manifest_diag="$(cd "$tmp_dir" && "$BAF_BIN" check "$E2E_DIR/fibonacci.baf" 2>&1)" ||
     [[ "$manifest_diag" != *"baf.toml not found"* ]]; then
     echo "FAIL manifest lookup should start from the working directory: $manifest_diag"

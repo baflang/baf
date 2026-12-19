@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <expected>
 #include <filesystem>
 #include <map>
@@ -14,11 +15,21 @@ struct BuildSettings {
     bool strip = false; // baf build leaves out debug info (and so panic stack traces)
 };
 
+// The [gc] table: defaults the compiled program starts with. BAF_GC_GOAL and
+// BAF_MEMORY_LIMIT in its environment override them.
+struct GcSettings {
+    static constexpr int64_t kGoalUnset = -2;
+    static constexpr int64_t kGoalOff = -1;
+    int64_t goal_percent = kGoalUnset; // Heap growth over the live heap between cycles, in percent.
+    int64_t memory_limit = 0;          // Soft cap on committed heap bytes; 0 for none.
+};
+
 struct ProjectManifest {
     std::filesystem::path root;
     std::string name;
     std::map<std::string, std::string> dependencies;
     BuildSettings build;
+    GcSettings gc;
 
     [[nodiscard]] std::expected<void, std::string> check_project_directory(
         const std::filesystem::path& dir) const;

@@ -395,6 +395,7 @@ std::expected<Program, std::string> ProgramLoader::load_entry(
     prog.root_pkg_id = *root_id;
     prog.entry_mode = entry_mode;
     prog.build = project->manifest().build;
+    prog.gc = project->manifest().gc;
     return prog;
 }
 

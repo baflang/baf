@@ -98,6 +98,8 @@ fs::path build_cache_entry(const Program& prog, const CompileOptions& opts) {
     hash_number(hash, static_cast<int>(prog.entry_mode));
     hash_number(hash, opts.test_results_fd); // The test wrapper embeds this descriptor.
     hash_number(hash, prog.root_pkg_id);
+    hash_number(hash, prog.gc.goal_percent); // Compiled into the startup code.
+    hash_number(hash, prog.gc.memory_limit);
     hash_number(hash, prog.packages.size());
     for (const auto& pkg : prog.packages) {
         hash_number(hash, pkg.id);
