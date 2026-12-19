@@ -167,6 +167,38 @@ typedef struct BafGcCycleStats {
 void baf_gc_last_cycle(BafGcCycleStats* out);
 void baf_gc_set_threshold(int64_t bytes);
 
+/* Where the collector's committed memory goes. Every byte of span_bytes and
+ * large_mapped_bytes lands in exactly one of the categories under it.
+ * Taken at the close of a cycle, before sweeping, an allocated object counts as
+ * live if it was marked or allocated during the cycle, and as garbage otherwise.
+ * Taken at any other time (classified == 0), there are no marks to read and
+ * every allocated object counts as live. */
+typedef struct BafGcFootprint {
+    uint64_t collection; /* cycle that closed, or the cycle count when taken on demand */
+    uint64_t classified;
+    uint64_t heap_goal_bytes;
+
+    uint64_t span_count;
+    uint64_t span_bytes;          /* committed 16 KiB small-object spans */
+    uint64_t small_live_bytes;    /* requested payload of live small objects */
+    uint64_t small_garbage_bytes; /* slot bytes of unmarked small objects */
+    uint64_t small_rounding_bytes; /* live slot bytes beyond the payload: size-class rounding, array headers */
+    uint64_t small_free_bytes;    /* unallocated slots in committed spans */
+    uint64_t span_overhead_bytes; /* span headers and tails too small for a slot */
+
+    uint64_t large_count;
+    uint64_t large_mapped_bytes;
+    uint64_t large_live_bytes;
+    uint64_t large_garbage_bytes;   /* mapped bytes of unmarked large objects */
+    uint64_t large_rounding_bytes;  /* live mapped bytes beyond the payload: header, page rounding */
+
+    uint64_t empty_span_cache_bytes;
+    uint64_t large_cache_bytes;     /* freed large mappings kept for reuse, global and per thread */
+    uint64_t retired_bytes;         /* freed mappings not yet unmapped */
+    uint64_t metadata_bytes;        /* type tables and an estimate of touched page-directory pages */
+} BafGcFootprint;
+void baf_gc_footprint(BafGcFootprint* out);
+
 /* Slices & bounds checks */
 void baf_slice_make_into(const BafTypeDesc* elem_desc, int64_t len, int64_t cap, BafSlice* out);
 void baf_slice_append_into(const BafSlice* s, const BafTypeDesc* elem_desc, const void* elem_ptr, BafSlice* out);

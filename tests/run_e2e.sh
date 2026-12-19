@@ -186,6 +186,7 @@ TRACES
     run_case "$E2E_DIR/hints.baf" "total=200 twice=6 value=42 pick=2" "$flag" "$mode"
     run_case "$E2E_DIR/gc_sync_stress.baf" "stress_ok=true,mu=1200,rw=600,once=1" "$flag" "$mode"
     run_case "$E2E_DIR/gc_large_heap.baf" "large_heap_ok" "$flag" "$mode"
+    run_case "$E2E_DIR/gc_footprint.baf" "footprint ok=true 9999 7" "$flag" "$mode"
     run_case "$E2E_DIR/gc_globals.baf" "0 corrupted" "$flag" "$mode"
     run_case "$E2E_DIR/global_init.baf" "global_init ok" "$flag" "$mode"
     run_case "$E2E_DIR/const_shadowing/main.baf" "const_shadowing ok" "$flag" "$mode"

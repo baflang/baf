@@ -189,6 +189,16 @@ void link_partial_span(GcSpan* span);
 void unlink_partial_span(GcSpan* span);
 void release_span(GcSpan* span);
 uint64_t active_span_count();
+uint64_t empty_span_cache_bytes();
+uint64_t span_table_bytes();
+
+// Footprint snapshots (gc_footprint.cpp). The caller holds the heap with the
+// world stopped and fast allocation synced. at_close reads the marks of the
+// cycle that is closing, so it must run before sweeping starts.
+void collect_footprint(BafGcFootprint* out, bool at_close);
+void record_cycle_footprint(uint64_t collection, uint64_t goal);
+void report_footprint_at_exit(const BafGcFootprint& at_exit);
+bool footprint_report_enabled();
 void shutdown_spans();
 void shutdown_span_tables();
 

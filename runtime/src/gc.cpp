@@ -411,6 +411,8 @@ void close_cycle_paused() {
     wanted = wanted < 50 ? 50 : wanted > 700 ? 700 : wanted;
     g_runway_permille = (g_runway_permille + wanted) / 2;
 
+    record_cycle_footprint(g_collections + 1, g_gc_goal);
+
     const uint64_t objects_before = g_live_objects;
     const uint64_t bytes_before = g_bytes_allocated;
     const bool small = active_span_count() <= kPausedSweepMaxObjects && active_large_count() <= kPausedSweepMaxObjects;
@@ -865,6 +867,14 @@ void baf_rt_init(void) {
 }
 
 void baf_rt_shutdown(void) {
+    if (footprint_report_enabled()) {
+        // Collect first so that what remains allocated is live.
+        baf_gc_collect();
+        BafGcFootprint at_exit;
+        baf_gc_footprint(&at_exit);
+        at_exit.classified = 1;
+        report_footprint_at_exit(at_exit);
+    }
     shutdown_marking();
     {
         baf_thread_detail::HeapAccess access;
@@ -1057,6 +1067,19 @@ void baf_gc_allocation_totals(uint64_t* allocs_out, uint64_t* bytes_out) {
     }
     *allocs_out = g_live_objects + g_reclaimed_objects + pending_objects;
     *bytes_out = g_bytes_allocated + g_reclaimed_bytes + pending_bytes;
+    baf_thread_detail::resume_world();
+}
+
+void baf_gc_footprint(BafGcFootprint* out) {
+    baf_thread_detail::HeapAccess access;
+    sweep_batch_locked(UINT64_MAX);
+    baf_thread_detail::stop_world();
+    sync_fast_alloc();
+    baf_thread_detail::for_each_thread_gc_cache(flush_self_pending);
+    snapshot_large_cache_bytes();
+    collect_footprint(out, false);
+    out->collection = g_collections;
+    out->heap_goal_bytes = g_gc_goal;
     baf_thread_detail::resume_world();
 }
 

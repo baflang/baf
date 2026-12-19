@@ -314,6 +314,15 @@ uint64_t active_span_count() {
     return g_span_count;
 }
 
+uint64_t empty_span_cache_bytes() {
+    return g_empty_span_count * kSpanSize;
+}
+
+uint64_t span_table_bytes() {
+    uint64_t bytes = g_type_cap > 0 ? align_up_page(g_type_cap * sizeof(TypeBucketEntry)) : 0;
+    return bytes + g_type_len * sizeof(SpanBucket);
+}
+
 void shutdown_spans() {
     GcSpan* span = g_all_spans;
     while (span != nullptr) {
