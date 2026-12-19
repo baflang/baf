@@ -2,14 +2,7 @@
 
 Prioritized to move Baf from a strong core language into one ready for real CLI tools and network services.
 
-## 1. Reliability and core tooling
-
-- [x] **Growable task stacks.** Task stacks reserve 64 MiB and grow on demand from 64 KiB; running past the limit panics with `stack overflow` instead of crashing with `SIGSEGV`. [tasks.cpp](runtime/src/tasks.cpp)
-- [x] **Segmented task stacks (x86-64).** Every function starts with LLVM's split-stack check, and a task whose frame does not fit continues on a new segment from a per-worker pool (`__morestack` in the runtime). A task starts on a 2 KiB segment; each new segment doubles, stays cached across calls, and goes back to the pool when the task parks. Segments need no guard pages or mappings. In `task_runtime idle` (131,072 parked tasks) Baf now takes 0.17 s and 307 MB, down from 1.7 s and 562 MB (Go: 0.26 s, 348 MB). `http_sustained` gains 7–8% throughput at 2,048 and 10,000 clients with about 20% less peak memory. The check costs nothing measurable on call-heavy recursion. A trivial call that lands exactly on a segment boundary costs about 3–4 ns more. Binaries grow 4–8%. A 1 KiB first segment cut idle memory to 178 MB but made HTTP slower and larger, so it was not adopted. Follow-ups: skip the check in small leaf functions (size), return pooled segment memory after spikes, and aarch64, where LLVM has no split-stack support and stacks still grow by faulting. [tasks.cpp](runtime/src/tasks.cpp)
-- [x] **Debug information and stack traces.** Binaries carry DWARF: gdb shows Baf functions, lines and local variables, and panics print the stack, inlined calls included, from frame pointers and the program's own line tables. [Design](design/debug-info.md) · [trace.cpp](runtime/src/trace.cpp)
-- [x] **Code formatter (`baf fmt`).** Establish a canonical style before more stdlib and user code accumulates.
-
-## 2. API-shaping language features
+## 1. API-shaping language features
 
 Land features that affect public API signatures before growing the rest of the standard library.
 
@@ -21,7 +14,7 @@ Done: fixed-length arrays, user-defined variadic functions, type switches (`swit
 - [ ] **Array follow-ups.** Prioritize `==`, map keys, and arrays of `str`, pointers, and other GC references; follow with `[...]T{}` literals and generics over the length.
 - [ ] **Typed channels and `select` (as needed).** Buffered and unbuffered communication with close semantics, cancellation, and deadlines on the task scheduler once real workloads outgrow `task.Scope` and `sync`.
 
-## 3. Networking and TLS
+## 2. Networking and TLS
 
 - [ ] **DNS resolution.** Extend `net.lookup_ip` to resolve IPv4 and IPv6 addresses via DNS with task cancellation and deadlines. [resolve.baf](std/net/resolve.baf)
 - [ ] **`net/http` client.** Restore the HTTP/1.1 client with streaming bodies and connection reuse. Add HTTPS once `net/tls` is available.
@@ -38,13 +31,13 @@ Done: fixed-length arrays, user-defined variadic functions, type switches (`swit
 - [ ] **P2: `compress/zlib`.** Read and write zlib streams over DEFLATE with Adler-32 validation for HTTP deflate, PNG, and other formats.
 - [ ] **P3: `compress/brotli`.** Streaming Brotli for high-ratio compression of web content and precompressed static assets.
 
-## 4. Tooling and dependency hygiene
+## 3. Tooling and dependency hygiene
 
 - [ ] **Lockfile and dependency resolution.** Add `baf.lock` with pinned commits and checksums, plus diamond-dependency resolution in [project.cpp](compiler/src/driver/project.cpp).
 - [ ] **Package-level incremental compilation.** Reuse unchanged package objects instead of invalidating the whole `program.o` on any edit. [build_cache.cpp](compiler/src/driver/build_cache.cpp)
 - [ ] **Compiler-backed LSP.** Replace the JS source index in [vscode-extension](vscode-extension/README.md) so hover, go-to-definition, and rename handle inferred types, comptime reflection, and implicit interfaces accurately.
 
-## 5. Later and opportunistic
+## 4. Later and opportunistic
 
 ### Remaining standard library
 
