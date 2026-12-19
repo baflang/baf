@@ -1,0 +1,134 @@
+import (
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+)
+
+const gcm_block_size i64 = 16
+const gcm_nonce_size i64 = 12
+const gcm_tag_size i64 = 16
+
+// GCM limits messages to 2^32 - 2 counter blocks and associated data to
+// 2^64 - 1 bits (NIST SP 800-38D, section 5.2.1.1).
+const gcm_max_plaintext_size i64 = 68719476704
+const gcm_max_aad_size i64 = 2305843009213693951
+
+type GCM struct {
+	block    Block
+	hash_key FieldElement
+}
+
+// Wraps a 16-byte block cipher, typically AES, in Galois/Counter Mode (GCM)
+// with 12-byte nonces and 16-byte authentication tags. Each message can
+// contain up to 2^36 - 32 bytes of plaintext and 2^61 - 1 bytes of
+// associated data. Never use the same nonce twice with the same key.
+// The block cipher must be safe for concurrent use if the returned AEAD
+// is used concurrently.
+pub fn new_gcm(block Block) (AEAD, error) {
+	if block == nil || block.block_size() != gcm_block_size {
+		return nil, errors.new("cipher: GCM requires a 16-byte block cipher")
+	}
+	var zero [gcm_block_size]u8
+	var key [gcm_block_size]u8
+	block.encrypt(key[:], zero[:])
+	g := new(GCM)
+	g.block = block
+	g.hash_key = field_element(key[:])
+	return g, nil
+}
+
+fn (g *GCM) nonce_size() i64 {
+	return gcm_nonce_size
+}
+
+fn (g *GCM) overhead() i64 {
+	return gcm_tag_size
+}
+
+// For a 96-bit nonce, J0 is the nonce followed by the 32-bit integer 1.
+fn gcm_counter(nonce []u8) [gcm_block_size]u8 {
+	var counter [gcm_block_size]u8
+	_ = copy(counter[:gcm_nonce_size], nonce)
+	counter[gcm_block_size - 1] = 1
+	return counter
+}
+
+// XORs src with GCTR starting at inc32(J0). The message length limit ensures
+// that the counter cannot wrap. J0 itself is reserved for masking the tag.
+fn (g *GCM) crypt(dst []u8, src []u8, counter []u8) void {
+	order := binary.big_endian()
+	var n u32 = 1
+	var stream [gcm_block_size]u8
+	for len(src) > 0 {
+		n += 1
+		order.put_u32(counter[gcm_nonce_size:], n)
+		g.block.encrypt(stream[:], counter)
+		used := subtle.xor_bytes(dst, src, stream[:])
+		dst = dst[used:]
+		src = src[used:]
+	}
+}
+
+// Computes the authentication tag from the GHASH of the padded additional
+// data, padded ciphertext, and their lengths in bits (SP 800-38D, section 7).
+fn (g *GCM) authenticate(hash FieldElement, aad_size i64, ciphertext []u8, mask []u8, tag []u8) void {
+	hash = ghash_update(hash, g.hash_key, ciphertext)
+	hash.hi = hash.hi ^ (u64(aad_size) << 3)
+	hash.lo = hash.lo ^ (u64(len(ciphertext)) << 3)
+	hash = ghash_multiply(hash, g.hash_key)
+	order := binary.big_endian()
+	order.put_u64(tag[:8], hash.hi ^ order.u64(mask[:8]))
+	order.put_u64(tag[8:], hash.lo ^ order.u64(mask[8:]))
+}
+
+fn (g *GCM) seal(dst []u8, nonce []u8, plaintext []u8, additional_data []u8) []u8 {
+	if len(nonce) != gcm_nonce_size {
+		panic("cipher: GCM nonce must be 12 bytes")
+	}
+	if len(plaintext) > gcm_max_plaintext_size || len(additional_data) > gcm_max_aad_size {
+		panic("cipher: GCM input too large")
+	}
+	ret, out := slice_for_append(dst, len(plaintext) + gcm_tag_size)
+	if inexact_overlap(out, plaintext) {
+		panic("cipher: GCM invalid buffer overlap")
+	}
+
+	// The nonce and associated data may alias the destination. Consume both
+	// before writing any ciphertext, including during in-place encryption.
+	counter := gcm_counter(nonce)
+	var mask [gcm_block_size]u8
+	g.block.encrypt(mask[:], counter[:])
+	hash := ghash_update(FieldElement{}, g.hash_key, additional_data)
+	ciphertext := out[:len(plaintext)]
+	g.crypt(ciphertext, plaintext, counter[:])
+	g.authenticate(hash, len(additional_data), ciphertext, mask[:], out[len(plaintext):])
+	return ret
+}
+
+fn (g *GCM) open(dst []u8, nonce []u8, ciphertext []u8, additional_data []u8) ([]u8, error) {
+	if len(nonce) != gcm_nonce_size {
+		return nil, errors.new("cipher: GCM nonce must be 12 bytes")
+	}
+	if len(ciphertext) < gcm_tag_size || len(ciphertext) - gcm_tag_size > gcm_max_plaintext_size || len(additional_data) > gcm_max_aad_size {
+		return nil, authentication_failed()
+	}
+	body := ciphertext[:len(ciphertext) - gcm_tag_size]
+	tag := ciphertext[len(body):]
+	ret, out := slice_for_append(dst, len(body))
+	if inexact_overlap(out, ciphertext) {
+		panic("cipher: GCM invalid buffer overlap")
+	}
+
+	counter := gcm_counter(nonce)
+	var mask [gcm_block_size]u8
+	g.block.encrypt(mask[:], counter[:])
+	hash := ghash_update(FieldElement{}, g.hash_key, additional_data)
+	var expected [gcm_tag_size]u8
+	g.authenticate(hash, len(additional_data), body, mask[:], expected[:])
+	if subtle.constant_time_compare(expected[:], tag) != 1 {
+		return nil, authentication_failed()
+	}
+
+	g.crypt(out, body, counter[:])
+	return ret, nil
+}

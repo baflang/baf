@@ -1,0 +1,160 @@
+//! The Advanced Encryption Standard (AES), as specified in FIPS 197.
+//!
+//! `new` returns a block cipher for a 16-, 24-, or 32-byte key. For messages,
+//! use authenticated encryption with `new_gcm`. The portable AES implementation
+//! uses arithmetic on fixed-width integers without secret-dependent table
+//! lookups or branches.
+//!
+//! ```baf
+//! import (
+//!     "crypto/aes"
+//!     "crypto/rand"
+//!     "fmt"
+//! )
+//!
+//! fn main() void {
+//!     var key [32]u8
+//!     var nonce [12]u8
+//!     rand.fill(key[:]) catch err { panic(err.error()) }
+//!     rand.fill(nonce[:]) catch err { panic(err.error()) }
+//!     aead := aes.new_gcm(key[:]) catch err { panic(err.error()) }
+//!     sealed := aead.seal(nil, nonce[:], []u8("hello"), []u8("header"))
+//!     opened := aead.open(nil, nonce[:], sealed, []u8("header")) catch err { panic(err.error()) }
+//!     fmt.println(str(opened))
+//! }
+//! ```
+
+import (
+	"crypto/cipher"
+	"encoding/binary"
+	"errors"
+)
+
+// The AES block size in bytes.
+pub const block_size i64 = 16
+
+type AES struct {
+	keys   [60]u32
+	rounds i64
+}
+
+// Returns an AES block cipher with an expanded copy of key. The key must be
+// 16, 24, or 32 bytes long for AES-128, AES-192, or AES-256, respectively.
+pub fn new(key []u8) (cipher.Block, error) {
+	if len(key) != 16 && len(key) != 24 && len(key) != 32 {
+		return nil, errors.new("aes: key must be 16, 24, or 32 bytes")
+	}
+	a := new(AES)
+	a.expand_key(key)
+	return a, nil
+}
+
+// Returns an AES-GCM AEAD using a 16-, 24-, or 32-byte key, 12-byte nonces,
+// and 16-byte tags. Never reuse a nonce with the same key.
+pub fn new_gcm(key []u8) (cipher.AEAD, error) {
+	create := new
+	block, err := create(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.new_gcm(block)
+}
+
+fn (a *AES) block_size() i64 {
+	return block_size
+}
+
+// Expands the key into one big-endian word per round-key column (FIPS 197,
+// section 5.2). AES uses 10, 12, or 14 rounds according to the key length.
+fn (a *AES) expand_key(key []u8) void {
+	nk := len(key) / 4
+	a.rounds = nk + 6
+	order := binary.big_endian()
+	for i := 0; i < nk; i++ {
+		a.keys[i] = order.u32(key[i * 4:])
+	}
+	rcon := u32(0x01000000)
+	for i := nk; i < 4 * (a.rounds + 1); i++ {
+		word := a.keys[i - 1]
+		if i % nk == 0 {
+			word = sub_word(rotate_word(word, 8)) ^ rcon
+			rcon = xtime(rcon)
+		} else if nk == 8 && i % nk == 4 {
+			word = sub_word(word)
+		}
+		a.keys[i] = a.keys[i - nk] ^ word
+	}
+}
+
+fn (a *AES) encrypt(dst []u8, src []u8) void {
+	check_buffers(dst, src)
+	order := binary.big_endian()
+	var state [4]u32
+	for i := 0; i < 4; i++ {
+		state[i] = order.u32(src[i * 4:]) ^ a.keys[i]
+	}
+	for round := 1; round < a.rounds; round++ {
+		state = shift_rows(state, 1)
+		for i := 0; i < 4; i++ {
+			state[i] = mix_column(sub_word(state[i])) ^ a.keys[round * 4 + i]
+		}
+	}
+	state = shift_rows(state, 1)
+	for i := 0; i < 4; i++ {
+		order.put_u32(dst[i * 4:], sub_word(state[i]) ^ a.keys[a.rounds * 4 + i])
+	}
+}
+
+fn (a *AES) decrypt(dst []u8, src []u8) void {
+	check_buffers(dst, src)
+	order := binary.big_endian()
+	var state [4]u32
+	for i := 0; i < 4; i++ {
+		state[i] = order.u32(src[i * 4:]) ^ a.keys[a.rounds * 4 + i]
+	}
+	for round := a.rounds - 1; round > 0; round-- {
+		state = shift_rows(state, 3)
+		for i := 0; i < 4; i++ {
+			state[i] = inverse_mix_column(inverse_sub_word(state[i]) ^ a.keys[round * 4 + i])
+		}
+	}
+	state = shift_rows(state, 3)
+	for i := 0; i < 4; i++ {
+		order.put_u32(dst[i * 4:], inverse_sub_word(state[i]) ^ a.keys[i])
+	}
+}
+
+fn check_buffers(dst []u8, src []u8) void {
+	if len(dst) < block_size || len(src) < block_size {
+		panic("aes: input and output must contain a full block")
+	}
+	if cipher.inexact_overlap(dst[:block_size], src[:block_size]) {
+		panic("aes: invalid buffer overlap")
+	}
+}
+
+// Each state word is an AES column, with row zero in its most significant
+// byte. A step of 1 rotates the rows left, and 3 reverses that rotation.
+fn shift_rows(state [4]u32, step i64) [4]u32 {
+	var out [4]u32
+	for i := 0; i < 4; i++ {
+		out[i] = (state[i] & 0xff000000) |
+			(state[(i + step) & 3] & 0x00ff0000) |
+			(state[(i + 2 * step) & 3] & 0x0000ff00) |
+			(state[(i + 3 * step) & 3] & 0x000000ff)
+	}
+	return out
+}
+
+fn rotate_word(x u32, n u32) u32 {
+	return (x << n) | (x >> (32 - n))
+}
+
+fn mix_column(x u32) u32 {
+	pair := x ^ rotate_word(x, 8)
+	return x ^ pair ^ rotate_word(pair, 16) ^ xtime(pair)
+}
+
+fn inverse_mix_column(x u32) u32 {
+	return mix_column(x ^ xtime(xtime(x ^ rotate_word(x, 16))))
+}
