@@ -403,13 +403,13 @@ std::unique_ptr<Expr> Parser::parse_primary() {
         if (allow_struct_lit_) {
             return parse_struct_lit("", "", {}, t.span.start);
         }
-        [[fallthrough]];
+        break;
     default:
-        diag_.report_error(t.span,
-                           std::format("expected expression, got '{}'",
-                                       t.lexeme.empty() ? std::string(token_kind_name(t.kind)) : t.lexeme));
-        return nullptr;
+        break;
     }
+    diag_.report_error(t.span, std::format("expected expression, got '{}'",
+                                           t.lexeme.empty() ? std::string(token_kind_name(t.kind)) : t.lexeme));
+    return nullptr;
 }
 
 } // namespace baf_lang
