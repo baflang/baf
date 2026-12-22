@@ -209,9 +209,9 @@
 
     document.querySelectorAll(".code-block").forEach((block) => {
       const btn = block.querySelector(".copy-btn");
-      const code = block.querySelector("pre > code");
-      if (!btn || !code) return;
+      if (!btn || !block.querySelector("pre > code")) return;
       btn.addEventListener("click", async () => {
+        const code = block.querySelector("pre[data-current] > code") || block.querySelector("pre > code");
         try {
           await navigator.clipboard.writeText(code.textContent || "");
           btn.textContent = "Copied";
@@ -221,6 +221,63 @@
         }
       });
     });
+
+    // Homepage examples: advance every 5 s, except while someone is using them
+    const showcase = document.querySelector(".showcase");
+    if (showcase) {
+      const interval = 5000;
+      const track = showcase.querySelector(".showcase-track");
+      const title = showcase.querySelector(".showcase-title");
+      const slides = Array.from(track.children);
+      const canHover = window.matchMedia("(hover: hover)").matches;
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+      let current = 0;
+      let advanceTimer;
+      let settleTimer;
+
+      const select = (index) => {
+        current = index;
+        title.textContent = slides[index].dataset.title;
+        slides.forEach((slide, i) => slide.toggleAttribute("data-current", i === index));
+      };
+      const inUse = () => document.hidden || reducedMotion.matches ||
+        (canHover && showcase.matches(":hover")) || showcase.querySelector(":focus-visible");
+      const schedule = () => {
+        clearTimeout(advanceTimer);
+        advanceTimer = setTimeout(() => { if (!inUse()) go(1); }, interval);
+      };
+      const go = (step) => {
+        const next = (current + step + slides.length) % slides.length;
+        // Wrapping around jumps instead of rewinding through every slide.
+        const smooth = next === current + step && !reducedMotion.matches;
+        select(next);
+        track.scrollTo({ left: next * track.clientWidth, behavior: smooth ? "smooth" : "instant" });
+        schedule();
+      };
+
+      showcase.querySelectorAll(".showcase-btn").forEach((btn) => {
+        btn.hidden = false;
+        btn.addEventListener("click", () => go(Number(btn.dataset.step)));
+      });
+      // Follow swipes and trackpad scrolling.
+      const settle = () => {
+        select(Math.round(track.scrollLeft / track.clientWidth));
+        schedule();
+      };
+      if ("onscrollend" in track) {
+        track.addEventListener("scrollend", settle);
+      } else {
+        track.addEventListener("scroll", () => {
+          clearTimeout(settleTimer);
+          settleTimer = setTimeout(settle, 150);
+        }, { passive: true });
+      }
+      showcase.addEventListener("pointerleave", schedule);
+      showcase.addEventListener("focusout", schedule);
+      document.addEventListener("visibilitychange", schedule);
+      select(0);
+      schedule();
+    }
 
     // Mobile sidebar drawer
     const menuBtn = document.getElementById("menu-toggle");

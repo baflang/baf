@@ -262,6 +262,7 @@ the `baf` command itself.
 | `net`          | the DNS stub resolver without tasks, `ServeMux` errors                              |
 | `editor`       | unsaved-buffer overlays, escape hints, hover                                        |
 | `run_args`     | arguments and environment of built programs and `baf run`                           |
+| `showcase`     | the homepage examples in `docs/showcase`                                            |
 
 Run one with `tests/cli/editor.sh` (it takes the compiler's path as an
 optional argument). Each starts in the repository root with a fresh
