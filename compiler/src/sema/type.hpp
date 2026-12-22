@@ -135,6 +135,7 @@ struct EnumInfo {
     std::vector<EnumVariantInfo> variants;
     std::unordered_map<std::string, size_t> variant_map;
     std::unordered_map<std::string, const FuncDecl*> methods;
+    std::vector<AttrInstance> attrs;
     bool has_payloads = false;
     uint64_t ptr_slots = 0;
     uint64_t scalar_slots = 0;

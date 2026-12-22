@@ -158,6 +158,7 @@ void TypeChecker::declare_early_consts(const std::vector<const File*>& files,
 
 void TypeChecker::register_package_declarations(const LoadedPackage& pkg, SemaResult& res) {
     PackageSema& p_sema = res.packages[pkg.id];
+    defer_instance_attrs_ = true;
     std::unordered_set<std::string> top_names;
     // Returns false, after reporting, when the name is already taken.
     auto claim_top_name = [&](const std::string& name, SourceSpan span) {
@@ -649,29 +650,14 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
         check_globals(lf.ast, p_sema, res);
     }
 
-    // Validate & evaluate attributes on all concrete structs and fields
+    // Validate & evaluate attributes, which can use the values of constants
+    defer_instance_attrs_ = false;
+    check_pending_instance_attrs(res);
     for (const auto& lf : pkg.files) {
         diag_.set_file(lf.path);
         auto imp_it = pkg.file_imports.find(&lf.ast);
         current_file_imports_ = (imp_it != pkg.file_imports.end()) ? &imp_it->second : nullptr;
-
-        for (const auto& decl : lf.ast.decls) {
-            if (const auto* st = std::get_if<StructDecl>(&decl.node); st && st->type_params.empty()) {
-                auto sit = struct_decl_infos_.find(st);
-                if (sit == struct_decl_infos_.end()) continue;
-                StructInfo* sinfo = sit->second;
-                check_attrs(st->attrs, sinfo->attrs, res);
-                apply_packed_attr(p_sema.named_structs.at(st->name), st->span, res);
-                for (const auto& f : st->fields) {
-                    if (f.attrs.empty()) continue;
-                    if (auto fit = sinfo->field_map.find(f.name); fit != sinfo->field_map.end()) {
-                        check_attrs(f.attrs, sinfo->fields[fit->second].attrs, res);
-                    }
-                }
-            } else if (const auto* fn = std::get_if<FuncDecl>(&decl.node)) {
-                check_func_hints(*fn, res);
-            }
-        }
+        check_declared_attrs(lf.ast, res);
     }
 
     // Typecheck all function & method bodies

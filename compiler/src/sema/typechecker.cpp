@@ -180,6 +180,9 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     unfinished_payload_enums_.clear();
     defer_mono_enum_finalize_ = false;
     enum_inst_depth_ = 0;
+    alias_attrs_.clear();
+    pending_instance_attrs_.clear();
+    defer_instance_attrs_ = false;
     suppress_use_ident_ = nullptr;
 
     // Pass 1a: Register struct and interface names (concrete and generic)
@@ -296,6 +299,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
         }
     }
 
+    defer_instance_attrs_ = true;
     declare_early_consts({&file}, {nullptr}, res);
     // Array lengths in declarations can name the package's constants.
     std::optional<PackageScopeGuard> early_scope;
@@ -501,22 +505,9 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     push_scope(); // package-level globals scope
     check_globals(file, res.packages[0], res);
 
-    for (const auto& decl : file.decls) {
-        if (const auto* st = std::get_if<StructDecl>(&decl.node); st && st->type_params.empty()) {
-            auto sit = struct_decl_infos_.find(st);
-            if (sit == struct_decl_infos_.end()) continue;
-            StructInfo* sinfo = sit->second;
-            check_attrs(st->attrs, sinfo->attrs, res);
-            for (const auto& f : st->fields) {
-                if (f.attrs.empty()) continue;
-                if (auto fit = sinfo->field_map.find(f.name); fit != sinfo->field_map.end()) {
-                    check_attrs(f.attrs, sinfo->fields[fit->second].attrs, res);
-                }
-            }
-        } else if (const auto* fn = std::get_if<FuncDecl>(&decl.node)) {
-            check_func_hints(*fn, res);
-        }
-    }
+    defer_instance_attrs_ = false;
+    check_pending_instance_attrs(res);
+    check_declared_attrs(file, res);
 
     for (const auto& decl : file.decls) {
         if (const auto* fn = std::get_if<FuncDecl>(&decl.node)) {
@@ -590,6 +581,9 @@ SemaResult TypeChecker::analyze_program(const Program& prog) {
     unfinished_payload_enums_.clear();
     defer_mono_enum_finalize_ = false;
     enum_inst_depth_ = 0;
+    alias_attrs_.clear();
+    pending_instance_attrs_.clear();
+    defer_instance_attrs_ = false;
     suppress_use_ident_ = nullptr;
 
     // Packages are already in topological order (dependencies first).

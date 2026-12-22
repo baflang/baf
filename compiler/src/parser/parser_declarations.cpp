@@ -49,6 +49,11 @@ void Parser::parse_import_decl(std::vector<ImportSpec>& imports) {
     expect(TokenKind::Semicolon, "expected newline or ';' after import declaration");
 }
 
+namespace {
+constexpr const char* kAttrTargets =
+    "attributes are only supported on functions, structs, enums, type aliases and struct fields";
+} // namespace
+
 std::vector<AttrSpec> Parser::parse_attrs() {
     std::vector<AttrSpec> attrs;
     while (match(TokenKind::At)) {
@@ -140,7 +145,7 @@ std::optional<Decl> Parser::parse_top_decl() {
     }
     if (match(TokenKind::KwVar)) {
         if (!attrs.empty()) {
-            diag_.report_error(attrs[0].span, "attributes are only supported on functions, struct declarations and struct fields");
+            diag_.report_error(attrs[0].span, kAttrTargets);
         }
         auto v = parse_top_var_decl(is_public, start);
         if (!v) return std::nullopt;
@@ -149,7 +154,7 @@ std::optional<Decl> Parser::parse_top_decl() {
     }
     if (match(TokenKind::KwConst)) {
         if (!attrs.empty()) {
-            diag_.report_error(attrs[0].span, "attributes are only supported on functions, struct declarations and struct fields");
+            diag_.report_error(attrs[0].span, kAttrTargets);
         }
         auto c = parse_top_const_decl(is_public, start);
         if (!c) return std::nullopt;
@@ -358,7 +363,7 @@ std::optional<Decl> Parser::parse_type_decl(bool is_public, bool is_attr,
             diag_.report_error(start, "'attr' cannot be used on interface declarations");
         }
         if (!attrs.empty()) {
-            diag_.report_error(attrs[0].span, "attributes are only supported on functions, struct declarations and struct fields");
+            diag_.report_error(attrs[0].span, kAttrTargets);
         }
         auto iface = parse_interface_decl(is_public, std::move(name), std::move(type_params), start);
         if (!iface) return std::nullopt;
@@ -372,11 +377,9 @@ std::optional<Decl> Parser::parse_type_decl(bool is_public, bool is_attr,
         if (is_attr) {
             diag_.report_error(start, "'attr' cannot be used on enum declarations");
         }
-        if (!attrs.empty()) {
-            diag_.report_error(attrs[0].span, "attributes are only supported on functions, struct declarations and struct fields");
-        }
         auto en = parse_enum_decl(is_public, std::move(name), std::move(type_params), start);
         if (!en) return std::nullopt;
+        en->attrs = std::move(attrs);
         SourceSpan span = en->span;
         return Decl{span, std::move(*en)};
     }
@@ -385,15 +388,12 @@ std::optional<Decl> Parser::parse_type_decl(bool is_public, bool is_attr,
         if (is_attr) {
             diag_.report_error(start, "'attr' cannot be used on type alias declarations");
         }
-        if (!attrs.empty()) {
-            diag_.report_error(attrs[0].span,
-                               "attributes are only supported on functions, struct declarations and struct fields");
-        }
         auto target = parse_type();
         if (!target) return std::nullopt;
         expect(TokenKind::Semicolon, "expected newline or ';' after type alias declaration");
         SourceSpan span{start, prev().span.end};
-        return Decl{span, TypeAliasDecl{span, is_public, std::move(name), std::move(type_params), std::move(target)}};
+        return Decl{span, TypeAliasDecl{span, is_public, std::move(name), std::move(type_params), std::move(target),
+                                        std::move(attrs)}};
     }
 
     diag_.report_error(peek().span,

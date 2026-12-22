@@ -317,7 +317,7 @@ case nil:
 
 ## Attributes & `comptime` {#comptime}
 
-Define metadata structs with `attr type`, attach them to structs or fields with `@Attr{...}`,
+Define metadata structs with `attr type`, attach them to structs, enums or fields with `@Attr{...}`,
 and inspect them at compile time using `comptime if` and `comptime for f := range fields_of<T>()`.
 This powers zero-reflection-overhead serialization in `encoding/json`.
 
@@ -346,6 +346,49 @@ fn validate_ranges<T>(v *T) error {
             if val < r.min || val > r.max {
                 return errors.new("out of range: " + f.name)
             }
+        }
+    }
+    return nil
+}
+```
+
+A library can also discover attributes that its users declare. `f.attrs()` lists the attributes of a field and
+`attrs_of<T>()` those of a type. Each has its own type, so a marker attribute tells the library which ones to use:
+
+```baf title="rules.baf"
+import "errors"
+
+pub attr type Rule struct {}
+
+@Rule{}
+pub attr type MaxLen struct { pub n i64 }
+
+pub fn (r MaxLen) check(v str) error {
+    if i64(len(v)) > r.n {
+        return errors.new("too long")
+    }
+    return nil
+}
+
+// A field declared as Username carries the attributes of the alias.
+@MaxLen{n: 20}
+pub type Username = str
+
+pub type User struct {
+    pub name Username
+}
+
+fn apply<A, V>(a A, v V) error {
+    comptime if has_attr<A, Rule>() {
+        return a.check(v)
+    }
+    return nil
+}
+
+pub fn validate<T>(v *T) error {
+    comptime for f := range fields_of<T>() {
+        comptime for a := range f.attrs() {
+            try apply(a, f.get(v))
         }
     }
     return nil

@@ -95,8 +95,9 @@ Executables start in root package `fn main() void` or `fn main() error`.
 ## 8. Attributes & `comptime` {#comptime}
 
 - `attr type Name struct { ... }` declares compile-time attribute structs (fields must be `bool`, numeric, `str`, or nested attr structs).
-- Attach attributes with `@Attr{...}` or `@pkg.Attr{...}` on structs and struct fields.
+- Attach attributes with `@Attr{...}` or `@pkg.Attr{...}` on structs, enums, type aliases and struct fields. An alias passes its attributes to the struct fields declared directly with it; a field's own attribute of the same type wins.
 - `comptime if` and `comptime for f := range fields_of<T>()` expand at compile time, exposing `f.name`, `f.is_pub`, `f.has_attr<A>()`, `f.attr<A>()`, `f.get(v)`, and `f.ptr(v)`.
+- `comptime for a := range f.attrs()` and `comptime for a := range attrs_of<T>()` visit every attribute of a field or type in order, each as a constant of its own type.
 - Predicates: `is_bool`, `is_signed`, `is_unsigned`, `is_int`, `is_float`, `is_string`, `is_struct`, `is_slice`, `is_map`, `is_ptr`, `is_interface`, `is_same`, `implements`, `has_attr`, `type_attr`.
 - Type accessors: `elem_of<T>`, `key_of<T>`, `val_of<T>`.
 

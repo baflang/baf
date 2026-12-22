@@ -840,42 +840,74 @@ std::unique_ptr<ComptimeSwitchIf> Parser::parse_comptime_switch_if() {
         SourceSpan{start, prev().span.end}, std::move(cond), std::move(then_clauses), std::move(else_clauses)});
 }
 
-std::unique_ptr<ComptimeSwitchFor> Parser::parse_comptime_switch_for() {
-    SourceLoc start = prev().span.start;
+std::optional<ComptimeRange> Parser::parse_comptime_range(std::string& var) {
     if (!check(TokenKind::Ident)) {
         diag_.report_error(peek().span, "expected loop variable name in 'comptime for'");
-        return nullptr;
+        return std::nullopt;
     }
-    std::string field_var = advance().lexeme;
+    var = advance().lexeme;
     if (!expect(TokenKind::ColonAssign, "expected ':=' in 'comptime for'")) {
-        return nullptr;
+        return std::nullopt;
     }
     if (!expect(TokenKind::KwRange, "expected 'range' in 'comptime for'")) {
-        return nullptr;
+        return std::nullopt;
     }
-    if (!check(TokenKind::Ident) || (peek().lexeme != "fields_of" && peek().lexeme != "variants_of")) {
-        diag_.report_error(peek().span, "expected 'fields_of<T>()' or 'variants_of<T>()' in 'comptime for'");
-        return nullptr;
+    ComptimeRange range;
+    const SourceLoc start = peek().span.start;
+    if (check(TokenKind::Ident) && peek(1).kind == TokenKind::Dot && peek(2).kind == TokenKind::Ident &&
+        peek(2).lexeme == "attrs") {
+        range.kind = ComptimeRange::Kind::FieldAttrs;
+        range.field = advance().lexeme;
+        advance();
+        advance();
+        if (!expect(TokenKind::LParen, "expected '(' after 'attrs'")) {
+            return std::nullopt;
+        }
+        mark(SyntaxRole::AttachedList);
+        if (!expect(TokenKind::RParen, "expected ')' after 'attrs('")) {
+            return std::nullopt;
+        }
+        range.span = SourceSpan{start, prev().span.end};
+        return range;
     }
-    const bool is_variants = peek().lexeme == "variants_of";
+    if (check(TokenKind::Ident) && peek().lexeme == "fields_of") {
+        range.kind = ComptimeRange::Kind::Fields;
+    } else if (check(TokenKind::Ident) && peek().lexeme == "variants_of") {
+        range.kind = ComptimeRange::Kind::Variants;
+    } else if (check(TokenKind::Ident) && peek().lexeme == "attrs_of") {
+        range.kind = ComptimeRange::Kind::TypeAttrs;
+    } else {
+        diag_.report_error(peek().span, "expected 'fields_of<T>()', 'variants_of<T>()', 'attrs_of<T>()' or "
+                                        "'<field>.attrs()' in 'comptime for'");
+        return std::nullopt;
+    }
     const std::string iter_name = advance().lexeme;
     if (!expect(TokenKind::Lt, std::format("expected '<' after '{}'", iter_name))) {
-        return nullptr;
+        return std::nullopt;
     }
     mark(SyntaxRole::GenericList);
-    auto target_type = parse_type();
-    if (!target_type) return nullptr;
+    range.target_type = parse_type();
+    if (!range.target_type) return std::nullopt;
     match(TokenKind::Comma);
     if (!expect_gt(std::format("expected '>' closing '{}<...>'", iter_name))) {
-        return nullptr;
+        return std::nullopt;
     }
     if (!expect(TokenKind::LParen, std::format("expected '(' after '{}<...>'", iter_name))) {
-        return nullptr;
+        return std::nullopt;
     }
     mark(SyntaxRole::AttachedList);
     if (!expect(TokenKind::RParen, std::format("expected ')' after '{}<...>('", iter_name))) {
-        return nullptr;
+        return std::nullopt;
     }
+    range.span = SourceSpan{start, prev().span.end};
+    return range;
+}
+
+std::unique_ptr<ComptimeSwitchFor> Parser::parse_comptime_switch_for() {
+    SourceLoc start = prev().span.start;
+    std::string var;
+    auto range = parse_comptime_range(var);
+    if (!range) return nullptr;
     if (!expect(TokenKind::LBrace, "expected '{' in 'comptime for' switch body")) {
         return nullptr;
     }
@@ -889,8 +921,7 @@ std::unique_ptr<ComptimeSwitchFor> Parser::parse_comptime_switch_for() {
         return nullptr;
     }
     return std::make_unique<ComptimeSwitchFor>(ComptimeSwitchFor{
-        SourceSpan{start, prev().span.end}, std::move(field_var), std::move(target_type), std::move(body_clauses),
-        is_variants});
+        SourceSpan{start, prev().span.end}, std::move(var), std::move(*range), std::move(body_clauses)});
 }
 
 std::unique_ptr<Stmt> Parser::parse_comptime_if_stmt() {
@@ -933,46 +964,15 @@ std::unique_ptr<Stmt> Parser::parse_comptime_if_stmt() {
 
 std::unique_ptr<Stmt> Parser::parse_comptime_for_stmt() {
     SourceLoc start = prev().span.start;
-    if (!check(TokenKind::Ident)) {
-        diag_.report_error(peek().span, "expected loop variable name in 'comptime for'");
-        return nullptr;
-    }
-    std::string field_var = advance().lexeme;
-    if (!expect(TokenKind::ColonAssign, "expected ':=' in 'comptime for'")) {
-        return nullptr;
-    }
-    if (!expect(TokenKind::KwRange, "expected 'range' in 'comptime for'")) {
-        return nullptr;
-    }
-    if (!check(TokenKind::Ident) || (peek().lexeme != "fields_of" && peek().lexeme != "variants_of")) {
-        diag_.report_error(peek().span, "expected 'fields_of<T>()' or 'variants_of<T>()' in 'comptime for'");
-        return nullptr;
-    }
-    const bool is_variants = peek().lexeme == "variants_of";
-    const std::string iter_name = advance().lexeme;
-    if (!expect(TokenKind::Lt, std::format("expected '<' after '{}'", iter_name))) {
-        return nullptr;
-    }
-    mark(SyntaxRole::GenericList);
-    auto target_type = parse_type();
-    if (!target_type) return nullptr;
-    match(TokenKind::Comma);
-    if (!expect_gt(std::format("expected '>' closing '{}<...>'", iter_name))) {
-        return nullptr;
-    }
-    if (!expect(TokenKind::LParen, std::format("expected '(' after '{}<...>'", iter_name))) {
-        return nullptr;
-    }
-    mark(SyntaxRole::AttachedList);
-    if (!expect(TokenKind::RParen, std::format("expected ')' after '{}<...>('", iter_name))) {
-        return nullptr;
-    }
+    std::string var;
+    auto range = parse_comptime_range(var);
+    if (!range) return nullptr;
     auto body = parse_block();
     if (!body) return nullptr;
     expect_semicolon_or_rbrace();
     return std::make_unique<Stmt>(Stmt{
         SourceSpan{start, prev().span.end},
-        ComptimeForStmt{std::move(field_var), std::move(target_type), std::move(body), is_variants},
+        ComptimeForStmt{std::move(var), std::move(*range), std::move(body)},
     });
 }
 

@@ -380,12 +380,25 @@ struct ComptimeSwitchIf {
     std::vector<SwitchClauseVariant> else_clauses;
 };
 
+// What a `comptime for` unrolls over.
+struct ComptimeRange {
+    enum class Kind {
+        Fields,     // fields_of<T>()
+        Variants,   // variants_of<T>()
+        TypeAttrs,  // attrs_of<T>()
+        FieldAttrs, // f.attrs()
+    };
+    Kind kind = Kind::Fields;
+    SourceSpan span{};
+    std::unique_ptr<TypeExpr> target_type; // null for FieldAttrs
+    std::string field;                     // for FieldAttrs: the compile-time field `f`
+};
+
 struct ComptimeSwitchFor {
     SourceSpan span{};
-    std::string field_var;
-    std::unique_ptr<TypeExpr> target_type;
+    std::string var;
+    ComptimeRange range;
     std::vector<SwitchClauseVariant> body_clauses;
-    bool is_variants = false;
 };
 
 struct SwitchStmt {
@@ -406,10 +419,9 @@ struct ComptimeIfStmt {
 };
 
 struct ComptimeForStmt {
-    std::string field_var;
-    std::unique_ptr<TypeExpr> target_type;
+    std::string var;
+    ComptimeRange range;
     std::unique_ptr<BlockStmt> body;
-    bool is_variants = false;
 };
 
 struct ExprStmt {
@@ -542,6 +554,7 @@ struct EnumDecl {
     std::vector<TypeParam> type_params;
     std::unique_ptr<TypeExpr> backing; // nullable: the smallest unsigned type that fits
     std::vector<EnumVariant> variants;
+    std::vector<AttrSpec> attrs;
 };
 
 struct TypeAliasDecl {
@@ -550,6 +563,7 @@ struct TypeAliasDecl {
     std::string name;
     std::vector<TypeParam> type_params;
     std::unique_ptr<TypeExpr> target;
+    std::vector<AttrSpec> attrs;
 };
 
 using DeclVariant = std::variant<FuncDecl, StructDecl, InterfaceDecl, VarDecl, ConstDecl, EnumDecl, TypeAliasDecl>;

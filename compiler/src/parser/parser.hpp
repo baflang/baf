@@ -97,6 +97,8 @@ private:
     bool looks_like_comptime_switch_clause(size_t idx) const noexcept;
     bool parse_switch_clauses(std::vector<SwitchClauseVariant>& out);
     std::unique_ptr<ComptimeSwitchIf> parse_comptime_switch_if();
+    // Parses `name := range fields_of<T>()`, or another compile-time range, setting var to the name.
+    std::optional<ComptimeRange> parse_comptime_range(std::string& var);
     std::unique_ptr<ComptimeSwitchFor> parse_comptime_switch_for();
     std::unique_ptr<Stmt> parse_comptime_if_stmt();
     std::unique_ptr<Stmt> parse_comptime_for_stmt();

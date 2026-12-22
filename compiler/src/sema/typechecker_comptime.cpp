@@ -49,6 +49,7 @@ std::optional<TypeChecker::ComptimeFieldBinding>
 TypeChecker::lookup_comptime_field(std::string_view name) const {
     for (auto it = comptime_field_scopes_.rbegin(); it != comptime_field_scopes_.rend(); ++it) {
         if (auto found = it->find(std::string(name)); found != it->end()) {
+            if (found->second.struct_type == nullptr) return std::nullopt;
             return found->second;
         }
     }
@@ -635,7 +636,7 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
 }
 
 void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out,
-                              SemaResult& res, bool on_function) {
+                              SemaResult& res, AttrTarget target) {
     out.clear();
     if (specs.empty()) return;
     // A generic struct is instantiated wherever it is used, so names local to that place must not apply
@@ -658,8 +659,12 @@ void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<At
             continue;
         }
         const std::string& attr_pkg = res.packages[attr_ty->struct_info->owner_pkg_id].std_package_path;
-        if (!on_function && (attr_pkg == "hint" || (attr_pkg == "source" && attr_ty->struct_info->name == "TrackCaller"))) {
+        if (target != AttrTarget::Function && (attr_pkg == "hint" || (attr_pkg == "source" && attr_ty->struct_info->name == "TrackCaller"))) {
             diag_.report_error(spec.span, std::format("attribute '@{}' only applies to functions", attr_ty->name));
+            continue;
+        }
+        if ((target == AttrTarget::Enum || target == AttrTarget::Alias) && attr_pkg == "unsafe") {
+            diag_.report_error(spec.span, std::format("attribute '@{}' only applies to structs", attr_ty->name));
             continue;
         }
         if (!seen.insert(attr_ty).second) {
@@ -672,6 +677,149 @@ void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<At
             continue;
         }
         out.push_back(AttrInstance{attr_ty, std::move(*cv)});
+    }
+}
+
+namespace {
+
+// Adds the attributes in nearer to attrs, where they replace those of the same type.
+void add_nearer_attrs(std::vector<AttrInstance>& attrs, std::vector<AttrInstance> nearer) {
+    std::erase_if(attrs, [&](const AttrInstance& a) {
+        return std::ranges::any_of(nearer, [&](const AttrInstance& n) { return n.type == a.type; });
+    });
+    std::ranges::move(nearer, std::back_inserter(attrs));
+}
+
+} // namespace
+
+const std::vector<AttrInstance>& TypeChecker::type_attrs(const Type* type, SemaResult& res) {
+    static const std::vector<AttrInstance> none;
+    check_pending_instance_attrs(res);
+    if (type->is_enum()) return type->enum_info->attrs;
+    if (type->is_struct()) return type->struct_info->attrs;
+    return none;
+}
+
+std::vector<AttrInstance> TypeChecker::alias_attrs(const TypeExpr* te, SemaResult& res) {
+    const auto* named = std::get_if<NamedTypeExpr>(&te->node);
+    if (named == nullptr) return {};
+    size_t pkg_id = current_pkg_id_;
+    if (!named->pkg_alias.empty()) {
+        const auto dep_id = lookup_import(named->pkg_alias);
+        if (!dep_id) return {};
+        pkg_id = *dep_id;
+    } else if (std::ranges::any_of(type_param_scopes_, [&](const auto& s) { return s.contains(named->name); })) {
+        return {};
+    }
+
+    const PackageSema& pkg = res.packages[pkg_id];
+    const TypeAliasDecl* decl = nullptr;
+    std::vector<const Type*> type_args;
+    if (auto it = pkg.type_aliases.find(named->name); it != pkg.type_aliases.end()) {
+        decl = it->second;
+        // Null after an error, such as a cycle.
+        if (resolve_type_alias(pkg_id, decl, te->span, res) == nullptr) return {};
+    } else if (auto git = pkg.generic_type_aliases.find(named->name); git != pkg.generic_type_aliases.end()) {
+        decl = git->second;
+        for (const auto& arg : named->type_args) type_args.push_back(resolve_type_expr(arg.get(), res));
+        if (std::ranges::contains(type_args, nullptr) ||
+            instantiate_generic_alias(pkg_id, named->name, type_args, te->span, res) == nullptr) {
+            return {};
+        }
+    } else {
+        return {};
+    }
+
+    const auto key = std::make_pair(decl, type_args);
+    if (auto it = alias_attrs_.find(key); it != alias_attrs_.end()) return it->second;
+
+    std::vector<AttrInstance> attrs;
+    {
+        const std::unordered_map<std::string, size_t>* imports = nullptr;
+        if (auto it = pkg.decl_file_imports.find(decl); it != pkg.decl_file_imports.end()) imports = it->second;
+        DiagnosticEngine::FileScope file_scope(diag_, declaration_file(decl));
+        sema_detail::ContextGuard guard(current_pkg_id_, pkg_id, current_file_imports_, imports, type_param_scopes_);
+        std::unordered_map<std::string, const Type*> bindings;
+        for (size_t i = 0; i < type_args.size(); ++i) {
+            bindings.emplace(decl->type_params[i].name, type_args[i]);
+        }
+        type_param_scopes_.push_back(std::move(bindings));
+        PackageScopeGuard scope_guard(*this, pkg_id, res);
+        attrs = alias_attrs(decl->target.get(), res);
+        std::vector<AttrInstance> own;
+        check_attrs(decl->attrs, own, res, AttrTarget::Alias);
+        add_nearer_attrs(attrs, std::move(own));
+    }
+    alias_attrs_.emplace(key, attrs);
+    return attrs;
+}
+
+void TypeChecker::check_struct_attrs(const StructDecl& decl, const Type* type, SemaResult& res) {
+    StructInfo& info = *type->struct_info;
+    check_attrs(decl.attrs, info.attrs, res, AttrTarget::Struct);
+    apply_packed_attr(type, decl.span, res);
+    for (const auto& f : decl.fields) {
+        const auto fit = info.field_map.find(f.name);
+        if (fit == info.field_map.end()) continue;
+        std::vector<AttrInstance> attrs = alias_attrs(f.type.get(), res);
+        std::vector<AttrInstance> own;
+        check_attrs(f.attrs, own, res, AttrTarget::Field);
+        add_nearer_attrs(attrs, std::move(own));
+        info.fields[fit->second].attrs = std::move(attrs);
+    }
+}
+
+void TypeChecker::check_declared_attrs(const File& file, SemaResult& res) {
+    const PackageSema& pkg = res.packages[current_pkg_id_];
+    for (const auto& decl : file.decls) {
+        if (const auto* st = std::get_if<StructDecl>(&decl.node)) {
+            // Has no entry for a generic struct, or one whose name was already taken.
+            if (struct_decl_infos_.contains(st)) check_struct_attrs(*st, pkg.named_structs.at(st->name), res);
+        } else if (const auto* en = std::get_if<EnumDecl>(&decl.node)) {
+            if (auto it = pkg.named_enums.find(en->name); it != pkg.named_enums.end()) {
+                check_attrs(en->attrs, it->second->enum_info->attrs, res, AttrTarget::Enum);
+            }
+        } else if (const auto* ta = std::get_if<TypeAliasDecl>(&decl.node)) {
+            if (auto it = pkg.type_aliases.find(ta->name); it != pkg.type_aliases.end() && it->second == ta) {
+                NamedTypeExpr name;
+                name.name = ta->name;
+                const TypeExpr alias{ta->span, std::move(name)};
+                (void)alias_attrs(&alias, res);
+            }
+        } else if (const auto* fn = std::get_if<FuncDecl>(&decl.node)) {
+            check_func_hints(*fn, res);
+        }
+    }
+}
+
+void TypeChecker::add_instance_attrs(PendingInstanceAttrs instance, SemaResult& res) {
+    if (defer_instance_attrs_) {
+        pending_instance_attrs_.push_back(std::move(instance));
+    } else {
+        check_instance_attrs(std::move(instance), res);
+    }
+}
+
+void TypeChecker::check_instance_attrs(PendingInstanceAttrs instance, SemaResult& res) {
+    const void* decl = instance.struct_decl != nullptr ? static_cast<const void*>(instance.struct_decl)
+                                                       : static_cast<const void*>(instance.enum_decl);
+    DiagnosticEngine::FileScope file_scope(diag_, declaration_file(decl));
+    sema_detail::ContextGuard guard(current_pkg_id_, instance.pkg_id, current_file_imports_, instance.file_imports,
+                                    type_param_scopes_);
+    type_param_scopes_.push_back(std::move(instance.type_bindings));
+    PackageScopeGuard scope_guard(*this, instance.pkg_id, res);
+    if (instance.struct_decl != nullptr) {
+        check_struct_attrs(*instance.struct_decl, instance.type, res);
+    } else {
+        check_attrs(instance.enum_decl->attrs, instance.type->enum_info->attrs, res, AttrTarget::Enum);
+    }
+}
+
+void TypeChecker::check_pending_instance_attrs(SemaResult& res) {
+    while (!pending_instance_attrs_.empty()) {
+        PendingInstanceAttrs instance = std::move(pending_instance_attrs_.back());
+        pending_instance_attrs_.pop_back();
+        check_instance_attrs(std::move(instance), res);
     }
 }
 
@@ -695,48 +843,65 @@ void TypeChecker::check_comptime_if(const ComptimeIfStmt& cif, const Stmt& stmt,
     }
 }
 
-void TypeChecker::check_comptime_for(const ComptimeForStmt& cfor, const Stmt& stmt, SemaResult& res) {
-    const Type* target_ty = resolve_type_expr(cfor.target_type.get(), res);
-    if (target_ty == nullptr) {
-        return;
-    }
-    if (cfor.is_variants) {
-        if (!target_ty->is_enum()) {
-            diag_.report_error(cfor.target_type->span,
-                               std::format("variants_of<T>() requires an enum type, got '{}'", target_ty->name));
+void TypeChecker::for_each_comptime_item(const ComptimeRange& range, const std::string& var, SemaResult& res,
+                                         const std::function<void()>& body) {
+    using Kind = ComptimeRange::Kind;
+    std::vector<AttrInstance> attrs;
+    if (range.kind == Kind::FieldAttrs) {
+        const auto field = lookup_comptime_field(range.field);
+        if (!field || field->is_variant) {
+            diag_.report_error(range.span, std::format("'{}.attrs()' requires a field bound by 'comptime for ... := "
+                                                       "range fields_of<T>()'", range.field));
             return;
         }
-        const EnumInfo* einfo = target_ty->enum_info;
-        auto& unrolled = res.comptime_unrolled_blocks[&stmt];
-        unrolled.clear();
-        unrolled.reserve(einfo->variants.size());
-
-        for (size_t i = 0; i < einfo->variants.size(); ++i) {
-            auto blk = clone_block(cfor.body.get());
-            comptime_field_scopes_.push_back({{cfor.field_var, ComptimeFieldBinding{target_ty, i, true}}});
-            check_block(*blk, res);
-            comptime_field_scopes_.pop_back();
-            unrolled.push_back(std::move(blk));
+        attrs = field->struct_type->struct_info->fields[field->field_index].attrs;
+    } else {
+        const Type* target_ty = resolve_type_expr(range.target_type.get(), res);
+        if (target_ty == nullptr) return;
+        if (range.kind == Kind::TypeAttrs) {
+            attrs = type_attrs(target_ty, res);
+        } else {
+            const bool is_variants = range.kind == Kind::Variants;
+            if (is_variants ? !target_ty->is_enum() : !target_ty->is_user_struct()) {
+                diag_.report_error(range.target_type->span,
+                                   std::format("{}<T>() requires {} type, got '{}'",
+                                               is_variants ? "variants_of" : "fields_of",
+                                               is_variants ? "an enum" : "a struct", target_ty->name));
+                return;
+            }
+            if (!is_variants) check_pending_instance_attrs(res);
+            const size_t count = is_variants ? target_ty->enum_info->variants.size()
+                                             : target_ty->struct_info->fields.size();
+            for (size_t i = 0; i < count; ++i) {
+                comptime_field_scopes_.push_back({{var, ComptimeFieldBinding{target_ty, i, is_variants}}});
+                body();
+                comptime_field_scopes_.pop_back();
+            }
+            return;
         }
-        return;
     }
-    if (!target_ty->is_user_struct()) {
-        diag_.report_error(cfor.target_type->span,
-                           std::format("fields_of<T>() requires a struct type, got '{}'", target_ty->name));
-        return;
+    for (const AttrInstance& attr : attrs) {
+        push_scope();
+        if (var != "_") {
+            scopes_.back()[var] = VarEntry{.type = attr.type, .is_const = true, .is_comptime_item = true};
+            const_value_scopes_.back()[var] = attr.value;
+        }
+        // Hides a field or variant of the same name in an enclosing loop.
+        comptime_field_scopes_.push_back({{var, ComptimeFieldBinding{}}});
+        body();
+        comptime_field_scopes_.pop_back();
+        pop_scope();
     }
-    const StructInfo* sinfo = target_ty->struct_info;
+}
+
+void TypeChecker::check_comptime_for(const ComptimeForStmt& cfor, const Stmt& stmt, SemaResult& res) {
     auto& unrolled = res.comptime_unrolled_blocks[&stmt];
     unrolled.clear();
-    unrolled.reserve(sinfo->fields.size());
-
-    for (size_t i = 0; i < sinfo->fields.size(); ++i) {
+    for_each_comptime_item(cfor.range, cfor.var, res, [&] {
         auto blk = clone_block(cfor.body.get());
-        comptime_field_scopes_.push_back({{cfor.field_var, ComptimeFieldBinding{target_ty, i, false}}});
         check_block(*blk, res);
-        comptime_field_scopes_.pop_back();
         unrolled.push_back(std::move(blk));
-    }
+    });
 }
 
 std::optional<const Type*> TypeChecker::try_check_comptime_field(
@@ -849,12 +1014,10 @@ std::optional<const Type*> TypeChecker::try_check_comptime_call(
                     return nullptr;
                 }
                 const AttrInstance* found = nullptr;
-                if (t1->is_struct()) {
-                    for (const auto& a : t1->struct_info->attrs) {
-                        if (a.type == t2) {
-                            found = &a;
-                            break;
-                        }
+                for (const auto& a : type_attrs(t1, res)) {
+                    if (a.type == t2) {
+                        found = &a;
+                        break;
                     }
                 }
                 if (id->name == "has_attr") {

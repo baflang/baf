@@ -170,7 +170,7 @@ const Type* TypeChecker::instantiate_generic_struct(size_t pkg_id, const std::st
         for (size_t i = 0; i < tmpl->type_params.size(); ++i) {
             bindings.emplace(tmpl->type_params[i].name, type_args[i]);
         }
-        type_param_scopes_.push_back(std::move(bindings));
+        type_param_scopes_.push_back(bindings);
         // Array lengths name constants of the template's package, not of the place it is used.
         PackageScopeGuard scope_guard(*this, pkg_id, res);
 
@@ -194,14 +194,9 @@ const Type* TypeChecker::instantiate_generic_struct(size_t pkg_id, const std::st
             info->field_map.emplace(f.name, idx);
             info->fields.push_back(StructFieldInfo{f.name, fty, f.is_public, idx, {}});
         }
-        check_attrs(tmpl->attrs, info->attrs, res);
-        apply_packed_attr(concrete, tmpl->span, res);
-        for (const auto& f : tmpl->fields) {
-            if (f.attrs.empty()) continue;
-            if (auto fit = info->field_map.find(f.name); fit != info->field_map.end()) {
-                check_attrs(f.attrs, info->fields[fit->second].attrs, res);
-            }
-        }
+        mark_packed_struct(*tmpl, *info, res);
+        add_instance_attrs({.struct_decl = tmpl, .type = concrete, .pkg_id = pkg_id, .file_imports = tmpl_imports,
+                            .type_bindings = std::move(bindings)}, res);
     }
 
     // Check value-recursion cycle starting from this instantiated struct
@@ -561,14 +556,17 @@ void TypeChecker::mark_packed_structs(const File& file, SemaResult& res) {
         const auto* st = std::get_if<StructDecl>(&decl.node);
         auto info = st != nullptr ? struct_decl_infos_.find(st) : struct_decl_infos_.end();
         if (info == struct_decl_infos_.end()) continue;
-        for (const AttrSpec& spec : st->attrs) {
-            const auto* lit = std::get_if<StructLitExpr>(&spec.literal->node);
-            if (lit == nullptr || lit->type_name != "Packed") continue;
-            const auto pkg_id = lit->pkg_alias.empty() ? std::optional(current_pkg_id_)
-                                                       : lookup_import(lit->pkg_alias);
-            if (pkg_id && res.packages[*pkg_id].std_package_path == "unsafe") {
-                info->second->is_packed = true;
-            }
+        mark_packed_struct(*st, *info->second, res);
+    }
+}
+
+void TypeChecker::mark_packed_struct(const StructDecl& decl, StructInfo& info, const SemaResult& res) {
+    for (const AttrSpec& spec : decl.attrs) {
+        const auto* lit = std::get_if<StructLitExpr>(&spec.literal->node);
+        if (lit == nullptr || lit->type_name != "Packed") continue;
+        const auto pkg_id = lit->pkg_alias.empty() ? std::optional(current_pkg_id_) : lookup_import(lit->pkg_alias);
+        if (pkg_id && res.packages[*pkg_id].std_package_path == "unsafe") {
+            info.is_packed = true;
         }
     }
 }

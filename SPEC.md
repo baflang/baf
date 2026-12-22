@@ -309,7 +309,20 @@ pub type Account struct {
 ```
 
 - Attribute struct fields must be compile-time-constant-storable types (`bool`, numeric types, `str`, or nested structs of those types) and cannot be generic.
-- `@Attr{...}` or `@pkg.Attr{...}` annotations attach compile-time struct values to `struct` declarations and `struct` fields. Duplicate attributes of the same type on the same target are rejected.
+- `@Attr{...}` or `@pkg.Attr{...}` annotations attach compile-time struct values to `struct`, `enum` and type alias declarations (generic ones included) and to `struct` fields, but not to individual enum variants. Duplicate attributes of the same type on the same target are rejected.
+- Attributes on a type alias are added to each struct field declared directly with that alias, since the alias itself names the same type as its target:
+
+  ```baf
+  @valid.Email{}
+  @valid.Len{max: 254}
+  pub type EmailAddr = str
+
+  pub type User struct {
+      pub email EmailAddr // carries Email and Len
+  }
+  ```
+
+  A field lists the attributes of its alias before its own. When both have an attribute of the same type, only the field's own remains, in its own place; in a chain of aliases, the one nearest the field wins in the same way. The attributes do not carry through `[]EmailAddr`, `*EmailAddr` or a type argument, and `has_attr<EmailAddr, A>()`, `type_attr<EmailAddr, A>()` and `attrs_of<EmailAddr>()` see only those of the target type.
 - Functions take only the attributes of `std/hint` and `@source.TrackCaller{}`. The `std/hint` attributes guide code generation without changing behavior: `@hint.Cold{}` (rarely called; never inlined and placed apart from hot code), `@hint.NoInline{}`, and `@hint.PreserveMost{}` (the function saves almost all registers, so callers keep values in registers across the call; not allowed on methods, generic or `extern` functions). `@hint.Cold{}` and `@hint.NoInline{}` cannot be combined. The `std/hint` attributes apply only to functions. The intrinsics `hint.likely(cond)` and `hint.unlikely(cond)` return `cond` and mark which way a branch usually goes.
 - `@source.TrackCaller{}` makes each call to a function pass the call's location as a hidden argument. Inside such a function, `source.caller()` returns that location as a `source.Location` (`file`, `function`, `line`, `column`), and `panic` reports it. Elsewhere, `source.caller()` is an error, including inside closures. `source.here()` returns the location of its own call in any function. A tracked function that calls another tracked function passes on the location it received. A tracked function used as a function value or a bound method value reports where the value was made, and a tracked method called through an interface reports its own declaration. Checks the compiler inserts, such as bounds checks, report their own position. Intrinsic and `extern` functions cannot be tracked.
 
@@ -320,12 +333,34 @@ pub type Account struct {
   - `f.is_pub` (`bool`) — whether the field is `pub`
   - `f.has_attr<A>()` (`bool`) — whether field `f` carries attribute `A`
   - `f.attr<A>()` (`A`) — attribute value (or zero value if absent)
+  - `f.attrs()` — the field's attributes, as the range of another `comptime for`
   - `f.get(v)` — reads the field value from struct value or pointer `v`
   - `f.ptr(v)` — returns a pointer `*FieldType` to the field of addressable `v` or `*T`
 - **`comptime for v := range variants_of<T>() { ... }`:** Unrolls the loop over the variants of enum `T` at compile time (also supported inside `switch`). For each variant binding `v`:
   - `v.name` (`str`) — variant name
   - `v.has_payload` (`bool`) — whether the variant carries a payload
   - `v.value` (`T`) — compile-time constant value for a unit variant (error for a payload variant)
+- **`comptime for a := range f.attrs() { ... }`** and **`comptime for a := range attrs_of<T>() { ... }`:** Unroll the loop over the attributes of field `f`, or of type `T`, in declaration order (also supported inside `switch`). `attrs_of<T>()` is empty for a type without attributes, including builtins. `a` is a compile-time constant of the attribute's own type, so its fields and methods can be used directly or it can be passed to a generic function. It cannot be assigned to or have its address taken. The loop visits every attribute, whichever package declares it, so a library that supports attributes it does not know marks them with one of its own:
+
+  ```baf
+  pub attr type Rule struct {}
+
+  fn apply<A, V>(a A, v V) error {
+      comptime if has_attr<A, Rule>() {
+          return a.check(v)
+      }
+      return nil
+  }
+
+  pub fn validate<T>(v *T) error {
+      comptime for f := range fields_of<T>() {
+          comptime for a := range f.attrs() {
+              try apply(a, f.get(v))
+          }
+      }
+      return nil
+  }
+  ```
 - **Type predicates (compile-time `bool`):**
   `is_bool<T>()`, `is_signed<T>()`, `is_unsigned<T>()`, `is_int<T>()`, `is_float<T>()`, `is_string<T>()`, `is_struct<T>()`, `is_enum<T>()`, `is_array<T>()`, `is_slice<T>()`, `is_map<T>()`, `is_ptr<T>()`, `is_interface<T>()`, `is_same<T, U>()`, `implements<T, I>()`, `has_attr<T, A>()`, `type_attr<T, A>()` (returns `A`).
 - **Type extractors (valid in type positions):**

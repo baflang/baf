@@ -489,9 +489,13 @@ const Type* TypeChecker::instantiate_generic_enum(size_t pkg_id, const std::stri
         for (size_t i = 0; i < tmpl->type_params.size(); ++i) {
             bindings.emplace(tmpl->type_params[i].name, type_args[i]);
         }
-        type_param_scopes_.push_back(std::move(bindings));
+        type_param_scopes_.push_back(bindings);
         PackageScopeGuard scope_guard(*this, pkg_id, res);
         resolve_enum_decl(*tmpl, concrete, res);
+        if (!tmpl->attrs.empty()) {
+            add_instance_attrs({.enum_decl = tmpl, .type = concrete, .pkg_id = pkg_id, .file_imports = tmpl_imports,
+                                .type_bindings = std::move(bindings)}, res);
+        }
     }
     if (concrete->is_payload_enum()) {
         res.mono_enums.push_back(MonoStructEntry{pkg_id, concrete});

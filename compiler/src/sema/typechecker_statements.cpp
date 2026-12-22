@@ -588,38 +588,7 @@ void TypeChecker::expand_switch_clauses(const std::vector<SwitchClauseVariant>& 
             }
         } else {
             const ComptimeSwitchFor& cfor = *std::get<std::unique_ptr<ComptimeSwitchFor>>(clause);
-            const Type* target_ty = resolve_type_expr(cfor.target_type.get(), res);
-            if (target_ty == nullptr) {
-                continue;
-            }
-            if (cfor.is_variants) {
-                if (!target_ty->is_enum()) {
-                    diag_.report_error(cfor.target_type->span,
-                                       std::format("variants_of<T>() requires an enum type, got '{}'", target_ty->name));
-                    continue;
-                }
-                const EnumInfo* einfo = target_ty->enum_info;
-                for (size_t i = 0; i < einfo->variants.size(); ++i) {
-                    auto cloned = std::make_unique<std::vector<SwitchClauseVariant>>();
-                    cloned->reserve(cfor.body_clauses.size());
-                    for (const auto& sub : cfor.body_clauses) {
-                        cloned->push_back(clone_switch_clause(sub));
-                    }
-                    out.owned_clause_lists.push_back(std::move(cloned));
-                    const auto& persistent_clauses = *out.owned_clause_lists.back();
-                    comptime_field_scopes_.push_back({{cfor.field_var, ComptimeFieldBinding{target_ty, i, true}}});
-                    expand_switch_clauses(persistent_clauses, tag_ty, seen_default, out, res);
-                    comptime_field_scopes_.pop_back();
-                }
-                continue;
-            }
-            if (!target_ty->is_user_struct()) {
-                diag_.report_error(cfor.target_type->span,
-                                   std::format("fields_of<T>() requires a struct type, got '{}'", target_ty->name));
-                continue;
-            }
-            const StructInfo* sinfo = target_ty->struct_info;
-            for (size_t i = 0; i < sinfo->fields.size(); ++i) {
+            for_each_comptime_item(cfor.range, cfor.var, res, [&] {
                 auto cloned = std::make_unique<std::vector<SwitchClauseVariant>>();
                 cloned->reserve(cfor.body_clauses.size());
                 for (const auto& sub : cfor.body_clauses) {
@@ -627,10 +596,8 @@ void TypeChecker::expand_switch_clauses(const std::vector<SwitchClauseVariant>& 
                 }
                 out.owned_clause_lists.push_back(std::move(cloned));
                 const auto& persistent_clauses = *out.owned_clause_lists.back();
-                comptime_field_scopes_.push_back({{cfor.field_var, ComptimeFieldBinding{target_ty, i, false}}});
                 expand_switch_clauses(persistent_clauses, tag_ty, seen_default, out, res);
-                comptime_field_scopes_.pop_back();
-            }
+            });
         }
     }
 }

@@ -232,6 +232,10 @@ inline SwitchCase clone_switch_case(const SwitchCase& c) {
     return SwitchCase{c.span, c.is_default, std::move(exprs), std::move(body), std::move(types), c.has_nil, c.binds};
 }
 
+inline ComptimeRange clone_comptime_range(const ComptimeRange& range) {
+    return ComptimeRange{range.kind, range.span, clone_type_expr(range.target_type.get()), range.field};
+}
+
 inline SwitchClauseVariant clone_switch_clause(const SwitchClauseVariant& clause) {
     return std::visit([](const auto& item) -> SwitchClauseVariant {
         using T = std::decay_t<decltype(item)>;
@@ -251,8 +255,7 @@ inline SwitchClauseVariant clone_switch_clause(const SwitchClauseVariant& clause
             body_clauses.reserve(item->body_clauses.size());
             for (const auto& sub : item->body_clauses) body_clauses.push_back(clone_switch_clause(sub));
             return std::make_unique<ComptimeSwitchFor>(ComptimeSwitchFor{
-                item->span, item->field_var, clone_type_expr(item->target_type.get()), std::move(body_clauses),
-                item->is_variants});
+                item->span, item->var, clone_comptime_range(item->range), std::move(body_clauses)});
         }
     }, clause);
 }
@@ -341,8 +344,7 @@ inline std::unique_ptr<Stmt> clone_stmt(const Stmt* s) {
         } else if constexpr (std::is_same_v<T, ComptimeForStmt>) {
             return std::make_unique<Stmt>(Stmt{
                 s->span,
-                ComptimeForStmt{node.field_var, clone_type_expr(node.target_type.get()),
-                                clone_block(node.body.get()), node.is_variants},
+                ComptimeForStmt{node.var, clone_comptime_range(node.range), clone_block(node.body.get())},
             });
         } else {
             return std::make_unique<Stmt>(Stmt{s->span, ExprStmt{clone_expr(node.expr.get())}});

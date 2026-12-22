@@ -15,6 +15,7 @@ const BUILTIN_SIGNATURES = {
   copy: ["copy(dst, src) i64", "Copies elements into a slice and returns the number copied."],
   panic: ["panic(value) void", "Terminates the program with a message from an error, string, number, boolean, or nil."],
   fields_of: ["fields_of<T>()", "Lists the fields of a struct at compile time."],
+  attrs_of: ["attrs_of<T>()", "Lists the attributes of a type at compile time."],
   elem_of: ["elem_of<T>", "Gets the element type at compile time."],
   key_of: ["key_of<T>", "Gets the key type of a map at compile time."],
   val_of: ["val_of<T>", "Gets the value type of a map at compile time."],

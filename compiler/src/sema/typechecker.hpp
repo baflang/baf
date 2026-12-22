@@ -6,6 +6,7 @@
 #include "sema/type.hpp"
 
 #include <expected>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -322,6 +323,7 @@ private:
         bool used = false;
         SourceSpan span{};
         TypeSwitchState* ts_owner = nullptr;
+        bool is_comptime_item = false; // an attribute bound by `comptime for`, which has no storage
     };
 
     using Scope = std::unordered_map<std::string, VarEntry>;
@@ -392,6 +394,19 @@ private:
         std::string_view file;
     };
 
+    // An instance of a generic struct or enum whose attributes are not evaluated yet.
+    struct PendingInstanceAttrs {
+        const StructDecl* struct_decl = nullptr;
+        const EnumDecl* enum_decl = nullptr;
+        const Type* type = nullptr;
+        size_t pkg_id = 0;
+        const std::unordered_map<std::string, size_t>* file_imports = nullptr;
+        std::unordered_map<std::string, const Type*> type_bindings;
+    };
+
+    // What an attribute annotates.
+    enum class AttrTarget { Struct, Field, Enum, Alias, Function };
+
     struct SourceSite {
         SourceSpan span;
         std::string_view file;
@@ -447,6 +462,7 @@ private:
     void instantiate_map_funcs(const Type* map, SemaResult& res);
     void apply_packed_attr(const Type* type, SourceSpan span, const SemaResult& res);
     void mark_packed_structs(const File& file, SemaResult& res);
+    void mark_packed_struct(const StructDecl& decl, StructInfo& info, const SemaResult& res);
     void check_untraced_types();
     bool infer_type_args(const std::vector<TypeParam>& tparams,
                          const std::vector<Param>& params,
@@ -523,13 +539,28 @@ private:
     void coerce_tuple_element_to_any(const Expr* tuple, size_t index, SemaResult& res);
     void check_comptime_if(const ComptimeIfStmt& cif, const Stmt& stmt, SemaResult& res);
     void check_comptime_for(const ComptimeForStmt& cfor, const Stmt& stmt, SemaResult& res);
+    // Calls body once for each item of range, with var bound to the item.
+    void for_each_comptime_item(const ComptimeRange& range, const std::string& var, SemaResult& res,
+                                const std::function<void()>& body);
 
     bool is_valid_attr_field_type(const Type* ty) const noexcept;
     ConstVal make_zero_const_val(const Type* ty) const;
     std::optional<ConstVal> eval_const_expr(const Expr* e, const Type* expected_ty, SemaResult& res,
                                             bool report_error = true);
     void check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out, SemaResult& res,
-                     bool on_function = false);
+                     AttrTarget target);
+    // Evaluates the attributes of a struct and its fields.
+    void check_struct_attrs(const StructDecl& decl, const Type* type, SemaResult& res);
+    // Evaluates the attributes of the package-level declarations of a file.
+    void check_declared_attrs(const File& file, SemaResult& res);
+    // Evaluates the attributes of a generic instance, or records it until they can be.
+    void add_instance_attrs(PendingInstanceAttrs instance, SemaResult& res);
+    void check_instance_attrs(PendingInstanceAttrs instance, SemaResult& res);
+    void check_pending_instance_attrs(SemaResult& res);
+    // The attributes that a field gets from the alias te names, if any, and the aliases that one names.
+    std::vector<AttrInstance> alias_attrs(const TypeExpr* te, SemaResult& res);
+    // The attributes declared on a type; none for types that cannot have any.
+    const std::vector<AttrInstance>& type_attrs(const Type* type, SemaResult& res);
     void check_func_hints(const FuncDecl& fn, SemaResult& res);
     void check_source_caller(const CallExpr& call, const SemaResult& res);
     std::optional<ComptimeFieldBinding> lookup_comptime_field(std::string_view name) const;
@@ -589,6 +620,9 @@ private:
     bool in_generic_instance() const noexcept;
     bool is_assignable(const Type* target, const Expr* rhs, SemaResult& res);
     bool is_lvalue(const Expr* expr, const SemaResult& res) const noexcept;
+    // Whether field is in an attribute bound by `comptime for`. An attribute only holds
+    // values in place, so its fields have no storage either.
+    bool is_comptime_item_field(const FieldExpr& field) const noexcept;
     bool is_addressable(const Expr* expr, const SemaResult& res) const noexcept;
     bool definitely_returns(const Stmt* stmt, const SemaResult& res) const noexcept;
     bool definitely_diverges(const Stmt* stmt, const SemaResult& res) const noexcept;
@@ -633,7 +667,12 @@ private:
     std::unordered_set<const TypeAliasDecl*> resolving_type_aliases_;
     std::map<std::tuple<size_t, std::string, std::vector<const Type*>>, const Type*> mono_alias_cache_;
     std::set<std::tuple<size_t, std::string, std::vector<const Type*>>> resolving_mono_aliases_;
+    std::map<std::pair<const TypeAliasDecl*, std::vector<const Type*>>, std::vector<AttrInstance>> alias_attrs_;
     int alias_depth_ = 0;
+    // Attributes can name constants and attribute types that are not checked while a
+    // package's declarations are, so those of generic instances wait until they are.
+    std::vector<PendingInstanceAttrs> pending_instance_attrs_;
+    bool defer_instance_attrs_ = false;
     std::map<std::pair<const FuncDecl*, std::vector<const Type*>>, const FuncDecl*> mono_func_cache_;
     std::map<std::pair<const Type*, std::string>, GenericMethodTemplate> generic_methods_;
     std::vector<MonoWorkItem> mono_worklist_;
