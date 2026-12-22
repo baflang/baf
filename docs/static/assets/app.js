@@ -43,7 +43,7 @@
   ]);
   const BUILTINS = new Set([
     "len", "cap", "new", "make", "append", "grow", "shrink", "copy", "delete", "panic", "unbox",
-    "fields_of", "elem_of", "key_of", "val_of", "is_same", "implements",
+    "fields_of", "attrs_of", "elem_of", "key_of", "val_of", "is_same", "implements",
     "has_attr", "type_attr", "is_bool", "is_signed", "is_unsigned", "is_int",
     "is_float", "is_string", "is_struct", "is_slice", "is_map", "is_ptr", "is_interface"
   ]);
@@ -232,26 +232,48 @@
       const canHover = window.matchMedia("(hover: hover)").matches;
       const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
       let current = 0;
+      let target = null; // the position a button or the timer is scrolling to
       let advanceTimer;
       let settleTimer;
 
+      // A copy of the last slide before the first, and of the first after the
+      // last, lets wrapping around scroll on; slide i is at position i + 1.
+      const addCopy = (slide, place) => {
+        const copy = slide.cloneNode(true);
+        copy.inert = true;
+        track[place](copy);
+      };
+      addCopy(slides[slides.length - 1], "prepend");
+      addCopy(slides[0], "append");
+
+      const position = () => Math.round(track.scrollLeft / track.clientWidth);
+      const scrollToPosition = (pos, behavior) => track.scrollTo({ left: pos * track.clientWidth, behavior });
+      // Move from a copy to the slide it stands for, which looks the same.
+      const leaveCopy = () => {
+        const pos = target ?? position();
+        if (pos === 0) scrollToPosition(slides.length, "instant");
+        else if (pos === slides.length + 1) scrollToPosition(1, "instant");
+      };
+      const fitHeight = () => { track.style.height = `${slides[current].offsetHeight}px`; };
       const select = (index) => {
         current = index;
+        fitHeight();
         title.textContent = slides[index].dataset.title;
         slides.forEach((slide, i) => slide.toggleAttribute("data-current", i === index));
       };
+      // Resizing while scrolled past would move the text being read.
       const inUse = () => document.hidden || reducedMotion.matches ||
+        showcase.getBoundingClientRect().bottom < 0 ||
         (canHover && showcase.matches(":hover")) || showcase.querySelector(":focus-visible");
       const schedule = () => {
         clearTimeout(advanceTimer);
-        advanceTimer = setTimeout(() => { if (!inUse()) go(1); }, interval);
+        advanceTimer = setTimeout(() => { if (inUse()) schedule(); else go(1); }, interval);
       };
       const go = (step) => {
-        const next = (current + step + slides.length) % slides.length;
-        // Wrapping around jumps instead of rewinding through every slide.
-        const smooth = next === current + step && !reducedMotion.matches;
-        select(next);
-        track.scrollTo({ left: next * track.clientWidth, behavior: smooth ? "smooth" : "instant" });
+        leaveCopy();
+        target = current + step + 1;
+        select((current + step + slides.length) % slides.length);
+        scrollToPosition(target, reducedMotion.matches ? "instant" : "smooth");
         schedule();
       };
 
@@ -260,8 +282,16 @@
         btn.addEventListener("click", () => go(Number(btn.dataset.step)));
       });
       // Follow swipes and trackpad scrolling.
+      ["pointerdown", "touchstart", "wheel", "keydown"].forEach((type) => {
+        track.addEventListener(type, () => { target = null; }, { passive: true });
+      });
       const settle = () => {
-        select(Math.round(track.scrollLeft / track.clientWidth));
+        const pos = position();
+        // Leaving a copy also ends a scroll, just as the next one starts.
+        if (target !== null && pos !== target) return;
+        target = null;
+        select((pos - 1 + slides.length) % slides.length);
+        leaveCopy();
         schedule();
       };
       if ("onscrollend" in track) {
@@ -276,6 +306,8 @@
       showcase.addEventListener("focusout", schedule);
       document.addEventListener("visibilitychange", schedule);
       select(0);
+      scrollToPosition(1, "instant");
+      new ResizeObserver(fitHeight).observe(slides[0]);
       schedule();
     }
 
