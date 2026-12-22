@@ -65,11 +65,13 @@ The cache lives under `$XDG_CACHE_HOME/baf` (defaulting to `~/.cache/baf`). Set 
 
 ## Releases
 
-Pushing a Git tag of the form `vMAJOR.MINOR.PATCH` builds and publishes a GitHub release. The tag supplies the compiler version and archive names. Source builds derive their version from Git when CMake configures, falling back to `0.0.0-dev` if Git metadata is unavailable.
+Pushing a Git tag of the form `vMAJOR.MINOR.PATCH` builds and publishes a GitHub release, then updates [baflang.dev](https://baflang.dev) to its docs. The tag supplies the compiler version and archive names. Source builds derive their version from Git when CMake configures, falling back to `0.0.0-dev` if Git metadata is unavailable.
 
 ## Preview the documentation
 
 The site in `docs/` is built with [Baffin](https://baffindev.github.io/baffin/) 0.0.2 or later. `tools/build_docs.py` uses the Baf parser to read public declarations from `std/`, generates the standard library reference data, and builds the site into `build/site`. Rerun it after changing `std/`; `baffin serve docs` reloads changes to `docs/` on its own. See the [standard library documentation conventions](std/README.md) for how to add package and API descriptions.
+
+[baflang.dev](https://baflang.dev) shows the docs from the latest release, and [baflang.dev/master](https://baflang.dev/master/) shows the docs from `master`. `install.sh` is always served from `master`.
 
 ```sh
 python3 tools/build_docs.py
