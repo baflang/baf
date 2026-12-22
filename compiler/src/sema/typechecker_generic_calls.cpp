@@ -468,8 +468,7 @@ bool TypeChecker::check_and_infer_generic_call_args(
         }
         // An untyped `{...}` does not bind type parameters: it is checked against
         // the instantiated parameter type once the other arguments have fixed it.
-        if (const auto* slit = std::get_if<StructLitExpr>(&call.args[i]->node);
-            slit != nullptr && slit->type_name.empty()) {
+        if (sema_detail::is_untyped_brace_lit(call.args[i].get())) {
             continue;
         }
         // An earlier argument may fix the type of a numeric literal here.

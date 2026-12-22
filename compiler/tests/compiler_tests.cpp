@@ -2425,13 +2425,19 @@ void test_inferred_struct_literals() {
         "fn take(p P) i64 { return p.x }\n"
         "fn take_i(i I) void {}\n"
         "fn take_any(a any) void {}\n"
-        "fn id<T>(v T) T { return v }\n";
+        "fn id<T>(v T) T { return v }\n"
+        "fn first<T>(xs []T) T { return xs[0] }\n"
+        "fn first_or<T>(xs []T, v T) T { return v }\n"
+        "fn sum(xs []i64) i64 { return len(xs) }\n"
+        "fn rest(xs ...i64) void {}\n";
 
     const struct {
         std::string_view body;
         std::string_view error;
     } rejected[] = {
-        {"x := {1, 2}\n_ = x", "cannot infer type of struct literal; write `Name{...}`"},
+        {"x := {1, 2}\n_ = x", "cannot infer type of slice literal; write `[]T{...}`"},
+        {"x := {x: 1}\n_ = x", "cannot infer type of struct literal; write `Name{...}`"},
+        {"x := {}\n_ = x", "cannot infer type of literal; write `Name{}` or `[]T{}`"},
         {"var a any = {1, 2}\n_ = a", "expected type 'any' is not a struct"},
         {"take_any({})", "expected type 'any' is not a struct"},
         {"take_i({})", "expected type 'I' is not a struct"},
@@ -2443,7 +2449,19 @@ void test_inferred_struct_literals() {
         {"_ = take({x: 1, y: \"a\"})", "cannot use 'str' as field 'y' of type 'i64'"},
         {"_ = take({x: 1, 2})", "cannot mix named and positional fields"},
         {"_ = []P{{x: 1}, {x: {3}}}", "expected type 'i64' is not a struct"},
-        {"_ = [][]P{{{x: 1}}}", "expected type '[]P' is not a struct"},
+        {"_ = [][]P{{x: 1}}", "literal of slice type '[]P' cannot name fields"},
+        {"take_any({1, 2})", "expected type 'any' is not a struct or slice"},
+        {"take_i({1, 2})", "expected type 'I' is not a struct or slice"},
+        {"var p *[]i64 = {1, 2}\n_ = p", "expected type '*[]i64' is not a struct or slice"},
+        {"var p *[]i64 = &{1, 2}\n_ = p", "behind '&'"},
+        {"var s []i64 = {1, \"a\"}\n_ = s", "cannot use 'str' as element of type 'i64'"},
+        {"var a [2]i64 = {1, 2}\n_ = a", "cannot infer type of array literal; write `[2]i64{...}`"},
+        {"var a [2]i64 = {}\n_ = a", "cannot infer type of array literal; write `[2]i64{...}`"},
+        {"_ = [][2]i64{{1, 2}}", "cannot infer type of array literal; write `[2]i64{...}`"},
+        {"var m map[str]i64 = {}\n_ = m", "cannot infer type of map literal; write `map[str]i64{...}`"},
+        {"rest({1, 2})", "expected type 'i64' is not a struct or slice"},
+        {"_ = first({1, 2})", "cannot infer type argument 'T'"},
+        {"_ = len({1, 2})", "cannot infer type of slice literal"},
         {"p := P{}\nif p.x == {x: 1} {\n}", "expected expression, got '{'"},
         // Fields are always named, so reordering a struct's fields cannot change a literal.
         {"_ = take({1, 2})", "struct literal of 'P' must name its fields: write `{x: ..., y: ...}`"},
@@ -2461,10 +2479,19 @@ void test_inferred_struct_literals() {
         }
     }
     // Package-level initializers need a declared type too.
-    for (std::string_view source : {"type P struct { x i64 }\nvar g = {1}\n",
-                                    "type P struct { x i64 }\nconst C = {x: 1}\n"}) {
+    // A slice literal is no more a compile-time value there than `[]T{...}` is.
+    const struct {
+        std::string_view source;
+        std::string_view error;
+    } rejected_globals[] = {
+        {"var g = {1}\n", "cannot infer type of slice literal"},
+        {"const C = {x: 1}\n", "cannot infer type of struct literal"},
+        {"var g []i64 = {1}\n", "must be a compile-time value or nil"},
+        {"type S struct { v []i64 }\nvar g = S{v: {1}}\n", "must be a compile-time value or nil"},
+    };
+    for (const auto& [source, error] : rejected_globals) {
         const std::string errors = check(source);
-        if (!errors.contains("cannot infer type of struct literal")) {
+        if (!errors.contains(error)) {
             std::println(stderr, "inferred struct literal check missed package-level case:\n{}got: {}", source, errors);
             ++g_failures;
         }
@@ -2480,6 +2507,11 @@ void test_inferred_struct_literals() {
         "_ = id(P{x: 1})\n_ = id<P>({y: 2})",
         "x := 1\nif x > 0 {\n    _ = take({x: x, y: x})\n}\nfor i := 0; i < 2; i++ {\n}\nswitch x {\ncase 1:\n}",
         "{\n    _ = take({})\n}",
+        "_ = sum({1, 2}) + sum({})\nrest(...{1, 2})",
+        "_ = [][]P{{{x: 1}, {}}, {}}\n_ = [2][]i64{{1}, {2, 3}}\n_ = map[str][]i64{\"a\": {1, 2}}",
+        "var s []i64 = {1, 2}\ns = {}\nss := [][]i64{s}\nss[0] = {3}\nss = append(ss, {4, 5})",
+        "_ = first<i64>({1, 2}) + first_or({1, 2}, 3)",
+        "g := (n i64) []i64 => {\n    return {n, n}\n}\n_ = g",
     };
     for (std::string_view body : accepted) {
         const std::string source = std::format("{}fn f() void {{\n{}\n}}\n", prelude, body);
@@ -2492,6 +2524,10 @@ void test_inferred_struct_literals() {
     for (std::string_view source : {
              "type P struct { x i64\n y i64 }\nfn f() (P, P) { return {x: 1, y: 2}, {} }\n",
              "type P struct { x i64 }\nfn f() P { return {x: 1} }\n",
+             "fn f() ([]i64, []str) { return {1}, {} }\n",
+             "type S struct { v []i64 }\nfn f() S { return {v: {3}} }\n",
+             "type Names = []str\nfn f() Names { return {\"a\"} }\n",
+             "fn g<T>(a T, b T) []T { return {a, b} }\nfn f() i64 { return len(g(1, 2)) + len(g(\"a\", \"b\")) }\n",
              "type P struct { x i64 }\nconst C P = {x: 1}\nvar g = [2]P{{}, {x: 2}}\n",
              "type Box<T> struct { v T }\ntype P struct { x i64 }\nfn f() Box<P> { return {v: {x: 1}} }\n",
          }) {

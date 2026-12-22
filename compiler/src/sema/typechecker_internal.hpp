@@ -73,6 +73,15 @@ inline bool is_untyped_float_lit(const Expr* e) noexcept {
     return e != nullptr && std::holds_alternative<FloatLitExpr>(e->node);
 }
 
+// Reports whether e is a `{...}` written without its type. The parser makes one a
+// nameless StructLitExpr; shape_untyped_lit may turn it into a slice literal.
+inline bool is_untyped_brace_lit(const Expr* e) noexcept {
+    if (e == nullptr) return false;
+    if (const auto* st = std::get_if<StructLitExpr>(&e->node)) return st->type_name.empty();
+    if (const auto* sl = std::get_if<SliceLitExpr>(&e->node)) return sl->elem_type == nullptr;
+    return false;
+}
+
 inline bool is_nil_lit(const Expr* e) noexcept {
     return e != nullptr && std::holds_alternative<NilExpr>(e->node);
 }

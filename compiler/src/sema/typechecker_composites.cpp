@@ -1,9 +1,33 @@
-#include "sema/typechecker.hpp"
+#include "sema/typechecker_internal.hpp"
 
 #include <format>
 #include <unordered_set>
 
 namespace baf_lang {
+
+void TypeChecker::shape_untyped_lit(const Expr* expr, const Type* hint) {
+    if (!sema_detail::is_untyped_brace_lit(expr)) return;
+    const bool want_slice = hint != nullptr && hint->is_slice();
+    // Checking an expression again may bring another expected type, so this converts both ways.
+    auto& node = const_cast<Expr*>(expr)->node;
+    if (auto* st = std::get_if<StructLitExpr>(&node)) {
+        if (!want_slice || (!st->fields.empty() && st->fields[0].name.has_value())) return;
+        std::vector<std::unique_ptr<Expr>> elems;
+        elems.reserve(st->fields.size());
+        for (auto& f : st->fields) {
+            elems.push_back(std::move(f.value));
+        }
+        node = SliceLitExpr{nullptr, std::move(elems)};
+    } else if (auto* sl = std::get_if<SliceLitExpr>(&node); sl != nullptr && !want_slice) {
+        std::vector<StructLitField> fields;
+        fields.reserve(sl->elems.size());
+        for (auto& el : sl->elems) {
+            const SourceSpan span = el->span;
+            fields.push_back(StructLitField{span, std::nullopt, std::move(el)});
+        }
+        node = StructLitExpr{"", "", {}, std::move(fields)};
+    }
+}
 
 const Type* TypeChecker::check_struct_lit(const StructLitExpr& lit, SourceSpan span, SemaResult& res,
                                           const Type* hint) {
@@ -21,14 +45,28 @@ const Type* TypeChecker::check_struct_lit(const StructLitExpr& lit, SourceSpan s
     }
 
     if (lit.type_name.empty()) {
-        // `{...}` takes its struct type from the position it is written in.
+        // `{...}` takes its type from the position it is written in. One that is
+        // expected to be a slice only gets here if it names fields.
         if (hint == nullptr || !hint->is_user_struct()) {
+            const bool positional = !lit.fields.empty() && !lit.fields[0].name.has_value();
             if (hint == nullptr) {
-                diag_.report_error(span, "cannot infer type of struct literal; write `Name{...}`");
+                diag_.report_error(span, positional
+                                             ? "cannot infer type of slice literal; write `[]T{...}`"
+                                         : lit.fields.empty()
+                                             ? "cannot infer type of literal; write `Name{}` or `[]T{}`"
+                                             : "cannot infer type of struct literal; write `Name{...}`");
+            } else if (hint->is_slice()) {
+                diag_.report_error(span, std::format("literal of slice type '{}' cannot name fields", hint->name));
+            } else if (hint->is_array() || hint->is_map()) {
+                diag_.report_error(span, std::format("cannot infer type of {} literal; write `{}{{...}}`",
+                                                     hint->is_array() ? "array" : "map", hint->name));
             } else if (hint->is_pointer() && hint->elem->is_user_struct()) {
                 diag_.report_error(span, std::format("cannot infer type of struct literal: expected type '{}' "
                                                      "is a pointer; write `&{}{{...}}`",
                                                      hint->name, hint->elem->name));
+            } else if (positional) {
+                diag_.report_error(span, std::format("cannot infer type of literal: expected type '{}' "
+                                                     "is not a struct or slice", hint->name));
             } else {
                 diag_.report_error(span, std::format("cannot infer type of struct literal: expected type '{}' "
                                                      "is not a struct; write `Name{{...}}`", hint->name));
@@ -209,8 +247,12 @@ const Type* TypeChecker::check_struct_lit(const StructLitExpr& lit, SourceSpan s
     return st_ty;
 }
 
-const Type* TypeChecker::check_slice_lit(const SliceLitExpr& lit, SourceSpan span, SemaResult& res) {
-    const Type* elem_ty = resolve_type_expr(lit.elem_type.get(), res);
+const Type* TypeChecker::check_slice_lit(const SliceLitExpr& lit, SourceSpan span, SemaResult& res,
+                                         const Type* hint) {
+    // Without an element type, shape_untyped_lit has seen that the expected type is a slice.
+    const Type* elem_ty = lit.elem_type ? resolve_type_expr(lit.elem_type.get(), res)
+                          : hint != nullptr ? hint->elem
+                                            : nullptr;
     if (!elem_ty) return nullptr;
     if (elem_ty->is_void()) {
         diag_.report_error(span, "slice element type cannot be 'void'");

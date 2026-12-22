@@ -13,6 +13,7 @@ using sema_detail::is_untyped_int_lit;
 
 const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Type* hint) {
     if (expr == nullptr) return nullptr;
+    shape_untyped_lit(expr, hint);
 
     const Type* ty = std::visit([&](const auto& node) -> const Type* {
         using T = std::decay_t<decltype(node)>;
@@ -263,7 +264,7 @@ const Type* TypeChecker::check_expr(const Expr* expr, SemaResult& res, const Typ
         } else if constexpr (std::is_same_v<T, StructLitExpr>) {
             return check_struct_lit(node, expr->span, res, hint);
         } else if constexpr (std::is_same_v<T, SliceLitExpr>) {
-            return check_slice_lit(node, expr->span, res);
+            return check_slice_lit(node, expr->span, res, hint);
         } else if constexpr (std::is_same_v<T, ArrayLitExpr>) {
             return check_array_lit(node, expr->span, res);
         } else if constexpr (std::is_same_v<T, SliceConvExpr>) {

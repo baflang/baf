@@ -567,7 +567,10 @@ private:
     // `hint` types a literal written without a type name, `{...}`.
     const Type* check_struct_lit(const StructLitExpr& lit, SourceSpan span, SemaResult& res,
                                  const Type* hint = nullptr);
-    const Type* check_slice_lit(const SliceLitExpr& lit, SourceSpan span, SemaResult& res);
+    // Gives a `{...}` written without its type the node its expected type calls for.
+    void shape_untyped_lit(const Expr* expr, const Type* hint);
+    const Type* check_slice_lit(const SliceLitExpr& lit, SourceSpan span, SemaResult& res,
+                                const Type* hint = nullptr);
     const Type* check_array_lit(const ArrayLitExpr& lit, SourceSpan span, SemaResult& res);
     std::optional<int64_t> const_index_value(const Expr* e, SemaResult& res);
     const Type* check_slice_conv(const SliceConvExpr& conv, SourceSpan span, SemaResult& res);

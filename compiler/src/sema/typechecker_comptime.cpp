@@ -538,6 +538,9 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
         }
         return cv;
     }
+    // A slice is never a constant, but its literal must not be checked as a struct's.
+    // Other expected types leave a literal that was already checked as it is.
+    if (expected_ty != nullptr && expected_ty->is_slice()) shape_untyped_lit(e, expected_ty);
     if (const auto* slit = std::get_if<StructLitExpr>(&e->node)) {
         const Type* st_ty = check_struct_lit(*slit, e->span, res, expected_ty);
         if (!st_ty || !st_ty->is_struct()) return std::nullopt;

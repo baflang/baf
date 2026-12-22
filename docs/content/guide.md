@@ -139,7 +139,7 @@ Semicolons are inserted automatically at newlines after expressions, identifiers
 - **Scalars:** `bool`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `str`, `any`, `error`, and `void` (return type only).
 - **Composites:** pointers `*T`, slices `[]T`, maps `map[K]V` (where `K` is `comparable`), structs, interfaces, and function types `fn(A) B`.
 - **Defaults:** integer literals default to `i64`, byte/char literals (`'a'`, `'\x08'`) to `u8`, and floats to `f64` unless a surrounding type annotation, operand, parameter, or return type provides context.
-- **Struct literals:** `Point{x: 1, y: 2}` names every field it sets; the rest are zero, and positional `Point{1, 2}` is rejected so reordering fields can't change a literal's meaning. Where the context already expects one struct type (a slice or map element, a field, a parameter, a return value, a typed variable), the name can go: `[]Point{{x: 1, y: 2}, {x: 3}}`, `draw({x: 1, y: 2})`, `return {}, nil`. `p := {x: 1}` has no type to take, so write `Point{x: 1}`.
+- **Struct literals:** `Point{x: 1, y: 2}` names every field it sets; the rest are zero, and positional `Point{1, 2}` is rejected so reordering fields can't change a literal's meaning. Where the context already expects one struct type (a slice or map element, a field, a parameter, a return value, a typed variable), the name can go: `[]Point{{x: 1, y: 2}, {x: 3}}`, `draw({x: 1, y: 2})`, `return {}, nil`. `p := {x: 1}` has no type to take, so write `Point{x: 1}`. Slices work the same way: `greet({"Bob", "Sam"})` passes a `[]str`, but `names := {"Bob", "Sam"}` needs `[]str{"Bob", "Sam"}`. Array and map literals always write their type.
 
 ```baf title="declarations.baf"
 const max_items i64 = 64
