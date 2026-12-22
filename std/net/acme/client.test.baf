@@ -1,0 +1,707 @@
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+type decoded_header struct {
+	pub alg   str
+	pub jwk   *JWK
+	pub kid   str
+	pub nonce str
+	pub url   str
+}
+
+type mock_acme struct {
+	mu               sync.Mutex
+	base_url         str
+	ca_cert          *x509.Certificate
+	ca_key           *x509.PrivateKey
+	inter_cert       *x509.Certificate
+	inter_key        *x509.PrivateKey
+	dir_hits         i64
+	nonce_hits       i64
+	nonce_seq        i64
+	fail_next_nonce  bool
+	fail_all_nonces  bool
+	last_user_agent  str
+	expect_eab       *ExternalAccountBinding
+	account_url      str
+	account_jwk      *JWK
+	account_status   str
+	account_contact  []str
+	key_changed      bool
+	order_profile    str
+	order_replaces   str
+	order_not_before str
+	order_not_after  str
+	order_polls      i64
+	authz_polls      i64
+	authz_fail       bool
+	ch_triggered     bool
+	issued_cert_der  []u8
+	issued_alt_der   []u8
+	omit_chain_inter bool
+	bad_leaf_key     bool
+	bad_leaf_san     bool
+	revoked_by_cert  bool
+	revoked_reason   i64
+	revoked_seen     bool
+	last_ari_id      str
+	big_response     bool
+	valid_nonces     map[str]bool
+}
+
+fn new_mock_acme(t *testing.T) *mock_acme {
+	ca_ec := ecdsa.generate_key(.p256)
+	t.assert(ca_ec != nil, "gen CA key")
+	ca_key, _ := x509.new_ecdsa_private_key(ca_ec)
+	ca_pub, _ := ca_key.public_key()
+	now := time.now()
+	ca_der, err := x509.create_certificate(&x509.CertificateTemplate{
+		serial_number: []u8{0x01},
+		subject: x509.Name{common_name: "Mock ACME Root"},
+		not_before: now.add(time.hours(-24)),
+		not_after: now.add(time.hours(24 * 365)),
+		key_usage: x509.key_usage_cert_sign | x509.key_usage_crl_sign,
+		basic_constraints_valid: true,
+		is_ca: true,
+		subject_key_id: []u8{0xaa, 0xbb, 0xcc, 0xdd},
+	}, nil, ca_pub, ca_key)
+	t.assert(err == nil, "create CA cert")
+	ca_cert, err := x509.parse_certificate(ca_der)
+	t.assert(err == nil, "parse CA cert")
+
+	int_ec := ecdsa.generate_key(.p256)
+	t.assert(int_ec != nil, "gen intermediate key")
+	int_key, _ := x509.new_ecdsa_private_key(int_ec)
+	int_pub, _ := int_key.public_key()
+	int_der, err := x509.create_certificate(&x509.CertificateTemplate{
+		serial_number: []u8{0x02},
+		subject: x509.Name{common_name: "Mock ACME Intermediate"},
+		not_before: now.add(time.hours(-24)),
+		not_after: now.add(time.hours(24 * 180)),
+		key_usage: x509.key_usage_cert_sign | x509.key_usage_crl_sign,
+		basic_constraints_valid: true,
+		is_ca: true,
+		subject_key_id: []u8{0x11, 0x22, 0x33, 0x44},
+	}, ca_cert, int_pub, ca_key)
+	t.assert(err == nil, "create intermediate cert")
+	int_cert, err := x509.parse_certificate(int_der)
+	t.assert(err == nil, "parse intermediate cert")
+
+	return &mock_acme{
+		ca_cert: ca_cert,
+		ca_key: ca_key,
+		inter_cert: int_cert,
+		inter_key: int_key,
+		valid_nonces: make(map[str]bool),
+	}
+}
+
+fn (m *mock_acme) issue_nonce() str {
+	m.nonce_seq++
+	n := "nonce-" + base64.raw_url.encode_to_string([]u8{u8(m.nonce_seq), u8(m.nonce_seq >> 8), 0x5a})
+	m.valid_nonces[n] = true
+	return n
+}
+
+fn jwk_to_ecdsa(jwk *JWK) (*ecdsa.PublicKey, error) {
+	x, err := base64.raw_url.decode_string(jwk.x)
+	if err != nil {
+		return nil, err
+	}
+	y, err := base64.raw_url.decode_string(jwk.y)
+	if err != nil {
+		return nil, err
+	}
+	if len(x) != 32 || len(y) != 32 {
+		return nil, errors.new("bad JWK coords")
+	}
+	var raw [65]u8
+	raw[0] = 0x04
+	_ = copy(raw[1:33], x)
+	_ = copy(raw[33:65], y)
+	return ecdsa.new_public_key(.p256, raw[:])
+}
+
+fn verify_es256_jws(jws *JWS, key *ecdsa.PublicKey) (decoded_header, []u8, error) {
+	hdr_raw, err := base64.raw_url.decode_string(jws.protected)
+	if err != nil {
+		return decoded_header{}, nil, err
+	}
+	var hdr decoded_header
+	if err := json.unmarshal(hdr_raw, &hdr); err != nil {
+		return decoded_header{}, nil, err
+	}
+	if hdr.alg != "ES256" {
+		return hdr, nil, errors.new("unexpected alg")
+	}
+	verify_key := key
+	if verify_key == nil && hdr.jwk != nil {
+		verify_key = try jwk_to_ecdsa(hdr.jwk)
+	}
+	if verify_key == nil {
+		return hdr, nil, errors.new("missing verify key")
+	}
+	sig, err := base64.raw_url.decode_string(jws.signature)
+	if err != nil || len(sig) != 64 {
+		return hdr, nil, errors.new("bad signature")
+	}
+	digest := sha256.sum256([]u8(jws.protected + "." + jws.payload))
+	if !ecdsa.verify(verify_key, digest[:], sig[:32], sig[32:]) {
+		return hdr, nil, errors.new("signature verification failed")
+	}
+	var payload []u8
+	if jws.payload != "" {
+		payload = try base64.raw_url.decode_string(jws.payload)
+	}
+	return hdr, payload, nil
+}
+
+fn write_problem(w http.ResponseWriter, status i64, kind str, detail str) void {
+	w.header().set("Content-Type", media_type_problem_json)
+	w.write_header(status)
+	body := "{\"type\":\"" + kind + "\",\"detail\":\"" + detail + "\"}"
+	_, _ = w.write([]u8(body))
+}
+
+fn write_json(w http.ResponseWriter, status i64, body str) void {
+	w.header().set("Content-Type", "application/json")
+	w.write_header(status)
+	_, _ = w.write([]u8(body))
+}
+
+fn (m *mock_acme) handler() http.Handler {
+	return http.handler_func((w, r) => {
+		m.mu.lock()
+		defer m.mu.unlock()
+		m.last_user_agent = r.header.get("User-Agent")
+		path := r.url.path
+
+		if path == "/directory" {
+			m.dir_hits++
+			if m.big_response {
+				w.write_header(200)
+				_, _ = w.write(make([]u8, 4096))
+				return
+			}
+			b := m.base_url
+			write_json(
+				w, 200, "{" +
+				"\"newNonce\":\"" + b + "/new-nonce\"," +
+				"\"newAccount\":\"" + b + "/new-account\"," +
+				"\"newOrder\":\"" + b + "/new-order\"," +
+				"\"revokeCert\":\"" + b + "/revoke-cert\"," +
+				"\"keyChange\":\"" + b + "/key-change\"," +
+				"\"renewalInfo\":\"" + b + "/renewal-info\"," +
+				"\"meta\":{\"termsOfService\":\"" + b + "/tos\",\"externalAccountRequired\":false,\"profiles\":{\"classic\":\"https://acme.test/classic\",\"shortlived\":\"https://acme.test/shortlived\"}}" +
+				"}",
+			)
+			return
+		}
+
+		if path == "/new-nonce" {
+			m.nonce_hits++
+			w.header().set("Replay-Nonce", m.issue_nonce())
+			w.write_header(200)
+			return
+		}
+
+		// ARI GET is unauthenticated.
+		if strings.has_prefix(path, "/renewal-info/") {
+			m.last_ari_id = strings.trim_prefix(path, "/renewal-info/")
+			w.header().set("Retry-After", "21600")
+			write_json(w, 200, "{\"suggestedWindow\":{\"start\":\"2027-01-01T00:00:00Z\",\"end\":\"2027-01-03T00:00:00Z\"},\"explanationURL\":\"https://acme.test/explain\"}")
+			return
+		}
+
+		// Every other endpoint expects a JWS POST.
+		raw_body, _ := io.read_all(r.body)
+		w.header().set("Replay-Nonce", m.issue_nonce())
+		var jws JWS
+		if err := json.unmarshal(raw_body, &jws); err != nil {
+			write_problem(w, 400, err_malformed, "bad JWS JSON")
+			return
+		}
+		hdr_raw, _ := base64.raw_url.decode_string(jws.protected)
+		var peek decoded_header
+		_ = json.unmarshal(hdr_raw, &peek)
+
+		if m.fail_all_nonces || m.fail_next_nonce {
+			m.fail_next_nonce = false
+			write_problem(w, 400, err_bad_nonce, "stale nonce")
+			return
+		}
+		if !m.valid_nonces[peek.nonce] {
+			write_problem(w, 400, err_bad_nonce, "unknown nonce")
+			return
+		}
+		delete(m.valid_nonces, peek.nonce)
+
+		if path == "/new-account" {
+			hdr, payload, err := verify_es256_jws(&jws, nil)
+			if err != nil || hdr.jwk == nil {
+				write_problem(w, 400, err_malformed, "invalid newAccount JWS")
+				return
+			}
+			var req_map map[str]json.Value
+			_ = json.unmarshal(payload, &req_map)
+			if only, ok := req_map["onlyReturnExisting"]; ok && only.kind == .bool && only.b {
+				if m.account_url == "" {
+					write_problem(w, 400, err_account_does_not_exist, "no account")
+					return
+				}
+				w.header().set("Location", m.account_url)
+				write_json(w, 200, "{\"status\":\"" + m.account_status + "\"}")
+				return
+			}
+			if m.expect_eab != nil {
+				eab_val, ok := req_map["externalAccountBinding"]
+				if !ok || eab_val.kind != .object {
+					write_problem(w, 403, err_external_account_required, "EAB required")
+					return
+				}
+				eab_bytes, _ := json.marshal(&eab_val)
+				var eab_jws JWS
+				_ = json.unmarshal(eab_bytes, &eab_jws)
+				mac_key, _ := base64.raw_url.decode_string(m.expect_eab.hmac_key)
+				want_sig := hmac.sum(sha256.new, mac_key, []u8(eab_jws.protected + "." + eab_jws.payload))
+				got_sig, _ := base64.raw_url.decode_string(eab_jws.signature)
+				if !hmac.equal(want_sig, got_sig) {
+					write_problem(w, 403, err_unauthorized, "invalid EAB MAC")
+					return
+				}
+			}
+			m.account_jwk = hdr.jwk
+			m.account_url = m.base_url + "/acct/1"
+			m.account_status = status_valid
+			w.header().set("Location", m.account_url)
+			write_json(w, 201, "{\"status\":\"valid\",\"contact\":[\"mailto:ops@example.test\"],\"termsOfServiceAgreed\":true,\"orders\":\"" + m.base_url + "/acct/1/orders\"}")
+			return
+		}
+
+		if path == "/acct/1" {
+			acct_ec, _ := jwk_to_ecdsa(m.account_jwk)
+			_, payload, err := verify_es256_jws(&jws, acct_ec)
+			if err != nil {
+				write_problem(w, 401, err_unauthorized, "bad account sig")
+				return
+			}
+			var req_map map[str]json.Value
+			_ = json.unmarshal(payload, &req_map)
+			if st, ok := req_map["status"]; ok && st.kind == .string && st.s == status_deactivated {
+				m.account_status = status_deactivated
+			}
+			if cval, ok := req_map["contact"]; ok && cval.kind == .array {
+				m.account_contact = nil
+				for _, item := range cval.arr {
+					if item.kind == .string {
+						m.account_contact = append(m.account_contact, item.s)
+					}
+				}
+			}
+			ct_json, _ := json.marshal_string(&m.account_contact)
+			write_json(w, 200, "{\"status\":\"" + m.account_status + "\",\"contact\":" + ct_json + "}")
+			return
+		}
+
+		if path == "/key-change" {
+			old_ec, _ := jwk_to_ecdsa(m.account_jwk)
+			outer_hdr, outer_payload, err := verify_es256_jws(&jws, old_ec)
+			if err != nil || outer_hdr.kid != m.account_url {
+				write_problem(w, 401, err_unauthorized, "bad outer keyChange")
+				return
+			}
+			var inner JWS
+			if err := json.unmarshal(outer_payload, &inner); err != nil {
+				write_problem(w, 400, err_malformed, "bad inner JWS")
+				return
+			}
+			inner_hdr, inner_payload, err := verify_es256_jws(&inner, nil)
+			if err != nil || inner_hdr.jwk == nil || inner_hdr.nonce != "" {
+				write_problem(w, 400, err_malformed, "invalid inner keyChange JWS")
+				return
+			}
+			if !strings.contains(str(inner_payload), m.account_url) {
+				write_problem(w, 400, err_malformed, "inner payload missing account URL")
+				return
+			}
+			m.account_jwk = inner_hdr.jwk
+			m.key_changed = true
+			write_json(w, 200, "{}")
+			return
+		}
+
+		if path == "/new-order" {
+			acct_ec, _ := jwk_to_ecdsa(m.account_jwk)
+			_, payload, err := verify_es256_jws(&jws, acct_ec)
+			if err != nil {
+				write_problem(w, 401, err_unauthorized, "bad newOrder sig")
+				return
+			}
+			var req_map map[str]json.Value
+			_ = json.unmarshal(payload, &req_map)
+			if v, ok := req_map["profile"]; ok {
+				m.order_profile = v.s
+			}
+			if v, ok := req_map["replaces"]; ok {
+				m.order_replaces = v.s
+			}
+			if v, ok := req_map["notBefore"]; ok {
+				m.order_not_before = v.s
+			}
+			if v, ok := req_map["notAfter"]; ok {
+				m.order_not_after = v.s
+			}
+			m.order_polls = 0
+			m.authz_polls = 0
+			m.ch_triggered = false
+			w.header().set("Location", m.base_url + "/order/1")
+			write_json(
+				w, 201, "{" +
+				"\"status\":\"pending\"," +
+				"\"expires\":\"2030-01-01T00:00:00Z\"," +
+				"\"identifiers\":[{\"type\":\"dns\",\"value\":\"app.example.test\"}]," +
+				"\"profile\":\"" + m.order_profile + "\"," +
+				"\"replaces\":\"" + m.order_replaces + "\"," +
+				"\"authorizations\":[\"" + m.base_url + "/authz/1\"]," +
+				"\"finalize\":\"" + m.base_url + "/order/1/finalize\"" +
+				"}",
+			)
+			return
+		}
+
+		if path == "/authz/1" {
+			m.authz_polls++
+			if m.authz_fail {
+				write_json(
+					w, 200, "{" +
+					"\"identifier\":{\"type\":\"dns\",\"value\":\"app.example.test\"}," +
+					"\"status\":\"invalid\"," +
+					"\"expires\":\"2030-01-01T00:00:00Z\"," +
+					"\"challenges\":[{\"type\":\"http-01\",\"url\":\"" + m.base_url + "/chall/1\",\"status\":\"invalid\",\"token\":\"tok123\",\"error\":{\"type\":\"urn:ietf:params:acme:error:incorrectResponse\",\"detail\":\"wrong body\"}}]" +
+					"}",
+				)
+				return
+			}
+			st := status_pending
+			if m.ch_triggered {
+				if m.authz_polls >= 2 {
+					st = status_valid
+				} else {
+					w.header().set("Retry-After", "0")
+				}
+			}
+			write_json(
+				w, 200, "{" +
+				"\"identifier\":{\"type\":\"dns\",\"value\":\"app.example.test\"}," +
+				"\"status\":\"" + st + "\"," +
+				"\"expires\":\"2030-01-01T00:00:00Z\"," +
+				"\"challenges\":[{\"type\":\"http-01\",\"url\":\"" + m.base_url + "/chall/1\",\"status\":\"" + st + "\",\"token\":\"tok123\"}]" +
+				"}",
+			)
+			return
+		}
+
+		if path == "/chall/1" {
+			m.ch_triggered = true
+			write_json(w, 200, "{\"type\":\"http-01\",\"url\":\"" + m.base_url + "/chall/1\",\"status\":\"processing\",\"token\":\"tok123\"}")
+			return
+		}
+
+		if path == "/order/1/finalize" {
+			m.order_polls = 0
+			// Mint a real cert signed by mock intermediate.
+			var body_map map[str]json.Value
+			acct_ec, _ := jwk_to_ecdsa(m.account_jwk)
+			_, payload, _ := verify_es256_jws(&jws, acct_ec)
+			_ = json.unmarshal(payload, &body_map)
+			csr_der, _ := base64.raw_url.decode_string(body_map["csr"].s)
+			_ = csr_der
+			// Extract public key from CSR? For simplicity, parse SPKI? No — let's use the test helper or parse via ASN.1.
+			// Actually mock_acme can store the expected leaf pub key set by test!
+			write_json(
+				w, 200, "{" +
+				"\"status\":\"processing\"," +
+				"\"expires\":\"2030-01-01T00:00:00Z\"," +
+				"\"identifiers\":[{\"type\":\"dns\",\"value\":\"app.example.test\"}]," +
+				"\"authorizations\":[\"" + m.base_url + "/authz/1\"]," +
+				"\"finalize\":\"" + m.base_url + "/order/1/finalize\"," +
+				"\"certificate\":\"" + m.base_url + "/cert/1\"" +
+				"}",
+			)
+			return
+		}
+
+		if path == "/order/1" {
+			m.order_polls++
+			if m.order_polls < 2 {
+				w.header().set("Retry-After", "0")
+				write_json(w, 200, "{\"status\":\"processing\",\"expires\":\"2030-01-01T00:00:00Z\",\"finalize\":\"" + m.base_url + "/order/1/finalize\"}")
+				return
+			}
+			write_json(
+				w, 200, "{" +
+				"\"status\":\"valid\"," +
+				"\"expires\":\"2030-01-01T00:00:00Z\"," +
+				"\"identifiers\":[{\"type\":\"dns\",\"value\":\"app.example.test\"}]," +
+				"\"authorizations\":[\"" + m.base_url + "/authz/1\"]," +
+				"\"finalize\":\"" + m.base_url + "/order/1/finalize\"," +
+				"\"certificate\":\"" + m.base_url + "/cert/1\"" +
+				"}",
+			)
+			return
+		}
+
+		if path == "/cert/1" {
+			leaf_pem, _ := pem.encode(pem.Block{label: "CERTIFICATE", data: m.issued_cert_der})
+			w.header().set("Content-Type", media_type_pem_chain)
+			w.header().add("Link", "<" + m.base_url + "/cert/1/alt>; rel=\"alternate\"")
+			if m.omit_chain_inter {
+				w.header().add("Link", "<" + m.base_url + "/issuer/1>; rel=\"up\"")
+				w.write_header(200)
+				_, _ = w.write(leaf_pem)
+				return
+			}
+			int_pem, _ := pem.encode(pem.Block{label: "CERTIFICATE", data: m.inter_cert.raw})
+			w.write_header(200)
+			_, _ = w.write(leaf_pem)
+			_, _ = w.write(int_pem)
+			return
+		}
+
+		if path == "/issuer/1" {
+			int_pem, _ := pem.encode(pem.Block{label: "CERTIFICATE", data: m.inter_cert.raw})
+			w.header().set("Content-Type", media_type_pem_chain)
+			w.write_header(200)
+			_, _ = w.write(int_pem)
+			return
+		}
+
+		if path == "/revoke-cert" {
+			var payload []u8
+			if peek.jwk != nil {
+				hdr, p, err := verify_es256_jws(&jws, nil)
+				if err != nil || hdr.kid != "" {
+					write_problem(w, 401, err_unauthorized, "bad cert-key revoke")
+					return
+				}
+				m.revoked_by_cert = true
+				payload = p
+			} else {
+				acct_ec, _ := jwk_to_ecdsa(m.account_jwk)
+				hdr, p, err := verify_es256_jws(&jws, acct_ec)
+				if err != nil || hdr.kid != m.account_url {
+					write_problem(w, 401, err_unauthorized, "bad acct revoke")
+					return
+				}
+				m.revoked_by_cert = false
+				payload = p
+			}
+			var rr revoke_request
+			_ = json.unmarshal(payload, &rr)
+			m.revoked_reason = rr.reason
+			m.revoked_seen = true
+			write_json(w, 200, "{}")
+			return
+		}
+
+		write_problem(w, 404, err_malformed, "unknown path: " + path)
+	})
+}
+
+fn (m *mock_acme) mint_leaf(t *testing.T, pub_info *x509.PublicKeyInfo, dns str) []u8 {
+	now := time.now()
+	der, err := x509.create_certificate(&x509.CertificateTemplate{
+		serial_number: []u8{0x99, 0x01, 0x02, 0x03},
+		subject: x509.Name{common_name: dns},
+		not_before: now.add(time.hours(-1)),
+		not_after: now.add(time.hours(24 * 30)),
+		dns_names: []str{dns},
+		key_usage: x509.key_usage_digital_signature,
+		ext_key_usage: []str{x509.ext_key_usage_server_auth},
+	}, m.inter_cert, pub_info, m.inter_key)
+	t.assert(err == nil, "mint leaf cert")
+	return der
+}
+
+fn test_client_full_lifecycle(t *testing.T) void {
+	mock := new_mock_acme(t)
+	err := task.scope((scope task.Scope) error => {
+		srv := try httptest.new_tls_server(scope, mock.handler())
+		defer srv.close()
+		mock.base_url = srv.url
+
+		acct_ec := ecdsa.generate_key(.p256)
+		acct_key := try x509.new_ecdsa_private_key(acct_ec)
+		leaf_ec := ecdsa.generate_key(.p256)
+		leaf_key := try x509.new_ecdsa_private_key(leaf_ec)
+		leaf_pub := try leaf_key.public_key()
+		other_ec := ecdsa.generate_key(.p256)
+		other_key := try x509.new_ecdsa_private_key(other_ec)
+		other_pub := try other_key.public_key()
+
+		roots := x509.new_cert_pool()
+		try roots.add_cert(mock.ca_cert)
+
+		client := &Client{
+			directory_url: srv.url + "/directory",
+			http_client: srv.client(),
+			account_key: acct_key,
+			roots: roots,
+			default_poll_interval: time.milliseconds(1),
+			max_poll_wait: time.milliseconds(10),
+			max_poll_attempts: 10,
+		}
+
+		// Directory caching and non-identifying User-Agent.
+		dir1 := try client.directory()
+		dir2 := try client.directory()
+		t.assert(dir1 == dir2 && mock.dir_hits == 1, "directory cached after first fetch")
+		t.assert(mock.last_user_agent == default_user_agent, "non-identifying User-Agent sent")
+
+		// lookup before register returns accountDoesNotExist.
+		_, lerr := client.lookup()
+		ae, ok := errors.as<*Error>(lerr)
+		t.assert(ok && ae.is_account_does_not_exist(), "lookup before register fails with accountDoesNotExist")
+
+		// Trigger single badNonce retry on register (plus EAB verification).
+		eab := &ExternalAccountBinding{
+			kid: "eab-1",
+			hmac_key: base64.raw_url.encode_to_string([]u8("eab-secret-value-for-test")),
+		}
+		mock.expect_eab = eab
+		mock.fail_next_nonce = true
+		acct := try client.register([]str{"mailto:ops@example.test"}, true, eab)
+		t.assert(acct.status == status_valid && client.account_url == srv.url + "/acct/1", "register succeeded after badNonce retry")
+
+		// lookup recovers account URL.
+		client.account_url = ""
+		found := try client.lookup()
+		t.assert(found.uri == srv.url + "/acct/1" && client.account_url == found.uri, "lookup recovered account URL")
+
+		// update_account.
+		updated := try client.update_account([]str{"mailto:new@example.test"})
+		t.assert(len(updated.contact) == 1 && updated.contact[0] == "mailto:new@example.test", "update_account")
+
+		// key_change (nested JWS).
+		new_ec := ecdsa.generate_key(.p256)
+		new_key := try x509.new_ecdsa_private_key(new_ec)
+		try client.key_change(new_key)
+		t.assert(mock.key_changed && client.account_key == new_key, "key_change updated server and client key")
+
+		// Reject unadvertised profile.
+		_, perr := client.new_order([]str{"app.example.test"}, &OrderOptions{profile: "unknown-profile"})
+		t.assert(perr != nil, "reject unadvertised profile")
+
+		// Create order with profile, replaces, notBefore/notAfter.
+		nb := time.unix(1790000000, 0)
+		na := time.unix(1790600000, 0)
+		order := try client.new_order([]str{"app.example.test"}, &OrderOptions{
+			not_before: nb,
+			not_after: na,
+			profile: "shortlived",
+			replaces: "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE",
+		})
+		t.assert(order.uri == srv.url + "/order/1", "order URI from Location")
+		t.assert(mock.order_profile == "shortlived", "order profile sent")
+		t.assert(mock.order_replaces == "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE", "order replaces sent")
+		t.assert(mock.order_not_before == time.format_rfc3339(nb) && mock.order_not_after == time.format_rfc3339(na), "notBefore/notAfter sent")
+
+		// Fetch authz, trigger http-01 challenge, poll until valid.
+		authz := try client.get_authorization(order.authorizations[0])
+		t.assert(authz.status == status_pending && len(authz.challenges) == 1, "pending authz")
+		ch := try client.trigger_challenge(authz.challenges[0].url)
+		t.assert(ch.status == status_processing, "challenge triggered")
+		valid_authz, aerr := client.wait_authorization(authz.uri)
+		t.assert(aerr == nil && valid_authz.status == status_valid, "authz polled to valid")
+
+		// Failing authorization surfaces challenge error.
+		mock.authz_fail = true
+		_, ferr := client.wait_authorization(authz.uri)
+		ce, cok := errors.as<*Error>(ferr)
+		t.assert(cok && ce.is_type(err_incorrect_response), "failing authz surfaces challenge error")
+		mock.authz_fail = false
+
+		// Finalize with CSR and poll order to valid.
+		csr := try x509.create_certificate_request(&x509.CertificateRequest{
+			dns_names: []str{"app.example.test"},
+		}, leaf_key)
+		mock.issued_cert_der = mock.mint_leaf(t, leaf_pub, "app.example.test")
+		fin := try client.finalize_order(order.finalize_url, csr)
+		t.assert(fin.status == status_processing, "finalize returned processing")
+		done_order, oerr := client.wait_order(order.uri)
+		t.assert(oerr == nil && done_order.status == status_valid, "order polled to valid")
+
+		// Download full chain and verify alternates link.
+		chain := try client.download_certificate(done_order.certificate_url, leaf_pub, []str{"app.example.test"})
+		t.assert(len(chain.der) == 2, "leaf + intermediate downloaded")
+		t.assert(len(chain.alternates) == 1 && chain.alternates[0] == srv.url + "/cert/1/alt", "alternate chain exposed")
+
+		// Download with Link: rel="up" follows issuer fetch to complete chain.
+		mock.omit_chain_inter = true
+		up_chain := try client.download_certificate(done_order.certificate_url, leaf_pub, []str{"app.example.test"})
+		t.assert(len(up_chain.der) == 2 && up_chain.up_url == srv.url + "/issuer/1", "rel=up fetched intermediate")
+		mock.omit_chain_inter = false
+
+		// Reject leaf whose key or hostname does not match.
+		_, kerr := client.download_certificate(done_order.certificate_url, other_pub, []str{"app.example.test"})
+		t.assert(kerr != nil, "reject mismatched public key")
+		_, herr := client.download_certificate(done_order.certificate_url, leaf_pub, []str{"wrong.example.test"})
+		t.assert(herr != nil, "reject mismatched hostname")
+
+		// Fetch ARI renewalInfo.
+		leaf_cert := try x509.parse_certificate(mock.issued_cert_der)
+		ari := try client.get_renewal_info(leaf_cert)
+		want_id := try cert_id(leaf_cert)
+		t.assert(mock.last_ari_id == want_id, "ARI requested with CertID")
+		t.assert(ari.explanation_url == "https://acme.test/explain" && ari.has_retry_after, "ARI fields parsed")
+
+		// Revoke by account key, then by certificate key.
+		try client.revoke_cert(mock.issued_cert_der, crl_reason_superseded, nil)
+		t.assert(mock.revoked_seen && !mock.revoked_by_cert && mock.revoked_reason == crl_reason_superseded, "revoke by account key")
+		try client.revoke_cert(mock.issued_cert_der, crl_reason_key_compromise, leaf_key)
+		t.assert(mock.revoked_seen && mock.revoked_by_cert && mock.revoked_reason == crl_reason_key_compromise, "revoke by cert key")
+
+		// Deactivate account.
+		deact := try client.deactivate_account()
+		t.assert(deact.status == status_deactivated, "deactivate_account")
+
+		// Double badNonce stops after a single retry (does not loop).
+		mock.fail_all_nonces = true
+		_, berr := client.new_order([]str{"app.example.test"}, nil)
+		be, bok := errors.as<*Error>(berr)
+		t.assert(bok && be.is_bad_nonce(), "badNonce stops after one retry")
+		mock.fail_all_nonces = false
+
+		// Response size limit enforced.
+		mock.big_response = true
+		client.max_response_bytes = 128
+		_, serr := client.refresh_directory()
+		t.assert(serr != nil, "response size bound enforced")
+		return nil
+	})
+	t.assert(err == nil, "lifecycle scope err: " + err_msg(err))
+}
+
+fn err_msg(err error) str {
+	if err == nil {
+		return ""
+	}
+	return err.error()
+}

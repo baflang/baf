@@ -1,0 +1,348 @@
+//! ML-KEM, the module-lattice-based key-encapsulation mechanism of FIPS 203.
+//!
+//! A KEM lets two parties agree on a shared key. The receiver generates a
+//! decapsulation key and sends its encapsulation key. The sender
+//! encapsulates against it, which yields the shared key and a ciphertext to
+//! send back. The receiver decapsulates the ciphertext to the same key.
+//!
+//! ```baf
+//! import "crypto/mlkem"
+//!
+//! fn exchange() ([]u8, []u8, error) {
+//!     dk := mlkem.generate_key768()
+//!     // The receiver sends dk.encapsulation_key().bytes() to the sender,
+//!     // which parses it and encapsulates.
+//!     ek, err := mlkem.new_encapsulation_key768(dk.encapsulation_key().bytes())
+//!     if err != nil {
+//!         return nil, nil, err
+//!     }
+//!     sender_key, ciphertext := ek.encapsulate()
+//!     // The sender returns the ciphertext.
+//!     receiver_key, err := dk.decapsulate(ciphertext)
+//!     if err != nil {
+//!         return nil, nil, err
+//!     }
+//!     return sender_key, receiver_key, nil
+//! }
+//! ```
+//!
+//! ML-KEM-768 is supported, the parameter set that TLS uses in the
+//! X25519MLKEM768 hybrid group. Shared keys are 32 bytes. Decapsulation keys
+//! are stored and exchanged as the 64-byte seed (d, z) from which FIPS 203's
+//! ML-KEM.KeyGen_internal expands them.
+//!
+//! A ciphertext that does not decrypt to its own encapsulation is not an
+//! error: decapsulation returns a pseudorandom key derived from the secret
+//! seed and the ciphertext instead ("implicit rejection"), so the two sides
+//! simply disagree. Operations with the decapsulation key take the same time
+//! and access the same memory for every key and ciphertext. Key bytes are
+//! ordinary memory: the collector may leave copies behind, and nothing
+//! erases them when a key becomes unreachable.
+
+import (
+	"crypto/rand"
+	"crypto/sha3"
+	"crypto/subtle"
+	"errors"
+)
+
+// The size of a decapsulation key seed.
+pub const seed_size i64 = 64
+
+// The size of a shared key.
+pub const shared_key_size i64 = 32
+
+// The size of an ML-KEM-768 encapsulation key.
+pub const encapsulation_key_size768 i64 = 1184
+
+// The size of an ML-KEM-768 ciphertext.
+pub const ciphertext_size768 i64 = 1088
+
+// ML-KEM-768 parameters (FIPS 203, section 8): k = 3, η₁ = η₂ = 2, so
+// every noise polynomial comes from `sample_cbd2`, and d_u = 10, d_v = 4.
+const k768 i64 = 3
+
+// The size of FIPS 203's expanded decapsulation key dk.
+const expanded_key_size768 i64 = 2400
+
+// An ML-KEM-768 encapsulation key: t̂ and the matrix Â, both in the NTT
+// domain, the matrix seed ρ, and h = H(ek).
+pub type EncapsulationKey768 struct {
+	t   [k768]Poly
+	a   [k768 * k768]Poly
+	rho [32]u8
+	h   [32]u8
+}
+
+// An ML-KEM-768 decapsulation key: its seed (d, z), the secret vector ŝ in
+// the NTT domain, and the encapsulation key.
+pub type DecapsulationKey768 struct {
+	d         [32]u8
+	z         [32]u8
+	s         [k768]Poly
+	ek        EncapsulationKey768
+	destroyed bool
+}
+
+fn clone(b []u8) []u8 {
+	out := make([]u8, len(b))
+	_ = copy(out, b)
+	return out
+}
+
+// Generates a decapsulation key from `crypto/rand`.
+pub fn generate_key768() *DecapsulationKey768 {
+	var seed [seed_size]u8
+	defer subtle.clear(seed[:])
+	rand.fill(seed[:])
+	return new_decapsulation_key768(seed[:]) catch err {
+		panic(err)
+	}
+}
+
+// Returns the decapsulation key for a 64-byte seed, as returned by `bytes`.
+// The seed is d followed by z, the inputs of FIPS 203's
+// ML-KEM.KeyGen_internal.
+pub fn new_decapsulation_key768(seed []u8) (*DecapsulationKey768, error) {
+	if len(seed) != seed_size {
+		return nil, errors.new("mlkem: invalid seed size")
+	}
+	dk := new(DecapsulationKey768)
+	_ = copy(dk.d[:], seed[:32])
+	_ = copy(dk.z[:], seed[32:])
+	kpke_keygen768(dk)
+	return dk, nil
+}
+
+// Returns a copy of the key's 64-byte seed.
+pub fn (dk *DecapsulationKey768) bytes() []u8 {
+	if dk.destroyed {
+		return nil
+	}
+	out := make([]u8, seed_size)
+	_ = copy(out, dk.d[:])
+	_ = copy(out[32:], dk.z[:])
+	return out
+}
+
+// Returns the encapsulation key for dk.
+pub fn (dk *DecapsulationKey768) encapsulation_key() *EncapsulationKey768 {
+	return &dk.ek
+}
+
+// Destroys the seed and secret polynomial vector. It is safe to call again;
+// bytes returns nil and decapsulate returns an error thereafter. The public
+// key stays available. No other task may use the key during destruction.
+pub fn (dk *DecapsulationKey768) destroy() void {
+	subtle.clear(dk.d[:])
+	subtle.clear(dk.z[:])
+	subtle.clear(dk.s[:])
+	dk.destroyed = true
+}
+
+// Returns the shared key for a ciphertext, which must be
+// `ciphertext_size768` bytes. A ciphertext of the right size that was not
+// encapsulated against this key gives a pseudorandom key, not an error.
+pub fn (dk *DecapsulationKey768) decapsulate(ciphertext []u8) ([]u8, error) {
+	if dk.destroyed {
+		return nil, errors.new("mlkem: decapsulation key destroyed")
+	}
+	if len(ciphertext) != ciphertext_size768 {
+		return nil, errors.new("mlkem: invalid ciphertext size")
+	}
+	// ML-KEM.Decaps_internal (FIPS 203, algorithm 18).
+	var g_input [64]u8
+	kpke_decrypt768(dk, ciphertext, g_input[:32])
+	_ = copy(g_input[32:], dk.ek.h[:])
+	g := sha3.sum512(g_input[:])
+	key := clone(g[:shared_key_size])
+	var j_input [32 + ciphertext_size768]u8
+	_ = copy(j_input[:], dk.z[:])
+	_ = copy(j_input[32:], ciphertext)
+	rejected := sha3.sum_shake256(j_input[:], shared_key_size)
+	var again [ciphertext_size768]u8
+	kpke_encrypt768(&dk.ek, g_input[:32], g[32:], again[:])
+	equal := subtle.constant_time_compare(ciphertext, again[:])
+	subtle.constant_time_copy(1 - equal, key, rejected)
+	subtle.clear(g_input[:])
+	subtle.clear(g[:])
+	subtle.clear(j_input[:])
+	subtle.clear(rejected)
+	subtle.clear(again[:])
+	return key, nil
+}
+
+// Parses an encapsulation key of `encapsulation_key_size768` bytes. Every
+// encoded coefficient must be below q (FIPS 203, section 7.2).
+pub fn new_encapsulation_key768(key []u8) (*EncapsulationKey768, error) {
+	if len(key) != encapsulation_key_size768 {
+		return nil, errors.new("mlkem: invalid encapsulation key size")
+	}
+	ek := new(EncapsulationKey768)
+	for i := 0; i < k768; i++ {
+		if !poly_decode12(&ek.t[i], key[i * encoding_size12:]) {
+			return nil, errors.new("mlkem: invalid encapsulation key")
+		}
+	}
+	_ = copy(ek.rho[:], key[k768 * encoding_size12:])
+	ek.h = sha3.sum256(key)
+	expand_matrix768(ek)
+	return ek, nil
+}
+
+// Returns the key's `encapsulation_key_size768`-byte encoding.
+pub fn (ek *EncapsulationKey768) bytes() []u8 {
+	out := make([]u8, encapsulation_key_size768)
+	ek.encode(out)
+	return out
+}
+
+fn (ek *EncapsulationKey768) encode(dst []u8) void {
+	for i := 0; i < k768; i++ {
+		poly_encode12(dst[i * encoding_size12:], &ek.t[i])
+	}
+	_ = copy(dst[k768 * encoding_size12:], ek.rho[:])
+}
+
+// Generates a shared key and its ciphertext, of `shared_key_size` and
+// `ciphertext_size768` bytes, from `crypto/rand`. Send the ciphertext to the
+// holder of the decapsulation key. Panics if the system cannot supply
+// randomness.
+pub fn (ek *EncapsulationKey768) encapsulate() ([]u8, []u8) {
+	var m [32]u8
+	defer subtle.clear(m[:])
+	rand.fill(m[:])
+	return ek.encapsulate_internal(m[:])
+}
+
+// ML-KEM.Encaps_internal (FIPS 203, algorithm 17) with the 32-byte message m.
+fn (ek *EncapsulationKey768) encapsulate_internal(m []u8) ([]u8, []u8) {
+	var g_input [64]u8
+	_ = copy(g_input[:], m)
+	_ = copy(g_input[32:], ek.h[:])
+	g := sha3.sum512(g_input[:])
+	ciphertext := make([]u8, ciphertext_size768)
+	kpke_encrypt768(ek, m, g[32:], ciphertext)
+	key := clone(g[:shared_key_size])
+	subtle.clear(g_input[:])
+	subtle.clear(g[:])
+	return key, ciphertext
+}
+
+// FIPS 203's expanded decapsulation key, dkPKE || ek || H(ek) || z.
+fn (dk *DecapsulationKey768) expanded_bytes() []u8 {
+	out := make([]u8, expanded_key_size768)
+	for i := 0; i < k768; i++ {
+		poly_encode12(out[i * encoding_size12:], &dk.s[i])
+	}
+	off := k768 * encoding_size12
+	dk.ek.encode(out[off:])
+	off += encapsulation_key_size768
+	_ = copy(out[off:], dk.ek.h[:])
+	_ = copy(out[off + 32:], dk.z[:])
+	return out
+}
+
+// Fills Â from ρ, with Â[i][j] = SampleNTT(ρ || j || i) stored at a[i·k + j].
+fn expand_matrix768(ek *EncapsulationKey768) void {
+	for i := 0; i < k768; i++ {
+		for j := 0; j < k768; j++ {
+			sample_ntt(&ek.a[i * k768 + j], ek.rho[:], u8(j), u8(i))
+		}
+	}
+}
+
+// ML-KEM.KeyGen_internal and K-PKE.KeyGen (FIPS 203, algorithms 16 and 13),
+// from the seed already in dk.
+fn kpke_keygen768(dk *DecapsulationKey768) void {
+	var g_input [33]u8
+	_ = copy(g_input[:], dk.d[:])
+	g_input[32] = u8(k768)
+	g := sha3.sum512(g_input[:])
+	ek := &dk.ek
+	_ = copy(ek.rho[:], g[:32])
+	sigma := g[32:]
+	expand_matrix768(ek)
+	var nonce u8
+	for i := 0; i < k768; i++ {
+		sample_cbd2(&dk.s[i], sigma, nonce)
+		nonce++
+		ntt(&dk.s[i])
+	}
+	for i := 0; i < k768; i++ {
+		// t̂[i] = ê[i] + Σⱼ Â[i][j] ∘ ŝ[j]
+		sample_cbd2(&ek.t[i], sigma, nonce)
+		nonce++
+		ntt(&ek.t[i])
+		for j := 0; j < k768; j++ {
+			ntt_mul_add(&ek.t[i], &ek.a[i * k768 + j], &dk.s[j])
+		}
+	}
+	var encoded [encapsulation_key_size768]u8
+	ek.encode(encoded[:])
+	ek.h = sha3.sum256(encoded[:])
+	subtle.clear(g_input[:])
+	subtle.clear(g[:])
+}
+
+// K-PKE.Encrypt (FIPS 203, algorithm 14) of the 32-byte message m with the
+// 32-byte randomness r, into a `ciphertext_size768`-byte ciphertext.
+fn kpke_encrypt768(ek *EncapsulationKey768, m []u8, r []u8, ciphertext []u8) void {
+	var y [k768]Poly
+	var nonce u8
+	for i := 0; i < k768; i++ {
+		sample_cbd2(&y[i], r, nonce)
+		nonce++
+		ntt(&y[i])
+	}
+	var e1 Poly
+	for i := 0; i < k768; i++ {
+		// u[i] = NTT⁻¹(Σⱼ Â[j][i] ∘ ŷ[j]) + e₁[i]
+		var u Poly
+		for j := 0; j < k768; j++ {
+			ntt_mul_add(&u, &ek.a[j * k768 + i], &y[j])
+		}
+		inverse_ntt(&u)
+		sample_cbd2(&e1, r, nonce)
+		nonce++
+		poly_add(&u, &u, &e1)
+		poly_compress_encode10(ciphertext[i * encoding_size10:], &u)
+		subtle.clear_value(&u)
+	}
+	// v = NTT⁻¹(Σⱼ t̂[j] ∘ ŷ[j]) + e₂ + Decompress_1(m)
+	var v Poly
+	for j := 0; j < k768; j++ {
+		ntt_mul_add(&v, &ek.t[j], &y[j])
+	}
+	inverse_ntt(&v)
+	var e2 Poly
+	sample_cbd2(&e2, r, nonce)
+	poly_add(&v, &v, &e2)
+	var mu Poly
+	poly_decode_decompress1(&mu, m)
+	poly_add(&v, &v, &mu)
+	poly_compress_encode4(ciphertext[k768 * encoding_size10:], &v)
+	subtle.clear(y[:])
+	subtle.clear_value(&e1)
+	subtle.clear_value(&e2)
+	subtle.clear_value(&mu)
+	subtle.clear_value(&v)
+}
+
+// K-PKE.Decrypt (FIPS 203, algorithm 15) into the 32-byte message m.
+fn kpke_decrypt768(dk *DecapsulationKey768, ciphertext []u8, m []u8) void {
+	// w = v - NTT⁻¹(Σᵢ ŝ[i] ∘ NTT(u[i]))
+	var w Poly
+	var u Poly
+	for i := 0; i < k768; i++ {
+		poly_decode_decompress10(&u, ciphertext[i * encoding_size10:])
+		ntt(&u)
+		ntt_mul_add(&w, &dk.s[i], &u)
+	}
+	inverse_ntt(&w)
+	var v Poly
+	poly_decode_decompress4(&v, ciphertext[k768 * encoding_size10:])
+	poly_sub(&w, &v, &w)
+	poly_compress_encode1(m, &w)
+	subtle.clear_value(&w)
+}

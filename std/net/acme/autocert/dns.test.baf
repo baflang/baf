@@ -1,0 +1,581 @@
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"errors"
+	"net"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+// Lightweight authoritative DNS + RFC 2136 (TSIG) server listening on UDP and
+// TCP loopback. Reused by both `dns.test.baf` and `pebble.test.baf`.
+type local_dns_server struct {
+	zone        str
+	answer_ip   [4]u8
+	tsig_key    str
+	tsig_alg    str
+	tsig_secret []u8
+	udp         *net.UDPConn
+	tcp         net.Listener
+	addr        str
+	port        i64
+	stop        bool
+
+	mu          sync.Mutex
+	txt_records map[str][]str
+	cnames      map[str]str
+	truncate    bool
+	delay_txt   i64
+	txt_queries i64
+	refuse_upd  bool
+	omit_tsig   bool
+	bad_tsig    bool
+}
+
+fn start_local_dns_server(zone str, tsig_key str, tsig_alg str, tsig_secret []u8) (*local_dns_server, error) {
+	udp := try net.listen_udp("udp4", "127.0.0.1:0")
+	port := udp.local_addr().port
+	tcp := try net.listen("tcp4", "127.0.0.1:" + port_str(port))
+	srv := &local_dns_server{
+		zone: canonical_fqdn(zone),
+		answer_ip: [4]u8{127, 0, 0, 1},
+		tsig_key: canonical_fqdn(tsig_key),
+		tsig_alg: tsig_alg,
+		tsig_secret: tsig_secret,
+		udp: udp,
+		tcp: tcp,
+		addr: udp.local_addr().string(),
+		port: port,
+		txt_records: make(map[str][]str),
+		cnames: make(map[str]str),
+	}
+	return srv, nil
+}
+
+fn port_str(p i64) str {
+	var buf [16]u8
+	i := i64(16)
+	v := p
+	if v == 0 {
+		return "0"
+	}
+	for v > 0 {
+		i--
+		buf[i] = u8('0' + (v % 10))
+		v /= 10
+	}
+	return str(buf[i:])
+}
+
+fn (s *local_dns_server) serve(scope task.Scope) void {
+	scope.spawn(() error => {
+		buf := make([]u8, 4096)
+		for {
+			n, from, err := s.udp.read_from(buf)
+			if err != nil {
+				return nil
+			}
+			resp := s.handle_packet(buf[:n], false)
+			if len(resp) > 0 {
+				_, _ = s.udp.write_to(resp, from)
+			}
+		}
+		return nil
+	})
+	scope.spawn(() error => {
+		for {
+			conn, err := s.tcp.accept()
+			if err != nil {
+				return nil
+			}
+			scope.spawn(() error => {
+				defer conn.close()
+				var len_buf [2]u8
+				if err := read_exact(conn, len_buf[:]); err != nil {
+					return nil
+				}
+				mlen := i64(dns_get_u16(len_buf[:], 0))
+				if mlen < 12 {
+					return nil
+				}
+				body := make([]u8, mlen)
+				if err := read_exact(conn, body); err != nil {
+					return nil
+				}
+				resp := s.handle_packet(body, true)
+				if len(resp) > 0 {
+					out := make([]u8, 0, 2 + len(resp))
+					out = dns_put_u16(out, u16(len(resp)))
+					out = append(out, ...resp)
+					_, _ = conn.write(out)
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+}
+
+fn (s *local_dns_server) close() void {
+	_ = s.udp.close()
+	_ = s.tcp.close()
+}
+
+fn (s *local_dns_server) txt_values(name str) []str {
+	key := canonical_fqdn(name)
+	s.mu.lock()
+	defer s.mu.unlock()
+	src := s.txt_records[key]
+	out := make([]str, len(src))
+	_ = copy(out, src)
+	return out
+}
+
+fn (s *local_dns_server) handle_packet(msg []u8, is_tcp bool) []u8 {
+	parsed, err := parse_dns_message(msg)
+	if err != nil {
+		return nil
+	}
+	if dns_opcode(parsed.flags) == dns_opcode_update {
+		return s.handle_update(parsed)
+	}
+	return s.handle_query(parsed, is_tcp)
+}
+
+fn (s *local_dns_server) handle_update(parsed *dns_message) []u8 {
+	var req_mac []u8
+	resp_rcode := dns_rcode_noerror
+	tsig_err := u16(0)
+
+	if s.tsig_key != "" && s.tsig_key != "." {
+		tsig, terr, err := verify_tsig(parsed, s.tsig_key, s.tsig_alg, s.tsig_secret, u64(time.now().unix()), nil)
+		if tsig != nil {
+			req_mac = tsig.mac
+		}
+		if err != nil {
+			if terr != 0 {
+				tsig_err = terr
+				resp_rcode = dns_rcode_notauth
+			} else {
+				resp_rcode = dns_rcode_refused
+			}
+		}
+	}
+
+	s.mu.lock()
+	if s.refuse_upd && resp_rcode == dns_rcode_noerror {
+		resp_rcode = dns_rcode_refused
+	}
+	omit_tsig := s.omit_tsig
+	bad_tsig := s.bad_tsig
+	if resp_rcode == dns_rcode_noerror {
+		if len(parsed.questions) != 1 || parsed.questions[0].name != s.zone {
+			resp_rcode = dns_rcode_notzone
+		} else {
+			for _, rr := range parsed.authority {
+				if rr.rtype != dns_type_txt {
+					continue
+				}
+				val, derr := decode_txt_rdata(rr.rdata)
+				if derr != nil {
+					resp_rcode = dns_rcode_formerr
+					break
+				}
+				if rr.class == dns_class_in {
+					s.txt_records[rr.name] = append(s.txt_records[rr.name], val)
+				} else if rr.class == dns_class_none {
+					cur := s.txt_records[rr.name]
+					var kept []str
+					for _, existing := range cur {
+						if existing != val {
+							kept = append(kept, existing)
+						}
+					}
+					if len(kept) == 0 {
+						delete(s.txt_records, rr.name)
+					} else {
+						s.txt_records[rr.name] = kept
+					}
+				}
+			}
+		}
+	}
+	s.mu.unlock()
+
+	resp := make([]u8, 0, 128)
+	resp = dns_put_u16(resp, parsed.id)
+	resp = dns_put_u16(resp, 0x8000 | (dns_opcode_update << 11) | (resp_rcode & 0x0f))
+	resp = dns_put_u16(resp, 0)
+	resp = dns_put_u16(resp, 0)
+	resp = dns_put_u16(resp, 0)
+	resp = dns_put_u16(resp, 0)
+
+	if s.tsig_key != "" && s.tsig_key != "." && !omit_tsig && len(req_mac) > 0 {
+		secret := s.tsig_secret
+		if bad_tsig {
+			secret = []u8("wrong-secret-bytes")
+		}
+		signed, _, err := sign_tsig(resp, s.tsig_key, s.tsig_alg, secret, u64(time.now().unix()), 300, parsed.id, tsig_err, nil, req_mac)
+		if err == nil {
+			return signed
+		}
+	}
+	return resp
+}
+
+fn (s *local_dns_server) handle_query(parsed *dns_message, is_tcp bool) []u8 {
+	if len(parsed.questions) != 1 {
+		return nil
+	}
+	q := parsed.questions[0]
+
+	s.mu.lock()
+	if s.truncate && !is_tcp {
+		s.mu.unlock()
+		resp := make([]u8, 0, 64)
+		resp = dns_put_u16(resp, parsed.id)
+		resp = dns_put_u16(resp, 0x8600) // QR | AA | TC
+		resp = dns_put_u16(resp, 1)
+		resp = dns_put_u16(resp, 0)
+		resp = dns_put_u16(resp, 0)
+		resp = dns_put_u16(resp, 0)
+		resp, _ = encode_dns_name(resp, q.name)
+		resp = dns_put_u16(resp, q.qtype)
+		resp = dns_put_u16(resp, q.qclass)
+		return resp
+	}
+	var answers []dns_rr
+	var authority []dns_rr
+	var additional []dns_rr
+	rcode := dns_rcode_noerror
+
+	switch q.qtype {
+	case dns_type_a:
+		answers = append(answers, dns_rr{
+			name: q.name,
+			rtype: dns_type_a,
+			class: dns_class_in,
+			ttl: 60,
+			rdata: s.answer_ip[:],
+		})
+	case dns_type_soa:
+		if q.name == s.zone {
+			answers = append(answers, dns_rr{
+				name: s.zone,
+				rtype: dns_type_soa,
+				class: dns_class_in,
+				ttl: 60,
+				rdata: build_soa_rdata("ns1." + s.zone),
+			})
+		} else if is_in_zone(q.name, s.zone) {
+			authority = append(authority, dns_rr{
+				name: s.zone,
+				rtype: dns_type_soa,
+				class: dns_class_in,
+				ttl: 60,
+				rdata: build_soa_rdata("ns1." + s.zone),
+			})
+		} else {
+			rcode = dns_rcode_nxdomain
+		}
+	case dns_type_ns:
+		if q.name == s.zone {
+			ns_rdata, _ := encode_dns_name(nil, "ns1." + s.zone)
+			answers = append(answers, dns_rr{
+				name: s.zone,
+				rtype: dns_type_ns,
+				class: dns_class_in,
+				ttl: 60,
+				rdata: ns_rdata,
+			})
+			additional = append(additional, dns_rr{
+				name: "ns1." + s.zone,
+				rtype: dns_type_a,
+				class: dns_class_in,
+				ttl: 60,
+				rdata: s.answer_ip[:],
+			})
+		} else {
+			rcode = dns_rcode_nxdomain
+		}
+	case dns_type_txt:
+		s.txt_queries++
+		target := q.name
+		if alias, has_alias := s.cnames[target]; has_alias {
+			cname_rdata, _ := encode_dns_name(nil, alias)
+			answers = append(answers, dns_rr{
+				name: target,
+				rtype: dns_type_cname,
+				class: dns_class_in,
+				ttl: 60,
+				rdata: cname_rdata,
+			})
+			target = alias
+		}
+		if s.txt_queries > s.delay_txt {
+			for _, val := range s.txt_records[target] {
+				rdata, _ := encode_txt_rdata(val)
+				answers = append(answers, dns_rr{
+					name: target,
+					rtype: dns_type_txt,
+					class: dns_class_in,
+					ttl: 60,
+					rdata: rdata,
+				})
+			}
+		}
+		if len(answers) == 0 && !is_in_zone(q.name, s.zone) {
+			rcode = dns_rcode_nxdomain
+		}
+	default:
+		// Return NOERROR empty (e.g., for AAAA).
+	}
+	s.mu.unlock()
+
+	resp := make([]u8, 0, 256)
+	resp = dns_put_u16(resp, parsed.id)
+	resp = dns_put_u16(resp, 0x8400 | (rcode & 0x0f)) // QR | AA
+	resp = dns_put_u16(resp, 1)
+	resp = dns_put_u16(resp, u16(len(answers)))
+	resp = dns_put_u16(resp, u16(len(authority)))
+	resp = dns_put_u16(resp, u16(len(additional)))
+	resp, _ = encode_dns_name(resp, q.name)
+	resp = dns_put_u16(resp, q.qtype)
+	resp = dns_put_u16(resp, q.qclass)
+	for _, list := range [][]dns_rr{answers, authority, additional} {
+		for _, rr := range list {
+			resp, _ = encode_dns_name(resp, rr.name)
+			resp = dns_put_u16(resp, rr.rtype)
+			resp = dns_put_u16(resp, rr.class)
+			resp = dns_put_u32(resp, rr.ttl)
+			resp = dns_put_u16(resp, u16(len(rr.rdata)))
+			resp = append(resp, ...rr.rdata)
+		}
+	}
+	return resp
+}
+
+fn build_soa_rdata(mname str) []u8 {
+	var out []u8
+	out, _ = encode_dns_name(out, mname)
+	out, _ = encode_dns_name(out, "hostmaster." + mname)
+	out = dns_put_u32(out, 1)
+	out = dns_put_u32(out, 3600)
+	out = dns_put_u32(out, 600)
+	out = dns_put_u32(out, 86400)
+	out = dns_put_u32(out, 60)
+	return out
+}
+
+fn test_dns_wire_and_tsig_vectors(t *testing.T) void {
+	// Reject forward / self compression pointer loops.
+	loop := []u8{0xc0, 0x00}
+	_, _, err := read_dns_name(loop, 0)
+	t.assert(err != nil, "reject self-referential compression pointer")
+
+	// Multi-string TXT round-trip (>255 bytes splits cleanly).
+	long_val := strings.repeat("a", 300)
+	rdata, err := encode_txt_rdata(long_val)
+	t.assert(err == nil && len(rdata) == 302, "multi-string TXT encoded length")
+	decoded, err := decode_txt_rdata(rdata)
+	t.assert(err == nil && decoded == long_val, "multi-string TXT round-trip")
+
+	// Independent RFC 8945 TSIG HMAC-SHA256 verification.
+	secret := []u8("rfc8945-test-tsig-secret-key-001")
+	unsigned, err := encode_update_message(0x1234, "example.test.", []dns_rr{
+		dns_rr{
+			name: "_acme-challenge.example.test.",
+			rtype: dns_type_txt,
+			class: dns_class_in,
+			ttl: 60,
+			rdata: []u8{3, 'f', 'o', 'o'},
+		},
+	})
+	t.assert(err == nil, "encode_update_message")
+	ts := u64(1700000000)
+	signed, mac, err := sign_tsig(unsigned, "Acme-Key.", tsig_hmac_sha256, secret, ts, 300, 0x1234, 0, nil, nil)
+	t.assert(err == nil && len(mac) == 32, "sign_tsig sha256")
+
+	// Compute expected MAC independently per RFC 8945 §4.3.3.
+	var raw_in []u8
+	raw_in = append(raw_in, ...unsigned)
+	raw_in = append(raw_in, 8, 'a', 'c', 'm', 'e', '-', 'k', 'e', 'y', 0)
+	raw_in = append(raw_in, 0x00, 0xff, 0x00, 0x00, 0x00, 0x00)
+	raw_in = append(raw_in, 11, 'h', 'm', 'a', 'c', '-', 's', 'h', 'a', '2', '5', '6', 0)
+	raw_in = dns_put_u48(raw_in, ts)
+	raw_in = dns_put_u16(raw_in, 300)
+	raw_in = dns_put_u16(raw_in, 0)
+	raw_in = dns_put_u16(raw_in, 0)
+	want_mac := hmac.sum(sha256.new, secret, raw_in)
+	t.assert(hmac.equal(mac, want_mac), "TSIG MAC matches independent RFC 8945 computation")
+
+	// Verify accepts valid signature, rejects tampered packet, wrong secret, and BADTIME.
+	parsed, err := parse_dns_message(signed)
+	t.assert(err == nil, "parse signed update")
+	_, terr, err := verify_tsig(parsed, "acme-key.", tsig_hmac_sha256, secret, ts + 10, nil)
+	t.assert(err == nil && terr == 0, "verify_tsig accepts valid")
+
+	_, terr, err = verify_tsig(parsed, "acme-key.", tsig_hmac_sha256, secret, ts + 500, nil)
+	t.assert(err != nil && terr == dns_rcode_badtime, "verify_tsig rejects BADTIME")
+
+	_, terr, err = verify_tsig(parsed, "acme-key.", tsig_hmac_sha256, []u8("bad"), ts, nil)
+	t.assert(err != nil && terr == dns_rcode_badsig, "verify_tsig rejects BADSIG")
+
+	tampered := make([]u8, len(signed))
+	_ = copy(tampered, signed)
+	tampered[len(unsigned) - 1] = 'x'
+	tp, _ := parse_dns_message(tampered)
+	_, terr, err = verify_tsig(tp, "acme-key.", tsig_hmac_sha256, secret, ts, nil)
+	t.assert(err != nil && terr == dns_rcode_badsig, "verify_tsig detects tampered payload")
+
+	// HMAC-SHA384 and HMAC-SHA512 also sign and verify cleanly.
+	for _, alg := range []str{tsig_hmac_sha384, tsig_hmac_sha512} {
+		sm, _, serr := sign_tsig(unsigned, "acme-key.", alg, secret, ts, 300, 0x1234, 0, nil, nil)
+		t.assert(serr == nil, "sign " + alg)
+		pm, _ := parse_dns_message(sm)
+		_, te, verr := verify_tsig(pm, "acme-key.", alg, secret, ts, nil)
+		t.assert(verr == nil && te == 0, "verify " + alg)
+	}
+}
+
+fn test_rfc2136_zone_lookup_and_propagation(t *testing.T) void {
+	secret := []u8("local-rfc2136-tsig-secret-bytes!")
+	secret_b64 := base64.standard.encode_to_string(secret)
+	srv, err := start_local_dns_server("example.test.", "acme-key.", tsig_hmac_sha256, secret)
+	t.assert(err == nil, "start_local_dns_server")
+
+	err = task.scope((scope task.Scope) error => {
+		srv.serve(scope)
+		defer srv.close()
+
+		prov, perr := new_rfc2136_provider(RFC2136Config{
+			server: srv.addr,
+			tsig_key: "acme-key.",
+			tsig_secret: secret_b64,
+			tsig_alg: tsig_hmac_sha256,
+			ttl: 30,
+			timeout: time.seconds(3),
+		})
+		if perr != nil {
+			return perr
+		}
+		cfg := &DNS01Config{
+			provider: prov,
+			resolvers: []str{srv.addr},
+			authoritative_servers: []str{srv.addr},
+			propagation_timeout: time.seconds(3),
+			propagation_interval: time.milliseconds(20),
+			query_timeout: time.seconds(2),
+		}
+
+		// SOA zone discovery (nested subdomain resolves via Authority SOA).
+		zone, err := find_zone("_acme-challenge.sub.example.test.", cfg)
+		if err != nil || zone != "example.test." {
+			return errors.new("unexpected SOA zone: " + zone)
+		}
+
+		// Additive present: two distinct TXT values coexist.
+		name := "_acme-challenge.example.test."
+		if err := prov.present(zone, name, "value-one"); err != nil {
+			return err
+		}
+		if err := prov.present(zone, name, "value-two"); err != nil {
+			return err
+		}
+		vals := srv.txt_values(name)
+		if len(vals) != 2 {
+			return errors.new("expected 2 coexisting TXT records")
+		}
+
+		// Propagation check polls through initial delay and succeeds.
+		srv.mu.lock()
+		srv.delay_txt = 2
+		srv.txt_queries = 0
+		srv.mu.unlock()
+		if err := wait_for_dns_propagation(zone, name, "value-two", cfg); err != nil {
+			return err
+		}
+
+		// Propagation follows CNAME alias.
+		srv.mu.lock()
+		srv.delay_txt = 0
+		srv.cnames["_acme-challenge.alias.example.test."] = name
+		srv.mu.unlock()
+		if err := wait_for_dns_propagation(zone, "_acme-challenge.alias.example.test.", "value-one", cfg); err != nil {
+			return err
+		}
+
+		// Selective clean_up removes only value-one, keeping value-two.
+		if err := prov.clean_up(zone, name, "value-one"); err != nil {
+			return err
+		}
+		vals = srv.txt_values(name)
+		if len(vals) != 1 || vals[0] != "value-two" {
+			return errors.new("expected only value-two after selective clean_up")
+		}
+
+		// UDP truncation falls back transparently to TCP.
+		srv.mu.lock()
+		srv.truncate = true
+		srv.mu.unlock()
+		if err := wait_for_dns_propagation(zone, name, "value-two", cfg); err != nil {
+			return err
+		}
+		srv.mu.lock()
+		srv.truncate = false
+		srv.mu.unlock()
+
+		// Missing record times out within bounded propagation_timeout.
+		short_cfg := *cfg
+		short_cfg.propagation_timeout = time.milliseconds(80)
+		if err := wait_for_dns_propagation(zone, name, "never-present", &short_cfg); err == nil {
+			return errors.new("expected propagation timeout")
+		}
+
+		// Clean remaining record succeeds before testing response failure modes.
+		if err := prov.clean_up(zone, name, "value-two"); err != nil {
+			return err
+		}
+		if len(srv.txt_values(name)) != 0 {
+			return errors.new("expected empty TXT set after final clean_up")
+		}
+
+		// Wrong TSIG secret rejected.
+		bad_prov, _ := new_rfc2136_provider(RFC2136Config{
+			server: srv.addr,
+			tsig_key: "acme-key.",
+			tsig_secret: base64.standard.encode_to_string([]u8("wrong-secret-0000")),
+		})
+		if err := bad_prov.present(zone, name, "should-fail"); err == nil {
+			return errors.new("expected TSIG auth error")
+		}
+
+		// Unsigned or forged response TSIG rejected by client.
+		srv.mu.lock()
+		srv.omit_tsig = true
+		srv.mu.unlock()
+		if err := prov.present(zone, name, "unsigned-reply"); err == nil {
+			return errors.new("expected error for unsigned TSIG response")
+		}
+		srv.mu.lock()
+		srv.omit_tsig = false
+		srv.bad_tsig = true
+		srv.mu.unlock()
+		if err := prov.present(zone, name, "bad-reply"); err == nil {
+			return errors.new("expected error for bad TSIG response MAC")
+		}
+		srv.mu.lock()
+		srv.bad_tsig = false
+		srv.refuse_upd = true
+		srv.mu.unlock()
+		if err := prov.present(zone, name, "refused-reply"); err == nil || !strings.contains(err.error(), "REFUSED") {
+			return errors.new("expected REFUSED error")
+		}
+		return nil
+	})
+	t.assert(err == nil, "rfc2136 test failed: " + err_str(err))
+}

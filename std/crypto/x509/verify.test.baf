@@ -1,0 +1,347 @@
+import (
+	"encoding/asn1"
+	"encoding/hex"
+	"errors"
+	"os"
+	"testing"
+	"time"
+)
+
+fn chain_cert(pem str) *Certificate {
+	certs, err := parse_pem_certificates([]u8(pem))
+	if err != nil {
+		panic("invalid chain fixture")
+	}
+	return certs[0]
+}
+
+fn pool_of(pems []str) *CertPool {
+	pool := new_cert_pool()
+	for _, pem := range pems {
+		_ = pool.add_cert(chain_cert(pem))
+	}
+	return pool
+}
+
+fn mid_2026() time.Time {
+	return time.unix(1780000000, 0)
+}
+
+fn chain_options() VerifyOptions {
+	return VerifyOptions{
+		dns_name: "example.test",
+		roots: pool_of([]str{chain_root}),
+		intermediates: pool_of([]str{chain_intermediate}),
+		current_time: mid_2026(),
+	}
+}
+
+fn verify_kind(t *testing.T, cert *Certificate, opts *VerifyOptions) VerifyErrorKind {
+	chains, err := cert.verify(opts)
+	t.assert(err != nil && len(chains) == 0, "verification should fail")
+	verr, ok := errors.as<*VerifyError>(err)
+	t.assert(ok, "error type")
+	return verr.kind
+}
+
+fn test_verify_good_chain(t *testing.T) void {
+	opts := chain_options()
+	chains, err := chain_cert(chain_leaf).verify(&opts)
+	t.assert(err == nil, "verify")
+	t.assert(len(chains) == 1 && len(chains[0]) == 3, "one chain of three")
+	t.assert(chains[0][1].subject.common_name == "Intermediate", "intermediate")
+	t.assert(chains[0][2].subject.common_name == "Root", "root")
+
+	opts.dns_name = "www.example.test"
+	_, err = chain_cert(chain_leaf).verify(&opts)
+	t.assert(err == nil, "wildcard name")
+	opts.dns_name = ""
+	_, err = chain_cert(chain_leaf).verify(&opts)
+	t.assert(err == nil, "no name check")
+}
+
+fn test_verify_root_alone(t *testing.T) void {
+	opts := chain_options()
+	opts.dns_name = ""
+	opts.key_usages = []str{ext_key_usage_any}
+	chains, err := chain_cert(chain_root).verify(&opts)
+	t.assert(err == nil && len(chains) == 1 && len(chains[0]) == 1, "a root verifies as itself")
+}
+
+fn test_verify_failures(t *testing.T) void {
+	leaf := chain_cert(chain_leaf)
+	opts := chain_options()
+
+	opts.dns_name = "example.org"
+	t.assert(verify_kind(t, leaf, &opts) == .name_mismatch, "wrong name")
+	opts.dns_name = "a.b.example.test"
+	t.assert(verify_kind(t, leaf, &opts) == .name_mismatch, "wildcard covers one label")
+
+	opts = chain_options()
+	opts.current_time = time.unix(1830000000, 0)
+	t.assert(verify_kind(t, leaf, &opts) == .expired, "expired leaf")
+	opts.current_time = time.unix(1700000000, 0)
+	t.assert(verify_kind(t, leaf, &opts) == .expired, "leaf not yet valid")
+
+	opts = chain_options()
+	opts.intermediates = nil
+	t.assert(verify_kind(t, leaf, &opts) == .unknown_authority, "missing intermediate")
+	opts = chain_options()
+	opts.roots = pool_of([]str{chain_impostor_root})
+	t.assert(verify_kind(t, leaf, &opts) == .unknown_authority, "root with the same name and another key")
+	opts = chain_options()
+	opts.roots = new_cert_pool()
+	t.assert(verify_kind(t, leaf, &opts) == .unknown_authority, "no roots")
+
+	opts = chain_options()
+	opts.intermediates = pool_of([]str{chain_not_ca})
+	t.assert(verify_kind(t, chain_cert(chain_leaf_under_not_ca), &opts) == .not_authorized_to_sign, "issuer is not a CA")
+
+	opts = chain_options()
+	opts.intermediates = pool_of([]str{chain_intermediate, chain_too_deep})
+	t.assert(verify_kind(t, chain_cert(chain_leaf_under_too_deep), &opts) == .not_authorized_to_sign, "path length")
+
+	opts = chain_options()
+	t.assert(verify_kind(t, chain_cert(chain_client_only), &opts) == .incompatible_usage, "client authentication only")
+	opts.key_usages = []str{ext_key_usage_client_auth}
+	_, err := chain_cert(chain_client_only).verify(&opts)
+	t.assert(err == nil, "client authentication requested")
+
+	opts = chain_options()
+	bad_usage := chain_cert(chain_leaf)
+	bad_usage.key_usage |= key_usage_cert_sign
+	t.assert(verify_kind(t, bad_usage, &opts) == .incompatible_usage, "non-CA leaf with keyCertSign")
+
+	opts = chain_options()
+	t.assert(verify_kind(t, chain_cert(chain_unknown_critical), &opts) == .unhandled_critical_extension, "unknown critical extension")
+
+	opts = chain_options()
+	opts.intermediates = pool_of([]str{chain_constrained})
+	_, err = chain_cert(chain_leaf_under_constrained).verify(&opts)
+	t.assert(err == nil, "permitted name constraints")
+
+	opts = chain_options()
+	t.assert(verify_kind(t, chain_cert(chain_bad_signature), &opts) == .bad_signature, "bad signature")
+
+	// The same leaf, claiming Ed448, which is not implemented.
+	ed448_leaf := chain_cert(chain_leaf)
+	ed448_leaf.signature_algorithm = AlgorithmIdentifier{oid: "1.3.101.113"}
+	opts = chain_options()
+	t.assert(verify_kind(t, ed448_leaf, &opts) == .unsupported_algorithm, "unsupported algorithm")
+
+	opts = chain_options()
+	opts.roots = nil
+	_, err = leaf.verify(&opts)
+	t.assert(err != nil, "roots are required")
+}
+
+fn test_check_signature_from(t *testing.T) void {
+	root := chain_cert(chain_root)
+	inter := chain_cert(chain_intermediate)
+	t.assert(inter.check_signature_from(root) == nil, "intermediate signed by root")
+	t.assert(root.check_signature_from(root) == nil, "self-signed root")
+	t.assert(chain_cert(chain_leaf).check_signature_from(root) != nil, "leaf not signed by root")
+	key, err := root.public_key.ed25519_key()
+	t.assert(err == nil && len(key.bytes()) == 32, "Ed25519 public key")
+}
+
+// P-384 root → P-256 intermediate → P-256 leaf, signed with ECDSA and
+// SHA-384, then SHA-256.
+fn test_verify_ecdsa_chain(t *testing.T) void {
+	opts := VerifyOptions{
+		dns_name: "ecdsa.example.test",
+		roots: pool_of([]str{chain_ecdsa_root}),
+		intermediates: pool_of([]str{chain_ecdsa_intermediate}),
+		current_time: mid_2026(),
+	}
+	chains, err := chain_cert(chain_ecdsa_leaf).verify(&opts)
+	t.assert(err == nil && len(chains) == 1 && len(chains[0]) == 3, "ECDSA chain")
+	if err != nil {
+		t.error(err.error())
+	}
+	key, err := chain_cert(chain_ecdsa_leaf).public_key.ecdsa_key()
+	t.assert(err == nil && key.curve() == .p256, "P-256 key")
+	key, err = chain_cert(chain_ecdsa_root).public_key.ecdsa_key()
+	t.assert(err == nil && key.curve() == .p384, "P-384 key")
+	_, err = chain_cert(chain_root).public_key.ecdsa_key()
+	t.assert(err != nil, "Ed25519 key is not ECDSA")
+
+	bad := chain_cert(chain_ecdsa_leaf)
+	bad.signature[len(bad.signature) - 2] ^= 1
+	t.assert(verify_kind(t, bad, &opts) == .bad_signature, "tampered ECDSA signature")
+	// An ECDSA signature algorithm with an Ed25519 issuer key.
+	t.assert(chain_cert(chain_ecdsa_leaf).check_signature_from(chain_cert(chain_root)) != nil, "wrong key type")
+}
+
+// An RSA-3072 root over an RSA-2048 leaf and a P-256 leaf, with PKCS #1
+// v1.5 signatures over SHA-384, SHA-256 and SHA-512.
+fn test_verify_rsa_chain(t *testing.T) void {
+	opts := VerifyOptions{dns_name: "rsa.example.test", roots: pool_of([]str{chain_rsa_root}), current_time: mid_2026()}
+	for _, pem := range []str{chain_rsa_leaf, chain_ecdsa_under_rsa} {
+		chains, err := chain_cert(pem).verify(&opts)
+		t.assert(err == nil && len(chains) == 1 && len(chains[0]) == 2, "RSA chain")
+		if err != nil {
+			t.error(err.error())
+		}
+	}
+	key, err := chain_cert(chain_rsa_root).public_key.rsa_key()
+	t.assert(err == nil && key.bit_len() == 3072 && key.exponent() == 65537, "RSA key")
+	_, err = chain_cert(chain_root).public_key.rsa_key()
+	t.assert(err != nil, "Ed25519 key is not RSA")
+
+	bad := chain_cert(chain_rsa_leaf)
+	bad.signature[10] ^= 1
+	t.assert(verify_kind(t, bad, &opts) == .bad_signature, "tampered RSA signature")
+}
+
+fn test_verify_rsa_pss_chain(t *testing.T) void {
+	opts := VerifyOptions{dns_name: "rsa.example.test", roots: pool_of([]str{chain_rsa_root}), current_time: mid_2026()}
+	for _, pem := range []str{chain_rsa_pss_sha256_leaf, chain_rsa_pss_sha384_leaf, chain_rsa_pss_sha512_leaf} {
+		leaf := chain_cert(pem)
+		t.assert(leaf.signature_algorithm.oid == oid_rsassa_pss, "RSA-PSS signature algorithm")
+		chains, err := leaf.verify(&opts)
+		t.assert(err == nil && len(chains) == 1 && len(chains[0]) == 2, "RSA-PSS chain")
+		if err != nil {
+			t.error(err.error())
+		}
+		leaf.signature[len(leaf.signature) - 1] ^= 1
+		t.assert(verify_kind(t, leaf, &opts) == .bad_signature, "tampered RSA-PSS signature")
+	}
+}
+
+fn test_rsa_pss_parameters(t *testing.T) void {
+	hash := "a00f300d06096086480165030402010500"
+	mgf := "a11c301a06092a864886f70d010108300d06096086480165030402010500"
+	salt := "a203020120"
+	for _, params := range []str{
+		"3034" + hash + mgf + salt,
+		"3039" + hash + mgf + salt + "a303020101",
+		// SHA-256 AlgorithmIdentifiers without NULL parameters.
+		"3030a00d300b0609608648016503040201a11a301806092a864886f70d010108300b0609608648016503040201" + salt,
+	} {
+		data, _ := hex.decode_string(params)
+		h, err := pss_signature_hash(data)
+		t.assert(err == nil && h == .sha256, "supported RSA-PSS parameters")
+	}
+	for _, params := range []str{
+		"", "3000", "0500", "3034" + hash + mgf, // truncated salt
+		"302f" + hash + mgf, // omitted salt defaults to 20
+		"3034" + hash + mgf + "a20302011f", // salt shorter than hash
+		"3034" + hash + mgf + "a203020180", // negative salt
+		"3034" + hash + "a11c301a06092a864886f70d010108300d06096086480165030402020500" + salt, // MGF1-SHA384
+		"3034" + hash + "a11c301a06092a864886f70d010109300d06096086480165030402010500" + salt, // unknown MGF
+		"3039" + hash + mgf + salt + "a303020102", // invalid trailer
+		"3039" + hash + mgf + salt + salt, // duplicate salt
+		"3034" + mgf + hash + salt, // out of order
+		"3034" + hash + mgf + salt + "00", // trailing data
+	} {
+		data, _ := hex.decode_string(params)
+		_, err := pss_signature_hash(data)
+		t.assert(err != nil, "reject RSA-PSS parameters " + params)
+	}
+}
+
+fn test_self_issued_path_length(t *testing.T) void {
+	opts := chain_options()
+	opts.intermediates = pool_of([]str{chain_intermediate, chain_self_issued})
+	chains, err := chain_cert(chain_leaf_under_self_issued).verify(&opts)
+	t.assert(err == nil && len(chains) == 1 && len(chains[0]) == 4, "self-issued intermediate does not count against path length")
+}
+
+// Loads roots from SSL_CERT_FILE, skipping blocks that do not parse.
+fn test_load_system_roots(t *testing.T) void {
+	dir, err := os.mkdir_temp("", "baf-x509-roots-")
+	t.assert(err == nil, "temporary directory")
+	defer os.remove_all(dir)
+	bad := "-----BEGIN CERTIFICATE-----\nMAA=\n-----END CERTIFICATE-----\n"
+	bundle := chain_root + bad + chain_rsa_root + "-----BEGIN PRIVATE KEY-----\nMAA=\n-----END PRIVATE KEY-----\n"
+	t.assert(os.write_file(dir + "/bundle.pem", []u8(bundle), 0x1a4) == nil, "write bundle")
+
+	old_file, had_file := os.lookup_env("SSL_CERT_FILE")
+	old_dir, had_dir := os.lookup_env("SSL_CERT_DIR")
+	defer restore_env("SSL_CERT_FILE", old_file, had_file)
+	defer restore_env("SSL_CERT_DIR", old_dir, had_dir)
+
+	_ = os.setenv("SSL_CERT_FILE", dir + "/bundle.pem")
+	_ = os.setenv("SSL_CERT_DIR", dir + "/missing")
+	pool, err := load_system_roots()
+	t.assert(err == nil && len(pool.certificates()) == 2, "two roots from the bundle")
+
+	_ = os.setenv("SSL_CERT_FILE", dir + "/missing.pem")
+	_ = os.setenv("SSL_CERT_DIR", dir)
+	pool, err = load_system_roots()
+	t.assert(err == nil && len(pool.certificates()) == 2, "two roots from the directory")
+
+	_ = os.setenv("SSL_CERT_DIR", dir + "/missing")
+	_, err = load_system_roots()
+	t.assert(err != nil, "no roots")
+}
+
+fn restore_env(key str, value str, had bool) void {
+	if had {
+		_ = os.setenv(key, value)
+	} else {
+		_ = os.unsetenv(key)
+	}
+}
+
+fn test_pool_clone(t *testing.T) void {
+	pool := pool_of([]str{chain_root})
+	copy := pool.clone()
+	_ = copy.add_cert(chain_cert(chain_rsa_root))
+	_ = copy.add_cert(chain_cert(chain_root))
+	t.assert(len(pool.certificates()) == 1 && len(copy.certificates()) == 2, "clone is independent")
+}
+
+// ML-DSA-87 root → ML-DSA-65 intermediate → ML-DSA-44 leaf (RFC 9881), and
+// chains that mix ML-DSA and Ed25519 certificates.
+fn test_verify_mldsa_chain(t *testing.T) void {
+	opts := VerifyOptions{
+		dns_name: "mldsa.example.test",
+		roots: pool_of([]str{chain_mldsa_root}),
+		intermediates: pool_of([]str{chain_mldsa_intermediate}),
+		current_time: mid_2026(),
+	}
+	chains, err := chain_cert(chain_mldsa_leaf).verify(&opts)
+	t.assert(err == nil && len(chains) == 1 && len(chains[0]) == 3, "ML-DSA chain")
+	if err != nil {
+		t.error(err.error())
+	}
+	leaf_key, err := chain_cert(chain_mldsa_leaf).public_key.mldsa_key()
+	t.assert(err == nil && leaf_key.parameters() == .mldsa44, "ML-DSA-44 leaf key")
+	root_key, err := chain_cert(chain_mldsa_root).public_key.mldsa_key()
+	t.assert(err == nil && root_key.parameters() == .mldsa87, "ML-DSA-87 root key")
+	_, err = chain_cert(chain_root).public_key.mldsa_key()
+	t.assert(err != nil, "Ed25519 key is not ML-DSA")
+	_, err = chain_cert(chain_mldsa_root).public_key.ed25519_key()
+	t.assert(err != nil, "ML-DSA key is not Ed25519")
+
+	bad := chain_cert(chain_mldsa_leaf)
+	bad.signature[100] ^= 1
+	t.assert(verify_kind(t, bad, &opts) == .bad_signature, "tampered ML-DSA signature")
+	t.assert(verify_kind(t, chain_cert(chain_mldsa_leaf_bad_key_usage), &opts) == .incompatible_usage, "ML-DSA key with keyEncipherment")
+
+	// The signature algorithm must name the issuer key's own parameter set
+	// and carry no parameters.
+	leaf := chain_cert(chain_mldsa_leaf)
+	inter := chain_cert(chain_mldsa_intermediate)
+	t.assert(leaf.check_signature_from(inter) == nil, "leaf signed by the intermediate")
+	wrong_set := AlgorithmIdentifier{oid: oid_mldsa44}
+	t.assert(check_signature(wrong_set, &inter.public_key, leaf.raw_tbs_certificate, leaf.signature) != nil, "ML-DSA-44 algorithm with an ML-DSA-65 key")
+	with_parameters := AlgorithmIdentifier{oid: oid_mldsa65, parameters: asn1.der_null()}
+	t.assert(check_signature(with_parameters, &inter.public_key, leaf.raw_tbs_certificate, leaf.signature) != nil, "parameters present")
+	t.assert(check_signature(AlgorithmIdentifier{oid: oid_mldsa65}, &inter.public_key, leaf.raw_tbs_certificate, leaf.signature) == nil, "the right algorithm")
+	t.assert(leaf.check_signature_from(chain_cert(chain_intermediate)) != nil, "an Ed25519 issuer key")
+
+	// Mixed chains.
+	mixed := VerifyOptions{
+		dns_name: "mixed.example.test",
+		roots: pool_of([]str{chain_root, chain_mldsa_root}),
+		intermediates: pool_of([]str{chain_intermediate, chain_mldsa_intermediate}),
+		current_time: mid_2026(),
+	}
+	chains, err = chain_cert(chain_mldsa_under_ed25519).verify(&mixed)
+	t.assert(err == nil && len(chains) == 1 && chains[0][2].subject.common_name == "Root", "ML-DSA leaf under Ed25519")
+	chains, err = chain_cert(chain_ed25519_under_mldsa).verify(&mixed)
+	t.assert(err == nil && len(chains) == 1 && chains[0][2].subject.common_name == "ML-DSA Root", "Ed25519 leaf under ML-DSA")
+}

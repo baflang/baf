@@ -1,0 +1,308 @@
+//! The Advanced Encryption Standard (AES), as specified in FIPS 197.
+//!
+//! `new` returns a block cipher for a 16-, 24-, or 32-byte key. For messages,
+//! use authenticated encryption with `new_gcm`. On x86-64 CPUs with AES-NI
+//! and PCLMULQDQ (detected at runtime), AES and AES-GCM use hardware
+//! instructions; otherwise they use the portable constant-time implementation,
+//! which relies on fixed-width integer arithmetic without secret-dependent
+//! table lookups or branches.
+//!
+//! ```baf
+//! import (
+//!     "crypto/aes"
+//!     "crypto/rand"
+//!     "fmt"
+//! )
+//!
+//! fn main() void {
+//!     var key [32]u8
+//!     var nonce [12]u8
+//!     rand.fill(key[:])
+//!     rand.fill(nonce[:])
+//!     aead := aes.new_gcm(key[:]) catch err { panic(err.error()) }
+//!     sealed := aead.seal(nil, nonce[:], []u8("hello"), []u8("header"))
+//!     opened := aead.open(nil, nonce[:], sealed, []u8("header")) catch err { panic(err.error()) }
+//!     fmt.println(str(opened))
+//! }
+//! ```
+
+import (
+	"crypto/cipher"
+	"encoding/binary"
+	"errors"
+	"sys"
+)
+
+extern fn baf_crypto_has_aes_gcm() bool
+extern fn baf_crypto_aes_expand_enc_key(key_addr u64, key_len i64, enc_keys_addr u64) void
+extern fn baf_crypto_aes_expand_dec_key(enc_keys_addr u64, rounds i64, dec_keys_addr u64) void
+extern fn baf_crypto_aes_encrypt_block(enc_keys_addr u64, rounds i64, dst_addr u64, src_addr u64) void
+extern fn baf_crypto_aes_decrypt_block(dec_keys_addr u64, rounds i64, dst_addr u64, src_addr u64) void
+extern fn baf_crypto_aes_gcm_init(enc_keys_addr u64, rounds i64, h_powers_addr u64) void
+extern fn baf_crypto_aes_gcm_seal(enc_keys_addr u64, rounds i64, h_powers_addr u64, nonce_addr u64, aad_addr u64, aad_len i64, pt_addr u64, pt_len i64, ct_addr u64, tag_addr u64) void
+extern fn baf_crypto_aes_gcm_open(enc_keys_addr u64, rounds i64, h_powers_addr u64, nonce_addr u64, aad_addr u64, aad_len i64, ct_addr u64, ct_len i64, tag_addr u64, pt_addr u64) bool
+
+// The AES block size in bytes.
+pub const block_size i64 = 16
+
+const gcm_nonce_size i64 = 12
+const gcm_tag_size i64 = 16
+const gcm_max_plaintext_size i64 = 68719476704
+const gcm_max_aad_size i64 = 2305843009213693951
+
+// Reports whether this CPU provides hardware acceleration for AES-GCM
+// (AES-NI and PCLMULQDQ on x86-64).
+pub fn has_hardware_gcm() bool {
+	return baf_crypto_has_aes_gcm()
+}
+
+fn slice_addr(b []u8) u64 {
+	if len(b) == 0 {
+		return 0
+	}
+	return sys.slice_data_addr(b)
+}
+
+type AES struct {
+	keys     [60]u32
+	enc_keys [240]u8
+	dec_keys [240]u8
+	rounds   i64
+	hw       bool
+}
+
+type AESGCM struct {
+	enc_keys [240]u8
+	h_powers [64]u8
+	rounds   i64
+}
+
+fn rounds_for_key(key_len i64) i64 {
+	return key_len / 4 + 6
+}
+
+// Returns an AES block cipher with an expanded copy of key. The key must be
+// 16, 24, or 32 bytes long for AES-128, AES-192, or AES-256, respectively.
+pub fn new(key []u8) (cipher.Block, error) {
+	if len(key) != 16 && len(key) != 24 && len(key) != 32 {
+		return nil, errors.new("aes: key must be 16, 24, or 32 bytes")
+	}
+	a := new(AES)
+	a.expand_key(key)
+	return a, nil
+}
+
+fn new_portable(key []u8) (*AES, error) {
+	if len(key) != 16 && len(key) != 24 && len(key) != 32 {
+		return nil, errors.new("aes: key must be 16, 24, or 32 bytes")
+	}
+	a := new(AES)
+	a.expand_key_portable(key)
+	return a, nil
+}
+
+// Returns an AES-GCM AEAD using a 16-, 24-, or 32-byte key, 12-byte nonces,
+// and 16-byte tags. Never reuse a nonce with the same key.
+pub fn new_gcm(key []u8) (cipher.AEAD, error) {
+	if len(key) != 16 && len(key) != 24 && len(key) != 32 {
+		return nil, errors.new("aes: key must be 16, 24, or 32 bytes")
+	}
+	if has_hardware_gcm() {
+		g := new(AESGCM)
+		g.rounds = rounds_for_key(len(key))
+		baf_crypto_aes_expand_enc_key(slice_addr(key), len(key), sys.slice_data_addr(g.enc_keys[:]))
+		baf_crypto_aes_gcm_init(sys.slice_data_addr(g.enc_keys[:]), g.rounds, sys.slice_data_addr(g.h_powers[:]))
+		return g, nil
+	}
+	block, err := new_portable(key)
+	if err != nil {
+		return nil, err
+	}
+	return cipher.new_gcm(block)
+}
+
+fn (g *AESGCM) nonce_size() i64 {
+	return gcm_nonce_size
+}
+
+fn (g *AESGCM) overhead() i64 {
+	return gcm_tag_size
+}
+
+fn (g *AESGCM) seal(dst []u8, nonce []u8, plaintext []u8, additional_data []u8) []u8 {
+	if len(nonce) != gcm_nonce_size {
+		panic("cipher: GCM nonce must be 12 bytes")
+	}
+	if len(plaintext) > gcm_max_plaintext_size || len(additional_data) > gcm_max_aad_size {
+		panic("cipher: GCM input too large")
+	}
+	ret, out := cipher.slice_for_append(dst, len(plaintext) + gcm_tag_size)
+	if cipher.inexact_overlap(out, plaintext) {
+		panic("cipher: GCM invalid buffer overlap")
+	}
+	ct := out[:len(plaintext)]
+	tag := out[len(plaintext):]
+	baf_crypto_aes_gcm_seal(
+		sys.slice_data_addr(g.enc_keys[:]),
+		g.rounds,
+		sys.slice_data_addr(g.h_powers[:]),
+		sys.slice_data_addr(nonce),
+		slice_addr(additional_data),
+		len(additional_data),
+		slice_addr(plaintext),
+		len(plaintext),
+		slice_addr(ct),
+		sys.slice_data_addr(tag),
+	)
+	return ret
+}
+
+fn (g *AESGCM) open(dst []u8, nonce []u8, ciphertext []u8, additional_data []u8) ([]u8, error) {
+	if len(nonce) != gcm_nonce_size {
+		return nil, errors.new("cipher: GCM nonce must be 12 bytes")
+	}
+	if len(ciphertext) < gcm_tag_size || len(ciphertext) - gcm_tag_size > gcm_max_plaintext_size || len(additional_data) > gcm_max_aad_size {
+		return nil, cipher.authentication_failed()
+	}
+	body := ciphertext[:len(ciphertext) - gcm_tag_size]
+	tag := ciphertext[len(body):]
+	ret, out := cipher.slice_for_append(dst, len(body))
+	if cipher.inexact_overlap(out, ciphertext) {
+		panic("cipher: GCM invalid buffer overlap")
+	}
+	ok := baf_crypto_aes_gcm_open(
+		sys.slice_data_addr(g.enc_keys[:]),
+		g.rounds,
+		sys.slice_data_addr(g.h_powers[:]),
+		sys.slice_data_addr(nonce),
+		slice_addr(additional_data),
+		len(additional_data),
+		slice_addr(body),
+		len(body),
+		sys.slice_data_addr(tag),
+		slice_addr(out),
+	)
+	if !ok {
+		return nil, cipher.authentication_failed()
+	}
+	return ret, nil
+}
+
+fn (a *AES) block_size() i64 {
+	return block_size
+}
+
+fn (a *AES) expand_key(key []u8) void {
+	if has_hardware_gcm() {
+		a.rounds = rounds_for_key(len(key))
+		a.hw = true
+		baf_crypto_aes_expand_enc_key(slice_addr(key), len(key), sys.slice_data_addr(a.enc_keys[:]))
+		baf_crypto_aes_expand_dec_key(sys.slice_data_addr(a.enc_keys[:]), a.rounds, sys.slice_data_addr(a.dec_keys[:]))
+		return
+	}
+	a.expand_key_portable(key)
+}
+
+// Expands the key into one big-endian word per round-key column (FIPS 197,
+// section 5.2). AES uses 10, 12, or 14 rounds according to the key length.
+fn (a *AES) expand_key_portable(key []u8) void {
+	a.hw = false
+	nk := len(key) / 4
+	a.rounds = nk + 6
+	order := binary.big_endian()
+	for i := 0; i < nk; i++ {
+		a.keys[i] = order.u32(key[i * 4:])
+	}
+	rcon := u32(0x01000000)
+	for i := nk; i < 4 * (a.rounds + 1); i++ {
+		word := a.keys[i - 1]
+		if i % nk == 0 {
+			word = sub_word(rotate_word(word, 8)) ^ rcon
+			rcon = xtime(rcon)
+		} else if nk == 8 && i % nk == 4 {
+			word = sub_word(word)
+		}
+		a.keys[i] = a.keys[i - nk] ^ word
+	}
+}
+
+fn (a *AES) encrypt(dst []u8, src []u8) void {
+	check_buffers(dst, src)
+	if a.hw {
+		baf_crypto_aes_encrypt_block(sys.slice_data_addr(a.enc_keys[:]), a.rounds, sys.slice_data_addr(dst), sys.slice_data_addr(src))
+		return
+	}
+	order := binary.big_endian()
+	var state [4]u32
+	for i := 0; i < 4; i++ {
+		state[i] = order.u32(src[i * 4:]) ^ a.keys[i]
+	}
+	for round := 1; round < a.rounds; round++ {
+		state = shift_rows(state, 1)
+		for i := 0; i < 4; i++ {
+			state[i] = mix_column(sub_word(state[i])) ^ a.keys[round * 4 + i]
+		}
+	}
+	state = shift_rows(state, 1)
+	for i := 0; i < 4; i++ {
+		order.put_u32(dst[i * 4:], sub_word(state[i]) ^ a.keys[a.rounds * 4 + i])
+	}
+}
+
+fn (a *AES) decrypt(dst []u8, src []u8) void {
+	check_buffers(dst, src)
+	if a.hw {
+		baf_crypto_aes_decrypt_block(sys.slice_data_addr(a.dec_keys[:]), a.rounds, sys.slice_data_addr(dst), sys.slice_data_addr(src))
+		return
+	}
+	order := binary.big_endian()
+	var state [4]u32
+	for i := 0; i < 4; i++ {
+		state[i] = order.u32(src[i * 4:]) ^ a.keys[a.rounds * 4 + i]
+	}
+	for round := a.rounds - 1; round > 0; round-- {
+		state = shift_rows(state, 3)
+		for i := 0; i < 4; i++ {
+			state[i] = inverse_mix_column(inverse_sub_word(state[i]) ^ a.keys[round * 4 + i])
+		}
+	}
+	state = shift_rows(state, 3)
+	for i := 0; i < 4; i++ {
+		order.put_u32(dst[i * 4:], inverse_sub_word(state[i]) ^ a.keys[i])
+	}
+}
+
+fn check_buffers(dst []u8, src []u8) void {
+	if len(dst) < block_size || len(src) < block_size {
+		panic("aes: input and output must contain a full block")
+	}
+	if cipher.inexact_overlap(dst[:block_size], src[:block_size]) {
+		panic("aes: invalid buffer overlap")
+	}
+}
+
+// Each state word is an AES column, with row zero in its most significant
+// byte. A step of 1 rotates the rows left, and 3 reverses that rotation.
+fn shift_rows(state [4]u32, step i64) [4]u32 {
+	var out [4]u32
+	for i := 0; i < 4; i++ {
+		out[i] = (state[i] & 0xff000000) |
+			(state[(i + step) & 3] & 0x00ff0000) |
+			(state[(i + 2 * step) & 3] & 0x0000ff00) |
+			(state[(i + 3 * step) & 3] & 0x000000ff)
+	}
+	return out
+}
+
+fn rotate_word(x u32, n u32) u32 {
+	return (x << n) | (x >> (32 - n))
+}
+
+fn mix_column(x u32) u32 {
+	pair := x ^ rotate_word(x, 8)
+	return x ^ pair ^ rotate_word(pair, 16) ^ xtime(pair)
+}
+
+fn inverse_mix_column(x u32) u32 {
+	return mix_column(x ^ xtime(xtime(x ^ rotate_word(x, 16))))
+}

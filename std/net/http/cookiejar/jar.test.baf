@@ -1,0 +1,312 @@
+// Jar behavior, in the style of Go's cookiejar tests: a list of
+// Set-Cookie lines received from one URL, then the Cookie field the jar
+// produces for other URLs.
+
+import (
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+// A small public suffix list: com, net, uk, co.uk and every name under
+// "bd" (a wildcard rule, *.bd).
+type TestSuffixes struct {}
+
+fn (p *TestSuffixes) public_suffix(domain str) str {
+	if domain == "co.uk" || strings.has_suffix(domain, ".co.uk") {
+		return "co.uk"
+	}
+	if strings.has_suffix(domain, ".bd") {
+		labels := strings.split(domain, ".")
+		if len(labels) >= 2 {
+			return labels[len(labels) - 2] + ".bd"
+		}
+	}
+	i := strings.last_index_byte(domain, '.')
+	return domain[i + 1:]
+}
+
+fn parse_url(t *testing.T, raw str) url.URL {
+	u, err := url.parse(raw)
+	if err != nil {
+		t.error("bad test URL " + raw)
+	}
+	return u
+}
+
+fn parse_lines(lines []str) []*http.Cookie {
+	var cookies []*http.Cookie
+	for _, line := range lines {
+		c, err := http.parse_set_cookie(line)
+		if err == nil {
+			cookies = append(cookies, c)
+		}
+	}
+	return cookies
+}
+
+// The Cookie field the jar would send for raw at now.
+fn cookie_field(t *testing.T, jar *Jar, raw str, now time.Time) str {
+	var parts []str
+	for _, c := range jar.cookies_at(parse_url(t, raw), now) {
+		parts = append(parts, c.name + "=" + c.value)
+	}
+	return strings.join(parts, " ")
+}
+
+type Query struct {
+	url  str
+	want str
+}
+
+// Stores lines received from from_url at now, then checks each query.
+fn check_jar(t *testing.T, name str, jar *Jar, from_url str, lines []str, now time.Time, queries []Query) void {
+	jar.set_cookies_at(parse_url(t, from_url), parse_lines(lines), now)
+	for _, q := range queries {
+		got := cookie_field(t, jar, q.url, now)
+		if got != q.want {
+			t.error(name + ": " + q.url + ": got " + "\"" + got + "\"" + ", want " + "\"" + q.want + "\"")
+		}
+	}
+}
+
+fn base_time() time.Time {
+	return time.unix(1700000000, 0)
+}
+
+fn test_jar_domains(t *testing.T) void {
+	now := base_time()
+	with_psl := Options{public_suffix_list: &TestSuffixes{}}
+
+	check_jar(t, "host cookie", new_jar(with_psl), "http://www.host.test/", []str{"a=1"}, now, []Query{
+		{url: "http://www.host.test", want: "a=1"},
+		{url: "http://WWW.HOST.TEST./", want: "a=1"},
+		{url: "http://www.host.test:8080/", want: "a=1"},
+		{url: "http://host.test", want: ""},
+		{url: "http://sub.www.host.test", want: ""},
+		{url: "ftp://www.host.test", want: ""},
+	})
+	check_jar(t, "domain cookie", new_jar(with_psl), "http://www.host.test/", []str{"a=1; domain=.host.test"}, now, []Query{
+		{url: "http://www.host.test", want: "a=1"},
+		{url: "http://host.test", want: "a=1"},
+		{url: "http://deep.sub.host.test", want: "a=1"},
+		{url: "http://otherhost.test", want: ""},
+	})
+	check_jar(t, "foreign domain", new_jar(with_psl), "http://www.host.test/", []str{"a=1; domain=other.test", "b=2; domain=ww.host.test"}, now, []Query{
+		{url: "http://other.test", want: ""},
+		{url: "http://www.host.test", want: ""},
+	})
+	check_jar(t, "public suffix", new_jar(with_psl), "http://www.bbc.co.uk/", []str{"a=1; domain=co.uk", "b=2; domain=uk", "c=3; domain=bbc.co.uk"}, now, []Query{
+		{url: "http://evil.co.uk", want: ""},
+		{url: "http://news.bbc.co.uk", want: "c=3"},
+	})
+	check_jar(t, "wildcard suffix", new_jar(with_psl), "http://www.shop.com.bd/", []str{"a=1; domain=com.bd", "b=2; domain=shop.com.bd"}, now, []Query{
+		{url: "http://other.com.bd", want: ""},
+		{url: "http://shop.com.bd", want: "b=2"},
+	})
+	check_jar(t, "host is a public suffix", new_jar(with_psl), "http://co.uk/", []str{"a=1; domain=co.uk"}, now, []Query{
+		{url: "http://co.uk", want: "a=1"},
+		{url: "http://bbc.co.uk", want: ""},
+	})
+	check_jar(t, "malformed domains", new_jar(with_psl), "http://www.host.test/", []str{"a=1; domain=..host.test", "b=2; domain=host.test.", "c=3; domain=."}, now, []Query{
+		{url: "http://www.host.test", want: ""},
+	})
+	check_jar(t, "IP host", new_jar(with_psl), "http://127.0.0.1/", []str{"a=1", "b=2; domain=127.0.0.1", "c=3; domain=.0.0.1"}, now, []Query{
+		{url: "http://127.0.0.1", want: "a=1 b=2"},
+		{url: "http://[::1]/", want: ""},
+	})
+	check_jar(t, "IPv6 host", new_jar(with_psl), "http://[::1]:80/", []str{"a=1"}, now, []Query{
+		{url: "http://[::1]/", want: "a=1"},
+	})
+
+	// Without a list, single-label domains are refused, but nothing
+	// stops a cookie for a multi-label public suffix.
+	check_jar(t, "no list", new_jar(Options{}), "http://www.bbc.co.uk/", []str{"a=1; domain=uk", "b=2; domain=co.uk"}, now, []Query{
+		{url: "http://www.bbc.co.uk", want: "b=2"},
+		{url: "http://evil.co.uk", want: "b=2"},
+	})
+	check_jar(t, "no list, single-label host", new_jar(Options{}), "http://localhost/", []str{"a=1; domain=localhost", "b=2; domain=other"}, now, []Query{
+		{url: "http://localhost", want: "a=1"},
+	})
+}
+
+fn test_jar_paths(t *testing.T) void {
+	now := base_time()
+	check_jar(t, "default path", new_jar(Options{}), "http://h.test/a/b/c", []str{"a=1", "b=2; path=relative", "c=3; path=/"}, now, []Query{
+		{url: "http://h.test/a/b", want: "a=1 b=2 c=3"},
+		{url: "http://h.test/a/b/", want: "a=1 b=2 c=3"},
+		{url: "http://h.test/a/b/c/d", want: "a=1 b=2 c=3"},
+		{url: "http://h.test/a/bc", want: "c=3"},
+		{url: "http://h.test/a", want: "c=3"},
+		{url: "http://h.test", want: "c=3"},
+	})
+	check_jar(t, "explicit paths", new_jar(Options{}), "http://h.test/", []str{"a=1; path=/x", "b=2; path=/x/", "c=3; path=/x/y"}, now, []Query{
+		{url: "http://h.test/x", want: "a=1"},
+		{url: "http://h.test/x/", want: "b=2 a=1"},
+		{url: "http://h.test/x/y/z", want: "c=3 b=2 a=1"},
+		{url: "http://h.test/xy", want: ""},
+	})
+	// Same name, different paths or domains: separate cookies, longest path
+	// first, then oldest first.
+	jar := new_jar(Options{public_suffix_list: &TestSuffixes{}})
+	check_jar(t, "first", jar, "http://www.h.com/", []str{"a=1", "b=1; path=/p"}, now, []Query{})
+	check_jar(t, "second", jar, "http://www.h.com/", []str{"a=2; domain=h.com", "c=1"}, now.add(time.seconds(1)), []Query{
+		{url: "http://www.h.com/p", want: "b=1 a=1 a=2 c=1"},
+		{url: "http://h.com/p", want: "a=2"},
+	})
+	check_jar(t, "replace keeps creation", jar, "http://www.h.com/", []str{"a=3"}, now.add(time.seconds(2)), []Query{
+		{url: "http://www.h.com/", want: "a=3 a=2 c=1"},
+	})
+}
+
+fn test_jar_secure_and_prefixes(t *testing.T) void {
+	now := base_time()
+	check_jar(t, "secure over https", new_jar(Options{}), "https://h.test/", []str{"a=1; secure", "b=2"}, now, []Query{
+		{url: "https://h.test", want: "a=1 b=2"},
+		{url: "http://h.test", want: "b=2"},
+	})
+	check_jar(t, "secure over http refused", new_jar(Options{}), "http://h.test/", []str{"a=1; secure", "b=2"}, now, []Query{
+		{url: "https://h.test", want: "b=2"},
+	})
+	check_jar(t, "localhost is secure", new_jar(Options{}), "http://localhost:8080/", []str{"a=1; secure"}, now, []Query{
+		{url: "http://localhost/", want: "a=1"},
+	})
+	check_jar(t, "loopback is secure", new_jar(Options{}), "http://127.0.0.1:8080/", []str{"a=1; secure"}, now, []Query{
+		{url: "http://127.0.0.1/", want: "a=1"},
+	})
+	check_jar(t, "__Secure- prefix", new_jar(Options{}), "https://h.test/", []str{"__Secure-a=1; secure", "__Secure-b=2", "__secure-c=3"}, now, []Query{
+		{url: "https://h.test", want: "__Secure-a=1"},
+	})
+	check_jar(t, "__Host- prefix", new_jar(Options{}), "https://www.h.test/x/y", []str{
+		"__Host-a=1; secure; path=/",
+		"__Host-b=2; secure",
+		"__Host-c=3; secure; path=/; domain=h.test",
+		"__Host-d=4; path=/",
+	}, now, []Query{
+		{url: "https://www.h.test/x/y", want: "__Host-a=1"},
+	})
+}
+
+fn test_jar_expiry(t *testing.T) void {
+	now := base_time()
+	in_an_hour := http.Cookie{name: "e", value: "1", expires: now.add(time.seconds(3600))}
+	jar := new_jar(Options{})
+	u := parse_url(t, "http://h.test/")
+	jar.set_cookies_at(u, []*http.Cookie{&in_an_hour}, now)
+	check_jar(t, "max-age and session", jar, "http://h.test/", []str{"m=1; max-age=60", "s=1", "old=1; expires=Thu, 01 Jan 1970 00:00:00 GMT"}, now, []Query{
+		{url: "http://h.test", want: "e=1 m=1 s=1"},
+	})
+	t.assert(cookie_field(t, jar, "http://h.test", now.add(time.seconds(61))) == "e=1 s=1", "max-age expired")
+	t.assert(cookie_field(t, jar, "http://h.test", now.add(time.seconds(3601))) == "s=1", "expires passed")
+	t.assert(cookie_field(t, jar, "http://h.test", now.add(time.seconds(1000000000))) == "s=1", "session cookie stays")
+
+	check_jar(t, "max-age beats expires", new_jar(Options{}), "http://h.test/", []str{"a=1; expires=Thu, 01 Jan 1970 00:00:00 GMT; max-age=60"}, now, []Query{
+		{url: "http://h.test", want: "a=1"},
+	})
+
+	deletions := new_jar(Options{})
+	check_jar(t, "before deletion", deletions, "http://h.test/", []str{"a=1", "b=1", "c=1; path=/p"}, now, []Query{})
+	check_jar(t, "deletion", deletions, "http://h.test/", []str{"a=; max-age=0", "b=; expires=Thu, 01 Jan 1970 00:00:00 GMT", "c=; max-age=0"}, now, []Query{
+		{url: "http://h.test/p", want: "c=1"},
+	})
+	t.assert(len(deletions.entries) == 1, "deleted entries removed")
+}
+
+fn test_jar_limits(t *testing.T) void {
+	now := base_time()
+	jar := new_jar(Options{})
+	u := parse_url(t, "http://h.test/")
+	var lines []str
+	for i := 0; i < 60; i++ {
+		lines = append(lines, "c" + strconv.itoa(i) + "=" + strconv.itoa(i))
+	}
+	// 60 cookies evict the 10 least recently used; reading touches the
+	// rest, and one more evicts the oldest of those.
+	jar.set_cookies_at(u, parse_lines(lines[:1]), now)
+	jar.set_cookies_at(u, parse_lines(lines[1:]), now.add(time.seconds(1)))
+	_ = jar.cookies_at(parse_url(t, "http://h.test/"), now.add(time.seconds(2)))
+	jar.set_cookies_at(u, parse_lines([]str{"late=1"}), now.add(time.seconds(3)))
+	got := jar.cookies_at(u, now.add(time.seconds(4)))
+	t.assert(len(got) == max_cookies_per_site, "capped at " + strconv.itoa(max_cookies_per_site) + ", got " + strconv.itoa(len(got)))
+	found_late := false
+	for _, c := range got {
+		found_late = found_late || c.name == "late"
+	}
+	t.assert(found_late, "newest cookie kept")
+
+	big := http.Cookie{name: "big", value: strings.repeat("x", max_cookie_bytes)}
+	jar.set_cookies_at(u, []*http.Cookie{&big}, now)
+	for _, c := range jar.cookies_at(u, now) {
+		t.assert(c.name != "big", "oversized cookie kept")
+	}
+}
+
+fn test_site_key(t *testing.T) void {
+	ps := &TestSuffixes{}
+	t.assert(site_key("www.bbc.co.uk", ps) == "bbc.co.uk", "co.uk")
+	t.assert(site_key("co.uk", ps) == "co.uk", "suffix itself")
+	t.assert(site_key("a.b.example.com", ps) == "example.com", "com")
+	t.assert(site_key("a.b.example.com", nil) == "example.com", "no list")
+	t.assert(site_key("localhost", nil) == "localhost", "single label")
+	t.assert(site_key("10.0.0.1", nil) == "10.0.0.1", "IP")
+	t.assert(default_cookie_path("") == "/" && default_cookie_path("x") == "/", "malformed path")
+	t.assert(default_cookie_path("/abc") == "/" && default_cookie_path("/a/b/") == "/a/b", "directories")
+	_, ascii := canonical_host(url.URL{scheme: "http", host: "bücher.test"})
+	t.assert(!ascii, "non-ASCII host refused")
+	t.assert(is_local_host("::ffff:127.0.0.2") && !is_local_host("::ffff:10.0.0.1") && !is_local_host("::"), "mapped loopback")
+}
+
+// A real Client and Server: a login that sets a cookie and redirects.
+fn test_jar_with_client(t *testing.T) void {
+	listener, err := net.listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	base := "http://" + listener.addr().string()
+	mux := http.new_serve_mux()
+	_ = mux.post("/login", (w, r) => {
+		_ = http.set_cookie(w, &http.Cookie{name: "session", value: "s1", path: "/", http_only: true})
+		w.header().set("Location", "/account")
+		w.write_header(303)
+	})
+	_ = mux.get("/account", (w, r) => {
+		c := r.cookie("session")
+		if c == nil {
+			http.error(w, "no session", 401)
+			return
+		}
+		_, _ = io.write_string(w, "hello " + c.value)
+	})
+	_ = mux.post("/logout", (w, r) => {
+		_ = http.set_cookie(w, &http.Cookie{name: "session", path: "/", max_age: -1})
+		w.write_header(204)
+	})
+	server := http.Server{handler: mux}
+	err = task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer server.shutdown()
+		scope.spawn(() error => {
+			_ = server.serve(listener)
+			return nil
+		})
+		client := http.Client{jar: new_jar(Options{})}
+		resp := try client.post(base + "/login", "text/plain", strings.new_reader("pw"))
+		body := try resp.read_all(1024)
+		t.assert(str(body) == "hello s1", "logged in: " + str(body))
+		resp = try client.post(base + "/logout", "text/plain", nil)
+		_ = try resp.read_all(1024)
+		resp = try client.get(base + "/account")
+		_ = try resp.read_all(1024)
+		t.assert(resp.status_code == 401, "logged out")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}

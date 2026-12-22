@@ -1,0 +1,978 @@
+//! WebSocket (RFC 6455) client and server connections with optional
+//! `permessage-deflate` compression (RFC 7692).
+//!
+//! Server handlers upgrade an `http.ServerRequest` with `accept`, which
+//! hijacks the underlying socket and reuses the request's read and
+//! response-head buffers. Clients connect to `ws://` or `wss://` endpoints
+//! with `dial` or `dial_options`.
+//!
+//! One task may call `read_message` concurrently with another calling
+//! `write_message`, `ping`, `pong`, or `close`.
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/tls"
+	"strconv"
+	"sync"
+)
+
+// WebSocket opcodes (RFC 6455 section 5.2).
+const op_continuation u8 = 0
+const op_text u8 = 1
+const op_binary u8 = 2
+const op_close u8 = 8
+const op_ping u8 = 9
+const op_pong u8 = 10
+
+// Close status codes (RFC 6455 section 7.4.1 and IANA registry).
+pub const status_normal_closure i64 = 1000
+pub const status_going_away i64 = 1001
+pub const status_protocol_error i64 = 1002
+pub const status_unsupported_data i64 = 1003
+pub const status_no_status_rcvd i64 = 1005
+pub const status_abnormal_closure i64 = 1006
+pub const status_invalid_frame_payload_data i64 = 1007
+pub const status_policy_violation i64 = 1008
+pub const status_message_too_big i64 = 1009
+pub const status_mandatory_extension i64 = 1010
+pub const status_internal_server_error i64 = 1011
+pub const status_service_restart i64 = 1012
+pub const status_try_again_later i64 = 1013
+pub const status_bad_gateway i64 = 1014
+pub const status_tls_handshake i64 = 1015
+
+const default_max_message_size i64 = 32 * 1024 * 1024
+const default_read_buf_size i64 = 4096
+const max_control_payload i64 = 125
+const max_coalesce_payload i64 = 4096
+const mask_chunk_size i64 = 16 * 1024
+
+// Data message frame type.
+pub type MessageType enum u8 {
+	none = 0
+	text = 1
+	binary = 2
+}
+
+// Returned when the peer closes the connection or a close handshake completes.
+pub type CloseError struct {
+	pub code   i64
+	pub reason str
+}
+
+// Formats the close code and optional reason.
+pub fn (e *CloseError) error() str {
+	if e.reason == "" {
+		return "websocket: close " + strconv.itoa(e.code)
+	}
+	return "websocket: close " + strconv.itoa(e.code) + ": " + e.reason
+}
+
+type closed_error struct {}
+var closed_singleton closed_error
+
+pub fn (e *closed_error) error() str {
+	return "websocket: connection closed"
+}
+
+// Sentinel error returned when operating on a closed WebSocket connection.
+pub fn err_closed() error {
+	return &closed_singleton
+}
+
+type protocol_error struct {}
+var protocol_singleton protocol_error
+
+pub fn (e *protocol_error) error() str {
+	return "websocket: protocol error"
+}
+
+type invalid_utf8_error struct {}
+var invalid_utf8_singleton invalid_utf8_error
+
+pub fn (e *invalid_utf8_error) error() str {
+	return "websocket: invalid UTF-8"
+}
+
+type invalid_payload_error struct {}
+var invalid_payload_singleton invalid_payload_error
+
+pub fn (e *invalid_payload_error) error() str {
+	return "websocket: invalid frame payload data"
+}
+
+type message_too_big_error struct {}
+var message_too_big_singleton message_too_big_error
+
+pub fn (e *message_too_big_error) error() str {
+	return "websocket: message too big"
+}
+
+fn err_protocol() error {
+	return &protocol_singleton
+}
+
+fn err_invalid_utf8() error {
+	return &invalid_utf8_singleton
+}
+
+fn err_invalid_payload() error {
+	return &invalid_payload_singleton
+}
+
+// Sentinel error returned when an incoming message exceeds the configured limit.
+pub fn err_message_too_big() error {
+	return &message_too_big_singleton
+}
+
+fn is_valid_wire_close_code(code i64) bool {
+	if code >= 3000 && code <= 4999 {
+		return true
+	}
+	switch code {
+	case 1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011:
+		return true
+	}
+	return false
+}
+
+fn xor_mask(data []u8, mask [4]u8, offset i64) void {
+	n := len(data)
+	if n == 0 {
+		return
+	}
+	m0 := mask[offset & 3]
+	m1 := mask[(offset + 1) & 3]
+	m2 := mask[(offset + 2) & 3]
+	m3 := mask[(offset + 3) & 3]
+	i := 0
+	for i + 4 <= n {
+		data[i] = data[i] ^ m0
+		data[i + 1] = data[i + 1] ^ m1
+		data[i + 2] = data[i + 2] ^ m2
+		data[i + 3] = data[i + 3] ^ m3
+		i += 4
+	}
+	if i < n {
+		data[i] = data[i] ^ m0
+		i++
+	}
+	if i < n {
+		data[i] = data[i] ^ m1
+		i++
+	}
+	if i < n {
+		data[i] = data[i] ^ m2
+	}
+}
+
+// An established RFC 6455 WebSocket connection.
+// Lock order when multiple mutexes are held: read_mu -> write_mu -> state_mu.
+pub type Conn struct {
+	conn      net.Conn
+	is_client bool
+	proto     str
+	resp_header http.Header
+	tls       *tls.ConnectionState
+
+	// Read side (guarded by read_mu).
+	read_mu        sync.Mutex
+	rbuf           []u8
+	rr             i64
+	rw             i64
+	max_msg_size   i64
+	in_frag        bool
+	frag_op        u8
+	frag_deflate   bool
+	frag_buf       []u8
+	frag_utf8      utf8_validator
+	ping_handler   fn([]u8) error
+	pong_handler   fn([]u8) error
+
+	// Write side (guarded by write_mu).
+	write_mu          sync.Mutex
+	wbuf              []u8
+	mask_buf          []u8
+	compress_min_size i64
+
+	// Compression state: tx is guarded by write_mu, rx is guarded by read_mu.
+	deflate *deflate_state
+
+	// Terminal close state (guarded by state_mu; never held during I/O).
+	state_mu       sync.Mutex
+	close_sent     bool
+	close_received bool
+	closed         bool
+	terminal_err   error
+}
+
+fn new_conn(
+	conn net.Conn,
+	is_client bool,
+	rbuf []u8,
+	rr i64,
+	rw i64,
+	wbuf []u8,
+	max_message_size i64,
+	deflate_cfg deflate_config,
+) *Conn {
+	c := new(Conn)
+	c.conn = conn
+	c.is_client = is_client
+	if cap(rbuf) == 0 {
+		c.rbuf = make([]u8, default_read_buf_size)
+	} else {
+		c.rbuf = rbuf[:cap(rbuf)]
+		if rr > rw {
+			rr = 0
+			rw = 0
+		}
+		c.rr = rr
+		c.rw = rw
+	}
+	if cap(wbuf) == 0 {
+		c.wbuf = make([]u8, 0, 256)
+	} else {
+		c.wbuf = wbuf[:0]
+	}
+	if max_message_size == 0 {
+		c.max_msg_size = default_max_message_size
+	} else {
+		c.max_msg_size = max_message_size
+	}
+	c.deflate = new_deflate_state(deflate_cfg)
+	return c
+}
+
+// Returns the negotiated WebSocket subprotocol, or "" if none was selected.
+pub fn (c *Conn) subprotocol() str {
+	return c.proto
+}
+
+// Reports whether RFC 7692 permessage-deflate was negotiated.
+pub fn (c *Conn) is_compressed() bool {
+	return c.deflate != nil
+}
+
+// Returns the server's HTTP 101 response headers for client connections.
+pub fn (c *Conn) response_header() http.Header {
+	return c.resp_header
+}
+
+// Returns the negotiated TLS state for wss:// connections, or nil for ws://.
+pub fn (c *Conn) tls_state() *tls.ConnectionState {
+	return c.tls
+}
+
+// Returns the local network address of the underlying connection.
+pub fn (c *Conn) local_addr() net.TCPAddr {
+	return c.conn.local_addr()
+}
+
+// Returns the remote network address of the underlying connection.
+pub fn (c *Conn) remote_addr() net.TCPAddr {
+	return c.conn.remote_addr()
+}
+
+// Sets the maximum incoming message size in bytes. 0 restores the 32 MiB
+// default; a negative value disables the limit.
+pub fn (c *Conn) set_read_limit(limit i64) void {
+	c.read_mu.lock()
+	if limit == 0 {
+		c.max_msg_size = default_max_message_size
+	} else {
+		c.max_msg_size = limit
+	}
+	c.read_mu.unlock()
+}
+
+// Sets the minimum payload size in bytes required to compress an outgoing
+// message when permessage-deflate is enabled. Default is 0 (compress all).
+pub fn (c *Conn) set_compression_threshold(bytes i64) void {
+	c.write_mu.lock()
+	if bytes < 0 {
+		c.compress_min_size = 0
+	} else {
+		c.compress_min_size = bytes
+	}
+	c.write_mu.unlock()
+}
+
+// Installs a custom handler called synchronously from `read_message` on Ping
+// frames. Pass nil to restore automatic Pong replies.
+pub fn (c *Conn) set_ping_handler(handler fn([]u8) error) void {
+	c.read_mu.lock()
+	c.ping_handler = handler
+	c.read_mu.unlock()
+}
+
+// Installs a handler called synchronously from `read_message` on Pong frames.
+pub fn (c *Conn) set_pong_handler(handler fn([]u8) error) void {
+	c.read_mu.lock()
+	c.pong_handler = handler
+	c.read_mu.unlock()
+}
+
+fn (c *Conn) set_terminal(err error, sent bool, received bool) error {
+	c.state_mu.lock()
+	if sent {
+		c.close_sent = true
+	}
+	if received {
+		c.close_received = true
+	}
+	if c.terminal_err == nil {
+		c.terminal_err = err
+	}
+	out := c.terminal_err
+	c.state_mu.unlock()
+	return out
+}
+
+fn (c *Conn) get_terminal() (error, bool, bool, bool) {
+	c.state_mu.lock()
+	err := c.terminal_err
+	sent := c.close_sent
+	received := c.close_received
+	closed := c.closed
+	c.state_mu.unlock()
+	return err, sent, received, closed
+}
+
+fn (c *Conn) close_transport() void {
+	c.state_mu.lock()
+	already := c.closed
+	c.closed = true
+	c.state_mu.unlock()
+	if !already {
+		_ = c.conn.close()
+	}
+}
+
+fn (c *Conn) read_exact(dst []u8) error {
+	off := 0
+	need := len(dst)
+	if c.rr < c.rw {
+		copied := copy(dst, c.rbuf[c.rr:c.rw])
+		c.rr += copied
+		off += copied
+	}
+	for off < need {
+		rem := need - off
+		if rem >= len(c.rbuf) {
+			n, err := c.conn.read(dst[off:])
+			if n > 0 {
+				off += n
+			}
+			if err != nil {
+				if off < need {
+					return err
+				}
+				return nil
+			}
+			if n == 0 {
+				return io.unexpected_eof()
+			}
+		} else {
+			c.rr = 0
+			c.rw = 0
+			n, err := c.conn.read(c.rbuf)
+			if n > 0 {
+				c.rw = n
+				copied := copy(dst[off:], c.rbuf[:c.rw])
+				c.rr = copied
+				off += copied
+			}
+			if err != nil {
+				if off < need {
+					return err
+				}
+				return nil
+			}
+			if n == 0 && off < need {
+				return io.unexpected_eof()
+			}
+		}
+	}
+	return nil
+}
+
+fn (c *Conn) read_frame_header() (bool, bool, u8, i64, [4]u8, error) {
+	var hdr [2]u8
+	if err := c.read_exact(hdr[:]); err != nil {
+		return false, false, 0, 0, [4]u8{}, err
+	}
+	b0 := hdr[0]
+	b1 := hdr[1]
+	fin := (b0 & 0x80) != 0
+	rsv1 := (b0 & 0x40) != 0
+	rsv2 := (b0 & 0x20) != 0
+	rsv3 := (b0 & 0x10) != 0
+	op := b0 & 0x0f
+	masked := (b1 & 0x80) != 0
+	len7 := i64(b1 & 0x7f)
+
+	// Reserved bits RSV2 and RSV3 must always be 0.
+	if rsv2 || rsv3 {
+		return false, false, 0, 0, [4]u8{}, err_protocol()
+	}
+	// Reserved opcodes 3-7 and 11-15 must fail immediately.
+	if (op >= 3 && op <= 7) || op >= 11 {
+		return false, false, 0, 0, [4]u8{}, err_protocol()
+	}
+	// RSV1 is only allowed on the first frame of a data message when
+	// permessage-deflate has been negotiated.
+	if rsv1 {
+		if c.deflate == nil || op >= 8 || op == op_continuation {
+			return false, false, 0, 0, [4]u8{}, err_protocol()
+		}
+	}
+	// Servers must receive masked frames; clients must receive unmasked frames.
+	if c.is_client == masked {
+		return false, false, 0, 0, [4]u8{}, err_protocol()
+	}
+	// Control frames must not be fragmented and must have payload <= 125 bytes.
+	if op >= 8 && (!fin || len7 > max_control_payload) {
+		return false, false, 0, 0, [4]u8{}, err_protocol()
+	}
+
+	payload_len := len7
+	order := binary.big_endian()
+	if len7 == 126 {
+		var ext [2]u8
+		if err := c.read_exact(ext[:]); err != nil {
+			return false, false, 0, 0, [4]u8{}, err
+		}
+		v := i64(order.u16(ext[:]))
+		if v < 126 {
+			return false, false, 0, 0, [4]u8{}, err_protocol()
+		}
+		payload_len = v
+	} else if len7 == 127 {
+		var ext [8]u8
+		if err := c.read_exact(ext[:]); err != nil {
+			return false, false, 0, 0, [4]u8{}, err
+		}
+		raw := order.u64(ext[:])
+		if (raw >> 63) != 0 || raw < 65536 {
+			return false, false, 0, 0, [4]u8{}, err_protocol()
+		}
+		payload_len = i64(raw)
+	}
+
+	var mask [4]u8
+	if masked {
+		if err := c.read_exact(mask[:]); err != nil {
+			return false, false, 0, 0, [4]u8{}, err
+		}
+	}
+	return fin, rsv1, op, payload_len, mask, nil
+}
+
+fn (c *Conn) fail_conn(code i64, reason str, err error) error {
+	c.write_mu.lock()
+	_, sent, _, _ := c.get_terminal()
+	if !sent {
+		_ = c.write_close_locked(code, reason)
+	}
+	c.write_mu.unlock()
+	recorded := c.set_terminal(err, true, false)
+	c.close_transport()
+	return recorded
+}
+
+fn (c *Conn) handle_read_error(err error) error {
+	if errors.is(err, err_protocol()) {
+		return c.fail_conn(status_protocol_error, err.error(), &CloseError{code: status_protocol_error, reason: err.error()})
+	}
+	if errors.is(err, err_invalid_utf8()) {
+		return c.fail_conn(status_invalid_frame_payload_data, err.error(), &CloseError{code: status_invalid_frame_payload_data, reason: err.error()})
+	}
+	if errors.is(err, err_invalid_payload()) {
+		return c.fail_conn(status_invalid_frame_payload_data, err.error(), &CloseError{code: status_invalid_frame_payload_data, reason: err.error()})
+	}
+	if errors.is(err, err_message_too_big()) {
+		return c.fail_conn(status_message_too_big, err.error(), &CloseError{code: status_message_too_big, reason: err.error()})
+	}
+	if err == io.eof() || err == io.unexpected_eof() {
+		recorded := c.set_terminal(&CloseError{code: status_abnormal_closure, reason: "unexpected EOF"}, false, false)
+		c.close_transport()
+		return recorded
+	}
+	recorded := c.set_terminal(err, false, false)
+	c.close_transport()
+	return recorded
+}
+
+// Reads the next complete data message (text or binary), automatically
+// handling control frames (Ping, Pong, Close) and fragmentation.
+pub fn (c *Conn) read_message() (MessageType, []u8, error) {
+	c.read_mu.lock()
+	defer c.read_mu.unlock()
+
+	for {
+		term_err, _, close_rcvd, closed := c.get_terminal()
+		if close_rcvd || closed {
+			if term_err != nil {
+				return .none, nil, term_err
+			}
+			return .none, nil, err_closed()
+		}
+
+		fin, rsv1, op, payload_len, mask, err := c.read_frame_header()
+		if err != nil {
+			return .none, nil, c.handle_read_error(err)
+		}
+
+		if op >= 8 {
+			var cbuf [max_control_payload]u8
+			if payload_len > 0 {
+				if err := c.read_exact(cbuf[:payload_len]); err != nil {
+					return .none, nil, c.handle_read_error(err)
+				}
+				if !c.is_client {
+					xor_mask(cbuf[:payload_len], mask, 0)
+				}
+			}
+			if op == op_ping {
+				if c.ping_handler != nil {
+					var payload []u8
+					if payload_len > 0 {
+						payload = make([]u8, payload_len)
+						_ = copy(payload, cbuf[:payload_len])
+					}
+					if err := c.ping_handler(payload); err != nil {
+						return .none, nil, err
+					}
+				} else {
+					_ = c.pong(cbuf[:payload_len])
+				}
+				continue
+			}
+			if op == op_pong {
+				if c.pong_handler != nil {
+					var payload []u8
+					if payload_len > 0 {
+						payload = make([]u8, payload_len)
+						_ = copy(payload, cbuf[:payload_len])
+					}
+					if err := c.pong_handler(payload); err != nil {
+						return .none, nil, err
+					}
+				}
+				continue
+			}
+			// Close control frame (RFC 6455 sections 5.5.1 and 7.4).
+			return .none, nil, c.handle_close_frame(cbuf[:payload_len])
+		}
+
+		// Data or continuation frame.
+		if op == op_continuation {
+			if !c.in_frag {
+				return .none, nil, c.handle_read_error(err_protocol())
+			}
+		} else {
+			if c.in_frag {
+				return .none, nil, c.handle_read_error(err_protocol())
+			}
+			c.frag_op = op
+			c.frag_deflate = rsv1
+			c.frag_buf = nil
+			c.frag_utf8.reset()
+		}
+
+		cur_len := len(c.frag_buf)
+		if c.max_msg_size >= 0 && payload_len > c.max_msg_size - cur_len {
+			return .none, nil, c.handle_read_error(err_message_too_big())
+		}
+
+		check_utf8_stream := c.frag_op == op_text && !c.frag_deflate
+
+		// Fast path: single-frame uncompressed message.
+		if !c.in_frag && fin && !c.frag_deflate {
+			if payload_len == 0 {
+				mt := MessageType.binary
+				if c.frag_op == op_text {
+					mt = .text
+				}
+				return mt, nil, nil
+			}
+			msg := make([]u8, payload_len)
+			if check_utf8_stream {
+				if err := c.read_payload_utf8(msg, mask, &c.frag_utf8); err != nil {
+					return .none, nil, c.handle_read_error(err)
+				}
+				if !c.frag_utf8.valid_end() {
+					return .none, nil, c.handle_read_error(err_invalid_utf8())
+				}
+				return .text, msg, nil
+			}
+			if err := c.read_exact(msg); err != nil {
+				return .none, nil, c.handle_read_error(err)
+			}
+			if !c.is_client {
+				xor_mask(msg, mask, 0)
+			}
+			mt := MessageType.binary
+			if c.frag_op == op_text {
+				mt = .text
+			}
+			return mt, msg, nil
+		}
+
+		// Fragmented or compressed frame: accumulate into frag_buf while
+		// validating uncompressed UTF-8 incrementally to fail fast.
+		if payload_len > 0 {
+			start := len(c.frag_buf)
+			need := start + payload_len
+			if cap(c.frag_buf) < need {
+				new_cap := cap(c.frag_buf) * 2
+				if new_cap < need {
+					new_cap = need
+				}
+				next := make([]u8, need, new_cap)
+				if start > 0 {
+					_ = copy(next, c.frag_buf)
+				}
+				c.frag_buf = next
+			} else {
+				c.frag_buf = c.frag_buf[:need]
+			}
+			dst := c.frag_buf[start:need]
+			if check_utf8_stream {
+				if err := c.read_payload_utf8(dst, mask, &c.frag_utf8); err != nil {
+					c.frag_buf = nil
+					c.in_frag = false
+					return .none, nil, c.handle_read_error(err)
+				}
+			} else {
+				if err := c.read_exact(dst); err != nil {
+					c.frag_buf = nil
+					c.in_frag = false
+					return .none, nil, c.handle_read_error(err)
+				}
+				if !c.is_client {
+					xor_mask(dst, mask, 0)
+				}
+			}
+		}
+
+		if !fin {
+			c.in_frag = true
+			continue
+		}
+
+		data := c.frag_buf
+		msg_op := c.frag_op
+		was_deflate := c.frag_deflate
+		c.frag_buf = nil
+		c.in_frag = false
+		c.frag_deflate = false
+
+		if was_deflate {
+			decompressed, derr := c.deflate.decompress(data, c.max_msg_size, msg_op == op_text)
+			if derr != nil {
+				return .none, nil, c.handle_read_error(derr)
+			}
+			data = decompressed
+		} else if msg_op == op_text && !c.frag_utf8.valid_end() {
+			return .none, nil, c.handle_read_error(err_invalid_utf8())
+		}
+
+		mt := MessageType.binary
+		if msg_op == op_text {
+			mt = .text
+		}
+		return mt, data, nil
+	}
+	return .none, nil, err_closed()
+}
+
+// Reads payload bytes as soon as they arrive from the socket, unmasking and
+// validating UTF-8 immediately so invalid bytes inside a partial frame fail
+// fast (Autobahn cases 6.4.3 and 6.4.4).
+fn (c *Conn) read_payload_utf8(dst []u8, mask [4]u8, v *utf8_validator) error {
+	off := 0
+	total := len(dst)
+	for off < total {
+		var n i64
+		if c.rr < c.rw {
+			n = copy(dst[off:total], c.rbuf[c.rr:c.rw])
+			c.rr += n
+		} else {
+			var err error
+			n, err = c.conn.read(dst[off:total])
+			if n == 0 {
+				if err != nil {
+					return err
+				}
+				return io.unexpected_eof()
+			}
+			if err != nil && off + n < total {
+				if !c.is_client {
+					xor_mask(dst[off:off + n], mask, off)
+				}
+				if !v.write(dst[off:off + n]) {
+					return err_invalid_utf8()
+				}
+				return err
+			}
+		}
+		if !c.is_client {
+			xor_mask(dst[off:off + n], mask, off)
+		}
+		if !v.write(dst[off:off + n]) {
+			return err_invalid_utf8()
+		}
+		off += n
+	}
+	return nil
+}
+
+fn (c *Conn) handle_close_frame(payload []u8) error {
+	if len(payload) == 1 {
+		return c.handle_read_error(err_protocol())
+	}
+	code := status_no_status_rcvd
+	reason := ""
+	echo_code := status_normal_closure
+	if len(payload) >= 2 {
+		code = i64(binary.big_endian().u16(payload[:2]))
+		if !is_valid_wire_close_code(code) {
+			return c.handle_read_error(err_protocol())
+		}
+		if len(payload) > 2 {
+			if !valid_utf8(payload[2:]) {
+				return c.handle_read_error(err_invalid_utf8())
+			}
+			reason = str(payload[2:])
+		}
+		echo_code = code
+	}
+	cerr := &CloseError{code: code, reason: reason}
+	c.write_mu.lock()
+	_, sent, _, _ := c.get_terminal()
+	if !sent {
+		if len(payload) == 0 {
+			_ = c.write_close_locked(status_no_status_rcvd, "")
+		} else {
+			_ = c.write_close_locked(echo_code, "")
+		}
+	}
+	c.write_mu.unlock()
+	recorded := c.set_terminal(cerr, true, true)
+	c.close_transport()
+	return recorded
+}
+
+// Writes a complete text message.
+pub fn (c *Conn) write_text(text str) error {
+	return c.write_message(.text, []u8(text))
+}
+
+// Writes a complete binary message.
+pub fn (c *Conn) write_binary(data []u8) error {
+	return c.write_message(.binary, data)
+}
+
+// Writes a complete text or binary message.
+pub fn (c *Conn) write_message(msg_type MessageType, data []u8) error {
+	var op u8
+	switch msg_type {
+	case .text:
+		op = op_text
+	case .binary:
+		op = op_binary
+	default:
+		return errors.new("websocket: invalid message type")
+	}
+	c.write_mu.lock()
+	defer c.write_mu.unlock()
+
+	term_err, sent, received, closed := c.get_terminal()
+	if sent || received || closed {
+		if term_err != nil {
+			return term_err
+		}
+		return err_closed()
+	}
+
+	rsv1 := false
+	payload := data
+	if c.deflate != nil && len(data) >= c.compress_min_size {
+		compressed, err := c.deflate.compress(data)
+		if err != nil {
+			return err
+		}
+		payload = compressed
+		rsv1 = true
+	}
+	return c.write_frame_locked(true, rsv1, op, payload)
+}
+
+// Sends a Ping control frame with up to 125 bytes of payload.
+pub fn (c *Conn) ping(data []u8) error {
+	if len(data) > max_control_payload {
+		return errors.new("websocket: control frame payload exceeds 125 bytes")
+	}
+	c.write_mu.lock()
+	defer c.write_mu.unlock()
+	term_err, sent, received, closed := c.get_terminal()
+	if sent || received || closed {
+		if term_err != nil {
+			return term_err
+		}
+		return err_closed()
+	}
+	return c.write_frame_locked(true, false, op_ping, data)
+}
+
+// Sends a Pong control frame with up to 125 bytes of payload.
+pub fn (c *Conn) pong(data []u8) error {
+	if len(data) > max_control_payload {
+		return errors.new("websocket: control frame payload exceeds 125 bytes")
+	}
+	c.write_mu.lock()
+	defer c.write_mu.unlock()
+	_, sent, _, closed := c.get_terminal()
+	if sent || closed {
+		return nil
+	}
+	return c.write_frame_locked(true, false, op_pong, data)
+}
+
+// Sends a Close control frame and closes the underlying connection.
+// Pass `status_no_status_rcvd` (1005) to send an empty Close frame.
+pub fn (c *Conn) close(code i64, reason str) error {
+	if code != status_no_status_rcvd {
+		if !is_valid_wire_close_code(code) {
+			return errors.new("websocket: invalid close status code")
+		}
+		if len(reason) > max_control_payload - 2 {
+			reason = reason[:max_control_payload - 2]
+		}
+	}
+	c.write_mu.lock()
+	_, sent, _, closed := c.get_terminal()
+	var write_err error
+	if !sent && !closed {
+		write_err = c.write_close_locked(code, reason)
+	}
+	c.write_mu.unlock()
+	_ = c.set_terminal(&CloseError{code: code, reason: reason}, true, false)
+	c.close_transport()
+	return write_err
+}
+
+fn (c *Conn) write_close_locked(code i64, reason str) error {
+	var buf [max_control_payload]u8
+	var payload []u8
+	if code != status_no_status_rcvd {
+		binary.big_endian().put_u16(buf[:2], u16(code))
+		n := len(reason)
+		if n > max_control_payload - 2 {
+			n = max_control_payload - 2
+		}
+		if n > 0 {
+			_ = copy(buf[2:], reason[:n])
+		}
+		payload = buf[:2 + n]
+	}
+	_ = c.set_terminal(&CloseError{code: code, reason: reason}, true, false)
+	return c.write_frame_locked(true, false, op_close, payload)
+}
+
+fn (c *Conn) encode_header(dst []u8, fin bool, rsv1 bool, op u8, payload_len i64, mask [4]u8) []u8 {
+	b0 := op
+	if fin {
+		b0 = b0 | 0x80
+	}
+	if rsv1 {
+		b0 = b0 | 0x40
+	}
+	dst = append(dst, b0)
+	mask_bit := u8(0)
+	if c.is_client {
+		mask_bit = 0x80
+	}
+	order := binary.big_endian()
+	if payload_len <= 125 {
+		dst = append(dst, mask_bit | u8(payload_len))
+	} else if payload_len <= 65535 {
+		dst = append(dst, mask_bit | 126)
+		dst = order.append_u16(dst, u16(payload_len))
+	} else {
+		dst = append(dst, mask_bit | 127)
+		dst = order.append_u64(dst, u64(payload_len))
+	}
+	if c.is_client {
+		dst = append(dst, mask[0], mask[1], mask[2], mask[3])
+	}
+	return dst
+}
+
+fn (c *Conn) write_frame_locked(fin bool, rsv1 bool, op u8, payload []u8) error {
+	var mask [4]u8
+	if c.is_client {
+		rand.fill(mask[:])
+	}
+	n := len(payload)
+	c.wbuf = c.wbuf[:0]
+	c.wbuf = c.encode_header(c.wbuf, fin, rsv1, op, n, mask)
+
+	if n == 0 {
+		_, err := c.conn.write(c.wbuf)
+		return err
+	}
+
+	// Coalesce header and small payloads into a single write syscall.
+	if n <= max_coalesce_payload {
+		hdr_len := len(c.wbuf)
+		need := hdr_len + n
+		if cap(c.wbuf) < need {
+			next := make([]u8, need, need)
+			_ = copy(next, c.wbuf)
+			c.wbuf = next
+		} else {
+			c.wbuf = c.wbuf[:need]
+		}
+		_ = copy(c.wbuf[hdr_len:], payload)
+		if c.is_client {
+			xor_mask(c.wbuf[hdr_len:need], mask, 0)
+		}
+		_, err := c.conn.write(c.wbuf)
+		return err
+	}
+
+	// Large frame: send header, then payload directly (or masked in chunks).
+	if _, err := c.conn.write(c.wbuf); err != nil {
+		return err
+	}
+	if !c.is_client {
+		_, err := c.conn.write(payload)
+		return err
+	}
+	if len(c.mask_buf) < mask_chunk_size {
+		c.mask_buf = make([]u8, mask_chunk_size)
+	}
+	off := 0
+	for off < n {
+		chunk_len := n - off
+		if chunk_len > len(c.mask_buf) {
+			chunk_len = len(c.mask_buf)
+		}
+		chunk := c.mask_buf[:chunk_len]
+		_ = copy(chunk, payload[off:off + chunk_len])
+		xor_mask(chunk, mask, off)
+		if _, err := c.conn.write(chunk); err != nil {
+			return err
+		}
+		off += chunk_len
+	}
+	return nil
+}

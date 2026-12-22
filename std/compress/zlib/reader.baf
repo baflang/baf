@@ -1,0 +1,151 @@
+import (
+	"bufio"
+	"compress/flate"
+	"encoding/binary"
+	"hash/adler32"
+	"io"
+)
+
+type ByteInput interface {
+	read(buf []u8) (i64, error)
+	read_byte() (u8, error)
+}
+
+// A streaming zlib decoder. Use new_reader, new_reader_dict, or reset to
+// initialize a Reader.
+pub type Reader struct {
+	input        ByteInput
+	decompressor *flate.Reader
+	digest       u32
+	is_closed    bool
+	err          error
+}
+
+// Reads the header and returns a decoder for one zlib stream. An incomplete
+// header, including empty input, returns io.unexpected_eof(). If input
+// implements read_byte, bytes following the checksum remain unread.
+// Otherwise input may be read ahead into a buffer.
+pub fn new_reader(input io.Reader) (*Reader, error) {
+	return new_reader_dict(input, nil)
+}
+
+// Returns a decoder using the given preset dictionary. A stream with FDICT
+// set requires a non-nil dictionary. Its Adler-32 checksum
+// must match the dictionary ID in the header. If the header has no dictionary
+// ID, dict is ignored.
+pub fn new_reader_dict(input io.Reader, dict []u8) (*Reader, error) {
+	r := new(Reader)
+	try r.reset_dict(input, dict)
+	return r, nil
+}
+
+// Reuses the decoder for a new stream without a preset dictionary.
+pub fn (r *Reader) reset(input io.Reader) error {
+	return r.reset_dict(input, nil)
+}
+
+// Reuses the decoder for a new stream with the specified preset dictionary.
+pub fn (r *Reader) reset_dict(input io.Reader, dict []u8) error {
+	if r.decompressor != nil {
+		_ = r.decompressor.close()
+	}
+	if source, ok := unbox<ByteInput>(input); ok {
+		r.input = source
+	} else {
+		r.input = bufio.new_reader(input)
+	}
+	r.is_closed = false
+	dictionary, window, err := r.read_header(dict)
+	r.err = err
+	if err != nil {
+		return err
+	}
+	if r.decompressor == nil {
+		r.decompressor = flate.new_reader_dict_window(r.input, dictionary, window)
+	} else {
+		r.decompressor.reset_dict_window(r.input, dictionary, window)
+	}
+	r.digest = adler32.initial
+	return nil
+}
+
+// Reads uncompressed bytes. The Adler-32 trailer is verified at the end of
+// the stream. Callers must read to EOF to verify the entire stream.
+pub fn (r *Reader) read(dst []u8) (i64, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	if r.is_closed {
+		return 0, closed()
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	n, err := r.decompressor.read(dst)
+	r.digest = adler32.update(r.digest, dst[:n])
+	r.err = err
+	if err == io.eof() {
+		r.err = r.read_trailer()
+		if r.err == nil {
+			r.err = io.eof()
+		}
+	}
+	return n, r.err
+}
+
+// Stops reading without closing the underlying input. Close does not consume
+// or validate an unread trailer. Call reset or reset_dict to reuse the decoder.
+pub fn (r *Reader) close() error {
+	r.is_closed = true
+	r.input = nil
+	if r.decompressor != nil {
+		_ = r.decompressor.close()
+	}
+	if r.err != nil && r.err != io.eof() {
+		return r.err
+	}
+	return nil
+}
+
+fn (r *Reader) read_header(dict []u8) ([]u8, i64, error) {
+	var buf [4]u8
+	try r.read_field(buf[:2])
+	order := binary.big_endian()
+	if buf[0] & 15 != method_deflate || buf[0] >> 4 > max_window_info || order.u16(buf[:2]) % 31 != 0 {
+		return nil, 0, err_header()
+	}
+	window := 1 << (8 + i64(buf[0] >> 4))
+	if buf[1] & flag_dictionary == 0 {
+		return nil, window, nil
+	}
+	try r.read_field(buf[:])
+	if dict == nil || order.u32(buf[:]) != adler32.checksum(dict) {
+		return nil, 0, err_dictionary()
+	}
+	return dict, window, nil
+}
+
+fn (r *Reader) read_trailer() error {
+	var buf [4]u8
+	try r.read_field(buf[:])
+	if binary.big_endian().u32(buf[:]) != r.digest {
+		return err_checksum()
+	}
+	return nil
+}
+
+// The header and trailer have only fixed, small fields. Read them without
+// consuming any bytes following the zlib stream.
+fn (r *Reader) read_field(dst []u8) error {
+	for i := range dst {
+		b, err := r.input.read_byte()
+		if err != nil {
+			if err == io.eof() {
+				return io.unexpected_eof()
+			}
+			return err
+		}
+		dst[i] = b
+	}
+	return nil
+}

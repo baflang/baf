@@ -1,0 +1,363 @@
+import (
+	"bench"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/x509"
+	"net"
+	"time"
+)
+
+type DiscardConn struct {}
+
+fn (d *DiscardConn) read(buf []u8) (i64, error) {
+	return 0, nil
+}
+
+fn (d *DiscardConn) write(data []u8) (i64, error) {
+	return len(data), nil
+}
+
+fn (d *DiscardConn) close() error {
+	return nil
+}
+
+fn (d *DiscardConn) local_addr() net.TCPAddr {
+	return net.TCPAddr{}
+}
+
+fn (d *DiscardConn) remote_addr() net.TCPAddr {
+	return net.TCPAddr{}
+}
+
+fn make_p256_cert() Certificate {
+	ec, err := ecdsa.new_private_key(.p256, from_hex(tls_chain_p256_leaf_key))
+	if err != nil {
+		panic(err)
+	}
+	pk, err := x509.new_ecdsa_private_key(ec)
+	if err != nil {
+		panic(err)
+	}
+	leaf_der := from_hex(tls_chain_p256_leaf)
+	leaf, err := x509.parse_certificate(leaf_der)
+	if err != nil {
+		panic(err)
+	}
+	return Certificate{
+		chain: [][]u8{leaf_der, from_hex(tls_chain_intermediate)},
+		private_key: pk,
+		leaf: leaf,
+	}
+}
+
+fn make_ed25519_cert() Certificate {
+	ed, err := ed25519.new_key_from_seed(from_hex(tls_chain_leaf_seed))
+	if err != nil {
+		panic(err)
+	}
+	pk, err := x509.new_ed25519_private_key(ed)
+	if err != nil {
+		panic(err)
+	}
+	leaf_der := from_hex(tls_chain_leaf)
+	leaf, err := x509.parse_certificate(leaf_der)
+	if err != nil {
+		panic(err)
+	}
+	return Certificate{
+		chain: [][]u8{leaf_der, from_hex(tls_chain_intermediate)},
+		private_key: pk,
+		leaf: leaf,
+	}
+}
+
+fn make_client_hello(group u16, cipher_suites []u16, schemes []u16) []u8 {
+	_, share := generate_key_share(group)
+	hello := ClientHello{
+		legacy_version: version_tls12,
+		random: make([]u8, 32),
+		session_id: make([]u8, 32),
+		cipher_suites: cipher_suites,
+		compression_methods: []u8{0},
+		server_name: "example.test",
+		supported_groups: []u16{group},
+		key_shares: []KeyShare{{group: group, data: share}},
+		supported_versions: []u16{version_tls13},
+		signature_algorithms: schemes,
+		alpn_protocols: []str{"http/1.1"},
+	}
+	return hello.marshal()
+}
+
+fn benchmark_server_handshake(b *bench.B, cert Certificate, group u16, suites []u16, schemes []u16) void {
+	cfg := Config{
+		certificates: []Certificate{cert},
+		cipher_suites: suites,
+		groups: []u16{group},
+		alpn_protocols: []str{"http/1.1"},
+	}
+	ch_msg := make_client_hello(group, suites, schemes)
+	c := server(&DiscardConn{}, &cfg)
+	b.reset_timer()
+	for i := 0; i < b.n; i++ {
+		c.in = HalfConn{}
+		c.out = HalfConn{}
+		c.out_buf = c.out_buf[:0]
+		c.out_err = nil
+		c.in_err = nil
+		hs := ServerHandshake{config: &c.config}
+		hello, err := read_client_hello(ch_msg)
+		if err != nil {
+			panic(err)
+		}
+		hs.hello = hello
+		hs.transcript.add(ch_msg)
+		if err := hs.negotiate(); err != nil {
+			panic(err)
+		}
+		share := hs.client_key_share()
+		if err := hs.send_server_hello(c, share); err != nil {
+			panic(err)
+		}
+		if err := hs.send_server_flight(c); err != nil {
+			panic(err)
+		}
+		hs.clear_secrets()
+	}
+}
+
+fn bench_server_hs_p256_x25519_chacha(b *bench.B) void {
+	benchmark_server_handshake(
+		b,
+		make_p256_cert(),
+		group_x25519,
+		[]u16{suite_chacha20_poly1305_sha256},
+		[]u16{scheme_ecdsa_secp256r1_sha256},
+	)
+}
+
+fn bench_server_hs_p256_hybrid_chacha(b *bench.B) void {
+	benchmark_server_handshake(
+		b,
+		make_p256_cert(),
+		group_x25519_mlkem768,
+		[]u16{suite_chacha20_poly1305_sha256},
+		[]u16{scheme_ecdsa_secp256r1_sha256},
+	)
+}
+
+fn bench_server_hs_p256_hybrid_aes256(b *bench.B) void {
+	benchmark_server_handshake(
+		b,
+		make_p256_cert(),
+		group_x25519_mlkem768,
+		[]u16{suite_aes_256_gcm_sha384},
+		[]u16{scheme_ecdsa_secp256r1_sha256},
+	)
+}
+
+fn bench_server_hs_ed25519_x25519_chacha(b *bench.B) void {
+	benchmark_server_handshake(
+		b,
+		make_ed25519_cert(),
+		group_x25519,
+		[]u16{suite_chacha20_poly1305_sha256},
+		[]u16{scheme_ed25519},
+	)
+}
+
+fn benchmark_server_resumed_handshake(b *bench.B, group u16, suite_id u16) void {
+	s, ok := suite_by_id(suite_id)
+	if !ok {
+		panic("suite")
+	}
+	keys := new_session_ticket_keys()
+	psk := make([]u8, s.hash_size)
+	ticket_state := TicketState{
+		suite_id: suite_id,
+		created_s: time.now().unix(),
+		age_add: 42,
+		psk: psk,
+		server_name: "example.test",
+		alpn_protocol: "http/1.1",
+	}
+	ticket, err := keys.seal(&ticket_state)
+	if err != nil {
+		panic(err)
+	}
+	cfg := Config{
+		certificates: []Certificate{make_p256_cert()},
+		cipher_suites: []u16{suite_id},
+		groups: []u16{group},
+		alpn_protocols: []str{"http/1.1"},
+		ticket_keys: keys,
+	}
+	_, share := generate_key_share(group)
+	hello := ClientHello{
+		legacy_version: version_tls12,
+		random: make([]u8, 32),
+		session_id: make([]u8, 32),
+		cipher_suites: []u16{suite_id},
+		compression_methods: []u8{0},
+		server_name: "example.test",
+		supported_groups: []u16{group},
+		key_shares: []KeyShare{{group: group, data: share}},
+		supported_versions: []u16{version_tls13},
+		signature_algorithms: []u16{scheme_ecdsa_secp256r1_sha256},
+		alpn_protocols: []str{"http/1.1"},
+		psk_modes: []u8{psk_mode_dhe_ke},
+	}
+	// Precompute a valid PSK binder over the truncated ClientHello.
+	var id_buf Builder
+	id_list := id_buf.begin(2)
+	id_buf.add_vec16(ticket)
+	id_buf.add_u32(1)
+	id_buf.end(id_list)
+	binder_list := id_buf.begin(2)
+	id_buf.add_vec8(make([]u8, s.hash_size))
+	id_buf.end(binder_list)
+	hello.pre_shared_key = id_buf.bytes()
+	placeholder_raw := hello.marshal()
+	parsed, err := parse_offered_psks(hello.pre_shared_key)
+	if err != nil {
+		panic(err)
+	}
+	digest := s.hash()
+	_, _ = digest.write(placeholder_raw[:len(placeholder_raw) - parsed.binders_size])
+	binder := psk_binder_value(s, psk, digest.sum(nil))
+	var final_psk Builder
+	id_list = final_psk.begin(2)
+	final_psk.add_vec16(ticket)
+	final_psk.add_u32(1)
+	final_psk.end(id_list)
+	binder_list = final_psk.begin(2)
+	final_psk.add_vec8(binder)
+	final_psk.end(binder_list)
+	hello.pre_shared_key = final_psk.bytes()
+	ch_msg := hello.marshal()
+
+	c := server(&DiscardConn{}, &cfg)
+	b.reset_timer()
+	for i := 0; i < b.n; i++ {
+		c.in = HalfConn{}
+		c.out = HalfConn{}
+		c.out_buf = c.out_buf[:0]
+		c.out_err = nil
+		c.in_err = nil
+		hs := ServerHandshake{config: &c.config}
+		h, err := read_client_hello(ch_msg)
+		if err != nil {
+			panic(err)
+		}
+		hs.hello = h
+		if err := hs.negotiate_params(); err != nil {
+			panic(err)
+		}
+		if err := hs.try_select_psk(ch_msg); err != nil || !hs.resumed {
+			panic("expected resumed handshake in benchmark")
+		}
+		hs.transcript.add(ch_msg)
+		if err := hs.send_server_hello(c, hs.client_key_share()); err != nil {
+			panic(err)
+		}
+		if err := hs.send_server_flight(c); err != nil {
+			panic(err)
+		}
+		if err := hs.send_new_session_ticket(c); err != nil {
+			panic(err)
+		}
+		hs.clear_secrets()
+	}
+}
+
+fn bench_server_hs_resumed_x25519_chacha(b *bench.B) void {
+	benchmark_server_resumed_handshake(b, group_x25519, suite_chacha20_poly1305_sha256)
+}
+
+fn bench_server_hs_resumed_hybrid_aes256(b *bench.B) void {
+	benchmark_server_resumed_handshake(b, group_x25519_mlkem768, suite_aes_256_gcm_sha384)
+}
+
+fn benchmark_record_seal(b *bench.B, suite_id u16, length i64) void {
+	s, ok := suite_by_id(suite_id)
+	if !ok {
+		panic("suite")
+	}
+	var h HalfConn
+	if err := h.set_traffic_secret(s, make([]u8, s.hash_size)); err != nil {
+		panic(err)
+	}
+	data := make([]u8, length)
+	buf := make([]u8, 0, record_header_size + length + 1 + 16)
+	b.reset_timer()
+	for i := 0; i < b.n; i++ {
+		var err error
+		buf, err = h.seal(buf[:0], content_application_data, data, 0)
+		if err != nil {
+			panic(err)
+		}
+		if h.seq > s.max_records / 2 {
+			h.seq = 0
+		}
+	}
+}
+
+fn benchmark_record_open(b *bench.B, suite_id u16, length i64) void {
+	s, ok := suite_by_id(suite_id)
+	if !ok {
+		panic("suite")
+	}
+	var w HalfConn
+	var r HalfConn
+	secret := make([]u8, s.hash_size)
+	if err := w.set_traffic_secret(s, secret); err != nil {
+		panic(err)
+	}
+	if err := r.set_traffic_secret(s, secret); err != nil {
+		panic(err)
+	}
+	record, err := w.seal(nil, content_application_data, make([]u8, length), 0)
+	if err != nil {
+		panic(err)
+	}
+	b.reset_timer()
+	for i := 0; i < b.n; i++ {
+		r.seq = 0
+		_, data, err := r.open(record)
+		if err != nil || len(data) != length {
+			panic("open failed")
+		}
+	}
+}
+
+fn bench_record_seal_aes128_1350(b *bench.B) void {
+	benchmark_record_seal(b, suite_aes_128_gcm_sha256, 1350)
+}
+
+fn bench_record_seal_aes256_1350(b *bench.B) void {
+	benchmark_record_seal(b, suite_aes_256_gcm_sha384, 1350)
+}
+
+fn bench_record_seal_aes256_16k(b *bench.B) void {
+	benchmark_record_seal(b, suite_aes_256_gcm_sha384, 16384)
+}
+
+fn bench_record_open_aes256_16k(b *bench.B) void {
+	benchmark_record_open(b, suite_aes_256_gcm_sha384, 16384)
+}
+
+fn bench_record_seal_chacha_64(b *bench.B) void {
+	benchmark_record_seal(b, suite_chacha20_poly1305_sha256, 64)
+}
+
+fn bench_record_seal_chacha_1350(b *bench.B) void {
+	benchmark_record_seal(b, suite_chacha20_poly1305_sha256, 1350)
+}
+
+fn bench_record_seal_chacha_16k(b *bench.B) void {
+	benchmark_record_seal(b, suite_chacha20_poly1305_sha256, 16384)
+}
+
+fn bench_record_open_chacha_16k(b *bench.B) void {
+	benchmark_record_open(b, suite_chacha20_poly1305_sha256, 16384)
+}

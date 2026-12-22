@@ -1,0 +1,272 @@
+// Client certificates, between this package's client and server.
+
+import (
+	"crypto/x509"
+	"io"
+	"testing"
+)
+
+// The Ed25519 client certificate with the Ed25519 intermediate, and its key.
+fn ed25519_client_certificate(t *testing.T) Certificate {
+	key, err := x509.parse_pkcs8_private_key(from_hex("302e020100300506032b657004220420" + tls_client_leaf_seed))
+	t.assert(err == nil, "client key")
+	return Certificate{chain: [][]u8{from_hex(tls_client_leaf), from_hex(tls_chain_intermediate)}, private_key: key}
+}
+
+// The ML-DSA-44 client certificate with the ML-DSA intermediate, and its key.
+fn mldsa_client_certificate(t *testing.T) Certificate {
+	key, err := x509.parse_pkcs8_private_key(mldsa_pkcs8(0x11, tls_mldsa_client_leaf_seed))
+	t.assert(err == nil, "ML-DSA client key")
+	return Certificate{chain: [][]u8{from_hex(tls_mldsa_client_leaf), from_hex(tls_mldsa_intermediate)}, private_key: key}
+}
+
+fn pool_of_pem(t *testing.T, pems []str) *x509.CertPool {
+	pool := x509.new_cert_pool()
+	for _, pem := range pems {
+		t.assert(pool.append_certs_from_pem([]u8(pem)) == nil, "root")
+	}
+	return pool
+}
+
+// A server for the Ed25519 chain that asks for client certificates as mode
+// says, verifying them against both test roots.
+fn client_auth_server(t *testing.T, mode ClientAuth) Config {
+	config := server_config(t)
+	config.client_auth = mode
+	config.client_cas = pool_of_pem(t, []str{tls_chain_root, tls_mldsa_root})
+	return config
+}
+
+// Dials, then reads until the server closes: the server checks the
+// client's certificate after the client's handshake has ended, so a
+// refusal shows as an alert on the first read. Returns the client's state
+// and the read's error, nil for a clean close.
+fn dial_and_read(t *testing.T, s *InteropServer, config Config, what str) (ConnectionState, error) {
+	c, err := dial("tcp", s.address, &config)
+	t.assert(err == nil, what + ": dial")
+	if err != nil {
+		t.error(err.error())
+		return ConnectionState{}, err
+	}
+	defer c.close()
+	_ = c.close_write()
+	_, err = io.read_all(c)
+	return c.connection_state(), err
+}
+
+fn test_client_certificates(t *testing.T) void {
+	clients := []Certificate{ed25519_client_certificate(t), mldsa_client_certificate(t)}
+	schemes := []u16{scheme_ed25519, scheme_mldsa44}
+	names := []str{"TLS client", "TLS ML-DSA client"}
+	roots := []str{"Root", "ML-DSA Root"}
+	for _, mode := range []ClientAuth{.request, .require, .verify_if_given, .require_and_verify} {
+		with_server(t, client_auth_server(t, mode), (s, log) => {
+			for i, cert := range clients {
+				config := verified_client_config(t)
+				config.certificates = []Certificate{cert}
+				state := echo(t, s, config, pattern(5000), names[i])
+				t.assert(state.client_signature_scheme == schemes[i], names[i] + ": client's scheme")
+				server_state := log.last_state()
+				t.assert(server_state.client_signature_scheme == schemes[i], names[i] + ": scheme the server saw")
+				t.assert(len(server_state.peer_certificates) == 2 && server_state.peer_certificates[0].subject.common_name == names[i], names[i] + ": peer certificates")
+				if mode == .verify_if_given || mode == .require_and_verify {
+					chains := server_state.verified_chains
+					t.assert(len(chains) == 1 && len(chains[0]) == 3 && chains[0][2].subject.common_name == roots[i], names[i] + ": verified chain")
+				} else {
+					t.assert(len(server_state.verified_chains) == 0, names[i] + ": not verified")
+				}
+			}
+
+			// A client without a certificate.
+			_, err := dial_and_read(t, s, verified_client_config(t), "no certificate")
+			if mode == .require || mode == .require_and_verify {
+				expect_remote_alert(t, err, .certificate_required, "no certificate: certificate_required")
+				expect_alert(t, log.wait_for_error(), .certificate_required, "no certificate: server")
+			} else {
+				t.assert(err == nil, "no certificate: accepted")
+				t.assert(len(log.last_state().peer_certificates) == 0 && log.last_state().client_signature_scheme == 0, "no certificate: none seen")
+			}
+		})
+	}
+
+	// Without client_auth the server sends no CertificateRequest, and the
+	// client's certificates stay unused.
+	with_server(t, server_config(t), (s, log) => {
+		config := verified_client_config(t)
+		config.certificates = []Certificate{ed25519_client_certificate(t)}
+		state := echo(t, s, config, []u8("x"), "no request")
+		t.assert(state.client_signature_scheme == 0 && len(log.last_state().peer_certificates) == 0, "no request: no certificate")
+	})
+
+	// Verifying modes need roots.
+	config := server_config(t)
+	config.client_auth = .verify_if_given
+	_, err := new_server_handshake(&config)
+	t.assert(err != nil, "verify_if_given without client_cas")
+}
+
+fn test_client_certificate_verification(t *testing.T) void {
+	with_server(t, client_auth_server(t, .require_and_verify), (s, log) => {
+		// A server certificate, without the clientAuth key usage.
+		config := verified_client_config(t)
+		config.certificates = []Certificate{server_certificate(t)}
+		_, err := dial_and_read(t, s, config, "server certificate")
+		expect_remote_alert(t, err, .bad_certificate, "server certificate as a client's")
+
+		// A client certificate under a root the server does not trust.
+		untrusting := client_auth_server(t, .require_and_verify)
+		untrusting.client_cas = pool_of_pem(t, []str{tls_mldsa_root})
+		with_server(t, untrusting, (s2, log2) => {
+			config := verified_client_config(t)
+			config.certificates = []Certificate{ed25519_client_certificate(t)}
+			_, err := dial_and_read(t, s2, config, "untrusted root")
+			expect_remote_alert(t, err, .unknown_ca, "untrusted root: unknown_ca")
+		})
+
+		// A chain without its intermediate.
+		cert := ed25519_client_certificate(t)
+		cert.chain = cert.chain[:1]
+		config.certificates = []Certificate{cert}
+		_, err = dial_and_read(t, s, config, "missing intermediate")
+		expect_remote_alert(t, err, .unknown_ca, "missing intermediate: unknown_ca")
+
+		// A certificate with another certificate's key.
+		cert = ed25519_client_certificate(t)
+		cert.private_key = tls_chain_leaf_key(t)
+		config.certificates = []Certificate{cert}
+		_, err = dial_and_read(t, s, config, "wrong key")
+		expect_remote_alert(t, err, .decrypt_error, "wrong key: decrypt_error")
+	})
+
+	// The client presents the first certificate whose key the server
+	// accepts: with only ML-DSA offered, the ML-DSA one.
+	pq := client_auth_server(t, .require_and_verify)
+	pq.certificates = []Certificate{mldsa_server_certificate(t, "65")}
+	pq.require_pq_authentication = true
+	with_server(t, pq, (s, log) => {
+		config := verifying_config(t, tls_mldsa_root)
+		config.certificates = []Certificate{ed25519_client_certificate(t), mldsa_client_certificate(t)}
+		state := echo(t, s, config, []u8("pq"), "PQ client authentication")
+		t.assert(state.client_signature_scheme == scheme_mldsa44, "PQ: ML-DSA client certificate")
+		t.assert(log.last_state().signature_scheme == scheme_mldsa65, "PQ: ML-DSA server certificate")
+
+		// With only the Ed25519 certificate, the client has none to send.
+		config.certificates = []Certificate{ed25519_client_certificate(t)}
+		_, err := dial_and_read(t, s, config, "PQ, Ed25519 only")
+		expect_remote_alert(t, err, .certificate_required, "PQ, Ed25519 only: certificate_required")
+	})
+
+	// A client that requires post-quantum authentication presents only
+	// ML-DSA certificates, even when the server accepts others.
+	with_server(t, client_auth_server(t, .request), (s, log) => {
+		config := verified_client_config(t)
+		config.insecure_skip_verify = true
+		config.require_pq_authentication = true
+		config.certificates = []Certificate{ed25519_client_certificate(t)}
+		// The server's Ed25519 certificate is refused first.
+		_, err := dial("tcp", s.address, &config)
+		expect_remote_alert(t, err, .handshake_failure, "PQ client, Ed25519 server")
+	})
+	with_server(t, Config{certificates: []Certificate{mldsa_server_certificate(t, "44")}, client_auth: .request}, (s, log) => {
+		config := Config{insecure_skip_verify: true, require_pq_authentication: true}
+		config.certificates = []Certificate{ed25519_client_certificate(t), mldsa_client_certificate(t)}
+		state := echo(t, s, config, []u8("x"), "PQ client")
+		t.assert(state.client_signature_scheme == scheme_mldsa44, "PQ client: ML-DSA certificate")
+		config.certificates = []Certificate{ed25519_client_certificate(t)}
+		state = echo(t, s, config, []u8("x"), "PQ client, Ed25519 only")
+		t.assert(state.client_signature_scheme == 0 && len(log.last_state().peer_certificates) == 0, "PQ client: no Ed25519 certificate")
+	})
+}
+
+fn test_client_certificate_algorithm_policy(t *testing.T) void {
+	config := client_auth_server(t, .require_and_verify)
+	config.accepted_signature_schemes = []u16{scheme_ed25519}
+	config.certificate_signature_algorithms = []str{x509.oid_ed25519}
+	config.trust_anchor_algorithms = []str{x509.oid_ed25519}
+	client_config := verified_client_config(t)
+	client_config.certificates = []Certificate{ed25519_client_certificate(t)}
+	with_server(t, config, (s, log) => {
+		state := echo(t, s, client_config, []u8("policy"), "allowed client certificate path")
+		t.assert(state.client_signature_scheme == scheme_ed25519 && len(log.last_state().verified_chains) == 1, "allowed client authentication")
+	})
+	config.certificate_signature_algorithms = []str{x509.oid_mldsa44}
+	with_server(t, config, (s, log) => {
+		_, err := dial_and_read(t, s, client_config, "forbidden client path signature")
+		expect_remote_alert(t, err, .unsupported_certificate, "certificate signature policy on server")
+	})
+	config.certificate_signature_algorithms = nil
+	config.trust_anchor_algorithms = []str{x509.oid_mldsa44}
+	with_server(t, config, (s, log) => {
+		_, err := dial_and_read(t, s, client_config, "forbidden client trust anchor")
+		expect_remote_alert(t, err, .unsupported_certificate, "trust anchor policy on server")
+	})
+}
+
+fn test_client_auth_signing_key_usage(t *testing.T) void {
+	for _, mode := range []ClientAuth{.require, .require_and_verify} {
+		with_server(t, client_auth_server(t, mode), (s, log) => {
+			bad := bad_signing_certificate(t)
+			config := verified_client_config(t)
+			config.certificates = []Certificate{bad}
+			_, err := dial_and_read(t, s, config, "no usable client certificate")
+			expect_remote_alert(t, err, .certificate_required, "client must skip unsuitable certificate")
+
+			config.certificates = []Certificate{bad, ed25519_client_certificate(t)}
+			_ = echo(t, s, config, []u8("x"), "skip unsuitable client certificate")
+			t.assert(log.last_state().peer_certificates[0].subject.common_name == "TLS client", "valid client certificate selected")
+
+			// Supply a deliberately inconsistent cached leaf to simulate a
+			// peer ignoring certificate key usage during its own selection.
+			leaf, parse_err := x509.parse_certificate(from_hex(tls_chain_leaf))
+			t.assert(parse_err == nil, "parse signing leaf")
+			bad.leaf = leaf
+			config.certificates = []Certificate{bad}
+			_, err = dial_and_read(t, s, config, "forbidden client signing key usage")
+			expect_remote_alert(t, err, .bad_certificate, "server rejects forbidden key usage")
+		})
+	}
+}
+
+fn test_rsa_pss_certificate_chain(t *testing.T) void {
+	cert := server_certificate(t)
+	cert.chain = [][]u8{from_hex(tls_pss_leaf)}
+	config := Config{
+		certificates: []Certificate{cert},
+		client_auth: .require_and_verify,
+		client_cas: pool_of_pem(t, []str{tls_pss_root}),
+	}
+	with_server(t, config, (s, log) => {
+		client_config := verifying_config(t, tls_pss_root)
+		client_config.certificates = []Certificate{cert}
+		state := echo(t, s, client_config, []u8("x"), "RSA-PSS chains in both directions")
+		t.assert(len(state.verified_chains) == 1 && state.signature_scheme == scheme_ed25519, "verified server with a PSS-signed Ed25519 leaf")
+		server_state := log.last_state()
+		t.assert(len(server_state.verified_chains) == 1 && server_state.client_signature_scheme == scheme_ed25519, "verified client with a PSS-signed Ed25519 leaf")
+	})
+}
+
+fn test_tls_name_constraints(t *testing.T) void {
+	good := server_certificate(t)
+	good.chain = [][]u8{from_hex(tls_nc_good_leaf), from_hex(tls_nc_intermediate)}
+	bad := server_certificate(t)
+	bad.chain = [][]u8{from_hex(tls_nc_bad_leaf), from_hex(tls_nc_intermediate)}
+	config := client_auth_server(t, .require_and_verify)
+	config.certificates = []Certificate{good}
+	with_server(t, config, (s, log) => {
+		client_config := verified_client_config(t)
+		client_config.certificates = []Certificate{good}
+		state := echo(t, s, client_config, []u8("x"), "constrained chains in both directions")
+		t.assert(len(state.verified_chains) == 1 && len(log.last_state().verified_chains) == 1, "client and server verify permitted names")
+		client_config.certificates = []Certificate{bad}
+		_, err := dial_and_read(t, s, client_config, "wildcard overlaps excluded name in client certificate")
+		expect_remote_alert(t, err, .bad_certificate, "server rejects excluded name")
+	})
+	config.client_auth = .none
+	config.certificates = []Certificate{bad}
+	with_server(t, config, (s, log) => {
+		client_config := verified_client_config(t)
+		c, err := dial("tcp", s.address, &client_config)
+		t.assert(c == nil, "server SAN matches the hostname but also names an excluded host")
+		expect_alert(t, err, .bad_certificate, "client rejects excluded name")
+	})
+}

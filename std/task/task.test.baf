@@ -1,0 +1,378 @@
+import (
+	"atomic"
+	"errors"
+	"testing"
+	"time"
+)
+
+extern fn baf_gc_collect() void
+
+fn test_scope_fan_out_and_join(t *testing.T) void {
+	a := 0
+	b := 0
+	err := scope((s Scope) error => {
+		s.spawn(() error => {
+			a = 10
+			return nil
+		})
+		s.spawn(() error => {
+			b = 32
+			return nil
+		})
+		return nil
+	})
+	t.assert(err == nil, "scope should succeed")
+	t.assert(a == 10 && b == 32, "scope waits for children before returning")
+}
+
+fn test_scope_fail_fast_cancels_siblings(t *testing.T) void {
+	var sibling_err error
+	var sibling_done atomic.Bool
+	started := time.monotonic_now()
+
+	err := scope((s Scope) error => {
+		s.spawn(() error => {
+			_ = sleep(time.milliseconds(10))
+			return errors.new("boom")
+		})
+		s.spawn(() error => {
+			sibling_err = sleep(time.seconds(10))
+			sibling_done.store(true)
+			return sibling_err
+		})
+		return nil
+	})
+
+	elapsed_ms := (time.monotonic_now() - started) / time.millisecond
+	t.assert(err != nil && err.error() == "boom", "scope preserves root-cause error")
+	t.assert(sibling_done.load(), "sibling exited")
+	t.assert(errors.is(sibling_err, err_canceled()), "sibling sleep woke with canceled error")
+	t.assert(elapsed_ms < 1000, "fail-fast cancellation woke sibling promptly")
+}
+
+fn test_scope_prefers_real_error_to_wrapped_cancellation(t *testing.T) void {
+	var worker_err error
+	err := scope((s Scope) error => {
+		s.spawn(() error => {
+			worker_err = errors.wrap(sleep(time.seconds(10)), "worker")
+			return worker_err
+		})
+		s.spawn(() error => {
+			_ = sleep(time.seconds(10))
+			// Fail after the wrapped cancellation has been recorded.
+			try shield(time.milliseconds(250), (clean Scope) error => {
+				return sleep(time.milliseconds(30))
+			})
+			return errors.new("cleanup failed")
+		})
+		try sleep(time.milliseconds(10))
+		s.cancel()
+		return nil
+	})
+	t.assert(errors.is(worker_err, err_canceled()) && worker_err != err_canceled(), "worker wrapped its cancellation")
+	t.assert(err != nil && err.error() == "cleanup failed", "scope prefers the real error to a wrapped cancellation")
+}
+
+fn test_with_timeout_cancels_sleep(t *testing.T) void {
+	started := time.monotonic_now()
+	var child_err error
+	err := with_timeout(time.milliseconds(40), (s Scope) error => {
+		s.spawn(() error => {
+			child_err = sleep(time.seconds(10))
+			return child_err
+		})
+		return nil
+	})
+	elapsed_ms := (time.monotonic_now() - started) / time.millisecond
+	t.assert(errors.is(err, err_deadline_exceeded()), "with_timeout returns deadline exceeded")
+	t.assert(errors.is(child_err, err_deadline_exceeded()), "child wakes with deadline exceeded")
+	t.assert(elapsed_ms >= 25 && elapsed_ms < 1000, "timeout fired near 40ms")
+
+	// Also verify time.sleep wakes promptly on scope timeout.
+	started2 := time.monotonic_now()
+	err2 := with_timeout(time.milliseconds(35), (s Scope) error => {
+		s.spawn(() error => {
+			time.sleep(time.seconds(10))
+			return check_canceled()
+		})
+		return nil
+	})
+	elapsed2_ms := (time.monotonic_now() - started2) / time.millisecond
+	t.assert(errors.is(err2, err_deadline_exceeded()) && elapsed2_ms < 1000, "time.sleep wakes on scope timeout")
+}
+
+fn test_with_timeout_succeeds_before_deadline(t *testing.T) void {
+	val := 0
+	err := with_timeout(time.seconds(2), (s Scope) error => {
+		s.spawn(() error => {
+			try sleep(time.milliseconds(5))
+			val = 77
+			return nil
+		})
+		return nil
+	})
+	t.assert(err == nil && val == 77, "with_timeout returns nil when work finishes in time")
+}
+
+fn test_nested_timeout_inherits_tighter_deadline(t *testing.T) void {
+	started := time.monotonic_now()
+	var inner_err error
+	outer_err := with_timeout(time.milliseconds(40), (outer Scope) error => {
+		outer.spawn(() error => {
+			inner_err = with_timeout(time.seconds(5), (inner Scope) error => {
+				inner.spawn(() error => {
+					return sleep(time.seconds(10))
+				})
+				return nil
+			})
+			return inner_err
+		})
+		return nil
+	})
+	elapsed_ms := (time.monotonic_now() - started) / time.millisecond
+	t.assert(errors.is(outer_err, err_deadline_exceeded()), "outer fails with deadline exceeded")
+	t.assert(errors.is(inner_err, err_deadline_exceeded()), "inner inherits tighter outer deadline")
+	t.assert(elapsed_ms < 1000, "nested timeout respects outer deadline")
+}
+
+fn test_with_deadline(t *testing.T) void {
+	started := time.monotonic_now()
+	err := with_deadline(time.now().add(time.milliseconds(35)), (s Scope) error => {
+		s.spawn(() error => {
+			return sleep(time.seconds(10))
+		})
+		return nil
+	})
+	elapsed_ms := (time.monotonic_now() - started) / time.millisecond
+	t.assert(errors.is(err, err_deadline_exceeded()) && elapsed_ms < 1000, "with_deadline cancels at deadline")
+}
+
+fn test_supervise_isolates_child_errors_and_honors_parent_cancel(t *testing.T) void {
+	var second_ok atomic.Bool
+	err := supervise((s Scope) error => {
+		s.spawn(() error => {
+			return errors.new("child1 failed")
+		})
+		s.spawn(() error => {
+			try sleep(time.milliseconds(20))
+			second_ok.store(true)
+			return nil
+		})
+		return nil
+	})
+	t.assert(err == nil && second_ok.load(), "supervise does not cancel siblings on child error")
+
+	var child_err error
+	parent_err := scope((outer Scope) error => {
+		outer.spawn(() error => {
+			return supervise((inner Scope) error => {
+				inner.spawn(() error => {
+					child_err = sleep(time.seconds(10))
+					return child_err
+				})
+				return nil
+			})
+		})
+		outer.spawn(() error => {
+			try sleep(time.milliseconds(15))
+			outer.cancel()
+			return nil
+		})
+		return nil
+	})
+	t.assert(errors.is(parent_err, err_canceled()) && errors.is(child_err, err_canceled()), "parent cancel stops supervised children")
+}
+
+fn test_shield_runs_cleanup_when_parent_canceled(t *testing.T) void {
+	var cleanup_err error
+	var cleanup_ok atomic.Bool
+	err := scope((s Scope) error => {
+		s.cancel()
+		t.assert(canceled(), "parent scope is canceled")
+		cleanup_err = shield(time.milliseconds(250), (clean Scope) error => {
+			t.assert(!canceled(), "shielded scope is not canceled")
+			clean.spawn(() error => {
+				try sleep(time.milliseconds(10))
+				cleanup_ok.store(true)
+				return nil
+			})
+			return nil
+		})
+		return check_canceled()
+	})
+	t.assert(errors.is(err, err_canceled()), "outer scope still reports canceled")
+	t.assert(cleanup_err == nil && cleanup_ok.load(), "shielded cleanup completed")
+}
+
+fn test_concurrent_sleep_and_gc(t *testing.T) void {
+	var done atomic.I64
+	err := scope((s Scope) error => {
+		for i := 0; i < 4; i++ {
+			s.spawn(() error => {
+				try sleep(time.milliseconds(10))
+				_ = done.add(1)
+				return nil
+			})
+		}
+		try sleep(time.milliseconds(2))
+		baf_gc_collect()
+		return nil
+	})
+	t.assert(err == nil && done.load() == 4, "all sleep workers finished across GC")
+}
+
+fn test_large_spawn_fan_out(t *testing.T) void {
+	const count i64 = 256
+	results := make([]i64, count)
+	err := scope((s Scope) error => {
+		for i := 0; i < count; i++ {
+			idx := i
+			s.spawn(() error => {
+				results[idx] = idx + 1
+				return nil
+			})
+		}
+		return nil
+	})
+	t.assert(err == nil, "large spawn fan-out should succeed")
+	sum := 0
+	for _, v := range results {
+		sum += v
+	}
+	t.assert(sum == count * (count + 1) / 2, "all 256 spawned tasks wrote results")
+}
+
+fn test_cancel_race_with_sleep(t *testing.T) void {
+	started := time.monotonic_now()
+	for i := 0; i < 200; i++ {
+		var child_err error
+		err := scope((s Scope) error => {
+			s.spawn(() error => {
+				child_err = sleep(time.seconds(10))
+				return child_err
+			})
+			s.cancel()
+			return nil
+		})
+		t.assert(errors.is(err, err_canceled()), "scope reports canceled")
+		if child_err != nil {
+			t.assert(errors.is(child_err, err_canceled()), "child sleep woke with canceled error")
+		}
+	}
+	elapsed_ms := (time.monotonic_now() - started) / time.millisecond
+	t.assert(elapsed_ms < 2000, "cancel race with sleep completed promptly")
+}
+
+var test_request_id Local<str>
+var test_depth Local<i64>
+
+fn test_local_unbound(t *testing.T) void {
+	v, ok := test_request_id.lookup()
+	t.assert(!ok && v == "", "unbound local reports false and zero value")
+	t.assert(test_request_id.get() == "", "get returns zero value when unbound")
+	t.assert((test_request_id.lookup() or "none") == "none", "or falls back when unbound")
+}
+
+fn test_local_with_shadows_and_restores(t *testing.T) void {
+	err := test_request_id.with("outer", () error => {
+		t.assert(test_request_id.get() == "outer", "outer binding visible")
+		_ = test_depth.with(1, () error => {
+			t.assert(test_request_id.get() == "outer", "other local does not hide outer")
+			_ = test_request_id.with("inner", () error => {
+				t.assert(test_request_id.get() == "inner", "inner binding shadows")
+				return nil
+			})
+			t.assert(test_request_id.get() == "outer", "inner binding undone")
+			t.assert(test_depth.get() == 1, "depth binding still visible")
+			return nil
+		})
+		_, ok := test_depth.lookup()
+		t.assert(!ok, "depth binding undone")
+		return errors.new("passthrough")
+	})
+	t.assert(err != nil && err.error() == "passthrough", "with returns body error")
+	_, ok := test_request_id.lookup()
+	t.assert(!ok, "outer binding undone")
+}
+
+fn test_local_with_void_and_value(t *testing.T) void {
+	test_request_id.with("outer", () => {
+		t.assert(test_request_id.get() == "outer", "void callback sees binding")
+		result := test_request_id.with("inner", () => test_request_id.get())
+		t.assert(result == "inner", "with returns callback value")
+		t.assert(test_request_id.get() == "outer", "value callback restores outer binding")
+	})
+	_, ok := test_request_id.lookup()
+	t.assert(!ok, "void callback restores unbound state")
+}
+
+fn test_local_distinct_keys_same_type(t *testing.T) void {
+	var a Local<i64>
+	var b Local<i64>
+	_ = a.with(1, () error => {
+		_, ok := b.lookup()
+		t.assert(!ok, "distinct Local of the same type is a distinct key")
+		t.assert(a.get() == 1, "own binding visible")
+		return nil
+	})
+}
+
+fn test_local_inherited_by_children(t *testing.T) void {
+	var child_seen str
+	var grandchild_seen str
+	var late_seen str
+	var parent_after str
+	err := test_request_id.with("req-1", () error => {
+		return scope((s Scope) error => {
+			s.spawn(() error => {
+				child_seen = test_request_id.get()
+				// A child's own binding is invisible to the parent.
+				return test_request_id.with("child", () error => {
+					return scope((s2 Scope) error => {
+						s2.spawn(() error => {
+							grandchild_seen = test_request_id.get()
+							return nil
+						})
+						return nil
+					})
+				})
+			})
+			// Rebinding in the parent after a spawn does not reach earlier children,
+			// but does reach later ones.
+			return test_request_id.with("req-2", () error => {
+				s.spawn(() error => {
+					late_seen = test_request_id.get()
+					return nil
+				})
+				return nil
+			})
+		})
+	})
+	parent_after = test_request_id.lookup() or "unbound"
+	t.assert(err == nil, "scope succeeds")
+	t.assert(child_seen == "req-1", "child inherits binding at spawn")
+	t.assert(grandchild_seen == "child", "grandchild inherits child's binding")
+	t.assert(late_seen == "req-2", "later child sees newer binding")
+	t.assert(parent_after == "unbound", "binding undone after with")
+}
+
+fn test_local_survives_gc_in_parked_child(t *testing.T) void {
+	var seen str
+	err := scope((s Scope) error => {
+		s.spawn(() error => {
+			// Only the child task's slot refers to this binding while it sleeps.
+			return test_request_id.with(str([]u8("bound-in-child")), () error => {
+				_ = sleep(time.milliseconds(30))
+				seen = test_request_id.get()
+				return nil
+			})
+		})
+		_ = sleep(time.milliseconds(5))
+		for i := 0; i < 3; i++ {
+			baf_gc_collect()
+			_ = make([]u8, 4096)
+		}
+		return nil
+	})
+	t.assert(err == nil && seen == "bound-in-child", "parked child keeps its bindings across GC")
+}

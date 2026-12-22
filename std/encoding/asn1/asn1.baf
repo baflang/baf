@@ -1,0 +1,641 @@
+//! Strict DER decoding and encoding for ASN.1 structures.
+//!
+//! Decoders enforce definite, minimal length encodings, low-tag-number tags,
+//! canonical booleans, integers, bit strings, OIDs, and UTC timestamps, with
+//! bounded nesting depth and element sizes. `Builder` produces matching DER.
+
+import (
+	"bytes"
+	"encoding/utf8"
+	"errors"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Universal DER tags.
+pub const tag_boolean u8 = 0x01
+pub const tag_integer u8 = 0x02
+pub const tag_bit_string u8 = 0x03
+pub const tag_octet_string u8 = 0x04
+pub const tag_null u8 = 0x05
+pub const tag_oid u8 = 0x06
+pub const tag_utf8_string u8 = 0x0c
+pub const tag_printable_string u8 = 0x13
+pub const tag_ia5_string u8 = 0x16
+pub const tag_utc_time u8 = 0x17
+pub const tag_generalized_time u8 = 0x18
+pub const tag_sequence u8 = 0x30
+pub const tag_set u8 = 0x31
+
+// Tag class and construction bits.
+pub const flag_constructed u8 = 0x20
+pub const class_context u8 = 0x80
+
+// Default size (1 MiB) and nesting-depth limits for DER parsing and encoding.
+pub const default_max_size i64 = 1024 * 1024
+pub const default_max_depth i64 = 64
+
+// Maximum encoded size in bytes of an OBJECT IDENTIFIER payload.
+pub const max_oid_size i64 = 128
+
+// Returns the context-specific constructed tag for an EXPLICIT tag number (0..30).
+pub fn explicit_tag(num u8) u8 {
+	return class_context | flag_constructed | num
+}
+
+// Returns the context-specific tag for an IMPLICIT tag number (0..30).
+pub fn implicit_tag(num u8, constructed bool) u8 {
+	if constructed {
+		return class_context | flag_constructed | num
+	}
+	return class_context | num
+}
+
+// Returns the canonical DER encoding of NULL (`0x05 0x00`).
+pub fn der_null() []u8 {
+	return []u8{tag_null, 0x00}
+}
+
+// A single decoded DER TLV element. Data and raw share the input buffer.
+pub type Value struct {
+	pub tag  u8
+	pub data []u8
+	pub raw  []u8
+}
+
+// A strict DER reader with bounded size and nesting depth. A zero-valued
+// `Reader{data: ...}` uses `default_max_size` and `default_max_depth`.
+pub type Reader struct {
+	data      []u8
+	depth     i64
+	max_depth i64
+	max_size  i64
+}
+
+// Returns a Reader for data using the default size and nesting limits.
+pub fn new_reader(data []u8) Reader {
+	return Reader{data: data, max_depth: default_max_depth, max_size: default_max_size}
+}
+
+// Returns a Reader for data with explicit size and nesting limits.
+pub fn new_reader_with_limits(data []u8, max_size i64, max_depth i64) Reader {
+	return Reader{data: data, max_depth: max_depth, max_size: max_size}
+}
+
+fn (r *Reader) size_limit() i64 {
+	if r.max_size <= 0 {
+		return default_max_size
+	}
+	return r.max_size
+}
+
+fn (r *Reader) depth_limit() i64 {
+	if r.max_depth <= 0 {
+		return default_max_depth
+	}
+	return r.max_depth
+}
+
+fn malformed() error {
+	return errors.new("asn1: malformed DER")
+}
+
+// Reports whether no bytes remain to read.
+pub fn (r *Reader) empty() bool {
+	return len(r.data) == 0
+}
+
+// Returns the next tag byte without advancing, or false if empty.
+pub fn (r *Reader) peek_tag() (u8, bool) {
+	if len(r.data) == 0 {
+		return 0, false
+	}
+	return r.data[0], true
+}
+
+// Reads and removes the next DER TLV element.
+pub fn (r *Reader) take() (Value, error) {
+	data := r.data
+	if len(data) < 2 || data[0] == 0 || data[0] & 0x1f == 0x1f {
+		return Value{}, malformed()
+	}
+	header := i64(2)
+	length := i64(data[1])
+	if length >= 128 {
+		count := length & 0x7f
+		if count == 0 || count > 4 || count > len(data) - header || data[header] == 0 {
+			return Value{}, malformed()
+		}
+		length = 0
+		for i := i64(0); i < count; i++ {
+			length = (length << 8) | i64(data[header + i])
+		}
+		header += count
+		if length < 128 {
+			return Value{}, malformed()
+		}
+	}
+	if length > r.size_limit() || length > len(data) - header {
+		return Value{}, malformed()
+	}
+	end := header + length
+	r.data = data[end:]
+	return Value{tag: data[0], data: data[header:end], raw: data[:end]}, nil
+}
+
+// Reads the next DER TLV element and requires it to have the given tag.
+pub fn (r *Reader) read(tag u8) (Value, error) {
+	v := try r.take()
+	if v.tag != tag {
+		return Value{}, malformed()
+	}
+	return v, nil
+}
+
+// Returns a child Reader over v.data at depth + 1, failing if nesting exceeds max_depth.
+pub fn (r *Reader) child(v Value) (Reader, error) {
+	limit := r.depth_limit()
+	if r.depth >= limit {
+		return Reader{}, errors.new("asn1: nesting depth exceeds limit")
+	}
+	return Reader{
+		data: v.data,
+		depth: r.depth + 1,
+		max_depth: limit,
+		max_size: r.size_limit(),
+	}, nil
+}
+
+// Reads a SEQUENCE and returns a child Reader over its contents.
+pub fn (r *Reader) read_sequence() (Reader, error) {
+	v := try r.read(tag_sequence)
+	return r.child(v)
+}
+
+// Reads a SET and returns a child Reader over its contents.
+pub fn (r *Reader) read_set() (Reader, error) {
+	v := try r.read(tag_set)
+	return r.child(v)
+}
+
+// Reads a context-specific EXPLICIT tagged value (tag number 0..30) and returns
+// a child Reader over its contents.
+pub fn (r *Reader) read_explicit(num u8) (Reader, error) {
+	if num > 30 {
+		return Reader{}, errors.new("asn1: tag number exceeds 30")
+	}
+	v := try r.read(explicit_tag(num))
+	return r.child(v)
+}
+
+// Reads an optional context-specific EXPLICIT tagged value if present.
+pub fn (r *Reader) read_optional_explicit(num u8) (Reader, bool, error) {
+	if num > 30 {
+		return Reader{}, false, errors.new("asn1: tag number exceeds 30")
+	}
+	tag, ok := r.peek_tag()
+	if !ok || tag != explicit_tag(num) {
+		return Reader{}, false, nil
+	}
+	child := try r.read_explicit(num)
+	return child, true, nil
+}
+
+// Reads a context-specific IMPLICIT tagged value (tag number 0..30).
+pub fn (r *Reader) read_implicit(num u8, constructed bool) (Value, error) {
+	if num > 30 {
+		return Value{}, errors.new("asn1: tag number exceeds 30")
+	}
+	return r.read(implicit_tag(num, constructed))
+}
+
+// Reads an optional context-specific IMPLICIT tagged value if present.
+pub fn (r *Reader) read_optional_implicit(num u8, constructed bool) (Value, bool, error) {
+	if num > 30 {
+		return Value{}, false, errors.new("asn1: tag number exceeds 30")
+	}
+	tag, ok := r.peek_tag()
+	if !ok || tag != implicit_tag(num, constructed) {
+		return Value{}, false, nil
+	}
+	v := try r.read(implicit_tag(num, constructed))
+	return v, true, nil
+}
+
+// Reads a strict DER BOOLEAN.
+pub fn (r *Reader) read_bool() (bool, error) {
+	v := try r.read(tag_boolean)
+	return parse_bool(v.data)
+}
+
+// Reads a NULL element.
+pub fn (r *Reader) read_null() error {
+	v := try r.read(tag_null)
+	if len(v.data) != 0 {
+		return malformed()
+	}
+	return nil
+}
+
+// Reads an OCTET STRING element and returns its contents.
+pub fn (r *Reader) read_octet_string() ([]u8, error) {
+	v := try r.read(tag_octet_string)
+	return v.data, nil
+}
+
+// Reads a BIT STRING element and returns its bytes and bit length.
+pub fn (r *Reader) read_bit_string() ([]u8, i64, error) {
+	v := try r.read(tag_bit_string)
+	return parse_bit_string(v.data)
+}
+
+// Reads an OBJECT IDENTIFIER element in dotted decimal form.
+pub fn (r *Reader) read_oid() (str, error) {
+	v := try r.read(tag_oid)
+	return parse_oid(v.data)
+}
+
+// Reads a non-negative INTEGER as minimal unsigned big-endian bytes.
+pub fn (r *Reader) read_unsigned_integer() ([]u8, error) {
+	v := try r.read(tag_integer)
+	return parse_unsigned_integer(v.data)
+}
+
+// Reads a non-negative INTEGER that fits in a signed 64-bit integer.
+pub fn (r *Reader) read_non_negative_i64() (i64, error) {
+	v := try r.read(tag_integer)
+	return parse_non_negative_i64(v.data)
+}
+
+// Reads a signed INTEGER that fits in i64.
+pub fn (r *Reader) read_i64() (i64, error) {
+	v := try r.read(tag_integer)
+	return parse_i64(v.data)
+}
+
+// Reads a UTF8String and validates its UTF-8 encoding.
+pub fn (r *Reader) read_utf8_string() (str, error) {
+	v := try r.read(tag_utf8_string)
+	if !valid_utf8_string(v.data) {
+		return "", malformed()
+	}
+	return str(v.data), nil
+}
+
+// Reads a PrintableString and validates its character set.
+pub fn (r *Reader) read_printable_string() (str, error) {
+	v := try r.read(tag_printable_string)
+	if !valid_printable_string(v.data) {
+		return "", malformed()
+	}
+	return str(v.data), nil
+}
+
+// Reads an IA5String and validates that all bytes are ASCII.
+pub fn (r *Reader) read_ia5_string() (str, error) {
+	v := try r.read(tag_ia5_string)
+	if !valid_ia5_string(v.data) {
+		return "", malformed()
+	}
+	return str(v.data), nil
+}
+
+// Reads a UTCTime or GeneralizedTime element in strict UTC format.
+pub fn (r *Reader) read_time() (time.Time, error) {
+	v := try r.take()
+	return parse_time(v)
+}
+
+// Reads exactly one DER TLV with the given tag, rejecting trailing data and
+// input exceeding `default_max_size`.
+pub fn read_single(data []u8, tag u8) (Value, error) {
+	if len(data) > default_max_size {
+		return Value{}, errors.new("asn1: value exceeds size limit")
+	}
+	r := new_reader(data)
+	v := try r.read(tag)
+	if !r.empty() {
+		return Value{}, malformed()
+	}
+	return v, nil
+}
+
+// Validates that data contains exactly one well-formed DER value, recursively
+// validating constructed elements within the given size and depth limits.
+pub fn validate_with_limits(data []u8, max_size i64, max_depth i64) error {
+	size_lim := max_size
+	if size_lim <= 0 {
+		size_lim = default_max_size
+	}
+	if len(data) > size_lim {
+		return errors.new("asn1: value exceeds size limit")
+	}
+	r := new_reader_with_limits(data, size_lim, max_depth)
+	v := try r.take()
+	if !r.empty() {
+		return malformed()
+	}
+	return validate_value(&r, v)
+}
+
+// Validates that data contains exactly one well-formed DER value using
+// `default_max_size` and `default_max_depth`.
+pub fn validate(data []u8) error {
+	return validate_with_limits(data, default_max_size, default_max_depth)
+}
+
+fn validate_value(parent *Reader, v Value) error {
+	if v.tag & flag_constructed == 0 {
+		switch v.tag {
+		case tag_boolean:
+			_, err := parse_bool(v.data)
+			return err
+		case tag_integer:
+			_, err := parse_integer(v.data)
+			return err
+		case tag_bit_string:
+			_, _, err := parse_bit_string(v.data)
+			return err
+		case tag_null:
+			if len(v.data) != 0 {
+				return malformed()
+			}
+		case tag_oid:
+			_, err := parse_oid(v.data)
+			return err
+		case tag_utf8_string:
+			if !valid_utf8_string(v.data) {
+				return malformed()
+			}
+		case tag_printable_string:
+			if !valid_printable_string(v.data) {
+				return malformed()
+			}
+		case tag_ia5_string:
+			if !valid_ia5_string(v.data) {
+				return malformed()
+			}
+		case tag_utc_time, tag_generalized_time:
+			_, err := parse_time(v)
+			return err
+		case 0x10, 0x11:
+			// SEQUENCE and SET must always be constructed in DER.
+			return malformed()
+		}
+		return nil
+	}
+	// Universal primitive types must not be constructed in DER.
+	switch v.tag & 0xdf {
+	case tag_boolean, tag_integer, tag_bit_string, tag_octet_string, tag_null,
+		tag_oid, tag_utf8_string, tag_printable_string, tag_ia5_string,
+		tag_utc_time, tag_generalized_time:
+		return malformed()
+	}
+	child := try parent.child(v)
+	for !child.empty() {
+		inner := try child.take()
+		try validate_value(&child, inner)
+	}
+	return nil
+}
+
+// Compares complete DER encodings lexicographically for SET OF ordering.
+pub fn der_less(a []u8, b []u8) bool {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := i64(0); i < n; i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return len(a) < len(b)
+}
+
+// Decodes a strict DER BOOLEAN payload (`0x00` for false, `0xff` for true).
+pub fn parse_bool(data []u8) (bool, error) {
+	if len(data) != 1 {
+		return false, malformed()
+	}
+	if data[0] == 0x00 {
+		return false, nil
+	}
+	if data[0] == 0xff {
+		return true, nil
+	}
+	return false, malformed()
+}
+
+// Validates a minimally encoded signed two's-complement INTEGER payload.
+pub fn parse_integer(data []u8) ([]u8, error) {
+	if len(data) == 0 {
+		return nil, malformed()
+	}
+	if len(data) > 1 {
+		if data[0] == 0x00 && data[1] & 0x80 == 0 {
+			return nil, malformed()
+		}
+		if data[0] == 0xff && data[1] & 0x80 != 0 {
+			return nil, malformed()
+		}
+	}
+	return data, nil
+}
+
+// Reads a minimally encoded non-negative INTEGER payload as unsigned big-endian bytes.
+pub fn parse_unsigned_integer(data []u8) ([]u8, error) {
+	if len(data) == 0 || data[0] & 0x80 != 0 {
+		return nil, malformed()
+	}
+	if len(data) > 1 && data[0] == 0 {
+		if data[1] & 0x80 == 0 {
+			return nil, malformed()
+		}
+		return data[1:], nil
+	}
+	return data, nil
+}
+
+// Reads a minimally encoded non-negative INTEGER payload that fits in i64.
+pub fn parse_non_negative_i64(data []u8) (i64, error) {
+	data = try parse_unsigned_integer(data)
+	if len(data) > 8 || (len(data) == 8 && data[0] & 0x80 != 0) {
+		return 0, malformed()
+	}
+	var result i64
+	for _, b := range data {
+		result = (result << 8) | i64(b)
+	}
+	return result, nil
+}
+
+// Reads a minimally encoded signed INTEGER payload that fits in i64.
+pub fn parse_i64(data []u8) (i64, error) {
+	data = try parse_integer(data)
+	if len(data) > 8 {
+		return 0, malformed()
+	}
+	var acc u64
+	if data[0] & 0x80 != 0 {
+		acc = 0xffffffffffffffff
+	}
+	for _, b := range data {
+		acc = (acc << 8) | u64(b)
+	}
+	return i64(acc), nil
+}
+
+// Decodes a DER OBJECT IDENTIFIER payload into dotted decimal notation.
+pub fn parse_oid(data []u8) (str, error) {
+	if len(data) == 0 || len(data) > max_oid_size {
+		return "", malformed()
+	}
+	var out bytes.Buffer
+	var value u64
+	first := true
+	start := true
+	for _, b := range data {
+		if (start && b == 0x80) || value > 0x01ffffffffffffff {
+			return "", malformed()
+		}
+		value = (value << 7) | u64(b & 0x7f)
+		start = b & 0x80 == 0
+		if !start {
+			continue
+		}
+		if first {
+			if value < 40 {
+				_, _ = out.write_string("0")
+			} else if value < 80 {
+				_, _ = out.write_string("1")
+				value -= 40
+			} else {
+				_, _ = out.write_string("2")
+				value -= 80
+			}
+			first = false
+		}
+		_ = out.write_byte('.')
+		_, _ = out.write_string(strconv.format_u64(value, 10))
+		value = 0
+	}
+	if !start {
+		return "", malformed()
+	}
+	return out.string(), nil
+}
+
+// Decodes a DER BIT STRING payload, rejecting non-zero unused trailing bits.
+// Returns the raw bytes and total bit length.
+pub fn parse_bit_string(data []u8) ([]u8, i64, error) {
+	if len(data) == 0 || data[0] > 7 {
+		return nil, 0, malformed()
+	}
+	unused := i64(data[0])
+	data = data[1:]
+	if len(data) == 0 {
+		if unused != 0 {
+			return nil, 0, malformed()
+		}
+	} else if data[len(data) - 1] & u8((1 << unused) - 1) != 0 {
+		return nil, 0, malformed()
+	}
+	return data, len(data) * 8 - unused, nil
+}
+
+// Reports whether data is valid UTF-8 for a DER UTF8String.
+pub fn valid_utf8_string(data []u8) bool {
+	return utf8.valid(data)
+}
+
+// Reports whether data contains only DER PrintableString characters.
+pub fn valid_printable_string(data []u8) bool {
+	for _, c := range data {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || strings.index_byte(" '()+,-./:=?", c) >= 0) {
+			return false
+		}
+	}
+	return true
+}
+
+// Reports whether data contains only ASCII bytes for a DER IA5String.
+pub fn valid_ia5_string(data []u8) bool {
+	for _, c := range data {
+		if c > 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+fn leap_year(year i64) bool {
+	return year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year i64, month i64) i64 {
+	switch month {
+	case 4, 6, 9, 11:
+		return 30
+	case 2:
+		if leap_year(year) {
+			return 29
+		}
+		return 28
+	}
+	return 31
+}
+
+fn days_before_year(year i64) i64 {
+	y := year - 1
+	return y * 365 + y / 4 - y / 100 + y / 400
+}
+
+fn decimal_pair(data []u8) i64 {
+	return i64(data[0] - '0') * 10 + i64(data[1] - '0')
+}
+
+// Decodes a DER UTCTime or GeneralizedTime element. Values must use UTC (`Z`),
+// whole seconds, and no fractional component (RFC 5280).
+pub fn parse_time(v Value) (time.Time, error) {
+	year_len := i64(4)
+	if v.tag == tag_utc_time {
+		year_len = 2
+	} else if v.tag != tag_generalized_time {
+		return time.Time{}, malformed()
+	}
+	data := v.data
+	if len(data) != year_len + 11 || data[len(data) - 1] != 'Z' {
+		return time.Time{}, malformed()
+	}
+	for _, c := range data[:len(data) - 1] {
+		if c < '0' || c > '9' {
+			return time.Time{}, malformed()
+		}
+	}
+	y, _ := strconv.parse_u64(str(data[:year_len]), 10)
+	year := i64(y)
+	if year_len == 2 {
+		year += 1900
+		if year < 1950 {
+			year += 100
+		}
+	}
+	month := decimal_pair(data[year_len:])
+	day := decimal_pair(data[year_len + 2:])
+	hour := decimal_pair(data[year_len + 4:])
+	minute := decimal_pair(data[year_len + 6:])
+	second := decimal_pair(data[year_len + 8:])
+	if year == 0 || month < 1 || month > 12 || day < 1 || day > days_in_month(year, month) ||
+		hour > 23 || minute > 59 || second > 59 {
+		return time.Time{}, malformed()
+	}
+	days := days_before_year(year) - days_before_year(1970)
+	for m := i64(1); m < month; m++ {
+		days += days_in_month(year, m)
+	}
+	days += day - 1
+	return time.unix(days * 86400 + hour * 3600 + minute * 60 + second, 0), nil
+}

@@ -1,0 +1,188 @@
+// Public API: Template<T>, Loader (with fs.FS and in-memory sources), and
+// helper entry points shared with std/html/template.
+
+import (
+	"io"
+	"io/fs"
+	"strings"
+	"unsafe"
+)
+
+// Template is an immutable, compiled template specialized for root data type T.
+// It is safe to share concurrently across tasks after compilation.
+pub type Template<T> struct {
+	code    CompiledCode
+	ops     []TypeOps
+	filters *FilterSet
+}
+
+// Parse compiles a single template string for root data type T with no escaping.
+pub fn parse<T>(name str, src str) (*Template<T>, error) {
+	return parse_with_filters<T>(name, src, nil)
+}
+
+// ParseWithFilters compiles a single template string with custom filters.
+pub fn parse_with_filters<T>(name str, src str, filters *FilterSet) (*Template<T>, error) {
+	parsed := try parse_ast(name, src)
+	linked := try link_template(name, (n str) => {
+		if n == name {
+			return parsed, nil
+		}
+		return ParsedTemplate{}, new_template_error(n, 0, 0, "template not found: '" + n + "'")
+	})
+	return compile_program<T>(&linked, .none, filters)
+}
+
+// ParseDynamic compiles a single template string bound to dynamic Value data.
+pub fn parse_dynamic(name str, src str) (*Template<Value>, error) {
+	return parse<Value>(name, src)
+}
+
+// CompileProgram compiles an already-linked (and optionally escaped) program
+// for root data type T. Used by std/html/template after contextual escaping.
+pub fn compile_program<T>(prog *LinkedProgram, default_esc EscMode, filters *FilterSet) (*Template<T>, error) {
+	code, ops, err := compile_linked<T>(prog, default_esc, filters)
+	if err != nil {
+		return nil, err
+	}
+	t := new(Template<T>)
+	t.code = code
+	t.ops = ops
+	t.filters = filters
+	return t, nil
+}
+
+// Render executes the template against data and appends bytes directly into dst.
+// When dst has sufficient capacity, rendering performs zero heap allocations.
+pub fn (t *Template<T>) render_append(dst []u8, data *T) ([]u8, error) {
+	if data == nil {
+		return dst, new_template_error(t.code.name, 0, 0, "render data pointer is nil")
+	}
+	var s RenderState
+	s.buf = dst
+	s.code = &t.code
+	s.ops = t.ops
+	s.filters = t.filters
+	s.active_slot = 0
+	s.scope_types[0] = t.code.root_type_id
+	s.scope_kinds[0] = 0
+	s.scopes[0] = any(data)
+	exec_block<T>(&s, data, 0, len(t.code.code))
+	return s.buf, s.err
+}
+
+// RenderBytes renders the template into a freshly allocated byte slice,
+// pre-sized using the compile-time literal size estimate.
+pub fn (t *Template<T>) render_bytes(data *T) ([]u8, error) {
+	dst := make([]u8, 0, t.code.est_size)
+	return t.render_append(dst, data)
+}
+
+// RenderString renders the template into a string without copying the output buffer.
+pub fn (t *Template<T>) render_string(data *T) (str, error) {
+	out := try t.render_bytes(data)
+	return unsafe.str_from_bytes(out), nil
+}
+
+// Render renders the template into an io.Writer using a single buffered write
+// for typical pages (avoiding Go's per-node Writer interface calls).
+pub fn (t *Template<T>) render(w io.Writer, data *T) error {
+	if w == nil {
+		return new_template_error(t.code.name, 0, 0, "output writer is nil")
+	}
+	out := try t.render_bytes(data)
+	off := i64(0)
+	for off < len(out) {
+		n, err := w.write(out[off:])
+		off += n
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.short_write()
+		}
+	}
+	return nil
+}
+
+// Loader caches parsed template ASTs from an io/fs.FS or in-memory map so
+// multi-template sets with extends/include parse each file only once.
+pub type Loader struct {
+	filesystem fs.FS
+	sources    map[str]str
+	parsed     map[str]ParsedTemplate
+	filters    *FilterSet
+}
+
+// NewLoader creates a Loader backed by filesystem.
+pub fn new_loader(filesystem fs.FS) *Loader {
+	l := new(Loader)
+	l.filesystem = filesystem
+	l.parsed = make(map[str]ParsedTemplate)
+	l.filters = new_filter_set()
+	return l
+}
+
+// NewMapLoader creates a Loader backed by an in-memory map of name -> source.
+pub fn new_map_loader(sources map[str]str) *Loader {
+	l := new(Loader)
+	l.sources = sources
+	l.parsed = make(map[str]ParsedTemplate)
+	l.filters = new_filter_set()
+	return l
+}
+
+// Filters returns the loader's FilterSet for registering custom filters.
+pub fn (l *Loader) filters_set() *FilterSet {
+	return l.filters
+}
+
+// AddFilter registers a dynamic Value filter on the loader.
+pub fn (l *Loader) add_filter(name str, f FilterFunc) void {
+	l.filters.add(name, f)
+}
+
+// AddStrFilter registers a zero-boxing string filter on the loader.
+pub fn (l *Loader) add_str_filter(name str, f StrFilterFunc) void {
+	l.filters.add_str(name, f)
+}
+
+// AddIntFilter registers a zero-boxing integer filter on the loader.
+pub fn (l *Loader) add_int_filter(name str, f IntFilterFunc) void {
+	l.filters.add_int(name, f)
+}
+
+// LoadParsed returns the cached ParsedTemplate for name, parsing on first use.
+pub fn (l *Loader) load_parsed(name str) (ParsedTemplate, error) {
+	clean := strings.trim_prefix(name, "./")
+	if pt, ok := l.parsed[clean]; ok {
+		return pt, nil
+	}
+	var src str
+	if l.sources != nil {
+		raw, ok := l.sources[clean]
+		if !ok {
+			return ParsedTemplate{}, new_template_error(clean, 0, 0, "template not found: '" + clean + "'")
+		}
+		src = raw
+	} else if l.filesystem != nil {
+		data := try fs.read_file(l.filesystem, clean)
+		src = str(data)
+	} else {
+		return ParsedTemplate{}, new_template_error(clean, 0, 0, "loader has no template source configured")
+	}
+	pt := try parse_ast(clean, src)
+	l.parsed[clean] = pt
+	return pt, nil
+}
+
+// Link resolves all extends/block/parent()/include directives starting from entry.
+pub fn (l *Loader) link(entry str) (LinkedProgram, error) {
+	return link_template(entry, (n str) => l.load_parsed(n))
+}
+
+// Compile links entry and compiles it into a specialized Template<T>.
+pub fn (l *Loader) compile<T>(entry str) (*Template<T>, error) {
+	linked := try l.link(entry)
+	return compile_program<T>(&linked, .none, l.filters)
+}

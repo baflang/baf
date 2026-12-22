@@ -1,0 +1,1257 @@
+// Automatic ACME certificate manager integrating with `tls.Config` and
+// `http.Server`.
+
+import (
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
+	"log"
+	"net"
+	"net/acme"
+	"net/http"
+	"net/tls"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"task"
+	"time"
+)
+
+// Configuration for `Manager`.
+pub type ManagerConfig struct {
+	// Primary ACME directory URL. Empty defaults to `acme.letsencrypt_directory`.
+	pub directory_url          str
+	// Optional explicit secondary CA directory URL used only when the primary
+	// CA fails and `fallback_accept_tos` is true. Never falls back silently
+	// to staging or self-signed certificates.
+	pub fallback_directory_url str
+	pub fallback_accept_tos    bool
+	pub fallback_eab           *acme.ExternalAccountBinding
+	pub fallback_profile       str
+	// Must be true to register a new ACME account with the primary CA.
+	pub accept_tos             bool
+	// Contact email address (e.g. `"admin@example.com"` or `"mailto:..."`).
+	pub email                  str
+	// Host allowlist policy. Must return `nil` to allow certificate issuance.
+	pub host_policy            fn(str) error
+	// Optional policy-gated, rate-limited on-demand issuance configuration.
+	pub on_demand              *OnDemandConfig
+	// Persistent/shared `Cache` (for example `new_dir_cache(...)`). Nil uses
+	// memory only.
+	pub cache                  Cache
+	// Optional External Account Binding credentials for the primary CA.
+	pub eab                    *acme.ExternalAccountBinding
+	// Optional ACME profile name advertised in `Directory.meta.profiles`.
+	pub profile                str
+	// Certificate key type. Zero value defaults to `.p256`.
+	pub key_type               KeyType
+	// Optional challenge type override. When empty, enables `tls-alpn-01`,
+	// plus `http-01` once `http_handler` is called, plus `dns-01` when `dns`
+	// has a non-nil `provider`.
+	pub enabled_challenges     []str
+	// Optional `dns-01` configuration (required when `dns-01` is enabled).
+	pub dns                    *DNS01Config
+	// Optional HTTP client used for ACME requests.
+	pub http_client            *http.Client
+	// Optional root CA pool verifying downloaded certificate chains.
+	pub roots                  *x509.CertPool
+	// Account identifier stored at `<ca>/accounts/<id>.json` (default `"default"`).
+	pub account_id             str
+	// When true, pre-generates and stores the next certificate key for renewal.
+	pub pregenerate_next_key   bool
+	// Optional structured logger. Nil writes text logs to `os.stderr()`.
+	pub logger                 *log.Logger
+	// Optional callback invoked for every lifecycle event.
+	pub on_event               fn(Event) void
+	// Optional retry backoff base delay (<= 0 defaults to 5s).
+	pub retry_base_delay       time.Duration
+	// Optional retry backoff maximum delay (<= 0 defaults to 1h).
+	pub retry_max_delay        time.Duration
+	// Optional ARI `Retry-After` clamp bounds (<= 0 defaults to 1h / 24h).
+	pub ari_min_interval       time.Duration
+	pub ari_max_interval       time.Duration
+	// Optional challenge failure memory TTL (<= 0 defaults to 1h).
+	pub failure_memory_ttl     time.Duration
+	// Optional shielded challenge cleanup timeout (<= 0 defaults to 15s).
+	pub cleanup_timeout        time.Duration
+	// Optional ACME order/authz poll interval override.
+	pub poll_interval          time.Duration
+	// Optional threshold for warning loudly about soon-expiring certificates
+	// (<= 0 defaults to 24h).
+	pub soon_expiring_window   time.Duration
+	// Optional wake poll ceiling for the background renewal loop
+	// (<= 0 defaults to 1s).
+	pub loop_poll_interval     time.Duration
+}
+
+type ca_backend struct {
+	dir_url    str
+	scope      str
+	accept_tos bool
+	eab        *acme.ExternalAccountBinding
+	profile    str
+	client     *acme.Client
+	solver     *Solver
+	acct_mu    sync.Mutex
+}
+
+type managed_cert struct {
+	name                str
+	ca                  str
+	scope               str
+	tls_cert            *tls.Certificate
+	not_before          time.Time
+	not_after           time.Time
+	cert_id             str
+	fallback_renewal    time.Time
+	next_renewal        time.Time
+	next_ari_check      time.Time
+	next_retry          time.Time
+	retry_attempts      i64
+	ari_explanation_url str
+	ari_early_emitted   bool
+	revoked             bool
+	soon_warned         bool
+	imported            bool
+}
+
+type issue_call struct {
+	wg   sync.WaitGroup
+	cert *tls.Certificate
+	err  error
+}
+
+// Manages automatic ACME certificate issuance, caching, ARI-driven renewal,
+// live in-memory certificate swapping, challenge serving, and observability.
+// Safe for concurrent use across multiple tasks.
+pub type Manager struct {
+	cfg            ManagerConfig
+	primary        *ca_backend
+	fallback       *ca_backend
+	store          *ChallengeStore
+	cache          Cache
+	logger         *log.Logger
+	limiter        *rate_limiter
+	soon_window    time.Duration
+	loop_poll      time.Duration
+	account_id     str
+
+	mu             sync.RWMutex
+	certs          map[str]*managed_cert
+	inflight       map[str]*issue_call
+	closed         bool
+	started        bool
+	has_scope      bool
+	run_scope      task.Scope
+}
+
+// Validates `cfg` and constructs a new `Manager`.
+pub fn new_manager(cfg ManagerConfig) (*Manager, error) {
+	dir_url := strings.trim_space(cfg.directory_url)
+	if dir_url == "" {
+		dir_url = acme.letsencrypt_directory
+	}
+	cfg.directory_url = dir_url
+	if cfg.fallback_directory_url != "" {
+		fb_url := strings.trim_space(cfg.fallback_directory_url)
+		if fb_url == dir_url {
+			return nil, errors.new("autocert: fallback_directory_url must differ from directory_url")
+		}
+		if !cfg.fallback_accept_tos {
+			return nil, errors.new("autocert: fallback_accept_tos must be true when fallback_directory_url is set")
+		}
+		cfg.fallback_directory_url = fb_url
+	}
+	account_id := sanitize_account_id(cfg.account_id)
+	if account_id == "" {
+		return nil, errors.new("autocert: invalid account_id")
+	}
+	logger := cfg.logger
+	if logger == nil {
+		logger = log.text(os.stderr(), log.HandlerOptions{})
+	}
+	store := new_challenge_store(cfg.cache, dir_url)
+	primary := try new_ca_backend(dir_url, cfg.accept_tos, cfg.eab, cfg.profile, store, &cfg)
+	var fallback *ca_backend
+	if cfg.fallback_directory_url != "" {
+		fallback = try new_ca_backend(
+			cfg.fallback_directory_url,
+			cfg.fallback_accept_tos,
+			cfg.fallback_eab,
+			cfg.fallback_profile,
+			store,
+			&cfg,
+		)
+	}
+	soon := cfg.soon_expiring_window
+	if soon.ns <= 0 {
+		soon = time.seconds(default_soon_expiring_seconds)
+	}
+	loop_poll := cfg.loop_poll_interval
+	if loop_poll.ns <= 0 {
+		loop_poll = time.seconds(1)
+	}
+	var limiter *rate_limiter
+	if cfg.on_demand != nil {
+		limiter = new_rate_limiter(cfg.on_demand)
+	}
+	return &Manager{
+		cfg: cfg,
+		primary: primary,
+		fallback: fallback,
+		store: store,
+		cache: cfg.cache,
+		logger: logger,
+		limiter: limiter,
+		soon_window: soon,
+		loop_poll: loop_poll,
+		account_id: account_id,
+		certs: make(map[str]*managed_cert),
+		inflight: make(map[str]*issue_call),
+	}, nil
+}
+
+fn new_ca_backend(
+	dir_url str,
+	accept_tos bool,
+	eab *acme.ExternalAccountBinding,
+	profile str,
+	store *ChallengeStore,
+	cfg *ManagerConfig,
+) (*ca_backend, error) {
+	client := &acme.Client{
+		directory_url: dir_url,
+		http_client: cfg.http_client,
+		roots: cfg.roots,
+		default_poll_interval: cfg.poll_interval,
+	}
+	solver := try new_solver(SolverConfig{
+		client: client,
+		store: store,
+		enabled_challenges: cfg.enabled_challenges,
+		dns: cfg.dns,
+		failure_memory_ttl: cfg.failure_memory_ttl,
+		cleanup_timeout: cfg.cleanup_timeout,
+	})
+	return &ca_backend{
+		dir_url: dir_url,
+		scope: ca_scope(dir_url),
+		accept_tos: accept_tos,
+		eab: eab,
+		profile: profile,
+		client: client,
+		solver: solver,
+	}, nil
+}
+
+// Returns an `http.Handler` serving pending `http-01` challenge responses and
+// delegating other requests to `fallback` (default: HTTPS redirect). Calling
+// this enables `http-01` unless `ManagerConfig.enabled_challenges` was set
+// explicitly.
+pub fn (m *Manager) http_handler(fallback http.Handler) http.Handler {
+	m.primary.solver.enable_http01()
+	if m.fallback != nil {
+		m.fallback.solver.enable_http01()
+	}
+	return m.store.http_handler(fallback)
+}
+
+// Returns a protocol-agnostic `tls.Config` wired to `m.get_certificate`.
+// `net/tls` negotiates `acme-tls/1` validation handshakes automatically when
+// `get_certificate` is set, and `http.Server` adds `"http/1.1"` ALPN on its
+// copy when serving HTTPS.
+pub fn (m *Manager) tls_config() *tls.Config {
+	return &tls.Config{
+		get_certificate: m.get_certificate,
+	}
+}
+
+// Listens on `addr` (defaults to `":443"` if empty) and returns a
+// protocol-agnostic `*tls.Listener` backed by `m.tls_config()`. Does not start
+// the background renewal loop; call `m.start(scope)` for proactive ARI and
+// renewal.
+pub fn (m *Manager) listener(addr str) (*tls.Listener, error) {
+	if m == nil {
+		return nil, errors.new("autocert: nil Manager")
+	}
+	if addr == "" {
+		addr = ":443"
+	}
+	return tls.listen("tcp", addr, m.tls_config())
+}
+
+// Returns an `http.Server` bound to `addr` configured with `handler` and
+// `m.tls_config()`.
+pub fn (m *Manager) server(addr str, handler http.Handler) *http.Server {
+	return &http.Server{
+		addr: addr,
+		handler: handler,
+		tls_config: m.tls_config(),
+	}
+}
+
+// Listens on `addr` (defaults to `":443"` if empty) and serves `handler` over
+// HTTPS with `m.tls_config()` (which ensures `"http/1.1"` ALPN via
+// `http.Server`). Starts the background renewal loop for the duration of the
+// call if `m.start` has not already been called. Does not bind port 80; use
+// `serve_with_manager` when serving `http-01` and HTTP-to-HTTPS redirects.
+pub fn (m *Manager) listen_and_serve(addr str, handler http.Handler) error {
+	if m == nil {
+		return errors.new("autocert: nil Manager")
+	}
+	if handler == nil {
+		return errors.new("autocert: nil handler")
+	}
+	if addr == "" {
+		addr = ":443"
+	}
+	raw_ln := try net.listen("tcp", addr)
+	srv := &http.Server{
+		addr: addr,
+		handler: handler,
+		tls_config: m.tls_config(),
+	}
+	return task.scope((scope task.Scope) error => {
+		started_here, err := m.try_start(scope)
+		if err != nil {
+			_ = raw_ln.close()
+			return err
+		}
+		if started_here {
+			defer m.shutdown()
+		}
+		defer srv.shutdown()
+		err = srv.serve_tls(raw_ln)
+		if m.is_closed() || task.canceled() {
+			return nil
+		}
+		return err
+	})
+}
+
+// Loads cached certificates (logging loudly about soon-expiring or expired
+// ones) and launches the background ARI and renewal loop inside `scope`.
+pub fn (m *Manager) start(scope task.Scope) error {
+	started, err := m.try_start(scope)
+	if err != nil {
+		return err
+	}
+	if !started {
+		return errors.new("autocert: manager already started")
+	}
+	return nil
+}
+
+fn (m *Manager) try_start(scope task.Scope) (bool, error) {
+	m.mu.lock()
+	if m.closed {
+		m.mu.unlock()
+		return false, errors.new("autocert: manager is shut down")
+	}
+	if m.started {
+		m.mu.unlock()
+		return false, nil
+	}
+	m.started = true
+	m.mu.unlock()
+
+	m.load_all_from_cache()
+	scope.spawn(() error => {
+		err := task.scope((inner task.Scope) error => {
+			m.mu.lock()
+			if m.closed {
+				m.mu.unlock()
+				return nil
+			}
+			m.run_scope = inner
+			m.has_scope = true
+			m.mu.unlock()
+			defer m.clear_scope()
+			return m.renewal_loop()
+		})
+		if m.is_closed() {
+			return nil
+		}
+		return err
+	})
+	return true, nil
+}
+
+fn (m *Manager) clear_scope() void {
+	m.mu.lock()
+	m.has_scope = false
+	m.started = false
+	m.mu.unlock()
+}
+
+// Cancels the manager's background task scope, releases any held `DirCache`
+// locks, and cleans up pending challenge state.
+pub fn (m *Manager) shutdown() void {
+	m.mu.lock()
+	m.closed = true
+	has_scope := m.has_scope
+	sc := m.run_scope
+	m.has_scope = false
+	m.mu.unlock()
+
+	if has_scope {
+		sc.cancel()
+	}
+	_ = task.shield(m.cleanup_timeout(), (_ task.Scope) error => {
+		m.store.clear_all()
+		if dc, ok := unbox<*DirCache>(m.cache); ok {
+			dc.unlock_all()
+		}
+		return nil
+	})
+}
+
+fn (m *Manager) cleanup_timeout() time.Duration {
+	if m.cfg.cleanup_timeout.ns > 0 {
+		return m.cfg.cleanup_timeout
+	}
+	return time.seconds(default_cleanup_timeout_seconds)
+}
+
+fn (m *Manager) is_closed() bool {
+	m.mu.rlock()
+	closed := m.closed
+	m.mu.runlock()
+	return closed
+}
+
+// Implements `tls.Config.get_certificate`.
+//
+// For `acme-tls/1` validation handshakes, serves the pending challenge
+// certificate. Otherwise normalizes SNI to a lowercase IDNA A-label, checks
+// memory, then `Cache`, then issues a new certificate (coalescing concurrent
+// requests per name) when permitted by `host_policy` or gated `on_demand`.
+pub fn (m *Manager) get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	if is_acme_tls_alpn(hello) {
+		cert, err := m.store.get_certificate(hello)
+		if err != nil {
+			return nil, err
+		}
+		if cert == nil {
+			return nil, errors.new("autocert: no pending tls-alpn-01 challenge for " + hello.server_name)
+		}
+		return cert, nil
+	}
+	if hello == nil || hello.server_name == "" {
+		return nil, errors.new("autocert: missing SNI server name")
+	}
+	norm, err := normalize_domain(hello.server_name)
+	if err != nil {
+		m.emit(Event{
+			kind: .failed,
+			name: hello.server_name,
+			ca: m.primary.dir_url,
+			detail: err.error(),
+			timestamp: time.now(),
+		})
+		return nil, err
+	}
+	now := time.now()
+
+	// 1) Check in-memory certificate map.
+	m.mu.rlock()
+	mc, ok := m.certs[norm]
+	m.mu.runlock()
+	if ok && mc != nil && now.before(mc.not_after) {
+		m.warn_if_soon_expiring(mc, now)
+		return mc.tls_cert, nil
+	}
+
+	// 2) Check persistent/shared Cache before attempting issuance.
+	if loaded, lerr := m.load_cert_from_cache(norm); lerr == nil && loaded != nil && now.before(loaded.not_after) {
+		m.install_cert(loaded)
+		m.warn_if_soon_expiring(loaded, now)
+		return loaded.tls_cert, nil
+	}
+
+	// 3) Check host policy / gated on-demand decision and rate limits.
+	if err := m.authorize_issuance(norm, now); err != nil {
+		m.emit(Event{
+			kind: .failed,
+			name: norm,
+			ca: m.primary.dir_url,
+			problem_type: acme_problem_type(err),
+			detail: err.error(),
+			timestamp: now,
+		})
+		return nil, err
+	}
+
+	// 4) Coalesce concurrent issuances per normalized hostname.
+	m.mu.lock()
+	if m.closed {
+		m.mu.unlock()
+		return nil, errors.new("autocert: manager is shut down")
+	}
+	if existing, exists := m.certs[norm]; exists && existing != nil && now.before(existing.not_after) {
+		m.mu.unlock()
+		return existing.tls_cert, nil
+	}
+	if call, waiting := m.inflight[norm]; waiting {
+		m.mu.unlock()
+		call.wg.wait()
+		return call.cert, call.err
+	}
+	call := new(issue_call)
+	call.wg.add(1)
+	m.inflight[norm] = call
+	m.mu.unlock()
+
+	cert, ierr := m.issue_with_fallback(norm, "", false)
+	call.cert = cert
+	call.err = ierr
+	m.mu.lock()
+	delete(m.inflight, norm)
+	m.mu.unlock()
+	call.wg.done()
+	return cert, ierr
+}
+
+// Returns the current status snapshot (including `next_renewal`) for `name`.
+pub fn (m *Manager) cert_status(name str) (CertStatus, bool) {
+	norm, err := normalize_domain(name)
+	if err != nil {
+		return CertStatus{}, false
+	}
+	m.mu.rlock()
+	defer m.mu.runlock()
+	mc, ok := m.certs[norm]
+	if !ok || mc == nil {
+		return CertStatus{}, false
+	}
+	return status_of(mc), true
+}
+
+// Returns status snapshots for all certificates currently held in memory.
+pub fn (m *Manager) statuses() []CertStatus {
+	m.mu.rlock()
+	defer m.mu.runlock()
+	out := make([]CertStatus, 0, len(m.certs))
+	for _, mc := range m.certs {
+		if mc != nil {
+			out = append(out, status_of(mc))
+		}
+	}
+	return out
+}
+
+fn status_of(mc *managed_cert) CertStatus {
+	return CertStatus{
+		name: mc.name,
+		ca: mc.ca,
+		not_before: mc.not_before,
+		not_after: mc.not_after,
+		next_renewal: mc.next_renewal,
+		ari_explanation_url: mc.ari_explanation_url,
+		cert_id: mc.cert_id,
+		revoked: mc.revoked,
+	}
+}
+
+// Imports an existing PEM certificate chain and PKCS #8 private key into the
+// manager and cache (for example, when migrating from certbot `live/`).
+pub fn (m *Manager) import_pem(name str, cert_pem []u8, key_pem []u8) (CertStatus, error) {
+	norm := try normalize_domain(name)
+	pair := try tls.x509_key_pair(cert_pem, key_pem)
+	leaf := pair.leaf
+	if leaf == nil {
+		leaf = try x509.parse_certificate(pair.chain[0])
+		pair.leaf = leaf
+	}
+	now := time.now()
+	if !now.before(leaf.not_after) {
+		return CertStatus{}, errors.new("autocert: imported certificate is expired for " + norm)
+	}
+	try leaf.verify_hostname(norm)
+	if m.cache != nil {
+		try m.cache.put(cert_cache_key(m.primary.scope, norm), cert_pem)
+		try m.cache.put(key_cache_key(m.primary.scope, norm), key_pem)
+	}
+	mc := m.build_managed_cert(norm, m.primary.dir_url, m.primary.scope, &pair, now, true)
+	m.install_cert(mc)
+	m.emit(Event{
+		kind: .issued,
+		name: norm,
+		ca: m.primary.dir_url,
+		expires_at: mc.not_after,
+		next_renewal: mc.next_renewal,
+		detail: "imported PEM certificate",
+		timestamp: now,
+	})
+	return status_of(mc), nil
+}
+
+// Imports an existing PEM certificate chain and private key from disk (such as
+// certbot's `fullchain.pem` and `privkey.pem`).
+pub fn (m *Manager) import_files(name str, cert_path str, key_path str) (CertStatus, error) {
+	cert_pem := try os.read_file(cert_path)
+	key_pem := try os.read_file(key_path)
+	defer subtle.clear(key_pem)
+	return m.import_pem(name, cert_pem, key_pem)
+}
+
+// Exports the PEM certificate chain and private key for `name` from `Cache`
+// (or from memory when no `Cache` is configured).
+pub fn (m *Manager) export_pem(name str) ([]u8, []u8, error) {
+	norm := try normalize_domain(name)
+	if m.cache != nil {
+		for _, ca := range m.backends() {
+			cert_pem, cerr := m.cache.get(cert_cache_key(ca.scope, norm))
+			if cerr != nil {
+				continue
+			}
+			key_pem, kerr := m.cache.get(key_cache_key(ca.scope, norm))
+			if kerr != nil {
+				continue
+			}
+			return cert_pem, key_pem, nil
+		}
+	}
+	m.mu.rlock()
+	mc, ok := m.certs[norm]
+	m.mu.runlock()
+	if !ok || mc == nil {
+		return nil, nil, err_cache_miss()
+	}
+	return encode_cert_pair_pem(mc.tls_cert)
+}
+
+// Immediately fetches ACME Renewal Information (RFC 9773) for `name`, updates
+// its renewal schedule, emits early-renewal or revocation events if indicated,
+// and returns the updated status snapshot.
+pub fn (m *Manager) refresh_ari(name str) (CertStatus, error) {
+	norm := try normalize_domain(name)
+	m.mu.rlock()
+	mc, ok := m.certs[norm]
+	m.mu.runlock()
+	if !ok || mc == nil {
+		return CertStatus{}, err_cache_miss()
+	}
+	if mc.cert_id == "" {
+		return status_of(mc), errors.new("autocert: certificate has no ARI CertID")
+	}
+	ca := m.backend_for_ca(mc.ca)
+	info := try ca.client.get_renewal_info_by_id(mc.cert_id)
+	now := time.now()
+	win_time := acme.random_renewal_time(info.suggested_window)
+	next_check := now.add(clamp_ari_interval(
+		info.has_retry_after,
+		info.retry_after,
+		now,
+		m.cfg.ari_min_interval,
+		m.cfg.ari_max_interval,
+	))
+	early := false
+	revoked_now := false
+	if win_time.before(mc.fallback_renewal) || !win_time.after(now) {
+		early = true
+	}
+	if strings.contains(strings.to_lower(info.explanation_url), "revok") || !info.suggested_window.end.after(now) {
+		if strings.contains(strings.to_lower(info.explanation_url), "revok") {
+			revoked_now = true
+		}
+	}
+	var updated CertStatus
+	emit_early := false
+	emit_revoked := false
+	m.mu.lock()
+	cur := m.certs[norm]
+	if cur != nil && cur.cert_id == mc.cert_id {
+		cur.ari_explanation_url = info.explanation_url
+		cur.next_ari_check = next_check
+		if win_time.before(cur.next_renewal) || !cur.ari_early_emitted {
+			cur.next_renewal = win_time
+		}
+		if early && !cur.ari_early_emitted {
+			cur.ari_early_emitted = true
+			emit_early = true
+		}
+		if revoked_now && !cur.revoked {
+			cur.revoked = true
+			emit_revoked = true
+		}
+		updated = status_of(cur)
+	} else {
+		updated = status_of(mc)
+	}
+	m.mu.unlock()
+
+	if emit_early {
+		m.emit(Event{
+			kind: .ari_early_renewal,
+			name: norm,
+			ca: ca.dir_url,
+			expires_at: updated.not_after,
+			next_renewal: updated.next_renewal,
+			detail: info.explanation_url,
+			timestamp: now,
+		})
+	}
+	if emit_revoked {
+		m.emit(Event{
+			kind: .revocation_detected,
+			name: norm,
+			ca: ca.dir_url,
+			expires_at: updated.not_after,
+			next_renewal: updated.next_renewal,
+			detail: info.explanation_url,
+			timestamp: now,
+		})
+	}
+	return updated, nil
+}
+
+fn (m *Manager) authorize_issuance(norm str, now time.Time) error {
+	if m.cfg.host_policy != nil {
+		try m.cfg.host_policy(norm)
+		if m.cfg.on_demand != nil && m.cfg.on_demand.decision != nil {
+			try m.cfg.on_demand.decision(norm)
+			try m.limiter.allow(norm, now)
+		}
+		return nil
+	}
+	if m.cfg.on_demand != nil && m.cfg.on_demand.decision != nil {
+		try m.cfg.on_demand.decision(norm)
+		try m.limiter.allow(norm, now)
+		return nil
+	}
+	return errors.new("autocert: no host_policy or on_demand decision configured for " + norm)
+}
+
+fn (m *Manager) issue_with_fallback(norm str, replaces str, is_renewal bool) (*tls.Certificate, error) {
+	cert, err := m.issue_from_backend(m.primary, norm, replaces, is_renewal)
+	if err == nil {
+		return cert, nil
+	}
+	if is_task_interrupted(err) || m.fallback == nil {
+		m.emit(Event{
+			kind: .failed,
+			name: norm,
+			ca: m.primary.dir_url,
+			problem_type: acme_problem_type(err),
+			detail: err.error(),
+			timestamp: time.now(),
+		})
+		return nil, err
+	}
+	m.emit(Event{
+		kind: .failed,
+		name: norm,
+		ca: m.primary.dir_url,
+		problem_type: acme_problem_type(err),
+		detail: "primary CA failed, attempting configured fallback: " + err.error(),
+		timestamp: time.now(),
+	})
+	cert, fb_err := m.issue_from_backend(m.fallback, norm, "", is_renewal)
+	if fb_err != nil {
+		m.emit(Event{
+			kind: .failed,
+			name: norm,
+			ca: m.fallback.dir_url,
+			problem_type: acme_problem_type(fb_err),
+			detail: fb_err.error(),
+			timestamp: time.now(),
+		})
+		return nil, fb_err
+	}
+	return cert, nil
+}
+
+fn (m *Manager) issue_from_backend(ca *ca_backend, norm str, replaces str, is_renewal bool) (*tls.Certificate, error) {
+	if m.cache != nil {
+		lkey := cert_lock_key(ca.scope, norm)
+		try m.cache.lock(lkey)
+		defer m.cache.unlock(lkey)
+		// Double-checked locking: another process sharing this Cache may have
+		// completed issuance while we waited for the lock.
+		if !is_renewal {
+			if existing, err := m.load_cert_from_backend(ca, norm); err == nil && existing != nil && time.now().before(existing.not_after) {
+				m.install_cert(existing)
+				return existing.tls_cert, nil
+			}
+		}
+	}
+
+	ca.acct_mu.lock()
+	aerr := ensure_account(ca.client, m.cache, m.account_id, m.cfg.email, ca.accept_tos, ca.eab)
+	ca.acct_mu.unlock()
+	if aerr != nil {
+		return nil, aerr
+	}
+
+	cert_key, used_next_key := try m.obtain_cert_key(ca.scope, norm)
+	cert_pub := try cert_key.public_key()
+	csr_der := try x509.create_certificate_request(&x509.CertificateRequest{
+		dns_names: []str{norm},
+	}, cert_key)
+
+	var opts *acme.OrderOptions
+	if ca.profile != "" || replaces != "" {
+		opts = &acme.OrderOptions{
+			profile: ca.profile,
+			replaces: replaces,
+		}
+	}
+	order, oerr := ca.client.new_order([]str{norm}, opts)
+	if oerr != nil {
+		if ae, ok := errors.as<*acme.Error>(oerr); ok && ae.is_account_does_not_exist() {
+			ca.acct_mu.lock()
+			rerr := recover_account_url(ca.client, m.cache, m.account_id, m.cfg.email)
+			ca.acct_mu.unlock()
+			if rerr == nil {
+				order, oerr = ca.client.new_order([]str{norm}, opts)
+			}
+		}
+		if oerr != nil && opts != nil && opts.replaces != "" {
+			if ae, ok := errors.as<*acme.Error>(oerr); ok &&
+				(ae.is_already_replaced() || (ae.is_type(acme.err_malformed) && (strings.contains(strings.to_lower(ae.detail), "replaces") || strings.contains(strings.to_lower(ae.detail), "certid") || strings.contains(strings.to_lower(ae.detail), "authority key")))) {
+				// Retry once without ARI `replaces` when renewing an imported,
+				// expired, or unknown-issuer certificate.
+				var retry_opts *acme.OrderOptions
+				if ca.profile != "" {
+					retry_opts = &acme.OrderOptions{profile: ca.profile}
+				}
+				order, oerr = ca.client.new_order([]str{norm}, retry_opts)
+			}
+		}
+		if oerr != nil {
+			return nil, oerr
+		}
+	}
+	order_url := order.uri
+	if err := ca.solver.solve_order(order); err != nil {
+		return nil, err
+	}
+	fin, err := ca.client.finalize_order(order.finalize_url, csr_der)
+	if err != nil {
+		return nil, err
+	}
+	if fin.status != acme.status_valid || fin.certificate_url == "" {
+		fin = try ca.client.wait_order(order_url)
+	}
+	chain := try ca.client.download_certificate(fin.certificate_url, cert_pub, []str{norm})
+	pkcs8 := try x509.marshal_pkcs8_private_key(cert_key)
+	defer subtle.clear(pkcs8)
+	key_pem := try encode_private_key_pem(pkcs8)
+	defer subtle.clear(key_pem)
+
+	if m.cache != nil {
+		// Persist key before certificate so a crash never exposes a cert
+		// without its matching private key.
+		try m.cache.put(key_cache_key(ca.scope, norm), key_pem)
+		try m.cache.put(cert_cache_key(ca.scope, norm), chain.pem)
+		if used_next_key {
+			_ = m.cache.delete(next_key_cache_key(ca.scope, norm))
+		}
+	}
+	if m.cfg.pregenerate_next_key && m.cache != nil {
+		_ = m.pregenerate_and_store_next_key(ca.scope, norm)
+	}
+
+	leaf := try x509.parse_certificate(chain.der[0])
+	tls_cert := &tls.Certificate{
+		chain: chain.der,
+		private_key: cert_key,
+		leaf: leaf,
+	}
+	now := time.now()
+	mc := m.build_managed_cert(norm, ca.dir_url, ca.scope, tls_cert, now, false)
+	m.install_cert(mc)
+
+	kind := EventKind.issued
+	if is_renewal {
+		kind = .renewed
+	}
+	m.emit(Event{
+		kind: kind,
+		name: norm,
+		ca: ca.dir_url,
+		expires_at: mc.not_after,
+		next_renewal: mc.next_renewal,
+		timestamp: now,
+	})
+	return tls_cert, nil
+}
+
+fn (m *Manager) obtain_cert_key(scope str, norm str) (*x509.PrivateKey, bool, error) {
+	if m.cfg.pregenerate_next_key && m.cache != nil {
+		raw, err := m.cache.get(next_key_cache_key(scope, norm))
+		if err == nil && len(raw) > 0 {
+			defer subtle.clear(raw)
+			if key, perr := x509.parse_pem_private_key(raw); perr == nil {
+				return key, true, nil
+			}
+		}
+	}
+	key := try generate_cert_key(m.cfg.key_type)
+	return key, false, nil
+}
+
+fn (m *Manager) pregenerate_and_store_next_key(scope str, norm str) error {
+	next_key := try generate_cert_key(m.cfg.key_type)
+	pkcs8 := try x509.marshal_pkcs8_private_key(next_key)
+	defer subtle.clear(pkcs8)
+	pem_bytes := try encode_private_key_pem(pkcs8)
+	defer subtle.clear(pem_bytes)
+	return m.cache.put(next_key_cache_key(scope, norm), pem_bytes)
+}
+
+fn (m *Manager) build_managed_cert(
+	norm str,
+	ca_url str,
+	scope str,
+	tls_cert *tls.Certificate,
+	now time.Time,
+	imported bool,
+) *managed_cert {
+	leaf := tls_cert.leaf
+	fb := compute_fallback_renewal(leaf.not_before, leaf.not_after)
+	cid, _ := acme.cert_id(leaf)
+	return &managed_cert{
+		name: norm,
+		ca: ca_url,
+		scope: scope,
+		tls_cert: tls_cert,
+		not_before: leaf.not_before,
+		not_after: leaf.not_after,
+		cert_id: cid,
+		fallback_renewal: fb,
+		next_renewal: fb,
+		next_ari_check: now,
+		imported: imported,
+	}
+}
+
+fn (m *Manager) install_cert(mc *managed_cert) void {
+	m.mu.lock()
+	m.certs[mc.name] = mc
+	m.mu.unlock()
+}
+
+fn (m *Manager) warn_if_soon_expiring(mc *managed_cert, now time.Time) void {
+	if mc.not_after.sub(now).ns > m.soon_window.ns {
+		return
+	}
+	m.mu.lock()
+	already := mc.soon_warned
+	mc.soon_warned = true
+	m.mu.unlock()
+	if !already {
+		m.logger.warn(
+			"autocert: serving soon-expiring certificate while renewing",
+			log.string("name", mc.name),
+			log.string("ca", mc.ca),
+			log.string("expiry", time.format_rfc3339(mc.not_after)),
+		)
+	}
+}
+
+fn (m *Manager) load_all_from_cache() void {
+	if m.cache == nil {
+		return
+	}
+	now := time.now()
+	for _, ca := range m.backends() {
+		prefix := ca.scope + "/certs/"
+		keys, err := m.cache.list(prefix)
+		if err != nil {
+			m.logger.warn("autocert: listing cached certificates failed", log.string("ca", ca.dir_url), log.err("error", err))
+			continue
+		}
+		for _, k := range keys {
+			if !strings.has_suffix(k, ".pem") {
+				continue
+			}
+			raw_name := strings.trim_suffix(strings.trim_prefix(k, prefix), ".pem")
+			norm, nerr := normalize_domain(raw_name)
+			if nerr != nil {
+				continue
+			}
+			mc, lerr := m.load_cert_from_backend(ca, norm)
+			if lerr != nil {
+				m.logger.error(
+					"autocert: failed to load cached certificate",
+					log.string("name", norm),
+					log.string("ca", ca.dir_url),
+					log.err("error", lerr),
+				)
+				continue
+			}
+			if mc == nil {
+				continue
+			}
+			if !now.before(mc.not_after) {
+				m.logger.error(
+					"autocert: cached certificate is expired; will renew immediately",
+					log.string("name", norm),
+					log.string("ca", ca.dir_url),
+					log.string("expiry", time.format_rfc3339(mc.not_after)),
+				)
+				mc.next_renewal = now
+			} else if mc.not_after.sub(now).ns <= m.soon_window.ns {
+				m.logger.warn(
+					"autocert: loaded soon-expiring certificate; keeping in service while renewing",
+					log.string("name", norm),
+					log.string("ca", ca.dir_url),
+					log.string("expiry", time.format_rfc3339(mc.not_after)),
+				)
+				mc.soon_warned = true
+			}
+			m.install_cert(mc)
+		}
+	}
+}
+
+fn (m *Manager) load_cert_from_cache(norm str) (*managed_cert, error) {
+	if m.cache == nil {
+		return nil, err_cache_miss()
+	}
+	for _, ca := range m.backends() {
+		mc, err := m.load_cert_from_backend(ca, norm)
+		if err == nil && mc != nil {
+			return mc, nil
+		}
+	}
+	return nil, err_cache_miss()
+}
+
+fn (m *Manager) load_cert_from_backend(ca *ca_backend, norm str) (*managed_cert, error) {
+	cert_pem, err := m.cache.get(cert_cache_key(ca.scope, norm))
+	if err != nil {
+		return nil, err
+	}
+	key_pem, err := m.cache.get(key_cache_key(ca.scope, norm))
+	if err != nil {
+		return nil, err
+	}
+	defer subtle.clear(key_pem)
+	pair := try tls.x509_key_pair(cert_pem, key_pem)
+	leaf := pair.leaf
+	if leaf == nil {
+		leaf = try x509.parse_certificate(pair.chain[0])
+		pair.leaf = leaf
+	}
+	try leaf.verify_hostname(norm)
+	return m.build_managed_cert(norm, ca.dir_url, ca.scope, &pair, time.now(), false), nil
+}
+
+fn (m *Manager) renewal_loop() error {
+	for {
+		if m.is_closed() || task.canceled() {
+			return nil
+		}
+		m.step_renewals()
+		sleep_err := task.sleep(m.loop_poll)
+		if sleep_err != nil {
+			return nil
+		}
+	}
+	return nil
+}
+
+fn (m *Manager) step_renewals() void {
+	now := time.now()
+	m.mu.rlock()
+	var list []*managed_cert
+	for _, mc := range m.certs {
+		if mc != nil {
+			list = append(list, mc)
+		}
+	}
+	m.mu.runlock()
+
+	for _, mc := range list {
+		if m.is_closed() || task.canceled() {
+			return
+		}
+		// Refresh ARI when due.
+		if mc.cert_id != "" && !mc.next_ari_check.is_zero() && !now.before(mc.next_ari_check) {
+			if _, aerr := m.refresh_ari(mc.name); aerr != nil {
+				if is_task_interrupted(aerr) {
+					return
+				}
+				retry_at := now.add(clamp_ari_interval(false, time.Time{}, now, m.cfg.ari_min_interval, m.cfg.ari_max_interval))
+				m.mu.lock()
+				if cur := m.certs[mc.name]; cur != nil && cur.cert_id == mc.cert_id {
+					cur.next_ari_check = retry_at
+				}
+				m.mu.unlock()
+			}
+		}
+		// Read possibly updated schedule after ARI check.
+		m.mu.rlock()
+		cur := m.certs[mc.name]
+		m.mu.runlock()
+		if cur == nil {
+			continue
+		}
+		due := !now.before(cur.next_renewal)
+		if !cur.next_retry.is_zero() && now.before(cur.next_retry) {
+			due = false
+		}
+		if !due {
+			continue
+		}
+		m.warn_if_soon_expiring(cur, now)
+		_, rerr := m.issue_with_fallback(cur.name, cur.cert_id, true)
+		if rerr != nil {
+			if is_task_interrupted(rerr) {
+				return
+			}
+			m.mu.lock()
+			if live := m.certs[cur.name]; live != nil && live.cert_id == cur.cert_id {
+				until_exp := live.not_after.sub(time.now())
+				delay := compute_retry_delay(
+					live.retry_attempts,
+					rerr,
+					time.now(),
+					m.cfg.retry_base_delay,
+					m.cfg.retry_max_delay,
+					until_exp,
+				)
+				live.retry_attempts++
+				live.next_retry = time.now().add(delay)
+			}
+			m.mu.unlock()
+		}
+	}
+}
+
+fn (m *Manager) backends() []*ca_backend {
+	if m.fallback != nil {
+		return []*ca_backend{m.primary, m.fallback}
+	}
+	return []*ca_backend{m.primary}
+}
+
+fn (m *Manager) backend_for_ca(dir_url str) *ca_backend {
+	if m.fallback != nil && m.fallback.dir_url == dir_url {
+		return m.fallback
+	}
+	return m.primary
+}
+
+fn (m *Manager) emit(ev Event) void {
+	if ev.timestamp.is_zero() {
+		ev.timestamp = time.now()
+	}
+	log_event(m.logger, ev)
+	if m.cfg.on_event != nil {
+		m.cfg.on_event(ev)
+	}
+}
+
+fn cert_cache_key(scope str, norm str) str {
+	return scope + "/certs/" + norm + ".pem"
+}
+
+fn key_cache_key(scope str, norm str) str {
+	return scope + "/keys/" + norm + ".key"
+}
+
+fn next_key_cache_key(scope str, norm str) str {
+	return scope + "/keys/" + norm + ".next.key"
+}
+
+fn cert_lock_key(scope str, norm str) str {
+	return scope + "/certs/" + norm + ".lock"
+}
+
+fn default_cache_dir() (str, error) {
+	if xdg := os.getenv("XDG_CACHE_HOME"); xdg != "" {
+		return filepath.join(xdg, "baf-autocert"), nil
+	}
+	if home := os.getenv("HOME"); home != "" {
+		return filepath.join(home, ".cache", "baf-autocert"), nil
+	}
+	return filepath.abs(".baf-autocert")
+}
+
+fn encode_private_key_pem(pkcs8 []u8) ([]u8, error) {
+	return pem.encode(pem.Block{label: "PRIVATE KEY", data: pkcs8})
+}
+
+fn encode_cert_pair_pem(tls_cert *tls.Certificate) ([]u8, []u8, error) {
+	if tls_cert == nil || len(tls_cert.chain) == 0 || tls_cert.private_key == nil {
+		return nil, nil, errors.new("autocert: incomplete TLS certificate")
+	}
+	var cert_pem []u8
+	for _, der := range tls_cert.chain {
+		block := try pem.encode(pem.Block{label: "CERTIFICATE", data: der})
+		cert_pem = append(cert_pem, ...block)
+	}
+	pkcs8 := try x509.marshal_pkcs8_private_key(tls_cert.private_key)
+	defer subtle.clear(pkcs8)
+	key_pem := try encode_private_key_pem(pkcs8)
+	return cert_pem, key_pem, nil
+}
+
+// Serves `handler` over HTTPS on `:443` with automatic Let's Encrypt
+// certificates for `hosts` and serves `http-01` (with HTTPS redirect fallback)
+// on `:80`. Stores certificates and accounts under `$XDG_CACHE_HOME/baf-autocert`,
+// `$HOME/.cache/baf-autocert`, or `.baf-autocert` in the working directory.
+// For a custom cache, use `serve_with_manager`.
+pub fn serve(handler http.Handler, hosts ...str) error {
+	if handler == nil {
+		return errors.new("autocert: nil handler")
+	}
+	if len(hosts) == 0 {
+		return errors.new("autocert: serve requires at least one host")
+	}
+	cache_dir := try default_cache_dir()
+	cache := try new_dir_cache(cache_dir)
+	mgr := try new_manager(ManagerConfig{
+		accept_tos: true,
+		host_policy: host_whitelist(...hosts),
+		cache: cache,
+	})
+	return serve_with_manager(mgr, handler, ":80", ":443")
+}
+
+// Runs `mgr` along with an HTTP challenge/redirect server on `http_addr` and
+// an HTTPS server on `https_addr` serving `handler`.
+pub fn serve_with_manager(mgr *Manager, handler http.Handler, http_addr str, https_addr str) error {
+	if mgr == nil {
+		return errors.new("autocert: nil Manager")
+	}
+	if handler == nil {
+		return errors.new("autocert: nil handler")
+	}
+	http_ln := try net.listen("tcp", http_addr)
+	https_ln := net.listen("tcp", https_addr) catch err {
+		_ = http_ln.close()
+		return err
+	}
+	http_srv := &http.Server{handler: mgr.http_handler(nil)}
+	https_srv := &http.Server{handler: handler, tls_config: mgr.tls_config()}
+
+	return task.scope((scope task.Scope) error => {
+		if err := mgr.start(scope); err != nil {
+			_ = http_ln.close()
+			_ = https_ln.close()
+			return err
+		}
+		defer mgr.shutdown()
+		scope.spawn(() error => {
+			err := http_srv.serve(http_ln)
+			if mgr.is_closed() || task.canceled() {
+				return nil
+			}
+			return err
+		})
+		defer http_srv.shutdown()
+		defer https_srv.shutdown()
+		err := https_srv.serve_tls(https_ln)
+		if mgr.is_closed() || task.canceled() {
+			return nil
+		}
+		return err
+	})
+}

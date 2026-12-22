@@ -1,0 +1,226 @@
+//! Runtime-compiled, Twig-like text templates with compile-time schema binding
+//! and a flat pointer-free bytecode VM.
+//!
+//! Bind a template to a concrete struct type `T` for zero-reflection rendering
+//! via `compile<T>` or `Loader.compile<T>`, or use `Value` for dynamic data.
+//!
+//! ```baf
+//! import (
+//!     "fmt"
+//!     "text/template"
+//! )
+//!
+//! type Page struct {
+//!     pub title str
+//!     pub items []str
+//! }
+//!
+//! fn main() error {
+//!     tpl := try template.parse<Page>("page", "<h1>{{ .title }}</h1>{% for _, x in .items %}- {{ x }}\n{% endfor %}")
+//!     out := try tpl.render_string(&Page{title: "Hi", items: []str{"a", "b"}})
+//!     fmt.print(out)
+//!     return nil
+//! }
+//! ```
+
+// Field customizes how a struct field is exposed to templates.
+pub attr type Field struct {
+	// Overrides the field name visible inside templates.
+	pub name str
+	// Excludes the field from template lookup.
+	pub skip bool
+}
+
+// EscMode selects the compile-time escaping context applied when emitting a value.
+pub type EscMode enum u8 {
+	none = 0
+	html_text = 1
+	html_attr_dq = 2
+	html_attr_sq = 3
+	html_attr_uq = 4
+	html_rcdata = 5
+	js_str_dq = 6
+	js_str_sq = 7
+	js_value = 8
+	css_value = 9
+	css_str_dq = 10
+	css_str_sq = 11
+	url_full = 12
+	url_part = 13
+	url_query = 14
+	srcset = 15
+	raw = 16
+	html_comment = 17
+}
+
+// SafeKind identifies pre-sanitized content types that bypass matching escaping.
+pub type SafeKind enum u8 {
+	none = 0
+	html = 1
+	html_attr = 2
+	js = 3
+	js_str = 4
+	css = 5
+	url = 6
+	srcset = 7
+}
+
+// SafeContent marks wrapper structs (such as html/template's HTML, JS, URL)
+// that carry already-escaped content for a specific output context.
+pub type SafeContent interface {
+	safe_content_kind() SafeKind
+	safe_content_str() str
+}
+
+// SafeMatches reports whether a SafeContent value of kind k may be emitted
+// unescaped in escaping context mode.
+pub fn safe_matches(k SafeKind, mode EscMode) bool {
+	switch k {
+	case .html:
+		return mode == .html_text || mode == .html_rcdata || mode == .none || mode == .raw
+	case .html_attr:
+		return mode == .html_attr_dq || mode == .html_attr_sq || mode == .html_attr_uq || mode == .none || mode == .raw
+	case .js:
+		return mode == .js_value || mode == .none || mode == .raw
+	case .js_str:
+		return mode == .js_str_dq || mode == .js_str_sq || mode == .js_value || mode == .none || mode == .raw
+	case .css:
+		return mode == .css_value || mode == .css_str_dq || mode == .css_str_sq || mode == .none || mode == .raw
+	case .url:
+		return mode == .url_full || mode == .url_part || mode == .url_query || mode == .none || mode == .raw
+	case .srcset:
+		return mode == .srcset || mode == .none || mode == .raw
+	default:
+		return false
+	}
+}
+
+// SafeStr pairs a pre-sanitized string with its trusted context kind.
+pub type SafeStr struct {
+	pub kind  SafeKind
+	pub value str
+}
+
+// Value is a compact tagged dynamic value for templates whose data shape is not
+// fixed at compile time.
+pub type Value enum {
+	null
+	bool(bool)
+	int(i64)
+	uint(u64)
+	float(f64)
+	str(str)
+	list([]Value)
+	obj(map[str]Value)
+	safe(SafeStr)
+}
+
+// TemplateError reports a lex, parse, link, escape, or render error with location.
+pub type TemplateError struct {
+	pub name str
+	pub line i64
+	pub col  i64
+	pub msg  str
+}
+
+pub fn new_template_error(name str, line i64, col i64, msg str) error {
+	e := new(TemplateError)
+	e.name = name
+	e.line = line
+	e.col = col
+	e.msg = msg
+	return e
+}
+
+pub fn (e *TemplateError) error() str {
+	prefix := "template"
+	if e.name != "" {
+		prefix = "template " + e.name
+	}
+	if e.line > 0 {
+		return prefix + ":" + i64_to_str(e.line) + ":" + i64_to_str(e.col) + ": " + e.msg
+	}
+	return prefix + ": " + e.msg
+}
+
+fn i64_to_str(v i64) str {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	var n u64
+	if neg {
+		n = u64(-v)
+	} else {
+		n = u64(v)
+	}
+	var buf [24]u8
+	pos := 24
+	for n > u64(0) {
+		pos--
+		buf[pos] = u8(u64('0') + (n % u64(10)))
+		n /= u64(10)
+	}
+	if neg {
+		pos--
+		buf[pos] = '-'
+	}
+	return str(buf[pos:])
+}
+
+// Returns a Value holding a string.
+pub fn string_val(s str) Value {
+	return Value.str(s)
+}
+
+// Returns a Value holding an i64.
+pub fn int_val(n i64) Value {
+	return Value.int(n)
+}
+
+// Returns a Value holding a bool.
+pub fn bool_val(b bool) Value {
+	return Value.bool(b)
+}
+
+// Returns a Value holding a float.
+pub fn float_val(f f64) Value {
+	return Value.float(f)
+}
+
+// Returns a Value holding a list.
+pub fn list_val(items []Value) Value {
+	return Value.list(items)
+}
+
+// Returns a Value holding an object map.
+pub fn obj_val(m map[str]Value) Value {
+	return Value.obj(m)
+}
+
+// value_truthy reports whether v evaluates as true in {% if %} conditions.
+pub fn value_truthy(v *Value) bool {
+	if v == nil {
+		return false
+	}
+	switch *v {
+	case .null:
+		return false
+	case .bool(b):
+		return b
+	case .int(n):
+		return n != 0
+	case .uint(u):
+		return u != 0
+	case .float(f):
+		return f != 0.0
+	case .str(s):
+		return len(s) > 0
+	case .list(xs):
+		return len(xs) > 0
+	case .obj(m):
+		return len(m) > 0
+	case .safe(sf):
+		return len(sf.value) > 0
+	}
+}

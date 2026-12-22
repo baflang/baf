@@ -1,0 +1,273 @@
+import (
+	"crypto/ecdsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/pem"
+	"errors"
+	"net"
+	"net/acme"
+	"net/http"
+	"net/tls"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"task"
+	"testing"
+	"time"
+)
+
+fn reserve_free_tcp_port() (i64, error) {
+	ln := try net.listen("tcp4", "127.0.0.1:0")
+	port := ln.addr().port
+	_ = ln.close()
+	return port, nil
+}
+
+fn write_pebble_tls_pair(dir str) (str, str, error) {
+	ec := ecdsa.generate_key(.p256)
+	key := try x509.new_ecdsa_private_key(ec)
+	pub_info := try key.public_key()
+	now := time.now()
+	der := try x509.create_certificate(&x509.CertificateTemplate{
+		serial_number: []u8{0x01},
+		subject: x509.Name{common_name: "pebble-local"},
+		not_before: now.add(time.hours(-1)),
+		not_after: now.add(time.hours(24)),
+		dns_names: []str{"localhost"},
+		ip_addresses: [][]u8{[]u8{127, 0, 0, 1}},
+		key_usage: x509.key_usage_digital_signature | x509.key_usage_key_encipherment,
+		ext_key_usage: []str{x509.ext_key_usage_server_auth},
+		basic_constraints_valid: true,
+	}, nil, pub_info, key)
+	pkcs8 := try x509.marshal_pkcs8_private_key(key)
+	cert_pem := try pem.encode(pem.Block{label: "CERTIFICATE", data: der})
+	key_pem := try pem.encode(pem.Block{label: "PRIVATE KEY", data: pkcs8})
+	cert_path := filepath.join(dir, "pebble-cert.pem")
+	key_path := filepath.join(dir, "pebble-key.pem")
+	try os.write_file(cert_path, cert_pem, u32(0x180))
+	try os.write_file(key_path, key_pem, u32(0x180))
+	return cert_path, key_path, nil
+}
+
+fn test_pebble_all_three_challenges(t *testing.T) void {
+	pebble_bin := os.getenv("BAF_ACME_PEBBLE")
+	if pebble_bin == "" {
+		return
+	}
+	tmp, err := os.mkdir_temp("", "baf-pebble-challenges-*")
+	t.assert(err == nil, "mkdir_temp")
+	defer os.remove_all(tmp)
+
+	cert_path, key_path, err := write_pebble_tls_pair(tmp)
+	t.assert(err == nil, "write_pebble_tls_pair")
+
+	// Start local authoritative + RFC 2136 TSIG DNS server.
+	tsig_secret := []u8("pebble-e2e-tsig-secret-key-12345")
+	dns_srv, err := start_local_dns_server("example.test.", "acme-key.", tsig_hmac_sha256, tsig_secret)
+	t.assert(err == nil, "start_local_dns_server")
+
+	pebble_port, err := reserve_free_tcp_port()
+	t.assert(err == nil, "reserve pebble port")
+	mgmt_port, err := reserve_free_tcp_port()
+	t.assert(err == nil, "reserve pebble mgmt port")
+
+	// Shared challenge store + distributed Cache used by both http-01 and tls-alpn-01 listeners.
+	cache := new_mem_cache()
+	dir_url := "https://127.0.0.1:" + port_str(pebble_port) + "/dir"
+	store := new_challenge_store(cache, dir_url)
+
+	http_ln, err := net.listen("tcp4", "127.0.0.1:0")
+	t.assert(err == nil, "http listen")
+	http_port := http_ln.addr().port
+	http_srv := &http.Server{handler: store.http_handler(nil)}
+
+	tls_ln, err := tls.listen("tcp4", "127.0.0.1:0", &tls.Config{
+		alpn_protocols: []str{"http/1.1"},
+		get_certificate: store.get_certificate,
+	})
+	t.assert(err == nil, "tls listen")
+	tls_port := tls_ln.addr().port
+	tls_handler := http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+		w.write_header(http.status_ok)
+	})
+	tls_srv := &http.Server{handler: tls_handler}
+
+	cfg_path := filepath.join(tmp, "pebble-config.json")
+	cfg_json := "{\"pebble\":{\"listenAddress\":\"127.0.0.1:" + port_str(pebble_port) +
+		"\",\"managementListenAddress\":\"127.0.0.1:" + port_str(mgmt_port) +
+		"\",\"certificate\":\"" + cert_path +
+		"\",\"privateKey\":\"" + key_path +
+		"\",\"httpPort\":" + port_str(http_port) +
+		",\"tlsPort\":" + port_str(tls_port) + "}}"
+	t.assert(os.write_file(cfg_path, []u8(cfg_json), u32(0x180)) == nil, "write pebble config")
+
+	log_path := filepath.join(tmp, "pebble.log")
+	log_file, err := os.open_file(log_path, os.o_create | os.o_wronly | os.o_trunc, u32(0x180))
+	t.assert(err == nil, "open pebble log")
+	cmd := exec.command(pebble_bin, []str{"-config", cfg_path, "-dnsserver", dns_srv.addr})
+	cmd.stdout = log_file
+	cmd.stderr = log_file
+	cmd.env = append([]str{}, ...os.environ())
+	cmd.env = append(cmd.env, "PEBBLE_VA_NOSLEEP=1", "PEBBLE_WFE_NONCEREJECT=0")
+	t.assert(cmd.start() == nil, "start pebble")
+	defer func_kill_pebble(cmd, log_file)
+
+	err = task.scope((scope task.Scope) error => {
+		dns_srv.serve(scope)
+		defer dns_srv.close()
+		scope.spawn(() error => {
+			_ = http_srv.serve(http_ln)
+			return nil
+		})
+		defer http_srv.shutdown()
+		scope.spawn(() error => {
+			_ = tls_srv.serve(tls_ln)
+			return nil
+		})
+		defer tls_srv.shutdown()
+
+		// Wait for Pebble /dir and fetch its ephemeral root CA from /root.
+		mgmt_client := &http.Client{
+			tls_config: &tls.Config{insecure_skip_verify: true},
+			timeout: time.seconds(5),
+		}
+		var root_pem []u8
+		var last_err error
+		last_status := i64(0)
+		root_url := "https://127.0.0.1:" + port_str(mgmt_port) + "/roots/0"
+		ready := false
+		for i := i64(0); i < 60; i++ {
+			resp, rerr := mgmt_client.get(root_url)
+			if rerr != nil {
+				last_err = rerr
+			} else {
+				last_status = resp.status_code
+				if resp.status_code == http.status_ok {
+					body, berr := resp.read_all(64 * 1024)
+					if berr == nil && len(body) > 0 {
+						root_pem = body
+						ready = true
+						break
+					}
+					last_err = berr
+				} else {
+					_ = resp.body.close()
+				}
+			}
+			try task.sleep(time.milliseconds(100))
+		}
+		if !ready {
+			logs, _ := os.read_file(log_path)
+			return errors.new("pebble did not become ready (status=" + port_str(last_status) + ", err=" + err_str(last_err) + "): " + str(logs))
+		}
+		roots := x509.new_cert_pool()
+		try roots.append_certs_from_pem(root_pem)
+
+		acct_ec := ecdsa.generate_key(.p256)
+		acct_key := try x509.new_ecdsa_private_key(acct_ec)
+		client := &acme.Client{
+			directory_url: dir_url,
+			http_client: mgmt_client,
+			account_key: acct_key,
+			roots: roots,
+			default_poll_interval: time.milliseconds(100),
+		}
+		_, err := client.register([]str{"mailto:test@example.test"}, true, nil)
+		if err != nil {
+			return err
+		}
+
+		rfc2136, err := new_rfc2136_provider(RFC2136Config{
+			server: dns_srv.addr,
+			tsig_key: "acme-key.",
+			tsig_secret: base64.standard.encode_to_string(tsig_secret),
+			tsig_alg: tsig_hmac_sha256,
+			ttl: 30,
+			timeout: time.seconds(5),
+		})
+		if err != nil {
+			return err
+		}
+		dns_cfg := &DNS01Config{
+			provider: rfc2136,
+			resolvers: []str{dns_srv.addr},
+			authoritative_servers: []str{dns_srv.addr},
+			propagation_timeout: time.seconds(10),
+			propagation_interval: time.milliseconds(50),
+			query_timeout: time.seconds(2),
+		}
+
+		kinds := []str{acme.challenge_http01, acme.challenge_tls_alpn01, acme.challenge_dns01}
+		domains := []str{"http01.example.test", "alpn01.example.test", "dns01.example.test"}
+		for i := i64(0); i < len(kinds); i++ {
+			kind := kinds[i]
+			domain := domains[i]
+			solver, serr := new_solver(SolverConfig{
+				client: client,
+				store: store,
+				enabled_challenges: []str{kind},
+				dns: dns_cfg,
+			})
+			if serr != nil {
+				return serr
+			}
+			order, oerr := client.new_order([]str{domain}, nil)
+			if oerr != nil {
+				return errors.wrap(oerr, kind + " new_order")
+			}
+			order_url := order.uri
+			if serr := solver.solve_order(order); serr != nil {
+				return errors.wrap(serr, kind + " solve_order")
+			}
+			cert_ec := ecdsa.generate_key(.p256)
+			cert_key := try x509.new_ecdsa_private_key(cert_ec)
+			cert_pub := try cert_key.public_key()
+			csr_der := try x509.create_certificate_request(&x509.CertificateRequest{
+				dns_names: []str{domain},
+			}, cert_key)
+			order, ferr := client.finalize_order(order.finalize_url, csr_der)
+			if ferr != nil {
+				return errors.wrap(ferr, kind + " finalize")
+			}
+			if order.status != acme.status_valid || order.certificate_url == "" {
+				waited, werr := client.wait_order(order_url)
+				if werr != nil {
+					return errors.wrap(werr, kind + " wait_order")
+				}
+				order = waited
+			}
+			chain, derr := client.download_certificate(order.certificate_url, cert_pub, []str{domain})
+			if derr != nil {
+				return errors.wrap(derr, kind + " download")
+			}
+			if len(chain.der) == 0 {
+				return errors.new(kind + ": empty certificate chain")
+			}
+			if kind == acme.challenge_dns01 {
+				rec, _ := dns01_record_name(domain)
+				if len(dns_srv.txt_values(rec)) != 0 {
+					return errors.new("dns-01 TXT record was not cleaned up")
+				}
+			}
+		}
+
+		leftover, _ := cache.list("")
+		if len(leftover) != 0 {
+			return errors.new("distributed cache still has challenge entries after Pebble validation")
+		}
+		return nil
+	})
+	t.assert(err == nil, "pebble e2e failed: " + err_str(err))
+}
+
+fn func_kill_pebble(cmd *exec.Cmd, log_file *os.File) void {
+	if cmd != nil && cmd.process != nil {
+		_ = cmd.process.kill()
+	}
+	if cmd != nil {
+		_ = cmd.wait()
+	}
+	if log_file != nil {
+		_ = log_file.close()
+	}
+}

@@ -1,0 +1,620 @@
+//! HTTP/1.x servers and clients, over TCP or TLS, with routing and
+//! streaming bodies.
+//!
+//! A `Client` sends requests, keeps idle connections for reuse and
+//! follows redirects. `get`, `head` and `post` use a shared default one:
+//!
+//! ```baf
+//! resp := try http.get("https://example.com/")
+//! data := try resp.read_all(1 << 20)
+//! ```
+//!
+//! Any status code is a response, so check `resp.status_code`; the body of
+//! a 404 or a 503 is readable like any other. Close the body, or read it to
+//! the end, to free its connection.
+//!
+//! Use `ServeMux` to register handlers before serving. Route captures are
+//! available through `ServerRequest.path_value` and decoded query parameters
+//! through `ServerRequest.url.query()`.
+//!
+//! `file_server` serves static files, and `serve_file` a single one.
+//! `ServerRequest.parse_form` reads submitted forms and small uploads;
+//! `ServerRequest.multipart_reader` streams large ones.
+//!
+//! Middleware wraps a `Handler` in another handler. Use `ServeMux.use` for
+//! every request and `ServeMux.group` for middleware shared by selected routes.
+//!
+//! ```baf
+//! import "net/http"
+//!
+//! fn set_header(name str, value str) fn(http.Handler) http.Handler {
+//!     return (next http.Handler) http.Handler => {
+//!         return http.handler_func((w, r) => {
+//!             w.header().set(name, value)
+//!             next.serve_http(w, r)
+//!         })
+//!     }
+//! }
+//!
+//! fn main() error {
+//!     mux := http.new_serve_mux()
+//!     try mux.use(set_header("X-Service", "baf"))
+//!     api := try mux.group("/api", set_header("X-API-Version", "1"))
+//!     try api.get("/health", (w, r) => {
+//!         w.write_header(http.status_no_content)
+//!     })
+//!     return http.listen_and_serve(":8080", mux)
+//! }
+//! ```
+//!
+//! `Server.tls_config` configures HTTPS for `Server.listen_and_serve` and
+//! `Server.serve_tls`; `listen_and_serve_tls` does the same with default
+//! limits. Use `tls.config_from_files` or `tls.config_from_pem` for static PEM
+//! credentials. A server runs each connection's TLS handshake in that
+//! connection's task, bounded by `tls_handshake_timeout`.
+//!
+//! Clients and servers have default timeouts and size limits, also behind
+//! `get` and `listen_and_serve`. They end connections whose peer stops
+//! responding but not long transfers that keep moving. For other limits,
+//! make a `Client` or `Server` and set its fields; a negative value turns a
+//! limit off:
+//!
+//! ```baf
+//! client := http.Client{timeout: time.seconds(5)}
+//! server := http.Server{
+//!     addr: ":8080",
+//!     handler: mux,
+//!     write_timeout: time.seconds(30),
+//!     max_request_body_bytes: 32 << 20,
+//! }
+//! ```
+
+import (
+	"atomic"
+	"errors"
+	"net"
+	"net/tls"
+	"io"
+	"task"
+	"sync"
+	"time"
+)
+
+// Interface implemented by types that handle HTTP requests.
+pub type Handler interface {
+	serve_http(w ResponseWriter, r *ServerRequest) void
+}
+
+type FunctionHandler struct {
+	handle fn(ResponseWriter, *ServerRequest) void
+}
+
+// Dispatches the request to the wrapped handler function.
+pub fn (h *FunctionHandler) serve_http(w ResponseWriter, r *ServerRequest) void {
+	h.handle(w, r)
+}
+
+// Adapts a handler function into a Handler interface value.
+pub fn handler_func(handle fn(ResponseWriter, *ServerRequest) void) Handler {
+	if handle == nil {
+		return nil
+	}
+	h := new(FunctionHandler)
+	h.handle = handle
+	return h
+}
+
+// Wraps handler with middleware so the first middleware runs first.
+fn wrap_middleware(handler Handler, middleware []fn(Handler) Handler) Handler {
+	if handler == nil || !valid_middleware(middleware) {
+		return nil
+	}
+	for i := len(middleware); i > 0; i-- {
+		handler = middleware[i - 1](handler)
+		if handler == nil {
+			return nil
+		}
+	}
+	return handler
+}
+
+fn valid_middleware(middleware []fn(Handler) Handler) bool {
+	for _, wrap := range middleware {
+		if wrap == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// Server serves HTTP/1.x over TCP, or over TLS when `tls_config` is set.
+// Its zero value has limits that suit a public server. In
+// every timeout and size field, 0 means the default given there and a
+// negative value means no limit. Set the fields before serving.
+//
+// The defaults bound how long a client may stay silent, not how long a
+// request takes: handlers may run, stream a response or receive an upload
+// for as long as data keeps moving. Set `read_timeout` and `write_timeout`
+// to bound the totals as well. One task checks the connections of a server
+// for timeouts, so a connection may outlive one by a tenth of the shortest
+// timeout set, and by a second at most.
+pub type Server struct {
+	// TCP address to listen on (defaults to ":80", or ":443" for TLS, if
+	// empty).
+	pub addr                     str
+	// Handler invoked for incoming requests.
+	pub handler                  Handler
+	// Maximum time for a connection's TLS handshake. 0 means the limit of
+	// read_header_timeout.
+	pub tls_handshake_timeout    time.Duration
+	// Maximum time to receive a request's line and headers. 0 means 10
+	// seconds.
+	pub read_header_timeout      time.Duration
+	// Maximum time to wait for the next request on a keep-alive connection.
+	// 0 means 2 minutes.
+	pub idle_timeout             time.Duration
+	// Maximum time that one read of a request body, or writing 64 KiB of a
+	// response, may wait for the client. 0 means 30 seconds.
+	pub stall_timeout            time.Duration
+	// Maximum time to read a whole request body. 0 means no limit.
+	pub read_timeout             time.Duration
+	// Maximum time from the end of a request's headers to the end of its
+	// response, the handler's work included. 0 means no limit.
+	pub write_timeout            time.Duration
+	// Maximum size of a request's line and headers combined, and of a
+	// chunked body's trailers. Larger requests get status 431. 0 means 16
+	// KiB.
+	pub max_request_header_bytes i64
+	// Maximum size of a request body. Larger requests get status 413, or an
+	// error from reading a chunked body. 0 means 1 MiB.
+	pub max_request_body_bytes   i64
+	// The TLS configuration for `listen_and_serve` and `serve_tls`, which copy
+	// it. When non-nil, `listen_and_serve` serves HTTPS (defaulting `addr` to
+	// ":443") and fails if it has no certificates or `get_certificate`.
+	pub tls_config               *tls.Config
+
+	mu       sync.Mutex
+	listener net.Listener
+	closing  atomic.Bool
+	conns    map[*ServerConn]bool
+}
+
+type ServerConn struct {
+	conn    net.Conn
+	// Whether a handler is running, which shutdown waits for.
+	active  atomic.Bool
+	// The monotonic time at which the watchdog closes the connection, 0 for
+	// never, or conn_expired once it has.
+	expires atomic.I64
+}
+
+const conn_expired i64 = -1
+
+// Gives the connection ns nanoseconds until its next arm, or no limit if ns
+// is 0. Returns false if the previous limit has passed, in which case the
+// connection is closed or about to be.
+fn (e *ServerConn) arm(ns i64) bool {
+	next := i64(0)
+	if ns > 0 {
+		next = time.monotonic_now() + ns
+	}
+	if e.expires.swap(next) == conn_expired {
+		e.expires.store(conn_expired)
+		return false
+	}
+	return true
+}
+
+// Listens on s.addr and serves incoming HTTP requests, or HTTPS when
+// s.tls_config is non-nil. Empty s.addr defaults to ":80" for HTTP and ":443"
+// for HTTPS.
+pub fn (s *Server) listen_and_serve() error {
+	if s.handler == nil {
+		return errors.new("http: nil handler")
+	}
+	if s.tls_config != nil {
+		config := try s.server_tls_config()
+		address := s.addr
+		if address == "" {
+			address = ":443"
+		}
+		listener := try tls.listen("tcp", address, &config)
+		return s.serve(listener)
+	}
+	address := s.addr
+	if address == "" {
+		address = ":80"
+	}
+	listener := try net.listen("tcp", address)
+	return s.serve(listener)
+}
+
+// Serves HTTPS on connections accepted from listener, wrapping it with a copy
+// of s.tls_config. Closes listener if s.tls_config is nil or invalid.
+pub fn (s *Server) serve_tls(listener net.Listener) error {
+	if listener == nil {
+		return errors.new("http: nil listener")
+	}
+	config := s.server_tls_config() catch err {
+		_ = listener.close()
+		return err
+	}
+	return s.serve(tls.new_listener(listener, &config))
+}
+
+// Returns a copy of s.tls_config with "http/1.1" among the ALPN protocols, so
+// that a client that offers only protocols this server does not speak, such as
+// "h2" alone, fails the handshake instead of misreading HTTP/1.1.
+fn (s *Server) server_tls_config() (tls.Config, error) {
+	if s.tls_config == nil {
+		return tls.Config{}, errors.new("http: nil tls_config")
+	}
+	config := *s.tls_config
+	config.certificates = append([]tls.Certificate{}, ...config.certificates)
+	if len(config.certificates) == 0 && config.get_certificate == nil {
+		return tls.Config{}, errors.new("http: no TLS certificate")
+	}
+	has_http11 := false
+	for _, protocol := range config.alpn_protocols {
+		if protocol == "http/1.1" {
+			has_http11 = true
+		}
+	}
+	if !has_http11 {
+		config.alpn_protocols = append(append([]str{}, ...config.alpn_protocols), "http/1.1")
+	}
+	return config, nil
+}
+
+// Accepts incoming connections on listener and serves requests with s.handler.
+pub fn (s *Server) serve(listener net.Listener) error {
+	if listener == nil {
+		return errors.new("http: nil listener")
+	}
+	if s.handler == nil {
+		_ = listener.close()
+		return errors.new("http: nil handler")
+	}
+	s.mu.lock()
+	if s.closing.load() || s.listener != nil {
+		s.mu.unlock()
+		return errors.new("http: server already started or shut down")
+	}
+	s.listener = listener
+	s.conns = make(map[*ServerConn]bool)
+	s.mu.unlock()
+	defer s.stop_serving()
+	return s.serve_listener(listener)
+}
+
+fn (s *Server) stop_serving() void {
+	s.mu.lock()
+	s.listener = nil
+	s.conns = nil
+	s.mu.unlock()
+}
+
+// shutdown closes the listener and idle connections, then waits for active
+// responses to finish. Call from a separate task and use `task.with_timeout`
+// to bound the wait.
+pub fn (s *Server) shutdown() error {
+	s.mu.lock()
+	if !s.closing.load() {
+		// A connection sets active before it reads closing, so either it
+		// sees closing or it is seen active here.
+		s.closing.store(true)
+		if s.listener != nil {
+			_ = s.listener.close()
+		}
+		for entry, _ := range s.conns {
+			if !entry.active.load() {
+				_ = entry.conn.close()
+			}
+		}
+	}
+	running := s.listener != nil
+	s.mu.unlock()
+	for running {
+		try task.sleep(time.milliseconds(1))
+		s.mu.lock()
+		running = s.listener != nil
+		s.mu.unlock()
+	}
+	return nil
+}
+
+fn (s *Server) track(conn net.Conn) *ServerConn {
+	s.mu.lock()
+	defer s.mu.unlock()
+	if s.closing.load() {
+		return nil
+	}
+	entry := new(ServerConn)
+	entry.conn = conn
+	s.conns[entry] = true
+	return entry
+}
+
+fn (s *Server) untrack(entry *ServerConn) void {
+	s.mu.lock()
+	delete(s.conns, entry)
+	s.mu.unlock()
+}
+
+fn (s *Server) set_active(entry *ServerConn, active bool) bool {
+	entry.active.store(active)
+	return !s.closing.load()
+}
+
+// Listens on addr (default ":80") and serves requests using handler, with
+// the default limits of `Server`.
+pub fn listen_and_serve(addr str, handler Handler) error {
+	server := &Server{addr: addr, handler: handler}
+	return server.listen_and_serve()
+}
+
+// Listens on addr (default ":443") and serves HTTPS using config, handler,
+// and the default limits of `Server`. Use `tls.config_from_files` or
+// `tls.config_from_pem` to build a config from static PEM credentials.
+pub fn listen_and_serve_tls(addr str, config *tls.Config, handler Handler) error {
+	if config == nil {
+		return errors.new("http: nil tls_config")
+	}
+	server := &Server{addr: addr, handler: handler, tls_config: config}
+	return server.listen_and_serve()
+}
+
+// Accepts incoming connections on listener and serves requests using
+// handler, with the default limits of `Server`.
+pub fn serve(listener net.Listener, handler Handler) error {
+	server := &Server{handler: handler}
+	return server.serve(listener)
+}
+
+fn (s *Server) serve_listener(listener net.Listener) error {
+	defer listener.close()
+	limits := s.limits()
+	if limits.tick_ns == 0 {
+		return s.accept_loop(listener, limits)
+	}
+	var result error
+	_ = task.supervise((scope task.Scope) error => {
+		scope.spawn(() error => {
+			return s.watch_timeouts(scope, limits.tick_ns)
+		})
+		result = s.accept_loop(listener, limits)
+		scope.cancel()
+		return nil
+	})
+	return result
+}
+
+// Accepts connections until the listener fails or closes, and returns once
+// they have ended.
+fn (s *Server) accept_loop(listener net.Listener, limits *ServerLimits) error {
+	return task.supervise((scope task.Scope) error => {
+		for {
+			conn, err := listener.accept()
+			if err != nil {
+				if s.closing.load() {
+					return nil
+				}
+				return err
+			}
+			entry := s.track(conn)
+			if entry == nil {
+				_ = conn.close()
+				return nil
+			}
+			scope.spawn(() error => {
+				defer s.untrack(entry)
+				s.serve_conn(conn, entry, limits)
+				return nil
+			})
+		}
+		return nil
+	})
+}
+
+// Closes connections whose time has passed, until canceled. A task scope
+// with a deadline around each wait would do the same, but entering one locks
+// state that all connections share, several times per request.
+fn (s *Server) watch_timeouts(scope task.Scope, tick_ns i64) error {
+	for {
+		try task.sleep(time.nanoseconds(tick_ns))
+		var expired []net.Conn
+		s.mu.lock()
+		now := time.monotonic_now()
+		for entry, _ := range s.conns {
+			expires := entry.expires.load()
+			if expires > 0 && expires <= now && entry.expires.compare_and_swap(expires, conn_expired) {
+				expired = append(expired, entry.conn)
+			}
+		}
+		s.mu.unlock()
+		for _, conn := range expired {
+			// Closing a TLS connection sends close_notify, which can wait.
+			scope.spawn(() error => {
+				return conn.close()
+			})
+		}
+	}
+	return nil
+}
+
+// A Server's limits with the defaults filled in. Times are in nanoseconds,
+// and 0 means none.
+type ServerLimits struct {
+	handshake_ns i64
+	header_ns    i64
+	idle_ns      i64
+	stall_ns     i64
+	header_bytes i64
+	body_bytes   i64
+	// How often to look for connections that timed out.
+	tick_ns      i64
+}
+
+fn (s *Server) limits() *ServerLimits {
+	limits := new(ServerLimits)
+	limits.header_ns = timeout_ns(s.read_header_timeout, default_read_header_timeout_seconds)
+	limits.handshake_ns = limits.header_ns
+	if s.tls_handshake_timeout.ns != 0 {
+		limits.handshake_ns = timeout_ns(s.tls_handshake_timeout, 0)
+	}
+	limits.idle_ns = timeout_ns(s.idle_timeout, default_idle_timeout_seconds)
+	limits.stall_ns = timeout_ns(s.stall_timeout, default_server_stall_timeout_seconds)
+	limits.header_bytes = size_limit(s.max_request_header_bytes, default_max_header_bytes)
+	limits.body_bytes = size_limit(s.max_request_body_bytes, default_max_body_bytes)
+	for _, ns := range []i64{limits.header_ns, limits.idle_ns, limits.stall_ns, s.write_timeout.ns} {
+		if ns > 0 && (limits.tick_ns == 0 || ns / 10 < limits.tick_ns) {
+			limits.tick_ns = ns / 10
+		}
+	}
+	if limits.tick_ns > time.second {
+		limits.tick_ns = time.second
+	} else if limits.tick_ns > 0 && limits.tick_ns < time.millisecond {
+		limits.tick_ns = time.millisecond
+	}
+	return limits
+}
+
+fn (cr *ConnReader) await_input() error {
+	if cr.r < cr.w {
+		return nil
+	}
+	if cr.err != nil {
+		return cr.err
+	}
+	cr.r = 0
+	cr.w, cr.err = cr.read_conn(cr.buf)
+	if cr.w > 0 {
+		return nil
+	}
+	if cr.err != nil {
+		return cr.err
+	}
+	return io.eof()
+}
+
+// A connection with a handshake to run before its first request, such as
+// a `*tls.Conn`.
+type Handshaker interface {
+	handshake() error
+}
+
+type ConnGuard struct {
+	conn     net.Conn
+	released bool
+}
+
+fn (g *ConnGuard) close() void {
+	if !g.released {
+		_ = g.conn.close()
+	}
+}
+
+fn (s *Server) serve_conn(conn net.Conn, entry *ServerConn, limits *ServerLimits) void {
+	guard := ConnGuard{conn: conn}
+	defer guard.close()
+	if handshaker, ok := unbox<Handshaker>(conn); ok {
+		// Run the handshake here, in the connection's task, so that its
+		// failure ends the connection without a response and a timeout
+		// can bound it apart from reading the request.
+		limit := start_limit(limits.handshake_ns)
+		err := handshaker.handshake()
+		limit.end()
+		if err != nil {
+			return
+		}
+	}
+	reader := new_conn_reader(conn)
+	reader.header_limit = limits.header_bytes
+	reader.writer.stall_ns = limits.stall_ns
+	reader.writer.entry = entry
+	remote_addr := conn.remote_addr().string()
+	var buffers ResponseBuffers
+	first := true
+	for {
+		if !s.set_active(entry, false) {
+			return
+		}
+		if !first && (!entry.arm(limits.idle_ns) || reader.await_input() != nil) {
+			return
+		}
+		first = false
+		if !entry.arm(limits.header_ns) {
+			return
+		}
+		req, wants_close, status := read_request_conn(&reader, limits.body_bytes)
+		if !entry.arm(0) {
+			return
+		}
+
+		var w *ServerResponse
+		var body *IncomingBody
+		reader.writer.deadline = 0
+		if status != 0 {
+			w = buffers.new_response("HTTP/1.1", false, true)
+			error(w, status_text(status), status)
+		} else if req == nil {
+			return
+		} else {
+			if !s.set_active(entry, true) {
+				return
+			}
+			req.remote_addr = remote_addr
+			w = buffers.new_response(req.proto, req.method == method_head, wants_close)
+			reader.response = w
+			req.connection = &reader
+			if s.write_timeout.ns > 0 {
+				reader.writer.deadline = time.monotonic_now() + s.write_timeout.ns
+			}
+			if req.content_length != 0 {
+				body = new(IncomingBody)
+				body.reader = &reader
+				body.chunked = req.content_length < 0
+				body.continue_pending = req.header.has_token("expect", "100-continue")
+				body.limit = limits.body_bytes
+				if !body.chunked {
+					body.remaining = req.content_length
+				}
+				req.body = body
+				reader.stall_ns = limits.stall_ns
+				if s.read_timeout.ns > 0 {
+					timed := new(TimedBody)
+					timed.body = body
+					timed.deadline = time.now().add(s.read_timeout)
+					req.body = timed
+				}
+			}
+			s.handler.serve_http(w, req)
+			if reader.hijacked {
+				guard.released = true
+				return
+			}
+			reader.response = nil
+			reader.stall_ns = 0
+			req.connection = nil
+			if body != nil {
+				if !body.done && !body.chunked && body.err == nil &&
+					!body.continue_pending && body.remaining <= reader.w - reader.r {
+					reader.r += body.remaining
+					body.done = true
+				}
+				if !body.done {
+					w.close_after_reply = true
+				}
+				body.done = true
+				body.reader = nil
+			}
+		}
+		if s.closing.load() {
+			w.close_after_reply = true
+		}
+		if w.finish_response(reader.writer) != nil || w.close_after_reply {
+			return
+		}
+		buffers.reuse(w)
+	}
+}

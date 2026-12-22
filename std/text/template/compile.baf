@@ -1,0 +1,1251 @@
+// Bytecode compiler (LinkedProgram -> CompiledCode using SchemaRegistry<T>)
+// and hot monomorphized execution loop exec_block<T>.
+
+import (
+	"hint"
+	"strings"
+	"sys"
+)
+
+type ScopeBinding struct {
+	name    str
+	slot    u16
+	type_id i32
+	is_key  u8 // 0 = ptr, 1 = int key, 2 = str key
+}
+
+type Compiler struct {
+	prog        *LinkedProgram
+	reg         *SchemaRegistry
+	filters     *FilterSet
+	code        CompiledCode
+	scopes      []ScopeBinding
+	next_slot   u16
+	active_slot u16
+	active_type i32
+	default_esc EscMode
+}
+
+fn compile_linked<T>(prog *LinkedProgram, default_esc EscMode, filters *FilterSet) (CompiledCode, []TypeOps, error) {
+	reg := new_schema_registry()
+	root_tid := register_type<T>(reg)
+	c := Compiler{
+		prog: prog,
+		reg: reg,
+		filters: filters,
+		code: CompiledCode{
+			name: prog.name,
+			code: make([]Inst, 0, 64),
+			const_pool: make([]u8, 0, 256),
+			paths: make([]CompPath, 0, 16),
+			steps: make([]CompStep, 0, 16),
+			rt_exprs: make([]RtExpr, 0, 16),
+			rt_args: make([]i32, 0, 8),
+			loops: make([]LoopMeta, 0, 8),
+			root_type_id: root_tid,
+		},
+		scopes: make([]ScopeBinding, 0, 8),
+		next_slot: 1,
+		active_slot: 0,
+		active_type: root_tid,
+		default_esc: default_esc,
+	}
+	c.scopes = append(c.scopes, ScopeBinding{name: "$", slot: 0, type_id: root_tid, is_key: 0})
+	est := try c.compile_children(prog.root_start, prog.root_len, 0)
+	c.code.code = append(c.code.code, Inst{op: op_end})
+	if est < 64 {
+		est = 64
+	}
+	c.code.est_size = est
+	return c.code, reg.ops, nil
+}
+
+fn (c *Compiler) intern(s str) (u32, u32) {
+	if len(s) == 0 {
+		return 0, 0
+	}
+	// Fast dedup check for small/recent strings could go here; direct append keeps compile fast.
+	off := u32(len(c.code.const_pool))
+	c.code.const_pool = append(c.code.const_pool, ...s)
+	return off, u32(len(s))
+}
+
+fn (c *Compiler) emit(inst Inst) u32 {
+	pc := u32(len(c.code.code))
+	c.code.code = append(c.code.code, inst)
+	return pc
+}
+
+fn (c *Compiler) emit_text(s str) i64 {
+	n := len(s)
+	if n == 0 {
+		return 0
+	}
+	off, _ := c.intern(s)
+	pos := i64(0)
+	for pos < n {
+		chunk := n - pos
+		if chunk > 65535 {
+			chunk = 65535
+		}
+		_ = c.emit(Inst{op: op_text, a: u16(chunk), b: off + u32(pos)})
+		pos += chunk
+	}
+	return n
+}
+
+fn (c *Compiler) unwrap_ptr_type(tid i32) i32 {
+	cur := tid
+	for cur >= 0 {
+		sc := c.reg.schemas[i64(cur)]
+		if sc.kind == .ptr_t && sc.elem_id >= 0 {
+			cur = sc.elem_id
+		} else {
+			break
+		}
+	}
+	return cur
+}
+
+fn (c *Compiler) resolve_scope(e Expr) (u16, i32, u8, bool, error) {
+	if e.root_kind == 0 {
+		return c.active_slot, c.active_type, 0, true, nil
+	}
+	if e.root_kind == 1 {
+		return 0, c.code.root_type_id, 0, false, nil
+	}
+	for i := len(c.scopes) - 1; i >= 0; i-- {
+		sb := c.scopes[i]
+		if sb.name == e.var_name {
+			return sb.slot, sb.type_id, sb.is_key, sb.slot == c.active_slot && sb.is_key == 0, nil
+		}
+	}
+	return 0, -1, 0, false, new_template_error(c.prog.name, e.line, e.col, "unknown variable '" + e.var_name + "'")
+}
+
+fn (c *Compiler) compile_path(eid i32) (u32, bool, u16, i32, error) {
+	e := c.prog.exprs[i64(eid)]
+	slot, tid, key_kind, is_active, err := c.resolve_scope(e)
+	if err != nil {
+		return 0, false, 0, -1, err
+	}
+	if key_kind != 0 {
+		if e.step_len > 0 {
+			return 0, false, 0, -1, new_template_error(c.prog.name, e.line, e.col, "cannot index loop key variable '" + e.var_name + "'")
+		}
+		rk := u8(3)
+		if key_kind == 2 {
+			rk = 4
+		}
+		pid := u32(len(c.code.paths))
+		c.code.paths = append(c.code.paths, CompPath{
+			root_slot: slot,
+			root_kind: rk,
+			step_start: 0,
+			step_len: 0,
+			leaf_type: -1,
+		})
+		return pid, false, 0, -1, nil
+	}
+	cur_tid := c.unwrap_ptr_type(tid)
+	local_steps := make([]CompStep, 0, i64(e.step_len))
+	for i := i32(0); i < e.step_len; i++ {
+		st := c.prog.steps[i64(e.step_start + i)]
+		sc := c.reg.schemas[i64(cur_tid)]
+		switch st.kind {
+		case .field:
+			if sc.kind == .struct_t {
+				idx, ok := sc.by_name[st.name]
+				if !ok {
+					return 0, false, 0, -1, new_template_error(c.prog.name, e.line, e.col, "unknown field '" + st.name + "'")
+				}
+				fs := sc.fields[i64(idx)]
+				local_steps = append(local_steps, CompStep{kind: 0, id: fs.field_id, type_id: fs.type_id})
+				cur_tid = c.unwrap_ptr_type(fs.type_id)
+			} else if sc.kind == .map_t && sc.key_kind == .string_t {
+				off, ln := c.intern(st.name)
+				local_steps = append(local_steps, CompStep{kind: 2, type_id: sc.elem_id, str_off: off, str_len: ln})
+				cur_tid = c.unwrap_ptr_type(sc.elem_id)
+			} else if sc.kind == .value_t {
+				off, ln := c.intern(st.name)
+				local_steps = append(local_steps, CompStep{kind: 3, type_id: cur_tid, str_off: off, str_len: ln})
+			} else {
+				return 0, false, 0, -1, new_template_error(c.prog.name, e.line, e.col, "cannot access field '" + st.name + "' on this type")
+			}
+		case .index_int:
+			if sc.kind == .slice_t || sc.kind == .array_t {
+				local_steps = append(local_steps, CompStep{kind: 1, type_id: sc.elem_id, index: st.index})
+				cur_tid = c.unwrap_ptr_type(sc.elem_id)
+			} else if sc.kind == .value_t {
+				local_steps = append(local_steps, CompStep{kind: 1, type_id: cur_tid, index: st.index})
+			} else {
+				return 0, false, 0, -1, new_template_error(c.prog.name, e.line, e.col, "cannot integer-index this type")
+			}
+		case .index_str:
+			if sc.kind == .map_t && sc.key_kind == .string_t {
+				off, ln := c.intern(st.name)
+				local_steps = append(local_steps, CompStep{kind: 2, type_id: sc.elem_id, str_off: off, str_len: ln})
+				cur_tid = c.unwrap_ptr_type(sc.elem_id)
+			} else if sc.kind == .value_t {
+				off, ln := c.intern(st.name)
+				local_steps = append(local_steps, CompStep{kind: 3, type_id: cur_tid, str_off: off, str_len: ln})
+			} else {
+				return 0, false, 0, -1, new_template_error(c.prog.name, e.line, e.col, "cannot string-index this type")
+			}
+		}
+	}
+	// Fast path: 1-hop struct field access directly on the active scope '.' (or active loop var!).
+	if is_active && len(local_steps) == 1 && local_steps[0].kind == 0 {
+		return 0, true, local_steps[0].id, local_steps[0].type_id, nil
+	}
+	sstart := u32(len(c.code.steps))
+	for _, ls := range local_steps {
+		c.code.steps = append(c.code.steps, ls)
+	}
+	rk := u8(0)
+	if !is_active {
+		if e.root_kind == 1 {
+			rk = 1
+		} else {
+			rk = 2
+		}
+	}
+	pid := u32(len(c.code.paths))
+	c.code.paths = append(c.code.paths, CompPath{
+		root_slot: slot,
+		root_kind: rk,
+		step_start: sstart,
+		step_len: u32(len(local_steps)),
+		leaf_type: cur_tid,
+	})
+	return pid, false, 0, cur_tid, nil
+}
+
+fn (c *Compiler) compile_expr(eid i32) (i32, error) {
+	e := c.prog.exprs[i64(eid)]
+	switch e.kind {
+	case .null:
+		return c.add_rt_expr(RtExpr{kind: .null}), nil
+	case .bool_lit:
+		return c.add_rt_expr(RtExpr{kind: .bool_lit, bool_val: e.bool_val}), nil
+	case .int_lit:
+		return c.add_rt_expr(RtExpr{kind: .int_lit, int_val: e.int_val}), nil
+	case .float_lit:
+		return c.add_rt_expr(RtExpr{kind: .float_lit, float_val: e.float_val}), nil
+	case .str_lit:
+		off, ln := c.intern(e.str_val)
+		return c.add_rt_expr(RtExpr{kind: .str_lit, str_off: off, str_len: ln}), nil
+	case .path:
+		pid, is_direct, fid, ftid, err := c.compile_path(eid)
+		if err != nil {
+			return -1, err
+		}
+		if is_direct {
+			// Still encode as a CompPath so general expressions can evaluate it cleanly.
+			sstart := u32(len(c.code.steps))
+			c.code.steps = append(c.code.steps, CompStep{kind: 0, id: fid, type_id: ftid})
+			pid = u32(len(c.code.paths))
+			c.code.paths = append(c.code.paths, CompPath{
+				root_slot: c.active_slot,
+				root_kind: 0,
+				step_start: sstart,
+				step_len: 1,
+				leaf_type: ftid,
+			})
+		}
+		return c.add_rt_expr(RtExpr{kind: .path, path_idx: pid}), nil
+	case .unary_not:
+		inner := try c.compile_expr(e.left)
+		return c.add_rt_expr(RtExpr{kind: .unary_not, left: inner}), nil
+	case .unary_neg:
+		inner := try c.compile_expr(e.left)
+		return c.add_rt_expr(RtExpr{kind: .unary_neg, left: inner}), nil
+	case .binary:
+		l := try c.compile_expr(e.left)
+		r := try c.compile_expr(e.right)
+		return c.add_rt_expr(RtExpr{kind: .binary, op: e.op, left: l, right: r}), nil
+	case .pipe:
+		inner := try c.compile_expr(e.left)
+		bf := BuiltinFilter.custom
+		fid := i32(-1)
+		switch e.str_val {
+		case "raw":
+			bf = .raw
+		case "upper":
+			bf = .upper
+		case "lower":
+			bf = .lower
+		case "trim":
+			bf = .trim
+		case "len":
+			bf = .length
+		case "default":
+			bf = .default_val
+		case "escape":
+			bf = .escape
+		case "url_encode":
+			bf = .url_encode
+		default:
+			if c.filters == nil {
+				return -1, new_template_error(c.prog.name, e.line, e.col, "unknown filter '" + e.str_val + "'")
+			}
+			id, ok := c.filters.lookup(e.str_val)
+			if !ok {
+				return -1, new_template_error(c.prog.name, e.line, e.col, "unknown filter '" + e.str_val + "'")
+			}
+			fid = id
+		}
+		local_args := make([]i32, 0, i64(e.arg_len))
+		for i := i32(0); i < e.arg_len; i++ {
+			local_args = append(local_args, try c.compile_expr(c.prog.args[i64(e.arg_start + i)]))
+		}
+		astart := u32(len(c.code.rt_args))
+		for _, a := range local_args {
+			c.code.rt_args = append(c.code.rt_args, a)
+		}
+		return c.add_rt_expr(RtExpr{
+			kind: .pipe,
+			filter: bf,
+			filter_id: fid,
+			left: inner,
+			arg_start: astart,
+			arg_len: u32(len(local_args)),
+		}), nil
+	default:
+		return -1, new_template_error(c.prog.name, e.line, e.col, "unsupported expression in bytecode compiler")
+	}
+}
+
+fn (c *Compiler) add_rt_expr(e RtExpr) i32 {
+	id := i32(len(c.code.rt_exprs))
+	c.code.rt_exprs = append(c.code.rt_exprs, e)
+	return id
+}
+
+fn (c *Compiler) compile_children(start i32, count i32, depth i64) (i64, error) {
+	est := i64(0)
+	// Accumulate consecutive static literal bytes to emit one OP_RESERVE per run.
+	reserve_pc := i64(-1)
+	pending_bytes := i64(0)
+
+	for i := i32(0); i < count; i++ {
+		nid := c.prog.children[i64(start + i)]
+		n := c.prog.nodes[i64(nid)]
+		if n.kind == .text {
+			if reserve_pc < 0 {
+				reserve_pc = i64(c.emit(Inst{op: op_reserve, b: 0}))
+			}
+			written := c.emit_text(n.text)
+			pending_bytes += written
+			est += written
+			continue
+		}
+		if reserve_pc >= 0 {
+			c.code.code[reserve_pc].b = u32(pending_bytes)
+			reserve_pc = -1
+			pending_bytes = 0
+		}
+		est += try c.compile_node(nid, depth)
+	}
+	if reserve_pc >= 0 {
+		c.code.code[reserve_pc].b = u32(pending_bytes)
+	}
+	return est, nil
+}
+
+fn (c *Compiler) compile_node(nid i32, depth i64) (i64, error) {
+	n := c.prog.nodes[i64(nid)]
+	switch n.kind {
+	case .text:
+		return c.emit_text(n.text), nil
+	case .output:
+		esc := n.esc
+		if esc == .none {
+			esc = c.default_esc
+		}
+		if n.raw_override {
+			esc = .raw
+		}
+		e := c.prog.exprs[i64(n.expr)]
+		// Fast path: literal string output (constant-folded!).
+		if e.kind == .str_lit {
+			if esc == .none || esc == .raw {
+				return c.emit_text(e.str_val), nil
+			}
+			off, ln := c.intern(e.str_val)
+			_ = c.emit(Inst{op: op_out_lit_str, flag: esc, a: u16(ln), b: off})
+			return len(e.str_val), nil
+		}
+		// Fast path: top-level `| raw` unwraps straight to inner expression with EscMode.raw!
+		if e.kind == .pipe && e.str_val == "raw" && e.arg_len == 0 {
+			inner := c.prog.exprs[i64(e.left)]
+			if inner.kind == .path {
+				pid, is_direct, fid, _, err := c.compile_path(e.left)
+				if err != nil {
+					return 0, err
+				}
+				if is_direct {
+					_ = c.emit(Inst{op: op_out_dot_field, flag: .raw, a: fid})
+					return 16, nil
+				}
+				_ = c.emit(Inst{op: op_out_path, flag: .raw, b: pid})
+				return 16, nil
+			}
+			rx := try c.compile_expr(e.left)
+			_ = c.emit(Inst{op: op_out_expr, flag: .raw, b: u32(rx)})
+			return 16, nil
+		}
+		if e.kind == .path {
+			pid, is_direct, fid, _, err := c.compile_path(n.expr)
+			if err != nil {
+				return 0, err
+			}
+			if is_direct {
+				_ = c.emit(Inst{op: op_out_dot_field, flag: esc, a: fid})
+				return 16, nil
+			}
+			if e.root_kind == 0 && e.step_len == 0 {
+				_ = c.emit(Inst{op: op_out_dot_self, flag: esc})
+				return 16, nil
+			}
+			_ = c.emit(Inst{op: op_out_path, flag: esc, b: pid})
+			return 16, nil
+		}
+		rx := try c.compile_expr(n.expr)
+		_ = c.emit(Inst{op: op_out_expr, flag: esc, b: u32(rx)})
+		return 16, nil
+	case .if_stmt:
+		end_jmps := make([]u32, 0, i64(n.branch_len))
+		max_est := i64(0)
+		for i := i32(0); i < n.branch_len; i++ {
+			br := c.prog.branches[i64(n.branch_start + i)]
+			jmp_false_pc := i64(-1)
+			if br.cond >= 0 {
+				ce := c.prog.exprs[i64(br.cond)]
+				if ce.kind == .path {
+					_, is_direct, fid, _, err := c.compile_path(br.cond)
+					if err != nil {
+						return 0, err
+					}
+					if is_direct {
+						jmp_false_pc = i64(c.emit(Inst{op: op_jmp_if_dot_field_false, a: fid}))
+					} else {
+						rx := try c.compile_expr(br.cond)
+						jmp_false_pc = i64(c.emit(Inst{op: op_jmp_if_expr_false, a: u16(rx)}))
+					}
+				} else {
+					rx := try c.compile_expr(br.cond)
+					jmp_false_pc = i64(c.emit(Inst{op: op_jmp_if_expr_false, a: u16(rx)}))
+				}
+			}
+			best := try c.compile_children(br.start, br.len, depth + 1)
+			if best > max_est {
+				max_est = best
+			}
+			if i + 1 < n.branch_len {
+				end_jmps = append(end_jmps, c.emit(Inst{op: op_jmp}))
+			}
+			if jmp_false_pc >= 0 {
+				c.code.code[jmp_false_pc].b = u32(len(c.code.code))
+			}
+		}
+		end_pc := u32(len(c.code.code))
+		for _, jp := range end_jmps {
+			c.code.code[i64(jp)].b = end_pc
+		}
+		return max_est, nil
+	case .for_stmt:
+		if c.next_slot >= 15 {
+			return 0, new_template_error(c.prog.name, n.line, n.col, "too many nested loop/with scopes (max 15)")
+		}
+		ie := c.prog.exprs[i64(n.expr)]
+		var lm LoopMeta
+		is_direct := false
+		if ie.kind == .path {
+			pid, direct, fid, leaf_tid, err := c.compile_path(n.expr)
+			if err != nil {
+				return 0, err
+			}
+			is_direct = direct
+			lm.field_id = fid
+			lm.path_idx = pid
+			lm.expr_idx = -1
+			lm.val_type_id = c.loop_elem_type(leaf_tid)
+		} else {
+			return 0, new_template_error(c.prog.name, n.line, n.col, "'for' iterable must be a path expression")
+		}
+
+		meta_idx := u32(len(c.code.loops))
+		c.code.loops = append(c.code.loops, lm)
+		if is_direct {
+			_ = c.emit(Inst{op: op_for_dot_field, a: lm.field_id, b: meta_idx})
+		} else {
+			_ = c.emit(Inst{op: op_for_expr, b: meta_idx})
+		}
+		// Jump past inline loop body/else blocks when op_for_* returns!
+		skip_jmp := c.emit(Inst{op: op_jmp})
+
+		saved_scopes_len := len(c.scopes)
+		saved_slot := c.active_slot
+		saved_type := c.active_type
+		saved_next := c.next_slot
+
+		key_slot := u16(0)
+		if n.has_key {
+			key_slot = c.next_slot
+			c.next_slot++
+			c.scopes = append(c.scopes, ScopeBinding{name: n.key_name, slot: key_slot, type_id: -1, is_key: 1})
+		}
+		val_slot := c.next_slot
+		c.next_slot++
+		// Rebind active_slot to loop variable so `item.field` uses direct op_out_dot_field!
+		c.scopes = append(c.scopes, ScopeBinding{name: n.var_name, slot: val_slot, type_id: lm.val_type_id, is_key: 0})
+		c.active_slot = val_slot
+		c.active_type = lm.val_type_id
+
+		body_pc := u32(len(c.code.code))
+		body_est := try c.compile_children(n.body_start, n.body_len, depth + 1)
+		_ = c.emit(Inst{op: op_end})
+		body_end := u32(len(c.code.code))
+
+		// Restore outer scope for else branch.
+		c.scopes = c.scopes[:saved_scopes_len]
+		c.active_slot = saved_slot
+		c.active_type = saved_type
+		c.next_slot = saved_next
+
+		else_pc := u32(0)
+		else_end := u32(0)
+		else_est := i64(0)
+		if n.else_len > 0 {
+			else_pc = u32(len(c.code.code))
+			else_est = try c.compile_children(n.else_start, n.else_len, depth + 1)
+			_ = c.emit(Inst{op: op_end})
+			else_end = u32(len(c.code.code))
+		}
+		c.code.code[i64(skip_jmp)].b = u32(len(c.code.code))
+
+		c.code.loops[i64(meta_idx)].val_slot = val_slot
+		c.code.loops[i64(meta_idx)].key_slot = key_slot
+		c.code.loops[i64(meta_idx)].has_key = n.has_key
+		c.code.loops[i64(meta_idx)].body_pc = body_pc
+		c.code.loops[i64(meta_idx)].body_end = body_end
+		c.code.loops[i64(meta_idx)].else_pc = else_pc
+		c.code.loops[i64(meta_idx)].else_end = else_end
+
+		est := body_est * 4
+		if else_est > est {
+			est = else_est
+		}
+		return est, nil
+	case .with_stmt:
+		if c.next_slot >= 15 {
+			return 0, new_template_error(c.prog.name, n.line, n.col, "too many nested loop/with scopes (max 15)")
+		}
+		we := c.prog.exprs[i64(n.expr)]
+		if we.kind != .path {
+			return 0, new_template_error(c.prog.name, n.line, n.col, "'with' currently requires a path expression")
+		}
+		pid, is_direct, fid, leaf_tid, err := c.compile_path(n.expr)
+		if err != nil {
+			return 0, err
+		}
+		if is_direct {
+			sstart := u32(len(c.code.steps))
+			c.code.steps = append(c.code.steps, CompStep{kind: 0, id: fid, type_id: leaf_tid})
+			pid = u32(len(c.code.paths))
+			c.code.paths = append(c.code.paths, CompPath{
+				root_slot: c.active_slot,
+				root_kind: 0,
+				step_start: sstart,
+				step_len: 1,
+				leaf_type: c.unwrap_ptr_type(leaf_tid),
+			})
+		}
+		meta_idx := u32(len(c.code.loops))
+		c.code.loops = append(c.code.loops, LoopMeta{
+			path_idx: pid,
+			expr_idx: -1,
+			val_type_id: c.unwrap_ptr_type(leaf_tid),
+			has_alias: n.has_alias,
+		})
+		_ = c.emit(Inst{op: op_with_expr, b: meta_idx})
+		skip_jmp := c.emit(Inst{op: op_jmp})
+
+		saved_scopes_len := len(c.scopes)
+		saved_slot := c.active_slot
+		saved_type := c.active_type
+		saved_next := c.next_slot
+
+		val_slot := c.next_slot
+		c.next_slot++
+		name := n.var_name
+		if !n.has_alias {
+			name = "."
+		}
+		target_tid := c.unwrap_ptr_type(leaf_tid)
+		c.scopes = append(c.scopes, ScopeBinding{name: name, slot: val_slot, type_id: target_tid, is_key: 0})
+		c.active_slot = val_slot
+		c.active_type = target_tid
+
+		body_pc := u32(len(c.code.code))
+		est := try c.compile_children(n.body_start, n.body_len, depth + 1)
+		_ = c.emit(Inst{op: op_end})
+		body_end := u32(len(c.code.code))
+		c.code.code[i64(skip_jmp)].b = u32(len(c.code.code))
+
+		c.scopes = c.scopes[:saved_scopes_len]
+		c.active_slot = saved_slot
+		c.active_type = saved_type
+		c.next_slot = saved_next
+
+		c.code.loops[i64(meta_idx)].val_slot = val_slot
+		c.code.loops[i64(meta_idx)].body_pc = body_pc
+		c.code.loops[i64(meta_idx)].body_end = body_end
+		return est, nil
+	default:
+		return 0, nil
+	}
+}
+
+fn (c *Compiler) loop_elem_type(iter_tid i32) i32 {
+	tid := c.unwrap_ptr_type(iter_tid)
+	if tid < 0 {
+		return -1
+	}
+	sc := c.reg.schemas[i64(tid)]
+	switch sc.kind {
+	case .slice_t, .array_t, .map_t:
+		return c.unwrap_ptr_type(sc.elem_id)
+	case .value_t:
+		return tid
+	default:
+		return -1
+	}
+}
+
+// --- Path & Expression Runtime Evaluation ---
+
+fn resolve_path(s *RenderState, path_idx u32) (any, i32, u8, bool) {
+	cp := s.code.paths[i64(path_idx)]
+	slot := i64(cp.root_slot)
+	if cp.root_kind == 3 {
+		return nil, -1, 1, true
+	}
+	if cp.root_kind == 4 {
+		return nil, -1, 2, true
+	}
+	cur := s.scopes[slot]
+	tid := s.scope_types[slot]
+	end := i64(cp.step_start + cp.step_len)
+	for i := i64(cp.step_start); i < end; i++ {
+		if cur == nil || tid < 0 {
+			return nil, -1, 0, false
+		}
+		st := s.code.steps[i]
+		next, ok := s.ops[i64(tid)].step_ptr(s, cur, st)
+		if !ok {
+			return nil, -1, 0, false
+		}
+		cur = next
+		tid = st.type_id
+	}
+	return cur, tid, 0, cur != nil
+}
+
+fn write_path(s *RenderState, path_idx u32, esc EscMode) void {
+	cp := s.code.paths[i64(path_idx)]
+	slot := i64(cp.root_slot)
+	if cp.root_kind == 3 {
+		s.write_i64(s.scope_ints[slot])
+		return
+	}
+	if cp.root_kind == 4 {
+		s.write_escaped_str(s.scope_strs[slot], esc)
+		return
+	}
+	// Zero-allocation fast path for 1-hop Value.obj lookup (`row.title` on dynamic data)!
+	if cp.step_len == 1 {
+		st := s.code.steps[i64(cp.step_start)]
+		if st.kind == 3 {
+			if vp, ok := unbox<*Value>(s.scopes[slot]); ok && vp != nil {
+				switch *vp {
+				case .obj(m):
+					key := s.code.pool_str_fast(st.str_off, st.str_len)
+					if val, exists := m[key]; exists {
+						write_dyn_value(s, &val, esc)
+					}
+					return
+				default:
+					return
+				}
+			}
+		}
+	}
+	ptr, tid, _, ok := resolve_path(s, path_idx)
+	if !ok {
+		return
+	}
+	if tid >= 0 {
+		s.ops[i64(tid)].write_val(s, ptr, esc)
+	}
+}
+
+fn eval_expr(s *RenderState, eid i32) Value {
+	e := s.code.rt_exprs[i64(eid)]
+	switch e.kind {
+	case .null:
+		return Value.null
+	case .bool_lit:
+		return Value.bool(e.bool_val)
+	case .int_lit:
+		return Value.int(e.int_val)
+	case .float_lit:
+		return Value.float(e.float_val)
+	case .str_lit:
+		return Value.str(s.code.pool_str_fast(e.str_off, e.str_len))
+	case .path:
+		ptr, tid, rk, ok := resolve_path(s, e.path_idx)
+		if !ok {
+			return Value.null
+		}
+		cp := s.code.paths[i64(e.path_idx)]
+		if rk == 1 {
+			return Value.int(s.scope_ints[i64(cp.root_slot)])
+		}
+		if rk == 2 {
+			return Value.str(s.scope_strs[i64(cp.root_slot)])
+		}
+		if tid >= 0 {
+			return s.ops[i64(tid)].to_value(ptr)
+		}
+		return Value.null
+	case .unary_not:
+		v := eval_expr(s, e.left)
+		return Value.bool(!value_truthy(&v))
+	case .unary_neg:
+		v := eval_expr(s, e.left)
+		switch v {
+		case .int(n):
+			return Value.int(-n)
+		case .float(f):
+			return Value.float(-f)
+		default:
+			return Value.int(0)
+		}
+	case .binary:
+		return eval_binary(s, e)
+	case .pipe:
+		return eval_pipe(s, e)
+	}
+}
+
+fn eval_binary(s *RenderState, e RtExpr) Value {
+	if e.op == .log_and {
+		lv := eval_expr(s, e.left)
+		if !value_truthy(&lv) {
+			return Value.bool(false)
+		}
+		rv := eval_expr(s, e.right)
+		return Value.bool(value_truthy(&rv))
+	}
+	if e.op == .log_or {
+		lv := eval_expr(s, e.left)
+		if value_truthy(&lv) {
+			return Value.bool(true)
+		}
+		rv := eval_expr(s, e.right)
+		return Value.bool(value_truthy(&rv))
+	}
+	lv := eval_expr(s, e.left)
+	rv := eval_expr(s, e.right)
+	switch e.op {
+	case .eq:
+		return Value.bool(val_eq(lv, rv))
+	case .neq:
+		return Value.bool(!val_eq(lv, rv))
+	case .lt:
+		return Value.bool(val_cmp(lv, rv) < 0)
+	case .lte:
+		return Value.bool(val_cmp(lv, rv) <= 0)
+	case .gt:
+		return Value.bool(val_cmp(lv, rv) > 0)
+	case .gte:
+		return Value.bool(val_cmp(lv, rv) >= 0)
+	case .add:
+		return val_add(lv, rv)
+	case .sub:
+		return val_sub(lv, rv)
+	case .mul:
+		return val_mul(lv, rv)
+	case .div:
+		return val_div(lv, rv)
+	case .mod:
+		return val_mod(lv, rv)
+	default:
+		return Value.null
+	}
+}
+
+fn val_eq(a Value, b Value) bool {
+	switch a {
+	case .null:
+		switch b {
+		case .null:
+			return true
+		default:
+			return false
+		}
+	case .bool(x):
+		switch b {
+		case .bool(y):
+			return x == y
+		default:
+			return false
+		}
+	case .int(x):
+		switch b {
+		case .int(y):
+			return x == y
+		case .uint(y):
+			return x >= 0 && u64(x) == y
+		case .float(y):
+			return f64(x) == y
+		default:
+			return false
+		}
+	case .uint(x):
+		switch b {
+		case .uint(y):
+			return x == y
+		case .int(y):
+			return y >= 0 && x == u64(y)
+		case .float(y):
+			return f64(x) == y
+		default:
+			return false
+		}
+	case .float(x):
+		switch b {
+		case .float(y):
+			return x == y
+		case .int(y):
+			return x == f64(y)
+		case .uint(y):
+			return x == f64(y)
+		default:
+			return false
+		}
+	case .str(x):
+		switch b {
+		case .str(y):
+			return x == y
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+fn val_cmp(a Value, b Value) i64 {
+	switch a {
+	case .int(x):
+		switch b {
+		case .int(y):
+			if x < y {
+				return -1
+			}
+			if x > y {
+				return 1
+			}
+			return 0
+		case .float(y):
+			if f64(x) < y {
+				return -1
+			}
+			if f64(x) > y {
+				return 1
+			}
+			return 0
+		default:
+			return 0
+		}
+	case .float(x):
+		switch b {
+		case .float(y):
+			if x < y {
+				return -1
+			}
+			if x > y {
+				return 1
+			}
+			return 0
+		case .int(y):
+			if x < f64(y) {
+				return -1
+			}
+			if x > f64(y) {
+				return 1
+			}
+			return 0
+		default:
+			return 0
+		}
+	case .str(x):
+		switch b {
+		case .str(y):
+			return strings.compare(x, y)
+		default:
+			return 0
+		}
+	default:
+		return 0
+	}
+}
+
+fn val_add(a Value, b Value) Value {
+	switch a {
+	case .int(x):
+		switch b {
+		case .int(y):
+			return Value.int(x + y)
+		case .float(y):
+			return Value.float(f64(x) + y)
+		default:
+			return a
+		}
+	case .float(x):
+		switch b {
+		case .float(y):
+			return Value.float(x + y)
+		case .int(y):
+			return Value.float(x + f64(y))
+		default:
+			return a
+		}
+	case .str(x):
+		switch b {
+		case .str(y):
+			return Value.str(x + y)
+		default:
+			return a
+		}
+	default:
+		return Value.null
+	}
+}
+
+fn val_sub(a Value, b Value) Value {
+	switch a {
+	case .int(x):
+		switch b {
+		case .int(y):
+			return Value.int(x - y)
+		case .float(y):
+			return Value.float(f64(x) - y)
+		default:
+			return a
+		}
+	case .float(x):
+		switch b {
+		case .float(y):
+			return Value.float(x - y)
+		case .int(y):
+			return Value.float(x - f64(y))
+		default:
+			return a
+		}
+	default:
+		return Value.null
+	}
+}
+
+fn val_mul(a Value, b Value) Value {
+	switch a {
+	case .int(x):
+		switch b {
+		case .int(y):
+			return Value.int(x * y)
+		case .float(y):
+			return Value.float(f64(x) * y)
+		default:
+			return a
+		}
+	case .float(x):
+		switch b {
+		case .float(y):
+			return Value.float(x * y)
+		case .int(y):
+			return Value.float(x * f64(y))
+		default:
+			return a
+		}
+	default:
+		return Value.null
+	}
+}
+
+fn val_div(a Value, b Value) Value {
+	switch a {
+	case .int(x):
+		switch b {
+		case .int(y):
+			if y == 0 {
+				return Value.int(0)
+			}
+			return Value.int(x / y)
+		default:
+			return a
+		}
+	case .float(x):
+		switch b {
+		case .float(y):
+			if y == 0.0 {
+				return Value.float(0.0)
+			}
+			return Value.float(x / y)
+		default:
+			return a
+		}
+	default:
+		return Value.null
+	}
+}
+
+fn val_mod(a Value, b Value) Value {
+	switch a {
+	case .int(x):
+		switch b {
+		case .int(y):
+			if y == 0 {
+				return Value.int(0)
+			}
+			return Value.int(x % y)
+		default:
+			return a
+		}
+	default:
+		return Value.null
+	}
+}
+
+fn eval_pipe(s *RenderState, e RtExpr) Value {
+	v := eval_expr(s, e.left)
+	switch e.filter {
+	case .raw:
+		switch v {
+		case .str(st):
+			return Value.safe(SafeStr{kind: .html, value: st})
+		default:
+			return v
+		}
+	case .upper:
+		switch v {
+		case .str(st):
+			return Value.str(strings.to_upper(st))
+		default:
+			return v
+		}
+	case .lower:
+		switch v {
+		case .str(st):
+			return Value.str(strings.to_lower(st))
+		default:
+			return v
+		}
+	case .trim:
+		switch v {
+		case .str(st):
+			return Value.str(strings.trim_space(st))
+		default:
+			return v
+		}
+	case .length:
+		// Compute length from path directly if input is a slice/array/map path!
+		le := s.code.rt_exprs[i64(e.left)]
+		if le.kind == .path {
+			ptr, tid, _, ok := resolve_path(s, le.path_idx)
+			if ok && tid >= 0 {
+				return Value.int(s.ops[i64(tid)].as_len(ptr))
+			}
+		}
+		switch v {
+		case .str(st):
+			return Value.int(len(st))
+		case .list(xs):
+			return Value.int(len(xs))
+		case .obj(m):
+			return Value.int(len(m))
+		default:
+			return Value.int(0)
+		}
+	case .default_val:
+		if value_truthy(&v) {
+			return v
+		}
+		if e.arg_len > 0 {
+			return eval_expr(s, s.code.rt_args[i64(e.arg_start)])
+		}
+		return Value.null
+	case .escape:
+		switch v {
+		case .str(st):
+			var tmp RenderState
+			tmp.buf = make([]u8, 0, len(st) + 8)
+			tmp.write_html_text(st)
+			return Value.safe(SafeStr{kind: .html, value: str(tmp.buf)})
+		default:
+			return v
+		}
+	case .url_encode:
+		switch v {
+		case .str(st):
+			var tmp RenderState
+			tmp.buf = make([]u8, 0, len(st) + 8)
+			tmp.write_url_query(st)
+			return Value.str(str(tmp.buf))
+		default:
+			return v
+		}
+	case .custom:
+		if s.filters == nil || e.filter_id < 0 {
+			return v
+		}
+		fe := s.filters.entries[i64(e.filter_id)]
+		switch fe.kind {
+		case .str_fn:
+			switch v {
+			case .str(st):
+				return Value.str(fe.str_fn(st))
+			default:
+				return v
+			}
+		case .int_fn:
+			switch v {
+			case .int(n):
+				return Value.str(fe.int_fn(n))
+			default:
+				return v
+			}
+		case .value_fn:
+			var args []Value
+			if e.arg_len > 0 {
+				args = make([]Value, 0, i64(e.arg_len))
+				for i := u32(0); i < e.arg_len; i++ {
+					args = append(args, eval_expr(s, s.code.rt_args[i64(e.arg_start + i)]))
+				}
+			}
+			res, err := fe.value_fn(v, args)
+			if err != nil {
+				s.err = err
+				return Value.null
+			}
+			return res
+		}
+	}
+}
+
+// --- Hot Bytecode Execution Loop ---
+
+fn exec_block<T>(s *RenderState, v *T, start_pc i64, end_pc i64) void {
+	code := s.code.code
+	pool := s.code.const_pool
+	pc := start_pc
+	for pc < end_pc {
+		inst := code[pc]
+		pc++
+		switch inst.op {
+		case op_end:
+			return
+		case op_reserve:
+			s.ensure(i64(inst.b))
+		case op_text:
+			off := i64(inst.b)
+			ln := i64(inst.a)
+			old := len(s.buf)
+			if hint.unlikely(cap(s.buf) - old < ln) {
+				s.grow_slow(ln)
+			}
+			s.buf = s.buf[:old + ln]
+			_ = copy(s.buf[old:], pool[off:off + ln])
+		case op_out_dot_field:
+			write_field_of<T>(s, v, inst.a, inst.flag)
+		case op_out_dot_self:
+			write_typed_val<T>(s, v, inst.flag)
+		case op_out_path:
+			write_path(s, inst.b, inst.flag)
+		case op_out_expr:
+			val := eval_expr(s, i32(inst.b))
+			write_dyn_value(s, &val, inst.flag)
+		case op_out_lit_str:
+			s.write_escaped_str(s.code.pool_str_fast(inst.b, u32(inst.a)), inst.flag)
+		case op_jmp:
+			pc = i64(inst.b)
+		case op_jmp_if_dot_field_false:
+			if !field_truthy_of<T>(v, inst.a) {
+				pc = i64(inst.b)
+			}
+		case op_jmp_if_expr_false:
+			ei := i32(inst.a)
+			e := s.code.rt_exprs[i64(ei)]
+			if e.kind == .path {
+				cp := s.code.paths[i64(e.path_idx)]
+				if cp.step_len == 1 {
+					st := s.code.steps[i64(cp.step_start)]
+					if st.kind == 3 {
+						if vp, ok := unbox<*Value>(s.scopes[i64(cp.root_slot)]); ok && vp != nil {
+							truth := false
+							switch *vp {
+							case .obj(m):
+								key := s.code.pool_str_fast(st.str_off, st.str_len)
+								if mv, exists := m[key]; exists {
+									truth = value_truthy(&mv)
+								}
+							default:
+								truth = false
+							}
+							if !truth {
+								pc = i64(inst.b)
+							}
+							continue
+						}
+					}
+				}
+			}
+			val := eval_expr(s, ei)
+			if !value_truthy(&val) {
+				pc = i64(inst.b)
+			}
+		case op_for_dot_field:
+			lm := &s.code.loops[i64(inst.b)]
+			range_field_of<T>(s, v, inst.a, lm)
+		case op_for_expr:
+			lm := &s.code.loops[i64(inst.b)]
+			ptr, tid, _, ok := resolve_path(s, lm.path_idx)
+			if !ok || tid < 0 {
+				run_loop_else(s, lm)
+			} else {
+				s.ops[i64(tid)].range_exec(s, ptr, lm)
+			}
+		case op_with_expr:
+			lm := &s.code.loops[i64(inst.b)]
+			ptr, tid, _, ok := resolve_path(s, lm.path_idx)
+			if ok && tid >= 0 {
+				prev_slot := s.active_slot
+				slot := i64(lm.val_slot)
+				s.active_slot = lm.val_slot
+				s.scope_kinds[slot] = 0
+				s.scope_types[slot] = tid
+				s.scopes[slot] = ptr
+				s.ops[i64(tid)].exec_block(s, ptr, i64(lm.body_pc), i64(lm.body_end))
+				s.active_slot = prev_slot
+			}
+		default:
+			return
+		}
+		if hint.unlikely(s.err != nil) {
+			return
+		}
+	}
+}

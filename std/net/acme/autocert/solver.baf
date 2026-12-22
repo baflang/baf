@@ -1,0 +1,406 @@
+// ACME challenge selection, per-name failure memory, and lifecycle cleanup.
+
+import (
+	"crypto/x509"
+	"errors"
+	"net/acme"
+	"net/http"
+	"net/tls"
+	"sync"
+	"task"
+	"time"
+)
+
+// Default duration for remembering a failed challenge type per domain name.
+pub const default_failure_memory_ttl_seconds i64 = 60 * 60
+
+// Default timeout allocated to shielded challenge cleanup after cancellation.
+pub const default_cleanup_timeout_seconds i64 = 15
+
+// Returns the default challenge preference order:
+// `tls-alpn-01`, then `http-01`, then `dns-01`.
+pub fn default_challenge_order() []str {
+	return []str{acme.challenge_tls_alpn01, acme.challenge_http01, acme.challenge_dns01}
+}
+
+// Configuration for `Solver`.
+pub type SolverConfig struct {
+	// ACME protocol client used to fetch authorizations, trigger challenges,
+	// and poll validation status.
+	pub client             *acme.Client
+	// Optional shared store for `http-01` and `tls-alpn-01` state. When nil,
+	// a new `ChallengeStore` is created using `cache` and `client.directory_url`.
+	pub store              *ChallengeStore
+	// Optional shared `Cache` used for distributed challenge solving when
+	// `store` is nil.
+	pub cache              Cache
+	// Enabled challenge types override. When empty, enables `tls-alpn-01`,
+	// plus `http-01` once `http_handler` is called, plus `dns-01` when `dns`
+	// has a non-nil `provider`.
+	pub enabled_challenges []str
+	// Configuration for `dns-01` challenges. Required when `dns-01` is enabled.
+	pub dns                *DNS01Config
+	// Duration to remember failed challenge types per domain name.
+	// <= 0 defaults to 1 hour.
+	pub failure_memory_ttl time.Duration
+	// Timeout bounding shielded cleanup when a challenge is canceled.
+	// <= 0 defaults to 15 seconds.
+	pub cleanup_timeout    time.Duration
+}
+
+// Selects, sets up, triggers, polls, and cleans up ACME authorization
+// challenges. Safe for concurrent use across multiple tasks.
+pub type Solver struct {
+	client          *acme.Client
+	store           *ChallengeStore
+	dns             *DNS01Config
+	enabled             map[str]bool
+	explicit_challenges bool
+	failure_ttl         time.Duration
+	cleanup_timeout time.Duration
+
+	mu       sync.Mutex
+	failures map[str]map[str]time.Time
+}
+
+// Validates `cfg` and constructs a new `Solver`.
+pub fn new_solver(cfg SolverConfig) (*Solver, error) {
+	if cfg.client == nil {
+		return nil, errors.new("autocert: solver requires an acme.Client")
+	}
+	explicit := len(cfg.enabled_challenges) > 0
+	enabled := make(map[str]bool)
+	if !explicit {
+		enabled[acme.challenge_tls_alpn01] = true
+		if cfg.dns != nil && cfg.dns.provider != nil {
+			enabled[acme.challenge_dns01] = true
+		}
+	} else {
+		for _, kind := range cfg.enabled_challenges {
+			switch kind {
+			case acme.challenge_tls_alpn01, acme.challenge_http01, acme.challenge_dns01:
+				enabled[kind] = true
+			default:
+				return nil, errors.new("autocert: unsupported challenge type: " + kind)
+			}
+		}
+	}
+	if enabled[acme.challenge_dns01] && (cfg.dns == nil || cfg.dns.provider == nil) {
+		return nil, errors.new("autocert: dns-01 enabled without a DNSProvider")
+	}
+	store := cfg.store
+	if store == nil {
+		store = new_challenge_store(cfg.cache, cfg.client.directory_url)
+	}
+	failure_ttl := cfg.failure_memory_ttl
+	if failure_ttl.ns <= 0 {
+		failure_ttl = time.seconds(default_failure_memory_ttl_seconds)
+	}
+	cleanup_timeout := cfg.cleanup_timeout
+	if cleanup_timeout.ns <= 0 {
+		cleanup_timeout = time.seconds(default_cleanup_timeout_seconds)
+	}
+	return &Solver{
+		client: cfg.client,
+		store: store,
+		dns: cfg.dns,
+		enabled: enabled,
+		explicit_challenges: explicit,
+		failure_ttl: failure_ttl,
+		cleanup_timeout: cleanup_timeout,
+		failures: make(map[str]map[str]time.Time),
+	}, nil
+}
+
+// Returns the underlying `ChallengeStore` used for `http-01` and `tls-alpn-01`.
+pub fn (s *Solver) store_ref() *ChallengeStore {
+	return s.store
+}
+
+fn (s *Solver) enable_http01() void {
+	s.mu.lock()
+	if !s.explicit_challenges {
+		if s.enabled == nil {
+			s.enabled = make(map[str]bool)
+		}
+		s.enabled[acme.challenge_http01] = true
+	}
+	s.mu.unlock()
+}
+
+// Returns an `http.Handler` serving pending `http-01` challenge responses and
+// delegating other requests to `fallback` (or HTTPS redirect when nil).
+// Calling this enables `http-01` unless `SolverConfig.enabled_challenges` was
+// set explicitly.
+pub fn (s *Solver) http_handler(fallback http.Handler) http.Handler {
+	s.enable_http01()
+	return s.store.http_handler(fallback)
+}
+
+// Implements `tls.Config.get_certificate` for pending `tls-alpn-01` challenges.
+pub fn (s *Solver) get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	return s.store.get_certificate(hello)
+}
+
+// Records a failure for challenge `kind` on `domain`.
+pub fn (s *Solver) record_failure(domain str, kind str) void {
+	norm, err := normalize_dns01_domain(domain)
+	if err != nil {
+		return
+	}
+	now := time.now()
+	s.mu.lock()
+	if s.failures == nil {
+		s.failures = make(map[str]map[str]time.Time)
+	}
+	per_name := s.failures[norm]
+	if per_name == nil {
+		per_name = make(map[str]time.Time)
+		s.failures[norm] = per_name
+	}
+	per_name[kind] = now
+	s.mu.unlock()
+}
+
+// Clears the remembered failure for challenge `kind` on `domain`.
+pub fn (s *Solver) clear_failure(domain str, kind str) void {
+	norm, err := normalize_dns01_domain(domain)
+	if err != nil {
+		return
+	}
+	s.mu.lock()
+	if per_name, ok := s.failures[norm]; ok {
+		delete(per_name, kind)
+		if len(per_name) == 0 {
+			delete(s.failures, norm)
+		}
+	}
+	s.mu.unlock()
+}
+
+// Clears all remembered challenge failures for `domain`.
+pub fn (s *Solver) clear_failures(domain str) void {
+	norm, err := normalize_dns01_domain(domain)
+	if err != nil {
+		return
+	}
+	s.mu.lock()
+	delete(s.failures, norm)
+	s.mu.unlock()
+}
+
+// Reports whether challenge `kind` has an unexpired remembered failure for `domain`.
+pub fn (s *Solver) has_recent_failure(domain str, kind str) bool {
+	norm, err := normalize_dns01_domain(domain)
+	if err != nil {
+		return false
+	}
+	now := time.now()
+	s.mu.lock()
+	defer s.mu.unlock()
+	return s.is_recently_failed_locked(norm, kind, now)
+}
+
+fn (s *Solver) is_recently_failed_locked(norm str, kind str, now time.Time) bool {
+	per_name, ok := s.failures[norm]
+	if !ok {
+		return false
+	}
+	failed_at, exists := per_name[kind]
+	if !exists {
+		return false
+	}
+	if now.sub(failed_at).ns >= s.failure_ttl.ns {
+		delete(per_name, kind)
+		if len(per_name) == 0 {
+			delete(s.failures, norm)
+		}
+		return false
+	}
+	return true
+}
+
+// Orders the usable challenges from `authz` in preference order
+// (`tls-alpn-01`, `http-01`, `dns-01`), placing challenge types without recent
+// failures for `authz.identifier.value` ahead of recently failed ones.
+// Wildcard authorizations only permit `dns-01` (RFC 8555 §8.4).
+pub fn (s *Solver) select_challenges(authz *acme.Authorization) []*acme.Challenge {
+	if authz == nil {
+		return nil
+	}
+	norm, err := normalize_dns01_domain(authz.identifier.value)
+	if err != nil {
+		return nil
+	}
+	now := time.now()
+	s.mu.lock()
+	var fresh []*acme.Challenge
+	var deprioritized []*acme.Challenge
+	for _, kind := range default_challenge_order() {
+		if !s.enabled[kind] {
+			continue
+		}
+		if authz.wildcard && kind != acme.challenge_dns01 {
+			continue
+		}
+		ch := find_challenge(authz.challenges, kind)
+		if ch == nil {
+			continue
+		}
+		if s.is_recently_failed_locked(norm, kind, now) {
+			deprioritized = append(deprioritized, ch)
+		} else {
+			fresh = append(fresh, ch)
+		}
+	}
+	s.mu.unlock()
+	return append(fresh, ...deprioritized)
+}
+
+fn find_challenge(challenges []*acme.Challenge, kind str) *acme.Challenge {
+	for _, ch := range challenges {
+		if ch != nil && ch.kind == kind && ch.url != "" && acme.valid_token(ch.token) {
+			return ch
+		}
+	}
+	return nil
+}
+
+// Solves every authorization referenced by `order`, cleaning up each challenge
+// on success, failure, or cancellation.
+pub fn (s *Solver) solve_order(order *acme.Order) error {
+	if order == nil {
+		return errors.new("autocert: nil order")
+	}
+	for _, authz_url := range order.authorizations {
+		try task.check_canceled()
+		_, err := s.solve_authorization(authz_url)
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Fetches `authz_url`, selects the best enabled challenge, publishes the
+// validation response, triggers ACME validation, waits for completion, and
+// guarantees shielded cleanup on success, failure, and cancellation.
+//
+// If local challenge setup (such as `dns-01` publishing or propagation) fails
+// before the challenge is triggered with the CA, the failure is recorded for
+// the domain and the next candidate challenge is tried immediately.
+pub fn (s *Solver) solve_authorization(authz_url str) (*acme.Authorization, error) {
+	try task.check_canceled()
+	authz := try s.client.get_authorization(authz_url)
+	if authz.status == acme.status_valid {
+		return authz, nil
+	}
+	if authz.status != acme.status_pending {
+		return authz, errors.new("autocert: authorization status is " + authz.status + " for " + authz.identifier.value)
+	}
+	domain, err := normalize_dns01_domain(authz.identifier.value)
+	if err != nil {
+		return authz, err
+	}
+	candidates := s.select_challenges(authz)
+	if len(candidates) == 0 {
+		if authz.wildcard {
+			return authz, errors.new("autocert: wildcard authorization requires dns-01 for " + domain)
+		}
+		return authz, errors.new("autocert: no enabled challenge offered for " + domain)
+	}
+	account_key := s.client.account_key
+	if account_key == nil {
+		return authz, errors.new("autocert: acme.Client account_key is not set")
+	}
+	account_pub := try account_key.public_key()
+
+	var setup_err error
+	for _, ch := range candidates {
+		try task.check_canceled()
+		cleanup, err := s.prepare_challenge(domain, ch, account_pub)
+		if err != nil {
+			if cleanup != nil {
+				s.run_cleanup(cleanup)
+			}
+			if is_task_interrupted(err) {
+				return authz, err
+			}
+			s.record_failure(domain, ch.kind)
+			setup_err = err
+			continue
+		}
+		// Once the challenge is triggered, the CA owns this authorization's
+		// outcome; always clean up local/DNS state in a shielded scope.
+		defer s.run_cleanup(cleanup)
+		_, err = s.client.trigger_challenge(ch.url)
+		if err != nil {
+			if !is_task_interrupted(err) {
+				s.record_failure(domain, ch.kind)
+			}
+			return authz, err
+		}
+		done_authz, err := s.client.wait_authorization(authz_url)
+		if err != nil {
+			if !is_task_interrupted(err) {
+				s.record_failure(domain, ch.kind)
+			}
+			return done_authz, err
+		}
+		s.clear_failure(domain, ch.kind)
+		return done_authz, nil
+	}
+	if setup_err != nil {
+		return authz, setup_err
+	}
+	return authz, errors.new("autocert: failed to prepare any challenge for " + domain)
+}
+
+fn (s *Solver) prepare_challenge(
+	domain str,
+	ch *acme.Challenge,
+	account_pub *x509.PublicKeyInfo,
+) (fn() error, error) {
+	switch ch.kind {
+	case acme.challenge_http01:
+		key_auth := try acme.http01_response(account_pub, ch.token)
+		try s.store.put_http01(domain, ch.token, key_auth)
+		token := ch.token
+		return () error => {
+			return s.store.delete_http01(token)
+		}, nil
+	case acme.challenge_tls_alpn01:
+		_, err := s.store.put_tls_alpn01(domain, ch.token, account_pub)
+		if err != nil {
+			return nil, err
+		}
+		token := ch.token
+		return () error => {
+			return s.store.delete_tls_alpn01(domain, token)
+		}, nil
+	case acme.challenge_dns01:
+		record_name := try dns01_record_name(domain)
+		txt_val := try acme.dns01_record(account_pub, ch.token)
+		zone := try find_zone(record_name, s.dns)
+		try s.dns.provider.present(zone, record_name, txt_val)
+		provider := s.dns.provider
+		cleanup := () error => {
+			return provider.clean_up(zone, record_name, txt_val)
+		}
+		if err := wait_for_dns_propagation(zone, record_name, txt_val, s.dns); err != nil {
+			return cleanup, err
+		}
+		return cleanup, nil
+	default:
+		return nil, errors.new("autocert: unsupported challenge type: " + ch.kind)
+	}
+}
+
+fn (s *Solver) run_cleanup(cleanup fn() error) void {
+	if cleanup == nil {
+		return
+	}
+	_ = task.shield(s.cleanup_timeout, (_ task.Scope) error => {
+		return cleanup()
+	})
+}

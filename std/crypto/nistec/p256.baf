@@ -1,0 +1,529 @@
+// Specialized constant-time P-256 arithmetic over 4-limb Montgomery field
+// elements (R = 2^256 mod p) with complete projective point formulas
+// (Renes-Costello-Batina, eprint 2015/1060, algorithms 4, 5, and 6) and a
+// precomputed base-point table for scalar_base_mult.
+
+import (
+	"crypto/subtle"
+	"encoding/binary"
+	"math"
+)
+
+// A P-256 field element in Montgomery form, little-endian 64-bit limbs,
+// kept strictly below p.
+type P256Fe struct {
+	l0 u64
+	l1 u64
+	l2 u64
+	l3 u64
+}
+
+// A P-256 point in projective coordinates (X : Y : Z) with Montgomery field
+// coordinates. The identity is (0 : 1 : 0).
+type P256Proj struct {
+	x P256Fe
+	y P256Fe
+	z P256Fe
+}
+
+// p = 2^256 - 2^224 + 2^192 + 2^96 - 1.
+const p256_p0 u64 = 0xffffffffffffffff
+const p256_p1 u64 = 0x00000000ffffffff
+const p256_p2 u64 = 0x0000000000000000
+const p256_p3 u64 = 0xffffffff00000001
+
+// Returns 1 in Montgomery form (R mod p).
+fn p256_fe_one() P256Fe {
+	return P256Fe{
+		l0: 0x0000000000000001,
+		l1: 0xffffffff00000000,
+		l2: 0xffffffffffffffff,
+		l3: 0x00000000fffffffe,
+	}
+}
+
+// Returns R^2 mod p.
+fn p256_fe_r2() P256Fe {
+	return P256Fe{
+		l0: 0x0000000000000003,
+		l1: 0xfffffffbffffffff,
+		l2: 0xfffffffffffffffe,
+		l3: 0x00000004fffffffd,
+	}
+}
+
+// Returns curve parameter b in Montgomery form.
+fn p256_fe_b() P256Fe {
+	return P256Fe{
+		l0: 0xd89cdf6229c4bddf,
+		l1: 0xacf005cd78843090,
+		l2: 0xe5a220abf7212ed6,
+		l3: 0xdc30061d04874834,
+	}
+}
+
+// Returns the generator G in Montgomery affine form.
+fn p256_fe_gx() P256Fe {
+	return P256Fe{
+		l0: 0x79e730d418a9143c,
+		l1: 0x75ba95fc5fedb601,
+		l2: 0x79fb732b77622510,
+		l3: 0x18905f76a53755c6,
+	}
+}
+
+fn p256_fe_gy() P256Fe {
+	return P256Fe{
+		l0: 0xddf25357ce95560a,
+		l1: 0x8b4ab8e4ba19e45c,
+		l2: 0xd2e88688dd21f325,
+		l3: 0x8571ff1825885d85,
+	}
+}
+
+fn p256_proj_identity() P256Proj {
+	return P256Proj{y: p256_fe_one()}
+}
+
+fn p256_proj_generator() P256Proj {
+	return P256Proj{x: p256_fe_gx(), y: p256_fe_gy(), z: p256_fe_one()}
+}
+
+fn p256_madd(a u64, b u64, t u64, c u64) (u64, u64) {
+	lo := a * b
+	hi := math.mul_high(a, b)
+	s := lo + t
+	hi += math.add_high(lo, t)
+	r := s + c
+	hi += math.add_high(s, c)
+	return hi, r
+}
+
+fn p256_add_carry(a u64, b u64, c u64) (u64, u64) {
+	s := a + b
+	c1 := math.add_high(a, b)
+	r := s + c
+	c2 := math.add_high(s, c)
+	return r, c1 + c2
+}
+
+fn p256_sub_borrow(a u64, b u64, borrow u64) (u64, u64) {
+	d := a - b
+	b1 := math.add_high(d, b)
+	r := d - borrow
+	b2 := math.add_high(r, borrow)
+	return r, b1 | b2
+}
+
+fn p256_fe_select_mask(a P256Fe, b P256Fe, m u64) P256Fe {
+	return P256Fe{
+		l0: a.l0 ^ (m & (a.l0 ^ b.l0)),
+		l1: a.l1 ^ (m & (a.l1 ^ b.l1)),
+		l2: a.l2 ^ (m & (a.l2 ^ b.l2)),
+		l3: a.l3 ^ (m & (a.l3 ^ b.l3)),
+	}
+}
+
+fn p256_fe_select(a P256Fe, b P256Fe, choice u64) P256Fe {
+	return p256_fe_select_mask(a, b, subtle.mask(choice))
+}
+
+fn p256_proj_select(a P256Proj, b P256Proj, choice u64) P256Proj {
+	m := subtle.mask(choice)
+	return P256Proj{
+		x: p256_fe_select_mask(a.x, b.x, m),
+		y: p256_fe_select_mask(a.y, b.y, m),
+		z: p256_fe_select_mask(a.z, b.z, m),
+	}
+}
+
+fn p256_aff_select(a P256Affine, b P256Affine, choice u64) P256Affine {
+	m := subtle.mask(choice)
+	return P256Affine{
+		x: p256_fe_select_mask(a.x, b.x, m),
+		y: p256_fe_select_mask(a.y, b.y, m),
+	}
+}
+
+fn p256_fe_is_zero(a P256Fe) u64 {
+	acc := a.l0 | a.l1 | a.l2 | a.l3
+	return ((acc | (u64(0) - acc)) >> 63) ^ 1
+}
+
+fn p256_fe_equal(a P256Fe, b P256Fe) u64 {
+	diff := (a.l0 ^ b.l0) | (a.l1 ^ b.l1) | (a.l2 ^ b.l2) | (a.l3 ^ b.l3)
+	return ((diff | (u64(0) - diff)) >> 63) ^ 1
+}
+
+fn p256_fe_reduce_once(t0 u64, t1 u64, t2 u64, t3 u64, carry u64) P256Fe {
+	d0, b := p256_sub_borrow(t0, p256_p0, 0)
+	d1, b := p256_sub_borrow(t1, p256_p1, b)
+	d2, b := p256_sub_borrow(t2, p256_p2, b)
+	d3, b := p256_sub_borrow(t3, p256_p3, b)
+	keep := (carry ^ 1) & b
+	return p256_fe_select(P256Fe{l0: t0, l1: t1, l2: t2, l3: t3}, P256Fe{l0: d0, l1: d1, l2: d2, l3: d3}, keep ^ 1)
+}
+
+fn p256_fe_add(a P256Fe, b P256Fe) P256Fe {
+	r0, c := p256_add_carry(a.l0, b.l0, 0)
+	r1, c := p256_add_carry(a.l1, b.l1, c)
+	r2, c := p256_add_carry(a.l2, b.l2, c)
+	r3, c := p256_add_carry(a.l3, b.l3, c)
+	return p256_fe_reduce_once(r0, r1, r2, r3, c)
+}
+
+fn p256_fe_sub(a P256Fe, b P256Fe) P256Fe {
+	r0, br := p256_sub_borrow(a.l0, b.l0, 0)
+	r1, br := p256_sub_borrow(a.l1, b.l1, br)
+	r2, br := p256_sub_borrow(a.l2, b.l2, br)
+	r3, br := p256_sub_borrow(a.l3, b.l3, br)
+	m := subtle.mask(br)
+	r0, c := p256_add_carry(r0, p256_p0 & m, 0)
+	r1, c = p256_add_carry(r1, p256_p1 & m, c)
+	r2, c = p256_add_carry(r2, p256_p2 & m, c)
+	r3, _ = p256_add_carry(r3, p256_p3 & m, c)
+	return P256Fe{l0: r0, l1: r1, l2: r2, l3: r3}
+}
+
+fn p256_fe_neg(a P256Fe) P256Fe {
+	return p256_fe_sub(P256Fe{}, a)
+}
+
+// Montgomery multiplication: returns a * b * R^-1 mod p using CIOS with
+// -p^-1 mod 2^64 == 1.
+fn p256_fe_mul(a P256Fe, b P256Fe) P256Fe {
+	var t0 u64
+	var t1 u64
+	var t2 u64
+	var t3 u64
+	var t4 u64
+	var t5 u64
+
+	// Round 0 (b.l0)
+	var c u64
+	c, t0 = p256_madd(a.l0, b.l0, t0, 0)
+	c, t1 = p256_madd(a.l1, b.l0, t1, c)
+	c, t2 = p256_madd(a.l2, b.l0, t2, c)
+	c, t3 = p256_madd(a.l3, b.l0, t3, c)
+	s := t4 + c
+	t5 = math.add_high(t4, c)
+	t4 = s
+	m := t0
+	c, t0 = p256_madd(m, p256_p1, t1, m)
+	t1 = t2 + c
+	c = math.add_high(t2, c)
+	c, t2 = p256_madd(m, p256_p3, t3, c)
+	t3 = t4 + c
+	t4 = t5 + math.add_high(t4, c)
+
+	// Round 1 (b.l1)
+	c, t0 = p256_madd(a.l0, b.l1, t0, 0)
+	c, t1 = p256_madd(a.l1, b.l1, t1, c)
+	c, t2 = p256_madd(a.l2, b.l1, t2, c)
+	c, t3 = p256_madd(a.l3, b.l1, t3, c)
+	s = t4 + c
+	t5 = math.add_high(t4, c)
+	t4 = s
+	m = t0
+	c, t0 = p256_madd(m, p256_p1, t1, m)
+	t1 = t2 + c
+	c = math.add_high(t2, c)
+	c, t2 = p256_madd(m, p256_p3, t3, c)
+	t3 = t4 + c
+	t4 = t5 + math.add_high(t4, c)
+
+	// Round 2 (b.l2)
+	c, t0 = p256_madd(a.l0, b.l2, t0, 0)
+	c, t1 = p256_madd(a.l1, b.l2, t1, c)
+	c, t2 = p256_madd(a.l2, b.l2, t2, c)
+	c, t3 = p256_madd(a.l3, b.l2, t3, c)
+	s = t4 + c
+	t5 = math.add_high(t4, c)
+	t4 = s
+	m = t0
+	c, t0 = p256_madd(m, p256_p1, t1, m)
+	t1 = t2 + c
+	c = math.add_high(t2, c)
+	c, t2 = p256_madd(m, p256_p3, t3, c)
+	t3 = t4 + c
+	t4 = t5 + math.add_high(t4, c)
+
+	// Round 3 (b.l3)
+	c, t0 = p256_madd(a.l0, b.l3, t0, 0)
+	c, t1 = p256_madd(a.l1, b.l3, t1, c)
+	c, t2 = p256_madd(a.l2, b.l3, t2, c)
+	c, t3 = p256_madd(a.l3, b.l3, t3, c)
+	s = t4 + c
+	t5 = math.add_high(t4, c)
+	t4 = s
+	m = t0
+	c, t0 = p256_madd(m, p256_p1, t1, m)
+	t1 = t2 + c
+	c = math.add_high(t2, c)
+	c, t2 = p256_madd(m, p256_p3, t3, c)
+	t3 = t4 + c
+	t4 = t5 + math.add_high(t4, c)
+
+	return p256_fe_reduce_once(t0, t1, t2, t3, t4)
+}
+
+fn p256_fe_sqr(a P256Fe) P256Fe {
+	return p256_fe_mul(a, a)
+}
+
+fn p256_fe_sqr_n(a P256Fe, n i64) P256Fe {
+	for i := 0; i < n; i++ {
+		a = p256_fe_sqr(a)
+	}
+	return a
+}
+
+fn p256_fe_to_mont(a P256Fe) P256Fe {
+	return p256_fe_mul(a, p256_fe_r2())
+}
+
+fn p256_fe_from_mont(a P256Fe) P256Fe {
+	return p256_fe_mul(a, P256Fe{l0: 1})
+}
+
+// Returns a^-1 = a^(p-2) mod p in Montgomery form (or 0 for 0) via a fixed
+// addition chain of 255 squarings and 13 multiplications.
+fn p256_fe_inv(a P256Fe) P256Fe {
+	x2 := p256_fe_mul(p256_fe_sqr(a), a)
+	x3 := p256_fe_mul(p256_fe_sqr(x2), a)
+	x6 := p256_fe_mul(p256_fe_sqr_n(x3, 3), x3)
+	x12 := p256_fe_mul(p256_fe_sqr_n(x6, 6), x6)
+	x15 := p256_fe_mul(p256_fe_sqr_n(x12, 3), x3)
+	x30 := p256_fe_mul(p256_fe_sqr_n(x15, 15), x15)
+	x32 := p256_fe_mul(p256_fe_sqr_n(x30, 2), x2)
+
+	t := p256_fe_sqr_n(x32, 32)
+	t = p256_fe_mul(t, a)
+	t = p256_fe_sqr_n(t, 96)
+	t = p256_fe_mul(p256_fe_sqr_n(t, 32), x32)
+	t = p256_fe_mul(p256_fe_sqr_n(t, 32), x32)
+	t = p256_fe_mul(p256_fe_sqr_n(t, 30), x30)
+	return p256_fe_mul(p256_fe_sqr_n(t, 2), a)
+}
+
+// Decodes a canonical 32-byte big-endian field element (< p) into Montgomery form.
+fn p256_fe_from_be(b []u8) (P256Fe, bool) {
+	be := binary.big_endian()
+	l3 := be.u64(b[0:])
+	l2 := be.u64(b[8:])
+	l1 := be.u64(b[16:])
+	l0 := be.u64(b[24:])
+	_, br := p256_sub_borrow(l0, p256_p0, 0)
+	_, br = p256_sub_borrow(l1, p256_p1, br)
+	_, br = p256_sub_borrow(l2, p256_p2, br)
+	_, br = p256_sub_borrow(l3, p256_p3, br)
+	if br == 0 {
+		return P256Fe{}, false
+	}
+	return p256_fe_to_mont(P256Fe{l0: l0, l1: l1, l2: l2, l3: l3}), true
+}
+
+// Encodes a Montgomery field element to 32 big-endian bytes.
+fn p256_fe_to_be(a P256Fe, out []u8) void {
+	v := p256_fe_from_mont(a)
+	be := binary.big_endian()
+	be.put_u64(out[0:], v.l3)
+	be.put_u64(out[8:], v.l2)
+	be.put_u64(out[16:], v.l1)
+	be.put_u64(out[24:], v.l0)
+}
+
+fn p256_fe_polynomial(x P256Fe) P256Fe {
+	x3 := p256_fe_mul(p256_fe_sqr(x), x)
+	three_x := p256_fe_add(p256_fe_add(x, x), x)
+	return p256_fe_add(p256_fe_sub(x3, three_x), p256_fe_b())
+}
+
+// Complete projective addition (Renes-Costello-Batina, algorithm 4).
+fn p256_proj_add(p P256Proj, q P256Proj) P256Proj {
+	b := p256_fe_b()
+	t0 := p256_fe_mul(p.x, q.x)
+	t1 := p256_fe_mul(p.y, q.y)
+	t2 := p256_fe_mul(p.z, q.z)
+	t3 := p256_fe_mul(p256_fe_add(p.x, p.y), p256_fe_add(q.x, q.y))
+	t4 := p256_fe_add(t0, t1)
+	t3 = p256_fe_sub(t3, t4)
+	t4 = p256_fe_mul(p256_fe_add(p.y, p.z), p256_fe_add(q.y, q.z))
+	x3 := p256_fe_add(t1, t2)
+	t4 = p256_fe_sub(t4, x3)
+	x3 = p256_fe_mul(p256_fe_add(p.x, p.z), p256_fe_add(q.x, q.z))
+	y3 := p256_fe_sub(x3, p256_fe_add(t0, t2))
+	z3 := p256_fe_mul(b, t2)
+	x3 = p256_fe_sub(y3, z3)
+	z3 = p256_fe_add(x3, x3)
+	x3 = p256_fe_add(x3, z3)
+	z3 = p256_fe_sub(t1, x3)
+	x3 = p256_fe_add(x3, t1)
+	y3 = p256_fe_mul(b, y3)
+	t1 = p256_fe_add(t2, t2)
+	t2 = p256_fe_add(t2, t1)
+	y3 = p256_fe_sub(y3, t2)
+	y3 = p256_fe_sub(y3, t0)
+	t1 = p256_fe_add(y3, y3)
+	y3 = p256_fe_add(y3, t1)
+	t1 = p256_fe_add(t0, t0)
+	t0 = p256_fe_add(t0, t1)
+	t0 = p256_fe_sub(t0, t2)
+	t1 = p256_fe_mul(t4, y3)
+	t2 = p256_fe_mul(t0, y3)
+	y3 = p256_fe_add(p256_fe_mul(x3, z3), t2)
+	x3 = p256_fe_sub(p256_fe_mul(t3, x3), t1)
+	z3 = p256_fe_add(p256_fe_mul(t4, z3), p256_fe_mul(t3, t0))
+	return P256Proj{x: x3, y: y3, z: z3}
+}
+
+// Complete mixed projective-affine addition (Renes-Costello-Batina, algorithm 5).
+fn p256_proj_add_mixed(p P256Proj, q P256Affine) P256Proj {
+	b := p256_fe_b()
+	t0 := p256_fe_mul(p.x, q.x)
+	t1 := p256_fe_mul(p.y, q.y)
+	t3 := p256_fe_mul(p256_fe_add(q.x, q.y), p256_fe_add(p.x, p.y))
+	t4 := p256_fe_add(t0, t1)
+	t3 = p256_fe_sub(t3, t4)
+	t4 = p256_fe_add(p256_fe_mul(q.y, p.z), p.y)
+	y3 := p256_fe_add(p256_fe_mul(q.x, p.z), p.x)
+	z3 := p256_fe_mul(b, p.z)
+	x3 := p256_fe_sub(y3, z3)
+	z3 = p256_fe_add(x3, x3)
+	x3 = p256_fe_add(x3, z3)
+	z3 = p256_fe_sub(t1, x3)
+	x3 = p256_fe_add(x3, t1)
+	y3 = p256_fe_mul(b, y3)
+	t1 = p256_fe_add(p.z, p.z)
+	t2 := p256_fe_add(t1, p.z)
+	y3 = p256_fe_sub(y3, t2)
+	y3 = p256_fe_sub(y3, t0)
+	t1 = p256_fe_add(y3, y3)
+	y3 = p256_fe_add(y3, t1)
+	t1 = p256_fe_add(t0, t0)
+	t0 = p256_fe_add(t1, t0)
+	t0 = p256_fe_sub(t0, t2)
+	t1 = p256_fe_mul(t4, y3)
+	t2 = p256_fe_mul(t0, y3)
+	y3 = p256_fe_add(p256_fe_mul(x3, z3), t2)
+	x3 = p256_fe_sub(p256_fe_mul(t3, x3), t1)
+	z3 = p256_fe_add(p256_fe_mul(t4, z3), p256_fe_mul(t3, t0))
+	return P256Proj{x: x3, y: y3, z: z3}
+}
+
+// Complete projective doubling (Renes-Costello-Batina, algorithm 6).
+fn p256_proj_double(p P256Proj) P256Proj {
+	b := p256_fe_b()
+	t0 := p256_fe_sqr(p.x)
+	t1 := p256_fe_sqr(p.y)
+	t2 := p256_fe_sqr(p.z)
+	t3 := p256_fe_mul(p.x, p.y)
+	t3 = p256_fe_add(t3, t3)
+	z3 := p256_fe_mul(p.x, p.z)
+	z3 = p256_fe_add(z3, z3)
+	y3 := p256_fe_sub(p256_fe_mul(b, t2), z3)
+	x3 := p256_fe_add(y3, y3)
+	y3 = p256_fe_add(x3, y3)
+	x3 = p256_fe_sub(t1, y3)
+	y3 = p256_fe_add(y3, t1)
+	y3 = p256_fe_mul(x3, y3)
+	x3 = p256_fe_mul(x3, t3)
+	t3 = p256_fe_add(t2, t2)
+	t2 = p256_fe_add(t2, t3)
+	z3 = p256_fe_mul(b, z3)
+	z3 = p256_fe_sub(z3, t2)
+	z3 = p256_fe_sub(z3, t0)
+	t3 = p256_fe_add(z3, z3)
+	z3 = p256_fe_add(z3, t3)
+	t3 = p256_fe_add(t0, t0)
+	t0 = p256_fe_add(t0, t3)
+	t0 = p256_fe_sub(t0, t2)
+	t0 = p256_fe_mul(t0, z3)
+	y3 = p256_fe_add(y3, t0)
+	t0 = p256_fe_mul(p.y, p.z)
+	t0 = p256_fe_add(t0, t0)
+	z3 = p256_fe_mul(t0, z3)
+	x3 = p256_fe_sub(x3, z3)
+	z3 = p256_fe_mul(t0, t1)
+	z3 = p256_fe_add(z3, z3)
+	z3 = p256_fe_add(z3, z3)
+	return P256Proj{x: x3, y: y3, z: z3}
+}
+
+fn p256_proj_negate(p P256Proj) P256Proj {
+	return P256Proj{x: p.x, y: p256_fe_neg(p.y), z: p.z}
+}
+
+fn p256_proj_equal(p P256Proj, q P256Proj) u64 {
+	a := p256_fe_mul(p.x, q.z)
+	b := p256_fe_mul(q.x, p.z)
+	c := p256_fe_mul(p.y, q.z)
+	d := p256_fe_mul(q.y, p.z)
+	p_id := p256_fe_is_zero(p.z)
+	q_id := p256_fe_is_zero(q.z)
+	both_id := p_id & q_id
+	neither := (p_id | q_id) ^ 1
+	return both_id | (neither & p256_fe_equal(a, b) & p256_fe_equal(c, d))
+}
+
+fn p256_proj_affine(p P256Proj) (P256Fe, P256Fe) {
+	zinv := p256_fe_inv(p.z)
+	return p256_fe_mul(p.x, zinv), p256_fe_mul(p.y, zinv)
+}
+
+// Constant-time scalar multiplication against the base point G using a
+// precomputed 64x8 signed 4-bit window table (zero doublings, zero heap
+// allocations).
+fn p256_proj_base_mult(scalar []u8) P256Proj {
+	acc := p256_proj_identity()
+	var carry u64
+	for i := 0; i < 64; i++ {
+		byte := scalar[31 - (i >> 1)]
+		nib := u64((byte >> u8((i & 1) * 4)) & 0x0f)
+		raw := nib + carry
+		carry = (raw + 8) >> 4
+		signed := i64(raw) - i64(carry << 4)
+		sign := u64(signed >> 63) & 1
+		neg_mask := u64(0) - sign
+		abs_d := ((u64(signed) ^ neg_mask) + sign)
+
+		entry := p256_base_table[i][0]
+		for j := 1; j < 8; j++ {
+			diff := u64(j + 1) ^ abs_d
+			eq := ((diff | (u64(0) - diff)) >> 63) ^ 1
+			entry = p256_aff_select(entry, p256_base_table[i][j], eq)
+		}
+		entry.y = p256_fe_select(entry.y, p256_fe_neg(entry.y), sign)
+		sum := p256_proj_add_mixed(acc, entry)
+		non_zero := (abs_d | (u64(0) - abs_d)) >> 63
+		acc = p256_proj_select(acc, sum, non_zero)
+	}
+	with_carry := p256_proj_add_mixed(acc, p256_base_carry())
+	return p256_proj_select(acc, with_carry, carry)
+}
+
+// Constant-time variable-base scalar multiplication over a fixed 4-bit window
+// on the stack (zero heap allocations).
+fn p256_proj_scalar_mult(p P256Proj, scalar []u8) P256Proj {
+	var table [16]P256Proj
+	table[0] = p256_proj_identity()
+	table[1] = p
+	for i := 2; i < 16; i++ {
+		table[i] = p256_proj_add(table[i - 1], p)
+	}
+	acc := p256_proj_identity()
+	for _, byte := range scalar {
+		for shift := 4; shift >= 0; shift -= 4 {
+			acc = p256_proj_double(p256_proj_double(p256_proj_double(p256_proj_double(acc))))
+			digit := u64(byte >> u8(shift)) & 15
+			entry := table[0]
+			for j := 1; j < 16; j++ {
+				diff := u64(j) ^ digit
+				eq := ((diff | (u64(0) - diff)) >> 63) ^ 1
+				entry = p256_proj_select(entry, table[j], eq)
+			}
+			acc = p256_proj_add(acc, entry)
+		}
+	}
+	return acc
+}

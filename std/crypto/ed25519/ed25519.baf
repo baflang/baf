@@ -1,0 +1,189 @@
+//! Ed25519 signatures (RFC 8032, section 5.1).
+//!
+//! A private key is a 32-byte seed; its public key is 32 bytes and its
+//! signatures are 64 bytes. Signing is deterministic: the same key and
+//! message always give the same signature.
+//!
+//! ```baf
+//! import "crypto/ed25519"
+//!
+//! fn round_trip(message []u8) bool {
+//!     key := ed25519.generate_key()
+//!     signature := key.sign(message)
+//!     return ed25519.verify(key.public_key(), message, signature)
+//! }
+//! ```
+//!
+//! Verification follows Go's crypto/ed25519: it rejects an S that is not
+//! below the group order and checks [S]B = R + [k]A without multiplying by
+//! the cofactor, comparing R by its encoding. A public key whose
+//! y-coordinate is not reduced, or which encodes x = 0 with the sign bit
+//! set, is accepted as the point it denotes. Only pure Ed25519 is
+//! provided, not Ed25519ph or Ed25519ctx.
+//!
+//! Signing and key derivation take the same time and access the same
+//! memory for every key; verification works on public values and does
+//! not. Key bytes are ordinary memory: the collector may leave copies
+//! behind, and nothing erases them when a key becomes unreachable.
+
+import (
+	"crypto/rand"
+	"crypto/sha512"
+	"crypto/subtle"
+	"errors"
+)
+
+// The size of a public key in bytes.
+pub const public_key_size i64 = 32
+
+// The size of a private key's seed in bytes.
+pub const seed_size i64 = 32
+
+// The size of a signature in bytes.
+pub const signature_size i64 = 64
+
+// An Ed25519 public key.
+pub type PublicKey struct {
+	key [public_key_size]u8
+}
+
+// An Ed25519 private key, with its public key.
+pub type PrivateKey struct {
+	seed_bytes [seed_size]u8
+	// The clamped secret scalar and the nonce prefix, the two halves of
+	// SHA-512(seed).
+	scalar     [32]u8
+	prefix     [32]u8
+	public     PublicKey
+}
+
+// Generates a private key from `crypto/rand`.
+pub fn generate_key() *PrivateKey {
+	var seed [seed_size]u8
+	defer subtle.clear(seed[:])
+	rand.fill(seed[:])
+	return new_key_from_seed(seed[:]) catch err {
+		panic(err)
+	}
+}
+
+// Returns the private key derived from a 32-byte seed (RFC 8032, section
+// 5.1.5). The bytes are copied.
+pub fn new_key_from_seed(seed []u8) (*PrivateKey, error) {
+	if len(seed) != seed_size {
+		return nil, errors.new("ed25519: invalid seed size")
+	}
+	k := new(PrivateKey)
+	_ = copy(k.seed_bytes[:], seed)
+	h := sha512.sum512(seed)
+	_ = copy(k.scalar[:], h[0:32])
+	_ = copy(k.prefix[:], h[32:64])
+	subtle.clear(h[:])
+	k.scalar[0] &= 248
+	k.scalar[31] &= 127
+	k.scalar[31] |= 64
+	point_bytes(point_mul(k.scalar[:], point_base()), k.public.key[:])
+	return k, nil
+}
+
+// Returns the public key with the given 32-byte encoding. The bytes are
+// copied. Whether they encode a curve point is checked by `verify`.
+pub fn new_public_key(key []u8) (*PublicKey, error) {
+	if len(key) != public_key_size {
+		return nil, errors.new("ed25519: invalid public key size")
+	}
+	k := new(PublicKey)
+	_ = copy(k.key[:], key)
+	return k, nil
+}
+
+// Returns a copy of the key's encoding.
+pub fn (k *PublicKey) bytes() []u8 {
+	out := make([]u8, public_key_size)
+	_ = copy(out, k.key[:])
+	return out
+}
+
+// Reports whether k and other are the same key.
+pub fn (k *PublicKey) equal(other *PublicKey) bool {
+	return subtle.constant_time_compare(k.key[:], other.key[:]) == 1
+}
+
+// Returns a copy of the key's seed.
+pub fn (k *PrivateKey) seed() []u8 {
+	out := make([]u8, seed_size)
+	_ = copy(out, k.seed_bytes[:])
+	return out
+}
+
+// Returns the public key for k.
+pub fn (k *PrivateKey) public_key() *PublicKey {
+	return &k.public
+}
+
+// Reports whether k and other are the same key. The comparison takes the
+// same time for every pair of keys.
+pub fn (k *PrivateKey) equal(other *PrivateKey) bool {
+	return subtle.constant_time_compare(k.seed_bytes[:], other.seed_bytes[:]) == 1
+}
+
+// Returns the 64-byte signature of message (RFC 8032, section 5.1.6).
+pub fn (k *PrivateKey) sign(message []u8) []u8 {
+	h := sha512.new()
+	_, _ = h.write(k.prefix[:])
+	_, _ = h.write(message)
+	r_digest := h.sum(nil)
+	r := sc_from_wide_bytes(r_digest)
+	subtle.clear(r_digest)
+	h.reset()
+	var r_bytes [32]u8
+	sc_bytes(r, r_bytes[:])
+	subtle.clear(r.l[:])
+
+	signature := make([]u8, signature_size)
+	point_bytes(point_mul(r_bytes[:], point_base()), signature[0:32])
+
+	k_scalar := challenge(signature[0:32], k.public.key[:], message)
+	var k_bytes [32]u8
+	sc_bytes(k_scalar, k_bytes[:])
+	s := sc_mul_add(k_bytes[:], k.scalar[:], r_bytes[:])
+	sc_bytes(s, signature[32:64])
+	subtle.clear(r_bytes[:])
+	subtle.clear(s.l[:])
+	return signature
+}
+
+// Returns SHA-512(R || A || message) mod L.
+fn challenge(r []u8, a []u8, message []u8) Scalar {
+	h := sha512.new()
+	_, _ = h.write(r)
+	_, _ = h.write(a)
+	_, _ = h.write(message)
+	return sc_from_wide_bytes(h.sum(nil))
+}
+
+// Reports whether signature is a valid signature of message by key (RFC
+// 8032, section 5.1.7, without the cofactor).
+pub fn verify(key *PublicKey, message []u8, signature []u8) bool {
+	if len(signature) != signature_size {
+		return false
+	}
+	a, ok := point_from_bytes(key.key[:])
+	if !ok {
+		return false
+	}
+	s, ok := sc_from_canonical_bytes(signature[32:64])
+	if !ok {
+		return false
+	}
+	var s_bytes [32]u8
+	sc_bytes(s, s_bytes[:])
+	var k_bytes [32]u8
+	sc_bytes(challenge(signature[0:32], key.key[:], message), k_bytes[:])
+
+	// R' = [S]B - [k]A must encode to the signature's R.
+	check := point_add(point_mul(s_bytes[:], point_base()), point_mul(k_bytes[:], point_neg(a)))
+	var encoded [32]u8
+	point_bytes(check, encoded[:])
+	return subtle.constant_time_compare(encoded[:], signature[0:32]) == 1
+}

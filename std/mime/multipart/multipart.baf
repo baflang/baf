@@ -1,0 +1,461 @@
+//! Parsing of `multipart/form-data` bodies (RFC 7578), which browsers send for
+//! forms with file uploads.
+//!
+//! In a handler, `http.ServerRequest.parse_form` collects small forms in
+//! memory. For large uploads, read one part at a time with the reader from
+//! `http.ServerRequest.multipart_reader`:
+//!
+//! ```baf
+//! reader := try r.multipart_reader()
+//! try for part := range reader.parts() {
+//!     if part.is_file {
+//!         _ = try io.copy(dst, part)
+//!     }
+//! }
+//! ```
+//!
+//! Names and file names come from the client. `Part.filename` has any
+//! directories removed, but can still name a file that exists, so prefer
+//! names of your own for storing uploads.
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"iter"
+	"strings"
+)
+
+const buffer_size i64 = 8192
+const max_part_header_bytes i64 = 16 * 1024
+const max_parts i64 = 1000
+const max_boundary_length i64 = 70
+
+type HeaderField struct {
+	name  str
+	value str
+}
+
+// Reads the parts of a form in order.
+pub type Reader struct {
+	src       io.Reader
+	buf       []u8
+	r         i64
+	w         i64
+	src_err   error
+	// CR LF, two hyphens and the boundary.
+	delimiter []u8
+	part      *Part
+	count     i64
+	done      bool
+	err       error
+}
+
+// One field or file of a form. It reads the part's content, and is valid until
+// the next call to `Reader.next_part`.
+pub type Part struct {
+	// Name of the form field.
+	pub name         str
+	// Name of the uploaded file without directories. It is empty if the
+	// client sent none, or one that is not usable as a file name.
+	pub filename     str
+	// Whether the client sent the part as a file.
+	pub is_file      bool
+	// Media type that the client gave, or "" if it gave none.
+	pub content_type str
+	fields           []HeaderField
+	reader           *Reader
+	// Bytes at reader.r known to belong to this part.
+	ready            i64
+	finished         bool
+}
+
+// Returns a reader of the parts in src, separated by boundary.
+pub fn new_reader(src io.Reader, boundary str) (*Reader, error) {
+	if !valid_boundary(boundary) {
+		return nil, errors.new("multipart: invalid boundary")
+	}
+	reader := new(Reader)
+	reader.src = src
+	reader.buf = make([]u8, buffer_size)
+	reader.delimiter = []u8("\r\n--" + boundary)
+	// The first delimiter may start the body, without a line break. Supply
+	// one, so that all of them look alike.
+	reader.buf[0] = '\r'
+	reader.buf[1] = '\n'
+	reader.w = 2
+	return reader, nil
+}
+
+// Returns the boundary parameter of a `multipart/form-data` content type.
+pub fn form_boundary(content_type str) (str, error) {
+	media_type, params := try parse_parameters(content_type)
+	if !strings.equal_fold(media_type, "multipart/form-data") {
+		return "", errors.new("multipart: content type is not multipart/form-data")
+	}
+	boundary, ok := find_field(params, "boundary")
+	if !ok || !valid_boundary(boundary) {
+		return "", errors.new("multipart: missing or invalid boundary")
+	}
+	return boundary, nil
+}
+
+// Skips what is left of the current part and returns the next one, or
+// `io.eof()` after the last. Any other error is permanent.
+pub fn (m *Reader) next_part() (*Part, error) {
+	if m.err != nil {
+		return nil, m.err
+	}
+	if m.done {
+		return nil, io.eof()
+	}
+	part, err := m.read_part()
+	if err != nil {
+		if err == io.eof() {
+			m.done = true
+		} else {
+			m.err = err
+		}
+		return nil, err
+	}
+	return part, nil
+}
+
+// Iterates over the parts that are left. The content of a part must be read
+// before the next iteration.
+pub fn (m *Reader) parts() iter.TrySeq<*Part> {
+	return (yield fn(*Part) bool) error => {
+		for {
+			part, err := m.next_part()
+			if err != nil {
+				if err == io.eof() {
+					return nil
+				}
+				return err
+			}
+			if !yield(part) {
+				return nil
+			}
+		}
+		return nil
+	}
+}
+
+fn (m *Reader) read_part() (*Part, error) {
+	current := m.part
+	if current == nil {
+		// What comes before the first delimiter is ignored.
+		current = &Part{reader: m}
+	}
+	for !current.finished {
+		if current.ready == 0 {
+			try current.scan()
+		}
+		m.r += current.ready
+		current.ready = 0
+	}
+	m.part = nil
+	m.r += len(m.delimiter)
+
+	budget := max_part_header_bytes
+	rest := try m.read_line(budget)
+	if strings.has_prefix(rest, "--") {
+		return nil, io.eof()
+	}
+	if strings.trim_space(rest) != "" {
+		return nil, errors.new("multipart: invalid boundary line")
+	}
+	m.count++
+	if m.count > max_parts {
+		return nil, errors.new("multipart: too many parts")
+	}
+
+	part := new(Part)
+	part.reader = m
+	for {
+		line := try m.read_line(budget)
+		budget -= len(line) + 2
+		if line == "" {
+			break
+		}
+		name, value, ok := strings.cut(line, ":")
+		if !ok || !valid_token(name) {
+			return nil, errors.new("multipart: invalid part header")
+		}
+		part.fields = append(part.fields, HeaderField{name: name, value: strings.trim_space(value)})
+	}
+	try part.apply_headers()
+	m.part = part
+	return part, nil
+}
+
+// Reads the rest of a line of at most limit bytes, without its line break.
+// After the closing delimiter the input may end instead.
+fn (m *Reader) read_line(limit i64) (str, error) {
+	var line []u8
+	for {
+		view := m.buf[m.r:m.w]
+		count := bytes.index_byte(view, '\n') + 1
+		complete := count > 0
+		if !complete {
+			count = len(view)
+		}
+		if len(line) + count > limit {
+			return "", errors.new("multipart: part header too large")
+		}
+		line = append(line, ...view[:count])
+		m.r += count
+		if complete {
+			if len(line) < 2 || line[len(line) - 2] != '\r' {
+				return "", errors.new("multipart: invalid line ending")
+			}
+			return str(line[:len(line) - 2]), nil
+		}
+		if m.src_err != nil {
+			if m.src_err == io.eof() && len(line) >= 2 && line[0] == '-' && line[1] == '-' {
+				return str(line), nil
+			}
+			return "", m.input_error()
+		}
+		m.fill()
+	}
+	return "", io.unexpected_eof()
+}
+
+// Reads more input into the buffer, which must have room once the bytes
+// before r are dropped. Sets src_err when there is no more.
+fn (m *Reader) fill() void {
+	if m.r > 0 {
+		_ = copy(m.buf, m.buf[m.r:m.w])
+		m.w -= m.r
+		m.r = 0
+	}
+	n, err := m.src.read(m.buf[m.w:])
+	m.w += n
+	if err != nil {
+		m.src_err = err
+	} else if n == 0 {
+		m.src_err = io.unexpected_eof()
+	}
+}
+
+fn (m *Reader) input_error() error {
+	if m.src_err == io.eof() {
+		return io.unexpected_eof()
+	}
+	return m.src_err
+}
+
+// Finds content of the part in the buffer: afterwards either ready is
+// positive, or the part is finished and r is at the delimiter that ends it.
+fn (p *Part) scan() error {
+	m := p.reader
+	size := len(m.delimiter)
+	for {
+		view := m.buf[m.r:m.w]
+		at := bytes.index(view, m.delimiter)
+		if at > 0 {
+			p.ready = at
+			return nil
+		}
+		if at == 0 {
+			// A delimiter counts only if its line ends there. Otherwise a
+			// longer line that starts like it is content.
+			if len(view) >= size + 2 || (m.src_err != nil && len(view) > size) {
+				if ends_delimiter(view[size:]) {
+					p.finished = true
+				} else {
+					p.ready = 2
+				}
+				return nil
+			}
+		} else if len(view) >= size {
+			// The end may be the start of a delimiter.
+			p.ready = len(view) - size + 1
+			return nil
+		}
+		if m.src_err != nil {
+			return m.input_error()
+		}
+		m.fill()
+	}
+	return nil
+}
+
+fn ends_delimiter(rest []u8) bool {
+	switch rest[0] {
+	case '\r', ' ', '\t':
+		return true
+	case '-':
+		return len(rest) > 1 && rest[1] == '-'
+	}
+	return false
+}
+
+// Reads the part's content, up to the next delimiter.
+pub fn (p *Part) read(dst []u8) (i64, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	m := p.reader
+	if m.part != p {
+		return 0, errors.new("multipart: part is no longer current")
+	}
+	if m.err != nil {
+		return 0, m.err
+	}
+	if p.ready == 0 && !p.finished {
+		err := p.scan()
+		if err != nil {
+			m.err = err
+			return 0, err
+		}
+	}
+	if p.finished {
+		return 0, io.eof()
+	}
+	n := copy(dst, m.buf[m.r:m.r + p.ready])
+	m.r += n
+	p.ready -= n
+	return n, nil
+}
+
+// Returns the value of the named header of the part, or "" if absent.
+pub fn (p *Part) header(name str) str {
+	value, _ := find_field(p.fields, name)
+	return value
+}
+
+fn (p *Part) apply_headers() error {
+	disposition, params := try parse_parameters(p.header("Content-Disposition"))
+	if !strings.equal_fold(disposition, "form-data") {
+		return errors.new("multipart: part is not form data")
+	}
+	name, has_name := find_field(params, "name")
+	if !has_name {
+		return errors.new("multipart: part has no name")
+	}
+	p.name = name
+	filename, is_file := find_field(params, "filename")
+	p.is_file = is_file
+	p.filename = base_filename(filename)
+	p.content_type = p.header("Content-Type")
+	switch strings.to_lower(p.header("Content-Transfer-Encoding")) {
+	case "", "7bit", "8bit", "binary":
+		return nil
+	}
+	return errors.new("multipart: unsupported transfer encoding")
+}
+
+// Some clients send a full path, with the separators of their system.
+fn base_filename(path str) str {
+	for i := len(path) - 1; i >= 0; i-- {
+		if path[i] == '/' || path[i] == '\\' {
+			path = path[i + 1:]
+			break
+		}
+	}
+	if path == "." || path == ".." || strings.index_byte(path, 0) >= 0 {
+		return ""
+	}
+	return path
+}
+
+fn find_field(fields []HeaderField, name str) (str, bool) {
+	for _, field := range fields {
+		if strings.equal_fold(field.name, name) {
+			return field.value, true
+		}
+	}
+	return "", false
+}
+
+fn valid_boundary(boundary str) bool {
+	if boundary == "" || len(boundary) > max_boundary_length || strings.has_suffix(boundary, " ") {
+		return false
+	}
+	for i := 0; i < len(boundary); i++ {
+		c := boundary[i]
+		if !alphanumeric(c) && strings.index_byte("'()+_,-./:=? ", c) < 0 {
+			return false
+		}
+	}
+	return true
+}
+
+fn alphanumeric(c u8) bool {
+	return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+fn valid_token(s str) bool {
+	for i := 0; i < len(s); i++ {
+		if !alphanumeric(s[i]) && strings.index_byte("!#$%&'*+-.^_`|~", s[i]) < 0 {
+			return false
+		}
+	}
+	return s != ""
+}
+
+// Splits a header value such as `form-data; name="a"` into its first item and
+// its parameters. A repeated parameter is an error, because programs differ
+// in which one they use.
+fn parse_parameters(value str) (str, []HeaderField, error) {
+	invalid := "multipart: invalid header parameters"
+	var params []HeaderField
+	end := strings.index_byte(value, ';')
+	if end < 0 {
+		return strings.trim_space(value), params, nil
+	}
+	first := strings.trim_space(value[:end])
+	rest := strings.trim_space(value[end + 1:])
+	for rest != "" {
+		name, tail, ok := strings.cut(rest, "=")
+		if !ok || !valid_token(name) {
+			return "", nil, errors.new(invalid)
+		}
+		if _, exists := find_field(params, name); exists {
+			return "", nil, errors.new(invalid)
+		}
+		var text str
+		if strings.has_prefix(tail, "\"") {
+			var closed bool
+			text, tail, closed = unquote(tail)
+			if !closed {
+				return "", nil, errors.new(invalid)
+			}
+			tail = strings.trim_space(tail)
+			if tail != "" && tail[0] != ';' {
+				return "", nil, errors.new(invalid)
+			}
+			tail = strings.trim_prefix(tail, ";")
+		} else {
+			text, tail, _ = strings.cut(tail, ";")
+			text = strings.trim_space(text)
+			if !valid_token(text) {
+				return "", nil, errors.new(invalid)
+			}
+		}
+		params = append(params, HeaderField{name: name, value: text})
+		rest = strings.trim_space(tail)
+	}
+	return first, params, nil
+}
+
+// Reads the quoted string that s starts with, returning its value and what
+// follows it. A backslash escapes only a quote or a backslash, since browsers
+// have sent Windows paths unescaped.
+fn unquote(s str) (str, str, bool) {
+	var b strings.Builder
+	for i := i64(1); i < len(s); i++ {
+		c := s[i]
+		if c == '"' {
+			return b.string(), s[i + 1:], true
+		}
+		if c == '\\' && i + 1 < len(s) && (s[i + 1] == '"' || s[i + 1] == '\\') {
+			i++
+			c = s[i]
+		}
+		_ = b.write_byte(c)
+	}
+	return "", "", false
+}

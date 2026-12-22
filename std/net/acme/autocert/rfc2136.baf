@@ -1,0 +1,182 @@
+// RFC 2136 Dynamic DNS Update provider with RFC 8945 TSIG authentication.
+
+import (
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"errors"
+	"strings"
+	"time"
+)
+
+// Default TTL in seconds for `_acme-challenge` TXT records created via RFC 2136.
+pub const default_rfc2136_ttl u32 = 60
+
+// Default TSIG fudge window in seconds (RFC 8945 §4.2).
+pub const default_tsig_fudge u16 = 300
+
+// Default timeout for RFC 2136 UPDATE exchanges.
+pub const default_rfc2136_timeout_seconds i64 = 10
+
+// Configuration for `RFC2136Provider`.
+pub type RFC2136Config struct {
+	// Primary DNS server address (`"host:port"` or `"ip:port"`; defaults to port 53).
+	pub server      str
+	// TSIG key name (e.g. `"acme-key."`). Both `tsig_key` and `tsig_secret`
+	// must be set together to enable TSIG signing.
+	pub tsig_key    str
+	// Standard base64-encoded TSIG shared secret.
+	pub tsig_secret str
+	// TSIG HMAC algorithm: `"hmac-sha256."` (default), `"hmac-sha384."`,
+	// or `"hmac-sha512."`.
+	pub tsig_alg    str
+	// TTL in seconds for created TXT records (0 defaults to 60).
+	pub ttl         u32
+	// Timeout per UPDATE exchange (0 defaults to 10s).
+	pub timeout     time.Duration
+	// TSIG clock-skew tolerance in seconds (0 defaults to 300s).
+	pub fudge       u16
+	// Send UPDATE messages over TCP instead of UDP.
+	pub use_tcp     bool
+}
+
+// `DNSProvider` implementing RFC 2136 Dynamic Updates with optional RFC 8945
+// TSIG signing and response verification.
+pub type RFC2136Provider struct {
+	server   str
+	tsig_key str
+	tsig_alg str
+	secret   []u8
+	ttl      u32
+	timeout  time.Duration
+	fudge    u16
+	use_tcp  bool
+}
+
+// Validates `cfg` and constructs a new `RFC2136Provider`.
+pub fn new_rfc2136_provider(cfg RFC2136Config) (*RFC2136Provider, error) {
+	server := ensure_dns_port(cfg.server)
+	if server == "" {
+		return nil, errors.new("autocert: rfc2136 server address is required")
+	}
+	has_key := strings.trim_space(cfg.tsig_key) != ""
+	has_secret := strings.trim_space(cfg.tsig_secret) != ""
+	if has_key != has_secret {
+		return nil, errors.new("autocert: rfc2136 tsig_key and tsig_secret must be set together")
+	}
+	var key_name str
+	var alg str
+	var secret []u8
+	if has_key {
+		key_name = canonical_fqdn(cfg.tsig_key)
+		if !valid_fqdn(key_name) || key_name == "." {
+			return nil, errors.new("autocert: invalid rfc2136 tsig_key: " + cfg.tsig_key)
+		}
+		alg = try normalize_tsig_alg(cfg.tsig_alg)
+		decoded, err := base64.standard.decode_string(strings.trim_space(cfg.tsig_secret))
+		if err != nil {
+			return nil, errors.wrap(err, "autocert: decoding rfc2136 tsig_secret")
+		}
+		if len(decoded) == 0 {
+			return nil, errors.new("autocert: empty rfc2136 tsig_secret")
+		}
+		secret = decoded
+	}
+	ttl := cfg.ttl
+	if ttl == 0 {
+		ttl = default_rfc2136_ttl
+	}
+	timeout := cfg.timeout
+	if timeout.ns <= 0 {
+		timeout = time.seconds(default_rfc2136_timeout_seconds)
+	}
+	fudge := cfg.fudge
+	if fudge == 0 {
+		fudge = default_tsig_fudge
+	}
+	return &RFC2136Provider{
+		server: server,
+		tsig_key: key_name,
+		tsig_alg: alg,
+		secret: secret,
+		ttl: ttl,
+		timeout: timeout,
+		fudge: fudge,
+		use_tcp: cfg.use_tcp,
+	}, nil
+}
+
+// Publishes a TXT record for `name` inside `zone` using an RFC 2136 UPDATE
+// add operation (preserving any existing TXT records on `name`).
+pub fn (p *RFC2136Provider) present(zone str, name str, value str) error {
+	z := canonical_fqdn(zone)
+	n := canonical_fqdn(name)
+	if !valid_fqdn(z) || z == "." || !valid_fqdn(n) || !is_in_zone(n, z) {
+		return errors.new("autocert: rfc2136 record name is outside zone")
+	}
+	rdata := try encode_txt_rdata(value)
+	return p.send_update(z, []dns_rr{
+		dns_rr{
+			name: n,
+			rtype: dns_type_txt,
+			class: dns_class_in,
+			ttl: p.ttl,
+			rdata: rdata,
+		},
+	})
+}
+
+// Removes the specific TXT record matching `(name, value)` from `zone` using
+// an RFC 2136 §2.5.4 single-RR deletion (leaving other TXT values untouched).
+pub fn (p *RFC2136Provider) clean_up(zone str, name str, value str) error {
+	z := canonical_fqdn(zone)
+	n := canonical_fqdn(name)
+	if !valid_fqdn(z) || z == "." || !valid_fqdn(n) || !is_in_zone(n, z) {
+		return errors.new("autocert: rfc2136 record name is outside zone")
+	}
+	rdata := try encode_txt_rdata(value)
+	return p.send_update(z, []dns_rr{
+		dns_rr{
+			name: n,
+			rtype: dns_type_txt,
+			class: dns_class_none,
+			ttl: 0,
+			rdata: rdata,
+		},
+	})
+}
+
+fn (p *RFC2136Provider) send_update(zone str, updates []dns_rr) error {
+	id := u16(rand.next_u32())
+	msg := try encode_update_message(id, zone, updates)
+	var req_mac []u8
+	if p.tsig_key != "" {
+		now_sec := u64(time.now().unix())
+		signed, mac, err := sign_tsig(msg, p.tsig_key, p.tsig_alg, p.secret, now_sec, p.fudge, id, 0, nil, nil)
+		if err != nil {
+			return err
+		}
+		msg = signed
+		req_mac = mac
+		defer subtle.clear(req_mac)
+	}
+	raw := try dns_exchange(p.server, msg, p.use_tcp, p.timeout)
+	resp := try parse_dns_message(raw)
+	if !dns_is_response(resp.flags) || resp.id != id || dns_opcode(resp.flags) != dns_opcode_update {
+		return errors.new("autocert: invalid RFC 2136 UPDATE response from " + p.server)
+	}
+	if p.tsig_key != "" {
+		_, tsig_err, err := verify_tsig(resp, p.tsig_key, p.tsig_alg, p.secret, u64(time.now().unix()), req_mac)
+		if err != nil {
+			if tsig_err != 0 {
+				return errors.wrap(err, "autocert: rfc2136 response TSIG rejected")
+			}
+			return errors.wrap(err, "autocert: rfc2136 response missing valid TSIG")
+		}
+	}
+	rcode := dns_rcode(resp.flags)
+	if rcode != dns_rcode_noerror {
+		return errors.new("autocert: rfc2136 UPDATE failed with " + dns_rcode_name(rcode))
+	}
+	return nil
+}

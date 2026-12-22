@@ -1,0 +1,465 @@
+// HTTP cookies (RFC 6265): the Cookie type, parsing of Cookie and
+// Set-Cookie fields, and the cookie helpers of requests and responses.
+
+import (
+	"errors"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// The SameSite attribute of a cookie.
+pub type SameSite enum {
+	// No SameSite attribute.
+	unset
+	// SameSite=Lax.
+	lax
+	// SameSite=Strict.
+	strict
+	// SameSite=None, which browsers accept only with Secure.
+	none
+}
+
+// An HTTP cookie, as sent in a Set-Cookie response field or, with only a
+// name and value, in a Cookie request field.
+pub type Cookie struct {
+	// The cookie name, an HTTP token.
+	pub name        str
+	// The cookie value, without surrounding double quotes.
+	pub value       str
+	// Whether the value is written in double quotes. Parsing sets it when
+	// the value was quoted; values with a space or comma are always quoted.
+	pub quoted      bool
+	// The Path attribute, or "" for none.
+	pub path        str
+	// The Domain attribute, or "" for none, which makes a host-only cookie.
+	pub domain      str
+	// The Expires attribute, or the zero Time for none. Parsing turns the
+	// Unix epoch into one nanosecond after it, which is not zero.
+	pub expires     time.Time
+	// The Max-Age attribute in seconds. 0 means none; a negative value
+	// deletes the cookie now and is written as `Max-Age=0`.
+	pub max_age     i64
+	// The Secure attribute: send the cookie only over HTTPS.
+	pub secure      bool
+	// The HttpOnly attribute: hide the cookie from browser scripts.
+	pub http_only   bool
+	// The SameSite attribute.
+	pub same_site   SameSite
+	// The Partitioned attribute (CHIPS).
+	pub partitioned bool
+}
+
+// Reports why c cannot be sent: an invalid name, a value with a byte
+// that a cookie value cannot hold, or a path or domain that would break
+// the field.
+pub fn (c *Cookie) valid() error {
+	if c == nil {
+		return errors.new("http: nil cookie")
+	}
+	if !valid_token(c.name) {
+		return errors.new("http: invalid cookie name " + quote(c.name))
+	}
+	for i := 0; i < len(c.value); i++ {
+		if !valid_cookie_value_byte(c.value[i]) {
+			return errors.new("http: invalid byte in the value of cookie " + quote(c.name))
+		}
+	}
+	for i := 0; i < len(c.path); i++ {
+		if !valid_cookie_path_byte(c.path[i]) {
+			return errors.new("http: invalid byte in the path of cookie " + quote(c.name))
+		}
+	}
+	if c.domain != "" && !valid_cookie_domain(c.domain) {
+		return errors.new("http: invalid domain " + quote(c.domain) + " for cookie " + quote(c.name))
+	}
+	return nil
+}
+
+// Formats c as the value of a Set-Cookie field, such as
+// `id=a3fW; Path=/; Max-Age=3600; Secure; HttpOnly`. It returns "" when
+// `valid` reports an error. An Expires before 1601 or after 9999 is left
+// out.
+pub fn (c *Cookie) string() str {
+	if c.valid() != nil {
+		return ""
+	}
+	var b strings.Builder
+	write_cookie_pair(&b, c)
+	if c.path != "" {
+		_, _ = b.write_string("; Path=")
+		_, _ = b.write_string(c.path)
+	}
+	if c.domain != "" {
+		_, _ = b.write_string("; Domain=")
+		_, _ = b.write_string(strings.trim_prefix(c.domain, "."))
+	}
+	if !c.expires.is_zero() {
+		year, _, _ := c.expires.utc_date()
+		if year >= 1601 && year <= 9999 {
+			_, _ = b.write_string("; Expires=")
+			_, _ = b.write_string(time.format_http_date(c.expires))
+		}
+	}
+	if c.max_age > 0 {
+		_, _ = b.write_string("; Max-Age=")
+		_, _ = b.write_string(strconv.itoa(c.max_age))
+	} else if c.max_age < 0 {
+		_, _ = b.write_string("; Max-Age=0")
+	}
+	if c.http_only {
+		_, _ = b.write_string("; HttpOnly")
+	}
+	if c.secure {
+		_, _ = b.write_string("; Secure")
+	}
+	switch c.same_site {
+	case .unset:
+	case .lax:
+		_, _ = b.write_string("; SameSite=Lax")
+	case .strict:
+		_, _ = b.write_string("; SameSite=Strict")
+	case .none:
+		_, _ = b.write_string("; SameSite=None")
+	}
+	if c.partitioned {
+		_, _ = b.write_string("; Partitioned")
+	}
+	return b.string()
+}
+
+// Writes name=value, quoting the value when needed.
+fn write_cookie_pair(b *strings.Builder, c *Cookie) void {
+	_, _ = b.write_string(c.name)
+	_ = b.write_byte('=')
+	quoted := c.quoted || strings.contains(c.value, " ") || strings.contains(c.value, ",")
+	if quoted {
+		_ = b.write_byte('"')
+	}
+	_, _ = b.write_string(c.value)
+	if quoted {
+		_ = b.write_byte('"')
+	}
+}
+
+// Bytes a cookie value may hold: RFC 6265's cookie-octet, plus space and
+// comma, which are sent inside double quotes.
+fn valid_cookie_value_byte(c u8) bool {
+	return c >= 0x20 && c < 0x7f && c != '"' && c != ';' && c != '\\'
+}
+
+fn valid_cookie_path_byte(c u8) bool {
+	return c >= 0x20 && c < 0x7f && c != ';'
+}
+
+// Reports whether d, with an optional leading dot, is a DNS name or an
+// IP address.
+fn valid_cookie_domain(d str) bool {
+	d = strings.trim_prefix(d, ".")
+	if len(d) == 0 || len(d) > 253 {
+		return false
+	}
+	if _, err := net.parse_ip(d); err == nil {
+		return true
+	}
+	label := 0
+	for i := 0; i < len(d); i++ {
+		c := d[i]
+		if c == '.' {
+			if label == 0 || d[i - 1] == '-' {
+				return false
+			}
+			label = 0
+			continue
+		}
+		letter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+		if !letter && !(c == '-' && label > 0) {
+			return false
+		}
+		label++
+		if label > 63 {
+			return false
+		}
+	}
+	return label > 0 && d[len(d) - 1] != '-'
+}
+
+// Removes one pair of surrounding double quotes. quoted reports whether
+// there were any; ok is false for a value with invalid bytes.
+fn unquote_cookie_value(raw str) (str, bool, bool) {
+	quoted := false
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw) - 1] == '"' {
+		raw = raw[1:len(raw) - 1]
+		quoted = true
+	}
+	for i := 0; i < len(raw); i++ {
+		if !valid_cookie_value_byte(raw[i]) {
+			return "", false, false
+		}
+	}
+	return raw, quoted, true
+}
+
+fn trim_cookie_space(s str) str {
+	start := 0
+	end := len(s)
+	for start < end && (s[start] == ' ' || s[start] == '\t') {
+		start++
+	}
+	for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t') {
+		end--
+	}
+	return s[start:end]
+}
+
+// Parses the value of a Set-Cookie field. Unknown attributes, and known
+// ones with values that cannot be parsed, are ignored, as RFC 6265 asks;
+// an invalid name or value is an error.
+pub fn parse_set_cookie(line str) (*Cookie, error) {
+	parts := strings.split(line, ";")
+	name, raw_value, found := strings.cut(parts[0], "=")
+	name = trim_cookie_space(name)
+	if !found || !valid_token(name) {
+		return nil, errors.new("http: invalid Set-Cookie name in " + quote(line))
+	}
+	value, quoted, ok := unquote_cookie_value(trim_cookie_space(raw_value))
+	if !ok {
+		return nil, errors.new("http: invalid Set-Cookie value for " + quote(name))
+	}
+	c := new(Cookie)
+	c.name = name
+	c.value = value
+	c.quoted = quoted
+	for i := 1; i < len(parts); i++ {
+		attr_name, val, _ := strings.cut(parts[i], "=")
+		attr_name = trim_cookie_space(attr_name)
+		val = trim_cookie_space(val)
+		if attr_name == "" {
+			continue
+		}
+		switch strings.to_lower(attr_name) {
+		case "secure":
+			c.secure = true
+		case "httponly":
+			c.http_only = true
+		case "partitioned":
+			c.partitioned = true
+		case "samesite":
+			switch strings.to_lower(val) {
+			case "lax":
+				c.same_site = .lax
+			case "strict":
+				c.same_site = .strict
+			case "none":
+				c.same_site = .none
+			default:
+				c.same_site = .unset
+			}
+		case "domain":
+			// Kept even when malformed, so that a jar rejects the cookie
+			// rather than storing it as a host-only one.
+			c.domain = val
+		case "path":
+			ok_path := true
+			for j := 0; j < len(val); j++ {
+				if !valid_cookie_path_byte(val[j]) {
+					ok_path = false
+				}
+			}
+			if ok_path {
+				c.path = val
+			}
+		case "max-age":
+			if seconds, ok_age := parse_max_age(val); ok_age {
+				c.max_age = seconds
+			}
+		case "expires":
+			if t, ok_date := parse_cookie_date(val); ok_date {
+				c.expires = t
+			}
+		}
+	}
+	return c, nil
+}
+
+// Parses a Max-Age value: an optional minus sign and digits, without a
+// leading zero unless the value is 0. Zero and negative values become -1,
+// which deletes the cookie; very large values are capped.
+fn parse_max_age(val str) (i64, bool) {
+	digits := val
+	negative := false
+	if len(digits) > 0 && digits[0] == '-' {
+		digits = digits[1:]
+		negative = true
+	}
+	if len(digits) == 0 || (len(digits) > 1 && digits[0] == '0') {
+		return 0, false
+	}
+	n := i64(0)
+	for i := 0; i < len(digits); i++ {
+		c := digits[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		if n < max_cookie_age_seconds {
+			n = n * 10 + i64(c - '0')
+		}
+	}
+	if negative || n == 0 {
+		return -1, true
+	}
+	if n > max_cookie_age_seconds {
+		n = max_cookie_age_seconds
+	}
+	return n, true
+}
+
+// The longest Max-Age honored, 400 days, as RFC 6265bis recommends.
+const max_cookie_age_seconds = 400 * 24 * 3600
+
+// Parses the value of a Cookie request field, such as `a=1; b="two"`.
+// A pair that is not name=value with a valid name and value is an error.
+pub fn parse_cookie(line str) ([]*Cookie, error) {
+	var cookies []*Cookie
+	for _, part := range strings.split(line, ";") {
+		part = trim_cookie_space(part)
+		if part == "" {
+			continue
+		}
+		c := parse_cookie_pair(part) or {
+			return nil, errors.new("http: invalid cookie " + quote(part))
+		}
+		cookies = append(cookies, c)
+	}
+	return cookies, nil
+}
+
+fn parse_cookie_pair(part str) (*Cookie, bool) {
+	name, raw_value, found := strings.cut(part, "=")
+	name = trim_cookie_space(name)
+	if !found || !valid_token(name) {
+		return nil, false
+	}
+	value, quoted, ok := unquote_cookie_value(trim_cookie_space(raw_value))
+	if !ok {
+		return nil, false
+	}
+	c := new(Cookie)
+	c.name = name
+	c.value = value
+	c.quoted = quoted
+	return c, true
+}
+
+// Returns the cookies in the Cookie fields of header, skipping invalid
+// pairs; with a non-empty name, only those with that name.
+fn read_cookies(header *Header, name str) []*Cookie {
+	var cookies []*Cookie
+	for _, line := range header.values("cookie") {
+		for _, part := range strings.split(line, ";") {
+			part = trim_cookie_space(part)
+			if part == "" {
+				continue
+			}
+			c, ok := parse_cookie_pair(part)
+			if ok && (name == "" || c.name == name) {
+				cookies = append(cookies, c)
+			}
+		}
+	}
+	return cookies
+}
+
+// Appends name=value for c to the Cookie field of header.
+fn add_cookie_to_header(header *Header, c *Cookie) error {
+	if !valid_token(c.name) {
+		return errors.new("http: invalid cookie name " + quote(c.name))
+	}
+	for i := 0; i < len(c.value); i++ {
+		if !valid_cookie_value_byte(c.value[i]) {
+			return errors.new("http: invalid byte in the value of cookie " + quote(c.name))
+		}
+	}
+	var b strings.Builder
+	existing := header.get("cookie")
+	if existing != "" {
+		_, _ = b.write_string(existing)
+		_, _ = b.write_string("; ")
+	}
+	write_cookie_pair(&b, c)
+	header.set("Cookie", b.string())
+	return nil
+}
+
+// Returns the cookies the client sent, skipping malformed ones.
+pub fn (r *ServerRequest) cookies() []*Cookie {
+	return read_cookies(&r.header, "")
+}
+
+// Returns the first cookie named name that the client sent, or nil.
+pub fn (r *ServerRequest) cookie(name str) *Cookie {
+	cookies := read_cookies(&r.header, name)
+	if len(cookies) == 0 {
+		return nil
+	}
+	return cookies[0]
+}
+
+// Adds a Set-Cookie field for c to the response header. Call it before
+// the first write. It fails, adding nothing, when `c.valid()` does.
+pub fn set_cookie(w ResponseWriter, c *Cookie) error {
+	try c.valid()
+	w.header().add("Set-Cookie", c.string())
+	return nil
+}
+
+// Returns the cookies in the request's Cookie field, skipping malformed
+// ones. Cookies the client's jar adds are not included.
+pub fn (r *Request) cookies() []*Cookie {
+	return read_cookies(&r.header, "")
+}
+
+// Appends c's name and value to the request's Cookie field. Only the name
+// and value are sent; the attributes are for Set-Cookie.
+pub fn (r *Request) add_cookie(c *Cookie) error {
+	return add_cookie_to_header(&r.header, c)
+}
+
+// Returns the cookies in the response's Set-Cookie fields, skipping
+// malformed ones.
+pub fn (r *Response) cookies() []*Cookie {
+	var cookies []*Cookie
+	for _, line := range r.header.values("set-cookie") {
+		if c, err := parse_set_cookie(line); err == nil {
+			cookies = append(cookies, c)
+		}
+	}
+	return cookies
+}
+
+// Stores and returns cookies for a Client. `net/http/cookiejar` provides
+// an implementation that follows RFC 6265. Methods may be called by many
+// tasks at once.
+pub type CookieJar interface {
+	// Stores the cookies of a response to a request for u.
+	set_cookies(u url.URL, cookies []*Cookie) void
+	// Returns the cookies to send in a request for u. Only their names and
+	// values are used.
+	cookies(u url.URL) []*Cookie
+}
+
+// Parses a cookie date with the lenient algorithm of RFC 6265 §5.1.1 via
+// `time.parse_http_date`, preserving the Unix epoch as one nanosecond past
+// zero so it does not read as an absent Expires attribute.
+fn parse_cookie_date(s str) (time.Time, bool) {
+	t, err := time.parse_http_date(s)
+	if err != nil {
+		return time.Time{}, false
+	}
+	if t.is_zero() {
+		return time.unix(0, 1), true
+	}
+	return t, true
+}

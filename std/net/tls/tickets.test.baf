@@ -1,0 +1,309 @@
+import (
+	"bytes"
+	"crypto/rand"
+	"testing"
+	"time"
+)
+
+fn build_offered_psks(ids []PskIdentity, binders [][]u8) []u8 {
+	var b Builder
+	id_list := b.begin(2)
+	for _, id := range ids {
+		b.add_vec16(id.identity)
+		b.add_u32(id.age)
+	}
+	b.end(id_list)
+	binder_list := b.begin(2)
+	for _, binder := range binders {
+		b.add_vec8(binder)
+	}
+	b.end(binder_list)
+	return b.bytes()
+}
+
+// Appends a valid pre_shared_key extension with binders computed over
+// (transcript_prefix || truncated ClientHello).
+fn attach_psk_extension(hello *ClientHello, s Suite, psks [][]u8, ids [][]u8, transcript_prefix []u8, corrupt_binder bool) []u8 {
+	hello.psk_modes = []u8{psk_mode_dhe_ke}
+	var offered_ids []PskIdentity
+	var placeholders [][]u8
+	for i := 0; i < len(ids); i++ {
+		offered_ids = append(offered_ids, PskIdentity{identity: ids[i], age: 1234})
+		placeholders = append(placeholders, make([]u8, s.hash_size))
+	}
+	hello.pre_shared_key = build_offered_psks(offered_ids, placeholders)
+	raw := hello.marshal()
+
+	parsed, err := parse_offered_psks(hello.pre_shared_key)
+	if err != nil {
+		panic(err)
+	}
+	truncated := raw[:len(raw) - parsed.binders_size]
+	h := s.hash()
+	if len(transcript_prefix) > 0 {
+		_, _ = h.write(transcript_prefix)
+	}
+	_, _ = h.write(truncated)
+	digest := h.sum(nil)
+
+	var real_binders [][]u8
+	for i := 0; i < len(psks); i++ {
+		if psks[i] == nil {
+			real_binders = append(real_binders, make([]u8, s.hash_size))
+		} else {
+			binder := psk_binder_value(s, psks[i], digest)
+			if corrupt_binder {
+				binder[0] ^= 0xff
+			}
+			real_binders = append(real_binders, binder)
+		}
+	}
+	hello.pre_shared_key = build_offered_psks(offered_ids, real_binders)
+	return hello.marshal()
+}
+
+fn test_ticket_seal_open_and_rotation(t *testing.T) void {
+	keys := new_session_ticket_keys()
+	psk := make([]u8, 32)
+	rand.fill(psk)
+	now_s := time.now().unix()
+	state := TicketState{
+		suite_id: suite_chacha20_poly1305_sha256,
+		created_s: now_s,
+		age_add: 0x11223344,
+		psk: psk,
+		server_name: "example.test",
+		alpn_protocol: "http/1.1",
+		require_pq_auth: true,
+	}
+	sealed, err := keys.seal(&state)
+	t.assert(err == nil && len(sealed) > ticket_min_size, "seal ticket")
+
+	got, ok := keys.open(sealed, now_s + 10)
+	t.assert(ok, "open valid ticket")
+	if ok {
+		t.assert(got.suite_id == state.suite_id, "suite_id round trip")
+		t.assert(got.age_add == state.age_add, "age_add round trip")
+		t.assert(bytes.equal(got.psk, psk), "psk round trip")
+		t.assert(got.server_name == "example.test", "sni round trip")
+		t.assert(got.alpn_protocol == "http/1.1", "alpn round trip")
+		t.assert(got.require_pq_auth, "pq flag round trip")
+	}
+
+	// Tampering anywhere (key_id AAD, nonce, ciphertext, tag) must fail.
+	for i := 0; i < len(sealed); i++ {
+		bad := make([]u8, len(sealed))
+		_ = copy(bad, sealed)
+		bad[i] ^= 1
+		_, bad_ok := keys.open(bad, now_s + 10)
+		t.assert(!bad_ok, "tampered ticket rejected")
+	}
+
+	// Expired and future tickets must fail.
+	_, exp_ok := keys.open(sealed, now_s + default_ticket_lifetime_s + 1)
+	t.assert(!exp_ok, "expired ticket rejected")
+	_, fut_ok := keys.open(sealed, now_s - max_future_skew_s - 10)
+	t.assert(!fut_ok, "far-future ticket rejected")
+
+	// Rotate key after 24h: old ticket remains valid for decryption until 48h.
+	later := TicketState{
+		suite_id: suite_chacha20_poly1305_sha256,
+		created_s: now_s + ticket_key_rotate_s + 10,
+		psk: psk,
+	}
+	sealed2, err := keys.seal(&later)
+	t.assert(err == nil, "seal under rotated key")
+	t.assert(!bytes.equal(sealed[:ticket_key_id_size], sealed2[:ticket_key_id_size]), "rotated key id differs")
+	_, old_ok := keys.open(sealed, now_s + default_ticket_lifetime_s)
+	t.assert(old_ok, "old ticket still opens during grace window")
+	_, rot_ok := keys.open(sealed2, now_s + ticket_key_rotate_s + 20)
+	t.assert(rot_ok, "new ticket opens")
+
+	// Advance past max key age to evict the first key.
+	much_later := TicketState{
+		suite_id: suite_chacha20_poly1305_sha256,
+		created_s: now_s + ticket_key_max_age_s + 100,
+		psk: psk,
+	}
+	_, err = keys.seal(&much_later)
+	t.assert(err == nil, "seal after eviction")
+	_, evicted_ok := keys.open(sealed, now_s + ticket_key_max_age_s + 100)
+	t.assert(!evicted_ok, "evicted ticket rejected")
+}
+
+fn test_parse_offered_psks_validation(t *testing.T) void {
+	id := PskIdentity{identity: []u8("ticket-1"), age: 42}
+	binder := make([]u8, 32)
+	valid := build_offered_psks([]PskIdentity{id}, [][]u8{binder})
+	parsed, err := parse_offered_psks(valid)
+	t.assert(err == nil && len(parsed.identities) == 1 && len(parsed.binders) == 1, "valid offered PSKs")
+	t.assert(parsed.binders_size == 2 + 1 + 32, "binders_size")
+
+	trailing := append(append([]u8{}, ...valid), 0)
+	_, err = parse_offered_psks(trailing)
+	t.assert(err != nil, "trailing bytes rejected")
+
+	mismatch := build_offered_psks([]PskIdentity{id, id}, [][]u8{binder})
+	_, err = parse_offered_psks(mismatch)
+	t.assert(err != nil, "count mismatch rejected")
+
+	short_binder := build_offered_psks([]PskIdentity{id}, [][]u8{make([]u8, 31)})
+	_, err = parse_offered_psks(short_binder)
+	t.assert(err != nil, "short binder rejected")
+
+	empty_id := build_offered_psks([]PskIdentity{{identity: nil, age: 0}}, [][]u8{binder})
+	_, err = parse_offered_psks(empty_id)
+	t.assert(err != nil, "empty identity rejected")
+}
+
+fn issue_test_ticket(t *testing.T, keys *SessionTicketKeys, suite_id u16, sni str, alpn str, pq bool) ([]u8, []u8) {
+	s, ok := suite_by_id(suite_id)
+	t.assert(ok, "suite")
+	psk := make([]u8, s.hash_size)
+	rand.fill(psk)
+	state := TicketState{
+		suite_id: suite_id,
+		created_s: time.now().unix(),
+		age_add: 99,
+		psk: psk,
+		server_name: sni,
+		alpn_protocol: alpn,
+		require_pq_auth: pq,
+	}
+	sealed, err := keys.seal(&state)
+	t.assert(err == nil, "seal")
+	return sealed, psk
+}
+
+fn test_server_psk_selection_and_policies(t *testing.T) void {
+	keys := new_session_ticket_keys()
+	cert := server_certificate(t)
+	cfg := Config{
+		certificates: []Certificate{cert},
+		alpn_protocols: []str{"http/1.1"},
+		ticket_keys: keys,
+	}
+	s, _ := suite_by_id(suite_aes_128_gcm_sha256)
+	ticket, psk := issue_test_ticket(t, keys, suite_aes_128_gcm_sha256, "www.example.test", "http/1.1", false)
+
+	// 1) Valid ticket resumes on index 0.
+	ch := base_client_hello(t)
+	ch.cipher_suites = []u16{suite_aes_128_gcm_sha256}
+	ch.alpn_protocols = []str{"http/1.1"}
+	raw := attach_psk_extension(ch, s, [][]u8{psk}, [][]u8{ticket}, nil, false)
+	hs := ServerHandshake{config: &cfg}
+	var err error
+	hs.hello, err = read_client_hello(raw)
+	t.assert(err == nil && hs.negotiate_params() == nil, "negotiate_params")
+	t.assert(hs.try_select_psk(raw) == nil, "try_select_psk")
+	t.assert(hs.resumed && hs.selected_psk == 0 && bytes.equal(hs.psk, psk), "resumed index 0")
+
+	// 2) Unknown identity 0 + valid identity 1 resumes index 1.
+	ch = base_client_hello(t)
+	ch.cipher_suites = []u16{suite_aes_128_gcm_sha256}
+	ch.alpn_protocols = []str{"http/1.1"}
+	raw = attach_psk_extension(ch, s, [][]u8{nil, psk}, [][]u8{[]u8("unknown-ticket"), ticket}, nil, false)
+	hs = ServerHandshake{config: &cfg}
+	hs.hello, err = read_client_hello(raw)
+	t.assert(err == nil && hs.negotiate_params() == nil, "negotiate_params 2")
+	t.assert(hs.try_select_psk(raw) == nil && hs.resumed && hs.selected_psk == 1, "resumed index 1")
+
+	// 3) Invalid binder aborts with decrypt_error.
+	ch = base_client_hello(t)
+	ch.cipher_suites = []u16{suite_aes_128_gcm_sha256}
+	ch.alpn_protocols = []str{"http/1.1"}
+	raw = attach_psk_extension(ch, s, [][]u8{psk}, [][]u8{ticket}, nil, true)
+	hs = ServerHandshake{config: &cfg}
+	hs.hello, err = read_client_hello(raw)
+	t.assert(err == nil && hs.negotiate_params() == nil, "negotiate_params bad binder")
+	t.assert(is_alert(hs.try_select_psk(raw), .decrypt_error), "bad binder rejected with decrypt_error")
+
+	// 4) Cross-SNI, ALPN mismatch, and PQ policy mismatch fall back cleanly.
+	ch = base_client_hello(t)
+	ch.server_name = "other.example.test"
+	ch.cipher_suites = []u16{suite_aes_128_gcm_sha256}
+	ch.alpn_protocols = []str{"http/1.1"}
+	raw = attach_psk_extension(ch, s, [][]u8{psk}, [][]u8{ticket}, nil, false)
+	hs = ServerHandshake{config: &cfg}
+	hs.hello, err = read_client_hello(raw)
+	t.assert(err == nil && hs.negotiate_params() == nil && hs.try_select_psk(raw) == nil && !hs.resumed, "cross-SNI falls back")
+
+	ch = base_client_hello(t)
+	ch.cipher_suites = []u16{suite_aes_128_gcm_sha256}
+	ch.alpn_protocols = nil
+	raw = attach_psk_extension(ch, s, [][]u8{psk}, [][]u8{ticket}, nil, false)
+	hs = ServerHandshake{config: &cfg}
+	hs.hello, err = read_client_hello(raw)
+	t.assert(err == nil && hs.negotiate_params() == nil && hs.try_select_psk(raw) == nil && !hs.resumed, "ALPN mismatch falls back")
+
+	pq_cfg := cfg
+	pq_cfg.require_pq_authentication = true
+	ch = base_client_hello(t)
+	ch.cipher_suites = []u16{suite_aes_128_gcm_sha256}
+	ch.alpn_protocols = []str{"http/1.1"}
+	raw = attach_psk_extension(ch, s, [][]u8{psk}, [][]u8{ticket}, nil, false)
+	hs = ServerHandshake{config: &pq_cfg}
+	hs.hello, err = read_client_hello(raw)
+	t.assert(err == nil && hs.negotiate_params() == nil && hs.try_select_psk(raw) == nil && !hs.resumed, "PQ mismatch falls back")
+
+	// 5) psk_ke (0) without psk_dhe_ke (1) falls back cleanly.
+	ch = base_client_hello(t)
+	ch.cipher_suites = []u16{suite_aes_128_gcm_sha256}
+	ch.alpn_protocols = []str{"http/1.1"}
+	raw = attach_psk_extension(ch, s, [][]u8{psk}, [][]u8{ticket}, nil, false)
+	hs = ServerHandshake{config: &cfg}
+	hs.hello, err = read_client_hello(raw)
+	hs.hello.psk_modes = []u8{0}
+	t.assert(err == nil && hs.negotiate_params() == nil && hs.try_select_psk(raw) == nil && !hs.resumed, "psk_ke-only falls back")
+
+	// 6) session_tickets_disabled and client_auth disable tickets.
+	disabled_cfg := cfg
+	disabled_cfg.session_tickets_disabled = true
+	hs = ServerHandshake{config: &disabled_cfg}
+	t.assert(!hs.tickets_enabled(), "disabled config")
+
+	auth_cfg := cfg
+	auth_cfg.client_auth = .request
+	hs = ServerHandshake{config: &auth_cfg}
+	t.assert(!hs.tickets_enabled(), "client_auth disables tickets")
+}
+
+fn test_server_psk_after_hrr(t *testing.T) void {
+	keys := new_session_ticket_keys()
+	cfg := Config{
+		certificates: []Certificate{server_certificate(t)},
+		alpn_protocols: []str{"http/1.1"},
+		ticket_keys: keys,
+	}
+	s, _ := suite_by_id(suite_aes_128_gcm_sha256)
+	ticket, psk := issue_test_ticket(t, keys, suite_aes_128_gcm_sha256, "www.example.test", "http/1.1", false)
+
+	ch1 := base_client_hello(t)
+	ch1.cipher_suites = []u16{suite_aes_128_gcm_sha256}
+	ch1.alpn_protocols = []str{"http/1.1"}
+	ch1.key_shares = []KeyShare{ch1.key_shares[1]}
+	ch1_raw := ch1.marshal()
+
+	var tr Transcript
+	tr.add(ch1_raw)
+	tr.set_suite(s)
+	tr.restart_for_retry()
+	hrr_rand := hello_retry_request_random()
+	hrr := ServerHello{
+		random: hrr_rand[:],
+		session_id: ch1.session_id,
+		cipher_suite: s.id,
+		supported_version: version_tls13,
+		selected_group: group_x25519_mlkem768,
+	}
+	hrr_raw := hrr.marshal()
+	tr.add(hrr_raw)
+
+	ch2 := second_client_hello(ch1)
+	ch2_raw := attach_psk_extension(ch2, s, [][]u8{psk}, [][]u8{ticket}, tr.hrr_prefix, false)
+	hs := ServerHandshake{config: &cfg, transcript: tr, sent_retry: true, suite: s, group: group_x25519_mlkem768}
+	var err error
+	hs.hello, err = read_client_hello(ch2_raw)
+	t.assert(err == nil, "parse ch2")
+	t.assert(hs.try_select_psk(ch2_raw) == nil && hs.resumed && hs.selected_psk == 0, "resumed after HRR")
+}

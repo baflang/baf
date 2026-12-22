@@ -1,0 +1,365 @@
+// RFC 3339 timestamp parsing and formatting, HTTP date parsing and formatting,
+// and Retry-After header parsing.
+
+import (
+	"errors"
+	"strconv"
+	"strings"
+)
+
+const http_date_days = "SunMonTueWedThuFriSat"
+const http_date_months = "JanFebMarAprMayJunJulAugSepOctNovDec"
+
+// Largest delay-seconds value whose duration in nanoseconds fits in i64.
+const max_retry_after_seconds i64 = 9223372036
+const max_i64_value i64 = 9223372036854775807
+
+// Formats t as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`), including
+// fractional seconds without trailing zeros when t has a non-zero sub-second
+// component.
+pub fn format_rfc3339(t Time) str {
+	return t.string()
+}
+
+// Parses a strict RFC 3339 timestamp with `Z`/`z` or a numeric `±HH:MM` offset
+// and optional fractional seconds. Leap second `60` is rejected.
+pub fn parse_rfc3339(s str) (Time, error) {
+	if len(s) < 20 {
+		return Time{}, errors.new("time: invalid RFC 3339 timestamp")
+	}
+	year, ok := parse_fixed_digits(s, 0, 4)
+	if !ok || s[4] != '-' {
+		return Time{}, errors.new("time: invalid RFC 3339 timestamp")
+	}
+	month, ok := parse_fixed_digits(s, 5, 2)
+	if !ok || s[7] != '-' || month < 1 || month > 12 {
+		return Time{}, errors.new("time: invalid RFC 3339 timestamp")
+	}
+	day, ok := parse_fixed_digits(s, 8, 2)
+	if !ok || day < 1 || day > days_in_month(year, month) {
+		return Time{}, errors.new("time: invalid RFC 3339 timestamp")
+	}
+	if s[10] != 'T' && s[10] != 't' {
+		return Time{}, errors.new("time: invalid RFC 3339 timestamp")
+	}
+	hr, ok := parse_fixed_digits(s, 11, 2)
+	if !ok || s[13] != ':' || hr > 23 {
+		return Time{}, errors.new("time: invalid RFC 3339 timestamp")
+	}
+	min, ok := parse_fixed_digits(s, 14, 2)
+	if !ok || s[16] != ':' || min > 59 {
+		return Time{}, errors.new("time: invalid RFC 3339 timestamp")
+	}
+	sec, ok := parse_fixed_digits(s, 17, 2)
+	if !ok || sec > 59 {
+		return Time{}, errors.new("time: invalid RFC 3339 timestamp")
+	}
+
+	pos := i64(19)
+	nsec := i64(0)
+	if pos < len(s) && s[pos] == '.' {
+		pos++
+		frac_start := pos
+		scale := i64(100000000)
+		for pos < len(s) && is_ascii_digit(s[pos]) {
+			if scale > 0 {
+				nsec += i64(s[pos] - '0') * scale
+				scale /= 10
+			}
+			pos++
+		}
+		if pos == frac_start {
+			return Time{}, errors.new("time: invalid RFC 3339 fractional seconds")
+		}
+	}
+
+	if pos >= len(s) {
+		return Time{}, errors.new("time: missing RFC 3339 timezone offset")
+	}
+	offset_sec := i64(0)
+	if s[pos] == 'Z' || s[pos] == 'z' {
+		pos++
+	} else if s[pos] == '+' || s[pos] == '-' {
+		sign := i64(1)
+		if s[pos] == '-' {
+			sign = -1
+		}
+		pos++
+		if pos + 5 > len(s) || s[pos + 2] != ':' {
+			return Time{}, errors.new("time: invalid RFC 3339 timezone offset")
+		}
+		off_hr, ok1 := parse_fixed_digits(s, pos, 2)
+		off_min, ok2 := parse_fixed_digits(s, pos + 3, 2)
+		if !ok1 || !ok2 || off_hr > 23 || off_min > 59 {
+			return Time{}, errors.new("time: invalid RFC 3339 timezone offset")
+		}
+		offset_sec = sign * (off_hr * 3600 + off_min * 60)
+		pos += 5
+	} else {
+		return Time{}, errors.new("time: invalid RFC 3339 timezone offset")
+	}
+	if pos != len(s) {
+		return Time{}, errors.new("time: trailing data in RFC 3339 timestamp")
+	}
+
+	days := days_from_civil(year, month, day)
+	wall_sec := days * 86400 + hr * 3600 + min * 60 + sec - offset_sec
+	return unix(wall_sec, nsec), nil
+}
+
+// Formats t as an HTTP date (IMF-fixdate), such as
+// `Sun, 06 Nov 1994 08:49:37 GMT`.
+pub fn format_http_date(t Time) str {
+	year, month, day := t.utc_date()
+	hr, min, sec := t.clock()
+	days, _ := split_days_and_sod(t.wall_sec)
+	weekday := ((days % 7) + 11) % 7
+	var b strings.Builder
+	_, _ = b.write_string(http_date_days[weekday * 3:weekday * 3 + 3])
+	_, _ = b.write_string(", ")
+	write_two_digits(&b, day)
+	_ = b.write_byte(' ')
+	_, _ = b.write_string(http_date_months[(month - 1) * 3:month * 3])
+	_ = b.write_byte(' ')
+	_, _ = b.write_string(strconv.itoa(year))
+	_ = b.write_byte(' ')
+	write_two_digits(&b, hr)
+	_ = b.write_byte(':')
+	write_two_digits(&b, min)
+	_ = b.write_byte(':')
+	write_two_digits(&b, sec)
+	_, _ = b.write_string(" GMT")
+	return b.string()
+}
+
+// Parses an HTTP date using the lenient RFC 6265 section 5.1.1 algorithm,
+// which accepts IMF-fixdate, RFC 850, and asctime dates and their common
+// variants. Unlike cookie parsing, the Unix epoch is returned unchanged as
+// `unix(0, 0)`.
+pub fn parse_http_date(s str) (Time, error) {
+	found_time := false
+	found_day := false
+	found_month := false
+	found_year := false
+	hr := i64(0)
+	min := i64(0)
+	sec := i64(0)
+	day := i64(0)
+	month := i64(0)
+	year := i64(0)
+	i := i64(0)
+	for i < len(s) {
+		for i < len(s) && http_date_delimiter(s[i]) {
+			i++
+		}
+		start := i
+		for i < len(s) && !http_date_delimiter(s[i]) {
+			i++
+		}
+		token := s[start:i]
+		if token == "" {
+			continue
+		}
+		if !found_time {
+			if h, m, sc, ok := parse_hms_time(token); ok {
+				hr = h
+				min = m
+				sec = sc
+				found_time = true
+				continue
+			}
+		}
+		if !found_day {
+			if n, _, ok := leading_digits(token, 1, 2); ok {
+				day = n
+				found_day = true
+				continue
+			}
+		}
+		if !found_month && len(token) >= 3 {
+			prefix := strings.to_lower(token[:3])
+			for m := i64(0); m < 12; m++ {
+				if strings.equal_fold(prefix, http_date_months[m * 3:m * 3 + 3]) {
+					month = m + 1
+					found_month = true
+				}
+			}
+			if found_month {
+				continue
+			}
+		}
+		if !found_year {
+			if n, _, ok := leading_digits(token, 2, 4); ok {
+				year = n
+				found_year = true
+				continue
+			}
+		}
+	}
+	if !found_time || !found_day || !found_month || !found_year {
+		return Time{}, errors.new("time: invalid HTTP date")
+	}
+	if year >= 70 && year <= 99 {
+		year += 1900
+	} else if year >= 0 && year <= 69 {
+		year += 2000
+	}
+	if year < 1601 || hr > 23 || min > 59 || sec > 59 || day < 1 ||
+		day > days_in_month(year, month) {
+		return Time{}, errors.new("time: invalid HTTP date")
+	}
+	days := days_from_civil(year, month, day)
+	wall_sec := days * 86400 + hr * 3600 + min * 60 + sec
+	return unix(wall_sec, 0), nil
+}
+
+// Parses an HTTP `Retry-After` field value as either non-negative
+// delay-seconds relative to `now` or an HTTP date (sharing `parse_http_date`).
+pub fn parse_retry_after(value str, now Time) (Time, error) {
+	trimmed := trim_ows(value)
+	if trimmed == "" {
+		return Time{}, errors.new("time: empty Retry-After value")
+	}
+	all_digits := true
+	for i := i64(0); i < len(trimmed); i++ {
+		if !is_ascii_digit(trimmed[i]) {
+			all_digits = false
+			break
+		}
+	}
+	if all_digits {
+		secs := i64(0)
+		for i := i64(0); i < len(trimmed); i++ {
+			d := i64(trimmed[i] - '0')
+			if secs > (max_retry_after_seconds - d) / 10 {
+				return Time{}, errors.new("time: Retry-After delay overflows duration")
+			}
+			secs = secs * 10 + d
+		}
+		if now.wall_sec > max_i64_value - secs {
+			return Time{}, errors.new("time: Retry-After timestamp overflows i64")
+		}
+		return now.add(seconds(secs)), nil
+	}
+	t, err := parse_http_date(trimmed)
+	if err != nil {
+		return Time{}, errors.new("time: invalid Retry-After value")
+	}
+	return t, nil
+}
+
+fn trim_ows(s str) str {
+	start := i64(0)
+	end := len(s)
+	for start < end && (s[start] == ' ' || s[start] == '\t') {
+		start++
+	}
+	for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t') {
+		end--
+	}
+	return s[start:end]
+}
+
+fn is_ascii_digit(c u8) bool {
+	return c >= '0' && c <= '9'
+}
+
+fn parse_fixed_digits(s str, start i64, count i64) (i64, bool) {
+	if start < 0 || count <= 0 || start + count > len(s) {
+		return 0, false
+	}
+	n := i64(0)
+	for i := start; i < start + count; i++ {
+		if !is_ascii_digit(s[i]) {
+			return 0, false
+		}
+		n = n * 10 + i64(s[i] - '0')
+	}
+	return n, true
+}
+
+fn write_two_digits(b *strings.Builder, v i64) void {
+	_ = b.write_byte(u8('0') + u8(v / 10))
+	_ = b.write_byte(u8('0') + u8(v % 10))
+}
+
+// Days from 1970-01-01 to the given proleptic Gregorian date.
+fn days_from_civil(year i64, month i64, day i64) i64 {
+	y := year
+	if month <= 2 {
+		y--
+	}
+	var era i64
+	if y >= 0 {
+		era = y / 400
+	} else {
+		era = (y - 399) / 400
+	}
+	yoe := y - era * 400
+	var mp i64
+	if month > 2 {
+		mp = month - 3
+	} else {
+		mp = month + 9
+	}
+	doy := (153 * mp + 2) / 5 + day - 1
+	doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+	return era * 146097 + doe - 719468
+}
+
+fn days_in_month(year i64, month i64) i64 {
+	switch month {
+	case 2:
+		if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+			return 29
+		}
+		return 28
+	case 4, 6, 9, 11:
+		return 30
+	}
+	return 31
+}
+
+fn http_date_delimiter(c u8) bool {
+	return c == 0x09 || (c >= 0x20 && c <= 0x2f) || (c >= 0x3b && c <= 0x40) ||
+		(c >= 0x5b && c <= 0x60) || (c >= 0x7b && c <= 0x7e)
+}
+
+// Reads min to max digits at the start of s, followed by the end of s or a
+// non-digit. It returns the number and how many digits it read.
+fn leading_digits(s str, min i64, max i64) (i64, i64, bool) {
+	n := i64(0)
+	i := i64(0)
+	for i < len(s) && is_ascii_digit(s[i]) {
+		if i == max {
+			return 0, 0, false
+		}
+		n = n * 10 + i64(s[i] - '0')
+		i++
+	}
+	if i < min {
+		return 0, 0, false
+	}
+	return n, i, true
+}
+
+// Parses hms-time: three fields of one or two digits separated by colons.
+fn parse_hms_time(token str) (i64, i64, i64, bool) {
+	var fields [3]i64
+	rest := token
+	for f := 0; f < 3; f++ {
+		n, used, ok := leading_digits(rest, 1, 2)
+		if !ok {
+			return 0, 0, 0, false
+		}
+		fields[f] = n
+		rest = rest[used:]
+		if f < 2 {
+			if len(rest) == 0 || rest[0] != ':' {
+				return 0, 0, 0, false
+			}
+			rest = rest[1:]
+		}
+	}
+	return fields[0], fields[1], fields[2], true
+}

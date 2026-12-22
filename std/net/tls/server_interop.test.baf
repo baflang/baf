@@ -1,0 +1,227 @@
+// The server against Go's crypto/tls client, in the -connect mode of
+// tools/tls_interop_server.go, and against OpenSSL's s_client. Like
+// interop.test.baf, these run only when tools/tls_interop.sh sets
+// BAF_TLS_INTEROP_SERVER and BAF_TLS_INTEROP_OPENSSL.
+
+import (
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+// Writes the root of chain.test.baf to a temporary file and runs body with
+// its path.
+fn with_root_file(t *testing.T, body fn(str) void) void {
+	with_root_file_of(t, tls_chain_root, body)
+}
+
+// Writes a root certificate in PEM to a temporary file and runs body with
+// its path.
+fn with_root_file_of(t *testing.T, root_pem str, body fn(str) void) void {
+	dir, err := os.mkdir_temp("", "baf-tls-interop-")
+	t.assert(err == nil, "temporary directory")
+	if err != nil {
+		return
+	}
+	defer os.remove_all(dir)
+	path := dir + "/root.pem"
+	t.assert(os.write_file(path, []u8(root_pem), 0x180) == nil, "write root")
+	body(path)
+}
+
+// Runs a command and returns its standard output and error together.
+fn run_output(t *testing.T, path str, args []str, what str) str {
+	cmd := exec.command(path, args)
+	cmd.stdin = strings.new_reader("")
+	out, err := cmd.combined_output()
+	t.assert(err == nil, what + ": run")
+	if err != nil {
+		t.error("    " + err.error() + ": " + str(out))
+	}
+	return str(out)
+}
+
+fn test_server_interop_go_client(t *testing.T) void {
+	go_path := os.getenv("BAF_TLS_INTEROP_SERVER")
+	if go_path == "" {
+		return
+	}
+	config := server_config(t)
+	config.alpn_protocols = []str{"h2", "http/1.1"}
+	with_root_file(t, root => {
+		with_server(t, config, (s, log) => {
+			go_client := (args []str, what str) => {
+				all := []str{"-connect", s.address, "-server-name", "www.example.test", "-root-file", root}
+				all = append(all, ...args)
+				return run_output(t, go_path, all, what)
+			}
+			out := go_client(nil, "default")
+			t.assert(strings.contains(out, "group=X25519MLKEM768"), "default: hybrid group")
+			t.assert(log.last_state().group == group_x25519_mlkem768, "default: server's group")
+
+			out = go_client([]str{"-size", "3145728"}, "3 MiB")
+			t.assert(strings.contains(out, "group=X25519MLKEM768"), "3 MiB: hybrid group")
+
+			out = go_client([]str{"-groups", "X25519"}, "X25519")
+			t.assert(strings.contains(out, "group=X25519 "), "X25519 client")
+			t.assert(log.last_state().group == group_x25519, "X25519: server's group")
+
+			out = go_client([]str{"-groups", "P256"}, "P-256")
+			t.assert(strings.contains(out, "group=CurveP256 "), "P-256 client")
+			t.assert(log.last_state().group == group_secp256r1, "P-256: server's group")
+			out = go_client([]str{"-groups", "P384"}, "P-384")
+			t.assert(strings.contains(out, "group=CurveP384 "), "P-384 client")
+			t.assert(log.last_state().group == group_secp384r1, "P-384: server's group")
+
+			out = go_client([]str{"-alpn", "http/1.1,h2"}, "ALPN")
+			t.assert(strings.contains(out, "alpn=h2"), "server's ALPN preference")
+
+			out = go_client([]str{"-alpn", "http/1.1,h2", "-resume", "-size", "4096"}, "resume")
+			t.assert(strings.contains(out, "resumed=true"), "Go client resumed TLS 1.3 session")
+			t.assert(strings.contains(out, "alpn=h2"), "resumed ALPN")
+			t.assert(log.last_state().did_resume, "server recorded did_resume")
+		})
+	})
+}
+
+// Writes a line and closes the writing side, for s_client, which sends no
+// data and does not close its writing side.
+fn serve_greeting(c *Conn) error {
+	try c.write([]u8("hello from Baf\n"))
+	try c.close_write()
+	_, _ = io.read_all(c)
+	return nil
+}
+
+fn test_server_interop_openssl_client(t *testing.T) void {
+	openssl := os.getenv("BAF_TLS_INTEROP_OPENSSL")
+	if openssl == "" {
+		return
+	}
+	with_root_file(t, root => {
+		with_server_handler(t, server_config(t), serve_greeting, (s, log) => {
+			s_client := (args []str, what str) => {
+				all := []str{
+					"s_client", "-connect", s.address, "-servername", "www.example.test",
+					"-CAfile", root, "-verify_return_error", "-brief", "-ign_eof",
+				}
+				all = append(all, ...args)
+				out := run_output(t, openssl, all, what)
+				t.assert(strings.contains(out, "hello from Baf"), what + ": data")
+				t.assert(strings.contains(out, "Verification: OK"), what + ": verified")
+			}
+			s_client(nil, "default")
+			t.assert(log.last_state().group == group_x25519_mlkem768, "default: hybrid group")
+
+			s_client([]str{"-groups", "x25519"}, "X25519")
+			t.assert(log.last_state().group == group_x25519, "X25519 client")
+
+			s_client([]str{"-groups", "P-256"}, "P-256")
+			t.assert(log.last_state().group == group_secp256r1, "P-256 client")
+
+			// A key share for X25519 only, though the client supports the
+			// hybrid group: the server asks for it with a HelloRetryRequest.
+			s_client([]str{"-groups", "x25519:X25519MLKEM768"}, "HelloRetryRequest")
+			t.assert(log.last_state().group == group_x25519_mlkem768, "HelloRetryRequest: hybrid group")
+
+			for _, suite := range []str{"TLS_AES_128_GCM_SHA256", "TLS_AES_256_GCM_SHA384", "TLS_CHACHA20_POLY1305_SHA256"} {
+				s_client([]str{"-ciphersuites", suite}, suite)
+				t.assert(cipher_suite_name(log.last_state().cipher_suite) == suite, suite + ": negotiated")
+			}
+		})
+	})
+}
+
+// Go's and OpenSSL's clients verify the server's ECDSA CertificateVerify.
+fn test_server_interop_ecdsa(t *testing.T) void {
+	go_path := os.getenv("BAF_TLS_INTEROP_SERVER")
+	openssl := os.getenv("BAF_TLS_INTEROP_OPENSSL")
+	if go_path == "" || openssl == "" {
+		return
+	}
+	curves := []str{"p256", "p384"}
+	schemes := []u16{scheme_ecdsa_secp256r1_sha256, scheme_ecdsa_secp384r1_sha384}
+	with_root_file(t, root => {
+		for i, curve := range curves {
+			config := Config{certificates: []Certificate{ecdsa_server_certificate(t, curve)}}
+			with_server(t, config, (s, log) => {
+				_ = run_output(t, go_path, []str{
+					"-connect", s.address, "-server-name", "www.example.test", "-root-file", root,
+				}, curve + ": Go")
+				t.assert(log.last_state().signature_scheme == schemes[i], curve + ": Go: scheme")
+			})
+			with_server_handler(t, config, serve_greeting, (s, log) => {
+				out := run_output(t, openssl, []str{
+					"s_client", "-connect", s.address, "-servername", "www.example.test",
+					"-CAfile", root, "-verify_return_error", "-brief", "-ign_eof",
+				}, curve + ": OpenSSL")
+				t.assert(strings.contains(out, "hello from Baf") && strings.contains(out, "Verification: OK"), curve + ": OpenSSL verified")
+				t.assert(log.last_state().signature_scheme == schemes[i], curve + ": OpenSSL: scheme")
+			})
+		}
+	})
+}
+
+fn test_server_interop_rsa(t *testing.T) void {
+	go_path := os.getenv("BAF_TLS_INTEROP_SERVER")
+	openssl := os.getenv("BAF_TLS_INTEROP_OPENSSL")
+	if go_path == "" || openssl == "" {
+		return
+	}
+	config := Config{certificates: []Certificate{rsa_server_certificate(t)}}
+	with_root_file(t, root => {
+		with_server(t, config, (s, log) => {
+			_ = run_output(t, go_path, []str{
+				"-connect", s.address, "-server-name", "www.example.test", "-root-file", root,
+			}, "RSA: Go")
+			t.assert(log.last_state().signature_scheme == scheme_rsa_pss_rsae_sha256, "RSA: Go: scheme")
+		})
+		// OpenSSL limited to one PSS hash at a time.
+		sigalgs := []str{"rsa_pss_rsae_sha256", "rsa_pss_rsae_sha384", "rsa_pss_rsae_sha512"}
+		schemes := []u16{scheme_rsa_pss_rsae_sha256, scheme_rsa_pss_rsae_sha384, scheme_rsa_pss_rsae_sha512}
+		for i, sigalg := range sigalgs {
+			with_server_handler(t, config, serve_greeting, (s, log) => {
+				out := run_output(t, openssl, []str{
+					"s_client", "-connect", s.address, "-servername", "www.example.test",
+					"-CAfile", root, "-verify_return_error", "-brief", "-ign_eof", "-sigalgs", sigalg,
+				}, sigalg + ": OpenSSL")
+				t.assert(strings.contains(out, "hello from Baf") && strings.contains(out, "Verification: OK"), sigalg + ": OpenSSL verified")
+				t.assert(log.last_state().signature_scheme == schemes[i], sigalg + ": OpenSSL: scheme")
+			})
+		}
+	})
+}
+
+// Go's and OpenSSL's clients verify the all-ML-DSA chain and the server's
+// ML-DSA CertificateVerify, for each parameter set.
+fn test_server_interop_mldsa(t *testing.T) void {
+	go_path := os.getenv("BAF_TLS_INTEROP_SERVER")
+	openssl := os.getenv("BAF_TLS_INTEROP_OPENSSL")
+	if go_path == "" || openssl == "" {
+		return
+	}
+	sets := []str{"44", "65", "87"}
+	schemes := []u16{scheme_mldsa44, scheme_mldsa65, scheme_mldsa87}
+	with_root_file_of(t, tls_mldsa_root, root => {
+		for i, set := range sets {
+			config := Config{certificates: []Certificate{mldsa_server_certificate(t, set)}}
+			with_server(t, config, (s, log) => {
+				out := run_output(t, go_path, []str{
+					"-connect", s.address, "-server-name", "www.example.test", "-root-file", root,
+				}, "ML-DSA-" + set + ": Go")
+				t.assert(strings.contains(out, "group=X25519MLKEM768"), "ML-DSA-" + set + ": Go: hybrid group")
+				t.assert(log.last_state().signature_scheme == schemes[i], "ML-DSA-" + set + ": Go: scheme")
+			})
+			with_server_handler(t, config, serve_greeting, (s, log) => {
+				out := run_output(t, openssl, []str{
+					"s_client", "-connect", s.address, "-servername", "www.example.test",
+					"-CAfile", root, "-verify_return_error", "-brief", "-ign_eof",
+				}, "ML-DSA-" + set + ": OpenSSL")
+				t.assert(strings.contains(out, "hello from Baf") && strings.contains(out, "Verification: OK"), "ML-DSA-" + set + ": OpenSSL verified")
+				t.assert(log.last_state().signature_scheme == schemes[i], "ML-DSA-" + set + ": OpenSSL: scheme")
+			})
+		}
+	})
+}

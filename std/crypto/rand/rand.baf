@@ -1,0 +1,189 @@
+//! Cryptographically secure random numbers from Linux `getrandom`.
+//!
+//! This is the package to use whenever a program needs randomness and has no
+//! reason to replay it: keys, tokens, IDs, sampling, and shuffling. Values
+//! cannot be predicted from earlier output. Use `math/rand` instead when the
+//! same seed must produce the same sequence, as in tests and benchmarks.
+//!
+//! Each call asks the kernel for fresh bytes, which takes a system call.
+//! `shuffle` and `perm` read in batches. The program terminates with a panic
+//! if the kernel cannot supply randomness.
+//!
+//! ```baf
+//! import "crypto/rand"
+//!
+//! fn main() void {
+//!     id := rand.next_u64()
+//!     winner := rand.int_n(10)
+//! }
+//! ```
+
+import (
+	"math"
+	"strconv"
+	"sys"
+)
+
+const err_eintr i64 = 4
+const err_eagain i64 = 11
+const grnd_nonblock u64 = 1
+
+// getrandom with GRND_NONBLOCK returns immediately once the kernel pool is
+// initialized, so callers do not notify the scheduler of a blocking syscall.
+runtime fn getrandom_nonblock(addr u64, n u64) i64 {
+	return sys.syscall3(sys.sys_getrandom, addr, n, grnd_nonblock)
+}
+
+// fill fills buf with cryptographically secure random bytes from the OS.
+// An empty buffer succeeds. Panics if the OS cannot fill the entire buffer.
+pub fn fill(buf []u8) void {
+	for len(buf) > 0 {
+		n := getrandom_nonblock(sys.slice_data_addr(buf), u64(len(buf)))
+		if n == -err_eagain {
+			n = sys.syscall3(sys.sys_getrandom, sys.slice_data_addr(buf), u64(len(buf)), 0)
+		}
+		if n == -err_eintr {
+			continue
+		}
+		if n < 0 {
+			panic("crypto/rand: getrandom: errno " + strconv.itoa(-n))
+		}
+		if n == 0 {
+			panic("crypto/rand: incomplete random read")
+		}
+		buf = buf[n:]
+	}
+}
+
+// Reads random 64-bit values in batches of up to 64.
+type stream struct {
+	buf  [512]u8
+	size i64
+	pos  i64
+}
+
+fn new_stream(values i64) stream {
+	size := values * 8
+	if size > 512 {
+		size = 512
+	}
+	return stream{size: size, pos: size}
+}
+
+fn (s *stream) next() u64 {
+	if s.pos == s.size {
+		fill(s.buf[:s.size])
+		s.pos = 0
+	}
+	x := u64(0)
+	for k := 0; k < 8; k++ {
+		x = x | (u64(s.buf[s.pos + k]) << u64(8 * k))
+	}
+	s.pos += 8
+	return x
+}
+
+// Lemire's multiply-and-reject method: the high half of x * n is in [0, n),
+// and rejecting a few low halves removes the bias. Reports false when x is
+// rejected and a fresh value must be drawn.
+fn reduce(x u64, n u64) (u64, bool) {
+	low := x * n
+	if low < n {
+		zero := u64(0)
+		threshold := (zero - n) % n
+		if low < threshold {
+			return 0, false
+		}
+	}
+	return math.mul_high(x, n), true
+}
+
+fn (s *stream) below(n u64) u64 {
+	v, ok := reduce(s.next(), n)
+	for !ok {
+		v, ok = reduce(s.next(), n)
+	}
+	return v
+}
+
+// next_u64 returns a uniformly distributed 64-bit value.
+pub fn next_u64() u64 {
+	// A full stream would heap-allocate its 512-byte buffer on every call,
+	// because the buffer's address reaches the system call.
+	var buf [8]u8
+	fill(buf[:])
+	x := u64(0)
+	for k := 0; k < 8; k++ {
+		x = x | (u64(buf[k]) << u64(8 * k))
+	}
+	return x
+}
+
+// next_u32 returns a uniformly distributed 32-bit value.
+pub fn next_u32() u32 {
+	return u32(next_u64() >> 32)
+}
+
+// next_bool returns true or false with equal probability.
+pub fn next_bool() bool {
+	return (next_u64() >> 63) == 1
+}
+
+// u64_n returns a uniformly distributed value in [0, n). It panics if n is 0.
+pub fn u64_n(n u64) u64 {
+	if n == 0 {
+		panic("crypto/rand: u64_n called with n == 0")
+	}
+	v, ok := reduce(next_u64(), n)
+	for !ok {
+		v, ok = reduce(next_u64(), n)
+	}
+	return v
+}
+
+// int_n returns a uniformly distributed value in [0, n). It panics if n <= 0.
+pub fn int_n(n i64) i64 {
+	if n <= 0 {
+		panic("crypto/rand: int_n called with n <= 0")
+	}
+	return i64(u64_n(u64(n)))
+}
+
+// int_range returns a uniformly distributed value in [lo, hi). It panics if
+// hi <= lo. The full range of i64 is supported.
+pub fn int_range(lo i64, hi i64) i64 {
+	if hi <= lo {
+		panic("crypto/rand: int_range called with hi <= lo")
+	}
+	return lo + i64(u64_n(u64(hi) - u64(lo)))
+}
+
+// next_f64 returns a uniformly distributed value in [0.0, 1.0) with 53 random bits.
+pub fn next_f64() f64 {
+	return f64(next_u64() >> 11) * (1.0 / 9007199254740992.0)
+}
+
+// shuffle puts the elements of items in a uniformly random order.
+pub fn shuffle<T>(items []T) void {
+	s := new_stream(len(items))
+	for i := len(items) - 1; i > 0; i-- {
+		j := i64(s.below(u64(i + 1)))
+		tmp := items[i]
+		items[i] = items[j]
+		items[j] = tmp
+	}
+}
+
+// perm returns the integers 0 through n-1 in a uniformly random order.
+// It panics if n < 0.
+pub fn perm(n i64) []i64 {
+	if n < 0 {
+		panic("crypto/rand: perm called with n < 0")
+	}
+	out := make([]i64, n)
+	for i := 0; i < n; i++ {
+		out[i] = i
+	}
+	shuffle(out)
+	return out
+}

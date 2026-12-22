@@ -1,0 +1,515 @@
+// Client: requests against a Server on a loopback port, and against
+// scripted raw servers for responses a Server does not send.
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+// Serves handler on a loopback port with server's settings, runs body
+// with the server's base URL, and shuts the server down.
+fn with_client_server(t *testing.T, server *Server, body fn(str) error) void {
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	base := "http://" + listener.addr().string()
+	err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer server.shutdown()
+		scope.spawn(() error => {
+			_ = server.serve(listener)
+			return nil
+		})
+		return body(base)
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+// Accepts connections on a loopback port and answers each with script,
+// which reads the request from the connection and writes a response.
+fn with_raw_server(t *testing.T, script fn(net.Conn) void, body fn(str) error) void {
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	base := "http://" + listener.addr().string()
+	err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer listener.close()
+		scope.spawn(() error => {
+			for {
+				conn := listener.accept() catch _ {
+					return nil
+				}
+				scope.spawn(() error => {
+					defer conn.close()
+					script(conn)
+					return nil
+				})
+			}
+			return nil
+		})
+		return body(base)
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+// Reads a request head from conn and returns it.
+fn read_raw_request(conn net.Conn) str {
+	reader := new_conn_reader(conn)
+	raw, _, _ := reader.read_head(default_max_header_bytes)
+	return raw
+}
+
+fn test_client_get_and_post(t *testing.T) void {
+	mux := new_serve_mux()
+	_ = mux.get("/hello", (w, r) => {
+		w.header().set("X-Agent", r.header.get("User-Agent"))
+		_, _ = io.write_string(w, "hello " + r.url.raw_query)
+	})
+	_ = mux.post("/echo", (w, r) => {
+		w.header().set("X-Type", r.header.get("Content-Type"))
+		w.header().set("X-Length", strings.repeat("n", r.content_length))
+		w.write_header(status_created)
+		_, _ = io.copy(w, r.body)
+	})
+	with_client_server(t, &Server{handler: mux}, base => {
+		var client Client
+		defer client.close_idle()
+		resp := try client.get(base + "/hello?x=1")
+		t.assert(resp.status_code == 200 && resp.status == "OK" && resp.proto == "HTTP/1.1", "status line")
+		t.assert(resp.header.get("x-agent") == default_user_agent, "default User-Agent")
+		t.assert(resp.content_length == 9 && resp.tls_state == nil, "Content-Length and plain HTTP")
+		data := try resp.read_all(1024)
+		t.assert(str(data) == "hello x=1", "GET body: " + str(data))
+
+		resp = try client.post(base + "/echo", "text/plain", strings.new_reader("payload"))
+		t.assert(resp.status_code == status_created, "POST status")
+		t.assert(resp.header.get("X-Type") == "text/plain" && resp.header.get("X-Length") == "nnnnnnn", "POST headers")
+		data = try resp.read_all(1024)
+		t.assert(str(data) == "payload", "POST echo")
+
+		resp = try client.post(base + "/echo", "application/octet-stream", bytes.new_buffer_string("buffered"))
+		data = try resp.read_all(1024)
+		t.assert(str(data) == "buffered", "bytes.Buffer body")
+
+		resp = try client.head(base + "/hello?x=1")
+		t.assert(resp.status_code == 200 && resp.content_length == 9, "HEAD keeps Content-Length")
+		data = try resp.read_all(1024)
+		t.assert(len(data) == 0, "HEAD has no body")
+
+		resp = try client.get(base + "/hello?too-long")
+		_, err := resp.read_all(4)
+		t.assert(err != nil && strings.contains(err.error(), "exceeds 4 bytes"), "read_all limit")
+		return nil
+	})
+}
+
+fn test_client_error_statuses_have_bodies(t *testing.T) void {
+	server := &Server{handler: handler_func((w, r) => {
+		if r.url.path == "/fail" {
+			w.header().set("Content-Type", "application/json")
+			w.write_header(status_service_unavailable)
+			_, _ = io.write_string(w, "{\"error\":\"overloaded\"}")
+			return
+		}
+		error(w, "no such thing", status_not_found)
+	})}
+	with_client_server(t, server, base => {
+		var client Client
+		defer client.close_idle()
+		resp := try client.get(base + "/fail")
+		t.assert(resp.status_code == 503, "503 is a response")
+		data := try resp.read_all(1024)
+		t.assert(str(data) == "{\"error\":\"overloaded\"}", "503 body")
+		resp = try client.get(base + "/missing")
+		data = try resp.read_all(1024)
+		t.assert(resp.status_code == 404 && strings.contains(str(data), "no such thing"), "404 body")
+		return nil
+	})
+}
+
+fn test_client_reuses_connections(t *testing.T) void {
+	server := &Server{handler: handler_func((w, r) => {
+		_, _ = io.write_string(w, r.remote_addr)
+		if r.url.path == "/big" {
+			_, _ = io.write_string(w, strings.repeat("x", 100000))
+		}
+	})}
+	with_client_server(t, server, base => {
+		var client Client
+		defer client.close_idle()
+		resp := try client.get(base + "/")
+		first := str(try resp.read_all(1024))
+
+		// Reading to the end returns the connection, even without close.
+		resp = try client.get(base + "/")
+		buf := make([]u8, 1024)
+		n, _ := resp.body.read(buf)
+		t.assert(str(buf[:n]) == first, "a second request reuses the connection")
+
+		// Closing an unread body whose bytes have all arrived keeps it too.
+		resp = try client.get(base + "/")
+		_ = task.sleep(time.milliseconds(20))
+		_ = resp.body.close()
+		resp = try client.get(base + "/")
+		t.assert(str(try resp.read_all(1024)) == first, "a closed small body keeps the connection")
+
+		// Abandoning a large body closes the connection.
+		resp = try client.get(base + "/big")
+		_ = resp.body.close()
+		resp = try client.get(base + "/")
+		t.assert(str(try resp.read_all(1024)) != first, "an abandoned large body closes the connection")
+
+		// Connection: close in the request is honored.
+		req := try new_request(method_get, base + "/", nil)
+		req.header.set("Connection", "close")
+		resp = try client.do(req)
+		second := str(try resp.read_all(1024))
+		resp = try client.get(base + "/")
+		t.assert(str(try resp.read_all(1024)) != second, "Connection: close is not reused")
+
+		// A negative max_idle_per_host disables reuse.
+		no_reuse := Client{max_idle_per_host: -1}
+		resp = try no_reuse.get(base + "/")
+		a := str(try resp.read_all(1024))
+		resp = try no_reuse.get(base + "/")
+		t.assert(str(try resp.read_all(1024)) != a, "reuse disabled")
+		return nil
+	})
+}
+
+// A reader of unknown length, so the client sends it chunked.
+type TrickleReader struct {
+	parts []str
+}
+
+pub fn (r *TrickleReader) read(dst []u8) (i64, error) {
+	if len(r.parts) == 0 {
+		return 0, io.eof()
+	}
+	n := copy(dst, r.parts[0])
+	r.parts = r.parts[1:]
+	return n, nil
+}
+
+fn test_client_chunked_bodies(t *testing.T) void {
+	server := &Server{handler: handler_func((w, r) => {
+		w.header().set("X-Request-Length", strings.repeat("n", r.content_length + 1))
+		w.write_header(status_ok)
+		_ = r.flush()
+		_, _ = io.copy(w, r.body)
+		_ = r.flush()
+		_, _ = io.write_string(w, "|end")
+	})}
+	with_client_server(t, server, base => {
+		var client Client
+		defer client.close_idle()
+		body := &TrickleReader{parts: []str{"one,", "two,", "three"}}
+		req := try new_request(method_post, base + "/", body)
+		t.assert(req.content_length == -1 && req.get_body == nil, "unknown length")
+		resp := try client.do(req)
+		t.assert(resp.header.get("x-request-length") == "", "server saw a chunked request")
+		t.assert(resp.content_length == -1, "chunked response has no length")
+		data := try resp.read_all(1024)
+		t.assert(str(data) == "one,two,three|end", "chunked round trip: " + str(data))
+		return nil
+	})
+}
+
+fn test_client_redirects(t *testing.T) void {
+	mux := new_serve_mux()
+	_ = mux.handle_func("/found", (w, r) => {
+		w.header().set("Location", "target?from=found")
+		w.write_header(status_found)
+	})
+	_ = mux.handle_func("/temporary", (w, r) => {
+		w.header().set("Location", "/target?from=temporary")
+		w.write_header(307)
+	})
+	_ = mux.handle_func("/loop", (w, r) => {
+		w.header().set("Location", "/loop")
+		w.write_header(status_found)
+	})
+	_ = mux.handle_func("/other-host", (w, r) => {
+		w.header().set("Location", "http://localhost:" + strings.split(r.host, ":")[1] + "/target")
+		w.write_header(status_found)
+	})
+	_ = mux.handle_func("/target", (w, r) => {
+		data, _ := io.read_all(r.body)
+		_, _ = io.write_string(w, r.method + " " + r.url.raw_query + " " + str(data) + " auth=" + r.header.get("Authorization"))
+	})
+	with_client_server(t, &Server{handler: mux}, base => {
+		var client Client
+		defer client.close_idle()
+		resp := try client.post(base + "/found", "text/plain", strings.new_reader("body"))
+		data := try resp.read_all(1024)
+		t.assert(str(data) == "GET from=found  auth=", "302 turns POST into GET: " + str(data))
+		t.assert(resp.request.url.path == "/target", "response names the last request")
+
+		resp = try client.post(base + "/temporary", "text/plain", strings.new_reader("body"))
+		data = try resp.read_all(1024)
+		t.assert(str(data) == "POST from=temporary body auth=", "307 resends the body: " + str(data))
+
+		// A body that cannot be replayed stops at the 307.
+		req := try new_request(method_post, base + "/temporary", &TrickleReader{parts: []str{"x"}})
+		resp = try client.do(req)
+		t.assert(resp.status_code == 307, "unreplayable 307 is returned")
+		_ = resp.body.close()
+
+		_, err := client.get(base + "/loop")
+		t.assert(err != nil && strings.contains(err.error(), "stopped after 10 redirects"), "redirect limit")
+		herr, ok := errors.as<*Error>(err)
+		t.assert(ok && herr.op == "GET" && herr.url == base + "/loop", "an *http.Error names the request")
+
+		manual := Client{max_redirects: -1}
+		resp = try manual.get(base + "/found")
+		t.assert(resp.status_code == status_found && resp.header.get("Location") == "target?from=found", "redirects off")
+		_ = resp.body.close()
+
+		req = try new_request(method_get, base + "/found", nil)
+		req.header.set("Authorization", "secret")
+		resp = try client.do(req)
+		data = try resp.read_all(1024)
+		t.assert(strings.has_suffix(str(data), "auth=secret"), "same-host redirect keeps Authorization")
+
+		req = try new_request(method_get, base + "/other-host", nil)
+		req.header.set("Authorization", "secret")
+		resp = try client.do(req)
+		data = try resp.read_all(1024)
+		t.assert(strings.has_suffix(str(data), "auth="), "cross-host redirect drops Authorization: " + str(data))
+		return nil
+	})
+}
+
+fn test_client_timeouts(t *testing.T) void {
+	server := &Server{handler: handler_func((w, r) => {
+		if r.url.path == "/slow-head" {
+			_ = task.sleep(time.seconds(2))
+			return
+		}
+		w.write_header(status_ok)
+		_, _ = io.write_string(w, "partial")
+		_ = r.flush()
+		_ = task.sleep(time.seconds(2))
+	})}
+	with_client_server(t, server, base => {
+		client := Client{timeout: time.milliseconds(150)}
+		defer client.close_idle()
+		start := time.now()
+		_, err := client.get(base + "/slow-head")
+		t.assert(errors.is(err, task.err_deadline_exceeded()), "timeout before the head")
+		t.assert(time.since(start).milliseconds() < 1000, "the timeout stops the request early")
+
+		resp := try client.get(base + "/slow-body")
+		_, err = resp.read_all(1024)
+		t.assert(errors.is(err, task.err_deadline_exceeded()), "timeout covers the body: " + err_text(err))
+
+		// A task scope bounds a request too.
+		var plain Client
+		defer plain.close_idle()
+		err = task.with_timeout(time.milliseconds(150), (s task.Scope) error => {
+			resp := try plain.get(base + "/slow-head")
+			_ = resp.body.close()
+			return nil
+		})
+		t.assert(errors.is(err, task.err_deadline_exceeded()), "scope deadline")
+		return nil
+	})
+}
+
+fn test_client_retries_stale_connection(t *testing.T) void {
+	server := &Server{idle_timeout: time.milliseconds(30), handler: handler_func((w, r) => {
+		_, _ = io.write_string(w, "ok")
+	})}
+	with_client_server(t, server, base => {
+		var client Client
+		defer client.close_idle()
+		resp := try client.get(base + "/")
+		_ = try resp.read_all(16)
+		_ = task.sleep(time.milliseconds(150))
+		resp = try client.get(base + "/")
+		t.assert(str(try resp.read_all(16)) == "ok", "GET retried after the server closed the idle connection")
+		return nil
+	})
+}
+
+fn test_client_raw_responses(t *testing.T) void {
+	with_raw_server(t, (conn net.Conn) => {
+		request := read_raw_request(conn)
+		var reply str
+		if strings.has_prefix(request, "GET /close-delimited ") {
+			reply = "HTTP/1.1 200 OK\r\nX-A: 1\r\n\r\nuntil the end"
+		} else if strings.has_prefix(request, "GET /interim ") {
+			reply = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\n" +
+				"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi"
+		} else if strings.has_prefix(request, "GET /http10 ") {
+			reply = "HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\nold"
+		} else if strings.has_prefix(request, "GET /no-reason ") {
+			reply = "HTTP/1.1 204\r\n\r\n"
+		} else if strings.has_prefix(request, "GET /bad-length ") {
+			reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nabc"
+		} else if strings.has_prefix(request, "GET /garbage ") {
+			reply = "SPDY/3 200 OK\r\n\r\n"
+		} else if strings.has_prefix(request, "GET /short ") {
+			reply = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc"
+		} else if strings.has_prefix(request, "GET /request") {
+			reply = "HTTP/1.1 200 OK\r\nContent-Length: " +
+				strconv_i64(len(request)) + "\r\n\r\n" + request
+		} else {
+			reply = "HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\n\r\n"
+		}
+		_, _ = io.write_string(conn, reply)
+	}, base => {
+		var client Client
+		defer client.close_idle()
+		resp := try client.get(base + "/close-delimited")
+		t.assert(resp.content_length == -1, "no length")
+		t.assert(str(try resp.read_all(1024)) == "until the end", "body ends at close")
+
+		resp = try client.get(base + "/interim")
+		t.assert(resp.status_code == 200 && resp.header.get("Link") == "", "1xx responses are skipped")
+		t.assert(str(try resp.read_all(1024)) == "hi", "body after 1xx")
+
+		resp = try client.get(base + "/http10")
+		t.assert(resp.proto == "HTTP/1.0" && str(try resp.read_all(1024)) == "old", "HTTP/1.0 response")
+
+		resp = try client.get(base + "/no-reason")
+		t.assert(resp.status_code == 204 && resp.status == "", "status line without a reason phrase")
+		_ = resp.body.close()
+
+		_, err := client.get(base + "/bad-length")
+		t.assert(err != nil && strings.contains(err.error(), "conflicting Content-Length"), "conflicting lengths")
+		_, err = client.get(base + "/garbage")
+		t.assert(err != nil && strings.contains(err.error(), "malformed status line"), "bad status line")
+
+		resp = try client.get(base + "/short")
+		_, err = resp.read_all(1024)
+		t.assert(errors.is(err, io.unexpected_eof()), "truncated body")
+
+		req := try new_request(method_get, base + "/request?q=1", nil)
+		req.header.set("X-Custom", "v")
+		req.host = "virtual.test"
+		resp = try client.do(req)
+		sent := str(try resp.read_all(4096))
+		t.assert(strings.has_prefix(sent, "GET /request?q=1 HTTP/1.1\r\nhost: virtual.test\r\n"), "request line and Host: " + sent)
+		t.assert(strings.contains(sent, "\r\nx-custom: v") && !strings.contains(sent, "content-length"), "header fields")
+
+		req = try new_request(method_get, base + "/request", nil)
+		req.header.set("X-Bad", "a\r\nInjected: 1")
+		_, err = client.do(req)
+		t.assert(err != nil && strings.contains(err.error(), "invalid value for header field x-bad"), "reject header injection")
+
+		_, err = client.get("ftp://example.test/")
+		t.assert(err != nil && strings.contains(err.error(), "unsupported URL scheme"), "reject other schemes")
+		_, err = client.get("/relative")
+		t.assert(err != nil && strings.contains(err.error(), "no scheme"), "reject relative URLs")
+		return nil
+	})
+}
+
+fn strconv_i64(n i64) str {
+	if n == 0 {
+		return "0"
+	}
+	var digits []u8
+	for n > 0 {
+		digits = append(digits, u8('0' + n % 10))
+		n /= 10
+	}
+	for i := 0; i < len(digits) / 2; i++ {
+		digits[i], digits[len(digits) - 1 - i] = digits[len(digits) - 1 - i], digits[i]
+	}
+	return str(digits)
+}
+
+fn test_client_https(t *testing.T) void {
+	server := &Server{handler: handler_func((w, r) => {
+		_, _ = io.write_string(w, "secure " + r.host)
+	})}
+	with_https_server(t, server, addr => {
+		config := https_client_config([]str{"h2"})
+		client := Client{
+			tls_config: &config,
+			dial: (network str, address str) (net.Conn, error) => {
+				return net.dial(network, addr)
+			},
+		}
+		defer client.close_idle()
+		_, port, _ := strings.cut(addr, ":")
+		resp := try client.get("https://www.example.test:" + port + "/")
+		t.assert(resp.tls_state != nil && resp.tls_state.alpn_protocol == "http/1.1", "TLS state, ALPN http/1.1 only")
+		t.assert(str(try resp.read_all(1024)) == "secure www.example.test:" + port, "HTTPS body")
+
+		// server_name comes from the URL when the config leaves it empty.
+		config.server_name = ""
+		other := Client{tls_config: &config, dial: client.dial}
+		defer other.close_idle()
+		_, err := other.get("https://wrong.test:" + port + "/")
+		t.assert(err != nil, "certificate checked against the URL's host")
+		resp = try other.get("https://a.example.test:" + port + "/")
+		_ = resp.body.close()
+		return nil
+	})
+}
+
+// The package-level helpers use the shared default client.
+fn test_default_client(t *testing.T) void {
+	with_client_server(t, &Server{handler: handler_func((w, r) => {
+		_, _ = io.write_string(w, "default")
+	})}, base => {
+		defer default_client.close_idle()
+		resp := try get(base + "/")
+		t.assert(str(try resp.read_all(64)) == "default", "http.get")
+		return nil
+	})
+}
+
+fn test_client_concurrent_requests(t *testing.T) void {
+	server := &Server{handler: handler_func((w, r) => {
+		_, _ = io.write_string(w, r.url.raw_query)
+	})}
+	with_client_server(t, server, base => {
+		var client Client
+		defer client.close_idle()
+		var failures sync.Mutex
+		bad := 0
+		try task.scope((s task.Scope) error => {
+			for i := 0; i < 16; i++ {
+				q := strconv_i64(i)
+				s.spawn(() error => {
+					for j := 0; j < 10; j++ {
+						resp := try client.get(base + "/?" + q)
+						got := str(try resp.read_all(64))
+						if got != q {
+							failures.lock()
+							bad++
+							failures.unlock()
+						}
+					}
+					return nil
+				})
+			}
+			return nil
+		})
+		t.assert(bad == 0, "concurrent responses match their requests")
+		return nil
+	})
+}
+
+fn err_text(err error) str {
+	if err == nil {
+		return "nil"
+	}
+	return err.error()
+}

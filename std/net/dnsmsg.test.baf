@@ -1,0 +1,186 @@
+import (
+	"testing"
+)
+
+fn test_is_domain_name(t *testing.T) void {
+	for _, good := range []str{"a", "example.com", "foo-bar.example", "_srv.example", "x1.y2", "1a", "a.b.c.d.e"} {
+		t.assert(is_domain_name(good), "valid: " + good)
+	}
+	long_label := ""
+	for i := 0; i < 64; i++ {
+		long_label = long_label + "a"
+	}
+	long_name := ""
+	for i := 0; i < 64; i++ {
+		long_name = long_name + "abc."
+	}
+	for _, bad := range []str{"", ".", "a..b", ".a", "a.", "-a", "a-", "a-.b", "a b", "a/b", "é.com", "1.2.3", "12", long_label, long_name + "x"} {
+		t.assert(!is_domain_name(bad), "invalid: " + bad)
+	}
+	t.assert(is_domain_name(long_label[:63]), "63-byte label")
+}
+
+fn test_dns_query_bytes(t *testing.T) void {
+	q := dns_query(0xbeef, "ab.c.", dns_type_aaaa)
+	want := []u8{
+		0xbe, 0xef, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 1,
+		2, 'a', 'b', 1, 'c', 0, 0, 28, 0, 1,
+		0, 0, 41, 0x04, 0xd0, 0, 0, 0, 0, 0, 0,
+	}
+	t.assert(len(q) == len(want), "query length")
+	same := true
+	for i := 0; i < len(want) && i < len(q); i++ {
+		if q[i] != want[i] {
+			same = false
+		}
+	}
+	t.assert(same, "query bytes")
+}
+
+fn test_dns_read_name(t *testing.T) void {
+	// "example.com." at 2, then "www" + pointer to it at 15, then a
+	// pointer to the pointer at 21.
+	msg := []u8{
+		0, 0,
+		7, 'E', 'x', 'a', 'm', 'p', 'l', 'e', 3, 'c', 'o', 'm', 0,
+		3, 'w', 'w', 'w', 0xc0, 2,
+		0xc0, 15,
+	}
+	name, next, err := dns_read_name(msg, 2)
+	t.assert(err == nil && name == "example.com." && next == 15, "plain name in lower case: " + name)
+	name, next, err = dns_read_name(msg, 15)
+	t.assert(err == nil && name == "www.example.com." && next == 21, "compressed name: " + name)
+	name, next, err = dns_read_name(msg, 21)
+	t.assert(err == nil && name == "www.example.com." && next == 23, "pointer to a pointer")
+	name, _, err = dns_read_name([]u8{0}, 0)
+	t.assert(err == nil && name == ".", "root")
+
+	_, _, err = dns_read_name([]u8{0xc0, 0}, 0)
+	t.assert(err != nil, "self pointer")
+	_, _, err = dns_read_name([]u8{0, 0, 0xc0, 4, 0}, 2)
+	t.assert(err != nil, "forward pointer")
+	_, _, err = dns_read_name([]u8{3, 'a', 'b'}, 0)
+	t.assert(err != nil, "label past the end")
+	_, _, err = dns_read_name([]u8{1, 'a'}, 0)
+	t.assert(err != nil, "missing terminator")
+	_, _, err = dns_read_name([]u8{0xc0}, 0)
+	t.assert(err != nil, "half a pointer")
+	_, _, err = dns_read_name([]u8{0x40, 0}, 0)
+	t.assert(err != nil, "extended label type")
+	// 5 labels of 63 bytes are 320 bytes, past the 255-byte limit.
+	var long []u8
+	for i := 0; i < 5; i++ {
+		long = append(long, 63)
+		for j := 0; j < 63; j++ {
+			long = append(long, 'a')
+		}
+	}
+	long = append(long, 0)
+	_, _, err = dns_read_name(long, 0)
+	t.assert(err != nil, "name over 255 bytes")
+}
+
+// A resource record for test replies. The name is written uncompressed.
+type TestRR struct {
+	name  str
+	rtype u16
+	data  []u8
+}
+
+fn put_name(msg []u8, fqdn str) []u8 {
+	start := 0
+	for i := 0; i < len(fqdn); i++ {
+		if fqdn[i] == '.' {
+			msg = append(msg, u8(i - start))
+			for j := start; j < i; j++ {
+				msg = append(msg, fqdn[j])
+			}
+			start = i + 1
+		}
+	}
+	return append(msg, 0)
+}
+
+fn name_data(fqdn str) []u8 {
+	return put_name(nil, fqdn)
+}
+
+// Builds a reply to query, which is echoed as the question.
+fn fake_reply(query []u8, flags u16, answers []TestRR) []u8 {
+	_, end, _ := dns_read_name(query, 12)
+	msg := make([]u8, 0, 512)
+	msg = append(msg, query[0], query[1])
+	msg = put_u16(msg, flags)
+	msg = put_u16(msg, 1)
+	msg = put_u16(msg, u16(len(answers)))
+	msg = put_u16(msg, 0)
+	msg = put_u16(msg, 0)
+	for i := 12; i < end + 4; i++ {
+		msg = append(msg, query[i])
+	}
+	for _, rr := range answers {
+		msg = put_name(msg, rr.name)
+		msg = put_u16(msg, rr.rtype)
+		msg = put_u16(msg, dns_class_inet)
+		msg = append(msg, 0, 0, 1, 0)
+		msg = put_u16(msg, u16(len(rr.data)))
+		msg = append(msg, ...rr.data)
+	}
+	return msg
+}
+
+fn test_parse_dns_reply(t *testing.T) void {
+	q := dns_query(7, "WWW.Example.com.", dns_type_a)
+	reply := fake_reply(q, 0x8180, []TestRR{
+		TestRR{name: "www.example.com.", rtype: dns_type_cname, data: name_data("edge.example.net.")},
+		TestRR{name: "unrelated.example.", rtype: dns_type_a, data: []u8{9, 9, 9, 9}},
+		TestRR{name: "edge.example.net.", rtype: dns_type_cname, data: name_data("host.example.net.")},
+		TestRR{name: "HOST.example.net.", rtype: dns_type_a, data: []u8{192, 0, 2, 1}},
+		TestRR{name: "host.example.net.", rtype: dns_type_aaaa, data: make([]u8, 16)},
+		TestRR{name: "host.example.net.", rtype: dns_type_a, data: []u8{192, 0, 2, 2}},
+	})
+	r, matched, err := parse_dns_reply(reply, 7, "www.example.com.", dns_type_a)
+	t.assert(matched && err == nil, "reply matches")
+	t.assert(len(r.addrs) == 2 && r.addrs[0] == "192.0.2.1" && r.addrs[1] == "192.0.2.2", "addresses after the CNAME chain")
+	t.assert(r.rcode == 0 && !r.truncated, "rcode and flags")
+
+	_, matched, _ = parse_dns_reply(reply, 8, "www.example.com.", dns_type_a)
+	t.assert(!matched, "wrong id")
+	_, matched, _ = parse_dns_reply(reply, 7, "www.example.org.", dns_type_a)
+	t.assert(!matched, "wrong question name")
+	_, matched, _ = parse_dns_reply(reply, 7, "www.example.com.", dns_type_aaaa)
+	t.assert(!matched, "wrong question type")
+	_, matched, _ = parse_dns_reply(q, 7, "www.example.com.", dns_type_a)
+	t.assert(!matched, "a query is not a reply")
+	_, matched, _ = parse_dns_reply(reply[:11], 7, "www.example.com.", dns_type_a)
+	t.assert(!matched, "short header")
+
+	q6 := dns_query(9, "v6.example.", dns_type_aaaa)
+	ip6 := []u8{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}
+	r, matched, err = parse_dns_reply(fake_reply(q6, 0x8180, []TestRR{
+		TestRR{name: "v6.example.", rtype: dns_type_aaaa, data: ip6},
+	}), 9, "v6.example.", dns_type_aaaa)
+	t.assert(matched && err == nil && len(r.addrs) == 1 && r.addrs[0] == "2001:db8::1", "AAAA record")
+
+	r, matched, err = parse_dns_reply(fake_reply(q, 0x8183, nil), 7, "www.example.com.", dns_type_a)
+	t.assert(matched && err == nil && r.rcode == dns_rcode_name_error && len(r.addrs) == 0, "NXDOMAIN")
+	r, matched, err = parse_dns_reply(fake_reply(q, 0x8380, nil), 7, "www.example.com.", dns_type_a)
+	t.assert(matched && err == nil && r.truncated, "truncated")
+
+	_, matched, err = parse_dns_reply(fake_reply(q, 0x8180, []TestRR{
+		TestRR{name: "www.example.com.", rtype: dns_type_a, data: []u8{1, 2, 3}},
+	}), 7, "www.example.com.", dns_type_a)
+	t.assert(matched && err != nil, "A record of 3 bytes")
+	bad := fake_reply(q, 0x8180, []TestRR{
+		TestRR{name: "www.example.com.", rtype: dns_type_a, data: []u8{1, 2, 3, 4}},
+	})
+	_, matched, err = parse_dns_reply(bad[:len(bad) - 1], 7, "www.example.com.", dns_type_a)
+	t.assert(matched && err != nil, "record data past the end")
+
+	// A CNAME loop stops at the hop limit.
+	_, matched, err = parse_dns_reply(fake_reply(q, 0x8180, []TestRR{
+		TestRR{name: "www.example.com.", rtype: dns_type_cname, data: name_data("loop.example.")},
+		TestRR{name: "loop.example.", rtype: dns_type_cname, data: name_data("www.example.com.")},
+	}), 7, "www.example.com.", dns_type_a)
+	t.assert(matched && err != nil, "CNAME loop")
+}

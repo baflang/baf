@@ -1,0 +1,259 @@
+// The default limits of Client and Server, how to turn them off, and what
+// happens when a peer stalls in each phase of an exchange.
+
+import (
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+fn test_server_default_limits(t *testing.T) void {
+	server := &Server{}
+	limits := server.limits()
+	t.assert(limits.header_ns == time.seconds(10).ns, "header timeout")
+	t.assert(limits.handshake_ns == time.seconds(10).ns, "handshake timeout")
+	t.assert(limits.idle_ns == time.seconds(120).ns, "idle timeout")
+	t.assert(limits.stall_ns == time.seconds(30).ns, "stall timeout")
+	t.assert(limits.header_bytes == 16 * 1024 && limits.body_bytes == 1024 * 1024, "sizes")
+	t.assert(limits.tick_ns == time.second, "watchdog interval")
+
+	off := time.nanoseconds(-1)
+	server = &Server{
+		read_header_timeout: off, idle_timeout: off, stall_timeout: off,
+		max_request_header_bytes: -1, max_request_body_bytes: -1,
+	}
+	limits = server.limits()
+	t.assert(limits.header_ns == 0 && limits.handshake_ns == 0 && limits.idle_ns == 0, "timeouts turned off")
+	t.assert(limits.stall_ns == 0 && limits.tick_ns == 0, "no watchdog without timeouts")
+	t.assert(limits.header_bytes == no_limit && limits.body_bytes == no_limit, "sizes turned off")
+
+	server = &Server{read_header_timeout: off, tls_handshake_timeout: time.seconds(3), write_timeout: time.milliseconds(50)}
+	limits = server.limits()
+	t.assert(limits.header_ns == 0 && limits.handshake_ns == time.seconds(3).ns, "handshake timeout on its own")
+	t.assert(limits.tick_ns == time.milliseconds(5).ns, "a short timeout is checked more often")
+}
+
+// Sends request to base's server and returns everything it answers until it
+// closes the connection.
+fn raw_exchange(base str, request str) (str, error) {
+	conn := try net.dial("tcp", base[len("http://"):])
+	defer conn.close()
+	_ = try io.write_string(conn, request)
+	reply, err := io.read_all(conn)
+	return str(reply), err
+}
+
+fn test_server_header_size_limit(t *testing.T) void {
+	handler := handler_func((w, r) => {
+		_, _ = io.write_string(w, "ok")
+	})
+	big := "GET / HTTP/1.1\r\nHost: local\r\nConnection: close\r\nX-Data: " + strings.repeat("a", 20000) + "\r\n\r\n"
+	with_client_server(t, &Server{handler: handler}, base => {
+		reply, _ := raw_exchange(base, big)
+		t.assert(!strings.has_prefix(reply, "HTTP/1.1 200"), "20 kB of headers exceed the default")
+		return nil
+	})
+	for _, limit := range []i64{32 * 1024, -1} {
+		with_client_server(t, &Server{handler: handler, max_request_header_bytes: limit}, base => {
+			reply := try raw_exchange(base, big)
+			t.assert(strings.has_prefix(reply, "HTTP/1.1 200"), "a larger header limit")
+			return nil
+		})
+	}
+	with_client_server(t, &Server{handler: handler, max_request_header_bytes: 64}, base => {
+		reply, _ := raw_exchange(base, "GET / HTTP/1.1\r\nHost: local\r\nX-Data: " + strings.repeat("a", 64) + "\r\n\r\n")
+		t.assert(strings.has_prefix(reply, "HTTP/1.1 431"), "a smaller header limit")
+		return nil
+	})
+}
+
+fn test_server_unlimited_body(t *testing.T) void {
+	handler := handler_func((w, r) => {
+		data, err := io.read_all(r.body)
+		if err != nil {
+			error(w, err.error(), status_bad_request)
+			return
+		}
+		_, _ = io.write_string(w, strconv_i64(len(data)))
+	})
+	const size = 3 * 1024 * 1024
+	upload := strings.repeat("x", size)
+	with_client_server(t, &Server{handler: handler}, base => {
+		reply, _ := raw_exchange(base, "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 3145728\r\n\r\n")
+		t.assert(strings.has_prefix(reply, "HTTP/1.1 413"), "the default is 1 MiB")
+		return nil
+	})
+	with_client_server(t, &Server{handler: handler, max_request_body_bytes: -1}, base => {
+		var client Client
+		defer client.close_idle()
+		resp := try client.post(base + "/", "text/plain", strings.new_reader(upload))
+		data := try resp.read_all(100)
+		t.assert(str(data) == strconv_i64(size), "a negative limit accepts any size")
+		return nil
+	})
+}
+
+fn test_server_ends_stalled_connections(t *testing.T) void {
+	server := &Server{
+		read_header_timeout: time.milliseconds(60),
+		idle_timeout: time.milliseconds(60),
+		stall_timeout: time.milliseconds(60),
+		handler: handler_func((w, r) => {
+			if r.url.path == "/slow" {
+				// Longer than every limit: they do not apply to handlers.
+				_ = task.sleep(time.milliseconds(200))
+			}
+			if r.method == method_post {
+				_, err := io.read_all(r.body)
+				if errors.is(err, task.err_deadline_exceeded()) {
+					error(w, "upload stalled", status_bad_request)
+					return
+				}
+			}
+			_, _ = io.write_string(w, "ok")
+		}),
+	}
+	with_client_server(t, server, base => {
+		reply := try raw_exchange(base, "")
+		t.assert(reply == "", "a silent connection is closed")
+		reply = try raw_exchange(base, "GET / HTTP/1.1\r\nHost:")
+		t.assert(reply == "", "a stalled header closes the connection")
+		reply = try raw_exchange(base, "GET /slow HTTP/1.1\r\nHost: local\r\n\r\n")
+		t.assert(strings.has_suffix(reply, "\r\n\r\nok"), "a slow handler finishes, then the idle limit applies")
+		reply = try raw_exchange(base, "POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\n\r\nab")
+		t.assert(strings.has_prefix(reply, "HTTP/1.1 400"), "a stalled upload fails the body read")
+
+		// Slow in total but never silent for long.
+		conn := try net.dial("tcp", base[len("http://"):])
+		defer conn.close()
+		_ = try io.write_string(conn, "POST / HTTP/1.1\r\nHost: local\r\nConnection: close\r\nContent-Length: 8\r\n\r\n")
+		for i := 0; i < 8; i++ {
+			try task.sleep(time.milliseconds(20))
+			_ = try io.write_string(conn, "x")
+		}
+		all := try io.read_all(conn)
+		t.assert(strings.has_prefix(str(all), "HTTP/1.1 200"), "a slow upload that keeps moving succeeds")
+		return nil
+	})
+}
+
+fn test_server_ends_stalled_response(t *testing.T) void {
+	results := &StallResults{}
+	server := &Server{
+		stall_timeout: time.milliseconds(60),
+		handler: handler_func((w, r) => {
+			chunk := strings.repeat("x", 1024 * 1024)
+			for i := 0; i < 64 && results.err == nil; i++ {
+				_, _ = io.write_string(w, chunk)
+				results.err = r.flush()
+			}
+			results.done = true
+		}),
+	}
+	with_client_server(t, server, base => {
+		conn := try net.dial("tcp", base[len("http://"):])
+		defer conn.close()
+		_ = try io.write_string(conn, "GET / HTTP/1.1\r\nHost: local\r\n\r\n")
+		for i := 0; i < 200 && !results.done; i++ {
+			try task.sleep(time.milliseconds(10))
+		}
+		t.assert(errors.is(results.err, task.err_deadline_exceeded()), "writing to a client that stopped reading fails")
+		return nil
+	})
+}
+
+type StallResults struct {
+	err  error
+	done bool
+}
+
+// Accepts connections without ever answering them.
+fn hold_open(conn net.Conn) void {
+	_ = task.sleep(time.seconds(3))
+}
+
+fn test_client_stall_limits(t *testing.T) void {
+	short := time.milliseconds(50)
+	with_raw_server(t, hold_open, base => {
+		client := Client{response_header_timeout: short}
+		_, err := client.get(base + "/")
+		t.assert(errors.is(err, task.err_deadline_exceeded()), "header timeout matches the deadline error")
+		t.assert(strings.contains(err_text(err), "waiting for the response header"), "header phase: " + err_text(err))
+
+		client = Client{tls_handshake_timeout: short}
+		_, err = client.get("https" + base[len("http"):] + "/")
+		t.assert(errors.is(err, task.err_deadline_exceeded()), "handshake timeout matches the deadline error")
+		t.assert(strings.contains(err_text(err), "in the TLS handshake"), "handshake phase: " + err_text(err))
+
+		client = Client{stall_timeout: short}
+		_, err = client.post(base + "/", "text/plain", strings.new_reader(strings.repeat("x", 32 * 1024 * 1024)))
+		t.assert(errors.is(err, task.err_deadline_exceeded()), "send stall matches the deadline error")
+		t.assert(strings.contains(err_text(err), "sending the request"), "send phase: " + err_text(err))
+
+		client = Client{dial_timeout: short, dial: (network, address) => {
+			try task.sleep(time.seconds(3))
+			return nil, errors.new("not reached")
+		}}
+		_, err = client.get(base + "/")
+		t.assert(errors.is(err, task.err_deadline_exceeded()), "dial timeout matches the deadline error")
+		t.assert(strings.contains(err_text(err), "connecting to"), "dial phase: " + err_text(err))
+		return nil
+	})
+}
+
+fn test_client_body_stall(t *testing.T) void {
+	with_raw_server(t, conn => {
+		head := read_raw_request(conn)
+		_, _ = io.write_string(conn, "HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\n")
+		for i := 0; i < 8; i++ {
+			if i == 4 && strings.contains(head, "/stall") {
+				hold_open(conn)
+			}
+			_ = task.sleep(time.milliseconds(20))
+			_, _ = io.write_string(conn, "x")
+		}
+	}, base => {
+		client := Client{stall_timeout: time.milliseconds(90)}
+		resp := try client.get(base + "/steady")
+		data := try resp.read_all(100)
+		t.assert(len(data) == 8, "a slow body that keeps moving is read whole")
+		resp = try client.get(base + "/stall")
+		_, err := resp.read_all(100)
+		t.assert(errors.is(err, task.err_deadline_exceeded()), "body stall matches the deadline error")
+		t.assert(strings.contains(err_text(err), "reading the response body"), "body phase: " + err_text(err))
+		return nil
+	})
+}
+
+fn test_client_body_size_limit(t *testing.T) void {
+	with_raw_server(t, conn => {
+		head := read_raw_request(conn)
+		if strings.contains(head, "/length") {
+			_, _ = io.write_string(conn, "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello")
+		} else if strings.contains(head, "/chunked") {
+			_, _ = io.write_string(conn, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n")
+		} else {
+			_, _ = io.write_string(conn, "HTTP/1.1 200 OK\r\n\r\nhello")
+		}
+	}, base => {
+		for _, path := range []str{"/length", "/chunked", "/close"} {
+			for _, limit := range []i64{5, -1, 0} {
+				client := Client{max_response_body_bytes: limit}
+				resp := try client.get(base + path)
+				data := try resp.read_all(100)
+				t.assert(str(data) == "hello", path + " within the limit")
+			}
+			client := Client{max_response_body_bytes: 4}
+			resp, err := client.get(base + path)
+			if err == nil {
+				_, err = resp.read_all(100)
+			}
+			t.assert(strings.contains(err_text(err), "response body exceeds 4 bytes"), path + " over the limit: " + err_text(err))
+		}
+		return nil
+	})
+}

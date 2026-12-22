@@ -1,0 +1,591 @@
+// RFC 7692 permessage-deflate negotiation, compression, and decompression.
+
+import (
+	"bytes"
+	"compress/flate"
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+)
+
+const deflate_trailer = [4]u8{0x00, 0x00, 0xff, 0xff}
+const default_window_bits i64 = 15
+const min_window_bits i64 = 8
+const max_window_bits i64 = 15
+
+// Controls RFC 7692 permessage-deflate compression negotiation.
+pub type CompressionMode enum u8 {
+	disabled = 0
+	context_takeover = 1
+	no_context_takeover = 2
+}
+
+type deflate_offer struct {
+	server_no_context_takeover bool
+	client_no_context_takeover bool
+	has_server_max_window_bits bool
+	server_max_window_bits     i64
+	has_client_max_window_bits bool
+	has_client_window_value    bool
+	client_max_window_bits     i64
+}
+
+type deflate_config struct {
+	enabled             bool
+	tx_no_takeover      bool
+	rx_no_takeover      bool
+	tx_window_bits      i64
+	rx_window_bits      i64
+	level               i64
+	header_value        str
+}
+
+type ext_param struct {
+	name      str
+	has_value bool
+	value     str
+}
+
+type ext_spec struct {
+	name   str
+	params []ext_param
+}
+
+fn is_http_token_char(c u8) bool {
+	if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+		return true
+	}
+	switch c {
+	case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~':
+		return true
+	}
+	return false
+}
+
+fn valid_http_token(s str) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !is_http_token_char(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+fn skip_ows(s str, i i64) i64 {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return i
+}
+
+fn parse_token_at(s str, i i64) (str, i64, bool) {
+	start := i
+	for i < len(s) && is_http_token_char(s[i]) {
+		i++
+	}
+	if i == start {
+		return "", i, false
+	}
+	return s[start:i], i, true
+}
+
+fn parse_quoted_string_at(s str, i i64) (str, i64, bool) {
+	if i >= len(s) || s[i] != '"' {
+		return "", i, false
+	}
+	i++
+	out := make([]u8, 0, 8)
+	for i < len(s) {
+		c := s[i]
+		if c == '"' {
+			return str(out), i + 1, true
+		}
+		if c == '\\' {
+			i++
+			if i >= len(s) {
+				return "", i, false
+			}
+			ch := s[i]
+			if ch != '\t' && (ch < ' ' || ch == 127) {
+				return "", i, false
+			}
+			out = append(out, ch)
+			i++
+			continue
+		}
+		if c != '\t' && (c < ' ' || c == 127) {
+			return "", i, false
+		}
+		out = append(out, c)
+		i++
+	}
+	return "", i, false
+}
+
+// Parses a single Sec-WebSocket-Extensions header value into extension specs.
+fn parse_extensions_header(header str) ([]ext_spec, bool) {
+	var specs []ext_spec
+	i := 0
+	for {
+		i = skip_ows(header, i)
+		if i >= len(header) {
+			break
+		}
+		if header[i] == ',' {
+			i++
+			continue
+		}
+		name, next, ok := parse_token_at(header, i)
+		if !ok {
+			return nil, false
+		}
+		i = next
+		var params []ext_param
+		for {
+			i = skip_ows(header, i)
+			if i >= len(header) || header[i] == ',' {
+				break
+			}
+			if header[i] != ';' {
+				return nil, false
+			}
+			i++
+			i = skip_ows(header, i)
+			pname, pnext, pok := parse_token_at(header, i)
+			if !pok {
+				return nil, false
+			}
+			i = skip_ows(header, pnext)
+			p := ext_param{name: pname}
+			if i < len(header) && header[i] == '=' {
+				p.has_value = true
+				i++
+				i = skip_ows(header, i)
+				if i < len(header) && header[i] == '"' {
+					val, vnext, vok := parse_quoted_string_at(header, i)
+					if !vok {
+						return nil, false
+					}
+					p.value = val
+					i = vnext
+				} else {
+					val, vnext, vok := parse_token_at(header, i)
+					if !vok {
+						return nil, false
+					}
+					p.value = val
+					i = vnext
+				}
+			}
+			params = append(params, p)
+		}
+		specs = append(specs, ext_spec{name: name, params: params})
+		if i < len(header) && header[i] == ',' {
+			i++
+		}
+	}
+	return specs, true
+}
+
+fn parse_window_bits(value str) (i64, bool) {
+	if len(value) == 0 || len(value) > 2 {
+		return 0, false
+	}
+	if len(value) > 1 && value[0] == '0' {
+		return 0, false
+	}
+	bits := i64(0)
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		bits = bits * 10 + i64(c - '0')
+	}
+	if bits < min_window_bits || bits > max_window_bits {
+		return 0, false
+	}
+	return bits, true
+}
+
+fn parse_deflate_params(params []ext_param, is_response bool) (deflate_offer, bool) {
+	var offer deflate_offer
+	for _, p := range params {
+		if p.name == "server_no_context_takeover" {
+			if offer.server_no_context_takeover || p.has_value {
+				return deflate_offer{}, false
+			}
+			offer.server_no_context_takeover = true
+		} else if p.name == "client_no_context_takeover" {
+			if offer.client_no_context_takeover || p.has_value {
+				return deflate_offer{}, false
+			}
+			offer.client_no_context_takeover = true
+		} else if p.name == "server_max_window_bits" {
+			if offer.has_server_max_window_bits || !p.has_value {
+				return deflate_offer{}, false
+			}
+			bits, ok := parse_window_bits(p.value)
+			if !ok {
+				return deflate_offer{}, false
+			}
+			offer.has_server_max_window_bits = true
+			offer.server_max_window_bits = bits
+		} else if p.name == "client_max_window_bits" {
+			if offer.has_client_max_window_bits {
+				return deflate_offer{}, false
+			}
+			offer.has_client_max_window_bits = true
+			if p.has_value {
+				bits, ok := parse_window_bits(p.value)
+				if !ok {
+					return deflate_offer{}, false
+				}
+				offer.has_client_window_value = true
+				offer.client_max_window_bits = bits
+			} else if is_response {
+				// RFC 7692 section 7.1.2.2: response parameter must carry a value.
+				return deflate_offer{}, false
+			}
+		} else {
+			return deflate_offer{}, false
+		}
+	}
+	return offer, true
+}
+
+fn clamp_window_bits(bits i64) i64 {
+	if bits == 0 {
+		return default_window_bits
+	}
+	if bits < min_window_bits {
+		return min_window_bits
+	}
+	if bits > max_window_bits {
+		return max_window_bits
+	}
+	return bits
+}
+
+fn normalize_compression_level(level i64) i64 {
+	if level == 0 {
+		return flate.best_speed
+	}
+	if level < flate.huffman_only || level > flate.best_compression {
+		return flate.best_speed
+	}
+	return level
+}
+
+// Negotiates permessage-deflate on the server side from the client's
+// Sec-WebSocket-Extensions headers.
+fn negotiate_deflate_server(headers []str, mode CompressionMode, server_bits i64, client_bits i64, level i64) deflate_config {
+	if mode == .disabled || len(headers) == 0 {
+		return deflate_config{}
+	}
+	want_server_bits := clamp_window_bits(server_bits)
+	want_client_bits := clamp_window_bits(client_bits)
+	force_no_takeover := mode == .no_context_takeover
+
+	for _, raw := range headers {
+		specs, ok := parse_extensions_header(raw)
+		if !ok {
+			continue
+		}
+		for _, spec := range specs {
+			if spec.name != "permessage-deflate" {
+				continue
+			}
+			offer, valid := parse_deflate_params(spec.params, false)
+			if !valid {
+				continue
+			}
+			tx_bits := want_server_bits
+			if offer.has_server_max_window_bits && offer.server_max_window_bits < tx_bits {
+				tx_bits = offer.server_max_window_bits
+			}
+			rx_bits := default_window_bits
+			if offer.has_client_max_window_bits {
+				rx_bits = want_client_bits
+				if offer.has_client_window_value && offer.client_max_window_bits < rx_bits {
+					rx_bits = offer.client_max_window_bits
+				}
+			}
+			tx_no_takeover := force_no_takeover || offer.server_no_context_takeover
+			rx_no_takeover := force_no_takeover || offer.client_no_context_takeover
+
+			var b strings.Builder
+			_, _ = b.write_string("permessage-deflate")
+			if tx_no_takeover {
+				_, _ = b.write_string("; server_no_context_takeover")
+			}
+			if rx_no_takeover {
+				_, _ = b.write_string("; client_no_context_takeover")
+			}
+			if offer.has_server_max_window_bits || tx_bits < default_window_bits {
+				_, _ = b.write_string("; server_max_window_bits=")
+				_, _ = b.write_string(strconv.itoa(tx_bits))
+			}
+			// RFC 7692 section 7.1.2.2: only send client_max_window_bits if offered.
+			if offer.has_client_max_window_bits && (offer.has_client_window_value || rx_bits < default_window_bits) {
+				_, _ = b.write_string("; client_max_window_bits=")
+				_, _ = b.write_string(strconv.itoa(rx_bits))
+			}
+			return deflate_config{
+				enabled: true,
+				tx_no_takeover: tx_no_takeover,
+				rx_no_takeover: rx_no_takeover,
+				tx_window_bits: tx_bits,
+				rx_window_bits: rx_bits,
+				level: normalize_compression_level(level),
+				header_value: b.string(),
+			}
+		}
+	}
+	return deflate_config{}
+}
+
+fn format_client_deflate_offer(mode CompressionMode, client_bits i64) str {
+	var b strings.Builder
+	_, _ = b.write_string("permessage-deflate")
+	if mode == .no_context_takeover {
+		_, _ = b.write_string("; client_no_context_takeover; server_no_context_takeover")
+	}
+	if client_bits > 0 && client_bits < default_window_bits {
+		_, _ = b.write_string("; client_max_window_bits=")
+		_, _ = b.write_string(strconv.itoa(clamp_window_bits(client_bits)))
+	} else {
+		_, _ = b.write_string("; client_max_window_bits")
+	}
+	return b.string()
+}
+
+// Validates the server's Sec-WebSocket-Extensions response against the client's offer.
+fn negotiate_deflate_client(headers []str, mode CompressionMode, offered_client_bits i64, level i64) (deflate_config, error) {
+	if len(headers) == 0 {
+		return deflate_config{}, nil
+	}
+	if mode == .disabled {
+		return deflate_config{}, errors.new("websocket: server negotiated unexpected extension")
+	}
+	var all []ext_spec
+	for _, raw := range headers {
+		specs, ok := parse_extensions_header(raw)
+		if !ok {
+			return deflate_config{}, errors.new("websocket: invalid Sec-WebSocket-Extensions response")
+		}
+		all = append(all, ...specs)
+	}
+	if len(all) == 0 {
+		return deflate_config{}, nil
+	}
+	if len(all) != 1 || all[0].name != "permessage-deflate" {
+		return deflate_config{}, errors.new("websocket: unsupported extension in server response")
+	}
+	resp, ok := parse_deflate_params(all[0].params, true)
+	if !ok {
+		return deflate_config{}, errors.new("websocket: invalid permessage-deflate response parameters")
+	}
+	if mode == .no_context_takeover && (!resp.client_no_context_takeover || !resp.server_no_context_takeover) {
+		return deflate_config{}, errors.new("websocket: server declined no_context_takeover")
+	}
+	max_tx_bits := clamp_window_bits(offered_client_bits)
+	tx_bits := max_tx_bits
+	if resp.has_client_max_window_bits {
+		if resp.client_max_window_bits > max_tx_bits {
+			return deflate_config{}, errors.new("websocket: server returned client_max_window_bits larger than offered")
+		}
+		tx_bits = resp.client_max_window_bits
+	}
+	rx_bits := default_window_bits
+	if resp.has_server_max_window_bits {
+		rx_bits = resp.server_max_window_bits
+	}
+	return deflate_config{
+		enabled: true,
+		tx_no_takeover: mode == .no_context_takeover || resp.client_no_context_takeover,
+		rx_no_takeover: mode == .no_context_takeover || resp.server_no_context_takeover,
+		tx_window_bits: tx_bits,
+		rx_window_bits: rx_bits,
+		level: normalize_compression_level(level),
+	}, nil
+}
+
+type deflate_input struct {
+	data []u8
+	pos  i64
+}
+
+fn (d *deflate_input) read_byte() (u8, error) {
+	total := len(d.data) + 4
+	if d.pos >= total {
+		return 0, io.eof()
+	}
+	var b u8
+	if d.pos < len(d.data) {
+		b = d.data[d.pos]
+	} else {
+		b = deflate_trailer[d.pos - len(d.data)]
+	}
+	d.pos++
+	return b, nil
+}
+
+fn (d *deflate_input) read(dst []u8) (i64, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	n := 0
+	if d.pos < len(d.data) {
+		copied := copy(dst, d.data[d.pos:])
+		d.pos += copied
+		n += copied
+	}
+	if n < len(dst) {
+		tpos := d.pos - len(d.data)
+		for tpos < 4 && n < len(dst) {
+			dst[n] = deflate_trailer[tpos]
+			d.pos++
+			tpos++
+			n++
+		}
+	}
+	if n == 0 {
+		return 0, io.eof()
+	}
+	return n, nil
+}
+
+type deflate_state struct {
+	cfg         deflate_config
+	tx_w        *flate.Writer
+	tx_buf      bytes.Buffer
+	rx_r        *flate.Reader
+	rx_in       deflate_input
+	rx_win      i64
+	rx_cap_hint i64
+}
+
+fn new_deflate_state(cfg deflate_config) *deflate_state {
+	if !cfg.enabled {
+		return nil
+	}
+	s := new(deflate_state)
+	s.cfg = cfg
+	s.rx_win = 1 << cfg.rx_window_bits
+	return s
+}
+
+fn (s *deflate_state) compress(data []u8) ([]u8, error) {
+	s.tx_buf.reset()
+	if s.tx_w == nil {
+		tx_win := i64(1) << s.cfg.tx_window_bits
+		w, err := flate.new_writer_dict_window(&s.tx_buf, s.cfg.level, nil, tx_win)
+		if err != nil {
+			return nil, err
+		}
+		s.tx_w = w
+	} else if s.cfg.tx_no_takeover {
+		s.tx_w.reset(&s.tx_buf)
+	}
+	if len(data) > 0 {
+		_, err := s.tx_w.write(data)
+		if err != nil {
+			return nil, err
+		}
+	}
+	try s.tx_w.flush()
+	out := s.tx_buf.bytes()
+	if len(out) < 4 ||
+		out[len(out) - 4] != 0x00 || out[len(out) - 3] != 0x00 ||
+		out[len(out) - 2] != 0xff || out[len(out) - 1] != 0xff {
+		return nil, errors.new("websocket: deflate flush did not emit sync trailer")
+	}
+	return out[:len(out) - 4], nil
+}
+
+fn (s *deflate_state) decompress(data []u8, limit i64, check_utf8 bool) ([]u8, error) {
+	if len(data) == 0 {
+		return nil, err_protocol()
+	}
+	s.rx_in.data = data
+	s.rx_in.pos = 0
+	if s.rx_r == nil {
+		s.rx_r = flate.new_reader_dict_window(&s.rx_in, nil, s.rx_win)
+	} else if s.cfg.rx_no_takeover {
+		s.rx_r.reset_dict_window(&s.rx_in, nil, s.rx_win)
+	} else {
+		s.rx_r.continue_stream(&s.rx_in)
+	}
+	init_cap := s.rx_cap_hint
+	if init_cap < len(data) * 2 {
+		init_cap = len(data) * 2
+	}
+	if init_cap < 256 {
+		init_cap = 256
+	}
+	if limit >= 0 && init_cap > limit {
+		init_cap = limit
+	}
+	out := make([]u8, 0, init_cap)
+	var utf8_state utf8_validator
+	for {
+		if len(out) == cap(out) {
+			if limit >= 0 && len(out) >= limit {
+				var probe [1]u8
+				pn, perr := s.rx_r.read(probe[:])
+				if pn > 0 {
+					return nil, err_message_too_big()
+				}
+				if perr != nil {
+					if perr == io.eof() || perr == io.unexpected_eof() {
+						break
+					}
+					return nil, errors.wrap(err_invalid_payload(), perr.error())
+				}
+				continue
+			}
+			new_cap := cap(out) * 2
+			if new_cap < 4096 {
+				new_cap = 4096
+			}
+			if limit >= 0 && new_cap > limit {
+				new_cap = limit
+			}
+			next := make([]u8, len(out), new_cap)
+			_ = copy(next, out)
+			out = next
+		}
+		start := len(out)
+		avail := out[:cap(out)]
+		n, err := s.rx_r.read(avail[start:])
+		if n > 0 {
+			if check_utf8 && !utf8_state.write(avail[start:start + n]) {
+				return nil, err_invalid_utf8()
+			}
+			out = avail[:start + n]
+		}
+		if err != nil {
+			if err == io.eof() || err == io.unexpected_eof() {
+				break
+			}
+			return nil, errors.wrap(err_invalid_payload(), err.error())
+		}
+	}
+	if check_utf8 && !utf8_state.valid_end() {
+		return nil, err_invalid_utf8()
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	hint := len(out)
+	if hint > 65536 {
+		hint = 65536
+	}
+	s.rx_cap_hint = hint
+	return out, nil
+}

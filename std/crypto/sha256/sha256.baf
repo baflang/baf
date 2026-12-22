@@ -1,0 +1,463 @@
+//! SHA-256 as specified in FIPS 180-4.
+//!
+//! Use `sum256` for a single message or `new` to hash a stream of bytes.
+//! On x86-64 CPUs with SHA-NI and AArch64 CPUs with SHA2 crypto extensions
+//! (detected at runtime), block compression and `pbkdf2` use hardware
+//! instructions; otherwise they fall back to the portable scalar path.
+//!
+//! ```baf
+//! import (
+//!     "crypto/sha256"
+//!     "encoding/hex"
+//!     "fmt"
+//! )
+//!
+//! fn main() void {
+//!     digest := sha256.sum256([]u8("abc"))
+//!     fmt.println(hex.encode_to_string(digest[:]))
+//! }
+//! ```
+
+import (
+	"crypto/subtle"
+	"encoding/binary"
+	"hash"
+)
+
+extern fn baf_crypto_has_sha256() bool
+extern fn baf_crypto_sha256_blocks(state *u32, data *u8, num_blocks i64) void
+extern fn baf_crypto_sha256_pbkdf2(password *u8, password_len i64, salt *u8, salt_len i64, iterations i64, out *u8, out_len i64) void
+
+// The SHA-256 digest size in bytes.
+pub const size i64 = 32
+
+// The SHA-256 block size in bytes.
+pub const block_size i64 = 64
+
+const initial_state [8]u32 = [8]u32{
+	0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+	0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+}
+
+type Digest struct {
+	state [8]u32
+	buf   [block_size]u8
+	used  i64
+	total u64
+	hw    bool
+}
+
+// Reports whether this CPU provides hardware acceleration for SHA-256
+// (SHA-NI on x86-64, SHA2 crypto extensions on AArch64).
+pub fn has_hardware() bool {
+	return baf_crypto_has_sha256()
+}
+
+// Returns the FIPS 180-4 initial chaining state for use with `compress_blocks`.
+pub fn init_state() [8]u32 {
+	return initial_state
+}
+
+// Returns a new incremental SHA-256 hash.
+pub fn new() hash.Hash {
+	d := new(Digest)
+	d.reset()
+	return d
+}
+
+// Returns the SHA-256 digest of data.
+pub fn sum256(data []u8) [size]u8 {
+	var d Digest
+	d.reset()
+	_, _ = d.write(data)
+	var digest [size]u8
+	d.finish(digest[:])
+	d.clear()
+	return digest
+}
+
+// Clears the owned chaining state and buffered message bytes.
+fn (d *Digest) clear() void {
+	subtle.clear(d.state[:])
+	subtle.clear(d.buf[:])
+}
+
+fn (d *Digest) reset() void {
+	d.clear()
+	*d = Digest{state: initial_state, hw: has_hardware()}
+}
+
+fn (d *Digest) size() i64 {
+	return size
+}
+
+fn (d *Digest) block_size() i64 {
+	return block_size
+}
+
+fn (d *Digest) write(data []u8) (i64, error) {
+	n := len(data)
+	d.total += u64(n)
+
+	if d.used != 0 {
+		copied := copy(d.buf[d.used:], data)
+		d.used += copied
+		data = data[copied:]
+		if d.used == block_size {
+			d.blocks(d.buf[:])
+			d.used = 0
+		}
+	}
+	if len(data) >= block_size {
+		nblocks := len(data) / block_size
+		n := nblocks * block_size
+		d.blocks(data[:n])
+		data = data[n:]
+	}
+	if len(data) > 0 {
+		d.used = copy(d.buf[:], data)
+	}
+	return n, nil
+}
+
+fn (d *Digest) sum(dst []u8) []u8 {
+	snapshot := *d
+	start := len(dst)
+	if cap(dst) - start < size {
+		out := make([]u8, start + size)
+		_ = copy(out, dst)
+		dst = out
+	} else {
+		dst = dst[:start + size]
+	}
+	snapshot.finish(dst[start:])
+	snapshot.clear()
+	return dst
+}
+
+// Finalization mutates its receiver. Only call it on a discarded hash state.
+fn (d *Digest) finish(dst []u8) void {
+	d.buf[d.used] = 0x80
+	for i := d.used + 1; i < block_size; i++ {
+		d.buf[i] = 0
+	}
+	if d.used >= block_size - 8 {
+		d.blocks(d.buf[:])
+		d.buf = [block_size]u8{}
+	}
+
+	order := binary.big_endian()
+	order.put_u64(d.buf[block_size - 8:], d.total << 3)
+	d.blocks(d.buf[:])
+
+	for i := 0; i < len(d.state); i++ {
+		order.put_u32(dst[i * 4:], d.state[i])
+	}
+}
+
+// FIPS 180-4, section 4.2.2.
+const round_constants [64]u32 = [64]u32{
+	0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5,
+	0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+	0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3,
+	0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+	0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc,
+	0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+	0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+	0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+	0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+	0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+	0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3,
+	0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+	0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5,
+	0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+	0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208,
+	0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+}
+
+runtime fn rotr(x u32, n u32) u32 {
+	return (x >> n) | (x << (32 - n))
+}
+
+runtime fn read_be32(b []u8) u32 {
+	return (u32(b[0]) << 24) | (u32(b[1]) << 16) | (u32(b[2]) << 8) | u32(b[3])
+}
+
+// Compresses one or more complete 64-byte blocks into state (FIPS 180-4,
+// section 6.2). Panics if len(data) is not a multiple of block_size.
+// Uses hardware acceleration when available, otherwise the scalar path.
+pub fn compress_blocks(state *[8]u32, data []u8) void {
+	if len(data) % block_size != 0 {
+		panic("sha256: input length must be a multiple of block_size")
+	}
+	if len(data) == 0 {
+		return
+	}
+	if has_hardware() {
+		baf_crypto_sha256_blocks(&(*state)[0], &data[0], len(data) / block_size)
+		return
+	}
+	compress_blocks_scalar(state, data)
+}
+
+// Derives len(out) bytes using PBKDF2-HMAC-SHA-256 (RFC 8018, section 5.2).
+// Uses hardware-accelerated register-resident midstates when available, and
+// otherwise a zero-allocation scalar midstate loop. Panics if iterations < 1
+// or if len(out) exceeds the RFC 8018 limit.
+pub fn pbkdf2(password []u8, salt []u8, iterations i64, out []u8) void {
+	if iterations < 1 {
+		panic("sha256: PBKDF2 iteration count must be positive")
+	}
+	if len(out) == 0 {
+		return
+	}
+	if u64(len(out)) > u64(0xffffffff) * u64(size) {
+		panic("sha256: PBKDF2 output length too large")
+	}
+	if has_hardware() {
+		var pw_ptr *u8
+		if len(password) > 0 {
+			pw_ptr = &password[0]
+		}
+		var salt_ptr *u8
+		if len(salt) > 0 {
+			salt_ptr = &salt[0]
+		}
+		baf_crypto_sha256_pbkdf2(
+			pw_ptr,
+			len(password),
+			salt_ptr,
+			len(salt),
+			iterations,
+			&out[0],
+			len(out),
+		)
+		return
+	}
+	pbkdf2_scalar(password, salt, iterations, out)
+}
+
+fn (d *Digest) blocks(data []u8) void {
+	if len(data) == 0 {
+		return
+	}
+	if d.hw {
+		baf_crypto_sha256_blocks(&d.state[0], &data[0], len(data) / block_size)
+		return
+	}
+	compress_blocks_scalar(&d.state, data)
+}
+
+runtime fn compress_blocks_scalar(state *[8]u32, data []u8) void {
+	for pos := 0; pos < len(data); pos += block_size {
+		block_scalar(state, data[pos:pos + block_size])
+	}
+}
+
+runtime fn put_be32_bytes(dst []u8, v u32) void {
+	dst[0] = u8(v >> 24)
+	dst[1] = u8(v >> 16)
+	dst[2] = u8(v >> 8)
+	dst[3] = u8(v)
+}
+
+runtime fn put_be64_bytes(dst []u8, v u64) void {
+	dst[0] = u8(v >> 56)
+	dst[1] = u8(v >> 48)
+	dst[2] = u8(v >> 40)
+	dst[3] = u8(v >> 32)
+	dst[4] = u8(v >> 24)
+	dst[5] = u8(v >> 16)
+	dst[6] = u8(v >> 8)
+	dst[7] = u8(v)
+}
+
+fn sum256_scalar(data []u8) [size]u8 {
+	state := initial_state
+	pos := 0
+	for len(data) - pos >= block_size {
+		block_scalar(&state, data[pos:pos + block_size])
+		pos += block_size
+	}
+	var tail [block_size]u8
+	rem := copy(tail[:], data[pos:])
+	tail[rem] = 0x80
+	if rem >= block_size - 8 {
+		block_scalar(&state, tail[:])
+		tail = [block_size]u8{}
+	}
+	put_be64_bytes(tail[block_size - 8:], u64(len(data)) << 3)
+	block_scalar(&state, tail[:])
+	var digest [size]u8
+	for i := 0; i < len(state); i++ {
+		put_be32_bytes(digest[i * 4:], state[i])
+	}
+	subtle.clear(tail[:])
+	subtle.clear(state[:])
+	return digest
+}
+
+fn pbkdf2_iter_scalar(inner_state *[8]u32, outer_state *[8]u32, u *[8]u32, acc *[8]u32, extra_iters i64) void {
+	var msg [block_size]u8
+	msg[size] = 0x80
+	msg[62] = 0x03
+	var s [8]u32
+	for iter := i64(0); iter < extra_iters; iter++ {
+		for i := 0; i < 8; i++ {
+			put_be32_bytes(msg[i * 4:], (*u)[i])
+		}
+		s = *inner_state
+		block_scalar(&s, msg[:])
+
+		for i := 0; i < 8; i++ {
+			put_be32_bytes(msg[i * 4:], s[i])
+		}
+		s = *outer_state
+		block_scalar(&s, msg[:])
+
+		for i := 0; i < 8; i++ {
+			(*u)[i] = s[i]
+			(*acc)[i] = (*acc)[i] ^ s[i]
+		}
+	}
+	for i := 0; i < len(msg); i++ {
+		msg[i] = 0
+	}
+	for i := 0; i < len(s); i++ {
+		s[i] = 0
+	}
+}
+
+fn pbkdf2_scalar(password []u8, salt []u8, iterations i64, out []u8) void {
+	var key_block [block_size]u8
+	if len(password) > block_size {
+		pw_sum := sum256_scalar(password)
+		_ = copy(key_block[:], pw_sum[:])
+		subtle.clear(pw_sum[:])
+	} else {
+		_ = copy(key_block[:], password)
+	}
+
+	var pad [block_size]u8
+	for i := 0; i < block_size; i++ {
+		pad[i] = key_block[i] ^ 0x36
+	}
+	inner_state := initial_state
+	block_scalar(&inner_state, pad[:])
+
+	for i := 0; i < block_size; i++ {
+		pad[i] = key_block[i] ^ 0x5c
+	}
+	outer_state := initial_state
+	block_scalar(&outer_state, pad[:])
+
+	subtle.clear(key_block[:])
+	subtle.clear(pad[:])
+
+	salt_state := inner_state
+	salt_pos := 0
+	for len(salt) - salt_pos >= block_size {
+		block_scalar(&salt_state, salt[salt_pos:salt_pos + block_size])
+		salt_pos += block_size
+	}
+	salt_rem := len(salt) - salt_pos
+	first_bits := (u64(block_size) + u64(len(salt)) + 4) << 3
+
+	var final_buf [128]u8
+	var msg [block_size]u8
+	msg[size] = 0x80
+	msg[62] = 0x03
+	var digest [size]u8
+	out_pos := 0
+	block_idx := u32(1)
+
+	for out_pos < len(out) {
+		final_buf = [128]u8{}
+		if salt_rem > 0 {
+			_ = copy(final_buf[:], salt[salt_pos:])
+		}
+		put_be32_bytes(final_buf[salt_rem:], block_idx)
+		final_buf[salt_rem + 4] = 0x80
+
+		s := salt_state
+		if salt_rem >= 52 {
+			put_be64_bytes(final_buf[120:], first_bits)
+			block_scalar(&s, final_buf[:block_size])
+			block_scalar(&s, final_buf[block_size:])
+		} else {
+			put_be64_bytes(final_buf[56:], first_bits)
+			block_scalar(&s, final_buf[:block_size])
+		}
+
+		for i := 0; i < 8; i++ {
+			put_be32_bytes(msg[i * 4:], s[i])
+		}
+		u := outer_state
+		block_scalar(&u, msg[:])
+		acc := u
+
+		if iterations > 1 {
+			pbkdf2_iter_scalar(&inner_state, &outer_state, &u, &acc, iterations - 1)
+		}
+
+		for i := 0; i < 8; i++ {
+			put_be32_bytes(digest[i * 4:], acc[i])
+		}
+		out_pos += copy(out[out_pos:], digest[:])
+		subtle.clear(s[:])
+		subtle.clear(u[:])
+		subtle.clear(acc[:])
+		block_idx++
+	}
+
+	subtle.clear(final_buf[:])
+	subtle.clear(msg[:])
+	subtle.clear(digest[:])
+	subtle.clear(inner_state[:])
+	subtle.clear(outer_state[:])
+	subtle.clear(salt_state[:])
+}
+
+// Compresses one complete block (FIPS 180-4, section 6.2).
+runtime fn block_scalar(state *[8]u32, data []u8) void {
+	var w [64]u32
+	for i := 0; i < 16; i++ {
+		w[i] = read_be32(data[i * 4:])
+	}
+	for i := 16; i < len(w); i++ {
+		x := w[i - 15]
+		y := w[i - 2]
+		s0 := rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3)
+		s1 := rotr(y, 17) ^ rotr(y, 19) ^ (y >> 10)
+		w[i] = w[i - 16] + s0 + w[i - 7] + s1
+	}
+
+	a, b, c, d := (*state)[0], (*state)[1], (*state)[2], (*state)[3]
+	e, f, g, h := (*state)[4], (*state)[5], (*state)[6], (*state)[7]
+	for i := 0; i < len(w); i++ {
+		s1 := rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)
+		ch := g ^ (e & (f ^ g))
+		t1 := h + s1 + ch + round_constants[i] + w[i]
+		s0 := rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)
+		maj := (a & b) ^ (a & c) ^ (b & c)
+		t2 := s0 + maj
+
+		h = g
+		g = f
+		f = e
+		e = d + t1
+		d = c
+		c = b
+		b = a
+		a = t1 + t2
+	}
+
+	(*state)[0] += a
+	(*state)[1] += b
+	(*state)[2] += c
+	(*state)[3] += d
+	(*state)[4] += e
+	(*state)[5] += f
+	(*state)[6] += g
+	(*state)[7] += h
+}

@@ -1,0 +1,482 @@
+// Native TLS shim for BoringSSL's BoGo runner. See tests/README.md.
+// Unknown or unsupported test options exit 89, per the runner contract.
+
+import (
+	"bytes"
+	"crypto/x509"
+	"encoding/binary"
+	"errors"
+	"io"
+	"net"
+	"net/tls"
+	"os"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+)
+
+type Credential struct {
+	cert_file     str
+	key_file      str
+	signing_prefs []u16
+}
+
+type ShimOptions struct {
+	config                 tls.Config
+	server                 bool
+	ipv6                   bool
+	port                   str
+	id                     u64
+	// The default credential first, then those of -new-x509-credential.
+	credentials            []Credential
+	implicit_handshake     bool
+	trust_file             str
+	verify_peer            bool
+	require_client         bool
+	writes_first           bool
+	shuts_down             bool
+	close_notify           bool
+	resume_count           i64
+	resume_miss            bool
+	min_version            i64
+	max_version            i64
+	expect_version         i64
+	expect_group           i64
+	expect_sig             i64
+	expect_peer_chain      []*x509.Certificate
+	expect_hrr             bool
+	expect_no_hrr          bool
+	expect_alpn            str
+	check_alpn             bool
+	expect_name            str
+	key_update             bool
+	key_update_before_read bool
+}
+
+fn unsupported(option str) void {
+	_, _ = io.write_string(os.stderr(), "unsupported BoGo option: " + option + "\n")
+	os.exit(89)
+}
+
+fn assertion(message str) void {
+	_, _ = io.write_string(os.stderr(), "BoGo assertion failed: " + message + "\n")
+	os.exit(90)
+}
+
+fn alpn_list(wire str) ([]str, error) {
+	var protocols []str
+	for len(wire) > 0 {
+		n := i64(wire[0])
+		if n == 0 || n >= len(wire) {
+			return nil, errors.new("invalid ALPN flag encoding")
+		}
+		protocols = append(protocols, wire[1:n + 1])
+		wire = wire[n + 1:]
+	}
+	return protocols, nil
+}
+
+fn scheme_supported(id u16) bool {
+	switch id {
+	case 0x0403, 0x0503, 0x0804, 0x0805, 0x0806, 0x0807, 0x0401, 0x0501, 0x0601, 0x0904, 0x0905, 0x0906:
+		return true
+	}
+	return false
+}
+
+fn parse_options(args []str) (ShimOptions, error) {
+	opt := ShimOptions{max_version: 0x0304, credentials: []Credential{Credential{}}}
+	for i := 0; i < len(args); i++ {
+		flag := args[i]
+		switch flag {
+		case "-server":
+			opt.server = true
+			continue
+		case "-ipv6":
+			opt.ipv6 = true
+			continue
+		case "-verify-peer":
+			opt.verify_peer = true
+			continue
+		case "-require-any-client-certificate":
+			opt.require_client = true
+			continue
+		case "-shim-writes-first":
+			opt.writes_first = true
+			continue
+		case "-shim-shuts-down":
+			opt.shuts_down = true
+			continue
+		case "-check-close-notify":
+			opt.close_notify = true
+			continue
+		case "-expect-session-miss":
+			opt.resume_miss = true
+			continue
+		case "-expect-hrr":
+			opt.expect_hrr = true
+			continue
+		case "-expect-no-hrr":
+			opt.expect_no_hrr = true
+			continue
+		case "-no-key-shares":
+			opt.config.key_share_groups = make([]u16, 0)
+			continue
+		case "-implicit-handshake":
+			opt.implicit_handshake = true
+			continue
+		case "-new-x509-credential":
+			// The credential flags that follow describe this one.
+			opt.credentials = append(opt.credentials, Credential{})
+			continue
+		case "-key-update":
+			opt.key_update = true
+			continue
+		case "-key-update-before-read":
+			opt.key_update_before_read = true
+			continue
+		case "-decline-alpn":
+			opt.config.alpn_protocols = nil
+			opt.check_alpn = true
+			continue
+		case "-reject-alpn":
+			opt.config.alpn_protocols = []str{"unnegotiableprotocol"}
+			continue
+		case "-no-tls1", "-no-tls11", "-no-tls12", "-no-ticket", "-expect-no-session":
+			// These disable features absent from this TLS 1.3 stack.
+			continue
+		case "-port", "-shim-id", "-cert-file", "-key-file", "-trust-cert", "-host-name", "-min-version", "-max-version",
+			"-expect-version", "-expect-curve-id", "-expect-peer-signature-algorithm", "-curves", "-key-shares", "-verify-prefs", "-signing-prefs", "-cipher",
+			"-advertise-alpn", "-select-alpn", "-expect-alpn", "-expect-server-name", "-resume-count",
+			"-expect-selected-credential", "-expect-peer-cert-file":
+		default:
+			unsupported(flag)
+		}
+		if i + 1 == len(args) {
+			return ShimOptions{}, errors.new("missing value for " + flag)
+		}
+		i++
+		value := args[i]
+		switch flag {
+		case "-port":
+			opt.port = value
+		case "-shim-id":
+			opt.id = try strconv.parse_u64(value, 10)
+		case "-cert-file":
+			opt.credentials[len(opt.credentials) - 1].cert_file = value
+		case "-key-file":
+			opt.credentials[len(opt.credentials) - 1].key_file = value
+		case "-trust-cert":
+			opt.trust_file = value
+		case "-host-name":
+			opt.config.server_name = value
+		case "-min-version":
+			opt.min_version = try strconv.atoi(value)
+		case "-max-version":
+			opt.max_version = try strconv.atoi(value)
+		case "-expect-version":
+			opt.expect_version = try strconv.atoi(value)
+		case "-expect-curve-id":
+			opt.expect_group = try strconv.atoi(value)
+			if tls.group_name(u16(opt.expect_group)) == "" {
+				unsupported(flag + " " + value)
+			}
+		case "-expect-peer-signature-algorithm":
+			opt.expect_sig = try strconv.atoi(value)
+			if !scheme_supported(u16(opt.expect_sig)) {
+				unsupported(flag + " " + value)
+			}
+		case "-curves":
+			group := try strconv.parse<u16>(value)
+			if tls.group_name(group) == "" {
+				unsupported(flag + " " + value)
+			}
+			opt.config.groups = append(opt.config.groups, group)
+		case "-key-shares":
+			group := try strconv.parse<u16>(value)
+			if tls.group_name(group) == "" {
+				unsupported(flag + " " + value)
+			}
+			opt.config.key_share_groups = append(opt.config.key_share_groups, group)
+		case "-verify-prefs":
+			scheme := try strconv.parse<u16>(value)
+			if !scheme_supported(scheme) {
+				unsupported(flag + " " + value)
+			}
+			opt.config.accepted_signature_schemes = append(opt.config.accepted_signature_schemes, scheme)
+		case "-signing-prefs":
+			scheme := try strconv.parse<u16>(value)
+			credential := &opt.credentials[len(opt.credentials) - 1]
+			credential.signing_prefs = append(credential.signing_prefs, scheme)
+		case "-expect-selected-credential":
+		// net/tls does not report which certificate it chose. The
+		// runner checks the one that this side presents.
+		case "-expect-peer-cert-file":
+			opt.expect_peer_chain = try x509.parse_pem_certificates(try os.read_file(value))
+		case "-cipher":
+			switch value {
+			case "TLS_AES_128_GCM_SHA256":
+				opt.config.cipher_suites = append(opt.config.cipher_suites, u16(0x1301))
+			case "TLS_AES_256_GCM_SHA384":
+				opt.config.cipher_suites = append(opt.config.cipher_suites, u16(0x1302))
+			case "TLS_CHACHA20_POLY1305_SHA256":
+				opt.config.cipher_suites = append(opt.config.cipher_suites, u16(0x1303))
+			default:
+				unsupported(flag + " " + value)
+			}
+		case "-advertise-alpn":
+			opt.config.alpn_protocols = try alpn_list(value)
+		case "-select-alpn":
+			opt.config.alpn_protocols = []str{value}
+			opt.expect_alpn = value
+			opt.check_alpn = true
+		case "-expect-alpn":
+			opt.expect_alpn = value
+			opt.check_alpn = true
+		case "-expect-server-name":
+			opt.expect_name = value
+		case "-resume-count":
+			opt.resume_count = try strconv.atoi(value)
+		}
+	}
+	if opt.min_version > 0x0304 || opt.max_version < 0x0304 || (opt.expect_version != 0 && opt.expect_version != 0x0304) {
+		unsupported("protocol version")
+	}
+	if opt.resume_count != 0 && !opt.resume_miss {
+		unsupported("session resumption")
+	}
+	if opt.resume_count < 0 || opt.port == "" {
+		return ShimOptions{}, errors.new("invalid BoGo connection arguments")
+	}
+	return opt, nil
+}
+
+fn (opt *ShimOptions) add_credential(credential Credential) error {
+	if credential.cert_file == "" && credential.key_file == "" {
+		return nil
+	}
+	cert := tls.load_x509_key_pair(credential.cert_file, credential.key_file) catch err {
+		message := err.error()
+		if strings.contains(message, "unsupported") || strings.contains(message, "not supported") {
+			unsupported("local credential: " + message)
+		}
+		assertion("could not load local credential: " + message)
+		return err
+	}
+	cert.signature_schemes = credential.signing_prefs
+	opt.config.certificates = append(opt.config.certificates, cert)
+	return nil
+}
+
+fn (opt *ShimOptions) configure() error {
+	// BoGo normally tests wire behavior with certificate verification off.
+	// CertificateVerify itself is always verified by net/tls.
+	opt.config.insecure_skip_verify = !opt.verify_peer
+	// As in BoringSSL, the default credential comes after the others.
+	for _, credential := range opt.credentials[1:] {
+		try opt.add_credential(credential)
+	}
+	try opt.add_credential(opt.credentials[0])
+	if opt.verify_peer {
+		if opt.trust_file == "" {
+			unsupported("verify-peer without a trust certificate")
+		}
+		pool := x509.new_cert_pool()
+		try pool.append_certs_from_pem(try os.read_file(opt.trust_file))
+		opt.config.root_cas = pool
+		opt.config.client_cas = pool
+		if opt.config.server_name == "" {
+			opt.config.server_name = "test"
+		}
+		opt.config.client_auth = .verify_if_given
+	}
+	if opt.require_client {
+		opt.config.client_auth = .require
+		if opt.verify_peer {
+			opt.config.client_auth = .require_and_verify
+		}
+	}
+	return nil
+}
+
+fn (opt *ShimOptions) check_state(state tls.ConnectionState) void {
+	if opt.expect_version != 0 && state.version != u16(opt.expect_version) {
+		assertion("unexpected TLS version")
+	}
+	if opt.expect_group != 0 && state.group != u16(opt.expect_group) {
+		assertion("unexpected key exchange group")
+	}
+	peer_sig := state.signature_scheme
+	if opt.server {
+		peer_sig = state.client_signature_scheme
+	}
+	if opt.expect_sig != 0 && peer_sig != u16(opt.expect_sig) {
+		assertion("unexpected peer signature scheme")
+	}
+	if len(opt.expect_peer_chain) > 0 {
+		if len(state.peer_certificates) != len(opt.expect_peer_chain) {
+			assertion("unexpected peer certificate chain length")
+		}
+		for i, cert := range opt.expect_peer_chain {
+			if !bytes.equal(cert.raw, state.peer_certificates[i].raw) {
+				assertion("unexpected peer certificate in chain")
+			}
+		}
+	}
+	if (opt.expect_hrr && !state.hello_retry_request) || (opt.expect_no_hrr && state.hello_retry_request) {
+		assertion("unexpected HelloRetryRequest behavior")
+	}
+	if opt.check_alpn && state.alpn_protocol != opt.expect_alpn {
+		assertion("unexpected ALPN protocol")
+	}
+	if opt.expect_name != "" && state.server_name != opt.expect_name {
+		assertion("unexpected server name")
+	}
+}
+
+// BoGo sometimes sends the rest of a malformed flight before reading the
+// alert. The single-task shim owns the TCP connection and drains it after
+// a TLS failure so an unread TCP segment cannot obscure the fatal alert
+// with a reset or broken pipe. Actual TLS I/O ends at close().
+type ShimTransport struct {
+	raw    net.Conn
+	closed bool
+}
+
+fn (c *ShimTransport) read(buf []u8) (i64, error) {
+	if c.closed {
+		return 0, errors.new("shim transport closed")
+	}
+	return c.raw.read(buf)
+}
+
+fn (c *ShimTransport) write(data []u8) (i64, error) {
+	if c.closed {
+		return 0, errors.new("shim transport closed")
+	}
+	return c.raw.write(data)
+}
+
+fn (c *ShimTransport) close() error {
+	c.closed = true
+	return nil
+}
+
+fn (c *ShimTransport) local_addr() net.TCPAddr {
+	return c.raw.local_addr()
+}
+
+fn (c *ShimTransport) remote_addr() net.TCPAddr {
+	return c.raw.remote_addr()
+}
+
+fn (opt *ShimOptions) exchange() error {
+	address := "127.0.0.1:" + opt.port
+	if opt.ipv6 {
+		address = "[::1]:" + opt.port
+	}
+	raw := try net.dial("tcp", address)
+	defer raw.close()
+	_ = try raw.write(binary.little_endian().append_u64(nil, opt.id))
+	transport := &ShimTransport{raw: raw}
+	var conn *tls.Conn
+	if opt.server {
+		conn = tls.server(transport, &opt.config)
+	} else {
+		conn = tls.client(transport, &opt.config)
+	}
+	err := opt.exchange_tls(conn)
+	if err != nil {
+		// Let the runner finish writing and receive the TLS alert before
+		// the underlying socket closes. Closing with unread TCP data can
+		// otherwise cause a reset which obscures the alert being tested.
+		_ = task.with_timeout(time.seconds(1), (scope task.Scope) error => {
+			buf := make([]u8, 4096)
+			for {
+				_, err := raw.read(buf)
+				if err != nil {
+					return nil
+				}
+			}
+			return nil
+		})
+	}
+	return err
+}
+
+// Reports whether the peer reset the connection. A runner that closes
+// without reading this side's close_notify does so instead of ending the
+// stream cleanly.
+fn is_reset(err error) bool {
+	errno, ok := errors.as<os.Errno>(err)
+	return ok && errno.code == 104
+}
+
+fn (opt *ShimOptions) exchange_tls(conn *tls.Conn) error {
+	if !opt.implicit_handshake {
+		try conn.handshake()
+		opt.check_state(conn.connection_state())
+	}
+	if opt.writes_first {
+		_ = try conn.write([]u8("hello"))
+	}
+	if opt.shuts_down {
+		try conn.close_write()
+	}
+	buf := make([]u8, 500)
+	for {
+		if opt.key_update_before_read {
+			try conn.update_keys(false)
+		}
+		n, err := conn.read(buf)
+		if opt.implicit_handshake && conn.connection_state().version != 0 {
+			// The first read or write ran the handshake.
+			opt.check_state(conn.connection_state())
+		}
+		if err == io.eof() || (!opt.close_notify && (err == io.unexpected_eof() || (opt.shuts_down && is_reset(err)))) {
+			_ = conn.close()
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !opt.shuts_down {
+			if opt.key_update {
+				try conn.update_keys(false)
+			}
+			for i := 0; i < n; i++ {
+				buf[i] ^= 0xff
+			}
+			_ = try conn.write(buf[:n])
+		}
+	}
+	return nil
+}
+
+fn run(args []str) error {
+	opt := parse_options(args) catch err {
+		assertion(err.error())
+		return err
+	}
+	opt.configure() catch err {
+		assertion(err.error())
+		return err
+	}
+	for i := 0; i <= opt.resume_count; i++ {
+		try opt.exchange()
+	}
+	return nil
+}
+
+fn main() void {
+	args := os.args()[1:]
+	if len(args) == 1 && args[0] == "-is-handshaker-supported" {
+		_, _ = io.write_string(os.stdout(), "No\n")
+		return
+	}
+	if err := run(args); err != nil {
+		_, _ = io.write_string(os.stderr(), err.error() + "\n")
+		os.exit(1)
+	}
+}

@@ -1,0 +1,196 @@
+import (
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+const form_body = "--XX\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello\r\n" +
+	"--XX\r\ncontent-disposition: form-data; name=\"up\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\n" +
+	"line\r\n--XY\r\n--XXtra\r\n\r\n--X\r\n" +
+	"--XX\r\nContent-Disposition: form-data; name=empty\r\n\r\n\r\n--XX--\r\n"
+
+const file_content = "line\r\n--XY\r\n--XXtra\r\n\r\n--X"
+
+// Returns at most step bytes per read.
+type SlowReader struct {
+	data []u8
+	step i64
+}
+
+pub fn (r *SlowReader) read(dst []u8) (i64, error) {
+	if len(r.data) == 0 {
+		return 0, io.eof()
+	}
+	n := r.step
+	if n > len(r.data) {
+		n = len(r.data)
+	}
+	n = copy(dst, r.data[:n])
+	r.data = r.data[n:]
+	return n, nil
+}
+
+// Lists the parts as "name|filename|type|content;".
+fn describe(src io.Reader, boundary str) (str, error) {
+	reader := try new_reader(src, boundary)
+	var b strings.Builder
+	try for part := range reader.parts() {
+		data := try io.read_all(part)
+		_, _ = b.write_string(part.name + "|" + part.filename + "|" + part.content_type + "|" + str(data) + ";")
+	}
+	return b.string(), nil
+}
+
+fn test_parts_at_every_read_size(t *testing.T) void {
+	want := "title|||hello;up|a.txt|text/plain|" + file_content + ";empty|||;"
+	for step := i64(1); step <= len(form_body); step++ {
+		got, err := describe(&SlowReader{data: []u8(form_body), step: step}, "XX")
+		t.assert(err == nil && got == want, "read size " + strconv.itoa(step) + ": " + got)
+	}
+}
+
+fn test_large_part_and_small_reads(t *testing.T) void {
+	content := strings.repeat("0123456789\r\n--X\r\r\n", 3000)
+	body := "preamble\r\n--XX \t\r\nContent-Disposition: form-data; name=f; filename=f\r\n\r\n" + content + "\r\n--XX--epilogue"
+	got, err := describe(strings.new_reader(body), "XX")
+	t.assert(err == nil && got == "f|f||" + content + ";", "content larger than the buffer")
+
+	reader, _ := new_reader(strings.new_reader(body), "XX")
+	part, _ := reader.next_part()
+	var out strings.Builder
+	buf := make([]u8, 7)
+	for {
+		n, rerr := part.read(buf)
+		_, _ = out.write(buf[:n])
+		if rerr != nil {
+			t.assert(rerr == io.eof(), "content ends with eof")
+			break
+		}
+	}
+	t.assert(out.string() == content, "reads smaller than the known content")
+}
+
+fn test_skipped_and_stale_parts(t *testing.T) void {
+	reader, _ := new_reader(strings.new_reader(form_body), "XX")
+	first, err := reader.next_part()
+	t.assert(err == nil && first.name == "title" && !first.is_file, "first part")
+	second, err := reader.next_part()
+	t.assert(err == nil && second.name == "up" && second.is_file, "an unread part is skipped")
+	t.assert(second.header("CONTENT-TYPE") == "text/plain", "headers ignore case")
+	_, err = first.read(make([]u8, 4))
+	t.assert(err != nil && err != io.eof(), "an earlier part cannot be read")
+	_, _ = reader.next_part()
+	_, err = reader.next_part()
+	t.assert(err == io.eof(), "eof after the last part")
+	_, err = reader.next_part()
+	t.assert(err == io.eof(), "eof repeats")
+}
+
+fn test_truncated_bodies(t *testing.T) void {
+	end := strings.index(form_body, "--XX--") + len("--XX--")
+	for n := 0; n < end; n++ {
+		_, err := describe(strings.new_reader(form_body[:n]), "XX")
+		t.assert(err != nil && err != io.eof(), "a body cut at " + strconv.itoa(n) + " is an error")
+	}
+	_, err := describe(strings.new_reader(form_body[:end]), "XX")
+	t.assert(err == nil, "the last line break is optional")
+	_, err = describe(strings.new_reader("--XX--"), "XX")
+	t.assert(err == nil, "a form can have no parts")
+}
+
+fn disposition(value str) (*Part, error) {
+	reader := try new_reader(strings.new_reader("--XX\r\nContent-Disposition: " + value + "\r\n\r\n\r\n--XX--"), "XX")
+	return reader.next_part()
+}
+
+fn test_file_names(t *testing.T) void {
+	cases := map[str]str{
+		"\"../../etc/passwd\"": "passwd",
+		"\"C:\\Users\\a\\b.txt\"": "b.txt",
+		"\"/abs/x.png\"": "x.png",
+		"\"..\"": "",
+		"\"a/..\"": "",
+		"\".\"": "",
+		"\"dir/\"": "",
+		"\"say \\\"hi\\\".txt\"": "say \"hi\".txt",
+		"\"semi;colon=.txt\"": "semi;colon=.txt",
+		"plain.txt": "plain.txt",
+		"\"\"": "",
+	}
+	for sent, want := range cases {
+		part, err := disposition("form-data; name=\"f\"; filename=" + sent)
+		if err != nil {
+			t.error(sent + ": " + err.error())
+			continue
+		}
+		t.assert(part.is_file && part.filename == want, sent + " became " + part.filename)
+	}
+}
+
+fn test_rejected_parts(t *testing.T) void {
+	for _, value := range []str{
+		"", "attachment; name=a", "form-data", "form-data; filename=a", "form-data; name=\"a",
+		"form-data; name=a; name=b", "form-data; name=a; NAME=b", "form-data; name=\"a\"b", "form-data; name",
+		"form-data; name=a b", "form-data; name=a\r\nContent-Transfer-Encoding: base64",
+		"form-data; name=a\r\n folded", "form-data; name=a\r\nbad header: x", "form-data; name=a\nX: y",
+		"form-data; name=a\r\nX: " + strings.repeat("x", 20000),
+	} {
+		_, err := disposition(value)
+		t.assert(err != nil && err != io.eof(), "reject " + value[:min_len(value, 60)])
+	}
+	body := strings.repeat("--XX\r\nContent-Disposition: form-data; name=a\r\n\r\n\r\n", 1001) + "--XX--"
+	_, err := describe(strings.new_reader(body), "XX")
+	t.assert(err != nil && strings.contains(err.error(), "too many parts"), "limit the number of parts")
+}
+
+fn min_len(s str, n i64) i64 {
+	if len(s) < n {
+		return len(s)
+	}
+	return n
+}
+
+fn test_form_boundary(t *testing.T) void {
+	boundary, err := form_boundary("Multipart/Form-Data; charset=utf-8; boundary=\"a b:c\"")
+	t.assert(err == nil && boundary == "a b:c", "quoted boundary")
+	boundary, err = form_boundary("multipart/form-data;boundary=----WebKitFormBoundaryAbC123")
+	t.assert(err == nil && boundary == "----WebKitFormBoundaryAbC123", "browser boundary")
+	for _, value := range []str{
+		"", "multipart/form-data", "multipart/mixed; boundary=a", "multipart/form-data; boundary=\"\"",
+		"multipart/form-data; boundary=a; boundary=b", "multipart/form-data; boundary=\"a\r\nb\"",
+		"multipart/form-data; boundary=" + strings.repeat("a", 71),
+	} {
+		_, err = form_boundary(value)
+		t.assert(err != nil, "reject " + value)
+	}
+}
+
+type FailingReader struct {}
+
+pub fn (r *FailingReader) read(dst []u8) (i64, error) {
+	return 0, errors.new("disk on fire")
+}
+
+fn test_source_error(t *testing.T) void {
+	reader, _ := new_reader(&FailingReader{}, "XX")
+	_, err := reader.next_part()
+	t.assert(err != nil && err.error() == "disk on fire", "report the source's error")
+	_, err = reader.next_part()
+	t.assert(err != nil && err.error() == "disk on fire", "errors are permanent")
+}
+
+fn test_fuzz_parts(t *testing.T) void {
+	t.fuzz([][]u8{[]u8(form_body)}, (data []u8) => {
+		whole, whole_err := describe(strings.new_reader(str(data)), "XX")
+		slow, slow_err := describe(&SlowReader{data: data, step: 3}, "XX")
+		t.assert(
+			(whole_err == nil) == (slow_err == nil) && (whole_err != nil || whole == slow),
+			"the result does not depend on how the input arrives",
+		)
+	})
+	t.fuzz([][]u8{[]u8("multipart/form-data; charset=\"a\\\"b\"; boundary=XX")}, (data []u8) => {
+		_, _ = form_boundary(str(data))
+	})
+}

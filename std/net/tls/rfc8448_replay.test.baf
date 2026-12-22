@@ -1,0 +1,478 @@
+// Replays the 1-RTT handshake of RFC 8448, section 3: the key schedule, the
+// handshake messages and every protected record. Values come from
+// rfc8448.test.baf.
+
+import (
+	"bytes"
+	"crypto/ecdh"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"io"
+	"strconv"
+	"testing"
+)
+
+fn rfc8448_suite() Suite {
+	s, ok := suite_by_id(suite_aes_128_gcm_sha256)
+	if !ok {
+		panic("missing TLS_AES_128_GCM_SHA256")
+	}
+	return s
+}
+
+fn hex_is(got []u8, want str) bool {
+	return hex.encode_to_string(got) == want
+}
+
+fn test_rfc8448_shared_secret(t *testing.T) void {
+	client, err := ecdh.new_private_key(.x25519, from_hex(rfc8448_client_private_key))
+	t.assert(err == nil, "client private key")
+	server, err := ecdh.new_private_key(.x25519, from_hex(rfc8448_server_private_key))
+	t.assert(err == nil, "server private key")
+	if client == nil || server == nil {
+		return
+	}
+	t.assert(hex_is(client.public_key().bytes(), rfc8448_client_public_key), "client public key")
+	t.assert(hex_is(server.public_key().bytes(), rfc8448_server_public_key), "server public key")
+	secret, err := client.ecdh(server.public_key())
+	t.assert(err == nil && hex_is(secret, rfc8448_shared_secret), "client's shared secret")
+	secret, err = server.ecdh(client.public_key())
+	t.assert(err == nil && hex_is(secret, rfc8448_shared_secret), "server's shared secret")
+}
+
+fn test_rfc8448_key_schedule(t *testing.T) void {
+	s := rfc8448_suite()
+
+	// The ClientHello is added before the ServerHello picks the hash.
+	var transcript Transcript
+	transcript.add(from_hex(rfc8448_client_hello))
+	transcript.add(from_hex(rfc8448_server_hello))
+	transcript.set_suite(s)
+	t.assert(hex_is(transcript.sum(), rfc8448_hash_server_hello), "transcript through ServerHello")
+
+	ks := new_key_schedule(s, nil)
+	t.assert(hex_is(ks.secret, rfc8448_early_secret), "early secret")
+	t.assert(
+		hex_is(derive_secret(s, ks.secret, "derived", empty_hash(s)), rfc8448_derived_for_handshake),
+		"derived secret for the handshake secret",
+	)
+	ks.advance(from_hex(rfc8448_shared_secret))
+	t.assert(hex_is(ks.secret, rfc8448_handshake_secret), "handshake secret")
+
+	t.assert(
+		hex_is(hkdf_label("c hs traffic", from_hex(rfc8448_hash_server_hello), 32), rfc8448_c_hs_traffic_info),
+		"HkdfLabel for c hs traffic",
+	)
+	t.assert(hex_is(hkdf_label("key", nil, 16), rfc8448_key_info), "HkdfLabel for key")
+	t.assert(hex_is(hkdf_label("iv", nil, 12), rfc8448_iv_info), "HkdfLabel for iv")
+
+	c_hs := ks.derive("c hs traffic", transcript.sum())
+	s_hs := ks.derive("s hs traffic", transcript.sum())
+	t.assert(hex_is(c_hs, rfc8448_c_hs_traffic), "client handshake traffic secret")
+	t.assert(hex_is(s_hs, rfc8448_s_hs_traffic), "server handshake traffic secret")
+
+	key, iv := traffic_key_iv(s, s_hs)
+	t.assert(hex_is(key, rfc8448_s_hs_key) && hex_is(iv, rfc8448_s_hs_iv), "server handshake key and IV")
+	key, iv = traffic_key_iv(s, c_hs)
+	t.assert(hex_is(key, rfc8448_c_hs_key) && hex_is(iv, rfc8448_c_hs_iv), "client handshake key and IV")
+
+	transcript.add(from_hex(rfc8448_encrypted_extensions))
+	transcript.add(from_hex(rfc8448_certificate))
+	transcript.add(from_hex(rfc8448_certificate_verify))
+	t.assert(
+		hex_is(expand_label(s, s_hs, "finished", nil, s.hash_size), rfc8448_s_finished_key),
+		"server finished key",
+	)
+	t.assert(hex_is(finished_verify_data(s, s_hs, transcript.sum()), rfc8448_s_finished), "server Finished")
+	t.assert(finished_matches(s, s_hs, transcript.sum(), from_hex(rfc8448_s_finished)), "server Finished matches")
+	t.assert(!finished_matches(s, c_hs, transcript.sum(), from_hex(rfc8448_s_finished)), "wrong base key")
+	t.assert(!finished_matches(s, s_hs, transcript.sum(), from_hex(rfc8448_s_finished)[:31]), "short verify_data")
+	transcript.add(from_hex(rfc8448_server_finished))
+	t.assert(hex_is(transcript.sum(), rfc8448_hash_server_finished), "transcript through server Finished")
+
+	t.assert(
+		hex_is(derive_secret(s, ks.secret, "derived", empty_hash(s)), rfc8448_derived_for_master),
+		"derived secret for the master secret",
+	)
+	ks.advance(nil)
+	t.assert(hex_is(ks.secret, rfc8448_master_secret), "master secret")
+	c_ap := ks.derive("c ap traffic", transcript.sum())
+	s_ap := ks.derive("s ap traffic", transcript.sum())
+	t.assert(hex_is(c_ap, rfc8448_c_ap_traffic), "client application traffic secret")
+	t.assert(hex_is(s_ap, rfc8448_s_ap_traffic), "server application traffic secret")
+	t.assert(hex_is(ks.derive("exp master", transcript.sum()), rfc8448_exp_master), "exporter master secret")
+	key, iv = traffic_key_iv(s, s_ap)
+	t.assert(hex_is(key, rfc8448_s_ap_key) && hex_is(iv, rfc8448_s_ap_iv), "server application key and IV")
+	key, iv = traffic_key_iv(s, c_ap)
+	t.assert(hex_is(key, rfc8448_c_ap_key) && hex_is(iv, rfc8448_c_ap_iv), "client application key and IV")
+
+	t.assert(
+		hex_is(expand_label(s, c_hs, "finished", nil, s.hash_size), rfc8448_c_finished_key),
+		"client finished key",
+	)
+	t.assert(hex_is(finished_verify_data(s, c_hs, transcript.sum()), rfc8448_c_finished), "client Finished")
+	transcript.add(from_hex(rfc8448_client_finished))
+	t.assert(hex_is(transcript.sum(), rfc8448_hash_client_finished), "transcript through client Finished")
+	res_master := ks.derive("res master", transcript.sum())
+	t.assert(hex_is(res_master, rfc8448_res_master), "resumption master secret")
+	t.assert(
+		hex_is(resumption_psk(s, res_master, from_hex(rfc8448_ticket_nonce)), rfc8448_resumption_psk),
+		"ticket PSK",
+	)
+}
+
+fn u16s_equal(a []u16, b []u16) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn test_rfc8448_client_hello(t *testing.T) void {
+	raw := from_hex(rfc8448_client_hello)
+	m, err := parse_client_hello(raw)
+	t.assert(err == nil, "parse")
+	if m == nil {
+		return
+	}
+	t.assert(m.legacy_version == version_tls12, "legacy_version")
+	t.assert(
+		hex_is(m.random, "cb34ecb1e78163ba1c38c6dacb196a6dffa21a8d9912ec18a2ef6283024dece7"),
+		"random",
+	)
+	t.assert(len(m.session_id) == 0, "session_id")
+	t.assert(
+		u16s_equal(m.cipher_suites, []u16{0x1301, 0x1303, 0x1302}),
+		"cipher_suites",
+	)
+	t.assert(len(m.compression_methods) == 1 && m.compression_methods[0] == 0, "compression_methods")
+	t.assert(m.server_name == "server", "server_name")
+	t.assert(
+		u16s_equal(
+			m.supported_groups,
+			[]u16{0x001d, 0x0017, 0x0018, 0x0019, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104},
+		),
+		"supported_groups",
+	)
+	t.assert(len(m.key_shares) == 1, "one key share")
+	if len(m.key_shares) == 1 {
+		t.assert(m.key_shares[0].group == group_x25519, "key share group")
+		t.assert(hex_is(m.key_shares[0].data, rfc8448_client_public_key), "key share")
+	}
+	t.assert(u16s_equal(m.supported_versions, []u16{version_tls13}), "supported_versions")
+	t.assert(
+		u16s_equal(
+			m.signature_algorithms,
+			[]u16{
+				0x0403, 0x0503, 0x0603, 0x0203, 0x0804, 0x0805, 0x0806, 0x0401,
+				0x0501, 0x0601, 0x0201, 0x0402, 0x0502, 0x0602, 0x0202,
+			},
+		),
+		"signature_algorithms",
+	)
+	t.assert(bytes.equal(m.psk_modes, []u8{psk_mode_dhe_ke}), "psk_key_exchange_modes")
+	t.assert(!m.early_data && m.pre_shared_key == nil && m.cookie == nil, "no PSK, early data or cookie")
+	// renegotiation_info, session_ticket and record_size_limit are kept unparsed.
+	t.assert(len(m.extensions) == 9, "extension count")
+	t.assert(
+		has_extension(m.extensions, 0xff01) && has_extension(m.extensions, 0x23) && has_extension(m.extensions, 0x1c),
+		"unknown extensions kept",
+	)
+
+	// Marshaling writes only the understood extensions, so compare the
+	// result field by field after parsing it again.
+	again, err := parse_client_hello(m.marshal())
+	t.assert(err == nil, "parse marshaled")
+	if again == nil {
+		return
+	}
+	t.assert(bytes.equal(again.random, m.random), "marshaled random")
+	t.assert(u16s_equal(again.cipher_suites, m.cipher_suites), "marshaled cipher_suites")
+	t.assert(again.server_name == m.server_name, "marshaled server_name")
+	t.assert(u16s_equal(again.supported_groups, m.supported_groups), "marshaled supported_groups")
+	t.assert(u16s_equal(again.signature_algorithms, m.signature_algorithms), "marshaled signature_algorithms")
+	t.assert(u16s_equal(again.supported_versions, m.supported_versions), "marshaled supported_versions")
+	t.assert(bytes.equal(again.psk_modes, m.psk_modes), "marshaled psk modes")
+	t.assert(
+		len(again.key_shares) == 1 && bytes.equal(again.key_shares[0].data, m.key_shares[0].data),
+		"marshaled key share",
+	)
+	t.assert(len(again.extensions) == 6, "marshaled extension count")
+}
+
+fn test_rfc8448_server_messages(t *testing.T) void {
+	sh, err := parse_server_hello(from_hex(rfc8448_server_hello))
+	t.assert(err == nil, "parse ServerHello")
+	if sh != nil {
+		t.assert(!sh.is_hello_retry_request(), "not a HelloRetryRequest")
+		t.assert(sh.cipher_suite == suite_aes_128_gcm_sha256, "cipher_suite")
+		t.assert(sh.supported_version == version_tls13, "supported_version")
+		t.assert(sh.key_share.group == group_x25519, "key share group")
+		t.assert(hex_is(sh.key_share.data, rfc8448_server_public_key), "key share")
+		t.assert(hex_is(sh.marshal(), rfc8448_server_hello), "marshal ServerHello")
+	}
+
+	ee, err := parse_encrypted_extensions(from_hex(rfc8448_encrypted_extensions))
+	t.assert(err == nil, "parse EncryptedExtensions")
+	if ee != nil {
+		t.assert(ee.server_name_ack, "server_name acknowledged")
+		t.assert(
+			u16s_equal(
+				ee.supported_groups,
+				[]u16{0x001d, 0x0017, 0x0018, 0x0019, 0x0100, 0x0101, 0x0102, 0x0103, 0x0104},
+			),
+			"supported_groups",
+		)
+		t.assert(has_extension(ee.extensions, 0x1c), "record_size_limit kept")
+		t.assert(ee.alpn_protocol == "" && !ee.early_data, "no ALPN or early data")
+	}
+
+	cert, err := parse_certificate(from_hex(rfc8448_certificate))
+	t.assert(err == nil, "parse Certificate")
+	if cert != nil {
+		t.assert(len(cert.context) == 0, "empty request context")
+		t.assert(len(cert.entries) == 1, "one certificate")
+		if len(cert.entries) == 1 {
+			t.assert(len(cert.entries[0].extensions) == 0, "no certificate extensions")
+			parsed, err := x509.parse_certificate(cert.entries[0].data)
+			t.assert(err == nil && parsed != nil, "the certificate is valid X.509")
+		}
+		t.assert(hex_is(cert.marshal(), rfc8448_certificate), "marshal Certificate")
+	}
+
+	cv, err := parse_certificate_verify(from_hex(rfc8448_certificate_verify))
+	t.assert(err == nil, "parse CertificateVerify")
+	if cv != nil {
+		t.assert(cv.scheme == scheme_rsa_pss_rsae_sha256, "signature scheme")
+		t.assert(len(cv.signature) == 128, "signature length")
+		t.assert(hex_is(cv.marshal(), rfc8448_certificate_verify), "marshal CertificateVerify")
+	}
+
+	for _, fixture := range []str{rfc8448_server_finished, rfc8448_client_finished} {
+		fin, err := parse_finished(from_hex(fixture))
+		t.assert(err == nil && fin != nil && len(fin.verify_data) == 32, "parse Finished")
+		if fin != nil {
+			t.assert(hex_is(fin.marshal(), fixture), "marshal Finished")
+		}
+	}
+
+	nst, err := parse_new_session_ticket(from_hex(rfc8448_new_session_ticket))
+	t.assert(err == nil, "parse NewSessionTicket")
+	if nst != nil {
+		t.assert(nst.lifetime == 30, "ticket lifetime")
+		t.assert(hex_is(nst.nonce, rfc8448_ticket_nonce), "ticket nonce")
+		t.assert(len(nst.ticket) == 178, "ticket length")
+		t.assert(nst.has_early_data && nst.max_early_data_size == 1024, "early_data")
+		t.assert(hex_is(nst.marshal(), rfc8448_new_session_ticket), "marshal NewSessionTicket")
+	}
+}
+
+fn half_conn(t *testing.T, secret str) HalfConn {
+	var h HalfConn
+	t.assert(h.set_traffic_secret(rfc8448_suite(), from_hex(secret)) == nil, "install keys")
+	return h
+}
+
+fn check_seal(t *testing.T, h *HalfConn, content_type u8, data str, record str, what str) void {
+	out, err := h.seal(nil, content_type, from_hex(data), 0)
+	t.assert(err == nil && hex_is(out, record), "seal " + what)
+}
+
+fn check_open(t *testing.T, h *HalfConn, record str, content_type u8, data str, what str) void {
+	got_type, got, err := h.open(from_hex(record))
+	t.assert(err == nil && got_type == content_type && hex_is(got, data), "open " + what)
+}
+
+fn test_rfc8448_records(t *testing.T) void {
+	// Plaintext records. The client's first ClientHello uses version 0x0301.
+	var client_plain HalfConn
+	client_plain.plaintext_version = 0x0301
+	check_seal(t, &client_plain, content_handshake, rfc8448_client_hello, rfc8448_client_hello_record, "ClientHello")
+	var server_plain HalfConn
+	check_seal(t, &server_plain, content_handshake, rfc8448_server_hello, rfc8448_server_hello_record, "ServerHello")
+	check_open(t, &server_plain, rfc8448_client_hello_record, content_handshake, rfc8448_client_hello, "ClientHello")
+
+	// The server's encrypted flight and the client's Finished.
+	server_hs := half_conn(t, rfc8448_s_hs_traffic)
+	check_seal(t, &server_hs, content_handshake, rfc8448_server_flight, rfc8448_server_flight_record, "server flight")
+	client_hs := half_conn(t, rfc8448_c_hs_traffic)
+	check_seal(
+		t,
+		&client_hs,
+		content_handshake,
+		rfc8448_client_finished,
+		rfc8448_client_finished_record,
+		"client Finished",
+	)
+	read_server_hs := half_conn(t, rfc8448_s_hs_traffic)
+	check_open(
+		t,
+		&read_server_hs,
+		rfc8448_server_flight_record,
+		content_handshake,
+		rfc8448_server_flight,
+		"server flight",
+	)
+	read_client_hs := half_conn(t, rfc8448_c_hs_traffic)
+	check_open(
+		t,
+		&read_client_hs,
+		rfc8448_client_finished_record,
+		content_handshake,
+		rfc8448_client_finished,
+		"client Finished",
+	)
+
+	// Application traffic: the sequence numbers continue across content types.
+	server_ap := half_conn(t, rfc8448_s_ap_traffic)
+	check_seal(
+		t,
+		&server_ap,
+		content_handshake,
+		rfc8448_new_session_ticket,
+		rfc8448_new_session_ticket_record,
+		"NewSessionTicket",
+	)
+	check_seal(t, &server_ap, content_application_data, rfc8448_server_data, rfc8448_server_data_record, "server data")
+	check_seal(t, &server_ap, content_alert, rfc8448_client_alert, rfc8448_server_alert_record, "server alert")
+	client_ap := half_conn(t, rfc8448_c_ap_traffic)
+	check_seal(t, &client_ap, content_application_data, rfc8448_client_data, rfc8448_client_data_record, "client data")
+	check_seal(t, &client_ap, content_alert, rfc8448_client_alert, rfc8448_client_alert_record, "client alert")
+
+	read_server_ap := half_conn(t, rfc8448_s_ap_traffic)
+	check_open(
+		t,
+		&read_server_ap,
+		rfc8448_new_session_ticket_record,
+		content_handshake,
+		rfc8448_new_session_ticket,
+		"NewSessionTicket",
+	)
+	check_open(
+		t,
+		&read_server_ap,
+		rfc8448_server_data_record,
+		content_application_data,
+		rfc8448_server_data,
+		"server data",
+	)
+	check_open(t, &read_server_ap, rfc8448_server_alert_record, content_alert, rfc8448_client_alert, "server alert")
+	read_client_ap := half_conn(t, rfc8448_c_ap_traffic)
+	check_open(
+		t,
+		&read_client_ap,
+		rfc8448_client_data_record,
+		content_application_data,
+		rfc8448_client_data,
+		"client data",
+	)
+	check_open(t, &read_client_ap, rfc8448_client_alert_record, content_alert, rfc8448_client_alert, "client alert")
+}
+
+// Returns at most `chunk` bytes per read.
+type ChunkReader struct {
+	data  []u8
+	chunk i64
+}
+
+fn (c *ChunkReader) read(buf []u8) (i64, error) {
+	if len(c.data) == 0 {
+		return 0, io.eof()
+	}
+	n := c.chunk
+	if n > len(buf) {
+		n = len(buf)
+	}
+	if n > len(c.data) {
+		n = len(c.data)
+	}
+	_ = copy(buf, c.data[:n])
+	c.data = c.data[n:]
+	return n, nil
+}
+
+// Reads the server's side of the trace as a client would, from one byte
+// stream delivered in chunks of the given size.
+fn read_server_stream(t *testing.T, chunk i64) void {
+	var stream []u8
+	for _, record := range []str{
+		rfc8448_server_hello_record,
+		rfc8448_server_flight_record,
+		rfc8448_new_session_ticket_record,
+		rfc8448_server_data_record,
+		rfc8448_server_alert_record,
+	} {
+		stream = append(stream, ...from_hex(record))
+	}
+	what := "chunks of " + strconv.itoa(chunk)
+	reader := new_record_reader(&ChunkReader{data: stream, chunk: chunk})
+	s := rfc8448_suite()
+	var read HalfConn
+	var handshake HandshakeBuffer
+	var messages []str
+	var app_data []u8
+	var alert []u8
+	for {
+		record, err := reader.next()
+		if err != nil {
+			t.assert(errors.is(err, io.eof()), "clean end of stream, " + what)
+			break
+		}
+		content_type, data, err := read.open(record)
+		t.assert(err == nil, "open record, " + what)
+		if err != nil {
+			return
+		}
+		switch content_type {
+		case content_handshake:
+			handshake.add(data)
+			for {
+				msg, err := handshake.next()
+				t.assert(err == nil, "reassemble, " + what)
+				if msg == nil {
+					break
+				}
+				messages = append(messages, hex.encode_to_string(msg))
+				switch msg[0] {
+				case msg_server_hello:
+					t.assert(handshake.empty(), "key change on a message boundary")
+					t.assert(read.set_traffic_secret(s, from_hex(rfc8448_s_hs_traffic)) == nil, "handshake keys")
+				case msg_finished:
+					t.assert(handshake.empty(), "key change on a message boundary")
+					t.assert(read.set_traffic_secret(s, from_hex(rfc8448_s_ap_traffic)) == nil, "application keys")
+				}
+			}
+		case content_application_data:
+			app_data = append(app_data, ...data)
+		case content_alert:
+			alert = append(alert, ...data)
+		}
+	}
+	want := []str{
+		rfc8448_server_hello,
+		rfc8448_encrypted_extensions,
+		rfc8448_certificate,
+		rfc8448_certificate_verify,
+		rfc8448_server_finished,
+		rfc8448_new_session_ticket,
+	}
+	t.assert(len(messages) == len(want), "message count, " + what)
+	for i := 0; i < len(want) && i < len(messages); i++ {
+		t.assert(messages[i] == want[i], "message " + strconv.itoa(i) + ", " + what)
+	}
+	t.assert(hex_is(app_data, rfc8448_server_data), "application data, " + what)
+	t.assert(hex_is(alert, rfc8448_client_alert), "close_notify, " + what)
+}
+
+fn test_rfc8448_stream(t *testing.T) void {
+	read_server_stream(t, 1)
+	read_server_stream(t, 7)
+	read_server_stream(t, 1000)
+	read_server_stream(t, 100000)
+}

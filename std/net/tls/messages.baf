@@ -1,0 +1,955 @@
+// Handshake messages (RFC 8446, section 4): parsing with strict length and
+// encoding checks, and marshaling.
+//
+// Every message starts with a 1-byte type and a 3-byte body length. Parsers
+// take the whole message, keep it as `raw` for the transcript, and return
+// slices that share its storage. They check structure and the rules that a
+// message can be judged by alone, such as duplicate extensions or an
+// extension in a message that may not carry it. Whether a peer may send a
+// particular message or extension at this point in the handshake is for
+// the handshake state machine to decide.
+
+import "bytes"
+
+// The size of a handshake message header: type and 24-bit length.
+const handshake_header_size i64 = 4
+
+// One extension as it appears on the wire.
+type Extension struct {
+	kind u16
+	data []u8
+}
+
+// One key share: a group and that group's key exchange value.
+type KeyShare struct {
+	group u16
+	data  []u8
+}
+
+fn malformed(what str) error {
+	return decode_error("malformed " + what)
+}
+
+// Returns msg's body after checking its type and length.
+fn message_body(msg []u8, kind u8) ([]u8, error) {
+	if len(msg) < handshake_header_size || msg[0] != kind {
+		return nil, alert_error(.unexpected_message, "unexpected handshake message")
+	}
+	length := i64(msg[1]) << 16 | i64(msg[2]) << 8 | i64(msg[3])
+	if length != len(msg) - handshake_header_size {
+		return nil, decode_error("handshake message length mismatch")
+	}
+	return msg[handshake_header_size:], nil
+}
+
+// Starts a handshake message of the given type. End it with `b.end`.
+fn begin_message(b *Builder, kind u8) Mark {
+	b.add_u8(kind)
+	return b.begin(3)
+}
+
+// Starts an extension of the given type. End it with `b.end`.
+fn begin_extension(b *Builder, kind u16) Mark {
+	b.add_u16(kind)
+	return b.begin(2)
+}
+
+// The messages an extension may appear in, as a bit set.
+const in_client_hello i64 = 1 << 0
+const in_server_hello i64 = 1 << 1
+const in_hello_retry_request i64 = 1 << 2
+const in_encrypted_extensions i64 = 1 << 3
+const in_certificate i64 = 1 << 4
+const in_certificate_request i64 = 1 << 5
+const in_new_session_ticket i64 = 1 << 6
+
+// Returns the messages that may carry a known extension type, from the
+// table in RFC 8446, section 4.2, or false for a type this package does not
+// know.
+fn extension_messages(kind u16) (i64, bool) {
+	switch kind {
+	case ext_server_name, ext_supported_groups, ext_alpn:
+		return in_client_hello | in_encrypted_extensions, true
+	case ext_status_request, ext_signed_certificate_timestamp:
+		return in_client_hello | in_certificate_request | in_certificate, true
+	case ext_signature_algorithms, ext_signature_algorithms_cert, ext_certificate_authorities:
+		return in_client_hello | in_certificate_request, true
+	case ext_pre_shared_key:
+		return in_client_hello | in_server_hello, true
+	case ext_early_data:
+		return in_client_hello | in_encrypted_extensions | in_new_session_ticket, true
+	case ext_supported_versions, ext_key_share:
+		return in_client_hello | in_server_hello | in_hello_retry_request, true
+	case ext_cookie:
+		return in_client_hello | in_hello_retry_request, true
+	case ext_psk_key_exchange_modes, ext_post_handshake_auth:
+		return in_client_hello, true
+	case ext_oid_filters:
+		return in_certificate_request, true
+	}
+	return 0, false
+}
+
+// Reads a 2-byte-prefixed extension list. A repeated extension type, or a
+// known extension in a message that may not carry it, is an illegal_parameter
+// alert (RFC 8446, section 4.2). Unknown types are kept.
+fn read_extensions(r *Reader, message i64) ([]Extension, error) {
+	data := r.read_vec16() or {
+		return nil, malformed("extensions")
+	}
+	er := Reader{data: data}
+	var list []Extension
+	seen := make(map[u16]bool)
+	for !er.empty() {
+		kind := er.read_u16() or {
+			return nil, malformed("extension")
+		}
+		body := er.read_vec16() or {
+			return nil, malformed("extension")
+		}
+		_, dup := seen[kind]
+		if dup {
+			return nil, alert_error(.illegal_parameter, "duplicate extension")
+		}
+		seen[kind] = true
+		allowed, known := extension_messages(kind)
+		if known && allowed & message == 0 {
+			return nil, alert_error(.illegal_parameter, "extension not allowed in this message")
+		}
+		list = append(list, Extension{kind: kind, data: body})
+	}
+	return list, nil
+}
+
+fn write_extensions(b *Builder, list []Extension) void {
+	m := b.begin(2)
+	for _, ext := range list {
+		b.add_u16(ext.kind)
+		b.add_vec16(ext.data)
+	}
+	b.end(m)
+}
+
+fn has_extension(list []Extension, kind u16) bool {
+	for _, ext := range list {
+		if ext.kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// Parses the contents of a vector of u16 values that holds at least
+// min_count of them.
+fn parse_u16_list(data []u8, min_count i64) ([]u16, bool) {
+	if len(data) % 2 != 0 || len(data) < 2 * min_count {
+		return nil, false
+	}
+	out := make([]u16, len(data) / 2)
+	for i := 0; i < len(out); i++ {
+		out[i] = u16(data[2 * i]) << 8 | u16(data[2 * i + 1])
+	}
+	return out, true
+}
+
+// Parses an extension body that is exactly one 2-byte-prefixed u16 list
+// with at least one entry.
+fn parse_u16_vec16(data []u8, what str) ([]u16, error) {
+	r := Reader{data: data}
+	list := r.read_vec16() or {
+		return nil, malformed(what)
+	}
+	values := parse_u16_list(list, 1) or {
+		return nil, malformed(what)
+	}
+	if !r.empty() {
+		return nil, malformed(what)
+	}
+	return values, nil
+}
+
+fn add_u16_vec16(b *Builder, values []u16) void {
+	m := b.begin(2)
+	for _, v := range values {
+		b.add_u16(v)
+	}
+	b.end(m)
+}
+
+// Parses a server_name extension from a ClientHello (RFC 6066, section 3),
+// returning its host name. Names of other types are skipped.
+fn parse_server_name(data []u8) (str, error) {
+	r := Reader{data: data}
+	list := r.read_vec16() or {
+		return "", malformed("server_name")
+	}
+	if !r.empty() || len(list) == 0 {
+		return "", malformed("server_name")
+	}
+	lr := Reader{data: list}
+	name := ""
+	found := false
+	for !lr.empty() {
+		kind := lr.read_u8() or {
+			return "", malformed("server_name")
+		}
+		value := lr.read_vec16() or {
+			return "", malformed("server_name")
+		}
+		if kind != 0 {
+			continue
+		}
+		if found || len(value) == 0 {
+			return "", malformed("server_name")
+		}
+		for _, c := range value {
+			if c <= 0x20 || c >= 0x7f {
+				return "", malformed("server_name")
+			}
+		}
+		name = str(value)
+		found = true
+	}
+	return name, nil
+}
+
+// Parses an ALPN ProtocolNameList (RFC 7301, section 3.1).
+fn parse_alpn(data []u8) ([]str, error) {
+	r := Reader{data: data}
+	list := r.read_vec16() or {
+		return nil, malformed("application_layer_protocol_negotiation")
+	}
+	if !r.empty() || len(list) == 0 {
+		return nil, malformed("application_layer_protocol_negotiation")
+	}
+	lr := Reader{data: list}
+	var names []str
+	for !lr.empty() {
+		name := lr.read_vec8() or {
+			return nil, malformed("application_layer_protocol_negotiation")
+		}
+		if len(name) == 0 {
+			return nil, malformed("application_layer_protocol_negotiation")
+		}
+		names = append(names, str(name))
+	}
+	return names, nil
+}
+
+fn add_alpn(b *Builder, names []str) void {
+	m := b.begin(2)
+	for _, name := range names {
+		b.add_vec8([]u8(name))
+	}
+	b.end(m)
+}
+
+fn parse_key_share_entry(r *Reader) (KeyShare, bool) {
+	group := r.read_u16() or {
+		return KeyShare{}, false
+	}
+	data := r.read_vec16() or {
+		return KeyShare{}, false
+	}
+	if len(data) == 0 {
+		return KeyShare{}, false
+	}
+	return KeyShare{group: group, data: data}, true
+}
+
+fn add_key_share_entry(b *Builder, share KeyShare) void {
+	b.add_u16(share.group)
+	b.add_vec16(share.data)
+}
+
+// ClientHello (RFC 8446, section 4.1.2).
+type ClientHello struct {
+	raw                       []u8
+	legacy_version            u16
+	random                    []u8
+	session_id                []u8
+	cipher_suites             []u16
+	compression_methods       []u8
+	extensions                []Extension
+	server_name               str
+	supported_groups          []u16
+	// Nil omits the extension; an empty non-nil slice requests a retry.
+	key_shares                []KeyShare
+	supported_versions        []u16
+	signature_algorithms      []u16
+	signature_algorithms_cert []u16
+	alpn_protocols            []str
+	psk_modes                 []u8
+	cookie                    []u8
+	early_data                bool
+	pre_shared_key            []u8
+}
+
+fn parse_client_hello(msg []u8) (*ClientHello, error) {
+	body := try message_body(msg, msg_client_hello)
+	r := Reader{data: body}
+	m := &ClientHello{raw: msg}
+	m.legacy_version = r.read_u16() or {
+		return nil, malformed("ClientHello")
+	}
+	m.random = r.read_bytes(32) or {
+		return nil, malformed("ClientHello")
+	}
+	m.session_id = r.read_vec8() or {
+		return nil, malformed("ClientHello")
+	}
+	suites := r.read_vec16() or {
+		return nil, malformed("ClientHello")
+	}
+	m.cipher_suites = parse_u16_list(suites, 1) or {
+		return nil, malformed("ClientHello cipher suites")
+	}
+	m.compression_methods = r.read_vec8() or {
+		return nil, malformed("ClientHello")
+	}
+	if len(m.session_id) > 32 || len(m.compression_methods) == 0 {
+		return nil, malformed("ClientHello")
+	}
+	if r.empty() {
+		// A ClientHello for TLS 1.2 or earlier may omit extensions.
+		return m, nil
+	}
+	m.extensions = try read_extensions(&r, in_client_hello)
+	if !r.empty() {
+		return nil, malformed("ClientHello")
+	}
+	for i, ext := range m.extensions {
+		switch ext.kind {
+		case ext_server_name:
+			m.server_name = try parse_server_name(ext.data)
+		case ext_supported_groups:
+			m.supported_groups = try parse_u16_vec16(ext.data, "supported_groups")
+		case ext_signature_algorithms:
+			m.signature_algorithms = try parse_u16_vec16(ext.data, "signature_algorithms")
+		case ext_signature_algorithms_cert:
+			m.signature_algorithms_cert = try parse_u16_vec16(ext.data, "signature_algorithms_cert")
+		case ext_alpn:
+			m.alpn_protocols = try parse_alpn(ext.data)
+		case ext_supported_versions:
+			er := Reader{data: ext.data}
+			list := er.read_vec8() or {
+				return nil, malformed("supported_versions")
+			}
+			m.supported_versions = parse_u16_list(list, 1) or {
+				return nil, malformed("supported_versions")
+			}
+			if !er.empty() {
+				return nil, malformed("supported_versions")
+			}
+		case ext_psk_key_exchange_modes:
+			er := Reader{data: ext.data}
+			m.psk_modes = er.read_vec8() or {
+				return nil, malformed("psk_key_exchange_modes")
+			}
+			if len(m.psk_modes) == 0 || !er.empty() {
+				return nil, malformed("psk_key_exchange_modes")
+			}
+		case ext_cookie:
+			er := Reader{data: ext.data}
+			m.cookie = er.read_vec16() or {
+				return nil, malformed("cookie")
+			}
+			if len(m.cookie) == 0 || !er.empty() {
+				return nil, malformed("cookie")
+			}
+		case ext_early_data:
+			if len(ext.data) != 0 {
+				return nil, malformed("early_data")
+			}
+			m.early_data = true
+		case ext_key_share:
+			er := Reader{data: ext.data}
+			list := er.read_vec16() or {
+				return nil, malformed("key_share")
+			}
+			if !er.empty() {
+				return nil, malformed("key_share")
+			}
+			m.key_shares = make([]KeyShare, 0)
+			lr := Reader{data: list}
+			for !lr.empty() {
+				share := parse_key_share_entry(&lr) or {
+					return nil, malformed("key_share")
+				}
+				for _, other := range m.key_shares {
+					if other.group == share.group {
+						return nil, alert_error(.illegal_parameter, "duplicate key share group")
+					}
+				}
+				m.key_shares = append(m.key_shares, share)
+			}
+		case ext_pre_shared_key:
+			// RFC 8446, section 4.2.11: it must be the last extension.
+			if i != len(m.extensions) - 1 {
+				return nil, alert_error(.illegal_parameter, "pre_shared_key is not the last extension")
+			}
+			m.pre_shared_key = ext.data
+		}
+	}
+	return m, nil
+}
+
+// Encodes m with legacy_version 0x0303 and the null compression method. It
+// writes the extensions this package understands from m's fields, in a
+// fixed order, and ignores `extensions`.
+fn (m *ClientHello) marshal() []u8 {
+	var b Builder
+	msg := begin_message(&b, msg_client_hello)
+	b.add_u16(version_tls12)
+	b.add_bytes(m.random)
+	b.add_vec8(m.session_id)
+	add_u16_vec16(&b, m.cipher_suites)
+	b.add_vec8([]u8{0})
+	exts := b.begin(2)
+	if m.server_name != "" {
+		e := begin_extension(&b, ext_server_name)
+		list := b.begin(2)
+		b.add_u8(0)
+		b.add_vec16([]u8(m.server_name))
+		b.end(list)
+		b.end(e)
+	}
+	if len(m.supported_groups) > 0 {
+		e := begin_extension(&b, ext_supported_groups)
+		add_u16_vec16(&b, m.supported_groups)
+		b.end(e)
+	}
+	if len(m.signature_algorithms) > 0 {
+		e := begin_extension(&b, ext_signature_algorithms)
+		add_u16_vec16(&b, m.signature_algorithms)
+		b.end(e)
+	}
+	if len(m.signature_algorithms_cert) > 0 {
+		e := begin_extension(&b, ext_signature_algorithms_cert)
+		add_u16_vec16(&b, m.signature_algorithms_cert)
+		b.end(e)
+	}
+	if len(m.alpn_protocols) > 0 {
+		e := begin_extension(&b, ext_alpn)
+		add_alpn(&b, m.alpn_protocols)
+		b.end(e)
+	}
+	if len(m.supported_versions) > 0 {
+		e := begin_extension(&b, ext_supported_versions)
+		list := b.begin(1)
+		for _, v := range m.supported_versions {
+			b.add_u16(v)
+		}
+		b.end(list)
+		b.end(e)
+	}
+	if len(m.psk_modes) > 0 {
+		e := begin_extension(&b, ext_psk_key_exchange_modes)
+		b.add_vec8(m.psk_modes)
+		b.end(e)
+	}
+	if len(m.cookie) > 0 {
+		e := begin_extension(&b, ext_cookie)
+		b.add_vec16(m.cookie)
+		b.end(e)
+	}
+	if m.key_shares != nil {
+		e := begin_extension(&b, ext_key_share)
+		list := b.begin(2)
+		for _, share := range m.key_shares {
+			add_key_share_entry(&b, share)
+		}
+		b.end(list)
+		b.end(e)
+	}
+	if m.early_data {
+		e := begin_extension(&b, ext_early_data)
+		b.end(e)
+	}
+	if len(m.pre_shared_key) > 0 {
+		e := begin_extension(&b, ext_pre_shared_key)
+		b.add_bytes(m.pre_shared_key)
+		b.end(e)
+	}
+	b.end(exts)
+	b.end(msg)
+	return b.bytes()
+}
+
+// ServerHello (RFC 8446, section 4.1.3), which is also the form of a
+// HelloRetryRequest.
+type ServerHello struct {
+	raw                []u8
+	legacy_version     u16
+	random             []u8
+	session_id         []u8
+	cipher_suite       u16
+	compression_method u8
+	extensions         []Extension
+	supported_version  u16
+	// The server's key share. Unset in a HelloRetryRequest.
+	key_share          KeyShare
+	// The group a HelloRetryRequest asks the client to use, or zero.
+	selected_group     u16
+	cookie             []u8
+	has_psk            bool
+	selected_identity  u16
+}
+
+fn is_hello_retry_random(random []u8) bool {
+	hrr := hello_retry_request_random()
+	return bytes.equal(random, hrr[:])
+}
+
+// Reports whether m is a HelloRetryRequest.
+fn (m *ServerHello) is_hello_retry_request() bool {
+	return is_hello_retry_random(m.random)
+}
+
+fn parse_server_hello(msg []u8) (*ServerHello, error) {
+	body := try message_body(msg, msg_server_hello)
+	r := Reader{data: body}
+	m := &ServerHello{raw: msg}
+	m.legacy_version = r.read_u16() or {
+		return nil, malformed("ServerHello")
+	}
+	m.random = r.read_bytes(32) or {
+		return nil, malformed("ServerHello")
+	}
+	m.session_id = r.read_vec8() or {
+		return nil, malformed("ServerHello")
+	}
+	m.cipher_suite = r.read_u16() or {
+		return nil, malformed("ServerHello")
+	}
+	m.compression_method = r.read_u8() or {
+		return nil, malformed("ServerHello")
+	}
+	if len(m.session_id) > 32 {
+		return nil, malformed("ServerHello")
+	}
+	if r.empty() {
+		return m, nil
+	}
+	retry := m.is_hello_retry_request()
+	context := in_server_hello
+	if retry {
+		context = in_hello_retry_request
+	}
+	m.extensions = try read_extensions(&r, context)
+	if !r.empty() {
+		return nil, malformed("ServerHello")
+	}
+	for _, ext := range m.extensions {
+		er := Reader{data: ext.data}
+		switch ext.kind {
+		case ext_supported_versions:
+			m.supported_version = er.read_u16() or {
+				return nil, malformed("supported_versions")
+			}
+		case ext_key_share:
+			if retry {
+				m.selected_group = er.read_u16() or {
+					return nil, malformed("key_share")
+				}
+			} else {
+				m.key_share = parse_key_share_entry(&er) or {
+					return nil, malformed("key_share")
+				}
+			}
+		case ext_cookie:
+			m.cookie = er.read_vec16() or {
+				return nil, malformed("cookie")
+			}
+			if len(m.cookie) == 0 {
+				return nil, malformed("cookie")
+			}
+		case ext_pre_shared_key:
+			m.selected_identity = er.read_u16() or {
+				return nil, malformed("pre_shared_key")
+			}
+			m.has_psk = true
+		default:
+			continue
+		}
+		if !er.empty() {
+			return nil, malformed("ServerHello extension")
+		}
+	}
+	return m, nil
+}
+
+// Encodes m with legacy_version 0x0303 and the null compression method. A
+// HelloRetryRequest is written when m's random is the HelloRetryRequest
+// value.
+fn (m *ServerHello) marshal() []u8 {
+	var b Builder
+	msg := begin_message(&b, msg_server_hello)
+	b.add_u16(version_tls12)
+	b.add_bytes(m.random)
+	b.add_vec8(m.session_id)
+	b.add_u16(m.cipher_suite)
+	b.add_u8(0)
+	exts := b.begin(2)
+	if m.is_hello_retry_request() {
+		if m.selected_group != 0 {
+			e := begin_extension(&b, ext_key_share)
+			b.add_u16(m.selected_group)
+			b.end(e)
+		}
+	} else if m.key_share.group != 0 {
+		e := begin_extension(&b, ext_key_share)
+		add_key_share_entry(&b, m.key_share)
+		b.end(e)
+	}
+	if m.supported_version != 0 {
+		e := begin_extension(&b, ext_supported_versions)
+		b.add_u16(m.supported_version)
+		b.end(e)
+	}
+	if len(m.cookie) > 0 {
+		e := begin_extension(&b, ext_cookie)
+		b.add_vec16(m.cookie)
+		b.end(e)
+	}
+	if m.has_psk {
+		e := begin_extension(&b, ext_pre_shared_key)
+		b.add_u16(m.selected_identity)
+		b.end(e)
+	}
+	b.end(exts)
+	b.end(msg)
+	return b.bytes()
+}
+
+// EncryptedExtensions (RFC 8446, section 4.3.1).
+type EncryptedExtensions struct {
+	raw              []u8
+	extensions       []Extension
+	// The server acknowledged the client's server_name.
+	server_name_ack  bool
+	supported_groups []u16
+	alpn_protocol    str
+	early_data       bool
+}
+
+fn parse_encrypted_extensions(msg []u8) (*EncryptedExtensions, error) {
+	body := try message_body(msg, msg_encrypted_extensions)
+	r := Reader{data: body}
+	m := &EncryptedExtensions{raw: msg}
+	m.extensions = try read_extensions(&r, in_encrypted_extensions)
+	if !r.empty() {
+		return nil, malformed("EncryptedExtensions")
+	}
+	for _, ext := range m.extensions {
+		switch ext.kind {
+		case ext_server_name:
+			if len(ext.data) != 0 {
+				return nil, malformed("server_name")
+			}
+			m.server_name_ack = true
+		case ext_supported_groups:
+			m.supported_groups = try parse_u16_vec16(ext.data, "supported_groups")
+		case ext_alpn:
+			names := try parse_alpn(ext.data)
+			if len(names) != 1 {
+				return nil, malformed("application_layer_protocol_negotiation")
+			}
+			m.alpn_protocol = names[0]
+		case ext_early_data:
+			if len(ext.data) != 0 {
+				return nil, malformed("early_data")
+			}
+			m.early_data = true
+		}
+	}
+	return m, nil
+}
+
+fn (m *EncryptedExtensions) marshal() []u8 {
+	var b Builder
+	msg := begin_message(&b, msg_encrypted_extensions)
+	exts := b.begin(2)
+	if len(m.supported_groups) > 0 {
+		e := begin_extension(&b, ext_supported_groups)
+		add_u16_vec16(&b, m.supported_groups)
+		b.end(e)
+	}
+	if m.alpn_protocol != "" {
+		e := begin_extension(&b, ext_alpn)
+		add_alpn(&b, []str{m.alpn_protocol})
+		b.end(e)
+	}
+	if m.server_name_ack {
+		e := begin_extension(&b, ext_server_name)
+		b.end(e)
+	}
+	if m.early_data {
+		e := begin_extension(&b, ext_early_data)
+		b.end(e)
+	}
+	b.end(exts)
+	b.end(msg)
+	return b.bytes()
+}
+
+// One certificate in a Certificate message, with its extensions.
+type CertificateEntry struct {
+	data       []u8
+	extensions []Extension
+}
+
+// Certificate (RFC 8446, section 4.4.2). The first entry is the sender's
+// own certificate.
+type CertificateMsg struct {
+	raw     []u8
+	context []u8
+	entries []CertificateEntry
+}
+
+fn parse_certificate(msg []u8) (*CertificateMsg, error) {
+	body := try message_body(msg, msg_certificate)
+	r := Reader{data: body}
+	m := &CertificateMsg{raw: msg}
+	m.context = r.read_vec8() or {
+		return nil, malformed("Certificate")
+	}
+	list := r.read_vec24() or {
+		return nil, malformed("Certificate")
+	}
+	if !r.empty() {
+		return nil, malformed("Certificate")
+	}
+	lr := Reader{data: list}
+	for !lr.empty() {
+		data := lr.read_vec24() or {
+			return nil, malformed("Certificate")
+		}
+		if len(data) == 0 {
+			return nil, malformed("Certificate")
+		}
+		exts := try read_extensions(&lr, in_certificate)
+		m.entries = append(m.entries, CertificateEntry{data: data, extensions: exts})
+	}
+	return m, nil
+}
+
+fn (m *CertificateMsg) marshal() []u8 {
+	var b Builder
+	msg := begin_message(&b, msg_certificate)
+	b.add_vec8(m.context)
+	list := b.begin(3)
+	for _, entry := range m.entries {
+		b.add_vec24(entry.data)
+		write_extensions(&b, entry.extensions)
+	}
+	b.end(list)
+	b.end(msg)
+	return b.bytes()
+}
+
+// CertificateRequest (RFC 8446, section 4.3.2).
+type CertificateRequest struct {
+	raw                       []u8
+	context                   []u8
+	extensions                []Extension
+	signature_algorithms      []u16
+	signature_algorithms_cert []u16
+}
+
+fn parse_certificate_request(msg []u8) (*CertificateRequest, error) {
+	body := try message_body(msg, msg_certificate_request)
+	r := Reader{data: body}
+	m := &CertificateRequest{raw: msg}
+	m.context = r.read_vec8() or {
+		return nil, malformed("CertificateRequest")
+	}
+	m.extensions = try read_extensions(&r, in_certificate_request)
+	if !r.empty() {
+		return nil, malformed("CertificateRequest")
+	}
+	for _, ext := range m.extensions {
+		switch ext.kind {
+		case ext_signature_algorithms:
+			m.signature_algorithms = try parse_u16_vec16(ext.data, "signature_algorithms")
+		case ext_signature_algorithms_cert:
+			m.signature_algorithms_cert = try parse_u16_vec16(ext.data, "signature_algorithms_cert")
+		}
+	}
+	if len(m.signature_algorithms) == 0 {
+		return nil, alert_error(.missing_extension, "CertificateRequest without signature_algorithms")
+	}
+	return m, nil
+}
+
+fn (m *CertificateRequest) marshal() []u8 {
+	var b Builder
+	msg := begin_message(&b, msg_certificate_request)
+	b.add_vec8(m.context)
+	exts := b.begin(2)
+	e := begin_extension(&b, ext_signature_algorithms)
+	add_u16_vec16(&b, m.signature_algorithms)
+	b.end(e)
+	if len(m.signature_algorithms_cert) > 0 {
+		e2 := begin_extension(&b, ext_signature_algorithms_cert)
+		add_u16_vec16(&b, m.signature_algorithms_cert)
+		b.end(e2)
+	}
+	b.end(exts)
+	b.end(msg)
+	return b.bytes()
+}
+
+// CertificateVerify (RFC 8446, section 4.4.3).
+type CertificateVerify struct {
+	raw       []u8
+	scheme    u16
+	signature []u8
+}
+
+fn parse_certificate_verify(msg []u8) (*CertificateVerify, error) {
+	body := try message_body(msg, msg_certificate_verify)
+	r := Reader{data: body}
+	m := &CertificateVerify{raw: msg}
+	m.scheme = r.read_u16() or {
+		return nil, malformed("CertificateVerify")
+	}
+	m.signature = r.read_vec16() or {
+		return nil, malformed("CertificateVerify")
+	}
+	if !r.empty() {
+		return nil, malformed("CertificateVerify")
+	}
+	return m, nil
+}
+
+fn (m *CertificateVerify) marshal() []u8 {
+	var b Builder
+	msg := begin_message(&b, msg_certificate_verify)
+	b.add_u16(m.scheme)
+	b.add_vec16(m.signature)
+	b.end(msg)
+	return b.bytes()
+}
+
+// Finished (RFC 8446, section 4.4.4). The caller checks that verify_data
+// has the transcript hash's length.
+type Finished struct {
+	raw         []u8
+	verify_data []u8
+}
+
+fn parse_finished(msg []u8) (*Finished, error) {
+	body := try message_body(msg, msg_finished)
+	return &Finished{raw: msg, verify_data: body}, nil
+}
+
+fn (m *Finished) marshal() []u8 {
+	var b Builder
+	msg := begin_message(&b, msg_finished)
+	b.add_bytes(m.verify_data)
+	b.end(msg)
+	return b.bytes()
+}
+
+// NewSessionTicket (RFC 8446, section 4.6.1).
+type NewSessionTicket struct {
+	raw                 []u8
+	lifetime            u32
+	age_add             u32
+	nonce               []u8
+	ticket              []u8
+	extensions          []Extension
+	// Set when the early_data extension allows 0-RTT data with this ticket.
+	max_early_data_size u32
+	has_early_data      bool
+}
+
+fn parse_new_session_ticket(msg []u8) (*NewSessionTicket, error) {
+	body := try message_body(msg, msg_new_session_ticket)
+	r := Reader{data: body}
+	m := &NewSessionTicket{raw: msg}
+	m.lifetime = r.read_u32() or {
+		return nil, malformed("NewSessionTicket")
+	}
+	m.age_add = r.read_u32() or {
+		return nil, malformed("NewSessionTicket")
+	}
+	m.nonce = r.read_vec8() or {
+		return nil, malformed("NewSessionTicket")
+	}
+	m.ticket = r.read_vec16() or {
+		return nil, malformed("NewSessionTicket")
+	}
+	if len(m.ticket) == 0 {
+		return nil, malformed("NewSessionTicket")
+	}
+	m.extensions = try read_extensions(&r, in_new_session_ticket)
+	if !r.empty() {
+		return nil, malformed("NewSessionTicket")
+	}
+	if m.lifetime > max_ticket_lifetime {
+		return nil, alert_error(.illegal_parameter, "ticket lifetime exceeds seven days")
+	}
+	for _, ext := range m.extensions {
+		if ext.kind == ext_early_data {
+			er := Reader{data: ext.data}
+			m.max_early_data_size = er.read_u32() or {
+				return nil, malformed("early_data")
+			}
+			if !er.empty() {
+				return nil, malformed("early_data")
+			}
+			m.has_early_data = true
+		}
+	}
+	return m, nil
+}
+
+fn (m *NewSessionTicket) marshal() []u8 {
+	var b Builder
+	msg := begin_message(&b, msg_new_session_ticket)
+	b.add_u32(m.lifetime)
+	b.add_u32(m.age_add)
+	b.add_vec8(m.nonce)
+	b.add_vec16(m.ticket)
+	exts := b.begin(2)
+	if m.has_early_data {
+		e := begin_extension(&b, ext_early_data)
+		b.add_u32(m.max_early_data_size)
+		b.end(e)
+	}
+	b.end(exts)
+	b.end(msg)
+	return b.bytes()
+}
+
+// KeyUpdate (RFC 8446, section 4.6.3).
+type KeyUpdate struct {
+	raw            []u8
+	// The sender asks the receiver to update its own sending keys too.
+	request_update bool
+}
+
+fn parse_key_update(msg []u8) (*KeyUpdate, error) {
+	body := try message_body(msg, msg_key_update)
+	if len(body) != 1 {
+		return nil, malformed("KeyUpdate")
+	}
+	if body[0] > 1 {
+		return nil, alert_error(.illegal_parameter, "invalid KeyUpdate request")
+	}
+	return &KeyUpdate{raw: msg, request_update: body[0] == 1}, nil
+}
+
+fn (m *KeyUpdate) marshal() []u8 {
+	var b Builder
+	msg := begin_message(&b, msg_key_update)
+	if m.request_update {
+		b.add_u8(1)
+	} else {
+		b.add_u8(0)
+	}
+	b.end(msg)
+	return b.bytes()
+}

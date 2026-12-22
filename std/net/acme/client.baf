@@ -1,0 +1,555 @@
+// ACME HTTP/JWS transport, directory caching, Replay-Nonce pooling,
+// badNonce retry, and RFC 8288 Link header parsing.
+
+import (
+	"bytes"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"task"
+	"time"
+)
+
+// Client speaks the ACME v2 protocol (RFC 8555) to a single CA directory.
+// It is safe for concurrent use by multiple tasks once configured.
+pub type Client struct {
+	// ACME directory URL. Empty defaults to `letsencrypt_directory`.
+	pub directory_url         str
+	// HTTP client used for all CA requests. Nil uses a default client.
+	pub http_client           *http.Client
+	// Account private key (ECDSA P-256) used to sign requests.
+	pub account_key           *x509.PrivateKey
+	// Account URL returned by `register` or `lookup`, or supplied by the caller.
+	pub account_url           str
+	// Non-identifying User-Agent header. Empty defaults to `default_user_agent`.
+	pub user_agent            str
+	// Maximum response body size in bytes. <= 0 defaults to `default_max_response_bytes`.
+	pub max_response_bytes    i64
+	// Per-request timeout. 0 defaults to `default_request_timeout_seconds`; negative disables.
+	pub request_timeout       time.Duration
+	// Root pool used to verify downloaded certificate chains. Nil uses system roots.
+	pub roots                 *x509.CertPool
+	// Maximum number of polling iterations in `wait_order` and `wait_authorization`.
+	// <= 0 uses the package default (60).
+	pub max_poll_attempts     i64
+	// Default delay between polls when no `Retry-After` header is present.
+	// <= 0 uses 1 second.
+	pub default_poll_interval time.Duration
+	// Upper bound on sleep duration derived from `Retry-After` during polling.
+	// <= 0 uses 60 seconds.
+	pub max_poll_wait         time.Duration
+
+	mu     sync.Mutex
+	dir    *Directory
+	nonces []str
+	hc     *http.Client
+}
+
+fn (c *Client) dir_url() str {
+	if c.directory_url != "" {
+		return c.directory_url
+	}
+	return letsencrypt_directory
+}
+
+fn (c *Client) ua() str {
+	if c.user_agent != "" {
+		return c.user_agent
+	}
+	return default_user_agent
+}
+
+fn (c *Client) response_limit() i64 {
+	if c.max_response_bytes > 0 {
+		return c.max_response_bytes
+	}
+	return default_max_response_bytes
+}
+
+fn (c *Client) req_timeout() time.Duration {
+	if c.request_timeout.ns == 0 {
+		return time.seconds(default_request_timeout_seconds)
+	}
+	return c.request_timeout
+}
+
+fn (c *Client) poll_attempts() i64 {
+	if c.max_poll_attempts > 0 {
+		return c.max_poll_attempts
+	}
+	return default_max_poll_attempts
+}
+
+fn (c *Client) poll_interval() time.Duration {
+	if c.default_poll_interval.ns > 0 {
+		return c.default_poll_interval
+	}
+	return time.seconds(default_poll_interval_seconds)
+}
+
+fn (c *Client) poll_wait_limit() time.Duration {
+	if c.max_poll_wait.ns > 0 {
+		return c.max_poll_wait
+	}
+	return time.seconds(default_max_poll_wait_seconds)
+}
+
+fn (c *Client) client() *http.Client {
+	if c.http_client != nil {
+		return c.http_client
+	}
+	c.mu.lock()
+	defer c.mu.unlock()
+	if c.hc == nil {
+		c.hc = &http.Client{
+			timeout: time.seconds(default_request_timeout_seconds),
+		}
+	}
+	return c.hc
+}
+
+fn (c *Client) account_credentials() (*x509.PrivateKey, str) {
+	c.mu.lock()
+	defer c.mu.unlock()
+	return c.account_key, c.account_url
+}
+
+fn (c *Client) set_account_url(uri str) void {
+	c.mu.lock()
+	c.account_url = uri
+	c.mu.unlock()
+}
+
+fn (c *Client) set_account_key(key *x509.PrivateKey) void {
+	c.mu.lock()
+	c.account_key = key
+	c.mu.unlock()
+}
+
+// Fetches and caches the CA directory document. Safe for concurrent callers.
+pub fn (c *Client) directory() (*Directory, error) {
+	c.mu.lock()
+	cached := c.dir
+	c.mu.unlock()
+	if cached != nil {
+		return cached, nil
+	}
+	return c.refresh_directory()
+}
+
+// Forces a fresh fetch of the CA directory document and updates the cache.
+pub fn (c *Client) refresh_directory() (*Directory, error) {
+	dir_url := c.dir_url()
+	req := try http.new_request(http.method_get, dir_url, nil)
+	resp, body := try c.do_request(req)
+	if resp.status_code < 200 || resp.status_code >= 300 {
+		return nil, decode_error(resp.status_code, &resp.header, body, dir_url, time.now())
+	}
+	var dir Directory
+	if err := json.unmarshal(body, &dir); err != nil {
+		return nil, errors.wrap(err, "acme: decoding directory")
+	}
+	if dir.new_nonce_url == "" || dir.new_account_url == "" || dir.new_order_url == "" {
+		return nil, errors.new("acme: directory missing required endpoints")
+	}
+	c.mu.lock()
+	c.dir = &dir
+	c.mu.unlock()
+	return &dir, nil
+}
+
+// Returns a cached `Replay-Nonce` if one is pooled, or fetches a fresh one
+// from the directory's `newNonce` endpoint.
+pub fn (c *Client) new_nonce() (str, error) {
+	c.mu.lock()
+	n := len(c.nonces)
+	if n > 0 {
+		nonce := c.nonces[n - 1]
+		c.nonces = c.nonces[:n - 1]
+		c.mu.unlock()
+		return nonce, nil
+	}
+	c.mu.unlock()
+	return c.fetch_nonce()
+}
+
+// Always fetches a fresh `Replay-Nonce` from the `newNonce` endpoint.
+pub fn (c *Client) fetch_nonce() (str, error) {
+	dir := try c.directory()
+	req := try http.new_request(http.method_head, dir.new_nonce_url, nil)
+	resp, body := try c.do_request_ex(req, false)
+	if resp.status_code < 200 || resp.status_code >= 300 {
+		return "", decode_error(resp.status_code, &resp.header, body, dir.new_nonce_url, time.now())
+	}
+	nonce := trim_ows(resp.header.get("Replay-Nonce"))
+	if nonce == "" {
+		return "", errors.new("acme: newNonce response missing Replay-Nonce header")
+	}
+	return nonce, nil
+}
+
+fn (c *Client) put_nonce(nonce str) void {
+	nonce = trim_ows(nonce)
+	if !valid_nonce(nonce) {
+		return
+	}
+	c.mu.lock()
+	if len(c.nonces) < default_max_nonce_pool {
+		c.nonces = append(c.nonces, nonce)
+	}
+	c.mu.unlock()
+}
+
+fn (c *Client) remove_nonce(nonce str) void {
+	c.mu.lock()
+	for i := len(c.nonces) - 1; i >= 0; i-- {
+		if c.nonces[i] == nonce {
+			last := len(c.nonces) - 1
+			c.nonces[i] = c.nonces[last]
+			c.nonces = c.nonces[:last]
+			break
+		}
+	}
+	c.mu.unlock()
+}
+
+fn valid_nonce(nonce str) bool {
+	if len(nonce) == 0 || len(nonce) > 1024 {
+		return false
+	}
+	for i := i64(0); i < len(nonce); i++ {
+		c := nonce[i]
+		ok := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Executes `req` under the client's timeout and response size bound, sets the
+// non-identifying User-Agent, and captures any `Replay-Nonce` response header.
+fn (c *Client) do_request(req *http.Request) (*http.Response, []u8, error) {
+	return c.do_request_ex(req, true)
+}
+
+fn (c *Client) do_request_ex(req *http.Request, capture_nonce bool) (*http.Response, []u8, error) {
+	if req.header.get("User-Agent") == "" {
+		req.header.set("User-Agent", c.ua())
+	}
+	hc := c.client()
+	limit := c.response_limit()
+	timeout := c.req_timeout()
+	var resp *http.Response
+	var body []u8
+	run := () error => {
+		r := try hc.do(req)
+		b, err := r.read_all(limit)
+		if err != nil {
+			return err
+		}
+		resp = r
+		body = b
+		return nil
+	}
+	if timeout.ns > 0 {
+		try task.with_timeout(timeout, (_ task.Scope) error => {
+			return run()
+		})
+	} else {
+		try run()
+	}
+	if capture_nonce {
+		if nonce := resp.header.get("Replay-Nonce"); nonce != "" {
+			c.put_nonce(nonce)
+		}
+	}
+	return resp, body, nil
+}
+
+// Signs and POSTs a JWS request using the account key. Retries once when the
+// server responds with `badNonce` (RFC 8555 §6.5).
+fn (c *Client) post_jws(
+	target_url str,
+	payload []u8,
+	use_jwk bool,
+	accept str,
+) (*http.Response, []u8, error) {
+	key, account_url := c.account_credentials()
+	if key == nil {
+		return nil, nil, errors.new("acme: account key is not set")
+	}
+	kid := ""
+	if !use_jwk {
+		if account_url == "" {
+			return nil, nil, errors.new("acme: account URL is not set")
+		}
+		kid = account_url
+	}
+	return c.post_jws_with_key(target_url, key, kid, payload, accept)
+}
+
+// Signs and POSTs a JWS request with `key` and optional `kid` (empty embeds
+// `jwk`). Retries once on `badNonce` (RFC 8555 §6.5).
+fn (c *Client) post_jws_with_key(
+	target_url str,
+	key *x509.PrivateKey,
+	kid str,
+	payload []u8,
+	accept str,
+) (*http.Response, []u8, error) {
+	for attempt := i64(0); attempt < 2; attempt++ {
+		nonce := try c.new_nonce()
+		jws := try sign_jws(key, kid, nonce, target_url, payload)
+		encoded := try json.marshal(jws)
+		req := try http.new_request(http.method_post, target_url, bytes.new_buffer(encoded))
+		req.header.set("Content-Type", media_type_jose)
+		if accept != "" {
+			req.header.set("Accept", accept)
+		}
+		resp, body := try c.do_request(req)
+		if resp.status_code >= 200 && resp.status_code < 300 {
+			return resp, body, nil
+		}
+		acme_err := decode_error(resp.status_code, &resp.header, body, target_url, time.now())
+		if attempt == 0 && acme_err.is_bad_nonce() {
+			continue
+		}
+		return nil, nil, acme_err
+	}
+	return nil, nil, errors.new("acme: exhausted badNonce retries")
+}
+
+// Performs an RFC 8555 §6.3 POST-as-GET request (empty JWS payload).
+fn (c *Client) post_as_get(target_url str, accept str) (*http.Response, []u8, error) {
+	return c.post_jws(target_url, nil, false, accept)
+}
+
+fn (c *Client) poll_delay(has_retry bool, retry_after time.Time, now time.Time) time.Duration {
+	limit := c.poll_wait_limit()
+	if has_retry {
+		wait := retry_after.sub(now)
+		if wait.ns < 0 {
+			return time.nanoseconds(0)
+		}
+		if wait.ns > limit.ns {
+			return limit
+		}
+		return wait
+	}
+	d := c.poll_interval()
+	if d.ns > limit.ns {
+		return limit
+	}
+	return d
+}
+
+fn parse_retry_after_header(header *http.Header, now time.Time) (time.Time, bool) {
+	if header == nil {
+		return time.Time{}, false
+	}
+	ra := header.get("Retry-After")
+	if ra == "" {
+		return time.Time{}, false
+	}
+	t, err := time.parse_retry_after(ra, now)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+fn resolve_url(base_raw str, ref_raw str) str {
+	if ref_raw == "" || base_raw == "" {
+		return ref_raw
+	}
+	base, err := url.parse(base_raw)
+	if err != nil {
+		return ref_raw
+	}
+	ref, err := url.parse(ref_raw)
+	if err != nil {
+		return ref_raw
+	}
+	return base.resolve_reference(ref).string()
+}
+
+// Parses RFC 8288 `Link` header fields from `header`, resolving relative
+// targets against `base_url`.
+pub fn parse_links(header *http.Header, base_url str) []Link {
+	if header == nil {
+		return nil
+	}
+	var links []Link
+	for _, raw_header := range header.values("Link") {
+		links = append_links(links, raw_header, base_url)
+	}
+	return links
+}
+
+fn append_links(out []Link, raw str, base_url str) []Link {
+	i := i64(0)
+	n := len(raw)
+	for i < n {
+		for i < n && (raw[i] == ' ' || raw[i] == '\t' || raw[i] == ',') {
+			i++
+		}
+		if i >= n || raw[i] != '<' {
+			// Skip malformed entry up to the next unquoted comma.
+			i = skip_to_comma(raw, i)
+			continue
+		}
+		i++
+		uri_start := i
+		for i < n && raw[i] != '>' {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		uri := resolve_url(base_url, trim_ows(raw[uri_start:i]))
+		i++
+		// Parse `; key=value` parameters until an unquoted comma or end.
+		for i < n {
+			for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+				i++
+			}
+			if i >= n || raw[i] == ',' {
+				if i < n {
+					i++
+				}
+				break
+			}
+			if raw[i] != ';' {
+				i = skip_to_comma(raw, i)
+				break
+			}
+			i++
+			for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+				i++
+			}
+			key_start := i
+			for i < n && raw[i] != '=' && raw[i] != ';' && raw[i] != ',' {
+				i++
+			}
+			key := trim_ows(raw[key_start:i])
+			val := ""
+			if i < n && raw[i] == '=' {
+				i++
+				for i < n && (raw[i] == ' ' || raw[i] == '\t') {
+					i++
+				}
+				if i < n && raw[i] == '"' {
+					i++
+					var b strings.Builder
+					for i < n && raw[i] != '"' {
+						if raw[i] == '\\' && i + 1 < n {
+							i++
+						}
+						_ = b.write_byte(raw[i])
+						i++
+					}
+					if i < n && raw[i] == '"' {
+						i++
+					}
+					val = b.string()
+				} else {
+					val_start := i
+					for i < n && raw[i] != ';' && raw[i] != ',' {
+						i++
+					}
+					val = trim_ows(raw[val_start:i])
+				}
+			}
+			if strings.equal_fold(key, "rel") && uri != "" {
+				for _, rel := range split_link_rels(val) {
+					out = append(out, Link{uri: uri, rel: strings.to_lower(rel)})
+				}
+			}
+		}
+	}
+	return out
+}
+
+fn split_link_rels(val str) []str {
+	var rels []str
+	i := i64(0)
+	n := len(val)
+	for i < n {
+		for i < n && (val[i] == ' ' || val[i] == '\t') {
+			i++
+		}
+		start := i
+		for i < n && val[i] != ' ' && val[i] != '\t' {
+			i++
+		}
+		if i > start {
+			rels = append(rels, val[start:i])
+		}
+	}
+	return rels
+}
+
+fn skip_to_comma(s str, i i64) i64 {
+	in_quote := false
+	for i < len(s) {
+		c := s[i]
+		if in_quote {
+			if c == '\\' && i + 1 < len(s) {
+				i += 2
+				continue
+			}
+			if c == '"' {
+				in_quote = false
+			}
+		} else {
+			if c == '"' {
+				in_quote = true
+			} else if c == ',' {
+				return i + 1
+			}
+		}
+		i++
+	}
+	return i
+}
+
+// Returns the first URI matching `rel` (case-insensitive), or `""`.
+pub fn find_link(links []Link, rel str) str {
+	for _, link := range links {
+		if strings.equal_fold(link.rel, rel) {
+			return link.uri
+		}
+	}
+	return ""
+}
+
+// Returns all URIs matching `rel` (case-insensitive).
+pub fn find_links(links []Link, rel str) []str {
+	var out []str
+	for _, link := range links {
+		if strings.equal_fold(link.rel, rel) {
+			out = append(out, link.uri)
+		}
+	}
+	return out
+}
+
+fn trim_ows(s str) str {
+	start := i64(0)
+	end := len(s)
+	for start < end && (s[start] == ' ' || s[start] == '\t') {
+		start++
+	}
+	for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t') {
+		end--
+	}
+	return s[start:end]
+}

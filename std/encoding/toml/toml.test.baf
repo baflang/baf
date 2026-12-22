@@ -1,0 +1,168 @@
+import (
+	"errors"
+	"math"
+	"strings"
+	"testing"
+)
+
+type Server struct {
+	pub port u16
+	pub tls  bool
+}
+
+type Config struct {
+	@Field{name: "service-name"}
+	pub name    str
+	pub servers []*Server
+	pub labels  map[str]str
+	@Field{omit_empty: true}
+	pub parent *Config
+	@Field{skip: true}
+	pub internal str
+}
+
+fn test_config_round_trip(t *testing.T) void {
+	source := "service-name = 'demo'\ninternal = 'ignore'\n" +
+		"[labels]\n'has.dot' = 'literal'\n" +
+		"[[servers]]\nport = 8080\n" +
+		"[[servers]]\nport = 443\ntls = true\n"
+	config, err := decode<Config>([]u8(source))
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	t.assert(config.name == "demo" && config.internal == "", "field attributes")
+	t.assert(len(config.servers) == 2 && config.servers[1].port == 443 && config.servers[1].tls, "typed array of tables")
+	t.assert(config.labels["has.dot"] == "literal", "quoted keys in map")
+
+	data, encode_err := marshal_string(&config)
+	if encode_err != nil {
+		t.error(encode_err.error())
+		return
+	}
+	t.assert(strings.contains(data, "[[servers]]") && strings.contains(data, "[labels]"), "table headers")
+	t.assert(!strings.contains(data, "parent"), "nil optional field")
+	var copy_config Config
+	err = unmarshal_string(data, &copy_config)
+	t.assert(
+		err == nil && copy_config.name == config.name && copy_config.servers[0].port == 8080,
+		"decode output of marshal",
+	)
+}
+
+fn test_failed_unmarshal_preserves_destination(t *testing.T) void {
+	config := Config{name: "original", labels: map[str]str{"key": "value"}}
+	err := unmarshal_string("service-name = 'replacement'\n[[servers]]\nport = 65536", &config)
+	t.assert(
+		err != nil && config.name == "original" && config.labels["key"] == "value",
+		"integer overflow leaves destination unchanged",
+	)
+	err = unmarshal_string("service-name = 'replacement'", &config)
+	t.assert(
+		err == nil && config.name == "replacement" && config.labels["key"] == "value",
+		"missing fields keep their values",
+	)
+	config.parent = &config
+	_, err = marshal(&config)
+	t.assert(err != nil, "cyclic pointers return an error")
+}
+
+fn test_dynamic_values(t *testing.T) void {
+	text := "text = \"\"\"\r\njoin\\\r\n\t ed\\u0021\r\n\"\"\"\n" +
+		"int = -9223372036854775808\nhex = 0xCA_FE\n" +
+		"mixed = [true, 1, { empty = '' }, [2, 3,], # comment\n]\n" +
+		"offset = 2016-12-31 23:59:60Z\nlocal = 2024-02-29t02:03:04.123456789123\n" +
+		"date = 2024-02-29\nclock = 02:03:04\n" +
+		"[a.b]\nx = true\n[a]\n'quoted.key'.empty = {}"
+	root, err := parse_string(text)
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	t.assert(root.obj["text"].s == "joined!\n", "multiline continuation and CRLF")
+	t.assert(
+		root.obj["int"].integer == -9223372036854775807 - 1 && root.obj["hex"].integer == 0xcafe,
+		"integers preserve their precise values",
+	)
+	t.assert(root.obj["mixed"].arr[2].obj["empty"].s == "", "mixed arrays and inline tables")
+	t.assert(
+		root.obj["offset"].kind == .offset_datetime && root.obj["offset"].s == "2016-12-31 23:59:60Z",
+		"offset date-time with a leap second",
+	)
+	t.assert(
+		root.obj["local"].kind == .local_datetime && strings.has_suffix(root.obj["local"].s, ".123456789123"),
+		"local date-time preserves full precision",
+	)
+	t.assert(root.obj["date"].kind == .local_date && root.obj["clock"].kind == .local_time, "date and time kinds")
+	t.assert(root.obj["a"].obj["quoted.key"].obj["empty"].kind == .table, "implicit table reopened by header")
+
+	data, encode_err := marshal(&root)
+	t.assert(encode_err == nil && valid(data), "dynamic values encode as a valid document")
+}
+
+fn test_float_rounding(t *testing.T) void {
+	source := "ordinary = 0.123\nscaled = 1.11e1\nnegative_zero = -0e999\n" +
+		"even = 1.00000000000000011102230246251565404236316680908203125\n" +
+		"above = 1.000000000000000111022302462515654042363166809082031251\n" +
+		"smallest = 5e-324\nlargest = 1.7976931348623157e308\nnan = nan\ninf = -inf"
+	root, err := parse_string(source)
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	t.assert(root.obj["ordinary"].float == 0.123 && root.obj["scaled"].float == 11.1, "round decimal to nearest")
+	t.assert(
+		root.obj["even"].float == 1.0 && root.obj["above"].float == 1.0000000000000002,
+		"ties to even with a distinct value just above the tie",
+	)
+	t.assert(1.0 / root.obj["negative_zero"].float < 0, "negative zero")
+	t.assert(
+		root.obj["smallest"].float == 5e-324 && root.obj["largest"].float == 1.7976931348623157e308,
+		"binary64 range",
+	)
+	t.assert(math.is_nan(root.obj["nan"].float) && math.is_inf(root.obj["inf"].float), "special floats")
+}
+
+fn test_rejects_invalid_documents(t *testing.T) void {
+	invalid := []str{
+		"x = 1\nx = 2", "x.y = 1\n[x]", "[x]\n[x]",
+		"x = { y = 1 }\nx.z = 2", "a = []\n[[a]]", "x = { y = 1, }",
+		"x = [1 2]", "x = 0_1", "x = 0x_1", "x = 1e_2", "x = 1.",
+		"x = 9223372036854775808", "x = 2e309", "x = 1900-02-29", "x = 12:00:60",
+		"x = \"\\uD800\"", "x = \"\\U00110000\"", "# invalid" + str([]u8{0}),
+		"x = \"" + str([]u8{0xff}) + "\"",
+	}
+	for _, doc := range invalid {
+		t.assert(!valid([]u8(doc)), "accepted invalid document " + doc)
+	}
+	t.assert(valid(nil), "empty document")
+	t.assert(valid([]u8{0xef, 0xbb, 0xbf}), "UTF-8 byte order mark")
+}
+
+fn test_rejects_unrepresentable_values(t *testing.T) void {
+	str_map := map[str]str{"invalid": str([]u8{0xff})}
+	_, err := marshal(&str_map)
+	t.assert(err != nil, "invalid UTF-8 string")
+	var invalid_root i64
+	_, err = marshal(&invalid_root)
+	t.assert(err != nil, "scalar document root")
+	big_map := map[str]u64{"int": u64(9223372036854775808)}
+	_, err = marshal(&big_map)
+	t.assert(err != nil, "unsigned integer outside TOML range")
+}
+
+type Inner struct {
+	pub name str
+}
+
+type Outer struct {
+	pub items []Inner
+}
+
+fn test_convert_errors_name_location_and_unwrap(t *testing.T) void {
+	var out Outer
+	err := unmarshal_string("[[items]]\nname = 'a'\n[[items]]\nname = 7\n", &out)
+	t.assert(err != nil && err.error() == "toml: expected a string at key name at array index 1 at key items", "message: " + err.error())
+	inner := errors.unwrap(errors.unwrap(errors.unwrap(err)))
+	t.assert(inner != nil && inner.error() == "toml: expected a string", "unwrap reaches the conversion error")
+}

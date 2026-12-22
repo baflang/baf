@@ -1,0 +1,487 @@
+//! ECDSA signatures on P-256 and P-384 (FIPS 186-5).
+//!
+//! ```baf
+//! import (
+//!     "crypto/ecdsa"
+//!     "crypto/sha256"
+//! )
+//!
+//! fn check(public []u8, message []u8, signature []u8) bool {
+//!     key := ecdsa.new_public_key(.p256, public) catch {
+//!         return false
+//!     }
+//!     digest := sha256.sum256(message)
+//!     return ecdsa.verify_asn1(key, digest[:], signature)
+//! }
+//! ```
+//!
+//! Public keys are uncompressed points, checked to be on the curve.
+//! Signatures are either the two integers r and s or their DER encoding,
+//! `SEQUENCE { r INTEGER, s INTEGER }`, which must be minimal. A hash longer
+//! than the group order is truncated to its leftmost bits, as FIPS 186-5
+//! specifies; callers choose the hash.
+//!
+//! Signing derives each nonce from the private key and the hash as RFC 6979
+//! does, with 32 fresh random bytes as its additional data (section 3.6).
+//! Signatures are therefore randomized, but a faulty random source cannot
+//! leak the key through repeated or biased nonces. The scalar arithmetic
+//! takes the same time for every key and nonce of the same curve. Nonce
+//! generation can retry out-of-range candidates, and signing retries a zero
+//! signature component as specified by RFC 6979.
+
+import (
+	"crypto/bigmod"
+	"crypto/hmac"
+	"crypto/nistec"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
+	"errors"
+	"hash"
+)
+
+// A curve supported for ECDSA.
+pub type Curve enum {
+	// NIST P-256, also known as secp256r1 and prime256v1.
+	p256
+	// NIST P-384, also known as secp384r1.
+	p384
+}
+
+fn nist_curve(curve Curve) *nistec.Curve {
+	switch curve {
+	case .p256:
+		return nistec.p256()
+	case .p384:
+		return nistec.p384()
+	}
+}
+
+// An ECDSA public key.
+pub type PublicKey struct {
+	kind  Curve
+	key   []u8
+	point *nistec.Point
+}
+
+// Returns the public key with the given uncompressed encoding, 65 bytes
+// for P-256 and 97 for P-384. The bytes are copied.
+pub fn new_public_key(curve Curve, key []u8) (*PublicKey, error) {
+	point := nist_curve(curve).point_from_bytes(key) catch {
+		return nil, errors.new("ecdsa: invalid public key")
+	}
+	copied := make([]u8, len(key))
+	_ = copy(copied, key)
+	return &PublicKey{kind: curve, key: copied, point: point}, nil
+}
+
+// Returns the key's curve.
+pub fn (k *PublicKey) curve() Curve {
+	return k.kind
+}
+
+// Returns a copy of the key's uncompressed encoding.
+pub fn (k *PublicKey) bytes() []u8 {
+	out := make([]u8, len(k.key))
+	_ = copy(out, k.key)
+	return out
+}
+
+// Reports whether k and other are the same key on the same curve.
+pub fn (k *PublicKey) equal(other *PublicKey) bool {
+	return k.kind == other.kind && subtle.constant_time_compare(k.key, other.key) == 1
+}
+
+// An ECDSA private key, with its public key.
+pub type PrivateKey struct {
+	public  PublicKey
+	d       *bigmod.Nat
+	d_bytes []u8
+}
+
+// Generates a private key from `crypto/rand`.
+pub fn generate_key(curve Curve) *PrivateKey {
+	b := make([]u8, nist_curve(curve).scalar_size())
+	defer subtle.clear(b)
+	for {
+		rand.fill(b)
+		// Values of at least n are rejected: for P-256 and P-384 almost
+		// never.
+		key, err := new_private_key(curve, b)
+		if err == nil {
+			return key
+		}
+	}
+	return nil
+}
+
+// Returns the private key with the given big-endian scalar, 32 bytes for
+// P-256 and 48 for P-384, which must be from 1 to the group order minus
+// one. The bytes are copied.
+pub fn new_private_key(curve Curve, d []u8) (*PrivateKey, error) {
+	c := nist_curve(curve)
+	n := c.order()
+	if len(d) != c.scalar_size() {
+		return nil, errors.new("ecdsa: invalid private key size")
+	}
+	x := n.nat()
+	if x.set_bytes(d, n) != nil || x.is_zero() == 1 {
+		return nil, errors.new("ecdsa: invalid private key")
+	}
+	q := try c.scalar_base_mult(d)
+	encoded := try q.bytes()
+	copied := make([]u8, len(d))
+	_ = copy(copied, d)
+	return &PrivateKey{public: PublicKey{kind: curve, key: encoded, point: q}, d: x, d_bytes: copied}, nil
+}
+
+// Returns the key's public key.
+pub fn (k *PrivateKey) public_key() *PublicKey {
+	return &k.public
+}
+
+// Returns a copy of the key's big-endian scalar.
+pub fn (k *PrivateKey) bytes() []u8 {
+	out := make([]u8, len(k.d_bytes))
+	_ = copy(out, k.d_bytes)
+	return out
+}
+
+// Reports whether k and other are the same key, in constant time.
+pub fn (k *PrivateKey) equal(other *PrivateKey) bool {
+	return k.public.kind == other.public.kind && subtle.constant_time_compare(k.d_bytes, other.d_bytes) == 1
+}
+
+// Signs hash and returns r and s, big-endian and as long as a scalar.
+pub fn sign(key *PrivateKey, hash []u8) ([]u8, []u8) {
+	var extra [32]u8
+	defer subtle.clear(extra[:])
+	rand.fill(extra[:])
+	return sign_with(key, hash, extra[:])
+}
+
+// Signs hash and returns the DER signature `SEQUENCE { r INTEGER, s
+// INTEGER }`.
+pub fn sign_asn1(key *PrivateKey, hash []u8) []u8 {
+	r, s := sign(key, hash)
+	return encode_signature(r, s)
+}
+
+// Signs hash with the nonce of RFC 6979 for additional data extra, which
+// is deterministic when extra is empty.
+fn sign_with(key *PrivateKey, hash []u8, extra []u8) ([]u8, []u8) {
+	c := nist_curve(key.public.kind)
+	n := c.order()
+	e := hash_to_scalar(hash, n)
+	e_bytes := e.bytes(n)
+	nonces := new_nonce_generator(nonce_hash(len(hash), key.public.kind), key.d_bytes, e_bytes, extra)
+	defer nonces.clear()
+	for {
+		candidate := nonces.next(c.scalar_size())
+		if key.public.kind == .p256 {
+			k_ord, valid := ord_from_be_strict(candidate)
+			if !valid {
+				subtle.clear(candidate)
+				continue
+			}
+			point := c.scalar_base_mult(candidate) catch {
+				panic("ecdsa: nonce of the wrong size")
+			}
+			subtle.clear(candidate)
+			// k is from 1 to n - 1, so k·G is not the identity.
+			x := point.bytes_x() catch {
+				panic("ecdsa: nonce gave the identity")
+			}
+			r_bytes, s_bytes, ok := p256_ord_sign_s(k_ord, x, key.d_bytes, e_bytes)
+			subtle.clear(x)
+			if !ok {
+				continue
+			}
+			return r_bytes, s_bytes
+		}
+		k := n.nat()
+		if k.set_bytes(candidate, n) != nil || k.is_zero() == 1 {
+			subtle.clear(candidate)
+			k.clear()
+			continue
+		}
+		point := c.scalar_base_mult(candidate) catch {
+			panic("ecdsa: nonce of the wrong size")
+		}
+		subtle.clear(candidate)
+		// k is from 1 to n - 1, so k·G is not the identity.
+		x := point.bytes_x() catch {
+			panic("ecdsa: nonce gave the identity")
+		}
+		r := n.nat()
+		if r.set_overflowing_bytes(x, n) != nil {
+			panic("ecdsa: x-coordinate longer than the order")
+		}
+		subtle.clear(x)
+		if r.is_zero() == 1 {
+			k.clear()
+			continue
+		}
+		// s = k^-1 · (e + r·d)
+		k_inverse := n.nat().inverse_prime(k, n)
+		s := r.clone().mul(key.d, n).add(e, n).mul(k_inverse, n)
+		k.clear()
+		k_inverse.clear()
+		if s.is_zero() == 1 {
+			continue
+		}
+		return r.bytes(n), s.bytes(n)
+	}
+	return nil, nil
+}
+
+// The hash for RFC 6979's HMAC: the one that made a hash of this length,
+// or else the curve's own.
+fn nonce_hash(hash_size i64, curve Curve) fn() hash.Hash {
+	switch hash_size {
+	case sha256.size:
+		return sha256.new
+	case sha512.size384:
+		return sha512.new384
+	case sha512.size:
+		return sha512.new
+	}
+	if curve == .p256 {
+		return sha256.new
+	}
+	return sha512.new384
+}
+
+// The HMAC_DRBG of RFC 6979, section 3.2, steps b to h.
+type NonceGenerator struct {
+	h     fn() hash.Hash
+	k     []u8
+	v     []u8
+	first bool
+}
+
+// Seeds the generator with the private key, the hash as a scalar
+// (bits2octets), and additional data, each as long as a scalar except
+// extra.
+fn new_nonce_generator(h fn() hash.Hash, private []u8, hashed []u8, extra []u8) *NonceGenerator {
+	size := h().size()
+	g := &NonceGenerator{h: h, k: make([]u8, size), v: make([]u8, size), first: true}
+	for i := 0; i < size; i++ {
+		g.v[i] = 1
+	}
+	for _, step := range []u8{0, 1} {
+		data := make([]u8, 0, size + 1 + len(private) + len(hashed) + len(extra))
+		data = append(data, ...g.v)
+		data = append(data, step)
+		data = append(data, ...private)
+		data = append(data, ...hashed)
+		data = append(data, ...extra)
+		g.update_k(data)
+		subtle.clear(data)
+		g.update_v()
+	}
+	return g
+}
+
+fn (g *NonceGenerator) update_k(data []u8) void {
+	next := hmac.sum(g.h, g.k, data)
+	subtle.clear(g.k)
+	g.k = next
+}
+
+fn (g *NonceGenerator) update_v() void {
+	next := hmac.sum(g.h, g.k, g.v)
+	subtle.clear(g.v)
+	g.v = next
+}
+
+fn (g *NonceGenerator) clear() void {
+	subtle.clear(g.k)
+	subtle.clear(g.v)
+}
+
+// Returns the next candidate nonce of size bytes. Every candidate after
+// the first follows the update of step h.3.
+fn (g *NonceGenerator) next(size i64) []u8 {
+	if !g.first {
+		data := make([]u8, len(g.v) + 1)
+		_ = copy(data, g.v)
+		g.update_k(data)
+		subtle.clear(data)
+		g.update_v()
+	}
+	g.first = false
+	t := make([]u8, size)
+	for offset := 0; offset < size; {
+		g.update_v()
+		offset += copy(t[offset:], g.v)
+	}
+	return t
+}
+
+// Encodes r and s, big-endian, as a DER signature. Both are under 128
+// bytes, so every length fits in one byte.
+fn encode_signature(r []u8, s []u8) []u8 {
+	ri := der_integer(r)
+	si := der_integer(s)
+	out := []u8{0x30, u8(len(ri) + len(si))}
+	out = append(out, ...ri)
+	return append(out, ...si)
+}
+
+// Encodes a non-negative big-endian integer as a minimal DER INTEGER.
+fn der_integer(b []u8) []u8 {
+	for len(b) > 1 && b[0] == 0 {
+		b = b[1:]
+	}
+	out := []u8{0x02, u8(len(b))}
+	if b[0] & 0x80 != 0 {
+		out[1]++
+		out = append(out, 0)
+	}
+	return append(out, ...b)
+}
+
+// Reports whether r and s, big-endian, are a valid signature of hash by
+// key.
+pub fn verify(key *PublicKey, hash []u8, r []u8, s []u8) bool {
+	c := nist_curve(key.kind)
+	n := c.order()
+	rn := scalar(r, n) or {
+		return false
+	}
+	sn := scalar(s, n) or {
+		return false
+	}
+	e := hash_to_scalar(hash, n)
+
+	// u1 = e/s and u2 = r/s, then R = u1·G + u2·Q must have x ≡ r (mod n).
+	w := n.nat().inverse_prime(sn, n)
+	u1 := e.mul(w, n)
+	u2 := rn.clone().mul(w, n)
+	p1 := c.scalar_base_mult(u1.bytes(n)) catch {
+		return false
+	}
+	p2 := key.point.scalar_mult(u2.bytes(n)) catch {
+		return false
+	}
+	x := p1.add(p2).bytes_x() catch {
+		return false
+	}
+	v := n.nat()
+	// The field is as long as the order in bits, so x < 2n.
+	if v.set_overflowing_bytes(x, n) != nil {
+		return false
+	}
+	return v.equal(rn) == 1
+}
+
+// Decodes a nonzero scalar below n, allowing leading zero bytes.
+fn scalar(b []u8, n *bigmod.Modulus) (*bigmod.Nat, bool) {
+	for len(b) > 0 && b[0] == 0 {
+		b = b[1:]
+	}
+	x := n.nat()
+	if x.set_bytes(b, n) != nil || x.is_zero() == 1 {
+		return nil, false
+	}
+	return x, true
+}
+
+// Converts a hash to a scalar: its leftmost bits, as many as the order
+// has, reduced once modulo n (FIPS 186-5, section 6.4.1).
+fn hash_to_scalar(hash []u8, n *bigmod.Modulus) *bigmod.Nat {
+	bits := n.bit_len()
+	size := (bits + 7) / 8
+	var e []u8
+	if len(hash) > size {
+		e = make([]u8, size)
+		_ = copy(e, hash[:size])
+	} else {
+		e = make([]u8, len(hash))
+		_ = copy(e, hash)
+	}
+	excess := len(e) * 8 - bits
+	if excess > 0 {
+		// Shift right by the excess bits.
+		var carry u8
+		for i := 0; i < len(e); i++ {
+			v := e[i]
+			e[i] = (v >> u8(excess)) | carry
+			carry = v << u8(8 - excess)
+		}
+	}
+	x := n.nat()
+	if x.set_overflowing_bytes(e, n) != nil {
+		panic("ecdsa: hash conversion")
+	}
+	return x
+}
+
+// Reports whether sig, a DER `SEQUENCE { r INTEGER, s INTEGER }`, is a
+// valid signature of hash by key.
+pub fn verify_asn1(key *PublicKey, hash []u8, sig []u8) bool {
+	r, s := parse_signature(sig) or {
+		return false
+	}
+	return verify(key, hash, r, s)
+}
+
+// Splits a DER signature into r and s, rejecting non-minimal lengths and
+// integers, negative integers, and trailing data.
+fn parse_signature(sig []u8) ([]u8, []u8, bool) {
+	body, rest := der_element(sig, 0x30) or {
+		return nil, nil, false
+	}
+	if len(rest) != 0 {
+		return nil, nil, false
+	}
+	r, after_r := der_element(body, 0x02) or {
+		return nil, nil, false
+	}
+	s, after_s := der_element(after_r, 0x02) or {
+		return nil, nil, false
+	}
+	if len(after_s) != 0 || !positive_integer(r) || !positive_integer(s) {
+		return nil, nil, false
+	}
+	return r, s, true
+}
+
+// Returns the contents of a DER element with the given tag and what
+// follows it.
+fn der_element(b []u8, tag u8) ([]u8, []u8, bool) {
+	if len(b) < 2 || b[0] != tag {
+		return nil, nil, false
+	}
+	length := i64(b[1])
+	header := 2
+	if length >= 0x80 {
+		count := length & 0x7f
+		// Signatures are short: one or two length bytes, minimal.
+		if count == 0 || count > 2 || len(b) < 2 + count {
+			return nil, nil, false
+		}
+		length = 0
+		for i := 0; i < count; i++ {
+			length = length << 8 | i64(b[2 + i])
+		}
+		if length < 0x80 || (count == 2 && length < 0x100) {
+			return nil, nil, false
+		}
+		header = 2 + count
+	}
+	if len(b) - header < length {
+		return nil, nil, false
+	}
+	return b[header:header + length], b[header + length:], true
+}
+
+// A positive INTEGER with minimal encoding.
+fn positive_integer(b []u8) bool {
+	if len(b) == 0 || b[0] & 0x80 != 0 {
+		return false
+	}
+	return !(len(b) > 1 && b[0] == 0 && b[1] & 0x80 == 0)
+}

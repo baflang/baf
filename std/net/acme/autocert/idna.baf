@@ -1,0 +1,171 @@
+// Minimal IDNA ToASCII conversion (RFC 3492 Punycode) for normalizing
+// internationalized domain names to lowercase A-labels.
+
+import (
+	"encoding/utf8"
+	"errors"
+	"strings"
+	"unicode"
+)
+
+const punycode_base i64 = 36
+const punycode_tmin i64 = 1
+const punycode_tmax i64 = 26
+const punycode_skew i64 = 38
+const punycode_damp i64 = 700
+const punycode_initial_bias i64 = 72
+const punycode_initial_n i64 = 128
+
+// Converts a dot-separated domain name (without leading/trailing whitespace)
+// to lowercase ASCII A-labels. Non-ASCII labels are lowercased and encoded
+// with RFC 3492 Punycode (`xn--...`).
+fn idna_to_ascii(name str) (str, error) {
+	if !utf8.valid_string(name) {
+		return "", errors.new("autocert: invalid UTF-8 in domain name")
+	}
+	// Fast path for pure ASCII names.
+	all_ascii := true
+	for i := i64(0); i < len(name); i++ {
+		if name[i] >= 0x80 {
+			all_ascii = false
+			break
+		}
+	}
+	if all_ascii {
+		return strings.to_lower(name), nil
+	}
+	labels := strings.split(name, ".")
+	out := make([]str, 0, len(labels))
+	for _, label := range labels {
+		if label == "" {
+			return "", errors.new("autocert: empty label in domain name")
+		}
+		alabel := try idna_label_to_ascii(label)
+		if len(alabel) == 0 || len(alabel) > 63 {
+			return "", errors.new("autocert: IDNA label length out of range")
+		}
+		out = append(out, alabel)
+	}
+	return strings.join(out, "."), nil
+}
+
+fn idna_label_to_ascii(label str) (str, error) {
+	var cps []i64
+	has_non_ascii := false
+	for off := i64(0); off < len(label); {
+		cp, size := utf8.decode_string(label[off:])
+		if size <= 0 || !utf8.valid_code_point(cp) {
+			return "", errors.new("autocert: invalid code point in domain label")
+		}
+		// Reject ASCII control characters and whitespace.
+		if cp <= 0x20 || cp == 0x7f {
+			return "", errors.new("autocert: invalid control character in domain label")
+		}
+		cp = unicode.to_lower(cp)
+		if cp >= 0x80 {
+			has_non_ascii = true
+		}
+		cps = append(cps, cp)
+		off += size
+	}
+	if !has_non_ascii {
+		var b strings.Builder
+		for _, cp := range cps {
+			_ = b.write_byte(u8(cp))
+		}
+		return b.string(), nil
+	}
+	return punycode_encode_label(cps)
+}
+
+fn punycode_encode_label(cps []i64) (str, error) {
+	var out []u8
+	out = append(out, 'x', 'n', '-', '-')
+	basic_count := i64(0)
+	for _, cp := range cps {
+		if cp < 0x80 {
+			out = append(out, u8(cp))
+			basic_count++
+		}
+	}
+	if basic_count > 0 {
+		out = append(out, '-')
+	}
+	handled := basic_count
+	n := punycode_initial_n
+	delta := i64(0)
+	bias := punycode_initial_bias
+	total := len(cps)
+
+	for handled < total {
+		m := i64(0x110000)
+		for _, cp := range cps {
+			if cp >= n && cp < m {
+				m = cp
+			}
+		}
+		if m >= 0x110000 {
+			return "", errors.new("autocert: punycode overflow")
+		}
+		step := (m - n) * (handled + 1)
+		if step < 0 || delta > (i64(0x7fffffffffffffff) - step) {
+			return "", errors.new("autocert: punycode overflow")
+		}
+		delta += step
+		n = m
+		for _, cp := range cps {
+			if cp < n {
+				delta++
+				if delta < 0 {
+					return "", errors.new("autocert: punycode overflow")
+				}
+			} else if cp == n {
+				q := delta
+				for k := punycode_base; ; k += punycode_base {
+					t := k - bias
+					if t < punycode_tmin {
+						t = punycode_tmin
+					} else if t > punycode_tmax {
+						t = punycode_tmax
+					}
+					if q < t {
+						break
+					}
+					digit := t + ((q - t) % (punycode_base - t))
+					out = append(out, punycode_digit(digit))
+					q = (q - t) / (punycode_base - t)
+				}
+				out = append(out, punycode_digit(q))
+				bias = punycode_adapt(delta, handled + 1, handled == basic_count)
+				delta = 0
+				handled++
+			}
+		}
+		delta++
+		n++
+	}
+	return str(out), nil
+}
+
+fn punycode_digit(d i64) u8 {
+	if d < 26 {
+		return u8('a' + d)
+	}
+	return u8('0' + (d - 26))
+}
+
+fn punycode_adapt(delta i64, num_points i64, first_time bool) i64 {
+	if first_time {
+		delta /= punycode_damp
+	} else {
+		delta /= 2
+	}
+	delta += delta / num_points
+	k := i64(0)
+	limit := ((punycode_base - punycode_tmin) * punycode_tmax) / 2
+	for delta > limit {
+		delta /= punycode_base - punycode_tmin
+		k += punycode_base
+	}
+	return k + (((punycode_base - punycode_tmin + 1) * delta) / (delta + punycode_skew))
+}

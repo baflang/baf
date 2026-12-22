@@ -1,0 +1,132 @@
+// Fuzzes certificate and private-key parsing, and chain building with a
+// mutated leaf or intermediate, over Ed25519, ECDSA and RSA chains. See
+// std/testing/fuzz.baf.
+
+import (
+	"encoding/pem"
+	"testing"
+)
+
+fn pem_der(text str) []u8 {
+	block, _, err := pem.decode([]u8(text))
+	if err != nil || block == nil {
+		panic("invalid PEM fixture")
+	}
+	return block.data
+}
+
+fn fuzz_chain_options() []VerifyOptions {
+	return []VerifyOptions{
+		chain_options(),
+		VerifyOptions{
+			dns_name: "ecdsa.example.test",
+			roots: pool_of([]str{chain_ecdsa_root}),
+			intermediates: pool_of([]str{chain_ecdsa_intermediate}),
+			current_time: mid_2026(),
+		},
+		VerifyOptions{
+			dns_name: "rsa.example.test",
+			roots: pool_of([]str{chain_rsa_root}),
+			current_time: mid_2026(),
+		},
+		VerifyOptions{
+			dns_name: "mldsa.example.test",
+			roots: pool_of([]str{chain_mldsa_root}),
+			intermediates: pool_of([]str{chain_mldsa_intermediate}),
+			current_time: mid_2026(),
+		},
+	}
+}
+
+fn test_fuzz_certificates(t *testing.T) void {
+	var seeds [][]u8
+	for _, text := range []str{
+		chain_root, chain_intermediate, chain_leaf, chain_constrained, chain_unknown_critical,
+		chain_nc_root, chain_nc_intermediate, chain_nc_good,
+		chain_ecdsa_root, chain_ecdsa_intermediate, chain_ecdsa_leaf,
+		chain_rsa_root, chain_rsa_leaf, chain_ecdsa_under_rsa,
+		chain_rsa_pss_sha256_leaf, chain_rsa_pss_sha384_leaf, chain_rsa_pss_sha512_leaf,
+		chain_mldsa_root, chain_mldsa_intermediate, chain_mldsa_leaf, chain_mldsa_under_ed25519,
+	} {
+		seeds = append(seeds, pem_der(text))
+	}
+	options := fuzz_chain_options()
+	leaves := []*Certificate{chain_cert(chain_leaf), chain_cert(chain_ecdsa_leaf), chain_cert(chain_rsa_leaf), chain_cert(chain_mldsa_leaf)}
+	t.fuzz(seeds, data => {
+		_, _ = parse_certificates(data)
+		cert := parse_certificate(data) catch {
+			return
+		}
+		_ = cert.verify_hostname("example.test")
+		_ = cert.verify_hostname("192.0.2.1")
+		for i := 0; i < len(options); i++ {
+			// As a leaf, and as the only intermediate offered for a good
+			// leaf.
+			_, _ = cert.verify(&options[i])
+			opts := options[i]
+			opts.intermediates = new_cert_pool()
+			_ = opts.intermediates.add_cert(cert)
+			_, _ = leaves[i].verify(&opts)
+		}
+	})
+}
+
+fn test_fuzz_name_constraints(t *testing.T) void {
+	var seeds [][]u8
+	for _, pem := range []str{chain_constrained, chain_nc_root, chain_nc_intermediate} {
+		for _, ext := range chain_cert(pem).extensions {
+			if ext.oid == oid_name_constraints {
+				seeds = append(seeds, ext.value)
+			}
+		}
+	}
+	seeds = append(seeds, constraints_der(subtree(name_directory, cn_dn(0x13, "Constrained leaf")), nil))
+	leaf := chain_cert(chain_nc_good)
+	t.fuzz(seeds, data => {
+		nc := parse_name_constraints(data) catch {
+			return
+		}
+		var builder ChainBuilder
+		_ = builder.check_subordinate_names(nc, leaf)
+	})
+}
+
+fn test_fuzz_rsa_pss_parameters(t *testing.T) void {
+	var seeds [][]u8
+	for _, pem := range []str{chain_rsa_pss_sha256_leaf, chain_rsa_pss_sha384_leaf, chain_rsa_pss_sha512_leaf} {
+		seeds = append(seeds, chain_cert(pem).signature_algorithm.parameters)
+	}
+	t.fuzz(seeds, data => {
+		_, _ = pss_signature_hash(data)
+	})
+}
+
+fn test_fuzz_private_keys(t *testing.T) void {
+	seeds := [][]u8{
+		pem_der(rfc8410_key_v1),
+		pem_der(rfc8410_key_v2),
+		pem_der(p256_pkcs8_key),
+		pem_der(chain_rsa_leaf_key_pkcs1),
+		pem_der(chain_rsa_leaf_key_pkcs8),
+		pem_der(chain_mldsa_leaf_key_go),
+		pem_der(chain_mldsa_leaf_key_openssl_seed_priv),
+		pem_der(chain_mldsa_leaf_key_openssl_priv_only),
+	}
+	// SEC 1, which is parsed only from its PEM label.
+	_, rest, err := pem.decode([]u8(p384_sec1_key))
+	t.assert(err == nil, "EC PARAMETERS")
+	seeds = append(seeds, pem_der(str(rest)))
+	leaf := chain_cert(chain_rsa_leaf)
+	t.fuzz(seeds, data => {
+		for _, label := range []str{"PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"} {
+			text := pem.encode(pem.Block{label: label, data: data}) catch {
+				panic("encode")
+			}
+			key := parse_pem_private_key(text) catch {
+				continue
+			}
+			_ = key.matches(&leaf.public_key)
+		}
+		_, _ = parse_public_key_info(data)
+	})
+}

@@ -1,0 +1,277 @@
+// RSA private keys and signing (RFC 8017, sections 8.1.1 and 8.2.1).
+
+import (
+	"crypto/bigmod"
+	"crypto/rand"
+	"crypto/subtle"
+	"errors"
+)
+
+// An RSA private key with two primes, with its public key. Signing uses
+// the Chinese remainder theorem and checks each signature before
+// returning it.
+pub type PrivateKey struct {
+	public PublicKey
+	p      *bigmod.Modulus
+	q      *bigmod.Modulus
+	// d mod (p - 1) and d mod (q - 1), padded to the length of p and q so
+	// that exponentiation takes the same time for every key of a size.
+	dp     []u8
+	dq     []u8
+	// q^-1 mod p.
+	qinv   *bigmod.Nat
+	// q as a residue modulo n.
+	q_n    *bigmod.Nat
+}
+
+// Returns the private key with big-endian modulus n, public exponent e,
+// primes p and q, and the CRT values dp = d mod (p - 1), dq = d mod
+// (q - 1) and qinv = q^-1 mod p, as a PKCS #1 RSAPrivateKey holds them.
+// The modulus must satisfy `new_public_key`. The key is checked: n = p·q,
+// qinv·q = 1 mod p, and a value raised to e and then decrypted with the
+// key comes back unchanged.
+pub fn new_private_key(n []u8, e i64, p []u8, q []u8, dp []u8, dq []u8, qinv []u8) (*PrivateKey, error) {
+	public := try new_public_key(n, e)
+	invalid := errors.new("rsa: invalid private key")
+	pm := bigmod.new_modulus(p) catch {
+		return nil, invalid
+	}
+	qm := bigmod.new_modulus(q) catch {
+		return nil, invalid
+	}
+	if !subtle_equal_trimmed(multiply(trim(p), trim(q)), public.n.bytes()) {
+		return nil, invalid
+	}
+	dp_padded := pad(trim(dp), pm.size()) or {
+		return nil, invalid
+	}
+	dq_padded := pad(trim(dq), qm.size()) or {
+		return nil, invalid
+	}
+	qinv_nat := pm.nat()
+	if qinv_nat.set_bytes(trim(qinv), pm) != nil {
+		return nil, invalid
+	}
+	check := pm.nat().set_reduced_bytes(q, pm).mul(qinv_nat, pm)
+	if check.equal(pm.nat().set_u64(1)) != 1 {
+		return nil, invalid
+	}
+	q_n := public.n.nat()
+	if q_n.set_bytes(trim(q), public.n) != nil {
+		return nil, invalid
+	}
+	key := &PrivateKey{public: *public, p: pm, q: qm, dp: dp_padded, dq: dq_padded, qinv: qinv_nat, q_n: q_n}
+
+	// The CRT exponents must invert e: 2^e decrypts back to 2.
+	two := make([]u8, public.n.size())
+	two[len(two) - 1] = 2
+	c := public.encrypt(two) or {
+		return nil, invalid
+	}
+	_ = key.decrypt(c) catch {
+		return nil, invalid
+	}
+	return key, nil
+}
+
+// Returns the key's public key.
+pub fn (k *PrivateKey) public_key() *PublicKey {
+	return &k.public
+}
+
+// Returns the length of the modulus in bits.
+pub fn (k *PrivateKey) bit_len() i64 {
+	return k.public.bit_len()
+}
+
+// Returns c^d mod n by the Chinese remainder theorem, for c as long as the
+// modulus and below it, and checks the result by raising it to e. The time
+// depends on the public exponent and the widths of the modulus and
+// primes for valid c and a correct CRT result.
+fn (k *PrivateKey) decrypt(c []u8) ([]u8, error) {
+	n := k.public.n
+	if len(c) != n.size() {
+		return nil, errors.new("rsa: input has the wrong length")
+	}
+	if n.nat().set_bytes(c, n) != nil {
+		return nil, errors.new("rsa: input not below the modulus")
+	}
+	// m1 = c^dp mod p, m2 = c^dq mod q.
+	base_p := k.p.nat().set_reduced_bytes(c, k.p)
+	m1 := k.p.nat().exp_secret(base_p, k.dp, k.p)
+	base_p.clear()
+	base_q := k.q.nat().set_reduced_bytes(c, k.q)
+	m2 := k.q.nat().exp_secret(base_q, k.dq, k.q)
+	base_q.clear()
+	m2_bytes := m2.bytes(k.q)
+	m2.clear()
+	// h = qinv·(m1 - m2) mod p, then m = m2 + h·q, which is below n.
+	m2_p := k.p.nat().set_reduced_bytes(m2_bytes, k.p)
+	h := m1.sub(m2_p, k.p).mul(k.qinv, k.p)
+	m2_p.clear()
+	h_bytes := h.bytes(k.p)
+	h.clear()
+	m := n.nat().set_reduced_bytes(h_bytes, n).mul(k.q_n, n)
+	subtle.clear(h_bytes)
+	m2_n := n.nat().set_reduced_bytes(m2_bytes, n)
+	subtle.clear(m2_bytes)
+	m.add(m2_n, n)
+	m2_n.clear()
+	out := m.bytes(n)
+	m.clear()
+
+	// A fault in the computation would leak a prime; never return one.
+	back := k.public.encrypt(out) or {
+		subtle.clear(out)
+		return nil, errors.new("rsa: internal error")
+	}
+	matches := subtle.constant_time_compare(back, c)
+	subtle.clear(back)
+	if matches != 1 {
+		subtle.clear(out)
+		return nil, errors.new("rsa: signature failed its check")
+	}
+	return out, nil
+}
+
+// Signs digest, a hash of the message with h, with PKCS #1 v1.5
+// (RSASSA-PKCS1-v1_5). The signature is deterministic and as long as the
+// modulus.
+pub fn sign_pkcs1v15(key *PrivateKey, h Hash, digest []u8) ([]u8, error) {
+	if len(digest) != hash_size(h) {
+		return nil, errors.new("rsa: digest has the wrong length for the hash")
+	}
+	em := pkcs1v15_encoding(h, digest, key.public.n.size()) or {
+		return nil, errors.new("rsa: key too small for the hash")
+	}
+	out, err := key.decrypt(em)
+	subtle.clear(em)
+	return out, err
+}
+
+// Returns 0x00 0x01 0xff... 0x00 DigestInfo, k bytes long, or false if k
+// is too small.
+fn pkcs1v15_encoding(h Hash, digest []u8, k i64) ([]u8, bool) {
+	prefix := digest_info_prefix(h)
+	t_len := len(prefix) + len(digest)
+	if k < t_len + 11 {
+		return nil, false
+	}
+	em := make([]u8, k)
+	em[1] = 1
+	for i := 2; i < k - t_len - 1; i++ {
+		em[i] = 0xff
+	}
+	_ = copy(em[k - t_len:], prefix)
+	_ = copy(em[k - len(digest):], digest)
+	return em, true
+}
+
+// Signs digest, a hash of the message with h, with PSS (RSASSA-PSS), MGF1
+// over h and a random salt as long as the hash, as TLS 1.3 requires.
+pub fn sign_pss(key *PrivateKey, h Hash, digest []u8) ([]u8, error) {
+	salt := make([]u8, hash_size(h))
+	defer subtle.clear(salt)
+	rand.fill(salt)
+	return sign_pss_with_salt(key, h, digest, salt)
+}
+
+fn sign_pss_with_salt(key *PrivateKey, h Hash, digest []u8, salt []u8) ([]u8, error) {
+	h_len := hash_size(h)
+	if len(digest) != h_len {
+		return nil, errors.new("rsa: digest has the wrong length for the hash")
+	}
+	// EMSA-PSS-ENCODE (RFC 8017, section 9.1.1) with em_bits one less than
+	// the modulus, so that the encoding is below it.
+	k := key.public.n.size()
+	em_bits := key.public.n.bit_len() - 1
+	em_len := (em_bits + 7) / 8
+	if em_len < h_len + len(salt) + 2 {
+		return nil, errors.new("rsa: key too small for the hash")
+	}
+	hasher := new_hash(h)
+	var zeros [8]u8
+	_, _ = hasher.write(zeros[:])
+	_, _ = hasher.write(digest)
+	_, _ = hasher.write(salt)
+	hh := hasher.sum(nil)
+	hasher.reset()
+
+	db_len := em_len - h_len - 1
+	db := mgf1(h, hh, db_len)
+	// DB = PS || 0x01 || salt, with PS all zeros, masked.
+	db[db_len - len(salt) - 1] ^= 1
+	for i := 0; i < len(salt); i++ {
+		db[db_len - len(salt) + i] ^= salt[i]
+	}
+	db[0] &= u8(0xff) >> u8(8 * em_len - em_bits)
+
+	// When em_bits is a multiple of 8 the encoding is one byte shorter
+	// than the modulus; the leading byte stays zero.
+	em := make([]u8, k)
+	off := k - em_len
+	_ = copy(em[off:], db)
+	_ = copy(em[off + db_len:], hh)
+	em[k - 1] = 0xbc
+	subtle.clear(db)
+	subtle.clear(hh)
+	out, err := key.decrypt(em)
+	subtle.clear(em)
+	return out, err
+}
+
+// Strips leading zero bytes.
+fn trim(b []u8) []u8 {
+	for len(b) > 0 && b[0] == 0 {
+		b = b[1:]
+	}
+	return b
+}
+
+// Returns b with leading zeros added to make it size bytes long, or false
+// if it is longer.
+fn pad(b []u8, size i64) ([]u8, bool) {
+	if len(b) > size {
+		return nil, false
+	}
+	out := make([]u8, size)
+	_ = copy(out[size - len(b):], b)
+	return out, true
+}
+
+// Returns a·b for big-endian values, len(a) + len(b) bytes long, by
+// schoolbook multiplication whose time depends only on the lengths.
+fn multiply(a []u8, b []u8) []u8 {
+	// Little-endian column sums; each is below 2^16 · min(len) < 2^64.
+	cols := make([]u64, len(a) + len(b))
+	for i := 0; i < len(a); i++ {
+		ai := u64(a[len(a) - 1 - i])
+		for j := 0; j < len(b); j++ {
+			cols[i + j] += ai * u64(b[len(b) - 1 - j])
+		}
+	}
+	out := make([]u8, len(cols))
+	var carry u64
+	for i := 0; i < len(cols); i++ {
+		v := cols[i] + carry
+		out[len(out) - 1 - i] = u8(v)
+		carry = v >> 8
+	}
+	subtle.clear(cols)
+	return out
+}
+
+// Reports whether big-endian values a and b are equal, ignoring leading
+// zeros, in time that depends only on their lengths.
+fn subtle_equal_trimmed(a []u8, b []u8) bool {
+	size := len(a)
+	if len(b) > size {
+		size = len(b)
+	}
+	pa, _ := pad(a, size)
+	pb, _ := pad(b, size)
+	equal := subtle.constant_time_compare(pa, pb) == 1
+	subtle.clear(pa)
+	subtle.clear(pb)
+	return equal
+}

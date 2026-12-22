@@ -1,0 +1,119 @@
+import (
+	"io"
+	"mime/multipart"
+	"net"
+	"strconv"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+const upload_body = "--b\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhi there\r\n" +
+	"--b\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"../x.txt\"\r\nContent-Type: text/plain\r\n\r\ndata\r\n--b--\r\n"
+
+fn form_request(content_type str, body str) *ServerRequest {
+	r := &ServerRequest{method: method_post, body: strings.new_reader(body)}
+	r.header.set("Content-Type", content_type)
+	return r
+}
+
+fn test_parse_urlencoded_form(t *testing.T) void {
+	r := form_request("application/x-www-form-urlencoded; charset=UTF-8", "a=1&b=x+y%21&a=2")
+	r.url.raw_query = "q=1"
+	form, err := r.parse_form(100)
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	t.assert(form.value("a") == "1" && form.value("b") == "x y!" && len(form.values.values("a")) == 2, "decode fields")
+	t.assert(form.value("q") == "" && len(form.files) == 0, "leave out the query")
+	_, err = form_request("application/x-www-form-urlencoded", "a=%zz").parse_form(100)
+	t.assert(err != nil, "malformed escape")
+}
+
+fn test_parse_multipart_form(t *testing.T) void {
+	form, err := form_request("multipart/form-data; boundary=b", upload_body).parse_form(len(upload_body))
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	file, ok := form.file("doc")
+	t.assert(form.value("title") == "hi there" && form.value("doc") == "", "fields")
+	t.assert(ok && file.filename == "x.txt" && file.content_type == "text/plain" && str(file.data) == "data", "file")
+	_, ok = form.file("title")
+	t.assert(!ok, "a field is not a file")
+}
+
+fn test_form_errors(t *testing.T) void {
+	for _, limit := range []i64{0, 1, len(upload_body) - 1} {
+		_, err := form_request("multipart/form-data; boundary=b", upload_body).parse_form(limit)
+		t.assert(err != nil && err.error() == "http: form is too large", "multipart limit")
+	}
+	_, err := form_request("application/x-www-form-urlencoded", "a=12").parse_form(3)
+	t.assert(err != nil && err.error() == "http: form is too large", "urlencoded limit")
+	_, err = form_request("application/x-www-form-urlencoded", "a=1").parse_form(3)
+	t.assert(err == nil, "a body of exactly the limit")
+	_, err = form_request("application/json", "{}").parse_form(100)
+	t.assert(err != nil, "other content types")
+	_, err = form_request("multipart/form-data", upload_body).parse_form(1000)
+	t.assert(err != nil, "missing boundary")
+	_, err = form_request("text/plain; boundary=b", upload_body).multipart_reader()
+	t.assert(err != nil, "reader needs a multipart type")
+}
+
+fn test_forms_over_tcp(t *testing.T) void {
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer listener.close()
+		scope.spawn(() error => {
+			_ = serve(listener, handler_func((w, r) => {
+				if r.url.path == "/stream" {
+					reader, rerr := r.multipart_reader()
+					t.assert(rerr == nil, "open the reader")
+					serr := stream_files(w, reader)
+					t.assert(serr == nil, "stream the parts")
+					return
+				}
+				form := r.parse_form(1000) catch ferr {
+					error(w, ferr.error(), status_bad_request)
+					return
+				}
+				_, _ = io.write_string(w, form.value("title"))
+			}))
+			return nil
+		})
+		conn := try net.dial("tcp", listener.addr().string())
+		defer conn.close()
+		head := " HTTP/1.1\r\nHost: local\r\nContent-Type: multipart/form-data; boundary=b\r\n"
+		_ = try io.write_string(conn, "POST /form" + head + "Transfer-Encoding: chunked\r\n\r\n")
+		for i := 0; i < len(upload_body); i++ {
+			_ = try io.write_string(conn, "1\r\n" + upload_body[i:i + 1] + "\r\n")
+		}
+		_ = try io.write_string(conn, "0\r\n\r\n")
+		_ = try io.write_string(conn, "POST /stream" + head + "Connection: close\r\nContent-Length: " + strconv.itoa(len(upload_body)) + "\r\n\r\n" + upload_body)
+		reply := try io.read_all(conn)
+		text := str(reply)
+		t.assert(
+			strings.contains(text, "\r\n\r\nhi thereHTTP/1.1 200 OK") && strings.has_suffix(text, "\r\n\r\nx.txt=data"),
+			"parse a chunked form and keep the connection: " + text,
+		)
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+fn stream_files(w ResponseWriter, reader *multipart.Reader) error {
+	try for part := range reader.parts() {
+		if part.is_file {
+			_ = try io.write_string(w, part.filename + "=")
+			_ = try io.copy(w, part)
+		}
+	}
+	return nil
+}

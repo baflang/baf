@@ -1,0 +1,367 @@
+// Fuzzes everything a peer controls: the server's handshake on a client's
+// records, the client's handshake on a server's records (in the clear, and
+// re-encrypted under RFC 8448's keys so that mutated EncryptedExtensions,
+// Certificate, CertificateVerify and Finished messages reach the state
+// machine), post-handshake records, and each message parser. Seeds are
+// built around X25519MLKEM768, so the large hybrid key shares and ML-KEM
+// ciphertexts are mutated too. See std/testing/fuzz.baf.
+
+import (
+	"crypto/ecdh"
+	"crypto/mlkem"
+	"crypto/x509"
+	"io"
+	"testing"
+)
+
+// Fixed hybrid client keys, so that a failing server answer can be replayed.
+const fuzz_mlkem_seed str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f" +
+	"202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f"
+
+fn fuzz_server_config(t *testing.T) Config {
+	return Config{
+		certificates: []Certificate{ecdsa_server_certificate(t, "p256"), server_certificate(t)},
+		alpn_protocols: []str{"h2", "http/1.1"},
+	}
+}
+
+fn handshake_records(msg []u8, size i64) []u8 {
+	var out []u8
+	for len(msg) > size {
+		out = append(out, ...handshake_record(msg[:size]))
+		msg = msg[size:]
+	}
+	return append(out, ...handshake_record(msg))
+}
+
+const ccs_record str = "140303000101"
+
+fn test_fuzz_server_handshake(t *testing.T) void {
+	config := fuzz_server_config(t)
+	hybrid := base_client_hello(t)
+
+	classical := *hybrid
+	_, x_share := generate_key_share(group_x25519)
+	classical.supported_groups = []u16{group_x25519}
+	classical.key_shares = []KeyShare{KeyShare{group: group_x25519, data: x_share}}
+
+	// A P-256 share alone, which the server answers with a retry to the
+	// hybrid group, then the second ClientHello.
+	retry := *hybrid
+	_, p_share := generate_key_share(group_secp256r1)
+	retry.supported_groups = []u16{group_x25519_mlkem768, group_x25519, group_secp256r1}
+	retry.key_shares = []KeyShare{KeyShare{group: group_secp256r1, data: p_share}}
+	second := second_client_hello(&retry)
+	retry_flight := handshake_record(retry.marshal())
+	retry_flight = append(retry_flight, ...from_hex(ccs_record))
+	retry_flight = append(retry_flight, ...handshake_record(second.marshal()))
+
+	named := *hybrid
+	named.alpn_protocols = []str{"http/1.1", "acme-tls/1"}
+	named.cookie = nil
+
+	seeds := [][]u8{
+		handshake_record(hybrid.marshal()),
+		handshake_record(classical.marshal()),
+		retry_flight,
+		handshake_records(named.marshal(), 700),
+		from_hex(rfc8448_client_hello_record),
+	}
+	t.fuzz(seeds, data => {
+		transport := &ScriptConn{input: data}
+		c := server(transport, &config)
+		_ = c.handshake()
+	})
+}
+
+// A ClientHello with a hybrid key share from fixed keys, and the private
+// half.
+fn fixed_hybrid_hello(t *testing.T) ([]u8, PrivateKeyShare) {
+	dk, err := mlkem.new_decapsulation_key768(from_hex(fuzz_mlkem_seed))
+	t.assert(err == nil, "ML-KEM key")
+	x, err := ecdh.new_private_key(.x25519, from_hex(rfc8448_client_private_key))
+	t.assert(err == nil, "X25519 key")
+	share := dk.encapsulation_key().bytes()
+	share = append(share, ...x.public_key().bytes())
+	hello := base_client_hello(t)
+	hello.key_shares = []KeyShare{KeyShare{group: group_x25519_mlkem768, data: share}}
+	return hello.marshal(), PrivateKeyShare{group: group_x25519_mlkem768, classical: x, mlkem: dk}
+}
+
+fn test_fuzz_client_hybrid_server_hello(t *testing.T) void {
+	raw_hello, initial := fixed_hybrid_hello(t)
+	initial.destroy()
+	// What a server answers: ServerHello with an ML-KEM ciphertext, the
+	// compatibility change_cipher_spec, and the encrypted flight.
+	_, answer := server_handshake_on(t, fuzz_server_config(t), handshake_record(raw_hello))
+	t.assert(len(answer) > 1200, "server's answer")
+	t.fuzz([][]u8{answer}, data => {
+		transport := &ScriptConn{input: data}
+		c := client(transport, &Config{insecure_skip_verify: true})
+		hello, err := parse_client_hello(raw_hello)
+		if err != nil {
+			panic(err)
+		}
+		// Every handshake owns and destroys its ephemeral private keys.
+		_, key := fixed_hybrid_hello(t)
+		c.prepared = &ClientHandshake{config: &c.config, hello: hello, key_shares: []PrivateKeyShare{key}}
+		_ = c.handshake()
+	})
+}
+
+fn test_fuzz_client_server_hello(t *testing.T) void {
+	retry := ServerHello{
+		legacy_version: version_tls12,
+		cipher_suite: suite_aes_128_gcm_sha256,
+		supported_version: version_tls13,
+		selected_group: group_secp256r1,
+		cookie: []u8{1, 2, 3, 4},
+	}
+	hrr := hello_retry_request_random()
+	retry.random = hrr[:]
+	seeds := [][]u8{
+		from_hex(rfc8448_server_hello_record),
+		handshake_record(retry.marshal()),
+	}
+	t.fuzz(seeds, data => {
+		stream := append(data, ...from_hex(rfc8448_server_flight_record))
+		c, _ := rfc8448_client(t, stream, 0)
+		_ = c.handshake()
+	})
+}
+
+// Encrypts data as handshake records under RFC 8448's server handshake
+// keys.
+fn sealed_records(t *testing.T, secret str, content_type u8, data []u8) []u8 {
+	h := half_conn(t, secret)
+	var out []u8
+	for {
+		n := len(data)
+		if n > 4000 {
+			n = 4000
+		}
+		sealed, err := h.seal(out, content_type, data[:n], 0)
+		if err != nil {
+			panic(err)
+		}
+		out = sealed
+		data = data[n:]
+		if len(data) == 0 {
+			return out
+		}
+	}
+	return out
+}
+
+fn test_fuzz_client_server_flight(t *testing.T) void {
+	flight := from_hex(rfc8448_server_flight)
+	ee_len := len(from_hex(rfc8448_encrypted_extensions))
+	request := CertificateRequest{
+		signature_algorithms: []u16{scheme_mldsa65, scheme_ed25519, scheme_ecdsa_secp256r1_sha256},
+		signature_algorithms_cert: []u16{scheme_rsa_pkcs1_sha256},
+	}
+	with_request := append(clone_hex(flight[:ee_len]), ...request.marshal())
+	with_request = append(with_request, ...flight[ee_len:])
+	// The Ed25519 chain in place of the RFC's certificate.
+	chain := CertificateMsg{entries: []CertificateEntry{
+		CertificateEntry{data: from_hex(tls_chain_leaf)},
+		CertificateEntry{data: from_hex(tls_chain_intermediate)},
+	}}
+	cert_len := len(from_hex(rfc8448_certificate))
+	with_chain := append(clone_hex(flight[:ee_len]), ...chain.marshal())
+	with_chain = append(with_chain, ...flight[ee_len + cert_len:])
+	// And the all-ML-DSA chain, whose certificates are several kilobytes.
+	mldsa_chain := CertificateMsg{entries: []CertificateEntry{
+		CertificateEntry{data: from_hex(tls_mldsa65_leaf)},
+		CertificateEntry{data: from_hex(tls_mldsa_intermediate)},
+	}}
+	with_mldsa_chain := append(clone_hex(flight[:ee_len]), ...mldsa_chain.marshal())
+	with_mldsa_chain = append(with_mldsa_chain, ...flight[ee_len + cert_len:])
+
+	t.fuzz([][]u8{flight, with_request, with_chain, with_mldsa_chain}, data => {
+		stream := from_hex(rfc8448_server_hello_record)
+		stream = append(stream, ...sealed_records(t, rfc8448_s_hs_traffic, content_handshake, data))
+		c, _ := rfc8448_client(t, stream, 0)
+		_ = c.handshake()
+	})
+}
+
+fn clone_hex(b []u8) []u8 {
+	out := make([]u8, len(b))
+	_ = copy(out, b)
+	return out
+}
+
+// Records after the handshake. The first byte of the input is the content
+// type of the records the rest is sealed into.
+fn test_fuzz_client_after_handshake(t *testing.T) void {
+	nst := from_hex(rfc8448_new_session_ticket)
+	update := KeyUpdate{request_update: true}
+	two := append(clone_hex(nst), ...update.marshal())
+	seeds := [][]u8{
+		append([]u8{content_handshake}, ...nst),
+		append([]u8{content_handshake}, ...update.marshal()),
+		append([]u8{content_handshake}, ...two),
+		append([]u8{content_application_data}, ...from_hex(rfc8448_server_data)),
+		[]u8{content_alert, 1, 0},
+		[]u8{content_alert, 2, 40},
+	}
+	t.fuzz(seeds, data => {
+		if len(data) == 0 {
+			return
+		}
+		stream := from_hex(rfc8448_server_hello_record)
+		stream = append(stream, ...from_hex(rfc8448_server_flight_record))
+		stream = append(stream, ...sealed_records(t, rfc8448_s_ap_traffic, data[0], data[1:]))
+		c, _ := rfc8448_client(t, stream, 0)
+		_, _ = io.read_all(c)
+		_ = c.close()
+	})
+}
+
+fn test_fuzz_messages(t *testing.T) void {
+	hybrid := base_client_hello(t)
+	retry := ServerHello{
+		legacy_version: version_tls12,
+		cipher_suite: suite_aes_128_gcm_sha256,
+		supported_version: version_tls13,
+		selected_group: group_x25519_mlkem768,
+		cookie: []u8{9, 9},
+	}
+	hrr := hello_retry_request_random()
+	retry.random = hrr[:]
+	hybrid_sh := ServerHello{
+		legacy_version: version_tls12,
+		random: make([]u8, 32),
+		cipher_suite: suite_aes_256_gcm_sha384,
+		supported_version: version_tls13,
+		key_share: KeyShare{group: group_x25519_mlkem768, data: make([]u8, mlkem.ciphertext_size768 + 32)},
+	}
+	request := CertificateRequest{context: []u8{7}, signature_algorithms: []u16{scheme_ed25519}}
+	update := KeyUpdate{request_update: true}
+	seeds := [][]u8{
+		hybrid.marshal(),
+		from_hex(rfc8448_client_hello),
+		from_hex(rfc8448_server_hello),
+		retry.marshal(),
+		hybrid_sh.marshal(),
+		from_hex(rfc8448_encrypted_extensions),
+		from_hex(rfc8448_certificate),
+		request.marshal(),
+		from_hex(rfc8448_certificate_verify),
+		from_hex(rfc8448_server_finished),
+		from_hex(rfc8448_new_session_ticket),
+		update.marshal(),
+	}
+	t.fuzz(seeds, data => {
+		// Each parser rejects other message types at once, so every input
+		// goes to all of them.
+		_, _ = read_client_hello(data)
+		_, _ = parse_server_hello(data)
+		_, _ = parse_encrypted_extensions(data)
+		_, _ = parse_certificate(data)
+		_, _ = parse_certificate_request(data)
+		_, _ = parse_certificate_verify(data)
+		_, _ = parse_finished(data)
+		_, _ = parse_new_session_ticket(data)
+		_, _ = parse_key_update(data)
+	})
+}
+
+// CertificateVerify signatures against Ed25519, ECDSA, RSA and ML-DSA
+// leaves. The
+// first byte of the input picks the leaf, the next two the scheme, and the
+// rest is the signature.
+fn test_fuzz_handshake_signatures(t *testing.T) void {
+	creds := []Certificate{
+		server_certificate(t),
+		ecdsa_server_certificate(t, "p256"),
+		ecdsa_server_certificate(t, "p384"),
+		rsa_server_certificate(t),
+		mldsa_server_certificate(t, "44"),
+		mldsa_server_certificate(t, "65"),
+		mldsa_server_certificate(t, "87"),
+	}
+	schemes := []u16{
+		scheme_ed25519,
+		scheme_ecdsa_secp256r1_sha256,
+		scheme_ecdsa_secp384r1_sha384,
+		scheme_rsa_pss_rsae_sha256,
+		scheme_mldsa44,
+		scheme_mldsa65,
+		scheme_mldsa87,
+	}
+	transcript_hash := from_hex(rfc8448_hash_server_hello)
+	var leaves []*x509.Certificate
+	var seeds [][]u8
+	for i, cred := range creds {
+		leaf, err := x509.parse_certificate(cred.chain[0])
+		t.assert(err == nil, "leaf")
+		leaves = append(leaves, leaf)
+		sig, err := sign_handshake(cred.private_key, schemes[i], server_signature_context, transcript_hash)
+		t.assert(err == nil, "sign")
+		t.assert(verify_handshake_signature(leaf, schemes[i], sig, server_signature_context, transcript_hash) == nil, "verify")
+		seed := []u8{u8(i), u8(schemes[i] >> 8), u8(schemes[i])}
+		seeds = append(seeds, append(seed, ...sig))
+	}
+	t.fuzz(seeds, data => {
+		if len(data) < 3 {
+			return
+		}
+		leaf := leaves[i64(data[0]) % len(leaves)]
+		scheme := u16(data[1]) << 8 | u16(data[2])
+		_ = verify_handshake_signature(leaf, scheme, data[3:], server_signature_context, transcript_hash)
+	})
+}
+
+// The client's Certificate and CertificateVerify as a server that verifies
+// client certificates reads them, in plaintext records so that the
+// mutations reach the parsers, the chain check and the signature check.
+fn test_fuzz_server_client_certificate(t *testing.T) void {
+	config := client_auth_server(t, .verify_if_given)
+	suite := suite_by_id(suite_aes_128_gcm_sha256) or {
+		panic("suite")
+	}
+	reading := (data []u8) => {
+		c := server(&ScriptConn{input: data}, &config)
+		c.in_handshake = true
+		return c
+	}
+	new_handshake := () => {
+		hs := &ServerHandshake{config: &config, suite: suite}
+		hs.transcript.set_suite(suite)
+		hs.transcript.add(from_hex(rfc8448_client_hello))
+		return hs
+	}
+	// A valid flight for each client certificate.
+	var seeds [][]u8
+	for _, cert := range []Certificate{ed25519_client_certificate(t), mldsa_client_certificate(t)} {
+		hs := new_handshake()
+		msg := CertificateMsg{}
+		for _, der := range cert.chain {
+			msg.entries = append(msg.entries, CertificateEntry{data: der})
+		}
+		cert_msg := msg.marshal()
+		hs.transcript.add(cert_msg)
+		scheme := signature_scheme_for(cert.private_key, config.signature_schemes(), cert.signature_schemes)
+		signature, err := sign_handshake(cert.private_key, scheme, client_signature_context, hs.transcript.sum())
+		t.assert(err == nil, "sign")
+		verify := CertificateVerify{scheme: scheme, signature: signature}
+		flight := handshake_records(cert_msg, 16384)
+		flight = append(flight, ...handshake_record(verify.marshal()))
+		// The seed must pass, or the mutations start from a failure.
+		check := new_handshake()
+		check_err := check.read_client_certificate(reading(flight))
+		t.assert(check_err == nil, "valid client flight")
+		if check_err != nil {
+			t.error(check_err.error())
+		}
+		seeds = append(seeds, flight)
+	}
+	empty := CertificateMsg{}
+	seeds = append(seeds, handshake_record(empty.marshal()))
+	t.fuzz(seeds, data => {
+		hs := new_handshake()
+		_ = hs.read_client_certificate(reading(data))
+	})
+}

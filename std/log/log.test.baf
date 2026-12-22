@@ -1,0 +1,676 @@
+import (
+	"bufio"
+	encjson "encoding/json"
+	"errors"
+	"source"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+type LockedBuilder struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+fn (lb *LockedBuilder) write(p []u8) (i64, error) {
+	lb.mu.lock()
+	defer lb.mu.unlock()
+	return lb.b.write(p)
+}
+
+fn (lb *LockedBuilder) text() str {
+	lb.mu.lock()
+	defer lb.mu.unlock()
+	return lb.b.string()
+}
+
+type SecretUser struct {
+	pub id   i64
+	pub name str
+	password str
+}
+
+fn (u *SecretUser) log_value() Value {
+	return group_val(
+		int("id", u.id),
+		string("name", u.name),
+	)
+}
+
+type CountingValuer struct {
+	calls i64
+}
+
+fn (c *CountingValuer) log_value() Value {
+	c.calls++
+	return string_val("computed")
+}
+
+type CyclicValuer struct {}
+
+fn (c *CyclicValuer) log_value() Value {
+	return valuer_val(c)
+}
+
+type NestedMeta struct {
+	pub region str
+	pub az     str
+}
+
+type RequestInfo struct {
+	@Field{name: "http_method"}
+	pub method str
+	@Field{omit_empty: true}
+	pub retries i64
+	@Field{skip: true}
+	pub token str
+	secret    str
+	pub took  time.Duration
+	pub at    time.Time
+	pub err   error
+	pub meta  NestedMeta
+	pub note  *str
+	pub tags  []str
+}
+
+type CyclicNode struct {
+	pub name str
+	pub next *CyclicNode
+}
+
+type WrappedErr struct {
+	msg str
+}
+
+fn (e *WrappedErr) error() str {
+	return e.msg
+}
+
+type ValueTag struct {
+	pub k str
+	pub v str
+}
+
+fn (vt ValueTag) log_value() Value {
+	return string_val(vt.k + "=" + vt.v)
+}
+
+type ValueErr struct {
+	msg str
+}
+
+fn (ve ValueErr) error() str {
+	return ve.msg
+}
+
+type BatchedSink struct {
+	mu      sync.Mutex
+	pending []Record
+	flushed []Record
+	closed  bool
+	fail    error
+}
+
+fn (s *BatchedSink) append_record(rec Record) void {
+	s.mu.lock()
+	defer s.mu.unlock()
+	cloned := Record{
+		time: rec.time,
+		level: rec.level,
+		message: rec.message,
+		source: rec.source,
+		attrs: clone_attrs(rec.attrs),
+	}
+	s.pending = append(s.pending, cloned)
+}
+
+fn (s *BatchedSink) flush() error {
+	s.mu.lock()
+	defer s.mu.unlock()
+	if s.fail != nil {
+		return s.fail
+	}
+	for i := 0; i < len(s.pending); i++ {
+		s.flushed = append(s.flushed, s.pending[i])
+	}
+	s.pending = nil
+	return nil
+}
+
+fn (s *BatchedSink) close() error {
+	err := s.flush()
+	s.mu.lock()
+	s.closed = true
+	s.mu.unlock()
+	return err
+}
+
+type BatchedHandler struct {
+	sink  *BatchedSink
+	attrs []Attr
+}
+
+fn (h *BatchedHandler) enabled(lvl Level) bool {
+	return true
+}
+
+fn (h *BatchedHandler) handle(rec Record) error {
+	merged := make([]Attr, 0, len(h.attrs) + len(rec.attrs))
+	for i := 0; i < len(h.attrs); i++ {
+		merged = append(merged, h.attrs[i])
+	}
+	for i := 0; i < len(rec.attrs); i++ {
+		merged = append(merged, rec.attrs[i])
+	}
+	r := Record{
+		time: rec.time,
+		level: rec.level,
+		message: rec.message,
+		source: rec.source,
+		attrs: merged,
+	}
+	h.sink.append_record(r)
+	return nil
+}
+
+fn (h *BatchedHandler) with_attrs(attrs []Attr) Handler {
+	next := clone_attrs(h.attrs)
+	for i := 0; i < len(attrs); i++ {
+		next = append(next, ...clone_attrs([]Attr{attrs[i]}))
+	}
+	next_h := new(BatchedHandler)
+	next_h.sink = h.sink
+	next_h.attrs = next
+	return next_h
+}
+
+fn (h *BatchedHandler) flush() error {
+	return h.sink.flush()
+}
+
+type WrapperHandler struct {
+	inner       Handler
+	flush_calls i64
+}
+
+fn (w *WrapperHandler) enabled(lvl Level) bool {
+	return w.inner.enabled(lvl)
+}
+
+fn (w *WrapperHandler) handle(rec Record) error {
+	return w.inner.handle(rec)
+}
+
+fn (w *WrapperHandler) with_attrs(attrs []Attr) Handler {
+	next_w := new(WrapperHandler)
+	next_w.inner = w.inner.with_attrs(attrs)
+	return next_w
+}
+
+fn (w *WrapperHandler) flush() error {
+	w.flush_calls++
+	return w.inner.flush()
+}
+
+@source.TrackCaller{}
+fn tracked_log_wrapper(logger *Logger, msg str) void {
+	logger.info(msg)
+}
+
+fn test_levels_and_level_var(t *testing.T) void {
+	t.assert(level_debug.string() == "DEBUG", "debug label")
+	t.assert(level_info.string() == "INFO", "info label")
+	t.assert(level_warn.string() == "WARN", "warn label")
+	t.assert(level_error.string() == "ERROR", "error label")
+	t.assert((Level{value: -6}).string() == "DEBUG-2", "debug offset negative")
+	t.assert((Level{value: -2}).string() == "DEBUG+2", "debug offset positive")
+	t.assert((Level{value: 2}).string() == "INFO+2", "info offset")
+	t.assert((Level{value: 6}).string() == "WARN+2", "warn offset")
+	t.assert((Level{value: 12}).string() == "ERROR+4", "error offset")
+
+	var lv LevelVar
+	t.assert(lv.level().value == level_info.value, "zero LevelVar is info")
+	var out strings.Builder
+	logger := text(&out, {level: &lv})
+	logger.debug("hidden")
+	logger.info("shown")
+	t.assert(!strings.contains(out.string(), "hidden"), "debug filtered")
+	t.assert(strings.contains(out.string(), "shown"), "info emitted")
+
+	lv.set(level_debug)
+	logger.debug("now_visible")
+	t.assert(strings.contains(out.string(), "now_visible"), "debug emitted after LevelVar.set")
+}
+
+fn test_nil_logger_and_discard(t *testing.T) void {
+	var nil_logger *Logger
+	t.assert(!nil_logger.enabled(level_error), "nil logger disabled")
+	t.assert(nil_logger.with(string("k", "v")) == nil, "nil logger with")
+	t.assert(nil_logger.handler() == nil, "nil logger handler")
+	t.assert(nil_logger.flush() == nil, "nil logger flush")
+	nil_logger.debug("noop")
+	nil_logger.info("noop")
+	nil_logger.warn("noop")
+	nil_logger.error("noop")
+	nil_logger.log(level_error, "noop")
+
+	d := discard()
+	t.assert(!d.enabled(level_error), "discard disabled")
+	t.assert(d.flush() == nil, "discard flush")
+	d.error("dropped", string("a", "b"))
+}
+
+fn test_text_handler_formatting_and_groups(t *testing.T) void {
+	var out strings.Builder
+	ts := time.unix(1700000000, 0)
+	h := new_text_handler(&out, {level: level_debug})
+	zero := 0.0
+	nan_val := zero / zero
+	pinf_val := 1.0 / zero
+	ninf_val := -1.0 / zero
+	rec := Record{
+		time: ts,
+		level: level_info,
+		message: "hello world",
+		attrs: []Attr{
+			string("env", "dev"),
+			string("quoted", "a=b \"c\"\n\t\\d"),
+			string("empty", ""),
+			int("code", 200),
+			uint("bytes", u64(42)),
+			float("ratio", 1.5),
+			float("nan", nan_val),
+			float("pinf", pinf_val),
+			float("ninf", ninf_val),
+			boolean("ok", true),
+			duration("took", time.milliseconds(250)),
+			err("err", errors.new("boom")),
+			group(
+				"http",
+				string("method", "GET"),
+				group("nested", int("retry", 1)),
+			),
+			group("empty_grp", Attr{}),
+			group("", string("inline", "yes")),
+			Attr{},
+			any_attr("nil_val", nil),
+		},
+	}
+	t.assert(h.handle(rec) == nil, "text handle error")
+	line := out.string()
+	t.assert(strings.has_suffix(line, "\n"), "trailing newline")
+	t.assert(strings.contains(line, "time=2023-11-14T22:13:20Z "), "time field")
+	t.assert(strings.contains(line, "level=INFO "), "level field")
+	t.assert(strings.contains(line, "msg=\"hello world\" "), "quoted msg")
+	t.assert(strings.contains(line, "env=dev "), "plain str")
+	t.assert(strings.contains(line, "quoted=\"a=b \\\"c\\\"\\n\\t\\\\d\" "), "escaped str")
+	t.assert(strings.contains(line, "empty=\"\" "), "empty str quoted")
+	t.assert(strings.contains(line, "code=200 "), "int field")
+	t.assert(strings.contains(line, "bytes=42 "), "uint field")
+	t.assert(strings.contains(line, "ratio=1.5 "), "float field")
+	t.assert(strings.contains(line, "nan=NaN "), "nan field")
+	t.assert(strings.contains(line, "pinf=+Inf "), "+inf field")
+	t.assert(strings.contains(line, "ninf=-Inf "), "-inf field")
+	t.assert(strings.contains(line, "ok=true "), "bool field")
+	t.assert(strings.contains(line, "took=250ms "), "duration field")
+	t.assert(strings.contains(line, "err=boom "), "error field")
+	t.assert(strings.contains(line, "http.method=GET "), "group field")
+	t.assert(strings.contains(line, "http.nested.retry=1 "), "nested group field")
+	t.assert(!strings.contains(line, "empty_grp"), "empty group omitted")
+	t.assert(strings.contains(line, "inline=yes "), "inline group field")
+	t.assert(strings.contains(line, "nil_val=<nil>"), "nil field")
+}
+
+fn test_json_handler_valid_and_groups(t *testing.T) void {
+	var out strings.Builder
+	ts := time.unix(1700000000, 0)
+	h := new_json_handler(&out, {add_source: true})
+	zero := 0.0
+	nan_val := zero / zero
+	pinf_val := 1.0 / zero
+	msg_with_ctrl := "line\nwith \"quotes\" and " + str([]u8{0x08, 0x0c, 0x01}) + "\\"
+	rec := Record{
+		time: ts,
+		level: level_warn,
+		message: msg_with_ctrl,
+		source: source.Location{
+			file: "app/main.baf",
+			function: "main",
+			line: 42,
+			column: 5,
+		},
+		attrs: []Attr{
+			int("code", 404),
+			uint("bytes", u64(99)),
+			float("nan", nan_val),
+			float("pinf", pinf_val),
+			boolean("retry", false),
+			duration("took", time.milliseconds(15)),
+			err("err", errors.new("not found")),
+			group(
+				"http",
+				string("method", "POST"),
+				group("empty_inner", Attr{}),
+			),
+			group("empty_outer", group("deep_empty", Attr{})),
+			group("", string("flat", "ok")),
+			any_attr("missing", nil),
+		},
+	}
+	t.assert(h.handle(rec) == nil, "json handle error")
+	raw := out.string()
+	t.assert(strings.has_suffix(raw, "\n"), "json newline")
+	t.assert(!strings.contains(raw, "empty_outer"), "empty nested group rewound")
+	t.assert(!strings.contains(raw, "empty_inner"), "empty inner group rewound")
+
+	parsed, perr := encjson.parse([]u8(raw[:len(raw) - 1]))
+	t.assert(perr == nil, "valid JSON emitted")
+	if perr != nil {
+		return
+	}
+	t.assert(parsed.obj["level"].s == "WARN", "json level")
+	t.assert(parsed.obj["time"].s == "2023-11-14T22:13:20Z", "json time")
+	t.assert(parsed.obj["msg"].s == msg_with_ctrl, "json escaped msg")
+	t.assert(parsed.obj["code"].num == 404.0, "json code")
+	t.assert(parsed.obj["bytes"].num == 99.0, "json bytes")
+	t.assert(parsed.obj["nan"].s == "NaN", "json NaN as string")
+	t.assert(parsed.obj["pinf"].s == "+Inf", "json +Inf as string")
+	t.assert(parsed.obj["retry"].b == false, "json bool")
+	t.assert(parsed.obj["took"].num == f64(time.milliseconds(15).ns), "json duration ns")
+	t.assert(parsed.obj["err"].s == "not found", "json err")
+	t.assert(parsed.obj["flat"].s == "ok", "json inline group")
+	t.assert(parsed.obj["missing"].kind == encjson.Kind.null, "json null")
+	http_obj := parsed.obj["http"].obj
+	t.assert(http_obj["method"].s == "POST", "json http.method")
+	src_obj := parsed.obj["source"].obj
+	t.assert(src_obj["file"].s == "app/main.baf", "json source.file")
+	t.assert(src_obj["function"].s == "main", "json source.function")
+	t.assert(src_obj["line"].num == 42.0, "json source.line")
+}
+
+fn test_with_attrs_immutability(t *testing.T) void {
+	var out strings.Builder
+	base := json(&out, {})
+	child_a := base.with(string("component", "auth"), int("v", 1))
+	child_b := base.with(string("component", "db"))
+
+	base.info("base")
+	child_a.info("from_a", string("op", "login"))
+	child_b.info("from_b")
+
+	lines := strings.split(strings.trim_suffix(out.string(), "\n"), "\n")
+	t.assert(len(lines) == 3, "three lines")
+	if len(lines) != 3 {
+		return
+	}
+	p0, e0 := encjson.parse([]u8(lines[0]))
+	p1, e1 := encjson.parse([]u8(lines[1]))
+	p2, e2 := encjson.parse([]u8(lines[2]))
+	t.assert(e0 == nil && e1 == nil && e2 == nil, "all lines valid JSON")
+	_, has_comp_base := p0.obj["component"]
+	t.assert(!has_comp_base, "base unaffected by child")
+	t.assert(p1.obj["component"].s == "auth", "child_a component")
+	t.assert(p1.obj["op"].s == "login", "child_a record attr")
+	t.assert(p2.obj["component"].s == "db", "child_b component")
+	_, has_v_b := p2.obj["v"]
+	t.assert(!has_v_b, "child_b unaffected by child_a")
+}
+
+fn replace_test_attr(groups []str, a Attr) Attr {
+	if a.key == "time" {
+		return Attr{}
+	}
+	if a.key == "secret" && len(groups) == 1 && groups[0] == "auth" {
+		return string("secret", "[REDACTED]")
+	}
+	if a.key == "msg" {
+		return string("message", a.value.str_value())
+	}
+	return a
+}
+
+fn test_replace_attr(t *testing.T) void {
+	var out strings.Builder
+	logger := json(&out, {replace_attr: replace_test_attr})
+	logger.info("hi", group("auth", string("secret", "pw123"), string("user", "alice")))
+	line := strings.trim_suffix(out.string(), "\n")
+	parsed, perr := encjson.parse([]u8(line))
+	t.assert(perr == nil, "valid JSON after replace_attr")
+	if perr != nil {
+		return
+	}
+	_, has_time := parsed.obj["time"]
+	t.assert(!has_time, "time dropped")
+	t.assert(parsed.obj["message"].s == "hi", "msg renamed")
+	t.assert(parsed.obj["auth"].obj["secret"].s == "[REDACTED]", "grouped secret redacted")
+	t.assert(parsed.obj["auth"].obj["user"].s == "alice", "sibling preserved")
+}
+
+fn replace_time_with_unix_milli(groups []str, a Attr) Attr {
+	if len(groups) == 0 && a.key == "time" && a.value.kind() == .time {
+		return int("time", a.value.time_value().unix_milli())
+	}
+	return a
+}
+
+fn test_replace_time_format(t *testing.T) void {
+	rec := Record{time: time.unix(1700000000, 123000000), message: "hi"}
+	var text_out strings.Builder
+	text_handler := new_text_handler(&text_out, {replace_attr: replace_time_with_unix_milli})
+	t.assert(text_handler.handle(rec) == nil, "text handle error")
+	t.assert(text_out.string() == "time=1700000000123 level=INFO msg=hi\n", "custom text timestamp")
+
+	var json_out strings.Builder
+	json_handler := new_json_handler(&json_out, {replace_attr: replace_time_with_unix_milli})
+	t.assert(json_handler.handle(rec) == nil, "json handle error")
+	t.assert(json_out.string() == "{\"time\":1700000000123,\"level\":\"INFO\",\"msg\":\"hi\"}\n", "custom JSON timestamp")
+}
+
+fn test_log_valuer_lazy_and_cycle(t *testing.T) void {
+	var out strings.Builder
+	logger := text(&out, {level: level_info})
+
+	counter := new(CountingValuer)
+	logger.debug("skip", valuer("v", counter))
+	t.assert(counter.calls == 0, "LogValuer not called when filtered")
+	logger.info("keep", valuer("v", counter))
+	t.assert(counter.calls == 1, "LogValuer called when enabled")
+	t.assert(strings.contains(out.string(), "v=computed"), "LogValuer output")
+
+	u := new(SecretUser)
+	u.id = 7
+	u.name = "ada"
+	u.password = "nope"
+	logger.info("user", valuer("u", u))
+	t.assert(strings.contains(out.string(), "u.id=7"), "LogValuer group id")
+	t.assert(strings.contains(out.string(), "u.name=ada"), "LogValuer group name")
+	t.assert(!strings.contains(out.string(), "nope"), "LogValuer redacted password")
+
+	cyc := new(CyclicValuer)
+	resolved := valuer_val(cyc).resolve()
+	t.assert(strings.contains(resolved.str_value(), "recursion limit"), "cycle cap hit")
+}
+
+fn test_fields_and_from_struct(t *testing.T) void {
+	var out strings.Builder
+	logger := json(&out, {})
+
+	req := RequestInfo{
+		method: "GET",
+		retries: 0,
+		token: "secret-tok",
+		secret: "private-sec",
+		took: time.milliseconds(25),
+		at: time.unix(1700000000, 0),
+		err: errors.new("timeout"),
+		meta: NestedMeta{region: "us-east-1", az: "a"},
+		note: nil,
+		tags: []str{"v1", "api"},
+	}
+	logger.info("req", fields("http", req))
+	line := strings.trim_suffix(out.string(), "\n")
+	parsed, perr := encjson.parse([]u8(line))
+	t.assert(perr == nil, "fields JSON valid")
+	if perr != nil {
+		return
+	}
+	h := parsed.obj["http"].obj
+	t.assert(h["http_method"].s == "GET", "renamed field")
+	_, has_retries := h["retries"]
+	t.assert(!has_retries, "omit_empty skipped zero retries")
+	_, has_token := h["token"]
+	t.assert(!has_token, "skip excluded token")
+	_, has_secret := h["secret"]
+	t.assert(!has_secret, "private field excluded")
+	t.assert(h["took"].num == f64(time.milliseconds(25).ns), "duration preserved")
+	t.assert(h["at"].s == "2023-11-14T22:13:20Z", "time preserved")
+	t.assert(h["err"].s == "timeout", "error preserved")
+	t.assert(h["meta"].obj["region"].s == "us-east-1", "nested struct")
+	t.assert(h["note"].kind == encjson.Kind.null, "nil ptr as null")
+
+	// LogValuer inside fields<T>.
+	var uout strings.Builder
+	ulog := json(&uout, {})
+	user := SecretUser{id: 3, name: "grace", password: "hidden"}
+	ulog.info("login", fields("user", &user))
+	up, uerr := encjson.parse([]u8(strings.trim_suffix(uout.string(), "\n")))
+	t.assert(uerr == nil, "fields LogValuer JSON valid")
+	t.assert(up.obj["user"].obj["name"].s == "grace", "fields respected LogValuer")
+	t.assert(!strings.contains(uout.string(), "hidden"), "fields LogValuer hid password")
+
+	// Value-receiver LogValuer and error inside fields<T>.
+	var vout strings.Builder
+	vlog := json(&vout, {})
+	vlog.info("vals", fields("tag", ValueTag{k: "env", v: "prod"}), fields("verr", ValueErr{msg: "bad"}))
+	vp, verr := encjson.parse([]u8(strings.trim_suffix(vout.string(), "\n")))
+	t.assert(verr == nil, "value-receiver JSON valid")
+	t.assert(vp.obj["tag"].s == "env=prod", "value-receiver LogValuer respected")
+	t.assert(vp.obj["verr"].s == "bad", "value-receiver error respected")
+
+	// from_struct spreads top-level attrs.
+	var fout strings.Builder
+	flog := json(&fout, {})
+	flog.info("meta", ...from_struct(NestedMeta{region: "eu-west-1", az: "b"}))
+	fp, ferr := encjson.parse([]u8(strings.trim_suffix(fout.string(), "\n")))
+	t.assert(ferr == nil, "from_struct JSON valid")
+	t.assert(fp.obj["region"].s == "eu-west-1", "from_struct region")
+	t.assert(fp.obj["az"].s == "b", "from_struct az")
+
+	// Non-struct value passed to from_struct returns nil.
+	t.assert(from_struct(42) == nil, "non-struct from_struct returns nil")
+
+	// Cyclic pointer struct hits depth cap instead of overflowing the stack.
+	a := new(CyclicNode)
+	a.name = "a"
+	b := new(CyclicNode)
+	b.name = "b"
+	b.next = a
+	a.next = b
+	var cout strings.Builder
+	clog := text(&cout, {})
+	clog.info("cycle", fields("node", a))
+	t.assert(strings.contains(cout.string(), "max nesting depth"), "cyclic struct capped")
+}
+
+fn test_track_caller_source(t *testing.T) void {
+	var out strings.Builder
+	logger := json(&out, {add_source: true})
+	logger.info("direct")
+	tracked_log_wrapper(logger, "wrapped")
+
+	lines := strings.split(strings.trim_suffix(out.string(), "\n"), "\n")
+	t.assert(len(lines) == 2, "two source lines")
+	if len(lines) != 2 {
+		return
+	}
+	p0, e0 := encjson.parse([]u8(lines[0]))
+	p1, e1 := encjson.parse([]u8(lines[1]))
+	t.assert(e0 == nil && e1 == nil, "source lines valid JSON")
+	s0 := p0.obj["source"].obj
+	s1 := p1.obj["source"].obj
+	t.assert(strings.has_suffix(s0["file"].s, "log/log.test.baf"), "direct source file")
+	t.assert(s0["function"].s == "test_track_caller_source", "direct source function")
+	t.assert(s0["line"].num > 0.0, "direct source line")
+	t.assert(s1["function"].s == "test_track_caller_source", "wrapped source forwarded to caller")
+	t.assert(s1["line"].num == s0["line"].num + 1.0, "wrapped line follows direct line")
+
+	// add_source: false omits source.
+	var no_src strings.Builder
+	plain := json(&no_src, {})
+	plain.info("no_src")
+	p2, e2 := encjson.parse([]u8(strings.trim_suffix(no_src.string(), "\n")))
+	t.assert(e2 == nil, "no_src valid JSON")
+	_, has_src := p2.obj["source"]
+	t.assert(!has_src, "source omitted when add_source false")
+}
+
+fn test_flush_bufio_and_custom_sink(t *testing.T) void {
+	// Built-in TextHandler auto-flushes *bufio.Writer via runtime interface check.
+	var dst strings.Builder
+	bw := bufio.new_writer(&dst)
+	logger := text(bw, {})
+	logger.info("buffered")
+	t.assert(dst.len() == 0, "still buffered before flush")
+	t.assert(logger.flush() == nil, "flush bufio succeeded")
+	t.assert(strings.contains(dst.string(), "msg=buffered"), "buffer flushed to dst")
+
+	// Non-flushing writer flush returns nil.
+	var plain strings.Builder
+	t.assert(json(&plain, {}).flush() == nil, "non-flushing flush returns nil")
+
+	// Custom batched sink (CloudWatch/S3 pattern) with close() outside Handler.
+	sink := new(BatchedSink)
+	inner := new(BatchedHandler)
+	inner.sink = sink
+	wrapper := new(WrapperHandler)
+	wrapper.inner = inner
+	parent := new_logger(wrapper)
+	child := parent.with(string("svc", "api"))
+
+	spread := []Attr{string("k", "before")}
+	child.info("evt", ...spread)
+	// Mutate caller slice after logging; sink cloned rec.attrs in handle().
+	spread[0] = string("k", "mutated")
+
+	t.assert(len(sink.flushed) == 0, "not flushed yet")
+	t.assert(child.flush() == nil, "child flush succeeded")
+	t.assert(len(sink.flushed) == 1, "child flush flushed shared sink")
+	t.assert(sink.flushed[0].attrs[0].value.str_value() == "api", "with_attrs preserved")
+	t.assert(sink.flushed[0].attrs[1].value.str_value() == "before", "rec.attrs cloned on handle")
+
+	// Wrapper propagates flush calls and errors.
+	t.assert(parent.flush() == nil, "wrapper flush ok")
+	t.assert(wrapper.flush_calls == 1, "wrapper flush invoked")
+	sink.fail = errors.new("upload failed")
+	t.assert(parent.flush() != nil, "flush error propagated")
+	sink.fail = nil
+	t.assert(sink.close() == nil, "owner closed sink")
+	t.assert(sink.closed, "sink closed flag")
+}
+
+fn test_concurrent_json_logging(t *testing.T) void {
+	lb := new(LockedBuilder)
+	logger := json(lb, {})
+	err := task.scope((s task.Scope) error => {
+		for i := 0; i < 8; i++ {
+			id := i
+			s.spawn(() error => {
+				for j := 0; j < 20; j++ {
+					logger.info("tick", int("worker", id), int("iter", j))
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	t.assert(err == nil, "task scope succeeded")
+	lines := strings.split(strings.trim_suffix(lb.text(), "\n"), "\n")
+	t.assert(len(lines) == 160, "all 160 lines emitted")
+	for i := 0; i < len(lines); i++ {
+		_, perr := encjson.parse([]u8(lines[i]))
+		t.assert(perr == nil, "concurrent JSON line valid")
+	}
+}

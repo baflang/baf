@@ -1,0 +1,154 @@
+// The default time and size limits of Client and Server, and the reads and
+// writes that enforce them. In every limit field 0 means the default and a
+// negative value means no limit.
+
+import (
+	"errors"
+	"net"
+	"task"
+	"time"
+)
+
+extern fn baf_task_cancel_enter(deadline_ns i64, has_deadline bool, shielded bool, prev_out *u64) u64
+extern fn baf_task_cancel_exit(cancel_handle u64, prev_handle u64) void
+
+const default_read_header_timeout_seconds = 10
+const default_idle_timeout_seconds = 120
+const default_server_stall_timeout_seconds = 30
+const default_max_header_bytes = 16 * 1024
+const default_max_body_bytes = 1024 * 1024
+
+const default_dial_timeout_seconds = 10
+const default_tls_handshake_timeout_seconds = 10
+const default_response_header_timeout_seconds = 120
+const default_client_stall_timeout_seconds = 120
+
+const no_limit i64 = 0x7fffffffffffffff
+
+// The most bytes that one stall timeout covers, so that a large write to a
+// slow peer succeeds as long as it keeps making progress.
+const write_step i64 = 64 * 1024
+
+// Returns the nanoseconds that a timeout field stands for, or 0 for none.
+fn timeout_ns(value time.Duration, default_seconds i64) i64 {
+	if value.ns == 0 {
+		return time.seconds(default_seconds).ns
+	}
+	if value.ns < 0 {
+		return 0
+	}
+	return value.ns
+}
+
+// Returns the bytes that a size field allows.
+fn size_limit(value i64, default_bytes i64) i64 {
+	if value == 0 {
+		return default_bytes
+	}
+	if value < 0 {
+		return no_limit
+	}
+	return value
+}
+
+// A deadline on the I/O of the calling task between start_limit and end. It
+// works as `task.with_timeout` does, but takes no function: the variables
+// that one would capture move to the heap, which slowed down the client by a
+// quarter.
+type TimeLimit struct {
+	handle u64
+	prev   u64
+}
+
+// Starts a limit of ns nanoseconds, or none if ns is 0.
+fn start_limit(ns i64) TimeLimit {
+	var limit TimeLimit
+	if ns > 0 {
+		var prev u64
+		limit.handle = baf_task_cancel_enter(time.monotonic_now() + ns, true, false, &prev)
+		limit.prev = prev
+	}
+	return limit
+}
+
+fn (l TimeLimit) end() void {
+	if l.handle != 0 {
+		baf_task_cancel_exit(l.handle, l.prev)
+	}
+}
+
+// Adds what the client was doing to the error of a timeout, which still
+// matches `task.err_deadline_exceeded()`.
+fn name_timeout(err error, doing str) error {
+	if err != nil && errors.is(err, task.err_deadline_exceeded()) {
+		return errors.wrap(err, "http: timed out " + doing)
+	}
+	return err
+}
+
+// Writes to conn, giving each step of up to write_step bytes stall_ns
+// nanoseconds, and everything until deadline.
+type ConnWriter struct {
+	conn     net.Conn
+	stall_ns i64
+	// The monotonic time by which a response must end, or 0 for none.
+	deadline i64
+	// The connection's state in a server, whose watchdog ends writes that
+	// take too long. nil in a client, where a task scope does.
+	entry    *ServerConn
+}
+
+// Writes data, failing if the peer stops taking it.
+pub fn (w *ConnWriter) write(data []u8) (i64, error) {
+	if w.stall_ns <= 0 && w.deadline == 0 {
+		return w.conn.write(data)
+	}
+	written := 0
+	for {
+		end := written + write_step
+		if end > len(data) {
+			end = len(data)
+		}
+		limit := w.stall_ns
+		if w.deadline > 0 {
+			left := w.deadline - time.monotonic_now()
+			if left <= 0 {
+				return written, task.err_deadline_exceeded()
+			}
+			if limit <= 0 || left < limit {
+				limit = left
+			}
+		}
+		n, err := w.write_within(limit, data[written:end])
+		written += n
+		if err != nil || written >= len(data) {
+			return written, err
+		}
+	}
+	return written, nil
+}
+
+fn (w *ConnWriter) write_within(ns i64, data []u8) (i64, error) {
+	if w.entry == nil {
+		limit := start_limit(ns)
+		n, err := w.conn.write(data)
+		limit.end()
+		return n, err
+	}
+	if !w.entry.arm(ns) {
+		return 0, task.err_deadline_exceeded()
+	}
+	n, err := w.conn.write(data)
+	if !w.entry.arm(0) {
+		return n, task.err_deadline_exceeded()
+	}
+	return n, err
+}
+
+// Reads from the connection, for at most stall_ns nanoseconds if positive.
+fn (cr *ConnReader) read_conn(dst []u8) (i64, error) {
+	limit := start_limit(cr.stall_ns)
+	n, err := cr.conn.read(dst)
+	limit.end()
+	return n, err
+}

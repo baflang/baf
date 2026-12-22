@@ -1,0 +1,143 @@
+// The twisted Edwards curve -x^2 + y^2 = 1 + d·x^2·y^2 over GF(2^255 - 19)
+// (RFC 8032, section 5.1).
+//
+// Points use extended coordinates (X : Y : Z : T) with x = X/Z, y = Y/Z
+// and x·y = T/Z. The addition formulas are complete, so one formula serves
+// for doubling, the identity and every pair of points.
+type Point struct {
+	x Fe
+	y Fe
+	z Fe
+	t Fe
+}
+
+fn fe_d() Fe {
+	return Fe{l0: 0x34dca135978a3, l1: 0x1a8283b156ebd, l2: 0x5e7a26001c029, l3: 0x739c663a03cbb, l4: 0x52036cee2b6ff}
+}
+
+fn fe_d2() Fe {
+	return Fe{l0: 0x69b9426b2f159, l1: 0x35050762add7a, l2: 0x3cf44c0038052, l3: 0x6738cc7407977, l4: 0x2406d9dc56dff}
+}
+
+// 2^((p-1)/4), a square root of -1.
+fn fe_sqrt_m1() Fe {
+	return Fe{l0: 0x61b274a0ea0b0, l1: 0xd5a5fc8f189d, l2: 0x7ef5e9cbd0c60, l3: 0x78595a6804c9e, l4: 0x2b8324804fc1d}
+}
+
+fn point_identity() Point {
+	return Point{x: fe_zero(), y: fe_one(), z: fe_one(), t: fe_zero()}
+}
+
+// The base point B, with y = 4/5 and x positive.
+fn point_base() Point {
+	return Point{
+		x: Fe{l0: 0x62d608f25d51a, l1: 0x412a4b4f6592a, l2: 0x75b7171a4b31d, l3: 0x1ff60527118fe, l4: 0x216936d3cd6e5},
+		y: Fe{l0: 0x6666666666658, l1: 0x4cccccccccccc, l2: 0x1999999999999, l3: 0x3333333333333, l4: 0x6666666666666},
+		z: fe_one(),
+		t: Fe{l0: 0x68ab3a5b7dda3, l1: 0xeea2a5eadbb, l2: 0x2af8df483c27e, l3: 0x332b375274732, l4: 0x67875f0fd78b7},
+	}
+}
+
+// RFC 8032, section 5.1.4, addition.
+fn point_add(p Point, q Point) Point {
+	a := fe_mul(fe_sub(p.y, p.x), fe_sub(q.y, q.x))
+	b := fe_mul(fe_add(p.y, p.x), fe_add(q.y, q.x))
+	c := fe_mul(fe_mul(p.t, fe_d2()), q.t)
+	zz := fe_mul(p.z, q.z)
+	d := fe_add(zz, zz)
+	e := fe_sub(b, a)
+	f := fe_sub(d, c)
+	g := fe_add(d, c)
+	h := fe_add(b, a)
+	return Point{x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h)}
+}
+
+// RFC 8032, section 5.1.4, doubling.
+fn point_double(p Point) Point {
+	a := fe_square(p.x)
+	b := fe_square(p.y)
+	zz := fe_square(p.z)
+	c := fe_add(zz, zz)
+	h := fe_add(a, b)
+	e := fe_sub(h, fe_square(fe_add(p.x, p.y)))
+	g := fe_sub(a, b)
+	f := fe_add(c, g)
+	return Point{x: fe_mul(e, f), y: fe_mul(g, h), z: fe_mul(f, g), t: fe_mul(e, h)}
+}
+
+fn point_neg(p Point) Point {
+	return Point{x: fe_neg(p.x), y: p.y, z: p.z, t: fe_neg(p.t)}
+}
+
+fn point_select(a Point, b Point, choice u64) Point {
+	return Point{
+		x: fe_select(a.x, b.x, choice),
+		y: fe_select(a.y, b.y, choice),
+		z: fe_select(a.z, b.z, choice),
+		t: fe_select(a.t, b.t, choice),
+	}
+}
+
+// Returns scalar·p for a 32-byte little-endian scalar, which need not be
+// reduced. A fixed 4-bit window: 256 doublings and 64 additions of a table
+// entry chosen by scanning all 16 entries, whatever the scalar.
+fn point_mul(scalar []u8, p Point) Point {
+	var table [16]Point
+	table[0] = point_identity()
+	table[1] = p
+	for i := 2; i < 16; i++ {
+		table[i] = point_add(table[i - 1], p)
+	}
+
+	acc := point_identity()
+	for i := 63; i >= 0; i-- {
+		acc = point_double(point_double(point_double(point_double(acc))))
+		nibble := u64(scalar[i >> 1] >> u8((i & 1) * 4)) & 15
+		entry := table[0]
+		for j := 1; j < 16; j++ {
+			// 1 when j == nibble, computed without a branch.
+			diff := u64(j) ^ nibble
+			eq := ((diff | (u64(0) - diff)) >> 63) ^ 1
+			entry = point_select(entry, table[j], eq)
+		}
+		acc = point_add(acc, entry)
+	}
+	return acc
+}
+
+fn point_bytes(p Point, out []u8) void {
+	zinv := fe_invert(p.z)
+	x := fe_mul(p.x, zinv)
+	y := fe_mul(p.y, zinv)
+	fe_bytes(y, out)
+	out[31] |= u8(fe_is_negative(x) << 7)
+}
+
+// Decodes a point (RFC 8032, section 5.1.3). Like Go's crypto/ed25519, it
+// accepts a y-coordinate from p to 2^255 - 1 as its residue and an x of
+// zero with the sign bit set. Not constant time.
+fn point_from_bytes(b []u8) (Point, bool) {
+	y := fe_from_bytes(b)
+	sign := u64(b[31] >> 7)
+
+	yy := fe_square(y)
+	u := fe_sub(yy, fe_one())
+	v := fe_add(fe_mul(yy, fe_d()), fe_one())
+
+	// x = u·v^3·(u·v^7)^((p-5)/8), a square root of u/v if one exists.
+	v3 := fe_mul(fe_square(v), v)
+	v7 := fe_mul(fe_square(v3), v)
+	x := fe_mul(fe_mul(u, v3), fe_pow22523(fe_mul(u, v7)))
+
+	vxx := fe_mul(v, fe_square(x))
+	if !fe_equal(vxx, u) {
+		if !fe_equal(vxx, fe_neg(u)) {
+			return Point{}, false
+		}
+		x = fe_mul(x, fe_sqrt_m1())
+	}
+	if fe_is_negative(x) != sign {
+		x = fe_neg(x)
+	}
+	return Point{x: x, y: y, z: fe_one(), t: fe_mul(x, y)}, true
+}

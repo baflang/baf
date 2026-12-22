@@ -1,0 +1,138 @@
+// Client certificates against Go's crypto/tls and OpenSSL, in both roles,
+// with Ed25519 and ML-DSA-44 client certificates. Like interop.test.baf,
+// these run only when tools/tls_interop.sh sets BAF_TLS_INTEROP_SERVER and
+// BAF_TLS_INTEROP_OPENSSL.
+
+import (
+	"encoding/pem"
+	"os"
+	"strings"
+	"testing"
+)
+
+// The test client certificates, each as files: the chain and the key in
+// PEM, and the root that the chain leads to.
+type ClientCertFiles struct {
+	name   str
+	cert   Certificate
+	scheme u16
+	chain  str
+	key    str
+	root   str
+}
+
+fn write_pem(t *testing.T, path str, label str, ders [][]u8) void {
+	var out []u8
+	for _, der := range ders {
+		block := pem.encode(pem.Block{label: label, data: der}) catch {
+			panic("PEM")
+		}
+		out = append(out, ...block)
+	}
+	t.assert(os.write_file(path, out, 0x180) == nil, "write " + path)
+}
+
+// Writes the client certificates to dir and runs body with them.
+fn client_cert_files(t *testing.T, dir str) []ClientCertFiles {
+	ed := ed25519_client_certificate(t)
+	ml := mldsa_client_certificate(t)
+	files := []ClientCertFiles{
+		ClientCertFiles{name: "Ed25519", cert: ed, scheme: scheme_ed25519, root: tls_chain_root},
+		ClientCertFiles{name: "ML-DSA-44", cert: ml, scheme: scheme_mldsa44, root: tls_mldsa_root},
+	}
+	keys := [][]u8{
+		from_hex("302e020100300506032b657004220420" + tls_client_leaf_seed),
+		mldsa_pkcs8(0x11, tls_mldsa_client_leaf_seed),
+	}
+	for i := 0; i < len(files); i++ {
+		f := &files[i]
+		prefix := dir + "/client" + strings.to_lower(f.name)
+		f.chain = prefix + ".pem"
+		f.key = prefix + ".key"
+		write_pem(t, f.chain, "CERTIFICATE", f.cert.chain)
+		write_pem(t, f.key, "PRIVATE KEY", [][]u8{keys[i]})
+		root_path := prefix + "-root.pem"
+		t.assert(os.write_file(root_path, []u8(f.root), 0x180) == nil, "write root")
+		f.root = root_path
+	}
+	return files
+}
+
+fn with_temp_dir(t *testing.T, body fn(str) void) void {
+	dir, err := os.mkdir_temp("", "baf-tls-interop-")
+	t.assert(err == nil, "temporary directory")
+	if err != nil {
+		return
+	}
+	defer os.remove_all(dir)
+	body(dir)
+}
+
+// This package's client presents its certificate to Go's and OpenSSL's
+// servers, which require and verify one.
+fn test_interop_client_certificates(t *testing.T) void {
+	openssl := os.getenv("BAF_TLS_INTEROP_OPENSSL")
+	if os.getenv("BAF_TLS_INTEROP_SERVER") == "" || openssl == "" {
+		return
+	}
+	with_temp_dir(t, dir => {
+		for _, f := range client_cert_files(t, dir) {
+			root_file := dir + "/server-root.pem"
+			with_go_server(t, []str{"-chain", "mldsa65", "-root-file", root_file, "-client-ca", f.root}, s => {
+				config := Config{server_name: "interop.test", root_cas: roots_from_file(t, root_file)}
+				config.certificates = []Certificate{f.cert}
+				state := echo(t, s, config, pattern(20000), f.name + ": Go server")
+				t.assert(state.client_signature_scheme == f.scheme, f.name + ": Go server: scheme")
+
+				// Without a certificate, Go's server refuses the client.
+				config.certificates = nil
+				_, err := dial_and_read(t, s, config, f.name + ": Go server, no certificate")
+				expect_remote_alert(t, err, .certificate_required, f.name + ": Go server: certificate_required")
+			})
+			args := []str{"-Verify", "1", "-verify_return_error", "-CAfile", f.root}
+			with_openssl_server(t, args, s => {
+				config := interop_config()
+				config.certificates = []Certificate{f.cert}
+				state := reverse_line(t, s, config, "client " + f.name, f.name + ": OpenSSL server")
+				t.assert(state.client_signature_scheme == f.scheme, f.name + ": OpenSSL server: scheme")
+			})
+		}
+	})
+}
+
+// Go's and OpenSSL's clients present their certificates to this package's
+// server, which requires and verifies them.
+fn test_server_interop_client_certificates(t *testing.T) void {
+	go_path := os.getenv("BAF_TLS_INTEROP_SERVER")
+	openssl := os.getenv("BAF_TLS_INTEROP_OPENSSL")
+	if go_path == "" || openssl == "" {
+		return
+	}
+	config := client_auth_server(t, .require_and_verify)
+	with_temp_dir(t, dir => {
+		with_root_file(t, root => {
+			for _, f := range client_cert_files(t, dir) {
+				with_server(t, config, (s, log) => {
+					_ = run_output(t, go_path, []str{
+						"-connect", s.address, "-server-name", "www.example.test", "-root-file", root,
+						"-cert", f.chain, "-key", f.key,
+					}, f.name + ": Go client")
+					state := log.last_state()
+					t.assert(state.client_signature_scheme == f.scheme, f.name + ": Go client: scheme")
+					t.assert(len(state.verified_chains) == 1 && len(state.verified_chains[0]) == 3, f.name + ": Go client: verified")
+				})
+				with_server_handler(t, config, serve_greeting, (s, log) => {
+					out := run_output(t, openssl, []str{
+						"s_client", "-connect", s.address, "-servername", "www.example.test",
+						"-CAfile", root, "-verify_return_error", "-brief", "-ign_eof",
+						"-cert", f.chain, "-cert_chain", f.chain, "-key", f.key,
+					}, f.name + ": OpenSSL client")
+					t.assert(strings.contains(out, "hello from Baf"), f.name + ": OpenSSL client: data")
+					state := log.last_state()
+					t.assert(state.client_signature_scheme == f.scheme, f.name + ": OpenSSL client: scheme")
+					t.assert(len(state.verified_chains) == 1, f.name + ": OpenSSL client: verified")
+				})
+			}
+		})
+	})
+}

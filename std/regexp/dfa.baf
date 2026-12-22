@@ -1,0 +1,492 @@
+import (
+	"encoding/utf8"
+	"unsafe"
+)
+
+// A lazily built DFA. Each state is the ordered list of program counters a
+// Pike VM would hold at one input position, so states are built on demand
+// from the NFA and cached. Transitions on ASCII bytes are kept in a table and
+// those on other code points in a map. A search that would build more than
+// max_dfa_states states gives up, clears the cache and lets the caller use
+// another engine; a DFA that gives up too often is disabled.
+//
+// The forward DFA follows leftmost-first priority: once a thread matches, the
+// lower-priority threads after it are dropped, so the last match position
+// seen before the state dies is the end of the leftmost-first match. The
+// reverse DFA runs the reversed program back from that end and keeps every
+// thread, so the last match position it sees is the leftmost start.
+//
+// Only the begin and end assertions are supported. A begin assertion is
+// resolved when a start state is built. An end assertion is kept in the
+// state as a pending thread and resolved when the search reaches the edge.
+const max_dfa_states i64 = 2048
+const max_dfa_resets i64 = 8
+
+const dfa_match u8 = 1
+const dfa_dead u8 = 2
+// Start threads are added after each step, as in an unanchored search.
+const dfa_unanchored u8 = 4
+// The state holds threads waiting at an end assertion.
+const dfa_pending u8 = 8
+
+const dfa_giveup i64 = -1
+
+type Dfa struct {
+	program  []Instruction
+	entry    i64
+	// Keep every thread after a match, to find the longest match.
+	longest  bool
+	disabled bool
+	resets   i64
+
+	// State 0 is unused, so a zero transition means not yet built.
+	flags  []u8
+	first  []i64
+	pcs    []i64
+	// Cached results of reaching the edge in each state: 0 unknown, 1 no, 2 yes.
+	edge   []u8
+	table  []i32
+	wide   map[i64]i64
+	index  map[str]i64
+	// Start states by at_begin + 2 * unanchored.
+	starts [4]i64
+	// The unanchored start state away from the beginning, where a search
+	// can skip ahead to the next candidate start.
+	idle   i64
+
+	// Scratch space for building states.
+	seen    []u64
+	epoch   u64
+	stack   []i64
+	list    []i64
+	key     []u8
+	matched bool
+}
+
+fn new_dfa(program []Instruction, entry i64, longest bool) *Dfa {
+	d := Dfa{program: program, entry: entry, longest: longest, seen: make([]u64, len(program))}
+	d.reset()
+	return &d
+}
+
+fn (d *Dfa) reset() void {
+	d.flags = append(d.flags[:0], 0)
+	d.first = append(d.first[:0], 0, 0)
+	d.pcs = d.pcs[:0]
+	d.edge = append(d.edge[:0], 0)
+	d.table = d.table[:0]
+	for i := 0; i < 128; i++ {
+		d.table = append(d.table, 0)
+	}
+	d.wide = make(map[i64]i64)
+	d.index = make(map[str]i64)
+	d.starts = [4]i64{}
+	d.idle = 0
+}
+
+// Gives up on the current search. Returns dfa_giveup for the caller to pass on.
+fn (d *Dfa) give_up() i64 {
+	d.resets++
+	if d.resets >= max_dfa_resets {
+		d.disabled = true
+	}
+	d.reset()
+	return dfa_giveup
+}
+
+fn (d *Dfa) advance_epoch() void {
+	d.epoch++
+	if d.epoch == 0 {
+		for i := 0; i < len(d.seen); i++ {
+			d.seen[i] = 0
+		}
+		d.epoch = 1
+	}
+	d.list = d.list[:0]
+	d.matched = false
+}
+
+// Appends the threads reachable from pc to the list in priority order.
+// Returns true when a match was reached and the remaining threads, which
+// have lower priority, should be dropped.
+fn (d *Dfa) add(pc i64, at_begin bool, at_end bool) bool {
+	d.stack = d.stack[:0]
+	program := d.program
+	for {
+		for pc >= 0 && d.seen[pc] != d.epoch {
+			d.seen[pc] = d.epoch
+			inst := &program[pc]
+			switch inst.op {
+			case .jump, .save:
+				pc = inst.next
+			case .split:
+				d.stack = append(d.stack, inst.alternate)
+				pc = inst.next
+			case .assert:
+				if inst.value == assert_begin {
+					if at_begin {
+						pc = inst.next
+					} else {
+						pc = -1
+					}
+				} else if at_end {
+					pc = inst.next
+				} else {
+					d.list = append(d.list, pc)
+					pc = -1
+				}
+			case .match:
+				d.matched = true
+				if !d.longest {
+					return true
+				}
+				pc = -1
+			default:
+				d.list = append(d.list, pc)
+				pc = -1
+			}
+		}
+		last := len(d.stack) - 1
+		if last < 0 {
+			return false
+		}
+		pc = d.stack[last]
+		d.stack = d.stack[:last]
+	}
+	return false
+}
+
+// Returns the state for the list, building it if needed, or dfa_giveup.
+fn (d *Dfa) intern(unanchored bool) i64 {
+	var flags u8
+	if d.matched {
+		flags = flags | dfa_match
+	}
+	if unanchored && !(d.matched && !d.longest) {
+		flags = flags | dfa_unanchored
+	}
+	for _, pc := range d.list {
+		if d.program[pc].op == .assert {
+			flags = flags | dfa_pending
+			break
+		}
+	}
+	if len(d.list) == 0 && (flags & dfa_unanchored) == 0 {
+		flags = flags | dfa_dead
+	}
+	d.key = append(d.key[:0], flags)
+	for _, pc := range d.list {
+		d.key = append(d.key, u8(pc), u8(pc >> 8))
+	}
+	found, ok := d.index[unsafe.str_from_bytes(d.key)]
+	if ok {
+		return found
+	}
+	state := len(d.flags)
+	if state > max_dfa_states {
+		return d.give_up()
+	}
+	key := make([]u8, len(d.key))
+	_ = copy(key, d.key)
+	d.index[unsafe.str_from_bytes(key)] = state
+	d.flags = append(d.flags, flags)
+	d.edge = append(d.edge, 0)
+	for _, pc := range d.list {
+		d.pcs = append(d.pcs, pc)
+	}
+	d.first = append(d.first, len(d.pcs))
+	for i := 0; i < 128; i++ {
+		d.table = append(d.table, 0)
+	}
+	return state
+}
+
+fn (d *Dfa) start(at_begin bool, unanchored bool) i64 {
+	slot := 0
+	if at_begin {
+		slot = 1
+	}
+	if unanchored {
+		slot += 2
+	}
+	if d.starts[slot] != 0 {
+		return d.starts[slot]
+	}
+	d.advance_epoch()
+	_ = d.add(d.entry, at_begin, false)
+	state := d.intern(unanchored)
+	if state == dfa_giveup {
+		return state
+	}
+	d.starts[slot] = state
+	if slot == 2 {
+		d.idle = state
+	}
+	return state
+}
+
+// Builds the transition from state on code point cp.
+fn (d *Dfa) step(state i64, cp i64) i64 {
+	d.advance_epoch()
+	program := d.program
+	for i := d.first[state]; i < d.first[state + 1]; i++ {
+		inst := &program[d.pcs[i]]
+		if inst.op != .assert && consumes(*inst, cp) {
+			if d.add(inst.next, false, false) {
+				break
+			}
+		}
+	}
+	unanchored := (d.flags[state] & dfa_unanchored) != 0
+	if unanchored && !(d.matched && !d.longest) {
+		_ = d.add(d.entry, false, false)
+	}
+	next := d.intern(unanchored)
+	if next == dfa_giveup {
+		return next
+	}
+	if cp < 128 {
+		d.table[state * 128 + cp] = i32(next)
+	} else {
+		d.wide[(state << 21) | cp] = next
+	}
+	return next
+}
+
+fn (d *Dfa) step_wide(state i64, cp i64) i64 {
+	next, ok := d.wide[(state << 21) | cp]
+	if ok {
+		return next
+	}
+	return d.step(state, cp)
+}
+
+// Reports whether a match ends at the edge of the search in state. at_end
+// says whether end assertions hold there and at_begin whether begin
+// assertions do.
+fn (d *Dfa) at_edge(state i64, at_begin bool, at_end bool) bool {
+	flags := d.flags[state]
+	if (flags & dfa_match) != 0 {
+		return true
+	}
+	if !at_end || (flags & dfa_pending) == 0 {
+		return false
+	}
+	if !at_begin && d.edge[state] != 0 {
+		return d.edge[state] == 2
+	}
+	d.advance_epoch()
+	for i := d.first[state]; i < d.first[state + 1]; i++ {
+		inst := &d.program[d.pcs[i]]
+		if inst.op == .assert {
+			_ = d.add(inst.next, at_begin, true)
+			if d.matched {
+				break
+			}
+		}
+	}
+	matched := d.matched
+	if !at_begin {
+		d.edge[state] = 1
+		if matched {
+			d.edge[state] = 2
+		}
+	}
+	return matched
+}
+
+// Runs forward from start. Returns the end of the leftmost-first match, or
+// of the first match found when earliest is set, and -1 without a match.
+// Returns dfa_giveup - 1 when the cache overflows.
+fn (vm *Machine) dfa_forward(d *Dfa, text str, start i64, earliest bool) i64 {
+	re := vm.re
+	unanchored := !re.anchored
+	state := d.start(start == 0, unanchored)
+	if state == dfa_giveup {
+		return dfa_giveup - 1
+	}
+	skip := unanchored && re.has_start_bytes
+	if skip && d.start(false, true) == dfa_giveup {
+		return dfa_giveup - 1
+	}
+	last := -1
+	pos := start
+	n := len(text)
+	for {
+		flags := d.flags[state]
+		if (flags & (dfa_match | dfa_dead)) != 0 {
+			if (flags & dfa_match) != 0 {
+				last = pos
+				if earliest {
+					return last
+				}
+			}
+			if (flags & dfa_dead) != 0 {
+				return last
+			}
+		}
+		if skip && state == d.idle {
+			pos = re.candidate(text, pos)
+			if pos == n {
+				return last
+			}
+		}
+		if pos == n {
+			if d.at_edge(state, pos == 0, true) {
+				return n
+			}
+			return last
+		}
+		byte := text[pos]
+		var next i64
+		if byte < 128 {
+			next = i64(d.table[state * 128 + i64(byte)])
+			if next == 0 {
+				next = d.step(state, i64(byte))
+			}
+			pos++
+		} else {
+			cp, width := utf8.decode_string(text[pos:])
+			next = d.step_wide(state, cp)
+			pos += width
+		}
+		if next == dfa_giveup {
+			return dfa_giveup - 1
+		}
+		state = next
+	}
+	return last
+}
+
+// Runs the reversed program back from end, no further than limit, and
+// returns the leftmost start of a match that ends at end, or -1.
+fn dfa_reverse(d *Dfa, text str, end i64, limit i64) i64 {
+	state := d.start(end == len(text), false)
+	if state == dfa_giveup {
+		return dfa_giveup - 1
+	}
+	last := -1
+	pos := end
+	for {
+		flags := d.flags[state]
+		if (flags & (dfa_match | dfa_dead)) != 0 {
+			if (flags & dfa_match) != 0 {
+				last = pos
+			}
+			if (flags & dfa_dead) != 0 {
+				return last
+			}
+		}
+		if pos == limit {
+			if d.at_edge(state, pos == len(text), limit == 0) {
+				return limit
+			}
+			return last
+		}
+		byte := text[pos - 1]
+		var next i64
+		if byte < 128 {
+			next = i64(d.table[state * 128 + i64(byte)])
+			if next == 0 {
+				next = d.step(state, i64(byte))
+			}
+			pos--
+		} else {
+			cp, width := code_point_before(text, pos, limit)
+			next = d.step_wide(state, cp)
+			pos -= width
+		}
+		if next == dfa_giveup {
+			return dfa_giveup - 1
+		}
+		state = next
+	}
+	return last
+}
+
+// Decodes the code point that ends at pos, reading no earlier than limit.
+// Forward decoding reads each byte that is not part of a valid sequence as
+// U+FFFD on its own, and a valid sequence cannot straddle a position that
+// forward decoding reached, so this splits the input the same way.
+fn code_point_before(text str, pos i64, limit i64) (i64, i64) {
+	for j := pos - 2; j >= limit && j >= pos - utf8_max_width; j-- {
+		if text[j] >= 0xc0 {
+			cp, width := utf8.decode_string(text[j:pos])
+			if width == pos - j {
+				return cp, width
+			}
+			break
+		}
+		if text[j] < 0x80 {
+			break
+		}
+	}
+	return 0xfffd, 1
+}
+
+// Returns whether the program can run in the DFA: it has no backreferences
+// and only begin and end assertions.
+fn dfa_supported(program []Instruction) bool {
+	for _, inst := range program {
+		switch inst.op {
+		case .backref:
+			return false
+		case .assert:
+			if inst.value != assert_begin && inst.value != assert_end {
+				return false
+			}
+		default:
+		}
+	}
+	return true
+}
+
+// Searches with the DFAs. Returns the span of the match, whether one was
+// found, and whether the DFAs could answer. With earliest set the span's
+// start is not computed. When the regexp is leftmost-longest only the
+// existence of a match is decided, and a found match is reported as
+// unanswered with its start bound in the span.
+fn (vm *Machine) search_dfa(text str, start i64, earliest bool) (Span, bool, bool) {
+	re := vm.re
+	if vm.forward == nil {
+		vm.forward = new_dfa(re.program, re.entry, false)
+	}
+	if vm.forward.disabled {
+		return Span{}, false, false
+	}
+	end := vm.dfa_forward(vm.forward, text, start, earliest || re.longest)
+	if end < -1 {
+		return Span{}, false, false
+	}
+	if end < 0 {
+		return Span{}, false, true
+	}
+	if earliest {
+		return Span{start: end, end: end}, true, true
+	}
+	if re.longest {
+		return Span{start: start, end: end}, true, false
+	}
+	if re.anchored {
+		return Span{start: 0, end: end}, true, true
+	}
+	if vm.backward == nil {
+		vm.backward = new_dfa(re.reverse, re.reverse_entry, true)
+	}
+	if vm.backward.disabled {
+		return Span{start: start, end: end}, true, false
+	}
+	first := dfa_reverse(vm.backward, text, end, start)
+	if first < 0 {
+		return Span{start: start, end: end}, true, false
+	}
+	return Span{start: first, end: end}, true, true
+}
+
+// With captures, a match the DFA finds is matched again by another engine. On
+// short input that engine alone is faster than running both.
+const dfa_capture_min_input i64 = 256
+
+fn dfa_worthwhile(slots i64, remaining i64) bool {
+	return slots == 0 || remaining >= dfa_capture_min_input
+}

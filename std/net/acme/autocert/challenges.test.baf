@@ -1,0 +1,632 @@
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/asn1"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/acme"
+	"net/http"
+	"net/http/httptest"
+	"net/tls"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+// Thread-safe in-memory Cache implementation for tests (clones on get/put).
+type mem_cache struct {
+	mu    sync.Mutex
+	items map[str][]u8
+	locks map[str]*sync.Mutex
+}
+
+fn new_mem_cache() *mem_cache {
+	return &mem_cache{
+		items: make(map[str][]u8),
+		locks: make(map[str]*sync.Mutex),
+	}
+}
+
+fn (c *mem_cache) get(key str) ([]u8, error) {
+	c.mu.lock()
+	defer c.mu.unlock()
+	v, ok := c.items[key]
+	if !ok {
+		return nil, err_cache_miss()
+	}
+	cp := make([]u8, len(v))
+	_ = copy(cp, v)
+	return cp, nil
+}
+
+fn (c *mem_cache) put(key str, data []u8) error {
+	c.mu.lock()
+	defer c.mu.unlock()
+	cp := make([]u8, len(data))
+	_ = copy(cp, data)
+	c.items[key] = cp
+	return nil
+}
+
+fn (c *mem_cache) delete(key str) error {
+	c.mu.lock()
+	defer c.mu.unlock()
+	if _, ok := c.items[key]; !ok {
+		return err_cache_miss()
+	}
+	delete(c.items, key)
+	return nil
+}
+
+fn (c *mem_cache) list(prefix str) ([]str, error) {
+	c.mu.lock()
+	defer c.mu.unlock()
+	var out []str
+	for k, _ := range c.items {
+		if strings.has_prefix(k, prefix) {
+			out = append(out, k)
+		}
+	}
+	return out, nil
+}
+
+fn (c *mem_cache) lock(key str) error {
+	c.mu.lock()
+	m := c.locks[key]
+	if m == nil {
+		m = new(sync.Mutex)
+		c.locks[key] = m
+	}
+	c.mu.unlock()
+	m.lock()
+	return nil
+}
+
+fn (c *mem_cache) unlock(key str) error {
+	c.mu.lock()
+	m := c.locks[key]
+	c.mu.unlock()
+	if m != nil {
+		m.unlock()
+	}
+	return nil
+}
+
+fn make_test_p256_key(t *testing.T, fill u8) *x509.PrivateKey {
+	var d [32]u8
+	for i := i64(0); i < 32; i++ {
+		d[i] = fill
+	}
+	ec, err := ecdsa.new_private_key(.p256, d[:])
+	t.assert(err == nil, "new_private_key")
+	key, err := x509.new_ecdsa_private_key(ec)
+	t.assert(err == nil, "new_ecdsa_private_key")
+	return key
+}
+
+fn test_domain_and_key_helpers(t *testing.T) void {
+	norm, err := normalize_domain("Example.TEST.")
+	t.assert(err == nil && norm == "example.test", "normalize_domain lowercases and trims dot")
+
+	_, err = normalize_domain("127.0.0.1")
+	t.assert(err != nil, "reject IPv4 literal")
+	_, err = normalize_domain("::1")
+	t.assert(err != nil, "reject IPv6 literal")
+	_, err = normalize_domain("localhost")
+	t.assert(err != nil, "reject dotless name")
+	_, err = normalize_domain("*.example.test")
+	t.assert(err != nil, "reject wildcard in normalize_domain")
+
+	rec_name, err := dns01_record_name("*.Sub.Example.TEST.")
+	t.assert(err == nil && rec_name == "_acme-challenge.sub.example.test.", "dns01_record_name strips wildcard")
+
+	scope := ca_scope("https://acme-v02.api.letsencrypt.org/directory")
+	t.assert(strings.has_prefix(scope, "acme-v02.api.letsencrypt.org-"), "ca_scope readable host prefix")
+	t.assert(!strings.contains(scope, "/") && !strings.contains(scope, ".."), "ca_scope safe")
+
+	k, err := http01_cache_key(scope, "abc_DEF-123")
+	t.assert(err == nil && k == scope + "/challenges/abc_DEF-123", "http01_cache_key layout")
+	_, err = http01_cache_key(scope, "../escape")
+	t.assert(err != nil, "http01_cache_key rejects traversal token")
+
+	tk, err := tls_alpn01_cache_key(scope, "example.test")
+	t.assert(err == nil && strings.has_prefix(tk, scope + "/challenges/tls-alpn-01."), "tls_alpn01_cache_key layout")
+}
+
+fn test_http01_handler_and_redirect(t *testing.T) void {
+	cache := new_mem_cache()
+	store := new_challenge_store(cache, "https://acme.test/directory")
+	key := make_test_p256_key(t, 0x11)
+	pub_info, _ := key.public_key()
+	token := "http01-Token_1234"
+	key_auth, err := acme.http01_response(pub_info, token)
+	t.assert(err == nil, "http01_response")
+	t.assert(store.put_http01("example.test", token, key_auth) == nil, "put_http01")
+
+	err = task.scope((scope task.Scope) error => {
+		// With default HTTPS redirect fallback.
+		srv, serr := httptest.new_server(scope, store.http_handler(nil))
+		if serr != nil {
+			return serr
+		}
+		defer srv.close()
+		hc := &http.Client{max_redirects: -1}
+
+		resp, err := hc.get(srv.url + http01_path_prefix + token)
+		t.assert(err == nil, "GET pending http-01")
+		body, err := resp.read_all(4096)
+		t.assert(err == nil, "read body")
+		t.assert(resp.status_code == http.status_ok, "200 for pending token")
+		t.assert(str(body) == key_auth, "body equals key authorization")
+		t.assert(resp.header.get("Cache-Control") == "no-store", "no-store header")
+
+		// HEAD returns 200 with empty body.
+		head_req, _ := http.new_request(http.method_head, srv.url + http01_path_prefix + token, nil)
+		hresp, err := hc.do(head_req)
+		t.assert(err == nil && hresp.status_code == http.status_ok, "HEAD pending http-01")
+		hbody, _ := hresp.read_all(4096)
+		t.assert(len(hbody) == 0, "HEAD body empty")
+
+		// POST rejected with 405.
+		post_req, _ := http.new_request(http.method_post, srv.url + http01_path_prefix + token, nil)
+		presp, err := hc.do(post_req)
+		t.assert(err == nil && presp.status_code == http.status_method_not_allowed, "POST rejected 405")
+		_ = presp.body.close()
+
+		// Unknown and invalid tokens return 404.
+		miss, err := hc.get(srv.url + http01_path_prefix + "missing-token")
+		t.assert(err == nil && miss.status_code == http.status_not_found, "unknown token 404")
+		_ = miss.body.close()
+
+		trav, err := hc.get(srv.url + http01_path_prefix + "bad/token")
+		t.assert(err == nil && trav.status_code == http.status_not_found, "slash token 404")
+		_ = trav.body.close()
+
+		// Non-challenge request redirects to HTTPS with path and query preserved.
+		redir, err := hc.get(srv.url + "/hello?a=1")
+		t.assert(err == nil && redir.status_code == http.status_found, "default redirect 302")
+		loc := redir.header.get("Location")
+		t.assert(strings.has_prefix(loc, "https://") && strings.has_suffix(loc, "/hello?a=1"), "redirect location: " + loc)
+		_ = redir.body.close()
+
+		// Custom fallback receives non-challenge requests.
+		fallback := http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+			w.write_header(http.status_created)
+			_, _ = io.write_string(w, "fallback:" + r.url.path)
+		})
+		srv2, serr2 := httptest.new_server(scope, store.http_handler(fallback))
+		if serr2 != nil {
+			return serr2
+		}
+		defer srv2.close()
+		fresp, err := hc.get(srv2.url + "/custom")
+		t.assert(err == nil && fresp.status_code == http.status_created, "fallback invoked")
+		fbody, _ := fresp.read_all(4096)
+		t.assert(str(fbody) == "fallback:/custom", "fallback response body")
+		return nil
+	})
+	t.assert(err == nil, "http01 test scope: " + err_str(err))
+
+	// Distributed solving: a second store with empty memory serves from shared Cache.
+	store_b := new_challenge_store(cache, "https://acme.test/directory")
+	got_b, ok := store_b.get_http01(token)
+	t.assert(ok && got_b == key_auth, "distributed http-01 read from Cache")
+
+	// Deleting from store removes from Cache too.
+	t.assert(store.delete_http01(token) == nil, "delete_http01")
+	_, ok = store.get_http01(token)
+	t.assert(!ok, "deleted from local memory")
+	store_c := new_challenge_store(cache, "https://acme.test/directory")
+	_, ok = store_c.get_http01(token)
+	t.assert(!ok, "deleted from shared Cache")
+
+	// Expired record in Cache is rejected and pruned.
+	expired_tok := "expired-Token_999"
+	expired_ka, _ := acme.http01_response(pub_info, expired_tok)
+	ekey, _ := http01_cache_key(ca_scope("https://acme.test/directory"), expired_tok)
+	edata, _ := json.marshal(&challenge_record{
+		kind: acme.challenge_http01,
+		domain: "example.test",
+		token: expired_tok,
+		key_auth: expired_ka,
+		expires_at: time.format_rfc3339(time.now().add(time.minutes(-1))),
+	})
+	t.assert(cache.put(ekey, edata) == nil, "put expired record")
+	_, ok = store_c.get_http01(expired_tok)
+	t.assert(!ok, "expired cache entry rejected")
+	_, err = cache.get(ekey)
+	t.assert(errors.is(err, err_cache_miss()), "expired cache entry deleted")
+}
+
+fn test_tls_alpn01_distributed_and_handshake(t *testing.T) void {
+	cache := new_mem_cache()
+	store_a := new_challenge_store(cache, "https://acme.test/directory")
+	store_b := new_challenge_store(cache, "https://acme.test/directory")
+
+	key := make_test_p256_key(t, 0x22)
+	pub_info, _ := key.public_key()
+	domain := "alpn.example.test"
+	token := "tls-alpn-token_42"
+	expected_digest, err := acme.tls_alpn01_digest(pub_info, token)
+	t.assert(err == nil, "tls_alpn01_digest")
+
+	_, err = store_a.put_tls_alpn01(domain, token, pub_info)
+	t.assert(err == nil, "put_tls_alpn01")
+
+	// Non-acme-tls/1 or mixed ALPN returns (nil, nil).
+	c, err := store_b.get_certificate(&tls.ClientHelloInfo{
+		server_name: domain,
+		alpn_protocols: []str{"http/1.1"},
+	})
+	t.assert(c == nil && err == nil, "ignore http/1.1 ALPN")
+	c, err = store_b.get_certificate(&tls.ClientHelloInfo{
+		server_name: domain,
+		alpn_protocols: []str{tls.acme_tls_alpn, "http/1.1"},
+	})
+	t.assert(c == nil && err == nil, "ignore mixed ALPN")
+
+	// Missing SNI for acme-tls/1 returns error.
+	_, err = store_b.get_certificate(&tls.ClientHelloInfo{
+		server_name: "",
+		alpn_protocols: []str{tls.acme_tls_alpn},
+	})
+	t.assert(err != nil, "reject missing SNI")
+
+	// Unknown domain returns (nil, nil).
+	c, err = store_b.get_certificate(&tls.ClientHelloInfo{
+		server_name: "other.example.test",
+		alpn_protocols: []str{tls.acme_tls_alpn},
+	})
+	t.assert(c == nil && err == nil, "nil for unknown domain")
+
+	// Full TLS 1.3 handshake served by store_b (loaded exclusively from Cache!).
+	srv_cfg := &tls.Config{
+		alpn_protocols: []str{"http/1.1"},
+		get_certificate: store_b.get_certificate,
+	}
+	ln, err := tls.listen("tcp", "127.0.0.1:0", srv_cfg)
+	t.assert(err == nil, "tls.listen")
+	addr := ln.addr().string()
+
+	err = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			conn, aerr := ln.accept()
+			if aerr != nil {
+				return nil
+			}
+			defer conn.close()
+			var buf [16]u8
+			_, _ = conn.read(buf[:])
+			return nil
+		})
+		defer ln.close()
+		cli, derr := tls.dial("tcp", addr, &tls.Config{
+			server_name: domain,
+			alpn_protocols: []str{tls.acme_tls_alpn},
+			insecure_skip_verify: true,
+		})
+		if derr != nil {
+			return derr
+		}
+		defer cli.close()
+		state := cli.connection_state()
+		if state.alpn_protocol != tls.acme_tls_alpn {
+			return errors.new("expected acme-tls/1, got " + state.alpn_protocol)
+		}
+		if len(state.peer_certificates) != 1 {
+			return errors.new("expected 1 challenge cert")
+		}
+		leaf := state.peer_certificates[0]
+		found_ext := false
+		for _, ext := range leaf.extensions {
+			if ext.oid == acme.acme_identifier_oid && ext.critical {
+				ar := asn1.new_reader(ext.value)
+				inner, perr := ar.read_octet_string()
+				if perr != nil || !ar.empty() {
+					return errors.new("malformed acmeIdentifier DER")
+				}
+				if !bytes.equal(inner, expected_digest[:]) {
+					return errors.new("acmeIdentifier digest mismatch")
+				}
+				found_ext = true
+			}
+		}
+		if !found_ext {
+			return errors.new("missing critical acmeIdentifier extension")
+		}
+		// Server closes with close_notify immediately after handshake (RFC 8737).
+		var probe [8]u8
+		n, rerr := cli.read(probe[:])
+		if n != 0 || !errors.is(rerr, io.eof()) {
+			return errors.new("expected EOF after acme-tls/1 handshake")
+		}
+		return nil
+	})
+	t.assert(err == nil, "tls-alpn-01 distributed handshake: " + err_str(err))
+
+	// Wrong token does not delete newer entry; matching token deletes from Cache.
+	t.assert(store_a.delete_tls_alpn01(domain, "different-token") == nil, "non-matching delete")
+	_, ok := store_a.get_tls_alpn01(domain)
+	t.assert(ok, "entry kept when token differs")
+
+	t.assert(store_a.delete_tls_alpn01(domain, token) == nil, "matching delete")
+	store_c := new_challenge_store(cache, "https://acme.test/directory")
+	_, ok = store_c.get_tls_alpn01(domain)
+	t.assert(!ok, "deleted from shared Cache")
+}
+
+type mock_dns_provider struct {
+	mu           sync.Mutex
+	fail_present bool
+	presents     []str
+	cleanups     []str
+}
+
+fn (p *mock_dns_provider) present(zone str, name str, value str) error {
+	p.mu.lock()
+	defer p.mu.unlock()
+	if p.fail_present {
+		return errors.new("mock dns present failure")
+	}
+	p.presents = append(p.presents, zone + "|" + name + "|" + value)
+	return nil
+}
+
+fn (p *mock_dns_provider) clean_up(zone str, name str, value str) error {
+	p.mu.lock()
+	defer p.mu.unlock()
+	p.cleanups = append(p.cleanups, zone + "|" + name + "|" + value)
+	return nil
+}
+
+fn test_challenge_selection_and_failure_memory(t *testing.T) void {
+	key := make_test_p256_key(t, 0x33)
+	client := &acme.Client{
+		directory_url: "https://acme.test/directory",
+		account_key: key,
+		account_url: "https://acme.test/acct/1",
+	}
+	dns_prov := &mock_dns_provider{}
+	solver, err := new_solver(SolverConfig{
+		client: client,
+		dns: &DNS01Config{provider: dns_prov, skip_propagation: true, zone: "example.test."},
+		failure_memory_ttl: time.milliseconds(150),
+	})
+	t.assert(err == nil, "new_solver")
+
+	authz := &acme.Authorization{
+		identifier: acme.Identifier{kind: "dns", value: "app.example.test"},
+		challenges: []*acme.Challenge{
+			&acme.Challenge{kind: acme.challenge_dns01, url: "https://acme.test/c/dns", token: "tok_dns"},
+			&acme.Challenge{kind: acme.challenge_http01, url: "https://acme.test/c/http", token: "tok_http"},
+			&acme.Challenge{kind: acme.challenge_tls_alpn01, url: "https://acme.test/c/alpn", token: "tok_alpn"},
+		},
+	}
+
+	// Default excludes http-01 until http_handler is called.
+	sel := solver.select_challenges(authz)
+	t.assert(len(sel) == 2 &&
+		sel[0].kind == acme.challenge_tls_alpn01 &&
+		sel[1].kind == acme.challenge_dns01, "default excludes http-01 before http_handler")
+
+	// Calling http_handler enables http-01 in preference order: tls-alpn-01, http-01, dns-01.
+	_ = solver.http_handler(nil)
+	sel = solver.select_challenges(authz)
+	t.assert(len(sel) == 3, "all three selected after http_handler")
+	t.assert(sel[0].kind == acme.challenge_tls_alpn01 &&
+		sel[1].kind == acme.challenge_http01 &&
+		sel[2].kind == acme.challenge_dns01, "preference order")
+
+	// Explicit enabled_challenges is not widened by calling http_handler.
+	explicit_solver, eerr := new_solver(SolverConfig{
+		client: client,
+		enabled_challenges: []str{acme.challenge_dns01},
+		dns: &DNS01Config{provider: dns_prov, skip_propagation: true, zone: "example.test."},
+	})
+	t.assert(eerr == nil, "explicit dns-01 solver")
+	_ = explicit_solver.http_handler(nil)
+	esel := explicit_solver.select_challenges(authz)
+	t.assert(len(esel) == 1 && esel[0].kind == acme.challenge_dns01, "http_handler does not widen explicit allowlist")
+
+	// Wildcard only selects dns-01.
+	wild := &acme.Authorization{
+		identifier: acme.Identifier{kind: "dns", value: "example.test"},
+		wildcard: true,
+		challenges: authz.challenges,
+	}
+	wsel := solver.select_challenges(wild)
+	t.assert(len(wsel) == 1 && wsel[0].kind == acme.challenge_dns01, "wildcard restricts to dns-01")
+
+	// Failure is remembered per name.
+	solver.record_failure("app.example.test", acme.challenge_tls_alpn01)
+	sel = solver.select_challenges(authz)
+	t.assert(sel[0].kind == acme.challenge_http01 &&
+		sel[1].kind == acme.challenge_dns01 &&
+		sel[2].kind == acme.challenge_tls_alpn01, "failed tls-alpn-01 deprioritized")
+
+	// Other domain unaffected.
+	other := &acme.Authorization{
+		identifier: acme.Identifier{kind: "dns", value: "other.example.test"},
+		challenges: authz.challenges,
+	}
+	osel := solver.select_challenges(other)
+	t.assert(osel[0].kind == acme.challenge_tls_alpn01, "failure memory is per domain")
+
+	// Failure memory expires after TTL.
+	_ = task.sleep(time.milliseconds(200))
+	t.assert(!solver.has_recent_failure("app.example.test", acme.challenge_tls_alpn01), "failure expired")
+	sel = solver.select_challenges(authz)
+	t.assert(sel[0].kind == acme.challenge_tls_alpn01, "tls-alpn-01 restored after TTL")
+
+	// Enabling dns-01 without a provider is rejected.
+	_, err = new_solver(SolverConfig{
+		client: client,
+		enabled_challenges: []str{acme.challenge_dns01},
+	})
+	t.assert(err != nil, "reject dns-01 without provider")
+}
+
+fn test_solver_cleanup_and_setup_fallback(t *testing.T) void {
+	key := make_test_p256_key(t, 0x44)
+	cache := new_mem_cache()
+	var mu sync.Mutex
+	triggered_kind := ""
+	authz_status := acme.status_pending
+	fail_trigger := false
+	slow_poll := false
+	base := ""
+
+	scope_err := task.scope((scope task.Scope) error => {
+		srv, serr := httptest.new_server(scope, http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+			w.header().set("Replay-Nonce", "nonce-xyz")
+			switch r.url.path {
+			case "/dir":
+				w.header().set("Content-Type", "application/json")
+				_, _ = io.write_string(w, "{\"newNonce\":\"" + base + "/nonce\",\"newAccount\":\"" + base + "/acct\",\"newOrder\":\"" + base + "/order\"}")
+			case "/nonce":
+				w.write_header(http.status_no_content)
+			case "/authz/1":
+				mu.lock()
+				st := authz_status
+				sp := slow_poll
+				mu.unlock()
+				if sp && triggered_kind != "" {
+					_ = task.sleep(time.milliseconds(300))
+				}
+				w.header().set("Content-Type", "application/json")
+				body := "{\"identifier\":{\"type\":\"dns\",\"value\":\"svc.example.test\"},\"status\":\"" + st + "\",\"challenges\":[" +
+					"{\"type\":\"http-01\",\"url\":\"" + base + "/ch/http\",\"status\":\"pending\",\"token\":\"tok-http-1\"}," +
+					"{\"type\":\"dns-01\",\"url\":\"" + base + "/ch/dns\",\"status\":\"pending\",\"token\":\"tok-dns-1\"}" +
+					"]}"
+				_, _ = io.write_string(w, body)
+			case "/ch/http":
+				mu.lock()
+				ft := fail_trigger
+				if !ft {
+					triggered_kind = "http-01"
+					authz_status = acme.status_valid
+				} else {
+					authz_status = acme.status_invalid
+				}
+				mu.unlock()
+				w.header().set("Content-Type", "application/json")
+				_, _ = io.write_string(w, "{\"type\":\"http-01\",\"url\":\"" + base + "/ch/http\",\"status\":\"processing\",\"token\":\"tok-http-1\"}")
+			case "/ch/dns":
+				mu.lock()
+				triggered_kind = "dns-01"
+				authz_status = acme.status_valid
+				mu.unlock()
+				w.header().set("Content-Type", "application/json")
+				_, _ = io.write_string(w, "{\"type\":\"dns-01\",\"url\":\"" + base + "/ch/dns\",\"status\":\"processing\",\"token\":\"tok-dns-1\"}")
+			default:
+				w.write_header(http.status_not_found)
+			}
+		}))
+		if serr != nil {
+			return serr
+		}
+		defer srv.close()
+		base = srv.url
+
+		client := &acme.Client{
+			directory_url: base + "/dir",
+			http_client: srv.client(),
+			account_key: key,
+			account_url: base + "/acct/1",
+			default_poll_interval: time.milliseconds(10),
+		}
+		dns_prov := &mock_dns_provider{}
+		solver, err := new_solver(SolverConfig{
+			client: client,
+			cache: cache,
+			enabled_challenges: []str{acme.challenge_http01, acme.challenge_dns01},
+			dns: &DNS01Config{provider: dns_prov, skip_propagation: true, zone: "example.test."},
+		})
+		t.assert(err == nil, "new_solver")
+
+		// 1) Success cleans up http-01 from memory and Cache.
+		_, err = solver.solve_authorization(base + "/authz/1")
+		t.assert(err == nil, "solve http-01 succeeded: " + err_str(err))
+		_, ok := solver.store_ref().get_http01("tok-http-1")
+		t.assert(!ok, "http-01 cleaned up after success")
+		leftover, _ := cache.list("")
+		t.assert(len(leftover) == 0, "cache empty after success")
+
+		// 2) Validation failure records failure and cleans up state.
+		mu.lock()
+		triggered_kind = ""
+		authz_status = acme.status_pending
+		fail_trigger = true
+		mu.unlock()
+		_, err = solver.solve_authorization(base + "/authz/1")
+		t.assert(err != nil, "expected invalid authz error")
+		t.assert(solver.has_recent_failure("svc.example.test", acme.challenge_http01), "failure recorded")
+		_, ok = solver.store_ref().get_http01("tok-http-1")
+		t.assert(!ok, "http-01 cleaned up after failure")
+
+		// 3) Next attempt skips failed http-01 and succeeds via dns-01, cleaning up TXT.
+		mu.lock()
+		triggered_kind = ""
+		authz_status = acme.status_pending
+		fail_trigger = false
+		mu.unlock()
+		_, err = solver.solve_authorization(base + "/authz/1")
+		t.assert(err == nil, "fallback to dns-01 succeeded: " + err_str(err))
+		t.assert(triggered_kind == "dns-01", "used dns-01 after http-01 failure")
+		t.assert(len(dns_prov.presents) == 1 && len(dns_prov.cleanups) == 1, "dns-01 present/clean_up paired")
+
+		// 4) Cancellation cleans up pending state in shielded scope without blaming the challenge.
+		solver.clear_failures("svc.example.test")
+		mu.lock()
+		triggered_kind = ""
+		authz_status = acme.status_pending
+		slow_poll = true
+		mu.unlock()
+		cerr := task.with_timeout(time.milliseconds(80), (_ task.Scope) error => {
+			_, err := solver.solve_authorization(base + "/authz/1")
+			return err
+		})
+		t.assert(cerr != nil, "expected cancellation/timeout")
+		_, ok = solver.store_ref().get_http01("tok-http-1")
+		t.assert(!ok, "http-01 cleaned up after cancellation")
+		leftover, _ = cache.list("")
+		t.assert(len(leftover) == 0, "cache empty after cancellation")
+		t.assert(!solver.has_recent_failure("svc.example.test", acme.challenge_http01), "cancellation not recorded as failure")
+
+		// 5) Local dns-01 setup failure falls back immediately to http-01.
+		mu.lock()
+		triggered_kind = ""
+		authz_status = acme.status_pending
+		slow_poll = false
+		mu.unlock()
+		dns_prov.fail_present = true
+		solver2, err := new_solver(SolverConfig{
+			client: client,
+			cache: cache,
+			enabled_challenges: []str{acme.challenge_dns01, acme.challenge_http01},
+			dns: &DNS01Config{provider: dns_prov, skip_propagation: true, zone: "example.test."},
+		})
+		t.assert(err == nil, "new_solver 2")
+		// Force dns-01 first by recording http-01 failure on solver2.
+		solver2.record_failure("svc.example.test", acme.challenge_http01)
+		_, err = solver2.solve_authorization(base + "/authz/1")
+		t.assert(err == nil, "local dns setup failure falls back to http-01: " + err_str(err))
+		t.assert(triggered_kind == "http-01", "triggered http-01 after dns-01 setup failed")
+		t.assert(solver2.has_recent_failure("svc.example.test", acme.challenge_dns01), "dns-01 failure recorded")
+		t.assert(!solver2.has_recent_failure("svc.example.test", acme.challenge_http01), "http-01 failure cleared on success")
+		return nil
+	})
+	t.assert(scope_err == nil, "solver scope: " + err_str(scope_err))
+}
+
+fn err_str(err error) str {
+	if err == nil {
+		return ""
+	}
+	return err.error()
+}

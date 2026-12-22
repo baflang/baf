@@ -1,0 +1,238 @@
+import (
+	"bufio"
+	"compress/flate"
+	"encoding/binary"
+	"encoding/utf8"
+	"errors"
+	"hash/crc32"
+	"io"
+	"time"
+)
+
+type ByteInput interface {
+	read(buf []u8) (i64, error)
+	read_byte() (u8, error)
+}
+
+// A streaming gzip decoder. The header describes the first member of the
+// stream, even when several members are concatenated. Use new_reader or reset
+// to initialize a Reader.
+pub type Reader struct {
+	pub header   Header
+	input        ByteInput
+	decompressor *flate.Reader
+	table        *crc32.Table
+	digest       u32
+	size         u32
+	multiple     bool
+	is_closed    bool
+	err          error
+}
+
+// Reads the first gzip header and returns a decoder. Returns io.eof() if the
+// input is empty, or an error if the header is incomplete or invalid.
+// Input that does not implement read_byte may be read ahead into a buffer.
+pub fn new_reader(input io.Reader) (*Reader, error) {
+	r := new(Reader)
+	try r.reset(input)
+	return r, nil
+}
+
+// Reuses the decoder for a new stream and reads its first header. Restores
+// multistream decoding, even if it was disabled on the previous stream.
+pub fn (r *Reader) reset(input io.Reader) error {
+	if r.decompressor != nil {
+		_ = r.decompressor.close()
+	}
+	if source, ok := unbox<ByteInput>(input); ok {
+		r.input = source
+	} else {
+		r.input = bufio.new_reader(input)
+	}
+	r.header = Header{}
+	r.table = crc32.ieee_table()
+	r.multiple = true
+	r.is_closed = false
+	header, err := r.read_header()
+	r.err = err
+	if err != nil {
+		return err
+	}
+	r.header = header
+	if r.decompressor == nil {
+		r.decompressor = flate.new_reader(r.input)
+	} else {
+		r.decompressor.reset(r.input)
+	}
+	r.digest = 0
+	r.size = 0
+	return nil
+}
+
+// Controls whether read decodes concatenated gzip members (the default).
+// With multistream(false), read returns EOF after the first member and its
+// validated trailer. If input implements read_byte, any following bytes
+// remain unread and can be passed to reset to start another member.
+pub fn (r *Reader) multistream(enabled bool) void {
+	r.multiple = enabled
+}
+
+// Reads uncompressed data. A member's CRC-32 and size are checked at its
+// end, so callers must read to EOF to verify the complete stream. A
+// checksum error means the data from that member cannot be trusted.
+pub fn (r *Reader) read(dst []u8) (i64, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	if r.is_closed {
+		return 0, closed()
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	for {
+		n, err := r.decompressor.read(dst)
+		r.digest = crc32.update(r.digest, r.table, dst[:n])
+		r.size += u32(n)
+		if err != io.eof() {
+			r.err = err
+			return n, err
+		}
+		r.err = r.read_trailer()
+		if r.err != nil {
+			return n, r.err
+		}
+		if !r.multiple {
+			r.err = io.eof()
+			return n, r.err
+		}
+		_, err = r.read_header()
+		r.err = err
+		if err != nil {
+			return n, err
+		}
+		r.decompressor.reset(r.input)
+		r.digest = 0
+		r.size = 0
+		if n > 0 {
+			return n, nil
+		}
+	}
+	return 0, nil
+}
+
+// Stops reading without closing the underlying input. Close does not
+// consume or validate an unread trailer. Call reset to reuse the decoder.
+pub fn (r *Reader) close() error {
+	r.is_closed = true
+	r.input = nil
+	if r.decompressor != nil {
+		_ = r.decompressor.close()
+	}
+	if r.err != nil && r.err != io.eof() {
+		return r.err
+	}
+	return nil
+}
+
+fn (r *Reader) read_header() (Header, error) {
+	var buf [10]u8
+	try read_exact(r.input, buf[:])
+	flags := buf[3]
+	if buf[0] != 0x1f || buf[1] != 0x8b || buf[2] != 8 || flags & flag_reserved != 0 {
+		return Header{}, err_header()
+	}
+	order := binary.little_endian()
+	header := Header{os: buf[9]}
+	seconds := order.u32(buf[4:8])
+	if seconds != 0 {
+		header.mod_time = time.unix(i64(seconds), 0)
+	}
+	checksum := crc32.update(0, r.table, buf[:])
+	if flags & flag_extra != 0 {
+		try unexpected(read_exact(r.input, buf[:2]))
+		checksum = crc32.update(checksum, r.table, buf[:2])
+		header.extra = make([]u8, i64(order.u16(buf[:2])))
+		try unexpected(read_exact(r.input, header.extra))
+		checksum = crc32.update(checksum, r.table, header.extra)
+	}
+	if flags & flag_name != 0 {
+		header.name = try r.read_string(&checksum)
+	}
+	if flags & flag_comment != 0 {
+		header.comment = try r.read_string(&checksum)
+	}
+	if flags & flag_header_crc != 0 {
+		try unexpected(read_exact(r.input, buf[:2]))
+		if order.u16(buf[:2]) != u16(checksum) {
+			return Header{}, err_header()
+		}
+	}
+	return header, nil
+}
+
+fn (r *Reader) read_string(checksum *u32) (str, error) {
+	var raw []u8
+	for {
+		c, err := r.input.read_byte()
+		if err != nil {
+			return "", unexpected(err)
+		}
+		raw = append(raw, c)
+		if c == 0 {
+			break
+		}
+	}
+	*checksum = crc32.update(*checksum, r.table, raw)
+	var decoded []u8
+	for _, c := range raw[:len(raw) - 1] {
+		decoded = utf8.append_encode(decoded, i64(c))
+	}
+	return str(decoded), nil
+}
+
+fn (r *Reader) read_trailer() error {
+	var buf [8]u8
+	try unexpected(read_exact(r.input, buf[:]))
+	order := binary.little_endian()
+	if order.u32(buf[:4]) != r.digest || order.u32(buf[4:]) != r.size {
+		return err_checksum()
+	}
+	return nil
+}
+
+fn unexpected(err error) error {
+	if err == io.eof() {
+		return io.unexpected_eof()
+	}
+	return err
+}
+
+// EOF after any part of a fixed-width field indicates truncated input. A
+// reader may return the last requested bytes together with EOF.
+fn read_exact(input io.Reader, dst []u8) error {
+	total := 0
+	empty := 0
+	for total < len(dst) {
+		n, err := input.read(dst[total:])
+		total += n
+		if err != nil {
+			if err == io.eof() && total > 0 {
+				if total == len(dst) {
+					return nil
+				}
+				return io.unexpected_eof()
+			}
+			return err
+		}
+		if n == 0 {
+			empty++
+			if empty == 100 {
+				return errors.new("gzip: reader returned zero bytes without error")
+			}
+		} else {
+			empty = 0
+		}
+	}
+	return nil
+}

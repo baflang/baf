@@ -1,0 +1,300 @@
+// The record layer (RFC 8446, section 5): framing, protection with the
+// negotiated AEAD, reading records from a byte stream, and reassembling
+// handshake messages that span records.
+
+import (
+	"crypto/cipher"
+	"crypto/subtle"
+	"errors"
+	"io"
+)
+
+const record_header_size i64 = 5
+
+// The largest plaintext a record may carry: 2^14 bytes.
+const max_plaintext i64 = 16384
+
+// The largest protected record body: 2^14 plus 256 bytes of expansion.
+const max_ciphertext i64 = 16384 + 256
+
+// The largest handshake message accepted, except Certificate.
+const max_handshake_message i64 = 65536
+
+// The largest Certificate message accepted. Chains with post-quantum keys
+// and signatures are several times larger than classical ones.
+const max_certificate_message i64 = 262144
+
+// One direction of a connection's record protection: the keys, IV and
+// sequence number for records sent or received. Before keys are installed,
+// records pass in plaintext.
+type HalfConn struct {
+	suite             Suite
+	aead              cipher.AEAD
+	iv                []u8
+	secret            []u8
+	seq               u64
+	scratch           []u8
+	nonce_buf         [iv_size]u8
+	// The legacy_record_version written on plaintext records: 0x0303,
+	// or 0x0301 for a client's first ClientHello.
+	plaintext_version u16
+}
+
+fn (h *HalfConn) scratch_buf(n i64) []u8 {
+	if cap(h.scratch) < n {
+		if cap(h.scratch) > 0 {
+			subtle.clear(h.scratch[:cap(h.scratch)])
+		}
+		h.scratch = make([]u8, n)
+	} else {
+		h.scratch = h.scratch[:n]
+	}
+	return h.scratch
+}
+
+// Installs the keys for a traffic secret and resets the sequence number.
+fn (h *HalfConn) set_traffic_secret(s Suite, secret []u8) error {
+	key, iv := traffic_key_iv(s, secret)
+	aead, err := s.new_aead(key)
+	subtle.clear(key)
+	if err != nil {
+		subtle.clear(iv)
+		return err
+	}
+	// The handshake and tests can retain their own secret independently.
+	owned := make([]u8, len(secret))
+	_ = copy(owned, secret)
+	subtle.clear(h.secret)
+	subtle.clear(h.iv)
+	if cap(h.scratch) > 0 {
+		subtle.clear(h.scratch[:cap(h.scratch)])
+	}
+	subtle.clear(h.nonce_buf[:])
+	h.suite = s
+	h.aead = aead
+	h.iv = iv
+	h.secret = owned
+	h.seq = 0
+	return nil
+}
+
+// Moves to the next traffic secret after a KeyUpdate.
+fn (h *HalfConn) update_keys() error {
+	if h.aead == nil {
+		panic("tls: key update without traffic keys")
+	}
+	next := next_traffic_secret(h.suite, h.secret)
+	err := h.set_traffic_secret(h.suite, next)
+	subtle.clear(next)
+	return err
+}
+
+// Reports whether the current key has protected enough records that it
+// should be updated before many more are sent.
+fn (h *HalfConn) should_update_keys() bool {
+	return h.aead != nil && h.seq >= h.suite.max_records / 2
+}
+
+// Writes the per-record nonce, the IV XOR the sequence number padded to the
+// IV length (RFC 8446, section 5.3), into nonce.
+fn (h *HalfConn) nonce(nonce []u8) void {
+	_ = copy(nonce, h.iv)
+	for i := 0; i < 8; i++ {
+		nonce[iv_size - 1 - i] ^= u8(h.seq >> (8 * u64(i)))
+	}
+}
+
+fn append_record_header(dst []u8, content_type u8, version u16, length i64) []u8 {
+	return append(dst, content_type, u8(version >> 8), u8(version), u8(length >> 8), u8(length))
+}
+
+// Appends one record holding data of the given content type to dst and
+// returns the extended slice. With keys installed, the record is protected
+// and carries `padding` zero bytes after its content type. data must be at
+// most 2^14 bytes.
+fn (h *HalfConn) seal(dst []u8, content_type u8, data []u8, padding i64) ([]u8, error) {
+	if len(data) > max_plaintext {
+		panic("tls: record data exceeds 2^14 bytes")
+	}
+	if h.aead == nil {
+		version := h.plaintext_version
+		if version == 0 {
+			version = version_tls12
+		}
+		dst = append_record_header(dst, content_type, version, len(data))
+		return append(dst, ...data), nil
+	}
+	if padding < 0 || len(data) + 1 + padding > max_plaintext + 1 {
+		panic("tls: record padding out of range")
+	}
+	if h.seq >= h.suite.max_records {
+		return dst, alert_error(.internal_error, "record key used for too many records")
+	}
+	inner_len := len(data) + 1 + padding
+	inner := h.scratch_buf(inner_len)
+	_ = copy(inner, data)
+	inner[len(data)] = content_type
+	if padding > 0 {
+		for i := len(data) + 1; i < inner_len; i++ {
+			inner[i] = 0
+		}
+	}
+	start := len(dst)
+	dst = append_record_header(dst, content_application_data, version_tls12, inner_len + h.aead.overhead())
+	header := dst[start:]
+	h.nonce(h.nonce_buf[:])
+	dst = h.aead.seal(dst, h.nonce_buf[:], inner, header)
+	subtle.clear(inner)
+	h.seq++
+	return dst, nil
+}
+
+// Removes the protection from one complete record, header included, and
+// returns its content type and contents. Plaintext records pass through.
+fn (h *HalfConn) open(record []u8) (u8, []u8, error) {
+	content_type := record[0]
+	payload := record[record_header_size:]
+	if h.aead == nil {
+		if len(payload) > max_plaintext {
+			return 0, nil, alert_error(.record_overflow, "plaintext record too large")
+		}
+		return content_type, payload, nil
+	}
+	if content_type != content_application_data {
+		// Once keys are installed a record with an unprotected outer type
+		// cannot be deprotected, just like an invalid ciphertext.
+		return 0, nil, alert_error(.bad_record_mac, "unprotected record after keys were installed")
+	}
+	if len(payload) < h.aead.overhead() {
+		return 0, nil, alert_error(.bad_record_mac, "record too short")
+	}
+	h.nonce(h.nonce_buf[:])
+	inner, err := h.aead.open(h.scratch[:0], h.nonce_buf[:], payload, record[:record_header_size])
+	if err != nil {
+		return 0, nil, alert_error(.bad_record_mac, "record authentication failed")
+	}
+	h.scratch = inner
+	h.seq++
+	if len(inner) > max_plaintext + 1 {
+		subtle.clear(inner)
+		return 0, nil, alert_error(.record_overflow, "record inner plaintext too large")
+	}
+	// Strip the zero padding; the last non-zero byte is the content type.
+	n := len(inner)
+	for n > 0 && inner[n - 1] == 0 {
+		n--
+	}
+	if n == 0 {
+		subtle.clear(inner)
+		return 0, nil, alert_error(.unexpected_message, "record without a content type")
+	}
+	return inner[n - 1], inner[:n - 1], nil
+}
+
+// RecordReader splits a byte stream into records. It reads ahead into a
+// buffer, so one read may return several records or part of one.
+type RecordReader struct {
+	r     io.Reader
+	buf   []u8
+	start i64
+	end   i64
+}
+
+fn new_record_reader(r io.Reader) *RecordReader {
+	return &RecordReader{r: r, buf: make([]u8, record_header_size + max_ciphertext)}
+}
+
+// Returns the next complete record, header included. The slice is valid
+// until the next call. At a clean end of the stream between records it
+// returns `io.eof()`; inside a record, `io.unexpected_eof()`.
+fn (rr *RecordReader) next() ([]u8, error) {
+	try rr.fill(record_header_size)
+	header := rr.buf[rr.start:rr.start + record_header_size]
+	content_type := header[0]
+	if content_type < content_change_cipher_spec || content_type > content_application_data {
+		return nil, alert_error(.unexpected_message, "unknown record content type")
+	}
+	length := i64(header[3]) << 8 | i64(header[4])
+	if length > max_ciphertext {
+		return nil, alert_error(.record_overflow, "record too large")
+	}
+	try rr.fill(record_header_size + length)
+	record := rr.buf[rr.start:rr.start + record_header_size + length]
+	rr.start += record_header_size + length
+	return record, nil
+}
+
+// Reads until at least n unconsumed bytes are buffered.
+fn (rr *RecordReader) fill(n i64) error {
+	if rr.end - rr.start >= n {
+		return nil
+	}
+	if rr.start + n > len(rr.buf) {
+		rr.end = copy(rr.buf, rr.buf[rr.start:rr.end])
+		rr.start = 0
+	}
+	for rr.end - rr.start < n {
+		count, err := rr.r.read(rr.buf[rr.end:])
+		rr.end += count
+		if rr.end - rr.start >= n {
+			return nil
+		}
+		if err != nil {
+			if errors.is(err, io.eof()) {
+				if rr.end == rr.start {
+					return io.eof()
+				}
+				return io.unexpected_eof()
+			}
+			return err
+		}
+		if count == 0 {
+			return io.unexpected_eof()
+		}
+	}
+	return nil
+}
+
+// HandshakeBuffer reassembles handshake messages from the contents of
+// handshake records, which may split one message across records or carry
+// several.
+type HandshakeBuffer struct {
+	data []u8
+}
+
+fn (b *HandshakeBuffer) add(fragment []u8) void {
+	b.data = append(b.data, ...fragment)
+}
+
+// Reports whether no partial message is buffered. A key change must fall
+// on a message boundary (RFC 8446, section 5.1).
+fn (b *HandshakeBuffer) empty() bool {
+	return len(b.data) == 0
+}
+
+// Returns the next complete message, header included, or nil if more data
+// is needed. The message does not share storage with the buffer.
+fn (b *HandshakeBuffer) next() ([]u8, error) {
+	if len(b.data) < handshake_header_size {
+		return nil, nil
+	}
+	length := i64(b.data[1]) << 16 | i64(b.data[2]) << 8 | i64(b.data[3])
+	limit := max_handshake_message
+	if b.data[0] == msg_certificate {
+		limit = max_certificate_message
+	}
+	if length > limit {
+		return nil, alert_error(.illegal_parameter, "handshake message too large")
+	}
+	total := handshake_header_size + length
+	if len(b.data) < total {
+		return nil, nil
+	}
+	msg := make([]u8, total)
+	_ = copy(msg, b.data[:total])
+	b.data = b.data[total:]
+	if len(b.data) == 0 {
+		b.data = nil
+	}
+	return msg, nil
+}

@@ -1,0 +1,108 @@
+import (
+	"testing"
+	"time"
+)
+
+fn test_certificate_policies(t *testing.T) void {
+	opts := VerifyOptions{
+		dns_name: "example.test",
+		current_time: mid_2026(),
+		roots: pool_of([]str{policy_root}),
+		intermediates: pool_of([]str{policy_inter}),
+	}
+	for _, pem := range []str{policy_leaf_mapped, policy_empty_subject} {
+		chains, err := chain_cert(pem).verify(&opts)
+		t.assert(err == nil && len(chains) == 1, "mapped explicit policy survives")
+	}
+	empty_subject := chain_cert(policy_empty_subject)
+	empty_subject.san_critical = false
+	t.assert(verify_kind(t, empty_subject, &opts) == .name_mismatch, "empty subject requires a critical SAN")
+	for _, pem := range []str{policy_leaf_unmapped, policy_leaf_any, policy_leaf_missing} {
+		t.assert(verify_kind(t, chain_cert(pem), &opts) == .policy_violation, "explicit policy must survive")
+	}
+	opts.intermediates = pool_of([]str{policy_alternate, policy_inter})
+	chains, err := chain_cert(policy_leaf_mapped).verify(&opts)
+	t.assert(err == nil && len(chains) == 1 && chains[0][1].policy_mappings != nil, "only policy-compliant path returned")
+	// Both CA certificates have the same signing key. Their independent
+	// policy constraints must be evaluated even when a signature is reused.
+	leaf := chain_cert(policy_leaf_mapped)
+	builder := ChainBuilder{opts: &opts, signatures: make(map[*Certificate]map[str]error)}
+	t.assert(builder.check_issuer_signature(leaf, chain_cert(policy_inter)) == nil, "first signature")
+	t.assert(builder.check_issuer_signature(leaf, chain_cert(policy_alternate)) == nil, "same key in an alternate certificate")
+	t.assert(builder.checks == 1, "signature cost counted once")
+	// Constrain mappings from the trust anchor. A missing policy cannot
+	// reappear after a path loses it, even if a later cert asserts anyPolicy.
+	root := chain_cert(policy_root)
+	root.policy_constraints = &PolicyConstraints{require_explicit: -1, inhibit_mapping: 0}
+	opts.roots = new_cert_pool()
+	_ = opts.roots.add_cert(root)
+	opts.intermediates = pool_of([]str{policy_inter})
+	t.assert(verify_kind(t, chain_cert(policy_leaf_mapped), &opts) == .policy_violation, "inhibited mapping")
+}
+
+fn test_policy_der(t *testing.T) void {
+	for _, encoded := range [][]u8{
+		[]u8{0x30, 0},
+		[]u8{0x30, 3, 0x80, 1, 0xff},
+		[]u8{0x30, 6, 0x80, 1, 0, 0x80, 1, 1},
+		[]u8{0x30, 6, 0x81, 1, 0, 0x80, 1, 1},
+	} {
+		_, err := parse_policy_constraints(encoded)
+		t.assert(err != nil, "malformed policy constraints")
+	}
+	valid := []u8{0x30, 3, 0x80, 1, 0}
+	cert := chain_cert(chain_intermediate)
+	_, err := cert.parse_extension(Extension{oid: "2.5.29.36", value: valid})
+	t.assert(err != nil, "noncritical policy constraints")
+	_, err = cert.parse_extension(Extension{oid: "2.5.29.36", critical: true, value: valid})
+	t.assert(err == nil && cert.policy_constraints.require_explicit == 0, "critical policy constraints")
+	_, err = cert.parse_extension(Extension{oid: "2.5.29.33", value: []u8{0x30, 10, 0x30, 8, 0x06, 3, 0x55, 0x1d, 0x20, 0x06, 1, 0x2a}})
+	t.assert(err == nil, "well formed mapping")
+	_, err = cert.parse_extension(Extension{oid: "2.5.29.33", value: []u8{0x30, 11, 0x30, 9, 0x06, 4, 0x55, 0x1d, 0x20, 0, 0x06, 1, 0x2a}})
+	t.assert(err != nil, "anyPolicy cannot be mapped")
+	_, err = cert.parse_extension(Extension{oid: "1.3.6.1.5.5.7.1.1", value: []u8{0x30, 0}})
+	t.assert(err != nil, "empty authority information access")
+}
+
+fn test_certificate_validation_policy(t *testing.T) void {
+	opts := chain_options()
+	depth := i64(0)
+	opts.max_chain_depth = &depth
+	t.assert(verify_kind(t, chain_cert(chain_leaf), &opts) == .not_authorized_to_sign, "zero intermediates")
+	depth = 1
+	opts.intermediates = pool_of([]str{chain_intermediate, chain_self_issued})
+	_, err := chain_cert(chain_leaf_under_self_issued).verify(&opts)
+	t.assert(err == nil, "self-issued intermediate excluded from configured depth")
+
+	opts = chain_options()
+	leaf := chain_cert(chain_leaf)
+	opts.current_time = leaf.not_after
+	_, err = leaf.verify(&opts)
+	t.assert(err == nil, "notAfter inclusive")
+	opts.current_time = leaf.not_after.add(time.nanoseconds(1))
+	t.assert(verify_kind(t, leaf, &opts) == .expired, "fraction after notAfter is expired")
+
+	opts = chain_options()
+	leaf.public_key.algorithm.oid = "1.3.101.113"
+	t.assert(verify_kind(t, leaf, &opts) == .unsupported_algorithm, "unsupported target public key")
+}
+
+fn test_signature_and_trust_anchor_policy(t *testing.T) void {
+	opts := chain_options()
+	leaf := chain_cert(chain_leaf)
+	opts.signature_algorithms = []str{oid_ed25519}
+	opts.trust_anchor_algorithms = []str{oid_ed25519}
+	_, err := leaf.verify(&opts)
+	t.assert(err == nil, "Ed25519 signatures and trust anchor allowed")
+	opts.signature_algorithms = []str{oid_mldsa44}
+	t.assert(verify_kind(t, leaf, &opts) == .unsupported_algorithm, "signature policy rejects Ed25519")
+	opts.signature_algorithms = nil
+	opts.trust_anchor_algorithms = []str{oid_mldsa44}
+	t.assert(verify_kind(t, leaf, &opts) == .unsupported_algorithm, "anchor policy rejects Ed25519")
+	// A directly trusted target does not depend on its own signature.
+	opts.roots = pool_of([]str{chain_leaf})
+	opts.trust_anchor_algorithms = []str{oid_ed25519}
+	opts.signature_algorithms = []str{oid_mldsa44}
+	_, err = leaf.verify(&opts)
+	t.assert(err == nil, "directly trusted leaf has no path signatures")
+}

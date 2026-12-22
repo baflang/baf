@@ -1,0 +1,361 @@
+// Cross-process filesystem `Cache` implementation using `0700` directories,
+// `0600` files, atomic writes, and `flock`-based locks with stale-lock expiry.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"task"
+	"time"
+)
+
+const dir_perm u32 = 0x1c0  // 0700
+const file_perm u32 = 0x180 // 0600
+
+// Default duration after which a held lock file is considered stale and may
+// be reaped safely by another waiter.
+pub const default_stale_lock_timeout_seconds i64 = 5 * 60
+
+// Default poll interval while waiting to acquire a contended lock.
+pub const default_lock_poll_ms i64 = 25
+
+// Default maximum wait time when acquiring a `DirCache` lock.
+pub const default_lock_wait_timeout_seconds i64 = 2 * 60
+
+// Optional settings for `DirCache`.
+pub type DirCacheOptions struct {
+	// Age after which a lock file is eligible for stale-lock expiry.
+	// <= 0 defaults to 5 minutes.
+	pub stale_lock_timeout time.Duration
+	// Polling interval while waiting on a contended `flock`.
+	// <= 0 defaults to 25 milliseconds.
+	pub lock_poll_interval time.Duration
+	// Upper bound waiting to acquire a lock. <= 0 defaults to 2 minutes.
+	pub lock_wait_timeout  time.Duration
+}
+
+type lock_metadata struct {
+	pub pid         i64
+	@json.Field{name: "acquiredAt"}
+	pub acquired_at str
+}
+
+type held_lock struct {
+	file *os.File
+	path str
+}
+
+// Filesystem-backed `Cache` storing entries under `dir` with `0700`
+// directories, `0600` files, durable atomic writes, and cross-process `flock`
+// locking with stale-lock expiry.
+pub type DirCache struct {
+	dir                str
+	stale_lock_timeout time.Duration
+	lock_poll_interval time.Duration
+	lock_wait_timeout  time.Duration
+
+	mu   sync.Mutex
+	held map[str]*held_lock
+}
+
+// Creates a `DirCache` rooted at `dir` with default lock timings.
+pub fn new_dir_cache(dir str) (*DirCache, error) {
+	return new_dir_cache_with_options(dir, DirCacheOptions{})
+}
+
+// Creates a `DirCache` rooted at `dir` with custom lock options.
+pub fn new_dir_cache_with_options(dir str, opts DirCacheOptions) (*DirCache, error) {
+	clean_dir := strings.trim_space(dir)
+	if clean_dir == "" {
+		return nil, errors.new("autocert: empty DirCache path")
+	}
+	stale := opts.stale_lock_timeout
+	if stale.ns <= 0 {
+		stale = time.seconds(default_stale_lock_timeout_seconds)
+	}
+	poll := opts.lock_poll_interval
+	if poll.ns <= 0 {
+		poll = time.milliseconds(default_lock_poll_ms)
+	}
+	wait := opts.lock_wait_timeout
+	if wait.ns <= 0 {
+		wait = time.seconds(default_lock_wait_timeout_seconds)
+	}
+	return &DirCache{
+		dir: filepath.clean(clean_dir),
+		stale_lock_timeout: stale,
+		lock_poll_interval: poll,
+		lock_wait_timeout: wait,
+		held: make(map[str]*held_lock),
+	}, nil
+}
+
+// Returns the root directory path of the cache.
+pub fn (c *DirCache) root() str {
+	return c.dir
+}
+
+// Reads the bytes stored at `key`, returning `err_cache_miss()` if absent.
+pub fn (c *DirCache) get(key str) ([]u8, error) {
+	path := try c.resolve_path(key)
+	data, err := os.read_file(path)
+	if err != nil {
+		if errors.is(err, os.err_not_exist()) {
+			return nil, err_cache_miss()
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
+// Atomically writes `data` to `key` inside `0700` directories with mode `0600`.
+pub fn (c *DirCache) put(key str, data []u8) error {
+	path := try c.resolve_path(key)
+	try os.mkdir_all(filepath.dir(path), dir_perm)
+	return os.write_file_atomic(path, data, file_perm)
+}
+
+// Deletes `key` from the cache, returning `err_cache_miss()` if absent.
+pub fn (c *DirCache) delete(key str) error {
+	path := try c.resolve_path(key)
+	err := os.remove(path)
+	if err != nil {
+		if errors.is(err, os.err_not_exist()) {
+			return err_cache_miss()
+		}
+		return err
+	}
+	return nil
+}
+
+// Lists all stored keys beginning with `prefix`, skipping internal lock and
+// atomic temp files.
+pub fn (c *DirCache) list(prefix str) ([]str, error) {
+	if prefix != "" {
+		clean_prefix := strings.trim_suffix(prefix, "/")
+		if clean_prefix != "" {
+			_ = try validate_cache_key(clean_prefix)
+		}
+	}
+	if !os.exists(c.dir) {
+		return nil, nil
+	}
+	var out []str
+	try c.collect_keys(c.dir, "", prefix, &out)
+	return out, nil
+}
+
+fn (c *DirCache) collect_keys(fs_dir str, rel_prefix str, want_prefix str, out *[]str) error {
+	entries, err := os.read_dir(fs_dir)
+	if err != nil {
+		if errors.is(err, os.err_not_exist()) {
+			return nil
+		}
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.name
+		if name == ".locks" || strings.has_prefix(name, ".baf-tmp-") || strings.has_suffix(name, ".tmp") {
+			continue
+		}
+		rel := name
+		if rel_prefix != "" {
+			rel = rel_prefix + "/" + name
+		}
+		full := filepath.join(fs_dir, name)
+		if entry.is_dir {
+			if err := c.collect_keys(full, rel, want_prefix, out); err != nil {
+				return err
+			}
+			continue
+		}
+		if entry.is_symlink {
+			continue
+		}
+		if want_prefix == "" || strings.has_prefix(rel, want_prefix) {
+			*out = append(*out, rel)
+		}
+	}
+	return nil
+}
+
+// Acquires an exclusive cross-process `flock` for `key`, breaking locks older
+// than `stale_lock_timeout`. Returns an error if the task is canceled or the
+// lock wait timeout expires.
+pub fn (c *DirCache) lock(key str) error {
+	_ = try validate_cache_key(key)
+	lock_dir := filepath.join(c.dir, ".locks")
+	try os.mkdir_all(lock_dir, dir_perm)
+	sum := sha256.sum256([]u8(key))
+	lock_path := filepath.join(lock_dir, hex.encode_to_string(sum[:]) + ".lock")
+	deadline := time.monotonic_now() + c.lock_wait_timeout.ns
+
+	for {
+		try task.check_canceled()
+		f, err := os.open_file(lock_path, os.o_create | os.o_rdwr, file_perm)
+		if err != nil {
+			return err
+		}
+		locked, lerr := f.try_lock(true)
+		if lerr != nil {
+			_ = f.close()
+			return lerr
+		}
+		if locked {
+			// Verify the lock file was not unlinked by a stale-lock reaper while
+			// we waited between open_file and try_lock.
+			finfo, ferr := f.stat()
+			pinfo, perr := os.stat(lock_path)
+			if ferr != nil || perr != nil || finfo.dev != pinfo.dev || finfo.ino != pinfo.ino {
+				_ = f.unlock()
+				_ = f.close()
+				continue
+			}
+			meta, merr := json.marshal(&lock_metadata{
+				pid: os.getpid(),
+				acquired_at: time.format_rfc3339(time.now()),
+			})
+			if merr == nil {
+				_ = os.write_file_atomic(lock_path + ".meta", meta, file_perm)
+			}
+			c.mu.lock()
+			c.held[key] = &held_lock{file: f, path: lock_path}
+			c.mu.unlock()
+			return nil
+		}
+		info, serr := f.stat()
+		_ = f.close()
+		if serr == nil && c.is_lock_stale(lock_path, info) {
+			if c.try_reap_stale_lock(lock_path, info) {
+				continue
+			}
+		}
+		rem_ns := deadline - time.monotonic_now()
+		if rem_ns <= 0 {
+			return errors.new("autocert: timed out acquiring DirCache lock for " + key)
+		}
+		wait := c.lock_poll_interval
+		if rem_ns < wait.ns {
+			wait = time.nanoseconds(rem_ns)
+		}
+		try task.sleep(wait)
+	}
+	return errors.new("autocert: timed out acquiring DirCache lock for " + key)
+}
+
+// Releases the `flock` previously acquired for `key`.
+pub fn (c *DirCache) unlock(key str) error {
+	c.mu.lock()
+	hl, ok := c.held[key]
+	if ok {
+		delete(c.held, key)
+	}
+	c.mu.unlock()
+	if !ok || hl == nil || hl.file == nil {
+		return nil
+	}
+	_ = os.remove(hl.path + ".meta")
+	uerr := hl.file.unlock()
+	cerr := hl.file.close()
+	if uerr != nil {
+		return uerr
+	}
+	return cerr
+}
+
+// Releases every lock currently held by this `DirCache` (used during shutdown).
+pub fn (c *DirCache) unlock_all() void {
+	c.mu.lock()
+	var list []*held_lock
+	for k, hl := range c.held {
+		list = append(list, hl)
+		delete(c.held, k)
+	}
+	c.mu.unlock()
+	for _, hl := range list {
+		if hl != nil && hl.file != nil {
+			_ = os.remove(hl.path + ".meta")
+			_ = hl.file.unlock()
+			_ = hl.file.close()
+		}
+	}
+}
+
+fn (c *DirCache) is_lock_stale(lock_path str, info os.FileInfo) bool {
+	now := time.now()
+	if data, err := os.read_file(lock_path + ".meta"); err == nil {
+		var meta lock_metadata
+		if json.unmarshal(data, &meta) == nil && meta.acquired_at != "" {
+			if t, terr := time.parse_rfc3339(meta.acquired_at); terr == nil {
+				return now.sub(t).ns >= c.stale_lock_timeout.ns
+			}
+		}
+	}
+	if !info.mod_time.is_zero() {
+		return now.sub(info.mod_time).ns >= c.stale_lock_timeout.ns
+	}
+	return false
+}
+
+fn (c *DirCache) try_reap_stale_lock(lock_path str, seen os.FileInfo) bool {
+	reap_path := lock_path + ".reap"
+	rf, err := os.open_file(reap_path, os.o_create | os.o_rdwr, file_perm)
+	if err != nil {
+		return false
+	}
+	defer rf.close()
+	locked, err := rf.try_lock(true)
+	if err != nil || !locked {
+		return false
+	}
+	defer rf.unlock()
+	cur, err := os.stat(lock_path)
+	if err != nil || cur.dev != seen.dev || cur.ino != seen.ino {
+		return false
+	}
+	if !c.is_lock_stale(lock_path, cur) {
+		return false
+	}
+	_ = os.remove(lock_path + ".meta")
+	return os.remove(lock_path) == nil
+}
+
+fn (c *DirCache) resolve_path(key str) (str, error) {
+	parts := try validate_cache_key(key)
+	path := c.dir
+	for _, seg := range parts {
+		path = filepath.join(path, seg)
+	}
+	return path, nil
+}
+
+fn validate_cache_key(key str) ([]str, error) {
+	if key == "" || strings.has_prefix(key, "/") || strings.has_suffix(key, "/") {
+		return nil, errors.new("autocert: invalid cache key: " + key)
+	}
+	if strings.contains(key, "\\") {
+		return nil, errors.new("autocert: invalid cache key: " + key)
+	}
+	parts := strings.split(key, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." || len(seg) > 255 {
+			return nil, errors.new("autocert: invalid cache key segment: " + key)
+		}
+		for i := i64(0); i < len(seg); i++ {
+			ch := seg[i]
+			ok := (ch >= 'a' && ch <= 'z') ||
+				(ch >= 'A' && ch <= 'Z') ||
+				(ch >= '0' && ch <= '9') ||
+				ch == '.' || ch == '_' || ch == '-'
+			if !ok {
+				return nil, errors.new("autocert: invalid character in cache key: " + key)
+			}
+		}
+	}
+	return parts, nil
+}

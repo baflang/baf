@@ -1,0 +1,728 @@
+// Recursive-descent parser producing a flat arena ParsedTemplate with
+// compile-time whitespace trimming ({%- -%}, {{- -}}, {#- -#}).
+
+import (
+	"strconv"
+	"strings"
+)
+
+type Parser struct {
+	lex       Lexer
+	name      str
+	tpl       ParsedTemplate
+	cur       Token
+	has_cur   bool
+	trim_next bool
+}
+
+// parse_ast parses Twig-like template source into a flat arena AST.
+pub fn parse_ast(name str, src str) (ParsedTemplate, error) {
+	p := Parser{
+		lex: new_lexer(src),
+		name: name,
+		tpl: ParsedTemplate{
+			name: name,
+			nodes: make([]Node, 0, 32),
+			children: make([]i32, 0, 32),
+			exprs: make([]Expr, 0, 32),
+			steps: make([]PathStep, 0, 16),
+			args: make([]i32, 0, 8),
+			branches: make([]Branch, 0, 8),
+			blocks: make([]BlockEntry, 0, 8),
+			block_map: make(map[str]i32),
+		},
+	}
+	try p.advance()
+	kids, err := p.parse_body(0)
+	if err != nil {
+		return ParsedTemplate{}, err
+	}
+	start := i32(len(p.tpl.children))
+	for _, k := range kids {
+		p.tpl.children = append(p.tpl.children, k)
+	}
+	p.tpl.root_start = start
+	p.tpl.root_len = i32(len(kids))
+	// Check for top-level extends in parsed template (handled in parse_body).
+	return p.tpl, nil
+}
+
+fn (p *Parser) err(line i64, col i64, msg str) error {
+	return new_template_error(p.name, line, col, msg)
+}
+
+fn (p *Parser) advance() error {
+	tok, err := p.lex.next()
+	if err != nil {
+		if te, ok := unbox<*TemplateError>(err); ok {
+			te.name = p.name
+		}
+		return err
+	}
+	p.cur = tok
+	p.has_cur = true
+	return nil
+}
+
+fn (p *Parser) tok_str(t Token) str {
+	return p.lex.tok_text(t)
+}
+
+fn (p *Parser) expect(kind TokKind, msg str) (Token, error) {
+	if p.cur.kind != kind {
+		return Token{}, p.err(p.cur.line, p.cur.col, msg)
+	}
+	t := p.cur
+	try p.advance()
+	return t, nil
+}
+
+fn trim_leading_ws(s str) str {
+	i := i64(0)
+	for i < len(s) && is_space(s[i]) {
+		i++
+	}
+	return s[i:]
+}
+
+fn trim_trailing_ws(s str) str {
+	end := len(s)
+	for end > 0 && is_space(s[end - 1]) {
+		end--
+	}
+	return s[:end]
+}
+
+fn (p *Parser) add_node(n Node) i32 {
+	id := i32(len(p.tpl.nodes))
+	p.tpl.nodes = append(p.tpl.nodes, n)
+	return id
+}
+
+fn (p *Parser) append_children(kids []i32) (i32, i32) {
+	start := i32(len(p.tpl.children))
+	for _, k := range kids {
+		p.tpl.children = append(p.tpl.children, k)
+	}
+	return start, i32(len(kids))
+}
+
+fn (p *Parser) trim_prev_text(kids []i32) []i32 {
+	if len(kids) == 0 {
+		return kids
+	}
+	last_id := kids[len(kids) - 1]
+	n := p.tpl.nodes[i64(last_id)]
+	if n.kind == .text {
+		trimmed := trim_trailing_ws(n.text)
+		p.tpl.nodes[i64(last_id)].text = trimmed
+		if len(trimmed) == 0 {
+			return kids[:len(kids) - 1]
+		}
+	}
+	return kids
+}
+
+// stop_mode: 0 = eof, 1 = endblock, 2 = if branch (elseif/else/endif),
+// 3 = for body (else/endfor), 4 = for else (endfor), 5 = with (endwith).
+fn (p *Parser) parse_body(stop_mode i64) ([]i32, error) {
+	kids := make([]i32, 0, 8)
+	for {
+		if p.cur.kind == .eof {
+			if stop_mode != 0 {
+				return nil, p.err(p.cur.line, p.cur.col, "unexpected end of template")
+			}
+			return kids, nil
+		}
+		if p.cur.kind == .text {
+			t := p.cur
+			raw := p.tok_str(t)
+			if t.trim_left && len(raw) == 0 {
+				// Comment with {#- left trim.
+				kids = p.trim_prev_text(kids)
+			}
+			if t.trim_right && len(raw) == 0 {
+				// Comment with -#} right trim.
+				p.trim_next = true
+				try p.advance()
+				continue
+			}
+			if p.trim_next {
+				raw = trim_leading_ws(raw)
+				p.trim_next = false
+			}
+			try p.advance()
+			if len(raw) > 0 {
+				// Merge consecutive text nodes.
+				if len(kids) > 0 && p.tpl.nodes[i64(kids[len(kids) - 1])].kind == .text {
+					last_id := i64(kids[len(kids) - 1])
+					p.tpl.nodes[last_id].text = p.tpl.nodes[last_id].text + raw
+				} else {
+					kids = append(kids, p.add_node(Node{kind: .text, line: t.line, col: t.col, text: raw}))
+				}
+			}
+			continue
+		}
+		if p.cur.kind == .expr_open {
+			open := p.cur
+			if open.trim_left {
+				kids = p.trim_prev_text(kids)
+			}
+			p.trim_next = false
+			try p.advance()
+			e_id := try p.parse_expr()
+			close := try p.expect(.expr_close, "expected '}}' to close expression")
+			if close.trim_right {
+				p.trim_next = true
+			}
+			// Check for top-level `| raw` override so html/template can skip escaping.
+			raw_override := false
+			expr_node := p.tpl.exprs[i64(e_id)]
+			if expr_node.kind == .pipe && expr_node.str_val == "raw" && expr_node.arg_len == 0 {
+				raw_override = true
+			}
+			kids = append(kids, p.add_node(Node{
+				kind: .output,
+				line: open.line,
+				col: open.col,
+				expr: e_id,
+				raw_override: raw_override,
+			}))
+			continue
+		}
+		if p.cur.kind == .stmt_open {
+			open := p.cur
+			if open.trim_left {
+				kids = p.trim_prev_text(kids)
+			}
+			p.trim_next = false
+			try p.advance()
+			// Check stop keywords before consuming statement.
+			if stop_mode == 1 && p.cur.kind == .kw_endblock {
+				return kids, nil
+			}
+			if stop_mode == 2 && (p.cur.kind == .kw_elseif || p.cur.kind == .kw_else || p.cur.kind == .kw_endif) {
+				return kids, nil
+			}
+			if stop_mode == 3 && (p.cur.kind == .kw_else || p.cur.kind == .kw_endfor) {
+				return kids, nil
+			}
+			if stop_mode == 4 && p.cur.kind == .kw_endfor {
+				return kids, nil
+			}
+			if stop_mode == 5 && p.cur.kind == .kw_endwith {
+				return kids, nil
+			}
+			node_id, skip := try p.parse_stmt(open, stop_mode == 0 && is_only_ws(kids, p.tpl.nodes))
+			if !skip {
+				kids = append(kids, node_id)
+			}
+			continue
+		}
+		return nil, p.err(p.cur.line, p.cur.col, "unexpected token")
+	}
+	return kids, nil
+}
+
+fn is_only_ws(kids []i32, nodes []Node) bool {
+	for _, id := range kids {
+		n := nodes[i64(id)]
+		if n.kind != .text || len(strings.trim_space(n.text)) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+fn (p *Parser) finish_stmt_close() error {
+	close := try p.expect(.stmt_close, "expected '%}' to close statement")
+	if close.trim_right {
+		p.trim_next = true
+	}
+	return nil
+}
+
+fn (p *Parser) parse_stmt(open Token, allow_extends bool) (i32, bool, error) {
+	kw := p.cur.kind
+	switch kw {
+	case .kw_extends:
+		if !allow_extends {
+			return -1, false, p.err(open.line, open.col, "'extends' must be the first statement in the template")
+		}
+		if p.tpl.has_extends {
+			return -1, false, p.err(open.line, open.col, "duplicate 'extends' statement")
+		}
+		try p.advance()
+		tok := try p.expect(.str_lit, "'extends' requires a static template path string")
+		target := p.tok_str(tok)
+		if tok.has_escape {
+			target = try unescape_string(target)
+		}
+		try p.finish_stmt_close()
+		p.tpl.has_extends = true
+		p.tpl.extends = target
+		return -1, true, nil
+	case .kw_block:
+		try p.advance()
+		name_tok := try p.expect(.ident, "'block' requires a block name")
+		bname := p.tok_str(name_tok)
+		try p.finish_stmt_close()
+		body := try p.parse_body(1)
+		// Positioned right after {% of endblock.
+		try p.advance()
+		if p.cur.kind == .ident {
+			end_name := p.tok_str(p.cur)
+			if end_name != bname {
+				return -1, false, p.err(p.cur.line, p.cur.col, "mismatched endblock name '" + end_name + "', expected '" + bname + "'")
+			}
+			try p.advance()
+		}
+		try p.finish_stmt_close()
+		bstart, blen := p.append_children(body)
+		id := p.add_node(Node{
+			kind: .block_def,
+			line: open.line,
+			col: open.col,
+			var_name: bname,
+			body_start: bstart,
+			body_len: blen,
+		})
+		if _, exists := p.tpl.block_map[bname]; exists {
+			return -1, false, p.err(open.line, open.col, "duplicate block '" + bname + "'")
+		}
+		p.tpl.block_map[bname] = id
+		p.tpl.blocks = append(p.tpl.blocks, BlockEntry{name: bname, node: id})
+		return id, false, nil
+	case .kw_include:
+		try p.advance()
+		tok := try p.expect(.str_lit, "'include' requires a static template path string")
+		target := p.tok_str(tok)
+		if tok.has_escape {
+			target = try unescape_string(target)
+		}
+		has_with := false
+		with_expr := i32(-1)
+		if p.cur.kind == .kw_with {
+			has_with = true
+			try p.advance()
+			with_expr = try p.parse_expr()
+		}
+		try p.finish_stmt_close()
+		return p.add_node(Node{
+			kind: .include_stmt,
+			line: open.line,
+			col: open.col,
+			var_name: target,
+			has_with: has_with,
+			expr: with_expr,
+		}), false, nil
+	case .kw_if:
+		try p.advance()
+		cond := try p.parse_expr()
+		try p.finish_stmt_close()
+		local_branches := make([]Branch, 0, 2)
+		body := try p.parse_body(2)
+		bstart, blen := p.append_children(body)
+		local_branches = append(local_branches, Branch{cond: cond, start: bstart, len: blen})
+		for {
+			if p.cur.kind == .kw_elseif {
+				try p.advance()
+				ec := try p.parse_expr()
+				try p.finish_stmt_close()
+				eb := try p.parse_body(2)
+				es, el := p.append_children(eb)
+				local_branches = append(local_branches, Branch{cond: ec, start: es, len: el})
+				continue
+			}
+			if p.cur.kind == .kw_else {
+				try p.advance()
+				if p.cur.kind == .kw_if {
+					try p.advance()
+					ec := try p.parse_expr()
+					try p.finish_stmt_close()
+					eb := try p.parse_body(2)
+					es, el := p.append_children(eb)
+					local_branches = append(local_branches, Branch{cond: ec, start: es, len: el})
+					continue
+				}
+				try p.finish_stmt_close()
+				eb := try p.parse_body(2)
+				if p.cur.kind != .kw_endif {
+					return -1, false, p.err(p.cur.line, p.cur.col, "expected 'endif' after 'else'")
+				}
+				es, el := p.append_children(eb)
+				local_branches = append(local_branches, Branch{cond: -1, start: es, len: el})
+				continue
+			}
+			if p.cur.kind == .kw_endif {
+				try p.advance()
+				try p.finish_stmt_close()
+				break
+			}
+			return -1, false, p.err(p.cur.line, p.cur.col, "expected 'elseif', 'else', or 'endif'")
+		}
+		br_start := i32(len(p.tpl.branches))
+		for _, br := range local_branches {
+			p.tpl.branches = append(p.tpl.branches, br)
+		}
+		return p.add_node(Node{
+			kind: .if_stmt,
+			line: open.line,
+			col: open.col,
+			branch_start: br_start,
+			branch_len: i32(len(local_branches)),
+		}), false, nil
+	case .kw_for:
+		try p.advance()
+		first := try p.expect(.ident, "'for' requires a loop variable name")
+		first_name := p.tok_str(first)
+		has_key := false
+		key_name := ""
+		val_name := first_name
+		if p.cur.kind == .comma {
+			try p.advance()
+			second := try p.expect(.ident, "expected value variable name after ','")
+			has_key = true
+			key_name = first_name
+			val_name = p.tok_str(second)
+		}
+		_ = try p.expect(.kw_in, "expected 'in' in 'for' statement")
+		iter_expr := try p.parse_expr()
+		try p.finish_stmt_close()
+		body := try p.parse_body(3)
+		bstart, blen := p.append_children(body)
+		estart := i32(0)
+		elen := i32(0)
+		if p.cur.kind == .kw_else {
+			try p.advance()
+			try p.finish_stmt_close()
+			ebody := try p.parse_body(4)
+			estart, elen = p.append_children(ebody)
+		}
+		_ = try p.expect(.kw_endfor, "expected 'endfor'")
+		try p.finish_stmt_close()
+		return p.add_node(Node{
+			kind: .for_stmt,
+			line: open.line,
+			col: open.col,
+			expr: iter_expr,
+			var_name: val_name,
+			key_name: key_name,
+			has_key: has_key,
+			body_start: bstart,
+			body_len: blen,
+			else_start: estart,
+			else_len: elen,
+		}), false, nil
+	case .kw_with:
+		try p.advance()
+		wexpr := try p.parse_expr()
+		has_alias := false
+		alias := ""
+		if p.cur.kind == .kw_as {
+			has_alias = true
+			try p.advance()
+			atok := try p.expect(.ident, "expected variable name after 'as'")
+			alias = p.tok_str(atok)
+		}
+		try p.finish_stmt_close()
+		body := try p.parse_body(5)
+		_ = try p.expect(.kw_endwith, "expected 'endwith'")
+		try p.finish_stmt_close()
+		bstart, blen := p.append_children(body)
+		return p.add_node(Node{
+			kind: .with_stmt,
+			line: open.line,
+			col: open.col,
+			expr: wexpr,
+			has_alias: has_alias,
+			var_name: alias,
+			body_start: bstart,
+			body_len: blen,
+		}), false, nil
+	default:
+		return -1, false, p.err(p.cur.line, p.cur.col, "unknown statement '" + p.tok_str(p.cur) + "'")
+	}
+}
+
+fn (p *Parser) add_expr(e Expr) i32 {
+	id := i32(len(p.tpl.exprs))
+	p.tpl.exprs = append(p.tpl.exprs, e)
+	return id
+}
+
+fn (p *Parser) parse_expr() (i32, error) {
+	return p.parse_pipe()
+}
+
+fn (p *Parser) parse_pipe() (i32, error) {
+	left := try p.parse_or()
+	for p.cur.kind == .pipe {
+		ptok := p.cur
+		try p.advance()
+		ftok := try p.expect(.ident, "expected filter name after '|'")
+		fname := p.tok_str(ftok)
+		local_args := make([]i32, 0, 2)
+		if p.cur.kind == .lparen {
+			try p.advance()
+			if p.cur.kind != .rparen {
+				for {
+					a := try p.parse_or()
+					local_args = append(local_args, a)
+					if p.cur.kind == .comma {
+						try p.advance()
+						continue
+					}
+					break
+				}
+			}
+			_ = try p.expect(.rparen, "expected ')' after filter arguments")
+		}
+		astart := i32(len(p.tpl.args))
+		for _, a := range local_args {
+			p.tpl.args = append(p.tpl.args, a)
+		}
+		left = p.add_expr(Expr{
+			kind: .pipe,
+			line: ptok.line,
+			col: ptok.col,
+			str_val: fname,
+			left: left,
+			arg_start: astart,
+			arg_len: i32(len(local_args)),
+		})
+	}
+	return left, nil
+}
+
+fn (p *Parser) parse_or() (i32, error) {
+	left := try p.parse_and()
+	for p.cur.kind == .or_tok || p.cur.kind == .kw_or {
+		op_tok := p.cur
+		try p.advance()
+		right := try p.parse_and()
+		left = p.add_expr(Expr{kind: .binary, op: .log_or, line: op_tok.line, col: op_tok.col, left: left, right: right})
+	}
+	return left, nil
+}
+
+fn (p *Parser) parse_and() (i32, error) {
+	left := try p.parse_eq()
+	for p.cur.kind == .and_tok || p.cur.kind == .kw_and {
+		op_tok := p.cur
+		try p.advance()
+		right := try p.parse_eq()
+		left = p.add_expr(Expr{kind: .binary, op: .log_and, line: op_tok.line, col: op_tok.col, left: left, right: right})
+	}
+	return left, nil
+}
+
+fn (p *Parser) parse_eq() (i32, error) {
+	left := try p.parse_rel()
+	for p.cur.kind == .eq || p.cur.kind == .neq {
+		op_tok := p.cur
+		op := BinOp.eq
+		if op_tok.kind == .neq {
+			op = .neq
+		}
+		try p.advance()
+		right := try p.parse_rel()
+		left = p.add_expr(Expr{kind: .binary, op: op, line: op_tok.line, col: op_tok.col, left: left, right: right})
+	}
+	return left, nil
+}
+
+fn (p *Parser) parse_rel() (i32, error) {
+	left := try p.parse_add()
+	for p.cur.kind == .lt || p.cur.kind == .lte || p.cur.kind == .gt || p.cur.kind == .gte {
+		op_tok := p.cur
+		op := BinOp.lt
+		switch op_tok.kind {
+		case .lte:
+			op = .lte
+		case .gt:
+			op = .gt
+		case .gte:
+			op = .gte
+		default:
+			op = .lt
+		}
+		try p.advance()
+		right := try p.parse_add()
+		left = p.add_expr(Expr{kind: .binary, op: op, line: op_tok.line, col: op_tok.col, left: left, right: right})
+	}
+	return left, nil
+}
+
+fn (p *Parser) parse_add() (i32, error) {
+	left := try p.parse_mul()
+	for p.cur.kind == .plus || p.cur.kind == .minus {
+		op_tok := p.cur
+		op := BinOp.add
+		if op_tok.kind == .minus {
+			op = .sub
+		}
+		try p.advance()
+		right := try p.parse_mul()
+		left = p.add_expr(Expr{kind: .binary, op: op, line: op_tok.line, col: op_tok.col, left: left, right: right})
+	}
+	return left, nil
+}
+
+fn (p *Parser) parse_mul() (i32, error) {
+	left := try p.parse_unary()
+	for p.cur.kind == .star || p.cur.kind == .slash || p.cur.kind == .percent {
+		op_tok := p.cur
+		op := BinOp.mul
+		switch op_tok.kind {
+		case .slash:
+			op = .div
+		case .percent:
+			op = .mod
+		default:
+			op = .mul
+		}
+		try p.advance()
+		right := try p.parse_unary()
+		left = p.add_expr(Expr{kind: .binary, op: op, line: op_tok.line, col: op_tok.col, left: left, right: right})
+	}
+	return left, nil
+}
+
+fn (p *Parser) parse_unary() (i32, error) {
+	if p.cur.kind == .not || p.cur.kind == .kw_not {
+		t := p.cur
+		try p.advance()
+		inner := try p.parse_unary()
+		return p.add_expr(Expr{kind: .unary_not, line: t.line, col: t.col, left: inner}), nil
+	}
+	if p.cur.kind == .minus {
+		t := p.cur
+		try p.advance()
+		inner := try p.parse_unary()
+		return p.add_expr(Expr{kind: .unary_neg, line: t.line, col: t.col, left: inner}), nil
+	}
+	return p.parse_primary()
+}
+
+fn (p *Parser) parse_primary() (i32, error) {
+	t := p.cur
+	switch t.kind {
+	case .lparen:
+		try p.advance()
+		inner := try p.parse_expr()
+		_ = try p.expect(.rparen, "expected ')'")
+		return inner, nil
+	case .kw_true:
+		try p.advance()
+		return p.add_expr(Expr{kind: .bool_lit, line: t.line, col: t.col, bool_val: true}), nil
+	case .kw_false:
+		try p.advance()
+		return p.add_expr(Expr{kind: .bool_lit, line: t.line, col: t.col, bool_val: false}), nil
+	case .kw_nil:
+		try p.advance()
+		return p.add_expr(Expr{kind: .null, line: t.line, col: t.col}), nil
+	case .str_lit:
+		raw := p.tok_str(t)
+		try p.advance()
+		if t.has_escape {
+			raw = try unescape_string(raw)
+		}
+		return p.add_expr(Expr{kind: .str_lit, line: t.line, col: t.col, str_val: raw}), nil
+	case .int_lit:
+		raw := p.tok_str(t)
+		try p.advance()
+		v, err := strconv.parse_i64(raw, 10)
+		if err != nil {
+			return -1, p.err(t.line, t.col, "invalid integer literal '" + raw + "'")
+		}
+		return p.add_expr(Expr{kind: .int_lit, line: t.line, col: t.col, int_val: v}), nil
+	case .float_lit:
+		raw := p.tok_str(t)
+		try p.advance()
+		v, err := strconv.parse_f64(raw)
+		if err != nil {
+			return -1, p.err(t.line, t.col, "invalid float literal '" + raw + "'")
+		}
+		return p.add_expr(Expr{kind: .float_lit, line: t.line, col: t.col, float_val: v}), nil
+	case .dot:
+		try p.advance()
+		return p.parse_path_tail(t, 0, "")
+	case .dollar:
+		try p.advance()
+		if p.cur.kind == .ident {
+			name := p.tok_str(p.cur)
+			try p.advance()
+			return p.parse_path_tail(t, 2, name)
+		}
+		return p.parse_path_tail(t, 1, "")
+	case .ident:
+		name := p.tok_str(t)
+		try p.advance()
+		if name == "parent" && p.cur.kind == .lparen {
+			try p.advance()
+			_ = try p.expect(.rparen, "expected ')' after 'parent('")
+			return p.add_expr(Expr{kind: .parent_call, line: t.line, col: t.col}), nil
+		}
+		return p.parse_path_tail(t, 2, name)
+	default:
+		return -1, p.err(t.line, t.col, "expected expression")
+	}
+}
+
+fn (p *Parser) parse_path_tail(start Token, root_kind u8, var_name str) (i32, error) {
+	local_steps := make([]PathStep, 0, 4)
+	// For `.field`, the first ident immediately follows `.`.
+	if root_kind == 0 && p.cur.kind == .ident {
+		local_steps = append(local_steps, PathStep{kind: .field, name: p.tok_str(p.cur)})
+		try p.advance()
+	}
+	for {
+		if p.cur.kind == .dot {
+			try p.advance()
+			ftok := try p.expect(.ident, "expected field name after '.'")
+			local_steps = append(local_steps, PathStep{kind: .field, name: p.tok_str(ftok)})
+			continue
+		}
+		if p.cur.kind == .lbracket {
+			try p.advance()
+			if p.cur.kind == .int_lit {
+				itok := p.cur
+				try p.advance()
+				idx, err := strconv.parse_i64(p.tok_str(itok), 10)
+				if err != nil {
+					return -1, p.err(itok.line, itok.col, "invalid index literal")
+				}
+				_ = try p.expect(.rbracket, "expected ']'")
+				local_steps = append(local_steps, PathStep{kind: .index_int, index: idx})
+				continue
+			}
+			if p.cur.kind == .str_lit {
+				stok := p.cur
+				raw := p.tok_str(stok)
+				try p.advance()
+				if stok.has_escape {
+					raw = try unescape_string(raw)
+				}
+				_ = try p.expect(.rbracket, "expected ']'")
+				local_steps = append(local_steps, PathStep{kind: .index_str, name: raw})
+				continue
+			}
+			return -1, p.err(p.cur.line, p.cur.col, "expected integer or string index inside '[]'")
+		}
+		break
+	}
+	sstart := i32(len(p.tpl.steps))
+	for _, s := range local_steps {
+		p.tpl.steps = append(p.tpl.steps, s)
+	}
+	return p.add_expr(Expr{
+		kind: .path,
+		line: start.line,
+		col: start.col,
+		root_kind: root_kind,
+		var_name: var_name,
+		step_start: sstart,
+		step_len: i32(len(local_steps)),
+	}), nil
+}

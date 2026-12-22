@@ -1,0 +1,190 @@
+import (
+	"bytes"
+	"encoding/hex"
+	"hash"
+	"io"
+	"math/rand"
+	"strconv"
+	"testing"
+)
+
+fn check_vector(t *testing.T, data []u8, want str) void {
+	digest := sum256(data)
+	t.assert(hex.encode_to_string(digest[:]) == want, "one-shot vector")
+	scalar := sum256_scalar(data)
+	t.assert(hex.encode_to_string(scalar[:]) == want, "scalar one-shot vector")
+	factory := new
+	h := factory()
+	n, err := h.write(data)
+	t.assert(n == len(data) && err == nil, "accepts the entire message")
+	t.assert(hex.encode_to_string(h.sum(nil)) == want, "incremental vector")
+}
+
+fn test_known_answers(t *testing.T) void {
+	check_vector(t, nil, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+	// NIST examples and SHA byte-oriented test vectors.
+	check_vector(t, []u8("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+	check_vector(
+		t, []u8("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+		"248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+	)
+	data := make([]u8, 1000000)
+	for i := range data {
+		data[i] = 'a'
+	}
+	check_vector(t, data, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0")
+}
+
+fn test_hash_interface(t *testing.T) void {
+	var factory fn() hash.Hash = new
+	h := factory()
+	t.assert(h.size() == size && h.block_size() == block_size, "hash dimensions")
+	var writer io.Writer = h
+	n, err := writer.write(nil)
+	t.assert(n == 0 && err == nil, "empty write")
+	_, _ = writer.write([]u8("a"))
+	a := sum256([]u8("a"))
+	t.assert(bytes.equal(h.sum(nil), a[:]), "snapshot of partial message")
+
+	buf := make([]u8, size + 3)
+	buf[0] = '!'
+	buf[1] = '?'
+	buf[size + 2] = 0xff
+	out := h.sum(buf[:2])
+	t.assert(len(out) == size + 2 && &out[0] == &buf[0], "sum reuses destination capacity")
+	t.assert(out[0] == '!' && out[1] == '?' && buf[size + 2] == 0xff, "sum preserves surrounding bytes")
+	t.assert(bytes.equal(out[2:], a[:]), "appended digest")
+	prefix := []u8{'!'}
+	out = h.sum(prefix)
+	t.assert(len(out) == size + 1 && prefix[0] == '!' && out[0] == '!', "sum grows destination and preserves prefix")
+	t.assert(bytes.equal(out[1:], a[:]), "repeat sum has the same digest")
+	_, _ = writer.write([]u8("bc"))
+	abc := sum256([]u8("abc"))
+	t.assert(bytes.equal(h.sum(nil), abc[:]), "sum does not change the transcript")
+	h.reset()
+	empty := sum256(nil)
+	t.assert(bytes.equal(h.sum(nil), empty[:]), "reset restores the initial state")
+	_, _ = writer.write([]u8("abc"))
+	t.assert(bytes.equal(h.sum(nil), abc[:]), "reuse after reset")
+}
+
+fn test_fragmentation_and_go_reference(t *testing.T) void {
+	// Deterministic xorshift32 bytes. The expected value is Go crypto/sha256's
+	// SHA-256 of the concatenated digests of each prefix (lengths 0..1025).
+	data := make([]u8, 1025)
+	x := u32(0x12345678)
+	for i := range data {
+		x = x ^ (x << 13)
+		x = x ^ (x >> 17)
+		x = x ^ (x << 5)
+		data[i] = u8(x)
+	}
+	factory := new
+	aggregate := factory()
+	h := factory()
+	transcript := factory()
+	r := rand.seeded(17)
+	for n := 0; n <= len(data); n++ {
+		digest := sum256(data[:n])
+		_, _ = aggregate.write(digest[:])
+		t.assert(bytes.equal(transcript.sum(nil), digest[:]), "transcript snapshot at length " + strconv.itoa(n))
+		if n < len(data) {
+			_, _ = transcript.write(data[n:n + 1])
+		}
+		h.reset()
+		for pos := 0; pos < n; {
+			end := pos + 1 + r.int_n(block_size * 2)
+			if end > n {
+				end = n
+			}
+			_, _ = h.write(data[pos:end])
+			_, _ = h.write(nil)
+			pos = end
+		}
+		t.assert(bytes.equal(h.sum(nil), digest[:]), "fragmentation at length " + strconv.itoa(n))
+	}
+	t.assert(hex.encode_to_string(aggregate.sum(nil)) == "a5eac414475db38f5111861d949e5c29700d195eef219a8e23628da1644d7daf", "Go reference")
+}
+
+fn test_compress_blocks_and_scalar(t *testing.T) void {
+	var msg [block_size * 3]u8
+	for i := range msg {
+		msg[i] = u8(i * 37 + 13)
+	}
+	hw_state := init_state()
+	sw_state := init_state()
+	compress_blocks(&hw_state, nil)
+	compress_blocks_scalar(&sw_state, nil)
+	t.assert(hw_state == sw_state, "empty compress_blocks is a no-op")
+
+	// Compress all 3 blocks at once vs 1 block at a time (midstate reuse).
+	compress_blocks(&hw_state, msg[:])
+	compress_blocks_scalar(&sw_state, msg[:])
+	t.assert(hw_state == sw_state, "compress_blocks matches scalar for multi-block input")
+
+	step_hw := init_state()
+	step_sw := init_state()
+	compress_blocks(&step_hw, msg[:block_size])
+	compress_blocks(&step_hw, msg[block_size:block_size * 2])
+	compress_blocks(&step_hw, msg[block_size * 2:])
+	compress_blocks_scalar(&step_sw, msg[:block_size])
+	compress_blocks_scalar(&step_sw, msg[block_size:])
+	t.assert(step_hw == hw_state && step_sw == sw_state, "midstate chaining matches batch compression")
+
+	// Cross-check scalar sum256 across block boundaries 0..1025.
+	data := make([]u8, 1025)
+	for i := range data {
+		data[i] = u8(i * 19 + 5)
+	}
+	for n := 0; n <= len(data); n++ {
+		got := sum256(data[:n])
+		want := sum256_scalar(data[:n])
+		t.assert(got == want, "sum256 matches scalar at length " + strconv.itoa(n))
+	}
+}
+
+fn check_pbkdf2(t *testing.T, password []u8, salt []u8, iterations i64, out_len i64, want str) void {
+	got := make([]u8, out_len)
+	pbkdf2(password, salt, iterations, got)
+	t.assert(hex.encode_to_string(got) == want, "pbkdf2 vector")
+
+	sw := make([]u8, out_len)
+	pbkdf2_scalar(password, salt, iterations, sw)
+	t.assert(hex.encode_to_string(sw) == want, "pbkdf2 scalar vector")
+}
+
+fn test_pbkdf2_vectors(t *testing.T) void {
+	var empty_out [0]u8
+	pbkdf2([]u8("password"), []u8("salt"), 1, empty_out[:])
+	pbkdf2_scalar([]u8("password"), []u8("salt"), 1, empty_out[:])
+
+	check_pbkdf2(t, []u8("password"), []u8("salt"), 1, 32, "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b")
+	check_pbkdf2(t, []u8("password"), []u8("salt"), 2, 32, "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")
+	check_pbkdf2(t, []u8("password"), []u8("salt"), 4096, 32, "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a")
+	check_pbkdf2(
+		t, []u8("passwordPASSWORDpassword"), []u8("saltSALTsaltSALTsaltSALTsaltSALTsalt"), 4096, 40,
+		"348c89dbcbd32b2f32d814b8116e84cf2b17347ebc1800181c4e2a1fb8dd53e1c635518c7dac47e9",
+	)
+	// RFC 7677 SCRAM-SHA-256 SaltedPassword vector.
+	check_pbkdf2(t, []u8("pencil"), []u8("W22ZaJ0SNY7soEsUEjb6gQ=="), 4096, 32, "59ecdb873440d61cc52a482d7b9b5e4067474fd1f5ca2afbf2090f40a8281dec")
+	// Empty password/salt, salt padding boundaries (51/52/63/64/65/119), and key length boundaries (64/65/128).
+	check_pbkdf2(t, nil, nil, 1, 32, "f7ce0b653d2d72a4108cf5abe912ffdd777616dbbb27a70e8204f3ae2d0f6fad")
+	check_pbkdf2(t, nil, []u8("salt"), 5, 20, "ab1d7cb38e07467cb81c86dfe16d7a657f01f343")
+	check_pbkdf2(t, []u8("a"), make([]u8, 51), 3, 32, "0f1ef2d8a175a11ad45256f02c3209cd741f8fa7a1e759252e2b0d409c463a64")
+	check_pbkdf2(t, []u8("a"), make([]u8, 52), 3, 32, "a24e3bfb65ee39615f8d6442a14d0be1d5968eaf52069411563a5445519892bf")
+	check_pbkdf2(t, []u8("a"), make([]u8, 63), 3, 32, "7ea22fd1949d207658b4270b61c9e2ece0c0b12e1913b75c850f89db617b90da")
+	check_pbkdf2(t, []u8("a"), make([]u8, 64), 3, 32, "1a06c583dd0543ba7bd7b2905ed8e687dbec95e7412706df9e737591a13655a3")
+	check_pbkdf2(t, []u8("a"), make([]u8, 65), 3, 48, "d199dcd598e45b016257b15d14bd0f489c07e5c2217bf10c2a6594a63d0d2d148511617f7a56c2b30446d7847d99cb31")
+	check_pbkdf2(t, make([]u8, 64), []u8("s"), 4, 32, "bad9ad147ca690c3da45b33642d48ea5eb220edda80bcef8495612003f4905f6")
+	check_pbkdf2(t, make([]u8, 65), []u8("s"), 4, 32, "8f8022af774c9a2cb3887d873020dd2cd4de882dd5b3ebc8b2e9bc76738f025e")
+	check_pbkdf2(
+		t, make([]u8, 128), make([]u8, 119), 7, 64,
+		"6b4bea3fb4697ed9634c6cfb604698a7902992a62ad4ac956b675d287e12441708e0a49d10c760f8ff871a77a06059098bc29bba4dd14d98a765f56fef2806ed",
+	)
+
+	// Output aliasing password is safe.
+	buf := make([]u8, size)
+	_ = copy(buf, []u8("password"))
+	pbkdf2(buf[:8], []u8("salt"), 2, buf)
+	t.assert(hex.encode_to_string(buf) == "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43", "pbkdf2 output may alias password")
+}

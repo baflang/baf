@@ -1,0 +1,236 @@
+import (
+	"fmt"
+	"io"
+)
+
+extern fn baf_gc_collect() void
+extern fn baf_gc_live_objects() i64
+
+type Shape interface {
+	area() i64
+	label() str
+}
+
+type Rect struct {
+	w i64
+	h i64
+}
+
+pub fn (r Rect) area() i64 {
+	return r.w * r.h
+}
+
+pub fn (r Rect) label() str {
+	return "rect"
+}
+
+type Circle struct {
+	r i64
+}
+
+pub fn (c *Circle) area() i64 {
+	return c.r * c.r * 3
+}
+
+pub fn (c *Circle) label() str {
+	return "circle"
+}
+
+type Mapper<T> interface {
+	map_val(x T) T
+}
+
+type Doubler struct {}
+
+pub fn (d Doubler) map_val(x i64) i64 {
+	return x * 2
+}
+
+type ValErr struct {
+	code i64
+	msg  str
+}
+
+pub fn (e ValErr) error() str {
+	return e.msg
+}
+
+fn apply_mapper<T, M Mapper<T>>(m M, x T) T {
+	return m.map_val(x)
+}
+
+type TrackedCloser struct {
+	closed *bool
+	tag    str
+}
+
+pub fn (t *TrackedCloser) close() error {
+	*t.closed = true
+	fmt.printf("closed:%s\n", t.tag)
+	return nil
+}
+
+fn run_defer_close(flag *bool) void {
+	tc := new(TrackedCloser)
+	tc.closed = flag
+	tc.tag = "res1"
+	var c io.Closer = tc
+	defer c.close()
+	fmt.printf("before_close\n")
+}
+
+type MemRW struct {
+	buf []u8
+	pos i64
+}
+
+pub fn (m *MemRW) write(data []u8) (i64, error) {
+	for _, b := range data {
+		m.buf = append(m.buf, b)
+	}
+	return len(data), nil
+}
+
+pub fn (m *MemRW) read(dst []u8) (i64, error) {
+	if m.pos >= len(m.buf) {
+		return 0, io.eof()
+	}
+	n := copy(dst, m.buf[m.pos:])
+	m.pos += n
+	return n, nil
+}
+
+fn check_err(err error) str {
+	switch err {
+	case nil:
+		return "nil"
+	case io.eof():
+		return "eof"
+	default:
+		return err.error()
+	}
+}
+
+type BoxedPayload struct {
+	ptr *i64
+	tag str
+}
+
+pub fn (b BoxedPayload) area() i64 {
+	return *b.ptr
+}
+
+pub fn (b BoxedPayload) label() str {
+	return b.tag
+}
+
+fn make_gc_shape(v i64) Shape {
+	p := new(i64)
+	*p = v
+	return BoxedPayload{ptr: p, tag: "gc"}
+}
+
+fn run_interface_tests() void {
+	// 1. Value & pointer receiver boxing + polymorphic slice
+	r := Rect{w: 3, h: 4}
+	c := new(Circle)
+	c.r = 2
+	shapes := []Shape{r, c}
+	sum := i64(0)
+	for _, s := range shapes {
+		sum += s.area()
+	}
+	fmt.printf(
+		"shapes=%s:%d,%s:%d,sum=%d\n",
+		shapes[0].label(), shapes[0].area(),
+		shapes[1].label(), shapes[1].area(), sum,
+	)
+
+	// 2. Generic interface + generic interface constraint
+	var m Mapper<i64> = Doubler{}
+	fmt.printf("mapper=%d,%d\n", m.map_val(7), apply_mapper<i64, Doubler>(Doubler{}, 9))
+
+	// 3. Interface-to-interface widening & nil widening
+	rw_impl := new(MemRW)
+	rw_impl.buf = make([]u8, 0, 8)
+	rw_impl.pos = 0
+	var rw io.ReadWriter = rw_impl
+	_, _ = rw.write([]u8("abc"))
+	var rd io.Reader = rw
+	out := make([]u8, 4)
+	n1, e1 := rd.read(out)
+	n2, e2 := rd.read(out)
+	fmt.printf("widen=%d,%s,%d,%s\n", n1, str(out[:n1]), n2, check_err(e2))
+	_ = e1
+
+	var nil_rw io.ReadWriter = nil
+	var nil_rd io.Reader = nil_rw
+	fmt.printf("nil_widen=%t,%t\n", nil_rd == nil, check_err(nil) == "nil")
+
+	// 4. Defer on interface method
+	closed := false
+	run_defer_close(&closed)
+	fmt.printf("after_close=%t\n", closed)
+
+	// 5. GC stress with boxed structs + pointers + widened interfaces
+	for i := i64(0); i < 200; i++ {
+		tmp := make_gc_shape(i)
+		_ = tmp.area()
+	}
+	kept := make_gc_shape(555)
+	kept_mem := new(MemRW)
+	kept_mem.buf = []u8("keep")
+	kept_mem.pos = 0
+	var kept_rw io.ReadWriter = kept_mem
+	var kept_rd io.Reader = kept_rw
+	baf_gc_collect()
+	buf := make([]u8, 4)
+	kn, _ := kept_rd.read(buf)
+	fmt.printf("gc_kept=%d,%d,%s\n", kept.area(), kn, str(buf[:kn]))
+
+	// 6. Boxed value equality on interfaces
+	var sr1 Shape = Rect{w: 3, h: 4}
+	var sr2 Shape = Rect{w: 3, h: 4}
+	var sr3 Shape = Rect{w: 4, h: 3}
+	if sr1 != sr2 || sr1 == sr3 {
+		panic("interface boxed struct value equality")
+	}
+	var dm1 Mapper<i64> = Doubler{}
+	var dm2 Mapper<i64> = Doubler{}
+	if dm1 != dm2 {
+		panic("interface empty struct value equality")
+	}
+	p1 := new(i64)
+	*p1 = 7
+	p2 := new(i64)
+	*p2 = 7
+	var bp1 Shape = BoxedPayload{ptr: p1, tag: "t" + "ag"}
+	var bp2 Shape = BoxedPayload{ptr: p1, tag: "tag"}
+	var bp3 Shape = BoxedPayload{ptr: p2, tag: "tag"}
+	if bp1 != bp2 || bp1 == bp3 {
+		panic("interface struct with pointer and string fields equality")
+	}
+	var ve1 error = ValErr{code: 404, msg: "not " + "found"}
+	var ve2 error = ValErr{code: 404, msg: "not found"}
+	if ve1 != ve2 {
+		panic("error interface value equality")
+	}
+	err_matched := false
+	switch ve1 {
+	case nil:
+		err_matched = false
+	case ValErr{code: 404, msg: "not found"}:
+		err_matched = true
+	default:
+		err_matched = false
+	}
+	if !err_matched {
+		panic("switch on value error interface")
+	}
+}
+
+pub fn main() void {
+	run_interface_tests()
+	baf_gc_collect()
+	fmt.printf("live=%d\n", baf_gc_live_objects())
+}

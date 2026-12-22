@@ -1,0 +1,369 @@
+// A scripted TLS 1.3 server for client tests. It answers the client's
+// records through ScriptConn.respond, builds its messages from this
+// package's marshalers, and can be told to misbehave in specific ways.
+
+import (
+	"crypto/ed25519"
+	"testing"
+)
+
+// A record the server sends after the handshake.
+type ScriptRecord struct {
+	content_type u8
+	data         []u8
+	// Send it without protection, like a compatibility change_cipher_spec.
+	plaintext    bool
+	// After sending this record, move to the next sending key.
+	update_keys  bool
+}
+
+type FakeServer struct {
+	t                    *testing.T
+	suite_id             u16
+	ee                   EncryptedExtensions
+	cert_request         bool
+	scheme               u16
+	// The certificates to send, DER, the server's own first, with the key
+	// that signs CertificateVerify. Without them the server sends the RFC
+	// 8448 certificate and an all-zero signature.
+	chain                [][]u8
+	leaf_key             *ed25519.PrivateKey
+	// Misbehavior.
+	bad_signature        bool
+	bad_legacy_version   bool
+	// Handshake bytes to add to the HelloRetryRequest's record.
+	after_retry          []u8
+	wrong_session_id     bool
+	unknown_sh_extension bool
+	key_share_group      u16
+	bad_finished         bool
+	ccs_in_flight        bool
+	split_key_change     bool
+	retry_group          u16
+	retry_cookie         []u8
+	after                []ScriptRecord
+	// Record ClientHellos without answering them.
+	capture_only         bool
+	// State.
+	pending              []u8
+	stage                i64
+	retried              bool
+	hello                *ClientHello
+	suite                Suite
+	transcript           Transcript
+	schedule             KeySchedule
+	client_hs            []u8
+	server_hs            []u8
+	client_ap            []u8
+	server_ap            []u8
+	in                   HalfConn
+	out                  HalfConn
+	hs_buf               HandshakeBuffer
+	// Observations.
+	client_finished_ok   bool
+	client_empty_cert    bool
+	client_data          []u8
+	client_key_updates   i64
+	client_alert         []u8
+	client_hellos        []*ClientHello
+}
+
+fn new_fake_server(t *testing.T) *FakeServer {
+	return &FakeServer{t: t, suite_id: suite_aes_128_gcm_sha256, scheme: scheme_rsa_pss_rsae_sha256}
+}
+
+// Returns a client over a ScriptConn that this server answers.
+fn (s *FakeServer) client(config Config) (*Conn, *ScriptConn) {
+	transport := &ScriptConn{respond: s.respond}
+	if config.server_name == "" {
+		config.server_name = "example.test"
+	}
+	if config.root_cas == nil {
+		config.insecure_skip_verify = true
+	}
+	if s.leaf_key == nil {
+		// The RFC 8448 certificate and an all-zero signature.
+		config.skip_certificate_verify = true
+	}
+	if config.key_share_groups == nil {
+		config.key_share_groups = []u16{group_x25519}
+	}
+	return client(transport, &config), transport
+}
+
+fn (s *FakeServer) fail(msg str) []u8 {
+	s.t.error("fake server: " + msg)
+	return nil
+}
+
+// Handles the bytes the client wrote and returns the server's reply.
+fn (s *FakeServer) respond(fresh []u8) []u8 {
+	s.pending = append(s.pending, ...fresh)
+	var out []u8
+	for len(s.pending) >= record_header_size {
+		length := i64(s.pending[3]) << 8 | i64(s.pending[4])
+		if len(s.pending) < record_header_size + length {
+			break
+		}
+		record := s.pending[:record_header_size + length]
+		s.pending = s.pending[record_header_size + length:]
+		if record[0] == content_change_cipher_spec {
+			continue
+		}
+		if record[0] == content_alert {
+			// A client that rejects the ServerHello has no keys yet.
+			s.client_alert = append(s.client_alert, ...record[record_header_size:])
+			continue
+		}
+		content_type, data, err := s.in.open(record)
+		if err != nil {
+			return s.fail("cannot open the client's record: " + err.error())
+		}
+		switch content_type {
+		case content_alert:
+			s.client_alert = append(s.client_alert, ...data)
+		case content_application_data:
+			s.client_data = append(s.client_data, ...data)
+		case content_handshake:
+			s.hs_buf.add(data)
+			for {
+				msg, err := s.hs_buf.next()
+				if err != nil || msg == nil {
+					break
+				}
+				out = append(out, ...s.handle_message(msg))
+			}
+		}
+	}
+	return out
+}
+
+fn (s *FakeServer) handle_message(msg []u8) []u8 {
+	switch msg[0] {
+	case msg_client_hello:
+		hello, err := parse_client_hello(msg)
+		if err != nil {
+			return s.fail("bad ClientHello")
+		}
+		s.client_hellos = append(s.client_hellos, hello)
+		if s.capture_only {
+			return nil
+		}
+		return s.answer_hello(hello)
+	case msg_certificate:
+		cert, err := parse_certificate(msg)
+		s.client_empty_cert = err == nil && len(cert.entries) == 0
+		s.transcript.add(msg)
+	case msg_finished:
+		finished, err := parse_finished(msg)
+		s.client_finished_ok = err == nil && finished_matches(s.suite, s.client_hs, s.transcript.sum(), finished.verify_data)
+		s.transcript.add(msg)
+		if s.in.set_traffic_secret(s.suite, s.client_ap) != nil {
+			return s.fail("client application keys")
+		}
+		return s.send_after()
+	case msg_key_update:
+		s.client_key_updates++
+		if s.in.update_keys() != nil {
+			return s.fail("client key update")
+		}
+	default:
+		return s.fail("unexpected message from the client")
+	}
+	return nil
+}
+
+fn (s *FakeServer) seal(out []u8, content_type u8, data []u8) []u8 {
+	sealed, err := s.out.seal(out, content_type, data, 0)
+	if err != nil {
+		s.t.error("fake server seal: " + err.error())
+	}
+	return sealed
+}
+
+fn (s *FakeServer) answer_hello(hello *ClientHello) []u8 {
+	var ok bool
+	s.suite, ok = suite_by_id(s.suite_id)
+	if !ok {
+		return s.fail("unknown suite")
+	}
+	if s.retry_group != 0 && !s.retried {
+		s.retried = true
+		s.transcript.add(hello.raw)
+		s.transcript.set_suite(s.suite)
+		s.transcript.restart_for_retry()
+		hrr_random := hello_retry_request_random()
+		retry := ServerHello{
+			random: hrr_random[:],
+			session_id: hello.session_id,
+			cipher_suite: s.suite_id,
+			supported_version: version_tls13,
+			selected_group: s.retry_group,
+			cookie: s.retry_cookie,
+		}
+		raw := retry.marshal()
+		if s.bad_legacy_version {
+			raw[5] = 5
+		}
+		s.transcript.add(raw)
+		return s.seal(nil, content_handshake, append(raw, ...s.after_retry))
+	}
+	s.hello = hello
+	if !s.retried {
+		s.transcript.add(hello.raw)
+		s.transcript.set_suite(s.suite)
+	} else {
+		s.transcript.add(hello.raw)
+	}
+
+	// Answers the X25519 share, or the share for the group of the
+	// HelloRetryRequest.
+	share_group := group_x25519
+	if s.retry_group != 0 {
+		share_group = s.retry_group
+	}
+	var client_share []u8
+	for _, share := range hello.key_shares {
+		if share.group == share_group {
+			client_share = share.data
+		}
+	}
+	if client_share == nil {
+		return s.fail("no key share for " + group_name(share_group))
+	}
+	server_share, secret, err := server_key_share(share_group, client_share)
+	if err != nil {
+		return s.fail("bad key share: " + err.error())
+	}
+
+	session_id := hello.session_id
+	if s.wrong_session_id {
+		session_id = make([]u8, 32)
+	}
+	group := share_group
+	if s.key_share_group != 0 {
+		group = s.key_share_group
+	}
+	server_hello := ServerHello{
+		random: make([]u8, 32),
+		session_id: session_id,
+		cipher_suite: s.suite_id,
+		supported_version: version_tls13,
+		key_share: KeyShare{group: group, data: server_share},
+	}
+	raw := server_hello.marshal()
+	if s.bad_legacy_version {
+		raw[5] = 5
+	}
+	if s.unknown_sh_extension {
+		raw = add_unknown_extension(raw)
+	}
+	s.transcript.add(raw)
+	out := s.seal(nil, content_handshake, raw)
+	if s.ccs_in_flight {
+		out = append(out, content_change_cipher_spec, 3, 3, 0, 1, 1)
+	}
+
+	s.schedule = new_key_schedule(s.suite, nil)
+	s.schedule.advance(secret)
+	s.client_hs = s.schedule.derive("c hs traffic", s.transcript.sum())
+	s.server_hs = s.schedule.derive("s hs traffic", s.transcript.sum())
+	_ = s.out.set_traffic_secret(s.suite, s.server_hs)
+	_ = s.in.set_traffic_secret(s.suite, s.client_hs)
+
+	var flight []u8
+	add := (msg []u8) => {
+		s.transcript.add(msg)
+		flight = append(flight, ...msg)
+	}
+	add(s.ee.marshal())
+	if s.cert_request {
+		request := CertificateRequest{signature_algorithms: []u16{scheme_ecdsa_secp256r1_sha256}}
+		add(request.marshal())
+	}
+	var cert CertificateMsg
+	if len(s.chain) > 0 {
+		for _, der := range s.chain {
+			cert.entries = append(cert.entries, CertificateEntry{data: der})
+		}
+	} else {
+		rfc_cert, err := parse_certificate(from_hex(rfc8448_certificate))
+		if err != nil {
+			return s.fail("RFC 8448 certificate")
+		}
+		cert.entries = rfc_cert.entries
+	}
+	add(cert.marshal())
+	verify := CertificateVerify{scheme: s.scheme, signature: make([]u8, 128)}
+	if s.leaf_key != nil {
+		signed := make([]u8, 64)
+		for i := 0; i < 64; i++ {
+			signed[i] = 0x20
+		}
+		signed = append(signed, ...[]u8(server_signature_context))
+		signed = append(signed, 0)
+		signed = append(signed, ...s.transcript.sum())
+		verify.signature = s.leaf_key.sign(signed)
+		if s.bad_signature {
+			verify.signature[5] ^= 1
+		}
+	}
+	add(verify.marshal())
+	verify_data := finished_verify_data(s.suite, s.server_hs, s.transcript.sum())
+	if s.bad_finished {
+		verify_data[0] ^= 1
+	}
+	finished := Finished{verify_data: verify_data}
+	add(finished.marshal())
+
+	s.schedule.advance(nil)
+	s.client_ap = s.schedule.derive("c ap traffic", s.transcript.sum())
+	s.server_ap = s.schedule.derive("s ap traffic", s.transcript.sum())
+
+	if s.split_key_change {
+		// The first byte of EncryptedExtensions rides in the ServerHello's
+		// plaintext record.
+		var plain HalfConn
+		out, _ = plain.seal(nil, content_handshake, append(raw, flight[0]), 0)
+		out = s.seal(out, content_handshake, flight[1:])
+	} else {
+		out = s.seal(out, content_handshake, flight)
+	}
+	_ = s.out.set_traffic_secret(s.suite, s.server_ap)
+	return out
+}
+
+fn (s *FakeServer) send_after() []u8 {
+	var out []u8
+	for _, record := range s.after {
+		if record.plaintext {
+			out = append(out, record.content_type, 3, 3, u8(len(record.data) >> 8), u8(len(record.data)))
+			out = append(out, ...record.data)
+		} else {
+			out = s.seal(out, record.content_type, record.data)
+		}
+		if record.update_keys {
+			_ = s.out.update_keys()
+		}
+	}
+	return out
+}
+
+// Appends an extension of an unassigned type to a marshaled ServerHello.
+fn add_unknown_extension(msg []u8) []u8 {
+	out := append([]u8(nil), ...msg)
+	out = append(out, 0xfa, 0xfa, 0, 0)
+	// Fix the extensions length (the last 2-byte vector before them) and
+	// the message length.
+	body := len(out) - handshake_header_size
+	out[1] = u8(body >> 16)
+	out[2] = u8(body >> 8)
+	out[3] = u8(body)
+	// The ServerHello body: version 2, random 32, session id 1+n, suite 2,
+	// compression 1, then the extensions length.
+	at := handshake_header_size + 2 + 32 + 1 + i64(out[handshake_header_size + 34]) + 3
+	ext_len := (i64(out[at]) << 8 | i64(out[at + 1])) + 4
+	out[at] = u8(ext_len >> 8)
+	out[at + 1] = u8(ext_len)
+	return out
+}

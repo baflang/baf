@@ -1,0 +1,346 @@
+// Arrays that hold garbage-collected references, through every way the
+// collector can reach them: heap objects, mirrored and boxed locals,
+// temporaries, globals, closures, map values and concurrent writers.
+import (
+	"fmt"
+	"strconv"
+	"task"
+)
+
+extern fn baf_gc_collect() void
+
+const Levels = 8
+
+// A skiplist node: few enough references to mirror when held by value.
+type Node struct {
+	key  i64
+	next [Levels]*Node
+}
+
+// A byte trie node: far too many references to mirror, so it is boxed.
+type Trie struct {
+	word     str
+	children [256]*Trie
+}
+
+type Named interface {
+	name() str
+}
+
+type Tag struct {
+	label str
+}
+
+fn (t *Tag) name() str {
+	return t.label
+}
+
+var failures i64 = 0
+var registry [4]*Node
+var names [3]str
+
+fn check(ok bool, what str) void {
+	if !ok {
+		failures++
+		fmt.println("FAIL " + what)
+	}
+}
+
+// A string on the heap, so that losing it shows.
+fn label(i i64) str {
+	return "item-" + strconv.itoa(i)
+}
+
+// Allocates enough garbage to start collections on the way.
+fn churn() i64 {
+	t := i64(0)
+	for i := 0; i < 2000; i++ {
+		n := new(Node)
+		n.key = i64(i)
+		t += n.key
+	}
+	baf_gc_collect()
+	return t
+}
+
+fn skiplist() void {
+	head := new(Node)
+	for k := 99; k >= 0; k-- {
+		n := new(Node)
+		n.key = i64(k)
+		for l := 0; l < Levels; l++ {
+			if k % (1 << l) == 0 {
+				n.next[l] = head.next[l]
+				head.next[l] = n
+			}
+		}
+		if k % 10 == 0 {
+			baf_gc_collect()
+		}
+	}
+	for l := 0; l < Levels; l++ {
+		count := 0
+		for n := head.next[l]; n != nil; n = n.next[l] {
+			count++
+		}
+		check(count == (99 >> l) + 1, "skiplist level " + strconv.itoa(i64(l)))
+	}
+}
+
+fn trie_insert(root *Trie, word str) void {
+	n := root
+	for i := 0; i < len(word); i++ {
+		c := word[i]
+		if n.children[c] == nil {
+			n.children[c] = new(Trie)
+		}
+		n = n.children[c]
+	}
+	n.word = word
+}
+
+fn trie_find(root *Trie, word str) bool {
+	n := root
+	for i := 0; i < len(word); i++ {
+		n = n.children[word[i]]
+		if n == nil {
+			return false
+		}
+	}
+	return n.word == word
+}
+
+fn trie() void {
+	root := new(Trie)
+	for i := 0; i < 300; i++ {
+		trie_insert(root, label(i))
+	}
+	baf_gc_collect()
+	for i := 0; i < 300; i++ {
+		check(trie_find(root, label(i)), "trie " + label(i))
+	}
+	// A trie node held by value is a boxed local.
+	var copy Trie
+	copy = *root
+	root.children['i'] = nil
+	baf_gc_collect()
+	churn()
+	check(trie_find(&copy, label(7)), "trie copy")
+	check(!trie_find(root, label(7)), "trie original")
+}
+
+// Few references: mirrored into the frame, element by element.
+fn mirrored_locals() void {
+	var ptrs [4]*Node
+	var strs [3]str
+	for i := 0; i < 4; i++ {
+		ptrs[i] = new(Node)
+		ptrs[i].key = i64(i) * 10
+		churn()
+	}
+	for i := 0; i < 3; i++ {
+		strs[i] = label(i64(i))
+		churn()
+	}
+	other := ptrs
+	other[0] = nil
+	churn()
+	check(ptrs[0] != nil && ptrs[0].key == 0 && ptrs[3].key == 30, "mirrored pointers")
+	check(other[0] == nil && other[1].key == 10, "array copy")
+	check(strs[0] == label(0) && strs[2] == label(2), "mirrored strings")
+}
+
+// Many references: kept in a box.
+fn boxed_locals() void {
+	var strs [64]str
+	var tags [40]Named
+	for i := 0; i < 64; i++ {
+		strs[i] = label(i64(i))
+	}
+	for i := 0; i < 40; i++ {
+		t := new(Tag)
+		t.label = label(i64(i) + 1000)
+		tags[i] = t
+	}
+	churn()
+	ok := true
+	for i := 0; i < 64; i++ {
+		ok = ok && strs[i] == label(i64(i))
+	}
+	for i := 0; i < 40; i++ {
+		ok = ok && tags[i].name() == label(i64(i) + 1000)
+	}
+	check(ok, "boxed arrays")
+}
+
+fn make_small(base i64) [4]*Node {
+	var out [4]*Node
+	for i := 0; i < 4; i++ {
+		out[i] = new(Node)
+		out[i].key = base + i64(i)
+	}
+	return out
+}
+
+fn make_large(base i64) [32]str {
+	var out [32]str
+	for i := 0; i < 32; i++ {
+		out[i] = label(base + i64(i))
+	}
+	return out
+}
+
+fn sum_small(a [4]*Node, extra i64) i64 {
+	churn()
+	return a[0].key + a[3].key + extra * 0
+}
+
+fn join_large(a [32]str, extra i64, b [32]str) str {
+	churn()
+	return a[0] + a[31] + b[5] + strconv.itoa(extra * 0)
+}
+
+// Results held only as temporaries while later arguments collect.
+fn temporaries() void {
+	check(sum_small(make_small(100), churn()) == 203, "small temporary")
+	got := join_large(make_large(10), churn(), make_large(500))
+	check(got == label(10) + label(41) + label(505) + "0", "large temporaries")
+	first := make_large(7)[3]
+	churn()
+	check(first == label(10), "element of a temporary")
+}
+
+// The loop reads a copy, which must survive the original being overwritten.
+fn range_copy() void {
+	var small [4]*Node
+	var large [32]str
+	small = make_small(0)
+	large = make_large(0)
+	total := i64(0)
+	for i, n := range small {
+		small = [4]*Node{}
+		churn()
+		total += n.key - i64(i)
+	}
+	check(total == 0, "range over small copy")
+	ok := true
+	for i, s := range large {
+		large = [32]str{}
+		if i % 8 == 0 {
+			churn()
+		}
+		ok = ok && s == label(i64(i))
+	}
+	check(ok, "range over large copy")
+}
+
+type Holder struct {
+	refs [64]*Node
+}
+
+fn heap_clear() void {
+	h := new(Holder)
+	for i := 0; i < 64; i++ {
+		h.refs[i] = new(Node)
+		h.refs[i].key = i64(i)
+	}
+	keep := h.refs[63]
+	h.refs = [64]*Node{}
+	churn()
+	check(h.refs[63] == nil && keep.key == 63, "cleared heap array")
+}
+
+fn globals_and_closures() void {
+	for i := 0; i < 4; i++ {
+		registry[i] = new(Node)
+		registry[i].key = i64(i) + 7
+	}
+	for i := 0; i < 3; i++ {
+		names[i] = label(i64(i) + 70)
+	}
+	var captured [5]str
+	for i := 0; i < 5; i++ {
+		captured[i] = label(i64(i) + 50)
+	}
+	get := (i i64) => captured[i]
+	churn()
+	check(registry[3].key == 10 && names[2] == label(72), "global arrays")
+	check(get(4) == label(54), "captured array")
+}
+
+fn map_values() void {
+	m := map[str][4]*Node{}
+	for i := 0; i < 50; i++ {
+		m[label(i64(i))] = make_small(i64(i) * 4)
+	}
+	churn()
+	ok := true
+	for i := 0; i < 50; i++ {
+		a := m[label(i64(i))]
+		ok = ok && a[2].key == i64(i) * 4 + 2
+	}
+	check(ok, "map values")
+	s := make([][8]str, 0)
+	for i := 0; i < 20; i++ {
+		var row [8]str
+		row[7] = label(i64(i))
+		s = append(s, row)
+	}
+	churn()
+	check(s[19][7] == label(19), "slice of arrays")
+}
+
+// Writers swap references in shared arrays while the collector marks.
+fn concurrent_writers() void {
+	shared := new(Trie)
+	for i := 0; i < 256; i++ {
+		shared.children[i] = new(Trie)
+	}
+	_ = task.scope((s task.Scope) error => {
+		for w := i64(0); w < 4; w++ {
+			id := w
+			s.spawn(() error => {
+				for round := 0; round < 400; round++ {
+					slot := id * 64 + i64(round) % 64
+					fresh := new(Trie)
+					fresh.word = label(slot)
+					old := shared.children[slot]
+					shared.children[slot] = fresh
+					old.word = ""
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	baf_gc_collect()
+	ok := true
+	for i := 0; i < 256; i++ {
+		ok = ok && shared.children[i] != nil
+	}
+	check(ok, "concurrent writers")
+}
+
+fn escaping_element() void {
+	var slots [2]*i64
+	x := i64(41)
+	slots[0] = &x
+	churn()
+	*slots[0] += 1
+	check(x == 42, "address stored in array")
+}
+
+fn main() void {
+	skiplist()
+	trie()
+	mirrored_locals()
+	boxed_locals()
+	temporaries()
+	range_copy()
+	heap_clear()
+	globals_and_closures()
+	map_values()
+	concurrent_writers()
+	escaping_element()
+	fmt.printf("gc arrays ok=%t\n", failures == 0)
+}

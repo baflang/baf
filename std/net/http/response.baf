@@ -1,0 +1,505 @@
+import (
+	"bytes"
+	"errors"
+	"io"
+	"net"
+	"strconv"
+	"task"
+)
+
+// HTTP status 200 OK.
+pub const status_ok = 200
+// HTTP status 201 Created.
+pub const status_created = 201
+// HTTP status 202 Accepted.
+pub const status_accepted = 202
+// HTTP status 204 No Content.
+pub const status_no_content = 204
+// HTTP status 205 Reset Content.
+pub const status_reset_content = 205
+// HTTP status 206 Partial Content.
+pub const status_partial_content = 206
+// HTTP status 301 Moved Permanently.
+pub const status_moved_permanently = 301
+// HTTP status 302 Found.
+pub const status_found = 302
+// HTTP status 304 Not Modified.
+pub const status_not_modified = 304
+// HTTP status 400 Bad Request.
+pub const status_bad_request = 400
+// HTTP status 401 Unauthorized.
+pub const status_unauthorized = 401
+// HTTP status 403 Forbidden.
+pub const status_forbidden = 403
+// HTTP status 404 Not Found.
+pub const status_not_found = 404
+// HTTP status 405 Method Not Allowed.
+pub const status_method_not_allowed = 405
+// HTTP status 413 Content Too Large.
+pub const status_request_entity_too_large = 413
+// HTTP status 415 Unsupported Media Type.
+pub const status_unsupported_media_type = 415
+// HTTP status 416 Range Not Satisfiable.
+pub const status_range_not_satisfiable = 416
+// HTTP status 417 Expectation Failed.
+pub const status_expectation_failed = 417
+// HTTP status 431 Request Header Fields Too Large.
+pub const status_request_header_fields_too_large = 431
+// HTTP status 500 Internal Server Error.
+pub const status_internal_server_error = 500
+// HTTP status 501 Not Implemented.
+pub const status_not_implemented = 501
+// HTTP status 503 Service Unavailable.
+pub const status_service_unavailable = 503
+// HTTP status 505 HTTP Version Not Supported.
+pub const status_http_version_not_supported = 505
+
+// Returns the standard reason phrase for HTTP status code, or "" if unknown.
+pub fn status_text(code i64) str {
+	switch code {
+	case status_ok:
+		return "OK"
+	case status_created:
+		return "Created"
+	case status_accepted:
+		return "Accepted"
+	case status_no_content:
+		return "No Content"
+	case status_reset_content:
+		return "Reset Content"
+	case status_partial_content:
+		return "Partial Content"
+	case status_moved_permanently:
+		return "Moved Permanently"
+	case status_found:
+		return "Found"
+	case status_not_modified:
+		return "Not Modified"
+	case status_bad_request:
+		return "Bad Request"
+	case status_unauthorized:
+		return "Unauthorized"
+	case status_forbidden:
+		return "Forbidden"
+	case status_not_found:
+		return "Not Found"
+	case status_method_not_allowed:
+		return "Method Not Allowed"
+	case status_request_entity_too_large:
+		return "Content Too Large"
+	case status_unsupported_media_type:
+		return "Unsupported Media Type"
+	case status_range_not_satisfiable:
+		return "Range Not Satisfiable"
+	case status_expectation_failed:
+		return "Expectation Failed"
+	case status_request_header_fields_too_large:
+		return "Request Header Fields Too Large"
+	case status_internal_server_error:
+		return "Internal Server Error"
+	case status_not_implemented:
+		return "Not Implemented"
+	case status_service_unavailable:
+		return "Service Unavailable"
+	case status_http_version_not_supported:
+		return "HTTP Version Not Supported"
+	}
+	return ""
+}
+
+// Interface used by an HTTP handler to construct an HTTP response.
+pub type ResponseWriter interface {
+	header() *Header
+	write_header(code i64) void
+	write(data []u8) (i64, error)
+}
+
+type ServerResponse struct {
+	headers           Header
+	head              []u8
+	body              bytes.Buffer
+	http10            bool
+	status            i64
+	size              i64
+	head_only         bool
+	has_content_type  bool
+	close_after_reply bool
+	// The length of the whole body, if has_length is set, so that a
+	// streamed response or one to HEAD can declare it.
+	content_length    i64
+	has_length        bool
+	stream            *ResponseStream
+}
+
+type ResponseStream struct {
+	write   fn([]u8) error
+	started bool
+	chunked bool
+	err     error
+}
+
+type ResponseBuffers struct {
+	head []u8
+	body bytes.Buffer
+}
+
+fn (b *ResponseBuffers) new_response(proto str, head_only bool, close_after_reply bool) *ServerResponse {
+	response := new(ServerResponse)
+	if cap(b.head) == 0 {
+		response.head = make([]u8, 0, 256)
+	} else {
+		response.head = b.head
+	}
+	response.body = b.body
+	response.http10 = proto == "HTTP/1.0"
+	response.head_only = head_only
+	response.close_after_reply = close_after_reply
+	return response
+}
+
+fn (b *ResponseBuffers) reuse(w *ServerResponse) void {
+	// Keep small allocations for the next request on this connection.
+	const max_reusable_capacity i64 = 4096
+	b.head = nil
+	b.body = bytes.Buffer{}
+	if cap(w.head) <= max_reusable_capacity {
+		b.head = w.head[:0]
+	}
+	if w.body.cap() <= max_reusable_capacity {
+		b.body = w.body
+		b.body.reset()
+	}
+	// A handler may still hold its response writer.
+	w.head = nil
+	w.body = bytes.Buffer{}
+}
+
+// Returns the header map that will be sent with the response.
+pub fn (w *ServerResponse) header() *Header {
+	return &w.headers
+}
+
+fn (w *ServerResponse) write_head(s str) void {
+	start := len(w.head)
+	if cap(w.head) - start < len(s) {
+		next := make([]u8, start, cap(w.head) * 2 + len(s))
+		_ = copy(next, w.head)
+		w.head = next
+	}
+	w.head = w.head[:start + len(s)]
+	_ = copy(w.head[start:], s)
+}
+
+// Records the HTTP status code and serializes the response headers.
+pub fn (w *ServerResponse) write_header(code i64) void {
+	if w.status != 0 || code < 200 || code > 599 {
+		return
+	}
+	w.status = code
+	if cap(w.head) == 0 {
+		w.head = make([]u8, 0, 256)
+	}
+	if !w.http10 {
+		switch code {
+		case status_ok:
+			w.write_head("HTTP/1.1 200 OK\r\n")
+		case status_created:
+			w.write_head("HTTP/1.1 201 Created\r\n")
+		case status_no_content:
+			w.write_head("HTTP/1.1 204 No Content\r\n")
+		case status_bad_request:
+			w.write_head("HTTP/1.1 400 Bad Request\r\n")
+		case status_not_found:
+			w.write_head("HTTP/1.1 404 Not Found\r\n")
+		case status_method_not_allowed:
+			w.write_head("HTTP/1.1 405 Method Not Allowed\r\n")
+		case status_internal_server_error:
+			w.write_head("HTTP/1.1 500 Internal Server Error\r\n")
+		default:
+			w.write_head("HTTP/1.1")
+			w.head = append(w.head, ' ')
+			w.head = strconv.append_i64(w.head, code, 10)
+			w.head = append(w.head, ' ')
+			w.write_head(status_text(code))
+			w.write_head("\r\n")
+		}
+	} else {
+		w.write_head("HTTP/1.0")
+		w.head = append(w.head, ' ')
+		w.head = strconv.append_i64(w.head, code, 10)
+		w.head = append(w.head, ' ')
+		w.write_head(status_text(code))
+		w.write_head("\r\n")
+	}
+	n := w.headers.len()
+	for i := 0; i < n; i++ {
+		e := w.headers.entry(i)
+		name := e.name
+		value := e.value
+		if name == "connection" {
+			if !w.close_after_reply && header_value_has_token(value, "close") {
+				w.close_after_reply = true
+			}
+			continue
+		}
+		if name == "content-length" || name == "transfer-encoding" ||
+			name == "trailer" || !valid_token(name) {
+			continue
+		}
+		if valid_field_value(value) {
+			w.write_head(name)
+			w.write_head(": ")
+			w.write_head(value)
+			w.write_head("\r\n")
+			if name == "content-type" {
+				w.has_content_type = true
+			}
+		}
+	}
+}
+
+fn (w *ServerResponse) allows_body() bool {
+	return w.status != status_no_content && w.status != status_not_modified &&
+		w.status != status_reset_content
+}
+
+// Writes data to the response body, sending 200 OK first if write_header was not called.
+pub fn (w *ServerResponse) write(data []u8) (i64, error) {
+	if w.status == 0 {
+		w.write_header(status_ok)
+	}
+	if len(data) == 0 {
+		return 0, nil
+	}
+	if !w.allows_body() {
+		return 0, errors.new("http: status does not allow a response body")
+	}
+	streaming := w.stream != nil && w.stream.started
+	if streaming && w.has_length && len(data) > w.content_length - w.size {
+		return 0, errors.new("http: response body exceeds its declared length")
+	}
+	w.size += len(data)
+	if w.head_only {
+		return len(data), nil
+	}
+	if streaming {
+		err := w.write_chunk(data)
+		if err != nil {
+			return 0, err
+		}
+		return len(data), nil
+	}
+	return w.body.write(data)
+}
+
+fn (w *ServerResponse) finish(dst io.Writer) error {
+	if w.status == 0 {
+		w.write_header(status_ok)
+	}
+	if !w.has_content_type && w.size > 0 {
+		w.write_head("Content-Type: application/octet-stream\r\n")
+	}
+	if w.status != status_no_content && w.status != status_not_modified {
+		length := w.size
+		if w.head_only && w.has_length {
+			length = w.content_length
+		}
+		w.write_content_length(length)
+	}
+	if w.close_after_reply {
+		w.write_head("Connection: close\r\n")
+	} else if w.http10 {
+		w.write_head("Connection: keep-alive\r\n")
+	}
+	w.write_head("\r\n")
+	if w.head_only || w.size == 0 {
+		_, err := dst.write(w.head)
+		return err
+	}
+	body := w.body.bytes()
+	if len(w.head) + len(body) <= 2048 {
+		start := len(w.head)
+		if cap(w.head) - start < len(body) {
+			next := make([]u8, start, cap(w.head) * 2 + len(body))
+			_ = copy(next, w.head)
+			w.head = next
+		}
+		w.head = w.head[:start + len(body)]
+		_ = copy(w.head[start:], body)
+		_, err := dst.write(w.head)
+		return err
+	}
+	_ = try dst.write(w.head)
+	_, err := dst.write(body)
+	return err
+}
+
+fn (w *ServerResponse) write_content_length(length i64) void {
+	w.write_head("Content-Length: ")
+	w.head = strconv.append_i64(w.head, length, 10)
+	w.write_head("\r\n")
+}
+
+// flush sends the response headers and any buffered bytes. Later writes stream
+// as chunks on HTTP/1.1. HTTP/1.0 streaming closes the connection at the end
+// of the response. Call flush from the request's handler.
+pub fn (r *ServerRequest) flush() error {
+	if r.connection == nil || r.connection.response == nil {
+		return errors.new("http: request is no longer active")
+	}
+	w := r.connection.response
+	if w.stream != nil && w.stream.started {
+		return w.stream.err
+	}
+	if w.status == 0 {
+		w.write_header(status_ok)
+	}
+	if w.stream == nil {
+		stream := new(ResponseStream)
+		writer := r.connection.writer
+		stream.write = (data []u8) error => {
+			_, err := writer.write(data)
+			return err
+		}
+		w.stream = stream
+	}
+	if !w.head_only && w.allows_body() {
+		if !w.has_content_type {
+			w.write_head("Content-Type: application/octet-stream\r\n")
+		}
+		if w.has_length {
+			w.write_content_length(w.content_length)
+		} else if w.http10 {
+			w.close_after_reply = true
+		} else {
+			w.stream.chunked = true
+			w.write_head("Transfer-Encoding: chunked\r\n")
+		}
+	} else if w.status == status_reset_content && !w.head_only {
+		w.write_head("Content-Length: 0\r\n")
+	}
+	if w.close_after_reply {
+		w.write_head("Connection: close\r\n")
+	} else if w.http10 {
+		w.write_head("Connection: keep-alive\r\n")
+	}
+	w.write_head("\r\n")
+	w.stream.started = true
+	try w.stream_write(w.head)
+	if w.body.len() > 0 {
+		try w.write_chunk(w.body.bytes())
+		w.body.reset()
+	}
+	return nil
+}
+
+fn (w *ServerResponse) stream_write(data []u8) error {
+	if w.stream.err != nil {
+		return w.stream.err
+	}
+	if w.stream.write == nil {
+		return errors.new("http: response is no longer active")
+	}
+	w.stream.err = w.stream.write(data)
+	return w.stream.err
+}
+
+fn (w *ServerResponse) write_chunk(data []u8) error {
+	if !w.stream.chunked {
+		return w.stream_write(data)
+	}
+	line := strconv.append_i64(make([]u8, 0, 18), len(data), 16)
+	line = append(line, '\r', '\n')
+	try w.stream_write(line)
+	try w.stream_write(data)
+	return w.stream_write([]u8("\r\n"))
+}
+
+fn (w *ServerResponse) finish_response(dst io.Writer) error {
+	if w.stream != nil && w.stream.started {
+		defer w.clear_stream()
+		if w.stream.chunked {
+			return w.stream_write([]u8("0\r\n\r\n"))
+		}
+		if w.has_length && !w.head_only && w.stream.err == nil && w.size != w.content_length {
+			// The peer waits for the rest, so the connection has to end.
+			return errors.new("http: response body is shorter than its declared length")
+		}
+		return w.stream.err
+	}
+	if w.stream != nil {
+		w.clear_stream()
+	}
+	return w.finish(dst)
+}
+
+// Hijacked holds a connection taken over from an HTTP server together with
+// the server's read buffer (unread bytes are `buf[start:end]`) and write
+// scratch buffer, allowing protocol upgrades to reuse both without copying
+// or allocating.
+pub type Hijacked struct {
+	// Underlying network connection. The caller is responsible for closing it.
+	pub conn    net.Conn
+	// Server's read buffer, transferred to the caller.
+	pub buf     []u8
+	// Start index of unread buffered bytes inside buf.
+	pub start   i64
+	// End index (exclusive) of unread buffered bytes inside buf.
+	pub end     i64
+	// Reusable empty write scratch buffer from the response head buffer.
+	pub scratch []u8
+}
+
+// hijack lets a handler take over the underlying connection and its read and
+// response-head scratch buffers before any response status or body has been
+// written. After hijack succeeds, the HTTP server stops tracking timeouts for
+// the connection and will not write to or close it.
+pub fn (r *ServerRequest) hijack() (Hijacked, error) {
+	if r.connection == nil || r.connection.response == nil || r.connection.hijacked {
+		return Hijacked{}, errors.new("http: request is no longer active")
+	}
+	cr := r.connection
+	w := cr.response
+	if w.status != 0 || (w.stream != nil && w.stream.started) {
+		return Hijacked{}, errors.new("http: response already started")
+	}
+	if cr.writer != nil {
+		if cr.writer.entry != nil && !cr.writer.entry.arm(0) {
+			return Hijacked{}, task.err_deadline_exceeded()
+		}
+		cr.writer.deadline = 0
+	}
+	h := Hijacked{
+		conn: cr.conn,
+		buf: cr.buf,
+		start: cr.r,
+		end: cr.w,
+		scratch: w.head[:0],
+	}
+	cr.hijacked = true
+	cr.buf = nil
+	cr.r = 0
+	cr.w = 0
+	cr.response = nil
+	cr.stall_ns = 0
+	r.connection = nil
+	w.head = nil
+	w.close_after_reply = true
+	return h, nil
+}
+
+fn (w *ServerResponse) clear_stream() void {
+	w.stream.write = nil
+}
+
+// Replies to the request with the specified error message and HTTP status code.
+pub fn error(w ResponseWriter, message str, code i64) void {
+	w.header().set("Content-Type", "text/plain; charset=utf-8")
+	w.write_header(code)
+	_, _ = io.write_string(w, message + "\n")
+}
+
+// Replies to the request with an HTTP 404 not found error.
+pub fn not_found(w ResponseWriter, r *ServerRequest) void {
+	error(w, "404 page not found", status_not_found)
+}

@@ -1,0 +1,301 @@
+import (
+	"bytes"
+	"encoding/hex"
+	"errors"
+	"io"
+	"math/rand"
+	"strings"
+	"testing"
+)
+
+fn repeated(data str, count i64) []u8 {
+	out := make([]u8, len(data) * count)
+	for pos := 0; pos < len(out); pos += len(data) {
+		_ = copy(out[pos:], []u8(data))
+	}
+	return out
+}
+
+fn from_hex(value str) []u8 {
+	data, err := hex.decode_string(value)
+	if err != nil {
+		panic("invalid test fixture")
+	}
+	return data
+}
+
+fn expect_decode(t *testing.T, compressed []u8, expected []u8, dict []u8) void {
+	// One-byte reads exercise suspension in the middle of a match.
+	var input io.Reader = bytes.new_buffer(compressed)
+	r := new_reader_dict(input, dict)
+	output := bytes.new_buffer(nil)
+	var buf [1]u8
+	for {
+		n, err := r.read(buf[:])
+		_, _ = output.write(buf[:n])
+		if err != nil {
+			t.assert(err == io.eof(), "valid DEFLATE stream should end in EOF")
+			break
+		}
+		t.assert(n > 0, "read made progress")
+		if n == 0 {
+			break
+		}
+	}
+	t.assert(bytes.equal(output.bytes(), expected), "decoded fixture")
+	t.assert(r.close() == nil, "reader close")
+}
+
+fn test_zlib_vectors(t *testing.T) void {
+	// Independently generated using Python's zlib with wbits=-15 and
+	// default, stored, fixed, and preset-dictionary compression settings.
+	expect_decode(t, from_hex("0300"), nil, nil)
+	expect_decode(t, from_hex("010b00f4ff68656c6c6f20776f726c64"), []u8("hello world"), nil)
+	expect_decode(t, from_hex("cb48cdc9c957c840903a0a2eae6e3e8e21ae8a00"), []u8("hello hello hello, DEFLATE!"), nil)
+	expect_decode(
+		t,
+		from_hex("edcc310a80300c85e1dd63642eb63876172fe005420d04412c269d8a77b7f7f08def87f775bac4f53e28d3b6ee14a8b2eb1891cdc42d72adf369a39bb337a3bca414a87051191f7f9abc53870103060c183060c0800103068c1f191f"),
+		repeated("{\"method\":\"GET\",\"path\":\"/assets/app.js\",\"status\":200,\"cached\":true}\n", 50),
+		nil,
+	)
+	expect_decode(t, from_hex("c32e8a433100"), []u8("GET /assets/index.html GET /assets/index.html"), []u8("common shared dictionary phrase GET /assets/index.html"))
+}
+
+fn test_long_codes(t *testing.T) void {
+	// Dynamic literal alphabet with codes of lengths 1 through 15.
+	// Independently assembled and verified with zlib.
+	encoded := from_hex("05e00190244992244922b1a87964f5ec3d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000003c6af7bedfdfbffffef77fffeffffbfffdff01")
+	expected := []u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
+	expect_decode(t, encoded, expected, nil)
+	// A block with no distance codes is legal when only literals are used.
+	encoded = from_hex("05e00190244992244902000000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000002008")
+	expect_decode(t, encoded, []u8("A"), nil)
+}
+
+fn test_roundtrip_levels_and_blocks(t *testing.T) void {
+	rng := rand.seeded(0xdef1a7e)
+	random := make([]u8, window_size + 73)
+	for i := range random {
+		random[i] = u8(rng.next_u64())
+	}
+	// Mix incompressible, repeated, and history-dependent blocks including
+	// data whose match starts at the maximum 32768-byte distance.
+	mixed := make([]u8, window_size * 3 + 73)
+	_ = copy(mixed, random[:window_size])
+	_ = copy(mixed[window_size:], random[:window_size])
+	_ = copy(mixed[window_size * 2:], repeated("abcdef", window_size / 6 + 13))
+	for level := huffman_only; level <= best_compression; level++ {
+		output := bytes.new_buffer(nil)
+		w, err := new_writer(output, level)
+		t.assert(err == nil, "valid level")
+		if err != nil {
+			return
+		}
+		for _, data := range [][]u8{nil, []u8("a"), []u8("hello world!"), random, mixed, repeated("a", 100000)} {
+			output.reset()
+			w.reset(output)
+			for pos := 0; pos < len(data); {
+				end := pos + 1531
+				if end > len(data) {
+					end = len(data)
+				}
+				n, err := w.write(data[pos:end])
+				t.assert(n == end - pos && err == nil, "write accepts all input")
+				pos = end
+			}
+			t.assert(w.close() == nil && w.close() == nil, "close is idempotent")
+			r := new_reader(bytes.new_buffer(output.bytes()))
+			got, err := io.read_all(r)
+			t.assert(err == nil && bytes.equal(got, data), "round trip at every level")
+		}
+	}
+}
+
+fn test_block_selection_and_ratio(t *testing.T) void {
+	output := bytes.new_buffer(nil)
+	w, err := new_writer(output, default_compression)
+	t.assert(err == nil, "writer")
+	_, _ = w.write([]u8("hello"))
+	t.assert(w.close() == nil, "fixed close")
+	t.assert((output.bytes()[0] >> 1) & 3 == 1, "small fixed block")
+
+	output.reset()
+	w.reset(output)
+	text := repeated("{\"id\":123,\"message\":\"hello world\",\"ok\":true}\n", 600)
+	_, _ = w.write(text)
+	t.assert(w.close() == nil, "dynamic close")
+	t.assert((output.bytes()[0] >> 1) & 3 == 2, "dynamic block")
+	t.assert(output.len() < len(text) / 20, "compresses repetitive text")
+
+	output.reset()
+	w.reset(output)
+	rng := rand.seeded(42)
+	data := make([]u8, block_size - 1)
+	for i := range data {
+		data[i] = u8(rng.next_u64())
+	}
+	_, _ = w.write(data)
+	t.assert(w.close() == nil, "stored close")
+	t.assert((output.bytes()[0] >> 1) & 3 == 0, "stored block for random input")
+	t.assert(output.len() == len(data) + 5, "stored block overhead")
+}
+
+fn test_huffman_length_limits(t *testing.T) void {
+	// Fibonacci weights produce a deep unconstrained tree. Both DEFLATE
+	// limits must be respected, even for pathological distributions.
+	var freq [19]i64
+	freq[0] = 1
+	freq[1] = 1
+	for i := 2; i < len(freq); i++ {
+		freq[i] = freq[i - 1] + freq[i - 2]
+	}
+	var lengths [19]u8
+	var builder LengthBuilder
+	var tree Huffman
+	builder.build(freq[:], lengths[:], 15)
+	t.assert(tree.init(lengths[:], false) && tree.max_bits <= 15, "literal length limit")
+	builder.build(freq[:], lengths[:], 7)
+	t.assert(tree.init(lengths[:], false) && tree.max_bits <= 7, "code-length alphabet limit")
+}
+
+fn test_dictionary_and_reset(t *testing.T) void {
+	rng := rand.seeded(19)
+	dict := make([]u8, window_size + 13)
+	for i := range dict {
+		dict[i] = u8(rng.next_u64())
+	}
+	// Copy the oldest bytes of the dictionary window, forcing distance 32768.
+	data := make([]u8, max_match)
+	_ = copy(data, dict[13:])
+	output := bytes.new_buffer(nil)
+	w, err := new_writer_dict(output, best_compression, dict)
+	t.assert(err == nil, "dictionary writer")
+	// Mutating the supplied dictionary cannot affect the writer.
+	original := make([]u8, len(dict))
+	_ = copy(original, dict)
+	dict[13] = dict[13] ^ 255
+	r := new_reader_dict(bytes.new_buffer(nil), original)
+	for i := 0; i < 2; i++ {
+		output.reset()
+		w.reset(output)
+		_, _ = w.write(data)
+		t.assert(w.close() == nil, "dictionary compression")
+		t.assert(output.len() < 12, "uses maximum-distance match")
+		r.reset_dict(bytes.new_buffer(output.bytes()), original)
+		got, err := io.read_all(r)
+		t.assert(err == nil && bytes.equal(got, data), "dictionary round trip")
+		t.assert(r.close() == nil, "close before reuse")
+	}
+	r.reset(bytes.new_buffer(output.bytes()))
+	_, err = io.read_all(r)
+	t.assert(err != nil && err != io.eof(), "requires dictionary")
+}
+
+fn test_flush_and_trailer(t *testing.T) void {
+	output := bytes.new_buffer(nil)
+	w, _ := new_writer(output, default_compression)
+	var writer io.WriteCloser = w
+	_, _ = writer.write([]u8("first part"))
+	t.assert(w.flush() == nil, "sync flush")
+	// A decoder can read exactly the pending data before the final block.
+	r := new_reader(output)
+	var buf [10]u8
+	n, err := io.read_full(r, buf[:])
+	t.assert(n == 10 && err == nil && str(buf[:]) == "first part", "flush exposes input")
+	_, _ = writer.write([]u8(" second part"))
+	t.assert(w.flush() == nil && w.flush() == nil, "repeated flush")
+	t.assert(writer.close() == nil, "final block")
+	_, _ = output.write_string("trailer")
+	var reader io.ReadCloser = r
+	got, err := io.read_all(reader)
+	t.assert(err == nil && str(got) == " second part", "resume after flush")
+	t.assert(output.string() == "trailer", "byte reader preserves following bytes")
+	_, err = w.write([]u8("late"))
+	t.assert(err != nil && w.flush() != nil, "reject writes after close")
+}
+
+type FragmentReader struct {
+	source *strings.Reader
+}
+
+fn (r *FragmentReader) read(dst []u8) (i64, error) {
+	if len(dst) > 1 {
+		dst = dst[:1]
+	}
+	return r.source.read(dst)
+}
+
+fn test_fragmented_input(t *testing.T) void {
+	data := repeated("abcdefgh0123456789", 5000)
+	output := bytes.new_buffer(nil)
+	w, _ := new_writer(output, default_compression)
+	_, _ = w.write(data)
+	t.assert(w.close() == nil, "compress")
+	source := new(FragmentReader)
+	source.source = strings.new_reader(output.string())
+	r := new_reader(source)
+	got, err := io.read_all(r)
+	t.assert(err == nil && bytes.equal(got, data), "plain Reader fragmentation")
+}
+
+fn test_invalid_streams(t *testing.T) void {
+	for _, encoded := range []str{"07", "010100000061", "030200", "1b0300", "1b0700", "05000000"} {
+		r := new_reader(bytes.new_buffer(from_hex(encoded)))
+		_, err := io.read_all(r)
+		t.assert(err != nil && err != io.eof(), "reject corrupt stream")
+		var buf [1]u8
+		n, again := r.read(buf[:])
+		t.assert(n == 0 && again == err, "read error is sticky")
+	}
+	vector := from_hex("edcc310a80300c85e1dd63642eb63876172fe005420d04412c269d8a77b7f7f08def87f775bac4f53e28d3b6ee14a8b2eb1891cdc42d72adf369a39bb337a3bca414a87051191f7f9abc53870103060c183060c0800103068c1f191f")
+	for n := 0; n < len(vector); n++ {
+		r := new_reader(bytes.new_buffer(vector[:n]))
+		_, err := io.read_all(r)
+		t.assert(err == io.unexpected_eof(), "truncated stream")
+	}
+}
+
+type FailingWriter struct {
+	err error
+}
+
+fn (w *FailingWriter) write(data []u8) (i64, error) {
+	return len(data) / 2, w.err
+}
+
+fn test_writer_errors(t *testing.T) void {
+	output := bytes.new_buffer(nil)
+	_, err := new_writer(output, 10)
+	t.assert(err != nil, "invalid positive level")
+	_, err = new_writer(output, -3)
+	t.assert(err != nil, "invalid negative level")
+	sink := new(FailingWriter)
+	w, _ := new_writer(sink, no_compression)
+	_, err = w.write(make([]u8, block_size))
+	t.assert(err == io.short_write() && w.close() == err, "short write is sticky")
+	original := errors.new("failed output")
+	sink.err = original
+	w.reset(sink)
+	_, _ = w.write([]u8("pending"))
+	t.assert(w.flush() == original && w.close() == original, "underlying write error")
+	w.reset(output)
+	t.assert(w.close() == nil, "reset recovers")
+}
+
+fn test_writer_window_limit(t *testing.T) void {
+	output := bytes.new_buffer(nil)
+	_, err := new_writer_dict_window(output, default_compression, nil, 0)
+	t.assert(err != nil, "reject zero window")
+	_, err = new_writer_dict_window(output, default_compression, nil, window_size + 1)
+	t.assert(err != nil, "reject oversized window")
+
+	w, werr := new_writer_dict_window(output, best_speed, nil, 256)
+	t.assert(werr == nil, "256-byte window writer")
+	pattern := repeated("0123456789abcdef", 128)
+	_, _ = w.write(pattern)
+	t.assert(w.flush() == nil, "flush 256-byte window")
+	r := new_reader_dict_window(bytes.new_buffer(output.bytes()), nil, 256)
+	buf := make([]u8, len(pattern))
+	n, rerr := io.read_full(r, buf)
+	t.assert(rerr == nil && n == len(pattern) && bytes.equal(buf, pattern), "256-byte window round trip")
+}

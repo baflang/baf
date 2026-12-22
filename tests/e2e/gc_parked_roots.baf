@@ -1,0 +1,104 @@
+// Tasks parked across collections hold the only references to their chains.
+// The opening pause scans only running tasks, so these roots are found later,
+// by markers or by the worker that resumes each task. A missed root frees a
+// live chain, and the garbage allocated afterwards reuses its slots.
+import (
+	"atomic"
+	"fmt"
+	"sync"
+	"task"
+	"time"
+)
+
+extern fn baf_gc_collect() void
+extern fn baf_gc_set_threshold(bytes i64) void
+
+type Node struct {
+	val  i64
+	next *Node
+}
+
+const tasks = 3000
+const chain = 24
+
+fn build(seed i64) *Node {
+	var head *Node
+	for i := i64(0); i < chain; i++ {
+		n := new(Node)
+		n.val = seed * 100 + i
+		n.next = head
+		head = n
+	}
+	return head
+}
+
+fn sum(head *Node) i64 {
+	total := i64(0)
+	count := 0
+	for n := head; n != nil; n = n.next {
+		total += n.val
+		count++
+	}
+	if count != chain {
+		panic("chain lost nodes")
+	}
+	return total
+}
+
+fn expected(seed i64) i64 {
+	return seed * 100 * chain + chain * (chain - 1) / 2
+}
+
+fn holder(id i64, started *sync.WaitGroup, gate *sync.WaitGroup, ok *atomic.I64) void {
+	head := build(id)
+	started.done()
+	// Every tenth task wakes during the collections, so some tasks are
+	// scanned as they resume and the rest by markers.
+	if id % 10 == 0 {
+		for round := 0; round < 5; round++ {
+			time.sleep(time.milliseconds(2))
+			if sum(head) != expected(id) {
+				panic("chain changed while awake")
+			}
+		}
+	}
+	gate.wait()
+	if sum(head) == expected(id) {
+		_ = ok.add(1)
+	}
+}
+
+fn main() void {
+	baf_gc_set_threshold(256 * 1024)
+	var gate sync.WaitGroup
+	var started sync.WaitGroup
+	var ok atomic.I64
+	gate.add(1)
+	started.add(tasks)
+	_ = task.scope((s task.Scope) error => {
+		for id := i64(0); id < tasks; id++ {
+			n := id
+			s.spawn(() error => {
+				holder(n, &started, &gate, &ok)
+				return nil
+			})
+		}
+		started.wait()
+		// Collect while the tasks are parked, and fill freed slots with other values.
+		for round := 0; round < 6; round++ {
+			baf_gc_collect()
+			junk := i64(0)
+			for i := 0; i < 20000; i++ {
+				n := new(Node)
+				n.val = -1
+				junk += n.val
+			}
+			if junk != -20000 {
+				panic("junk")
+			}
+		}
+		gate.done()
+		return nil
+	})
+	fmt.printf("parked_roots=%d\n", ok.load())
+}

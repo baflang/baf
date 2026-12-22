@@ -1,0 +1,184 @@
+import (
+	"errors"
+	"os"
+	"task"
+	"testing"
+	"time"
+)
+
+fn test_udp_round_trip(t *testing.T) void {
+	server, err := listen_udp("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	defer server.close()
+	addr := server.local_addr()
+	t.assert(addr.ip == "127.0.0.1" && addr.port > 0, "assigned address " + addr.string())
+	t.assert(addr.network() == "udp", "network name")
+
+	client, dial_err := dial_udp("udp", addr.string())
+	if dial_err != nil {
+		t.error(dial_err.error())
+		return
+	}
+	defer client.close()
+	t.assert(client.remote_addr().string() == addr.string(), "dialed peer")
+	t.assert(client.local_addr().ip == "127.0.0.1" && client.local_addr().port > 0, "client bound on connect")
+
+	n, werr := client.write([]u8("ping"))
+	t.assert(n == 4 && werr == nil, "write a datagram")
+	buf := make([]u8, 64)
+	n, from, rerr := server.read_from(buf)
+	t.assert(rerr == nil && str(buf[:n]) == "ping", "read_from payload")
+	t.assert(from.string() == client.local_addr().string(), "sender address " + from.string())
+
+	n, werr = server.write_to([]u8("pong!"), from)
+	t.assert(n == 5 && werr == nil, "write_to the sender")
+	n, rerr = client.read(buf)
+	t.assert(rerr == nil && str(buf[:n]) == "pong!", "connected read")
+
+	// Datagram boundaries are kept, and an empty datagram is a datagram.
+	_, _ = client.write([]u8("one"))
+	_, _ = client.write([]u8(""))
+	_, _ = client.write([]u8("three"))
+	n, _, rerr = server.read_from(buf)
+	t.assert(rerr == nil && str(buf[:n]) == "one", "first datagram")
+	n, _, rerr = server.read_from(buf)
+	t.assert(rerr == nil && n == 0, "empty datagram")
+	n, _, rerr = server.read_from(buf)
+	t.assert(rerr == nil && str(buf[:n]) == "three", "third datagram")
+
+	// A short buffer drops the rest of the datagram.
+	_, _ = client.write([]u8("truncated"))
+	_, _ = client.write([]u8("next"))
+	n, _, rerr = server.read_from(buf[:4])
+	t.assert(rerr == nil && str(buf[:n]) == "trun", "short read")
+	n, _, rerr = server.read_from(buf)
+	t.assert(rerr == nil && str(buf[:n]) == "next", "rest of the short datagram is gone")
+
+	t.assert(client.close() == nil, "close")
+	t.assert(errors.is(client.close(), err_closed()), "second close")
+	_, werr = client.write([]u8("x"))
+	t.assert(errors.is(werr, err_closed()), "write after close")
+}
+
+fn test_udp_ipv6(t *testing.T) void {
+	server, err := listen_udp("udp6", "[::1]:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	defer server.close()
+	t.assert(server.local_addr().ip == "::1", "IPv6 listener " + server.local_addr().string())
+	client, dial_err := dial_udp("udp6", server.local_addr().string())
+	if dial_err != nil {
+		t.error(dial_err.error())
+		return
+	}
+	defer client.close()
+	_, _ = client.write([]u8("v6"))
+	buf := make([]u8, 16)
+	n, from, rerr := server.read_from(buf)
+	t.assert(rerr == nil && str(buf[:n]) == "v6", "IPv6 datagram")
+	t.assert(from.string() == client.local_addr().string(), "IPv6 sender " + from.string())
+	_, werr := server.write_to([]u8("back"), from)
+	t.assert(werr == nil, "IPv6 write_to")
+	n, rerr = client.read(buf)
+	t.assert(rerr == nil && str(buf[:n]) == "back", "IPv6 reply")
+}
+
+fn test_udp_bad_addresses(t *testing.T) void {
+	_, err := listen_udp("udp4", "[::1]:0")
+	t.assert(err != nil, "IPv6 with udp4")
+	_, err = listen_udp("udp6", "127.0.0.1:0")
+	t.assert(err != nil, "IPv4 with udp6")
+	_, err = dial_udp("tcp", "127.0.0.1:53")
+	t.assert(err != nil, "tcp is not a UDP network")
+	_, err = dial_udp("udp", "127.0.0.1")
+	t.assert(err != nil, "missing port")
+	_, err = dial_udp("udp", "127.0.0.1:65536")
+	t.assert(err != nil, "port out of range")
+	conn, lerr := listen_udp("udp", ":0")
+	if lerr != nil {
+		t.error(lerr.error())
+		return
+	}
+	defer conn.close()
+	t.assert(conn.local_addr().ip == "0.0.0.0", "wildcard " + conn.local_addr().string())
+	_, err = conn.write_to([]u8("x"), UDPAddr{ip: "not an ip", port: 1})
+	t.assert(err != nil, "write_to needs an IP literal")
+}
+
+fn test_udp_refused(t *testing.T) void {
+	// Find a port nobody listens on, then let the kernel report the ICMP
+	// port unreachable on the connected socket.
+	probe, err := listen_udp("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	address := probe.local_addr().string()
+	_ = probe.close()
+	conn, dial_err := dial_udp("udp4", address)
+	if dial_err != nil {
+		t.error(dial_err.error())
+		return
+	}
+	defer conn.close()
+	_, _ = conn.write([]u8("anyone?"))
+	buf := make([]u8, 16)
+	terr := task.with_timeout(time.seconds(2), (s task.Scope) error => {
+		_, rerr := conn.read(buf)
+		return rerr
+	})
+	t.assert(errors.is(terr, os.Errno{code: 111}), "read reports ECONNREFUSED: " + terr.error())
+}
+
+fn test_udp_read_until(t *testing.T) void {
+	conn, err := listen_udp("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	defer conn.close()
+	buf := make([]u8, 16)
+	start := time.monotonic_now()
+	_, _, timed_out, rerr := conn.read_from_until(buf, start + 30 * time.millisecond)
+	elapsed := time.monotonic_now() - start
+	t.assert(timed_out && rerr == nil, "deadline passes first")
+	t.assert(elapsed >= 30 * time.millisecond && elapsed < 2 * time.second, "waited for the deadline")
+
+	_, _ = conn.write_to([]u8("hi"), conn.local_addr())
+	n, from, timed_out2, rerr2 := conn.read_from_until(buf, time.monotonic_now() + time.second)
+	t.assert(!timed_out2 && rerr2 == nil && str(buf[:n]) == "hi", "datagram before the deadline")
+	t.assert(from.string() == conn.local_addr().string(), "sender")
+
+	// The caller's own deadline is an error, not a timeout.
+	terr := task.with_timeout(time.milliseconds(20), (s task.Scope) error => {
+		_, _, timed_out3, rerr3 := conn.read_from_until(buf, time.monotonic_now() + time.second)
+		t.assert(!timed_out3, "outer deadline is not the read's timeout")
+		return rerr3
+	})
+	t.assert(errors.is(terr, task.err_deadline_exceeded()), "outer deadline reported")
+}
+
+fn test_udp_close_wakes_read(t *testing.T) void {
+	conn, err := listen_udp("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	var read_err error
+	serr := task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			buf := make([]u8, 16)
+			_, _, read_err = conn.read_from(buf)
+			return nil
+		})
+		_ = task.sleep(time.milliseconds(20))
+		return conn.close()
+	})
+	t.assert(serr == nil, "scope")
+	t.assert(errors.is(read_err, err_closed()), "blocked read sees the close")
+}

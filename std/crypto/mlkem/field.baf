@@ -1,0 +1,331 @@
+import (
+	"crypto/sha3"
+	"crypto/subtle"
+)
+
+// Arithmetic in R_q = Z_q[X]/(X^256 + 1) with q = 3329, the ring of FIPS 203.
+//
+// A coefficient is a u16 in [0, q). Polynomials are kept either in normal
+// form or in the NTT domain (FIPS 203, section 4.3), and nothing in the type
+// says which: the comments of each function do.
+//
+// No function branches on, or indexes memory by, a coefficient, except
+// `sample_ntt`, whose rejection sampling only sees the public matrix seed.
+
+const n i64 = 256
+const q u16 = 3329
+const q32 u32 = 3329
+
+// Sizes of a polynomial encoded with 12 bits per coefficient, and compressed
+// to 10, 4 and 1 bits.
+const encoding_size12 i64 = 384
+const encoding_size10 i64 = 320
+const encoding_size4 i64 = 128
+const encoding_size1 i64 = 32
+
+type Poly struct {
+	c [n]u16
+}
+
+// Returns a - q if a >= q, else a, for a < 2q.
+runtime fn reduce_once(a u16) u16 {
+	x := a - q
+	return x + (x >> 15) * q
+}
+
+runtime fn fe_add(a u16, b u16) u16 {
+	return reduce_once(a + b)
+}
+
+runtime fn fe_sub(a u16, b u16) u16 {
+	return reduce_once(a - b + q)
+}
+
+const barrett_multiplier u64 = 5039 // ⌊2^24 / q⌋
+const barrett_shift u64 = 24
+
+// Reduces a < 2q² modulo q with Barrett reduction, which avoids a
+// variable-time division. The estimated quotient is at most one short, so
+// the remainder before `reduce_once` is below 2q.
+runtime fn fe_reduce(a u32) u16 {
+	quotient := u32((u64(a) * barrett_multiplier) >> barrett_shift)
+	return reduce_once(u16(a - quotient * q32))
+}
+
+runtime fn fe_mul(a u16, b u16) u16 {
+	return fe_reduce(u32(a) * u32(b))
+}
+
+// Returns a·(b - c), saving the reduction after the subtraction.
+runtime fn fe_mul_sub(a u16, b u16, c u16) u16 {
+	return fe_reduce(u32(a) * u32(b - c + q))
+}
+
+// Returns a·b + c·d with a single reduction.
+runtime fn fe_add_mul(a u16, b u16, c u16, d u16) u16 {
+	return fe_reduce(u32(a) * u32(b) + u32(c) * u32(d))
+}
+
+// Compress_d (FIPS 203, section 4.2.1): x·2^d/q rounded to the nearest
+// integer, with halves rounded up, modulo 2^d.
+runtime fn compress(x u16, d u32) u16 {
+	dividend := u32(x) << d
+	quotient := u32((u64(dividend) * barrett_multiplier) >> barrett_shift)
+	remainder := dividend - quotient * q32
+	// The remainder is in [0, 2q): round up once past q/2 and again past
+	// q + q/2. A subtraction that wraps sets bit 31.
+	quotient += ((q32 / 2) - remainder) >> 31 & 1
+	quotient += ((q32 + q32 / 2) - remainder) >> 31 & 1
+	return u16(quotient & ((u32(1) << d) - 1))
+}
+
+// Decompress_d (FIPS 203, section 4.2.1): y·q/2^d rounded to the nearest
+// integer, with halves rounded up.
+runtime fn decompress(y u16, d u32) u16 {
+	dividend := u32(y) * q32
+	quotient := dividend >> d
+	quotient += (dividend >> (d - 1)) & 1
+	return u16(quotient)
+}
+
+runtime fn poly_add(out *Poly, a *Poly, b *Poly) void {
+	for i := 0; i < n; i++ {
+		out.c[i] = fe_add(a.c[i], b.c[i])
+	}
+}
+
+runtime fn poly_sub(out *Poly, a *Poly, b *Poly) void {
+	for i := 0; i < n; i++ {
+		out.c[i] = fe_sub(a.c[i], b.c[i])
+	}
+}
+
+// ByteEncode_12 into dst, which holds `encoding_size12` bytes.
+runtime fn poly_encode12(dst []u8, f *Poly) void {
+	b := dst[:encoding_size12]
+	for i := 0; i < n; i += 2 {
+		x := u32(f.c[i]) | (u32(f.c[i + 1]) << 12)
+		j := i / 2 * 3
+		b[j] = u8(x)
+		b[j + 1] = u8(x >> 8)
+		b[j + 2] = u8(x >> 16)
+	}
+}
+
+// ByteDecode_12 from `encoding_size12` bytes. Reports false if a
+// coefficient is not below q, which the modulus check of FIPS 203, section
+// 7.2 rejects. The time taken does not depend on which one.
+runtime fn poly_decode12(f *Poly, src []u8) bool {
+	b := src[:encoding_size12]
+	var bad u16
+	for i := 0; i < n; i += 2 {
+		j := i / 2 * 3
+		x := u32(b[j]) | (u32(b[j + 1]) << 8) | (u32(b[j + 2]) << 16)
+		lo := u16(x & 0xfff)
+		hi := u16(x >> 12)
+		// q - 1 - c wraps, setting bit 15, exactly when c >= q.
+		bad = bad | (q - 1 - lo) | (q - 1 - hi)
+		f.c[i] = lo
+		f.c[i + 1] = hi
+	}
+	return bad >> 15 == 0
+}
+
+// ByteEncode_10(Compress_10(f)) into `encoding_size10` bytes.
+runtime fn poly_compress_encode10(dst []u8, f *Poly) void {
+	b := dst[:encoding_size10]
+	for i := 0; i < n; i += 4 {
+		x := u64(compress(f.c[i], 10))
+		x = x | (u64(compress(f.c[i + 1], 10)) << 10)
+		x = x | (u64(compress(f.c[i + 2], 10)) << 20)
+		x = x | (u64(compress(f.c[i + 3], 10)) << 30)
+		j := i / 4 * 5
+		b[j] = u8(x)
+		b[j + 1] = u8(x >> 8)
+		b[j + 2] = u8(x >> 16)
+		b[j + 3] = u8(x >> 24)
+		b[j + 4] = u8(x >> 32)
+	}
+}
+
+// Decompress_10(ByteDecode_10(src)) from `encoding_size10` bytes.
+runtime fn poly_decode_decompress10(f *Poly, src []u8) void {
+	b := src[:encoding_size10]
+	for i := 0; i < n; i += 4 {
+		j := i / 4 * 5
+		x := u64(b[j]) | (u64(b[j + 1]) << 8) | (u64(b[j + 2]) << 16) | (u64(b[j + 3]) << 24) | (u64(b[j + 4]) << 32)
+		f.c[i] = decompress(u16(x & 0x3ff), 10)
+		f.c[i + 1] = decompress(u16((x >> 10) & 0x3ff), 10)
+		f.c[i + 2] = decompress(u16((x >> 20) & 0x3ff), 10)
+		f.c[i + 3] = decompress(u16((x >> 30) & 0x3ff), 10)
+	}
+}
+
+// ByteEncode_4(Compress_4(f)) into `encoding_size4` bytes.
+runtime fn poly_compress_encode4(dst []u8, f *Poly) void {
+	b := dst[:encoding_size4]
+	for i := 0; i < n; i += 2 {
+		b[i / 2] = u8(compress(f.c[i], 4) | (compress(f.c[i + 1], 4) << 4))
+	}
+}
+
+// Decompress_4(ByteDecode_4(src)) from `encoding_size4` bytes.
+runtime fn poly_decode_decompress4(f *Poly, src []u8) void {
+	b := src[:encoding_size4]
+	for i := 0; i < n; i += 2 {
+		f.c[i] = decompress(u16(b[i / 2] & 0xf), 4)
+		f.c[i + 1] = decompress(u16(b[i / 2] >> 4), 4)
+	}
+}
+
+// ByteEncode_1(Compress_1(f)) into `encoding_size1` bytes.
+runtime fn poly_compress_encode1(dst []u8, f *Poly) void {
+	b := dst[:encoding_size1]
+	for i := 0; i < encoding_size1; i++ {
+		var x u8
+		for k := 0; k < 8; k++ {
+			x = x | (u8(compress(f.c[i * 8 + k], 1)) << u8(k))
+		}
+		b[i] = x
+	}
+}
+
+// Decompress_1(ByteDecode_1(src)) from `encoding_size1` bytes: each bit
+// becomes 0 or ⌈q/2⌋ = 1665.
+runtime fn poly_decode_decompress1(f *Poly, src []u8) void {
+	b := src[:encoding_size1]
+	for i := 0; i < n; i++ {
+		bit := u16(b[i / 8] >> u8(i % 8)) & 1
+		f.c[i] = bit * ((q + 1) / 2)
+	}
+}
+
+// 17^BitRev7(i) mod q, the twiddle factors of the NTT (FIPS 203, appendix A).
+const zetas [128]u16 = [128]u16{
+	1, 1729, 2580, 3289, 2642, 630, 1897, 848, 1062, 1919, 193, 797, 2786, 3260, 569, 1746,
+	296, 2447, 1339, 1476, 3046, 56, 2240, 1333, 1426, 2094, 535, 2882, 2393, 2879, 1974, 821,
+	289, 331, 3253, 1756, 1197, 2304, 2277, 2055, 650, 1977, 2513, 632, 2865, 33, 1320, 1915,
+	2319, 1435, 807, 452, 1438, 2868, 1534, 2402, 2647, 2617, 1481, 648, 2474, 3110, 1227, 910,
+	17, 2761, 583, 2649, 1637, 723, 2288, 1100, 1409, 2662, 3281, 233, 756, 2156, 3015, 3050,
+	1703, 1651, 2789, 1789, 1847, 952, 1461, 2687, 939, 2308, 2437, 2388, 733, 2337, 268, 641,
+	1584, 2298, 2037, 3220, 375, 2549, 2090, 1645, 1063, 319, 2773, 757, 2099, 561, 2466, 2594,
+	2804, 1092, 403, 1026, 1143, 2150, 2775, 886, 1722, 1212, 1874, 1029, 2110, 2935, 885, 2154,
+}
+
+// 17^(2·BitRev7(i) + 1) mod q, for multiplying in the NTT domain (FIPS 203,
+// appendix A).
+const gammas [128]u16 = [128]u16{
+	17, 3312, 2761, 568, 583, 2746, 2649, 680, 1637, 1692, 723, 2606, 2288, 1041, 1100, 2229,
+	1409, 1920, 2662, 667, 3281, 48, 233, 3096, 756, 2573, 2156, 1173, 3015, 314, 3050, 279,
+	1703, 1626, 1651, 1678, 2789, 540, 1789, 1540, 1847, 1482, 952, 2377, 1461, 1868, 2687, 642,
+	939, 2390, 2308, 1021, 2437, 892, 2388, 941, 733, 2596, 2337, 992, 268, 3061, 641, 2688,
+	1584, 1745, 2298, 1031, 2037, 1292, 3220, 109, 375, 2954, 2549, 780, 2090, 1239, 1645, 1684,
+	1063, 2266, 319, 3010, 2773, 556, 757, 2572, 2099, 1230, 561, 2768, 2466, 863, 2594, 735,
+	2804, 525, 1092, 2237, 403, 2926, 1026, 2303, 1143, 2186, 2150, 1179, 2775, 554, 886, 2443,
+	1722, 1607, 1212, 2117, 1874, 1455, 1029, 2300, 2110, 1219, 2935, 394, 885, 2444, 2154, 1175,
+}
+
+// Transforms f to the NTT domain in place (FIPS 203, algorithm 9).
+runtime fn ntt(f *Poly) void {
+	k := 1
+	for step := 128; step >= 2; step /= 2 {
+		for start := 0; start < n; start += 2 * step {
+			zeta := zetas[k]
+			k++
+			for j := start; j < start + step; j++ {
+				t := fe_mul(zeta, f.c[j + step])
+				f.c[j + step] = fe_sub(f.c[j], t)
+				f.c[j] = fe_add(f.c[j], t)
+			}
+		}
+	}
+}
+
+// Transforms f from the NTT domain in place (FIPS 203, algorithm 10).
+runtime fn inverse_ntt(f *Poly) void {
+	k := 127
+	for step := 2; step <= 128; step *= 2 {
+		for start := 0; start < n; start += 2 * step {
+			zeta := zetas[k]
+			k--
+			for j := start; j < start + step; j++ {
+				t := f.c[j]
+				f.c[j] = fe_add(t, f.c[j + step])
+				f.c[j + step] = fe_mul_sub(zeta, f.c[j + step], t)
+			}
+		}
+	}
+	for i := 0; i < n; i++ {
+		f.c[i] = fe_mul(f.c[i], 3303) // 128⁻¹ mod q
+	}
+}
+
+// Adds the product of f and g to acc, all in the NTT domain (FIPS 203,
+// algorithms 11 and 12).
+runtime fn ntt_mul_add(acc *Poly, f *Poly, g *Poly) void {
+	for i := 0; i < n; i += 2 {
+		a0 := f.c[i]
+		a1 := f.c[i + 1]
+		b0 := g.c[i]
+		b1 := g.c[i + 1]
+		c0 := fe_add_mul(a0, b0, fe_mul(a1, b1), gammas[i / 2])
+		c1 := fe_add_mul(a0, b1, a1, b0)
+		acc.c[i] = fe_add(acc.c[i], c0)
+		acc.c[i + 1] = fe_add(acc.c[i + 1], c1)
+	}
+}
+
+const shake128_rate i64 = 168
+
+// SampleNTT (FIPS 203, algorithm 7): a uniform polynomial in the NTT domain
+// from SHAKE128(rho || ii || jj), by rejection sampling 12-bit values. The
+// number of bytes read depends only on the public seed.
+fn sample_ntt(out *Poly, rho []u8, ii u8, jj u8) void {
+	var xof sha3.Shake
+	_, _ = xof.write(rho)
+	var index [2]u8
+	index[0] = ii
+	index[1] = jj
+	_, _ = xof.write(index[:])
+	// The rate is a multiple of 3, so no candidate straddles two blocks.
+	var buf [shake128_rate]u8
+	off := shake128_rate
+	j := 0
+	for j < n {
+		if off == shake128_rate {
+			_, _ = xof.read(buf[:])
+			off = 0
+		}
+		b0 := u16(buf[off])
+		b1 := u16(buf[off + 1])
+		b2 := u16(buf[off + 2])
+		off += 3
+		d1 := b0 | ((b1 & 0xf) << 8)
+		d2 := (b1 >> 4) | (b2 << 4)
+		if d1 < q {
+			out.c[j] = d1
+			j++
+		}
+		if d2 < q && j < n {
+			out.c[j] = d2
+			j++
+		}
+	}
+}
+
+// SamplePolyCBD_2 (FIPS 203, algorithm 8) applied to PRF_2(seed, nonce) =
+// SHAKE256(seed || nonce, 128): each coefficient is the difference of two
+// sums of two bits.
+fn sample_cbd2(out *Poly, seed []u8, nonce u8) void {
+	var input [33]u8
+	_ = copy(input[:32], seed)
+	input[32] = nonce
+	b := sha3.sum_shake256(input[:], 128)
+	for i := 0; i < n; i += 2 {
+		x := b[i / 2]
+		out.c[i] = fe_sub(u16((x & 1) + ((x >> 1) & 1)), u16(((x >> 2) & 1) + ((x >> 3) & 1)))
+		out.c[i + 1] = fe_sub(u16(((x >> 4) & 1) + ((x >> 5) & 1)), u16(((x >> 6) & 1) + (x >> 7)))
+	}
+	subtle.clear(input[:])
+	subtle.clear(b)
+}

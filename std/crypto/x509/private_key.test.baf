@@ -1,0 +1,358 @@
+import (
+	"crypto/rsa"
+	"encoding/hex"
+	"encoding/pem"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// The Ed25519 private keys of RFC 8410, section 10.3: version 1, and
+// version 2 with attributes and the public key.
+const rfc8410_key_v1 str = "-----BEGIN PRIVATE KEY-----\n" +
+	"MC4CAQAwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n" +
+	"-----END PRIVATE KEY-----\n"
+
+const rfc8410_key_v2 str = "-----BEGIN PRIVATE KEY-----\n" +
+	"MHICAQEwBQYDK2VwBCIEINTuctv5E1hK1bbY8fdp+K06/nwoy/HU++CXqI9EdVhC\n" +
+	"oB8wHQYKKoZIhvcNAQkJFDEPDA1DdXJkbGUgQ2hhaXJzgSEAGb9ECWmEzf6FQbrB\n" +
+	"Z9w7lshQhqowtrbLDFw4rXAxZuE=\n" +
+	"-----END PRIVATE KEY-----\n"
+
+fn pkcs8_der(t *testing.T, text str) []u8 {
+	block, _, err := pem.decode([]u8(text))
+	t.assert(err == nil && block != nil, "PEM fixture")
+	return block.data
+}
+
+fn test_parse_ed25519_private_keys(t *testing.T) void {
+	// The public key, as OpenSSL derives it.
+	want := []u8{
+		0x19, 0xbf, 0x44, 0x09, 0x69, 0x84, 0xcd, 0xfe, 0x85, 0x41, 0xba, 0xc1, 0x67, 0xdc, 0x3b, 0x96,
+		0xc8, 0x50, 0x86, 0xaa, 0x30, 0xb6, 0xb6, 0xcb, 0x0c, 0x5c, 0x38, 0xad, 0x70, 0x31, 0x66, 0xe1,
+	}
+	for _, text := range []str{rfc8410_key_v1, rfc8410_key_v2} {
+		key, err := parse_pem_private_key([]u8(text))
+		t.assert(err == nil, "parse")
+		if err != nil {
+			t.error(err.error())
+			continue
+		}
+		ed, err := key.ed25519_key()
+		t.assert(err == nil, "Ed25519 key")
+		got := ed.public_key().bytes()
+		ok := len(got) == len(want)
+		for i := 0; ok && i < len(want); i++ {
+			ok = got[i] == want[i]
+		}
+		t.assert(ok, "public key")
+
+		spki := []u8{0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00}
+		info, err := parse_public_key_info(append(spki, ...want))
+		t.assert(err == nil && key.matches(&info), "matches its public key")
+		other := append(spki, ...want)
+		other[len(other) - 1] ^= 1
+		info, err = parse_public_key_info(other)
+		t.assert(err == nil && !key.matches(&info), "does not match another key")
+	}
+}
+
+fn test_reject_private_keys(t *testing.T) void {
+	v1 := pkcs8_der(t, rfc8410_key_v1)
+	v2 := pkcs8_der(t, rfc8410_key_v2)
+	bad := bad_private_keys(v1, v2)
+	for i, der := range bad {
+		_, err := parse_pkcs8_private_key(der)
+		t.assert(err != nil, "rejects case " + strconv.itoa(i))
+	}
+
+	_, err := parse_pem_private_key([]u8("-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n"))
+	t.assert(err != nil, "SEC1 block")
+	_, err = parse_pem_private_key([]u8("-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n"))
+	t.assert(err != nil, "encrypted key")
+	_, err = parse_pem_private_key([]u8("no PEM here"))
+	t.assert(err != nil, "no block")
+}
+
+fn bad_private_keys(v1 []u8, v2 []u8) [][]u8 {
+	var cases [][]u8
+	mutate := (base []u8, index i64, value u8) => {
+		c := copy_bytes(base)
+		c[index] = value
+		cases = append(cases, c)
+	}
+	// Version 2.
+	mutate(v1, 4, 2)
+	// Another algorithm: X25519 (1.3.101.110).
+	mutate(v1, 11, 0x6e)
+	// A seed of the wrong length inside the OCTET STRING.
+	mutate(v1, 15, 0x1f)
+	// Trailing data.
+	cases = append(cases, append(copy_bytes(v1), 0))
+	// Truncated.
+	cases = append(cases, v1[:len(v1) - 1])
+	// A public key that does not match.
+	mutate(v2, len(v2) - 1, v2[len(v2) - 1] ^ 1)
+	// A public key in a version 1 key.
+	v1_with_public := copy_bytes(v2)
+	v1_with_public[4] = 0
+	cases = append(cases, v1_with_public)
+	return cases
+}
+
+fn copy_bytes(b []u8) []u8 {
+	out := make([]u8, len(b))
+	_ = copy(out, b)
+	return out
+}
+
+// A P-256 key in PKCS #8 and a P-384 key in SEC 1 after its EC PARAMETERS
+// block, as `openssl genpkey` and `openssl ecparam -genkey` write them,
+// with their public keys.
+const p256_pkcs8_key str = "-----BEGIN PRIVATE KEY-----\n" +
+	"MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgQVu+UI/6NI12I/jI\n" +
+	"RKXCkKcABGabFemLFYcAATyuInShRANCAAStSefIPmA9G7OTxfq+Po072iSG7Uyi\n" +
+	"y+giqPTNXTHukO/SlEs/YoASDAxD7cMK876FJXkttAQXFYfm9/nq1IrA\n" +
+	"-----END PRIVATE KEY-----\n"
+
+const p256_public_key str = "04ad49e7c83e603d1bb393c5fabe3e8d3bda2486ed4ca2cbe822a8f4cd5d31ee90efd2944b3f6280120c0c43edc30af3be8525792db404171587e6f7f9ead48ac0"
+
+const p384_sec1_key str = "-----BEGIN EC PARAMETERS-----\n" +
+	"BgUrgQQAIg==\n" +
+	"-----END EC PARAMETERS-----\n" +
+	"-----BEGIN EC PRIVATE KEY-----\n" +
+	"MIGkAgEBBDDst2pkoIJCuMxmaQwkskYpE1cQfUuJ0JLasX1INiXCfzlNhpsOJcFo\n" +
+	"nrO6dQsFuEmgBwYFK4EEACKhZANiAATspS10JtLkPRX1BKJd/VAEThPDCmax5UyF\n" +
+	"b+crjhEbnOu1JkcXAH6odXHRECRfBvbP1XUoQ+3oFGVsCCR5lAvl6AJLAY/1h0mb\n" +
+	"yntNc5bWLcqjEMyiw9cSNEbaUFmzIbc=\n" +
+	"-----END EC PRIVATE KEY-----\n"
+
+const p384_public_key str = "04eca52d7426d2e43d15f504a25dfd50044e13c30a66b1e54c856fe72b8e111b9cebb5264717007ea87571d110245f06f6cfd5752843ede814656c082479940be5e8024b018ff587499bca7b4d7396d62dcaa310cca2c3d7123446da5059b321b7"
+
+fn test_parse_ec_private_keys(t *testing.T) void {
+	texts := []str{p256_pkcs8_key, p384_sec1_key}
+	publics := []str{p256_public_key, p384_public_key}
+	oids := [][]u8{p256_parameters(), p384_parameters()}
+	for i, text := range texts {
+		key, err := parse_pem_private_key([]u8(text))
+		t.assert(err == nil, "parse")
+		if err != nil {
+			t.error(err.error())
+			continue
+		}
+		ec, err := key.ecdsa_key()
+		t.assert(err == nil, "ECDSA key")
+		_, err = key.ed25519_key()
+		t.assert(err != nil, "not Ed25519")
+		t.assert(hex.encode_to_string(ec.public_key().bytes()) == publics[i], "public key")
+
+		// A SubjectPublicKeyInfo with the same key matches.
+		public, err := hex.decode_string(publics[i])
+		t.assert(err == nil, "fixture")
+		algorithm := []u8{0x30, u8(9 + len(oids[i])), 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01}
+		algorithm = append(algorithm, ...oids[i])
+		spki := []u8{0x30, u8(len(algorithm) + 3 + len(public))}
+		spki = append(spki, ...algorithm)
+		spki = append(spki, 0x03, u8(len(public) + 1), 0)
+		spki = append(spki, ...public)
+		info, err := parse_public_key_info(spki)
+		t.assert(err == nil && key.matches(&info), "matches its public key")
+	}
+}
+
+fn test_reject_ec_private_keys(t *testing.T) void {
+	pkcs8 := pkcs8_der(t, p256_pkcs8_key)
+	sec1 := pkcs8_der(t, p384_sec1_key[strings.index(p384_sec1_key, "-----BEGIN EC PRIVATE KEY"):])
+	_, err := parse_ec_private_key(sec1, nil)
+	t.assert(err == nil, "SEC 1 key")
+
+	// A curve in PKCS #8 that disagrees with the one inside.
+	_, err = parse_ec_private_key(sec1, p256_parameters())
+	t.assert(err != nil, "two curves")
+	// No curve at all: the SEC 1 key inside PKCS #8 has none.
+	inner := pkcs8[len(pkcs8) - 0x6d:]
+	_, err = parse_ec_private_key(inner, nil)
+	t.assert(err != nil, "no curve")
+	_, err = parse_ec_private_key(inner, p256_parameters())
+	t.assert(err == nil, "curve from PKCS #8")
+
+	// A public key that does not match.
+	bad := copy_bytes(pkcs8)
+	bad[len(bad) - 1] ^= 1
+	_, err = parse_pkcs8_private_key(bad)
+	t.assert(err != nil, "wrong public key")
+	// A scalar equal to zero.
+	zero := copy_bytes(inner)
+	for i := 7; i < 7 + 32; i++ {
+		zero[i] = 0
+	}
+	_, err = parse_ec_private_key(zero, p256_parameters())
+	t.assert(err != nil, "zero scalar")
+}
+
+fn test_parse_rsa_private_keys(t *testing.T) void {
+	leaf := chain_cert(chain_rsa_leaf)
+	other := chain_cert(chain_rsa_root)
+	var signatures []str
+	for _, text := range []str{chain_rsa_leaf_key_pkcs1, chain_rsa_leaf_key_pkcs8} {
+		key, err := parse_pem_private_key([]u8(text))
+		t.assert(err == nil, "parse")
+		if err != nil {
+			t.error(err.error())
+			continue
+		}
+		r, err := key.rsa_key()
+		t.assert(err == nil && r.bit_len() == 2048, "RSA key")
+		_, err = key.ecdsa_key()
+		t.assert(err != nil, "not ECDSA")
+		t.assert(key.matches(&leaf.public_key), "matches its certificate")
+		t.assert(!key.matches(&other.public_key), "does not match another RSA key")
+		t.assert(!key.matches(&chain_cert(chain_ecdsa_leaf).public_key), "does not match an ECDSA key")
+		digest := make([]u8, 32)
+		sig, err := rsa.sign_pkcs1v15(r, .sha256, digest)
+		public, _ := leaf.public_key.rsa_key()
+		t.assert(err == nil && rsa.verify_pkcs1v15(public, .sha256, digest, sig), "signs for its certificate")
+		signatures = append(signatures, hex.encode_to_string(sig))
+	}
+	t.assert(len(signatures) == 2 && signatures[0] == signatures[1], "PKCS #1 and PKCS #8 hold the same key")
+}
+
+fn test_reject_rsa_private_keys(t *testing.T) void {
+	pkcs1 := pkcs8_der(t, chain_rsa_leaf_key_pkcs1)
+	pkcs8 := pkcs8_der(t, chain_rsa_leaf_key_pkcs8)
+	_, err := parse_pkcs1_private_key(pkcs1)
+	t.assert(err == nil, "good key")
+
+	var cases [][]u8
+	// SEQUENCE (4 length bytes) then version INTEGER at offset 4.
+	c := copy_bytes(pkcs1)
+	c[6] = 1
+	cases = append(cases, c)
+	cases = append(cases, append(copy_bytes(pkcs1), 0))
+	cases = append(cases, pkcs1[:len(pkcs1) - 1])
+	// The last byte of qinv.
+	c = copy_bytes(pkcs1)
+	c[len(c) - 1] ^= 1
+	cases = append(cases, c)
+	// A byte in the middle of n.
+	c = copy_bytes(pkcs1)
+	c[100] ^= 1
+	cases = append(cases, c)
+	for i, der := range cases {
+		_, err = parse_pkcs1_private_key(der)
+		t.assert(err != nil, "rejects PKCS #1 case " + strconv.itoa(i))
+	}
+
+	// PKCS #8 with parameters other than NULL: 05 00 → 04 00.
+	i := bytes_index(pkcs8, []u8{0x05, 0x00})
+	t.assert(i > 0, "NULL parameters")
+	c = copy_bytes(pkcs8)
+	c[i] = 0x04
+	_, err = parse_pkcs8_private_key(c)
+	t.assert(err != nil, "rejects non-NULL parameters")
+}
+
+fn bytes_index(haystack []u8, needle []u8) i64 {
+	for i := 0; i + len(needle) <= len(haystack); i++ {
+		match := true
+		for j := 0; j < len(needle); j++ {
+			if haystack[i + j] != needle[j] {
+				match = false
+			}
+		}
+		if match {
+			return i
+		}
+	}
+	return -1
+}
+
+// A DER TLV with a definite length in short or long form.
+fn der_tlv(tag u8, content []u8) []u8 {
+	out := []u8{tag}
+	n := len(content)
+	if n < 0x80 {
+		out = append(out, u8(n))
+	} else if n < 0x100 {
+		out = append(out, 0x81, u8(n))
+	} else {
+		out = append(out, 0x82, u8(n >> 8), u8(n))
+	}
+	return append(out, ...content)
+}
+
+// A version 1 PKCS #8 key for ML-DSA-44 with the given privateKey contents
+// and, if not nil, algorithm parameters.
+fn mldsa44_pkcs8(private_key []u8, parameters []u8) []u8 {
+	oid := []u8{0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11}
+	algorithm := der_tlv(0x30, append(oid, ...parameters))
+	body := append([]u8{0x02, 0x01, 0x00}, ...algorithm)
+	body = append(body, ...der_tlv(0x04, private_key))
+	return der_tlv(0x30, body)
+}
+
+// An ML-DSA-44 PKCS #8 key holding both a seed and an expanded key, then
+// extra.
+fn mldsa44_both(seed []u8, expanded []u8, extra []u8) []u8 {
+	inner := append(der_tlv(0x04, seed), ...der_tlv(0x04, expanded))
+	return mldsa44_pkcs8(der_tlv(0x30, append(inner, ...extra)), nil)
+}
+
+// RFC 9881's three private key forms, as Go and OpenSSL write them.
+fn test_parse_mldsa_private_keys(t *testing.T) void {
+	leaf := chain_cert(chain_mldsa_leaf)
+	for _, text := range []str{chain_mldsa_leaf_key_go, chain_mldsa_leaf_key_openssl_seed_only, chain_mldsa_leaf_key_openssl_seed_priv} {
+		key, err := parse_pem_private_key([]u8(text))
+		t.assert(err == nil, "parse")
+		if err != nil {
+			t.error(err.error())
+			continue
+		}
+		ml, err := key.mldsa_key()
+		t.assert(err == nil && ml.parameters() == .mldsa44, "ML-DSA-44 key")
+		t.assert(hex.encode_to_string(ml.bytes()) == chain_mldsa_leaf_seed, "seed")
+		t.assert(key.matches(&leaf.public_key), "matches the leaf certificate")
+		t.assert(!key.matches(&chain_cert(chain_mldsa_intermediate).public_key), "does not match another key")
+		_, err = key.ed25519_key()
+		t.assert(err != nil, "not Ed25519")
+	}
+	_, err := parse_pem_private_key([]u8(chain_mldsa_leaf_key_openssl_priv_only))
+	t.assert(err != nil && strings.contains(err.error(), "without a seed"), "expanded key alone")
+}
+
+fn test_reject_mldsa_private_keys(t *testing.T) void {
+	seed, _ := hex.decode_string(chain_mldsa_leaf_seed)
+	good := mldsa44_pkcs8(der_tlv(0x80, seed), nil)
+	_, err := parse_pkcs8_private_key(good)
+	t.assert(err == nil, "hand-built seed key")
+
+	both_der := pkcs8_der(t, chain_mldsa_leaf_key_openssl_seed_priv)
+	key, err := parse_pkcs8_private_key(both_der)
+	t.assert(err == nil, "both")
+	expanded := key.mldsa.expanded_bytes()
+
+	cases := []str{"short seed", "long seed", "parameters", "empty", "expanded key mismatch", "short expanded key", "both with a short seed", "trailing data in both", "unknown form"}
+	inputs := [][]u8{
+		mldsa44_pkcs8(der_tlv(0x80, seed[:31]), nil),
+		mldsa44_pkcs8(der_tlv(0x80, append(seed, 0)), nil),
+		mldsa44_pkcs8(der_tlv(0x80, seed), []u8{0x05, 0x00}),
+		mldsa44_pkcs8([]u8{}, nil),
+		nil,
+		nil,
+		nil,
+		nil,
+		mldsa44_pkcs8(der_tlv(0xa0, seed), nil),
+	}
+	tampered := append([]u8{}, ...expanded)
+	tampered[len(tampered) - 1] ^= 1
+	_, err = parse_pkcs8_private_key(mldsa44_both(seed, expanded, nil))
+	t.assert(err == nil, "hand-built both")
+	inputs[4] = mldsa44_both(seed, tampered, nil)
+	inputs[5] = mldsa44_both(seed, expanded[:len(expanded) - 1], nil)
+	inputs[6] = mldsa44_both(seed[:31], expanded, nil)
+	inputs[7] = mldsa44_both(seed, expanded, []u8{0x05, 0x00})
+	for i, input := range inputs {
+		_, err := parse_pkcs8_private_key(input)
+		t.assert(err != nil, "rejects " + cases[i])
+	}
+}

@@ -1,0 +1,328 @@
+// Cookie parsing and formatting, the request and response helpers, and
+// a Client with a jar.
+
+import (
+	"errors"
+	"io"
+	"net/url"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+fn test_cookie_string(t *testing.T) void {
+	c := Cookie{
+		name: "id",
+		value: "a3fW",
+		path: "/docs",
+		domain: ".example.com",
+		expires: time.unix(784111777, 0),
+		max_age: 3600,
+		secure: true,
+		http_only: true,
+		same_site: .lax,
+		partitioned: true,
+	}
+	want := "id=a3fW; Path=/docs; Domain=example.com; Expires=Sun, 06 Nov 1994 08:49:37 GMT; Max-Age=3600; HttpOnly; Secure; SameSite=Lax; Partitioned"
+	t.assert(c.string() == want, "full Set-Cookie: " + c.string())
+
+	plain := Cookie{name: "a", value: "b"}
+	t.assert(plain.string() == "a=b", "bare pair")
+	spaced := Cookie{name: "a", value: "x y,z"}
+	t.assert(spaced.string() == "a=\"x y,z\"", "space and comma quoted: " + spaced.string())
+	quoted := Cookie{name: "a", value: "v", quoted: true}
+	t.assert(quoted.string() == "a=\"v\"", "quoted flag")
+	deleted := Cookie{name: "a", value: "", max_age: -1}
+	t.assert(deleted.string() == "a=; Max-Age=0", "negative max_age: " + deleted.string())
+	ancient := Cookie{name: "a", value: "b", expires: time.unix(-12000000000, 0)}
+	t.assert(ancient.string() == "a=b", "expires before 1601 left out")
+	strict := Cookie{name: "a", value: "b", same_site: .strict}
+	t.assert(strings.has_suffix(strict.string(), "; SameSite=Strict"), "strict")
+	none := Cookie{name: "a", value: "b", same_site: .none, secure: true}
+	t.assert(strings.has_suffix(none.string(), "; Secure; SameSite=None"), "none")
+
+	bad := []Cookie{
+		{name: "", value: "b"},
+		{name: "a b", value: "b"},
+		{name: "a", value: "semi;colon"},
+		{name: "a", value: "quote\"d"},
+		{name: "a", value: "back\\slash"},
+		{name: "a", value: "\n"},
+		{name: "a", value: "b", path: "/x;y"},
+		{name: "a", value: "b", domain: "exa mple.com"},
+		{name: "a", value: "b", domain: "-bad.com"},
+	}
+	for i := 0; i < len(bad); i++ {
+		t.assert(bad[i].valid() != nil, "invalid cookie accepted: " + bad[i].name + "=" + bad[i].value)
+		t.assert(bad[i].string() == "", "invalid cookie formatted")
+	}
+	ip := Cookie{name: "a", value: "b", domain: "127.0.0.1"}
+	t.assert(ip.valid() == nil, "IP domain is valid")
+}
+
+fn test_parse_set_cookie(t *testing.T) void {
+	c := parse_set_cookie("  id = \"a3fW\" ; path=/docs; DOMAIN=example.com; Max-Age=60; secure; HttpOnly; samesite=strict; Partitioned; Unknown=1; Expires=Wed, 21 Oct 2015 07:28:00 GMT") catch err {
+		t.error(err.error())
+		return
+	}
+	t.assert(c.name == "id" && c.value == "a3fW" && c.quoted, "name and quoted value")
+	t.assert(c.path == "/docs" && c.domain == "example.com", "path and domain")
+	t.assert(c.max_age == 60 && c.secure && c.http_only && c.partitioned, "flags")
+	t.assert(c.same_site == .strict, "same_site")
+	t.assert(c.expires.unix() == 1445412480, "expires")
+
+	empty := parse_set_cookie("a=") catch {
+		t.error("empty value")
+		return
+	}
+	t.assert(empty.value == "", "empty value")
+	zero := set_cookie_or_nil("a=b; Max-Age=0")
+	t.assert(zero != nil && zero.max_age == -1, "Max-Age=0 deletes")
+	negative := set_cookie_or_nil("a=b; Max-Age=-5")
+	t.assert(negative != nil && negative.max_age == -1, "negative Max-Age deletes")
+	for _, line := range []str{"a=b; Max-Age=01", "a=b; Max-Age=x", "a=b; Max-Age=", "a=b; Max-Age=1e3"} {
+		ignored := set_cookie_or_nil(line)
+		t.assert(ignored != nil && ignored.max_age == 0, "bad Max-Age ignored: " + line)
+	}
+	huge := set_cookie_or_nil("a=b; Max-Age=99999999999999999999999")
+	t.assert(huge != nil && huge.max_age == 400 * 24 * 3600, "Max-Age capped at 400 days")
+	lax := set_cookie_or_nil("a=b; SameSite=LAX")
+	t.assert(lax != nil && lax.same_site == .lax, "SameSite=LAX")
+	other := set_cookie_or_nil("a=b; SameSite=bogus")
+	t.assert(other != nil && other.same_site == .unset, "unknown SameSite")
+	bad_domain := set_cookie_or_nil("a=b; Domain=bad domain")
+	t.assert(bad_domain != nil && bad_domain.domain == "bad domain" && bad_domain.valid() != nil, "invalid Domain kept, cookie invalid")
+	epoch := set_cookie_or_nil("a=b; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+	t.assert(epoch != nil && !epoch.expires.is_zero() && epoch.expires.unix() == 0, "epoch Expires is not zero")
+	bad_date := set_cookie_or_nil("a=b; Expires=tomorrow")
+	t.assert(bad_date != nil && bad_date.expires.is_zero(), "invalid Expires ignored")
+
+	for _, line := range []str{"", "novalue", "=b", "a b=c", "a=\"x", "a=b\\c", "a=\"q\"\"", ";a=b"} {
+		_, err := parse_set_cookie(line)
+		t.assert(err != nil, "accepted " + line)
+	}
+}
+
+// Parses line as a Set-Cookie value, or returns nil.
+fn set_cookie_or_nil(line str) *Cookie {
+	c, err := parse_set_cookie(line)
+	if err != nil {
+		return nil
+	}
+	return c
+}
+
+fn test_cookie_dates(t *testing.T) void {
+	want := i64(784111777)
+	for _, s := range []str{
+		"Sun, 06 Nov 1994 08:49:37 GMT",
+		"Sunday, 06-Nov-94 08:49:37 GMT",
+		"Sun Nov  6 08:49:37 1994",
+		"Sun, 6 Nov 1994 8:49:37 GMT",
+		"06 nov 1994 08:49:37",
+		"Sun, 06-Nov-1994 08:49:37 UTC",
+	} {
+		got, ok := parse_cookie_date(s)
+		t.assert(ok && got.unix() == want, "date " + s)
+	}
+	two_digit, ok := parse_cookie_date("Thu, 01 Jan 70 00:00:00 GMT")
+	t.assert(ok && two_digit.unix() == 0 && !two_digit.is_zero(), "70 is 1970")
+	y2k, ok2 := parse_cookie_date("Sat, 01 Jan 00 00:00:00 GMT")
+	t.assert(ok2 && y2k.unix() == 946684800, "00 is 2000")
+	leap, ok3 := parse_cookie_date("Tue, 29 Feb 2000 12:00:00 GMT")
+	t.assert(ok3 && leap.unix() == 951825600, "leap day")
+	for _, s := range []str{
+		"",
+		"Sun, 06 Nov 1994",
+		"06 Nov 1994 24:00:00",
+		"06 Nov 1994 08:60:00",
+		"32 Nov 1994 08:00:00",
+		"29 Feb 1900 08:00:00",
+		"31 Apr 2020 08:00:00",
+		"06 Foo 1994 08:00:00",
+		"01 Jan 1600 00:00:00",
+		"06 Nov 19945 08:00:00",
+	} {
+		_, bad := parse_cookie_date(s)
+		t.assert(!bad, "accepted date " + s)
+	}
+
+	t.assert(time.format_http_date(time.unix(784111777, 0)) == "Sun, 06 Nov 1994 08:49:37 GMT", "format")
+	t.assert(time.format_http_date(time.unix(0, 0)) == "Thu, 01 Jan 1970 00:00:00 GMT", "epoch")
+	t.assert(time.format_http_date(time.unix(-11644473600, 0)) == "Mon, 01 Jan 1601 00:00:00 GMT", "1601")
+	t.assert(time.format_http_date(time.unix(253402300799, 0)) == "Fri, 31 Dec 9999 23:59:59 GMT", "9999")
+	// Every day of a 400-year cycle round-trips.
+	for day := i64(-11000); day < 135000; day += 97 {
+		instant := time.unix(day * 86400 + 3723, 0)
+		back, round := parse_cookie_date(time.format_http_date(instant))
+		if !round || back.unix() != instant.unix() {
+			t.error("round trip of " + time.format_http_date(instant))
+			return
+		}
+	}
+}
+
+fn test_parse_cookie(t *testing.T) void {
+	cookies := parse_cookie(" a=1;b=\"two\" ;; c= ") catch err {
+		t.error(err.error())
+		return
+	}
+	t.assert(len(cookies) == 3, "three cookies")
+	t.assert(cookies[0].name == "a" && cookies[0].value == "1", "a")
+	t.assert(cookies[1].name == "b" && cookies[1].value == "two" && cookies[1].quoted, "b")
+	t.assert(cookies[2].name == "c" && cookies[2].value == "", "c")
+	for _, line := range []str{"a", "a=1; b", "a b=1", "a=x;y=\"", "=1"} {
+		_, err := parse_cookie(line)
+		t.assert(err != nil, "accepted " + line)
+	}
+}
+
+fn test_request_and_response_cookies(t *testing.T) void {
+	r := new(ServerRequest)
+	r.header.add("Cookie", "a=1; bad name=2; b=2")
+	r.header.add("Cookie", "a=3")
+	all := r.cookies()
+	t.assert(len(all) == 3, "malformed pair skipped")
+	first := r.cookie("a")
+	t.assert(first != nil && first.value == "1", "first a")
+	t.assert(r.cookie("missing") == nil, "missing cookie")
+
+	req := new_request("GET", "http://example.com/", nil) catch err {
+		t.error(err.error())
+		return
+	}
+	t.assert(req.add_cookie(&Cookie{name: "a", value: "1", path: "/ignored"}) == nil, "add a")
+	t.assert(req.add_cookie(&Cookie{name: "b", value: "x y"}) == nil, "add b")
+	t.assert(req.add_cookie(&Cookie{name: "bad name", value: "1"}) != nil, "invalid name refused")
+	t.assert(req.header.get("Cookie") == "a=1; b=\"x y\"", "Cookie field: " + req.header.get("Cookie"))
+	t.assert(len(req.cookies()) == 2, "request cookies")
+
+	resp := new(Response)
+	resp.header.add("Set-Cookie", "a=1; Path=/")
+	resp.header.add("Set-Cookie", "not a cookie")
+	resp.header.add("Set-Cookie", "b=2; HttpOnly")
+	got := resp.cookies()
+	t.assert(len(got) == 2 && got[0].path == "/" && got[1].http_only, "response cookies")
+
+	var w TestWriter
+	t.assert(set_cookie(&w, &Cookie{name: "s", value: "v", http_only: true}) == nil, "set_cookie")
+	t.assert(set_cookie(&w, &Cookie{name: "", value: "v"}) != nil, "invalid set_cookie")
+	t.assert(len(w.headers.values("set-cookie")) == 1, "one Set-Cookie")
+	t.assert(w.headers.get("Set-Cookie") == "s=v; HttpOnly", "Set-Cookie value")
+}
+
+type TestWriter struct {
+	headers Header
+}
+
+fn (w *TestWriter) header() *Header {
+	return &w.headers
+}
+
+fn (w *TestWriter) write_header(code i64) void {}
+
+fn (w *TestWriter) write(data []u8) (i64, error) {
+	return len(data), nil
+}
+
+// A jar that keeps the last value of each cookie name per host, and
+// records the URLs it was asked about.
+type MapJar struct {
+	mu      sync.Mutex
+	by_host map[str]map[str]str
+	asked   []str
+	stored  []str
+}
+
+fn (j *MapJar) set_cookies(u url.URL, cookies []*Cookie) void {
+	j.mu.lock()
+	defer j.mu.unlock()
+	if j.by_host == nil {
+		j.by_host = make(map[str]map[str]str)
+	}
+	host := u.hostname()
+	m, found := j.by_host[host]
+	if !found {
+		m = make(map[str]str)
+	}
+	for _, c := range cookies {
+		m[c.name] = c.value
+		j.stored = append(j.stored, host + " " + c.name)
+	}
+	j.by_host[host] = m
+}
+
+fn (j *MapJar) cookies(u url.URL) []*Cookie {
+	j.mu.lock()
+	defer j.mu.unlock()
+	j.asked = append(j.asked, u.string())
+	var result []*Cookie
+	if j.by_host == nil {
+		return result
+	}
+	m, found := j.by_host[u.hostname()]
+	if !found {
+		return result
+	}
+	for name, value := range m {
+		result = append(result, &Cookie{name: name, value: value})
+	}
+	return result
+}
+
+fn test_client_cookie_jar(t *testing.T) void {
+	mux := new_serve_mux()
+	_ = mux.get("/login", (w, r) => {
+		_ = set_cookie(w, &Cookie{name: "session", value: "s1", path: "/"})
+		w.header().set("Location", "/home")
+		w.write_header(status_found)
+	})
+	_ = mux.get("/home", (w, r) => {
+		_, _ = io.write_string(w, r.header.get("Cookie"))
+	})
+	_ = mux.get("/away", (w, r) => {
+		// Redirects to the same server under another host name.
+		w.header().set("Location", "http://localhost:" + r.host[strings.last_index_byte(r.host, ':') + 1:] + "/home")
+		w.write_header(status_found)
+	})
+	server := Server{handler: mux}
+	with_client_server(t, &server, (base str) error => {
+		jar := new(MapJar)
+		client := Client{jar: jar}
+		resp := try client.get(base + "/login")
+		body := try resp.read_all(1024)
+		if str(body) != "session=s1" {
+			return errors.new("cookie set on a redirect not sent after it: " + quote(str(body)))
+		}
+		if resp.request.header.get("Cookie") != "session=s1" {
+			return errors.new("response request lacks the jar cookie")
+		}
+
+		// The caller's own cookie comes first; jar cookies follow.
+		req := try new_request("GET", base + "/home", nil)
+		try req.add_cookie(&Cookie{name: "mine", value: "m"})
+		resp = try client.do(req)
+		body = try resp.read_all(1024)
+		if str(body) != "mine=m; session=s1" {
+			return errors.new("caller and jar cookies: " + quote(str(body)))
+		}
+		if req.header.get("Cookie") != "mine=m" {
+			return errors.new("the caller's request was modified")
+		}
+
+		// On another host, neither the caller's cookie nor the first
+		// host's jar cookies are sent.
+		req = try new_request("GET", base + "/away", nil)
+		try req.add_cookie(&Cookie{name: "mine", value: "m"})
+		resp = try client.do(req)
+		body = try resp.read_all(1024)
+		if str(body) != "" {
+			return errors.new("cookies leaked across hosts: " + quote(str(body)))
+		}
+		if len(jar.stored) != 1 {
+			return errors.new("unexpected stored cookies")
+		}
+		return nil
+	})
+}

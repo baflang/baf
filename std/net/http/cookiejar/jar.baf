@@ -1,0 +1,425 @@
+// An in-memory cookie jar for `http.Client`, following RFC 6265 with
+// the stricter rules of its revision (RFC 6265bis) for Secure cookies and
+// the `__Secure-` and `__Host-` name prefixes.
+//
+// A jar can be given a public suffix list, which keeps a site such as
+// `evil.co.uk` from setting a cookie for all of `co.uk`. Without one, a
+// jar rejects Domain attributes that are a single label, such as `com`,
+// but accepts any longer domain that contains the host, so it should then
+// only be used with sites that trust each other.
+
+import (
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Returns the public suffix of a domain: the part, such as "com" or
+// "co.uk", under which anyone can register names.
+pub type PublicSuffixList interface {
+	// Returns the public suffix of domain, a lowercase name without a
+	// trailing dot. "" means domain has none.
+	public_suffix(domain str) str
+}
+
+// Options for a new Jar.
+pub type Options struct {
+	// The public suffix list, or nil for none.
+	pub public_suffix_list PublicSuffixList
+}
+
+// The most cookies kept for one site (a registrable domain, or a host
+// or IP address); setting more evicts the least recently used.
+pub const max_cookies_per_site = 50
+
+// The longest name and value, together, of a cookie the jar keeps.
+pub const max_cookie_bytes = 4096
+
+// A cookie jar that keeps cookies in memory. It implements
+// `http.CookieJar`, and one Jar can be used by many tasks at once.
+pub type Jar struct {
+	ps       PublicSuffixList
+	mu       sync.Mutex
+	// Cookies by site, then by domain, path and name.
+	entries  map[str]map[str]Entry
+	next_seq i64
+}
+
+// A stored cookie.
+type Entry struct {
+	name        str
+	value       str
+	quoted      bool
+	domain      str
+	path        str
+	secure      bool
+	host_only   bool
+	persistent  bool
+	expires     time.Time
+	creation    time.Time
+	last_access time.Time
+	// Orders cookies created at the same time.
+	seq         i64
+}
+
+// Returns an empty jar.
+pub fn new_jar(options Options) *Jar {
+	jar := new(Jar)
+	jar.ps = options.public_suffix_list
+	jar.entries = make(map[str]map[str]Entry)
+	return jar
+}
+
+fn entry_id(e Entry) str {
+	return e.domain + ";" + e.path + ";" + e.name
+}
+
+// Returns the cookies to send in a request for u: those whose domain,
+// path and Secure flag match it, longest path first, then oldest first.
+pub fn (j *Jar) cookies(u url.URL) []*http.Cookie {
+	return j.cookies_at(u, time.now())
+}
+
+// Stores the cookies of a response to a request for u. Cookies the jar
+// may not store for u, such as one for another site's domain or a Secure
+// cookie set over plain HTTP, are ignored. An expired cookie, or one with
+// a negative max_age, deletes the stored cookie it matches.
+pub fn (j *Jar) set_cookies(u url.URL, cookies []*http.Cookie) void {
+	j.set_cookies_at(u, cookies, time.now())
+}
+
+fn (j *Jar) cookies_at(u url.URL, now time.Time) []*http.Cookie {
+	var result []*http.Cookie
+	if u.scheme != "http" && u.scheme != "https" {
+		return result
+	}
+	host, ok := canonical_host(u)
+	if !ok {
+		return result
+	}
+	key := site_key(host, j.ps)
+	secure := u.scheme == "https" || is_local_host(host)
+	path := u.path
+	if path == "" {
+		path = "/"
+	}
+	var selected []Entry
+	j.mu.lock()
+	submap, found := j.entries[key]
+	if found {
+		var expired []str
+		for id, e := range submap {
+			if e.persistent && !e.expires.after(now) {
+				expired = append(expired, id)
+				continue
+			}
+			if !domain_match(e, host) || !path_match(e.path, path) || (e.secure && !secure) {
+				continue
+			}
+			selected = append(selected, e)
+		}
+		for _, id := range expired {
+			delete(submap, id)
+		}
+		for _, e := range selected {
+			e.last_access = now
+			submap[entry_id(e)] = e
+		}
+		if len(submap) == 0 {
+			delete(j.entries, key)
+		}
+	}
+	j.mu.unlock()
+	slices.sort_func(selected, (a Entry, b Entry) i64 => {
+		if len(a.path) != len(b.path) {
+			return len(b.path) - len(a.path)
+		}
+		if a.creation.before(b.creation) {
+			return -1
+		}
+		if b.creation.before(a.creation) {
+			return 1
+		}
+		return a.seq - b.seq
+	})
+	for _, e := range selected {
+		result = append(result, &http.Cookie{name: e.name, value: e.value, quoted: e.quoted})
+	}
+	return result
+}
+
+fn (j *Jar) set_cookies_at(u url.URL, cookies []*http.Cookie, now time.Time) void {
+	if len(cookies) == 0 || (u.scheme != "http" && u.scheme != "https") {
+		return
+	}
+	host, ok := canonical_host(u)
+	if !ok {
+		return
+	}
+	key := site_key(host, j.ps)
+	secure_origin := u.scheme == "https" || is_local_host(host)
+	default_path := default_cookie_path(u.path)
+	j.mu.lock()
+	defer j.mu.unlock()
+	submap, found := j.entries[key]
+	if !found {
+		submap = make(map[str]Entry)
+	}
+	for _, cookie := range cookies {
+		if cookie == nil {
+			continue
+		}
+		e, remove, accepted := j.new_entry(cookie, now, default_path, host, secure_origin)
+		if !accepted {
+			continue
+		}
+		id := entry_id(e)
+		old, exists := submap[id]
+		if remove {
+			delete(submap, id)
+			continue
+		}
+		if exists {
+			e.creation = old.creation
+			e.seq = old.seq
+		} else {
+			e.creation = now
+			e.seq = j.next_seq
+			j.next_seq++
+		}
+		e.last_access = now
+		submap[id] = e
+	}
+	evict(submap, now)
+	if len(submap) == 0 {
+		delete(j.entries, key)
+	} else {
+		j.entries[key] = submap
+	}
+}
+
+// Drops expired cookies, then the least recently used ones beyond
+// max_cookies_per_site.
+fn evict(submap map[str]Entry, now time.Time) void {
+	if len(submap) <= max_cookies_per_site {
+		return
+	}
+	var ids []str
+	var expired []str
+	for id, e := range submap {
+		if e.persistent && !e.expires.after(now) {
+			expired = append(expired, id)
+		} else {
+			ids = append(ids, id)
+		}
+	}
+	for _, id := range expired {
+		delete(submap, id)
+	}
+	if len(ids) <= max_cookies_per_site {
+		return
+	}
+	slices.sort_func(ids, (a str, b str) i64 => {
+		ea := submap[a]
+		eb := submap[b]
+		if ea.last_access.before(eb.last_access) {
+			return -1
+		}
+		if eb.last_access.before(ea.last_access) {
+			return 1
+		}
+		return ea.seq - eb.seq
+	})
+	for _, id := range ids[:len(ids) - max_cookies_per_site] {
+		delete(submap, id)
+	}
+}
+
+// Builds the entry for cookie. remove reports that the cookie deletes the
+// one with its id; accepted is false when it must be ignored.
+fn (j *Jar) new_entry(c *http.Cookie, now time.Time, default_path str, host str, secure_origin bool) (Entry, bool, bool) {
+	var e Entry
+	if c.valid() != nil || len(c.name) + len(c.value) > max_cookie_bytes {
+		return e, false, false
+	}
+	e.name = c.name
+	if c.path == "" || c.path[0] != '/' {
+		e.path = default_path
+	} else {
+		e.path = c.path
+	}
+	domain, host_only, ok := j.domain_and_type(host, c.domain)
+	if !ok {
+		return e, false, false
+	}
+	e.domain = domain
+	e.host_only = host_only
+	if c.secure && !secure_origin {
+		return e, false, false
+	}
+	if has_prefix_fold(c.name, "__Secure-") && !c.secure {
+		return e, false, false
+	}
+	if has_prefix_fold(c.name, "__Host-") && (!c.secure || !host_only || c.domain != "" || e.path != "/") {
+		return e, false, false
+	}
+	if c.max_age < 0 {
+		return e, true, true
+	} else if c.max_age > 0 {
+		e.expires = now.add(time.seconds(c.max_age))
+		e.persistent = true
+	} else if !c.expires.is_zero() {
+		if !c.expires.after(now) {
+			return e, true, true
+		}
+		e.expires = c.expires
+		e.persistent = true
+	}
+	e.value = c.value
+	e.quoted = c.quoted
+	e.secure = c.secure
+	return e, false, true
+}
+
+// Returns the domain a cookie with Domain attribute domain, set by host,
+// applies to, and whether it is host-only. ok is false when host may not
+// set it.
+fn (j *Jar) domain_and_type(host str, domain str) (str, bool, bool) {
+	if domain == "" {
+		return host, true, true
+	}
+	if is_ip(host) {
+		// An IP address has no subdomains: the cookie is host-only.
+		return host, true, host == domain
+	}
+	domain = strings.trim_prefix(domain, ".")
+	if len(domain) == 0 || domain[0] == '.' || domain[len(domain) - 1] == '.' {
+		return "", false, false
+	}
+	domain = strings.to_lower(domain)
+	if j.ps != nil {
+		suffix := j.ps.public_suffix(domain)
+		if suffix != "" && !has_dot_suffix(domain, suffix) {
+			// domain is itself a public suffix.
+			return host, true, host == domain
+		}
+	} else if !strings.contains(domain, ".") {
+		return host, true, host == domain
+	}
+	if host != domain && !has_dot_suffix(host, domain) {
+		return "", false, false
+	}
+	return domain, false, true
+}
+
+fn domain_match(e Entry, host str) bool {
+	return e.domain == host || (!e.host_only && has_dot_suffix(host, e.domain))
+}
+
+fn path_match(cookie_path str, request_path str) bool {
+	if request_path == cookie_path {
+		return true
+	}
+	if !strings.has_prefix(request_path, cookie_path) {
+		return false
+	}
+	return cookie_path[len(cookie_path) - 1] == '/' || request_path[len(cookie_path)] == '/'
+}
+
+// Reports whether s is suffix preceded by a dot.
+fn has_dot_suffix(s str, suffix str) bool {
+	return len(s) > len(suffix) && s[len(s) - len(suffix) - 1] == '.' && s[len(s) - len(suffix):] == suffix
+}
+
+fn has_prefix_fold(s str, prefix str) bool {
+	return len(s) >= len(prefix) && strings.equal_fold(s[:len(prefix)], prefix)
+}
+
+// Returns u's host in lowercase without a port or trailing dot. Hosts
+// that are not ASCII are refused: the jar does not convert them to
+// A-labels.
+fn canonical_host(u url.URL) (str, bool) {
+	host := strings.trim_suffix(u.hostname(), ".")
+	if host == "" {
+		return "", false
+	}
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return "", false
+		}
+	}
+	return strings.to_lower(host), true
+}
+
+fn is_ip(host str) bool {
+	if strings.contains(host, ":") || strings.contains(host, "%") {
+		return true
+	}
+	_, err := net.parse_ip(host)
+	return err == nil
+}
+
+// Reports whether host is localhost, a name under .localhost, or a
+// loopback address, which count as secure origins.
+fn is_local_host(host str) bool {
+	if host == "localhost" || strings.has_suffix(host, ".localhost") {
+		return true
+	}
+	ip := net.parse_ip(host) catch {
+		return false
+	}
+	if len(ip) == 4 {
+		return ip[0] == 127
+	}
+	for i := 0; i < 15; i++ {
+		if ip[i] != 0 {
+			return i == 10 && ip[10] == 0xff && ip[11] == 0xff && ip[12] == 127
+		}
+	}
+	return ip[15] == 1
+}
+
+// Returns the key cookies for host are stored under: its registrable
+// domain (one label below the public suffix), or host itself for an IP
+// address or a host that is a public suffix.
+fn site_key(host str, ps PublicSuffixList) str {
+	if is_ip(host) {
+		return host
+	}
+	var i i64
+	if ps == nil {
+		i = strings.last_index_byte(host, '.')
+		if i <= 0 {
+			return host
+		}
+	} else {
+		suffix := ps.public_suffix(host)
+		if suffix == host {
+			return host
+		}
+		i = len(host) - len(suffix)
+		if i <= 0 || host[i - 1] != '.' {
+			return host
+		}
+		i--
+	}
+	prev := strings.last_index_byte(host[:i], '.')
+	return host[prev + 1:]
+}
+
+// Returns the default path of a cookie set in response to a request for
+// path (RFC 6265 §5.1.4): its directory.
+fn default_cookie_path(path str) str {
+	if len(path) == 0 || path[0] != '/' {
+		return "/"
+	}
+	i := strings.last_index_byte(path, '/')
+	if i == 0 {
+		return "/"
+	}
+	return path[:i]
+}

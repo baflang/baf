@@ -1,0 +1,125 @@
+import (
+	"atomic"
+	"fmt"
+	"sync"
+	"task"
+	"time"
+)
+
+extern fn baf_gc_collect() void
+extern fn baf_gc_set_threshold(bytes i64) void
+extern fn baf_gc_collections() i64
+extern fn baf_gc_live_objects() i64
+
+type Box struct {
+	val  i64
+	tag  str
+	next *Box
+}
+
+type Stringer interface {
+	label() str
+}
+
+pub fn (b *Box) label() str {
+	return b.tag
+}
+
+fn stress_worker(
+	id i64, mu *sync.Mutex, rw *sync.RWMutex, once *sync.Once,
+	wg *sync.WaitGroup, mu_sum *i64, rw_a *i64, rw_b *i64,
+	once_calls *atomic.I64, total *atomic.I64,
+) void {
+	defer wg.done()
+
+	once.do(() => {
+		_ = once_calls.add(1)
+	})
+
+	for iter := i64(0); iter < 150; iter++ {
+		// Allocate structs, slices, maps, strings, closures, and interfaces.
+		head := new(Box)
+		head.val = id * 1000 + iter
+		head.tag = "w"
+
+		xs := make([]*Box, 0, 8)
+		for j := i64(0); j < 6; j++ {
+			b := new(Box)
+			b.val = iter + j
+			b.tag = "node"
+			b.next = head
+			head = b
+			xs = append(xs, b)
+		}
+
+		m := make(map[str]*Box)
+		m["head"] = head
+		v, ok := m["head"]
+		var s Stringer = v
+		if !ok || len(s.label()) == 0 || len(xs) != 6 {
+			panic("stress invariant violated")
+		}
+
+		add_fn := (x i64) => x + 1
+		_ = add_fn(head.val)
+
+		if iter % 30 == 0 {
+			time.sleep(time.milliseconds(1))
+		}
+
+		mu.lock()
+		*mu_sum = *mu_sum + 1
+		mu.unlock()
+
+		if iter % 2 == 0 {
+			rw.rlock()
+			if *rw_a != *rw_b {
+				panic("rwmutex torn read")
+			}
+			rw.runlock()
+		} else {
+			rw.lock()
+			*rw_a = *rw_a + 1
+			*rw_b = *rw_b + 1
+			rw.unlock()
+		}
+		_ = total.add(1)
+	}
+}
+
+fn main() void {
+	baf_gc_set_threshold(8192)
+
+	var mu sync.Mutex
+	var rw sync.RWMutex
+	var once sync.Once
+	var wg sync.WaitGroup
+	var once_calls atomic.I64
+	var total atomic.I64
+	mu_sum := i64(0)
+	rw_a := i64(0)
+	rw_b := i64(0)
+
+	wg.add(8)
+	_ = task.scope((s task.Scope) error => {
+		for w := i64(0); w < 8; w++ {
+			id := w
+			s.spawn(() error => {
+				stress_worker(id, &mu, &rw, &once, &wg, &mu_sum, &rw_a, &rw_b, &once_calls, &total)
+				return nil
+			})
+		}
+		return nil
+	})
+	wg.wait()
+
+	time.sleep(time.milliseconds(10))
+	baf_gc_collect()
+
+	ok := (mu_sum == 1200) && (total.load() == 1200) &&
+		(rw_a == 600) && (rw_b == 600) &&
+		(once_calls.load() == 1) &&
+		(baf_gc_collections() > 0) &&
+		(baf_gc_live_objects() < 64)
+	fmt.printf("stress_ok=%t,mu=%d,rw=%d,once=%d\n", ok, mu_sum, rw_a, once_calls.load())
+}

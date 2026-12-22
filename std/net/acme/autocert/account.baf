@@ -1,0 +1,246 @@
+// ACME account key persistence and lost account-URL recovery via
+// `onlyReturnExisting` (RFC 8555 §7.3.1).
+
+import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/acme"
+	"strings"
+)
+
+// Certificate key type generated for newly ordered or pre-generated keys.
+pub type KeyType enum {
+	// ECDSA P-256 (default).
+	p256
+	// ECDSA P-384.
+	p384
+	// Ed25519.
+	ed25519
+}
+
+// Generates a new certificate private key matching `kt`.
+pub fn generate_cert_key(kt KeyType) (*x509.PrivateKey, error) {
+	switch kt {
+	case .p256:
+		ec := ecdsa.generate_key(.p256)
+		return x509.new_ecdsa_private_key(ec)
+	case .p384:
+		ec := ecdsa.generate_key(.p384)
+		return x509.new_ecdsa_private_key(ec)
+	case .ed25519:
+		ed := ed25519.generate_key()
+		return x509.new_ed25519_private_key(ed)
+	default:
+		return nil, errors.new("autocert: unsupported key type")
+	}
+}
+
+type stored_account struct {
+	@json.Field{name: "uri"}
+	pub uri           str
+	@json.Field{name: "directoryURL"}
+	pub directory_url str
+	@json.Field{name: "keyPKCS8"}
+	pub key_pkcs8     str
+	@json.Field{name: "contact", omit_empty: true}
+	pub contact       []str
+	@json.Field{name: "tosAgreed"}
+	pub tos_agreed    bool
+}
+
+fn account_cache_key(scope str, account_id str) (str, error) {
+	id := sanitize_account_id(account_id)
+	if !valid_scope(scope) || id == "" {
+		return "", errors.new("autocert: invalid account cache key")
+	}
+	return scope + "/accounts/" + id + ".json", nil
+}
+
+fn account_lock_key(scope str, account_id str) (str, error) {
+	id := sanitize_account_id(account_id)
+	if !valid_scope(scope) || id == "" {
+		return "", errors.new("autocert: invalid account lock key")
+	}
+	return scope + "/accounts/" + id + ".lock", nil
+}
+
+fn sanitize_account_id(raw str) str {
+	s := strings.trim_space(raw)
+	if s == "" {
+		return "default"
+	}
+	for i := i64(0); i < len(s); i++ {
+		c := s[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.'
+		if !ok {
+			return ""
+		}
+	}
+	if s == "." || s == ".." || strings.contains(s, "..") {
+		return ""
+	}
+	return s
+}
+
+fn normalize_contact(email str) []str {
+	e := strings.trim_space(email)
+	if e == "" {
+		return nil
+	}
+	if strings.has_prefix(strings.to_lower(e), "mailto:") {
+		return []str{e}
+	}
+	return []str{"mailto:" + e}
+}
+
+// Ensures `client` has a registered ECDSA P-256 account key and account URL.
+// Persists one account key per CA in `cache` at `<ca>/accounts/<id>.json` and
+// recovers missing account URLs via `onlyReturnExisting` (RFC 8555 §7.3.1).
+fn ensure_account(
+	client *acme.Client,
+	cache Cache,
+	account_id str,
+	email str,
+	accept_tos bool,
+	eab *acme.ExternalAccountBinding,
+) error {
+	if client == nil {
+		return errors.new("autocert: nil acme.Client")
+	}
+	if client.account_key != nil && client.account_url != "" {
+		return nil
+	}
+	scope := ca_scope(client.directory_url)
+	if cache != nil {
+		lkey := try account_lock_key(scope, account_id)
+		try cache.lock(lkey)
+		defer cache.unlock(lkey)
+	}
+	if client.account_key != nil && client.account_url != "" {
+		return nil
+	}
+	contact := normalize_contact(email)
+	var acct_key *x509.PrivateKey
+	var stored_uri str
+	key_path := ""
+
+	if cache != nil {
+		kp := try account_cache_key(scope, account_id)
+		key_path = kp
+		raw, err := cache.get(key_path)
+		if err == nil {
+			defer subtle.clear(raw)
+			var rec stored_account
+			if uerr := json.unmarshal(raw, &rec); uerr != nil {
+				return errors.wrap(uerr, "autocert: decoding cached account")
+			}
+			der, derr := base64.standard.decode_string(rec.key_pkcs8)
+			if derr != nil {
+				return errors.wrap(derr, "autocert: decoding cached account key")
+			}
+			defer subtle.clear(der)
+			acct_key = try x509.parse_pkcs8_private_key(der)
+			stored_uri = rec.uri
+		} else if !is_cache_miss(err) {
+			return err
+		}
+	}
+
+	if acct_key == nil {
+		if !accept_tos {
+			return errors.new("autocert: accept_tos must be true to register an ACME account")
+		}
+		ec := ecdsa.generate_key(.p256)
+		acct_key = try x509.new_ecdsa_private_key(ec)
+		// Persist the generated key before registering so a crash after
+		// newAccount can still recover the account URL via onlyReturnExisting.
+		if cache != nil && key_path != "" {
+			try persist_account(cache, key_path, client.directory_url, acct_key, "", contact, accept_tos)
+		}
+	}
+
+	client.account_key = acct_key
+	if stored_uri != "" {
+		client.account_url = stored_uri
+		return nil
+	}
+
+	// Recover an existing account URL via onlyReturnExisting before registering.
+	acct, lerr := client.lookup()
+	if lerr == nil && acct != nil && acct.uri != "" {
+		if cache != nil && key_path != "" {
+			try persist_account(cache, key_path, client.directory_url, acct_key, acct.uri, contact, accept_tos)
+		}
+		return nil
+	}
+	if lerr != nil {
+		ae, ok := errors.as<*acme.Error>(lerr)
+		if !ok || !ae.is_account_does_not_exist() {
+			return lerr
+		}
+	}
+
+	if !accept_tos {
+		return errors.new("autocert: accept_tos must be true to register an ACME account")
+	}
+	acct = try client.register(contact, true, eab)
+	if cache != nil && key_path != "" {
+		try persist_account(cache, key_path, client.directory_url, acct_key, acct.uri, contact, true)
+	}
+	return nil
+}
+
+fn persist_account(
+	cache Cache,
+	cache_key str,
+	dir_url str,
+	key *x509.PrivateKey,
+	uri str,
+	contact []str,
+	tos_agreed bool,
+) error {
+	pkcs8 := try x509.marshal_pkcs8_private_key(key)
+	defer subtle.clear(pkcs8)
+	data := try json.marshal(&stored_account{
+		uri: uri,
+		directory_url: dir_url,
+		key_pkcs8: base64.standard.encode_to_string(pkcs8),
+		contact: contact,
+		tos_agreed: tos_agreed,
+	})
+	defer subtle.clear(data)
+	return cache.put(cache_key, data)
+}
+
+// Attempts to recover a lost account URL via `onlyReturnExisting` and updates
+// the persisted account record when found.
+fn recover_account_url(
+	client *acme.Client,
+	cache Cache,
+	account_id str,
+	email str,
+) error {
+	if client == nil || client.account_key == nil {
+		return errors.new("autocert: cannot recover account without account key")
+	}
+	scope := ca_scope(client.directory_url)
+	if cache != nil {
+		lkey := try account_lock_key(scope, account_id)
+		try cache.lock(lkey)
+		defer cache.unlock(lkey)
+	}
+	acct := try client.lookup()
+	if cache != nil {
+		kp := try account_cache_key(scope, account_id)
+		try persist_account(cache, kp, client.directory_url, client.account_key, acct.uri, normalize_contact(email), true)
+	}
+	return nil
+}

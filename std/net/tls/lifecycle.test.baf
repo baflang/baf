@@ -1,0 +1,377 @@
+// TLS owns the underlying stream. Exercise failures and shutdown over both
+// scripted records and task-aware loopback TCP connections.
+
+import (
+	"atomic"
+	"bytes"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"task"
+	"testing"
+	"time"
+)
+
+fn test_failed_handshake_closes_transport(t *testing.T) void {
+	s := new_fake_server(t)
+	s.bad_finished = true
+	c, transport := s.client(Config{})
+	err := c.handshake()
+	expect_alert(t, err, .decrypt_error, "wrong Finished")
+	t.assert(transport.closed && transport.closes == 1, "failed handshake closes immediately")
+	t.assert(c.handshake() == err, "the first handshake error is retained")
+	t.assert(c.close() == nil && transport.closes == 1, "closing a failed handshake is safe")
+
+	transport = &ScriptConn{}
+	c = client(transport, &Config{server_name: "example.test"})
+	t.assert(c.close() == nil, "close before first use")
+	t.assert(c.handshake() != nil && len(transport.written) == 0 && transport.closes == 1, "a closed connection cannot initiate a handshake")
+}
+
+fn test_tls_partial_write_is_terminal(t *testing.T) void {
+	s := new_fake_server(t)
+	c, transport := s.client(Config{})
+	t.assert(c.handshake() == nil, "handshake")
+	transport.writes_until_short = 2
+	n, err := c.write(pattern(2 * write_batch_size))
+	t.assert(errors.is(err, io.short_write()) && n == write_batch_size, "only complete record batches count")
+	t.assert(len(s.client_data) == n && transport.closed, "the partial record ends the stream")
+	_, read_err := c.read(make([]u8, 1))
+	_, write_err := c.write([]u8("more"))
+	t.assert(read_err == err && write_err == err, "both halves retain the failure")
+	t.assert(c.close() == nil && transport.closes == 1, "one transport close")
+
+	s = new_fake_server(t)
+	c, transport = s.client(Config{})
+	t.assert(c.handshake() == nil, "handshake")
+	transport.stall = true
+	err = task.with_timeout(time.milliseconds(30), scope => {
+		_, err := c.write([]u8("stalled"))
+		return err
+	})
+	t.assert(errors.is(err, task.err_deadline_exceeded()) && transport.closed, "a write deadline closes the partially written stream")
+	_, read_err = c.read(make([]u8, 1))
+	t.assert(read_err == err, "write deadline is retained")
+}
+
+// A blocked writer must not prevent the reader from processing a KeyUpdate
+// or terminating the connection on a fatal protocol error.
+fn test_tls_read_with_busy_writer(t *testing.T) void {
+	for _, fatal := range []bool{false, true} {
+		s := new_fake_server(t)
+		if fatal {
+			s.after = []ScriptRecord{ScriptRecord{content_type: content_handshake, data: []u8{0xff, 0, 0, 0}}}
+		} else {
+			update := KeyUpdate{request_update: true}
+			s.after = []ScriptRecord{
+				ScriptRecord{content_type: content_handshake, data: update.marshal(), update_keys: true},
+				ScriptRecord{content_type: content_application_data, data: []u8("reply")},
+			}
+		}
+		c, transport := s.client(Config{})
+		t.assert(c.handshake() == nil, "handshake")
+		var done atomic.Bool
+		var waiter_done atomic.Bool
+		var read_err error
+		var wait_err error
+		var data str
+		c.out_mutex.lock()
+		_ = task.scope(scope => {
+			if !fatal {
+				scope.spawn(() => {
+					wait_err = task.with_timeout(time.milliseconds(30), waiter => {
+						_, err := c.write([]u8("waiting"))
+						return err
+					})
+					waiter_done.store(true)
+					return nil
+				})
+			}
+			scope.spawn(() => {
+				buf := make([]u8, 5)
+				n, err := c.read(buf)
+				read_err = err
+				data = str(buf[:n])
+				done.store(true)
+				return nil
+			})
+			// Give the reader a bounded chance to finish before releasing
+			// the writer lock, even if it regresses to waiting on that lock.
+			for i := 0; i < 200 && (!done.load() || (!fatal && !waiter_done.load())); i++ {
+				_ = task.sleep(time.milliseconds(5))
+			}
+			t.assert(done.load(), "read completed while the writer was busy")
+			if !fatal {
+				t.assert(waiter_done.load(), "a queued write observes its deadline")
+			}
+			c.out_mutex.unlock()
+			return nil
+		})
+		if fatal {
+			expect_alert(t, read_err, .unexpected_message, "fatal record")
+			t.assert(transport.closed, "a fatal read closes even with a busy writer")
+		} else {
+			t.assert(read_err == nil && data == "reply", "data under updated keys")
+			t.assert(errors.is(wait_err, task.err_deadline_exceeded()) && !transport.closed, "a canceled write waiter leaves the connection usable")
+			_, err := c.write([]u8("next"))
+			t.assert(err == nil && s.client_key_updates == 1, "next write answers the request")
+		}
+		_ = c.close()
+	}
+}
+
+fn test_tls_fatal_alert_with_stalled_peer(t *testing.T) void {
+	saved := close_notify_timeout_ns
+	close_notify_timeout_ns = 50 * time.millisecond
+	defer set_close_notify_timeout(saved)
+	s := new_fake_server(t)
+	s.after = []ScriptRecord{ScriptRecord{content_type: content_handshake, data: []u8{0xff, 0, 0, 0}}}
+	c, transport := s.client(Config{})
+	t.assert(c.handshake() == nil, "handshake")
+	transport.stall = true
+	start := time.monotonic_now()
+	_, err := c.read(make([]u8, 1))
+	expect_alert(t, err, .unexpected_message, "the original protocol error survives an alert timeout")
+	t.assert(transport.closed && time.monotonic_now() - start < 2 * time.second, "fatal alert to a stalled peer is bounded")
+}
+
+fn new_lifecycle_pair(client_config *Config, server_config *Config) (*Conn, *Conn, error) {
+	l := try net.listen("tcp", "127.0.0.1:0")
+	defer l.close()
+	left := try net.dial("tcp", l.addr().string())
+	right := l.accept() catch err {
+		_ = left.close()
+		return nil, nil, err
+	}
+	return client(left, client_config), server(right, server_config), nil
+}
+
+fn handshake_pair(c *Conn, s *Conn) error {
+	return task.with_timeout(time.seconds(15), scope => {
+		scope.spawn(() => s.handshake())
+		return c.handshake()
+	})
+}
+
+fn test_tls_handshake_waiter_deadline(t *testing.T) void {
+	cc, sc := verified_client_config(t), server_config(t)
+	c, s, err := new_lifecycle_pair(&cc, &sc)
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	defer c.close()
+	defer s.close()
+	err = task.with_timeout(time.seconds(5), scope => {
+		var owner_err error
+		try task.scope(owner => {
+			owner.spawn(() => {
+				owner_err = c.handshake()
+				return nil
+			})
+			// Seeing ClientHello on the wire means the first task is in
+			// the handshake. The server intentionally never responds.
+			_, err := s.conn.read(make([]u8, 5))
+			if err != nil {
+				_ = c.close()
+				return err
+			}
+			wait_err := task.with_timeout(time.milliseconds(30), waiter => c.handshake())
+			t.assert(errors.is(wait_err, task.err_deadline_exceeded()), "waiting for the handshake respects its own deadline")
+			t.assert(!c.transport_closed.load(), "a canceled waiter leaves the active handshake alone")
+			return c.close()
+		})
+		t.assert(owner_err != nil && c.handshake() == owner_err, "close interrupts the handshake owner")
+		return nil
+	})
+	t.assert(err == nil, "the handshake waiter and owner returned")
+}
+
+fn test_tls_read_deadline_preserves_partial_record(t *testing.T) void {
+	cc, sc := verified_client_config(t), server_config(t)
+	err := task.with_timeout(time.seconds(15), scope => {
+		c, s := try new_lifecycle_pair(&cc, &sc)
+		defer c.close()
+		defer s.close()
+		try handshake_pair(c, s)
+		record := try s.out.seal(nil, content_application_data, []u8("fragment"), 0)
+		_ = try s.conn.write(record[:record_header_size + 1])
+		buf := make([]u8, 8)
+		read_err := task.with_timeout(time.milliseconds(30), waiter => {
+			_, err := c.read(buf)
+			return err
+		})
+		t.assert(errors.is(read_err, task.err_deadline_exceeded()), "deadline inside an encrypted record")
+		t.assert(!c.transport_closed.load(), "an interrupted read is resumable")
+		t.assert(c.records.end - c.records.start == record_header_size + 1, "the partial ciphertext remains buffered")
+		_ = try s.conn.write(record[record_header_size + 1:])
+		_ = try io.read_full(c, buf)
+		t.assert(str(buf) == "fragment", "read resumes at the exact record boundary")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+fn test_tls_close_interrupts_read_and_write(t *testing.T) void {
+	for _, peer_alert := range []bool{false, true} {
+		interrupt_tls_io(t, peer_alert)
+	}
+}
+
+fn interrupt_tls_io(t *testing.T, peer_alert bool) void {
+	cc, sc := verified_client_config(t), server_config(t)
+	cc.cipher_suites = []u16{suite_chacha20_poly1305_sha256}
+	err := task.with_timeout(time.seconds(20), scope => {
+		c, s := try new_lifecycle_pair(&cc, &sc)
+		defer c.close()
+		defer s.close()
+		try handshake_pair(c, s)
+		payload := make([]u8, 8 << 20)
+		var write_done atomic.Bool
+		return task.scope(io_scope => {
+			io_scope.spawn(() => {
+				n, err := c.write(payload)
+				write_done.store(true)
+				if err == nil || n >= len(payload) {
+					return errors.new("write should be interrupted by close")
+				}
+				return nil
+			})
+			io_scope.spawn(() => {
+				_, err := c.read(make([]u8, 1))
+				if peer_alert {
+					expect_remote_alert(t, err, .internal_error, "fatal alert interrupts both halves")
+				}
+				if err == nil {
+					return errors.new("read should be interrupted by close")
+				}
+				return nil
+			})
+			// The peer reads just the first bytes, then stops draining its
+			// socket. The transfer is larger than the TCP send window.
+			_ = try io.read_full(s, make([]u8, 1))
+			try task.sleep(time.milliseconds(30))
+			t.assert(!write_done.load(), "the write is still in progress")
+			if peer_alert {
+				// Simulate a peer that sends a fatal alert and keeps TCP
+				// open. The receiving TLS connection must close itself.
+				return s.send_alert_locked(.internal_error)
+			}
+			io_scope.spawn(() => c.close())
+			return c.close()
+		})
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+fn lifecycle_send(c *Conn, data []u8) error {
+	try c.update_keys(true)
+	try c.write(data)
+	return c.close_write()
+}
+
+fn lifecycle_receive(c *Conn, data []u8) error {
+	got := try io.read_all(c)
+	if !bytes.equal(got, data) {
+		return errors.new("TLS lifecycle: transfer corrupted")
+	}
+	return nil
+}
+
+fn lifecycle_round(cc *Config, sc *Config, data []u8, mode i64) error {
+	c, s := try new_lifecycle_pair(cc, sc)
+	defer c.close()
+	defer s.close()
+	if mode == 1 {
+		// Malformed TLS record before a handshake has started.
+		_ = try c.conn.write(from_hex("ff03030000"))
+		if !is_alert(s.handshake(), .unexpected_message) || !s.transport_closed.load() {
+			return errors.new("TLS lifecycle: failed server handshake did not close")
+		}
+		return nil
+	}
+	if mode == 2 {
+		// A server blocked waiting for its client's first message.
+		err := task.with_timeout(time.milliseconds(20), scope => s.handshake())
+		if !errors.is(err, task.err_deadline_exceeded()) || !s.transport_closed.load() {
+			return errors.new("TLS lifecycle: expired server handshake did not close")
+		}
+		return nil
+	}
+	if mode == 4 {
+		// Cancel the task that owns a blocked handshake explicitly.
+		var handshake_err error
+		err := task.scope(scope => {
+			scope.spawn(() => {
+				handshake_err = s.handshake()
+				return nil
+			})
+			for s.handshake_mutex.try_lock() {
+				s.handshake_mutex.unlock()
+				try task.sleep(time.milliseconds(1))
+			}
+			scope.cancel()
+			return nil
+		})
+		if !errors.is(err, task.err_canceled()) || !errors.is(handshake_err, task.err_canceled()) || !s.transport_closed.load() {
+			return errors.new("TLS lifecycle: canceled handshake did not close")
+		}
+		return nil
+	}
+	try handshake_pair(c, s)
+	if mode == 3 {
+		return task.scope(scope => {
+			scope.spawn(() => {
+				_, err := c.read(make([]u8, 1))
+				if err == nil {
+					return errors.new("TLS lifecycle: read after close succeeded")
+				}
+				return nil
+			})
+			scope.spawn(() => c.close())
+			return c.close()
+		})
+	}
+	return task.scope(scope => {
+		scope.spawn(() => lifecycle_send(c, data))
+		scope.spawn(() => lifecycle_send(s, data))
+		scope.spawn(() => lifecycle_receive(c, data))
+		return lifecycle_receive(s, data)
+	})
+}
+
+fn test_tls_lifecycle_stress(t *testing.T) void {
+	cc, sc := verified_client_config(t), server_config(t)
+	data := pattern(48000)
+	// Warm the scheduler and network poller before counting descriptors.
+	if err := lifecycle_round(&cc, &sc, data, 0); err != nil {
+		t.error(err.error())
+		return
+	}
+	before, err := os.read_dir("/proc/self/fd")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	err = task.with_timeout(time.seconds(60), scope => {
+		for worker := 0; worker < 8; worker++ {
+			scope.spawn(() => {
+				for round := 0; round < 15; round++ {
+					try lifecycle_round(&cc, &sc, data, round % 5)
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+	after, err := os.read_dir("/proc/self/fd")
+	t.assert(err == nil && len(after) == len(before), "no descriptors leaked across 120 connections")
+}

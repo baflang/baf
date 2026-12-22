@@ -1,0 +1,426 @@
+// Hostname lookups: /etc/hosts first, then DNS through the name servers in
+// /etc/resolv.conf, as a stub resolver.
+
+import (
+	"atomic"
+	"crypto/rand"
+	"errors"
+	"os"
+	"strings"
+	"task"
+	"time"
+	"unsafe"
+)
+
+const hosts_path str = "/etc/hosts"
+const resolv_conf_path str = "/etc/resolv.conf"
+
+// An error from looking up a hostname.
+pub type DNSError struct {
+	// The name that was looked up.
+	pub name      str
+	// The name server that failed, as "ip:port", or "" if none was asked.
+	pub server    str
+	// What went wrong, such as "no such host" or "i/o timeout".
+	pub message   str
+	// The name does not exist, or has no addresses of the kind wanted.
+	pub not_found bool
+	// No name server answered in time.
+	pub timeout   bool
+	cause         error
+}
+
+// Formats the error as "net: lookup NAME on SERVER: MESSAGE".
+pub fn (e *DNSError) error() str {
+	text := "net: lookup " + e.name
+	if e.server != "" {
+		text = text + " on " + e.server
+	}
+	return text + ": " + e.message
+}
+
+// Returns the error from the socket that failed, such as an `os.Errno` for
+// a refused connection, or nil.
+pub fn (e *DNSError) unwrap() error {
+	return e.cause
+}
+
+fn no_such_host(name str) *DNSError {
+	return &DNSError{name: name, message: "no such host", not_found: true}
+}
+
+// lookup_ip returns the IPv4 and IPv6 addresses of host. An IP address is
+// returned as it is. Names are looked up in /etc/hosts and then in DNS,
+// through the name servers in /etc/resolv.conf; "localhost" and names under
+// ".localhost" are loopback addresses without asking either. IPv4 addresses
+// from DNS come before IPv6 ones.
+//
+// Failed lookups return a `*DNSError`. A lookup takes up to the configured
+// timeout per server and attempt (by default 5 seconds, 2 attempts), and stops
+// early when the calling task is canceled or its deadline passes.
+pub fn lookup_ip(host str) ([]str, error) {
+	return lookup_host(host, true, true)
+}
+
+fn is_ip_literal(host str) bool {
+	if strings.contains(host, ":") {
+		_, _, err := parse_ipv6(host)
+		return err == nil
+	}
+	_, err := parse_ipv4(host)
+	return err == nil
+}
+
+// Keeps the addresses of the wanted families.
+fn filter_family(ips []str, want4 bool, want6 bool) []str {
+	if want4 && want6 {
+		return ips
+	}
+	var kept []str
+	for _, ip := range ips {
+		if strings.contains(ip, ":") == want6 {
+			kept = append(kept, ip)
+		}
+	}
+	return kept
+}
+
+fn lookup_host(host str, want4 bool, want6 bool) ([]str, error) {
+	if host == "" {
+		return nil, no_such_host(host)
+	}
+	if is_ip_literal(host) {
+		return []str{host}, nil
+	}
+	name := strings.to_lower(strings.trim_suffix(host, "."))
+	ips := filter_family(lookup_hosts_file(hosts_path, name), want4, want6)
+	if len(ips) > 0 {
+		return ips, nil
+	}
+	// RFC 6761: localhost names are loopback names, never sent to DNS.
+	if name == "localhost" || strings.has_suffix(name, ".localhost") {
+		ips = filter_family([]str{"127.0.0.1", "::1"}, want4, want6)
+		if len(ips) == 0 {
+			return nil, no_such_host(host)
+		}
+		return ips, nil
+	}
+	return read_dns_config(resolv_conf_path).lookup(host, want4, want6)
+}
+
+// Returns the addresses that the hosts file at path lists for name, which
+// is in lower case.
+fn lookup_hosts_file(path str, name str) []str {
+	data, err := os.read_file(path)
+	if err != nil {
+		return nil
+	}
+	var addresses []str
+	for _, raw := range strings.split(unsafe.str_from_bytes(data), "\n") {
+		line, _, _ := strings.cut(raw, "#")
+		fields := split_fields(line)
+		if len(fields) < 2 || !is_ip_literal(fields[0]) {
+			continue
+		}
+		for i := 1; i < len(fields); i++ {
+			if strings.to_lower(strings.trim_suffix(fields[i], ".")) == name {
+				addresses = append(addresses, fields[0])
+				break
+			}
+		}
+	}
+	return addresses
+}
+
+// One question of a lookup, asked of each server until one answers it.
+type DNSQuestion struct {
+	qtype u16
+	id    u16
+	query []u8
+	done  bool
+	reply DNSReply
+}
+
+fn is_cancellation(err error) bool {
+	return errors.is(err, task.err_canceled()) || errors.is(err, task.err_deadline_exceeded())
+}
+
+// Looks up host in DNS, trying each name of its search list in turn.
+fn (conf *DNSConfig) lookup(host str, want4 bool, want6 bool) ([]str, error) {
+	if !is_domain_name(strings.trim_suffix(host, ".")) {
+		return nil, no_such_host(host)
+	}
+	var types []u16
+	if want4 {
+		types = append(types, dns_type_a)
+	}
+	if want6 {
+		types = append(types, dns_type_aaaa)
+	}
+	// A server failure is reported over "no such host" from a later name of
+	// the search list, since the failed name may exist.
+	var failure *DNSError
+	for _, fqdn := range conf.name_list(host) {
+		addrs, fail, err := conf.query_name(fqdn, types)
+		if err != nil {
+			return nil, err
+		}
+		if len(addrs) > 0 {
+			return addrs, nil
+		}
+		if fail != nil && failure == nil {
+			failure = fail
+		}
+	}
+	if failure != nil {
+		failure.name = host
+		return nil, failure
+	}
+	return nil, no_such_host(host)
+}
+
+// Asks the servers for the addresses of fqdn, of each type in types. Returns
+// the addresses, which may be none when the name does not exist, or a
+// failure when no server answered every question. err is for cancellation.
+fn (conf *DNSConfig) query_name(fqdn str, types []u16) ([]str, *DNSError, error) {
+	questions := make([]DNSQuestion, len(types))
+	for i, qtype := range types {
+		questions[i].qtype = qtype
+	}
+	start := 0
+	if conf.rotate {
+		start = i64(u32(atomic.add(&dns_lookups, 1, atomic.relaxed))) % len(conf.servers)
+	}
+	var failure *DNSError
+	for attempt := 0; attempt < conf.attempts; attempt++ {
+		for i := 0; i < len(conf.servers); i++ {
+			server := conf.servers[(start + i) % len(conf.servers)]
+			fail, err := conf.exchange(server, fqdn, questions)
+			if err != nil {
+				return nil, nil, err
+			}
+			if fail != nil {
+				failure = fail
+			}
+			// Ask the next server what this one failed to answer.
+			pending := false
+			for j := 0; j < len(questions); j++ {
+				q := &questions[j]
+				if q.done && q.reply.rcode != dns_rcode_success && q.reply.rcode != dns_rcode_name_error {
+					q.done = false
+					failure = &DNSError{name: fqdn, server: server, message: "server misbehaving"}
+				}
+				if !q.done {
+					pending = true
+				}
+			}
+			if !pending {
+				return dns_addresses(questions), nil, nil
+			}
+		}
+	}
+	// Some addresses are better than none, as when an IPv6 query fails.
+	addrs := dns_addresses(questions)
+	if len(addrs) > 0 {
+		return addrs, nil, nil
+	}
+	return nil, failure, nil
+}
+
+fn dns_addresses(questions []DNSQuestion) []str {
+	var addrs []str
+	for _, q := range questions {
+		if q.done {
+			for _, addr := range q.reply.addrs {
+				addrs = append(addrs, addr)
+			}
+		}
+	}
+	return addrs
+}
+
+fn dns_failure(fqdn str, server str, err error) *DNSError {
+	if errors.is(err, &timeout_error) {
+		return &DNSError{name: fqdn, server: server, message: "i/o timeout", timeout: true}
+	}
+	if fe, ok := errors.as<*DNSFormatError>(err); ok {
+		return &DNSError{name: fqdn, server: server, message: "server misbehaving: " + fe.message}
+	}
+	text := err.error()
+	if errno, ok := errors.as<os.Errno>(err); ok {
+		text = errno.error()
+	}
+	return &DNSError{name: fqdn, server: server, message: text, cause: err}
+}
+
+// Sends the unanswered questions to server and waits up to the configured
+// timeout for the replies, recording each in its question. A failure is
+// for when the server did not answer them all.
+fn (conf *DNSConfig) exchange(server str, fqdn str, questions []DNSQuestion) (*DNSError, error) {
+	for i := 0; i < len(questions); i++ {
+		q := &questions[i]
+		if !q.done {
+			q.id = u16(rand.next_u32())
+			q.query = dns_query(q.id, fqdn, q.qtype)
+		}
+	}
+	if conf.use_tcp {
+		for i := 0; i < len(questions); i++ {
+			q := &questions[i]
+			if q.done {
+				continue
+			}
+			reply, err := exchange_tcp(server, q, fqdn, time.monotonic_now() + conf.timeout.ns)
+			if err != nil {
+				if is_cancellation(err) {
+					return nil, err
+				}
+				return dns_failure(fqdn, server, err), nil
+			}
+			q.reply = reply
+			q.done = true
+		}
+		return nil, nil
+	}
+
+	conn, err := dial_udp("udp", server)
+	if err != nil {
+		return dns_failure(fqdn, server, err), nil
+	}
+	defer conn.close()
+	pending := 0
+	for i := 0; i < len(questions); i++ {
+		if !questions[i].done {
+			if _, err = conn.write(questions[i].query); err != nil {
+				if is_cancellation(err) {
+					return nil, err
+				}
+				return dns_failure(fqdn, server, err), nil
+			}
+			pending++
+		}
+	}
+	// A reply that fills the buffer may have been cut short; it is asked
+	// again over TCP, like a truncated one.
+	buf := make([]u8, 4096)
+	deadline := time.monotonic_now() + conf.timeout.ns
+	for pending > 0 {
+		n, _, timed_out, read_err := conn.read_from_until(buf, deadline)
+		if timed_out {
+			return dns_failure(fqdn, server, &timeout_error), nil
+		}
+		if read_err != nil {
+			if is_cancellation(read_err) {
+				return nil, read_err
+			}
+			return dns_failure(fqdn, server, read_err), nil
+		}
+		for i := 0; i < len(questions); i++ {
+			q := &questions[i]
+			if q.done {
+				continue
+			}
+			reply, matched, parse_err := parse_dns_reply(buf[:n], q.id, fqdn, q.qtype)
+			if !matched {
+				continue
+			}
+			if parse_err == nil && (reply.truncated || n == len(buf)) {
+				reply, parse_err = exchange_tcp(server, q, fqdn, time.monotonic_now() + conf.timeout.ns)
+				if parse_err != nil && is_cancellation(parse_err) {
+					return nil, parse_err
+				}
+			}
+			if parse_err != nil {
+				return dns_failure(fqdn, server, parse_err), nil
+			}
+			q.reply = reply
+			q.done = true
+			pending--
+			break
+		}
+	}
+	return nil, nil
+}
+
+// Asks server the question q over TCP and returns its reply, waiting until
+// the monotonic deadline at most.
+fn exchange_tcp(server str, q *DNSQuestion, fqdn str, deadline i64) (DNSReply, error) {
+	host, port := try split_host_port(server)
+	addr := new(SockAddr)
+	_ = try sockaddr_of(host, port, addr)
+	var reply DNSReply
+	timed_out, err := with_io_deadline(deadline, (io_deadline i64) error => {
+		fd := socket_dial_addr(addr, io_deadline)
+		if fd < 0 {
+			return socket_error("dial " + server, fd)
+		}
+		sock := new(Socket)
+		sock.fd = fd + 1
+		defer socket_close(sock)
+		msg := make([]u8, 0, 2 + len(q.query))
+		msg = put_u16(msg, u16(len(q.query)))
+		msg = append(msg, ...q.query)
+		for written := 0; written < len(msg); {
+			n := socket_write(sock, &msg[written], len(msg) - written)
+			if n <= 0 {
+				return socket_error("write", n)
+			}
+			written += n
+		}
+		size := make([]u8, 2)
+		try read_full_until(sock, size, io_deadline)
+		body := make([]u8, i64(get_u16(size, 0)))
+		try read_full_until(sock, body, io_deadline)
+		r, matched, parse_err := parse_dns_reply(body, q.id, fqdn, q.qtype)
+		if !matched {
+			return dns_malformed("TCP reply does not match the query")
+		}
+		if parse_err != nil {
+			return parse_err
+		}
+		if r.truncated {
+			return dns_malformed("truncated reply over TCP")
+		}
+		reply = r
+		return nil
+	})
+	if timed_out {
+		return reply, &timeout_error
+	}
+	return reply, err
+}
+
+fn read_full_until(sock *Socket, buf []u8, deadline i64) error {
+	for got := 0; got < len(buf); {
+		n := socket_read_until(sock, &buf[got], len(buf) - got, deadline)
+		if n < 0 {
+			return socket_error("read", n)
+		}
+		if n == 0 {
+			return dns_malformed("connection closed mid-reply")
+		}
+		got += n
+	}
+	return nil
+}
+
+// Splits line into fields separated by spaces, tabs or carriage returns.
+fn split_fields(line str) []str {
+	var fields []str
+	start := -1
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if c == ' ' || c == '\t' || c == '\r' {
+			if start >= 0 {
+				fields = append(fields, line[start:i])
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		fields = append(fields, line[start:])
+	}
+	return fields
+}

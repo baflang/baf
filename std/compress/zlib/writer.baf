@@ -1,0 +1,140 @@
+import (
+	"compress/flate"
+	"encoding/binary"
+	"errors"
+	"hash/adler32"
+	"io"
+)
+
+// A streaming zlib encoder with bounded working storage. Use new_writer,
+// new_writer_level, or new_writer_dict to construct a Writer.
+pub type Writer struct {
+	output     io.Writer
+	compressor *flate.Writer
+	header     []u8
+	digest     u32
+	started    bool
+	is_closed  bool
+	err        error
+}
+
+// Returns an encoder using default_compression. The header is written lazily.
+pub fn new_writer(output io.Writer) *Writer {
+	w, _ := new_writer_level(output, default_compression)
+	return w
+}
+
+// Returns an encoder at the specified DEFLATE compression level.
+// Valid levels are 0 through 9, default_compression (-1), and huffman_only (-2).
+pub fn new_writer_level(output io.Writer, level i64) (*Writer, error) {
+	return new_writer_dict(output, level, nil)
+}
+
+// Returns an encoder initialized with a preset dictionary (nil for none).
+// The header stores the checksum of the entire dictionary, and the last 32 KiB
+// are used for compression. The caller may modify dict after this function
+// returns.
+pub fn new_writer_dict(output io.Writer, level i64, dict []u8) (*Writer, error) {
+	compressor, err := flate.new_writer_dict(output, level, dict)
+	if err != nil {
+		return nil, errors.new("zlib: invalid compression level")
+	}
+	w := new(Writer)
+	w.output = output
+	w.compressor = compressor
+	w.header = make_header(level, dict)
+	w.digest = adler32.initial
+	return w, nil
+}
+
+// Discards the current stream and reuses the encoder with the original
+// compression level and preset dictionary, if any.
+pub fn (w *Writer) reset(output io.Writer) void {
+	w.output = output
+	w.compressor.reset(output)
+	w.digest = adler32.initial
+	w.started = false
+	w.is_closed = false
+	w.err = nil
+}
+
+// Accepts uncompressed bytes. Write errors are retained until reset.
+pub fn (w *Writer) write(data []u8) (i64, error) {
+	if err := w.start(); err != nil {
+		return 0, err
+	}
+	n, err := w.compressor.write(data)
+	w.digest = adler32.update(w.digest, data[:n])
+	w.err = err
+	return n, err
+}
+
+// Makes all pending input available to a decoder while keeping the stream open.
+pub fn (w *Writer) flush() error {
+	try w.start()
+	w.err = w.compressor.flush()
+	return w.err
+}
+
+// Finishes the stream, including its Adler-32 trailer, without closing the
+// underlying writer. Repeated calls return the same result.
+pub fn (w *Writer) close() error {
+	if w.err != nil || w.is_closed {
+		return w.err
+	}
+	try w.start()
+	w.is_closed = true
+	w.err = w.compressor.close()
+	if w.err != nil {
+		return w.err
+	}
+	var trailer [4]u8
+	binary.big_endian().put_u32(trailer[:], w.digest)
+	w.err = w.send(trailer[:])
+	return w.err
+}
+
+fn (w *Writer) start() error {
+	if w.err != nil {
+		return w.err
+	}
+	if w.is_closed {
+		return closed()
+	}
+	if !w.started {
+		w.err = w.send(w.header)
+		w.started = w.err == nil
+	}
+	return w.err
+}
+
+fn (w *Writer) send(data []u8) error {
+	n := try w.output.write(data)
+	if n != len(data) {
+		return io.short_write()
+	}
+	return nil
+}
+
+fn make_header(level i64, dict []u8) []u8 {
+	// A 32 KiB window, DEFLATE compression method, and FLEVEL hint.
+	header := []u8{(max_window_info << 4) | method_deflate, 0}
+	switch {
+	case level == default_compression || level == 6:
+		header[1] = 2 << 6
+	case level >= 7:
+		header[1] = 3 << 6
+	case level >= 2:
+		header[1] = 1 << 6
+	}
+	if dict != nil {
+		header[1] = header[1] | flag_dictionary
+	}
+	order := binary.big_endian()
+	// FCHECK makes the complete 16-bit header divisible by 31.
+	header[1] += u8((31 - order.u16(header) % 31) % 31)
+	if dict != nil {
+		header = order.append_u32(header, adler32.checksum(dict))
+	}
+	return header
+}

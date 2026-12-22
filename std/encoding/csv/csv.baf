@@ -1,0 +1,293 @@
+//! Streaming comma-separated value (CSV) records over `io.Reader` and `io.Writer`.
+//!
+//! Each record is a slice of strings. Double quotes enclose fields containing
+//! delimiters or line breaks, and two consecutive quotes represent one quote.
+//! Readers accept LF and CRLF record endings. Writers use LF by default.
+
+import (
+	"bufio"
+	"errors"
+	"io"
+	"iter"
+)
+
+type FieldState enum {
+	start
+	unquoted
+	quoted
+	closed
+}
+
+fn valid_comma(c u8) bool {
+	return c > 0 && c < 0x80 && c != '"' && c != '\r' && c != '\n'
+}
+
+// Reads CSV records from a stream. Use new_reader to construct a Reader.
+pub type Reader struct {
+	// ASCII field delimiter, initially ','. It cannot be NUL, quote, CR or LF.
+	pub comma             u8
+	// Expected field count. Zero learns the count from the first record.
+	// A negative value allows any number of fields.
+	pub fields_per_record i64
+	input                 *bufio.Reader
+	err                   error
+}
+
+// Returns a Reader for the given input stream.
+pub fn new_reader(input io.Reader) *Reader {
+	r := new(Reader)
+	r.comma = ','
+	if input != nil {
+		r.input = bufio.new_reader(input)
+	}
+	return r
+}
+
+// Reads the next record. Blank lines are skipped and spaces are preserved.
+// Line breaks inside quoted fields are preserved, including CRLF.
+// The final record may end at EOF.
+// At the end of the stream returns io.eof(). On a field count mismatch,
+// returns the record and an error. Other read or syntax errors stop the reader.
+pub fn (r *Reader) read() ([]str, error) {
+	if r == nil || r.input == nil {
+		return nil, errors.new("csv: reader input is nil")
+	}
+	if r.err != nil {
+		return nil, r.err
+	}
+	if !valid_comma(r.comma) {
+		return nil, errors.new("csv: invalid delimiter")
+	}
+	record, err := r.read_record()
+	if err != nil {
+		r.err = err
+		return nil, err
+	}
+	if r.fields_per_record == 0 {
+		r.fields_per_record = len(record)
+	} else if r.fields_per_record > 0 && len(record) != r.fields_per_record {
+		return record, errors.new("csv: wrong number of fields")
+	}
+	return record, nil
+}
+
+// Reads all remaining records until EOF. On error, returns the complete,
+// valid records read before the error.
+pub fn (r *Reader) read_all() ([][]str, error) {
+	var records [][]str
+	for {
+		record, err := r.read()
+		if err != nil {
+			if err == io.eof() {
+				return records, nil
+			}
+			return records, err
+		}
+		records = append(records, record)
+	}
+	return records, nil
+}
+
+// Returns an iterator over the remaining records, for `try for`. It ends at
+// EOF, and returns any error from read, including a field count mismatch.
+// After `break`, the reader continues with the next record.
+pub fn (r *Reader) records() iter.TrySeq<[]str> {
+	return yield => {
+		for {
+			record, err := r.read()
+			if err == io.eof() {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !yield(record) {
+				return nil
+			}
+		}
+		return nil
+	}
+}
+
+fn (r *Reader) read_byte(in_quotes bool) (u8, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	c := try r.input.read_byte()
+	if c == '\r' && !in_quotes {
+		next, err := r.input.peek(1)
+		if err != nil {
+			r.err = err
+		} else if next[0] == '\n' {
+			return r.input.read_byte()
+		}
+	}
+	return c, nil
+}
+
+fn (r *Reader) read_record() ([]str, error) {
+	var record []str
+	var field []u8
+	state := FieldState.start
+	for {
+		c, err := r.read_byte(state == .quoted)
+		if err != nil {
+			if err != io.eof() {
+				return nil, err
+			}
+			if state == .quoted {
+				return nil, errors.new("csv: unterminated quoted field")
+			}
+			if state == .start && len(record) == 0 {
+				return nil, err
+			}
+			r.err = err
+			return append(record, str(field)), nil
+		}
+
+		if state == .quoted {
+			if c == '"' {
+				state = .closed
+			} else {
+				field = append(field, c)
+			}
+			continue
+		}
+		if state == .closed && c == '"' {
+			field = append(field, c)
+			state = .quoted
+			continue
+		}
+
+		if c == r.comma || c == '\n' {
+			if c == '\n' && state == .start && len(record) == 0 {
+				continue
+			}
+			record = append(record, str(field))
+			if c == '\n' {
+				return record, nil
+			}
+			field = field[:0]
+			state = .start
+			continue
+		}
+
+		if state == .closed {
+			return nil, errors.new("csv: unexpected character after closing quote")
+		}
+		if c == '"' {
+			if state != .start {
+				return nil, errors.new("csv: quote in unquoted field")
+			}
+			state = .quoted
+		} else {
+			field = append(field, c)
+			state = .unquoted
+		}
+	}
+	return nil, nil
+}
+
+// Writes CSV records to a stream. Use new_writer to construct a Writer.
+pub type Writer struct {
+	// ASCII field delimiter, initially ','. It cannot be NUL, quote, CR or LF.
+	pub comma    u8
+	// Uses CRLF record endings when true, or LF when false.
+	pub use_crlf bool
+	output       *bufio.Writer
+	err          error
+}
+
+// Returns a buffered Writer for the given output stream.
+pub fn new_writer(output io.Writer) *Writer {
+	w := new(Writer)
+	w.comma = ','
+	if output != nil {
+		w.output = bufio.new_writer(output)
+	}
+	return w
+}
+
+// Writes one record, quoting fields as needed. A record with no fields writes
+// a blank line. Call flush after the final write to deliver buffered data.
+pub fn (w *Writer) write(record []str) error {
+	if w == nil || w.output == nil {
+		return errors.new("csv: writer output is nil")
+	}
+	if w.err != nil {
+		return w.err
+	}
+	if !valid_comma(w.comma) {
+		return errors.new("csv: invalid delimiter")
+	}
+	w.err = w.write_record(record)
+	return w.err
+}
+
+// Writes all records and flushes the buffered output.
+pub fn (w *Writer) write_all(records [][]str) error {
+	for _, record := range records {
+		try w.write(record)
+	}
+	return w.flush()
+}
+
+// Flushes buffered data to the underlying io.Writer and returns any error.
+pub fn (w *Writer) flush() error {
+	if w == nil || w.output == nil {
+		return errors.new("csv: writer output is nil")
+	}
+	if w.err == nil {
+		w.err = w.output.flush()
+	}
+	return w.err
+}
+
+fn (w *Writer) write_record(record []str) error {
+	for i, field := range record {
+		if i > 0 {
+			try w.output.write_byte(w.comma)
+		}
+		if needs_quotes(field, w.comma) || (len(record) == 1 && len(field) == 0) {
+			try w.write_quoted(field)
+		} else {
+			try w.write_text(field)
+		}
+	}
+	if w.use_crlf {
+		try w.output.write_byte('\r')
+	}
+	return w.output.write_byte('\n')
+}
+
+fn needs_quotes(field str, comma u8) bool {
+	for i := 0; i < len(field); i++ {
+		c := field[i]
+		if c == comma || c == '"' || c == '\r' || c == '\n' {
+			return true
+		}
+	}
+	return false
+}
+
+fn (w *Writer) write_quoted(field str) error {
+	try w.output.write_byte('"')
+	start := 0
+	for i := 0; i < len(field); i++ {
+		if field[i] == '"' {
+			try w.write_text(field[start:i + 1])
+			try w.output.write_byte('"')
+			start = i + 1
+		}
+	}
+	try w.write_text(field[start:])
+	return w.output.write_byte('"')
+}
+
+fn (w *Writer) write_text(s str) error {
+	n := try w.output.write_string(s)
+	if n != len(s) {
+		return io.short_write()
+	}
+	return nil
+}

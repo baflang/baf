@@ -1,0 +1,587 @@
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/acme"
+	"net/http"
+	"net/http/httptest"
+	"net/tls"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+fn restore_cache_env(key str, value str, present bool) void {
+	if present {
+		_ = os.setenv(key, value)
+	} else {
+		_ = os.unsetenv(key)
+	}
+}
+
+fn test_default_cache_dir(t *testing.T) void {
+	old_xdg, had_xdg := os.lookup_env("XDG_CACHE_HOME")
+	old_home, had_home := os.lookup_env("HOME")
+	defer restore_cache_env("XDG_CACHE_HOME", old_xdg, had_xdg)
+	defer restore_cache_env("HOME", old_home, had_home)
+
+	_ = os.setenv("XDG_CACHE_HOME", "/cache")
+	_ = os.setenv("HOME", "/home/user")
+	dir, err := default_cache_dir()
+	t.assert(err == nil && dir == "/cache/baf-autocert", "prefer XDG_CACHE_HOME")
+
+	_ = os.unsetenv("XDG_CACHE_HOME")
+	dir, err = default_cache_dir()
+	t.assert(err == nil && dir == "/home/user/.cache/baf-autocert", "fall back to HOME")
+
+	_ = os.unsetenv("HOME")
+	wd, werr := os.getwd()
+	t.assert(werr == nil, "get working directory")
+	dir, err = default_cache_dir()
+	t.assert(err == nil && dir == filepath.join(wd, ".baf-autocert"), "fall back to the working directory")
+}
+
+fn test_idna_and_policy(t *testing.T) void {
+	// RFC 3492 punycode A-label conversion & lowercase normalization.
+	b, err := normalize_domain("Bücher.EXAMPLE.")
+	t.assert(err == nil && b == "xn--bcher-kva.example", "bücher -> " + b)
+
+	m, err := normalize_domain("MÜNCHEN.de")
+	t.assert(err == nil && m == "xn--mnchen-3ya.de", "münchen -> " + m)
+
+	jp, err := normalize_domain("日本語.jp")
+	t.assert(err == nil && jp == "xn--wgv71a119e.jp", "日本語 -> " + jp)
+
+	_, err = normalize_domain("192.0.2.1")
+	t.assert(err != nil, "reject IPv4")
+	_, err = normalize_domain("2001:db8::1")
+	t.assert(err != nil, "reject IPv6")
+	_, err = normalize_domain("intranet")
+	t.assert(err != nil, "reject dotless")
+
+	wp := host_whitelist("bücher.example", "App.Test")
+	t.assert(wp("xn--bcher-kva.example") == nil, "whitelist matches IDNA A-label")
+	t.assert(wp("app.test") == nil, "whitelist matches lowercase ASCII")
+	t.assert(wp("evil.test") != nil, "whitelist rejects unknown host")
+
+	// On-demand rate limiter enforces per-name and global limits.
+	rl := new_rate_limiter(&OnDemandConfig{
+		per_name_rate_limit: 2,
+		per_name_window: time.minutes(10),
+		global_rate_limit: 3,
+		global_window: time.minutes(10),
+	})
+	t0 := time.unix(1700000000, 0)
+	t.assert(rl.allow("a.example.test", t0) == nil, "a #1")
+	t.assert(rl.allow("a.example.test", t0.add(time.seconds(1))) == nil, "a #2")
+	t.assert(rl.allow("a.example.test", t0.add(time.seconds(2))) != nil, "a #3 per-name limit")
+	t.assert(rl.allow("b.example.test", t0.add(time.seconds(2))) == nil, "b #1 allowed globally")
+	t.assert(rl.allow("c.example.test", t0.add(time.seconds(3))) != nil, "c #1 global limit")
+	t.assert(rl.allow("a.example.test", t0.add(time.minutes(11))) == nil, "window slides forward")
+}
+
+fn test_dircache_perms_keys_and_stale_locks(t *testing.T) void {
+	tmp, err := os.mkdir_temp("", "baf-dircache-*")
+	t.assert(err == nil, "mkdir_temp")
+	defer os.remove_all(tmp)
+
+	root := filepath.join(tmp, "cache")
+	dc, err := new_dir_cache_with_options(root, DirCacheOptions{
+		stale_lock_timeout: time.milliseconds(80),
+		lock_poll_interval: time.milliseconds(10),
+		lock_wait_timeout: time.seconds(2),
+	})
+	t.assert(err == nil, "new_dir_cache")
+
+	key := "ca.test-1234/keys/example.test.key"
+	t.assert(dc.put(key, []u8("secret-key")) == nil, "put key")
+	t.assert(dc.put("ca.test-1234/certs/example.test.pem", []u8("cert")) == nil, "put cert")
+
+	// Verify 0700 directory and 0600 file permissions.
+	finfo, err := os.stat(filepath.join(root, "ca.test-1234", "keys", "example.test.key"))
+	t.assert(err == nil, "stat key")
+	t.assert((finfo.mode & u32(0x1ff)) == u32(0x180), "key file mode 0600")
+	dinfo, err := os.stat(filepath.join(root, "ca.test-1234", "keys"))
+	t.assert(err == nil, "stat keys dir")
+	t.assert((dinfo.mode & u32(0x1ff)) == u32(0x1c0), "dir mode 0700")
+
+	got, err := dc.get(key)
+	t.assert(err == nil && str(got) == "secret-key", "get key")
+	_, err = dc.get("ca.test-1234/certs/missing.pem")
+	t.assert(errors.is(err, err_cache_miss()), "miss sentinel")
+
+	listed, err := dc.list("ca.test-1234/certs/")
+	t.assert(err == nil && len(listed) == 1 && listed[0] == "ca.test-1234/certs/example.test.pem", "list prefix")
+
+	t.assert(dc.delete(key) == nil, "delete key")
+	t.assert(errors.is(dc.delete(key), err_cache_miss()), "delete missing")
+
+	// Invalid keys rejected.
+	for _, bad := range []str{"", "/abs", "a//b", "../escape", "a\\b", "a/b$c"} {
+		t.assert(dc.put(bad, []u8("x")) != nil, "reject bad key: " + bad)
+	}
+
+	// Lock mutual exclusion across two DirCache handles + stale lock expiry.
+	dc2, err := new_dir_cache_with_options(root, DirCacheOptions{
+		stale_lock_timeout: time.milliseconds(80),
+		lock_poll_interval: time.milliseconds(10),
+		lock_wait_timeout: time.seconds(2),
+	})
+	t.assert(err == nil, "dc2")
+	lkey := "ca.test-1234/certs/example.test.lock"
+	t.assert(dc.lock(lkey) == nil, "dc acquires lock")
+	_ = task.sleep(time.milliseconds(120))
+	// Stale lock is reaped cleanly by dc2 after stale_lock_timeout.
+	t.assert(dc2.lock(lkey) == nil, "dc2 breaks stale lock")
+	t.assert(dc2.unlock(lkey) == nil, "dc2 unlocks")
+	t.assert(dc.unlock(lkey) == nil, "dc unlocks old fd")
+}
+
+fn test_renewal_ari_and_backoff_math(t *testing.T) void {
+	base := time.unix(1700000000, 0)
+
+	// > 10 days -> 2/3 lifetime (+/- small jitter).
+	long_end := base.add(time.hours(90 * 24))
+	r_long := compute_fallback_renewal(base, long_end)
+	long_days := r_long.sub(base).seconds() / 86400.0
+	t.assert(long_days >= 55.0 && long_days <= 65.0, "90d cert renews around day 60")
+
+	// <= 10 days -> 1/2 lifetime (+/- small jitter).
+	short_end := base.add(time.hours(6 * 24))
+	r_short := compute_fallback_renewal(base, short_end)
+	short_days := r_short.sub(base).seconds() / 86400.0
+	t.assert(short_days >= 2.5 && short_days <= 3.5, "6d cert renews around day 3")
+
+	// ARI Retry-After clamped to [1h, 24h].
+	d_low := clamp_ari_interval(true, base.add(time.minutes(5)), base, time.Duration{}, time.Duration{})
+	t.assert(d_low.ns == time.hours(1).ns, "ARI min clamp 1h")
+	d_high := clamp_ari_interval(true, base.add(time.hours(72)), base, time.Duration{}, time.Duration{})
+	t.assert(d_high.ns == time.hours(24).ns, "ARI max clamp 24h")
+	d_mid := clamp_ari_interval(true, base.add(time.hours(6)), base, time.Duration{}, time.Duration{})
+	t.assert(d_mid.ns == time.hours(6).ns, "ARI pass-through 6h")
+
+	// Backoff honors rateLimited Retry-After and caps at until_next.
+	rl_err := &acme.Error{
+		status_code: 429,
+		kind: acme.err_rate_limited,
+		retry_after: base.add(time.minutes(15)),
+		has_retry_after: true,
+	}
+	delay := compute_retry_delay(0, rl_err, base, time.seconds(5), time.hours(1), time.hours(2))
+	t.assert(delay.ns >= time.minutes(15).ns, "backoff honors Retry-After")
+	capped := compute_retry_delay(0, rl_err, base, time.seconds(5), time.hours(1), time.minutes(5))
+	t.assert(capped.ns == time.minutes(5).ns, "backoff caps at until_next")
+}
+
+fn make_self_signed_pair(t *testing.T, domain str, not_before time.Time, not_after time.Time) ([]u8, []u8) {
+	ec := ecdsa.generate_key(.p256)
+	t.assert(ec != nil, "gen key")
+	key, err := x509.new_ecdsa_private_key(ec)
+	t.assert(err == nil, "wrap key")
+	pub_info, err := key.public_key()
+	t.assert(err == nil, "pub key")
+	der, err := x509.create_certificate(&x509.CertificateTemplate{
+		serial_number: []u8{0x07, 0x01},
+		subject: x509.Name{common_name: domain},
+		not_before: not_before,
+		not_after: not_after,
+		dns_names: []str{domain},
+		key_usage: x509.key_usage_digital_signature,
+		ext_key_usage: []str{x509.ext_key_usage_server_auth},
+		basic_constraints_valid: true,
+		authority_key_id: []u8{0xaa, 0xbb, 0xcc, 0xdd},
+	}, nil, pub_info, key)
+	t.assert(err == nil, "create cert")
+	pkcs8, err := x509.marshal_pkcs8_private_key(key)
+	t.assert(err == nil, "marshal pkcs8")
+	cert_pem, err := pem.encode(pem.Block{label: "CERTIFICATE", data: der})
+	t.assert(err == nil, "encode cert pem")
+	key_pem, err := pem.encode(pem.Block{label: "PRIVATE KEY", data: pkcs8})
+	t.assert(err == nil, "encode key pem")
+	return cert_pem, key_pem
+}
+
+fn test_import_export_account_recovery_and_events(t *testing.T) void {
+	tmp, err := os.mkdir_temp("", "baf-mgr-unit-*")
+	t.assert(err == nil, "mkdir_temp")
+	defer os.remove_all(tmp)
+
+	cache, err := new_dir_cache(filepath.join(tmp, "cache"))
+	t.assert(err == nil, "new_dir_cache")
+
+	var log_buf bytes.Buffer
+	logger := log.json(&log_buf, log.HandlerOptions{})
+	var ev_mu sync.Mutex
+	var events []Event
+
+	var mu sync.Mutex
+	lookup_hits := i64(0)
+	register_hits := i64(0)
+	orders := i64(0)
+	base := ""
+	ca_ec := ecdsa.generate_key(.p256)
+	ca_key, _ := x509.new_ecdsa_private_key(ca_ec)
+	ca_pub, _ := ca_key.public_key()
+	now := time.now()
+	ca_der, _ := x509.create_certificate(&x509.CertificateTemplate{
+		serial_number: []u8{0x01},
+		subject: x509.Name{common_name: "Unit Root"},
+		not_before: now.add(time.hours(-24)),
+		not_after: now.add(time.hours(24 * 365)),
+		key_usage: x509.key_usage_cert_sign | x509.key_usage_crl_sign,
+		basic_constraints_valid: true,
+		is_ca: true,
+		subject_key_id: []u8{0x10, 0x20, 0x30, 0x40},
+	}, nil, ca_pub, ca_key)
+	ca_cert, _ := x509.parse_certificate(ca_der)
+	ca_pem, _ := pem.encode(pem.Block{label: "CERTIFICATE", data: ca_der})
+	roots := x509.new_cert_pool()
+	_ = roots.append_certs_from_pem(ca_pem)
+	ari_revoked := false
+	fail_primary := false
+
+	scope_err := task.scope((scope task.Scope) error => {
+		srv, serr := httptest.new_server(scope, http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+			w.header().set("Replay-Nonce", "unit-nonce")
+			switch r.url.path {
+			case "/dir":
+				w.header().set("Content-Type", "application/json")
+				_, _ = io.write_string(w, "{\"newNonce\":\"" + base + "/nonce\",\"newAccount\":\"" + base + "/acct\",\"newOrder\":\"" + base + "/order\",\"renewalInfo\":\"" + base + "/ari\"}")
+			case "/nonce":
+				w.write_header(http.status_no_content)
+			case "/acct":
+				raw, _ := io.read_all(r.body)
+				var jws acme.JWS
+				_ = json.unmarshal(raw, &jws)
+				payload, _ := base64.raw_url.decode_string(jws.payload)
+				pstr := str(payload)
+				w.header().set("Location", base + "/acct/1")
+				w.header().set("Content-Type", "application/json")
+				mu.lock()
+				if strings.contains(pstr, "onlyReturnExisting") {
+					lookup_hits++
+					if register_hits == 0 {
+						mu.unlock()
+						w.header().set("Content-Type", acme.media_type_problem_json)
+						w.write_header(http.status_bad_request)
+						_, _ = io.write_string(w, "{\"type\":\"" + acme.err_account_does_not_exist + "\",\"detail\":\"missing\"}")
+						return
+					}
+					mu.unlock()
+					_, _ = io.write_string(w, "{\"status\":\"valid\"}")
+					return
+				}
+				register_hits++
+				mu.unlock()
+				w.write_header(http.status_created)
+				_, _ = io.write_string(w, "{\"status\":\"valid\"}")
+			case "/order":
+				mu.lock()
+				fp := fail_primary
+				orders++
+				ord_id := orders
+				mu.unlock()
+				if fp {
+					w.header().set("Content-Type", acme.media_type_problem_json)
+					w.write_header(http.status_service_unavailable)
+					_, _ = io.write_string(w, "{\"type\":\"" + acme.err_server_internal + "\",\"detail\":\"primary down\"}")
+					return
+				}
+				// Slow slightly to verify concurrent coalescing.
+				_ = task.sleep(time.milliseconds(40))
+				w.header().set("Location", base + "/order/" + port_str(ord_id))
+				w.header().set("Content-Type", "application/json")
+				w.write_header(http.status_created)
+				_, _ = io.write_string(w, "{\"status\":\"ready\",\"authorizations\":[],\"finalize\":\"" + base + "/fin\"}")
+			case "/fin":
+				raw, _ := io.read_all(r.body)
+				var jws acme.JWS
+				_ = json.unmarshal(raw, &jws)
+				payload, _ := base64.raw_url.decode_string(jws.payload)
+				var freq struct_fin
+				_ = json.unmarshal(payload, &freq)
+				csr_der, _ := base64.raw_url.decode_string(freq.csr)
+				// Mint cert using the manager's CSR public key by parsing it via cert helper.
+				// Store CSR bytes for /cert response.
+				save_last_csr(&mu, csr_der)
+				w.header().set("Content-Type", "application/json")
+				_, _ = io.write_string(w, "{\"status\":\"valid\",\"certificate\":\"" + base + "/cert\"}")
+			case "/cert":
+				// Handled via dedicated mock certs in import/export & ARI test below.
+				w.write_header(http.status_not_found)
+			default:
+				if strings.has_prefix(r.url.path, "/ari/") {
+					mu.lock()
+					rev := ari_revoked
+					mu.unlock()
+					tnow := time.now()
+					start := time.format_rfc3339(tnow.add(time.seconds(-10)))
+					end := time.format_rfc3339(tnow.add(time.seconds(-1)))
+					expl := "https://ca.test/early"
+					if rev {
+						expl = "https://ca.test/revoked-cert"
+					}
+					w.header().set("Retry-After", "3600")
+					w.header().set("Content-Type", "application/json")
+					_, _ = io.write_string(w, "{\"suggestedWindow\":{\"start\":\"" + start + "\",\"end\":\"" + end + "\"},\"explanationURL\":\"" + expl + "\"}")
+					return
+				}
+				w.write_header(http.status_not_found)
+			}
+		}))
+		if serr != nil {
+			return serr
+		}
+		defer srv.close()
+		base = srv.url
+
+		// 1) Account persistence + lost URL recovery via onlyReturnExisting.
+		client := &acme.Client{directory_url: base + "/dir", http_client: srv.client(), roots: roots}
+		t.assert(ensure_account(client, cache, "default", "ops@example.test", false, nil) != nil, "accept_tos required")
+		t.assert(ensure_account(client, cache, "default", "ops@example.test", true, nil) == nil, "register account")
+		orig_url := client.account_url
+		t.assert(orig_url == base + "/acct/1", "account URL recorded")
+
+		// Wipe uri from cached JSON to simulate lost account URL.
+		ak, _ := account_cache_key(ca_scope(base + "/dir"), "default")
+		raw_acct, _ := cache.get(ak)
+		var rec stored_account
+		_ = json.unmarshal(raw_acct, &rec)
+		rec.uri = ""
+		wiped, _ := json.marshal(&rec)
+		t.assert(cache.put(ak, wiped) == nil, "write wiped account")
+
+		client2 := &acme.Client{directory_url: base + "/dir", http_client: srv.client(), roots: roots}
+		t.assert(ensure_account(client2, cache, "default", "ops@example.test", true, nil) == nil, "recover account")
+		t.assert(client2.account_url == orig_url, "recovered original account URL")
+		mu.lock()
+		t.assert(register_hits == 1 && lookup_hits >= 2, "recovered via onlyReturnExisting without re-registering")
+		mu.unlock()
+
+		// 2) Fallback CA without fallback_accept_tos is rejected.
+		_, ferr := new_manager(ManagerConfig{
+			directory_url: base + "/dir",
+			fallback_directory_url: "https://other.test/dir",
+			fallback_accept_tos: false,
+		})
+		t.assert(ferr != nil, "fallback CA requires explicit fallback_accept_tos")
+
+		// 3) Import/export PEM files (certbot-style), expired/mismatch rejection, and ARI/revocation events.
+		mgr, merr := new_manager(ManagerConfig{
+			directory_url: base + "/dir",
+			accept_tos: true,
+			host_policy: host_whitelist("import.example.test"),
+			cache: cache,
+			http_client: srv.client(),
+			roots: roots,
+			logger: logger,
+			on_event: (ev Event) void => {
+				ev_mu.lock()
+				events = append(events, ev)
+				ev_mu.unlock()
+			},
+			loop_poll_interval: time.milliseconds(50),
+			ari_min_interval: time.milliseconds(50),
+			ari_max_interval: time.seconds(1),
+		})
+		if merr != nil {
+			return merr
+		}
+
+		// No policy & no on_demand rejects unknown SNI.
+		bare_mgr, _ := new_manager(ManagerConfig{directory_url: base + "/dir", logger: log.discard()})
+		_, berr := bare_mgr.get_certificate(&tls.ClientHelloInfo{server_name: "unknown.example.test"})
+		t.assert(berr != nil, "bare manager rejects unknown SNI")
+
+		// Reject IP literal and dotless name.
+		_, ierr := mgr.get_certificate(&tls.ClientHelloInfo{server_name: "127.0.0.1"})
+		t.assert(ierr != nil, "reject IP literal SNI")
+		_, derr := mgr.get_certificate(&tls.ClientHelloInfo{server_name: "localhost"})
+		t.assert(derr != nil, "reject dotless SNI")
+
+		// Import valid PEM pair via files.
+		cert_pem, key_pem := make_self_signed_pair(t, "import.example.test", now.add(time.hours(-1)), now.add(time.hours(24 * 30)))
+		cpath := filepath.join(tmp, "fullchain.pem")
+		kpath := filepath.join(tmp, "privkey.pem")
+		t.assert(os.write_file(cpath, cert_pem, u32(0x180)) == nil, "write fullchain")
+		t.assert(os.write_file(kpath, key_pem, u32(0x180)) == nil, "write privkey")
+
+		st, imp_err := mgr.import_files("import.example.test", cpath, kpath)
+		t.assert(imp_err == nil && st.name == "import.example.test", "import_files succeeded")
+		t.assert(!st.next_renewal.is_zero(), "next_renewal exposed")
+
+		exp_cert, exp_key, eerr := mgr.export_pem("import.example.test")
+		t.assert(eerr == nil && str(exp_cert) == str(cert_pem) && str(exp_key) == str(key_pem), "export_pem round-trips")
+
+		// Reject expired and mismatched imports.
+		old_c, old_k := make_self_signed_pair(t, "import.example.test", now.add(time.hours(-48)), now.add(time.hours(-1)))
+		_, xerr := mgr.import_pem("import.example.test", old_c, old_k)
+		t.assert(xerr != nil, "reject expired import")
+		_, mis_err := mgr.import_pem("wrong.example.test", cert_pem, key_pem)
+		t.assert(mis_err != nil, "reject hostname mismatch import")
+
+		// Trigger ARI early renewal + revocation detection events and inspect JSON log output.
+		mu.lock()
+		ari_revoked = true
+		mu.unlock()
+		updated, aerr := mgr.refresh_ari("import.example.test")
+		t.assert(aerr == nil, "refresh_ari: " + err_str(aerr))
+		t.assert(updated.revoked, "revocation detected")
+		t.assert(!updated.next_renewal.after(time.now()), "ARI moved next_renewal earlier")
+
+		// Corrupt cached cert does not crash self-healing startup.
+		_ = cache.put(ca_scope(base + "/dir") + "/certs/corrupt.example.test.pem", []u8("not-pem"))
+		_ = cache.put(ca_scope(base + "/dir") + "/keys/corrupt.example.test.key", []u8("not-pem"))
+		t.assert(mgr.start(scope) == nil, "start survives corrupt cache entry")
+		t.assert(mgr.start(scope) != nil, "double start rejected")
+		mgr.shutdown()
+
+		// Manager.tls_config() stays protocol-agnostic, and http_handler enables http-01.
+		t.assert(len(mgr.tls_config().alpn_protocols) == 0, "tls_config has no hardcoded ALPN")
+		authz := &acme.Authorization{
+			identifier: acme.Identifier{kind: "dns", value: "app.example.test"},
+			challenges: []*acme.Challenge{
+				&acme.Challenge{kind: acme.challenge_http01, url: "https://acme.test/c/http", token: "tok_http"},
+				&acme.Challenge{kind: acme.challenge_tls_alpn01, url: "https://acme.test/c/alpn", token: "tok_alpn"},
+			},
+		}
+		msel := mgr.primary.solver.select_challenges(authz)
+		t.assert(len(msel) == 1 && msel[0].kind == acme.challenge_tls_alpn01, "manager defaults to tls-alpn-01 only")
+		_ = mgr.http_handler(nil)
+		msel = mgr.primary.solver.select_challenges(authz)
+		t.assert(len(msel) == 2 && msel[0].kind == acme.challenge_tls_alpn01 && msel[1].kind == acme.challenge_http01, "manager http_handler enables http-01")
+
+		// Confirm events reached both callback and std/log JSON output.
+		saw_issued := false
+		saw_ari := false
+		saw_revoked := false
+		ev_mu.lock()
+		for _, ev := range events {
+			if ev.kind == .issued {
+				saw_issued = true
+			}
+			if ev.kind == .ari_early_renewal {
+				saw_ari = true
+			}
+			if ev.kind == .revocation_detected {
+				saw_revoked = true
+			}
+		}
+		ev_mu.unlock()
+		t.assert(saw_issued && saw_ari && saw_revoked, "callback received issued, ari_early_renewal, revocation_detected")
+		log_out := log_buf.string()
+		t.assert(strings.contains(log_out, "import.example.test") && strings.contains(log_out, "ari_early_renewal") && strings.contains(log_out, "revocation_detected"), "std/log recorded events")
+		_ = ca_cert
+		return nil
+	})
+	t.assert(scope_err == nil, "manager unit scope: " + err_str(scope_err))
+}
+
+type struct_fin struct {
+	pub csr str
+}
+
+var last_csr_bytes []u8
+
+fn save_last_csr(mu *sync.Mutex, csr []u8) void {
+	mu.lock()
+	last_csr_bytes = csr
+	mu.unlock()
+}
+
+fn test_manager_listener_and_listen_and_serve(t *testing.T) void {
+	now := time.now()
+	cert_pem, key_pem := make_self_signed_pair(t, "svc.example.test", now.add(time.hours(-1)), now.add(time.hours(24 * 30)))
+	mgr, err := new_manager(ManagerConfig{
+		directory_url: "https://acme.example.test/dir",
+		accept_tos: true,
+		host_policy: host_whitelist("svc.example.test"),
+		logger: log.discard(),
+	})
+	t.assert(err == nil, "new_manager")
+	_, err = mgr.import_pem("svc.example.test", cert_pem, key_pem)
+	t.assert(err == nil, "import_pem")
+
+	app := http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+		_, _ = io.write_string(w, "ok")
+	})
+
+	// listener() returns a protocol-agnostic *tls.Listener usable with http.serve().
+	ln, err := mgr.listener("127.0.0.1:0")
+	t.assert(err == nil, "mgr.listener: " + err_str(err))
+	ln_addr := ln.addr().string()
+	scope_err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		srv := &http.Server{handler: app}
+		defer srv.shutdown()
+		scope.spawn(() error => {
+			return srv.serve(ln)
+		})
+		conn, derr := tls.dial("tcp4", ln_addr, &tls.Config{
+			server_name: "svc.example.test",
+			insecure_skip_verify: true,
+			alpn_protocols: []str{"http/1.1"},
+		})
+		if derr != nil {
+			return derr
+		}
+		defer conn.close()
+		t.assert(conn.connection_state().alpn_protocol == "", "listener() does not hardcode http/1.1 ALPN")
+		_ = try io.write_string(conn, "GET / HTTP/1.1\r\nHost: svc.example.test\r\nConnection: close\r\n\r\n")
+		reply := try io.read_all(conn)
+		t.assert(strings.has_suffix(str(reply), "ok"), "http.serve over mgr.listener")
+		return nil
+	})
+	t.assert(scope_err == nil, "listener scope: " + err_str(scope_err))
+
+	// listen_and_serve() validates handler, enforces http/1.1 ALPN, and shuts down cleanly.
+	t.assert(mgr.listen_and_serve("127.0.0.1:0", nil) != nil, "nil handler rejected")
+	probe, perr := net.listen("tcp4", "127.0.0.1:0")
+	t.assert(perr == nil, "probe listen")
+	addr := probe.addr().string()
+	_ = probe.close()
+
+	ls_err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		scope.spawn(() error => {
+			return mgr.listen_and_serve(addr, app)
+		})
+		try task.sleep(time.milliseconds(50))
+		conn, derr := tls.dial("tcp4", addr, &tls.Config{
+			server_name: "svc.example.test",
+			insecure_skip_verify: true,
+			alpn_protocols: []str{"http/1.1"},
+		})
+		if derr != nil {
+			return derr
+		}
+		defer conn.close()
+		t.assert(conn.connection_state().alpn_protocol == "http/1.1", "listen_and_serve negotiates http/1.1")
+		_ = try io.write_string(conn, "GET / HTTP/1.1\r\nHost: svc.example.test\r\nConnection: close\r\n\r\n")
+		reply := try io.read_all(conn)
+		t.assert(strings.has_suffix(str(reply), "ok"), "HTTPS via mgr.listen_and_serve")
+
+		_, h2_err := tls.dial("tcp4", addr, &tls.Config{
+			server_name: "svc.example.test",
+			insecure_skip_verify: true,
+			alpn_protocols: []str{"h2"},
+		})
+		alert_err, ok := errors.as<*tls.AlertError>(h2_err)
+		t.assert(ok && alert_err.alert == .no_application_protocol, "listen_and_serve rejects h2-only")
+
+		mgr.shutdown()
+		scope.cancel()
+		return nil
+	})
+	t.assert(ls_err == nil || errors.is(ls_err, task.err_canceled()), "listen_and_serve scope: " + err_str(ls_err))
+	t.assert(mgr.listen_and_serve("127.0.0.1:0", app) != nil, "closed manager rejected")
+}

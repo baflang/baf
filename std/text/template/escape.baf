@@ -1,0 +1,344 @@
+// Fast SIMD-backed escaping routines writing directly into the template render
+// buffer without intermediate string allocations.
+
+import (
+	"hint"
+	"sys"
+)
+
+extern runtime fn baf_html_scan_text(addr u64, len i64) i64
+extern runtime fn baf_html_scan_attr(addr u64, len i64) i64
+extern runtime fn baf_html_scan_js_str(addr u64, len i64) i64
+extern runtime fn baf_html_scan_url_query(addr u64, len i64) i64
+extern runtime fn baf_html_scan_url_norm(addr u64, len i64) i64
+extern runtime fn baf_html_escape_text_into(dst_addr u64, src_addr u64, len i64) i64
+extern runtime fn baf_html_escape_attr_into(dst_addr u64, src_addr u64, len i64) i64
+
+// write_escaped_str appends s to state using the compile-time selected EscMode.
+pub fn (s *RenderState) write_escaped_str(val str, esc EscMode) void {
+	n := len(val)
+	if n == 0 {
+		return
+	}
+	switch esc {
+	case .none, .raw:
+		s.write_str(val)
+	case .html_text:
+		s.write_html_text(val)
+	case .html_attr_dq, .html_attr_sq, .html_attr_uq, .html_rcdata:
+		s.write_html_attr(val)
+	case .js_str_dq, .js_str_sq:
+		s.write_js_str(val)
+	case .js_value:
+		// Safe JS string literal serialization when inserting a plain string in JS value context.
+		s.write_byte('"')
+		s.write_js_str(val)
+		s.write_byte('"')
+	case .url_full:
+		s.write_url_full(val)
+	case .url_part:
+		s.write_url_norm(val)
+	case .url_query:
+		s.write_url_query(val)
+	case .css_str_dq, .css_str_sq:
+		s.write_css_str(val)
+	case .css_value:
+		s.write_css_value(val)
+	case .srcset:
+		s.write_url_norm(val)
+	case .html_comment:
+		// Strip dynamic output inside HTML comments.
+		return
+	}
+}
+
+pub fn (s *RenderState) write_html_text(val str) void {
+	n := len(val)
+	addr := sys.str_data_addr(val)
+	idx := baf_html_scan_text(addr, n)
+	if hint.likely(idx == n) {
+		s.write_str(val)
+		return
+	}
+	s.write_html_text_slow(val, idx)
+}
+
+@hint.Cold{}
+fn (s *RenderState) write_html_text_slow(val str, idx i64) void {
+	n := len(val)
+	rem := n - idx
+	s.ensure(idx + rem * 5)
+	old := len(s.buf)
+	if idx > 0 {
+		s.buf = s.buf[:old + idx]
+		_ = copy(s.buf[old:], val[:idx])
+		old += idx
+	}
+	written := baf_html_escape_text_into(
+		sys.slice_data_addr(s.buf) + u64(old),
+		sys.str_data_addr(val) + u64(idx),
+		rem,
+	)
+	s.buf = s.buf[:old + written]
+}
+
+pub fn (s *RenderState) write_html_attr(val str) void {
+	n := len(val)
+	addr := sys.str_data_addr(val)
+	idx := baf_html_scan_attr(addr, n)
+	if hint.likely(idx == n) {
+		s.write_str(val)
+		return
+	}
+	s.write_html_attr_slow(val, idx)
+}
+
+@hint.Cold{}
+fn (s *RenderState) write_html_attr_slow(val str, idx i64) void {
+	n := len(val)
+	rem := n - idx
+	s.ensure(idx + rem * 5)
+	old := len(s.buf)
+	if idx > 0 {
+		s.buf = s.buf[:old + idx]
+		_ = copy(s.buf[old:], val[:idx])
+		old += idx
+	}
+	written := baf_html_escape_attr_into(
+		sys.slice_data_addr(s.buf) + u64(old),
+		sys.str_data_addr(val) + u64(idx),
+		rem,
+	)
+	s.buf = s.buf[:old + written]
+}
+
+pub fn (s *RenderState) write_js_str(val str) void {
+	n := len(val)
+	idx := baf_html_scan_js_str(sys.str_data_addr(val), n)
+	if hint.likely(idx == n) {
+		s.write_str(val)
+		return
+	}
+	s.write_js_str_slow(val, idx)
+}
+
+@hint.Cold{}
+fn (s *RenderState) write_js_str_slow(val str, idx i64) void {
+	hex := "0123456789abcdef"
+	n := len(val)
+	if idx > 0 {
+		s.write_str(val[:idx])
+	}
+	start := idx
+	for i := idx; i < n; i++ {
+		c := val[i]
+		// Check UTF-8 U+2028 (E2 80 A8) and U+2029 (E2 80 A9).
+		if c == 0xe2 && i + 2 < n && val[i + 1] == 0x80 && (val[i + 2] == 0xa8 || val[i + 2] == 0xa9) {
+			if start < i {
+				s.write_str(val[start:i])
+			}
+			if val[i + 2] == 0xa8 {
+				s.write_str("\\u2028")
+			} else {
+				s.write_str("\\u2029")
+			}
+			i += 2
+			start = i + 1
+			continue
+		}
+		if c < 32 || c == '"' || c == '\'' || c == '\\' || c == '<' || c == '>' ||
+			c == '/' || c == '&' || c == '=' || c == '+' || c == '`' || c == 0x7f {
+			if start < i {
+				s.write_str(val[start:i])
+			}
+			switch c {
+			case '\\':
+				s.write_str("\\\\")
+			case '\n':
+				s.write_str("\\n")
+			case '\r':
+				s.write_str("\\r")
+			case '\t':
+				s.write_str("\\t")
+			default:
+				s.write_str("\\u00")
+				s.write_byte(hex[i64(c >> 4)])
+				s.write_byte(hex[i64(c & 0x0f)])
+			}
+			start = i + 1
+		}
+	}
+	if start < n {
+		s.write_str(val[start:])
+	}
+}
+
+pub fn (s *RenderState) write_url_query(val str) void {
+	n := len(val)
+	idx := baf_html_scan_url_query(sys.str_data_addr(val), n)
+	if hint.likely(idx == n) {
+		s.write_str(val)
+		return
+	}
+	s.write_url_query_slow(val, idx)
+}
+
+@hint.Cold{}
+fn (s *RenderState) write_url_query_slow(val str, idx i64) void {
+	hex := "0123456789ABCDEF"
+	if idx > 0 {
+		s.write_str(val[:idx])
+	}
+	start := idx
+	n := len(val)
+	for i := idx; i < n; i++ {
+		c := val[i]
+		is_unreserved := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~'
+		if !is_unreserved {
+			if start < i {
+				s.write_str(val[start:i])
+			}
+			s.write_byte('%')
+			s.write_byte(hex[i64(c >> 4)])
+			s.write_byte(hex[i64(c & 0x0f)])
+			start = i + 1
+		}
+	}
+	if start < n {
+		s.write_str(val[start:])
+	}
+}
+
+fn is_safe_url_scheme(val str) bool {
+	// Skip leading ASCII whitespace/controls.
+	start := i64(0)
+	for start < len(val) && val[start] <= ' ' {
+		start++
+	}
+	if start >= len(val) {
+		return true
+	}
+	// Check for ':' before any '/', '?', '#'.
+	colon := i64(-1)
+	for i := start; i < len(val); i++ {
+		c := val[i]
+		if c == '/' || c == '?' || c == '#' {
+			return true
+		}
+		if c == ':' {
+			colon = i
+			break
+		}
+	}
+	if colon < 0 {
+		return true
+	}
+	scheme := val[start:colon]
+	// Case-insensitive match against http, https, mailto, tel.
+	return eq_fold(scheme, "http") || eq_fold(scheme, "https") ||
+		eq_fold(scheme, "mailto") || eq_fold(scheme, "tel")
+}
+
+fn eq_fold(a str, b str) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := i64(0); i < len(a); i++ {
+		ca := a[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if ca != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+pub fn (s *RenderState) write_url_full(val str) void {
+	if hint.unlikely(!is_safe_url_scheme(val)) {
+		s.write_str("#ZgotmplZ")
+		return
+	}
+	s.write_url_norm(val)
+}
+
+pub fn (s *RenderState) write_url_norm(val str) void {
+	n := len(val)
+	idx := baf_html_scan_url_norm(sys.str_data_addr(val), n)
+	if hint.likely(idx == n) {
+		s.write_str(val)
+		return
+	}
+	s.write_url_norm_slow(val, idx)
+}
+
+@hint.Cold{}
+fn (s *RenderState) write_url_norm_slow(val str, idx i64) void {
+	hex := "0123456789ABCDEF"
+	n := len(val)
+	if idx > 0 {
+		s.write_str(val[:idx])
+	}
+	start := idx
+	for i := idx; i < n; i++ {
+		c := val[i]
+		// Normalize unsafe attribute/HTML/whitespace bytes inside URLs.
+		if c <= ' ' || c == '"' || c == '\'' || c == '<' || c == '>' || c == '`' || c == '\\' || c == 0x7f {
+			if start < i {
+				s.write_str(val[start:i])
+			}
+			s.write_byte('%')
+			s.write_byte(hex[i64(c >> 4)])
+			s.write_byte(hex[i64(c & 0x0f)])
+			start = i + 1
+		} else if c == '&' {
+			if start < i {
+				s.write_str(val[start:i])
+			}
+			s.write_str("&amp;")
+			start = i + 1
+		}
+	}
+	if start < n {
+		s.write_str(val[start:])
+	}
+}
+
+fn (s *RenderState) write_css_str(val str) void {
+	hex := "0123456789abcdef"
+	n := len(val)
+	start := i64(0)
+	for i := i64(0); i < n; i++ {
+		c := val[i]
+		if c < 32 || c == '"' || c == '\'' || c == '\\' || c == '<' || c == '>' || c == '&' || c == '/' || c == '(' || c == ')' || c == '{' || c == '}' || c == ';' {
+			if start < i {
+				s.write_str(val[start:i])
+			}
+			s.write_byte('\\')
+			s.write_byte(hex[i64(c >> 4)])
+			s.write_byte(hex[i64(c & 0x0f)])
+			s.write_byte(' ')
+			start = i + 1
+		}
+	}
+	if start < n {
+		s.write_str(val[start:])
+	}
+}
+
+fn (s *RenderState) write_css_value(val str) void {
+	// Allow safe CSS identifier/number/color/unit tokens; reject anything else.
+	n := len(val)
+	for i := i64(0); i < n; i++ {
+		c := val[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.' || c == '#' || c == '%' || c == ' ' || c == ','
+		if !ok {
+			s.write_str("ZgotmplZ")
+			return
+		}
+	}
+	s.write_str(val)
+}

@@ -1,0 +1,248 @@
+import (
+	"encoding/asn1"
+	"errors"
+	"testing"
+)
+
+fn subtree(tag u8, content []u8) []u8 {
+	return der_tlv(0x30, der_tlv(tag, content))
+}
+
+fn constraints_der(permitted []u8, excluded []u8) []u8 {
+	var fields []u8
+	if permitted != nil {
+		fields = append(fields, ...der_tlv(0xa0, permitted))
+	}
+	if excluded != nil {
+		fields = append(fields, ...der_tlv(0xa1, excluded))
+	}
+	return der_tlv(0x30, fields)
+}
+
+fn name_constraint_options() VerifyOptions {
+	return VerifyOptions{
+		dns_name: "service.example.test",
+		roots: pool_of([]str{chain_nc_root}),
+		intermediates: pool_of([]str{chain_nc_intermediate}),
+		current_time: mid_2026(),
+	}
+}
+
+fn test_name_constraint_paths(t *testing.T) void {
+	opts := name_constraint_options()
+	chains, err := chain_cert(chain_nc_good).verify(&opts)
+	t.assert(err == nil && len(chains) == 1 && len(chains[0]) == 3, "all names permitted by both issuers")
+	if err != nil {
+		t.error(err.error())
+	}
+	// Each leaf also includes the requested DNS name. A different SAN
+	// violates the issuing CAs' constraints and must invalidate the path.
+	for _, pem := range []str{chain_nc_bad_dns, chain_nc_bad_wildcard, chain_nc_bad_ipv4, chain_nc_bad_ipv6, chain_nc_bad_email, chain_nc_bad_uri} {
+		leaf := chain_cert(pem)
+		t.assert(leaf.verify_hostname(opts.dns_name) == nil, "requested hostname matches")
+		t.assert(verify_kind(t, leaf, &opts) == .name_constraint_violation, leaf.subject.common_name)
+	}
+	t.assert(verify_kind(t, chain_cert(chain_nc_self_issued_leaf), &opts) == .name_constraint_violation, "self-issued leaf is still constrained")
+	t.assert(verify_kind(t, chain_cert(chain_nc_non_ca), &opts) == .name_constraint_violation, "name constraints forbidden on non-CA")
+	// Constraints apply to intermediates other than self-issued renewals.
+	opts.intermediates = pool_of([]str{chain_nc_bad_intermediate})
+	t.assert(verify_kind(t, chain_cert(chain_nc_under_bad_intermediate), &opts) == .name_constraint_violation, "intermediate SAN outside root constraint")
+	opts.intermediates = pool_of([]str{chain_nc_self_issued})
+	chains, err = chain_cert(chain_nc_under_self_issued).verify(&opts)
+	t.assert(err == nil && len(chains) == 1 && len(chains[0]) == 3, "self-issued intermediate exempt from parent constraints")
+
+	// The two intermediates have the same key and subject but only one
+	// permits the leaf. A rejected alternative must not prevent a valid path.
+	opts = chain_options()
+	opts.intermediates = pool_of([]str{chain_nc_alternate_rejected, chain_constrained})
+	chains, err = chain_cert(chain_leaf_under_constrained).verify(&opts)
+	t.assert(err == nil && len(chains) == 1 && len(chains[0]) == 3, "alternate permitted path")
+}
+
+fn test_name_constraint_der(t *testing.T) void {
+	dns := subtree(name_dns, []u8("example.test"))
+	ip := subtree(name_ip, []u8{192, 0, 2, 0, 255, 255, 255, 0})
+	permitted := append([]u8{}, ...dns)
+	permitted = append(permitted, ...ip)
+	valid := constraints_der(permitted, subtree(name_dns, []u8("bad.example.test")))
+	trailing := append([]u8{}, ...valid)
+	trailing = append(trailing, 0x00)
+	nc := parse_name_constraints(valid) catch err {
+		panic(err)
+	}
+	t.assert(len(nc.permitted[name_dns]) == 1 && len(nc.permitted[name_ip]) == 1, "permitted names grouped by form")
+	t.assert(nc.excluded[name_dns][0].domain == "bad.example.test", "excluded name")
+	for _, data := range [][]u8{
+		[]u8{0x30, 0},
+		der_tlv(0x30, append([]u8{0xa0, 0}, ...der_tlv(0xa1, dns))),
+		der_tlv(0x30, append(der_tlv(0xa0, dns), 0xa1, 0)),
+		der_tlv(0x30, append(der_tlv(0xa0, dns), ...der_tlv(0xa0, dns))),
+		der_tlv(0x30, append(der_tlv(0xa1, dns), ...der_tlv(0xa0, dns))),
+		constraints_der(der_tlv(0x30, []u8{}), nil),
+		constraints_der(der_tlv(0x30, append(der_tlv(name_dns, []u8("example.test")), 0x80, 0x01, 0x00)), nil), // explicit default minimum
+		constraints_der(der_tlv(0x30, append(der_tlv(name_dns, []u8("example.test")), 0x81, 0x01, 0x01)), nil), // maximum
+		constraints_der(subtree(name_dns, []u8("*.example.test")), nil),
+		constraints_der(subtree(name_dns, []u8(".example.test")), nil),
+		constraints_der(subtree(name_dns, []u8("example..test")), nil),
+		constraints_der(subtree(name_ip, []u8{192, 0, 2, 0, 255, 0, 255, 0}), nil), // noncontiguous mask
+		constraints_der(subtree(name_ip, []u8{192, 0, 2, 0}), nil),
+		constraints_der(subtree(name_email, []u8("local@bad@example.test")), nil),
+		constraints_der(subtree(name_uri, []u8("https://example.test")), nil),
+		constraints_der(subtree(name_uri, []u8("192.0.2.1")), nil),
+		constraints_der(subtree(name_directory, []u8{0x30, 0x01, 0x31}), nil),
+		constraints_der(subtree(name_other, []u8{0x06, 0x01, 0x2a}), nil),
+		trailing,
+	} {
+		_, err := parse_name_constraints(data)
+		t.assert(err != nil, "malformed name constraints")
+	}
+}
+
+fn test_dns_subtrees(t *testing.T) void {
+	t.assert(dns_constraint_matches("EXAMPLE.test", "example.test", false), "case-insensitive apex")
+	t.assert(dns_constraint_matches("a.example.test", "example.test", false), "descendant")
+	t.assert(!dns_constraint_matches("notexample.test", "example.test", false), "label boundary")
+	t.assert(dns_constraint_matches("*.example.test", "example.test", false), "wildcard covered by subtree")
+	t.assert(!dns_constraint_matches("*.example.test", "host.example.test", false), "narrow permitted subtree cannot cover a wildcard")
+	t.assert(dns_constraint_matches("*.example.test", "host.example.test", true), "wildcard overlaps excluded host")
+	t.assert(!dns_constraint_matches("*.example.test", "deep.host.example.test", true), "wildcard is one label only")
+	nc := parse_name_constraints(constraints_der(nil, subtree(name_dns, []u8("blocked.example.test")))) catch err {
+		panic(err)
+	}
+	var b ChainBuilder
+	for _, name := range []str{"*", "foo*.example.test", ".example.test"} {
+		cert := Certificate{dns_names: []str{"www.example.test", name}}
+		t.assert(b.check_subordinate_names(nc, &cert) != nil, "malformed DNS SAN in constrained certificate")
+	}
+}
+
+fn check_text_constraint(tag u8, constraint str, cert *Certificate) error {
+	nc := try parse_name_constraints(constraints_der(subtree(tag, []u8(constraint)), nil))
+	var builder ChainBuilder
+	return builder.check_subordinate_names(nc, cert)
+}
+
+fn test_email_and_uri_subtrees(t *testing.T) void {
+	for _, address := range []str{"user@example.test", "user@EXAMPLE.TEST", "\"with space\"@example.test"} {
+		cert := Certificate{email_addresses: []str{address}}
+		t.assert(check_text_constraint(name_email, "example.test", &cert) == nil, "mailbox at exact host")
+	}
+	cert := Certificate{email_addresses: []str{"*@example.test"}}
+	t.assert(check_text_constraint(name_email, "*@example.test", &cert) == nil, "literal asterisk in mailbox")
+	t.assert(check_text_constraint(name_email, "**@example.test", &cert) != nil, "mailbox local part is literal")
+	cert.email_addresses = []str{"User@example.test"}
+	t.assert(check_text_constraint(name_email, "user@example.test", &cert) != nil, "local part is case-sensitive")
+	t.assert(check_text_constraint(name_email, ".example.test", &cert) != nil, "leading period excludes apex")
+	cert.email_addresses = []str{"user@sub.example.test"}
+	t.assert(check_text_constraint(name_email, ".example.test", &cert) == nil, "mailbox descendant")
+	t.assert(check_text_constraint(name_email, "example.test", &cert) != nil, "exact mail host excludes descendants")
+	cert.email_addresses = []str{"user@sub.example.test", "invalid@address@sub.example.test"}
+	t.assert(check_text_constraint(name_email, ".example.test", &cert) != nil, "all email SANs must be valid")
+	cert.email_addresses = []str{"\"us\\er\"@example.test"}
+	t.assert(check_text_constraint(name_email, "user@example.test", &cert) == nil, "quoted local part unescaped")
+
+	legacy := Certificate{subject: Name{rdns: [][]NameAttribute{[]NameAttribute{NameAttribute{oid: "1.2.840.113549.1.9.1", tag: 0x16, value: []u8("user@outside.test")}}}}}
+	t.assert(check_text_constraint(name_email, "example.test", &legacy) != nil, "legacy subject email constrained without SAN")
+
+	for _, uri := range []str{"https://example.test", "spiffe://EXAMPLE.TEST/path", "https://user:pass@example.test:8443/path?host=outside.test", "https://user%40mail@example.test/"} {
+		cert.uris = []str{uri}
+		t.assert(check_text_constraint(name_uri, "example.test", &cert) == nil, "URI DNS host matches " + uri)
+	}
+	for _, uri := range []str{"https://sub.example.test", "https://example.test@outside.test", "https://user@evil@example.test", "https://%xx@example.test", "https://192.0.2.1/example.test", "https://[2001:db8::1]/", "/example.test", "urn:example.test"} {
+		cert.uris = []str{uri}
+		t.assert(check_text_constraint(name_uri, "example.test", &cert) != nil, "URI outside subtree or invalid " + uri)
+	}
+	cert.uris = []str{"https://a.example.test"}
+	t.assert(check_text_constraint(name_uri, ".example.test", &cert) == nil, "URI descendant")
+	cert.uris = []str{"https://example.test"}
+	t.assert(check_text_constraint(name_uri, ".example.test", &cert) != nil, "URI leading dot excludes apex")
+}
+
+// A DN with one commonName RDN, optionally represented with other string
+// encodings than the issuer's subtree.
+fn cn_dn(tag u8, text str) []u8 {
+	attribute := der_tlv(0x30, append([]u8{0x06, 0x03, 0x55, 0x04, 0x03}, ...der_tlv(tag, []u8(text))))
+	return der_tlv(0x30, der_tlv(0x31, attribute))
+}
+
+fn test_directory_name_constraints(t *testing.T) void {
+	nc := parse_name_constraints(constraints_der(subtree(name_directory, cn_dn(0x13, "Example Org")), nil)) catch err {
+		panic(err)
+	}
+	var cert Certificate
+	handled, err := cert.parse_subject_alt_names(der_tlv(0x30, der_tlv(name_directory, cn_dn(0x0c, "  example  ORG "))))
+	t.assert(err == nil && handled && len(cert.directory_names) == 1, "directoryName SAN parsed")
+	var b ChainBuilder
+	t.assert(b.check_subordinate_names(nc, &cert) == nil, "ASCII DN string preparation")
+	cert.subject = parse_name(try_test_dn(cn_dn(0x0c, "outside"))) catch err {
+		panic(err)
+	}
+	t.assert(b.check_subordinate_names(nc, &cert) != nil, "subject DN must also match")
+	cert.subject = Name{}
+	cert.directory_names[0].rdns = append(cert.directory_names[0].rdns, []NameAttribute{NameAttribute{oid: "2.5.4.11", tag: 0x0c, value: []u8("Engineering")}})
+	t.assert(b.check_subordinate_names(nc, &cert) == nil, "directoryName subtree is an RDN prefix")
+
+	// Attribute ordering within an RDN is irrelevant to the match.
+	a := NameAttribute{oid: "2.5.4.3", tag: 0x13, value: []u8("Example")}
+	other := NameAttribute{oid: "2.5.4.11", tag: 0x0c, value: []u8("Engineering")}
+	equal, err := b.rdn_equal([]NameAttribute{a, other}, []NameAttribute{other, a})
+	t.assert(err == nil && equal, "multi-valued RDN set comparison")
+	equal, err = b.rdn_equal([]NameAttribute{a, other}, []NameAttribute{a, a})
+	t.assert(err == nil && !equal, "duplicate attribute cannot reuse a match")
+
+	// Exact non-ASCII encodings can match. Unknown Unicode equivalences
+	// in a constrained DN are rejected instead of allowing an exclusion bypass.
+	a.value = []u8("École")
+	a.tag = 0x0c
+	equal, err = directory_attribute_equal(a, a)
+	t.assert(err == nil && equal, "identical non-ASCII DN encodings")
+	other = a
+	other.value = []u8("école")
+	_, err = directory_attribute_equal(a, other)
+	t.assert(err != nil, "unsupported Unicode normalization fails closed")
+
+	a = NameAttribute{oid: "0.9.2342.19200300.100.1.25", tag: 0x16, value: []u8("EXAMPLE")}
+	other = a
+	other.value = []u8("example")
+	equal, err = directory_attribute_equal(a, other)
+	t.assert(err == nil && equal, "domain component compares case insensitively")
+	other.value = []u8(" example ")
+	_, err = directory_attribute_equal(a, other)
+	t.assert(err != nil, "domain component is an exact DNS label without space folding")
+}
+
+fn try_test_dn(data []u8) asn1.Value {
+	return asn1.read_single(data, asn1.tag_sequence) catch err {
+		panic(err)
+	}
+}
+
+fn test_unsupported_name_constraint(t *testing.T) void {
+	other := []u8{0x06, 0x01, 0x2a, 0xa0, 0x02, 0x05, 0x00}
+	nc := parse_name_constraints(constraints_der(nil, subtree(name_other, other))) catch err {
+		panic(err)
+	}
+	var b ChainBuilder
+	cert := Certificate{dns_names: []str{"example.test"}}
+	t.assert(b.check_subordinate_names(nc, &cert) == nil, "unrepresented name form is unconstrained")
+	handled, err := cert.parse_subject_alt_names(der_tlv(0x30, der_tlv(name_other, other)))
+	t.assert(err == nil && !handled, "unknown SAN type preserved")
+	t.assert(b.check_subordinate_names(nc, &cert) != nil, "cannot ignore a constraint on a present unknown name form")
+}
+
+fn test_name_constraint_work_limit(t *testing.T) void {
+	var cert Certificate
+	nc := NameConstraints{permitted: make(map[u8][]ConstraintName)}
+	for i := 0; i < 501; i++ {
+		cert.dns_names = append(cert.dns_names, "example.test")
+		nc.permitted[name_dns] = append(nc.permitted[name_dns], ConstraintName{domain: "example.test"})
+	}
+	var b ChainBuilder
+	err := b.check_subordinate_names(&nc, &cert)
+	verr, ok := errors.as<*VerifyError>(err)
+	t.assert(ok && verr.kind == .too_complex, "large product of names and subtrees is bounded")
+	b = ChainBuilder{constraint_work: max_name_constraint_work}
+	err = b.check_constrained_name(&nc, name_dns, ConstraintName{domain: "example.test"})
+	verr, ok = errors.as<*VerifyError>(err)
+	t.assert(ok && verr.kind == .too_complex, "comparison work is bounded separately")
+}

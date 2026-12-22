@@ -1,0 +1,271 @@
+//! Structured logging with ordered levels, typed attributes, and pluggable handlers.
+//!
+//! There is no package-level default logger. Construct a `*Logger` explicitly
+//! with `text`, `json`, `discard`, or `new_logger` and pass it where needed
+//! (or bind one per request with `task.Local<*log.Logger>`). Calling methods
+//! on a `nil` `*Logger` is a safe no-op.
+//!
+//! Logging entry points use `@source.TrackCaller{}` so handlers with
+//! `add_source: true` record the caller's file, function, and line without
+//! walking the stack at runtime. `Handler` includes `flush() error` for
+//! buffered and remote sinks (files, CloudWatch Logs, S3). Resource cleanup
+//! (`close()`) stays on the concrete sink owned by the caller, never on
+//! `Handler`, so child loggers derived via `with` cannot close a shared sink.
+//!
+//! ```baf
+//! import (
+//!     "log"
+//!     "os"
+//! )
+//!
+//! type Request struct {
+//!     pub method str
+//!     pub status i64
+//! }
+//!
+//! fn main() error {
+//!     logger := log.text(os.stderr(), {add_source: true})
+//!     defer logger.flush()
+//!     logger.info("handled", log.fields("http", Request{method: "GET", status: 200}))
+//!     return nil
+//! }
+//! ```
+
+import (
+	"atomic"
+	"io"
+	"source"
+	"strconv"
+	"time"
+)
+
+// Level represents the severity of a log record.
+//
+// Higher numeric values are more severe. Built-in levels leave gaps so custom
+// levels can be defined between them (for example `Level{value: -8}` for trace).
+// The zero value is `level_info`.
+pub type Level struct {
+	// Numeric severity value.
+	pub value i64
+}
+
+// Level for detailed diagnostic messages (-4).
+pub const level_debug = Level{value: -4}
+// Level for general informational messages (0).
+pub const level_info = Level{value: 0}
+// Level for warnings about unexpected but recoverable conditions (4).
+pub const level_warn = Level{value: 4}
+// Level for errors requiring attention (8).
+pub const level_error = Level{value: 8}
+
+// Leveler supplies a minimum log level. Both `Level` and `*LevelVar` implement it.
+pub type Leveler interface {
+	level() Level
+}
+
+// Returns l itself, allowing Level values to satisfy Leveler.
+pub fn (l Level) level() Level {
+	return l
+}
+
+// Formats l as a level name such as "DEBUG", "INFO", "WARN", "ERROR", or an
+// offset such as "INFO+2".
+pub fn (l Level) string() str {
+	v := l.value
+	if v < level_info.value {
+		return format_level_offset("DEBUG", v - level_debug.value)
+	}
+	if v < level_warn.value {
+		return format_level_offset("INFO", v - level_info.value)
+	}
+	if v < level_error.value {
+		return format_level_offset("WARN", v - level_warn.value)
+	}
+	return format_level_offset("ERROR", v - level_error.value)
+}
+
+fn format_level_offset(base str, diff i64) str {
+	if diff == 0 {
+		return base
+	}
+	if diff > 0 {
+		return base + "+" + strconv.itoa(diff)
+	}
+	return base + strconv.itoa(diff)
+}
+
+// LevelVar is a concurrency-safe mutable Level holder implementing Leveler.
+// Its zero value is `level_info`.
+pub type LevelVar struct {
+	val atomic.I64
+}
+
+// Returns the current level stored in v.
+pub fn (v *LevelVar) level() Level {
+	if v == nil {
+		return level_info
+	}
+	return Level{value: v.val.load()}
+}
+
+// Updates the level stored in v atomically.
+pub fn (v *LevelVar) set(lvl Level) void {
+	if v == nil {
+		return
+	}
+	v.val.store(lvl.value)
+}
+
+// Record holds the data for a single log event passed to `Handler.handle`.
+//
+// Because callers may spread an existing slice into a log call, handlers that
+// retain a record past `handle` must clone `rec.attrs` (for example with
+// `clone_attrs`) and resolve any `LogValuer` values before returning.
+pub type Record struct {
+	// Timestamp when the log event was created.
+	pub time    time.Time
+	// Severity level of the event.
+	pub level   Level
+	// Event message text.
+	pub message str
+	// Caller source location captured via `@source.TrackCaller{}`.
+	pub source  source.Location
+	// Structured attributes supplied at the call site.
+	pub attrs   []Attr
+}
+
+// Handler processes log records emitted by a Logger.
+//
+// Implementations must be safe for concurrent calls to all methods.
+// `with_attrs` must return a Handler that includes attrs on future records
+// without mutating the receiver. `flush` must be idempotent, must not close
+// the underlying sink, and should flush buffered data shared with any parent
+// or sibling handlers.
+pub type Handler interface {
+	enabled(level Level) bool
+	handle(rec Record) error
+	with_attrs(attrs []Attr) Handler
+	flush() error
+}
+
+// HandlerOptions configures the built-in `TextHandler` and `JsonHandler`.
+pub type HandlerOptions struct {
+	// Includes the caller's source location on each record.
+	pub add_source   bool
+	// Minimum level to emit. A `nil` Leveler defaults to `level_info`.
+	pub level        Leveler
+	// Optional hook to rewrite or drop attributes. Returning an empty `Attr{}`
+	// omits the attribute. `groups` lists enclosing `group(...)` names.
+	// The built-in `time` attribute has `.time` and can be reformatted here.
+	pub replace_attr fn(groups []str, a Attr) Attr
+}
+
+// Logger emits structured log records to a Handler.
+//
+// A Logger is safe for concurrent use across tasks. Calling methods on a `nil`
+// `*Logger` (or one with a `nil` Handler) is a no-op.
+pub type Logger struct {
+	h Handler
+}
+
+// Returns a new Logger writing to h.
+pub fn new_logger(h Handler) *Logger {
+	l := new(Logger)
+	l.h = h
+	return l
+}
+
+// Returns a Logger backed by a `TextHandler` writing logfmt lines to w.
+pub fn text(w io.Writer, opts HandlerOptions) *Logger {
+	return new_logger(new_text_handler(w, opts))
+}
+
+// Returns a Logger backed by a `JsonHandler` writing JSON lines to w.
+pub fn json(w io.Writer, opts HandlerOptions) *Logger {
+	return new_logger(new_json_handler(w, opts))
+}
+
+// Returns a Logger that discards all records.
+pub fn discard() *Logger {
+	return new_logger(discard_handler())
+}
+
+// Returns the Logger's underlying Handler, or `nil` if l is `nil`.
+pub fn (l *Logger) handler() Handler {
+	if l == nil {
+		return nil
+	}
+	return l.h
+}
+
+// Reports whether l emits records at the given level.
+pub fn (l *Logger) enabled(level Level) bool {
+	if l == nil || l.h == nil {
+		return false
+	}
+	return l.h.enabled(level)
+}
+
+// Returns a child Logger that includes attrs on every subsequent record.
+// The parent Logger is not modified.
+pub fn (l *Logger) with(attrs ...Attr) *Logger {
+	if l == nil || l.h == nil || len(attrs) == 0 {
+		return l
+	}
+	l2 := new(Logger)
+	l2.h = l.h.with_attrs(attrs)
+	return l2
+}
+
+// Flushes any buffered output held by l's Handler.
+pub fn (l *Logger) flush() error {
+	if l == nil || l.h == nil {
+		return nil
+	}
+	return l.h.flush()
+}
+
+// Emits a record at `level_debug` with the given message and attributes.
+@source.TrackCaller{}
+pub fn (l *Logger) debug(msg str, attrs ...Attr) void {
+	l.emit(level_debug, msg, attrs)
+}
+
+// Emits a record at `level_info` with the given message and attributes.
+@source.TrackCaller{}
+pub fn (l *Logger) info(msg str, attrs ...Attr) void {
+	l.emit(level_info, msg, attrs)
+}
+
+// Emits a record at `level_warn` with the given message and attributes.
+@source.TrackCaller{}
+pub fn (l *Logger) warn(msg str, attrs ...Attr) void {
+	l.emit(level_warn, msg, attrs)
+}
+
+// Emits a record at `level_error` with the given message and attributes.
+@source.TrackCaller{}
+pub fn (l *Logger) error(msg str, attrs ...Attr) void {
+	l.emit(level_error, msg, attrs)
+}
+
+// Emits a record at the specified level with the given message and attributes.
+@source.TrackCaller{}
+pub fn (l *Logger) log(level Level, msg str, attrs ...Attr) void {
+	l.emit(level, msg, attrs)
+}
+
+@source.TrackCaller{}
+fn (l *Logger) emit(level Level, msg str, attrs []Attr) void {
+	if !l.enabled(level) {
+		return
+	}
+	rec := Record{
+		time: time.now(),
+		level: level,
+		message: msg,
+		source: source.caller(),
+		attrs: attrs,
+	}
+	_ = l.h.handle(rec)
+}

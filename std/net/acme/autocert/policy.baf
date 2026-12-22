@@ -1,0 +1,260 @@
+// Host policies, gated on-demand issuance rate limits, renewal scheduling,
+// ARI clamping, and retry backoff helpers.
+
+import (
+	"crypto/rand"
+	"errors"
+	"net/acme"
+	"sync"
+	"time"
+)
+
+// Default threshold distinguishing short-lived certificates (<= 10 days),
+// which renew at 1/2 lifetime rather than 2/3 lifetime.
+const short_lifetime_threshold_seconds i64 = 10 * 24 * 60 * 60
+
+// Default ARI `Retry-After` clamp bounds (1–24 hours).
+pub const default_ari_min_interval_seconds i64 = 60 * 60
+pub const default_ari_max_interval_seconds i64 = 24 * 60 * 60
+
+// Default on-demand issuance rate limits.
+pub const default_on_demand_per_name_limit i64 = 5
+pub const default_on_demand_global_limit i64 = 60
+pub const default_on_demand_window_seconds i64 = 60 * 60
+
+// Default exponential backoff bounds for failed issuance/renewal attempts.
+pub const default_retry_base_seconds i64 = 5
+pub const default_retry_max_seconds i64 = 60 * 60
+
+// Default threshold for logging loudly about soon-expiring certificates.
+pub const default_soon_expiring_seconds i64 = 24 * 60 * 60
+
+// Policy callback deciding whether `Manager` may issue a certificate for a
+// normalized lowercase IDNA A-label hostname. Return `nil` to allow.
+// Returns a host policy permitting only the specified hostnames (normalized
+// to lowercase IDNA A-labels).
+pub fn host_whitelist(hosts ...str) fn(str) error {
+	allowed := make(map[str]bool)
+	for _, h := range hosts {
+		if norm, err := normalize_domain(h); err == nil {
+			allowed[norm] = true
+		}
+	}
+	return (host str) error => {
+		norm := try normalize_domain(host)
+		if !allowed[norm] {
+			return errors.new("autocert: host not permitted by policy: " + norm)
+		}
+		return nil
+	}
+}
+
+// Configuration for policy-gated, rate-limited on-demand certificate issuance
+// when an unknown SNI name arrives at `Manager.get_certificate`.
+pub type OnDemandConfig struct {
+	// Required decision callback consulted before issuing for an unknown SNI
+	// hostname. Returning a non-nil error rejects issuance.
+	pub decision            fn(host str) error
+	// Maximum issuances per normalized hostname within `per_name_window`.
+	// <= 0 defaults to 5.
+	pub per_name_rate_limit i64
+	// Sliding window for per-name rate limiting. <= 0 defaults to 1 hour.
+	pub per_name_window     time.Duration
+	// Maximum issuances across all hostnames within `global_window`.
+	// <= 0 defaults to 60.
+	pub global_rate_limit   i64
+	// Sliding window for global rate limiting. <= 0 defaults to 1 hour.
+	pub global_window       time.Duration
+}
+
+type rate_limiter struct {
+	mu           sync.Mutex
+	name_limit   i64
+	name_window  time.Duration
+	global_limit i64
+	global_win   time.Duration
+	per_name     map[str][]time.Time
+	global       []time.Time
+}
+
+fn new_rate_limiter(cfg *OnDemandConfig) *rate_limiter {
+	name_limit := default_on_demand_per_name_limit
+	name_win := time.seconds(default_on_demand_window_seconds)
+	global_limit := default_on_demand_global_limit
+	global_win := time.seconds(default_on_demand_window_seconds)
+	if cfg != nil {
+		if cfg.per_name_rate_limit > 0 {
+			name_limit = cfg.per_name_rate_limit
+		}
+		if cfg.per_name_window.ns > 0 {
+			name_win = cfg.per_name_window
+		}
+		if cfg.global_rate_limit > 0 {
+			global_limit = cfg.global_rate_limit
+		}
+		if cfg.global_window.ns > 0 {
+			global_win = cfg.global_window
+		}
+	}
+	return &rate_limiter{
+		name_limit: name_limit,
+		name_window: name_win,
+		global_limit: global_limit,
+		global_win: global_win,
+		per_name: make(map[str][]time.Time),
+	}
+}
+
+fn (rl *rate_limiter) allow(name str, now time.Time) error {
+	rl.mu.lock()
+	defer rl.mu.unlock()
+	rl.global = prune_times(rl.global, now, rl.global_win)
+	if len(rl.global) >= rl.global_limit {
+		return errors.new("autocert: on-demand global issuance rate limit exceeded")
+	}
+	name_hits := prune_times(rl.per_name[name], now, rl.name_window)
+	if len(name_hits) >= rl.name_limit {
+		rl.per_name[name] = name_hits
+		return errors.new("autocert: on-demand rate limit exceeded for " + name)
+	}
+	name_hits = append(name_hits, now)
+	rl.per_name[name] = name_hits
+	rl.global = append(rl.global, now)
+	return nil
+}
+
+fn prune_times(hits []time.Time, now time.Time, window time.Duration) []time.Time {
+	cutoff := now.add(time.nanoseconds(-window.ns))
+	keep := i64(0)
+	for keep < len(hits) && !hits[keep].after(cutoff) {
+		keep++
+	}
+	if keep == 0 {
+		return hits
+	}
+	return append([]time.Time{}, ...hits[keep:])
+}
+
+// Computes the lifetime-based renewal target:
+// 2/3 of certificate lifetime for lifetimes > 10 days, or 1/2 lifetime for
+// lifetimes <= 10 days, with small random jitter.
+fn compute_fallback_renewal(not_before time.Time, not_after time.Time) time.Time {
+	if !not_after.after(not_before) {
+		return not_before
+	}
+	lifetime_ns := not_after.sub(not_before).ns
+	var base_offset_ns i64
+	if lifetime_ns <= short_lifetime_threshold_seconds * time.second {
+		base_offset_ns = lifetime_ns / 2
+	} else {
+		base_offset_ns = (lifetime_ns / 3) * 2
+	}
+	// Apply +/- 5% jitter relative to the remaining window after base_offset.
+	rem_ns := lifetime_ns - base_offset_ns
+	jitter_span := rem_ns / 10
+	if jitter_span > 1 {
+		offset := rand.int_n(jitter_span) - (jitter_span / 2)
+		base_offset_ns += offset
+	}
+	if base_offset_ns < 0 {
+		base_offset_ns = 0
+	}
+	if base_offset_ns > lifetime_ns {
+		base_offset_ns = lifetime_ns
+	}
+	return not_before.add(time.nanoseconds(base_offset_ns))
+}
+
+// Clamps an ARI `Retry-After` interval between `min_interval` and `max_interval`
+// (defaulting to 1h and 24h).
+fn clamp_ari_interval(has_retry bool, retry_after time.Time, now time.Time, min_d time.Duration, max_d time.Duration) time.Duration {
+	lo := min_d
+	hi := max_d
+	if lo.ns <= 0 {
+		lo = time.seconds(default_ari_min_interval_seconds)
+	}
+	if hi.ns <= 0 {
+		hi = time.seconds(default_ari_max_interval_seconds)
+	}
+	if hi.ns < lo.ns {
+		hi = lo
+	}
+	if !has_retry {
+		return lo
+	}
+	wait := retry_after.sub(now)
+	if wait.ns < lo.ns {
+		return lo
+	}
+	if wait.ns > hi.ns {
+		return hi
+	}
+	return wait
+}
+
+// Computes exponential backoff with +/- 20% jitter, honoring `Retry-After`
+// from `acme.Error` (such as `rateLimited`) and capping at `max_delay` and
+// `time_until_next`.
+fn compute_retry_delay(
+	attempt i64,
+	err error,
+	now time.Time,
+	base_delay time.Duration,
+	max_delay time.Duration,
+	until_next time.Duration,
+) time.Duration {
+	base := base_delay
+	cap_d := max_delay
+	if base.ns <= 0 {
+		base = time.seconds(default_retry_base_seconds)
+	}
+	if cap_d.ns <= 0 {
+		cap_d = time.seconds(default_retry_max_seconds)
+	}
+	if until_next.ns > 0 && until_next.ns < cap_d.ns {
+		cap_d = until_next
+	}
+	// Avoid tight retry loops right before expiry: never shrink cap below base
+	// (which defaults to 5s, or a test-configured smaller duration).
+	if cap_d.ns < base.ns {
+		cap_d = base
+	}
+	shift := attempt
+	if shift < 0 {
+		shift = 0
+	}
+	if shift > 20 {
+		shift = 20
+	}
+	delay_ns := base.ns
+	for i := i64(0); i < shift; i++ {
+		if delay_ns >= cap_d.ns / 2 {
+			delay_ns = cap_d.ns
+			break
+		}
+		delay_ns *= 2
+	}
+	// Apply +/- 20% jitter.
+	span := delay_ns / 5
+	if span > 1 {
+		delay_ns = delay_ns - span + rand.int_n(span * 2)
+	}
+	if delay_ns < 0 {
+		delay_ns = 0
+	}
+	if delay_ns > cap_d.ns {
+		delay_ns = cap_d.ns
+	}
+	// Honor server Retry-After (e.g. rateLimited) even if longer than backoff.
+	if ae, ok := errors.as<*acme.Error>(err); ok && ae.has_retry_after {
+		ra := ae.retry_after.sub(now)
+		if ra.ns > delay_ns {
+			if until_next.ns > 0 && ra.ns > until_next.ns {
+				delay_ns = until_next.ns
+			} else {
+				delay_ns = ra.ns
+			}
+		}
+	}
+	return time.nanoseconds(delay_ns)
+}

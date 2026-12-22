@@ -1,0 +1,218 @@
+// Waiting for a non-blocking descriptor, such as the pipes os.pipe makes once
+// tasks run, to become ready.
+//
+// Once tasks run, a read or write that would block parks the task on the
+// scheduler's netpoller instead of blocking its worker thread. A blocked worker
+// thread would also hold up the main task, which runs only on the main thread.
+// Before tasks start, and for descriptors the netpoller cannot watch, the call
+// waits in ppoll instead.
+//
+// A File registers with the netpoller on its first wait. close() wakes the
+// tasks waiting on it. While some are still waiting, the last of them to
+// leave closes the descriptor, so it is never reused under a waiting task.
+
+import (
+	"atomic"
+	"sys"
+	"task"
+	"unsafe"
+)
+
+extern runtime fn baf_rt_is_threaded() bool
+extern runtime fn baf_netpoll_open(fd i64, want_write bool) u64
+extern runtime fn baf_netpoll_enable_write(pd u64, fd i64) bool
+extern fn baf_netpoll_wait_read(pd u64) i32
+extern fn baf_netpoll_wait_write(pd u64) i32
+extern runtime fn baf_netpoll_close(pd u64, fd i64) void
+extern runtime fn baf_netpoll_free(pd u64) void
+
+const o_nonblock i64 = 2048
+
+const err_eagain i64 = 11
+const err_etimedout i64 = 110
+const err_ecanceled i64 = 125
+
+// What wait_ready returns when the task was canceled, or its deadline
+// passed. Neither is an errno.
+const wait_canceled i64 = -1000001
+const wait_deadline i64 = -1000002
+
+const cancel_none i32 = 0
+const cancel_deadline i32 = 2
+
+const poll_in i16 = 1
+const poll_out i16 = 4
+
+const futex_wait_private u64 = 128
+const futex_wake_private u64 = 129
+
+// struct pollfd.
+type PollFd struct {
+	fd      i32
+	events  i16
+	revents i16
+}
+
+// Locks a word that guards a File's netpoller state. The holder never parks,
+// so waiting threads spin briefly and then sleep in the kernel.
+runtime fn lock_word(word *i32) void {
+	if atomic.compare_and_swap(word, 0, 1, atomic.acquire, atomic.relaxed) {
+		return
+	}
+	for i := 0; i < 32; i++ {
+		if atomic.load(word, atomic.relaxed) == 0 &&
+			atomic.compare_and_swap(word, 0, 1, atomic.acquire, atomic.relaxed) {
+			return
+		}
+		atomic.spin_hint()
+	}
+	for atomic.swap(word, 2, atomic.acquire) != 0 {
+		_ = sys.syscall6(sys.sys_futex, unsafe.ptr_of(word).addr(), futex_wait_private, 2, 0, 0, 0)
+	}
+}
+
+runtime fn unlock_word(word *i32) void {
+	if atomic.swap(word, 0, atomic.release) == 2 {
+		_ = sys.syscall3(sys.sys_futex, unsafe.ptr_of(word).addr(), futex_wake_private, 1)
+	}
+}
+
+// Returns the flags pipe2 takes for a new pipe: non-blocking once tasks run.
+fn pipe_flags() i64 {
+	if baf_rt_is_threaded() {
+		return o_cloexec | o_nonblock
+	}
+	return o_cloexec
+}
+
+// Blocks the thread until fd is ready. Returns 0 or a negative errno.
+fn ppoll_fd(fd i64, is_write bool) i64 {
+	p := new(PollFd)
+	p.fd = i32(fd)
+	p.events = poll_in
+	if is_write {
+		p.events = poll_out
+	}
+	rc := -err_eintr
+	for rc == -err_eintr {
+		rc = sys.syscall6(sys.sys_ppoll, unsafe.ptr_of(p).addr(), 1, 0, 0, 8, 0)
+	}
+	if rc < 0 {
+		return rc
+	}
+	return 0
+}
+
+// Waits until fd, which f holds, may be ready after a call returned EAGAIN.
+// Returns 0 to retry the call, a negative errno (EBADF if f was closed), or
+// wait_canceled or wait_deadline if the task was canceled.
+fn wait_ready(f *File, fd i64, is_write bool) i64 {
+	if !baf_rt_is_threaded() {
+		return ppoll_fd(fd, is_write)
+	}
+	lock_word(&f.poll_lock)
+	if f.poll_closing {
+		unlock_word(&f.poll_lock)
+		return -err_ebadf
+	}
+	pd := f.poll_desc
+	registered := false
+	if pd == 0 {
+		pd = baf_netpoll_open(fd, is_write)
+		if pd == 0 {
+			// The netpoller cannot watch this descriptor.
+			unlock_word(&f.poll_lock)
+			return ppoll_fd(fd, is_write)
+		}
+		f.poll_desc = pd
+		registered = true
+	}
+	f.poll_users++
+	unlock_word(&f.poll_lock)
+
+	// A new registration, or newly watching for writes, reports readiness that
+	// predates it, so the caller retries before waiting.
+	reason := cancel_none
+	if !registered && !(is_write && baf_netpoll_enable_write(pd, fd)) {
+		if is_write {
+			reason = baf_netpoll_wait_write(pd)
+		} else {
+			reason = baf_netpoll_wait_read(pd)
+		}
+	}
+
+	lock_word(&f.poll_lock)
+	f.poll_users--
+	closed := f.poll_closing
+	last := closed && f.poll_users == 0
+	close_fd := i64(-1)
+	if last {
+		close_fd = f.poll_close_fd
+		f.poll_close_fd = -1
+		f.poll_desc = 0
+	}
+	unlock_word(&f.poll_lock)
+	if last {
+		if close_fd >= 0 {
+			_ = raw_close(close_fd)
+		}
+		baf_netpoll_free(pd)
+	}
+	if closed {
+		return -err_ebadf
+	}
+	if reason == cancel_deadline {
+		return wait_deadline
+	}
+	if reason != cancel_none {
+		return wait_canceled
+	}
+	return 0
+}
+
+// Returns the error for a read or write of name that failed with result: a
+// negative errno, or wait_canceled or wait_deadline. A cancellation keeps
+// the errno closest to it, ECANCELED or ETIMEDOUT, for callers that test the
+// code.
+fn wait_error(op str, name str, result i64) error {
+	if result == wait_canceled || result == wait_deadline {
+		e := new(PathError)
+		e.op = op
+		e.path = name
+		if result == wait_deadline {
+			e.code = err_etimedout
+			e.cause = task.err_deadline_exceeded()
+		} else {
+			e.code = err_ecanceled
+			e.cause = task.err_canceled()
+		}
+		return e
+	}
+	return path_error(op, name, -result)
+}
+
+// Starts closing f, whose descriptor was fd, and wakes the tasks waiting on
+// it. Reports whether the caller closes fd now; otherwise the last waiting
+// task closes it.
+fn close_poll(f *File, fd i64) bool {
+	if !baf_rt_is_threaded() {
+		return true
+	}
+	lock_word(&f.poll_lock)
+	f.poll_closing = true
+	pd := f.poll_desc
+	if pd == 0 {
+		unlock_word(&f.poll_lock)
+		return true
+	}
+	baf_netpoll_close(pd, fd)
+	if f.poll_users > 0 {
+		f.poll_close_fd = fd
+		unlock_word(&f.poll_lock)
+		return false
+	}
+	f.poll_desc = 0
+	unlock_word(&f.poll_lock)
+	baf_netpoll_free(pd)
+	return true
+}

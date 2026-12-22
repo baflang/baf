@@ -1,0 +1,114 @@
+// Key authorizations and derived values for http-01, dns-01, and tls-alpn-01
+// (RFC 8555 §8.1–8.4 and RFC 8737).
+
+import (
+	"crypto/ecdsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/asn1"
+	"encoding/base64"
+	"errors"
+	"time"
+)
+
+// Reports whether `token` is a non-empty base64url token as required by
+// RFC 8555 §8.3.
+pub fn valid_token(token str) bool {
+	if len(token) == 0 {
+		return false
+	}
+	for i := i64(0); i < len(token); i++ {
+		c := token[i]
+		ok := (c >= 'A' && c <= 'Z') ||
+			(c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Computes the RFC 8555 §8.1 key authorization string `token || "." || thumbprint`.
+pub fn key_authorization(account_key *x509.PublicKeyInfo, token str) (str, error) {
+	if !valid_token(token) {
+		return "", errors.new("acme: invalid challenge token")
+	}
+	thumb := try jwk_thumbprint(account_key)
+	return token + "." + thumb, nil
+}
+
+// Returns the body to serve at `/.well-known/acme-challenge/<token>` for `http-01`.
+pub fn http01_response(account_key *x509.PublicKeyInfo, token str) (str, error) {
+	return key_authorization(account_key, token)
+}
+
+// Returns the `_acme-challenge.<domain>` TXT record value for `dns-01`
+// (unpadded base64url SHA-256 of the key authorization).
+pub fn dns01_record(account_key *x509.PublicKeyInfo, token str) (str, error) {
+	key_auth := try key_authorization(account_key, token)
+	digest := sha256.sum256([]u8(key_auth))
+	return base64.raw_url.encode_to_string(digest[:]), nil
+}
+
+// Returns the raw 32-byte SHA-256 digest embedded in the `id-pe-acmeIdentifier`
+// extension for `tls-alpn-01` (RFC 8737 §3).
+pub fn tls_alpn01_digest(account_key *x509.PublicKeyInfo, token str) ([sha256.size]u8, error) {
+	key_auth := try key_authorization(account_key, token)
+	return sha256.sum256([]u8(key_auth)), nil
+}
+
+// Generates a self-signed DER certificate for `tls-alpn-01` validation
+// (RFC 8737 §3) containing the critical `id-pe-acmeIdentifier` extension.
+// If `cert_key` is nil, a fresh ECDSA P-256 key is generated and returned.
+pub fn tls_alpn01_cert(
+	account_key *x509.PublicKeyInfo,
+	token str,
+	domain str,
+	cert_key *x509.PrivateKey,
+) ([]u8, *x509.PrivateKey, error) {
+	if domain == "" {
+		return nil, nil, errors.new("acme: empty tls-alpn-01 domain")
+	}
+	digest := try tls_alpn01_digest(account_key, token)
+	var ext_b asn1.Builder
+	ext_b.add_octet_string(digest[:])
+	ext_val := try ext_b.bytes()
+
+	signer := cert_key
+	if signer == nil {
+		ec := ecdsa.generate_key(.p256)
+		signer = try x509.new_ecdsa_private_key(ec)
+	}
+	pub_info := try signer.public_key()
+
+	var serial [16]u8
+	rand.fill(serial[:])
+	serial[0] = serial[0] & 0x7f
+	if serial[0] == 0 {
+		serial[0] = 1
+	}
+
+	now := time.now()
+	tmpl := &x509.CertificateTemplate{
+		serial_number: serial[:],
+		subject: x509.Name{common_name: domain},
+		not_before: now.add(time.hours(-1)),
+		not_after: now.add(time.hours(24)),
+		dns_names: []str{domain},
+		key_usage: x509.key_usage_digital_signature,
+		ext_key_usage: []str{x509.ext_key_usage_server_auth},
+		basic_constraints_valid: true,
+		extra_extensions: []x509.Extension{
+			x509.Extension{
+				oid: acme_identifier_oid,
+				critical: true,
+				value: ext_val,
+			},
+		},
+	}
+	der := try x509.create_certificate(tmpl, nil, pub_info, signer)
+	return der, signer, nil
+}

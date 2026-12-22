@@ -1,0 +1,716 @@
+// Connections: the handshake on first use, application data in records,
+// alerts, post-handshake messages and closure.
+
+import (
+	"atomic"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"task"
+	"time"
+)
+
+// Records written are collected up to this size before one write to the
+// underlying connection.
+const write_batch_size i64 = 65536
+
+// The most records or post-handshake messages in a row without application
+// data, such as empty records, change_cipher_spec or KeyUpdate, before the
+// peer is cut off. BoringSSL allows 32 empty records and 32 KeyUpdates.
+const max_useless_records i64 = 32
+
+// How long shutdown waits to send close_notify or a fatal alert. A variable
+// for tests.
+var close_notify_timeout_ns i64 = 5 * time.second
+
+// Conn is a TLS connection over an underlying stream connection, as a
+// client or a server. It implements `net.Conn`: one task may read while
+// another writes, and `close` may be called from any task. The handshake runs on the first
+// `read` or `write`, or explicitly with `handshake`.
+pub type Conn struct {
+	conn      net.Conn
+	config    Config
+	is_client bool
+
+	handshake_mutex sync.Mutex
+	// Set under handshake_mutex with in_mutex and out_mutex held, so any of
+	// them suffices to read it.
+	handshake_done  bool
+	handshake_err   error
+	state           ConnectionState
+	// A prepared client handshake for tests, used instead of a new one.
+	prepared        *ClientHandshake
+
+	// A fatal error ends both halves, even when another task is in I/O.
+	// terminal_mutex is held only to access the error, never during I/O.
+	terminal_mutex   sync.Mutex
+	terminal_err     error
+	transport_closed atomic.Bool
+
+	// in_mutex guards the reading side.
+	in_mutex        sync.Mutex
+	in              HalfConn
+	records         *RecordReader
+	hs_buf          HandshakeBuffer
+	// Application data received and not yet read.
+	input           []u8
+	in_err          error
+	in_handshake    bool
+	useless_count   i64
+	// On a server that declines a client's early data, the record bytes
+	// that may still be skipped as early data.
+	skip_early_data i64
+
+	// out_mutex guards the writing side.
+	out_mutex          sync.Mutex
+	out                HalfConn
+	out_buf            []u8
+	out_err            error
+	// A requested KeyUpdate must be sent before the next application write.
+	// Several requests received in the meantime need only one reply.
+	// Atomic so the reader can request an update without waiting for a writer.
+	key_update_pending atomic.Bool
+}
+
+// Returns a client-side TLS connection over conn, taking ownership of the
+// transport. Its close must interrupt blocked I/O, as TCPConn's does.
+// A nil config is the same as an empty one. The config is copied.
+pub fn client(conn net.Conn, config *Config) *Conn {
+	c := &Conn{conn: conn, records: new_record_reader(conn), is_client: true}
+	if config != nil {
+		c.config = *config
+	}
+	return c
+}
+
+// Returns a server-side TLS connection over conn, taking ownership of the
+// transport as client does. The config, which must have at least one
+// certificate or `get_certificate`, is copied.
+pub fn server(conn net.Conn, config *Config) *Conn {
+	return &Conn{conn: conn, records: new_record_reader(conn), config: *config}
+}
+
+// Listener accepts connections from an underlying listener and returns
+// them as server-side TLS connections. It implements `net.Listener`.
+// `accept` does not run the handshake, so that a slow client cannot hold
+// up the next accept: the handshake runs on the connection's first `read`
+// or `write`, or on `Conn.handshake`, in the task that serves it.
+pub type Listener struct {
+	inner  net.Listener
+	config Config
+}
+
+// Returns a listener that wraps inner with TLS. The config, which must
+// have at least one certificate or `get_certificate`, is copied.
+pub fn new_listener(inner net.Listener, config *Config) *Listener {
+	cfg := *config
+	if !cfg.session_tickets_disabled && cfg.ticket_keys == nil {
+		cfg.ticket_keys = new_session_ticket_keys()
+	}
+	return &Listener{inner: inner, config: cfg}
+}
+
+// Listens on address as `net.listen` does and returns a TLS listener. The
+// config must have at least one certificate or `get_certificate`.
+pub fn listen(network str, address str, config *Config) (*Listener, error) {
+	if config == nil || (len(config.certificates) == 0 && config.get_certificate == nil) {
+		return nil, errors.new("tls: a server needs at least one certificate or get_certificate")
+	}
+	inner := try net.listen(network, address)
+	return new_listener(inner, config), nil
+}
+
+// Waits for the next connection and returns it as a `*Conn` whose
+// handshake has not run yet.
+pub fn (l *Listener) accept() (net.Conn, error) {
+	conn := try l.inner.accept()
+	return server(conn, &l.config), nil
+}
+
+// Closes the underlying listener.
+pub fn (l *Listener) close() error {
+	return l.inner.close()
+}
+
+// Returns the underlying listener's address.
+pub fn (l *Listener) addr() net.TCPAddr {
+	return l.inner.addr()
+}
+
+// Connects to address over network as `net.dial` does and performs a
+// client handshake. When `config.server_name` is empty, the host part of
+// address is used. On failure the underlying connection is closed.
+pub fn dial(network str, address str, config *Config) (*Conn, error) {
+	var cfg Config
+	if config != nil {
+		cfg = *config
+	}
+	if cfg.server_name == "" {
+		cfg.server_name = host_of(address)
+	}
+	raw := try net.dial(network, address)
+	c := client(raw, &cfg)
+	try c.handshake()
+	return c, nil
+}
+
+// Returns the host of a "host:port" or "[host]:port" address.
+fn host_of(address str) str {
+	if strings.has_prefix(address, "[") {
+		end := strings.index_byte(address, ']')
+		if end > 0 {
+			return address[1:end]
+		}
+		return address
+	}
+	colon := strings.last_index_byte(address, ':')
+	if colon < 0 {
+		return address
+	}
+	return address[:colon]
+}
+
+// Acquires an I/O lock, observing cancellation while another task owns it.
+// sync.Mutex.lock itself cannot be canceled; only the contended path needs
+// to sleep. The locks that guard short, in-memory operations use lock().
+fn lock_for_io(m *sync.Mutex) error {
+	for !m.try_lock() {
+		try task.sleep(time.milliseconds(1))
+	}
+	return nil
+}
+
+// Runs the handshake if it has not run yet, and returns its error. Later
+// calls return the first result. `read` and `write` call it, so calling it
+// first is only needed to see handshake errors separately. A failed
+// handshake closes the underlying connection.
+pub fn (c *Conn) handshake() error {
+	try lock_for_io(&c.handshake_mutex)
+	defer c.handshake_mutex.unlock()
+	if c.handshake_done {
+		return nil
+	}
+	if c.handshake_err != nil {
+		return c.handshake_err
+	}
+	c.in_mutex.lock()
+	c.out_mutex.lock()
+	c.in_handshake = true
+	err := c.terminal_error()
+	if err == nil {
+		err = task.check_canceled()
+	}
+	if err == nil {
+		if c.is_client {
+			err = c.client_handshake()
+		} else {
+			err = c.server_handshake()
+		}
+	}
+	if err == nil {
+		err = c.terminal_error()
+	}
+	if err == nil {
+		err = task.check_canceled()
+	}
+	c.in_handshake = false
+	c.skip_early_data = 0
+	c.useless_count = 0
+	if err == nil {
+		c.handshake_done = true
+		if !c.is_client && c.state.alpn_protocol == acme_tls_alpn {
+			// RFC 8737: close immediately after completing the validation
+			// handshake; no application data is exchanged.
+			_ = task.shield(time.nanoseconds(close_notify_timeout_ns), (scope task.Scope) error => {
+				return c.send_alert_locked(.close_notify)
+			})
+			c.in_err = io.eof()
+			_ = c.close_transport()
+		}
+	} else {
+		c.state = ConnectionState{}
+		c.handshake_err = err
+		c.in_err = err
+		c.fail_connection(err, true)
+	}
+	c.out_mutex.unlock()
+	c.in_mutex.unlock()
+	return err
+}
+
+fn (c *Conn) client_handshake() error {
+	hs := c.prepared
+	c.prepared = nil
+	if hs == nil {
+		hs = try new_client_handshake(&c.config)
+	}
+	try hs.run(c)
+	c.state = hs.state
+	return nil
+}
+
+fn (c *Conn) server_handshake() error {
+	hs := try new_server_handshake(&c.config)
+	try hs.run(c)
+	c.state = hs.state
+	return nil
+}
+
+// Returns what the handshake negotiated. Fields are zero until the
+// handshake has completed.
+pub fn (c *Conn) connection_state() ConnectionState {
+	c.handshake_mutex.lock()
+	defer c.handshake_mutex.unlock()
+	return c.state
+}
+
+// Reads application data into buf, running the handshake first if needed.
+// It returns `io.eof()` after the peer's close_notify, and
+// `io.unexpected_eof()` if the connection ends without one.
+pub fn (c *Conn) read(buf []u8) (i64, error) {
+	try c.handshake()
+	try lock_for_io(&c.in_mutex)
+	defer c.in_mutex.unlock()
+	try c.terminal_error()
+	try task.check_canceled()
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	for len(c.input) == 0 {
+		c.read_more() catch err {
+			if !errors.is(err, io.eof()) && !interrupted(err) {
+				c.fail_connection(err, false)
+			}
+			return 0, err
+		}
+	}
+	try c.terminal_error()
+	n := copy(buf, c.input)
+	c.input = c.input[n:]
+	return n, nil
+}
+
+// Writes data as application data records, running the handshake first if
+// needed. After an I/O failure the stream may hold a partial record, so the
+// connection is closed. The count includes only fully written batches.
+pub fn (c *Conn) write(data []u8) (i64, error) {
+	try c.handshake()
+	try lock_for_io(&c.out_mutex)
+	defer c.out_mutex.unlock()
+	try c.terminal_error()
+	try task.check_canceled()
+	if c.out_err != nil {
+		return 0, c.out_err
+	}
+	// written counts the bytes in records that reached the connection,
+	// pending those still in out_buf.
+	written := 0
+	pending := 0
+	for written + pending < len(data) {
+		if c.key_update_pending.load() || c.out.should_update_keys() {
+			c.send_key_update_locked(false) catch err {
+				return written, err
+			}
+		}
+		start := written + pending
+		n := len(data) - start
+		if n > max_plaintext {
+			n = max_plaintext
+		}
+		c.write_record_locked(content_application_data, data[start:start + n]) catch err {
+			return written, err
+		}
+		pending += n
+		if len(c.out_buf) >= write_batch_size {
+			c.flush_locked() catch err {
+				return written, err
+			}
+			written += pending
+			pending = 0
+		}
+	}
+	c.flush_locked() catch err {
+		return written, err
+	}
+	return written + pending, nil
+}
+
+// Sends a KeyUpdate now. With request set, the peer is asked to update its
+// sending keys too. Writes update keys on their own as a key nears its
+// record limit.
+pub fn (c *Conn) update_keys(request bool) error {
+	try c.handshake()
+	try lock_for_io(&c.out_mutex)
+	defer c.out_mutex.unlock()
+	try c.terminal_error()
+	try task.check_canceled()
+	try c.send_key_update_locked(request)
+	return c.flush_locked()
+}
+
+// Sends close_notify, after which this side writes nothing more, without
+// closing the underlying connection. The peer can still send data.
+pub fn (c *Conn) close_write() error {
+	try c.handshake()
+	try lock_for_io(&c.out_mutex)
+	defer c.out_mutex.unlock()
+	try c.terminal_error()
+	try task.check_canceled()
+	return c.send_alert_locked(.close_notify)
+}
+
+// Sends close_notify if the handshake has completed and no write is in
+// progress, then closes the underlying connection, which ends any read or
+// write that is blocked on it. Sending close_notify takes at most five
+// seconds, even if the peer has stopped reading, and is attempted even when
+// the calling task has been canceled. Concurrent and repeated closes are safe.
+pub fn (c *Conn) close() error {
+	if c.begin_termination(errors.new("tls: connection closed")) && c.out_mutex.try_lock() {
+		if c.handshake_done && c.out_err == nil {
+			_ = task.shield(time.nanoseconds(close_notify_timeout_ns), (scope task.Scope) error => {
+				return c.send_alert_locked(.close_notify)
+			})
+		}
+		c.out_mutex.unlock()
+	}
+	return c.close_transport()
+}
+
+fn (c *Conn) terminal_error() error {
+	c.terminal_mutex.lock()
+	defer c.terminal_mutex.unlock()
+	return c.terminal_err
+}
+
+// Records the first reason for ending both halves. The caller that records
+// it may send a final alert; any task may close the transport immediately.
+fn (c *Conn) begin_termination(err error) bool {
+	c.terminal_mutex.lock()
+	defer c.terminal_mutex.unlock()
+	if c.terminal_err != nil {
+		return false
+	}
+	c.terminal_err = err
+	return true
+}
+
+fn (c *Conn) close_transport() error {
+	if c.transport_closed.swap(true) {
+		return nil
+	}
+	return c.conn.close()
+}
+
+fn interrupted(err error) bool {
+	return errors.is(err, task.err_canceled()) || errors.is(err, task.err_deadline_exceeded())
+}
+
+// Returns the local network address of the underlying connection.
+pub fn (c *Conn) local_addr() net.TCPAddr {
+	return c.conn.local_addr()
+}
+
+// Returns the remote network address of the underlying connection.
+pub fn (c *Conn) remote_addr() net.TCPAddr {
+	return c.conn.remote_addr()
+}
+
+// Reads records until one delivers something: handshake data into hs_buf
+// during the handshake, or application data into input afterwards. Errors
+// end the reading side for good, except cancellation and deadlines, which
+// leave a partly read record buffered for the next call. The caller holds
+// in_mutex.
+fn (c *Conn) read_more() error {
+	if c.in_err != nil {
+		return c.in_err
+	}
+	c.read_more_once() catch err {
+		if !interrupted(err) {
+			c.in_err = err
+		}
+		return err
+	}
+	return nil
+}
+
+fn (c *Conn) read_more_once() error {
+	for {
+		record := c.records.next() catch err {
+			if errors.is(err, io.eof()) {
+				// The stream ended without close_notify: data may be missing.
+				return io.unexpected_eof()
+			}
+			return err
+		}
+		if record[0] == content_change_cipher_spec {
+			// RFC 8446, section 5: an unprotected change_cipher_spec of
+			// one byte 0x01 is ignored during the handshake.
+			if !c.in_handshake || len(record) != record_header_size + 1 || record[record_header_size] != 1 {
+				return alert_error(.unexpected_message, "unexpected change_cipher_spec")
+			}
+			try c.count_useless_record()
+			continue
+		}
+		var content_type u8
+		var data []u8
+		if c.skip_early_data > 0 && record[0] == content_application_data {
+			// A server that declined early data skips the records it cannot
+			// open: before ServerHello, all of them, and after it, those
+			// under the early traffic keys (RFC 8446, section 4.2.10).
+			if c.in.aead == nil {
+				try c.skip_early_record(record)
+				continue
+			}
+			t, d, err := c.in.open(record)
+			if err != nil {
+				try c.skip_early_record(record)
+				continue
+			}
+			c.skip_early_data = 0
+			content_type = t
+			data = d
+		} else {
+			t, d := try c.in.open(record)
+			content_type = t
+			data = d
+		}
+		switch content_type {
+		case content_alert:
+			try c.handle_alert(data)
+			try c.count_useless_record()
+		case content_handshake:
+			if len(data) == 0 {
+				return alert_error(.unexpected_message, "empty handshake record")
+			}
+			c.hs_buf.add(data)
+			if c.in_handshake {
+				return nil
+			}
+			try c.handle_post_handshake()
+		case content_application_data:
+			if c.in_handshake {
+				return alert_error(.unexpected_message, "application data during the handshake")
+			}
+			if !c.hs_buf.empty() {
+				return alert_error(.unexpected_message, "application data inside a handshake message")
+			}
+			if len(data) == 0 {
+				try c.count_useless_record()
+				continue
+			}
+			c.useless_count = 0
+			c.input = data
+			return nil
+		default:
+			return alert_error(.unexpected_message, "unexpected record type")
+		}
+	}
+	return nil
+}
+
+fn (c *Conn) skip_early_record(record []u8) error {
+	c.skip_early_data -= len(record)
+	if c.skip_early_data < 0 {
+		return alert_error(.unexpected_message, "too much early data")
+	}
+	return nil
+}
+
+fn (c *Conn) count_useless_record() error {
+	c.useless_count++
+	if c.useless_count > max_useless_records {
+		return alert_error(.unexpected_message, "too many records without data")
+	}
+	return nil
+}
+
+// Handles an alert record. close_notify ends the reading side with
+// `io.eof()`, user_canceled is ignored, and every other alert is fatal.
+fn (c *Conn) handle_alert(data []u8) error {
+	if len(data) != 2 {
+		return decode_error("malformed alert")
+	}
+	alert, known := alert_from_code(data[1])
+	if !known {
+		return alert_error(.illegal_parameter, "unknown alert")
+	}
+	switch alert {
+	case .close_notify:
+		return io.eof()
+	case .user_canceled:
+		return nil
+	default:
+		return &AlertError{alert: alert, remote: true}
+	}
+}
+
+// Handles the complete handshake messages that arrive after the
+// handshake: KeyUpdate, and on a client NewSessionTicket, which is checked
+// and discarded.
+fn (c *Conn) handle_post_handshake() error {
+	for {
+		msg := try c.hs_buf.next()
+		if msg == nil {
+			return nil
+		}
+		try c.count_useless_record()
+		switch msg[0] {
+		case msg_new_session_ticket:
+			if !c.is_client {
+				return alert_error(.unexpected_message, "NewSessionTicket from a client")
+			}
+			_ = try parse_new_session_ticket(msg)
+		case msg_key_update:
+			update := try parse_key_update(msg)
+			// RFC 8446, section 5.1: a key change falls on a record boundary.
+			if !c.hs_buf.empty() {
+				return alert_error(.unexpected_message, "KeyUpdate not at the end of its record")
+			}
+			try c.in.update_keys()
+			if update.request_update {
+				// The writer may be blocked on the transport. Reading must
+				// continue so that a peer writing at the same time can progress.
+				c.key_update_pending.store(true)
+			}
+		default:
+			return alert_error(.unexpected_message, "unexpected handshake message after the handshake")
+		}
+	}
+	return nil
+}
+
+// Reads the next complete handshake message during the handshake.
+fn (c *Conn) read_handshake_message() ([]u8, error) {
+	for {
+		msg := try c.hs_buf.next()
+		if msg != nil {
+			return msg, nil
+		}
+		try c.read_more()
+	}
+	return nil, nil
+}
+
+// Requires that no handshake data is left around a HelloRetryRequest. The
+// peer cannot send its next message before it sees this side's answer, so
+// anything already here was sent too early.
+fn (c *Conn) check_retry_boundary() error {
+	if !c.hs_buf.empty() {
+		return alert_error(.unexpected_message, "handshake data sent before the answer to a HelloRetryRequest")
+	}
+	return nil
+}
+
+// Requires that no partial handshake message is buffered, before the
+// reading keys change.
+fn (c *Conn) check_key_change_boundary() error {
+	if !c.hs_buf.empty() {
+		return alert_error(.unexpected_message, "handshake message spans a key change")
+	}
+	return nil
+}
+
+// Adds a record of data to the output, splitting it into records of at
+// most 2^14 bytes. The caller holds out_mutex and calls `flush_locked`.
+fn (c *Conn) write_record_locked(content_type u8, data []u8) error {
+	if c.out_err != nil {
+		return c.out_err
+	}
+	for {
+		n := len(data)
+		if n > max_plaintext {
+			n = max_plaintext
+		}
+		c.out_buf = c.out.seal(c.out_buf, content_type, data[:n], 0) catch err {
+			return c.fail_write_locked(err)
+		}
+		data = data[n:]
+		if len(data) == 0 {
+			return nil
+		}
+	}
+	return nil
+}
+
+// Writes the buffered records to the underlying connection.
+fn (c *Conn) flush_locked() error {
+	if len(c.out_buf) == 0 {
+		return c.out_err
+	}
+	n, err := c.conn.write(c.out_buf)
+	if err == nil && n != len(c.out_buf) {
+		err = io.short_write()
+	}
+	c.out_buf = c.out_buf[:0]
+	if err != nil {
+		// Part of a record may have been written.
+		return c.fail_write_locked(err)
+	}
+	return nil
+}
+
+fn (c *Conn) write_handshake_locked(msg []u8) error {
+	return c.write_record_locked(content_handshake, msg)
+}
+
+// Sends a KeyUpdate and moves to the next sending key.
+fn (c *Conn) send_key_update_locked(request bool) error {
+	if !request {
+		// Consume requests before writing. A request arriving during this
+		// update remains pending for the next application write.
+		c.key_update_pending.store(false)
+	}
+	update := KeyUpdate{request_update: request}
+	try c.write_handshake_locked(update.marshal())
+	c.out.update_keys() catch err {
+		return c.fail_write_locked(err)
+	}
+	return nil
+}
+
+// Sends an alert and flushes it. A fatal alert, and close_notify, end the
+// writing side.
+fn (c *Conn) send_alert_locked(alert Alert) error {
+	if c.out_err != nil {
+		return c.out_err
+	}
+	level := u8(2)
+	if alert == .close_notify || alert == .user_canceled {
+		level = 1
+	}
+	try c.write_record_locked(content_alert, []u8{level, u8(alert)})
+	try c.flush_locked()
+	if alert != .user_canceled {
+		c.out_err = &AlertError{alert: alert, detail: "connection closed for writing"}
+	}
+	return nil
+}
+
+// A failed record write leaves the peer's position in the stream unknown,
+// so even an alert may be unreadable. Close without writing any more.
+fn (c *Conn) fail_write_locked(err error) error {
+	c.out_err = err
+	_ = c.begin_termination(err)
+	_ = c.close_transport()
+	return err
+}
+
+// Ends both halves on a fatal error. A local protocol alert is best effort:
+// a blocked writer must never prevent the socket from being closed. The
+// handshake path already holds out_mutex.
+fn (c *Conn) fail_connection(err error, out_locked bool) void {
+	if c.begin_termination(err) {
+		alert_err, ok := errors.as<*AlertError>(err)
+		if ok && !alert_err.remote && (out_locked || c.out_mutex.try_lock()) {
+			_ = task.with_timeout(time.nanoseconds(close_notify_timeout_ns), (scope task.Scope) error => {
+				return c.send_alert_locked(alert_err.alert)
+			})
+			if !out_locked {
+				c.out_mutex.unlock()
+			}
+		}
+	}
+	_ = c.close_transport()
+}

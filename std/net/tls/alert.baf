@@ -1,0 +1,253 @@
+//! TLS 1.3 (RFC 8446) connections, in progress.
+//!
+//! `dial` connects and performs a client handshake; `client` wraps an
+//! existing `net.Conn`. `listen` returns a `Listener` whose connections are
+//! servers; `server` wraps an existing `net.Conn`. Either way the result is
+//! a `Conn` that reads and writes application data and implements
+//! `net.Conn` itself.
+//!
+//! ```baf
+//! import (
+//!     "io"
+//!     "net"
+//!     "net/tls"
+//! )
+//!
+//! fn fetch(address str) ([]u8, error) {
+//!     config := tls.Config{server_name: "example.com"}
+//!     conn := try tls.dial("tcp", address, &config)
+//!     defer conn.close()
+//!     try conn.write([]u8("ping"))
+//!     try conn.close_write()
+//!     return io.read_all(conn)
+//! }
+//!
+//! // handle runs each connection's handshake on its first read or write.
+//! fn serve(address str, handle fn(net.Conn) void) error {
+//!     cert := try tls.load_x509_key_pair("chain.pem", "key.pem")
+//!     config := tls.Config{certificates: []tls.Certificate{cert}}
+//!     listener := try tls.listen("tcp", address, &config)
+//!     defer listener.close()
+//!     for {
+//!         handle(try listener.accept())
+//!     }
+//!     return nil
+//! }
+//! ```
+//!
+//! Both sides prefer the hybrid post-quantum group X25519MLKEM768 and fall
+//! back to X25519, P-256 or P-384; `require_hybrid_key_exchange` disallows the fallback.
+//! They support TLS_AES_256_GCM_SHA384, TLS_CHACHA20_POLY1305_SHA256 and
+//! TLS_AES_128_GCM_SHA256, ALPN, SNI, HelloRetryRequest, key updates and
+//! middlebox compatibility mode.
+//!
+//! The client verifies the server's certificate chain against the system's
+//! roots, or `Config.root_cas`, and its identity against `server_name`, and
+//! checks the server's CertificateVerify signature, with ML-DSA, Ed25519,
+//! ECDSA (P-256 and P-384) and RSA keys. The server signs with ML-DSA,
+//! Ed25519, ECDSA (P-256 and P-384) or RSA (PSS) keys; web browsers accept
+//! the ECDSA and RSA ones. Both sides prefer ML-DSA when the peer supports
+//! it; `require_pq_authentication` accepts only ML-DSA, along the whole
+//! chain.
+//!
+//! A server asks for client certificates as `Config.client_auth` says and
+//! verifies them against `Config.client_cas`; a client presents the first
+//! of its `Config.certificates` whose key the server accepts. A server
+//! supports stateless `psk_dhe_ke` session tickets unless disabled; client
+//! resumption is not implemented yet, and early data is always skipped.
+
+import "errors"
+
+// A TLS alert description (RFC 8446, section 6). TLS 1.3 treats every alert
+// except `close_notify` and `user_canceled` as fatal.
+pub type Alert enum u8 {
+	close_notify = 0
+	unexpected_message = 10
+	bad_record_mac = 20
+	record_overflow = 22
+	handshake_failure = 40
+	bad_certificate = 42
+	unsupported_certificate = 43
+	certificate_revoked = 44
+	certificate_expired = 45
+	certificate_unknown = 46
+	illegal_parameter = 47
+	unknown_ca = 48
+	access_denied = 49
+	decode_error = 50
+	decrypt_error = 51
+	protocol_version = 70
+	insufficient_security = 71
+	internal_error = 80
+	inappropriate_fallback = 86
+	user_canceled = 90
+	missing_extension = 109
+	unsupported_extension = 110
+	unrecognized_name = 112
+	bad_certificate_status_response = 113
+	unknown_psk_identity = 115
+	certificate_required = 116
+	no_application_protocol = 120
+}
+
+// Returns the alert with the given code, or false for a code TLS 1.3 does
+// not define.
+pub fn alert_from_code(code u8) (Alert, bool) {
+	switch code {
+	case 0:
+		return .close_notify, true
+	case 10:
+		return .unexpected_message, true
+	case 20:
+		return .bad_record_mac, true
+	case 22:
+		return .record_overflow, true
+	case 40:
+		return .handshake_failure, true
+	case 42:
+		return .bad_certificate, true
+	case 43:
+		return .unsupported_certificate, true
+	case 44:
+		return .certificate_revoked, true
+	case 45:
+		return .certificate_expired, true
+	case 46:
+		return .certificate_unknown, true
+	case 47:
+		return .illegal_parameter, true
+	case 48:
+		return .unknown_ca, true
+	case 49:
+		return .access_denied, true
+	case 50:
+		return .decode_error, true
+	case 51:
+		return .decrypt_error, true
+	case 70:
+		return .protocol_version, true
+	case 71:
+		return .insufficient_security, true
+	case 80:
+		return .internal_error, true
+	case 86:
+		return .inappropriate_fallback, true
+	case 90:
+		return .user_canceled, true
+	case 109:
+		return .missing_extension, true
+	case 110:
+		return .unsupported_extension, true
+	case 112:
+		return .unrecognized_name, true
+	case 113:
+		return .bad_certificate_status_response, true
+	case 115:
+		return .unknown_psk_identity, true
+	case 116:
+		return .certificate_required, true
+	case 120:
+		return .no_application_protocol, true
+	}
+	return .close_notify, false
+}
+
+// Returns the alert's name as RFC 8446 writes it, such as "decode_error".
+pub fn alert_name(a Alert) str {
+	switch a {
+	case .close_notify:
+		return "close_notify"
+	case .unexpected_message:
+		return "unexpected_message"
+	case .bad_record_mac:
+		return "bad_record_mac"
+	case .record_overflow:
+		return "record_overflow"
+	case .handshake_failure:
+		return "handshake_failure"
+	case .bad_certificate:
+		return "bad_certificate"
+	case .unsupported_certificate:
+		return "unsupported_certificate"
+	case .certificate_revoked:
+		return "certificate_revoked"
+	case .certificate_expired:
+		return "certificate_expired"
+	case .certificate_unknown:
+		return "certificate_unknown"
+	case .illegal_parameter:
+		return "illegal_parameter"
+	case .unknown_ca:
+		return "unknown_ca"
+	case .access_denied:
+		return "access_denied"
+	case .decode_error:
+		return "decode_error"
+	case .decrypt_error:
+		return "decrypt_error"
+	case .protocol_version:
+		return "protocol_version"
+	case .insufficient_security:
+		return "insufficient_security"
+	case .internal_error:
+		return "internal_error"
+	case .inappropriate_fallback:
+		return "inappropriate_fallback"
+	case .user_canceled:
+		return "user_canceled"
+	case .missing_extension:
+		return "missing_extension"
+	case .unsupported_extension:
+		return "unsupported_extension"
+	case .unrecognized_name:
+		return "unrecognized_name"
+	case .bad_certificate_status_response:
+		return "bad_certificate_status_response"
+	case .unknown_psk_identity:
+		return "unknown_psk_identity"
+	case .certificate_required:
+		return "certificate_required"
+	case .no_application_protocol:
+		return "no_application_protocol"
+	}
+}
+
+// AlertError reports a protocol failure that ends a connection with an alert.
+// `remote` is false when this side detected the problem and sends the
+// alert, and true when the peer sent it.
+pub type AlertError struct {
+	pub alert  Alert
+	pub remote bool
+	detail     str
+}
+
+// Returns "tls: <alert>: <detail>" for a local failure, and
+// "tls: received alert <alert>" for one the peer reported.
+pub fn (e *AlertError) error() str {
+	if e.remote {
+		return "tls: received alert " + alert_name(e.alert)
+	}
+	if e.detail == "" {
+		return "tls: " + alert_name(e.alert)
+	}
+	return "tls: " + alert_name(e.alert) + ": " + e.detail
+}
+
+// Returns a local failure that this side reports to its peer with alert.
+fn alert_error(alert Alert, detail str) error {
+	return &AlertError{alert: alert, detail: detail}
+}
+
+fn decode_error(detail str) error {
+	return alert_error(.decode_error, detail)
+}
+
+// Returns the alert that err carries, or `internal_error` when it carries
+// none, such as an I/O failure. Use it to choose the alert to send.
+fn alert_for(err error) Alert {
+	alert_err, ok := errors.as<*AlertError>(err)
+	if !ok {
+		return .internal_error
+	}
+	return alert_err.alert
+}

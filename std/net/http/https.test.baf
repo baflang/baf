@@ -1,0 +1,278 @@
+// HTTPS: Server.serve_tls and its handshake timeout, with the Ed25519 root,
+// intermediate and P-256 leaf of std/net/tls/chain.test.baf.
+
+import (
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net"
+	"net/tls"
+	"os"
+	"strings"
+	"crypto/x509"
+	"task"
+	"testing"
+	"time"
+)
+
+const https_test_root str =
+	"-----BEGIN CERTIFICATE-----\n" +
+	"MIIBEDCBw6ADAgECAgEBMAUGAytlcDAPMQ0wCwYDVQQDEwRSb290MCAXDTIwMDEw\n" +
+	"MTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDEwRSb290MCowBQYD\n" +
+	"K2VwAyEA0vxOuV9yZdNvBvzYNyCDwZE1UgQgUjogYrBzm7GO1XajQjBAMA4GA1Ud\n" +
+	"DwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRJcInrR2Z75uIR\n" +
+	"0VPkHCNxYdr9wzAFBgMrZXADQQCsmMgJzONlcHkiBv7KbFbJ/hAXtTNuBh98KvNr\n" +
+	"sLo4MjB5JxHst2GWa2a/KobJ9fkm7K2Kjzs+s5O116AnGZQD\n" +
+	"-----END CERTIFICATE-----\n"
+
+const https_test_intermediate str = "3082013c3081efa003020102020102300506032b6570300f310d300b06035504031304526f6f743020170d3230303130313030303030305a180f32313230303130313030303030305a3017311530130603550403130c496e7465726d656469617465302a300506032b6570032100747e8b5880b3ff940241c07b8db6c06ea7c3fa374c76cded7813144584a08844a3663064300e0603551d0f0101ff04040302010630120603551d130101ff040830060101ff020100301d0603551d0e0416041492140c87e7840ee821a6a37d8f2c016f913deab1301f0603551d23041830168014497089eb47667be6e211d153e41c237161dafdc3300506032b6570034100c75d382579129506371737540d9d998de64d1209f7f682f9c48152ee942bcf668d99619e03c138ffcd3181a2988a8a25aa0b6d56ebbd02e6e03df9e54672f10f"
+
+// A P-256 leaf for example.test and *.example.test, and its private scalar.
+const https_test_leaf str = "3082018030820132a00302010202010e300506032b65703017311530130603550403130c496e7465726d6564696174653020170d3230303130313030303030305a180f32313230303130313030303030305a3018311630140603550403130d544c532070323536206c6561663059301306072a8648ce3d020106082a8648ce3d030107034200046db23bac0153d8943055d2d29a01948399bdeb71c836aaa6b44176ffa6f1a01e298f6d51a9e72453bb404f222f16f05bb5dc419aa8b05e896864362cdd5d80bba371306f300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301f0603551d2304183016801492140c87e7840ee821a6a37d8f2c016f913deab130270603551d110420301e820c6578616d706c652e74657374820e2a2e6578616d706c652e74657374300506032b65700341001b99eb632f47cd16df85529da270c02bf013b27a63cca3b1acbdd2fddd68b1f094bc532006ebbe391932774eb6df01f20278ee41e419766de5f79d6d3a1c510c"
+
+const https_test_leaf_key str = "0c4408e6c9f0a6f28472c0a7c7f2a687d83485e02ec3e1643e60ee56c10caced"
+
+fn pem_block(label str, hex_der str) str {
+	der, err := hex.decode_string(hex_der)
+	if err != nil {
+		panic(err)
+	}
+	data, err := pem.encode(pem.Block{label: label, data: der})
+	if err != nil {
+		panic(err)
+	}
+	return str(data)
+}
+
+// Writes the certificate chain and PKCS #8 key to files in a new
+// temporary directory, and returns it.
+fn write_https_files(t *testing.T) str {
+	dir, err := os.mkdir_temp("", "baf-https-")
+	t.assert(err == nil, "temporary directory")
+	chain := pem_block("CERTIFICATE", https_test_leaf) + pem_block("CERTIFICATE", https_test_intermediate)
+	key := pem_block("PRIVATE KEY", "3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420" + https_test_leaf_key)
+	t.assert(os.write_file(dir + "/chain.pem", []u8(chain), 0x180) == nil, "write chain")
+	t.assert(os.write_file(dir + "/key.pem", []u8(key), 0x180) == nil, "write key")
+	return dir
+}
+
+fn https_client_config(alpn []str) tls.Config {
+	roots := x509.new_cert_pool()
+	_ = roots.append_certs_from_pem([]u8(https_test_root))
+	return tls.Config{server_name: "www.example.test", root_cas: roots, alpn_protocols: alpn}
+}
+
+// Runs a TLS server with files from write_https_files on a loopback port,
+// runs body with its address, and shuts it down.
+fn with_https_server(t *testing.T, server *Server, body fn(str) error) void {
+	dir := write_https_files(t)
+	defer os.remove_all(dir)
+	cfg, cfg_err := tls.config_from_files(dir + "/chain.pem", dir + "/key.pem")
+	t.assert(cfg_err == nil, "config_from_files")
+	server.tls_config = cfg
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	addr := listener.addr().string()
+	err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer server.shutdown()
+		scope.spawn(() error => {
+			return server.serve_tls(listener)
+		})
+		return body(addr)
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+fn test_https_round_trip(t *testing.T) void {
+	server := &Server{handler: handler_func((w, req) => {
+		_, _ = io.write_string(w, "secure " + req.url.path)
+	})}
+	with_https_server(t, server, addr => {
+		for _, alpn := range [][]str{nil, []str{"http/1.1"}, []str{"h2", "http/1.1"}} {
+			config := https_client_config(alpn)
+			conn := try tls.dial("tcp", addr, &config)
+			defer conn.close()
+			_ = try io.write_string(conn, "GET /hello HTTP/1.1\r\nHost: www.example.test\r\nConnection: close\r\n\r\n")
+			data := try io.read_all(conn)
+			t.assert(strings.has_prefix(str(data), "HTTP/1.1 200"), "status")
+			t.assert(strings.has_suffix(str(data), "secure /hello"), "body")
+			state := conn.connection_state()
+			t.assert(state.signature_scheme == 0x0403 && len(state.verified_chains) == 1, "verified P-256 chain")
+			if len(alpn) > 0 {
+				t.assert(state.alpn_protocol == "http/1.1", "ALPN http/1.1")
+			}
+		}
+
+		// A client that speaks only HTTP/2 fails the handshake.
+		config := https_client_config([]str{"h2"})
+		_, err := tls.dial("tcp", addr, &config)
+		alert_err, ok := errors.as<*tls.AlertError>(err)
+		t.assert(ok && alert_err.alert == .no_application_protocol, "h2 only")
+		return nil
+	})
+}
+
+// A client that connects and sends nothing is cut off after the handshake
+// timeout.
+fn test_https_handshake_timeout(t *testing.T) void {
+	server := &Server{
+		tls_handshake_timeout: time.milliseconds(50),
+		handler: handler_func((w, req) => {}),
+	}
+	with_https_server(t, server, addr => {
+		conn := try net.dial("tcp", addr)
+		defer conn.close()
+		start := time.now()
+		buf := make([]u8, 1)
+		_, err := conn.read(buf)
+		t.assert(err != nil, "server closes the connection")
+		t.assert(time.since(start).ns < time.seconds(2).ns, "within the timeout")
+		return nil
+	})
+}
+
+// Shutdown closes a connection that is stuck in its handshake.
+fn test_https_shutdown_during_handshake(t *testing.T) void {
+	dir := write_https_files(t)
+	defer os.remove_all(dir)
+	cfg, cfg_err := tls.config_from_files(dir + "/chain.pem", dir + "/key.pem")
+	t.assert(cfg_err == nil, "config_from_files")
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	addr := listener.addr().string()
+	server := &Server{handler: handler_func((w, req) => {}), tls_config: cfg}
+	err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		scope.spawn(() error => {
+			return server.serve_tls(listener)
+		})
+		conn := try net.dial("tcp", addr)
+		defer conn.close()
+		try task.sleep(time.milliseconds(50))
+		try server.shutdown()
+		buf := make([]u8, 1)
+		_, read_err := conn.read(buf)
+		t.assert(read_err != nil, "handshaking connection closed")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+fn test_https_configuration_errors(t *testing.T) void {
+	server := &Server{handler: handler_func((w, req) => {})}
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	// Nil tls_config and empty non-nil tls_config both fail loudly.
+	err := server.serve_tls(listener)
+	t.assert(err != nil, "nil tls_config on serve_tls")
+	err = listen_and_serve_tls("127.0.0.1:0", nil, server.handler)
+	t.assert(err != nil, "nil tls_config on listen_and_serve_tls")
+	server.tls_config = &tls.Config{}
+	err = server.listen_and_serve()
+	t.assert(err != nil, "empty tls_config on listen_and_serve")
+	err = server.serve_tls(try_test_listener(t))
+	t.assert(err != nil, "no certificate on serve_tls")
+	_, err = tls.config_from_files("/nonexistent/chain.pem", "/nonexistent/key.pem")
+	t.assert(err != nil, "missing files")
+
+	// Certificates from config_from_files and config_from_pem; ALPN gains http/1.1 without changing it.
+	dir := write_https_files(t)
+	defer os.remove_all(dir)
+	config, err := tls.config_from_files(dir + "/chain.pem", dir + "/key.pem")
+	t.assert(err == nil && config != nil && len(config.certificates) == 1, "config_from_files")
+	chain_pem, err := os.read_file(dir + "/chain.pem")
+	t.assert(err == nil, "read chain.pem")
+	key_pem, err := os.read_file(dir + "/key.pem")
+	t.assert(err == nil, "read key.pem")
+	pem_cfg, err := tls.config_from_pem(chain_pem, key_pem)
+	t.assert(err == nil && pem_cfg != nil && len(pem_cfg.certificates) == 1, "config_from_pem")
+	cert := config.certificates[0]
+	config.alpn_protocols = []str{"h2"}
+	server.tls_config = config
+	copied, err := server.server_tls_config()
+	t.assert(err == nil && len(copied.alpn_protocols) == 2 && copied.alpn_protocols[1] == "http/1.1", "adds http/1.1")
+	t.assert(len(config.alpn_protocols) == 1, "tls_config unchanged")
+
+	// Server.listen_and_serve() uses tls_config when set.
+	probe := try_test_listener(t)
+	if probe == nil {
+		return
+	}
+	ls_addr := probe.addr().string()
+	_ = probe.close()
+	ls_server := &Server{
+		addr: ls_addr,
+		handler: handler_func((w, req) => {
+			_, _ = io.write_string(w, "via listen_and_serve")
+		}),
+		tls_config: pem_cfg,
+	}
+	err = task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer ls_server.shutdown()
+		scope.spawn(() error => {
+			return ls_server.listen_and_serve()
+		})
+		try task.sleep(time.milliseconds(50))
+		cc := https_client_config([]str{"http/1.1"})
+		conn := try tls.dial("tcp", ls_addr, &cc)
+		defer conn.close()
+		_ = try io.write_string(conn, "GET / HTTP/1.1\r\nHost: www.example.test\r\nConnection: close\r\n\r\n")
+		reply := try io.read_all(conn)
+		t.assert(strings.has_suffix(str(reply), "via listen_and_serve"), "HTTPS via listen_and_serve")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+
+	// Server with get_certificate alone serves HTTPS and closes acme-tls/1 handshakes cleanly.
+	dynamic_server := &Server{
+		handler: handler_func((w, req) => {
+			_, _ = io.write_string(w, "dynamic")
+		}),
+		tls_config: &tls.Config{
+			get_certificate: (hello *tls.ClientHelloInfo) (*tls.Certificate, error) => {
+				return &cert, nil
+			},
+		},
+	}
+	dyn_listener := try_test_listener(t)
+	if dyn_listener == nil {
+		return
+	}
+	dyn_addr := dyn_listener.addr().string()
+	err = task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer dynamic_server.shutdown()
+		scope.spawn(() error => {
+			return dynamic_server.serve_tls(dyn_listener)
+		})
+		cc := https_client_config([]str{"http/1.1"})
+		conn := try tls.dial("tcp", dyn_addr, &cc)
+		defer conn.close()
+		_ = try io.write_string(conn, "GET / HTTP/1.1\r\nHost: www.example.test\r\nConnection: close\r\n\r\n")
+		reply := try io.read_all(conn)
+		t.assert(strings.has_suffix(str(reply), "dynamic"), "HTTPS via get_certificate")
+
+		acme_cfg := https_client_config([]str{tls.acme_tls_alpn})
+		acme_conn := try tls.dial("tcp", dyn_addr, &acme_cfg)
+		defer acme_conn.close()
+		t.assert(acme_conn.connection_state().alpn_protocol == tls.acme_tls_alpn, "http.Server negotiated acme-tls/1")
+		var buf [16]u8
+		n, rerr := acme_conn.read(buf[:])
+		t.assert(n == 0 && errors.is(rerr, io.eof()), "http.Server closed acme-tls/1 after handshake")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}

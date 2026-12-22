@@ -1,0 +1,296 @@
+// DNS messages for the stub resolver: building A and AAAA queries and
+// checking that a reply answers them (RFC 1035, RFC 6891 for EDNS(0)).
+//
+// Parsing is bounded: every read is checked against the message length,
+// compression pointers must point strictly backwards, and names are limited
+// to 255 bytes on the wire, so a hostile reply costs at most its own size.
+
+import (
+	"strings"
+	"unsafe"
+)
+
+const dns_type_a u16 = 1
+const dns_type_cname u16 = 5
+const dns_type_aaaa u16 = 28
+const dns_type_opt u16 = 41
+const dns_class_inet u16 = 1
+
+const dns_rcode_success i64 = 0
+const dns_rcode_name_error i64 = 3
+
+// The UDP payload size advertised with EDNS(0), which avoids IP
+// fragmentation on common paths (DNS Flag Day 2020).
+const dns_udp_size i64 = 1232
+
+// The longest CNAME chain followed within one reply.
+const dns_max_cname_hops i64 = 16
+
+// A reply to one query.
+type DNSReply struct {
+	rcode     i64
+	truncated bool
+	// The addresses of the queried name, after any CNAMEs.
+	addrs     []str
+}
+
+type DNSFormatError struct {
+	message str
+}
+
+pub fn (e *DNSFormatError) error() str {
+	return "net: malformed DNS message: " + e.message
+}
+
+fn dns_malformed(message str) error {
+	return &DNSFormatError{message: message}
+}
+
+// Reports whether name, without a trailing dot, is a domain name that
+// lookups accept: labels of 1 to 63 letters, digits, hyphens and
+// underscores, not starting or ending with a hyphen, and 253 bytes in all.
+// Like Go, it rejects all-numeric names, which are not hostnames.
+fn is_domain_name(name str) bool {
+	if len(name) == 0 || len(name) > 253 {
+		return false
+	}
+	non_numeric := false
+	label := 0
+	last := u8('.')
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+			non_numeric = true
+			label++
+		} else if c >= '0' && c <= '9' {
+			label++
+		} else if c == '-' {
+			if last == '.' {
+				return false
+			}
+			non_numeric = true
+			label++
+		} else if c == '.' {
+			if last == '.' || last == '-' {
+				return false
+			}
+			label = 0
+		} else {
+			return false
+		}
+		if label > 63 {
+			return false
+		}
+		last = c
+	}
+	return last != '-' && last != '.' && non_numeric
+}
+
+fn put_u16(buf []u8, value u16) []u8 {
+	return append(buf, u8(value >> 8), u8(value))
+}
+
+fn get_u16(msg []u8, off i64) u16 {
+	return u16(msg[off]) << 8 | u16(msg[off + 1])
+}
+
+// Builds a recursive query for fqdn, a valid name with a trailing dot.
+fn dns_query(id u16, fqdn str, qtype u16) []u8 {
+	msg := make([]u8, 0, 12 + len(fqdn) + 1 + 4 + 11)
+	msg = put_u16(msg, id)
+	msg = put_u16(msg, 0x0100) // A standard query with recursion desired.
+	msg = put_u16(msg, 1)
+	msg = put_u16(msg, 0)
+	msg = put_u16(msg, 0)
+	msg = put_u16(msg, 1)
+	start := 0
+	for i := 0; i < len(fqdn); i++ {
+		if fqdn[i] == '.' {
+			msg = append(msg, u8(i - start))
+			for j := start; j < i; j++ {
+				msg = append(msg, fqdn[j])
+			}
+			start = i + 1
+		}
+	}
+	msg = append(msg, 0)
+	msg = put_u16(msg, qtype)
+	msg = put_u16(msg, dns_class_inet)
+	// An OPT pseudo-record: root name, type, payload size, no extended
+	// flags, no options.
+	msg = append(msg, 0)
+	msg = put_u16(msg, dns_type_opt)
+	msg = put_u16(msg, u16(dns_udp_size))
+	msg = put_u16(msg, 0)
+	msg = put_u16(msg, 0)
+	msg = put_u16(msg, 0)
+	return msg
+}
+
+// Reads the possibly compressed name at off. Returns it in lower case with a
+// trailing dot, and the offset just past it where it starts.
+fn dns_read_name(msg []u8, off i64) (str, i64, error) {
+	name := make([]u8, 0, 64)
+	end := i64(-1)
+	pos := off
+	wire := 0
+	for {
+		if pos >= len(msg) {
+			return "", 0, dns_malformed("name runs past the end")
+		}
+		size := i64(msg[pos])
+		if size == 0 {
+			pos++
+			break
+		}
+		if size & 0xc0 == 0xc0 {
+			if pos + 1 >= len(msg) {
+				return "", 0, dns_malformed("truncated compression pointer")
+			}
+			target := (size & 0x3f) << 8 | i64(msg[pos + 1])
+			if end < 0 {
+				end = pos + 2
+			}
+			// Pointing strictly backwards rules out loops.
+			if target >= pos {
+				return "", 0, dns_malformed("compression pointer does not point back")
+			}
+			pos = target
+			continue
+		}
+		if size & 0xc0 != 0 {
+			return "", 0, dns_malformed("unknown label type")
+		}
+		wire += size + 1
+		if wire > 254 {
+			return "", 0, dns_malformed("name longer than 255 bytes")
+		}
+		if pos + 1 + size > len(msg) {
+			return "", 0, dns_malformed("label runs past the end")
+		}
+		for i := pos + 1; i <= pos + size; i++ {
+			c := msg[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			name = append(name, c)
+		}
+		name = append(name, '.')
+		pos += 1 + size
+	}
+	if end < 0 {
+		end = pos
+	}
+	if len(name) == 0 {
+		return ".", end, nil
+	}
+	return unsafe.str_from_bytes(name), end, nil
+}
+
+// One resource record of a reply, with its data's position in the message.
+type DNSRecord struct {
+	name   str
+	rtype  u16
+	class  u16
+	data   i64
+	length i64
+}
+
+// Parses msg as a reply to the query with id for fqdn and qtype. Reports
+// matched as false for a message that is not a reply to that query, which
+// the caller ignores, as a reply to an earlier query or a spoofing attempt
+// may be. Errors are for replies that match but cannot be parsed.
+fn parse_dns_reply(msg []u8, id u16, fqdn str, qtype u16) (DNSReply, bool, error) {
+	reply := DNSReply{}
+	if len(msg) < 12 || get_u16(msg, 0) != id {
+		return reply, false, nil
+	}
+	flags := get_u16(msg, 2)
+	// A response (QR) to a standard query (opcode 0).
+	if flags & 0x8000 == 0 || flags & 0x7800 != 0 {
+		return reply, false, nil
+	}
+	if get_u16(msg, 4) != 1 {
+		return reply, false, nil
+	}
+	question, off, err := dns_read_name(msg, 12)
+	if err != nil || off + 4 > len(msg) {
+		return reply, false, nil
+	}
+	if question != strings.to_lower(fqdn) || get_u16(msg, off) != qtype || get_u16(msg, off + 2) != dns_class_inet {
+		return reply, false, nil
+	}
+	off += 4
+	reply.rcode = i64(flags & 0x000f)
+	reply.truncated = flags & 0x0200 != 0
+	if reply.truncated || reply.rcode != dns_rcode_success {
+		return reply, true, nil
+	}
+
+	answers := i64(get_u16(msg, 6))
+	records := make([]DNSRecord, 0, answers)
+	for i := 0; i < answers; i++ {
+		name, next, name_err := dns_read_name(msg, off)
+		if name_err != nil {
+			return reply, true, name_err
+		}
+		if next + 10 > len(msg) {
+			return reply, true, dns_malformed("truncated resource record")
+		}
+		length := i64(get_u16(msg, next + 8))
+		if next + 10 + length > len(msg) {
+			return reply, true, dns_malformed("record data runs past the end")
+		}
+		records = append(records, DNSRecord{
+			name: name,
+			rtype: get_u16(msg, next),
+			class: get_u16(msg, next + 2),
+			data: next + 10,
+			length: length,
+		})
+		off = next + 10 + length
+	}
+
+	// Follow the CNAME chain from the question to the name that owns the
+	// addresses. Records for other names are ignored.
+	target := question
+	for hop := 0; ; hop++ {
+		alias := ""
+		for _, record := range records {
+			if record.rtype == dns_type_cname && record.class == dns_class_inet && record.name == target {
+				cname, _, cname_err := dns_read_name(msg, record.data)
+				if cname_err != nil {
+					return reply, true, cname_err
+				}
+				alias = cname
+				break
+			}
+		}
+		if alias == "" {
+			break
+		}
+		if hop == dns_max_cname_hops {
+			return reply, true, dns_malformed("CNAME chain too long")
+		}
+		target = alias
+	}
+	for _, record := range records {
+		if record.rtype != qtype || record.class != dns_class_inet || record.name != target {
+			continue
+		}
+		if qtype == dns_type_a {
+			if record.length != 4 {
+				return reply, true, dns_malformed("A record of the wrong size")
+			}
+			d := record.data
+			ip := i64(msg[d]) << 24 | i64(msg[d + 1]) << 16 | i64(msg[d + 2]) << 8 | i64(msg[d + 3])
+			reply.addrs = append(reply.addrs, format_ipv4(ip))
+		} else {
+			if record.length != 16 {
+				return reply, true, dns_malformed("AAAA record of the wrong size")
+			}
+			reply.addrs = append(reply.addrs, format_ipv6(msg[record.data:record.data + 16], 0))
+		}
+	}
+	return reply, true, nil
+}

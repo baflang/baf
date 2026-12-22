@@ -1,0 +1,236 @@
+const max_bit_input i64 = 512
+const max_bit_states i64 = 65536
+const max_bit_jobs i64 = 256
+
+// Windows shorter than this leave too little room past each start.
+const min_bit_window i64 = 64
+const utf8_max_width i64 = 4
+
+const bit_miss i64 = -1
+const bit_retry i64 = -2
+
+type SearchJob struct {
+	pc  i64
+	pos i64
+}
+
+// Keep a bit for each instruction and input offset and explore in priority
+// order. Each state is visited at most once per window, including across
+// candidate starts. The bits cover a bounded window of the input, so the
+// scratch space stays bounded independently of input length: starts in the
+// first half of a window are tried with room to run to its end, and the
+// window slides forward as the starts move on. A path that reaches the end
+// of a window it does not share with the end of the text is retried in a
+// window of its own, and only then in the Pike VM.
+fn (vm *Machine) search_bits(text str, start i64, earliest bool) (Span, bool) {
+	window := vm.re.bit_window
+	vm.jobs = vm.jobs[:0]
+	for i := 0; i < vm.slots; i++ {
+		vm.best_slots[i] = -1
+	}
+	base := start
+	limit := vm.reset_bits(text, base, window)
+	for offset := start; offset <= len(text); {
+		if offset == len(text) && vm.re.has_start_bytes {
+			break
+		}
+		if limit < len(text) && offset - base > window / 2 {
+			base = offset
+			limit = vm.reset_bits(text, base, window)
+		}
+		end := vm.try_start(text, offset, base, limit, earliest)
+		if end == bit_retry {
+			if offset == base {
+				return vm.search_nfa(text, offset, earliest)
+			}
+			// Restore the captures that the abandoned path changed.
+			for i := 0; i < vm.slots; i++ {
+				vm.best_slots[i] = -1
+			}
+			vm.jobs = vm.jobs[:0]
+			base = offset
+			limit = vm.reset_bits(text, base, window)
+			continue
+		}
+		if end >= 0 {
+			return Span{start: offset, end: end}, true
+		}
+		if offset == len(text) || vm.re.anchored {
+			break
+		}
+		offset = vm.re.retry(text, offset)
+	}
+	return Span{}, false
+}
+
+// Returns the most input bytes one window can cover for a program of the
+// given length, or 0 when windows would be too short to be worthwhile.
+fn bit_window(program i64) i64 {
+	window := max_bit_states / program - utf8_max_width
+	if window > max_bit_input {
+		window = max_bit_input
+	}
+	if window < min_bit_window {
+		return 0
+	}
+	return window
+}
+
+// Clears the bits for a window starting at base and returns its limit. A
+// code point that starts before the limit may end up to three bytes past
+// it, so the bits cover that much more.
+fn (vm *Machine) reset_bits(text str, base i64, window i64) i64 {
+	for i := 0; i < vm.bit_extent; i++ {
+		vm.bits[i] = 0
+	}
+	vm.bit_extent = 0
+	limit := base + window
+	if limit > len(text) {
+		limit = len(text)
+	}
+	size := ((limit - base + utf8_max_width) * len(vm.re.program) + 63) / 64
+	if len(vm.bits) < size {
+		vm.bits = make([]i64, size)
+	}
+	return limit
+}
+
+// Returns the end of the match from offset, bit_miss, or bit_retry. In a
+// leftmost-longest search every path is explored, and each state still
+// needs one visit because its longest continuation does not depend on how
+// it was reached. A path that passes limit before the end of the text
+// returns bit_retry, since the bits do not cover the input beyond it.
+fn (vm *Machine) try_start(text str, offset i64, base i64, limit i64, earliest bool) i64 {
+	program := vm.re.program
+	slots := vm.best_slots[:vm.slots]
+	longest := vm.re.longest && !earliest
+	best_end := bit_miss
+	// Only consuming instructions move pos, so they check it against stop.
+	stop := limit
+	if limit == len(text) {
+		stop = len(text) + 1
+	}
+	pc := vm.re.entry
+	pos := offset
+	for {
+		for pc >= 0 {
+			index := (pos - base) * len(program) + pc
+			word := index >> 6
+			bit := i64(1) << (index & 63)
+			mask := vm.bits[word]
+			if (mask & bit) != 0 {
+				break
+			}
+			if word >= vm.bit_extent {
+				vm.bit_extent = word + 1
+			}
+			vm.bits[word] = mask | bit
+
+			inst := &program[pc]
+			pc = inst.next
+			switch inst.op {
+			case .match:
+				if !longest {
+					return pos
+				}
+				if pos > best_end {
+					best_end = pos
+					_ = copy(vm.long_slots[:len(slots)], slots)
+				}
+				pc = -1
+			case .split:
+				if inst.alternate_byte == 0 || (pos < len(text) && text[pos] == inst.alternate_byte - 1) {
+					if len(vm.jobs) >= max_bit_jobs {
+						return bit_retry
+					}
+					vm.jobs = append(vm.jobs, SearchJob{pc: inst.alternate, pos: pos})
+				}
+			case .save:
+				slot := inst.value
+				if slot < len(slots) {
+					if len(vm.jobs) >= max_bit_jobs {
+						return bit_retry
+					}
+					// A negative PC encodes a capture slot to restore.
+					vm.jobs = append(vm.jobs, SearchJob{pc: -1 - slot, pos: slots[slot]})
+					slots[slot] = pos
+				}
+			case .assert:
+				if !assertion_holds(text, pos, inst.value) {
+					pc = -1
+				}
+			case .jump:
+				continue
+			case .char:
+				if inst.value < 128 {
+					if pos < len(text) && text[pos] == u8(inst.value) {
+						pos++
+					} else {
+						pc = -1
+					}
+				} else {
+					cp, width := code_point_at(text, pos)
+					if cp == inst.value {
+						pos += width
+					} else {
+						pc = -1
+					}
+				}
+				if pos >= stop {
+					return bit_retry
+				}
+			default:
+				cp, width := code_point_at(text, pos)
+				if width == 0 || !consumes(*inst, cp) {
+					pc = -1
+				} else {
+					pos += width
+					if pos >= stop {
+						return bit_retry
+					}
+				}
+			}
+		}
+		pc = -1
+		for len(vm.jobs) > 0 {
+			last := len(vm.jobs) - 1
+			job := vm.jobs[last]
+			vm.jobs = vm.jobs[:last]
+			if job.pc >= 0 {
+				pc = job.pc
+				pos = job.pos
+				break
+			}
+			slots[-1 - job.pc] = job.pos
+		}
+		if pc < 0 {
+			if best_end >= 0 {
+				_ = copy(slots, vm.long_slots[:len(slots)])
+			}
+			return best_end
+		}
+	}
+	return bit_miss
+}
+
+fn assertion_holds(text str, pos i64, kind i64) bool {
+	switch kind {
+	case assert_begin:
+		return pos == 0
+	case assert_end:
+		return pos == len(text)
+	case assert_line_begin:
+		return pos == 0 || text[pos - 1] == '\n'
+	case assert_line_end:
+		return pos == len(text) || text[pos] == '\n'
+	}
+	left := pos > 0 && ascii_word(text[pos - 1])
+	right := pos < len(text) && ascii_word(text[pos])
+	switch kind {
+	case assert_word_start:
+		return !left && right
+	case assert_word_end:
+		return left && !right
+	}
+	return (left != right) == (kind == assert_word)
+}

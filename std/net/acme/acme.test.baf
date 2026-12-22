@@ -1,0 +1,273 @@
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/asn1"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+fn make_p256_key(t *testing.T, fill_byte u8) *x509.PrivateKey {
+	var d [32]u8
+	for i := i64(0); i < 32; i++ {
+		d[i] = fill_byte
+	}
+	ec, err := ecdsa.new_private_key(.p256, d[:])
+	if err != nil {
+		t.error("new_private_key: " + err.error())
+		return nil
+	}
+	key, err := x509.new_ecdsa_private_key(ec)
+	if err != nil {
+		t.error("new_ecdsa_private_key: " + err.error())
+		return nil
+	}
+	return key
+}
+
+fn test_jwk_thumbprint_and_canonical_order(t *testing.T) void {
+	// RFC 7517 / RFC 8555 style EC P-256 key fixture (deterministic scalar 0x01*32).
+	key := make_p256_key(t, 0x01)
+	if key == nil {
+		return
+	}
+	pub_info, err := key.public_key()
+	t.assert(err == nil, "public_key")
+	jwk, err := jwk_from_public_key(pub_info)
+	t.assert(err == nil, "jwk_from_public_key")
+	t.assert(jwk.kty == "EC" && jwk.crv == "P-256", "jwk kty/crv")
+
+	canonical, err := json.marshal_string(jwk)
+	t.assert(err == nil, "marshal jwk")
+	expected_prefix := "{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"" + jwk.x + "\",\"y\":\"" + jwk.y + "\"}"
+	t.assert(canonical == expected_prefix, "canonical RFC 7638 key order: " + canonical)
+
+	thumb, err := jwk.thumbprint()
+	t.assert(err == nil, "thumbprint")
+	digest := sha256.sum256([]u8(canonical))
+	t.assert(thumb == base64.raw_url.encode_to_string(digest[:]), "thumbprint matches SHA-256 of canonical JWK")
+	// Independent vector cross-checked against Go in tools/acme_interop.sh.
+	t.assert(thumb == "Nrqg3-M_Xwtx-1tbtc1J7Xul2DyeC0bUSy9u_5NSG6g", "thumbprint matches Go-verified RFC 7638 vector")
+
+	// Reject P-384 keys for ES256.
+	ec384 := ecdsa.generate_key(.p384)
+	t.assert(ec384 != nil, "generate p384")
+	k384, err := x509.new_ecdsa_private_key(ec384)
+	t.assert(err == nil, "wrap p384")
+	_, err = jwk_from_private_key(k384)
+	t.assert(err != nil, "p384 rejected for ES256")
+}
+
+fn test_jws_sign_and_verify(t *testing.T) void {
+	key := make_p256_key(t, 0x02)
+	if key == nil {
+		return
+	}
+	ec, _ := key.ecdsa_key()
+
+	// jwk mode (newAccount)
+	jws, err := sign_jws(key, "", "nonce-123", "https://acme.test/new-account", []u8("{\"termsOfServiceAgreed\":true}"))
+	t.assert(err == nil, "sign_jws with jwk")
+	hdr_bytes, err := base64.raw_url.decode_string(jws.protected)
+	t.assert(err == nil, "decode protected header")
+	hdr_str := str(hdr_bytes)
+	t.assert(strings.contains(hdr_str, "\"alg\":\"ES256\""), "alg ES256")
+	t.assert(strings.contains(hdr_str, "\"jwk\":"), "jwk present")
+	t.assert(!strings.contains(hdr_str, "\"kid\""), "kid absent when jwk present")
+	t.assert(strings.contains(hdr_str, "\"nonce\":\"nonce-123\""), "nonce present")
+	t.assert(strings.contains(hdr_str, "\"url\":\"https://acme.test/new-account\""), "url present")
+
+	sig, err := base64.raw_url.decode_string(jws.signature)
+	t.assert(err == nil && len(sig) == 64, "ES256 raw 64-byte r||s signature")
+	signing_input := jws.protected + "." + jws.payload
+	digest := sha256.sum256([]u8(signing_input))
+	t.assert(ecdsa.verify(ec.public_key(), digest[:], sig[:32], sig[32:]), "ECDSA verify jwk JWS")
+
+	// kid mode with empty payload (POST-as-GET)
+	pag, err := sign_jws(key, "https://acme.test/acct/1", "nonce-456", "https://acme.test/order/1", nil)
+	t.assert(err == nil, "sign_jws POST-as-GET")
+	t.assert(pag.payload == "", "POST-as-GET empty payload")
+	pag_json, err := json.marshal_string(pag)
+	t.assert(err == nil && strings.contains(pag_json, "\"payload\":\"\""), "JSON keeps empty payload field")
+	pag_hdr, err := base64.raw_url.decode_string(pag.protected)
+	t.assert(err == nil, "decode pag header")
+	t.assert(strings.contains(str(pag_hdr), "\"kid\":\"https://acme.test/acct/1\""), "kid present")
+	t.assert(!strings.contains(str(pag_hdr), "\"jwk\""), "jwk absent when kid present")
+
+	// Embedded JWS (keyChange inner) omits nonce and kid.
+	emb, err := sign_jws_embedded(key, "https://acme.test/key-change", []u8("{}"))
+	t.assert(err == nil, "sign_jws_embedded")
+	emb_hdr, err := base64.raw_url.decode_string(emb.protected)
+	t.assert(err == nil, "decode embedded header")
+	t.assert(!strings.contains(str(emb_hdr), "\"nonce\""), "embedded JWS omits nonce")
+	t.assert(!strings.contains(str(emb_hdr), "\"kid\""), "embedded JWS omits kid")
+	t.assert(strings.contains(str(emb_hdr), "\"jwk\":"), "embedded JWS includes jwk")
+}
+
+fn test_eab_hs256(t *testing.T) void {
+	key := make_p256_key(t, 0x03)
+	if key == nil {
+		return
+	}
+	jwk, err := jwk_from_private_key(key)
+	t.assert(err == nil, "jwk")
+	secret := []u8("super-secret-eab-hmac-key-bytes!")
+	eab := &ExternalAccountBinding{
+		kid: "eab-key-id-42",
+		hmac_key: base64.raw_url.encode_to_string(secret),
+	}
+	jws, err := sign_eab(jwk, eab, "https://acme.test/new-account")
+	t.assert(err == nil, "sign_eab")
+
+	hdr_bytes, err := base64.raw_url.decode_string(jws.protected)
+	t.assert(err == nil, "decode eab header")
+	t.assert(strings.contains(str(hdr_bytes), "\"alg\":\"HS256\""), "EAB alg HS256")
+	t.assert(strings.contains(str(hdr_bytes), "\"kid\":\"eab-key-id-42\""), "EAB kid")
+	t.assert(strings.contains(str(hdr_bytes), "\"url\":\"https://acme.test/new-account\""), "EAB url")
+	t.assert(!strings.contains(str(hdr_bytes), "\"nonce\""), "EAB omits nonce")
+
+	payload_bytes, err := base64.raw_url.decode_string(jws.payload)
+	t.assert(err == nil, "decode eab payload")
+	jwk_json, _ := json.marshal(jwk)
+	t.assert(bytes.equal(payload_bytes, jwk_json), "EAB payload equals account JWK")
+
+	sig, err := base64.raw_url.decode_string(jws.signature)
+	t.assert(err == nil, "decode eab sig")
+	want := hmac.sum(sha256.new, secret, []u8(jws.protected + "." + jws.payload))
+	t.assert(hmac.equal(sig, want), "EAB HMAC-SHA256 matches")
+
+	// Reject malformed base64url key.
+	_, err = sign_eab(jwk, &ExternalAccountBinding{kid: "k", hmac_key: "bad+key="}, "https://acme.test/new-account")
+	t.assert(err != nil, "reject padded/invalid EAB key")
+}
+
+fn test_challenge_derivations_and_tls_alpn_cert(t *testing.T) void {
+	key := make_p256_key(t, 0x04)
+	if key == nil {
+		return
+	}
+	pub_info, _ := key.public_key()
+	thumb, _ := jwk_thumbprint(pub_info)
+	token := "evaGxfADs6pSRb2LAv9IZf17Dt3juxGJ-PCt92wr-oA"
+
+	key_auth, err := key_authorization(pub_info, token)
+	t.assert(err == nil && key_auth == token + "." + thumb, "key_authorization")
+
+	http_val, err := http01_response(pub_info, token)
+	t.assert(err == nil && http_val == key_auth, "http01_response")
+
+	digest := sha256.sum256([]u8(key_auth))
+	dns_val, err := dns01_record(pub_info, token)
+	t.assert(err == nil && dns_val == base64.raw_url.encode_to_string(digest[:]), "dns01_record")
+
+	alpn_digest, err := tls_alpn01_digest(pub_info, token)
+	t.assert(err == nil && bytes.equal(alpn_digest[:], digest[:]), "tls_alpn01_digest")
+
+	// Reject invalid tokens.
+	_, err = key_authorization(pub_info, "../etc/passwd")
+	t.assert(err != nil, "reject traversal token")
+	_, err = key_authorization(pub_info, "")
+	t.assert(err != nil, "reject empty token")
+
+	// Generate and verify tls-alpn-01 self-signed cert.
+	der, cert_key, err := tls_alpn01_cert(pub_info, token, "app.example.test", nil)
+	t.assert(err == nil && cert_key != nil, "tls_alpn01_cert")
+	cert, err := x509.parse_certificate(der)
+	t.assert(err == nil, "parse tls-alpn-01 cert")
+	t.assert(cert.verify_hostname("app.example.test") == nil, "SAN matches domain")
+	t.assert(cert.check_signature_from(cert) == nil, "self-signed signature valid")
+	t.assert(
+		len(cert.unhandled_critical_extensions) == 1 &&
+		cert.unhandled_critical_extensions[0] == acme_identifier_oid, "critical acmeIdentifier extension",
+	)
+	var found bool
+	for _, ext := range cert.extensions {
+		if ext.oid == acme_identifier_oid {
+			v, perr := asn1.read_single(ext.value, asn1.tag_octet_string)
+			t.assert(perr == nil && bytes.equal(v.data, digest[:]), "acmeIdentifier digest matches")
+			found = true
+		}
+	}
+	t.assert(found, "acmeIdentifier extension found")
+}
+
+fn test_ari_cert_id_and_random_window(t *testing.T) void {
+	// RFC 9773 §4.1 example bytes:
+	// AKI: 69:88:5B:6B:87:46:40:41:E1:B3:7B:84:7B:A0:AE:2C:DE:01:C8:D4
+	// Serial (high bit set, needs leading 0x00 in DER): 87:65:43:21 -> 00:87:65:43:21
+	cert_high := &x509.Certificate{
+		authority_key_id: []u8{
+			0x69, 0x88, 0x5b, 0x6b, 0x87, 0x46, 0x40, 0x41, 0xe1, 0xb3,
+			0x7b, 0x84, 0x7b, 0xa0, 0xae, 0x2c, 0xde, 0x01, 0xc8, 0xd4,
+		},
+		serial_number: []u8{0x87, 0x65, 0x43, 0x21},
+	}
+	id_high, err := cert_id(cert_high)
+	t.assert(err == nil && id_high == "aYhba4dGQEHhs3uEe6CuLN4ByNQ.AIdlQyE", "ARI CertID with leading zero: " + id_high)
+
+	// Serial with MSB clear does NOT get a leading 0x00 byte.
+	cert_low := &x509.Certificate{
+		authority_key_id: cert_high.authority_key_id,
+		serial_number: []u8{0x07, 0x65, 0x43, 0x21},
+	}
+	id_low, err := cert_id(cert_low)
+	t.assert(err == nil && id_low == "aYhba4dGQEHhs3uEe6CuLN4ByNQ.B2VDIQ", "ARI CertID without leading zero: " + id_low)
+
+	// Missing AKI fails cleanly.
+	_, err = cert_id(&x509.Certificate{serial_number: []u8{0x01}})
+	t.assert(err != nil, "ARI rejects cert without AKI")
+
+	// valid_cert_id validation.
+	t.assert(valid_cert_id(id_high), "valid_cert_id accepts real ID")
+	t.assert(!valid_cert_id("../bad.id"), "valid_cert_id rejects traversal")
+	t.assert(!valid_cert_id("nodot"), "valid_cert_id rejects missing dot")
+	t.assert(!valid_cert_id("a.b.c"), "valid_cert_id rejects extra dot")
+
+	// Random renewal time stays within window.
+	start := time.unix(1700000000, 0)
+	end := time.unix(1700086400, 0)
+	win := RenewalWindow{start: start, end: end}
+	for i := i64(0); i < 32; i++ {
+		pick := random_renewal_time(win)
+		t.assert(!pick.before(start) && !pick.after(end), "pick inside renewal window")
+	}
+	t.assert(random_renewal_time(RenewalWindow{start: end, end: start}).equal(end), "collapsed window returns start")
+}
+
+fn test_error_decoding_and_link_parsing(t *testing.T) void {
+	var h http.Header
+	h.set("Content-Type", "application/problem+json; charset=utf-8")
+	h.set("Retry-After", "120")
+	h.add("Link", "<https://acme.test/terms>;rel=\"terms-of-service\", </alt/1>; rel=alternate; title=\"A, B\"")
+	h.add("Link", "<https://acme.test/issuer>; rel=\"up\"")
+
+	body := []u8("{\"type\":\"urn:ietf:params:acme:error:rateLimited\",\"detail\":\"Too many\",\"subproblems\":[{\"type\":\"urn:ietf:params:acme:error:caa\",\"detail\":\"CAA forbids\",\"identifier\":{\"type\":\"dns\",\"value\":\"bad.example\"}}]}")
+	now := time.unix(1700000000, 0)
+	err := decode_error(429, &h, body, "https://acme.test/acme/new-order", now)
+	t.assert(err.status_code == 429, "status_code")
+	t.assert(err.is_rate_limited(), "is_rate_limited")
+	t.assert(!err.is_bad_nonce(), "not badNonce")
+	t.assert(err.has_subproblem(err_caa), "has subproblem caa")
+	t.assert(err.has_retry_after && err.retry_after.equal(now.add(time.seconds(120))), "Retry-After parsed")
+	t.assert(err.terms_of_service_url() == "https://acme.test/terms", "terms link")
+	t.assert(find_link(err.links, "up") == "https://acme.test/issuer", "up link")
+	t.assert(find_link(err.links, "alternate") == "https://acme.test/alt/1", "relative alternate link resolved")
+	t.assert(strings.contains(err.error(), "bad.example"), "subproblem identifier in error string")
+
+	// Non-JSON error falls back to body text.
+	var plain http.Header
+	plain.set("Content-Type", "text/plain")
+	pe := decode_error(503, &plain, []u8("service unavailable\n"), "https://acme.test/", now)
+	t.assert(pe.status_code == 503 && pe.detail == "service unavailable", "plain error fallback")
+
+	// Recognize alreadyReplaced and badRevocationReason.
+	ar := &Error{kind: err_already_replaced}
+	br := &Error{kind: err_bad_revocation_reason}
+	t.assert(ar.is_already_replaced() && br.is_bad_revocation_reason(), "error predicates")
+}

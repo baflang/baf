@@ -1,0 +1,947 @@
+// Typed filter registry and runtime render state for the bytecode VM.
+
+import (
+	"hint"
+	"io"
+	"strconv"
+	"strings"
+	"sys"
+	"unsafe"
+)
+
+// FilterFunc converts a dynamic Value (with optional args) into a Value.
+pub type FilterFunc = fn(input Value, args []Value) (Value, error)
+
+// StrFilterFunc transforms a string directly with zero Value boxing.
+pub type StrFilterFunc = fn(s str) str
+
+// IntFilterFunc formats an i64 directly with zero Value boxing.
+pub type IntFilterFunc = fn(n i64) str
+
+type FilterKind enum u8 {
+	value_fn = 0
+	str_fn
+	int_fn
+}
+
+type FilterEntry struct {
+	name     str
+	kind     FilterKind
+	value_fn FilterFunc
+	str_fn   StrFilterFunc
+	int_fn   IntFilterFunc
+}
+
+// FilterSet holds user-registered template filters. Register typed string or
+// int filters when possible to avoid boxing values through Value.
+pub type FilterSet struct {
+	entries []FilterEntry
+	by_name map[str]i32
+}
+
+pub fn new_filter_set() *FilterSet {
+	fs := new(FilterSet)
+	fs.entries = make([]FilterEntry, 0, 8)
+	fs.by_name = make(map[str]i32)
+	return fs
+}
+
+pub fn (fs *FilterSet) add(name str, f FilterFunc) void {
+	id := i32(len(fs.entries))
+	fs.entries = append(fs.entries, FilterEntry{name: name, kind: .value_fn, value_fn: f})
+	fs.by_name[name] = id
+}
+
+pub fn (fs *FilterSet) add_str(name str, f StrFilterFunc) void {
+	id := i32(len(fs.entries))
+	fs.entries = append(fs.entries, FilterEntry{name: name, kind: .str_fn, str_fn: f})
+	fs.by_name[name] = id
+}
+
+pub fn (fs *FilterSet) add_int(name str, f IntFilterFunc) void {
+	id := i32(len(fs.entries))
+	fs.entries = append(fs.entries, FilterEntry{name: name, kind: .int_fn, int_fn: f})
+	fs.by_name[name] = id
+}
+
+fn (fs *FilterSet) lookup(name str) (i32, bool) {
+	if fs == nil {
+		return -1, false
+	}
+	id, ok := fs.by_name[name]
+	return id, ok
+}
+
+// RenderState is stack-allocated per render call (matching json.Scratch).
+// Keeping the output loop infallible (void) lets LLVM keep buf/pc in registers.
+pub type RenderState struct {
+	pub buf     []u8
+	code        *CompiledCode
+	ops         []TypeOps
+	filters     *FilterSet
+	scopes      [16]any
+	scope_types [16]i32
+	scope_ints  [16]i64
+	scope_strs  [16]str
+	scope_kinds [16]u8 // 0 = ptr in scopes, 1 = int, 2 = str, 3 = Value (boxed in scope_vals)
+	scope_vals  [16]Value
+	err         error
+	active_slot u16
+}
+
+pub fn (s *RenderState) ensure(extra i64) void {
+	if hint.likely(cap(s.buf) - len(s.buf) >= extra) {
+		return
+	}
+	s.grow_slow(extra)
+}
+
+@hint.Cold{}
+fn (s *RenderState) grow_slow(extra i64) void {
+	cur_len := len(s.buf)
+	cur_cap := cap(s.buf)
+	new_cap := cur_cap * 2 + extra
+	if new_cap < 256 {
+		new_cap = 256
+	}
+	if new_cap < cur_len + extra {
+		new_cap = cur_len + extra
+	}
+	nb := make([]u8, cur_len, new_cap)
+	if cur_len > 0 {
+		_ = copy(nb, s.buf)
+	}
+	s.buf = nb
+}
+
+pub fn (s *RenderState) write_byte(c u8) void {
+	s.ensure(1)
+	old := len(s.buf)
+	s.buf = s.buf[:old + 1]
+	s.buf[old] = c
+}
+
+pub fn (s *RenderState) write_str(val str) void {
+	n := len(val)
+	if n == 0 {
+		return
+	}
+	s.ensure(n)
+	old := len(s.buf)
+	s.buf = s.buf[:old + n]
+	_ = copy(s.buf[old:], val)
+}
+
+pub fn (s *RenderState) write_bytes(p []u8) void {
+	n := len(p)
+	if n == 0 {
+		return
+	}
+	s.ensure(n)
+	old := len(s.buf)
+	s.buf = s.buf[:old + n]
+	_ = copy(s.buf[old:], p)
+}
+
+pub fn (s *RenderState) write_i64(v i64) void {
+	s.buf = strconv.append_i64(s.buf, v, 10)
+}
+
+pub fn (s *RenderState) write_u64(v u64) void {
+	s.buf = strconv.append_u64(s.buf, v, 10)
+}
+
+extern fn baf_rt_format_f64(val f64, verb u8, prec i64, dst_addr u64, dst_cap i64) i64
+
+pub fn (s *RenderState) write_f64(v f64) void {
+	s.ensure(24)
+	old := len(s.buf)
+	avail := cap(s.buf) - old
+	n := baf_rt_format_f64(v, 'g', -1, sys.slice_data_addr(s.buf) + u64(old), avail)
+	s.buf = s.buf[:old + n]
+}
+
+// TypeOps holds non-allocating dispatch hooks registered once per reachable type T.
+// Direct 1-hop `.field` accesses and typed `for` bodies bypass TypeOps entirely.
+type TypeOps struct {
+	write_val   fn(s *RenderState, ptr any, esc EscMode) void
+	write_field fn(s *RenderState, ptr any, field_id u16, esc EscMode) void
+	step_ptr    fn(s *RenderState, ptr any, st CompStep) (any, bool)
+	truthy      fn(ptr any) bool
+	to_value    fn(ptr any) Value
+	range_exec  fn(s *RenderState, ptr any, lm *LoopMeta) void
+	range_field fn(s *RenderState, ptr any, field_id u16, lm *LoopMeta) void
+	exec_block  fn(s *RenderState, ptr any, start_pc i64, end_pc i64) void
+	as_len      fn(ptr any) i64
+}
+
+type SchemaKind enum u8 {
+	unknown = 0
+	bool_t
+	signed_t
+	unsigned_t
+	float_t
+	string_t
+	struct_t
+	ptr_t
+	slice_t
+	array_t
+	map_t
+	enum_t
+	value_t
+	safe_t
+	any_t
+}
+
+type FieldSchema struct {
+	name     str
+	field_id u16
+	type_id  i32
+	kind     SchemaKind
+}
+
+type TypeSchema struct {
+	marker   any
+	kind     SchemaKind
+	fields   []FieldSchema
+	by_name  map[str]i32
+	elem_id  i32
+	key_kind SchemaKind
+}
+
+type SchemaRegistry struct {
+	schemas []TypeSchema
+	ops     []TypeOps
+}
+
+fn new_schema_registry() *SchemaRegistry {
+	r := new(SchemaRegistry)
+	r.schemas = make([]TypeSchema, 0, 16)
+	r.ops = make([]TypeOps, 0, 16)
+	return r
+}
+
+fn (r *SchemaRegistry) find_marker(marker any) i32 {
+	for i := i64(0); i < len(r.schemas); i++ {
+		if r.schemas[i].marker == marker {
+			return i32(i)
+		}
+	}
+	return -1
+}
+
+fn register_type<T>(r *SchemaRegistry) i32 {
+	var nil_ptr *T = nil
+	marker := any(nil_ptr)
+	existing := r.find_marker(marker)
+	if existing >= 0 {
+		return existing
+	}
+	id := i32(len(r.schemas))
+	r.schemas = append(r.schemas, TypeSchema{
+		marker: marker,
+		kind: .unknown,
+		elem_id: -1,
+	})
+	r.ops = append(r.ops, TypeOps{})
+
+	kind := SchemaKind.unknown
+	elem_id := i32(-1)
+	key_kind := SchemaKind.unknown
+	var fields []FieldSchema
+	var by_name map[str]i32
+
+	comptime if is_same<T, Value>() {
+		kind = .value_t
+	} else comptime if implements<T, SafeContent>() {
+		kind = .safe_t
+	} else comptime if is_same<T, any>() {
+		kind = .any_t
+	} else comptime if is_bool<T>() {
+		kind = .bool_t
+	} else comptime if is_signed<T>() {
+		kind = .signed_t
+	} else comptime if is_unsigned<T>() {
+		kind = .unsigned_t
+	} else comptime if is_float<T>() {
+		kind = .float_t
+	} else comptime if is_string<T>() {
+		kind = .string_t
+	} else comptime if is_enum<T>() {
+		kind = .enum_t
+	} else comptime if is_ptr<T>() {
+		kind = .ptr_t
+		elem_id = register_type<elem_of<T>>(r)
+	} else comptime if is_slice<T>() {
+		kind = .slice_t
+		elem_id = register_type<elem_of<T>>(r)
+	} else comptime if is_array<T>() {
+		kind = .array_t
+		var dummy T
+		if len(dummy) > 0 {
+			elem_id = register_elem_from_val(r, &dummy[0])
+		}
+	} else comptime if is_map<T>() {
+		kind = .map_t
+		comptime if is_string<key_of<T>>() {
+			key_kind = .string_t
+		} else comptime if is_signed<key_of<T>>() {
+			key_kind = .signed_t
+		} else comptime if is_unsigned<key_of<T>>() {
+			key_kind = .unsigned_t
+		}
+		elem_id = register_type<val_of<T>>(r)
+	} else comptime if is_struct<T>() {
+		kind = .struct_t
+		fields = make([]FieldSchema, 0, 8)
+		by_name = make(map[str]i32)
+		fid := u16(0)
+		comptime for f := range fields_of<T>() {
+			comptime if f.is_pub && !f.attr<Field>().skip {
+				const cname = f.attr<Field>().name
+				fname := f.name
+				comptime if cname != "" {
+					fname = cname
+				}
+				var zero T
+				ft_id := register_elem_from_val(r, f.ptr(&zero))
+				idx := i32(len(fields))
+				fields = append(fields, FieldSchema{
+					name: fname,
+					field_id: fid,
+					type_id: ft_id,
+					kind: r.schemas[i64(ft_id)].kind,
+				})
+				by_name[fname] = idx
+				fid++
+			}
+		}
+	}
+
+	r.schemas[i64(id)] = TypeSchema{
+		marker: marker,
+		kind: kind,
+		fields: fields,
+		by_name: by_name,
+		elem_id: elem_id,
+		key_kind: key_kind,
+	}
+	r.ops[i64(id)] = TypeOps{
+		write_val: ops_write_val<T>,
+		write_field: ops_write_field<T>,
+		step_ptr: ops_step_ptr<T>,
+		truthy: ops_truthy<T>,
+		to_value: ops_to_value<T>,
+		range_exec: ops_range_exec<T>,
+		range_field: ops_range_field<T>,
+		exec_block: ops_exec_block<T>,
+		as_len: ops_as_len<T>,
+	}
+	return id
+}
+
+fn register_elem_from_val<E>(r *SchemaRegistry, p *E) i32 {
+	_ = p
+	return register_type<E>(r)
+}
+
+// --- Monomorphized TypeOps implementations ---
+
+fn ops_write_val<T>(s *RenderState, ptr any, esc EscMode) void {
+	if p, ok := unbox<*T>(ptr); ok {
+		write_typed_val(s, p, esc)
+	}
+}
+
+fn ops_write_field<T>(s *RenderState, ptr any, field_id u16, esc EscMode) void {
+	if p, ok := unbox<*T>(ptr); ok {
+		write_field_of(s, p, field_id, esc)
+	}
+}
+
+fn ops_step_ptr<T>(s *RenderState, ptr any, st CompStep) (any, bool) {
+	if p, ok := unbox<*T>(ptr); ok {
+		return step_typed_ptr(s, p, st)
+	}
+	return nil, false
+}
+
+fn ops_exec_block<T>(s *RenderState, ptr any, start_pc i64, end_pc i64) void {
+	if p, ok := unbox<*T>(ptr); ok {
+		exec_block<T>(s, p, start_pc, end_pc)
+	}
+}
+
+fn ops_truthy<T>(ptr any) bool {
+	if p, ok := unbox<*T>(ptr); ok {
+		return is_truthy(p)
+	}
+	return false
+}
+
+fn ops_to_value<T>(ptr any) Value {
+	if p, ok := unbox<*T>(ptr); ok {
+		return to_value(p)
+	}
+	return Value.null
+}
+
+fn ops_range_exec<T>(s *RenderState, ptr any, lm *LoopMeta) void {
+	if p, ok := unbox<*T>(ptr); ok {
+		range_typed_exec(s, p, lm)
+	}
+}
+
+fn ops_range_field<T>(s *RenderState, ptr any, field_id u16, lm *LoopMeta) void {
+	if p, ok := unbox<*T>(ptr); ok {
+		range_field_of(s, p, field_id, lm)
+	}
+}
+
+fn ops_as_len<T>(ptr any) i64 {
+	if p, ok := unbox<*T>(ptr); ok {
+		return len_typed(p)
+	}
+	return 0
+}
+
+// --- Direct typed helpers ---
+
+fn write_typed_val<T>(s *RenderState, v *T, esc EscMode) void {
+	if v == nil {
+		return
+	}
+	comptime if is_same<T, Value>() {
+		write_dyn_value(s, v, esc)
+	} else comptime if implements<T, SafeContent>() {
+		k := (*v).safe_content_kind()
+		raw := (*v).safe_content_str()
+		if safe_matches(k, esc) {
+			s.write_str(raw)
+		} else {
+			s.write_escaped_str(raw, esc)
+		}
+	} else comptime if is_string<T>() {
+		switch esc {
+		case .none, .raw:
+			s.write_str(*v)
+		case .html_text:
+			s.write_html_text(*v)
+		case .html_attr_dq, .html_attr_sq, .html_attr_uq, .html_rcdata:
+			s.write_html_attr(*v)
+		default:
+			s.write_escaped_str(*v, esc)
+		}
+	} else comptime if is_same<T, i64>() {
+		s.write_i64(*v)
+	} else comptime if is_signed<T>() {
+		s.write_i64(i64(*v))
+	} else comptime if is_same<T, u64>() {
+		s.write_u64(*v)
+	} else comptime if is_unsigned<T>() {
+		s.write_u64(u64(*v))
+	} else comptime if is_float<T>() {
+		s.write_f64(f64(*v))
+	} else comptime if is_bool<T>() {
+		if *v {
+			s.write_str("true")
+		} else {
+			s.write_str("false")
+		}
+	} else comptime if is_enum<T>() {
+		s.write_escaped_str((*v).name(), esc)
+	} else comptime if is_ptr<T>() {
+		if *v != nil {
+			write_typed_val<elem_of<T>>(s, *v, esc)
+		}
+	} else comptime if is_same<T, any>() {
+		write_any_val(s, *v, esc)
+	} else {
+		_ = esc
+	}
+}
+
+fn write_any_val(s *RenderState, v any, esc EscMode) void {
+	switch type x := v {
+	case nil:
+		return
+	case str:
+		s.write_escaped_str(x, esc)
+	case bool:
+		if x {
+			s.write_str("true")
+		} else {
+			s.write_str("false")
+		}
+	case i64:
+		s.write_i64(x)
+	case i32:
+		s.write_i64(i64(x))
+	case i16:
+		s.write_i64(i64(x))
+	case i8:
+		s.write_i64(i64(x))
+	case u64:
+		s.write_u64(x)
+	case u32:
+		s.write_u64(u64(x))
+	case u16:
+		s.write_u64(u64(x))
+	case u8:
+		s.write_u64(u64(x))
+	case f64:
+		s.write_f64(x)
+	case f32:
+		s.write_f64(f64(x))
+	case Value:
+		write_dyn_value(s, &x, esc)
+	case *Value:
+		write_dyn_value(s, x, esc)
+	case SafeContent:
+		if safe_matches(x.safe_content_kind(), esc) {
+			s.write_str(x.safe_content_str())
+		} else {
+			s.write_escaped_str(x.safe_content_str(), esc)
+		}
+	default:
+		return
+	}
+}
+
+fn write_dyn_value(s *RenderState, v *Value, esc EscMode) void {
+	if v == nil {
+		return
+	}
+	switch *v {
+	case .null:
+		return
+	case .bool(b):
+		if b {
+			s.write_str("true")
+		} else {
+			s.write_str("false")
+		}
+	case .int(n):
+		s.write_i64(n)
+	case .uint(u):
+		s.write_u64(u)
+	case .float(f):
+		s.write_f64(f)
+	case .str(st):
+		s.write_escaped_str(st, esc)
+	case .safe(sf):
+		if safe_matches(sf.kind, esc) {
+			s.write_str(sf.value)
+		} else {
+			s.write_escaped_str(sf.value, esc)
+		}
+	default:
+		return
+	}
+}
+
+fn write_field_of<T>(s *RenderState, v *T, field_id u16, esc EscMode) void {
+	comptime if is_struct<T>() && !is_same<T, Value>() {
+		fid := u16(0)
+		comptime for f := range fields_of<T>() {
+			comptime if f.is_pub && !f.attr<Field>().skip {
+				if field_id == fid {
+					write_typed_val(s, f.ptr(v), esc)
+					return
+				}
+				fid++
+			}
+		}
+	} else {
+		_ = s
+		_ = v
+		_ = field_id
+		_ = esc
+	}
+}
+
+fn field_truthy_of<T>(v *T, field_id u16) bool {
+	comptime if is_struct<T>() && !is_same<T, Value>() {
+		fid := u16(0)
+		comptime for f := range fields_of<T>() {
+			comptime if f.is_pub && !f.attr<Field>().skip {
+				if field_id == fid {
+					return is_truthy(f.ptr(v))
+				}
+				fid++
+			}
+		}
+	}
+	return false
+}
+
+fn is_truthy<T>(v *T) bool {
+	if v == nil {
+		return false
+	}
+	comptime if is_same<T, Value>() {
+		return value_truthy(v)
+	} else comptime if implements<T, SafeContent>() {
+		return len((*v).safe_content_str()) > 0
+	} else comptime if is_bool<T>() {
+		return *v
+	} else comptime if is_int<T>() {
+		return *v != 0
+	} else comptime if is_float<T>() {
+		return *v != 0
+	} else comptime if is_string<T>() {
+		return len(*v) > 0
+	} else comptime if is_slice<T>() {
+		return len(*v) > 0
+	} else comptime if is_array<T>() {
+		return len(*v) > 0
+	} else comptime if is_map<T>() {
+		return *v != nil && len(*v) > 0
+	} else comptime if is_ptr<T>() || is_same<T, any>() {
+		return *v != nil
+	} else comptime if is_struct<T>() {
+		return true
+	} else {
+		return false
+	}
+}
+
+fn len_typed<T>(v *T) i64 {
+	if v == nil {
+		return 0
+	}
+	comptime if is_same<T, Value>() {
+		switch *v {
+		case .str(st):
+			return len(st)
+		case .list(xs):
+			return len(xs)
+		case .obj(m):
+			return len(m)
+		case .safe(sf):
+			return len(sf.value)
+		default:
+			return 0
+		}
+	} else comptime if is_string<T>() || is_slice<T>() || is_array<T>() || is_map<T>() {
+		return len(*v)
+	} else comptime if implements<T, SafeContent>() {
+		return len((*v).safe_content_str())
+	} else comptime if is_ptr<T>() {
+		if *v == nil {
+			return 0
+		}
+		return len_typed<elem_of<T>>(*v)
+	} else {
+		return 0
+	}
+}
+
+fn to_value<T>(v *T) Value {
+	if v == nil {
+		return Value.null
+	}
+	comptime if is_same<T, Value>() {
+		return *v
+	} else comptime if implements<T, SafeContent>() {
+		return Value.safe(SafeStr{kind: (*v).safe_content_kind(), value: (*v).safe_content_str()})
+	} else comptime if is_bool<T>() {
+		return Value.bool(*v)
+	} else comptime if is_same<T, i64>() {
+		return Value.int(*v)
+	} else comptime if is_signed<T>() {
+		return Value.int(i64(*v))
+	} else comptime if is_same<T, u64>() {
+		return Value.uint(*v)
+	} else comptime if is_unsigned<T>() {
+		return Value.uint(u64(*v))
+	} else comptime if is_float<T>() {
+		return Value.float(f64(*v))
+	} else comptime if is_string<T>() {
+		return Value.str(*v)
+	} else comptime if is_enum<T>() {
+		return Value.str((*v).name())
+	} else comptime if is_ptr<T>() {
+		if *v == nil {
+			return Value.null
+		}
+		return to_value<elem_of<T>>(*v)
+	} else {
+		return Value.null
+	}
+}
+
+fn step_typed_ptr<T>(s *RenderState, v *T, st CompStep) (any, bool) {
+	if v == nil {
+		return nil, false
+	}
+	comptime if is_same<T, Value>() {
+		if st.kind == 0 || st.kind == 2 || st.kind == 3 {
+			key := s.code.pool_str_fast(st.str_off, st.str_len)
+			switch *v {
+			case .obj(m):
+				if val, ok := m[key]; ok {
+					boxed := new(Value)
+					*boxed = val
+					return any(boxed), true
+				}
+				return nil, false
+			default:
+				return nil, false
+			}
+		}
+		if st.kind == 1 {
+			switch *v {
+			case .list(xs):
+				if st.index >= 0 && st.index < len(xs) {
+					return any(&xs[st.index]), true
+				}
+				return nil, false
+			default:
+				return nil, false
+			}
+		}
+		return nil, false
+	} else comptime if is_ptr<T>() {
+		if *v == nil {
+			return nil, false
+		}
+		return step_typed_ptr<elem_of<T>>(s, *v, st)
+	} else comptime if is_struct<T>() {
+		if st.kind == 0 {
+			fid := u16(0)
+			comptime for f := range fields_of<T>() {
+				comptime if f.is_pub && !f.attr<Field>().skip {
+					if st.id == fid {
+						return any(f.ptr(v)), true
+					}
+					fid++
+				}
+			}
+		}
+		return nil, false
+	} else comptime if is_slice<T>() {
+		if st.kind == 1 && st.index >= 0 && st.index < len(*v) {
+			return any(&(*v)[st.index]), true
+		}
+		return nil, false
+	} else comptime if is_array<T>() {
+		if st.kind == 1 && st.index >= 0 && st.index < len(*v) {
+			return any(&(*v)[st.index]), true
+		}
+		return nil, false
+	} else comptime if is_map<T>() {
+		comptime if is_string<key_of<T>>() {
+			if (st.kind == 2 || st.kind == 3) && *v != nil {
+				key := s.code.pool_str_fast(st.str_off, st.str_len)
+				if val, ok := (*v)[key]; ok {
+					boxed := new(val_of<T>)
+					*boxed = val
+					return any(boxed), true
+				}
+			}
+		}
+		return nil, false
+	} else {
+		return nil, false
+	}
+}
+
+fn range_field_of<T>(s *RenderState, v *T, field_id u16, lm *LoopMeta) void {
+	comptime if is_struct<T>() && !is_same<T, Value>() {
+		fid := u16(0)
+		comptime for f := range fields_of<T>() {
+			comptime if f.is_pub && !f.attr<Field>().skip {
+				if field_id == fid {
+					range_typed_exec(s, f.ptr(v), lm)
+					return
+				}
+				fid++
+			}
+		}
+	}
+	run_loop_else(s, lm)
+}
+
+fn run_loop_else(s *RenderState, lm *LoopMeta) void {
+	if lm.else_end > lm.else_pc {
+		exec_any_scope(s, s.active_slot, i64(lm.else_pc), i64(lm.else_end))
+	}
+}
+
+fn range_typed_exec<T>(s *RenderState, v *T, lm *LoopMeta) void {
+	if v == nil {
+		run_loop_else(s, lm)
+		return
+	}
+	comptime if is_same<T, Value>() {
+		switch *v {
+		case .list(xs):
+			if len(xs) == 0 {
+				run_loop_else(s, lm)
+				return
+			}
+			prev_slot := s.active_slot
+			val_slot := i64(lm.val_slot)
+			key_slot := i64(lm.key_slot)
+			s.active_slot = lm.val_slot
+			s.scope_kinds[val_slot] = 0
+			s.scope_types[val_slot] = lm.val_type_id
+			if lm.has_key {
+				s.scope_kinds[key_slot] = 1
+			}
+			for i := i64(0); i < len(xs); i++ {
+				if lm.has_key {
+					s.scope_ints[key_slot] = i
+				}
+				s.scopes[val_slot] = any(&xs[i])
+				exec_block<Value>(s, &xs[i], i64(lm.body_pc), i64(lm.body_end))
+			}
+			s.active_slot = prev_slot
+		case .obj(m):
+			if len(m) == 0 {
+				run_loop_else(s, lm)
+				return
+			}
+			prev_slot := s.active_slot
+			val_slot := i64(lm.val_slot)
+			key_slot := i64(lm.key_slot)
+			s.active_slot = lm.val_slot
+			s.scope_kinds[val_slot] = 0
+			s.scope_types[val_slot] = lm.val_type_id
+			if lm.has_key {
+				s.scope_kinds[key_slot] = 2
+			}
+			for k, mv := range m {
+				local_v := mv
+				if lm.has_key {
+					s.scope_strs[key_slot] = k
+				}
+				s.scopes[val_slot] = any(&local_v)
+				exec_block<Value>(s, &local_v, i64(lm.body_pc), i64(lm.body_end))
+			}
+			s.active_slot = prev_slot
+		default:
+			run_loop_else(s, lm)
+		}
+	} else comptime if is_slice<T>() {
+		n := len(*v)
+		if n == 0 {
+			run_loop_else(s, lm)
+			return
+		}
+		prev_slot := s.active_slot
+		val_slot := i64(lm.val_slot)
+		key_slot := i64(lm.key_slot)
+		s.active_slot = lm.val_slot
+		s.scope_kinds[val_slot] = 0
+		s.scope_types[val_slot] = lm.val_type_id
+		if lm.has_key {
+			s.scope_kinds[key_slot] = 1
+		}
+		xs := *v
+		for i := i64(0); i < n; i++ {
+			if lm.has_key {
+				s.scope_ints[key_slot] = i
+			}
+			s.scopes[val_slot] = any(&xs[i])
+			exec_block<elem_of<T>>(s, &xs[i], i64(lm.body_pc), i64(lm.body_end))
+		}
+		s.active_slot = prev_slot
+	} else comptime if is_array<T>() {
+		n := len(*v)
+		if n == 0 {
+			run_loop_else(s, lm)
+			return
+		}
+		prev_slot := s.active_slot
+		val_slot := i64(lm.val_slot)
+		key_slot := i64(lm.key_slot)
+		s.active_slot = lm.val_slot
+		s.scope_kinds[val_slot] = 0
+		s.scope_types[val_slot] = lm.val_type_id
+		if lm.has_key {
+			s.scope_kinds[key_slot] = 1
+		}
+		for i := i64(0); i < n; i++ {
+			if lm.has_key {
+				s.scope_ints[key_slot] = i
+			}
+			s.scopes[val_slot] = any(&(*v)[i])
+			exec_range_elem_ptr(s, &(*v)[i], i64(lm.body_pc), i64(lm.body_end))
+		}
+		s.active_slot = prev_slot
+	} else comptime if is_map<T>() {
+		if *v == nil || len(*v) == 0 {
+			run_loop_else(s, lm)
+			return
+		}
+		prev_slot := s.active_slot
+		val_slot := i64(lm.val_slot)
+		key_slot := i64(lm.key_slot)
+		s.active_slot = lm.val_slot
+		s.scope_kinds[val_slot] = 0
+		s.scope_types[val_slot] = lm.val_type_id
+		comptime if is_string<key_of<T>>() {
+			if lm.has_key {
+				s.scope_kinds[key_slot] = 2
+			}
+			for k, mv := range *v {
+				local_v := mv
+				if lm.has_key {
+					s.scope_strs[key_slot] = k
+				}
+				s.scopes[val_slot] = any(&local_v)
+				exec_block<val_of<T>>(s, &local_v, i64(lm.body_pc), i64(lm.body_end))
+			}
+		} else comptime if is_int<key_of<T>>() {
+			if lm.has_key {
+				s.scope_kinds[key_slot] = 1
+			}
+			for k, mv := range *v {
+				local_v := mv
+				if lm.has_key {
+					s.scope_ints[key_slot] = i64(k)
+				}
+				s.scopes[val_slot] = any(&local_v)
+				exec_block<val_of<T>>(s, &local_v, i64(lm.body_pc), i64(lm.body_end))
+			}
+		}
+		s.active_slot = prev_slot
+	} else comptime if is_int<T>() {
+		n := i64(*v)
+		if n <= 0 {
+			run_loop_else(s, lm)
+			return
+		}
+		prev_slot := s.active_slot
+		val_slot := i64(lm.val_slot)
+		s.active_slot = lm.val_slot
+		s.scope_kinds[val_slot] = 1
+		s.scope_types[val_slot] = lm.val_type_id
+		for i := i64(0); i < n; i++ {
+			s.scope_ints[val_slot] = i
+			exec_block<i64>(s, &i, i64(lm.body_pc), i64(lm.body_end))
+		}
+		s.active_slot = prev_slot
+	} else comptime if is_ptr<T>() {
+		if *v == nil {
+			run_loop_else(s, lm)
+			return
+		}
+		range_typed_exec<elem_of<T>>(s, *v, lm)
+	} else {
+		run_loop_else(s, lm)
+	}
+}
+
+fn exec_range_elem_ptr<E>(s *RenderState, p *E, start_pc i64, end_pc i64) void {
+	exec_block<E>(s, p, start_pc, end_pc)
+}
+
+fn exec_any_scope(s *RenderState, slot u16, start_pc i64, end_pc i64) void {
+	tid := s.scope_types[i64(slot)]
+	if tid >= 0 && i64(tid) < len(s.ops) {
+		s.ops[i64(tid)].exec_block(s, s.scopes[i64(slot)], start_pc, end_pc)
+	}
+}

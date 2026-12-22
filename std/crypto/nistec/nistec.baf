@@ -1,0 +1,436 @@
+//! Point arithmetic on the NIST prime-order curves P-256 and P-384
+//! (y^2 = x^3 - 3x + b), for `crypto/ecdh` and `crypto/ecdsa`.
+//!
+//! Points use projective coordinates with the complete addition formulas
+//! of Renes, Costello and Batina (https://eprint.iacr.org/2015/1060), so
+//! one formula serves for doubling, the identity and every pair of points.
+//! Scalar multiplication runs the same steps and memory accesses for every
+//! scalar and point.
+//!
+//! This is a low-level building block. Prefer `crypto/ecdh` and
+//! `crypto/ecdsa`.
+
+import (
+	"crypto/bigmod"
+	"errors"
+	"sync"
+)
+
+// A NIST curve with a = -3. Curves are immutable and shared.
+pub type Curve struct {
+	curve_name str
+	is_p256    bool
+	// The field and group order moduli.
+	p          *bigmod.Modulus
+	n          *bigmod.Modulus
+	// b and the generator's coordinates, in Montgomery form.
+	b          *bigmod.Nat
+	gx         *bigmod.Nat
+	gy         *bigmod.Nat
+}
+
+var p256_once sync.Once
+var p256_curve *Curve
+var p384_once sync.Once
+var p384_curve *Curve
+
+fn hex_digit(c u8) u8 {
+	if c >= 'a' {
+		return c - 'a' + 10
+	}
+	return c - '0'
+}
+
+// Decodes a hex constant from this file.
+fn unhex(s str) []u8 {
+	out := make([]u8, len(s) / 2)
+	for i := 0; i < len(out); i++ {
+		out[i] = hex_digit(s[2 * i]) << 4 | hex_digit(s[2 * i + 1])
+	}
+	return out
+}
+
+fn new_curve(name str, p str, n str, b str, gx str, gy str) *Curve {
+	c := new(Curve)
+	c.curve_name = name
+	c.p = new_modulus_or_panic(p)
+	c.n = new_modulus_or_panic(n)
+	c.b = field_constant(c.p, b)
+	c.gx = field_constant(c.p, gx)
+	c.gy = field_constant(c.p, gy)
+	return c
+}
+
+fn new_modulus_or_panic(hex str) *bigmod.Modulus {
+	m, err := bigmod.new_modulus(unhex(hex))
+	if err != nil {
+		panic("nistec: invalid curve constant")
+	}
+	return m
+}
+
+fn field_constant(p *bigmod.Modulus, hex str) *bigmod.Nat {
+	x := p.nat()
+	if x.set_bytes(unhex(hex), p) != nil {
+		panic("nistec: invalid curve constant")
+	}
+	return x.to_mont(p)
+}
+
+// Returns P-256, also known as secp256r1 and prime256v1.
+pub fn p256() *Curve {
+	p256_once.do(() => {
+		p256_curve = new_curve(
+			"P-256",
+			"ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+			"ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+			"5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+			"6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+			"4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+		)
+		p256_curve.is_p256 = true
+	})
+	return p256_curve
+}
+
+// Returns P-384, also known as secp384r1.
+pub fn p384() *Curve {
+	p384_once.do(() => {
+		p384_curve = new_curve(
+			"P-384",
+			"fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+			"ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+			"b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+			"aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+			"3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+		)
+	})
+	return p384_curve
+}
+
+// Returns the curve's name, such as "P-256".
+pub fn (c *Curve) name() str {
+	return c.curve_name
+}
+
+// Returns the group order.
+pub fn (c *Curve) order() *bigmod.Modulus {
+	return c.n
+}
+
+// Returns the length of a field element or scalar in bytes.
+pub fn (c *Curve) scalar_size() i64 {
+	return c.n.size()
+}
+
+// Returns the length of an uncompressed point encoding in bytes.
+pub fn (c *Curve) point_size() i64 {
+	return 1 + 2 * c.p.size()
+}
+
+// A point in projective coordinates (X : Y : Z), with x = X/Z and y = Y/Z,
+// all in Montgomery form. The identity is (0 : 1 : 0).
+pub type Point struct {
+	curve   *Curve
+	x       *bigmod.Nat
+	y       *bigmod.Nat
+	z       *bigmod.Nat
+	p256_pt P256Proj
+}
+
+// Returns the identity, the point at infinity.
+pub fn (c *Curve) identity() *Point {
+	if c.is_p256 {
+		return &Point{curve: c, p256_pt: p256_proj_identity()}
+	}
+	one := c.p.nat().set_u64(1).to_mont(c.p)
+	return &Point{curve: c, x: c.p.nat(), y: one, z: c.p.nat()}
+}
+
+// Returns the generator.
+pub fn (c *Curve) generator() *Point {
+	if c.is_p256 {
+		return &Point{curve: c, p256_pt: p256_proj_generator()}
+	}
+	return &Point{curve: c, x: c.gx.clone(), y: c.gy.clone(), z: c.p.nat().set_u64(1).to_mont(c.p)}
+}
+
+// Decodes an uncompressed point, 0x04 followed by x and y, and checks that
+// it is on the curve. The identity and compressed points are rejected.
+pub fn (c *Curve) point_from_bytes(b []u8) (*Point, error) {
+	size := c.p.size()
+	if len(b) != 1 + 2 * size || b[0] != 4 {
+		return nil, errors.new("nistec: invalid point encoding")
+	}
+	if c.is_p256 {
+		x, ok_x := p256_fe_from_be(b[1:1 + size])
+		y, ok_y := p256_fe_from_be(b[1 + size:])
+		if !ok_x || !ok_y {
+			return nil, errors.new("nistec: invalid point encoding")
+		}
+		if p256_fe_equal(p256_fe_sqr(y), p256_fe_polynomial(x)) != 1 {
+			return nil, errors.new("nistec: point not on the curve")
+		}
+		return &Point{curve: c, p256_pt: P256Proj{x: x, y: y, z: p256_fe_one()}}, nil
+	}
+	x := c.p.nat()
+	y := c.p.nat()
+	if x.set_bytes(b[1:1 + size], c.p) != nil || y.set_bytes(b[1 + size:], c.p) != nil {
+		return nil, errors.new("nistec: invalid point encoding")
+	}
+	x.to_mont(c.p)
+	y.to_mont(c.p)
+	// y^2 = x^3 - 3x + b
+	lhs := c.p.nat().mont_mul(y, y, c.p)
+	rhs := c.polynomial(x)
+	if lhs.equal(rhs) != 1 {
+		return nil, errors.new("nistec: point not on the curve")
+	}
+	return &Point{curve: c, x: x, y: y, z: c.p.nat().set_u64(1).to_mont(c.p)}, nil
+}
+
+// Returns x^3 - 3x + b for x in Montgomery form.
+fn (c *Curve) polynomial(x *bigmod.Nat) *bigmod.Nat {
+	p := c.p
+	x3 := p.nat().mont_mul(x, x, p)
+	x3.mont_mul(x3, x, p)
+	three_x := x.clone().add(x, p).add(x, p)
+	return x3.sub(three_x, p).add(c.b, p)
+}
+
+// Returns 1 when p is the identity.
+pub fn (p *Point) is_identity() u64 {
+	if p.curve.is_p256 {
+		return p256_fe_is_zero(p.p256_pt.z)
+	}
+	return p.z.is_zero()
+}
+
+// Returns the affine coordinates in normal form. p must not be the
+// identity, for which they are zero.
+fn (p *Point) affine() (*bigmod.Nat, *bigmod.Nat) {
+	m := p.curve.p
+	zinv := p.z.clone().from_mont(m)
+	zinv = m.nat().inverse_prime(zinv, m).to_mont(m)
+	x := m.nat().mont_mul(p.x, zinv, m).from_mont(m)
+	y := m.nat().mont_mul(p.y, zinv, m).from_mont(m)
+	return x, y
+}
+
+// Returns the uncompressed encoding of p, or an error for the identity.
+pub fn (p *Point) bytes() ([]u8, error) {
+	if p.is_identity() == 1 {
+		return nil, errors.new("nistec: the identity has no encoding")
+	}
+	if p.curve.is_p256 {
+		x, y := p256_proj_affine(p.p256_pt)
+		out := make([]u8, p.curve.point_size())
+		out[0] = 4
+		p256_fe_to_be(x, out[1:33])
+		p256_fe_to_be(y, out[33:65])
+		return out, nil
+	}
+	x, y := p.affine()
+	m := p.curve.p
+	out := make([]u8, 0, p.curve.point_size())
+	out = append(out, 4)
+	out = append(out, ...x.bytes(m))
+	out = append(out, ...y.bytes(m))
+	return out, nil
+}
+
+// Returns the affine x-coordinate of p, big-endian, or an error for the
+// identity.
+pub fn (p *Point) bytes_x() ([]u8, error) {
+	if p.is_identity() == 1 {
+		return nil, errors.new("nistec: the identity has no encoding")
+	}
+	if p.curve.is_p256 {
+		x, _ := p256_proj_affine(p.p256_pt)
+		out := make([]u8, 32)
+		p256_fe_to_be(x, out)
+		return out, nil
+	}
+	x, _ := p.affine()
+	return x.bytes(p.curve.p), nil
+}
+
+// Returns p + q, for points on the same curve (Renes–Costello–Batina,
+// algorithm 4).
+pub fn (p *Point) add(q *Point) *Point {
+	c := p.curve
+	if c.is_p256 {
+		return &Point{curve: c, p256_pt: p256_proj_add(p.p256_pt, q.p256_pt)}
+	}
+	m := c.p
+	t0 := m.nat().mont_mul(p.x, q.x, m)
+	t1 := m.nat().mont_mul(p.y, q.y, m)
+	t2 := m.nat().mont_mul(p.z, q.z, m)
+	t3 := p.x.clone().add(p.y, m)
+	t4 := q.x.clone().add(q.y, m)
+	t3.mont_mul(t3, t4, m)
+	t4.set(t0).add(t1, m)
+	t3.sub(t4, m)
+	t4.set(p.y).add(p.z, m)
+	x3 := q.y.clone().add(q.z, m)
+	t4.mont_mul(t4, x3, m)
+	x3.set(t1).add(t2, m)
+	t4.sub(x3, m)
+	x3.set(p.x).add(p.z, m)
+	y3 := q.x.clone().add(q.z, m)
+	x3.mont_mul(x3, y3, m)
+	y3.set(t0).add(t2, m)
+	y3 = x3.clone().sub(y3, m)
+	z3 := m.nat().mont_mul(c.b, t2, m)
+	x3.set(y3).sub(z3, m)
+	z3.set(x3).add(x3, m)
+	x3.add(z3, m)
+	z3.set(t1).sub(x3, m)
+	x3.add(t1, m)
+	y3.mont_mul(c.b, y3, m)
+	t1.set(t2).add(t2, m)
+	t2.add(t1, m)
+	y3.sub(t2, m)
+	y3.sub(t0, m)
+	t1.set(y3).add(y3, m)
+	y3.add(t1, m)
+	t1.set(t0).add(t0, m)
+	t0.add(t1, m)
+	t0.sub(t2, m)
+	t1.mont_mul(t4, y3, m)
+	t2.mont_mul(t0, y3, m)
+	y3.mont_mul(x3, z3, m)
+	y3.add(t2, m)
+	x3.mont_mul(t3, x3, m)
+	x3.sub(t1, m)
+	z3.mont_mul(t4, z3, m)
+	t1.mont_mul(t3, t0, m)
+	z3.add(t1, m)
+	return &Point{curve: c, x: x3, y: y3, z: z3}
+}
+
+// Returns 2p (Renes–Costello–Batina, algorithm 6).
+pub fn (p *Point) double() *Point {
+	c := p.curve
+	if c.is_p256 {
+		return &Point{curve: c, p256_pt: p256_proj_double(p.p256_pt)}
+	}
+	m := c.p
+	t0 := m.nat().mont_mul(p.x, p.x, m)
+	t1 := m.nat().mont_mul(p.y, p.y, m)
+	t2 := m.nat().mont_mul(p.z, p.z, m)
+	t3 := m.nat().mont_mul(p.x, p.y, m)
+	t3.add(t3, m)
+	z3 := m.nat().mont_mul(p.x, p.z, m)
+	z3.add(z3, m)
+	y3 := m.nat().mont_mul(c.b, t2, m)
+	y3.sub(z3, m)
+	x3 := y3.clone().add(y3, m)
+	y3.add(x3, m)
+	x3.set(t1).sub(y3, m)
+	y3.add(t1, m)
+	y3.mont_mul(x3, y3, m)
+	x3.mont_mul(x3, t3, m)
+	t3.set(t2).add(t2, m)
+	t2.add(t3, m)
+	z3.mont_mul(c.b, z3, m)
+	z3.sub(t2, m)
+	z3.sub(t0, m)
+	t3.set(z3).add(z3, m)
+	z3.add(t3, m)
+	t3.set(t0).add(t0, m)
+	t0.add(t3, m)
+	t0.sub(t2, m)
+	t0.mont_mul(t0, z3, m)
+	y3.add(t0, m)
+	t0.mont_mul(p.y, p.z, m)
+	t0.add(t0, m)
+	z3.mont_mul(t0, z3, m)
+	x3.sub(z3, m)
+	z3.mont_mul(t0, t1, m)
+	z3.add(z3, m)
+	z3.add(z3, m)
+	return &Point{curve: c, x: x3, y: y3, z: z3}
+}
+
+// Returns -p.
+pub fn (p *Point) negate() *Point {
+	if p.curve.is_p256 {
+		return &Point{curve: p.curve, p256_pt: p256_proj_negate(p.p256_pt)}
+	}
+	m := p.curve.p
+	return &Point{curve: p.curve, x: p.x.clone(), y: m.nat().sub(p.y, m), z: p.z.clone()}
+}
+
+// Sets p to q when choice is 1.
+fn (p *Point) select(choice u64, q *Point) void {
+	if p.curve.is_p256 {
+		p.p256_pt = p256_proj_select(p.p256_pt, q.p256_pt, choice)
+		return
+	}
+	p.x.select(choice, q.x)
+	p.y.select(choice, q.y)
+	p.z.select(choice, q.z)
+}
+
+// Returns scalar·p for a big-endian scalar of `scalar_size()` bytes, which
+// need not be reduced. A fixed 4-bit window: four doublings and one
+// addition of a table entry, chosen by scanning all 16 entries, per digit.
+pub fn (p *Point) scalar_mult(scalar []u8) (*Point, error) {
+	c := p.curve
+	if len(scalar) != c.scalar_size() {
+		return nil, errors.new("nistec: invalid scalar length")
+	}
+	if c.is_p256 {
+		return &Point{curve: c, p256_pt: p256_proj_scalar_mult(p.p256_pt, scalar)}, nil
+	}
+	var table [16]*Point
+	table[0] = c.identity()
+	table[1] = p
+	for i := 2; i < 16; i++ {
+		table[i] = table[i - 1].add(p)
+	}
+	acc := c.identity()
+	entry := c.identity()
+	for _, byte := range scalar {
+		for shift := 4; shift >= 0; shift -= 4 {
+			acc = acc.double().double().double().double()
+			digit := u64(byte >> u8(shift)) & 15
+			entry.select(1, table[0])
+			for j := 1; j < 16; j++ {
+				diff := u64(j) ^ digit
+				eq := ((diff | (u64(0) - diff)) >> 63) ^ 1
+				entry.select(eq, table[j])
+			}
+			acc = acc.add(entry)
+		}
+	}
+	return acc, nil
+}
+
+// Returns scalar·G for the curve's generator G.
+pub fn (c *Curve) scalar_base_mult(scalar []u8) (*Point, error) {
+	if c.is_p256 {
+		if len(scalar) != c.scalar_size() {
+			return nil, errors.new("nistec: invalid scalar length")
+		}
+		return &Point{curve: c, p256_pt: p256_proj_base_mult(scalar)}, nil
+	}
+	return c.generator().scalar_mult(scalar)
+}
+
+// Returns 1 when p and q are the same point, comparing X1·Z2 with X2·Z1
+// and Y1·Z2 with Y2·Z1.
+pub fn (p *Point) equal(q *Point) u64 {
+	if p.curve.is_p256 {
+		return p256_proj_equal(p.p256_pt, q.p256_pt)
+	}
+	m := p.curve.p
+	a := m.nat().mont_mul(p.x, q.z, m)
+	b := m.nat().mont_mul(q.x, p.z, m)
+	c := m.nat().mont_mul(p.y, q.z, m)
+	d := m.nat().mont_mul(q.y, p.z, m)
+	both_identity := p.is_identity() & q.is_identity()
+	neither := (p.is_identity() | q.is_identity()) ^ 1
+	return both_identity | (neither & a.equal(b) & c.equal(d))
+}

@@ -1,0 +1,343 @@
+import (
+	"bytes"
+	"testing"
+)
+
+// Returns a ClientHello with fixed fields and the given extensions.
+fn client_hello_with(exts []Extension) []u8 {
+	var b Builder
+	msg := begin_message(&b, msg_client_hello)
+	b.add_u16(version_tls12)
+	b.add_bytes(make([]u8, 32))
+	b.add_vec8(nil)
+	add_u16_vec16(&b, []u16{suite_aes_128_gcm_sha256})
+	b.add_vec8([]u8{0})
+	write_extensions(&b, exts)
+	b.end(msg)
+	return b.bytes()
+}
+
+fn ext(kind u16, data str) Extension {
+	return Extension{kind: kind, data: from_hex(data)}
+}
+
+const versions_ext str = "020304"
+const x25519_share_ext str = "0024001d0020" + "0000000000000000000000000000000000000000000000000000000000000000"
+
+fn client_hello_error(exts []Extension) error {
+	_, err := parse_client_hello(client_hello_with(exts))
+	return err
+}
+
+fn test_client_hello_round_trip(t *testing.T) void {
+	random := make([]u8, 32)
+	for i := 0; i < 32; i++ {
+		random[i] = u8(i)
+	}
+	m := ClientHello{
+		random: random,
+		session_id: from_hex("0102030405060708090a0b0c0d0e0f10"),
+		cipher_suites: []u16{0x1302, 0x1301},
+		server_name: "example.com",
+		supported_groups: []u16{group_x25519_mlkem768, group_x25519},
+		key_shares: []KeyShare{{group: group_x25519, data: make([]u8, 32)}},
+		supported_versions: []u16{version_tls13},
+		signature_algorithms: []u16{scheme_ecdsa_secp256r1_sha256, scheme_rsa_pss_rsae_sha256},
+		signature_algorithms_cert: []u16{scheme_rsa_pkcs1_sha256},
+		alpn_protocols: []str{"h2", "http/1.1"},
+		psk_modes: []u8{psk_mode_dhe_ke},
+		cookie: from_hex("c00c1e"),
+	}
+	raw := m.marshal()
+	got, err := parse_client_hello(raw)
+	t.assert(err == nil && got != nil, "parse")
+	if got == nil {
+		return
+	}
+	t.assert(bytes.equal(got.raw, raw), "raw")
+	t.assert(bytes.equal(got.random, random), "random")
+	t.assert(bytes.equal(got.session_id, m.session_id), "session_id")
+	t.assert(u16s_equal(got.cipher_suites, m.cipher_suites), "cipher_suites")
+	t.assert(got.server_name == "example.com", "server_name")
+	t.assert(u16s_equal(got.supported_groups, m.supported_groups), "supported_groups")
+	t.assert(len(got.key_shares) == 1 && got.key_shares[0].group == group_x25519, "key_shares")
+	t.assert(u16s_equal(got.supported_versions, m.supported_versions), "supported_versions")
+	t.assert(u16s_equal(got.signature_algorithms, m.signature_algorithms), "signature_algorithms")
+	t.assert(u16s_equal(got.signature_algorithms_cert, m.signature_algorithms_cert), "signature_algorithms_cert")
+	t.assert(
+		len(got.alpn_protocols) == 2 && got.alpn_protocols[0] == "h2" && got.alpn_protocols[1] == "http/1.1",
+		"alpn",
+	)
+	t.assert(bytes.equal(got.cookie, m.cookie), "cookie")
+	t.assert(bytes.equal(got.marshal(), raw), "marshal is stable")
+}
+
+fn test_client_hello_rejects(t *testing.T) void {
+	versions := ext(ext_supported_versions, versions_ext)
+	t.assert(client_hello_error([]Extension{versions, ext(0x1234, "ff")}) == nil, "unknown extension accepted")
+	t.assert(
+		is_alert(client_hello_error([]Extension{versions, versions}), .illegal_parameter),
+		"duplicate extension",
+	)
+	t.assert(
+		is_alert(client_hello_error([]Extension{ext(ext_pre_shared_key, "00"), versions}), .illegal_parameter),
+		"pre_shared_key not last",
+	)
+	t.assert(client_hello_error([]Extension{versions, ext(ext_pre_shared_key, "00")}) == nil, "pre_shared_key last")
+	t.assert(
+		is_alert(client_hello_error([]Extension{versions, ext(ext_oid_filters, "0000")}), .illegal_parameter),
+		"oid_filters belongs in CertificateRequest",
+	)
+	t.assert(
+		is_alert(
+			client_hello_error([]Extension{ext(ext_key_share, "000c001d0002aaaa001d0002bbbb")}),
+			.illegal_parameter,
+		),
+		"two shares for one group",
+	)
+	t.assert(client_hello_error([]Extension{ext(ext_key_share, x25519_share_ext)}) == nil, "one share")
+	t.assert(client_hello_error([]Extension{ext(ext_key_share, "0000")}) == nil, "no shares")
+
+	for _, bad := range []Extension{
+		ext(ext_key_share, "0004001d0000"),
+		ext(ext_key_share, "0006001d0002aa"),
+		ext(ext_supported_versions, "0303"),
+		ext(ext_supported_versions, "00"),
+		ext(ext_supported_versions, "02030400"),
+		ext(ext_supported_groups, "0000"),
+		ext(ext_supported_groups, "0003001d00"),
+		ext(ext_signature_algorithms, "00020804ff"),
+		ext(ext_server_name, "0000"),
+		ext(ext_server_name, "0005000002616200"),
+		ext(ext_server_name, "000c0000036f6e65000003747776"),
+		ext(ext_server_name, "0006000003610062"),
+		ext(ext_alpn, "0000"),
+		ext(ext_alpn, "00030268"),
+		ext(ext_alpn, "0003026832" + "00"),
+		ext(ext_alpn, "0001" + "00"),
+		ext(ext_psk_key_exchange_modes, "00"),
+		ext(ext_cookie, "0000"),
+		ext(ext_early_data, "00"),
+	} {
+		t.assert(
+			is_alert(client_hello_error([]Extension{bad}), .decode_error),
+			"malformed extension " + str(hex_of_u16(bad.kind)),
+		)
+	}
+	t.assert(client_hello_error([]Extension{ext(ext_server_name, "0005000002" + "6162")}) == nil, "valid name")
+	t.assert(
+		client_hello_error([]Extension{ext(ext_server_name, "000a0000026162" + "05000261" + "62")}) == nil,
+		"names of other types are skipped",
+	)
+}
+
+fn hex_of_u16(v u16) []u8 {
+	digits := "0123456789abcdef"
+	return []u8{digits[i64(v >> 12) & 15], digits[i64(v >> 8) & 15], digits[i64(v >> 4) & 15], digits[i64(v) & 15]}
+}
+
+fn test_client_hello_structure(t *testing.T) void {
+	good := client_hello_with([]Extension{ext(ext_supported_versions, versions_ext)})
+	_, err := parse_client_hello(good)
+	t.assert(err == nil, "baseline")
+
+	truncated := good[:len(good) - 1]
+	_, err = parse_client_hello(truncated)
+	t.assert(is_alert(err, .decode_error), "length mismatch")
+
+	trailing := append(append([]u8{}, ...good), 0)
+	trailing[3]++
+	_, err = parse_client_hello(trailing)
+	t.assert(is_alert(err, .decode_error), "trailing byte")
+
+	_, err = parse_client_hello(from_hex(rfc8448_server_hello))
+	t.assert(is_alert(err, .unexpected_message), "wrong message type")
+
+	var b Builder
+	msg := begin_message(&b, msg_client_hello)
+	b.add_u16(version_tls12)
+	b.add_bytes(make([]u8, 32))
+	b.add_vec8(make([]u8, 33))
+	add_u16_vec16(&b, []u16{suite_aes_128_gcm_sha256})
+	b.add_vec8([]u8{0})
+	b.end(msg)
+	_, err = parse_client_hello(b.bytes())
+	t.assert(is_alert(err, .decode_error), "33-byte session_id")
+
+	var c Builder
+	msg = begin_message(&c, msg_client_hello)
+	c.add_u16(version_tls12)
+	c.add_bytes(make([]u8, 32))
+	c.add_vec8(nil)
+	c.add_vec16(nil)
+	c.add_vec8([]u8{0})
+	c.end(msg)
+	_, err = parse_client_hello(c.bytes())
+	t.assert(is_alert(err, .decode_error), "no cipher suites")
+
+	var d Builder
+	msg = begin_message(&d, msg_client_hello)
+	d.add_u16(version_tls12)
+	d.add_bytes(make([]u8, 32))
+	d.add_vec8(nil)
+	add_u16_vec16(&d, []u16{0x002f})
+	d.add_vec8([]u8{0})
+	d.end(msg)
+	old, err := parse_client_hello(d.bytes())
+	t.assert(err == nil && old != nil && old.extensions == nil, "a TLS 1.2 ClientHello may omit extensions")
+}
+
+fn test_hello_retry_request(t *testing.T) void {
+	random := hello_retry_request_random()
+	m := ServerHello{
+		random: random[:],
+		cipher_suite: suite_aes_128_gcm_sha256,
+		supported_version: version_tls13,
+		selected_group: group_x25519_mlkem768,
+		cookie: from_hex("0102"),
+	}
+	raw := m.marshal()
+	got, err := parse_server_hello(raw)
+	t.assert(err == nil && got != nil, "parse")
+	if got == nil {
+		return
+	}
+	t.assert(got.is_hello_retry_request(), "is a HelloRetryRequest")
+	t.assert(got.selected_group == group_x25519_mlkem768, "selected_group")
+	t.assert(got.key_share.group == 0, "no key share")
+	t.assert(bytes.equal(got.cookie, from_hex("0102")), "cookie")
+	t.assert(got.supported_version == version_tls13, "supported_version")
+	t.assert(bytes.equal(got.marshal(), raw), "marshal is stable")
+
+	// A cookie is allowed only in a HelloRetryRequest.
+	plain := m
+	plain.random = make([]u8, 32)
+	plain.selected_group = 0
+	plain.key_share = KeyShare{group: group_x25519, data: make([]u8, 32)}
+	_, err = parse_server_hello(plain.marshal())
+	t.assert(is_alert(err, .illegal_parameter), "cookie in a ServerHello")
+	plain.cookie = nil
+	plain.has_psk = true
+	plain.selected_identity = 3
+	sh, err := parse_server_hello(plain.marshal())
+	t.assert(err == nil && sh != nil && sh.has_psk && sh.selected_identity == 3, "pre_shared_key")
+
+	// A ServerHello key share is a whole entry.
+	var b Builder
+	msg := begin_message(&b, msg_server_hello)
+	b.add_u16(version_tls12)
+	b.add_bytes(make([]u8, 32))
+	b.add_vec8(nil)
+	b.add_u16(suite_aes_128_gcm_sha256)
+	b.add_u8(0)
+	exts := b.begin(2)
+	e := begin_extension(&b, ext_key_share)
+	b.add_u16(group_x25519)
+	b.end(e)
+	b.end(exts)
+	b.end(msg)
+	_, err = parse_server_hello(b.bytes())
+	t.assert(is_alert(err, .decode_error), "group without a key")
+}
+
+fn test_encrypted_extensions(t *testing.T) void {
+	m := EncryptedExtensions{alpn_protocol: "h2", server_name_ack: true, early_data: true}
+	got, err := parse_encrypted_extensions(m.marshal())
+	t.assert(err == nil && got != nil, "parse")
+	if got != nil {
+		t.assert(got.alpn_protocol == "h2" && got.server_name_ack && got.early_data, "fields")
+	}
+
+	var b Builder
+	msg := begin_message(&b, msg_encrypted_extensions)
+	exts := b.begin(2)
+	e := begin_extension(&b, ext_alpn)
+	add_alpn(&b, []str{"h2", "http/1.1"})
+	b.end(e)
+	b.end(exts)
+	b.end(msg)
+	_, err = parse_encrypted_extensions(b.bytes())
+	t.assert(is_alert(err, .decode_error), "two ALPN protocols selected")
+
+	var c Builder
+	msg = begin_message(&c, msg_encrypted_extensions)
+	write_extensions(&c, []Extension{ext(ext_key_share, x25519_share_ext)})
+	c.end(msg)
+	_, err = parse_encrypted_extensions(c.bytes())
+	t.assert(is_alert(err, .illegal_parameter), "key_share in EncryptedExtensions")
+}
+
+fn test_certificate_messages(t *testing.T) void {
+	m := CertificateMsg{
+		context: from_hex("aa"),
+		entries: []CertificateEntry{
+			{data: from_hex("3003020101"), extensions: []Extension{ext(ext_status_request, "0102")}},
+			{data: from_hex("3000")},
+		},
+	}
+	raw := m.marshal()
+	got, err := parse_certificate(raw)
+	t.assert(err == nil && got != nil, "parse")
+	if got != nil {
+		t.assert(len(got.entries) == 2 && bytes.equal(got.context, from_hex("aa")), "entries")
+		t.assert(bytes.equal(got.marshal(), raw), "marshal is stable")
+	}
+	empty := CertificateMsg{}
+	got, err = parse_certificate(empty.marshal())
+	t.assert(err == nil && got != nil && len(got.entries) == 0, "empty chain")
+
+	bad := CertificateMsg{entries: []CertificateEntry{{data: from_hex("30"), extensions: []Extension{ext(ext_key_share, "")}}}}
+	_, err = parse_certificate(bad.marshal())
+	t.assert(is_alert(err, .illegal_parameter), "key_share in a certificate entry")
+	bad = CertificateMsg{entries: []CertificateEntry{{data: nil}}}
+	_, err = parse_certificate(bad.marshal())
+	t.assert(is_alert(err, .decode_error), "empty certificate")
+
+	req := CertificateRequest{
+		context: from_hex("01"),
+		signature_algorithms: []u16{scheme_ed25519},
+		signature_algorithms_cert: []u16{scheme_rsa_pkcs1_sha256},
+	}
+	parsed, err := parse_certificate_request(req.marshal())
+	t.assert(err == nil && parsed != nil, "parse CertificateRequest")
+	if parsed != nil {
+		t.assert(u16s_equal(parsed.signature_algorithms, []u16{scheme_ed25519}), "signature_algorithms")
+		t.assert(u16s_equal(parsed.signature_algorithms_cert, []u16{scheme_rsa_pkcs1_sha256}), "certs")
+	}
+	var b Builder
+	msg := begin_message(&b, msg_certificate_request)
+	b.add_vec8(nil)
+	write_extensions(&b, nil)
+	b.end(msg)
+	_, err = parse_certificate_request(b.bytes())
+	t.assert(is_alert(err, .missing_extension), "no signature_algorithms")
+
+	cv := CertificateVerify{scheme: scheme_ed25519, signature: make([]u8, 64)}
+	parsed_cv, err := parse_certificate_verify(cv.marshal())
+	t.assert(err == nil && parsed_cv != nil && parsed_cv.scheme == scheme_ed25519, "CertificateVerify")
+	_, err = parse_certificate_verify(from_hex("0f00000308070000"))
+	t.assert(is_alert(err, .decode_error), "CertificateVerify length mismatch")
+}
+
+fn test_post_handshake_messages(t *testing.T) void {
+	nst := NewSessionTicket{lifetime: max_ticket_lifetime, age_add: 7, nonce: from_hex("01"), ticket: from_hex("abcd")}
+	got, err := parse_new_session_ticket(nst.marshal())
+	t.assert(err == nil && got != nil && got.lifetime == max_ticket_lifetime && !got.has_early_data, "ticket")
+	nst.lifetime = max_ticket_lifetime + 1
+	_, err = parse_new_session_ticket(nst.marshal())
+	t.assert(is_alert(err, .illegal_parameter), "lifetime over seven days")
+	nst.lifetime = 1
+	nst.ticket = nil
+	_, err = parse_new_session_ticket(nst.marshal())
+	t.assert(is_alert(err, .decode_error), "empty ticket")
+
+	for _, request := range []bool{false, true} {
+		ku := KeyUpdate{request_update: request}
+		parsed, err := parse_key_update(ku.marshal())
+		t.assert(err == nil && parsed != nil && parsed.request_update == request, "KeyUpdate")
+	}
+	_, err = parse_key_update(from_hex("1800000102"))
+	t.assert(is_alert(err, .illegal_parameter), "KeyUpdate request of 2")
+	_, err = parse_key_update(from_hex("180000020000"))
+	t.assert(is_alert(err, .decode_error), "long KeyUpdate")
+}

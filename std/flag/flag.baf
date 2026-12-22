@@ -1,0 +1,210 @@
+//! Typed command-line options, positional arguments, and automatic help text.
+//!
+//! Bind individual variables or annotate public struct fields with `@flag.Option`.
+//! The values in those variables provide the defaults. Options may appear before
+//! or after positional arguments, and `--` ends option parsing. Use
+//! `parse_prefix` for a command with subcommands.
+//!
+//! ```baf
+//! import (
+//!     "flag"
+//!     "fmt"
+//!     "os"
+//! )
+//!
+//! type Options struct {
+//!     @flag.Option{short: "p", help: "Port to listen on"}
+//!     pub port i64
+//!     @flag.Option{short: "v", help: "Enable verbose logging"}
+//!     pub verbose bool
+//! }
+//!
+//! fn main() error {
+//!     opts := Options{port: 8080}
+//!     flags := flag.new_set("serve [options] [directory]")
+//!     try flags.bind_struct(&opts)
+//!     result := try flags.parse(os.args()[1:])
+//!     if result.help {
+//!         fmt.print(flags.usage())
+//!         return nil
+//!     }
+//!     fmt.printf("Port: %d\n", opts.port)
+//!     return nil
+//! }
+//! ```
+
+import (
+	"errors"
+	"unsafe"
+)
+
+// Describes an option when binding a variable or annotating a struct field.
+pub attr type Option struct {
+	// Long name without the leading `--`, starting with an ASCII letter or
+	// digit and containing only letters, digits, hyphens, or underscores.
+	// For a field, an empty name defaults to its field name with underscores
+	// replaced by hyphens.
+	pub name       str
+	// Optional single ASCII letter or digit, without its leading `-`.
+	pub short      str
+	// Description shown in usage text.
+	pub help       str
+	// Overrides the type label shown for an option that takes a value.
+	pub value_name str
+	// Requires the option to occur explicitly in each successful parse.
+	pub required   bool
+}
+
+// A change prepared during parsing and applied only once parsing succeeds.
+type Change struct {
+	apply fn() void
+}
+
+type Entry struct {
+	option       Option
+	boolean      bool
+	prepare      fn(str, bool) (Change, error)
+	default_text fn() str
+}
+
+// A collection of options bound to variables. Create one per command.
+// A Set must not be copied after its first binding or used concurrently with
+// parsing or registration. Its zero value is an empty set with no usage synopsis.
+pub type Set struct {
+	synopsis str
+	entries  []Entry
+	names    map[str]i64
+}
+
+// The result of a successful parse.
+pub type Result struct {
+	// Positional arguments, in input order.
+	pub args []str
+	// Whether `-h` or `--help` was requested. Bound values stay unchanged.
+	pub help bool
+	seen     map[str]bool
+}
+
+// Reports whether the option with this long name was supplied explicitly.
+// The name does not include `--`, and aliases count towards their long name.
+pub fn (r Result) is_set(name str) bool {
+	return r.seen[name] or false
+}
+
+// Creates an empty set with the specified usage synopsis, for example
+// `serve [options] [directory]`.
+pub fn new_set(usage str) *Set {
+	s := Set{synopsis: usage}
+	return &s
+}
+
+// Binds an option to dst. Supported types are bool, str, signed and unsigned
+// integers, f64, and []str. The destination's existing value is its default.
+// Scalars take the last supplied value. A supplied slice replaces its default
+// with the values of all occurrences. Registration errors leave the set intact.
+pub fn (s *Set) bind<T>(dst *T, opt Option) error {
+	if s == nil {
+		return errors.new("flag: nil set")
+	}
+	if dst == nil {
+		return errors.new("flag: nil destination")
+	}
+	try s.check_option(opt)
+	entry := try make_entry(dst, opt)
+	s.add_entry(entry)
+	return nil
+}
+
+// Binds every public field of dst annotated with Option. Unannotated and
+// private fields are ignored. Registration errors leave the set intact.
+pub fn (s *Set) bind_struct<T>(dst *T) error {
+	if s == nil {
+		return errors.new("flag: nil set")
+	}
+	if dst == nil {
+		return errors.new("flag: nil destination")
+	}
+	comptime if is_struct<T>() {
+		var pending Set
+		comptime for f := range fields_of<T>() {
+			comptime if f.is_pub && f.has_attr<Option>() {
+				opt := f.attr<Option>()
+				if opt.name == "" {
+					opt.name = kebab_name(f.name)
+				}
+				try pending.bind(f.ptr(dst), opt)
+			}
+		}
+		for _, entry := range pending.entries {
+			try s.check_option(entry.option)
+		}
+		for _, entry := range pending.entries {
+			s.add_entry(entry)
+		}
+		return nil
+	} else {
+		return errors.new("flag: bind_struct requires a struct")
+	}
+}
+
+fn kebab_name(name str) str {
+	out := []u8(name)
+	for i := 0; i < len(out); i++ {
+		if out[i] == '_' {
+			out[i] = '-'
+		}
+	}
+	return unsafe.str_from_bytes(out)
+}
+
+fn alphanumeric(c u8) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+fn valid_name(name str) bool {
+	if len(name) == 0 || !alphanumeric(name[0]) {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if !alphanumeric(name[i]) && name[i] != '-' && name[i] != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+fn (s *Set) check_option(opt Option) error {
+	if !valid_name(opt.name) {
+		return errors.new("flag: invalid option name " + quote(opt.name))
+	}
+	if opt.name == "help" {
+		return errors.new("flag: --help is reserved")
+	}
+	if _, exists := s.names["--" + opt.name]; exists {
+		return errors.new("flag: duplicate option --" + opt.name)
+	}
+	if opt.short != "" {
+		if len(opt.short) != 1 || !alphanumeric(opt.short[0]) {
+			return errors.new("flag: invalid short option " + quote(opt.short))
+		}
+		if opt.short == "h" {
+			return errors.new("flag: -h is reserved")
+		}
+		if _, exists := s.names["-" + opt.short]; exists {
+			return errors.new("flag: duplicate option -" + opt.short)
+		}
+	}
+	return nil
+}
+
+fn (s *Set) add_entry(entry Entry) void {
+	if s.names == nil {
+		s.names = make(map[str]i64)
+	}
+	index := len(s.entries)
+	s.entries = append(s.entries, entry)
+	s.names["--" + entry.option.name] = index
+	if entry.option.short != "" {
+		s.names["-" + entry.option.short] = index
+	}
+}

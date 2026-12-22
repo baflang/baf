@@ -1,0 +1,463 @@
+// Zero-copy lexer for Twig-like templates: {{ expr }}, {% stmt %}, {# comment #}.
+
+type TokKind enum u8 {
+	eof = 0
+	text
+	expr_open // {{
+	expr_close // }}
+	stmt_open // {%
+	stmt_close // %}
+	ident
+	str_lit
+	int_lit
+	float_lit
+	dot // .
+	dollar // $
+	pipe // |
+	lparen // (
+	rparen // )
+	lbracket // [
+	rbracket // ]
+	comma // ,
+	colon // :
+	assign // =
+	eq // ==
+	neq // !=
+	lt // <
+	lte // <=
+	gt // >
+	gte // >=
+	and_tok // &&
+	or_tok // ||
+	not // !
+	plus // +
+	minus // -
+	star // *
+	slash // /
+	percent // %
+	kw_extends
+	kw_block
+	kw_endblock
+	kw_include
+	kw_if
+	kw_elseif
+	kw_else
+	kw_endif
+	kw_for
+	kw_in
+	kw_endfor
+	kw_with
+	kw_as
+	kw_endwith
+	kw_true
+	kw_false
+	kw_nil
+	kw_and
+	kw_or
+	kw_not
+}
+
+type Token struct {
+	kind       TokKind
+	start      i64
+	end        i64
+	line       i64
+	col        i64
+	trim_left  bool
+	trim_right bool
+	has_escape bool
+}
+
+type Lexer struct {
+	src     str
+	pos     i64
+	line    i64
+	col     i64
+	in_tag  bool
+	tag_end u8 // '}' for {{ }}, '%' for {% %}
+	pending Token
+	has_pen bool
+}
+
+fn new_lexer(src str) Lexer {
+	return Lexer{src: src, pos: 0, line: 1, col: 1}
+}
+
+fn (l *Lexer) advance_bytes(n i64) void {
+	end := l.pos + n
+	for l.pos < end {
+		if l.src[l.pos] == '\n' {
+			l.line++
+			l.col = 1
+		} else {
+			l.col++
+		}
+		l.pos++
+	}
+}
+
+fn is_space(c u8) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+fn is_ident_start(c u8) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn is_ident_cont(c u8) bool {
+	return is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+fn is_digit(c u8) bool {
+	return c >= '0' && c <= '9'
+}
+
+fn keyword_kind(s str) TokKind {
+	switch s {
+	case "extends":
+		return .kw_extends
+	case "block":
+		return .kw_block
+	case "endblock":
+		return .kw_endblock
+	case "include":
+		return .kw_include
+	case "if":
+		return .kw_if
+	case "elseif", "elif":
+		return .kw_elseif
+	case "else":
+		return .kw_else
+	case "endif":
+		return .kw_endif
+	case "for":
+		return .kw_for
+	case "in":
+		return .kw_in
+	case "endfor":
+		return .kw_endfor
+	case "with":
+		return .kw_with
+	case "as":
+		return .kw_as
+	case "endwith":
+		return .kw_endwith
+	case "true":
+		return .kw_true
+	case "false":
+		return .kw_false
+	case "nil", "null", "none":
+		return .kw_nil
+	case "and":
+		return .kw_and
+	case "or":
+		return .kw_or
+	case "not":
+		return .kw_not
+	default:
+		return .ident
+	}
+}
+
+fn (l *Lexer) skip_ws() void {
+	for l.pos < len(l.src) && is_space(l.src[l.pos]) {
+		l.advance_bytes(1)
+	}
+}
+
+fn (l *Lexer) lex_text() (Token, error) {
+	start := l.pos
+	line := l.line
+	col := l.col
+	n := len(l.src)
+	for l.pos < n {
+		if l.src[l.pos] == '{' && l.pos + 1 < n {
+			next := l.src[l.pos + 1]
+			if next == '{' || next == '%' || next == '#' {
+				break
+			}
+		}
+		l.advance_bytes(1)
+	}
+	return Token{kind: .text, start: start, end: l.pos, line: line, col: col}, nil
+}
+
+fn (l *Lexer) skip_comment() (bool, bool, error) {
+	// Positioned at "{#".
+	line := l.line
+	col := l.col
+	l.advance_bytes(2)
+	trim_left := false
+	if l.pos < len(l.src) && l.src[l.pos] == '-' {
+		trim_left = true
+		l.advance_bytes(1)
+	}
+	n := len(l.src)
+	for l.pos < n {
+		if l.src[l.pos] == '-' && l.pos + 2 < n && l.src[l.pos + 1] == '#' && l.src[l.pos + 2] == '}' {
+			l.advance_bytes(3)
+			return trim_left, true, nil
+		}
+		if l.src[l.pos] == '#' && l.pos + 1 < n && l.src[l.pos + 1] == '}' {
+			l.advance_bytes(2)
+			return trim_left, false, nil
+		}
+		l.advance_bytes(1)
+	}
+	return false, false, lex_err(line, col, "unterminated comment '{#'")
+}
+
+fn (l *Lexer) lex_string(quote u8) (Token, error) {
+	line := l.line
+	col := l.col
+	l.advance_bytes(1) // opening quote
+	start := l.pos
+	has_escape := false
+	n := len(l.src)
+	for l.pos < n {
+		c := l.src[l.pos]
+		if c == '\\' {
+			has_escape = true
+			l.advance_bytes(1)
+			if l.pos >= n {
+				return Token{}, lex_err(line, col, "unterminated escape in string literal")
+			}
+			l.advance_bytes(1)
+			continue
+		}
+		if c == quote {
+			end := l.pos
+			l.advance_bytes(1)
+			return Token{kind: .str_lit, start: start, end: end, line: line, col: col, has_escape: has_escape}, nil
+		}
+		l.advance_bytes(1)
+	}
+	return Token{}, lex_err(line, col, "unterminated string literal")
+}
+
+fn (l *Lexer) lex_number() Token {
+	start := l.pos
+	line := l.line
+	col := l.col
+	n := len(l.src)
+	for l.pos < n && is_digit(l.src[l.pos]) {
+		l.advance_bytes(1)
+	}
+	kind := TokKind.int_lit
+	if l.pos + 1 < n && l.src[l.pos] == '.' && is_digit(l.src[l.pos + 1]) {
+		kind = .float_lit
+		l.advance_bytes(1)
+		for l.pos < n && is_digit(l.src[l.pos]) {
+			l.advance_bytes(1)
+		}
+	}
+	return Token{kind: kind, start: start, end: l.pos, line: line, col: col}
+}
+
+fn (l *Lexer) next() (Token, error) {
+	if l.has_pen {
+		l.has_pen = false
+		return l.pending, nil
+	}
+	n := len(l.src)
+	if !l.in_tag {
+		for l.pos < n {
+			if l.src[l.pos] == '{' && l.pos + 1 < n {
+				next := l.src[l.pos + 1]
+				if next == '#' {
+					tl, tr, err := l.skip_comment()
+					if err != nil {
+						return Token{}, err
+					}
+					// Emit an empty text sentinel with trim flags so parser trims surrounding text.
+					return Token{
+						kind: .text,
+						start: l.pos,
+						end: l.pos,
+						line: l.line,
+						col: l.col,
+						trim_left: tl,
+						trim_right: tr,
+					}, nil
+				}
+				if next == '{' || next == '%' {
+					line := l.line
+					col := l.col
+					start := l.pos
+					l.advance_bytes(2)
+					trim_left := false
+					if l.pos < n && l.src[l.pos] == '-' {
+						trim_left = true
+						l.advance_bytes(1)
+					}
+					l.in_tag = true
+					if next == '{' {
+						l.tag_end = '}'
+						return Token{kind: .expr_open, start: start, end: l.pos, line: line, col: col, trim_left: trim_left}, nil
+					}
+					l.tag_end = '%'
+					return Token{kind: .stmt_open, start: start, end: l.pos, line: line, col: col, trim_left: trim_left}, nil
+				}
+			}
+			return l.lex_text()
+		}
+		return Token{kind: .eof, start: l.pos, end: l.pos, line: l.line, col: l.col}, nil
+	}
+
+	l.skip_ws()
+	if l.pos >= n {
+		return Token{}, lex_err(l.line, l.col, "unterminated template tag")
+	}
+	line := l.line
+	col := l.col
+	start := l.pos
+	c := l.src[l.pos]
+
+	// Closing tag with optional whitespace trim: -}} or -%}
+	if c == '-' && l.pos + 2 < n && l.src[l.pos + 1] == l.tag_end && l.src[l.pos + 2] == '}' {
+		l.advance_bytes(3)
+		l.in_tag = false
+		kind := TokKind.stmt_close
+		if l.tag_end == '}' {
+			kind = .expr_close
+		}
+		return Token{kind: kind, start: start, end: l.pos, line: line, col: col, trim_right: true}, nil
+	}
+	if c == l.tag_end && l.pos + 1 < n && l.src[l.pos + 1] == '}' {
+		l.advance_bytes(2)
+		l.in_tag = false
+		kind := TokKind.stmt_close
+		if l.tag_end == '}' {
+			kind = .expr_close
+		}
+		return Token{kind: kind, start: start, end: l.pos, line: line, col: col}, nil
+	}
+
+	if c == '"' || c == '\'' {
+		return l.lex_string(c)
+	}
+	if is_digit(c) {
+		return l.lex_number(), nil
+	}
+	if is_ident_start(c) {
+		for l.pos < n && is_ident_cont(l.src[l.pos]) {
+			l.advance_bytes(1)
+		}
+		return Token{kind: keyword_kind(l.src[start:l.pos]), start: start, end: l.pos, line: line, col: col}, nil
+	}
+
+	l.advance_bytes(1)
+	switch c {
+	case '.':
+		return Token{kind: .dot, start: start, end: l.pos, line: line, col: col}, nil
+	case '$':
+		return Token{kind: .dollar, start: start, end: l.pos, line: line, col: col}, nil
+	case '|':
+		if l.pos < n && l.src[l.pos] == '|' {
+			l.advance_bytes(1)
+			return Token{kind: .or_tok, start: start, end: l.pos, line: line, col: col}, nil
+		}
+		return Token{kind: .pipe, start: start, end: l.pos, line: line, col: col}, nil
+	case '&':
+		if l.pos < n && l.src[l.pos] == '&' {
+			l.advance_bytes(1)
+			return Token{kind: .and_tok, start: start, end: l.pos, line: line, col: col}, nil
+		}
+		return Token{}, lex_err(line, col, "unexpected '&' (did you mean '&&'?)")
+	case '=':
+		if l.pos < n && l.src[l.pos] == '=' {
+			l.advance_bytes(1)
+			return Token{kind: .eq, start: start, end: l.pos, line: line, col: col}, nil
+		}
+		return Token{kind: .assign, start: start, end: l.pos, line: line, col: col}, nil
+	case '!':
+		if l.pos < n && l.src[l.pos] == '=' {
+			l.advance_bytes(1)
+			return Token{kind: .neq, start: start, end: l.pos, line: line, col: col}, nil
+		}
+		return Token{kind: .not, start: start, end: l.pos, line: line, col: col}, nil
+	case '<':
+		if l.pos < n && l.src[l.pos] == '=' {
+			l.advance_bytes(1)
+			return Token{kind: .lte, start: start, end: l.pos, line: line, col: col}, nil
+		}
+		return Token{kind: .lt, start: start, end: l.pos, line: line, col: col}, nil
+	case '>':
+		if l.pos < n && l.src[l.pos] == '=' {
+			l.advance_bytes(1)
+			return Token{kind: .gte, start: start, end: l.pos, line: line, col: col}, nil
+		}
+		return Token{kind: .gt, start: start, end: l.pos, line: line, col: col}, nil
+	case '(':
+		return Token{kind: .lparen, start: start, end: l.pos, line: line, col: col}, nil
+	case ')':
+		return Token{kind: .rparen, start: start, end: l.pos, line: line, col: col}, nil
+	case '[':
+		return Token{kind: .lbracket, start: start, end: l.pos, line: line, col: col}, nil
+	case ']':
+		return Token{kind: .rbracket, start: start, end: l.pos, line: line, col: col}, nil
+	case ',':
+		return Token{kind: .comma, start: start, end: l.pos, line: line, col: col}, nil
+	case ':':
+		return Token{kind: .colon, start: start, end: l.pos, line: line, col: col}, nil
+	case '+':
+		return Token{kind: .plus, start: start, end: l.pos, line: line, col: col}, nil
+	case '-':
+		return Token{kind: .minus, start: start, end: l.pos, line: line, col: col}, nil
+	case '*':
+		return Token{kind: .star, start: start, end: l.pos, line: line, col: col}, nil
+	case '/':
+		return Token{kind: .slash, start: start, end: l.pos, line: line, col: col}, nil
+	case '%':
+		return Token{kind: .percent, start: start, end: l.pos, line: line, col: col}, nil
+	default:
+		return Token{}, lex_err(line, col, "unexpected character in template tag")
+	}
+}
+
+fn (l *Lexer) peek() (Token, error) {
+	if !l.has_pen {
+		l.pending = try l.next()
+		l.has_pen = true
+	}
+	return l.pending, nil
+}
+
+fn (l *Lexer) tok_text(t Token) str {
+	return l.src[t.start:t.end]
+}
+
+fn unescape_string(raw str) (str, error) {
+	out := make([]u8, 0, len(raw))
+	i := i64(0)
+	for i < len(raw) {
+		c := raw[i]
+		if c == '\\' && i + 1 < len(raw) {
+			i++
+			switch raw[i] {
+			case 'n':
+				out = append(out, '\n')
+			case 'r':
+				out = append(out, '\r')
+			case 't':
+				out = append(out, '\t')
+			case '\\':
+				out = append(out, '\\')
+			case '"':
+				out = append(out, '"')
+			case '\'':
+				out = append(out, '\'')
+			default:
+				out = append(out, raw[i])
+			}
+		} else {
+			out = append(out, c)
+		}
+		i++
+	}
+	return str(out), nil
+}
+
+fn lex_err(line i64, col i64, msg str) error {
+	return new_template_error("", line, col, msg)
+}

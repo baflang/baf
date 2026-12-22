@@ -1,0 +1,283 @@
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/asn1"
+	"encoding/hex"
+	"encoding/pem"
+	"testing"
+	"time"
+)
+
+fn test_marshal_keys_round_trip(t *testing.T) void {
+	// Ed25519 matches RFC 8410 v1 (and OpenSSL genpkey) byte-for-byte.
+	ed_want := pkcs8_der(t, rfc8410_key_v1)
+	ed_parsed, err := parse_pkcs8_private_key(ed_want)
+	t.assert(err == nil, "parse rfc8410 v1")
+	ed_got, err := marshal_pkcs8_private_key(ed_parsed)
+	t.assert(err == nil && bytes.equal(ed_got, ed_want), "Ed25519 PKCS #8 matches byte-for-byte")
+	ed_pem, err := pem.encode(pem.Block{label: "PRIVATE KEY", data: ed_got})
+	t.assert(err == nil && str(ed_pem) == rfc8410_key_v1, "Ed25519 PKCS #8 PEM matches byte-for-byte")
+
+	// P-256 matches OpenSSL genpkey PKCS #8 PEM byte-for-byte.
+	p256_want := pkcs8_der(t, p256_pkcs8_key)
+	p256_parsed, err := parse_pkcs8_private_key(p256_want)
+	t.assert(err == nil, "parse p256 pkcs8")
+	p256_got, err := marshal_pkcs8_private_key(p256_parsed)
+	t.assert(err == nil && bytes.equal(p256_got, p256_want), "P-256 PKCS #8 matches byte-for-byte")
+	p256_pem, err := pem.encode(pem.Block{label: "PRIVATE KEY", data: p256_got})
+	t.assert(err == nil && str(p256_pem) == p256_pkcs8_key, "P-256 PKCS #8 PEM matches byte-for-byte")
+
+	// P-384 generated key round-trips cleanly.
+	p384_raw := ecdsa.generate_key(.p384)
+	t.assert(p384_raw != nil, "generate P-384 key")
+	p384_key, err := new_ecdsa_private_key(p384_raw)
+	t.assert(err == nil, "wrap P-384 key")
+	p384_der, err := marshal_pkcs8_private_key(p384_key)
+	t.assert(err == nil, "marshal P-384 PKCS #8")
+	p384_back, err := parse_pkcs8_private_key(p384_der)
+	t.assert(err == nil, "re-parse P-384 PKCS #8")
+	p384_ec, err := p384_back.ecdsa_key()
+	t.assert(err == nil && p384_ec.equal(p384_raw), "P-384 round-trip matches")
+
+	// SPKI encoding matches fixture public keys byte-for-byte.
+	cert_block, _, err := pem.decode([]u8(certificate_pem))
+	t.assert(err == nil && cert_block != nil, "decode cert fixture")
+	cert, err := parse_certificate(cert_block.data)
+	t.assert(err == nil, "parse cert fixture")
+	ed_spki, err := ed_parsed.public_key()
+	t.assert(err == nil, "Ed25519 public key info")
+	ed_spki_der, err := marshal_pkix_public_key(ed_spki)
+	t.assert(err == nil && bytes.equal(ed_spki_der, ed_spki.raw), "Ed25519 SPKI raw matches")
+	cert_spki_der, err := marshal_pkix_public_key(&cert.public_key)
+	t.assert(err == nil && bytes.equal(cert_spki_der, cert.public_key.raw), "cert SPKI matches byte-for-byte")
+
+	p256_pub_bytes, err := hex.decode_string(p256_public_key)
+	t.assert(err == nil, "decode p256 public hex")
+	p256_pub_info, err := p256_parsed.public_key()
+	t.assert(err == nil && bytes.equal(p256_pub_info.bytes, p256_pub_bytes), "P-256 SPKI bytes")
+	p256_spki_der, err := marshal_pkix_public_key(p256_pub_info)
+	t.assert(err == nil, "marshal P-256 SPKI")
+	p256_spki_back, err := parse_public_key_info(p256_spki_der)
+	t.assert(err == nil && p256_parsed.matches(&p256_spki_back), "P-256 SPKI round-trips")
+
+	// Nil and unsupported key errors.
+	_, err = marshal_pkcs8_private_key(nil)
+	t.assert(err != nil, "reject nil private key")
+	_, err = marshal_pkix_public_key(nil)
+	t.assert(err != nil, "reject nil public key info")
+	rsa_key, err := parse_pem_private_key([]u8(chain_rsa_leaf_key_pkcs8))
+	t.assert(err == nil, "parse RSA fixture")
+	_, err = marshal_pkcs8_private_key(rsa_key)
+	t.assert(err != nil, "reject unsupported RSA PKCS #8 encoding")
+}
+
+fn test_create_certificate_request(t *testing.T) void {
+	ec_raw := ecdsa.generate_key(.p256)
+	t.assert(ec_raw != nil, "generate P-256 key")
+	key, err := new_ecdsa_private_key(ec_raw)
+	t.assert(err == nil, "wrap key")
+
+	csr_der, err := create_certificate_request(&CertificateRequest{
+		dns_names: []str{"example.test", "*.example.test"},
+		ip_addresses: [][]u8{[]u8{127, 0, 0, 1}},
+	}, key)
+	t.assert(err == nil, "create CSR")
+
+	// Verify CSR structure and self-signature directly.
+	root, err := asn1.read_single(csr_der, asn1.tag_sequence)
+	t.assert(err == nil, "CSR outer sequence")
+	r := asn1.new_reader(root.data)
+	cri, err := r.read(asn1.tag_sequence)
+	t.assert(err == nil, "CSR info")
+	alg_v, err := r.read(asn1.tag_sequence)
+	t.assert(err == nil, "CSR alg")
+	sig, bits, err := r.read_bit_string()
+	t.assert(err == nil && r.empty() && bits == len(sig) * 8, "CSR sig")
+	alg, err := parse_algorithm(alg_v)
+	t.assert(err == nil && alg.oid == oid_ecdsa_with_sha256, "CSR uses ecdsa-with-SHA256")
+	pub_info, err := key.public_key()
+	t.assert(err == nil && check_signature(alg, pub_info, cri.raw, sig) == nil, "CSR signature verifies")
+
+	cri_r := asn1.new_reader(cri.data)
+	ver, err := cri_r.read_non_negative_i64()
+	t.assert(err == nil && ver == 0, "CSR version 0")
+	subj, err := cri_r.read(asn1.tag_sequence)
+	t.assert(err == nil && len(subj.data) == 0, "CSR empty subject")
+
+	// Ed25519 CSR with common name and no extensions encodes empty attributes [0].
+	ed_raw := ed25519.generate_key()
+	t.assert(ed_raw != nil, "generate Ed25519 key")
+	ed_key, err := new_ed25519_private_key(ed_raw)
+	t.assert(err == nil, "wrap Ed25519 key")
+	ed_csr, err := create_certificate_request(&CertificateRequest{common_name: "ed.example.test"}, ed_key)
+	t.assert(err == nil && len(ed_csr) > 0, "create Ed25519 CSR")
+
+	// Invalid inputs fail cleanly.
+	_, err = create_certificate_request(nil, key)
+	t.assert(err != nil, "reject nil CSR template")
+	_, err = create_certificate_request(&CertificateRequest{dns_names: []str{"bad host"}}, key)
+	t.assert(err != nil, "reject bad DNS SAN")
+	_, err = create_certificate_request(&CertificateRequest{ip_addresses: [][]u8{[]u8{1, 2, 3}}}, key)
+	t.assert(err != nil, "reject bad IP SAN")
+	_, err = create_certificate_request(&CertificateRequest{
+		dns_names: []str{"example.test"},
+		extra_extensions: []Extension{{oid: oid_subject_alt_name, value: []u8{0x30, 0x00}}},
+	}, key)
+	t.assert(err != nil, "reject duplicate SAN extension")
+}
+
+fn test_create_certificate_ca_leaf_and_acme(t *testing.T) void {
+	ca_raw := ecdsa.generate_key(.p256)
+	t.assert(ca_raw != nil, "generate CA key")
+	ca_key, err := new_ecdsa_private_key(ca_raw)
+	t.assert(err == nil, "wrap CA key")
+	ca_pub, err := ca_key.public_key()
+	t.assert(err == nil, "CA public key")
+
+	now := time.unix(1766341200, 0) // 2025-12-21T18:20:00Z
+	zero := i64(0)
+	ca_ski := []u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20}
+	ca_der, err := create_certificate(&CertificateTemplate{
+		serial_number: []u8{0x01},
+		subject: Name{common_name: "Test Root CA"},
+		not_before: now.add(time.hours(-1)),
+		not_after: now.add(time.hours(24 * 365)),
+		key_usage: key_usage_digital_signature | key_usage_cert_sign | key_usage_crl_sign,
+		basic_constraints_valid: true,
+		is_ca: true,
+		max_path_len: &zero,
+		subject_key_id: ca_ski,
+	}, nil, ca_pub, ca_key)
+	t.assert(err == nil, "create self-signed CA")
+	ca_cert, err := parse_certificate(ca_der)
+	t.assert(err == nil, "parse CA")
+	t.assert(ca_cert.basic_constraints_valid && ca_cert.is_ca && ca_cert.max_path_len == 0, "CA basic constraints")
+	t.assert(ca_cert.key_usage == (key_usage_digital_signature | key_usage_cert_sign | key_usage_crl_sign), "CA key usage")
+	t.assert(bytes.equal(ca_cert.subject_key_id, ca_ski), "CA SKI")
+
+	leaf_raw := ecdsa.generate_key(.p256)
+	t.assert(leaf_raw != nil, "generate leaf key")
+	leaf_key, err := new_ecdsa_private_key(leaf_raw)
+	t.assert(err == nil, "wrap leaf key")
+	leaf_pub, err := leaf_key.public_key()
+	t.assert(err == nil, "leaf public key")
+
+	leaf_der, err := create_certificate(&CertificateTemplate{
+		serial_number: []u8{0x80, 0x02},
+		subject: Name{common_name: "svc.example.test"},
+		not_before: now.add(time.hours(-1)),
+		not_after: now.add(time.hours(24 * 90)),
+		dns_names: []str{"svc.example.test", "*.svc.example.test"},
+		ip_addresses: [][]u8{[]u8{127, 0, 0, 1}},
+		email_addresses: []str{"ops@example.test"},
+		uris: []str{"https://svc.example.test"},
+		key_usage: key_usage_digital_signature | key_usage_decipher_only,
+		ext_key_usage: []str{ext_key_usage_server_auth},
+		basic_constraints_valid: true,
+		is_ca: false,
+	}, ca_cert, leaf_pub, ca_key)
+	t.assert(err == nil, "create CA-signed leaf")
+	leaf_cert, err := parse_certificate(leaf_der)
+	t.assert(err == nil, "parse leaf")
+	t.assert(bytes.equal(leaf_cert.serial_number, []u8{0x80, 0x02}), "leaf unsigned serial")
+	t.assert(bytes.equal(leaf_cert.authority_key_id, ca_ski), "leaf inherits parent SKI as AKI")
+	t.assert(leaf_cert.key_usage == (key_usage_digital_signature | key_usage_decipher_only), "2-byte key usage round-trip")
+
+	roots := new_cert_pool()
+	t.assert(roots.add_cert(ca_cert) == nil, "add CA to pool")
+	_, err = leaf_cert.verify(&VerifyOptions{
+		dns_name: "svc.example.test",
+		roots: roots,
+		current_time: now,
+	})
+	t.assert(err == nil, "verify leaf chain and hostname")
+	_, err = leaf_cert.verify(&VerifyOptions{
+		dns_name: "127.0.0.1",
+		roots: roots,
+		current_time: now,
+	})
+	t.assert(err == nil, "verify leaf IP SAN")
+
+	// Self-signed tls-alpn-01 cert with critical id-pe-acmeIdentifier (1.3.6.1.5.5.7.1.31).
+	digest := sha256.sum256([]u8("key-authorization"))
+	var acme_b asn1.Builder
+	acme_b.add_octet_string(digest[:])
+	acme_val, err := acme_b.bytes()
+	t.assert(err == nil, "encode acmeIdentifier")
+	acme_der, err := create_certificate(&CertificateTemplate{
+		serial_number: []u8{0x07},
+		subject: Name{common_name: "acme.example.test"},
+		not_before: now.add(time.hours(-1)),
+		not_after: now.add(time.hours(24)),
+		dns_names: []str{"acme.example.test"},
+		extra_extensions: []Extension{{
+			oid: "1.3.6.1.5.5.7.1.31",
+			critical: true,
+			value: acme_val,
+		}},
+	}, nil, leaf_pub, leaf_key)
+	t.assert(err == nil, "create acme-tls/1 cert")
+	acme_cert, err := parse_certificate(acme_der)
+	t.assert(err == nil, "parse acme-tls/1 cert")
+	t.assert(
+		len(acme_cert.unhandled_critical_extensions) == 1 &&
+		acme_cert.unhandled_critical_extensions[0] == "1.3.6.1.5.5.7.1.31",
+		"critical id-pe-acmeIdentifier preserved",
+	)
+
+	// Rejection cases.
+	_, err = create_certificate(&CertificateTemplate{
+		serial_number: []u8{0x00},
+		subject: Name{common_name: "x"},
+		not_before: now,
+		not_after: now.add(time.hours(1)),
+	}, nil, leaf_pub, leaf_key)
+	t.assert(err != nil, "reject zero serial")
+	_, err = create_certificate(&CertificateTemplate{
+		serial_number: make([]u8, 21),
+		subject: Name{common_name: "x"},
+		not_before: now,
+		not_after: now.add(time.hours(1)),
+	}, nil, leaf_pub, leaf_key)
+	t.assert(err != nil, "reject serial > 20 bytes")
+	_, err = create_certificate(&CertificateTemplate{
+		serial_number: []u8{0x01},
+		subject: Name{common_name: "x"},
+		not_before: now.add(time.hours(2)),
+		not_after: now.add(time.hours(1)),
+	}, nil, leaf_pub, leaf_key)
+	t.assert(err != nil, "reject inverted validity")
+	_, err = create_certificate(&CertificateTemplate{
+		serial_number: []u8{0x01},
+		not_before: now,
+		not_after: now.add(time.hours(1)),
+	}, nil, leaf_pub, leaf_key)
+	t.assert(err != nil, "reject empty self-signed issuer")
+	_, err = create_certificate(&CertificateTemplate{
+		serial_number: []u8{0x01},
+		subject: Name{common_name: "x"},
+		not_before: now,
+		not_after: now.add(time.hours(1)),
+	}, nil, leaf_pub, ca_key)
+	t.assert(err != nil, "reject mismatched self-signed key")
+	_, err = create_certificate(&CertificateTemplate{
+		serial_number: []u8{0x01},
+		subject: Name{common_name: "x"},
+		not_before: now,
+		not_after: now.add(time.hours(1)),
+		basic_constraints_valid: true,
+		is_ca: false,
+		max_path_len: &zero,
+	}, nil, leaf_pub, leaf_key)
+	t.assert(err != nil, "reject max_path_len on non-CA")
+	_, err = create_certificate(&CertificateTemplate{
+		serial_number: []u8{0x01},
+		subject: Name{common_name: "x"},
+		not_before: now,
+		not_after: now.add(time.hours(1)),
+		key_usage: 0x0200,
+	}, nil, leaf_pub, leaf_key)
+	t.assert(err != nil, "reject invalid key usage bit")
+}

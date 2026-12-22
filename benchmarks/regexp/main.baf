@@ -1,0 +1,194 @@
+import (
+	"fmt"
+	"os"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Patterns struct {
+	health     *regexp.Regexp
+	request    *regexp.Regexp
+	diagnostic *regexp.Regexp
+	separator  *regexp.Regexp
+	secret     *regexp.Regexp
+}
+
+fn mix(hash u64, value u64) u64 {
+	return (hash ^ value) * u64(1099511628211)
+}
+
+fn (p Patterns) process(line str, hash u64) (u64, error) {
+	if p.health.matches(line) {
+		hash = mix(hash, 1)
+	} else {
+		hash = mix(hash, 0)
+	}
+
+	captures := p.request.captures(line)
+	hash = mix(hash, u64(len(captures)))
+	for _, span := range captures {
+		hash = mix(hash, u64(span.start + 1))
+		hash = mix(hash, u64(span.end + 1))
+	}
+
+	diagnostics := p.diagnostic.find_all(line, -1)
+	for _, span := range diagnostics {
+		hash = mix(hash, u64(span.start))
+		hash = mix(hash, u64(span.end))
+	}
+	hash = mix(hash, u64(len(diagnostics)))
+
+	parts := p.separator.split(line)
+	for _, part := range parts {
+		hash = mix(hash, u64(len(part)))
+	}
+	hash = mix(hash, u64(len(parts)))
+
+	redacted := try p.secret.replace_all(line, "${label}=[redacted]")
+	hash = mix(hash, u64(len(redacted)))
+	for _, byte := range redacted {
+		hash = mix(hash, u64(byte))
+	}
+	return hash, nil
+}
+
+type ScanPatterns struct {
+	email   *regexp.Regexp
+	address *regexp.Regexp
+	absent  *regexp.Regexp
+	status  *regexp.Regexp
+}
+
+fn (p ScanPatterns) process(doc str, hash u64) u64 {
+	emails := p.email.find_all(doc, -1)
+	for _, span := range emails {
+		hash = mix(hash, u64(span.start))
+		hash = mix(hash, u64(span.end))
+	}
+	hash = mix(hash, u64(len(emails)))
+
+	addresses := p.address.find_all(doc, -1)
+	for _, span := range addresses {
+		hash = mix(hash, u64(span.start))
+		hash = mix(hash, u64(span.end))
+	}
+	hash = mix(hash, u64(len(addresses)))
+
+	if p.absent.matches(doc) {
+		hash = mix(hash, 1)
+	} else {
+		hash = mix(hash, 0)
+	}
+
+	captures := p.status.captures(doc)
+	hash = mix(hash, u64(len(captures)))
+	for _, span := range captures {
+		hash = mix(hash, u64(span.start + 1))
+		hash = mix(hash, u64(span.end + 1))
+	}
+	return hash
+}
+
+fn scan_document() (str, i64) {
+	templates := []str{
+		"2026-12-18T09:14:03Z worker-7 accepted job 4411 from ops@example.com via 10.0.4.17",
+		"2026-12-18T09:14:05Z worker-2 retried upload for café-owner@bistro.fr after 250ms",
+		"2026-12-18T09:14:09Z gateway forwarded 3 requests to 192.168.12.200 and 172.16.0.3",
+		"2026-12-18T09:14:12Z scheduler queued nightly report for 東京 team, owner kenji.sato@corp.example.jp",
+		"2026-12-18T09:14:20Z cache evicted 1024 entries; next sweep in 30s",
+		"2026-12-18T09:14:31Z auth rejected token for 203.0.113.9: expired 2 hours ago",
+	}
+	var doc strings.Builder
+	lines := 256
+	for i := 0; i < lines; i++ {
+		_, _ = doc.write_string(templates[i % len(templates)])
+		_, _ = doc.write_string(" seq=")
+		_, _ = doc.write_string(strconv.itoa(i))
+		_ = doc.write_byte('\n')
+	}
+	_, _ = doc.write_string("2026-12-18T23:59:59Z shutdown complete, exit status 0\n")
+	return doc.string(), lines + 1
+}
+
+fn run_scan(batches i64) error {
+	patterns := ScanPatterns{
+		email: try regexp.compile("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}"),
+		address: try regexp.compile("(?:[0-9]{1,3}\\.){3}[0-9]{1,3}"),
+		absent: try regexp.compile("(?i)(?:panic|fatal error|segfault)"),
+		status: try regexp.compile("(?<what>[a-z]+) complete, exit status (?<code>[0-9]+)"),
+	}
+	doc, lines := scan_document()
+	samples := make([]i64, batches)
+	hash := (u64(0xcbf29ce4) << 32) | u64(0x84222325)
+	started := time.monotonic_now()
+	for i := 0; i < batches; i++ {
+		batch_started := time.monotonic_now()
+		hash = patterns.process(doc, hash)
+		samples[i] = time.monotonic_now() - batch_started
+	}
+	elapsed := time.monotonic_now() - started
+
+	fmt.printf("%d %d %d\n", i64(hash & 0x7fffffffffffffff), batches * lines, elapsed)
+	for _, sample := range samples {
+		fmt.printf("%d\n", sample)
+	}
+	return nil
+}
+
+fn run_logs(batches i64) error {
+	patterns := Patterns{
+		health: try regexp.compile("^INFO (?:GET|HEAD) /(?:healthz|readyz)[? ]"),
+		request: try regexp.compile("^(?:INFO|WARN|ERROR) [A-Z]+ (?<path>[^ ]+) (?<status>[0-9]{3})(?: (?<ms>[0-9]+)ms)?(?: |$)"),
+		diagnostic: try regexp.compile("(?:ERR|WARN)-[0-9]{2,5}"),
+		separator: try regexp.compile("[ \\t]*\\|[ \\t]*"),
+		secret: try regexp.compile("(?<label>token|session)=[A-Za-z0-9_-]+"),
+	}
+	lines := []str{
+		"INFO GET /healthz 200 1ms | node=east-1 | cache=miss",
+		"WARN GET /v1/items/42?filter=咖啡 429 85ms | token=test-A7; session=demo123 | WARN-104 WARN-887",
+		"ERROR POST /v1/orders 503 | token=retry-demo | ERR-8542 ERR-42 ERR-700",
+		"DEBUG warmed /assets/éclair.svg | node=west-2 | cache=hit",
+		"INFO HEAD /readyz?deep=1 204 2ms | session=probe_42 | WARN-23",
+		"INFO GET /assets/圖標.svg 304 3ms",
+		"WARN PATCH /v1/プロフィール 422 28ms | session=stale_13 | ERR-003",
+		"ERROR malformed request | token=invalid-demo | ERR-921 WARN-71",
+	}
+	samples := make([]i64, batches)
+	hash := (u64(0xcbf29ce4) << 32) | u64(0x84222325)
+	started := time.monotonic_now()
+	for i := 0; i < batches; i++ {
+		batch_started := time.monotonic_now()
+		for _, line := range lines {
+			hash = try patterns.process(line, hash)
+		}
+		samples[i] = time.monotonic_now() - batch_started
+	}
+	elapsed := time.monotonic_now() - started
+
+	fmt.printf("%d %d %d\n", i64(hash & 0x7fffffffffffffff), batches * len(lines), elapsed)
+	for _, sample := range samples {
+		fmt.printf("%d\n", sample)
+	}
+	return nil
+}
+
+fn main() error {
+	args := os.args()
+	if len(args) != 3 {
+		panic("usage: regexp logs|scan batches")
+	}
+	batches, err := strconv.atoi(args[2])
+	if err != nil || batches < 1 || batches > 1000000 {
+		panic("batches must be between 1 and 1000000")
+	}
+	switch args[1] {
+	case "logs":
+		return run_logs(batches)
+	case "scan":
+		return run_scan(batches)
+	}
+	panic("mode must be logs or scan")
+	return nil
+}

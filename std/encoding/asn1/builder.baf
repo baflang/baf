@@ -1,0 +1,527 @@
+import (
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Builder encodes strict ASN.1 DER values with bounded nesting and size.
+// Its zero value is ready to use with `default_max_size` and
+// `default_max_depth`. The first error encountered is recorded and returned by
+// `bytes`.
+pub type Builder struct {
+	buf       []u8
+	build_err error
+	depth     i64
+	max_depth i64
+	max_size  i64
+}
+
+// Returns a new Builder using default size and nesting limits.
+pub fn new_builder() Builder {
+	return Builder{max_depth: default_max_depth, max_size: default_max_size}
+}
+
+// Overrides the maximum encoded size and nesting depth for b. Values <= 0 keep
+// the package defaults.
+pub fn (b *Builder) set_limits(max_size i64, max_depth i64) void {
+	b.max_size = max_size
+	b.max_depth = max_depth
+}
+
+fn (b *Builder) size_limit() i64 {
+	if b.max_size <= 0 {
+		return default_max_size
+	}
+	return b.max_size
+}
+
+fn (b *Builder) depth_limit() i64 {
+	if b.max_depth <= 0 {
+		return default_max_depth
+	}
+	return b.max_depth
+}
+
+fn (b *Builder) fail(err error) void {
+	if b.build_err == nil {
+		b.build_err = err
+	}
+}
+
+// Clears the buffer and recorded error so b can be reused.
+pub fn (b *Builder) reset() void {
+	b.buf = b.buf[:0]
+	b.build_err = nil
+}
+
+// Returns the encoded DER bytes, or the first error recorded while building.
+pub fn (b *Builder) bytes() ([]u8, error) {
+	if b.build_err != nil {
+		return nil, b.build_err
+	}
+	if len(b.buf) > b.size_limit() {
+		return nil, errors.new("asn1: encoded value exceeds size limit")
+	}
+	out := make([]u8, len(b.buf))
+	_ = copy(out, b.buf)
+	return out, nil
+}
+
+fn der_length_size(n i64) i64 {
+	if n < 128 {
+		return 1
+	}
+	if n <= 0xff {
+		return 2
+	}
+	if n <= 0xffff {
+		return 3
+	}
+	if n <= 0xffffff {
+		return 4
+	}
+	return 5
+}
+
+fn (b *Builder) append_length(n i64) void {
+	if n < 128 {
+		b.buf = append(b.buf, u8(n))
+		return
+	}
+	count := der_length_size(n) - 1
+	b.buf = append(b.buf, u8(0x80 | count))
+	for shift := (count - 1) * 8; shift >= 0; shift -= 8 {
+		b.buf = append(b.buf, u8((u64(n) >> u64(shift)) & 0xff))
+	}
+}
+
+fn (b *Builder) check_room(extra i64) bool {
+	if b.build_err != nil {
+		return false
+	}
+	limit := b.size_limit()
+	if extra < 0 || extra > limit || len(b.buf) > limit - extra {
+		b.fail(errors.new("asn1: encoded value exceeds size limit"))
+		return false
+	}
+	return true
+}
+
+// Appends pre-encoded DER bytes without wrapping them in a new TLV.
+pub fn (b *Builder) add_raw(raw []u8) void {
+	if !b.check_room(len(raw)) {
+		return
+	}
+	b.buf = append(b.buf, ...raw)
+}
+
+// Appends a single DER TLV element with the given low-tag-number tag and payload.
+pub fn (b *Builder) add_tlv(tag u8, data []u8) void {
+	if b.build_err != nil {
+		return
+	}
+	if tag == 0 || tag & 0x1f == 0x1f {
+		b.fail(errors.new("asn1: invalid tag"))
+		return
+	}
+	if u64(len(data)) > 0xffffffff {
+		b.fail(errors.new("asn1: value too large"))
+		return
+	}
+	total := i64(1) + der_length_size(len(data)) + len(data)
+	if !b.check_room(total) {
+		return
+	}
+	b.buf = append(b.buf, tag)
+	b.append_length(len(data))
+	b.buf = append(b.buf, ...data)
+}
+
+// Appends a DER BOOLEAN (`0x00` for false, `0xff` for true).
+pub fn (b *Builder) add_bool(value bool) void {
+	if value {
+		b.add_tlv(tag_boolean, []u8{0xff})
+	} else {
+		b.add_tlv(tag_boolean, []u8{0x00})
+	}
+}
+
+// Appends a DER NULL element.
+pub fn (b *Builder) add_null() void {
+	b.add_tlv(tag_null, nil)
+}
+
+// Appends an OCTET STRING element.
+pub fn (b *Builder) add_octet_string(data []u8) void {
+	b.add_tlv(tag_octet_string, data)
+}
+
+// Appends a minimally encoded signed 64-bit INTEGER.
+pub fn (b *Builder) add_i64(value i64) void {
+	u := u64(value)
+	var buf [8]u8
+	for i := i64(7); i >= 0; i-- {
+		buf[i] = u8(u)
+		u = u >> 8
+	}
+	start := i64(0)
+	for start < 7 {
+		if buf[start] == 0x00 && buf[start + 1] & 0x80 == 0 {
+			start++
+		} else if buf[start] == 0xff && buf[start + 1] & 0x80 != 0 {
+			start++
+		} else {
+			break
+		}
+	}
+	b.add_tlv(tag_integer, buf[start:])
+}
+
+// Appends a minimally encoded unsigned 64-bit INTEGER.
+pub fn (b *Builder) add_u64(value u64) void {
+	var buf [8]u8
+	for i := i64(7); i >= 0; i-- {
+		buf[i] = u8(value)
+		value = value >> 8
+	}
+	b.add_unsigned_integer(buf[:])
+}
+
+// Appends a minimally encoded non-negative INTEGER from unsigned big-endian bytes.
+// Leading zeros are stripped; an empty or all-zero slice encodes as 0.
+pub fn (b *Builder) add_unsigned_integer(data []u8) void {
+	if b.build_err != nil {
+		return
+	}
+	start := i64(0)
+	for start < len(data) && data[start] == 0 {
+		start++
+	}
+	if start == len(data) {
+		b.add_tlv(tag_integer, []u8{0x00})
+		return
+	}
+	trimmed := data[start:]
+	if trimmed[0] & 0x80 != 0 {
+		payload := make([]u8, len(trimmed) + 1)
+		_ = copy(payload[1:], trimmed)
+		b.add_tlv(tag_integer, payload)
+		return
+	}
+	b.add_tlv(tag_integer, trimmed)
+}
+
+// Appends a pre-validated, minimally encoded signed two's-complement INTEGER payload.
+pub fn (b *Builder) add_integer(signed []u8) void {
+	if b.build_err != nil {
+		return
+	}
+	checked := parse_integer(signed) catch err {
+		b.fail(err)
+		return
+	}
+	b.add_tlv(tag_integer, checked)
+}
+
+// Appends a BIT STRING with an explicit bit length. Trailing unused bits must be zero.
+pub fn (b *Builder) add_bit_string(data []u8, bit_length i64) void {
+	if b.build_err != nil {
+		return
+	}
+	if bit_length < 0 {
+		b.fail(errors.new("asn1: negative bit string length"))
+		return
+	}
+	expected_bytes := (bit_length + 7) / 8
+	if expected_bytes != len(data) {
+		b.fail(errors.new("asn1: bit string length does not match data size"))
+		return
+	}
+	unused := expected_bytes * 8 - bit_length
+	if len(data) > 0 && unused > 0 && data[len(data) - 1] & u8((1 << unused) - 1) != 0 {
+		b.fail(errors.new("asn1: non-zero unused bits in bit string"))
+		return
+	}
+	payload := make([]u8, len(data) + 1)
+	payload[0] = u8(unused)
+	_ = copy(payload[1:], data)
+	b.add_tlv(tag_bit_string, payload)
+}
+
+// Appends a byte-aligned BIT STRING (0 unused bits).
+pub fn (b *Builder) add_bit_string_bytes(data []u8) void {
+	b.add_bit_string(data, len(data) * 8)
+}
+
+fn parse_oid_arc(part str) (u64, error) {
+	if len(part) == 0 || (len(part) > 1 && part[0] == '0') {
+		return 0, errors.new("asn1: invalid OID arc")
+	}
+	for i := i64(0); i < len(part); i++ {
+		if part[i] < '0' || part[i] > '9' {
+			return 0, errors.new("asn1: invalid OID arc")
+		}
+	}
+	v := strconv.parse_u64(part, 10) catch {
+		return 0, errors.new("asn1: OID arc overflows u64")
+	}
+	return v, nil
+}
+
+fn append_base128(out []u8, v u64) []u8 {
+	var tmp [10]u8
+	idx := i64(9)
+	tmp[idx] = u8(v & 0x7f)
+	v = v >> 7
+	for v > 0 {
+		idx--
+		tmp[idx] = u8((v & 0x7f) | 0x80)
+		v = v >> 7
+	}
+	return append(out, ...tmp[idx:])
+}
+
+// Appends an OBJECT IDENTIFIER encoded from dotted decimal notation.
+pub fn (b *Builder) add_oid(oid str) void {
+	if b.build_err != nil {
+		return
+	}
+	parts := strings.split(oid, ".")
+	if len(parts) < 2 {
+		b.fail(errors.new("asn1: OID must have at least two arcs"))
+		return
+	}
+	first := parse_oid_arc(parts[0]) catch err {
+		b.fail(err)
+		return
+	}
+	second := parse_oid_arc(parts[1]) catch err {
+		b.fail(err)
+		return
+	}
+	if first > 2 || (first < 2 && second >= 40) {
+		b.fail(errors.new("asn1: OID first arcs out of range"))
+		return
+	}
+	base := first * 40
+	if second > 0xffffffffffffffff - base {
+		b.fail(errors.new("asn1: OID arc overflows u64"))
+		return
+	}
+	var out []u8
+	out = append_base128(out, base + second)
+	for i := i64(2); i < len(parts); i++ {
+		arc := parse_oid_arc(parts[i]) catch err {
+			b.fail(err)
+			return
+		}
+		out = append_base128(out, arc)
+		if len(out) > max_oid_size {
+			b.fail(errors.new("asn1: OID exceeds size limit"))
+			return
+		}
+	}
+	if len(out) > max_oid_size {
+		b.fail(errors.new("asn1: OID exceeds size limit"))
+		return
+	}
+	b.add_tlv(tag_oid, out)
+}
+
+// Appends a UTF8String after validating UTF-8.
+pub fn (b *Builder) add_utf8_string(s str) void {
+	if b.build_err != nil {
+		return
+	}
+	data := []u8(s)
+	if !valid_utf8_string(data) {
+		b.fail(errors.new("asn1: invalid UTF8String"))
+		return
+	}
+	b.add_tlv(tag_utf8_string, data)
+}
+
+// Appends a PrintableString after validating its character set.
+pub fn (b *Builder) add_printable_string(s str) void {
+	if b.build_err != nil {
+		return
+	}
+	data := []u8(s)
+	if !valid_printable_string(data) {
+		b.fail(errors.new("asn1: invalid PrintableString"))
+		return
+	}
+	b.add_tlv(tag_printable_string, data)
+}
+
+// Appends an IA5String after validating that all bytes are ASCII.
+pub fn (b *Builder) add_ia5_string(s str) void {
+	if b.build_err != nil {
+		return
+	}
+	data := []u8(s)
+	if !valid_ia5_string(data) {
+		b.fail(errors.new("asn1: invalid IA5String"))
+		return
+	}
+	b.add_tlv(tag_ia5_string, data)
+}
+
+fn put_digits(dst []u8, value i64) void {
+	for i := len(dst) - 1; i >= 0; i-- {
+		dst[i] = u8('0' + value % 10)
+		value /= 10
+	}
+}
+
+// Appends a UTCTime (`YYMMDDHHMMSSZ`) for instants in 1950..2049 UTC.
+pub fn (b *Builder) add_utc_time(t time.Time) void {
+	if b.build_err != nil {
+		return
+	}
+	year, month, day := t.utc_date()
+	if year < 1950 || year > 2049 {
+		b.fail(errors.new("asn1: UTCTime year must be in 1950..2049"))
+		return
+	}
+	hour, minute, second := t.clock()
+	var buf [13]u8
+	put_digits(buf[0:2], year % 100)
+	put_digits(buf[2:4], month)
+	put_digits(buf[4:6], day)
+	put_digits(buf[6:8], hour)
+	put_digits(buf[8:10], minute)
+	put_digits(buf[10:12], second)
+	buf[12] = 'Z'
+	b.add_tlv(tag_utc_time, buf[:])
+}
+
+// Appends a GeneralizedTime (`YYYYMMDDHHMMSSZ`) for instants in 1..9999 UTC.
+pub fn (b *Builder) add_generalized_time(t time.Time) void {
+	if b.build_err != nil {
+		return
+	}
+	year, month, day := t.utc_date()
+	if year < 1 || year > 9999 {
+		b.fail(errors.new("asn1: GeneralizedTime year must be in 1..9999"))
+		return
+	}
+	hour, minute, second := t.clock()
+	var buf [15]u8
+	put_digits(buf[0:4], year)
+	put_digits(buf[4:6], month)
+	put_digits(buf[6:8], day)
+	put_digits(buf[8:10], hour)
+	put_digits(buf[10:12], minute)
+	put_digits(buf[12:14], second)
+	buf[14] = 'Z'
+	b.add_tlv(tag_generalized_time, buf[:])
+}
+
+// Appends a UTCTime for years 1950..2049 and GeneralizedTime otherwise (RFC 5280).
+pub fn (b *Builder) add_time(t time.Time) void {
+	year, _, _ := t.utc_date()
+	if year >= 1950 && year <= 2049 {
+		b.add_utc_time(t)
+	} else {
+		b.add_generalized_time(t)
+	}
+}
+
+// Appends a constructed TLV element whose body is populated by f.
+pub fn (b *Builder) add_constructed(tag u8, f fn(*Builder) void) void {
+	if b.build_err != nil {
+		return
+	}
+	if tag & flag_constructed == 0 || tag & 0x1f == 0x1f {
+		b.fail(errors.new("asn1: invalid constructed tag"))
+		return
+	}
+	limit := b.depth_limit()
+	if b.depth >= limit {
+		b.fail(errors.new("asn1: nesting depth exceeds limit"))
+		return
+	}
+	child := Builder{
+		depth: b.depth + 1,
+		max_depth: limit,
+		max_size: b.size_limit(),
+	}
+	f(&child)
+	if child.build_err != nil {
+		b.fail(child.build_err)
+		return
+	}
+	b.add_tlv(tag, child.buf)
+}
+
+// Appends a SEQUENCE whose contents are populated by f.
+pub fn (b *Builder) add_sequence(f fn(*Builder) void) void {
+	b.add_constructed(tag_sequence, f)
+}
+
+// Appends a SET whose contents are populated by f (caller provides DER order).
+pub fn (b *Builder) add_set(f fn(*Builder) void) void {
+	b.add_constructed(tag_set, f)
+}
+
+// Appends a DER SET OF, sorting items lexicographically by their complete DER encoding.
+pub fn (b *Builder) add_set_of(items [][]u8) void {
+	if b.build_err != nil {
+		return
+	}
+	sorted := make([][]u8, len(items))
+	_ = copy(sorted, items)
+	slices.sort_func(sorted, (a []u8, c []u8) i64 => {
+		if der_less(a, c) {
+			return -1
+		}
+		if der_less(c, a) {
+			return 1
+		}
+		return 0
+	})
+	b.add_constructed(tag_set, (child *Builder) => {
+		for _, item := range sorted {
+			child.add_raw(item)
+		}
+	})
+}
+
+// Appends a context-specific EXPLICIT tagged element (tag number 0..30).
+pub fn (b *Builder) add_explicit(num u8, f fn(*Builder) void) void {
+	if b.build_err != nil {
+		return
+	}
+	if num > 30 {
+		b.fail(errors.new("asn1: tag number exceeds 30"))
+		return
+	}
+	b.add_constructed(explicit_tag(num), f)
+}
+
+// Appends a context-specific IMPLICIT tagged element (tag number 0..30) from raw content bytes.
+pub fn (b *Builder) add_implicit(num u8, constructed bool, data []u8) void {
+	if b.build_err != nil {
+		return
+	}
+	if num > 30 {
+		b.fail(errors.new("asn1: tag number exceeds 30"))
+		return
+	}
+	b.add_tlv(implicit_tag(num, constructed), data)
+}
+
+// Appends a context-specific constructed IMPLICIT tagged element (tag number 0..30).
+pub fn (b *Builder) add_implicit_constructed(num u8, f fn(*Builder) void) void {
+	if b.build_err != nil {
+		return
+	}
+	if num > 30 {
+		b.fail(errors.new("asn1: tag number exceeds 30"))
+		return
+	}
+	b.add_constructed(implicit_tag(num, true), f)
+}

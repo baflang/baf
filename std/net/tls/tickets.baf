@@ -1,0 +1,291 @@
+// Stateless TLS 1.3 session tickets (RFC 8446, sections 4.2.11 and 4.6.1).
+//
+// Tickets are encrypted with AES-256-GCM under a server key that rotates
+// lazily. Each ticket binds the resumption PSK, cipher suite, creation time,
+// SNI server name, negotiated ALPN protocol, and strict PQ authentication
+// requirement. No 0-RTT early data is enabled.
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"sync"
+	"time"
+)
+
+const ticket_format_version u8 = 1
+const ticket_key_id_size i64 = 16
+const ticket_nonce_size i64 = 12
+const ticket_tag_size i64 = 16
+const ticket_min_size i64 = ticket_key_id_size + ticket_nonce_size + ticket_tag_size
+
+// Lifetime advertised in NewSessionTicket and accepted on resumption (24h).
+const default_ticket_lifetime_s i64 = 86400
+
+// Rotate the encrypting key daily and keep old keys for one additional
+// ticket lifetime so valid tickets issued just before rotation still resume.
+const ticket_key_rotate_s i64 = 86400
+const ticket_key_max_age_s i64 = 2 * default_ticket_lifetime_s
+const max_ticket_keys i64 = 4
+const max_future_skew_s i64 = 60
+
+type TicketKey struct {
+	id        [ticket_key_id_size]u8
+	key       [32]u8
+	aead      cipher.AEAD
+	created_s i64
+}
+
+// Holds the rotating AEAD keys shared by connections accepted from a Listener
+// (or any Config that shares the pointer).
+type SessionTicketKeys struct {
+	mu   sync.Mutex
+	keys []TicketKey
+}
+
+type TicketState struct {
+	suite_id        u16
+	created_s       i64
+	age_add         u32
+	psk             []u8
+	server_name     str
+	alpn_protocol   str
+	require_pq_auth bool
+}
+
+type PskIdentity struct {
+	identity []u8
+	age      u32
+}
+
+type OfferedPsks struct {
+	identities   []PskIdentity
+	binders      [][]u8
+	binders_size i64
+}
+
+fn new_ticket_key(now_s i64) (TicketKey, error) {
+	var tk TicketKey
+	rand.fill(tk.id[:])
+	rand.fill(tk.key[:])
+	aead, err := aes.new_gcm(tk.key[:])
+	if err != nil {
+		subtle.clear(tk.key[:])
+		return TicketKey{}, errors.wrap(err, "tls: creating ticket AEAD")
+	}
+	tk.aead = aead
+	tk.created_s = now_s
+	return tk, nil
+}
+
+fn new_session_ticket_keys() *SessionTicketKeys {
+	return &SessionTicketKeys{}
+}
+
+fn (k *SessionTicketKeys) active_key(now_s i64) (TicketKey, error) {
+	k.mu.lock()
+	defer k.mu.unlock()
+	if len(k.keys) == 0 || now_s - k.keys[0].created_s >= ticket_key_rotate_s {
+		tk, err := new_ticket_key(now_s)
+		if err != nil {
+			return TicketKey{}, err
+		}
+		kept := []TicketKey{tk}
+		for _, old := range k.keys {
+			if len(kept) >= max_ticket_keys {
+				subtle.clear(old.key[:])
+				continue
+			}
+			if now_s - old.created_s <= ticket_key_max_age_s {
+				kept = append(kept, old)
+			} else {
+				subtle.clear(old.key[:])
+			}
+		}
+		k.keys = kept
+	}
+	return k.keys[0], nil
+}
+
+fn (k *SessionTicketKeys) find_key(key_id []u8, now_s i64) (TicketKey, bool) {
+	k.mu.lock()
+	defer k.mu.unlock()
+	var matched TicketKey
+	found := false
+	for _, tk := range k.keys {
+		if subtle.constant_time_compare(tk.id[:], key_id) == 1 {
+			if now_s >= tk.created_s - max_future_skew_s && now_s - tk.created_s <= ticket_key_max_age_s {
+				matched = tk
+				found = true
+			}
+		}
+	}
+	return matched, found
+}
+
+fn encode_ticket_state(state *TicketState) []u8 {
+	var b Builder
+	b.add_u8(ticket_format_version)
+	b.add_u16(state.suite_id)
+	var ts [8]u8
+	binary.big_endian().put_u64(ts[:], u64(state.created_s))
+	b.add_bytes(ts[:])
+	b.add_u32(state.age_add)
+	b.add_vec8(state.psk)
+	b.add_vec16([]u8(state.server_name))
+	b.add_vec8([]u8(state.alpn_protocol))
+	var flags u8
+	if state.require_pq_auth {
+		flags |= 1
+	}
+	b.add_u8(flags)
+	return b.bytes()
+}
+
+fn decode_ticket_state(plain []u8) (*TicketState, bool) {
+	r := Reader{data: plain}
+	version, ok := r.read_u8()
+	if !ok || version != ticket_format_version {
+		return nil, false
+	}
+	suite_id, ok := r.read_u16()
+	if !ok {
+		return nil, false
+	}
+	ts, ok := r.read_bytes(8)
+	if !ok {
+		return nil, false
+	}
+	created_s := i64(binary.big_endian().u64(ts))
+	age_add, ok := r.read_u32()
+	if !ok {
+		return nil, false
+	}
+	psk_raw, ok := r.read_vec8()
+	if !ok || (len(psk_raw) != 32 && len(psk_raw) != 48) {
+		return nil, false
+	}
+	sni_raw, ok := r.read_vec16()
+	if !ok {
+		return nil, false
+	}
+	alpn_raw, ok := r.read_vec8()
+	if !ok {
+		return nil, false
+	}
+	flags, ok := r.read_u8()
+	if !ok || !r.empty() || flags & 0xfe != 0 {
+		return nil, false
+	}
+	psk := make([]u8, len(psk_raw))
+	_ = copy(psk, psk_raw)
+	return &TicketState{
+		suite_id: suite_id,
+		created_s: created_s,
+		age_add: age_add,
+		psk: psk,
+		server_name: str(sni_raw),
+		alpn_protocol: str(alpn_raw),
+		require_pq_auth: (flags & 1) != 0,
+	}, true
+}
+
+fn (k *SessionTicketKeys) seal_with_nonce(state *TicketState, nonce []u8) ([]u8, error) {
+	tk, err := k.active_key(state.created_s)
+	if err != nil {
+		return nil, err
+	}
+	plain := encode_ticket_state(state)
+	out := make([]u8, 0, ticket_key_id_size + ticket_nonce_size + len(plain) + ticket_tag_size)
+	out = append(out, ...tk.id[:])
+	out = append(out, ...nonce[:ticket_nonce_size])
+	out = tk.aead.seal(out, nonce[:ticket_nonce_size], plain, tk.id[:])
+	subtle.clear(plain)
+	return out, nil
+}
+
+fn (k *SessionTicketKeys) seal(state *TicketState) ([]u8, error) {
+	var nonce [ticket_nonce_size]u8
+	rand.fill(nonce[:])
+	return k.seal_with_nonce(state, nonce[:])
+}
+
+fn (k *SessionTicketKeys) open(ticket []u8, now_s i64) (*TicketState, bool) {
+	if len(ticket) < ticket_min_size {
+		return nil, false
+	}
+	key_id := ticket[:ticket_key_id_size]
+	tk, ok := k.find_key(key_id, now_s)
+	if !ok {
+		return nil, false
+	}
+	nonce := ticket[ticket_key_id_size:ticket_key_id_size + ticket_nonce_size]
+	ciphertext := ticket[ticket_key_id_size + ticket_nonce_size:]
+	plain, err := tk.aead.open(nil, nonce, ciphertext, key_id)
+	if err != nil {
+		return nil, false
+	}
+	state, ok := decode_ticket_state(plain)
+	subtle.clear(plain)
+	if !ok {
+		return nil, false
+	}
+	if now_s < state.created_s - max_future_skew_s || now_s - state.created_s > default_ticket_lifetime_s {
+		subtle.clear(state.psk)
+		return nil, false
+	}
+	return state, true
+}
+
+// Parses the body of a ClientHello pre_shared_key extension (RFC 8446,
+// section 4.2.11).
+fn parse_offered_psks(data []u8) (OfferedPsks, error) {
+	r := Reader{data: data}
+	id_bytes := r.read_vec16() or {
+		return OfferedPsks{}, malformed("pre_shared_key")
+	}
+	if len(id_bytes) < 7 {
+		return OfferedPsks{}, malformed("pre_shared_key")
+	}
+	binders_len_start := len(r.data)
+	binder_bytes := r.read_vec16() or {
+		return OfferedPsks{}, malformed("pre_shared_key")
+	}
+	if len(binder_bytes) < 33 || !r.empty() {
+		return OfferedPsks{}, malformed("pre_shared_key")
+	}
+	binders_size := binders_len_start
+
+	var out OfferedPsks
+	out.binders_size = binders_size
+	ir := Reader{data: id_bytes}
+	for !ir.empty() {
+		identity := ir.read_vec16() or {
+			return OfferedPsks{}, malformed("pre_shared_key")
+		}
+		if len(identity) == 0 {
+			return OfferedPsks{}, malformed("pre_shared_key")
+		}
+		age := ir.read_u32() or {
+			return OfferedPsks{}, malformed("pre_shared_key")
+		}
+		out.identities = append(out.identities, PskIdentity{identity: identity, age: age})
+	}
+	br := Reader{data: binder_bytes}
+	for !br.empty() {
+		binder := br.read_vec8() or {
+			return OfferedPsks{}, malformed("pre_shared_key")
+		}
+		if len(binder) < 32 {
+			return OfferedPsks{}, malformed("pre_shared_key")
+		}
+		out.binders = append(out.binders, binder)
+	}
+	if len(out.identities) == 0 || len(out.identities) != len(out.binders) {
+		return OfferedPsks{}, alert_error(.illegal_parameter, "pre_shared_key identity and binder count mismatch")
+	}
+	return out, nil
+}

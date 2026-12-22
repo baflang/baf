@@ -1,0 +1,163 @@
+// Key exchange for the groups this package implements: X25519 and
+// secp256r1 and secp384r1 (RFC 8446, section 7.4.2) and the hybrid X25519MLKEM768
+// (RFC 10024).
+//
+// A NIST curve share is an uncompressed point (RFC 8446, section 4.2.8.2),
+// which must lie on the curve, and the shared secret is the x-coordinate of
+// the product (section 7.4.2).
+//
+// An X25519MLKEM768 client share is the ML-KEM-768 encapsulation key
+// followed by the X25519 public key. The server's share is the ML-KEM
+// ciphertext followed by its X25519 public key, and the shared secret is
+// the ML-KEM shared key followed by the X25519 shared secret.
+
+import (
+	"crypto/ecdh"
+	"crypto/mlkem"
+	"crypto/subtle"
+)
+
+const x25519_share_size i64 = 32
+
+// The private half of a key share this side sent: the X25519 or NIST curve
+// key, and for X25519MLKEM768 also the ML-KEM key.
+type PrivateKeyShare struct {
+	group     u16
+	classical *ecdh.PrivateKey
+	mlkem     *mlkem.DecapsulationKey768
+}
+
+fn (k *PrivateKeyShare) destroy() void {
+	if k.classical != nil {
+		k.classical.destroy()
+		k.classical = nil
+	}
+	if k.mlkem != nil {
+		k.mlkem.destroy()
+		k.mlkem = nil
+	}
+}
+
+fn group_supported(group u16) bool {
+	return group == group_x25519 || group == group_x25519_mlkem768 || group == group_secp256r1 || group == group_secp384r1
+}
+
+fn nist_share_curve(group u16) ecdh.Curve {
+	if group == group_secp384r1 {
+		return .p384
+	}
+	return .p256
+}
+
+fn is_hybrid_group(group u16) bool {
+	return group == group_x25519_mlkem768
+}
+
+// Generates a key share for group and returns its private half and the
+// value to send.
+fn generate_key_share(group u16) (PrivateKeyShare, []u8) {
+	if group == group_secp256r1 || group == group_secp384r1 {
+		p := ecdh.generate_key(nist_share_curve(group))
+		return PrivateKeyShare{group: group, classical: p}, p.public_key().bytes()
+	}
+	x := ecdh.generate_key(.x25519)
+	switch group {
+	case group_x25519:
+		return PrivateKeyShare{group: group, classical: x}, x.public_key().bytes()
+	case group_x25519_mlkem768:
+		dk := mlkem.generate_key768()
+		share := dk.encapsulation_key().bytes()
+		share = append(share, ...x.public_key().bytes())
+		return PrivateKeyShare{group: group, classical: x, mlkem: dk}, share
+	}
+	panic("tls: key share for an unsupported group")
+}
+
+// Returns the shared secret for the server's key share. A share of the
+// wrong size, or an X25519 key of small order, is an illegal_parameter alert.
+fn (k *PrivateKeyShare) shared_secret(server_share []u8) ([]u8, error) {
+	switch k.group {
+	case group_x25519:
+		return x25519_secret(k.classical, server_share)
+	case group_secp256r1, group_secp384r1:
+		return nist_secret(k.group, k.classical, server_share)
+	case group_x25519_mlkem768:
+		if len(server_share) != mlkem.ciphertext_size768 + x25519_share_size {
+			return nil, alert_error(.illegal_parameter, "invalid X25519MLKEM768 key share")
+		}
+		pq := k.mlkem.decapsulate(server_share[:mlkem.ciphertext_size768]) catch {
+			return nil, alert_error(.illegal_parameter, "invalid X25519MLKEM768 key share")
+		}
+		defer subtle.clear(pq)
+		classical := try x25519_secret(k.classical, server_share[mlkem.ciphertext_size768:])
+		defer subtle.clear(classical)
+		return combine_secrets(pq, classical), nil
+	}
+	panic("tls: key share for an unsupported group")
+}
+
+fn x25519_secret(key *ecdh.PrivateKey, peer []u8) ([]u8, error) {
+	if len(peer) != x25519_share_size {
+		return nil, alert_error(.illegal_parameter, "invalid X25519 key share")
+	}
+	public := ecdh.new_public_key(.x25519, peer) catch {
+		return nil, alert_error(.illegal_parameter, "invalid X25519 key share")
+	}
+	secret := key.ecdh(public) catch {
+		return nil, alert_error(.illegal_parameter, "X25519 key share has small order")
+	}
+	return secret, nil
+}
+
+fn nist_secret(group u16, key *ecdh.PrivateKey, peer []u8) ([]u8, error) {
+	public := ecdh.new_public_key(nist_share_curve(group), peer) catch {
+		return nil, alert_error(.illegal_parameter, "invalid " + group_name(group) + " key share")
+	}
+	secret := key.ecdh(public) catch {
+		return nil, alert_error(.illegal_parameter, "invalid " + group_name(group) + " key share")
+	}
+	return secret, nil
+}
+
+// Answers a client's key share for group, which the server selected: returns
+// the server's key share and the shared secret. A share of the wrong size,
+// an invalid ML-KEM encapsulation key, an X25519 key of small order, or a
+// NIST curve point that is not on the curve is an illegal_parameter alert.
+fn server_key_share(group u16, client_share []u8) ([]u8, []u8, error) {
+	if group == group_secp256r1 || group == group_secp384r1 {
+		p := ecdh.generate_key(nist_share_curve(group))
+		defer p.destroy()
+		secret := try nist_secret(group, p, client_share)
+		return p.public_key().bytes(), secret, nil
+	}
+	x := ecdh.generate_key(.x25519)
+	defer x.destroy()
+	switch group {
+	case group_x25519:
+		secret := try x25519_secret(x, client_share)
+		return x.public_key().bytes(), secret, nil
+	case group_x25519_mlkem768:
+		if len(client_share) != mlkem.encapsulation_key_size768 + x25519_share_size {
+			return nil, nil, alert_error(.illegal_parameter, "invalid X25519MLKEM768 key share")
+		}
+		ek := mlkem.new_encapsulation_key768(client_share[:mlkem.encapsulation_key_size768]) catch {
+			return nil, nil, alert_error(.illegal_parameter, "invalid X25519MLKEM768 key share")
+		}
+		classical := try x25519_secret(x, client_share[mlkem.encapsulation_key_size768:])
+		pq, ciphertext := ek.encapsulate()
+		secret := combine_secrets(pq, classical)
+		subtle.clear(pq)
+		subtle.clear(classical)
+		return append(ciphertext, ...x.public_key().bytes()), secret, nil
+	}
+	panic("tls: key share for an unsupported group")
+}
+
+// Allocates the final hybrid secret separately so both components can be
+// cleared without touching the result.
+fn combine_secrets(pq []u8, classical []u8) []u8 {
+	secret := make([]u8, len(pq) + len(classical))
+	_ = copy(secret, pq)
+	_ = copy(secret[len(pq):], classical)
+	return secret
+}

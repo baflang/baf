@@ -1,0 +1,708 @@
+// Signature checking and certificate path validation (RFC 5280, section 6).
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/asn1"
+	"errors"
+	"strings"
+	"time"
+)
+
+// Algorithm identifier for Ed25519 keys and signatures (RFC 8410).
+pub const oid_ed25519 str = "1.3.101.112"
+
+// Algorithm identifier for elliptic-curve public keys (RFC 5480).
+pub const oid_ec_public_key str = "1.2.840.10045.2.1"
+
+// ECDSA signature algorithm identifiers (RFC 5758).
+pub const oid_ecdsa_with_sha256 str = "1.2.840.10045.4.3.2"
+pub const oid_ecdsa_with_sha384 str = "1.2.840.10045.4.3.3"
+pub const oid_ecdsa_with_sha512 str = "1.2.840.10045.4.3.4"
+
+// Algorithm identifier for RSA public keys (RFC 8017).
+pub const oid_rsa_encryption str = "1.2.840.113549.1.1.1"
+
+// PKCS #1 v1.5 RSA signature algorithm identifiers (RFC 4055).
+pub const oid_sha256_with_rsa str = "1.2.840.113549.1.1.11"
+pub const oid_sha384_with_rsa str = "1.2.840.113549.1.1.12"
+pub const oid_sha512_with_rsa str = "1.2.840.113549.1.1.13"
+// RSASSA-PSS signature algorithm identifier (RFC 4055).
+pub const oid_rsassa_pss str = "1.2.840.113549.1.1.10"
+
+const oid_mgf1 str = "1.2.840.113549.1.1.8"
+
+// ML-DSA key and signature algorithm identifiers (RFC 9881). The same OID
+// names the key and, with absent parameters, pure ML-DSA signatures with an
+// empty context.
+pub const oid_mldsa44 str = "2.16.840.1.101.3.4.3.17"
+pub const oid_mldsa65 str = "2.16.840.1.101.3.4.3.18"
+pub const oid_mldsa87 str = "2.16.840.1.101.3.4.3.19"
+
+// Extended key usage OID that permits any purpose.
+pub const ext_key_usage_any str = "2.5.29.37.0"
+
+const oid_name_constraints str = "2.5.29.30"
+
+// At most this many intermediates between a leaf and its root.
+const max_intermediates i64 = 8
+
+// Path building stops after this many distinct signature checks.
+const max_signature_checks i64 = 100
+
+// Reusing a signature result must not permit unlimited path exploration.
+const max_path_candidates i64 = 100000
+const max_path_extensions i64 = 2048
+
+// Why a certificate failed to verify.
+pub type VerifyErrorKind enum {
+	// No chain leads to a trusted root.
+	unknown_authority
+	// A certificate on the chain is outside its validity period.
+	expired
+	// The leaf certificate does not match the requested name.
+	name_mismatch
+	// An issuing certificate is not a CA, may not sign certificates, or
+	// exceeds its path length constraint.
+	not_authorized_to_sign
+	// A certificate on the chain does not permit the requested extended
+	// key usage.
+	incompatible_usage
+	// A certificate on the chain has an unsupported critical extension or name constraint.
+	unhandled_critical_extension
+	// A signature uses an algorithm that is not implemented.
+	unsupported_algorithm
+	// A signature does not verify.
+	bad_signature
+	// Building a chain exceeded the signature or name constraint work limit.
+	too_complex
+	// A certificate contains an invalid name constraint or violates an issuer's subtrees.
+	name_constraint_violation
+	policy_violation
+}
+
+// The error `Certificate.verify` returns.
+pub type VerifyError struct {
+	pub kind   VerifyErrorKind
+	pub detail str
+}
+
+pub fn (e *VerifyError) error() str {
+	return "x509: " + e.detail
+}
+
+fn verify_error(kind VerifyErrorKind, detail str) error {
+	return &VerifyError{kind: kind, detail: detail}
+}
+
+// Options for `Certificate.verify`.
+pub type VerifyOptions struct {
+	// A DNS name or IP address that the leaf certificate must be valid for,
+	// checked by `verify_hostname`. Empty skips the check.
+	pub dns_name                str
+	// The trusted roots. Required.
+	pub roots                   *CertPool
+	// Certificates that may be used as intermediates, typically those the
+	// peer sent. They are not trusted by themselves.
+	pub intermediates           *CertPool
+	// The time at which certificates must be valid. The zero value means
+	// now.
+	pub current_time            time.Time
+	// The extended key usages that every certificate on the chain must
+	// permit. Empty means server authentication.
+	pub key_usages              []str
+	// Optional limit on non-self-issued intermediates, excluding the leaf
+	// and root. Nil permits the package's hard path depth limit.
+	pub max_chain_depth         *i64
+	// Optional signature algorithm OIDs permitted for the signatures that
+	// authenticate this path. The trusted root's own signature is unused.
+	// Empty permits every implemented signature algorithm.
+	pub signature_algorithms    []str
+	// Optional public-key algorithm OIDs permitted in trust anchors.
+	// Empty permits every implemented public-key algorithm.
+	pub trust_anchor_algorithms []str
+}
+
+// Returns the Ed25519 key that info holds, or an error if it holds another
+// kind of key or its encoding is invalid.
+pub fn (info *PublicKeyInfo) ed25519_key() (*ed25519.PublicKey, error) {
+	if info.algorithm.oid != oid_ed25519 {
+		return nil, errors.new("x509: not an Ed25519 public key")
+	}
+	if len(info.algorithm.parameters) != 0 || info.bit_length != 8 * ed25519.public_key_size {
+		return nil, errors.new("x509: invalid Ed25519 public key")
+	}
+	return ed25519.new_public_key(info.bytes)
+}
+
+// Returns the ML-DSA parameter set an algorithm identifier names.
+fn mldsa_parameters(oid str) (mldsa.Parameters, bool) {
+	switch oid {
+	case oid_mldsa44:
+		return .mldsa44, true
+	case oid_mldsa65:
+		return .mldsa65, true
+	case oid_mldsa87:
+		return .mldsa87, true
+	}
+	return .mldsa44, false
+}
+
+// Returns the ML-DSA key that info holds (RFC 9881, section 4), or an
+// error if it holds another kind of key, has parameters, or has the wrong
+// size for its parameter set.
+pub fn (info *PublicKeyInfo) mldsa_key() (*mldsa.PublicKey, error) {
+	p, ok := mldsa_parameters(info.algorithm.oid)
+	if !ok {
+		return nil, errors.new("x509: not an ML-DSA public key")
+	}
+	if len(info.algorithm.parameters) != 0 || info.bit_length != 8 * len(info.bytes) {
+		return nil, errors.new("x509: invalid ML-DSA public key")
+	}
+	key := mldsa.new_public_key(p, info.bytes) catch {
+		return nil, errors.new("x509: invalid ML-DSA public key")
+	}
+	return key, nil
+}
+
+// The DER of the named-curve parameters for P-256 (1.2.840.10045.3.1.7)
+// and P-384 (1.3.132.0.34).
+fn p256_parameters() []u8 {
+	return []u8{0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07}
+}
+
+fn p384_parameters() []u8 {
+	return []u8{0x06, 0x05, 0x2b, 0x81, 0x04, 0x00, 0x22}
+}
+
+// Returns the ECDSA key that info holds, on P-256 or P-384, or an error if
+// it holds another kind of key, another curve, or a point not on the curve.
+pub fn (info *PublicKeyInfo) ecdsa_key() (*ecdsa.PublicKey, error) {
+	if info.algorithm.oid != oid_ec_public_key || info.bit_length != 8 * len(info.bytes) {
+		return nil, errors.new("x509: not an elliptic-curve public key")
+	}
+	if bytes.equal(info.algorithm.parameters, p256_parameters()) {
+		return ecdsa.new_public_key(.p256, info.bytes)
+	}
+	if bytes.equal(info.algorithm.parameters, p384_parameters()) {
+		return ecdsa.new_public_key(.p384, info.bytes)
+	}
+	return nil, errors.new("x509: unsupported elliptic curve")
+}
+
+// Reads a SHA-2 AlgorithmIdentifier inside RSASSA-PSS-params. Both
+// absent and NULL hash parameters are accepted (RFC 4055, section 2.1).
+fn pss_hash(data []u8) (rsa.Hash, i64, error) {
+	alg := try parse_algorithm(try asn1.read_single(data, asn1.tag_sequence))
+	if len(alg.parameters) != 0 && !bytes.equal(alg.parameters, asn1.der_null()) {
+		return .sha256, 0, malformed()
+	}
+	switch alg.oid {
+	case "2.16.840.1.101.3.4.2.1":
+		return .sha256, 32, nil
+	case "2.16.840.1.101.3.4.2.2":
+		return .sha384, 48, nil
+	case "2.16.840.1.101.3.4.2.3":
+		return .sha512, 64, nil
+	}
+	return .sha256, 0, errors.new("x509: unsupported RSA-PSS hash")
+}
+
+// Accepts the RSA-PSS parameters of TLS 1.3 signature schemes: SHA-256,
+// SHA-384 or SHA-512, MGF1 with the same hash and a salt of its digest
+// length. The otherwise default SHA-1 and 20-byte salt are unsupported.
+fn pss_signature_hash(parameters []u8) (rsa.Hash, error) {
+	seq := try asn1.read_single(parameters, asn1.tag_sequence)
+	r := asn1.new_reader(seq.data)
+	hash_field := try r.read(asn1.explicit_tag(0))
+	h, size := try pss_hash(hash_field.data)
+	mgf_field := try r.read(asn1.explicit_tag(1))
+	mgf := try parse_algorithm(try asn1.read_single(mgf_field.data, asn1.tag_sequence))
+	if mgf.oid != oid_mgf1 {
+		return h, errors.new("x509: unsupported RSA-PSS mask generation function")
+	}
+	mgf_hash, _ := try pss_hash(mgf.parameters)
+	if mgf_hash != h {
+		return h, errors.new("x509: RSA-PSS mask generation hash differs")
+	}
+	salt_field := try r.read_explicit(2)
+	salt := try salt_field.read_non_negative_i64()
+	if !salt_field.empty() || salt != size {
+		return h, errors.new("x509: unsupported RSA-PSS salt length")
+	}
+	if trailer_field, has_trailer := try r.read_optional_explicit(3); has_trailer {
+		trailer := try trailer_field.read_non_negative_i64()
+		if !trailer_field.empty() || trailer != 1 {
+			return h, errors.new("x509: unsupported RSA-PSS trailer field")
+		}
+	}
+	if !r.empty() {
+		return h, malformed()
+	}
+	return h, nil
+}
+
+// Returns the RSA key that info holds, or an error if it holds another kind
+// of key or its encoding, size or exponent is unsupported.
+pub fn (info *PublicKeyInfo) rsa_key() (*rsa.PublicKey, error) {
+	if info.algorithm.oid != oid_rsa_encryption {
+		return nil, errors.new("x509: not an RSA public key")
+	}
+	if !bytes.equal(info.algorithm.parameters, asn1.der_null()) || info.bit_length != 8 * len(info.bytes) {
+		return nil, errors.new("x509: invalid RSA public key")
+	}
+	return parse_rsa_public_key(info.bytes)
+}
+
+// Parses a PKCS #1 RSAPublicKey, `SEQUENCE { n INTEGER, e INTEGER }`.
+fn parse_rsa_public_key(der []u8) (*rsa.PublicKey, error) {
+	seq := asn1.read_single(der, asn1.tag_sequence) catch {
+		return nil, errors.new("x509: invalid RSA public key")
+	}
+	r := asn1.new_reader(seq.data)
+	n := r.read_unsigned_integer() catch {
+		return nil, errors.new("x509: invalid RSA public key")
+	}
+	e := r.read_non_negative_i64() catch {
+		return nil, errors.new("x509: invalid RSA public key")
+	}
+	if !r.empty() {
+		return nil, errors.new("x509: invalid RSA public key")
+	}
+	key := rsa.new_public_key(n, e) catch err {
+		return nil, errors.wrap(err, "x509")
+	}
+	return key, nil
+}
+
+// Checks that signature is a valid signature of signed under the
+// algorithm and the public key in key.
+pub fn check_signature(algorithm AlgorithmIdentifier, key *PublicKeyInfo, signed []u8, signature []u8) error {
+	switch algorithm.oid {
+	case oid_ed25519:
+		if len(algorithm.parameters) != 0 {
+			return verify_error(.bad_signature, "Ed25519 signature algorithm with parameters")
+		}
+		public := key.ed25519_key() catch {
+			return verify_error(.bad_signature, "Ed25519 signature from a key that is not Ed25519")
+		}
+		if !ed25519.verify(public, signed, signature) {
+			return verify_error(.bad_signature, "invalid Ed25519 signature")
+		}
+		return nil
+	case oid_ecdsa_with_sha256, oid_ecdsa_with_sha384, oid_ecdsa_with_sha512:
+		if len(algorithm.parameters) != 0 {
+			return verify_error(.bad_signature, "ECDSA signature algorithm with parameters")
+		}
+		if key.algorithm.oid != oid_ec_public_key {
+			return verify_error(.bad_signature, "ECDSA signature from a key that is not ECDSA")
+		}
+		if !bytes.equal(key.algorithm.parameters, p256_parameters()) && !bytes.equal(key.algorithm.parameters, p384_parameters()) {
+			return verify_error(.unsupported_algorithm, "unsupported elliptic curve")
+		}
+		public := key.ecdsa_key() catch {
+			return verify_error(.bad_signature, "invalid ECDSA public key")
+		}
+		var digest []u8
+		switch algorithm.oid {
+		case oid_ecdsa_with_sha256:
+			d := sha256.sum256(signed)
+			digest = d[:]
+		case oid_ecdsa_with_sha384:
+			d := sha512.sum384(signed)
+			digest = d[:]
+		default:
+			d := sha512.sum512(signed)
+			digest = d[:]
+		}
+		if !ecdsa.verify_asn1(public, digest, signature) {
+			return verify_error(.bad_signature, "invalid ECDSA signature")
+		}
+		return nil
+	case oid_mldsa44, oid_mldsa65, oid_mldsa87:
+		// RFC 9881, section 3: no parameters, the key's own parameter set,
+		// and pure ML-DSA over the signed bytes with an empty context.
+		if len(algorithm.parameters) != 0 {
+			return verify_error(.bad_signature, "ML-DSA signature algorithm with parameters")
+		}
+		if key.algorithm.oid != algorithm.oid {
+			return verify_error(.bad_signature, "ML-DSA signature from a key of another parameter set or algorithm")
+		}
+		public := key.mldsa_key() catch {
+			return verify_error(.bad_signature, "invalid ML-DSA public key")
+		}
+		if !mldsa.verify(public, signed, signature, nil) {
+			return verify_error(.bad_signature, "invalid ML-DSA signature")
+		}
+		return nil
+	case oid_sha256_with_rsa, oid_sha384_with_rsa, oid_sha512_with_rsa, oid_rsassa_pss:
+		h := rsa.Hash.sha256
+		if algorithm.oid == oid_rsassa_pss {
+			h = pss_signature_hash(algorithm.parameters) catch err {
+				return verify_error(.unsupported_algorithm, strings.trim_prefix(err.error(), "x509: "))
+			}
+		} else {
+			// The PKCS #1 parameters must be NULL, though some encoders omit them.
+			if len(algorithm.parameters) != 0 && !bytes.equal(algorithm.parameters, asn1.der_null()) {
+				return verify_error(.bad_signature, "RSA signature algorithm with parameters")
+			}
+			if algorithm.oid == oid_sha384_with_rsa {
+				h = .sha384
+			} else if algorithm.oid == oid_sha512_with_rsa {
+				h = .sha512
+			}
+		}
+		if key.algorithm.oid != oid_rsa_encryption {
+			return verify_error(.bad_signature, "RSA signature from a key that is not RSA")
+		}
+		public := key.rsa_key() catch err {
+			return verify_error(.unsupported_algorithm, strings.trim_prefix(err.error(), "x509: "))
+		}
+		var digest []u8
+		switch h {
+		case .sha256:
+			d := sha256.sum256(signed)
+			digest = d[:]
+		case .sha384:
+			d := sha512.sum384(signed)
+			digest = d[:]
+		case .sha512:
+			d := sha512.sum512(signed)
+			digest = d[:]
+		}
+		if algorithm.oid == oid_rsassa_pss {
+			if !rsa.verify_pss(public, h, digest, signature) {
+				return verify_error(.bad_signature, "invalid RSA-PSS signature")
+			}
+			return nil
+		}
+		if !rsa.verify_pkcs1v15(public, h, digest, signature) {
+			return verify_error(.bad_signature, "invalid RSA signature")
+		}
+		return nil
+	}
+	return verify_error(.unsupported_algorithm, "unsupported signature algorithm " + algorithm.oid)
+}
+
+// Checks that cert's signature was made by parent's key. It does not check
+// that parent may issue certificates.
+pub fn (cert *Certificate) check_signature_from(parent *Certificate) error {
+	return check_signature(cert.signature_algorithm, &parent.public_key, cert.raw_tbs_certificate, cert.signature)
+}
+
+type ChainBuilder struct {
+	opts              *VerifyOptions
+	now               time.Time
+	usages            []str
+	checks            i64
+	candidates        i64
+	extensions        i64
+	signatures        map[*Certificate]map[str]error
+	constraint_checks i64
+	constraint_work   i64
+	chains            [][]*Certificate
+	// Why the last candidate issuer was rejected, reported when no chain
+	// is found.
+	last_error        error
+}
+
+// Verifies cert by building chains from it to the trusted roots in opts,
+// through the intermediates in opts. Returns every chain found, each
+// starting with cert and ending with a root. A certificate in the roots
+// pool verifies as a chain of one.
+//
+// Each certificate must be within its validity period, have no
+// unprocessed critical extensions, satisfy the issuing CAs' name and
+// policy constraints, and permit the requested extended key usages if it lists any.
+// Each issuer must have signed the certificate below it, and intermediates must be CAs that
+// may sign certificates, within their path length constraints. Roots are
+// trusted for their keys and names only: their validity is checked but not
+// their CA flags. Revocation is not checked.
+pub fn (cert *Certificate) verify(opts *VerifyOptions) ([][]*Certificate, error) {
+	if opts.roots == nil {
+		return nil, errors.new("x509: no root certificates to verify against")
+	}
+	b := ChainBuilder{opts: opts, now: opts.current_time, usages: opts.key_usages, signatures: make(map[*Certificate]map[str]error)}
+	if opts.max_chain_depth != nil && *opts.max_chain_depth < 0 {
+		return nil, errors.new("x509: negative maximum chain depth")
+	}
+	if b.now.is_zero() {
+		b.now = time.now()
+	}
+	if len(b.usages) == 0 {
+		b.usages = []str{ext_key_usage_server_auth}
+	}
+	try b.check_certificate(cert, "leaf")
+	try check_public_key(cert)
+	if opts.dns_name != "" {
+		cert.verify_hostname(opts.dns_name) catch err {
+			return nil, verify_error(.name_mismatch, strings.trim_prefix(err.error(), "x509: "))
+		}
+	}
+	if pool_contains(opts.roots, cert) {
+		if err := b.check_trust_anchor(cert); err == nil {
+			return [][]*Certificate{[]*Certificate{cert}}, nil
+		} else {
+			b.last_error = err
+		}
+	}
+	try b.extend([]*Certificate{cert})
+	if len(b.chains) == 0 {
+		if b.last_error != nil {
+			return nil, b.last_error
+		}
+		return nil, verify_error(.unknown_authority, "certificate signed by unknown authority")
+	}
+	return b.chains, nil
+}
+
+fn algorithm_permitted(allowed []str, oid str) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	for _, algorithm := range allowed {
+		if algorithm == oid {
+			return true
+		}
+	}
+	return false
+}
+
+fn (b *ChainBuilder) check_trust_anchor(cert *Certificate) error {
+	if !algorithm_permitted(b.opts.trust_anchor_algorithms, cert.public_key.algorithm.oid) {
+		return verify_error(.unsupported_algorithm, "trust anchor public key algorithm is forbidden by policy")
+	}
+	return nil
+}
+
+fn pool_contains(pool *CertPool, cert *Certificate) bool {
+	for _, c := range pool.certs {
+		if bytes.equal(c.raw, cert.raw) {
+			return true
+		}
+	}
+	return false
+}
+
+// Checks what every certificate on a chain must satisfy.
+fn (b *ChainBuilder) check_certificate(cert *Certificate, role str) error {
+	if b.now.before(cert.not_before) || b.now.after(cert.not_after) {
+		return verify_error(.expired, role + " certificate is expired or not yet valid")
+	}
+	if len(cert.unhandled_critical_extensions) > 0 {
+		return verify_error(
+			.unhandled_critical_extension,
+			role + " certificate has unhandled critical extension " + cert.unhandled_critical_extensions[0],
+		)
+	}
+	if cert.name_constraints != nil && !cert.is_ca {
+		return verify_error(.name_constraint_violation, role + " non-CA certificate has name constraints")
+	}
+	if len(cert.subject.rdns) == 0 && (cert.is_ca || !cert.san_critical) {
+		return verify_error(.name_mismatch, role + " certificate with empty subject requires a critical subject alternative name and must be an end entity")
+	}
+	if !cert.is_ca && (cert.policy_constraints != nil || len(cert.policy_mappings) != 0 || cert.inhibit_any_policy >= 0) {
+		return verify_error(.policy_violation, role + " non-CA certificate has CA policy constraints")
+	}
+	if role == "leaf" && !cert.is_ca && cert.key_usage & key_usage_cert_sign != 0 {
+		return verify_error(.incompatible_usage, "leaf certificate has keyCertSign but is not a CA")
+	}
+	if _, ok := mldsa_parameters(cert.public_key.algorithm.oid); ok {
+		// RFC 9881, section 5 restricts ML-DSA to signing key usages.
+		allowed := key_usage_digital_signature | key_usage_content_commitment | key_usage_cert_sign | key_usage_crl_sign
+		if cert.key_usage & allowed != cert.key_usage {
+			return verify_error(.incompatible_usage, role + " ML-DSA certificate has a non-signing key usage")
+		}
+	}
+	if len(cert.ext_key_usage) > 0 {
+		for _, usage := range b.usages {
+			if !permits_usage(cert, usage) {
+				return verify_error(.incompatible_usage, role + " certificate does not permit extended key usage " + usage)
+			}
+		}
+	}
+	return nil
+}
+
+// A verified end entity must have a usable key. Issuer keys are checked
+// when verifying the signatures they made.
+fn check_public_key(cert *Certificate) error {
+	var err error
+	switch cert.public_key.algorithm.oid {
+	case oid_ed25519:
+		_, err = cert.public_key.ed25519_key()
+	case oid_ec_public_key:
+		_, err = cert.public_key.ecdsa_key()
+	case oid_rsa_encryption:
+		_, err = cert.public_key.rsa_key()
+	case oid_mldsa44, oid_mldsa65, oid_mldsa87:
+		_, err = cert.public_key.mldsa_key()
+	default:
+		return verify_error(.unsupported_algorithm, "unsupported end entity public key algorithm " + cert.public_key.algorithm.oid)
+	}
+	if err != nil {
+		return verify_error(.unsupported_algorithm, strings.trim_prefix(err.error(), "x509: "))
+	}
+	return nil
+}
+
+fn permits_usage(cert *Certificate, usage str) bool {
+	for _, u := range cert.ext_key_usage {
+		if u == usage || u == ext_key_usage_any {
+			return true
+		}
+	}
+	return false
+}
+
+// Could candidate have issued cert, judging by names and key identifiers?
+fn may_have_issued(candidate *Certificate, cert *Certificate) bool {
+	if !bytes.equal(candidate.subject.raw, cert.issuer.raw) {
+		return false
+	}
+	if len(cert.authority_key_id) > 0 && len(candidate.subject_key_id) > 0 {
+		return bytes.equal(cert.authority_key_id, candidate.subject_key_id)
+	}
+	return true
+}
+
+fn on_chain(chain []*Certificate, cert *Certificate) bool {
+	for _, c := range chain {
+		if bytes.equal(c.raw, cert.raw) {
+			return true
+		}
+	}
+	return false
+}
+
+// Extends chain, whose last certificate is not a root, by each issuer that
+// leads to a root.
+fn (b *ChainBuilder) extend(chain []*Certificate) error {
+	cert := chain[len(chain) - 1]
+	for _, root := range b.opts.roots.certs {
+		try b.consider(chain, cert, root, true)
+	}
+	if b.opts.intermediates == nil || len(chain) > max_intermediates {
+		return nil
+	}
+	for _, intermediate := range b.opts.intermediates.certs {
+		try b.consider(chain, cert, intermediate, false)
+	}
+	return nil
+}
+
+// Adds candidate to chain if it is a valid issuer of cert, recording a
+// finished chain for a root and extending the chain from an intermediate.
+fn (b *ChainBuilder) consider(chain []*Certificate, cert *Certificate, candidate *Certificate, is_root bool) error {
+	b.candidates++
+	if b.candidates > max_path_candidates {
+		return verify_error(.too_complex, "too many candidate issuers while building a chain")
+	}
+	if !may_have_issued(candidate, cert) || on_chain(chain, candidate) {
+		return nil
+	}
+	// RFC 5280, section 4.2.1.9: pathLenConstraint counts non-self-issued
+	// intermediates only. The actual path depth is still bounded separately.
+	below := 0
+	for _, intermediate := range chain[1:] {
+		if !bytes.equal(intermediate.subject.raw, intermediate.issuer.raw) {
+			below++
+		}
+	}
+	if b.opts.max_chain_depth != nil && below > *b.opts.max_chain_depth {
+		b.last_error = verify_error(.not_authorized_to_sign, "maximum chain depth exceeded")
+		return nil
+	}
+	err := b.check_issuer(candidate, below, is_root)
+	if err != nil {
+		b.last_error = err
+		return nil
+	}
+	err = b.check_issuer_signature(cert, candidate)
+	if err != nil {
+		if b.checks > max_signature_checks {
+			return err
+		}
+		b.last_error = err
+		return nil
+	}
+	b.extensions++
+	if b.extensions > max_path_extensions {
+		return verify_error(.too_complex, "too many path extensions while building a chain")
+	}
+	err = b.check_name_constraints(candidate, chain)
+	if err != nil {
+		if b.constraint_checks > max_name_constraint_checks || b.constraint_work > max_name_constraint_work {
+			return err
+		}
+		b.last_error = err
+		return nil
+	}
+	next := make([]*Certificate, len(chain), len(chain) + 1)
+	_ = copy(next, chain)
+	next = append(next, candidate)
+	if is_root {
+		if err := check_policies(next); err != nil {
+			b.last_error = err
+			return nil
+		}
+		b.chains = append(b.chains, next)
+		return nil
+	}
+	return b.extend(next)
+}
+
+// A cross-signed issuer can appear at several points in the search, or
+// share its key with other issuer certificates. The signature depends
+// only on the child certificate and that key, independent of the path.
+fn (b *ChainBuilder) check_issuer_signature(cert *Certificate, issuer *Certificate) error {
+	if !algorithm_permitted(b.opts.signature_algorithms, cert.signature_algorithm.oid) {
+		return verify_error(.unsupported_algorithm, "certificate signature algorithm is forbidden by policy")
+	}
+	cache := b.signatures[cert]
+	if cache == nil {
+		cache = make(map[str]error)
+		b.signatures[cert] = cache
+	}
+	key := str(issuer.public_key.raw)
+	if result, ok := cache[key]; ok {
+		return result
+	}
+	b.checks++
+	if b.checks > max_signature_checks {
+		return verify_error(.too_complex, "too many signature checks while building a chain")
+	}
+	result := cert.check_signature_from(issuer)
+	cache[key] = result
+	return result
+}
+
+// Checks that candidate may issue a certificate with `below`
+// intermediates beneath it on the chain.
+fn (b *ChainBuilder) check_issuer(candidate *Certificate, below i64, is_root bool) error {
+	role := "intermediate"
+	if is_root {
+		role = "root"
+	}
+	try b.check_certificate(candidate, role)
+	if is_root {
+		try b.check_trust_anchor(candidate)
+	}
+	if !is_root {
+		if !candidate.basic_constraints_valid || !candidate.is_ca {
+			return verify_error(.not_authorized_to_sign, "intermediate certificate is not a CA")
+		}
+		if candidate.key_usage != 0 && candidate.key_usage & key_usage_cert_sign == 0 {
+			return verify_error(.not_authorized_to_sign, "intermediate certificate may not sign certificates")
+		}
+	}
+	if candidate.basic_constraints_valid && candidate.max_path_len >= 0 && below > candidate.max_path_len {
+		return verify_error(.not_authorized_to_sign, role + " certificate's path length constraint is exceeded")
+	}
+	return nil
+}

@@ -1,0 +1,245 @@
+import "encoding/asn1"
+
+// Key usage bits as defined in RFC 5280.
+pub const key_usage_digital_signature u16 = 1 << 0
+// Authorization of a commitment through a signature (also called non-repudiation).
+pub const key_usage_content_commitment u16 = 1 << 1
+// Encipherment of cryptographic keys.
+pub const key_usage_key_encipherment u16 = 1 << 2
+// Direct encipherment of application data.
+pub const key_usage_data_encipherment u16 = 1 << 3
+// Key agreement operations.
+pub const key_usage_key_agreement u16 = 1 << 4
+// Signing public key certificates.
+pub const key_usage_cert_sign u16 = 1 << 5
+// Signing certificate revocation lists.
+pub const key_usage_crl_sign u16 = 1 << 6
+// Key agreement for enciphering data only.
+pub const key_usage_encipher_only u16 = 1 << 7
+// Key agreement for deciphering data only.
+pub const key_usage_decipher_only u16 = 1 << 8
+
+// Extended key usage OID for TLS server authentication.
+pub const ext_key_usage_server_auth str = "1.3.6.1.5.5.7.3.1"
+// Extended key usage OID for TLS client authentication.
+pub const ext_key_usage_client_auth str = "1.3.6.1.5.5.7.3.2"
+
+fn (cert *Certificate) parse_extensions(data []u8) error {
+	seq := try asn1.read_single(data, asn1.tag_sequence)
+	r := asn1.new_reader(seq.data)
+	seen := make(map[str]bool)
+	if r.empty() {
+		return malformed()
+	}
+	for !r.empty() {
+		fields := try r.read_sequence()
+		oid := try fields.read_oid()
+		if seen[oid] {
+			return malformed()
+		}
+		seen[oid] = true
+		critical := false
+		if tag, ok := fields.peek_tag(); ok && tag == asn1.tag_boolean {
+			flag := try fields.read_bool()
+			if !flag {
+				return malformed()
+			}
+			critical = true
+		}
+		payload := try fields.read_octet_string()
+		if !fields.empty() {
+			return malformed()
+		}
+		ext := Extension{oid: oid, critical: critical, value: payload}
+		cert.extensions = append(cert.extensions, ext)
+		handled := try cert.parse_extension(ext)
+		if critical && !handled {
+			cert.unhandled_critical_extensions = append(cert.unhandled_critical_extensions, oid)
+		}
+	}
+	return nil
+}
+
+fn (cert *Certificate) parse_extension(ext Extension) (bool, error) {
+	switch ext.oid {
+	case "2.5.29.17":
+		cert.san_critical = ext.critical
+		return cert.parse_subject_alt_names(ext.value)
+	case "2.5.29.19":
+		try cert.parse_basic_constraints(ext.value)
+	case "2.5.29.15":
+		try cert.parse_key_usage(ext.value)
+	case "2.5.29.37":
+		try cert.parse_extended_key_usage(ext.value)
+	case "2.5.29.14":
+		v := try asn1.read_single(ext.value, asn1.tag_octet_string)
+		cert.subject_key_id = v.data
+	case "2.5.29.35":
+		return cert.parse_authority_key_id(ext.value)
+	case oid_name_constraints:
+		cert.name_constraints = try parse_name_constraints(ext.value)
+	case "2.5.29.32":
+		return cert.parse_certificate_policies(ext)
+	case "2.5.29.33":
+		try cert.parse_policy_mappings(ext.value)
+	case "2.5.29.36":
+		if !ext.critical {
+			return false, malformed()
+		}
+		cert.policy_constraints = try parse_policy_constraints(ext.value)
+	case "2.5.29.54":
+		if !ext.critical {
+			return false, malformed()
+		}
+		value := try asn1.read_single(ext.value, asn1.tag_integer)
+		cert.inhibit_any_policy = try asn1.parse_non_negative_i64(value.data)
+	case "1.3.6.1.5.5.7.1.1":
+		// Authority Information Access is informational; no network fetching.
+		try validate_authority_info_access(ext.value)
+		return false, nil
+	default:
+		return false, nil
+	}
+	return true, nil
+}
+
+fn validate_authority_info_access(data []u8) error {
+	seq := try asn1.read_single(data, asn1.tag_sequence)
+	r := asn1.new_reader(seq.data)
+	if r.empty() {
+		return malformed()
+	}
+	for !r.empty() {
+		fields := try r.read_sequence()
+		_ = try fields.read_oid()
+		location := try fields.take()
+		switch location.tag {
+		case name_other, name_email, name_dns, name_x400, name_directory, name_edi, name_uri, name_ip, name_registered:
+		default:
+			return malformed()
+		}
+		if !fields.empty() {
+			return malformed()
+		}
+	}
+	return nil
+}
+
+fn (cert *Certificate) parse_subject_alt_names(data []u8) (bool, error) {
+	seq := try asn1.read_single(data, asn1.tag_sequence)
+	r := asn1.new_reader(seq.data)
+	if r.empty() {
+		return false, malformed()
+	}
+	handled := true
+	for !r.empty() {
+		v := try r.take()
+		cert.san_types |= u16(1) << u16(v.tag & 0x1f)
+		switch v.tag {
+		case name_email, name_dns, name_uri:
+			if len(v.data) == 0 {
+				return false, malformed()
+			}
+			for _, c := range v.data {
+				// A quoted RFC 822 local part may contain spaces.
+				if c < 0x20 || c > 0x7e || (c == 0x20 && v.tag != name_email) {
+					return false, malformed()
+				}
+			}
+			switch v.tag {
+			case name_email:
+				cert.email_addresses = append(cert.email_addresses, str(v.data))
+			case name_dns:
+				cert.dns_names = append(cert.dns_names, str(v.data))
+			case name_uri:
+				cert.uris = append(cert.uris, str(v.data))
+			}
+		case name_ip:
+			if len(v.data) != 4 && len(v.data) != 16 {
+				return false, malformed()
+			}
+			cert.ip_addresses = append(cert.ip_addresses, v.data)
+		case name_directory:
+			name := try parse_name(try asn1.read_single(v.data, asn1.tag_sequence))
+			cert.directory_names = append(cert.directory_names, name)
+		case name_other, name_x400, name_edi:
+			handled = false
+		case name_registered:
+			_ = try asn1.parse_oid(v.data)
+			handled = false
+		default:
+			return false, malformed()
+		}
+	}
+	return handled, nil
+}
+
+fn (cert *Certificate) parse_basic_constraints(data []u8) error {
+	seq := try asn1.read_single(data, asn1.tag_sequence)
+	r := asn1.new_reader(seq.data)
+	if tag, ok := r.peek_tag(); ok && tag == asn1.tag_boolean {
+		ca := try r.read_bool()
+		if !ca {
+			return malformed()
+		}
+		cert.is_ca = true
+	}
+	if !r.empty() {
+		cert.max_path_len = try r.read_non_negative_i64()
+		if !cert.is_ca {
+			return malformed()
+		}
+	}
+	if !r.empty() {
+		return malformed()
+	}
+	cert.basic_constraints_valid = true
+	return nil
+}
+
+fn (cert *Certificate) parse_key_usage(data []u8) error {
+	v := try asn1.read_single(data, asn1.tag_bit_string)
+	bits, n := try asn1.parse_bit_string(v.data)
+	if n < 1 || n > 9 || bits[(n - 1) / 8] & (u8(0x80) >> u8((n - 1) % 8)) == 0 {
+		return malformed()
+	}
+	for i := 0; i < n; i++ {
+		if bits[i / 8] & (u8(0x80) >> u8(i % 8)) != 0 {
+			cert.key_usage = cert.key_usage | (u16(1) << u16(i))
+		}
+	}
+	return nil
+}
+
+fn (cert *Certificate) parse_extended_key_usage(data []u8) error {
+	seq := try asn1.read_single(data, asn1.tag_sequence)
+	r := asn1.new_reader(seq.data)
+	if r.empty() {
+		return malformed()
+	}
+	for !r.empty() {
+		oid := try r.read_oid()
+		cert.ext_key_usage = append(cert.ext_key_usage, oid)
+	}
+	return nil
+}
+
+fn (cert *Certificate) parse_authority_key_id(data []u8) (bool, error) {
+	seq := try asn1.read_single(data, asn1.tag_sequence)
+	r := asn1.new_reader(seq.data)
+	handled := true
+	id, has_id := try r.read_optional_implicit(0, false)
+	if has_id {
+		cert.authority_key_id = id.data
+	}
+	if tag, ok := r.peek_tag(); ok && tag == asn1.explicit_tag(1) {
+		_ = try r.read(asn1.explicit_tag(1))
+		v := try r.read_implicit(2, false)
+		_ = try asn1.parse_unsigned_integer(v.data)
+		handled = false
+	}
+	if !r.empty() {
+		return false, malformed()
+	}
+	return handled, nil
+}

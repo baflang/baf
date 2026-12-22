@@ -1,0 +1,181 @@
+// Certificate policy processing for an unconstrained initial policy set
+// (RFC 5280, section 6.1, as updated by RFC 9618).
+
+import (
+	"bytes"
+	"encoding/asn1"
+)
+
+const any_policy str = "2.5.29.32.0"
+const max_policy_entries i64 = 1024
+
+type PolicyMapping struct {
+	issuer  str
+	subject str
+}
+
+type PolicyConstraints struct {
+	require_explicit i64
+	inhibit_mapping  i64
+}
+
+fn (cert *Certificate) parse_certificate_policies(ext Extension) (bool, error) {
+	seq := try asn1.read_single(ext.value, asn1.tag_sequence)
+	r := asn1.new_reader(seq.data)
+	seen := make(map[str]bool)
+	handled := true
+	for !r.empty() {
+		fields := try r.read_sequence()
+		oid := try fields.read_oid()
+		if seen[oid] || len(seen) >= max_policy_entries {
+			return false, malformed()
+		}
+		seen[oid] = true
+		cert.certificate_policies = append(cert.certificate_policies, oid)
+		if !fields.empty() {
+			q := try fields.read_sequence()
+			if q.empty() {
+				return false, malformed()
+			}
+			for !q.empty() {
+				parts := try q.read_sequence()
+				kind := try parts.read_oid()
+				value := try parts.take()
+				if !parts.empty() {
+					return false, malformed()
+				}
+				// CPS pointers and user notices convey information to relying
+				// parties. Unknown critical qualifiers must not be ignored.
+				switch kind {
+				case "1.3.6.1.5.5.7.2.1":
+					if value.tag != asn1.tag_ia5_string || len(value.data) == 0 || !valid_name_value(value) {
+						return false, malformed()
+					}
+				case "1.3.6.1.5.5.7.2.2":
+					if value.tag != asn1.tag_sequence {
+						return false, malformed()
+					}
+				default:
+					handled = false
+				}
+			}
+		}
+		if !fields.empty() {
+			return false, malformed()
+		}
+	}
+	if len(seen) == 0 {
+		return false, malformed()
+	}
+	return handled, nil
+}
+
+fn (cert *Certificate) parse_policy_mappings(data []u8) error {
+	seq := try asn1.read_single(data, asn1.tag_sequence)
+	r := asn1.new_reader(seq.data)
+	if r.empty() {
+		return malformed()
+	}
+	for !r.empty() {
+		fields := try r.read_sequence()
+		issuer := try fields.read_oid()
+		subject := try fields.read_oid()
+		if !fields.empty() || issuer == any_policy || subject == any_policy || len(cert.policy_mappings) >= max_policy_entries {
+			return malformed()
+		}
+		cert.policy_mappings = append(cert.policy_mappings, PolicyMapping{issuer: issuer, subject: subject})
+	}
+	return nil
+}
+
+fn parse_policy_constraints(data []u8) (*PolicyConstraints, error) {
+	seq := try asn1.read_single(data, asn1.tag_sequence)
+	r := asn1.new_reader(seq.data)
+	constraints := &PolicyConstraints{require_explicit: -1, inhibit_mapping: -1}
+	if r.empty() {
+		return nil, malformed()
+	}
+	if value, ok := try r.read_optional_implicit(0, false); ok {
+		constraints.require_explicit = try asn1.parse_non_negative_i64(value.data)
+	}
+	if value, ok := try r.read_optional_implicit(1, false); ok {
+		constraints.inhibit_mapping = try asn1.parse_non_negative_i64(value.data)
+	}
+	if !r.empty() {
+		return nil, malformed()
+	}
+	return constraints, nil
+}
+
+fn policy_limit(value i64, limit i64) i64 {
+	if limit >= 0 && limit < value {
+		return limit
+	}
+	return value
+}
+
+// For an initial set of anyPolicy, only the existence of a surviving
+// policy matters. Merge all reachable nodes at each layer into a set of
+// expected OIDs, avoiding exponential policy trees and mapping paths.
+fn check_policies(chain []*Certificate) error {
+	expected := map[str]bool{any_policy: true}
+	explicit := i64(len(chain))
+	mapping := explicit
+	any := explicit
+	for i := len(chain) - 1; i >= 0; i-- {
+		cert := chain[i]
+		self_issued := bytes.equal(cert.subject.raw, cert.issuer.raw)
+		if i != len(chain) - 1 || len(chain) == 1 {
+			valid := make(map[str]bool)
+			for _, policy := range cert.certificate_policies {
+				if policy == any_policy {
+					if any > 0 || (self_issued && i != 0) {
+						for p, _ := range expected {
+							valid[p] = true
+						}
+					}
+				} else if expected[policy] || expected[any_policy] {
+					valid[policy] = true
+				}
+			}
+			// Replace mapped issuer policies with their subject policies for
+			// the next certificate. All mappings at one depth are simultaneous.
+			next := make(map[str]bool)
+			mapped := make(map[str]bool)
+			for _, pair := range cert.policy_mappings {
+				mapped[pair.issuer] = true
+				if mapping > 0 && (valid[pair.issuer] || valid[any_policy]) {
+					next[pair.subject] = true
+				}
+			}
+			for policy, _ := range valid {
+				if !mapped[policy] {
+					next[policy] = true
+				}
+			}
+			expected = next
+			if !self_issued || i == 0 {
+				if explicit > 0 {
+					explicit--
+				}
+				if mapping > 0 {
+					mapping--
+				}
+				if any > 0 {
+					any--
+				}
+			}
+		}
+		// Trust anchors supply constraints for certificates below them,
+		// but need not themselves assert a certificate policy.
+		if cert.policy_constraints != nil {
+			explicit = policy_limit(explicit, cert.policy_constraints.require_explicit)
+			mapping = policy_limit(mapping, cert.policy_constraints.inhibit_mapping)
+		}
+		any = policy_limit(any, cert.inhibit_any_policy)
+		if explicit == 0 && len(expected) == 0 {
+			return verify_error(.policy_violation, "certificate path has no valid explicit policy")
+		}
+	}
+	return nil
+}

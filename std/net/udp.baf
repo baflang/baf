@@ -1,0 +1,277 @@
+import (
+	"errors"
+	"strings"
+)
+
+// Address of a UDP endpoint.
+pub type UDPAddr struct {
+	// IPv4 or IPv6 address string.
+	pub ip   str
+	// UDP port number.
+	pub port i64
+}
+
+// Formats addr as "ip:port" or "[ip]:port" for IPv6.
+pub fn (addr UDPAddr) string() str {
+	return TCPAddr{ip: addr.ip, port: addr.port}.string()
+}
+
+// Returns the network name ("udp").
+pub fn (addr UDPAddr) network() str {
+	return "udp"
+}
+
+// A UDP socket. Each write sends one datagram and each read receives one.
+// A read into a buffer shorter than the datagram drops the rest of it.
+//
+// A socket from `dial_udp` has a fixed peer: `read` and `write` exchange
+// datagrams with it and the kernel drops datagrams from anyone else. A socket
+// from `listen_udp` has none, so use `read_from` and `write_to`.
+//
+// Reads and writes stop early when the calling task is canceled or its
+// deadline passes, as with TCP.
+pub type UDPConn struct {
+	socket Socket
+	local  UDPAddr
+	remote UDPAddr
+}
+
+fn udp_family(network str) (bool, bool, error) {
+	if network == "udp" {
+		return true, true, nil
+	}
+	if network == "udp4" {
+		return true, false, nil
+	}
+	if network == "udp6" {
+		return false, true, nil
+	}
+	return false, false, errors.new("net: unsupported network " + network)
+}
+
+// Fills out with an IP literal and port. Reports whether it is IPv6.
+fn sockaddr_of(host str, port i64, out *SockAddr) (bool, error) {
+	if strings.contains(host, ":") {
+		ip, scope := try parse_ipv6(host)
+		out.raw.family = u16(af_inet6)
+		out.raw.port = swap16(u16(port))
+		out.raw.flowinfo = 0
+		out.raw.scope = scope
+		for i := 0; i < 16; i++ {
+			out.raw.addr[i] = ip[i]
+		}
+		out.size = 28
+		return true, nil
+	}
+	ip := try parse_ipv4(host)
+	out.raw.family = u16(af_inet)
+	out.raw.port = swap16(u16(port))
+	out.raw.flowinfo = swap32(u32(ip))
+	for i := 0; i < 16; i++ {
+		out.raw.addr[i] = 0
+	}
+	out.raw.scope = 0
+	out.size = 16
+	return false, nil
+}
+
+// Returns the address that the kernel stored in raw.
+fn udp_addr_of(raw *SockAddr) UDPAddr {
+	port := i64(swap16(raw.raw.port))
+	if raw.raw.family == u16(af_inet6) {
+		ip := make([]u8, 16)
+		for i := 0; i < 16; i++ {
+			ip[i] = raw.raw.addr[i]
+		}
+		return UDPAddr{ip: format_ipv6(ip, raw.raw.scope), port: port}
+	}
+	if raw.raw.family == u16(af_inet) {
+		return UDPAddr{ip: format_ipv4(i64(swap32(raw.raw.flowinfo))), port: port}
+	}
+	return UDPAddr{}
+}
+
+fn open_udp(addr *SockAddr, ipv6 bool, bind bool, address str) (*UDPConn, error) {
+	family := af_inet
+	if ipv6 {
+		family = af_inet6
+	}
+	fd := socket_udp(family, addr, bind)
+	if fd < 0 {
+		op := "dial "
+		if bind {
+			op = "listen "
+		}
+		return nil, socket_error(op + address, fd)
+	}
+	conn := new(UDPConn)
+	conn.socket.fd = fd + 1
+	name := new(SockAddr)
+	result := socket_name(fd, false, name)
+	if result < 0 {
+		_ = conn.close()
+		return nil, socket_error("getsockname", result)
+	}
+	conn.local = udp_addr_of(name)
+	if !bind {
+		conn.remote = udp_addr_of(addr)
+	}
+	return conn, nil
+}
+
+// listen_udp opens a UDP socket bound to a local address. Use `udp4` for
+// IPv4 or `udp6` for IPv6. With `udp`, a wildcard address such as `:5353`
+// binds all IPv4 interfaces. Use port 0 to let the OS assign a port, then
+// read it with `conn.local_addr()`.
+pub fn listen_udp(network str, address str) (*UDPConn, error) {
+	allow4, allow6 := try udp_family(network)
+	host, port := try split_host_port(address)
+	if strings.equal_fold(host, "localhost") {
+		if allow4 {
+			host = "127.0.0.1"
+		} else {
+			host = "::1"
+		}
+	}
+	if host == "" {
+		if allow4 {
+			host = "0.0.0.0"
+		} else {
+			host = "::"
+		}
+	}
+	addr := new(SockAddr)
+	ipv6 := try sockaddr_of(host, port, addr)
+	if ipv6 && !allow6 {
+		return nil, errors.new("net: IPv6 address with udp4")
+	}
+	if !ipv6 && !allow4 {
+		return nil, errors.new("net: IPv4 address with udp6")
+	}
+	return open_udp(addr, ipv6, true, address)
+}
+
+// dial_udp opens a UDP socket whose peer is address, resolving the hostname
+// when needed. No packets are sent: the first error from an unreachable
+// peer may only show up on a later read or write.
+pub fn dial_udp(network str, address str) (*UDPConn, error) {
+	allow4, allow6 := try udp_family(network)
+	host, port := try split_host_port(address)
+	if host == "" || strings.equal_fold(host, "localhost") {
+		if allow4 {
+			host = "127.0.0.1"
+		} else {
+			host = "::1"
+		}
+	}
+	var ips []str
+	if strings.contains(host, ":") {
+		ips = []str{host}
+	} else if _, err := parse_ipv4(host); err == nil {
+		ips = []str{host}
+	} else {
+		ips = try lookup_host(host, allow4, allow6)
+	}
+	var last_err error = errors.new("net: no suitable address for " + host)
+	for _, ip := range ips {
+		addr := new(SockAddr)
+		ipv6, err := sockaddr_of(ip, port, addr)
+		if err != nil {
+			last_err = err
+			continue
+		}
+		if (ipv6 && !allow6) || (!ipv6 && !allow4) {
+			continue
+		}
+		conn, dial_err := open_udp(addr, ipv6, false, address)
+		if dial_err == nil {
+			return conn, nil
+		}
+		last_err = dial_err
+	}
+	return nil, last_err
+}
+
+// Sends to the connected peer: an address of size 0.
+var connected_peer SockAddr
+
+fn data_ptr(buf []u8) *u8 {
+	if len(buf) > 0 {
+		return &buf[0]
+	}
+	return nil
+}
+
+// Receives one datagram from the peer into buf and returns its length.
+pub fn (c *UDPConn) read(buf []u8) (i64, error) {
+	n := socket_recv(&c.socket, data_ptr(buf), len(buf), nil, 0)
+	if n < 0 {
+		return 0, socket_error("read", n)
+	}
+	return n, nil
+}
+
+// Receives one datagram into buf and returns its length and sender.
+pub fn (c *UDPConn) read_from(buf []u8) (i64, UDPAddr, error) {
+	from := new(SockAddr)
+	n := socket_recv(&c.socket, data_ptr(buf), len(buf), from, 0)
+	if n < 0 {
+		return 0, UDPAddr{}, socket_error("read", n)
+	}
+	return n, udp_addr_of(from), nil
+}
+
+// Receives one datagram into buf, like `read_from`, waiting until the
+// monotonic deadline at most. Reports timed_out, with a nil error, if it
+// passed first. Cancellation or an earlier deadline of the calling task is
+// an error instead.
+fn (c *UDPConn) read_from_until(buf []u8, deadline i64) (i64, UDPAddr, bool, error) {
+	from := new(SockAddr)
+	n := i64(0)
+	timed_out, err := with_io_deadline(deadline, (io_deadline i64) error => {
+		n = socket_recv(&c.socket, data_ptr(buf), len(buf), from, io_deadline)
+		if n < 0 {
+			return socket_error("read", n)
+		}
+		return nil
+	})
+	if timed_out || err != nil {
+		return 0, UDPAddr{}, timed_out, err
+	}
+	return n, udp_addr_of(from), false, nil
+}
+
+// Sends data to the peer as one datagram.
+pub fn (c *UDPConn) write(data []u8) (i64, error) {
+	n := socket_send(&c.socket, data_ptr(data), len(data), &connected_peer)
+	if n < 0 {
+		return 0, socket_error("write", n)
+	}
+	return n, nil
+}
+
+// Sends data to addr as one datagram. The address must be an IP literal.
+pub fn (c *UDPConn) write_to(data []u8, addr UDPAddr) (i64, error) {
+	to := new(SockAddr)
+	_ = try sockaddr_of(addr.ip, addr.port, to)
+	n := socket_send(&c.socket, data_ptr(data), len(data), to)
+	if n < 0 {
+		return 0, socket_error("write to " + addr.string(), n)
+	}
+	return n, nil
+}
+
+// Returns the local address of the socket.
+pub fn (c *UDPConn) local_addr() UDPAddr {
+	return c.local
+}
+
+// Returns the peer address of a socket from `dial_udp`, or the zero address.
+pub fn (c *UDPConn) remote_addr() UDPAddr {
+	return c.remote
+}
+
+// Closes the socket. Reads and writes in progress fail with `err_closed()`.
+pub fn (c *UDPConn) close() error {
+	return socket_error("close", socket_close(&c.socket))
+}

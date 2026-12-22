@@ -1,0 +1,440 @@
+// Thread-safe storage for pending `http-01` and `tls-alpn-01` challenge
+// responses, backed by an in-memory map and optionally a shared `Cache` for
+// distributed solving across multiple server instances.
+
+import (
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"net/acme"
+	"net/tls"
+	"os"
+	"sync"
+	"time"
+)
+
+// Default lifetime of a pending challenge entry written to memory or `Cache`.
+pub const default_challenge_ttl_seconds i64 = 15 * 60
+
+// Upper bound on serialized challenge records read from `Cache` (64 KiB).
+const max_challenge_record_bytes i64 = 64 * 1024
+
+// Serialized challenge record stored in `Cache` under `<ca>/challenges/...`.
+type challenge_record struct {
+	@json.Field{name: "type"}
+	pub kind       str
+	pub domain     str
+	pub token      str
+	@json.Field{name: "keyAuth"}
+	pub key_auth   str
+	@json.Field{name: "expiresAt"}
+	pub expires_at str
+	@json.Field{name: "certDER", omit_empty: true}
+	pub cert_der   str
+	@json.Field{name: "keyPKCS8", omit_empty: true}
+	pub key_pkcs8  str
+}
+
+type http01_entry struct {
+	token      str
+	domain     str
+	key_auth   str
+	expires_at time.Time
+}
+
+type tls_alpn01_entry struct {
+	token      str
+	domain     str
+	key_auth   str
+	cert       *tls.Certificate
+	expires_at time.Time
+}
+
+// Holds pending `http-01` and `tls-alpn-01` challenge material in memory and
+// optionally in a shared `Cache`. Safe for concurrent use by multiple tasks.
+pub type ChallengeStore struct {
+	cache     Cache
+	scope     str
+	ttl       time.Duration
+
+	mu        sync.Mutex
+	http01    map[str]*http01_entry
+	tls_alpn  map[str]*tls_alpn01_entry
+}
+
+// Creates a new `ChallengeStore`. If `cache` is non-nil, pending challenges
+// are mirrored to and loaded from `cache` under `<ca_scope(directory_url)>/challenges/`.
+pub fn new_challenge_store(cache Cache, directory_url str) *ChallengeStore {
+	return &ChallengeStore{
+		cache: cache,
+		scope: ca_scope(directory_url),
+		ttl: time.seconds(default_challenge_ttl_seconds),
+		http01: make(map[str]*http01_entry),
+		tls_alpn: make(map[str]*tls_alpn01_entry),
+	}
+}
+
+// Sets the lifetime applied to newly stored pending challenges.
+// Non-positive durations restore the default (15 minutes).
+pub fn (s *ChallengeStore) set_ttl(d time.Duration) void {
+	s.mu.lock()
+	if d.ns > 0 {
+		s.ttl = d
+	} else {
+		s.ttl = time.seconds(default_challenge_ttl_seconds)
+	}
+	s.mu.unlock()
+}
+
+fn (s *ChallengeStore) current_ttl() time.Duration {
+	s.mu.lock()
+	d := s.ttl
+	s.mu.unlock()
+	if d.ns <= 0 {
+		return time.seconds(default_challenge_ttl_seconds)
+	}
+	return d
+}
+
+// Stores a pending `http-01` key authorization for `token` (and `domain`).
+pub fn (s *ChallengeStore) put_http01(domain str, token str, key_auth str) error {
+	if !acme.valid_token(token) {
+		return errors.new("autocert: invalid http-01 challenge token")
+	}
+	norm := ""
+	if domain != "" {
+		norm = try normalize_domain(domain)
+	}
+	if !valid_key_auth(token, key_auth) {
+		return errors.new("autocert: key authorization does not match token")
+	}
+	now := time.now()
+	expires := now.add(s.current_ttl())
+	entry := &http01_entry{
+		token: token,
+		domain: norm,
+		key_auth: key_auth,
+		expires_at: expires,
+	}
+	if s.cache != nil {
+		key := try http01_cache_key(s.scope, token)
+		data := try json.marshal(&challenge_record{
+			kind: acme.challenge_http01,
+			domain: norm,
+			token: token,
+			key_auth: key_auth,
+			expires_at: time.format_rfc3339(expires),
+		})
+		try s.cache.put(key, data)
+	}
+	s.mu.lock()
+	s.ensure_maps()
+	s.http01[token] = entry
+	s.mu.unlock()
+	return nil
+}
+
+// Retrieves the pending `http-01` key authorization for `token`, checking
+// memory first and then `Cache` if configured.
+pub fn (s *ChallengeStore) get_http01(token str) (str, bool) {
+	if !acme.valid_token(token) {
+		return "", false
+	}
+	now := time.now()
+	s.mu.lock()
+	entry, ok := s.http01[token]
+	if ok && !entry.expires_at.is_zero() && !now.before(entry.expires_at) {
+		delete(s.http01, token)
+		ok = false
+	}
+	s.mu.unlock()
+	if ok {
+		return entry.key_auth, true
+	}
+	if s.cache == nil {
+		return "", false
+	}
+	key, err := http01_cache_key(s.scope, token)
+	if err != nil {
+		return "", false
+	}
+	raw, err := s.cache.get(key)
+	if err != nil || len(raw) == 0 || len(raw) > max_challenge_record_bytes {
+		return "", false
+	}
+	var rec challenge_record
+	if err := json.unmarshal(raw, &rec); err != nil {
+		return "", false
+	}
+	if rec.kind != acme.challenge_http01 || rec.token != token || !valid_key_auth(token, rec.key_auth) {
+		return "", false
+	}
+	expires, err := time.parse_rfc3339(rec.expires_at)
+	if err != nil || !now.before(expires) {
+		_ = s.cache.delete(key)
+		return "", false
+	}
+	loaded := &http01_entry{
+		token: token,
+		domain: rec.domain,
+		key_auth: rec.key_auth,
+		expires_at: expires,
+	}
+	s.mu.lock()
+	s.ensure_maps()
+	s.http01[token] = loaded
+	s.mu.unlock()
+	return loaded.key_auth, true
+}
+
+// Removes a pending `http-01` challenge from memory and `Cache`.
+pub fn (s *ChallengeStore) delete_http01(token str) error {
+	if !acme.valid_token(token) {
+		return errors.new("autocert: invalid http-01 challenge token")
+	}
+	s.mu.lock()
+	if s.http01 != nil {
+		delete(s.http01, token)
+	}
+	s.mu.unlock()
+	if s.cache == nil {
+		return nil
+	}
+	key := try http01_cache_key(s.scope, token)
+	err := s.cache.delete(key)
+	if err != nil && !is_cache_miss(err) {
+		return err
+	}
+	return nil
+}
+
+// Generates, stores (in memory and `Cache`), and returns a self-signed
+// `tls-alpn-01` certificate for `domain` and `token`.
+pub fn (s *ChallengeStore) put_tls_alpn01(
+	domain str,
+	token str,
+	account_key *x509.PublicKeyInfo,
+) (*tls.Certificate, error) {
+	norm := try normalize_domain(domain)
+	if !acme.valid_token(token) {
+		return nil, errors.new("autocert: invalid tls-alpn-01 challenge token")
+	}
+	key_auth := try acme.key_authorization(account_key, token)
+	cert_der, cert_key, err := acme.tls_alpn01_cert(account_key, token, norm, nil)
+	if err != nil {
+		return nil, err
+	}
+	leaf := try x509.parse_certificate(cert_der)
+	cert := &tls.Certificate{
+		chain: [][]u8{cert_der},
+		private_key: cert_key,
+		leaf: leaf,
+	}
+	now := time.now()
+	expires := now.add(s.current_ttl())
+	entry := &tls_alpn01_entry{
+		token: token,
+		domain: norm,
+		key_auth: key_auth,
+		cert: cert,
+		expires_at: expires,
+	}
+	if s.cache != nil {
+		key := try tls_alpn01_cache_key(s.scope, norm)
+		pkcs8 := try x509.marshal_pkcs8_private_key(cert_key)
+		defer subtle.clear(pkcs8)
+		data := try json.marshal(&challenge_record{
+			kind: acme.challenge_tls_alpn01,
+			domain: norm,
+			token: token,
+			key_auth: key_auth,
+			expires_at: time.format_rfc3339(expires),
+			cert_der: base64.standard.encode_to_string(cert_der),
+			key_pkcs8: base64.standard.encode_to_string(pkcs8),
+		})
+		defer subtle.clear(data)
+		try s.cache.put(key, data)
+	}
+	s.mu.lock()
+	s.ensure_maps()
+	s.tls_alpn[norm] = entry
+	s.mu.unlock()
+	return cert, nil
+}
+
+// Retrieves the pending `tls-alpn-01` certificate for `domain`, checking
+// memory first and then `Cache` if configured.
+pub fn (s *ChallengeStore) get_tls_alpn01(domain str) (*tls.Certificate, bool) {
+	norm, err := normalize_domain(domain)
+	if err != nil {
+		return nil, false
+	}
+	now := time.now()
+	s.mu.lock()
+	entry, ok := s.tls_alpn[norm]
+	if ok && !entry.expires_at.is_zero() && !now.before(entry.expires_at) {
+		delete(s.tls_alpn, norm)
+		ok = false
+	}
+	s.mu.unlock()
+	if ok {
+		return entry.cert, true
+	}
+	if s.cache == nil {
+		return nil, false
+	}
+	key, err := tls_alpn01_cache_key(s.scope, norm)
+	if err != nil {
+		return nil, false
+	}
+	raw, err := s.cache.get(key)
+	if err != nil || len(raw) == 0 || len(raw) > max_challenge_record_bytes {
+		return nil, false
+	}
+	defer subtle.clear(raw)
+	var rec challenge_record
+	if err := json.unmarshal(raw, &rec); err != nil {
+		return nil, false
+	}
+	if rec.kind != acme.challenge_tls_alpn01 || rec.domain != norm || !acme.valid_token(rec.token) {
+		return nil, false
+	}
+	if !valid_key_auth(rec.token, rec.key_auth) {
+		return nil, false
+	}
+	expires, err := time.parse_rfc3339(rec.expires_at)
+	if err != nil || !now.before(expires) {
+		_ = s.cache.delete(key)
+		return nil, false
+	}
+	cert_der, err := base64.standard.decode_string(rec.cert_der)
+	if err != nil || len(cert_der) == 0 {
+		return nil, false
+	}
+	key_pkcs8, err := base64.standard.decode_string(rec.key_pkcs8)
+	if err != nil || len(key_pkcs8) == 0 {
+		return nil, false
+	}
+	defer subtle.clear(key_pkcs8)
+	leaf, err := x509.parse_certificate(cert_der)
+	if err != nil || now.after(leaf.not_after) {
+		_ = s.cache.delete(key)
+		return nil, false
+	}
+	if err := leaf.verify_hostname(norm); err != nil {
+		return nil, false
+	}
+	priv, err := x509.parse_pkcs8_private_key(key_pkcs8)
+	if err != nil || !priv.matches(&leaf.public_key) {
+		return nil, false
+	}
+	cert := &tls.Certificate{
+		chain: [][]u8{cert_der},
+		private_key: priv,
+		leaf: leaf,
+	}
+	loaded := &tls_alpn01_entry{
+		token: rec.token,
+		domain: norm,
+		key_auth: rec.key_auth,
+		cert: cert,
+		expires_at: expires,
+	}
+	s.mu.lock()
+	s.ensure_maps()
+	s.tls_alpn[norm] = loaded
+	s.mu.unlock()
+	return cert, true
+}
+
+// Removes a pending `tls-alpn-01` challenge for `domain`. If `token` is
+// non-empty, only removes the entry when its stored token matches.
+pub fn (s *ChallengeStore) delete_tls_alpn01(domain str, token str) error {
+	norm := try normalize_domain(domain)
+	should_delete_cache := true
+	s.mu.lock()
+	if s.tls_alpn != nil {
+		if entry, ok := s.tls_alpn[norm]; ok {
+			if token == "" || entry.token == token {
+				delete(s.tls_alpn, norm)
+			} else {
+				should_delete_cache = false
+			}
+		}
+	}
+	s.mu.unlock()
+	if s.cache == nil || !should_delete_cache {
+		return nil
+	}
+	key := try tls_alpn01_cache_key(s.scope, norm)
+	if token != "" {
+		if raw, err := s.cache.get(key); err == nil && len(raw) <= max_challenge_record_bytes {
+			defer subtle.clear(raw)
+			var rec challenge_record
+			if json.unmarshal(raw, &rec) == nil && rec.token != "" && rec.token != token {
+				return nil
+			}
+		}
+	}
+	err := s.cache.delete(key)
+	if err != nil && !is_cache_miss(err) {
+		return err
+	}
+	return nil
+}
+
+fn (s *ChallengeStore) ensure_maps() void {
+	if s.http01 == nil {
+		s.http01 = make(map[str]*http01_entry)
+	}
+	if s.tls_alpn == nil {
+		s.tls_alpn = make(map[str]*tls_alpn01_entry)
+	}
+}
+
+// Removes all pending `http-01` and `tls-alpn-01` challenges recorded by this
+// store from both memory and `Cache` (used during shutdown).
+pub fn (s *ChallengeStore) clear_all() void {
+	var http_tokens []str
+	var tls_domains []str
+	var tls_tokens []str
+	s.mu.lock()
+	for tok, _ := range s.http01 {
+		http_tokens = append(http_tokens, tok)
+	}
+	for dom, entry := range s.tls_alpn {
+		tls_domains = append(tls_domains, dom)
+		tls_tokens = append(tls_tokens, entry.token)
+	}
+	s.http01 = make(map[str]*http01_entry)
+	s.tls_alpn = make(map[str]*tls_alpn01_entry)
+	s.mu.unlock()
+	if s.cache == nil {
+		return
+	}
+	for _, tok := range http_tokens {
+		if key, err := http01_cache_key(s.scope, tok); err == nil {
+			_ = s.cache.delete(key)
+		}
+	}
+	for i := i64(0); i < len(tls_domains); i++ {
+		_ = s.delete_tls_alpn01(tls_domains[i], tls_tokens[i])
+	}
+}
+
+fn valid_key_auth(token str, key_auth str) bool {
+	if len(key_auth) <= len(token) + 1 {
+		return false
+	}
+	if key_auth[:len(token)] != token || key_auth[len(token)] != '.' {
+		return false
+	}
+	thumb := key_auth[len(token) + 1:]
+	return acme.valid_token(thumb)
+}
+
+fn is_cache_miss(err error) bool {
+	return errors.is(err, err_cache_miss()) || errors.is(err, os.err_not_exist())
+}

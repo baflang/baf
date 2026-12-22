@@ -1,0 +1,585 @@
+// ACME resource operations: accounts, key rollover, orders, authorizations,
+// challenges, finalization, certificate downloads, ARI, and revocation.
+
+import (
+	"bytes"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"net/http"
+	"net/url"
+	"strings"
+	"task"
+	"time"
+)
+
+type register_request struct {
+	@json.Field{name: "contact", omit_empty: true}
+	pub contact []str
+	@json.Field{name: "termsOfServiceAgreed", omit_empty: true}
+	pub terms_of_service_agreed bool
+	@json.Field{name: "externalAccountBinding", omit_empty: true}
+	pub external_account_binding *JWS
+}
+
+type lookup_request struct {
+	@json.Field{name: "onlyReturnExisting"}
+	pub only_return_existing bool
+}
+
+type update_account_request struct {
+	@json.Field{name: "contact"}
+	pub contact []str
+}
+
+type deactivate_request struct {
+	@json.Field{name: "status"}
+	pub status str
+}
+
+type key_change_payload struct {
+	@json.Field{name: "account"}
+	pub account str
+	@json.Field{name: "oldKey"}
+	pub old_key *JWK
+}
+
+type new_order_request struct {
+	@json.Field{name: "identifiers"}
+	pub identifiers []Identifier
+	@json.Field{name: "notBefore", omit_empty: true}
+	pub not_before str
+	@json.Field{name: "notAfter", omit_empty: true}
+	pub not_after str
+	@json.Field{name: "profile", omit_empty: true}
+	pub profile str
+	@json.Field{name: "replaces", omit_empty: true}
+	pub replaces str
+}
+
+type finalize_request struct {
+	@json.Field{name: "csr"}
+	pub csr str
+}
+
+type revoke_request struct {
+	@json.Field{name: "certificate"}
+	pub certificate str
+	@json.Field{name: "reason", omit_empty: true}
+	pub reason i64
+}
+
+// Registers a new account (or returns the existing one for `c.account_key`)
+// and records its URL on the client (RFC 8555 §7.3).
+pub fn (c *Client) register(contact []str, agree_tos bool, eab *ExternalAccountBinding) (*Account, error) {
+	dir := try c.directory()
+	key, _ := c.account_credentials()
+	if key == nil {
+		return nil, errors.new("acme: account key is not set")
+	}
+	req := register_request{
+		contact: contact,
+		terms_of_service_agreed: agree_tos,
+	}
+	if eab != nil {
+		account_jwk := try jwk_from_private_key(key)
+		req.external_account_binding = try sign_eab(account_jwk, eab, dir.new_account_url)
+	}
+	payload := try json.marshal(&req)
+	resp, body := try c.post_jws(dir.new_account_url, payload, true, "")
+	var acct Account
+	if err := json.unmarshal(body, &acct); err != nil {
+		return nil, errors.wrap(err, "acme: decoding account")
+	}
+	if loc := resp.header.get("Location"); loc != "" {
+		acct.uri = resolve_url(dir.new_account_url, loc)
+		c.set_account_url(acct.uri)
+	}
+	return &acct, nil
+}
+
+// Recovers the existing account associated with `c.account_key` using
+// `onlyReturnExisting: true` (RFC 8555 §7.3.1).
+pub fn (c *Client) lookup() (*Account, error) {
+	dir := try c.directory()
+	req := lookup_request{only_return_existing: true}
+	payload := try json.marshal(&req)
+	resp, body := try c.post_jws(dir.new_account_url, payload, true, "")
+	var acct Account
+	if err := json.unmarshal(body, &acct); err != nil {
+		return nil, errors.wrap(err, "acme: decoding account")
+	}
+	if loc := resp.header.get("Location"); loc != "" {
+		acct.uri = resolve_url(dir.new_account_url, loc)
+		c.set_account_url(acct.uri)
+	}
+	return &acct, nil
+}
+
+// Updates the account's contact list (RFC 8555 §7.3.2).
+pub fn (c *Client) update_account(contact []str) (*Account, error) {
+	_, acct_url := c.account_credentials()
+	if acct_url == "" {
+		return nil, errors.new("acme: account URL is not set")
+	}
+	req := update_account_request{contact: contact}
+	payload := try json.marshal(&req)
+	_, body := try c.post_jws(acct_url, payload, false, "")
+	var acct Account
+	if err := json.unmarshal(body, &acct); err != nil {
+		return nil, errors.wrap(err, "acme: decoding account")
+	}
+	acct.uri = acct_url
+	return &acct, nil
+}
+
+// Permanently deactivates the account (RFC 8555 §7.3.6).
+pub fn (c *Client) deactivate_account() (*Account, error) {
+	_, acct_url := c.account_credentials()
+	if acct_url == "" {
+		return nil, errors.new("acme: account URL is not set")
+	}
+	req := deactivate_request{status: status_deactivated}
+	payload := try json.marshal(&req)
+	_, body := try c.post_jws(acct_url, payload, false, "")
+	var acct Account
+	if err := json.unmarshal(body, &acct); err != nil {
+		return nil, errors.wrap(err, "acme: decoding account")
+	}
+	acct.uri = acct_url
+	return &acct, nil
+}
+
+// Replaces the account key using a nested JWS signed by both the new key
+// (inner) and the old key (outer), per RFC 8555 §7.3.5. On success, updates
+// `c.account_key` to `new_key`.
+pub fn (c *Client) key_change(new_key *x509.PrivateKey) error {
+	if new_key == nil {
+		return errors.new("acme: nil new account key")
+	}
+	dir := try c.directory()
+	if dir.key_change_url == "" {
+		return errors.new("acme: directory does not advertise keyChange")
+	}
+	old_key, acct_url := c.account_credentials()
+	if old_key == nil {
+		return errors.new("acme: account key is not set")
+	}
+	if acct_url == "" {
+		return errors.new("acme: account URL is not set")
+	}
+	old_jwk := try jwk_from_private_key(old_key)
+	inner_payload := try json.marshal(&key_change_payload{
+		account: acct_url,
+		old_key: old_jwk,
+	})
+	inner_jws := try sign_jws_embedded(new_key, dir.key_change_url, inner_payload)
+	outer_payload := try json.marshal(inner_jws)
+	_, _ = try c.post_jws_with_key(dir.key_change_url, old_key, acct_url, outer_payload, "")
+	c.set_account_key(new_key)
+	return nil
+}
+
+// Creates a new order for the given DNS identifiers (RFC 8555 §7.4).
+// Supports optional `notBefore`/`notAfter`, `profile`, and ARI `replaces`.
+pub fn (c *Client) new_order(domains []str, opts *OrderOptions) (*Order, error) {
+	if len(domains) == 0 {
+		return nil, errors.new("acme: new_order requires at least one domain")
+	}
+	dir := try c.directory()
+	ids := make([]Identifier, 0, len(domains))
+	for _, domain := range domains {
+		if domain == "" {
+			return nil, errors.new("acme: empty domain identifier")
+		}
+		ids = append(ids, Identifier{kind: "dns", value: domain})
+	}
+	req := new_order_request{identifiers: ids}
+	if opts != nil {
+		if !opts.not_before.is_zero() {
+			req.not_before = time.format_rfc3339(opts.not_before)
+		}
+		if !opts.not_after.is_zero() {
+			req.not_after = time.format_rfc3339(opts.not_after)
+		}
+		if opts.profile != "" {
+			if _, ok := dir.meta.profiles[opts.profile]; !ok {
+				return nil, errors.new("acme: profile not advertised by directory: " + opts.profile)
+			}
+			req.profile = opts.profile
+		}
+		if opts.replaces != "" {
+			if !valid_cert_id(opts.replaces) {
+				return nil, errors.new("acme: invalid ARI replaces identifier")
+			}
+			req.replaces = opts.replaces
+		}
+	}
+	payload := try json.marshal(&req)
+	resp, body := try c.post_jws(dir.new_order_url, payload, false, "")
+	return decode_order(body, &resp.header, dir.new_order_url)
+}
+
+// Fetches the current state of an order via POST-as-GET.
+pub fn (c *Client) get_order(order_url str) (*Order, error) {
+	if order_url == "" {
+		return nil, errors.new("acme: empty order URL")
+	}
+	resp, body := try c.post_as_get(order_url, "")
+	return decode_order(body, &resp.header, order_url)
+}
+
+fn decode_order(body []u8, header *http.Header, fallback_url str) (*Order, error) {
+	var order Order
+	if err := json.unmarshal(body, &order); err != nil {
+		return nil, errors.wrap(err, "acme: decoding order")
+	}
+	if header != nil {
+		if loc := header.get("Location"); loc != "" {
+			order.uri = resolve_url(fallback_url, loc)
+		} else {
+			order.uri = fallback_url
+		}
+		order.retry_after, order.has_retry_after = parse_retry_after_header(header, time.now())
+	} else {
+		order.uri = fallback_url
+	}
+	if order.expires != "" {
+		if t, err := time.parse_rfc3339(order.expires); err == nil {
+			order.expires_time = t
+		}
+	}
+	return &order, nil
+}
+
+// Polls an order with `Retry-After` backoff until it reaches `valid`,
+// `ready`, `invalid`, or passes its `expires` timestamp.
+// When status is `invalid` or expired, returns both the order and an error.
+pub fn (c *Client) wait_order(order_url str) (*Order, error) {
+	max_attempts := c.poll_attempts()
+	for attempt := i64(0); attempt < max_attempts; attempt++ {
+		try task.check_canceled()
+		order := try c.get_order(order_url)
+		if order.status == status_valid || order.status == status_ready {
+			return order, nil
+		}
+		if order.status == status_invalid {
+			if order.error != nil {
+				return order, order.error
+			}
+			return order, errors.new("acme: order status is invalid")
+		}
+		now := time.now()
+		if !order.expires_time.is_zero() && !now.before(order.expires_time) {
+			return order, errors.new("acme: order expired")
+		}
+		if attempt + 1 < max_attempts {
+			delay := c.poll_delay(order.has_retry_after, order.retry_after, now)
+			if delay.ns > 0 {
+				try task.sleep(delay)
+			}
+		}
+	}
+	return nil, errors.new("acme: timed out waiting for order")
+}
+
+// Fetches an authorization resource via POST-as-GET.
+pub fn (c *Client) get_authorization(authz_url str) (*Authorization, error) {
+	if authz_url == "" {
+		return nil, errors.new("acme: empty authorization URL")
+	}
+	resp, body := try c.post_as_get(authz_url, "")
+	var authz Authorization
+	if err := json.unmarshal(body, &authz); err != nil {
+		return nil, errors.wrap(err, "acme: decoding authorization")
+	}
+	authz.uri = authz_url
+	authz.retry_after, authz.has_retry_after = parse_retry_after_header(&resp.header, time.now())
+	if authz.expires != "" {
+		if t, err := time.parse_rfc3339(authz.expires); err == nil {
+			authz.expires_time = t
+		}
+	}
+	return &authz, nil
+}
+
+// Polls an authorization with `Retry-After` backoff until it reaches a
+// terminal status (`valid`, `invalid`, `deactivated`, `expired`, `revoked`)
+// or passes its `expires` timestamp. When invalid, surfaces any failing
+// challenge error.
+pub fn (c *Client) wait_authorization(authz_url str) (*Authorization, error) {
+	max_attempts := c.poll_attempts()
+	for attempt := i64(0); attempt < max_attempts; attempt++ {
+		try task.check_canceled()
+		authz := try c.get_authorization(authz_url)
+		if authz.status == status_valid {
+			return authz, nil
+		}
+		if authz.status == status_invalid {
+			for _, ch := range authz.challenges {
+				if ch != nil && ch.error != nil {
+					return authz, ch.error
+				}
+			}
+			return authz, errors.new("acme: authorization invalid for " + authz.identifier.value)
+		}
+		if authz.status == status_deactivated || authz.status == status_expired || authz.status == status_revoked {
+			return authz, errors.new("acme: authorization " + authz.status + " for " + authz.identifier.value)
+		}
+		now := time.now()
+		if !authz.expires_time.is_zero() && !now.before(authz.expires_time) {
+			return authz, errors.new("acme: authorization expired for " + authz.identifier.value)
+		}
+		if attempt + 1 < max_attempts {
+			delay := c.poll_delay(authz.has_retry_after, authz.retry_after, now)
+			if delay.ns > 0 {
+				try task.sleep(delay)
+			}
+		}
+	}
+	return nil, errors.new("acme: timed out waiting for authorization")
+}
+
+// Fetches a challenge resource via POST-as-GET.
+pub fn (c *Client) get_challenge(challenge_url str) (*Challenge, error) {
+	if challenge_url == "" {
+		return nil, errors.new("acme: empty challenge URL")
+	}
+	resp, body := try c.post_as_get(challenge_url, "")
+	return decode_challenge(body, &resp.header)
+}
+
+// Triggers validation of a challenge by POSTing `{}` (RFC 8555 §7.5.1).
+pub fn (c *Client) trigger_challenge(challenge_url str) (*Challenge, error) {
+	if challenge_url == "" {
+		return nil, errors.new("acme: empty challenge URL")
+	}
+	resp, body := try c.post_jws(challenge_url, []u8("{}"), false, "")
+	return decode_challenge(body, &resp.header)
+}
+
+fn decode_challenge(body []u8, header *http.Header) (*Challenge, error) {
+	var ch Challenge
+	if err := json.unmarshal(body, &ch); err != nil {
+		return nil, errors.wrap(err, "acme: decoding challenge")
+	}
+	ch.retry_after, ch.has_retry_after = parse_retry_after_header(header, time.now())
+	return &ch, nil
+}
+
+// Submits a DER-encoded PKCS #10 CSR to an order's `finalize` URL
+// (RFC 8555 §7.4).
+pub fn (c *Client) finalize_order(finalize_url str, csr_der []u8) (*Order, error) {
+	if finalize_url == "" {
+		return nil, errors.new("acme: empty finalize URL")
+	}
+	if len(csr_der) == 0 {
+		return nil, errors.new("acme: empty CSR")
+	}
+	req := finalize_request{
+		csr: base64.raw_url.encode_to_string(csr_der),
+	}
+	payload := try json.marshal(&req)
+	resp, body := try c.post_jws(finalize_url, payload, false, "")
+	return decode_order(body, &resp.header, "")
+}
+
+// Downloads a certificate chain as `application/pem-certificate-chain`, follows
+// `Link: rel="up"` if needed to complete the chain, exposes `rel="alternate"`
+// links, and verifies that the leaf matches `expected_key` (if non-nil),
+// satisfies every name in `expected_names`, and chains to `c.roots` (or system
+// roots when nil).
+pub fn (c *Client) download_certificate(
+	cert_url str,
+	expected_key *x509.PublicKeyInfo,
+	expected_names []str,
+) (*CertificateChain, error) {
+	if cert_url == "" {
+		return nil, errors.new("acme: empty certificate URL")
+	}
+	resp, body := try c.post_as_get(cert_url, media_type_pem_chain)
+	certs := try x509.parse_pem_certificates(body)
+	links := parse_links(&resp.header, cert_url)
+	alternates := find_links(links, "alternate")
+	up_url := find_link(links, "up")
+
+	roots := c.roots
+	if roots == nil {
+		roots = try x509.system_cert_pool()
+	}
+
+	pem_out := make([]u8, len(body))
+	_ = copy(pem_out, body)
+
+	// Verify key and names on the leaf before chain traversal.
+	leaf := certs[0]
+	if expected_key != nil {
+		expected_spki := try x509.marshal_pkix_public_key(expected_key)
+		if !bytes.equal(leaf.public_key.raw, expected_spki) {
+			return nil, errors.new("acme: downloaded certificate public key does not match CSR")
+		}
+	}
+	for _, name := range expected_names {
+		try leaf.verify_hostname(name)
+	}
+
+	// Attempt verification; follow Link: rel="up" up to max_up_chain_hops on unknown authority.
+	cur_up := up_url
+	base_url := cert_url
+	visited := map[str]bool{cert_url: true}
+	var verify_err error
+	for hop := i64(0); hop <= max_up_chain_hops; hop++ {
+		intermediates := x509.new_cert_pool()
+		for i := i64(1); i < len(certs); i++ {
+			try intermediates.add_cert(certs[i])
+		}
+		_, err := leaf.verify(&x509.VerifyOptions{
+			roots: roots,
+			intermediates: intermediates,
+		})
+		if err == nil {
+			verify_err = nil
+			break
+		}
+		verify_err = err
+		ve, ok := errors.as<*x509.VerifyError>(err)
+		if !ok || ve.kind != .unknown_authority || cur_up == "" || visited[cur_up] || hop == max_up_chain_hops {
+			break
+		}
+		if !allow_up_fetch(base_url, cur_up) {
+			break
+		}
+		visited[cur_up] = true
+		up_resp, up_body, uerr := c.post_as_get(cur_up, media_type_pem_chain)
+		if uerr != nil {
+			break
+		}
+		up_certs, perr := parse_cert_body(up_body)
+		if perr != nil || len(up_certs) == 0 {
+			break
+		}
+		certs = append(certs, ...up_certs)
+		pem_out = append_pem_certs(pem_out, up_certs)
+		up_links := parse_links(&up_resp.header, cur_up)
+		base_url = cur_up
+		cur_up = find_link(up_links, "up")
+	}
+	if verify_err != nil {
+		return nil, errors.wrap(verify_err, "acme: verifying downloaded certificate chain")
+	}
+
+	der := make([][]u8, 0, len(certs))
+	for _, cert := range certs {
+		raw_copy := make([]u8, len(cert.raw))
+		_ = copy(raw_copy, cert.raw)
+		der = append(der, raw_copy)
+	}
+	return &CertificateChain{
+		url: cert_url,
+		pem: pem_out,
+		der: der,
+		alternates: alternates,
+		up_url: up_url,
+	}, nil
+}
+
+fn allow_up_fetch(from_url str, to_url str) bool {
+	from_u, err := url.parse(from_url)
+	if err != nil {
+		return false
+	}
+	to_u, err := url.parse(to_url)
+	if err != nil {
+		return false
+	}
+	if from_u.scheme == "https" && to_u.scheme != "https" {
+		return false
+	}
+	return to_u.scheme == "https" || to_u.scheme == "http"
+}
+
+fn parse_cert_body(body []u8) ([]*x509.Certificate, error) {
+	if certs, err := x509.parse_pem_certificates(body); err == nil {
+		return certs, nil
+	}
+	cert := try x509.parse_certificate(body)
+	return []*x509.Certificate{cert}, nil
+}
+
+fn append_pem_certs(dst []u8, certs []*x509.Certificate) []u8 {
+	if len(dst) > 0 && dst[len(dst) - 1] != '\n' {
+		dst = append(dst, '\n')
+	}
+	for _, cert := range certs {
+		if block, err := pem.encode(pem.Block{label: "CERTIFICATE", data: cert.raw}); err == nil {
+			dst = append(dst, ...block)
+		}
+	}
+	return dst
+}
+
+// Fetches ACME Renewal Information (RFC 9773 §4.2) for `cert`.
+pub fn (c *Client) get_renewal_info(cert *x509.Certificate) (*RenewalInfo, error) {
+	id := try cert_id(cert)
+	return c.get_renewal_info_by_id(id)
+}
+
+// Fetches ACME Renewal Information (RFC 9773 §4.2) for a precomputed `CertID`.
+// Uses an unauthenticated HTTP GET as specified by RFC 9773.
+pub fn (c *Client) get_renewal_info_by_id(id str) (*RenewalInfo, error) {
+	if !valid_cert_id(id) {
+		return nil, errors.new("acme: invalid ARI CertID")
+	}
+	dir := try c.directory()
+	if dir.renewal_info_url == "" {
+		return nil, errors.new("acme: directory does not advertise renewalInfo")
+	}
+	target := strings.trim_suffix(dir.renewal_info_url, "/") + "/" + id
+	req := try http.new_request(http.method_get, target, nil)
+	resp, body := try c.do_request(req)
+	if resp.status_code < 200 || resp.status_code >= 300 {
+		return nil, decode_error(resp.status_code, &resp.header, body, target, time.now())
+	}
+	var raw raw_renewal_info
+	if err := json.unmarshal(body, &raw); err != nil {
+		return nil, errors.wrap(err, "acme: decoding renewalInfo")
+	}
+	start := try time.parse_rfc3339(raw.suggested_window.start)
+	end := try time.parse_rfc3339(raw.suggested_window.end)
+	if end.before(start) {
+		return nil, errors.new("acme: renewalInfo suggestedWindow end precedes start")
+	}
+	retry_after, has_retry := parse_retry_after_header(&resp.header, time.now())
+	return &RenewalInfo{
+		suggested_window: RenewalWindow{start: start, end: end},
+		explanation_url: raw.explanation_url,
+		retry_after: retry_after,
+		has_retry_after: has_retry,
+	}, nil
+}
+
+// Revokes a DER-encoded certificate (RFC 8555 §7.6).
+// When `cert_key` is nil, signs with the account key (`kid`); otherwise signs
+// directly with `cert_key` (`jwk`).
+pub fn (c *Client) revoke_cert(cert_der []u8, reason i64, cert_key *x509.PrivateKey) error {
+	if len(cert_der) == 0 {
+		return errors.new("acme: empty certificate DER")
+	}
+	dir := try c.directory()
+	if dir.revoke_cert_url == "" {
+		return errors.new("acme: directory does not advertise revokeCert")
+	}
+	req := revoke_request{
+		certificate: base64.raw_url.encode_to_string(cert_der),
+		reason: reason,
+	}
+	payload := try json.marshal(&req)
+	if cert_key != nil {
+		_, _ = try c.post_jws_with_key(dir.revoke_cert_url, cert_key, "", payload, "")
+		return nil
+	}
+	_, _ = try c.post_jws(dir.revoke_cert_url, payload, false, "")
+	return nil
+}

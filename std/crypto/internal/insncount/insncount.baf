@@ -1,0 +1,168 @@
+//! Counts the user-space instructions a function executes, for checking that
+//! cryptographic code runs the same instructions whatever its secret inputs.
+//!
+//! This is internal to the standard library's crypto tests. It uses Linux's
+//! perf_event_open for the calling thread's retired instructions, excluding
+//! the kernel, which needs `kernel.perf_event_paranoid` at 2 or below and a
+//! CPU with a performance counter the kernel exposes; `open` fails
+//! otherwise, and tests that use it can skip their checks. Set
+//! `BAF_CONSTANT_TIME=required` to fail when the counter is unavailable;
+//! `BAF_CONSTANT_TIME=1` logs a one-time notice to stderr and skips.
+//!
+//! Checks run only where `BAF_CONSTANT_TIME` is set, as the optimized run
+//! of the std tests sets it (see CMakeLists.txt), and `for_checks` returns
+//! nil elsewhere. Debug builds allocate locals on the heap, and the
+//! allocator's work varies with the heap's state, so only optimized counts
+//! say anything about the code:
+//!
+//!	BAF_CONSTANT_TIME=1 baf test -O std/crypto/mldsa
+//!
+//! Equal instruction counts across input classes detect changes in execution
+//! paths, within the resolution of the hardware counter. They cannot establish
+//! that the same memory addresses or instructions were used, or that every
+//! instruction has data-independent latency. Allocation-heavy checks use
+//! single-threaded child snapshots and batches of repeated operations.
+//!
+//! ```baf
+//! counter := insncount.for_checks()
+//! if counter == nil {
+//! 	return
+//! }
+//! defer counter.close()
+//! n := counter.min_count(100, () => {
+//! 	_ = work()
+//! })
+//! ```
+
+import (
+	"atomic"
+	"errors"
+	"io"
+	"os"
+	"sys"
+)
+
+var warned_unavailable atomic.Bool
+
+// An open counter of the calling thread's instructions.
+pub type Counter struct {
+	fd  i64
+	tid i64
+}
+
+// perf_event_attr: type PERF_TYPE_HARDWARE, config
+// PERF_COUNT_HW_INSTRUCTIONS, disabled, exclude_kernel and exclude_hv.
+const attr_size i64 = 64
+const flag_disabled u64 = 1
+const flag_pinned u64 = 1 << 2
+const flag_exclude_kernel u64 = 1 << 5
+const flag_exclude_hv u64 = 1 << 6
+const ioc_enable u64 = 0x2400
+const ioc_disable u64 = 0x2401
+const ioc_reset u64 = 0x2403
+
+fn put_u32(b []u8, v u32) void {
+	for i := 0; i < 4; i++ {
+		b[i] = u8(v >> (8 * u32(i)))
+	}
+}
+
+fn put_u64(b []u8, v u64) void {
+	for i := 0; i < 8; i++ {
+		b[i] = u8(v >> (8 * u64(i)))
+	}
+}
+
+fn gettid() i64 {
+	return sys.syscall1(sys.sys_gettid, 0)
+}
+
+// Opens a counter of the calling thread's user-space instructions.
+pub fn open() (*Counter, error) {
+	event := make([]u8, attr_size)
+	put_u32(event[0:], 0) // PERF_TYPE_HARDWARE
+	put_u32(event[4:], u32(attr_size))
+	put_u64(event[8:], 1) // PERF_COUNT_HW_INSTRUCTIONS
+	put_u64(event[40:], flag_disabled | flag_pinned | flag_exclude_kernel | flag_exclude_hv)
+	// pid 0 and cpu -1: this thread, on any CPU.
+	fd := sys.syscall6(sys.sys_perf_event_open, sys.slice_data_addr(event), 0, 0xffffffffffffffff, 0xffffffffffffffff, 0, 0)
+	if fd < 0 {
+		return nil, errors.new("insncount: perf_event_open failed")
+	}
+	return &Counter{fd: fd, tid: gettid()}, nil
+}
+
+// Returns a counter if `BAF_CONSTANT_TIME` is set (`1` or `required`) and the
+// machine has one, or nil when `1` is set and the counter is unavailable.
+pub fn for_checks() *Counter {
+	mode := os.getenv("BAF_CONSTANT_TIME")
+	if mode == "" || mode == "0" {
+		return nil
+	}
+	if mode != "1" && mode != "required" {
+		panic("insncount: invalid BAF_CONSTANT_TIME value " + mode + " (expected 0, 1, or required)")
+	}
+	counter, err := open()
+	if err == nil {
+		// A pinned event can open but be unschedulable, with a read of
+		// zero bytes. Probe it before deciding whether checks can run.
+		n, ok := counter.count(() => {})
+		if ok && n > 0 {
+			return counter
+		}
+		counter.close()
+	}
+	if mode == "required" {
+		panic("insncount: required instruction counter unavailable")
+	}
+	if !warned_unavailable.swap(true) {
+		_, _ = io.write_string(os.stderr(), "insncount: skipping instruction-count checks (hardware counter unavailable)\n")
+	}
+	return nil
+}
+
+// Closes the counter.
+pub fn (c *Counter) close() void {
+	_ = sys.syscall1(sys.sys_close, u64(c.fd))
+}
+
+// Runs f once and returns the instructions it executed, or false if the
+// task was not on the counter's thread when it started or ended, so the
+// count would not be f's.
+pub fn (c *Counter) count(f fn() void) (u64, bool) {
+	if gettid() != c.tid {
+		return 0, false
+	}
+	if sys.syscall3(sys.sys_ioctl, u64(c.fd), ioc_reset, 0) != 0 ||
+		sys.syscall3(sys.sys_ioctl, u64(c.fd), ioc_enable, 0) != 0 {
+		return 0, false
+	}
+	f()
+	if sys.syscall3(sys.sys_ioctl, u64(c.fd), ioc_disable, 0) != 0 || gettid() != c.tid {
+		return 0, false
+	}
+	var buf [8]u8
+	if sys.syscall3(sys.sys_read, u64(c.fd), sys.slice_data_addr(buf[:]), 8) != 8 {
+		return 0, false
+	}
+	v := u64(0)
+	for i := 7; i >= 0; i-- {
+		v = v << 8 | u64(buf[i])
+	}
+	return v, true
+}
+
+// Returns the smallest count of runs of f, ignoring runs off the
+// counter's thread, or 0 if every run was. Interrupts and faults can
+// perturb the count, so the minimum is used for short, allocation-free
+// kernels.
+pub fn (c *Counter) min_count(runs i64, f fn() void) u64 {
+	best := u64(0)
+	for i := 0; i < runs; i++ {
+		n, ok := c.count(f)
+		if ok && (best == 0 || n < best) {
+			best = n
+		}
+	}
+	return best
+}

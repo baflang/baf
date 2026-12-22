@@ -1,0 +1,719 @@
+// The map type behind `map[K]V`. The compiler represents a map as a `*Map<K, V>`
+// and calls the `map_*` functions below, which it instantiates for each map type.
+//
+// The table uses linear probing with one state byte per slot. The state's high
+// bit records occupancy. The low bits count live entries whose probes pass
+// through the slot. A vacant slot with a count is a tombstone, so a deletion can
+// turn slots that no probe needs back into empty ones.
+//
+// The states array has a power-of-two length. A small table can have up to a
+// quarter fewer entries than states, so that its entries fit their allocation's
+// size class. The states past the last entry are padding: saturated tombstones
+// that probes pass through and never fill.
+//
+// A large table grows and shrinks incrementally. Replacing it allocates the new
+// table and keeps the old one in an Old. Each later insertion, and each later
+// shrink call, moves the entries of a few old probe runs, which end at empty
+// slots, into the new table. A key whose home slot in the old table has not been
+// reached stays there, and updates to it happen in place, so a lookup that finds
+// a key needs one probe. Lookups and deletions never move entries, because a
+// range loop's position would not survive a move.
+// An empty map allocates no table.
+
+import (
+	"atomic"
+	"hint"
+	"sys"
+	"unsafe"
+)
+
+const slot_empty u8 = 0
+const occupied_bit u8 = 128
+const max_crossings u8 = 127
+// Tables with more entries than this grow incrementally.
+const max_rebuild_slots i64 = 1024
+// How many old slots each insertion moves at least while a table grows.
+const migrate_slots i64 = 64
+// How many old slots each shrink call moves at least while a table shrinks.
+const shrink_slots i64 = 8192
+
+type Entry<K, V> struct {
+	key   K
+	value V
+}
+
+// The table that a growing map is moving entries out of. Moving goes through the
+// slots from start, an empty slot, and has passed done of them. Moved slots keep
+// their states, but their entries are stale.
+type Old<K comparable, V> struct {
+	states  []u8
+	entries []Entry<K, V>
+	start   i64
+	done    i64
+	// Entries still to move.
+	count   i64
+	// Keys in the new table whose home slots have not been reached.
+	early   i64
+}
+
+type Map<K comparable, V> struct {
+	states  []u8
+	entries []Entry<K, V>
+	// All entries, including those still in old.
+	count   i64
+	// How many more entries can go into empty slots before the table grows.
+	room    i64
+	seed    u64
+	old     *Old<K, V>
+}
+
+// Returns the bits of a key that is not a string or payload enum, or the address of a pointer. Equal
+// bits mean equal keys.
+intrinsic fn key_bits<K comparable>(key K) u64
+// Hashes a comparable key that is not a string using the map's seed.
+intrinsic fn key_hash<K comparable>(key K, seed u64) u64
+// Compares two comparable keys that are not strings, comparing floats by their bits.
+intrinsic fn key_eq<K comparable>(a K, b K) bool
+// Returns the high 64 bits of the 128-bit product of a and b.
+intrinsic fn mul_high(a u64, b u64) u64
+
+// Random values that make hashes differ between runs of a program.
+type HashSecret struct {
+	a u64
+	b u64
+	c u64
+	d u64
+}
+
+const secret_missing u32 = 0
+const secret_writing u32 = 1
+const secret_ready u32 = 2
+
+var hash_secret HashSecret
+var hash_secret_state u32 = secret_missing
+
+fn init_hash_secret() void {
+	random := make([]u64, 4)
+	n := sys.syscall3(sys.sys_getrandom, unsafe.slice_ptr(random).addr(), 32, 0)
+	if n != 32 {
+		// Without a random source, addresses still vary between runs.
+		for i := 0; i < len(random); i++ {
+			random[i] = fold(unsafe.slice_ptr(random).addr() + u64(i), 0xbf58476d1ce4e5b9)
+		}
+	}
+	store_hash_secret(random)
+}
+
+// Keeps the secret of the first task that gets here. This is a runtime-mode
+// function so that no task can pause while others wait for it.
+runtime fn store_hash_secret(random []u64) void {
+	if atomic.compare_and_swap(&hash_secret_state, secret_missing, secret_writing, atomic.relaxed, atomic.relaxed) {
+		// Odd values keep the multiplications from losing bits.
+		hash_secret.a = random[0] | 1
+		hash_secret.b = random[1] | 1
+		hash_secret.c = random[2] | 1
+		hash_secret.d = random[3] | 1
+		atomic.store(&hash_secret_state, secret_ready, atomic.release)
+		return
+	}
+	for atomic.load(&hash_secret_state, atomic.acquire) != secret_ready {
+		atomic.spin_hint()
+	}
+}
+
+// Mixes a and b into all bits of the result.
+runtime fn fold(a u64, b u64) u64 {
+	return (a * b) ^ mul_high(a, b)
+}
+
+runtime fn finish_hash(a u64, b u64, n u64) u64 {
+	low := a * b
+	high := mul_high(a, b)
+	return fold(low ^ hash_secret.a ^ n, high ^ hash_secret.b)
+}
+
+// Hashes the bytes of s with wyhash.
+runtime fn hash_str(s str, seed u64) u64 {
+	p := unsafe.str_ptr(s)
+	n := len(s)
+	seed = seed ^ fold(seed ^ hash_secret.a, hash_secret.b)
+	a := u64(0)
+	b := u64(0)
+	if n <= 16 {
+		if n >= 4 {
+			middle := (n >> 3) << 2
+			a = (load_u32(p, 0) << 32) | load_u32(p, middle)
+			b = (load_u32(p, n - 4) << 32) | load_u32(p, n - 4 - middle)
+		} else if n > 0 {
+			a = (u64(p.load()) << 16) | (u64(p.add(n >> 1).load()) << 8) | u64(p.add(n - 1).load())
+		}
+	} else {
+		left := n
+		if left > 48 {
+			seed1 := seed
+			seed2 := seed
+			for left > 48 {
+				seed = fold(load_u64(p, 0) ^ hash_secret.b, load_u64(p, 8) ^ seed)
+				seed1 = fold(load_u64(p, 16) ^ hash_secret.c, load_u64(p, 24) ^ seed1)
+				seed2 = fold(load_u64(p, 32) ^ hash_secret.d, load_u64(p, 40) ^ seed2)
+				p = p.add(48)
+				left -= 48
+			}
+			seed = seed ^ seed1 ^ seed2
+		}
+		for left > 16 {
+			seed = fold(load_u64(p, 0) ^ hash_secret.b, load_u64(p, 8) ^ seed)
+			p = p.add(16)
+			left -= 16
+		}
+		a = load_u64(p, left - 16)
+		b = load_u64(p, left - 8)
+	}
+	return finish_hash(a ^ hash_secret.b, b ^ seed, u64(n))
+}
+
+runtime fn hash_key<K comparable>(key K, seed u64) i64 {
+	comptime if is_string<K>() {
+		return i64(hash_str(key, seed))
+	} else comptime if is_enum<K>() || is_array<K>() {
+		return i64(key_hash(key, seed))
+	} else {
+		return i64(finish_hash(key_bits(key) ^ hash_secret.b, seed ^ hash_secret.c, 0))
+	}
+}
+
+runtime fn keys_equal<K comparable>(a K, b K) bool {
+	comptime if is_string<K>() {
+		return a == b
+	} else comptime if is_enum<K>() || is_array<K>() {
+		return key_eq(a, b)
+	} else {
+		// Floats also compare by their bits, so that a map can find a NaN key.
+		return key_bits(a) == key_bits(b)
+	}
+}
+
+// Returns an empty map with room for hint entries.
+fn map_make<K comparable, V>(hint i64) *Map<K, V> {
+	if atomic.load(&hash_secret_state, atomic.acquire) != secret_ready {
+		init_hash_secret()
+	}
+	m := new(Map<K, V>)
+	// Maps with the same keys iterate in different orders.
+	m.seed = fold(hash_secret.a ^ key_bits(m), hash_secret.b)
+	if hint > 0 {
+		capacity := hint_capacity<K, V>(hint)
+		m.states, m.entries = new_table<K, V>(capacity)
+		m.room = slot_limit(capacity)
+	}
+	return m
+}
+
+// Returns the capacity of a table made for hint entries.
+runtime fn hint_capacity<K comparable, V>(hint i64) i64 {
+	// Large tables start half full.
+	minimum := hint * 2
+	if 16 + hint * unsafe.size_of<Entry<K, V>>() < 4096 {
+		minimum = slots_for(hint)
+	}
+	return table_capacity<K, V>(minimum)
+}
+
+// Makes room for n more entries, so that inserting them does not grow the
+// table. A table that is too small is replaced now, all at once.
+fn map_grow<K comparable, V>(m *Map<K, V>, n i64) void {
+	if n < 0 {
+		panic("invalid grow count")
+	}
+	if n == 0 {
+		return
+	}
+	if m == nil {
+		panic("grow of nil map")
+	}
+	if m.old != nil {
+		migrate(m, len(m.old.states))
+	}
+	if m.room >= n {
+		return
+	}
+	capacity := hint_capacity<K, V>(m.count + n)
+	states := m.states
+	entries := m.entries
+	m.states, m.entries = new_table<K, V>(capacity)
+	m.room = slot_limit(capacity)
+	reinsert(m, states, entries)
+}
+
+// Replaces the table with the smallest one that holds the map's entries, which
+// also clears its tombstones, and reports whether the map is now that small. A
+// small table is replaced at once. A large one moves its entries the way a
+// growing table does: each call moves at least shrink_slots old slots, and each
+// insertion moves a few more, so no single call takes time in proportion to the
+// map. An empty map gives up its table.
+fn map_shrink<K comparable, V>(m *Map<K, V>) bool {
+	if m == nil {
+		return true
+	}
+	if m.old != nil {
+		migrate(m, shrink_slots)
+		if m.old != nil {
+			return false
+		}
+	}
+	if m.count == 0 {
+		m.states = nil
+		m.entries = nil
+		m.room = 0
+		return true
+	}
+	capacity := hint_capacity<K, V>(m.count)
+	tombstones := slot_limit(len(m.entries)) - m.count - m.room
+	if capacity >= len(m.entries) && tombstones == 0 {
+		return true
+	}
+	if capacity > len(m.entries) {
+		capacity = len(m.entries)
+	}
+	states := m.states
+	entries := m.entries
+	m.states, m.entries = new_table<K, V>(capacity)
+	m.room = slot_limit(capacity)
+	if len(entries) > max_rebuild_slots {
+		start_moving(m, states, entries)
+		migrate(m, shrink_slots)
+		return m.old == nil
+	}
+	reinsert(m, states, entries)
+	return true
+}
+
+// Returns how many slots entries and tombstones may use in a table with capacity entries.
+runtime fn slot_limit(capacity i64) i64 {
+	if capacity <= 16 {
+		// Small tables fill up to seven eighths, keeping a slot empty to end probes.
+		return capacity - (capacity + 7) / 8
+	}
+	// Stay below 70%.
+	return (capacity * 7 - 1) / 10
+}
+
+// Returns the fewest slots that can hold n entries.
+runtime fn slots_for(n i64) i64 {
+	capacity := n + 1
+	for slot_limit(capacity) < n {
+		capacity++
+	}
+	return capacity
+}
+
+// Returns how many entries a table with at least min_slots slots gets. A small
+// table gets as many entries as its allocation's size class holds, if that
+// leaves at most a quarter of its states as padding. A larger table gets a power
+// of two. The entries array is taken to have a 16-byte header, which only arrays
+// of entries that hold references have, so a table of plain values may leave a
+// little of its slot unused.
+runtime fn table_capacity<K comparable, V>(min_slots i64) i64 {
+	size := unsafe.size_of<Entry<K, V>>()
+	block := baf_gc_slot_bytes(16 + min_slots * size)
+	for block <= 4096 {
+		fits := (block - 16) / size
+		slots := i64(1)
+		for slots * 2 <= fits {
+			slots *= 2
+		}
+		if fits * 4 >= slots * 2 * 3 {
+			// States for twice as many slots, a quarter or less of them padding.
+			return fits
+		}
+		if slots >= min_slots {
+			return slots
+		}
+		block = baf_gc_slot_bytes(block + 1)
+	}
+	capacity := i64(1)
+	for capacity < min_slots {
+		capacity *= 2
+	}
+	return capacity
+}
+
+// The bytes of the slot that an allocation of bytes takes; bytes itself when it
+// is too large for a slot.
+extern runtime fn baf_gc_slot_bytes(bytes i64) i64
+
+// Returns the states and entries of an empty table with capacity entries.
+fn new_table<K comparable, V>(capacity i64) ([]u8, []Entry<K, V>) {
+	slots := i64(1)
+	for slots < capacity {
+		slots *= 2
+	}
+	states := make([]u8, slots)
+	for i := capacity; i < slots; i++ {
+		states[i] = max_crossings
+	}
+	return states, make([]Entry<K, V>, capacity)
+}
+
+runtime fn map_len<K comparable, V>(m *Map<K, V>) i64 {
+	if m == nil {
+		return 0
+	}
+	return m.count
+}
+
+// Returns the value for key, or nil if the map does not contain it. The next
+// insertion invalidates the pointer.
+runtime fn map_find<K comparable, V>(m *Map<K, V>, key K) *V {
+	if m == nil || m.count == 0 {
+		return nil
+	}
+	hash := hash_key(key, m.seed)
+	if m.old != nil {
+		return find_growing(m, key, hash)
+	}
+	i := find_slot(m.states, m.entries, key, hash)
+	if i < 0 {
+		return nil
+	}
+	return &m.entries[i].value
+}
+
+@hint.NoInline{}
+runtime fn find_growing<K comparable, V>(m *Map<K, V>, key K, hash i64) *V {
+	old := m.old
+	if in_old(old, hash) {
+		i := find_slot(old.states, old.entries, key, hash)
+		if i >= 0 {
+			return &old.entries[i].value
+		}
+		if old.early == 0 {
+			return nil
+		}
+	}
+	i := find_slot(m.states, m.entries, key, hash)
+	if i < 0 {
+		return nil
+	}
+	return &m.entries[i].value
+}
+
+// Reports whether the moving has not reached the old home slot of a key with
+// this hash. The old table holds such a key, unless it was inserted later.
+runtime fn in_old<K comparable, V>(old *Old<K, V>, hash i64) bool {
+	mask := len(old.states) - 1
+	return ((hash & mask) - old.start) & mask >= old.done
+}
+
+// Returns the slot that holds key, or -1.
+runtime fn find_slot<K comparable, V>(states []u8, entries []Entry<K, V>, key K, hash i64) i64 {
+	mask := len(states) - 1
+	i := hash & mask
+	for states[i] != slot_empty {
+		if states[i] >= occupied_bit && keys_equal(entries[i].key, key) {
+			return i
+		}
+		i = (i + 1) & mask
+	}
+	return -1
+}
+
+// Returns the slot that holds key and true, or the slot to insert it into and false.
+runtime fn probe<K comparable, V>(states []u8, entries []Entry<K, V>, key K, hash i64) (i64, bool) {
+	mask := len(states) - 1
+	i := hash & mask
+	vacant := -1
+	for states[i] != slot_empty {
+		if states[i] >= occupied_bit {
+			if keys_equal(entries[i].key, key) {
+				return i, true
+			}
+		} else if vacant < 0 && i < len(entries) {
+			vacant = i
+		}
+		i = (i + 1) & mask
+	}
+	if vacant >= 0 {
+		return vacant, false
+	}
+	return i, false
+}
+
+// Puts a key that the table does not hold into the first slot from hash's home
+// slot that it can go into, and returns the slot. Adds one to room if the slot
+// was a tombstone.
+runtime fn place<K comparable, V>(m *Map<K, V>, hash i64) i64 {
+	states := m.states
+	capacity := len(m.entries)
+	mask := len(states) - 1
+	i := hash & mask
+	for states[i] >= occupied_bit || (states[i] != slot_empty && i >= capacity) {
+		if states[i] & max_crossings != max_crossings {
+			states[i]++
+		}
+		i = (i + 1) & mask
+	}
+	if states[i] != slot_empty {
+		m.room++
+	}
+	states[i] = states[i] | occupied_bit
+	return i
+}
+
+// Fills slot i, which probe chose for hash, and returns how many
+// tombstones that removes.
+runtime fn occupy(states []u8, hash i64, i i64) i64 {
+	mask := len(states) - 1
+	for crossed := hash & mask; crossed != i; crossed = (crossed + 1) & mask {
+		if states[crossed] & max_crossings != max_crossings {
+			states[crossed]++
+		}
+	}
+	removed := 0
+	if states[i] != slot_empty {
+		removed = 1
+	}
+	states[i] = states[i] | occupied_bit
+	return removed
+}
+
+// Returns the value for key, inserting a zero value if the map does not contain
+// it. The next insertion invalidates the pointer.
+fn map_slot<K comparable, V>(m *Map<K, V>, key K) *V {
+	if m == nil {
+		panic("assignment to entry in nil map")
+	}
+	if m.old == nil && len(m.entries) != 0 {
+		hash := hash_key(key, m.seed)
+		i, found := probe(m.states, m.entries, key, hash)
+		if found {
+			return &m.entries[i].value
+		}
+		// Only an insertion into an empty slot uses up more of the table.
+		if m.states[i] != slot_empty || m.room > 0 {
+			m.room -= 1 - occupy(m.states, hash, i)
+			m.entries[i].key = key
+			m.count++
+			return &m.entries[i].value
+		}
+	}
+	return slot_slow(m, key)
+}
+
+// Does map_slot's work when the map has no table, is full or is growing.
+@hint.NoInline{}
+fn slot_slow<K comparable, V>(m *Map<K, V>, key K) *V {
+	if m.old != nil {
+		migrate(m, migrate_slots)
+	}
+	hash := hash_key(key, m.seed)
+	for {
+		if len(m.entries) != 0 {
+			old := m.old
+			early := old != nil && in_old(old, hash)
+			if early {
+				i := find_slot(old.states, old.entries, key, hash)
+				if i >= 0 {
+					return &old.entries[i].value
+				}
+			}
+			i, found := probe(m.states, m.entries, key, hash)
+			if found {
+				return &m.entries[i].value
+			}
+			if m.states[i] != slot_empty || m.room > 0 {
+				m.room -= 1 - occupy(m.states, hash, i)
+				m.entries[i].key = key
+				m.count++
+				if early {
+					old.early++
+				}
+				return &m.entries[i].value
+			}
+		}
+		grow(m)
+	}
+	return nil
+}
+
+fn map_set<K comparable, V>(m *Map<K, V>, key K, value V) void {
+	*map_slot(m, key) = value
+}
+
+// Replaces the table with an empty one, larger unless it was mostly tombstones,
+// and moves the entries now if the table is small, or starts moving them.
+@hint.Cold{}
+fn grow<K comparable, V>(m *Map<K, V>) void {
+	if m.old != nil {
+		// Insertions into tombstones outran the moving.
+		migrate(m, len(m.old.states))
+	}
+	capacity := len(m.entries)
+	if m.count * 2 >= capacity {
+		minimum := capacity * 2
+		if capacity == 0 {
+			// Start with at least a 256-byte block, so that small maps grow rarely.
+			minimum = (256 - 16) / unsafe.size_of<Entry<K, V>>()
+		}
+		if minimum < 4 {
+			minimum = 4
+		}
+		capacity = table_capacity<K, V>(minimum)
+	}
+	states := m.states
+	entries := m.entries
+	m.states, m.entries = new_table<K, V>(capacity)
+	m.room = slot_limit(capacity)
+	if capacity > max_rebuild_slots {
+		start_moving(m, states, entries)
+		return
+	}
+	reinsert(m, states, entries)
+}
+
+// Keeps a replaced table as the map's Old, so that later calls move its entries
+// into the map's new, empty one.
+fn start_moving<K comparable, V>(m *Map<K, V>, states []u8, entries []Entry<K, V>) void {
+	old := new(Old<K, V>)
+	old.states = states
+	old.entries = entries
+	old.count = m.count
+	// Start at an empty slot, so that every probe run is moved whole.
+	for states[old.start] != slot_empty {
+		old.start++
+	}
+	m.old = old
+}
+
+// Moves every entry of an old table into the map's new, empty one.
+fn reinsert<K comparable, V>(m *Map<K, V>, states []u8, entries []Entry<K, V>) void {
+	for i := 0; i < len(states); i++ {
+		if states[i] >= occupied_bit {
+			hash := hash_key(entries[i].key, m.seed)
+			m.entries[place(m, hash)] = entries[i]
+		}
+	}
+	m.room -= m.count
+}
+
+// Moves the entries of at least n old slots into the new table, stopping after
+// an empty slot.
+fn migrate<K comparable, V>(m *Map<K, V>, n i64) void {
+	old := m.old
+	states := old.states
+	entries := old.entries
+	mask := len(states) - 1
+	end := old.done + n
+	done := old.done
+	for done < len(states) {
+		i := (old.start + done) & mask
+		done++
+		if states[i] >= occupied_bit {
+			hash := hash_key(entries[i].key, m.seed)
+			m.entries[place(m, hash)] = entries[i]
+			m.room--
+			old.count--
+		} else if states[i] == slot_empty && done >= end {
+			break
+		}
+	}
+	old.done = done
+	if done == len(states) || old.count == 0 {
+		m.old = nil
+	}
+}
+
+fn map_remove<K comparable, V>(m *Map<K, V>, key K) void {
+	if m == nil || m.count == 0 {
+		return
+	}
+	hash := hash_key(key, m.seed)
+	old := m.old
+	if old != nil && in_old(old, hash) {
+		i := find_slot(old.states, old.entries, key, hash)
+		if i >= 0 {
+			// The old table stays until an insertion finishes moving, even once it
+			// is empty, so that a range loop's position stays valid.
+			vacate(old.states, hash, i)
+			var vacant Entry<K, V>
+			old.entries[i] = vacant
+			old.count--
+			m.count--
+			return
+		}
+		if old.early == 0 {
+			return
+		}
+	}
+	i := find_slot(m.states, m.entries, key, hash)
+	if i >= 0 {
+		m.room += 1 - vacate(m.states, hash, i)
+		// An insertion relies on vacant values being zero, and the collector traces vacant slots.
+		var vacant Entry<K, V>
+		m.entries[i] = vacant
+		m.count--
+	}
+}
+
+// Marks slot i, which holds a key with this hash, vacant and returns how many
+// tombstones that adds.
+runtime fn vacate(states []u8, hash i64, i i64) i64 {
+	added := 0
+	mask := len(states) - 1
+	for crossed := hash & mask; crossed != i; crossed = (crossed + 1) & mask {
+		// A saturated count stays until the table is replaced.
+		if states[crossed] & max_crossings != max_crossings {
+			states[crossed]--
+			if states[crossed] == slot_empty {
+				added--
+			}
+		}
+	}
+	states[i] = states[i] & max_crossings
+	if states[i] != slot_empty {
+		added++
+	}
+	return added
+}
+
+// Returns the index of the next entry at or after index, or -1. While the map
+// grows, indexes below the old table's length are its slots, and the new table's
+// slots follow them.
+runtime fn map_next<K comparable, V>(m *Map<K, V>, index i64) i64 {
+	if m == nil {
+		return -1
+	}
+	base := 0
+	old := m.old
+	if old != nil {
+		states := old.states
+		base = len(states)
+		mask := base - 1
+		for i := index; i < base; i++ {
+			if states[i] >= occupied_bit && ((i - old.start) & mask) >= old.done {
+				return i
+			}
+		}
+		if index < base {
+			index = base
+		}
+	}
+	states := m.states
+	for i := index - base; i < len(states); i++ {
+		if states[i] >= occupied_bit {
+			return base + i
+		}
+	}
+	return -1
+}
+
+runtime fn map_entry<K comparable, V>(m *Map<K, V>, index i64) *Entry<K, V> {
+	old := m.old
+	if old != nil {
+		if index < len(old.states) {
+			return &old.entries[index]
+		}
+		return &m.entries[index - len(old.states)]
+	}
+	return &m.entries[index]
+}

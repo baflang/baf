@@ -1,0 +1,225 @@
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"io"
+	"testing"
+)
+
+fn test_nonce(t *testing.T) void {
+	var h HalfConn
+	h.iv = from_hex("000102030405060708090a0b")
+	h.seq = 0x0102030405060708
+	var nonce [iv_size]u8
+	h.nonce(nonce[:])
+	t.assert(hex_is(nonce[:], "00010203" + "050705030d0f0d03"), "IV XOR sequence number")
+}
+
+fn sealed_pair(t *testing.T) (HalfConn, HalfConn) {
+	return half_conn(t, rfc8448_s_ap_traffic), half_conn(t, rfc8448_s_ap_traffic)
+}
+
+fn test_padding(t *testing.T) void {
+	write, read := sealed_pair(t)
+	record, err := write.seal(nil, content_application_data, []u8("padded"), 100)
+	t.assert(err == nil && len(record) == record_header_size + 6 + 1 + 100 + 16, "padded length")
+	content_type, data, err := read.open(record)
+	t.assert(err == nil && content_type == content_application_data && str(data) == "padded", "padding removed")
+
+	empty, err := write.seal(nil, content_application_data, nil, 0)
+	t.assert(err == nil, "empty application data")
+	content_type, data, err = read.open(empty)
+	t.assert(err == nil && content_type == content_application_data && len(data) == 0, "open empty record")
+
+	full := make([]u8, max_plaintext)
+	record, err = write.seal(nil, content_application_data, full, 0)
+	t.assert(err == nil && len(record) == record_header_size + max_plaintext + 17, "full record")
+	_, data, err = read.open(record)
+	t.assert(err == nil && len(data) == max_plaintext, "open full record")
+}
+
+fn test_open_rejects(t *testing.T) void {
+	write, read := sealed_pair(t)
+	record, _ := write.seal(nil, content_application_data, []u8("data"), 0)
+	for i := 0; i < len(record); i++ {
+		if i == 0 {
+			continue
+		}
+		tampered := append([]u8{}, ...record)
+		tampered[i] ^= 0x01
+		_, _, err := read.open(tampered)
+		t.assert(is_alert(err, .bad_record_mac), "tampered byte rejected")
+	}
+	_, data, err := read.open(record)
+	t.assert(err == nil && str(data) == "data", "failures do not advance the sequence number")
+	_, _, err = read.open(record)
+	t.assert(is_alert(err, .bad_record_mac), "replayed record")
+
+	write, read = sealed_pair(t)
+	no_type, _ := write.seal(nil, 0, nil, 5)
+	_, _, err = read.open(no_type)
+	t.assert(is_alert(err, .unexpected_message), "record of only padding")
+
+	_, _, err = read.open(from_hex("1603030002" + "0100"))
+	t.assert(is_alert(err, .bad_record_mac), "plaintext handshake record after keys")
+	_, _, err = read.open(from_hex("1703030004" + "00000000"))
+	t.assert(is_alert(err, .bad_record_mac), "record shorter than the tag")
+
+	var plain HalfConn
+	big := make([]u8, record_header_size + max_plaintext + 1)
+	big[0] = content_handshake
+	_, _, err = plain.open(big)
+	t.assert(is_alert(err, .record_overflow), "plaintext record over 2^14 bytes")
+
+	// Authenticated content that is short enough by itself, but whose
+	// padding makes the TLSInnerPlaintext exceed the protocol limit.
+	write, read = sealed_pair(t)
+	inner := make([]u8, max_plaintext + 2)
+	inner[0] = content_application_data
+	header := append_record_header(nil, content_application_data, version_tls12, len(inner) + write.aead.overhead())
+	var nonce [iv_size]u8
+	write.nonce(nonce[:])
+	oversized := write.aead.seal(header, nonce[:], inner, header)
+	_, _, err = read.open(oversized)
+	t.assert(is_alert(err, .record_overflow), "padding counts toward the inner plaintext limit")
+}
+
+fn test_record_limits(t *testing.T) void {
+	write, _ := sealed_pair(t)
+	write.seq = write.suite.max_records / 2 - 1
+	t.assert(!write.should_update_keys(), "below the update threshold")
+	write.seq++
+	t.assert(write.should_update_keys(), "at the update threshold")
+	write.seq = write.suite.max_records
+	_, err := write.seal(nil, content_application_data, []u8("x"), 0)
+	t.assert(is_alert(err, .internal_error), "key exhausted")
+	t.assert(write.update_keys() == nil && write.seq == 0 && !write.should_update_keys(), "update resets")
+	_, err = write.seal(nil, content_application_data, []u8("x"), 0)
+	t.assert(err == nil, "sealing after the update")
+}
+
+fn reader_error(stream str) error {
+	reader := new_record_reader(&ChunkReader{data: from_hex(stream), chunk: 3})
+	for i := 0; i < 100; i++ {
+		_, err := reader.next()
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+fn test_record_reader(t *testing.T) void {
+	t.assert(errors.is(reader_error(""), io.eof()), "empty stream")
+	t.assert(errors.is(reader_error("1703030001ff"), io.eof()), "one record")
+	t.assert(errors.is(reader_error("170303"), io.unexpected_eof()), "truncated header")
+	t.assert(errors.is(reader_error("1703030002ff"), io.unexpected_eof()), "truncated body")
+	t.assert(is_alert(reader_error("1803030000"), .unexpected_message), "unknown content type")
+	t.assert(is_alert(reader_error("1303030000"), .unexpected_message), "content type below 20")
+	t.assert(is_alert(reader_error("1703034101"), .record_overflow), "record over 2^14 + 256 bytes")
+
+	max_record := from_hex("1703034100")
+	max_record = append(max_record, ...make([]u8, max_ciphertext))
+	max_record = append(max_record, ...from_hex("1503030002"))
+	max_record = append(max_record, ...from_hex("0100"))
+	reader := new_record_reader(&ChunkReader{data: max_record, chunk: 4000})
+	first, err := reader.next()
+	t.assert(err == nil && len(first) == record_header_size + max_ciphertext, "largest record")
+	second, err := reader.next()
+	t.assert(err == nil && hex_is(second, "15030300020100"), "record after the largest")
+	_, err = reader.next()
+	t.assert(errors.is(err, io.eof()), "end")
+}
+
+fn test_handshake_buffer(t *testing.T) void {
+	var b HandshakeBuffer
+	msg := from_hex(rfc8448_server_finished)
+	b.add(msg[:1])
+	got, err := b.next()
+	t.assert(err == nil && got == nil && !b.empty(), "partial header")
+	b.add(msg[1:10])
+	got, err = b.next()
+	t.assert(err == nil && got == nil, "partial body")
+	b.add(msg[10:])
+	b.add(msg)
+	got, err = b.next()
+	t.assert(err == nil && bytes.equal(got, msg), "first message")
+	got, err = b.next()
+	t.assert(err == nil && bytes.equal(got, msg) && b.empty(), "second message")
+	got[4] ^= 1
+	t.assert(msg[4] != got[4], "messages do not share the input")
+
+	var big HandshakeBuffer
+	big.add(from_hex("08010001"))
+	_, err = big.next()
+	t.assert(is_alert(err, .illegal_parameter), "message over 64 KiB")
+	var cert HandshakeBuffer
+	cert.add(from_hex("0b040000"))
+	_, err = cert.next()
+	t.assert(err == nil, "Certificate of 256 KiB")
+	var too_big HandshakeBuffer
+	too_big.add(from_hex("0b040001"))
+	_, err = too_big.next()
+	t.assert(is_alert(err, .illegal_parameter), "Certificate over 256 KiB")
+}
+
+fn test_transcript_restart(t *testing.T) void {
+	s := rfc8448_suite()
+	client_hello := from_hex(rfc8448_client_hello)
+	retry := from_hex("0200000603030000000000")
+	var transcript Transcript
+	transcript.add(client_hello)
+	transcript.set_suite(s)
+	transcript.restart_for_retry()
+	transcript.add(retry)
+
+	digest := sha256.sum256(client_hello)
+	expected := sha256.new()
+	_, _ = expected.write(from_hex("fe000020"))
+	_, _ = expected.write(digest[:])
+	_, _ = expected.write(retry)
+	t.assert(bytes.equal(transcript.sum(), expected.sum(nil)), "message_hash replaces ClientHello1")
+}
+
+fn test_alert_codes(t *testing.T) void {
+	for code := 0; code < 256; code++ {
+		alert, ok := alert_from_code(u8(code))
+		if ok {
+			t.assert(i64(u8(alert)) == code, "round trip")
+			t.assert(alert_name(alert) != "", "named")
+		}
+	}
+	decode, ok := alert_from_code(50)
+	t.assert(ok && decode == Alert.decode_error, "decode_error")
+	_, ok = alert_from_code(1)
+	t.assert(!ok, "undefined code")
+	err := decode_error("bad length")
+	t.assert(err.error() == "tls: decode_error: bad length", "message")
+	remote := AlertError{alert: .bad_certificate, remote: true}
+	t.assert(remote.error() == "tls: received alert bad_certificate", "remote message")
+	t.assert(alert_for(errors.wrap(err, "reading")) == .decode_error, "alert through a wrapper")
+	t.assert(alert_for(io.eof()) == .internal_error, "no alert")
+}
+
+fn test_traffic_secret_ownership(t *testing.T) void {
+	suite := suite_by_id(suite_aes_128_gcm_sha256) or {
+		panic("suite")
+	}
+	secret := make([]u8, suite.hash_size)
+	for i := range secret {
+		secret[i] = 0x55
+	}
+	var in HalfConn
+	var out HalfConn
+	t.assert(in.set_traffic_secret(suite, secret) == nil && out.set_traffic_secret(suite, secret) == nil, "install traffic secrets")
+	old_secret := in.secret
+	old_iv := in.iv
+	t.assert(in.update_keys() == nil, "update read keys")
+	for i := range old_secret {
+		t.assert(old_secret[i] == 0, "read traffic secret erased")
+		t.assert(secret[i] == 0x55 && out.secret[i] == 0x55, "other owners retained")
+	}
+	for _, b := range old_iv {
+		t.assert(b == 0, "read IV erased")
+	}
+}

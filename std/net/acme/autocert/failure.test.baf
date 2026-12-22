@@ -1,0 +1,225 @@
+import (
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/acme"
+	"net/http"
+	"net/http/httptest"
+	"net/tls"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+// Cache wrapper that simulates an unwritable or full disk on put/delete.
+type failing_cache struct {
+	inner     Cache
+	fail_put  bool
+	put_error str
+}
+
+fn (c *failing_cache) get(key str) ([]u8, error) {
+	return c.inner.get(key)
+}
+
+fn (c *failing_cache) put(key str, data []u8) error {
+	if c.fail_put {
+		return errors.new(c.put_error)
+	}
+	return c.inner.put(key, data)
+}
+
+fn (c *failing_cache) delete(key str) error {
+	return c.inner.delete(key)
+}
+
+fn (c *failing_cache) list(prefix str) ([]str, error) {
+	return c.inner.list(prefix)
+}
+
+fn (c *failing_cache) lock(key str) error {
+	return c.inner.lock(key)
+}
+
+fn (c *failing_cache) unlock(key str) error {
+	return c.inner.unlock(key)
+}
+
+fn test_failure_behavior_keeps_serving_without_spinning(t *testing.T) void {
+	now := time.now()
+	domain := "resilient.example.test"
+	cert_pem, key_pem := make_self_signed_pair(t, domain, now.add(time.hours(-24)), now.add(time.hours(2)))
+	orig_pair, err := tls.x509_key_pair(cert_pem, key_pem)
+	t.assert(err == nil, "x509_key_pair")
+	orig_serial := hex.encode_to_string(orig_pair.leaf.serial_number)
+
+	// 1) Unreachable CA: keeps serving current cert and backs off without spinning.
+	closed_port, err := reserve_free_tcp_port()
+	t.assert(err == nil, "reserve port")
+	unreach_url := "http://127.0.0.1:" + port_str(closed_port) + "/dir"
+	var ev_mu sync.Mutex
+	fail_events := i64(0)
+
+	unreach_mgr, err := new_manager(ManagerConfig{
+		directory_url: unreach_url,
+		accept_tos: true,
+		host_policy: host_whitelist(domain),
+		logger: log.discard(),
+		retry_base_delay: time.milliseconds(250),
+		retry_max_delay: time.seconds(5),
+		loop_poll_interval: time.milliseconds(25),
+		on_event: (ev Event) void => {
+			if ev.kind == .failed {
+				ev_mu.lock()
+				fail_events++
+				ev_mu.unlock()
+			}
+		},
+	})
+	t.assert(err == nil, "unreach_mgr")
+	_, err = unreach_mgr.import_pem(domain, cert_pem, key_pem)
+	t.assert(err == nil, "import current cert")
+	// Force immediate renewal attempt.
+	unreach_mgr.mu.lock()
+	unreach_mgr.certs[domain].next_renewal = now.add(time.seconds(-1))
+	unreach_mgr.certs[domain].next_ari_check = now.add(time.hours(1))
+	unreach_mgr.mu.unlock()
+
+	scope_err := task.scope((scope task.Scope) error => {
+		try unreach_mgr.start(scope)
+		try task.sleep(time.milliseconds(180))
+		// Must still serve the exact original cert (never self-signed fallback or drop).
+		got, gerr := unreach_mgr.get_certificate(&tls.ClientHelloInfo{server_name: domain})
+		if gerr != nil {
+			return gerr
+		}
+		if hex.encode_to_string(got.leaf.serial_number) != orig_serial {
+			return errors.new("unexpected cert swap during CA outage")
+		}
+		unreach_mgr.shutdown()
+		return nil
+	})
+	t.assert(scope_err == nil, "unreachable CA scope: " + err_str(scope_err))
+	ev_mu.lock()
+	count := fail_events
+	ev_mu.unlock()
+	t.assert(count >= 1 && count <= 2, "backed off without spinning on unreachable CA")
+
+	// 2) Slow CA times out cleanly without hanging caller.
+	scope_err = task.scope((scope task.Scope) error => {
+		slow_srv, serr := httptest.new_server(scope, http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+			_ = task.sleep(time.milliseconds(400))
+			w.write_header(http.status_ok)
+		}))
+		if serr != nil {
+			return serr
+		}
+		defer slow_srv.close()
+		slow_client := &acme.Client{
+			directory_url: slow_srv.url + "/dir",
+			http_client: slow_srv.client(),
+			request_timeout: time.milliseconds(80),
+		}
+		_, derr := slow_client.directory()
+		t.assert(derr != nil, "slow CA timed out")
+		return nil
+	})
+	t.assert(scope_err == nil, "slow CA scope")
+
+	// 3) Malformed directory JSON and oversized response bodies are rejected cleanly.
+	scope_err = task.scope((scope task.Scope) error => {
+		bad_srv, serr := httptest.new_server(scope, http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+			if r.url.path == "/malformed" {
+				w.header().set("Content-Type", "application/json")
+				_, _ = io.write_string(w, "{not-json")
+				return
+			}
+			if r.url.path == "/huge" {
+				w.header().set("Content-Type", "application/json")
+				chunk := strings.repeat("a", 4096)
+				for i := i64(0); i < 300; i++ {
+					_, _ = io.write_string(w, chunk)
+				}
+				return
+			}
+			w.write_header(http.status_not_found)
+		}))
+		if serr != nil {
+			return serr
+		}
+		defer bad_srv.close()
+
+		bad_client := &acme.Client{
+			directory_url: bad_srv.url + "/malformed",
+			http_client: bad_srv.client(),
+		}
+		_, merr := bad_client.directory()
+		t.assert(merr != nil, "malformed directory rejected")
+
+		huge_client := &acme.Client{
+			directory_url: bad_srv.url + "/huge",
+			http_client: bad_srv.client(),
+			max_response_bytes: 16 * 1024,
+		}
+		_, herr := huge_client.directory()
+		t.assert(herr != nil, "oversized directory rejected")
+		return nil
+	})
+	t.assert(scope_err == nil, "malformed/huge scope")
+
+	// 4) Full / unwritable Cache surfaces errors cleanly while Manager keeps serving in-memory cert.
+	mem := new_mem_cache()
+	fc := &failing_cache{inner: mem, fail_put: true, put_error: "no space left on device"}
+	fc_mgr, err := new_manager(ManagerConfig{
+		directory_url: unreach_url,
+		accept_tos: true,
+		host_policy: host_whitelist(domain),
+		cache: fc,
+		logger: log.discard(),
+	})
+	t.assert(err == nil, "fc_mgr")
+	_, imp_err := fc_mgr.import_pem(domain, cert_pem, key_pem)
+	t.assert(imp_err != nil && strings.contains(imp_err.error(), "no space left"), "full cache write error surfaced")
+
+	// When cache later becomes full during renewal, an already-loaded cert remains served.
+	fc.fail_put = false
+	_, imp_err = fc_mgr.import_pem(domain, cert_pem, key_pem)
+	t.assert(imp_err == nil, "initial cache write ok")
+	fc.fail_put = true
+	got, gerr := fc_mgr.get_certificate(&tls.ClientHelloInfo{server_name: domain})
+	t.assert(gerr == nil && hex.encode_to_string(got.leaf.serial_number) == orig_serial, "existing cert still served when cache becomes unwritable")
+
+	// 5) Retry floor prevents tight spinning immediately before expiry.
+	near_exp_delay := compute_retry_delay(
+		0,
+		errors.new("transient error"),
+		now,
+		time.seconds(5),
+		time.hours(1),
+		time.milliseconds(1),
+	)
+	t.assert(near_exp_delay.ns >= time.seconds(4).ns, "retry delay does not spin near expiry")
+
+	// 6) Verify DirCache does not list leftover .baf-tmp-* atomic temp files.
+	tmp, err := os.mkdir_temp("", "baf-dircache-tmp-*")
+	t.assert(err == nil, "mkdir_temp")
+	defer os.remove_all(tmp)
+	dc, err := new_dir_cache(tmp)
+	t.assert(err == nil, "new_dir_cache")
+	t.assert(os.mkdir_all(filepath.join(tmp, "ca.test-1", "certs"), u32(0x1c0)) == nil, "mkdir certs")
+	t.assert(os.write_file(filepath.join(tmp, "ca.test-1", "certs", ".baf-tmp-deadbeef"), []u8("partial"), u32(0x180)) == nil, "write leftover tmp")
+	t.assert(dc.put("ca.test-1/certs/live.example.test.pem", []u8("pem")) == nil, "put live cert")
+	keys, lerr := dc.list("ca.test-1/certs/")
+	t.assert(lerr == nil && len(keys) == 1 && keys[0] == "ca.test-1/certs/live.example.test.pem", "atomic temp file excluded from list")
+
+	// Unused imports check guard.
+	_ = x509.new_cert_pool
+	_ = net.parse_ip
+}

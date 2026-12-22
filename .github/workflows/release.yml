@@ -1,0 +1,186 @@
+name: Release Baf Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  LLVM_VERSION: "23.1.6"
+
+jobs:
+  build:
+    name: Build Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            llvm_target: X86
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            llvm_target: AArch64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine build version
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" == v* ]]; then
+            if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Error: release tag '${GITHUB_REF_NAME}' must use vMAJOR.MINOR.PATCH." >&2
+              exit 1
+            fi
+            version="${GITHUB_REF_NAME#v}"
+          else
+            version="0.0.0-dev-${GITHUB_SHA:0:7}"
+          fi
+          echo "BAF_BUILD_VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Prepare static LLVM+LLD build image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+          LLVM_TARGET: ${{ matrix.llvm_target }}
+        run: |
+          dockerfile=.github/docker/llvm-static.Dockerfile
+          dockerfile_hash="$(sha256sum "$dockerfile" | cut -d ' ' -f 1)"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-llvm-static:${LLVM_VERSION}-${ARCH}-${LLVM_TARGET}-${dockerfile_hash}"
+
+          if ! printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin; then
+            echo "::warning::Could not authenticate to GitHub Container Registry."
+          fi
+          if ! docker pull "$image"; then
+            docker build --tag "$image" \
+              --file "$dockerfile" \
+              --build-arg LLVM_VERSION="$LLVM_VERSION" \
+              --build-arg LLVM_TARGET="$LLVM_TARGET" \
+              --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              .github/docker
+
+            # Publish the toolchain before building Baf so retries and future releases can reuse it.
+            if ! docker push "$image"; then
+              echo "::warning::Could not publish the LLVM build image. Continuing with the local image."
+            fi
+          fi
+          echo "BAF_BUILD_IMAGE=$image" >> "$GITHUB_ENV"
+
+      - name: Build static baf tarball in Alpine (musl)
+        run: |
+          mkdir -p "$PWD/dist"
+          # Keep the compiler's source checkout path identical on the host and in Docker.
+          docker run --rm \
+            -e BAF_BUILD_VERSION="$BAF_BUILD_VERSION" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -v "$PWD:$PWD" \
+            -w "$PWD" \
+            "$BAF_BUILD_IMAGE" \
+            bash -euo pipefail -c '
+              BAF_STATIC_LLVM=ON \
+              BAF_STATIC_EXE=ON \
+              LLVM_DIR=/opt/llvm-static/lib/cmake/llvm \
+              LLD_DIR=/opt/llvm-static/lib/cmake/lld \
+              BUILD_DIR=/tmp/baf-build \
+              OUT_DIR="$PWD/dist" \
+              ./compiler/package.sh
+              chown -R "${HOST_UID}:${HOST_GID}" "$PWD/dist"
+            '
+
+      - name: Verify static binary and relocatable stdlib on Ubuntu host
+        run: |
+          tarball="dist/baf-${BAF_BUILD_VERSION}-linux-${{ matrix.arch }}.tar.gz"
+          [ -f "$tarball" ]
+          extract_dir="${{ runner.temp }}/extracted"
+          rm -rf "$extract_dir"
+          mkdir -p "$extract_dir"
+          tar -xzf "$tarball" -C "$extract_dir" --strip-components=1
+
+          baf_bin="$extract_dir/bin/baf"
+          ls -lh "$baf_bin" "$tarball"
+          file "$baf_bin"
+
+          if readelf -d "$baf_bin" 2>&1 | grep -q "NEEDED"; then
+            echo "Error: baf binary has unexpected dynamic library dependencies:" >&2
+            readelf -d "$baf_bin" >&2
+            exit 1
+          fi
+          if readelf -l "$baf_bin" 2>&1 | grep -q "INTERP"; then
+            echo "Error: baf binary has unexpected PT_INTERP:" >&2
+            readelf -l "$baf_bin" >&2
+            exit 1
+          fi
+
+          binary_version="$("$baf_bin" version)"
+          echo "$binary_version"
+          if [[ "$binary_version" != "baf ${BAF_BUILD_VERSION} "* ]]; then
+            echo "Error: expected compiler version ${BAF_BUILD_VERSION}." >&2
+            exit 1
+          fi
+
+          smoke_dir="${{ runner.temp }}/smoke"
+          rm -rf "$smoke_dir"
+          mkdir -p "$smoke_dir"
+          printf 'name = "smoke"\n' > "$smoke_dir/baf.toml"
+          cat > "$smoke_dir/main.baf" <<'EOF'
+          import "fmt"
+          fn main() void {
+              fmt.println("release smoke ok")
+          }
+          EOF
+          (
+            cd "$smoke_dir"
+            env -u BAF_STD_DIR "$baf_bin" build main.baf -o "$smoke_dir/hello"
+            [ "$("$smoke_dir/hello")" = "release smoke ok" ]
+            [ "$(env -u BAF_STD_DIR "$baf_bin" run main.baf)" = "release smoke ok" ]
+          )
+
+          bash ./tests/run_all.sh "$baf_bin"
+
+      - name: Upload release tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: baf-linux-${{ matrix.arch }}
+          path: dist/baf-*-linux-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: |
+          sha256sum baf-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" release-assets/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" release-assets/* \
+              --title "$GITHUB_REF_NAME" \
+              --generate-notes
+          fi

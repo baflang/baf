@@ -1,0 +1,220 @@
+//! RSA signatures (RFC 8017): PKCS #1 v1.5, as certificates
+//! use, and PSS, as TLS 1.3 handshakes use.
+//!
+//! ```baf
+//! import (
+//!     "crypto/rsa"
+//!     "crypto/sha256"
+//! )
+//!
+//! fn check(key *rsa.PublicKey, message []u8, signature []u8) bool {
+//!     digest := sha256.sum256(message)
+//!     return rsa.verify_pkcs1v15(key, .sha256, digest[:], signature)
+//! }
+//! ```
+//!
+//! Keys must have a modulus of 2048 to 8192 bits and an odd public
+//! exponent from 3 to 2^32 - 1. Signatures must be exactly as long as the
+//! modulus. PSS uses MGF1 with the message hash and a salt as long as the
+//! hash, as TLS 1.3 requires.
+//!
+//! `PrivateKey` signs with both schemes using the CRT values that PKCS #1
+//! keys carry. Arithmetic runs in constant time for fixed prime widths and
+//! public exponent. Key import is variable-time. Key generation is not
+//! implemented.
+
+import (
+	"crypto/bigmod"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
+	"errors"
+	"hash"
+)
+
+// The smallest and largest accepted moduli, in bits.
+pub const min_modulus_bits i64 = 2048
+pub const max_modulus_bits i64 = 8192
+
+// A hash function for RSA signatures.
+pub type Hash enum {
+	sha256
+	sha384
+	sha512
+}
+
+fn hash_size(h Hash) i64 {
+	switch h {
+	case .sha256:
+		return 32
+	case .sha384:
+		return 48
+	case .sha512:
+		return 64
+	}
+}
+
+fn new_hash(h Hash) hash.Hash {
+	switch h {
+	case .sha256:
+		return sha256.new()
+	case .sha384:
+		return sha512.new384()
+	case .sha512:
+		return sha512.new()
+	}
+}
+
+// The DER DigestInfo prefix for each hash (RFC 8017, section 9.2, note 1).
+fn digest_info_prefix(h Hash) []u8 {
+	switch h {
+	case .sha256:
+		return []u8{0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20}
+	case .sha384:
+		return []u8{0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00, 0x04, 0x30}
+	case .sha512:
+		return []u8{0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03, 0x05, 0x00, 0x04, 0x40}
+	}
+}
+
+// An RSA public key.
+pub type PublicKey struct {
+	n *bigmod.Modulus
+	e u32
+}
+
+// Returns the public key with big-endian modulus n and exponent e.
+pub fn new_public_key(n []u8, e i64) (*PublicKey, error) {
+	if e < 3 || e > 0xffffffff || e & 1 == 0 {
+		return nil, errors.new("rsa: unsupported public exponent")
+	}
+	m := bigmod.new_modulus(n) catch {
+		return nil, errors.new("rsa: invalid modulus")
+	}
+	if m.bit_len() < min_modulus_bits || m.bit_len() > max_modulus_bits {
+		return nil, errors.new("rsa: unsupported key size")
+	}
+	return &PublicKey{n: m, e: u32(e)}, nil
+}
+
+// Returns the length of the modulus in bits.
+pub fn (k *PublicKey) bit_len() i64 {
+	return k.n.bit_len()
+}
+
+// Returns the modulus as big-endian bytes.
+pub fn (k *PublicKey) modulus() []u8 {
+	return k.n.bytes()
+}
+
+// Returns the public exponent.
+pub fn (k *PublicKey) exponent() i64 {
+	return i64(k.e)
+}
+
+// Reports whether k and other are the same key.
+pub fn (k *PublicKey) equal(other *PublicKey) bool {
+	return k.e == other.e && subtle.constant_time_compare(k.n.bytes(), other.n.bytes()) == 1
+}
+
+// Returns signature^e mod n as `k.n.size()` big-endian bytes, or false if
+// the signature has the wrong length or is not below n.
+fn (k *PublicKey) encrypt(signature []u8) ([]u8, bool) {
+	if len(signature) != k.n.size() {
+		return nil, false
+	}
+	s := k.n.nat()
+	if s.set_bytes(signature, k.n) != nil {
+		return nil, false
+	}
+	e := []u8{u8(k.e >> 24), u8(k.e >> 16), u8(k.e >> 8), u8(k.e)}
+	return k.n.nat().exp(s, e, k.n).bytes(k.n), true
+}
+
+// Reports whether signature is a valid PKCS #1 v1.5 signature (RSASSA-
+// PKCS1-v1_5) of digest, a hash of the message with h. The decrypted
+// signature is compared with the whole expected encoding, never parsed.
+pub fn verify_pkcs1v15(key *PublicKey, h Hash, digest []u8, signature []u8) bool {
+	if len(digest) != hash_size(h) {
+		return false
+	}
+	em := key.encrypt(signature) or {
+		return false
+	}
+	expected := pkcs1v15_encoding(h, digest, len(em)) or {
+		return false
+	}
+	return subtle.constant_time_compare(em, expected) == 1
+}
+
+// Reports whether signature is a valid PSS signature (RSASSA-PSS) of
+// digest, a hash of the message with h, with MGF1 over h and a salt as long
+// as the hash (RFC 8017, section 9.1.2).
+pub fn verify_pss(key *PublicKey, h Hash, digest []u8, signature []u8) bool {
+	h_len := hash_size(h)
+	if len(digest) != h_len {
+		return false
+	}
+	full := key.encrypt(signature) or {
+		return false
+	}
+	em_bits := key.n.bit_len() - 1
+	em_len := (em_bits + 7) / 8
+	// When em_bits is a multiple of 8, the encoding is one byte shorter
+	// than the modulus and the leading byte must be zero.
+	if em_len < len(full) {
+		if full[0] != 0 {
+			return false
+		}
+		full = full[1:]
+	}
+	em := full
+	s_len := h_len
+	if em_len < h_len + s_len + 2 || em[em_len - 1] != 0xbc {
+		return false
+	}
+	db_len := em_len - h_len - 1
+	masked := em[:db_len]
+	hh := em[db_len:em_len - 1]
+	top_mask := u8(0xff) >> u8(8 * em_len - em_bits)
+	if masked[0] & (top_mask ^ 0xff) != 0 {
+		return false
+	}
+	db := mgf1(h, hh, db_len)
+	for i := 0; i < db_len; i++ {
+		db[i] ^= masked[i]
+	}
+	db[0] &= top_mask
+	ps_len := em_len - h_len - s_len - 2
+	for i := 0; i < ps_len; i++ {
+		if db[i] != 0 {
+			return false
+		}
+	}
+	if db[ps_len] != 1 {
+		return false
+	}
+	salt := db[db_len - s_len:]
+
+	hasher := new_hash(h)
+	var zeros [8]u8
+	_, _ = hasher.write(zeros[:])
+	_, _ = hasher.write(digest)
+	_, _ = hasher.write(salt)
+	return subtle.constant_time_compare(hasher.sum(nil), hh) == 1
+}
+
+// MGF1 (RFC 8017, appendix B.2.1).
+fn mgf1(h Hash, seed []u8, length i64) []u8 {
+	out := make([]u8, 0, length + hash_size(h))
+	hasher := new_hash(h)
+	var counter u32
+	for len(out) < length {
+		hasher.reset()
+		_, _ = hasher.write(seed)
+		_, _ = hasher.write([]u8{u8(counter >> 24), u8(counter >> 16), u8(counter >> 8), u8(counter)})
+		out = hasher.sum(out)
+		counter++
+	}
+	return out[:length]
+}

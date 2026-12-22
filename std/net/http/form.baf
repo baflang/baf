@@ -1,0 +1,123 @@
+import (
+	"errors"
+	"io"
+	"mime/multipart"
+	"net/url"
+	"strings"
+)
+
+// The fields and files of a submitted form, held in memory.
+pub type Form struct {
+	// Fields that are not files, in the order they were sent.
+	pub values url.Values
+	// Uploaded files, in the order they were sent.
+	pub files  []FormFile
+}
+
+// A file uploaded with a form.
+pub type FormFile struct {
+	// Name of the form field.
+	pub name         str
+	// Name the client gave the file, without directories, or "".
+	pub filename     str
+	// Media type the client gave the file, which may be wrong, or "".
+	pub content_type str
+	// Contents of the file.
+	pub data         []u8
+}
+
+// Returns the first value of the named field, or "" if absent.
+pub fn (f *Form) value(name str) str {
+	return f.values.get(name)
+}
+
+// Returns the first file uploaded in the named field.
+pub fn (f *Form) file(name str) (*FormFile, bool) {
+	for i := 0; i < len(f.files); i++ {
+		if f.files[i].name == name {
+			return &f.files[i], true
+		}
+	}
+	return nil, false
+}
+
+// Reads the request body as a form sent as `application/x-www-form-urlencoded`
+// or `multipart/form-data`, and returns its fields and files. Parameters in the
+// URL are not included; `r.url.query()` has those.
+//
+// It fails if the body takes more than max_bytes, which bounds the memory
+// used. `Server.max_request_body_bytes` applies as well, and is 1 MiB unless
+// set. For large uploads use `multipart_reader`.
+//
+// ```baf
+// form := r.parse_form(1 << 20) catch err {
+//     http.error(w, "invalid form", http.status_bad_request)
+//     return
+// }
+// email := form.value("email")
+// ```
+pub fn (r *ServerRequest) parse_form(max_bytes i64) (*Form, error) {
+	form := new(Form)
+	body := &LimitedBody{body: r.body, remaining: max_bytes}
+	media_type, _, _ := strings.cut(r.header.get("Content-Type"), ";")
+	media_type = trim_ows(media_type)
+	if strings.equal_fold(media_type, "application/x-www-form-urlencoded") {
+		data := try io.read_all(body)
+		form.values = try url.parse_query(str(data))
+		return form, nil
+	}
+	if !strings.equal_fold(media_type, "multipart/form-data") {
+		return nil, errors.new("http: request body is not a form")
+	}
+	boundary := try multipart.form_boundary(r.header.get("Content-Type"))
+	reader := try multipart.new_reader(body, boundary)
+	try for part := range reader.parts() {
+		data := try io.read_all(part)
+		if part.is_file {
+			form.files = append(form.files, FormFile{
+				name: part.name,
+				filename: part.filename,
+				content_type: part.content_type,
+				data: data,
+			})
+		} else {
+			form.values.add(part.name, str(data))
+		}
+	}
+	// Reach the end of the body, so that the connection can be reused.
+	_ = try io.read_all(body)
+	return form, nil
+}
+
+// Returns a reader of the parts of a `multipart/form-data` body, for uploads
+// that should not be held in memory. `Server.max_request_body_bytes`, 1 MiB
+// unless set, limits the size of the body.
+pub fn (r *ServerRequest) multipart_reader() (*multipart.Reader, error) {
+	boundary := try multipart.form_boundary(r.header.get("Content-Type"))
+	return multipart.new_reader(r.body, boundary)
+}
+
+type LimitedBody struct {
+	body      io.Reader
+	remaining i64
+}
+
+// Reads from the body, failing once it exceeds the limit.
+pub fn (l *LimitedBody) read(dst []u8) (i64, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if l.remaining < 0 {
+		return 0, errors.new("http: form is too large")
+	}
+	// Read one byte past the limit, to tell a body that ends there.
+	if len(dst) - 1 > l.remaining {
+		dst = dst[:l.remaining + 1]
+	}
+	n, err := l.body.read(dst)
+	l.remaining -= n
+	if l.remaining < 0 {
+		return 0, errors.new("http: form is too large")
+	}
+	return n, err
+}

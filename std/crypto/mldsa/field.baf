@@ -1,0 +1,472 @@
+import (
+	"crypto/sha3"
+	"crypto/subtle"
+)
+
+// Arithmetic in R_q = Z_q[X]/(X^256 + 1) with q = 2^23 - 2^13 + 1, the ring
+// of FIPS 204.
+//
+// A field element is a u32 in [0, q) holding x·R mod q for R = 2^32, the
+// Montgomery form of x, so that products reduce without a division.
+// Polynomials are kept either in normal form or in the NTT domain, and the
+// comments of each function say which. A few helpers reuse `Poly` to hold
+// plain integers, such as packed values or the high bits of t; they say so.
+//
+// Nothing below branches on, or indexes memory by, a coefficient, except
+// rejection sampling, whose accepted positions depend only on SHAKE output
+// (public for the matrix, and acceptable to leak for secrets, as in every
+// implementation), `sample_in_ball`, which only sees the challenge, and
+// `use_hint`, which verification applies to public values.
+
+const n i64 = 256
+const q u32 = 8380417
+// R² mod q, which converts to Montgomery form.
+const r2_mod_q u32 = 2365951
+// -q⁻¹ mod R.
+const q_neg_inv u32 = 4236238847
+// 1 and -1 in Montgomery form.
+const mont_one u32 = 4193792
+const mont_minus_one u32 = 4186625
+// 256⁻¹ in Montgomery form, the scale of the inverse NTT.
+const mont_inv256 u32 = 16382
+const half_q u32 = 4190208 // (q - 1) / 2
+
+type Poly struct {
+	c [n]u32
+}
+
+// Returns all ones if a <= b, or zero, for a and b below 2^31.
+fn le_mask(a u32, b u32) u32 {
+	return ((b - a) >> 31) - 1
+}
+
+// Returns a - q if a >= q, else a, for a < 2q.
+fn reduce_once(a u32) u32 {
+	x := a - q
+	return x + ((u32(0) - (x >> 31)) & q)
+}
+
+fn fe_add(a u32, b u32) u32 {
+	return reduce_once(a + b)
+}
+
+fn fe_sub(a u32, b u32) u32 {
+	return reduce_once(a - b + q)
+}
+
+// Returns x·R⁻¹ mod q for x < q·R.
+fn mont_reduce(x u64) u32 {
+	t := u32(x) * q_neg_inv
+	u := (x + u64(t) * u64(q)) >> 32
+	return reduce_once(u32(u))
+}
+
+fn mont_mul(a u32, b u32) u32 {
+	return mont_reduce(u64(a) * u64(b))
+}
+
+// Returns a·(b - c), saving a reduction after the subtraction.
+fn mont_mul_sub(a u32, b u32, c u32) u32 {
+	return mont_reduce(u64(a) * u64(b - c + q))
+}
+
+// Converts a < q to Montgomery form.
+fn to_mont(a u32) u32 {
+	return mont_mul(a, r2_mod_q)
+}
+
+// Converts a - b to Montgomery form, for a < q and b < q, or more generally
+// for 0 < a - b + q < 2q.
+fn sub_to_mont(a u32, b u32) u32 {
+	return mont_mul(a - b + q, r2_mod_q)
+}
+
+fn from_mont(a u32) u32 {
+	return mont_reduce(u64(a))
+}
+
+// Returns |x mod± q| for x < q in normal form: x if x <= (q - 1)/2, else q - x.
+fn abs_centered(x u32) u32 {
+	m := le_mask(x, half_q)
+	return (x & m) | ((q - x) & (m ^ 0xffffffff))
+}
+
+// Returns the infinity norm of a Montgomery-form coefficient.
+fn infinity_norm(a u32) u32 {
+	return abs_centered(from_mont(a))
+}
+
+// Returns b - (x mod± q) for x < q in normal form, which lies in [0, 2b) when
+// x mod± q is in (-b, b].
+fn offset_centered(x u32, b u32) u32 {
+	m := le_mask(x, half_q)
+	return b - x + (q & (m ^ 0xffffffff))
+}
+
+// Returns |s| for a two's complement value s with |s| < 2^31.
+fn abs_signed(s u32) u32 {
+	neg := s >> 31
+	return (s ^ (u32(0) - neg)) + neg
+}
+
+fn poly_add(out *Poly, a *Poly, b *Poly) void {
+	for i := 0; i < n; i++ {
+		out.c[i] = fe_add(a.c[i], b.c[i])
+	}
+}
+
+fn poly_sub(out *Poly, a *Poly, b *Poly) void {
+	for i := 0; i < n; i++ {
+		out.c[i] = fe_sub(a.c[i], b.c[i])
+	}
+}
+
+// Reports whether some coefficient has an infinity norm of at least bound.
+// Every coefficient is examined.
+fn exceeds_bound(f *Poly, bound u32) bool {
+	var bad u32
+	for i := 0; i < n; i++ {
+		bad = bad | le_mask(bound, infinity_norm(f.c[i]))
+	}
+	return bad != 0
+}
+
+// ζ^BitRev₈(k)·R mod q for ζ = 1753, the twiddle factors of the NTT
+// (FIPS 204, appendix B), in Montgomery form.
+const zetas [256]u32 = [256]u32{
+	4193792, 25847, 5771523, 7861508, 237124, 7602457, 7504169, 466468,
+	1826347, 2353451, 8021166, 6288512, 3119733, 5495562, 3111497, 2680103,
+	2725464, 1024112, 7300517, 3585928, 7830929, 7260833, 2619752, 6271868,
+	6262231, 4520680, 6980856, 5102745, 1757237, 8360995, 4010497, 280005,
+	2706023, 95776, 3077325, 3530437, 6718724, 4788269, 5842901, 3915439,
+	4519302, 5336701, 3574422, 5512770, 3539968, 8079950, 2348700, 7841118,
+	6681150, 6736599, 3505694, 4558682, 3507263, 6239768, 6779997, 3699596,
+	811944, 531354, 954230, 3881043, 3900724, 5823537, 2071892, 5582638,
+	4450022, 6851714, 4702672, 5339162, 6927966, 3475950, 2176455, 6795196,
+	7122806, 1939314, 4296819, 7380215, 5190273, 5223087, 4747489, 126922,
+	3412210, 7396998, 2147896, 2715295, 5412772, 4686924, 7969390, 5903370,
+	7709315, 7151892, 8357436, 7072248, 7998430, 1349076, 1852771, 6949987,
+	5037034, 264944, 508951, 3097992, 44288, 7280319, 904516, 3958618,
+	4656075, 8371839, 1653064, 5130689, 2389356, 8169440, 759969, 7063561,
+	189548, 4827145, 3159746, 6529015, 5971092, 8202977, 1315589, 1341330,
+	1285669, 6795489, 7567685, 6940675, 5361315, 4499357, 4751448, 3839961,
+	2091667, 3407706, 2316500, 3817976, 5037939, 2244091, 5933984, 4817955,
+	266997, 2434439, 7144689, 3513181, 4860065, 4621053, 7183191, 5187039,
+	900702, 1859098, 909542, 819034, 495491, 6767243, 8337157, 7857917,
+	7725090, 5257975, 2031748, 3207046, 4823422, 7855319, 7611795, 4784579,
+	342297, 286988, 5942594, 4108315, 3437287, 5038140, 1735879, 203044,
+	2842341, 2691481, 5790267, 1265009, 4055324, 1247620, 2486353, 1595974,
+	4613401, 1250494, 2635921, 4832145, 5386378, 1869119, 1903435, 7329447,
+	7047359, 1237275, 5062207, 6950192, 7929317, 1312455, 3306115, 6417775,
+	7100756, 1917081, 5834105, 7005614, 1500165, 777191, 2235880, 3406031,
+	7838005, 5548557, 6709241, 6533464, 5796124, 4656147, 594136, 4603424,
+	6366809, 2432395, 2454455, 8215696, 1957272, 3369112, 185531, 7173032,
+	5196991, 162844, 1616392, 3014001, 810149, 1652634, 4686184, 6581310,
+	5341501, 3523897, 3866901, 269760, 2213111, 7404533, 1717735, 472078,
+	7953734, 1723600, 6577327, 1910376, 6712985, 7276084, 8119771, 4546524,
+	5441381, 6144432, 7959518, 6094090, 183443, 7403526, 1612842, 4834730,
+	7826001, 3919660, 8332111, 7018208, 3937738, 1400424, 7534263, 1976782,
+}
+
+// Transforms f to the NTT domain in place (FIPS 204, algorithm 41).
+fn ntt(f *Poly) void {
+	m := 0
+	for step := 128; step >= 1; step /= 2 {
+		for start := 0; start < n; start += 2 * step {
+			m++
+			zeta := zetas[m]
+			for j := start; j < start + step; j++ {
+				t := mont_mul(zeta, f.c[j + step])
+				f.c[j + step] = fe_sub(f.c[j], t)
+				f.c[j] = fe_add(f.c[j], t)
+			}
+		}
+	}
+}
+
+// Transforms f from the NTT domain in place (FIPS 204, algorithm 42).
+fn inverse_ntt(f *Poly) void {
+	m := 256
+	for step := 1; step < n; step *= 2 {
+		for start := 0; start < n; start += 2 * step {
+			m--
+			zeta := zetas[m]
+			for j := start; j < start + step; j++ {
+				t := f.c[j]
+				f.c[j] = fe_add(t, f.c[j + step])
+				// -ζ·(t - f[j + step]) = ζ·(f[j + step] - t)
+				f.c[j + step] = mont_mul_sub(zeta, f.c[j + step], t)
+			}
+		}
+	}
+	for i := 0; i < n; i++ {
+		f.c[i] = mont_mul(f.c[i], mont_inv256)
+	}
+}
+
+// Sets out to the product of a and b in the NTT domain.
+fn ntt_mul(out *Poly, a *Poly, b *Poly) void {
+	for i := 0; i < n; i++ {
+		out.c[i] = mont_mul(a.c[i], b.c[i])
+	}
+}
+
+// Adds the product of a and b to acc, all in the NTT domain.
+fn ntt_mul_add(acc *Poly, a *Poly, b *Poly) void {
+	for i := 0; i < n; i++ {
+		acc.c[i] = fe_add(acc.c[i], mont_mul(a.c[i], b.c[i]))
+	}
+}
+
+const shake128_rate i64 = 168
+const shake256_rate i64 = 136
+
+// RejNTTPoly (FIPS 204, algorithm 30) of ρ || s || r: a uniform polynomial
+// in the NTT domain, by rejection sampling 23-bit values from SHAKE128.
+fn sample_ntt(out *Poly, rho []u8, s u8, r u8) void {
+	var xof sha3.Shake
+	_, _ = xof.write(rho)
+	var index [2]u8
+	index[0] = s
+	index[1] = r
+	_, _ = xof.write(index[:])
+	// The rate is a multiple of 3, so no candidate straddles two blocks.
+	var buf [shake128_rate]u8
+	off := shake128_rate
+	j := 0
+	for j < n {
+		if off == shake128_rate {
+			_, _ = xof.read(buf[:])
+			off = 0
+		}
+		v := u32(buf[off]) | (u32(buf[off + 1]) << 8) | (u32(buf[off + 2] & 0x7f) << 16)
+		off += 3
+		if v < q {
+			out.c[j] = to_mont(v)
+			j++
+		}
+	}
+}
+
+// RejBoundedPoly (FIPS 204, algorithm 31) of the 64-byte seed ρ' and the
+// index r: a polynomial in normal form with coefficients in [-η, η], from
+// the half-bytes of SHAKE256(ρ' || r) below 15 (η = 2) or 9 (η = 4).
+fn sample_bounded(out *Poly, rho []u8, r u16, eta u32) void {
+	xof := sha3.new_shake256()
+	_, _ = xof.write(rho)
+	var index [2]u8
+	index[0] = u8(r)
+	index[1] = u8(r >> 8)
+	_, _ = xof.write(index[:])
+	var buf [shake256_rate]u8
+	off := shake256_rate
+	j := 0
+	for j < n {
+		if off == shake256_rate {
+			_, _ = xof.read(buf[:])
+			off = 0
+		}
+		b := buf[off]
+		off++
+		z0 := u32(b & 0xf)
+		z1 := u32(b >> 4)
+		if coeff_ok(z0, eta) {
+			out.c[j] = coeff_from_half_byte(z0, eta)
+			j++
+		}
+		if j < n && coeff_ok(z1, eta) {
+			out.c[j] = coeff_from_half_byte(z1, eta)
+			j++
+		}
+	}
+	subtle.clear(buf[:])
+	xof.reset()
+}
+
+fn coeff_ok(b u32, eta u32) bool {
+	if eta == 2 {
+		return b < 15
+	}
+	return b < 9
+}
+
+// CoeffFromHalfByte (FIPS 204, algorithm 15) for an accepted b, in
+// Montgomery form: 2 - (b mod 5) for η = 2, with the remainder from a
+// Barrett reduction rather than a division, or 4 - b for η = 4.
+fn coeff_from_half_byte(b u32, eta u32) u32 {
+	if eta == 2 {
+		quotient := (b * 0x3334) >> 16 // ⌈2^16 / 5⌉
+		return sub_to_mont(2, b - quotient * 5)
+	}
+	return sub_to_mont(4, b)
+}
+
+// SampleInBall (FIPS 204, algorithm 29): the challenge polynomial c, in
+// normal form, with τ coefficients of ±1 and the rest zero. Its time
+// depends on the challenge seed, which is public.
+fn sample_in_ball(out *Poly, seed []u8, tau i64) void {
+	for i := 0; i < n; i++ {
+		out.c[i] = 0
+	}
+	xof := sha3.new_shake256()
+	_, _ = xof.write(seed)
+	var buf [shake256_rate]u8
+	_, _ = xof.read(buf[:])
+	signs := u64(0)
+	for i := 0; i < 8; i++ {
+		signs = signs | (u64(buf[i]) << u64(8 * i))
+	}
+	off := 8
+	for i := n - tau; i < n; i++ {
+		var j i64
+		for {
+			if off == shake256_rate {
+				_, _ = xof.read(buf[:])
+				off = 0
+			}
+			j = i64(buf[off])
+			off++
+			if j <= i {
+				break
+			}
+		}
+		out.c[i] = out.c[j]
+		if signs & 1 == 0 {
+			out.c[j] = mont_one
+		} else {
+			out.c[j] = mont_minus_one
+		}
+		signs = signs >> 1
+	}
+}
+
+// Power2Round (FIPS 204, algorithm 35) of a Montgomery-form coefficient:
+// the top 10 bits r1 as a plain integer, and r0 = r - r1·2^13 in Montgomery
+// form.
+fn power2_round(r u32) (u32, u32) {
+	x := from_mont(r)
+	// x + 2^12 - 1 stays below 2^23, and r1·2^13 < q.
+	r1 := (x + 4095) >> 13
+	return r1, sub_to_mont(x, r1 << 13)
+}
+
+// HighBits (FIPS 204, algorithm 37) of x < q in normal form, for
+// γ₂ = (q - 1)/32 or (q - 1)/88 (gamma2_div). The arithmetic follows the
+// reference implementation; the tests compare it with the definition for
+// every x.
+fn high_bits(x u32, gamma2_div u32) u32 {
+	r1 := (x + 127) >> 7
+	if gamma2_div == 32 {
+		r1 = (r1 * 1025 + (u32(1) << 21)) >> 22
+		return r1 & 15
+	}
+	r1 = (r1 * 11275 + (u32(1) << 23)) >> 24
+	// r1 = 44 becomes 0.
+	is44 := ((r1 ^ 44) - 1) >> 31
+	return r1 & (is44 - 1)
+}
+
+// Decompose (FIPS 204, algorithm 36) of x < q in normal form: r1 and
+// r0 = x - r1·2γ₂ mod± q as a two's complement value.
+fn decompose(x u32, gamma2_div u32) (u32, u32) {
+	r1 := high_bits(x, gamma2_div)
+	gamma2 := (q - 1) / gamma2_div
+	r0 := x - r1 * 2 * gamma2
+	// r0 lies in (-γ₂, q); subtract q when it is above (q - 1)/2.
+	r0 = r0 - (q & le_mask(half_q + 1 + gamma2, r0 + gamma2))
+	return r1, r0
+}
+
+// Reports whether some coefficient's low bits, LowBits(f) from FIPS 204
+// algorithm 39, have an infinity norm of at least bound, for f in normal
+// form. Every coefficient is examined.
+fn low_bits_exceed_bound(f *Poly, bound u32, gamma2_div u32) bool {
+	var bad u32
+	for i := 0; i < n; i++ {
+		_, r0 := decompose(from_mont(f.c[i]), gamma2_div)
+		bad = bad | le_mask(bound, abs_signed(r0))
+	}
+	return bad != 0
+}
+
+// MakeHint (FIPS 204, algorithm 39) with z = -ct0 and r = w - cs2 + ct0,
+// all in normal form: 1 if HighBits(w - cs2) differs from
+// HighBits(w - cs2 + ct0).
+fn make_hint(ct0 u32, w u32, cs2 u32, gamma2_div u32) u32 {
+	r_plus_z := fe_sub(w, cs2)
+	v1 := high_bits(from_mont(r_plus_z), gamma2_div)
+	r1 := high_bits(from_mont(fe_add(r_plus_z, ct0)), gamma2_div)
+	return (u32(0) - (v1 ^ r1)) >> 31
+}
+
+// UseHint (FIPS 204, algorithm 40) of a Montgomery-form coefficient. Not
+// constant time: verification applies it to public values.
+fn use_hint(r u32, hint u8, gamma2_div u32) u32 {
+	r1, r0 := decompose(from_mont(r), gamma2_div)
+	if hint == 0 {
+		return r1
+	}
+	m := gamma2_div / 2
+	if r0 != 0 && r0 >> 31 == 0 {
+		return (r1 + 1) % m
+	}
+	return (r1 + m - 1) % m
+}
+
+// Packs the n values of f, plain integers below 2^bits, as consecutive
+// little-endian bit fields into n·bits/8 bytes of dst.
+fn pack_bits(dst []u8, f *Poly, bits u32) void {
+	out := dst[:n * i64(bits) / 8]
+	var acc u64
+	var held u32
+	o := 0
+	for i := 0; i < n; i++ {
+		acc = acc | (u64(f.c[i]) << u64(held))
+		held += bits
+		for held >= 8 {
+			out[o] = u8(acc)
+			o++
+			acc = acc >> 8
+			held -= 8
+		}
+	}
+}
+
+// Unpacks n plain values of the given width from n·bits/8 bytes of src.
+fn unpack_bits(f *Poly, src []u8, bits u32) void {
+	src_bytes := src[:n * i64(bits) / 8]
+	mask := (u64(1) << u64(bits)) - 1
+	var acc u64
+	var held u32
+	o := 0
+	for i := 0; i < n; i++ {
+		for held < bits {
+			acc = acc | (u64(src_bytes[o]) << u64(held))
+			o++
+			held += 8
+		}
+		f.c[i] = u32(acc & mask)
+		acc = acc >> u64(bits)
+		held -= bits
+	}
+}
+
+// BitPack(f, b - 1, b) (FIPS 204, algorithm 17) of f in Montgomery normal
+// form, whose centered coefficients must lie in [-b + 1, b], into
+// n·bits/8 bytes of dst. Each coefficient c is stored as b - c.
+fn pack_centered(dst []u8, f *Poly, b u32, bits u32) void {
+	var v Poly
+	for i := 0; i < n; i++ {
+		v.c[i] = offset_centered(from_mont(f.c[i]), b)
+	}
+	pack_bits(dst, &v, bits)
+}
+
+// BitUnpack(src, b - 1, b) (FIPS 204, algorithm 19) into f in Montgomery
+// normal form. Every bit pattern decodes, to a value in [b - 2^bits + 1, b].
+fn unpack_centered(f *Poly, src []u8, b u32, bits u32) void {
+	unpack_bits(f, src, bits)
+	for i := 0; i < n; i++ {
+		f.c[i] = sub_to_mont(b, f.c[i])
+	}
+}

@@ -1,0 +1,203 @@
+// Instruction counts of the code that handles secrets in key generation and
+// signing, over inputs of different classes: they must be equal, so that no
+// branch or loop bound depends on secret values. Run by the optimized std
+// tests, which set BAF_CONSTANT_TIME; see std/crypto/internal/insncount.
+//
+// Not covered, because their timing depends only on public values or on
+// values FIPS 204 allows to leak: SampleInBall (the challenge is in the
+// signature), the hint encoding (in the signature), which attempt is
+// rejected and by which check, ExpandA (from public ρ), and the rejection
+// sampling of ExpandS, whose number of draws depends on hash output bytes
+// that are discarded, not on the coefficients kept.
+
+import (
+	"crypto/internal/insncount"
+	"strconv"
+	"testing"
+)
+
+const ct_runs i64 = 40
+
+// The classes of polynomial each check runs on, in Montgomery form.
+fn ct_poly_classes() []Poly {
+	g := Lcg{state: 7}
+	var zero Poly
+	var max Poly
+	var one Poly
+	var minus_one Poly
+	var random Poly
+	var small Poly
+	var alternating Poly
+	for i := 0; i < n; i++ {
+		max.c[i] = q - 1
+		one.c[i] = mont_one
+		minus_one.c[i] = mont_minus_one
+		random.c[i] = u32(g.next() % u64(q))
+		small.c[i] = to_mont(u32((g.next() % 9 + u64(q) - 4) % u64(q)))
+		if i % 2 == 0 {
+			alternating.c[i] = q - 1
+		}
+	}
+	// Zero but for a last coefficient of γ₂, which every bound check
+	// rejects, for each γ₂.
+	var last32 Poly
+	var last88 Poly
+	last32.c[n - 1] = to_mont((q - 1) / 32)
+	last88.c[n - 1] = to_mont((q - 1) / 88)
+	return []Poly{zero, max, one, minus_one, random, small, alternating, last32, last88}
+}
+
+// Asserts that every function executes the same number of instructions.
+fn expect_same_count(t *testing.T, counter *insncount.Counter, what str, fs []fn() void) void {
+	counts := make([]u64, len(fs))
+	for r := 0; r < ct_runs; r++ {
+		for i, f := range fs {
+			c, ok := counter.count(f)
+			if ok && (counts[i] == 0 || c < counts[i]) {
+				counts[i] = c
+			}
+		}
+	}
+	same := counts[0] > 0
+	for _, c := range counts {
+		same = same && c == counts[0]
+	}
+	t.assert(same, what + ": same instruction count for every class")
+	if !same {
+		line := "    counts:"
+		for _, c := range counts {
+			line = line + " " + strconv.format_u64(c, 10)
+		}
+		t.error(line)
+	}
+}
+
+// One closure per class, each running f on that class.
+fn per_class(classes []Poly, f fn(*Poly) void) []fn() void {
+	var fs []fn() void
+	for i := range classes {
+		p := &classes[i]
+		fs = append(fs, () => {
+			f(p)
+		})
+	}
+	return fs
+}
+
+fn test_constant_time_kernels(t *testing.T) void {
+	counter := insncount.for_checks()
+	if counter == nil {
+		return
+	}
+	defer counter.close()
+	classes := ct_poly_classes()
+	g := Lcg{state: 11}
+	var other Poly
+	for i := 0; i < n; i++ {
+		other.c[i] = u32(g.next() % u64(q))
+	}
+	// Every result goes to out or flag, which the closures share, so that
+	// the optimizer cannot drop the work being counted.
+	var out Poly
+	flag := false
+
+	expect_same_count(t, counter, "ntt", per_class(classes, f => {
+		out = *f
+		ntt(&out)
+	}))
+	expect_same_count(t, counter, "inverse_ntt", per_class(classes, f => {
+		out = *f
+		inverse_ntt(&out)
+	}))
+	expect_same_count(t, counter, "ntt_mul", per_class(classes, f => {
+		ntt_mul(&out, f, &other)
+	}))
+	expect_same_count(t, counter, "ntt_mul_add", per_class(classes, f => {
+		ntt_mul_add(&out, f, &other)
+	}))
+	expect_same_count(t, counter, "poly_add and poly_sub", per_class(classes, f => {
+		poly_add(&out, f, &other)
+		poly_sub(&out, f, &other)
+	}))
+	expect_same_count(t, counter, "power2_round", per_class(classes, f => {
+		for i := 0; i < n; i++ {
+			r1, r0 := power2_round(f.c[i])
+			out.c[i] = r1 ^ r0
+		}
+	}))
+	for _, div := range []u32{32, 88} {
+		gamma2 := (q - 1) / div
+		name := "/" + strconv.format_u64(u64(div), 10)
+		// The classes include polynomials within and beyond the bounds, so
+		// the checks return both answers.
+		expect_same_count(t, counter, "exceeds_bound " + name, per_class(classes, f => {
+			flag = exceeds_bound(f, gamma2)
+		}))
+		expect_same_count(t, counter, "low_bits_exceed_bound " + name, per_class(classes, f => {
+			flag = low_bits_exceed_bound(f, gamma2 - 196, div)
+		}))
+		_ = flag
+		expect_same_count(t, counter, "make_hint " + name, per_class(classes, f => {
+			for i := 0; i < n; i++ {
+				out.c[i] = make_hint(f.c[i], other.c[i], f.c[n - 1 - i], div)
+			}
+		}))
+	}
+	var packed [640]u8
+	for _, enc := range [][]u32{[]u32{2, 3}, []u32{4, 4}, []u32{4096, 13}, []u32{1 << 17, 18}, []u32{1 << 19, 20}} {
+		b := enc[0]
+		bits := enc[1]
+		size := i64(bits) * n / 8
+		expect_same_count(t, counter, "pack_centered " + strconv.format_u64(u64(bits), 10), per_class(classes, f => {
+			pack_centered(packed[:size], f, b, bits)
+		}))
+	}
+
+	// ExpandMask's decoding of y, over mask bytes of every class.
+	var fs []fn() void
+	for m := 0; m < 4; m++ {
+		mask := make([]u8, 640)
+		for i := 0; i < 640; i++ {
+			switch m {
+			case 1:
+				mask[i] = 0xff
+			case 2:
+				mask[i] = u8(g.next())
+			case 3:
+				mask[i] = u8(i)
+			}
+		}
+		fs = append(fs, () => {
+			unpack_centered(&out, mask, 1 << 19, 20)
+		})
+	}
+	expect_same_count(t, counter, "unpack_centered", fs)
+}
+
+// The private key encoding packs s1, s2 and t0, all secret.
+fn test_constant_time_expanded_key(t *testing.T) void {
+	counter := insncount.for_checks()
+	if counter == nil {
+		return
+	}
+	defer counter.close()
+	for _, p := range []Parameters{.mldsa44, .mldsa65, .mldsa87} {
+		// One buffer for every key: copy's instruction count depends on
+		// the destination's alignment, which is public.
+		out := make([]u8, expanded_key_size(p))
+		var fs []fn() void
+		for i := 0; i < 4; i++ {
+			var seed [32]u8
+			for j := 0; j < 32; j++ {
+				seed[j] = u8(i * 85 + j * i)
+			}
+			key := new_private_key(p, seed[:]) catch {
+				panic("key")
+			}
+			fs = append(fs, () => {
+				key.write_expanded(out)
+			})
+		}
+		expect_same_count(t, counter, "write_expanded " + parameters_name(p), fs)
+	}
+}

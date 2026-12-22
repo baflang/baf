@@ -1,0 +1,452 @@
+// Interoperability with Go's crypto/tls, using the echo server in
+// tools/tls_interop_server.go, and with OpenSSL's s_server. The tests run
+// only when BAF_TLS_INTEROP_SERVER names the built Go server and
+// BAF_TLS_INTEROP_OPENSSL names the openssl command; tools/tls_interop.sh
+// sets both.
+
+import (
+	"bytes"
+	"crypto/x509"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"net"
+	"task"
+	"testing"
+	"time"
+)
+
+type InteropServer struct {
+	address str
+}
+
+// Returns a loopback address with a port that is free at the moment.
+fn free_address(t *testing.T) str {
+	l, err := net.listen("tcp", "127.0.0.1:0")
+	t.assert(err == nil, "listen")
+	if err != nil {
+		return ""
+	}
+	address := l.addr().string()
+	_ = l.close()
+	return address
+}
+
+// Starts a server with args, in which an "ADDRESS" argument stands for the address to
+// listen on, waits until it accepts connections, runs body and stops the
+// server. Does nothing when path is empty, so that the interop tests are
+// skipped.
+//
+// The server's output is discarded, and readiness is probed by dialing.
+fn with_interop_server(t *testing.T, path str, args []str, show_errors bool, body fn(*InteropServer) void) void {
+	if path == "" {
+		return
+	}
+	address := free_address(t)
+	var argv []str
+	for _, arg := range args {
+		if arg == "ADDRESS" {
+			arg = address
+		}
+		argv = append(argv, arg)
+	}
+	cmd := exec.command(path, argv)
+	// The Go server exits when its standard input closes.
+	stdin, err := cmd.stdin_pipe()
+	t.assert(err == nil, "server stdin")
+	if show_errors {
+		cmd.stderr = os.stderr()
+	}
+	err = cmd.start()
+	t.assert(err == nil, "start server")
+	if err != nil {
+		return
+	}
+	ready := false
+	for i := 0; i < 500 && !ready; i++ {
+		probe, err := net.dial("tcp", address)
+		if err == nil {
+			_ = probe.close()
+			ready = true
+		} else {
+			_ = task.sleep(time.milliseconds(10))
+		}
+	}
+	if ready {
+		body(&InteropServer{address: address})
+	} else {
+		t.error("server did not start listening")
+	}
+	_ = cmd.process.kill()
+	_ = stdin.close()
+	_ = cmd.wait()
+}
+
+// Runs body with the Go server in tools/tls_interop_server.go, if
+// BAF_TLS_INTEROP_SERVER names it.
+fn with_go_server(t *testing.T, args []str, body fn(*InteropServer) void) void {
+	all := []str{"-addr", "ADDRESS"}
+	all = append(all, ...args)
+	with_interop_server(t, os.getenv("BAF_TLS_INTEROP_SERVER"), all, true, body)
+}
+
+fn interop_config() Config {
+	return Config{server_name: "interop.test", insecure_skip_verify: true}
+}
+
+// Dials the server, sends data, and checks that the same bytes come back,
+// writing and reading in separate tasks. Returns the connection state.
+fn echo(t *testing.T, s *InteropServer, config Config, data []u8, what str) ConnectionState {
+	c, err := dial("tcp", s.address, &config)
+	t.assert(err == nil, what + ": dial")
+	if err != nil {
+		t.error(err.error())
+		return ConnectionState{}
+	}
+	var got []u8
+	err = task.scope(scope => {
+		scope.spawn(() => {
+			try c.write(data)
+			return c.close_write()
+		})
+		got = try io.read_all(c)
+		return nil
+	})
+	t.assert(err == nil, what + ": echo")
+	if err != nil {
+		t.error(err.error())
+	}
+	t.assert(bytes.equal(got, data), what + ": echoed data")
+	state := c.connection_state()
+	t.assert(c.close() == nil, what + ": close")
+	return state
+}
+
+fn pattern(n i64) []u8 {
+	out := make([]u8, n)
+	for i := 0; i < n; i++ {
+		out[i] = u8(i * 7 + i / 251)
+	}
+	return out
+}
+
+fn test_interop_default(t *testing.T) void {
+	with_go_server(t, nil, s => {
+		state := echo(t, s, interop_config(), []u8("hello, TLS"), "default")
+		t.assert(state.version == version_tls13, "version")
+		t.assert(state.group == group_x25519_mlkem768 && state.hybrid_key_exchange, "hybrid group by default")
+		t.assert(len(state.peer_certificates) == 1, "peer certificate")
+		t.assert(state.peer_certificates[0].subject.common_name == "interop.test", "certificate subject")
+		t.assert(state.signature_scheme == scheme_ecdsa_secp256r1_sha256, "signature scheme")
+		t.assert(state.server_name == "interop.test", "server name")
+
+		for _, id := range []u16{suite_aes_128_gcm_sha256, suite_aes_256_gcm_sha384, suite_chacha20_poly1305_sha256} {
+			config := interop_config()
+			config.cipher_suites = []u16{id}
+			state = echo(t, s, config, pattern(40000), cipher_suite_name(id))
+			t.assert(state.cipher_suite == id, cipher_suite_name(id) + ": negotiated")
+		}
+
+		// Concurrent writing and reading of more than the socket buffers hold.
+		_ = echo(t, s, interop_config(), pattern(3 << 20), "3 MiB")
+		_ = echo(t, s, interop_config(), nil, "no data")
+
+		// An X25519-only key share is answered with a HelloRetryRequest for
+		// the hybrid group.
+		config := interop_config()
+		config.key_share_groups = []u16{group_x25519}
+		state = echo(t, s, config, []u8("retry"), "HelloRetryRequest")
+		t.assert(state.group == group_x25519_mlkem768, "HelloRetryRequest group")
+
+		// Without SNI: an IP address is not sent as a server name.
+		config = interop_config()
+		config.server_name = "127.0.0.1"
+		state = echo(t, s, config, []u8("no SNI"), "IP address")
+		t.assert(state.server_name == "", "no SNI for an IP address")
+	})
+}
+
+fn test_interop_key_update(t *testing.T) void {
+	with_go_server(t, nil, s => {
+		config := interop_config()
+		c, err := dial("tcp", s.address, &config)
+		t.assert(err == nil, "dial")
+		if err != nil {
+			return
+		}
+		buf := make([]u8, 100)
+		for i := 0; i < 5; i++ {
+			// Go answers a requested update with its own KeyUpdate, which the
+			// client reads before the echoed data.
+			t.assert(c.update_keys(i % 2 == 0) == nil, "send KeyUpdate")
+			_, err = c.write([]u8("after update"))
+			t.assert(err == nil, "write after KeyUpdate")
+			n, err := io.read_full(c, buf[:12])
+			t.assert(err == nil && n == 12 && str(buf[:12]) == "after update", "read after KeyUpdate")
+		}
+		t.assert(c.close() == nil, "close")
+	})
+}
+
+fn test_interop_x25519_server(t *testing.T) void {
+	with_go_server(t, []str{"-groups", "X25519"}, s => {
+		state := echo(t, s, interop_config(), []u8("classical"), "X25519 server")
+		t.assert(state.group == group_x25519 && !state.hybrid_key_exchange, "falls back to X25519")
+
+		config := interop_config()
+		config.key_share_groups = []u16{group_x25519_mlkem768}
+		state = echo(t, s, config, []u8("retry"), "HelloRetryRequest for X25519")
+		t.assert(state.group == group_x25519, "HelloRetryRequest group")
+
+		// Requiring hybrid key exchange fails instead of falling back.
+		config = interop_config()
+		config.require_hybrid_key_exchange = true
+		c, err := dial("tcp", s.address, &config)
+		t.assert(c == nil && err != nil, "hybrid required")
+		alert_err, ok := errors.as<*AlertError>(err)
+		t.assert(ok && alert_err.remote && alert_err.alert == .handshake_failure, "server's handshake_failure")
+	})
+}
+
+// Servers that accept only secp256r1 get a HelloRetryRequest, as the
+// client sends no secp256r1 key share in its first ClientHello.
+fn test_interop_secp256r1_server(t *testing.T) void {
+	with_go_server(t, []str{"-groups", "P256"}, s => {
+		state := echo(t, s, interop_config(), []u8("p256"), "P-256 server")
+		t.assert(state.group == group_secp256r1 && !state.hybrid_key_exchange, "Go: secp256r1")
+
+		config := interop_config()
+		config.groups = []u16{group_secp256r1}
+		state = echo(t, s, config, []u8("p256 only"), "P-256 only client")
+		t.assert(state.group == group_secp256r1, "Go: secp256r1 without a retry")
+	})
+	with_openssl_server(t, []str{"-groups", "P-256"}, s => {
+		state := reverse_line(t, s, interop_config(), "p256", "OpenSSL P-256 server")
+		t.assert(state.group == group_secp256r1 && !state.hybrid_key_exchange, "OpenSSL: secp256r1")
+	})
+}
+
+fn test_interop_secp384r1_server(t *testing.T) void {
+	with_go_server(t, []str{"-groups", "P384"}, s => {
+		state := echo(t, s, interop_config(), []u8("p384"), "P-384 server")
+		t.assert(state.group == group_secp384r1 && state.hello_retry_request, "Go: secp384r1 retry")
+	})
+	with_openssl_server(t, []str{"-groups", "P-384"}, s => {
+		state := reverse_line(t, s, interop_config(), "p384", "OpenSSL P-384 server")
+		t.assert(state.group == group_secp384r1 && state.hello_retry_request, "OpenSSL: secp384r1 retry")
+	})
+}
+
+fn test_interop_alpn_and_certificate_request(t *testing.T) void {
+	with_go_server(t, []str{"-alpn", "h2,http/1.1", "-request-client-cert"}, s => {
+		config := interop_config()
+		config.alpn_protocols = []str{"http/1.1"}
+		state := echo(t, s, config, []u8("GET / HTTP/1.1\r\n\r\n"), "ALPN")
+		t.assert(state.alpn_protocol == "http/1.1", "negotiated ALPN")
+
+		state = echo(t, s, interop_config(), []u8("no ALPN"), "no ALPN")
+		t.assert(state.alpn_protocol == "", "no ALPN offered")
+	})
+}
+
+// Runs body with OpenSSL's s_server in -rev mode, which answers each line reversed, with
+// a fresh self-signed ECDSA P-256 certificate.
+fn with_openssl_server(t *testing.T, args []str, body fn(*InteropServer) void) void {
+	openssl := os.getenv("BAF_TLS_INTEROP_OPENSSL")
+	if openssl == "" {
+		return
+	}
+	dir, err := os.mkdir_temp("", "baf-tls-interop-")
+	t.assert(err == nil, "temporary directory")
+	if err != nil {
+		return
+	}
+	defer os.remove_all(dir)
+	cert := dir + "/cert.pem"
+	key := dir + "/key.pem"
+	req := exec.command(openssl, []str{
+		"req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+		"-keyout", key, "-out", cert, "-subj", "/CN=interop.test", "-days", "1",
+	})
+	t.assert(req.run() == nil, "generate certificate")
+	all := []str{"s_server", "-accept", "ADDRESS", "-cert", cert, "-key", key, "-tls1_3", "-rev"}
+	all = append(all, ...args)
+	// s_server reports every connection on standard error.
+	with_interop_server(t, openssl, all, false, body)
+}
+
+// Sends a line to an s_server in -rev mode and checks the reversed reply.
+fn reverse_line(t *testing.T, s *InteropServer, config Config, line str, what str) ConnectionState {
+	c, err := dial("tcp", s.address, &config)
+	t.assert(err == nil, what + ": dial")
+	if err != nil {
+		t.error(err.error())
+		return ConnectionState{}
+	}
+	_, err = c.write([]u8(line + "\n"))
+	t.assert(err == nil, what + ": write")
+	reply := make([]u8, len(line) + 1)
+	_, err = io.read_full(c, reply)
+	t.assert(err == nil, what + ": read")
+	want := make([]u8, len(line) + 1)
+	for i := 0; i < len(line); i++ {
+		want[i] = line[len(line) - 1 - i]
+	}
+	want[len(line)] = '\n'
+	t.assert(bytes.equal(reply, want), what + ": reversed line")
+	state := c.connection_state()
+	t.assert(c.close() == nil, what + ": close")
+	return state
+}
+
+fn test_interop_openssl(t *testing.T) void {
+	with_openssl_server(t, nil, s => {
+		state := reverse_line(t, s, interop_config(), "hello, OpenSSL", "default")
+		t.assert(state.group == group_x25519_mlkem768 && state.hybrid_key_exchange, "hybrid group by default")
+		t.assert(state.signature_scheme == scheme_ecdsa_secp256r1_sha256, "signature scheme")
+		t.assert(len(state.peer_certificates) == 1, "peer certificate")
+
+		for _, id := range []u16{suite_aes_128_gcm_sha256, suite_aes_256_gcm_sha384, suite_chacha20_poly1305_sha256} {
+			config := interop_config()
+			config.cipher_suites = []u16{id}
+			state = reverse_line(t, s, config, string_of_length(15000), cipher_suite_name(id))
+			t.assert(state.cipher_suite == id, cipher_suite_name(id) + ": negotiated")
+		}
+
+		config := interop_config()
+		config.key_share_groups = []u16{group_x25519}
+		state = reverse_line(t, s, config, "retry", "HelloRetryRequest")
+		t.assert(state.group == group_x25519_mlkem768, "HelloRetryRequest group")
+	})
+}
+
+fn string_of_length(n i64) str {
+	out := make([]u8, n)
+	for i := 0; i < n; i++ {
+		out[i] = u8('a') + u8(i % 26)
+	}
+	return str(out)
+}
+
+fn test_interop_openssl_options(t *testing.T) void {
+	with_openssl_server(t, []str{"-groups", "x25519", "-alpn", "h2,http/1.1", "-verify", "1"}, s => {
+		config := interop_config()
+		config.alpn_protocols = []str{"http/1.1", "h2"}
+		state := reverse_line(t, s, config, "classical", "X25519 server")
+		t.assert(state.group == group_x25519, "falls back to X25519")
+		t.assert(state.alpn_protocol == "h2" || state.alpn_protocol == "http/1.1", "negotiated ALPN")
+
+		config = interop_config()
+		config.key_share_groups = []u16{group_x25519_mlkem768}
+		state = reverse_line(t, s, config, "retry", "HelloRetryRequest for X25519")
+		t.assert(state.group == group_x25519, "HelloRetryRequest group")
+
+		config = interop_config()
+		config.require_hybrid_key_exchange = true
+		c, err := dial("tcp", s.address, &config)
+		t.assert(c == nil && err != nil, "hybrid required")
+		alert_err, ok := errors.as<*AlertError>(err)
+		t.assert(ok && alert_err.remote && alert_err.alert == .handshake_failure, "server's handshake_failure")
+	})
+}
+
+fn roots_from_file(t *testing.T, path str) *x509.CertPool {
+	pem, err := os.read_file(path)
+	t.assert(err == nil, "read root certificate")
+	roots := x509.new_cert_pool()
+	t.assert(roots.append_certs_from_pem(pem) == nil, "parse root certificate")
+	return roots
+}
+
+// Verified connections to Go servers with Ed25519, RSA, ECDSA and ML-DSA
+// chains.
+fn test_interop_verified_go(t *testing.T) void {
+	if os.getenv("BAF_TLS_INTEROP_SERVER") == "" {
+		return
+	}
+	dir, err := os.mkdir_temp("", "baf-tls-interop-")
+	t.assert(err == nil, "temporary directory")
+	defer os.remove_all(dir)
+	root_file := dir + "/root.pem"
+	kinds := []str{"ed25519", "rsa", "p256", "p384", "mldsa44", "mldsa65", "mldsa87"}
+	schemes := []u16{
+		scheme_ed25519, scheme_rsa_pss_rsae_sha256, scheme_ecdsa_secp256r1_sha256, scheme_ecdsa_secp384r1_sha384,
+		scheme_mldsa44, scheme_mldsa65, scheme_mldsa87,
+	}
+	for i, kind := range kinds {
+		with_go_server(t, []str{"-chain", kind, "-root-file", root_file}, s => {
+			config := Config{server_name: "interop.test", root_cas: roots_from_file(t, root_file)}
+			state := echo(t, s, config, pattern(100000), kind + ": verified")
+			t.assert(state.signature_scheme == schemes[i], kind + ": CertificateVerify scheme")
+			t.assert(len(state.verified_chains) == 1 && len(state.verified_chains[0]) == 3, kind + ": verified chain")
+
+			config.server_name = "other.test"
+			c, err := dial("tcp", s.address, &config)
+			t.assert(c == nil, kind + ": wrong name")
+			alert_err, ok := errors.as<*AlertError>(err)
+			t.assert(ok && !alert_err.remote && alert_err.alert == .bad_certificate, kind + ": bad_certificate for a wrong name")
+
+			config = Config{server_name: "interop.test", root_cas: x509.new_cert_pool()}
+			c, err = dial("tcp", s.address, &config)
+			t.assert(c == nil, kind + ": untrusted root")
+			alert_err, ok = errors.as<*AlertError>(err)
+			t.assert(ok && !alert_err.remote && alert_err.alert == .unknown_ca, kind + ": unknown_ca for an untrusted root")
+		})
+	}
+}
+
+// Verified connections to OpenSSL's s_server with a root and leaf made by
+// the openssl command, for Ed25519, RSA, P-256, P-384 and ML-DSA keys.
+fn test_interop_verified_openssl(t *testing.T) void {
+	openssl := os.getenv("BAF_TLS_INTEROP_OPENSSL")
+	if openssl == "" {
+		return
+	}
+	dir, err := os.mkdir_temp("", "baf-tls-interop-")
+	t.assert(err == nil, "temporary directory")
+	defer os.remove_all(dir)
+	run := (args []str) => {
+		cmd := exec.command(openssl, args)
+		cmd.stderr = os.stderr()
+		t.assert(cmd.run() == nil, "openssl " + args[0])
+	}
+	t.assert(os.write_file(dir + "/leaf.ext", []u8("subjectAltName=DNS:interop.test\nextendedKeyUsage=serverAuth\n"), 0x180) == nil, "extensions")
+	algorithms := [][]str{
+		[]str{"-algorithm", "ed25519"},
+		[]str{"-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"},
+		[]str{"-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"},
+		[]str{"-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-384"},
+		[]str{"-algorithm", "ML-DSA-44"},
+		[]str{"-algorithm", "ML-DSA-65"},
+		[]str{"-algorithm", "ML-DSA-87"},
+	}
+	schemes := []u16{
+		scheme_ed25519, scheme_rsa_pss_rsae_sha256, scheme_ecdsa_secp256r1_sha256, scheme_ecdsa_secp384r1_sha384,
+		scheme_mldsa44, scheme_mldsa65, scheme_mldsa87,
+	}
+	for i, algorithm := range algorithms {
+		genpkey := (out str) => {
+			args := []str{"genpkey"}
+			args = append(args, ...algorithm)
+			args = append(args, ...[]str{"-out", out})
+			run(args)
+		}
+		genpkey(dir + "/root.key")
+		run([]str{"req", "-x509", "-key", dir + "/root.key", "-subj", "/CN=OpenSSL Root", "-days", "1", "-out", dir + "/root.pem"})
+		genpkey(dir + "/leaf.key")
+		run([]str{"req", "-new", "-key", dir + "/leaf.key", "-subj", "/CN=interop.test", "-out", dir + "/leaf.csr"})
+		run([]str{
+			"x509", "-req", "-in", dir + "/leaf.csr", "-CA", dir + "/root.pem", "-CAkey", dir + "/root.key",
+			"-days", "1", "-extfile", dir + "/leaf.ext", "-out", dir + "/leaf.pem",
+		})
+		args := []str{"s_server", "-accept", "ADDRESS", "-cert", dir + "/leaf.pem", "-key", dir + "/leaf.key", "-tls1_3", "-rev"}
+		with_interop_server(t, openssl, args, false, s => {
+			config := Config{server_name: "interop.test", root_cas: roots_from_file(t, dir + "/root.pem")}
+			state := reverse_line(t, s, config, "verified", algorithm[1])
+			t.assert(state.signature_scheme == schemes[i], algorithm[1] + ": CertificateVerify scheme")
+			t.assert(len(state.verified_chains) == 1 && len(state.verified_chains[0]) == 2, algorithm[1] + ": verified chain")
+		})
+	}
+}

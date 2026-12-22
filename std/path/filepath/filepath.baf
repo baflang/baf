@@ -1,0 +1,288 @@
+//! Manipulate filesystem paths for the target operating system.
+//!
+//! Baf targets Linux, so paths are byte strings separated by `/`, a path
+//! is absolute when it starts with `/`, and `$PATH`-style lists use `:`.
+//! The lexical functions (`clean`, `join`, `split`, `rel` and friends) never
+//! touch the filesystem. `abs`, `glob` and `walk_dir` do.
+//!
+//! ```baf
+//! import (
+//!     "fmt"
+//!     "path/filepath"
+//! )
+//!
+//! fn main() void {
+//!     p := filepath.join("/srv/www", "../logs", "access.log")
+//!     fmt.println(p)                  // /srv/logs/access.log
+//!     fmt.println(filepath.ext(p))    // .log
+//!     fmt.println(filepath.dir(p))    // /srv/logs
+//! }
+//! ```
+
+import (
+	"os"
+	"strings"
+)
+
+// The byte that separates path components.
+pub const separator u8 = '/'
+
+// The byte that separates entries in a path list such as `$PATH`.
+pub const list_separator u8 = ':'
+
+// Returns the shortest path name equivalent to path by lexical processing.
+// Repeated separators collapse to one, `.` components are removed, and each
+// `..` removes the non-`..` component before it. A `..` directly after the
+// root is dropped, since `/..` is `/`. The result ends in a separator only
+// when it is the root `/`, and an empty result becomes `.`.
+pub fn clean(path str) str {
+	n := len(path)
+	if n == 0 {
+		return "."
+	}
+	rooted := path[0] == separator
+	// The output never exceeds the input, so one buffer of len(path) suffices.
+	out := make([]u8, n)
+	w := 0
+	r := 0
+	// Index in out below which `..` cannot backtrack.
+	dotdot := 0
+	if rooted {
+		out[0] = separator
+		w = 1
+		r = 1
+		dotdot = 1
+	}
+	for r < n {
+		c := path[r]
+		if c == separator {
+			r++
+		} else if c == '.' && (r + 1 == n || path[r + 1] == separator) {
+			r++
+		} else if c == '.' && path[r + 1] == '.' && (r + 2 == n || path[r + 2] == separator) {
+			r += 2
+			if w > dotdot {
+				w--
+				for w > dotdot && out[w] != separator {
+					w--
+				}
+			} else if !rooted {
+				if w > 0 {
+					out[w] = separator
+					w++
+				}
+				out[w] = '.'
+				out[w + 1] = '.'
+				w += 2
+				dotdot = w
+			}
+		} else {
+			if (rooted && w != 1) || (!rooted && w != 0) {
+				out[w] = separator
+				w++
+			}
+			for r < n && path[r] != separator {
+				out[w] = path[r]
+				w++
+				r++
+			}
+		}
+	}
+	if w == 0 {
+		return "."
+	}
+	return str(out[:w])
+}
+
+// Joins the non-empty elements with separators and cleans the result.
+// Returns "" when every element is empty or there are none. To join a
+// slice, spread it: `join(...parts)`.
+pub fn join(elems ...str) str {
+	var b strings.Builder
+	for _, e := range elems {
+		if e == "" {
+			continue
+		}
+		if b.len() > 0 {
+			_ = b.write_byte(separator)
+		}
+		_, _ = b.write_string(e)
+	}
+	if b.len() == 0 {
+		return ""
+	}
+	return clean(b.string())
+}
+
+// Splits path after its final separator into a directory and a file name.
+// The directory keeps its trailing separator, so `dir + file == path`.
+// Without a separator, returns "" and path.
+pub fn split(path str) (str, str) {
+	i := strings.last_index_byte(path, separator)
+	return path[:i + 1], path[i + 1:]
+}
+
+// Returns the last element of path. Trailing separators are removed first.
+// Returns "." for an empty path and "/" for a path of only separators.
+pub fn base(path str) str {
+	if path == "" {
+		return "."
+	}
+	for len(path) > 0 && path[len(path) - 1] == separator {
+		path = path[:len(path) - 1]
+	}
+	if path == "" {
+		return "/"
+	}
+	return path[strings.last_index_byte(path, separator) + 1:]
+}
+
+// Returns all but the last element of path, cleaned. Trailing separators
+// are not removed first, so `dir("a/b/")` is `a/b`. Returns "." when path
+// has no separator.
+pub fn dir(path str) str {
+	return clean(path[:strings.last_index_byte(path, separator) + 1])
+}
+
+// Returns the extension of the last element of path: the suffix starting
+// at its final dot, or "" when that element has no dot.
+pub fn ext(path str) str {
+	for i := len(path) - 1; i >= 0 && path[i] != separator; i-- {
+		if path[i] == '.' {
+			return path[i:]
+		}
+	}
+	return ""
+}
+
+// Reports whether path is absolute.
+pub fn is_abs(path str) bool {
+	return len(path) > 0 && path[0] == separator
+}
+
+// Reports whether path, using only lexical analysis, stays within the
+// directory it is evaluated in: it is relative, not empty, and does not
+// climb above its starting point with `..`. `is_local("a/../b")` is true;
+// `is_local("../a")`, `is_local("/a")` and `is_local("")` are false.
+pub fn is_local(path str) bool {
+	if path == "" || is_abs(path) {
+		return false
+	}
+	c := clean(path)
+	return c != ".." && !strings.has_prefix(c, "../")
+}
+
+// Returns an absolute, cleaned form of path. A relative path is joined to
+// the current working directory. Fails only when the working directory
+// cannot be read.
+pub fn abs(path str) (str, error) {
+	if is_abs(path) {
+		return clean(path), nil
+	}
+	wd := try os.getwd()
+	return join(wd, path), nil
+}
+
+type RelError struct {
+	base   str
+	target str
+}
+
+fn rel_error(base_path str, target str) error {
+	e := new(RelError)
+	e.base = base_path
+	e.target = target
+	return e
+}
+
+// Returns the message naming both paths.
+pub fn (e *RelError) error() str {
+	return "rel: can't make " + e.target + " relative to " + e.base
+}
+
+// Returns a relative path that is lexically equivalent to target when joined
+// to base_path, so `join(base_path, rel(base_path, target))` cleans to
+// `clean(target)`. Both paths must be absolute or both relative. Fails when
+// they differ, or when base_path climbs through `..` further than target, as
+// the result would depend on directory names that are not known.
+pub fn rel(base_path str, target str) (str, error) {
+	b := clean(base_path)
+	t := clean(target)
+	if b == t {
+		return ".", nil
+	}
+	if b == "." {
+		b = ""
+	}
+	if t == "." {
+		t = ""
+	}
+	if is_abs(b) != is_abs(t) {
+		return "", rel_error(base_path, target)
+	}
+	// Find the end of the longest common sequence of whole components.
+	bl := len(b)
+	tl := len(t)
+	b0 := 0
+	bi := 0
+	t0 := 0
+	ti := 0
+	for {
+		for bi < bl && b[bi] != separator {
+			bi++
+		}
+		for ti < tl && t[ti] != separator {
+			ti++
+		}
+		if b[b0:bi] != t[t0:ti] {
+			break
+		}
+		if bi < bl {
+			bi++
+		}
+		if ti < tl {
+			ti++
+		}
+		b0 = bi
+		t0 = ti
+	}
+	if b[b0:bi] == ".." {
+		return "", rel_error(base_path, target)
+	}
+	if b0 == bl {
+		return t[t0:], nil
+	}
+	// Base has components left: climb out of each one.
+	seps := strings.count_byte(b[b0:bl], separator)
+	var out strings.Builder
+	_, _ = out.write_string("..")
+	for i := 0; i < seps; i++ {
+		_, _ = out.write_string("/..")
+	}
+	if t0 != tl {
+		_ = out.write_byte(separator)
+		_, _ = out.write_string(t[t0:])
+	}
+	return out.string(), nil
+}
+
+// Splits a list of paths joined by list_separator, such as `$PATH`.
+// Returns an empty slice for an empty list. Empty entries are kept.
+pub fn split_list(list str) []str {
+	if list == "" {
+		return []str{}
+	}
+	return strings.split(list, ":")
+}
+
+// Returns path with each separator replaced by `/`. On Linux this returns
+// path unchanged. Use it to write portable slash-separated names.
+pub fn to_slash(path str) str {
+	return path
+}
+
+// Returns path with each `/` replaced by separator. On Linux this returns
+// path unchanged.
+pub fn from_slash(path str) str {
+	return path
+}

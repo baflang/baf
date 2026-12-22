@@ -1,0 +1,264 @@
+// A mutation fuzzer for parsers of untrusted input.
+//
+// `t.fuzz(seeds, target)` calls target on every prefix of every seed, then
+// on inputs made by stacking random mutations on the seeds: bit flips,
+// boundary values written over bytes and 16- and 24-bit lengths, deleted,
+// inserted and duplicated ranges, and splices of two seeds. There is no
+// coverage feedback, so seeds should be well-formed inputs that already
+// reach deep into the parser; mutations then break their length fields and
+// structure.
+//
+// A panic exits the process, so the target needs no checks of its own to
+// find one: the panic prints the input it was running on, in hex, after its
+// stack trace. The target can also check invariants with `t.assert`.
+//
+// Runs are deterministic. `BAF_FUZZ_ITERATIONS` sets the number of mutated
+// inputs per call (default 2000), and `BAF_FUZZ_SEED` changes which ones
+// they are, so a long run can look further than the test suite does:
+//
+// ```sh
+// BAF_FUZZ_ITERATIONS=1000000 BAF_FUZZ_SEED=7 baf test std/net/tls
+// ```
+
+import "sys"
+
+extern fn baf_os_envc() i64
+extern fn baf_os_env_copy(index i64, dst *u8, cap i64) i64
+extern runtime fn baf_rt_set_fuzz_input(data u64, len i64) void
+
+const default_fuzz_iterations i64 = 2000
+
+// Calls target on each prefix of each seed and on mutations of the seeds.
+// See the top of this file.
+pub fn (self *T) fuzz(seeds [][]u8, target fn([]u8) void) void {
+	if len(seeds) == 0 {
+		self.error("fuzz: no seeds")
+		return
+	}
+	iterations := fuzz_env_int("BAF_FUZZ_ITERATIONS", default_fuzz_iterations)
+	var m Mutator
+	m.state = u64(fuzz_env_int("BAF_FUZZ_SEED", 1)) * 0x9e3779b97f4a7c15
+	m.seeds = seeds
+	m.max_len = 64
+	for i := 0; i < len(seeds); i++ {
+		if 2 * len(seeds[i]) + 64 > m.max_len {
+			m.max_len = 2 * len(seeds[i]) + 64
+		}
+	}
+
+	for i := 0; i < len(seeds); i++ {
+		seed := seeds[i]
+		// Every prefix of a short seed; about 512 spread over a long one.
+		step := len(seed) / 512 + 1
+		for n := 0; n <= len(seed); n += step {
+			run_fuzz_target(target, clone_bytes(seed[:n]))
+		}
+	}
+	for i := 0; i < iterations; i++ {
+		run_fuzz_target(target, m.next())
+	}
+}
+
+fn run_fuzz_target(target fn([]u8) void, data []u8) void {
+	baf_rt_set_fuzz_input(sys.slice_data_addr(data), len(data))
+	target(data)
+	// Using data after the call keeps it alive while the target runs.
+	baf_rt_set_fuzz_input(sys.slice_data_addr(data), -1)
+}
+
+fn clone_bytes(b []u8) []u8 {
+	out := make([]u8, len(b))
+	_ = copy(out, b)
+	return out
+}
+
+type Mutator struct {
+	state   u64
+	seeds   [][]u8
+	max_len i64
+}
+
+// splitmix64.
+fn (m *Mutator) next_u64() u64 {
+	m.state += 0x9e3779b97f4a7c15
+	z := m.state
+	z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+	z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+	return z ^ (z >> 31)
+}
+
+// Returns a value in [0, n), for n > 0.
+fn (m *Mutator) below(n i64) i64 {
+	return i64(m.next_u64() % u64(n))
+}
+
+fn (m *Mutator) pick_seed() []u8 {
+	return m.seeds[m.below(len(m.seeds))]
+}
+
+// Values that sit on the edges parsers check: zero, one, sign bits, all ones.
+fn (m *Mutator) boundary(bits i64) u64 {
+	max := (u64(1) << u64(bits)) - 1
+	switch m.below(8) {
+	case 0:
+		return 0
+	case 1:
+		return 1
+	case 2:
+		return max
+	case 3:
+		return max - 1
+	case 4:
+		return u64(1) << u64(bits - 1)
+	case 5:
+		return (u64(1) << u64(bits - 1)) - 1
+	case 6:
+		return u64(m.below(64))
+	}
+	return max - u64(m.below(64))
+}
+
+// Returns a mutated copy of a seed.
+fn (m *Mutator) next() []u8 {
+	data := clone_bytes(m.pick_seed())
+	count := 1 + m.below(4)
+	if m.below(4) == 0 {
+		count += m.below(12)
+	}
+	for i := 0; i < count; i++ {
+		data = m.mutate(data)
+	}
+	if len(data) > m.max_len {
+		data = data[:m.max_len]
+	}
+	return data
+}
+
+fn (m *Mutator) mutate(data []u8) []u8 {
+	n := len(data)
+	if n == 0 {
+		return m.insert(data, 0, 1 + m.below(8))
+	}
+	switch m.below(11) {
+	case 0: // flip a bit
+		data[m.below(n)] ^= u8(1) << u8(m.below(8))
+	case 1: // a random byte
+		data[m.below(n)] = u8(m.next_u64())
+	case 2: // a boundary byte
+		data[m.below(n)] = u8(m.boundary(8))
+	case 3: // a 16-bit boundary or nearby length, big-endian
+		if n >= 2 {
+			at := m.below(n - 1)
+			v := m.boundary(16)
+			if m.below(2) == 0 {
+				// Near the bytes that follow, so lengths land just
+				// inside or just past the end.
+				v = u64(n - at - 2 + m.below(5) - 2)
+			}
+			data[at] = u8(v >> 8)
+			data[at + 1] = u8(v)
+		}
+	case 4: // a 24-bit boundary or nearby length, big-endian
+		if n >= 3 {
+			at := m.below(n - 2)
+			v := m.boundary(24)
+			if m.below(2) == 0 {
+				v = u64(n - at - 3 + m.below(5) - 2)
+			}
+			data[at] = u8(v >> 16)
+			data[at + 1] = u8(v >> 8)
+			data[at + 2] = u8(v)
+		}
+	case 5: // delete a range
+		at := m.below(n)
+		k := 1 + m.below(m.small_len(n - at))
+		return concat_bytes(data[:at], data[at + k:])
+	case 6: // insert random bytes
+		return m.insert(data, m.below(n + 1), 1 + m.below(16))
+	case 7: // duplicate a range
+		at := m.below(n)
+		k := 1 + m.below(m.small_len(n - at))
+		chunk := clone_bytes(data[at:at + k])
+		to := m.below(n + 1)
+		return concat3_bytes(data[:to], chunk, data[to:])
+	case 8: // truncate
+		return data[:m.below(n)]
+	case 9: // splice: a prefix of this input, a suffix of another seed
+		other := m.pick_seed()
+		at := m.below(n + 1)
+		from := m.below(len(other) + 1)
+		return concat_bytes(data[:at], other[from:])
+	case 10: // overwrite a range with a copy of another part
+		at := m.below(n)
+		from := m.below(n)
+		k := 1 + m.below(m.small_len(n - at))
+		if from + k > n {
+			k = n - from
+		}
+		chunk := clone_bytes(data[from:from + k])
+		_ = copy(data[at:], chunk)
+	}
+	return data
+}
+
+// Mostly short ranges, sometimes up to the limit.
+fn (m *Mutator) small_len(limit i64) i64 {
+	if limit > 8 && m.below(4) != 0 {
+		return 8
+	}
+	return limit
+}
+
+fn (m *Mutator) insert(data []u8, at i64, k i64) []u8 {
+	chunk := make([]u8, k)
+	for i := 0; i < k; i++ {
+		chunk[i] = u8(m.next_u64())
+	}
+	return concat3_bytes(data[:at], chunk, data[at:])
+}
+
+fn concat_bytes(a []u8, b []u8) []u8 {
+	out := make([]u8, len(a) + len(b))
+	_ = copy(out, a)
+	_ = copy(out[len(a):], b)
+	return out
+}
+
+fn concat3_bytes(a []u8, b []u8, c []u8) []u8 {
+	out := make([]u8, len(a) + len(b) + len(c))
+	_ = copy(out, a)
+	_ = copy(out[len(a):], b)
+	_ = copy(out[len(a) + len(b):], c)
+	return out
+}
+
+// Reads a nonnegative decimal environment variable, or returns def when it
+// is unset or not a number.
+fn fuzz_env_int(key str, def i64) i64 {
+	n := baf_os_envc()
+	for i := 0; i < n; i++ {
+		size := baf_os_env_copy(i, nil, 0)
+		if size <= len(key) {
+			continue
+		}
+		buf := make([]u8, size)
+		_ = baf_os_env_copy(i, &buf[0], size)
+		if str(buf[:len(key)]) != key || buf[len(key)] != u8('=') {
+			continue
+		}
+		value := buf[len(key) + 1:]
+		if len(value) == 0 || len(value) > 18 {
+			return def
+		}
+		v := 0
+		for j := 0; j < len(value); j++ {
+			c := value[j]
+			if c < u8('0') || c > u8('9') {
+				return def
+			}
+			v = v * 10 + i64(c - u8('0'))
+		}
+		return v
+	}
+	return def
+}

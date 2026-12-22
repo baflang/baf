@@ -1,0 +1,158 @@
+import (
+	"strconv"
+	"testing"
+)
+
+// Work is batched up to max_repeats times per sample, as long as the sample
+// stays below about this many instructions (a few milliseconds).
+const sample_budget u64 = 32000000
+const max_repeats u64 = 16
+
+// The smallest spread of medians that counts as a difference. One-time
+// differences of a few instructions remain even in single invocations.
+const min_difference u64 = 4
+
+// Asserts equal instruction counts, to within the resolution of the PMU.
+// Each preparation modifies the same input buffers outside the measurement,
+// keeping lengths, addresses and allocation history fixed. Each child runs
+// with GC disabled.
+//
+// Some CPUs count an extra instruction or so for every interrupt, so the
+// noise in a sample grows with its running time: about one per timer tick.
+// Fast work is repeated to resolve less than one instruction per invocation.
+// Slow work, such as RSA signing, runs once per sample, since a batch would
+// add more noise than resolution; differences below min_difference
+// instructions per sample then go undetected. On a noisy counter, increase
+// the number of samples, not the batch size.
+pub fn expect_same_count(t *testing.T, what str, prepare []fn() void, work fn() void) void {
+	counts, ok := compare_counts(prepare, work)
+	if ok {
+		return
+	}
+	if len(counts) == 0 {
+		t.error(what + ": missing instruction sample")
+		return
+	}
+	line := what + ": different instruction counts:"
+	for _, c := range counts {
+		line = line + " " + strconv.format_u64(c, 10)
+	}
+	t.error(line)
+}
+
+// Returns the median count of work after each preparation and whether they
+// agree, or no counts if a measurement failed.
+fn compare_counts(prepare []fn() void, work fn() void) ([]u64, bool) {
+	var snap Snapshot
+	prepare[0]()
+	cost, ok := snap.count(1, work)
+	if !ok || cost == 0 {
+		return nil, false
+	}
+	repeats := sample_budget / cost
+	if repeats < 1 {
+		repeats = 1
+	}
+	if repeats > max_repeats {
+		repeats = max_repeats
+	}
+	limit := repeats
+	if limit < min_difference {
+		limit = min_difference
+	}
+	var counts []u64
+	for _, runs := range []i64{7, 21, 61} {
+		counts = median_counts(prepare, i64(repeats), runs, work)
+		if len(counts) == 0 {
+			return nil, false
+		}
+		low := counts[0]
+		high := low
+		for _, c := range counts {
+			if c < low {
+				low = c
+			}
+			if c > high {
+				high = c
+			}
+		}
+		if high - low < limit {
+			return counts, true
+		}
+		// A much larger discrepancy cannot be explained by counter noise.
+		// Fail without retrying it.
+		if high - low > limit * 4 {
+			break
+		}
+	}
+	return counts, false
+}
+
+fn median_counts(prepare []fn() void, repeats i64, runs i64, work fn() void) []u64 {
+	samples := make([][]u64, len(prepare))
+	for i := range samples {
+		samples[i] = make([]u64, runs)
+	}
+	var snap Snapshot
+	for r := 0; r < runs; r++ {
+		for i, setup := range prepare {
+			setup()
+			c, ok := snap.count(repeats, work)
+			if !ok || c == 0 {
+				return nil
+			}
+			// Insertion sort the samples to obtain the median, which
+			// rejects occasional interrupts and performance counter noise.
+			j := r
+			for j > 0 && samples[i][j - 1] > c {
+				samples[i][j] = samples[i][j - 1]
+				j--
+			}
+			samples[i][j] = c
+		}
+	}
+	counts := make([]u64, len(prepare))
+	for i := range counts {
+		counts[i] = samples[i][runs / 2]
+	}
+	return counts
+}
+
+// Fixed-length zero, maximal, alternating, sparse and pseudorandom inputs.
+// These are deterministic test data, never keys for actual use.
+pub fn byte_classes(size i64) [][]u8 {
+	var classes [][]u8
+	state := u64(7)
+	for _, value := range []u8{0, 255, 0xaa, 0x55, 1} {
+		b := make([]u8, size)
+		for i := range b {
+			b[i] = value
+		}
+		classes = append(classes, b)
+	}
+	for j := 0; j < 3; j++ {
+		b := make([]u8, size)
+		for i := range b {
+			state = state * 6364136223846793005 + 1
+			b[i] = u8(state >> 32)
+		}
+		classes = append(classes, b)
+	}
+	return classes
+}
+
+// Valid big-endian scalars of a NIST group order, including 1 and n-1.
+// Both supported orders are odd and greater than 2^(bits-1).
+pub fn scalar_classes(order []u8) [][]u8 {
+	one := make([]u8, len(order))
+	one[len(one) - 1] = 1
+	last := make([]u8, len(order))
+	_ = copy(last, order)
+	last[len(last) - 1]--
+	classes := [][]u8{one, last}
+	for _, b := range byte_classes(len(order))[2:] {
+		b[0] &= 0x7f
+		classes = append(classes, b)
+	}
+	return classes
+}

@@ -1,0 +1,494 @@
+// Static Twig-like linker: flattens extends chains, resolves {% block %}
+// overrides and {{ parent() }} calls, expands {% include %} directives, and
+// merges adjacent static text runs across block/include boundaries.
+
+import "strings"
+
+const max_extends_depth i64 = 32
+const max_include_depth i64 = 32
+
+type BlockDefRef struct {
+	tpl_idx   i64
+	node_id   i32
+	parent_id i64 // index into block_stack for {{ parent() }}, -1 if none
+}
+
+type Linker struct {
+	load_fn   fn(name str) (ParsedTemplate, error)
+	cache     map[str]i64
+	templates []ParsedTemplate
+	out       LinkedProgram
+	// Per-block inheritance chain: maps block name to list of definitions from
+	// base (index 0) to most-derived child (last index).
+	chains    map[str][]BlockDefRef
+}
+
+// link_template resolves all static extends/block/parent()/include directives
+// starting from entry, using load_fn to fetch referenced templates.
+pub fn link_template(entry str, load_fn fn(name str) (ParsedTemplate, error)) (LinkedProgram, error) {
+	l := Linker{
+		load_fn: load_fn,
+		cache: make(map[str]i64),
+		templates: make([]ParsedTemplate, 0, 8),
+		chains: make(map[str][]BlockDefRef),
+		out: LinkedProgram{
+			name: entry,
+			nodes: make([]Node, 0, 32),
+			children: make([]i32, 0, 32),
+			exprs: make([]Expr, 0, 32),
+			steps: make([]PathStep, 0, 16),
+			args: make([]i32, 0, 8),
+			branches: make([]Branch, 0, 8),
+		},
+	}
+	entry_idx := try l.load_cached(entry)
+	// Walk extends chain from child up to root base template.
+	order := make([]i64, 0, 4)
+	seen := make(map[str]bool)
+	cur := entry_idx
+	for {
+		tname := l.templates[cur].name
+		if seen[tname] or false {
+			return LinkedProgram{}, new_template_error(tname, 0, 0, "cyclic extends chain involving '" + tname + "'")
+		}
+		seen[tname] = true
+		if len(order) >= max_extends_depth {
+			return LinkedProgram{}, new_template_error(tname, 0, 0, "extends nesting exceeded maximum depth")
+		}
+		order = append(order, cur)
+		if !l.templates[cur].has_extends {
+			break
+		}
+		parent_name := resolve_relative(tname, l.templates[cur].extends)
+		cur = try l.load_cached(parent_name)
+	}
+	// Register block definitions from root base (last in order) down to child (index 0).
+	for i := len(order) - 1; i >= 0; i-- {
+		ti := order[i]
+		tpl := l.templates[ti]
+		for _, be := range tpl.blocks {
+			chain := l.chains[be.name] or []BlockDefRef{}
+			parent_pos := len(chain) - 1
+			chain = append(chain, BlockDefRef{tpl_idx: ti, node_id: be.node, parent_id: parent_pos})
+			l.chains[be.name] = chain
+		}
+	}
+	root_idx := order[len(order) - 1]
+	root_tpl := l.templates[root_idx]
+	inc_stack := make([]str, 0, 4)
+	kids := try l.emit_children(root_idx, root_tpl.root_start, root_tpl.root_len, "", -1, inc_stack)
+	start := i32(len(l.out.children))
+	for _, k := range kids {
+		l.out.children = append(l.out.children, k)
+	}
+	l.out.root_start = start
+	l.out.root_len = i32(len(kids))
+	return l.out, nil
+}
+
+fn (l *Linker) load_cached(name str) (i64, error) {
+	if idx, ok := l.cache[name]; ok {
+		return idx, nil
+	}
+	tpl := try l.load_fn(name)
+	if tpl.name == "" {
+		tpl.name = name
+	}
+	idx := len(l.templates)
+	l.templates = append(l.templates, tpl)
+	l.cache[name] = idx
+	return idx, nil
+}
+
+fn resolve_relative(from str, target str) str {
+	if len(target) == 0 {
+		return target
+	}
+	if strings.has_prefix(target, "./") {
+		target = target[2:]
+	}
+	if strings.index_byte(from, '/') < 0 || strings.has_prefix(target, "/") {
+		return strings.trim_prefix(target, "/")
+	}
+	// If the exact path is relative to root, callers typically write "partials/x.html"
+	// or "base.html". Preserve clean explicit paths; fs.FS loader can check both.
+	return target
+}
+
+fn (l *Linker) copy_expr(ti i64, eid i32) i32 {
+	if eid < 0 {
+		return -1
+	}
+	tpl := l.templates[ti]
+	e := tpl.exprs[i64(eid)]
+	var left_id i32 = -1
+	var right_id i32 = -1
+	switch e.kind {
+	case .unary_not, .unary_neg, .pipe:
+		left_id = l.copy_expr(ti, e.left)
+	case .binary:
+		left_id = l.copy_expr(ti, e.left)
+		right_id = l.copy_expr(ti, e.right)
+	default:
+		left_id = -1
+		right_id = -1
+	}
+	ne := Expr{
+		kind: e.kind,
+		op: e.op,
+		line: e.line,
+		col: e.col,
+		bool_val: e.bool_val,
+		int_val: e.int_val,
+		float_val: e.float_val,
+		str_val: e.str_val,
+		root_kind: e.root_kind,
+		var_name: e.var_name,
+		left: left_id,
+		right: right_id,
+	}
+	if e.step_len > 0 {
+		sstart := i32(len(l.out.steps))
+		for i := i32(0); i < e.step_len; i++ {
+			l.out.steps = append(l.out.steps, tpl.steps[i64(e.step_start + i)])
+		}
+		ne.step_start = sstart
+		ne.step_len = e.step_len
+	}
+	if e.arg_len > 0 {
+		local_args := make([]i32, 0, i64(e.arg_len))
+		for i := i32(0); i < e.arg_len; i++ {
+			local_args = append(local_args, l.copy_expr(ti, tpl.args[i64(e.arg_start + i)]))
+		}
+		astart := i32(len(l.out.args))
+		for _, a := range local_args {
+			l.out.args = append(l.out.args, a)
+		}
+		ne.arg_start = astart
+		ne.arg_len = e.arg_len
+	}
+	id := i32(len(l.out.exprs))
+	l.out.exprs = append(l.out.exprs, ne)
+	return id
+}
+
+fn (l *Linker) add_out_node(n Node) i32 {
+	id := i32(len(l.out.nodes))
+	l.out.nodes = append(l.out.nodes, n)
+	return id
+}
+
+fn (l *Linker) push_text(kids []i32, line i64, col i64, text str) []i32 {
+	if len(text) == 0 {
+		return kids
+	}
+	// Merge adjacent literal text runs across block and include boundaries!
+	if len(kids) > 0 {
+		last := i64(kids[len(kids) - 1])
+		if l.out.nodes[last].kind == .text {
+			l.out.nodes[last].text = l.out.nodes[last].text + text
+			return kids
+		}
+	}
+	return append(kids, l.add_out_node(Node{kind: .text, line: line, col: col, text: text}))
+}
+
+fn (l *Linker) emit_children(ti i64, start i32, count i32, active_block str, parent_pos i64, inc_stack []str) ([]i32, error) {
+	kids := make([]i32, 0, i64(count))
+	tpl := l.templates[ti]
+	for i := i32(0); i < count; i++ {
+		nid := tpl.children[i64(start + i)]
+		kids = try l.emit_node(ti, nid, kids, active_block, parent_pos, inc_stack)
+	}
+	return kids, nil
+}
+
+fn (l *Linker) append_out_children(kids []i32) (i32, i32) {
+	s := i32(len(l.out.children))
+	for _, k := range kids {
+		l.out.children = append(l.out.children, k)
+	}
+	return s, i32(len(kids))
+}
+
+fn (l *Linker) emit_node(ti i64, nid i32, kids []i32, active_block str, parent_pos i64, inc_stack []str) ([]i32, error) {
+	tpl := l.templates[ti]
+	n := tpl.nodes[i64(nid)]
+	switch n.kind {
+	case .text:
+		return l.push_text(kids, n.line, n.col, n.text), nil
+	case .output:
+		e := tpl.exprs[i64(n.expr)]
+		if e.kind == .parent_call {
+			if active_block == "" || parent_pos < 0 {
+				return nil, new_template_error(tpl.name, n.line, n.col, "parent() called outside an overridden block")
+			}
+			chain := l.chains[active_block]
+			pdef := chain[parent_pos]
+			ptpl := l.templates[pdef.tpl_idx]
+			pnode := ptpl.nodes[i64(pdef.node_id)]
+			pkids := try l.emit_children(pdef.tpl_idx, pnode.body_start, pnode.body_len, active_block, pdef.parent_id, inc_stack)
+			for _, pk := range pkids {
+				pn := l.out.nodes[i64(pk)]
+				if pn.kind == .text {
+					kids = l.push_text(kids, pn.line, pn.col, pn.text)
+				} else {
+					kids = append(kids, pk)
+				}
+			}
+			return kids, nil
+		}
+		ne := l.copy_expr(ti, n.expr)
+		return append(kids, l.add_out_node(Node{
+			kind: .output,
+			line: n.line,
+			col: n.col,
+			expr: ne,
+			raw_override: n.raw_override,
+		})), nil
+	case .block_def:
+		chain, ok := l.chains[n.var_name]
+		if !ok || len(chain) == 0 {
+			// Block inside an included template without inheritance.
+			bkids := try l.emit_children(ti, n.body_start, n.body_len, "", -1, inc_stack)
+			for _, bk := range bkids {
+				bn := l.out.nodes[i64(bk)]
+				if bn.kind == .text {
+					kids = l.push_text(kids, bn.line, bn.col, bn.text)
+				} else {
+					kids = append(kids, bk)
+				}
+			}
+			return kids, nil
+		}
+		top := chain[len(chain) - 1]
+		ttpl := l.templates[top.tpl_idx]
+		tnode := ttpl.nodes[i64(top.node_id)]
+		bkids := try l.emit_children(top.tpl_idx, tnode.body_start, tnode.body_len, n.var_name, top.parent_id, inc_stack)
+		for _, bk := range bkids {
+			bn := l.out.nodes[i64(bk)]
+			if bn.kind == .text {
+				kids = l.push_text(kids, bn.line, bn.col, bn.text)
+			} else {
+				kids = append(kids, bk)
+			}
+		}
+		return kids, nil
+	case .include_stmt:
+		target := resolve_relative(tpl.name, n.var_name)
+		for _, s := range inc_stack {
+			if s == target {
+				return nil, new_template_error(tpl.name, n.line, n.col, "cyclic include of '" + target + "'")
+			}
+		}
+		if len(inc_stack) >= max_include_depth {
+			return nil, new_template_error(tpl.name, n.line, n.col, "include nesting exceeded maximum depth")
+		}
+		inc_idx := try l.load_cached(target)
+		inc_tpl := l.templates[inc_idx]
+		// If the included template itself uses extends, link it recursively so
+		// embedded component cards can also extend base partials!
+		var inc_kids []i32
+		next_stack := append(inc_stack, target)
+		if inc_tpl.has_extends {
+			sub := try link_template(target, l.load_fn)
+			inc_kids = l.splice_linked(&sub)
+		} else {
+			inc_kids = try l.emit_children(inc_idx, inc_tpl.root_start, inc_tpl.root_len, "", -1, next_stack)
+		}
+		if n.has_with {
+			bstart, blen := l.append_out_children(inc_kids)
+			return append(kids, l.add_out_node(Node{
+				kind: .with_stmt,
+				line: n.line,
+				col: n.col,
+				expr: l.copy_expr(ti, n.expr),
+				has_alias: false,
+				body_start: bstart,
+				body_len: blen,
+			})), nil
+		}
+		for _, ik := range inc_kids {
+			in := l.out.nodes[i64(ik)]
+			if in.kind == .text {
+				kids = l.push_text(kids, in.line, in.col, in.text)
+			} else {
+				kids = append(kids, ik)
+			}
+		}
+		return kids, nil
+	case .if_stmt:
+		local_br := make([]Branch, 0, i64(n.branch_len))
+		for i := i32(0); i < n.branch_len; i++ {
+			br := tpl.branches[i64(n.branch_start + i)]
+			bcond := l.copy_expr(ti, br.cond)
+			bkids := try l.emit_children(ti, br.start, br.len, active_block, parent_pos, inc_stack)
+			bs, bl := l.append_out_children(bkids)
+			local_br = append(local_br, Branch{cond: bcond, start: bs, len: bl})
+		}
+		br_start := i32(len(l.out.branches))
+		for _, br := range local_br {
+			l.out.branches = append(l.out.branches, br)
+		}
+		return append(kids, l.add_out_node(Node{
+			kind: .if_stmt,
+			line: n.line,
+			col: n.col,
+			branch_start: br_start,
+			branch_len: i32(len(local_br)),
+		})), nil
+	case .for_stmt:
+		bkids := try l.emit_children(ti, n.body_start, n.body_len, active_block, parent_pos, inc_stack)
+		bs, bl := l.append_out_children(bkids)
+		es := i32(0)
+		el := i32(0)
+		if n.else_len > 0 {
+			ekids := try l.emit_children(ti, n.else_start, n.else_len, active_block, parent_pos, inc_stack)
+			es, el = l.append_out_children(ekids)
+		}
+		return append(kids, l.add_out_node(Node{
+			kind: .for_stmt,
+			line: n.line,
+			col: n.col,
+			expr: l.copy_expr(ti, n.expr),
+			var_name: n.var_name,
+			key_name: n.key_name,
+			has_key: n.has_key,
+			body_start: bs,
+			body_len: bl,
+			else_start: es,
+			else_len: el,
+		})), nil
+	case .with_stmt:
+		bkids := try l.emit_children(ti, n.body_start, n.body_len, active_block, parent_pos, inc_stack)
+		bs, bl := l.append_out_children(bkids)
+		return append(kids, l.add_out_node(Node{
+			kind: .with_stmt,
+			line: n.line,
+			col: n.col,
+			expr: l.copy_expr(ti, n.expr),
+			has_alias: n.has_alias,
+			var_name: n.var_name,
+			body_start: bs,
+			body_len: bl,
+		})), nil
+	case .parent_call:
+		return nil, new_template_error(tpl.name, n.line, n.col, "unexpected parent_call node")
+	}
+}
+
+fn (l *Linker) splice_linked(sub *LinkedProgram) []i32 {
+	kids := make([]i32, 0, i64(sub.root_len))
+	for i := i32(0); i < sub.root_len; i++ {
+		kids = append(kids, l.clone_linked_node(sub, sub.children[i64(sub.root_start + i)]))
+	}
+	return kids
+}
+
+fn (l *Linker) clone_linked_expr(sub *LinkedProgram, eid i32) i32 {
+	if eid < 0 {
+		return -1
+	}
+	e := sub.exprs[i64(eid)]
+	var left_id i32 = -1
+	var right_id i32 = -1
+	switch e.kind {
+	case .unary_not, .unary_neg, .pipe:
+		left_id = l.clone_linked_expr(sub, e.left)
+	case .binary:
+		left_id = l.clone_linked_expr(sub, e.left)
+		right_id = l.clone_linked_expr(sub, e.right)
+	default:
+		left_id = -1
+		right_id = -1
+	}
+	ne := Expr{
+		kind: e.kind,
+		op: e.op,
+		line: e.line,
+		col: e.col,
+		bool_val: e.bool_val,
+		int_val: e.int_val,
+		float_val: e.float_val,
+		str_val: e.str_val,
+		root_kind: e.root_kind,
+		var_name: e.var_name,
+		left: left_id,
+		right: right_id,
+	}
+	if e.step_len > 0 {
+		ss := i32(len(l.out.steps))
+		for i := i32(0); i < e.step_len; i++ {
+			l.out.steps = append(l.out.steps, sub.steps[i64(e.step_start + i)])
+		}
+		ne.step_start = ss
+		ne.step_len = e.step_len
+	}
+	if e.arg_len > 0 {
+		la := make([]i32, 0, i64(e.arg_len))
+		for i := i32(0); i < e.arg_len; i++ {
+			la = append(la, l.clone_linked_expr(sub, sub.args[i64(e.arg_start + i)]))
+		}
+		as := i32(len(l.out.args))
+		for _, a := range la {
+			l.out.args = append(l.out.args, a)
+		}
+		ne.arg_start = as
+		ne.arg_len = e.arg_len
+	}
+	id := i32(len(l.out.exprs))
+	l.out.exprs = append(l.out.exprs, ne)
+	return id
+}
+
+fn (l *Linker) clone_linked_node(sub *LinkedProgram, nid i32) i32 {
+	n := sub.nodes[i64(nid)]
+	nn := Node{
+		kind: n.kind,
+		line: n.line,
+		col: n.col,
+		text: n.text,
+		esc: n.esc,
+		expr: l.clone_linked_expr(sub, n.expr),
+		var_name: n.var_name,
+		key_name: n.key_name,
+		has_key: n.has_key,
+		has_with: n.has_with,
+		has_alias: n.has_alias,
+		url_prefix_safe: n.url_prefix_safe,
+		raw_override: n.raw_override,
+	}
+	if n.body_len > 0 {
+		bk := make([]i32, 0, i64(n.body_len))
+		for i := i32(0); i < n.body_len; i++ {
+			bk = append(bk, l.clone_linked_node(sub, sub.children[i64(n.body_start + i)]))
+		}
+		nn.body_start, nn.body_len = l.append_out_children(bk)
+	}
+	if n.else_len > 0 {
+		ek := make([]i32, 0, i64(n.else_len))
+		for i := i32(0); i < n.else_len; i++ {
+			ek = append(ek, l.clone_linked_node(sub, sub.children[i64(n.else_start + i)]))
+		}
+		nn.else_start, nn.else_len = l.append_out_children(ek)
+	}
+	if n.branch_len > 0 {
+		lbr := make([]Branch, 0, i64(n.branch_len))
+		for i := i32(0); i < n.branch_len; i++ {
+			br := sub.branches[i64(n.branch_start + i)]
+			bk := make([]i32, 0, i64(br.len))
+			for j := i32(0); j < br.len; j++ {
+				bk = append(bk, l.clone_linked_node(sub, sub.children[i64(br.start + j)]))
+			}
+			bs, bl := l.append_out_children(bk)
+			lbr = append(lbr, Branch{cond: l.clone_linked_expr(sub, br.cond), start: bs, len: bl})
+		}
+		brs := i32(len(l.out.branches))
+		for _, br := range lbr {
+			l.out.branches = append(l.out.branches, br)
+		}
+		nn.branch_start = brs
+		nn.branch_len = i32(len(lbr))
+	}
+	return l.add_out_node(nn)
+}

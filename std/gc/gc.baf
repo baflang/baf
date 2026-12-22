@@ -1,0 +1,156 @@
+//! Control over the garbage collector.
+//!
+//! The collector lets the heap grow by a goal percentage of the live heap
+//! between cycles: with the default of 100, the heap reaches about twice its
+//! live size before a cycle finishes. A lower goal uses less memory and
+//! collects more often. A memory limit caps committed heap memory, softly: a
+//! live heap larger than the limit still gets room to allocate.
+//!
+//! A program starts with the `[gc]` table of its `baf.toml`, if it has one:
+//!
+//! ```
+//! [gc]
+//! goal = 50             # percent, or "off"
+//! memory_limit = "1GiB" # or a byte count, or "off"
+//! ```
+//!
+//! The `BAF_GC_GOAL` and `BAF_MEMORY_LIMIT` environment variables override
+//! both, in the same forms, and the functions here override all of them.
+//!
+//! `footprint` reports where the heap's committed memory goes at the moment
+//! it is called. Running with `BAF_GC_FOOTPRINT=1` prints the same breakdown
+//! for the peak cycle and at exit.
+
+extern fn baf_gc_collect() void
+extern fn baf_gc_set_goal_percent(percent i64) i64
+extern fn baf_gc_set_memory_limit(bytes i64) i64
+extern fn baf_gc_footprint(out *RawFootprint) void
+
+// Mirrors BafGcFootprint in baf_runtime.h, field for field.
+type RawFootprint struct {
+	collection             u64
+	classified             u64
+	heap_goal_bytes        u64
+	span_count             u64
+	span_bytes             u64
+	small_live_bytes       u64
+	small_garbage_bytes    u64
+	small_rounding_bytes   u64
+	small_free_bytes       u64
+	span_overhead_bytes    u64
+	large_count            u64
+	large_mapped_bytes     u64
+	large_live_bytes       u64
+	large_garbage_bytes    u64
+	large_rounding_bytes   u64
+	empty_span_cache_bytes u64
+	large_cache_bytes      u64
+	retired_bytes          u64
+	metadata_bytes         u64
+}
+
+// Where the heap's committed memory goes, in bytes unless a field says
+// otherwise. Every byte of `span_bytes` is in exactly one of the small_* and
+// `span_overhead` fields, and every byte of `large_mapped` in exactly one of
+// the large_* fields. `committed` adds up all of it.
+//
+// A snapshot has no marks to read, so every allocated object counts as live,
+// including garbage that the next cycle will free. Call `collect` first to
+// see only what is still reachable.
+pub type Footprint struct {
+	// Collections finished so far.
+	pub collections      i64
+	// Heap size at which the current cycle should finish.
+	pub heap_goal        i64
+	// Number of small-object spans, 16 KiB each.
+	pub span_count       i64
+	// Committed small-object spans.
+	pub span_bytes       i64
+	// Requested sizes of the allocated small objects. An array of pointer-free
+	// elements, such as a `[]u8` or a `str`, records no length, so its whole slot counts.
+	pub small_live       i64
+	// Slot bytes beyond the requested sizes: size-class rounding and the headers
+	// of arrays whose elements hold references.
+	pub small_rounding   i64
+	// Unallocated slots in committed spans.
+	pub small_free       i64
+	// Span headers, and span tails too small for a slot.
+	pub span_overhead    i64
+	// Number of large objects, each in its own mapping.
+	pub large_count      i64
+	// Mapped bytes of the large objects.
+	pub large_mapped     i64
+	// Requested sizes of the large objects.
+	pub large_live       i64
+	// Mapped bytes beyond the requested sizes: headers and page rounding.
+	pub large_rounding   i64
+	// Empty spans kept for reuse.
+	pub empty_span_cache i64
+	// Freed large mappings kept for reuse.
+	pub large_cache      i64
+	// Freed mappings not yet returned to the system.
+	pub retired          i64
+	// Type tables, and an estimate of the page-directory pages in use.
+	pub metadata         i64
+}
+
+// committed is the heap memory the collector holds from the system: spans,
+// large mappings, the reuse caches, retired mappings and metadata. It is
+// less than the process RSS, which also counts code, stacks and C memory.
+pub fn (f *Footprint) committed() i64 {
+	return f.span_bytes + f.large_mapped + f.empty_span_cache + f.large_cache + f.retired + f.metadata
+}
+
+// live is the requested size of every allocated object, small and large.
+pub fn (f *Footprint) live() i64 {
+	return f.small_live + f.large_live
+}
+
+// Disables the goal when passed to `set_goal`, so that only the memory limit
+// starts a cycle. Without a limit, the heap grows until `collect` is called.
+pub const goal_off i64 = -1
+
+// collect runs a whole collection and returns once it has finished. Other
+// tasks keep running.
+pub fn collect() void {
+	baf_gc_collect()
+}
+
+// set_goal sets how far, in percent of the live heap, the heap may grow before
+// a collection finishes, and returns the previous goal. A negative percent
+// is `goal_off`.
+pub fn set_goal(percent i64) i64 {
+	return baf_gc_set_goal_percent(percent)
+}
+
+// set_memory_limit sets the soft limit on committed heap memory in bytes, and
+// returns the previous limit. 0 removes the limit.
+pub fn set_memory_limit(bytes i64) i64 {
+	return baf_gc_set_memory_limit(bytes)
+}
+
+// footprint returns where the heap's committed memory goes now. It finishes
+// any pending sweep, then stops every thread while it walks the heap: about
+// 1 ms per 2,000 spans. Use it for diagnostics, not in a hot loop.
+pub fn footprint() Footprint {
+	var raw RawFootprint
+	baf_gc_footprint(&raw)
+	return Footprint{
+		collections: i64(raw.collection),
+		heap_goal: i64(raw.heap_goal_bytes),
+		span_count: i64(raw.span_count),
+		span_bytes: i64(raw.span_bytes),
+		small_live: i64(raw.small_live_bytes),
+		small_rounding: i64(raw.small_rounding_bytes),
+		small_free: i64(raw.small_free_bytes),
+		span_overhead: i64(raw.span_overhead_bytes),
+		large_count: i64(raw.large_count),
+		large_mapped: i64(raw.large_mapped_bytes),
+		large_live: i64(raw.large_live_bytes),
+		large_rounding: i64(raw.large_rounding_bytes),
+		empty_span_cache: i64(raw.empty_span_cache_bytes),
+		large_cache: i64(raw.large_cache_bytes),
+		retired: i64(raw.retired_bytes),
+		metadata: i64(raw.metadata_bytes),
+	}
+}

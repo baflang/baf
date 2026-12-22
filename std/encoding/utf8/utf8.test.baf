@@ -1,0 +1,201 @@
+import (
+	"bytes"
+	"math/rand"
+	"testing"
+)
+
+type ScalarCase struct {
+	cp      i64
+	encoded []u8
+}
+
+fn test_scalar_boundaries(t *testing.T) void {
+	cases := []ScalarCase{
+		ScalarCase{cp: 0x00, encoded: []u8{0x00}},
+		ScalarCase{cp: 0x7f, encoded: []u8{0x7f}},
+		ScalarCase{cp: 0x80, encoded: []u8{0xc2, 0x80}},
+		ScalarCase{cp: 0x7ff, encoded: []u8{0xdf, 0xbf}},
+		ScalarCase{cp: 0x800, encoded: []u8{0xe0, 0xa0, 0x80}},
+		ScalarCase{cp: 0xd7ff, encoded: []u8{0xed, 0x9f, 0xbf}},
+		ScalarCase{cp: 0xe000, encoded: []u8{0xee, 0x80, 0x80}},
+		ScalarCase{cp: replacement, encoded: []u8{0xef, 0xbf, 0xbd}},
+		ScalarCase{cp: 0xffff, encoded: []u8{0xef, 0xbf, 0xbf}},
+		ScalarCase{cp: 0x10000, encoded: []u8{0xf0, 0x90, 0x80, 0x80}},
+		ScalarCase{cp: max_code_point, encoded: []u8{0xf4, 0x8f, 0xbf, 0xbf}},
+	}
+	for _, c := range cases {
+		width := len(c.encoded)
+		t.assert(valid_code_point(c.cp) && encoded_len(c.cp) == width, "scalar width")
+		t.assert(bytes.equal(append_encode(nil, c.cp), c.encoded), "canonical UTF-8 encoding")
+
+		dst := make([]u8, max_len + 1)
+		dst[width] = '!'
+		n := encode(dst, c.cp)
+		t.assert(n == width && bytes.equal(dst[:n], c.encoded) && dst[width] == '!', "encode writes only its width")
+
+		cp, n := decode(c.encoded)
+		t.assert(cp == c.cp && n == width, "decode canonical UTF-8")
+		s := str(c.encoded)
+		t.assert(valid(c.encoded) && valid_string(s), "validate canonical UTF-8, including U+FFFD")
+		t.assert(full(c.encoded) && full_string(s), "complete code point")
+		for i := 1; i < width; i++ {
+			t.assert(!full(c.encoded[:i]) && !full_string(s[:i]), "incomplete code point")
+		}
+	}
+}
+
+fn test_invalid_scalars_and_append(t *testing.T) void {
+	want := []u8{'!', 0xef, 0xbf, 0xbd}
+	prefix := make([]u8, 1, len(want))
+	prefix[0] = '!'
+	for _, cp := range []i64{-1, 0xd800, 0xdfff, 0x110000, 0x100000000} {
+		t.assert(!valid_code_point(cp) && encoded_len(cp) == -1, "reject nonscalar code point")
+		out := append_encode(prefix, cp)
+		t.assert(bytes.equal(out, want) && &out[0] == &prefix[0], "append replacement using available capacity")
+		dst := make([]u8, 3)
+		t.assert(encode(dst, cp) == 3 && bytes.equal(dst, want[1:]), "encode replacement into a destination")
+	}
+	out := append_encode([]u8{'!'}, 0x1f600)
+	t.assert(str(out) == "!😀", "append grows the destination and preserves its prefix")
+}
+
+type MalformedCase struct {
+	encoded  []u8
+	complete bool
+}
+
+fn test_malformed_sequences(t *testing.T) void {
+	cases := []MalformedCase{
+		MalformedCase{encoded: []u8{0x80}, complete: true}, // Stray continuation.
+		MalformedCase{encoded: []u8{0xc0, 0xaf}, complete: true}, // Overlong two-byte encoding.
+		MalformedCase{encoded: []u8{0xe0, 0x9f}, complete: true}, // Overlong three-byte prefix.
+		MalformedCase{encoded: []u8{0xf0, 0x8f}, complete: true}, // Overlong four-byte prefix.
+		MalformedCase{encoded: []u8{0xed, 0xa0, 0x80}, complete: true}, // Surrogate.
+		MalformedCase{encoded: []u8{0xf4, 0x90}, complete: true}, // Above U+10FFFF.
+		MalformedCase{encoded: []u8{0xf5}, complete: true}, // Illegal lead byte.
+		MalformedCase{encoded: []u8{0xf8}, complete: true}, // Obsolete five-byte lead byte.
+		MalformedCase{encoded: []u8{0xff}, complete: true}, // Illegal lead byte.
+		MalformedCase{encoded: []u8{0xe2, 'a'}, complete: true}, // Invalid second byte.
+		MalformedCase{encoded: []u8{0xf0, 0x9f, 'a'}, complete: true}, // Invalid third byte.
+		MalformedCase{encoded: []u8{0xf0, 0x9f, 0x98, 'a'}, complete: true}, // Invalid fourth byte.
+		MalformedCase{encoded: []u8{0xc2}, complete: false}, // Truncated two-byte encoding.
+		MalformedCase{encoded: []u8{0xe2, 0x82}, complete: false}, // Truncated three-byte encoding.
+		MalformedCase{encoded: []u8{0xf0, 0x9f, 0x98}, complete: false}, // Truncated four-byte encoding.
+	}
+	for _, c := range cases {
+		cp, n := decode(c.encoded)
+		s := str(c.encoded)
+		scp, sn := decode_string(s)
+		t.assert(cp == replacement && n == 1 && scp == cp && sn == n, "malformed input consumes one byte")
+		t.assert(!valid(c.encoded) && !valid_string(s), "validation rejects malformed input")
+		t.assert(full(c.encoded) == c.complete && full_string(s) == c.complete, "full distinguishes truncation")
+	}
+}
+
+fn test_code_point_iteration(t *testing.T) void {
+	good := "a¢€😀�"
+	src := append([]u8(good), 0x80, 0xc2, 'z')
+	s := str(src)
+	points := []i64{0x61, 0xa2, 0x20ac, 0x1f600, replacement, replacement, replacement, 0x7a}
+	widths := []i64{1, 2, 3, 4, 3, 1, 1, 1}
+	t.assert(valid_string(good) && count_string(good) == 5, "valid text counts code points")
+	t.assert(!valid(src) && !valid_string(s), "validation checks past a valid prefix")
+	t.assert(count(src) == len(points) && count_string(s) == len(points), "count includes each malformed byte")
+
+	start := 0
+	for i, want := range points {
+		cp, n := decode(src[start:])
+		scp, sn := decode_string(s[start:])
+		t.assert(cp == want && n == widths[i] && scp == cp && sn == n, "iterate forward")
+		start += n
+	}
+	t.assert(start == len(src), "forward iteration consumes all bytes")
+
+	end := len(src)
+	for i := len(points) - 1; i >= 0; i-- {
+		cp, n := decode_last(src[:end])
+		scp, sn := decode_last_string(s[:end])
+		t.assert(cp == points[i] && n == widths[i] && scp == cp && sn == n, "iterate backward")
+		end -= n
+	}
+	t.assert(end == 0, "reverse iteration consumes all bytes")
+}
+
+fn test_empty_input(t *testing.T) void {
+	cp, n := decode(nil)
+	scp, sn := decode_string("")
+	t.assert(cp == replacement && n == 0 && scp == cp && sn == n, "decode empty input")
+	cp, n = decode_last(nil)
+	scp, sn = decode_last_string("")
+	t.assert(cp == replacement && n == 0 && scp == cp && sn == n, "decode last on empty input")
+	t.assert(valid(nil) && valid_string(""), "empty input is valid")
+	t.assert(!full(nil) && !full_string(""), "empty input has no complete code point")
+	t.assert(count(nil) == 0 && count_string("") == 0, "empty input has no code points")
+}
+
+// Returns a valid code point, with each encoded length equally likely.
+fn random_code_point(r *rand.Rand) i64 {
+	switch r.int_n(4) {
+	case 0:
+		return r.int_n(0x80)
+	case 1:
+		return r.int_range(0x80, 0x800)
+	case 2:
+		cp := r.int_range(0x800, 0x10000 - 0x800)
+		if cp >= 0xd800 {
+			cp += 0x800
+		}
+		return cp
+	default:
+		return r.int_range(0x10000, max_code_point + 1)
+	}
+}
+
+fn test_random_round_trips(t *testing.T) void {
+	r := rand.seeded(7)
+	for i := 0; i < 2000; i++ {
+		n := r.int_n(20)
+		points := make([]i64, n)
+		buf := make([]u8, 0)
+		for k := 0; k < n; k++ {
+			points[k] = random_code_point(&r)
+			before := len(buf)
+			buf = append_encode(buf, points[k])
+			t.assert(len(buf) - before == encoded_len(points[k]), "encoded_len matches")
+		}
+		t.assert(valid(buf) && count(buf) == n, "valid and count")
+		rest := buf
+		for k := 0; k < n; k++ {
+			cp, size := decode(rest)
+			t.assert(cp == points[k] && size == encoded_len(cp), "decode inverts encode")
+			rest = rest[size:]
+		}
+		rest = buf
+		for k := n - 1; k >= 0; k-- {
+			cp, size := decode_last(rest)
+			t.assert(cp == points[k], "decode_last inverts encode")
+			rest = rest[:len(rest) - size]
+		}
+	}
+}
+
+// Random bytes: decoding always makes progress, and valid agrees with a
+// byte-by-byte decode.
+fn test_random_bytes(t *testing.T) void {
+	r := rand.seeded(8)
+	for i := 0; i < 5000; i++ {
+		buf := make([]u8, r.int_n(12))
+		r.fill(buf)
+		all_valid := true
+		rest := buf
+		for len(rest) > 0 {
+			cp, size := decode(rest)
+			t.assert(size >= 1 && size <= len(rest), "decode makes progress")
+			if cp == replacement && size == 1 {
+				all_valid = false
+			}
+			rest = rest[size:]
+		}
+		t.assert(valid(buf) == all_valid, "valid agrees with decode")
+	}
+}

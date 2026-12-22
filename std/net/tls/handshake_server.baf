@@ -1,0 +1,785 @@
+// The server handshake (RFC 8446, sections 2 and 4): ClientHello, an
+// optional HelloRetryRequest, the server's flight from ServerHello to
+// Finished, the client's Finished, and a post-handshake NewSessionTicket
+// when session tickets are enabled.
+//
+// Resumption supports `psk_dhe_ke` with stateless AES-256-GCM tickets; early
+// data (0-RTT) is always skipped. Client certificates are requested in full
+// handshakes when `Config.client_auth` asks (which disables tickets), and
+// never after the handshake.
+
+import (
+	"bytes"
+	"crypto/aes"
+	"crypto/ecdsa"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/binary"
+	"errors"
+	"slices"
+	"time"
+)
+
+// The most early data a server skips when it declines 0-RTT, counted as
+// the record bytes received (RFC 8446, section 4.2.10).
+const max_skipped_early_data i64 = 1 << 16
+
+// The state of one server handshake.
+type ServerHandshake struct {
+	config               *Config
+	hello                *ClientHello
+	suite                Suite
+	group                u16
+	certificate          *Certificate
+	scheme               u16
+	alpn_protocol        str
+	transcript           Transcript
+	schedule             KeySchedule
+	client_secret        []u8
+	server_secret        []u8
+	client_secret_app    []u8
+	sent_retry           bool
+	sent_ccs             bool
+	used_get_certificate bool
+	resumed              bool
+	selected_psk         u16
+	psk                  []u8
+	state                ConnectionState
+}
+
+fn new_server_handshake(config *Config) (*ServerHandshake, error) {
+	try config.check_preferences()
+	if len(config.certificates) == 0 && config.get_certificate == nil {
+		return nil, errors.new("tls: a server needs at least one certificate or get_certificate")
+	}
+	if config.verifies_client_certificates() && config.client_cas == nil {
+		return nil, errors.new("tls: client_cas must be set to verify client certificates")
+	}
+	return &ServerHandshake{config: config}, nil
+}
+
+// Runs the handshake on c, whose in_mutex and out_mutex are held.
+fn (hs *ServerHandshake) run(c *Conn) error {
+	defer hs.clear_secrets()
+	msg := try c.read_handshake_message()
+	hs.hello = try read_client_hello(msg)
+	if hs.hello.early_data {
+		c.skip_early_data = max_skipped_early_data
+	}
+	try hs.negotiate_params()
+
+	share := hs.client_key_share()
+	if share == nil {
+		// Validate certificate and ALPN before sending HelloRetryRequest;
+		// defer PSK selection to ClientHello2 (RFC 8446, section 4.1.4).
+		try hs.negotiate_certificate_and_alpn()
+		hs.transcript.add(msg)
+		try c.check_retry_boundary()
+		try hs.send_hello_retry_request(c)
+		msg = try hs.read_second_client_hello(c)
+		share = hs.client_key_share()
+		if hs.tickets_enabled() && !hs.is_acme_tls_alpn() {
+			try hs.try_select_psk(msg)
+		}
+		hs.transcript.hrr_prefix = nil
+		hs.transcript.add(msg)
+	} else {
+		if hs.tickets_enabled() && !hs.is_acme_tls_alpn() {
+			try hs.try_select_psk(msg)
+		}
+		hs.transcript.add(msg)
+		if !hs.resumed {
+			try hs.negotiate_certificate_and_alpn()
+		}
+	}
+	try hs.send_server_hello(c, share)
+	try hs.send_server_flight(c)
+	if hs.config.client_auth != .none {
+		try hs.read_client_certificate(c)
+	}
+	try hs.read_client_finished(c)
+	if hs.tickets_enabled() {
+		try hs.send_new_session_ticket(c)
+	}
+	return nil
+}
+
+// Parses a ClientHello and checks what a TLS 1.3 server needs from it.
+fn read_client_hello(msg []u8) (*ClientHello, error) {
+	m := try parse_client_hello(msg)
+	if !contains_u16(m.supported_versions, version_tls13) {
+		return nil, alert_error(.protocol_version, "client does not support TLS 1.3")
+	}
+	if len(m.compression_methods) != 1 || m.compression_methods[0] != 0 {
+		return nil, alert_error(.illegal_parameter, "ClientHello offers compression")
+	}
+	// RFC 8446, section 9.2: without a PSK, a TLS 1.3 ClientHello needs
+	// signature_algorithms, and supported_groups with key_share.
+	if len(m.signature_algorithms) == 0 {
+		return nil, alert_error(.missing_extension, "ClientHello without signature_algorithms")
+	}
+	if !has_extension(m.extensions, ext_supported_groups) || !has_extension(m.extensions, ext_key_share) {
+		return nil, alert_error(.missing_extension, "ClientHello without supported_groups and key_share")
+	}
+	if len(m.pre_shared_key) > 0 && len(m.psk_modes) == 0 {
+		return nil, alert_error(.missing_extension, "pre_shared_key without psk_key_exchange_modes")
+	}
+	for _, share := range m.key_shares {
+		if !contains_u16(m.supported_groups, share.group) {
+			return nil, alert_error(.illegal_parameter, "key share for a group that is not offered")
+		}
+	}
+	return m, nil
+}
+
+// Chooses a TLS 1.3 cipher suite. With hardware AES-GCM, the client's
+// preference decides; without it, ChaCha20-Poly1305 is preferred when both
+// peers support it.
+fn select_cipher_suite(client_suites []u16, server_suites []u16, has_hw_aes bool) (Suite, bool) {
+	if !has_hw_aes && contains_u16(server_suites, suite_chacha20_poly1305_sha256) && contains_u16(client_suites, suite_chacha20_poly1305_sha256) {
+		return suite_by_id(suite_chacha20_poly1305_sha256)
+	}
+	for _, id := range client_suites {
+		suite, ok := suite_by_id(id)
+		if ok && contains_u16(server_suites, id) {
+			return suite, true
+		}
+	}
+	return Suite{}, false
+}
+
+fn (hs *ServerHandshake) tickets_enabled() bool {
+	return !hs.config.session_tickets_disabled &&
+		hs.config.ticket_keys != nil &&
+		hs.config.client_auth == .none &&
+		hs.alpn_protocol != acme_tls_alpn
+}
+
+fn (hs *ServerHandshake) is_acme_tls_alpn() bool {
+	return hs.config.get_certificate != nil && len(hs.hello.alpn_protocols) == 1 && hs.hello.alpn_protocols[0] == acme_tls_alpn
+}
+
+fn contains_u8(list []u8, value u8) bool {
+	for _, v := range list {
+		if v == value {
+			return true
+		}
+	}
+	return false
+}
+
+// Chooses the cipher suite and group.
+fn (hs *ServerHandshake) negotiate_params() error {
+	hello := hs.hello
+	suite, found := select_cipher_suite(hello.cipher_suites, hs.config.offered_cipher_suites(), aes.has_hardware_gcm())
+	if !found {
+		return alert_error(.handshake_failure, "no cipher suite in common")
+	}
+	hs.suite = suite
+
+	// The server's preference decides the group, even at the cost of a
+	// HelloRetryRequest, so that a client that supports the hybrid group
+	// gets it.
+	for _, group := range hs.config.supported_groups() {
+		if group_supported(group) && contains_u16(hello.supported_groups, group) {
+			hs.group = group
+			break
+		}
+	}
+	if hs.group == 0 {
+		return alert_error(.handshake_failure, "no key exchange group in common")
+	}
+	return nil
+}
+
+// Resolves ALPN against config without failing, returning ("", false) when
+// both sides offered protocols with no overlap.
+fn (hs *ServerHandshake) select_alpn() (str, bool) {
+	hello := hs.hello
+	if len(hello.alpn_protocols) == 0 {
+		return "", true
+	}
+	if hs.used_get_certificate && len(hello.alpn_protocols) == 1 && hello.alpn_protocols[0] == acme_tls_alpn {
+		return acme_tls_alpn, true
+	}
+	if len(hs.config.alpn_protocols) == 0 {
+		return "", true
+	}
+	for _, protocol := range hs.config.alpn_protocols {
+		if contains_str(hello.alpn_protocols, protocol) {
+			return protocol, true
+		}
+	}
+	return "", false
+}
+
+fn (hs *ServerHandshake) negotiate_certificate_and_alpn() error {
+	try hs.select_certificate()
+	alpn, ok := hs.select_alpn()
+	if !ok {
+		return alert_error(.no_application_protocol, "no application protocol in common")
+	}
+	hs.alpn_protocol = alpn
+	return nil
+}
+
+// Chooses the cipher suite, group, certificate and application protocol.
+fn (hs *ServerHandshake) negotiate() error {
+	try hs.negotiate_params()
+	return hs.negotiate_certificate_and_alpn()
+}
+
+// Checks offered TLS 1.3 PSKs for a valid `psk_dhe_ke` resumption ticket.
+// Unknown, expired, or policy-mismatched tickets fall back to a full
+// handshake; a matching ticket with an invalid binder aborts with
+// decrypt_error (RFC 8446, section 4.2.11.2).
+fn (hs *ServerHandshake) try_select_psk(raw_ch []u8) error {
+	hello := hs.hello
+	if len(hello.pre_shared_key) == 0 || !contains_u8(hello.psk_modes, psk_mode_dhe_ke) {
+		return nil
+	}
+	offered := try parse_offered_psks(hello.pre_shared_key)
+	if offered.binders_size > len(raw_ch) - handshake_header_size {
+		return malformed("pre_shared_key")
+	}
+	truncated := raw_ch[:len(raw_ch) - offered.binders_size]
+	server_suites := hs.config.offered_cipher_suites()
+	now_s := time.now().unix()
+	alpn, alpn_ok := hs.select_alpn()
+	if !alpn_ok {
+		return nil
+	}
+	for i := 0; i < len(offered.identities); i++ {
+		state, ok := hs.config.ticket_keys.open(offered.identities[i].identity, now_s)
+		if !ok {
+			continue
+		}
+		if state.require_pq_auth != hs.config.require_pq_authentication ||
+			state.server_name != hello.server_name ||
+			state.alpn_protocol != alpn {
+			subtle.clear(state.psk)
+			continue
+		}
+		if hs.sent_retry && state.suite_id != hs.suite.id {
+			subtle.clear(state.psk)
+			continue
+		}
+		ticket_suite, sok := suite_by_id(state.suite_id)
+		if !sok ||
+			!contains_u16(server_suites, state.suite_id) ||
+			!contains_u16(hello.cipher_suites, state.suite_id) ||
+			len(state.psk) != ticket_suite.hash_size ||
+			len(offered.binders[i]) != ticket_suite.hash_size {
+			subtle.clear(state.psk)
+			continue
+		}
+		binder_hash := hs.transcript.sum_for_binder(ticket_suite, truncated)
+		expected := psk_binder_value(ticket_suite, state.psk, binder_hash)
+		match := hmac.equal(expected, offered.binders[i])
+		subtle.clear(expected)
+		if !match {
+			subtle.clear(state.psk)
+			return alert_error(.decrypt_error, "invalid PSK binder")
+		}
+		hs.resumed = true
+		hs.selected_psk = u16(i)
+		hs.psk = state.psk
+		hs.suite = ticket_suite
+		hs.alpn_protocol = alpn
+		return nil
+	}
+	return nil
+}
+
+// Returns the signature scheme that key signs CertificateVerify with, out
+// of those the client offers, or zero if there is none.
+fn signature_scheme_for(key *x509.PrivateKey, offered []u16, preferred []u16) u16 {
+	if key == nil {
+		return 0
+	}
+	var candidates []u16
+	if ml, err := key.mldsa_key(); err == nil {
+		candidates = []u16{mldsa_scheme(ml.parameters())}
+	} else if _, err := key.ed25519_key(); err == nil {
+		candidates = []u16{scheme_ed25519}
+	} else if ec, err := key.ecdsa_key(); err == nil {
+		// TLS 1.3 ties each ECDSA scheme to a curve and hash (RFC 8446,
+		// section 4.2.3).
+		switch ec.public_key().curve() {
+		case .p256:
+			candidates = []u16{scheme_ecdsa_secp256r1_sha256}
+		case .p384:
+			candidates = []u16{scheme_ecdsa_secp384r1_sha384}
+		}
+	} else if _, err := key.rsa_key(); err == nil {
+		// RSA keys sign with PSS; PKCS #1 v1.5 is for certificates only.
+		candidates = []u16{scheme_rsa_pss_rsae_sha256, scheme_rsa_pss_rsae_sha384, scheme_rsa_pss_rsae_sha512}
+	}
+	if len(preferred) == 0 {
+		preferred = candidates
+	}
+	for _, scheme := range preferred {
+		if contains_u16(candidates, scheme) && contains_u16(offered, scheme) {
+			return scheme
+		}
+	}
+	return 0
+}
+
+// Picks a certificate via `get_certificate` if set, otherwise the first static
+// certificate whose name matches the client's SNI and whose key the client
+// accepts, or else the first static one whose key it accepts.
+fn (hs *ServerHandshake) select_certificate() error {
+	if hs.config.get_certificate != nil {
+		info := &ClientHelloInfo{
+			server_name: hs.hello.server_name,
+			alpn_protocols: slices.clone(hs.hello.alpn_protocols),
+			signature_schemes: slices.clone(hs.hello.signature_algorithms),
+			supported_groups: slices.clone(hs.hello.supported_groups),
+			cipher_suites: slices.clone(hs.hello.cipher_suites),
+		}
+		cert, err := hs.config.get_certificate(info)
+		if err != nil {
+			if interrupted(err) {
+				return err
+			}
+			return &AlertError{alert: .internal_error, detail: "get_certificate: " + err.error()}
+		}
+		if cert != nil {
+			return hs.accept_dynamic_certificate(cert)
+		}
+	}
+	var fallback *Certificate
+	fallback_scheme := u16(0)
+	for i := 0; i < len(hs.config.certificates); i++ {
+		cert := &hs.config.certificates[i]
+		if len(cert.chain) == 0 {
+			continue
+		}
+		scheme := signature_scheme_for(cert.private_key, hs.hello.signature_algorithms, cert.signature_schemes)
+		if scheme == 0 {
+			continue
+		}
+		if hs.config.require_pq_authentication && !is_mldsa_scheme(scheme) {
+			continue
+		}
+		leaf := cert.parsed_leaf() catch err {
+			return &AlertError{alert: .internal_error, detail: "server certificate: " + err.error()}
+		}
+		if !permits_handshake_signature(leaf) {
+			continue
+		}
+		if hs.hello.server_name != "" {
+			if leaf.verify_hostname(hs.hello.server_name) == nil {
+				hs.certificate = cert
+				hs.scheme = scheme
+				return nil
+			}
+		}
+		if fallback == nil {
+			fallback = cert
+			fallback_scheme = scheme
+		}
+	}
+	if fallback == nil {
+		return alert_error(.handshake_failure, "no certificate with a signature scheme the client accepts")
+	}
+	hs.certificate = fallback
+	hs.scheme = fallback_scheme
+	return nil
+}
+
+fn (hs *ServerHandshake) accept_dynamic_certificate(cert *Certificate) error {
+	if len(cert.chain) == 0 {
+		return alert_error(.internal_error, "get_certificate returned an empty certificate chain")
+	}
+	leaf := cert.cached_leaf() catch err {
+		return &AlertError{alert: .internal_error, detail: "server certificate: " + err.error()}
+	}
+	if time.now().after(leaf.not_after) {
+		return alert_error(.internal_error, "certificate returned by get_certificate has expired")
+	}
+	if !permits_handshake_signature(leaf) {
+		return alert_error(.internal_error, "certificate returned by get_certificate does not permit signatures")
+	}
+	scheme := signature_scheme_for(cert.private_key, hs.hello.signature_algorithms, cert.signature_schemes)
+	if scheme == 0 || (hs.config.require_pq_authentication && !is_mldsa_scheme(scheme)) {
+		return alert_error(.handshake_failure, "certificate returned by get_certificate has no acceptable signature scheme")
+	}
+	hs.certificate = cert
+	hs.scheme = scheme
+	hs.used_get_certificate = true
+	return nil
+}
+
+// Returns the client's key share for the selected group, or nil.
+fn (hs *ServerHandshake) client_key_share() *KeyShare {
+	for i := 0; i < len(hs.hello.key_shares); i++ {
+		if hs.hello.key_shares[i].group == hs.group {
+			return &hs.hello.key_shares[i]
+		}
+	}
+	return nil
+}
+
+// Sends the dummy change_cipher_spec of middlebox compatibility mode
+// after the server's first handshake message, when the client asked for
+// it with a legacy_session_id (RFC 8446, appendix D.4).
+fn (hs *ServerHandshake) send_compatibility_ccs(c *Conn) error {
+	if hs.sent_ccs || len(hs.hello.session_id) == 0 {
+		return nil
+	}
+	hs.sent_ccs = true
+	return c.write_record_locked(content_change_cipher_spec, []u8{1})
+}
+
+// Asks the client for a key share for the selected group (RFC 8446,
+// section 4.1.4).
+fn (hs *ServerHandshake) send_hello_retry_request(c *Conn) error {
+	random := hello_retry_request_random()
+	retry := ServerHello{
+		random: random[:],
+		session_id: hs.hello.session_id,
+		cipher_suite: hs.suite.id,
+		supported_version: version_tls13,
+		selected_group: hs.group,
+	}
+	msg := retry.marshal()
+	hs.transcript.set_suite(hs.suite)
+	hs.transcript.restart_for_retry()
+	hs.transcript.add(msg)
+	try c.write_handshake_locked(msg)
+	try hs.send_compatibility_ccs(c)
+	hs.sent_retry = true
+	return c.flush_locked()
+}
+
+// Reads the ClientHello that answers a HelloRetryRequest. It may differ
+// from the first only by its key share, which must be one share for the
+// selected group, by dropping early_data, and by updating pre_shared_key
+// (RFC 8446, section 4.1.2). Returns the raw message for transcript/binder
+// processing.
+fn (hs *ServerHandshake) read_second_client_hello(c *Conn) ([]u8, error) {
+	msg := try c.read_handshake_message()
+	m := try read_client_hello(msg)
+	first := hs.hello
+	if len(m.key_shares) != 1 || m.key_shares[0].group != hs.group {
+		return nil, alert_error(.illegal_parameter, "second ClientHello without one key share for the selected group")
+	}
+	if m.early_data {
+		return nil, alert_error(.illegal_parameter, "early data in the second ClientHello")
+	}
+	if len(m.cookie) > 0 {
+		return nil, alert_error(.illegal_parameter, "cookie that the server did not send")
+	}
+	if !bytes.equal(m.random, first.random) ||
+		!bytes.equal(m.session_id, first.session_id) ||
+		!equal_u16s(m.cipher_suites, first.cipher_suites) ||
+		!equal_u16s(m.supported_groups, first.supported_groups) ||
+		!equal_u16s(m.supported_versions, first.supported_versions) ||
+		!equal_u16s(m.signature_algorithms, first.signature_algorithms) ||
+		!equal_u16s(m.signature_algorithms_cert, first.signature_algorithms_cert) ||
+		!equal_strs(m.alpn_protocols, first.alpn_protocols) ||
+		m.server_name != first.server_name {
+		return nil, alert_error(.illegal_parameter, "second ClientHello changed more than its key share")
+	}
+	hs.hello = m
+	// Early data stops at the first ClientHello's end_of_early_data, which
+	// never comes after a HelloRetryRequest.
+	c.skip_early_data = 0
+	return msg, nil
+}
+
+fn equal_u16s(a []u16, b []u16) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn equal_strs(a []str, b []str) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Sends ServerHello with the server's key share, then moves to the
+// handshake traffic keys.
+fn (hs *ServerHandshake) send_server_hello(c *Conn, client_share *KeyShare) error {
+	share, secret := try server_key_share(hs.group, client_share.data)
+	defer subtle.clear(secret)
+	hello := ServerHello{
+		random: make([]u8, 32),
+		session_id: hs.hello.session_id,
+		cipher_suite: hs.suite.id,
+		supported_version: version_tls13,
+		key_share: KeyShare{group: hs.group, data: share},
+		has_psk: hs.resumed,
+		selected_identity: hs.selected_psk,
+	}
+	rand.fill(hello.random)
+	msg := hello.marshal()
+	if !hs.sent_retry {
+		hs.transcript.set_suite(hs.suite)
+	}
+	hs.transcript.add(msg)
+	try c.write_handshake_locked(msg)
+	try hs.send_compatibility_ccs(c)
+
+	hs.schedule = new_key_schedule(hs.suite, hs.psk)
+	subtle.clear(hs.psk)
+	hs.psk = nil
+	hs.schedule.advance(secret)
+	subtle.clear(secret)
+	hs.client_secret = hs.schedule.derive("c hs traffic", hs.transcript.sum())
+	hs.server_secret = hs.schedule.derive("s hs traffic", hs.transcript.sum())
+	try c.out.set_traffic_secret(hs.suite, hs.server_secret)
+	try c.check_key_change_boundary()
+	try c.in.set_traffic_secret(hs.suite, hs.client_secret)
+
+	hs.state.version = version_tls13
+	hs.state.cipher_suite = hs.suite.id
+	hs.state.group = hs.group
+	hs.state.hybrid_key_exchange = is_hybrid_group(hs.group)
+	hs.state.did_resume = hs.resumed
+	hs.state.hello_retry_request = hs.sent_retry
+	hs.state.server_name = hs.hello.server_name
+	hs.state.alpn_protocol = hs.alpn_protocol
+	hs.state.signature_scheme = hs.scheme
+	return nil
+}
+
+// Sends EncryptedExtensions, Certificate, CertificateVerify (skipped on PSK
+// resumption) and Finished, then moves to the application traffic keys for
+// writing.
+fn (hs *ServerHandshake) send_server_flight(c *Conn) error {
+	extensions := EncryptedExtensions{alpn_protocol: hs.alpn_protocol}
+	msg := extensions.marshal()
+	hs.transcript.add(msg)
+	try c.write_handshake_locked(msg)
+
+	if !hs.resumed {
+		if hs.config.client_auth != .none {
+			request := CertificateRequest{signature_algorithms: hs.config.signature_schemes()}
+			msg = request.marshal()
+			hs.transcript.add(msg)
+			try c.write_handshake_locked(msg)
+		}
+
+		certificate := CertificateMsg{}
+		for _, der := range hs.certificate.chain {
+			certificate.entries = append(certificate.entries, CertificateEntry{data: der})
+		}
+		msg = certificate.marshal()
+		hs.transcript.add(msg)
+		try c.write_handshake_locked(msg)
+
+		signature := try sign_handshake(hs.certificate.private_key, hs.scheme, server_signature_context, hs.transcript.sum())
+		verify := CertificateVerify{scheme: hs.scheme, signature: signature}
+		msg = verify.marshal()
+		hs.transcript.add(msg)
+		try c.write_handshake_locked(msg)
+	}
+
+	finished := Finished{verify_data: finished_verify_data(hs.suite, hs.server_secret, hs.transcript.sum())}
+	msg = finished.marshal()
+	hs.transcript.add(msg)
+	try c.write_handshake_locked(msg)
+	try c.flush_locked()
+
+	hs.schedule.advance(nil)
+	hs.client_secret_app = hs.schedule.derive("c ap traffic", hs.transcript.sum())
+	server_app := hs.schedule.derive("s ap traffic", hs.transcript.sum())
+	defer subtle.clear(server_app)
+	try c.out.set_traffic_secret(hs.suite, server_app)
+	return nil
+}
+
+// Signs the transcript hash for a CertificateVerify.
+fn sign_handshake(key *x509.PrivateKey, scheme u16, context str, transcript_hash []u8) ([]u8, error) {
+	signed := signed_handshake_message(context, transcript_hash)
+	switch scheme {
+	case scheme_mldsa44, scheme_mldsa65, scheme_mldsa87:
+		ml := key.mldsa_key() catch err {
+			return nil, &AlertError{alert: .internal_error, detail: err.error()}
+		}
+		signature := ml.sign(signed, nil) catch err {
+			return nil, errors.wrap(err, "tls: signing CertificateVerify")
+		}
+		return signature, nil
+	case scheme_ed25519:
+		ed := key.ed25519_key() catch err {
+			return nil, &AlertError{alert: .internal_error, detail: err.error()}
+		}
+		return ed.sign(signed), nil
+	case scheme_ecdsa_secp256r1_sha256, scheme_ecdsa_secp384r1_sha384:
+		ec := key.ecdsa_key() catch err {
+			return nil, &AlertError{alert: .internal_error, detail: err.error()}
+		}
+		var digest []u8
+		if scheme == scheme_ecdsa_secp256r1_sha256 {
+			d := sha256.sum256(signed)
+			digest = d[:]
+		} else {
+			d := sha512.sum384(signed)
+			digest = d[:]
+		}
+		return ecdsa.sign_asn1(ec, digest), nil
+	case scheme_rsa_pss_rsae_sha256, scheme_rsa_pss_rsae_sha384, scheme_rsa_pss_rsae_sha512:
+		key := key.rsa_key() catch err {
+			return nil, &AlertError{alert: .internal_error, detail: err.error()}
+		}
+		var h rsa.Hash
+		var digest []u8
+		switch scheme {
+		case scheme_rsa_pss_rsae_sha256:
+			h = .sha256
+			d := sha256.sum256(signed)
+			digest = d[:]
+		case scheme_rsa_pss_rsae_sha384:
+			h = .sha384
+			d := sha512.sum384(signed)
+			digest = d[:]
+		default:
+			h = .sha512
+			d := sha512.sum512(signed)
+			digest = d[:]
+		}
+		signature := rsa.sign_pss(key, h, digest) catch err {
+			return nil, errors.wrap(err, "tls: signing CertificateVerify")
+		}
+		return signature, nil
+	}
+	return nil, alert_error(.internal_error, "signing with an unsupported signature scheme")
+}
+
+// Reads the client's Certificate and, unless it is empty, its
+// CertificateVerify, and checks them as client_auth asks.
+fn (hs *ServerHandshake) read_client_certificate(c *Conn) error {
+	msg := try c.read_handshake_message()
+	cert_msg := try parse_certificate(msg)
+	if len(cert_msg.context) != 0 {
+		return alert_error(.illegal_parameter, "client Certificate with a request context that was not sent")
+	}
+	for _, entry := range cert_msg.entries {
+		// The server offers no extension that a certificate could answer.
+		if len(entry.extensions) != 0 {
+			return alert_error(.unsupported_extension, "client certificate extension that was not offered")
+		}
+		cert := x509.parse_certificate(entry.data) catch err {
+			return &AlertError{alert: .bad_certificate, detail: err.error()}
+		}
+		hs.state.peer_certificates = append(hs.state.peer_certificates, cert)
+	}
+	hs.transcript.add(msg)
+	certs := hs.state.peer_certificates
+	if len(certs) == 0 {
+		if hs.config.client_auth == .require || hs.config.client_auth == .require_and_verify {
+			return alert_error(.certificate_required, "client sent no certificate")
+		}
+		return nil
+	}
+	if hs.config.verifies_client_certificates() {
+		intermediates := x509.new_cert_pool()
+		for _, cert := range certs[1:] {
+			try intermediates.add_cert(cert)
+		}
+		opts := x509.VerifyOptions{
+			roots: hs.config.client_cas,
+			intermediates: intermediates,
+			key_usages: []str{x509.ext_key_usage_client_auth},
+			signature_algorithms: hs.config.certificate_signature_algorithms,
+			trust_anchor_algorithms: hs.config.trust_anchor_algorithms,
+		}
+		hs.state.verified_chains = try verify_peer_chain(certs, &opts, hs.config.require_pq_authentication)
+	}
+
+	msg = try c.read_handshake_message()
+	verify := try parse_certificate_verify(msg)
+	if !contains_u16(hs.config.signature_schemes(), verify.scheme) {
+		return alert_error(.illegal_parameter, "client CertificateVerify with a signature scheme that was not offered")
+	}
+	try verify_handshake_signature(certs[0], verify.scheme, verify.signature, client_signature_context, hs.transcript.sum())
+	hs.transcript.add(msg)
+	hs.state.client_signature_scheme = verify.scheme
+	return nil
+}
+
+// Checks the client's Finished and moves to the application traffic keys
+// for reading.
+fn (hs *ServerHandshake) read_client_finished(c *Conn) error {
+	msg := try c.read_handshake_message()
+	finished := try parse_finished(msg)
+	if len(finished.verify_data) != hs.suite.hash_size {
+		return decode_error("malformed Finished")
+	}
+	if !finished_matches(hs.suite, hs.client_secret, hs.transcript.sum(), finished.verify_data) {
+		return alert_error(.decrypt_error, "client Finished does not match the handshake")
+	}
+	hs.transcript.add(msg)
+	try c.check_key_change_boundary()
+	try c.in.set_traffic_secret(hs.suite, hs.client_secret_app)
+	return nil
+}
+
+// Issues one stateless TLS 1.3 NewSessionTicket under the server's
+// application traffic keys (RFC 8446, section 4.6.1).
+fn (hs *ServerHandshake) send_new_session_ticket(c *Conn) error {
+	var rnd [8 + 4 + ticket_nonce_size]u8
+	rand.fill(rnd[:])
+	nonce := rnd[:8]
+	age_add := binary.big_endian().u32(rnd[8:12])
+	seal_nonce := rnd[12:]
+	res_master := hs.schedule.derive("res master", hs.transcript.sum())
+	psk := resumption_psk(hs.suite, res_master, nonce)
+	subtle.clear(res_master)
+	ticket_state := TicketState{
+		suite_id: hs.suite.id,
+		created_s: time.now().unix(),
+		age_add: age_add,
+		psk: psk,
+		server_name: hs.state.server_name,
+		alpn_protocol: hs.alpn_protocol,
+		require_pq_auth: hs.config.require_pq_authentication,
+	}
+	sealed, err := hs.config.ticket_keys.seal_with_nonce(&ticket_state, seal_nonce)
+	subtle.clear(psk)
+	if err != nil {
+		subtle.clear(rnd[:])
+		return err
+	}
+	nst := NewSessionTicket{
+		lifetime: u32(default_ticket_lifetime_s),
+		age_add: age_add,
+		nonce: nonce,
+		ticket: sealed,
+	}
+	msg := nst.marshal()
+	subtle.clear(rnd[:])
+	try c.write_handshake_locked(msg)
+	return c.flush_locked()
+}
+
+fn (hs *ServerHandshake) clear_secrets() void {
+	subtle.clear(hs.schedule.secret)
+	subtle.clear(hs.client_secret)
+	subtle.clear(hs.server_secret)
+	subtle.clear(hs.client_secret_app)
+	subtle.clear(hs.psk)
+}

@@ -1,0 +1,397 @@
+// Connection configuration and the state a handshake negotiates.
+
+import (
+	"crypto/subtle"
+	"crypto/x509"
+	"errors"
+	"os"
+	"sync"
+)
+
+// The ALPN protocol identifier used by ACME tls-alpn-01 validation (RFC 8737).
+pub const acme_tls_alpn str = "acme-tls/1"
+
+// Details from a ClientHello passed to `Config.get_certificate`.
+// Slices are independent copies safe for the callback to retain or inspect.
+pub type ClientHelloInfo struct {
+	// The server name the client sent with SNI, or "" if absent.
+	pub server_name       str
+	// Application protocols offered by the client via ALPN.
+	pub alpn_protocols    []str
+	// Signature schemes offered by the client for CertificateVerify.
+	pub signature_schemes []u16
+	// Key exchange groups offered by the client.
+	pub supported_groups  []u16
+	// Cipher suites offered by the client.
+	pub cipher_suites     []u16
+}
+
+// Config configures a TLS connection. Connections and listeners copy its
+// fields when created. The copy shares slices, certificates, keys and
+// certificate pools with the original; keep those read-only while any
+// connection may use them for a handshake or any listener may accept.
+// Fields marked as client or server settings are ignored on the other side.
+pub type Config struct {
+	// Client: the host name the client sends with server name indication
+	// (SNI) and checks the server's certificate against. `dial` fills it in
+	// from the address when empty. An IP address is not sent as SNI, but is
+	// still checked against the certificate's IP addresses.
+	pub server_name                      str
+	// Application protocols for ALPN, most preferred first, such as "h2"
+	// or "http/1.1". A client offers them; a server picks the first of them
+	// that the client offers, and fails the handshake with
+	// no_application_protocol if the client offers only others.
+	pub alpn_protocols                   []str
+	// The certificate chains to present, each with its private key. Keys
+	// may be ML-DSA, Ed25519, ECDSA on P-256 or P-384, or RSA, which signs
+	// with PSS. A server presents the first one whose certificate matches
+	// the name the client asks for with SNI and whose key the client
+	// accepts, or without such a match, the first whose key the client
+	// accepts. A client presents the first whose key the server accepts
+	// when the server asks for a certificate, and an empty list if there
+	// is none. Both skip certificates whose key usage forbids signatures.
+	pub certificates                     []Certificate
+	// Server: optional callback returning the certificate chain for a
+	// handshake, called after ClientHello parsing and before static
+	// `certificates`. Returning `(nil, nil)` falls back to `certificates`.
+	// The callback runs in the connection handshake's task scope, observing
+	// its timeout and cancellation. Parsed `leaf` certificates are cached on
+	// returned `*Certificate` values, and expired leaves are rejected.
+	//
+	// When a client offers only `"acme-tls/1"` via ALPN and `get_certificate`
+	// returns a certificate, the server negotiates `"acme-tls/1"` and closes
+	// the connection after the handshake completes (RFC 8737).
+	pub get_certificate                  fn(hello *ClientHelloInfo) (*Certificate, error)
+	// Client: accept any server certificate chain and identity without
+	// checking it. The server's CertificateVerify signature is still
+	// checked against its certificate's key, as in Go's `crypto/tls`, but
+	// the connection is not authenticated: an active attacker can
+	// impersonate the server with a certificate of its own. For tests only.
+	pub insecure_skip_verify             bool
+	// Client: the roots that the server's certificate chain must lead to.
+	// When nil, the system's roots are used (see `x509.system_cert_pool`).
+	pub root_cas                         *x509.CertPool
+	// Server: whether to ask clients for certificates, and what to require
+	// of them. See `ClientAuth`.
+	pub client_auth                      ClientAuth
+	// Server: the roots that a client's certificate chain must lead to,
+	// required when `client_auth` verifies certificates.
+	pub client_cas                       *x509.CertPool
+	// Use only the hybrid post-quantum group X25519MLKEM768, so that a peer
+	// without it fails the handshake instead of agreeing on a
+	// classical-only key.
+	pub require_hybrid_key_exchange      bool
+	// Authenticate with ML-DSA only, in both directions. A client offers
+	// only the ML-DSA signature schemes, for CertificateVerify and for
+	// certificates, and accepts a server chain only if every certificate in
+	// it, root included, has an ML-DSA key; a server presents only
+	// certificates with ML-DSA keys. A server that asks for client
+	// certificates likewise accepts only ML-DSA ones, with ML-DSA chains
+	// when it verifies them, and a client presents only ML-DSA ones. A
+	// peer without them fails the handshake instead of authenticating with
+	// a classical signature that a quantum computer could forge. With
+	// insecure_skip_verify, only the CertificateVerify scheme is checked.
+	pub require_pq_authentication        bool
+	// Optional supported groups and cipher suites (such as
+	// `suite_aes_128_gcm_sha256`, `suite_aes_256_gcm_sha384`, and
+	// `suite_chacha20_poly1305_sha256`), in preference order.
+	// Empty uses the package defaults. The strict hybrid policy takes precedence.
+	pub groups                           []u16
+	pub cipher_suites                    []u16
+	// Client: the supported groups to send key shares for in the first
+	// ClientHello, in the same order as groups. Nil uses the package's
+	// defaults; a non-nil empty slice sends an empty key_share extension
+	// and lets the server select a group with HelloRetryRequest.
+	pub key_share_groups                 []u16
+	// Optional signature schemes advertised for peer authentication. Empty
+	// uses the package defaults. The strict ML-DSA policy takes precedence.
+	pub accepted_signature_schemes       []u16
+	// Optional algorithm OIDs for certificate signatures and trust anchor
+	// keys in verified peer paths. Each empty list permits the supported
+	// algorithms. These are independent of the CertificateVerify schemes.
+	pub certificate_signature_algorithms []str
+	pub trust_anchor_algorithms          []str
+
+	// Server: disables issuing and accepting TLS 1.3 session tickets.
+	pub session_tickets_disabled bool
+
+	// Test override: skip_certificate_verify accepts the server's CertificateVerify
+	// unchecked, for RFC 8448's RSA-1024 certificate (below
+	// `rsa.min_modulus_bits`) and scripted servers that do not sign.
+	skip_certificate_verify bool
+	// Shared ticket keys populated automatically by `new_listener`.
+	ticket_keys             *SessionTicketKeys
+}
+
+// The groups a client offers, or a server accepts, most preferred first.
+fn (c *Config) supported_groups() []u16 {
+	if c.require_hybrid_key_exchange {
+		return []u16{group_x25519_mlkem768}
+	}
+	if len(c.groups) > 0 {
+		return c.groups
+	}
+	return []u16{group_x25519_mlkem768, group_x25519, group_secp256r1, group_secp384r1}
+}
+
+// The groups that get a key share in the first ClientHello: every supported
+// group but the NIST curves, unless only NIST curves are configured. The hybrid and X25519
+// shares cost about 1.2 KB but avoid a HelloRetryRequest with servers that
+// do not support the hybrid group yet; a server that supports only
+// secp256r1, which is rare, costs a HelloRetryRequest instead of a P-256
+// key generation on every connection.
+fn (c *Config) initial_key_share_groups() []u16 {
+	if c.key_share_groups != nil {
+		return c.key_share_groups
+	}
+	groups := c.supported_groups()
+	var shares []u16
+	for _, group := range groups {
+		if group != group_secp256r1 && group != group_secp384r1 {
+			shares = append(shares, group)
+		}
+	}
+	if len(shares) == 0 {
+		return groups
+	}
+	return shares
+}
+
+// The cipher suites a client offers, or a server accepts. AES-256-GCM and
+// ChaCha20-Poly1305 come before the mandatory AES-128-GCM; servers without
+// hardware AES-GCM prefer ChaCha20-Poly1305 when both peers offer it.
+fn (c *Config) offered_cipher_suites() []u16 {
+	if len(c.cipher_suites) > 0 {
+		return c.cipher_suites
+	}
+	return []u16{suite_aes_256_gcm_sha384, suite_chacha20_poly1305_sha256, suite_aes_128_gcm_sha256}
+}
+
+// The signature schemes a client accepts in CertificateVerify and in
+// certificates, post-quantum ones first.
+fn (c *Config) signature_schemes() []u16 {
+	if c.require_pq_authentication {
+		return []u16{scheme_mldsa44, scheme_mldsa65, scheme_mldsa87}
+	}
+	if len(c.accepted_signature_schemes) > 0 {
+		return c.accepted_signature_schemes
+	}
+	return []u16{
+		scheme_mldsa44,
+		scheme_mldsa65,
+		scheme_mldsa87,
+		scheme_ecdsa_secp256r1_sha256,
+		scheme_ed25519,
+		scheme_rsa_pss_rsae_sha256,
+		scheme_ecdsa_secp384r1_sha384,
+		scheme_rsa_pss_rsae_sha384,
+		scheme_rsa_pss_rsae_sha512,
+		scheme_rsa_pkcs1_sha256,
+		scheme_rsa_pkcs1_sha384,
+		scheme_rsa_pkcs1_sha512,
+	}
+}
+
+fn (c *Config) check_preferences() error {
+	for _, group := range c.supported_groups() {
+		if !group_supported(group) {
+			return errors.new("tls: unsupported configured group")
+		}
+	}
+	for _, id := range c.offered_cipher_suites() {
+		if _, ok := suite_by_id(id); !ok {
+			return errors.new("tls: unsupported configured cipher suite")
+		}
+	}
+	for _, scheme := range c.signature_schemes() {
+		if !contains_u16((&Config{}).signature_schemes(), scheme) {
+			return errors.new("tls: unsupported configured signature scheme")
+		}
+	}
+	return nil
+}
+
+// Whether a server asks for client certificates, and what it requires of
+// them (RFC 8446, section 4.3.2). A client's CertificateVerify is always
+// checked against the certificate it sends.
+pub type ClientAuth enum {
+	// No CertificateRequest is sent.
+	none
+	// Ask for a certificate, but accept none, and do not verify one.
+	request
+	// Require a certificate, but do not verify it.
+	require
+	// Ask for a certificate, and verify it against `client_cas` if one is
+	// sent.
+	verify_if_given
+	// Require a certificate that verifies against `client_cas`.
+	require_and_verify
+}
+
+// Reports whether the mode verifies client certificates.
+fn (c *Config) verifies_client_certificates() bool {
+	return c.client_auth == .verify_if_given || c.client_auth == .require_and_verify
+}
+
+// Reports whether a signature scheme is one of ML-DSA's.
+fn is_mldsa_scheme(scheme u16) bool {
+	return scheme == scheme_mldsa44 || scheme == scheme_mldsa65 || scheme == scheme_mldsa87
+}
+
+// What a completed handshake negotiated.
+pub type ConnectionState struct {
+	// The protocol version, 0x0304 for TLS 1.3.
+	pub version                 u16
+	// The cipher suite's code point. See `cipher_suite_name`.
+	pub cipher_suite            u16
+	// The key exchange group's code point. See `group_name`.
+	pub group                   u16
+	// Whether the key exchange combined a post-quantum KEM with a
+	// classical one.
+	pub hybrid_key_exchange     bool
+	// Whether the handshake resumed a previous session with a PSK.
+	pub did_resume              bool
+	// Whether negotiation required a HelloRetryRequest.
+	pub hello_retry_request     bool
+	// The signature scheme of the server's CertificateVerify.
+	pub signature_scheme        u16
+	// The signature scheme of the client's CertificateVerify, or 0 if the
+	// client sent no certificate.
+	pub client_signature_scheme u16
+	// The application protocol agreed with ALPN, or "" if none.
+	pub alpn_protocol           str
+	// The server name the client sent with SNI.
+	pub server_name             str
+	// The certificates the peer sent, its own first. On a client they are
+	// the server's, which are not verified when `insecure_skip_verify` is
+	// set; on a server, the client's, if it sent any.
+	pub peer_certificates       []*x509.Certificate
+	// The chains from the peer's certificate to a root, each starting with
+	// the peer's certificate. On a client, to a root in `root_cas`, and
+	// empty when `insecure_skip_verify` is set; on a server, to a root in
+	// `client_cas`, and empty unless `client_auth` verifies certificates
+	// and the client sent one.
+	pub verified_chains         [][]*x509.Certificate
+}
+
+// A certificate chain with the private key of its first certificate, to
+// present to a peer.
+pub type Certificate struct {
+	// The DER certificates, the presenter's own first, then the
+	// intermediates that lead to a root the peer trusts.
+	pub chain             [][]u8
+	pub private_key       *x509.PrivateKey
+	// The parsed first certificate of chain. When nil, it is parsed in each
+	// handshake.
+	pub leaf              *x509.Certificate
+	// Optional signature schemes this credential may use, most preferred
+	// first. Empty permits every signature scheme supported by the key.
+	pub signature_schemes []u16
+}
+
+// RFC 9846, section 4.5.1.2: a TLS 1.3 end entity's key usage, when
+// present, must permit signatures. X.509 rejects empty key usages.
+fn permits_handshake_signature(cert *x509.Certificate) bool {
+	return cert.key_usage == 0 || cert.key_usage & x509.key_usage_digital_signature != 0
+}
+
+var cert_leaf_mu sync.Mutex
+
+fn (cert *Certificate) parsed_leaf() (*x509.Certificate, error) {
+	if cert.leaf != nil {
+		return cert.leaf, nil
+	}
+	return x509.parse_certificate(cert.chain[0])
+}
+
+// Parses cert's leaf if missing and caches it on cert under cert_leaf_mu so
+// certificates returned by `get_certificate` can be shared across handshakes.
+fn (cert *Certificate) cached_leaf() (*x509.Certificate, error) {
+	cert_leaf_mu.lock()
+	cached := cert.leaf
+	cert_leaf_mu.unlock()
+	if cached != nil {
+		return cached, nil
+	}
+	leaf := try x509.parse_certificate(cert.chain[0])
+	cert_leaf_mu.lock()
+	if cert.leaf == nil {
+		cert.leaf = leaf
+	} else {
+		leaf = cert.leaf
+	}
+	cert_leaf_mu.unlock()
+	return leaf, nil
+}
+
+// Returns the certificate chain in cert_pem, with the private key in
+// key_pem, which must be PKCS #8 and match the first certificate.
+pub fn x509_key_pair(cert_pem []u8, key_pem []u8) (Certificate, error) {
+	certs := x509.parse_pem_certificates(cert_pem) catch err {
+		return Certificate{}, errors.wrap(err, "tls: certificate chain")
+	}
+	key := x509.parse_pem_private_key(key_pem) catch err {
+		return Certificate{}, errors.wrap(err, "tls: private key")
+	}
+	if !key.matches(&certs[0].public_key) {
+		return Certificate{}, errors.new("tls: private key does not match the certificate")
+	}
+	var chain [][]u8
+	for _, cert := range certs {
+		chain = append(chain, cert.raw)
+	}
+	return Certificate{chain: chain, private_key: key, leaf: certs[0]}, nil
+}
+
+// Reads a PEM certificate chain and its PKCS #8 private key from files, as
+// `x509_key_pair` parses them.
+pub fn load_x509_key_pair(cert_file str, key_file str) (Certificate, error) {
+	cert_pem := try os.read_file(cert_file)
+	key_pem := try os.read_file(key_file)
+	defer subtle.clear(key_pem[:cap(key_pem)])
+	return x509_key_pair(cert_pem, key_pem)
+}
+
+// Returns a server Config containing the PEM certificate chain and PKCS #8
+// private key parsed by `x509_key_pair`.
+pub fn config_from_pem(cert_pem []u8, key_pem []u8) (*Config, error) {
+	cert := try x509_key_pair(cert_pem, key_pem)
+	return &Config{certificates: []Certificate{cert}}, nil
+}
+
+// Returns a server Config containing the PEM certificate chain and PKCS #8
+// private key loaded by `load_x509_key_pair`.
+pub fn config_from_files(cert_file str, key_file str) (*Config, error) {
+	cert := try load_x509_key_pair(cert_file, key_file)
+	return &Config{certificates: []Certificate{cert}}, nil
+}
+
+// Returns the IANA name of a TLS 1.3 cipher suite, such as
+// "TLS_AES_128_GCM_SHA256", or "" for one this package does not implement.
+pub fn cipher_suite_name(id u16) str {
+	switch id {
+	case suite_aes_128_gcm_sha256:
+		return "TLS_AES_128_GCM_SHA256"
+	case suite_aes_256_gcm_sha384:
+		return "TLS_AES_256_GCM_SHA384"
+	case suite_chacha20_poly1305_sha256:
+		return "TLS_CHACHA20_POLY1305_SHA256"
+	}
+	return ""
+}
+
+// Returns the IANA name of a key exchange group, such as "X25519MLKEM768",
+// or "" for one this package does not implement.
+pub fn group_name(id u16) str {
+	switch id {
+	case group_x25519:
+		return "x25519"
+	case group_x25519_mlkem768:
+		return "X25519MLKEM768"
+	case group_secp256r1:
+		return "secp256r1"
+	case group_secp384r1:
+		return "secp384r1"
+	}
+	return ""
+}

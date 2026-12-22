@@ -1,0 +1,254 @@
+//! Elliptic-curve Diffie-Hellman key agreement.
+//!
+//! Each party generates a private key and sends the other its public key's
+//! bytes. Both then compute the same shared secret with `ecdh`. Feed the
+//! secret to a key derivation function such as `crypto/hkdf` rather than
+//! using it as a key directly.
+//!
+//! ```baf
+//! import "crypto/ecdh"
+//!
+//! fn agree(peer_bytes []u8) ([]u8, []u8, error) {
+//!     key := ecdh.generate_key(.x25519)
+//!     peer, err := ecdh.new_public_key(.x25519, peer_bytes)
+//!     if err != nil {
+//!         return nil, nil, err
+//!     }
+//!     secret, err := key.ecdh(peer)
+//!     if err != nil {
+//!         return nil, nil, err
+//!     }
+//!     return key.public_key().bytes(), secret, nil
+//! }
+//! ```
+//!
+//! X25519 (RFC 7748) private and public keys and shared secrets are 32
+//! bytes. Every 32-byte string is a valid X25519 public key, but `ecdh`
+//! rejects peers whose key has small order, which would make the shared
+//! secret zero.
+//!
+//! P-256 and P-384 (NIST SP 800-186) private keys are big-endian scalars
+//! from 1 to the group order minus one, 32 and 48 bytes; public keys are
+//! uncompressed points, 65 and 97 bytes, checked to be on the curve; and
+//! shared secrets are the x-coordinate, 32 and 48 bytes.
+//!
+//! Private-key operations take the same time and access the same memory for
+//! every key. Key bytes are ordinary memory: the collector may leave copies
+//! behind. Use `PrivateKey.destroy` to erase the owned scalar explicitly
+//! after its last use. Other copies can survive, and becoming unreachable
+//! does not erase a key.
+
+import (
+	"crypto/nistec"
+	"crypto/rand"
+	"crypto/subtle"
+	"errors"
+)
+
+// An elliptic curve supported for key agreement.
+pub type Curve enum {
+	// Curve25519 in Montgomery form, as used by X25519 (RFC 7748).
+	x25519
+	// NIST P-256, also known as secp256r1.
+	p256
+	// NIST P-384, also known as secp384r1.
+	p384
+}
+
+// A public key on one curve.
+pub type PublicKey struct {
+	kind Curve
+	key  []u8
+}
+
+// Owns the scalar and its destruction state, shared by value copies of
+// PrivateKey so that none can use the erased scalar after destroy.
+type PrivateScalar struct {
+	bytes []u8
+}
+
+// A private key on one curve, with its public key.
+pub type PrivateKey struct {
+	kind   Curve
+	scalar *PrivateScalar
+	public PublicKey
+}
+
+fn nist_curve(curve Curve) *nistec.Curve {
+	if curve == .p384 {
+		return nistec.p384()
+	}
+	return nistec.p256()
+}
+
+fn private_key_size(curve Curve) i64 {
+	switch curve {
+	case .x25519:
+		return x25519_size
+	case .p256, .p384:
+		return nist_curve(curve).scalar_size()
+	}
+}
+
+fn public_key_size(curve Curve) i64 {
+	switch curve {
+	case .x25519:
+		return x25519_size
+	case .p256, .p384:
+		return nist_curve(curve).point_size()
+	}
+}
+
+// Checks that a NIST private key is from 1 to n - 1.
+fn valid_scalar(curve Curve, key []u8) bool {
+	n := nist_curve(curve).order()
+	d := n.nat()
+	valid := d.set_bytes(key, n) == nil && d.is_zero() == 0
+	d.clear()
+	return valid
+}
+
+fn clone(b []u8) []u8 {
+	out := make([]u8, len(b))
+	_ = copy(out, b)
+	return out
+}
+
+// Generates a private key from `crypto/rand`.
+pub fn generate_key(curve Curve) *PrivateKey {
+	key := make([]u8, private_key_size(curve))
+	for {
+		rand.fill(key)
+		// Rejection sampling: a random 256- or 384-bit string is below the
+		// order with probability above 1 - 2^-32.
+		if curve == .x25519 || valid_scalar(curve, key) {
+			return private_from_owned(curve, key)
+		}
+	}
+	return nil
+}
+
+// Returns the private key with the given encoding. The bytes are copied.
+pub fn new_private_key(curve Curve, key []u8) (*PrivateKey, error) {
+	if len(key) != private_key_size(curve) {
+		return nil, errors.new("ecdh: invalid private key size")
+	}
+	if curve != .x25519 && !valid_scalar(curve, key) {
+		return nil, errors.new("ecdh: invalid private key")
+	}
+	return private_from_owned(curve, clone(key)), nil
+}
+
+fn private_from_owned(curve Curve, key []u8) *PrivateKey {
+	var public []u8
+	switch curve {
+	case .x25519:
+		public = make([]u8, x25519_size)
+		base := x25519_base_point()
+		x25519(public, key, base[:])
+	case .p256, .p384:
+		point, err := nist_curve(curve).scalar_base_mult(key)
+		if err != nil {
+			panic("ecdh: invalid scalar size")
+		}
+		// The scalar is from 1 to n - 1, so the point is not the identity.
+		public = point.bytes() catch {
+			panic("ecdh: public key is the identity")
+		}
+	}
+	return &PrivateKey{kind: curve, scalar: &PrivateScalar{bytes: key}, public: PublicKey{kind: curve, key: public}}
+}
+
+// Returns the public key with the given encoding. The bytes are copied.
+// A NIST public key must be a point on the curve.
+pub fn new_public_key(curve Curve, key []u8) (*PublicKey, error) {
+	if len(key) != public_key_size(curve) {
+		return nil, errors.new("ecdh: invalid public key size")
+	}
+	if curve != .x25519 {
+		nist_curve(curve).point_from_bytes(key) catch {
+			return nil, errors.new("ecdh: invalid public key")
+		}
+	}
+	return &PublicKey{kind: curve, key: clone(key)}, nil
+}
+
+// Returns the key's curve.
+pub fn (k *PublicKey) curve() Curve {
+	return k.kind
+}
+
+// Returns a copy of the key's encoding.
+pub fn (k *PublicKey) bytes() []u8 {
+	return clone(k.key)
+}
+
+// Reports whether k and other are the same key on the same curve.
+pub fn (k *PublicKey) equal(other *PublicKey) bool {
+	return k.kind == other.kind && subtle.constant_time_compare(k.key, other.key) == 1
+}
+
+// Returns the key's curve.
+pub fn (k *PrivateKey) curve() Curve {
+	return k.kind
+}
+
+// Returns a copy of the key's encoding.
+pub fn (k *PrivateKey) bytes() []u8 {
+	if k.scalar == nil {
+		return nil
+	}
+	return clone(k.scalar.bytes)
+}
+
+// Returns the public key for k.
+pub fn (k *PrivateKey) public_key() *PublicKey {
+	return &k.public
+}
+
+// Reports whether k and other are the same key on the same curve. The
+// comparison takes the same time for every pair of keys of one curve.
+pub fn (k *PrivateKey) equal(other *PrivateKey) bool {
+	return k.scalar != nil && other.scalar != nil && len(k.scalar.bytes) != 0 && k.kind == other.kind &&
+		subtle.constant_time_compare(k.scalar.bytes, other.scalar.bytes) == 1
+}
+
+// Destroys the private scalar. It is safe to call again; bytes returns an
+// empty slice and ecdh returns an error thereafter. The public key stays
+// available. No other task may use the key while it is being destroyed.
+pub fn (k *PrivateKey) destroy() void {
+	if k.scalar != nil {
+		subtle.clear(k.scalar.bytes)
+		k.scalar.bytes = nil
+	}
+}
+
+// Computes the shared secret between k and the peer's public key, which
+// must be on the same curve. For X25519, the secret is 32 bytes, and a peer
+// key of small order, which yields an all-zero secret, is an error.
+pub fn (k *PrivateKey) ecdh(remote *PublicKey) ([]u8, error) {
+	if k.scalar == nil || len(k.scalar.bytes) == 0 {
+		return nil, errors.new("ecdh: private key destroyed")
+	}
+	if k.kind != remote.kind {
+		return nil, errors.new("ecdh: public key is on a different curve")
+	}
+	switch k.kind {
+	case .x25519:
+		secret := make([]u8, x25519_size)
+		x25519(secret, k.scalar.bytes, remote.key)
+		var zero [x25519_size]u8
+		if subtle.constant_time_compare(secret, zero[:]) == 1 {
+			subtle.clear(secret)
+			return nil, errors.new("ecdh: public key has small order")
+		}
+		return secret, nil
+	case .p256, .p384:
+		c := nist_curve(k.kind)
+		point := try c.point_from_bytes(remote.key)
+		product := try point.scalar_mult(k.scalar.bytes)
+		// The curves have prime order and the scalar is from 1 to n - 1,
+		// so the product of a valid point is never the identity.
+		return product.bytes_x()
+	}
+}

@@ -1,0 +1,214 @@
+//! Construction, wrapping and inspection of errors.
+//!
+//! An error can carry another error, its cause, by having a public
+//! `unwrap() error` method. The error, its cause, the cause's cause and so on
+//! form the error's chain. `wrap` adds context to an error while keeping it
+//! in the chain, and `is` and `as` look through the chain:
+//!
+//! ```baf
+//! fn load(path str) ([]u8, error) {
+//!     data := os.read_file(path) catch err {
+//!         return nil, errors.wrap(err, "load config")
+//!     }
+//!     return data, nil
+//! }
+//!
+//! fn report(err error) void {
+//!     if errors.is(err, os.err_not_exist()) {
+//!         fmt.println("no config file")
+//!     }
+//!     pe := errors.as<*os.PathError>(err) or { return }
+//!     fmt.println(pe.path)
+//! }
+//! ```
+//!
+//! An error that should match a target other than itself, such as an error
+//! number matching a sentinel, has a public `is(target error) bool` method.
+//!
+//! `join` combines several errors into one, such as everything that failed
+//! in a batch. A joined error carries all of them through a public
+//! `unwrap_all() []error` method, and `is` and `as` search each of them in
+//! order, depth first.
+
+type StringError struct {
+	msg str
+}
+
+// Returns the error message string.
+pub fn (e *StringError) error() str {
+	return e.msg
+}
+
+// Returns an error with the given message.
+pub fn new(msg str) error {
+	e := new(StringError)
+	e.msg = msg
+	return e
+}
+
+// An error that carries another error. `unwrap` returns it, or nil.
+// The method must be public for `is` and `as` to find it.
+pub type Wrapper interface {
+	unwrap() error
+}
+
+// An error that matches targets other than itself. `is` reports whether
+// the error should count as target. The method must be public for `is` to
+// find it.
+pub type Matcher interface {
+	is(target error) bool
+}
+
+// An error that carries several errors, such as one made by `join`.
+// `unwrap_all` returns them. The method must be public for `is` and `as`
+// to find it.
+pub type MultiWrapper interface {
+	unwrap_all() []error
+}
+
+type WrapError struct {
+	msg str
+	err error
+}
+
+// Returns the context message, a colon, and the wrapped error's message.
+pub fn (e *WrapError) error() str {
+	return e.msg + ": " + e.err.error()
+}
+
+// Returns the wrapped error.
+pub fn (e *WrapError) unwrap() error {
+	return e.err
+}
+
+// Returns an error whose message is msg, ": " and err's message, and whose
+// `unwrap` returns err. Returns nil when err is nil.
+pub fn wrap(err error, msg str) error {
+	if err == nil {
+		return nil
+	}
+	return &WrapError{msg: msg, err: err}
+}
+
+type JoinError struct {
+	errs []error
+}
+
+// Returns the joined errors' messages, one per line.
+pub fn (e *JoinError) error() str {
+	if len(e.errs) == 1 {
+		return e.errs[0].error()
+	}
+	size := len(e.errs) - 1
+	for _, err := range e.errs {
+		size += len(err.error())
+	}
+	buf := make([]u8, 0, size)
+	for i, err := range e.errs {
+		if i > 0 {
+			buf = append(buf, '\n')
+		}
+		buf = append(buf, ...[]u8(err.error()))
+	}
+	return str(buf)
+}
+
+// Returns the joined errors, which are never nil.
+pub fn (e *JoinError) unwrap_all() []error {
+	return e.errs
+}
+
+// Returns an error that carries every non-nil error in errs, in order.
+// Its message is their messages, one per line, and its `unwrap_all`
+// returns them. Returns nil when every error is nil. The result does not
+// share errs, so the caller may reuse the slice.
+pub fn join(errs ...error) error {
+	n := 0
+	for _, err := range errs {
+		if err != nil {
+			n++
+		}
+	}
+	if n == 0 {
+		return nil
+	}
+	kept := make([]error, 0, n)
+	for _, err := range errs {
+		if err != nil {
+			kept = append(kept, err)
+		}
+	}
+	return &JoinError{errs: kept}
+}
+
+// Returns the error that err wraps, or nil when err is nil or wraps nothing.
+// A joined error carries several errors rather than wrapping one, so this
+// returns nil for it; use `MultiWrapper` to reach them.
+pub fn unwrap(err error) error {
+	w := unbox<Wrapper>(err) or { return nil }
+	return w.unwrap()
+}
+
+// Reports whether any error in err's chain equals target, or matches it
+// through an `is` method. The chain includes every error that a
+// `MultiWrapper` carries, searched in order, depth first. `is(nil, nil)` is
+// true.
+//
+// target must be comparable: when an error in the chain has the same
+// dynamic type as target and that type cannot be compared, `==` panics.
+// Sentinel errors are pointers, which are always comparable.
+pub fn is(err error, target error) bool {
+	if err == nil || target == nil {
+		return err == target
+	}
+	for err != nil {
+		if err == target {
+			return true
+		}
+		m, ok := unbox<Matcher>(err)
+		if ok && m.is(target) {
+			return true
+		}
+		w, wraps := unbox<Wrapper>(err)
+		if wraps {
+			err = w.unwrap()
+			continue
+		}
+		mw := unbox<MultiWrapper>(err) or { return false }
+		for _, inner := range mw.unwrap_all() {
+			if inner != nil && is(inner, target) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
+}
+
+// Returns the first error in err's chain whose dynamic type is T, or that
+// implements T when T is an interface. Errors that a `MultiWrapper` carries
+// are searched in order, depth first. Returns the zero T and false when
+// there is none.
+pub fn as<T>(err error) (T, bool) {
+	for err != nil {
+		v, ok := unbox<T>(err)
+		if ok {
+			return v, true
+		}
+		w, wraps := unbox<Wrapper>(err)
+		if wraps {
+			err = w.unwrap()
+			continue
+		}
+		mw := unbox<MultiWrapper>(err) or { break }
+		for _, inner := range mw.unwrap_all() {
+			found, found_ok := as<T>(inner)
+			if found_ok {
+				return found, true
+			}
+		}
+		break
+	}
+	var zero T
+	return zero, false
+}

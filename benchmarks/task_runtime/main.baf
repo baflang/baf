@@ -1,0 +1,141 @@
+import (
+	"fmt"
+	"os"
+	"sync"
+	"task"
+	"time"
+)
+
+const spawn_batch_count i64 = 128
+const tasks_per_batch i64 = 1024
+const mutex_workers i64 = 4
+const mutex_batch_count i64 = 512
+const locks_per_batch i64 = 512
+
+fn spawn_batches(samples []i64) i64 {
+	results := make([]i64, tasks_per_batch)
+	checksum := 0
+	for batch := 0; batch < spawn_batch_count; batch++ {
+		b := batch
+		started := time.monotonic_now()
+		_ = task.scope((s task.Scope) error => {
+			for i := 0; i < tasks_per_batch; i++ {
+				idx := i
+				s.spawn(() error => {
+					results[idx] = (b * tasks_per_batch + idx) % 97
+					return nil
+				})
+			}
+			return nil
+		})
+		for _, value := range results {
+			checksum += value
+		}
+		samples[batch] = time.monotonic_now() - started
+	}
+	return checksum
+}
+
+// Spawns every task before any finishes: each one parks until all have
+// started, so the peak memory holds one parked task per spawn.
+fn idle_batches(samples []i64) i64 {
+	total := spawn_batch_count * tasks_per_batch
+	results := make([]i64, total)
+	var ready sync.WaitGroup
+	var release sync.WaitGroup
+	ready.add(total)
+	release.add(1)
+	_ = task.scope((s task.Scope) error => {
+		for batch := 0; batch < spawn_batch_count; batch++ {
+			started := time.monotonic_now()
+			for i := 0; i < tasks_per_batch; i++ {
+				idx := batch * tasks_per_batch + i
+				s.spawn(() error => {
+					ready.done()
+					release.wait()
+					results[idx] = idx % 97
+					return nil
+				})
+			}
+			samples[batch] = time.monotonic_now() - started
+		}
+		ready.wait()
+		release.done()
+		return nil
+	})
+	checksum := 0
+	for _, value := range results {
+		checksum += value
+	}
+	return checksum
+}
+
+fn mutex_worker(
+	delta i64, counter *i64, lock *sync.Mutex, samples []i64,
+	ready *sync.WaitGroup, start *sync.WaitGroup,
+) void {
+	ready.done()
+	start.wait()
+	for batch := 0; batch < mutex_batch_count; batch++ {
+		started := time.monotonic_now()
+		for i := 0; i < locks_per_batch; i++ {
+			lock.lock()
+			*counter = *counter + delta
+			lock.unlock()
+		}
+		samples[batch] = time.monotonic_now() - started
+	}
+}
+
+fn mutex_batches(samples []i64) i64 {
+	var counter i64
+	var lock sync.Mutex
+	var ready sync.WaitGroup
+	var start sync.WaitGroup
+	ready.add(mutex_workers)
+	start.add(1)
+	_ = task.scope((s task.Scope) error => {
+		for i := 0; i < mutex_workers; i++ {
+			worker := i
+			worker_samples := samples[worker * mutex_batch_count:(worker + 1) * mutex_batch_count]
+			s.spawn(() error => {
+				mutex_worker(worker + 1, &counter, &lock, worker_samples, &ready, &start)
+				return nil
+			})
+		}
+		ready.wait()
+		start.done()
+		return nil
+	})
+	return counter
+}
+
+fn main() void {
+	args := os.args()
+	if len(args) != 3 || (args[1] != "spawn" && args[1] != "idle" && args[1] != "mutex") {
+		panic("usage: task_runtime spawn|idle|mutex cpus")
+	}
+
+	sample_count := spawn_batch_count
+	work := sample_count * tasks_per_batch
+	if args[1] == "mutex" {
+		sample_count = mutex_workers * mutex_batch_count
+		work = sample_count * locks_per_batch
+	}
+	samples := make([]i64, sample_count)
+	started := time.monotonic_now()
+	var checksum i64
+	if args[1] == "spawn" {
+		checksum = spawn_batches(samples)
+	} else if args[1] == "idle" {
+		checksum = idle_batches(samples)
+	} else {
+		checksum = mutex_batches(samples)
+	}
+	elapsed := time.monotonic_now() - started
+
+	fmt.printf("%d %d %d\n", checksum, work, elapsed)
+	for _, sample := range samples {
+		fmt.printf("%d\n", sample)
+	}
+}

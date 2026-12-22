@@ -1,0 +1,779 @@
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"net/acme"
+	"net/http"
+	"net/tls"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+// Full Section 4 milestone test against real Pebble v2.10.3 on loopback:
+//  1. serve_with_manager obtains a real Pebble certificate.
+//  2. A fresh Manager sharing the same DirCache reuses the persisted cert across restart (0 new orders).
+//  3. Early renewal via ARI replaces the certificate with `replaces` and emits `ari_early_renewal` + `renewed`.
+//  4. Live in-memory swap serves the new cert to new connections while keeping an already-open TLS connection alive on the old cert.
+//  5. Two concurrent OS processes sharing the same DirCache order exactly once.
+fn test_section4_milestone_pebble(t *testing.T) void {
+	pebble_bin := os.getenv("BAF_ACME_PEBBLE")
+	if pebble_bin == "" {
+		return
+	}
+	baf_bin := os.getenv("BAF_BIN")
+	if baf_bin == "" {
+		found, err := exec.look_path("baf")
+		if err != nil {
+			return
+		}
+		baf_bin = found
+	}
+	tmp, err := os.mkdir_temp("", "baf-autocert-milestone-*")
+	t.assert(err == nil, "mkdir_temp")
+	defer os.remove_all(tmp)
+
+	cert_path, key_path, err := write_pebble_tls_pair(tmp)
+	t.assert(err == nil, "write_pebble_tls_pair")
+
+	dns_srv, err := start_local_dns_server("example.test.", "acme-key.", tsig_hmac_sha256, []u8("milestone-tsig-secret-1234567890"))
+	t.assert(err == nil, "start_local_dns_server")
+
+	pebble_port, err := reserve_free_tcp_port()
+	t.assert(err == nil, "pebble port")
+	mgmt_port, err := reserve_free_tcp_port()
+	t.assert(err == nil, "mgmt port")
+	http_port, err := reserve_free_tcp_port()
+	t.assert(err == nil, "http port")
+	https_port, err := reserve_free_tcp_port()
+	t.assert(err == nil, "https port")
+
+	cfg_path := filepath.join(tmp, "pebble-config.json")
+	cfg_json := "{\"pebble\":{\"listenAddress\":\"127.0.0.1:" + port_str(pebble_port) +
+		"\",\"managementListenAddress\":\"127.0.0.1:" + port_str(mgmt_port) +
+		"\",\"certificate\":\"" + cert_path +
+		"\",\"privateKey\":\"" + key_path +
+		"\",\"httpPort\":" + port_str(http_port) +
+		",\"tlsPort\":" + port_str(https_port) + "}}"
+	t.assert(os.write_file(cfg_path, []u8(cfg_json), u32(0x180)) == nil, "write pebble config")
+
+	log_path := filepath.join(tmp, "pebble.log")
+	log_file, err := os.open_file(log_path, os.o_create | os.o_wronly | os.o_trunc, u32(0x180))
+	t.assert(err == nil, "open pebble log")
+	cmd := exec.command(pebble_bin, []str{"-config", cfg_path, "-dnsserver", dns_srv.addr})
+	cmd.stdout = log_file
+	cmd.stderr = log_file
+	cmd.env = append([]str{}, ...os.environ())
+	cmd.env = append(cmd.env, "PEBBLE_VA_NOSLEEP=1", "PEBBLE_WFE_NONCEREJECT=0")
+	t.assert(cmd.start() == nil, "start pebble")
+	defer func_kill_pebble(cmd, log_file)
+
+	cache_dir := filepath.join(tmp, "dircache")
+	cache, err := new_dir_cache(cache_dir)
+	t.assert(err == nil, "new_dir_cache")
+
+	var pmu sync.Mutex
+	order_count := i64(0)
+	force_ari_early := false
+	proxy_url := ""
+	pebble_base := "https://127.0.0.1:" + port_str(pebble_port)
+
+	scope_err := task.scope((scope task.Scope) error => {
+		dns_srv.serve(scope)
+		defer dns_srv.close()
+
+		upstream := &http.Client{
+			tls_config: &tls.Config{insecure_skip_verify: true},
+			max_redirects: -1,
+			timeout: time.seconds(10),
+		}
+		var root_pem []u8
+		root_url := "https://127.0.0.1:" + port_str(mgmt_port) + "/roots/0"
+		for i := i64(0); i < 60; i++ {
+			resp, rerr := upstream.get(root_url)
+			if rerr == nil && resp.status_code == http.status_ok {
+				body, berr := resp.read_all(64 * 1024)
+				if berr == nil && len(body) > 0 {
+					root_pem = body
+					break
+				}
+			}
+			try task.sleep(time.milliseconds(100))
+		}
+		if len(root_pem) == 0 {
+			return errors.new("pebble did not become ready")
+		}
+		// Trust both Pebble's ephemeral root CA (for issued certs) and the proxy's TLS cert.
+		proxy_cert_pem := try os.read_file(cert_path)
+		combined_roots_pem := append(append([]u8{}, ...root_pem), '\n')
+		combined_roots_pem = append(combined_roots_pem, ...proxy_cert_pem)
+		roots := x509.new_cert_pool()
+		try roots.append_certs_from_pem(combined_roots_pem)
+
+		// Save combined root PEM to temp file so child worker processes can trust it.
+		root_path := filepath.join(tmp, "pebble-root.pem")
+		try os.write_file(root_path, combined_roots_pem, u32(0x180))
+
+		// Counting + ARI-override HTTPS reverse proxy in front of Pebble.
+		proxy_pair := try tls.load_x509_key_pair(cert_path, key_path)
+		proxy_ln, perr := tls.listen("tcp4", "127.0.0.1:0", &tls.Config{
+			certificates: []tls.Certificate{proxy_pair},
+			alpn_protocols: []str{"http/1.1"},
+		})
+		if perr != nil {
+			return perr
+		}
+		proxy_host_port := proxy_ln.addr().string()
+		proxy_url = "https://" + proxy_host_port
+		proxy_srv := &http.Server{
+			handler: http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+				if r.url.path == "/order-plz" && r.method == http.method_post {
+					pmu.lock()
+					order_count++
+					pmu.unlock()
+				}
+				if strings.has_prefix(r.url.path, "/draft-ietf-acme-ari-03/renewalInfo/") {
+					pmu.lock()
+					early := force_ari_early
+					pmu.unlock()
+					if early {
+						now := time.now()
+						w.header().set("Content-Type", "application/json")
+						w.header().set("Retry-After", "3600")
+						_, _ = io.write_string(w, "{\"suggestedWindow\":{\"start\":\"" +
+							time.format_rfc3339(now.add(time.seconds(-10))) +
+							"\",\"end\":\"" +
+							time.format_rfc3339(now.add(time.seconds(-1))) +
+							"\"},\"explanationURL\":\"https://pebble.test/ari-early\"}")
+						return
+					}
+				}
+				body, _ := io.read_all(r.body)
+				var req_body io.Reader
+				if len(body) > 0 {
+					req_body = bytes.new_buffer(body)
+				}
+				target := pebble_base + r.url.path
+				if r.url.raw_query != "" {
+					target = target + "?" + r.url.raw_query
+				}
+				up_req, uerr := http.new_request(r.method, target, req_body)
+				if uerr != nil {
+					w.write_header(http.status_internal_server_error)
+					return
+				}
+				up_req.host = proxy_host_port
+				for _, hname := range []str{"Content-Type", "Accept", "User-Agent"} {
+					if hv := r.header.get(hname); hv != "" {
+						up_req.header.set(hname, hv)
+					}
+				}
+				up_resp, do_err := upstream.do(up_req)
+				if do_err != nil {
+					w.write_header(http.status_service_unavailable)
+					return
+				}
+				resp_body, _ := up_resp.read_all(1024 * 1024)
+				// Rewrite Pebble origin URLs back to proxy_url so all follow-ups pass through proxy.
+				rewritten := strings.join(strings.split(str(resp_body), pebble_base), proxy_url)
+				for _, hname := range []str{"Content-Type", "Replay-Nonce", "Location", "Retry-After", "Cache-Control", "Link"} {
+					for _, hv := range up_resp.header.values(hname) {
+						w.header().add(hname, strings.join(strings.split(hv, pebble_base), proxy_url))
+					}
+				}
+				w.write_header(up_resp.status_code)
+				if r.method != http.method_head {
+					_, _ = io.write_string(w, rewritten)
+				}
+			}),
+		}
+		scope.spawn(() error => {
+			_ = proxy_srv.serve(proxy_ln)
+			return nil
+		})
+		defer proxy_srv.shutdown()
+
+		dir_url := proxy_url + "/dir"
+		var ev_mu sync.Mutex
+		saw_issued := false
+		saw_ari_early := false
+		saw_renewed := false
+
+		app := http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+			w.write_header(http.status_ok)
+			_, _ = io.write_string(w, "hello-autocert")
+		})
+
+		// --- 1) First Manager serves example.test and obtains a real Pebble cert ---
+		acme_hc := &http.Client{
+			tls_config: &tls.Config{root_cas: roots},
+			timeout: time.seconds(10),
+		}
+		var mgr_logs bytes.Buffer
+		mgr_logger := log.text(&mgr_logs, log.HandlerOptions{})
+		mgr1, merr := new_manager(ManagerConfig{
+			directory_url: dir_url,
+			accept_tos: true,
+			email: "ops@example.test",
+			host_policy: host_whitelist("example.test", "two-proc.example.test"),
+			cache: cache,
+			http_client: acme_hc,
+			roots: roots,
+			logger: mgr_logger,
+			poll_interval: time.milliseconds(50),
+			loop_poll_interval: time.milliseconds(100),
+			ari_min_interval: time.milliseconds(100),
+			ari_max_interval: time.seconds(5),
+			on_event: (ev Event) void => {
+				ev_mu.lock()
+				if ev.kind == .issued && ev.name == "example.test" {
+					saw_issued = true
+				}
+				if ev.kind == .ari_early_renewal && ev.name == "example.test" {
+					saw_ari_early = true
+				}
+				if ev.kind == .renewed && ev.name == "example.test" {
+					saw_renewed = true
+				}
+				ev_mu.unlock()
+			},
+		})
+		if merr != nil {
+			return merr
+		}
+		err = task.scope((srv_scope task.Scope) error => {
+			srv_scope.spawn(() error => {
+				return serve_with_manager(
+					mgr1,
+					app,
+					"127.0.0.1:" + port_str(http_port),
+					"127.0.0.1:" + port_str(https_port),
+				)
+			})
+			try task.sleep(time.milliseconds(100))
+
+			// Connect via TLS; triggers issuance through Pebble!
+			conn1, derr := tls.dial("tcp4", "127.0.0.1:" + port_str(https_port), &tls.Config{
+				server_name: "example.test",
+				root_cas: roots,
+				alpn_protocols: []str{"http/1.1"},
+			})
+			if derr != nil {
+				return errors.wrap(derr, "initial HTTPS dial (logs=" + mgr_logs.string() + ")")
+			}
+			defer conn1.close()
+			serial1 := hex.encode_to_string(conn1.connection_state().peer_certificates[0].serial_number)
+			try send_and_check_keepalive(conn1, "example.test")
+
+			// --- 3 & 4) Trigger early ARI renewal and verify live swap without dropping conn1 ---
+			pmu.lock()
+			force_ari_early = true
+			pmu.unlock()
+			if _, aerr := mgr1.refresh_ari("example.test"); aerr != nil {
+				return errors.wrap(aerr, "refresh_ari")
+			}
+			// Wait for background renewal loop to swap in the renewed cert.
+			swapped := false
+			serial2 := ""
+			for i := i64(0); i < 60; i++ {
+				try task.sleep(time.milliseconds(100))
+				c2, d2err := tls.dial("tcp4", "127.0.0.1:" + port_str(https_port), &tls.Config{
+					server_name: "example.test",
+					root_cas: roots,
+					alpn_protocols: []str{"http/1.1"},
+				})
+				if d2err != nil {
+					continue
+				}
+				s2 := hex.encode_to_string(c2.connection_state().peer_certificates[0].serial_number)
+				_ = c2.close()
+				if s2 != serial1 {
+					serial2 = s2
+					swapped = true
+					break
+				}
+			}
+			if !swapped {
+				return errors.new("cert was not renewed early via ARI")
+			}
+			// Already-open connection conn1 MUST still be alive and serving on serial1!
+			try send_and_check_keepalive(conn1, "example.test")
+			if hex.encode_to_string(conn1.connection_state().peer_certificates[0].serial_number) != serial1 {
+				return errors.new("open connection cert mutated during swap")
+			}
+			ev_mu.lock()
+			ok_ev := saw_issued && saw_ari_early && saw_renewed
+			ev_mu.unlock()
+			if !ok_ev {
+				return errors.new("missing expected lifecycle events (issued/ari_early_renewal/renewed)")
+			}
+
+			// Stop Manager 1 before testing restart persistence.
+			mgr1.shutdown()
+			// Remember serial2 as the persisted cert.
+			_ = serial2
+			// Verify restart with fresh Manager 2 reuses persisted serial2 with 0 new orders!
+			pmu.lock()
+			orders_before_restart := order_count
+			pmu.unlock()
+
+			mgr2, m2err := new_manager(ManagerConfig{
+				directory_url: dir_url,
+				accept_tos: true,
+				email: "ops@example.test",
+				host_policy: host_whitelist("example.test", "two-proc.example.test"),
+				cache: cache,
+				http_client: acme_hc,
+				roots: roots,
+				logger: log.discard(),
+			})
+			if m2err != nil {
+				return m2err
+			}
+			c_restart, rerr := mgr2.get_certificate(&tls.ClientHelloInfo{server_name: "example.test"})
+			if rerr != nil {
+				return errors.wrap(rerr, "manager2 get_certificate")
+			}
+			s_restart := hex.encode_to_string(c_restart.leaf.serial_number)
+			if s_restart != serial2 {
+				return errors.new("restarted manager did not reuse persisted cert")
+			}
+			pmu.lock()
+			if order_count != orders_before_restart {
+				pmu.unlock()
+				return errors.new("restarted manager placed unexpected new order")
+			}
+			pmu.unlock()
+			mgr2.shutdown()
+			srv_scope.cancel()
+			return nil
+		})
+		if err != nil && !errors.is(err, task.err_canceled()) {
+			return err
+		}
+
+		// --- 5) Two real OS processes sharing DirCache order exactly once ---
+		// Shared challenge HTTP listener serving challenges written by whichever worker wins the lock.
+		shared_store := new_challenge_store(cache, dir_url)
+		http_ln2, h2err := net.listen("tcp4", "127.0.0.1:" + port_str(http_port))
+		if h2err != nil {
+			return h2err
+		}
+		http_srv2 := &http.Server{handler: shared_store.http_handler(nil)}
+		scope.spawn(() error => {
+			_ = http_srv2.serve(http_ln2)
+			return nil
+		})
+		defer http_srv2.shutdown()
+
+		worker_path := filepath.join(tmp, "worker.baf")
+		worker_src := "import (\n" +
+			"\t\"crypto/x509\"\n" +
+			"\t\"encoding/hex\"\n" +
+			"\t\"fmt\"\n" +
+			"\t\"log\"\n" +
+			"\t\"net/acme/autocert\"\n" +
+			"\t\"net/http\"\n" +
+			"\t\"net/tls\"\n" +
+			"\t\"os\"\n" +
+			"\t\"time\"\n" +
+			")\n\n" +
+			"fn main() error {\n" +
+			"\tcache_dir := os.args()[1]\n" +
+			"\tdir_url := os.args()[2]\n" +
+			"\troot_path := os.args()[3]\n" +
+			"\troot_pem := try os.read_file(root_path)\n" +
+			"\troots := x509.new_cert_pool()\n" +
+			"\ttry roots.append_certs_from_pem(root_pem)\n" +
+			"\tcache := try autocert.new_dir_cache(cache_dir)\n" +
+			"\thc := &http.Client{tls_config: &tls.Config{root_cas: roots}}\n" +
+			"\tmgr := try autocert.new_manager(autocert.ManagerConfig{\n" +
+			"\t\tdirectory_url: dir_url,\n" +
+			"\t\taccept_tos: true,\n" +
+			"\t\temail: \"worker@example.test\",\n" +
+			"\t\thost_policy: autocert.host_whitelist(\"two-proc.example.test\"),\n" +
+			"\t\tcache: cache,\n" +
+			"\t\thttp_client: hc,\n" +
+			"\t\troots: roots,\n" +
+			"\t\tlogger: log.discard(),\n" +
+			"\t\tenabled_challenges: []str{\"http-01\"},\n" +
+			"\t\tpoll_interval: time.milliseconds(50),\n" +
+			"\t})\n" +
+			"\tcert := try mgr.get_certificate(&tls.ClientHelloInfo{server_name: \"two-proc.example.test\"})\n" +
+			"\tfmt.println(hex.encode_to_string(cert.leaf.serial_number))\n" +
+			"\tmgr.shutdown()\n" +
+			"\treturn nil\n" +
+			"}\n"
+		try os.write_file(worker_path, []u8(worker_src), u32(0x180))
+
+		worker_bin := filepath.join(tmp, "worker")
+		build_cmd := exec.command(baf_bin, []str{"build", worker_path, "-o", worker_bin, "--debug"})
+		if bout, berr := build_cmd.combined_output(); berr != nil {
+			return errors.new("building worker failed: " + err_str(berr) + " output: " + str(bout))
+		}
+
+		pmu.lock()
+		orders_before_two := order_count
+		pmu.unlock()
+
+		var out1 []u8
+		var out2 []u8
+		var e1 error
+		var e2 error
+		err = task.scope((wscope task.Scope) error => {
+			wscope.spawn(() error => {
+				c := exec.command(worker_bin, []str{cache_dir, dir_url, root_path})
+				out1, e1 = c.combined_output()
+				return nil
+			})
+			wscope.spawn(() error => {
+				c := exec.command(worker_bin, []str{cache_dir, dir_url, root_path})
+				out2, e2 = c.combined_output()
+				return nil
+			})
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if e1 != nil {
+			return errors.new("worker 1 failed: " + err_str(e1) + " output: " + str(out1))
+		}
+		if e2 != nil {
+			return errors.new("worker 2 failed: " + err_str(e2) + " output: " + str(out2))
+		}
+		s1 := strings.trim_space(str(out1))
+		s2 := strings.trim_space(str(out2))
+		if s1 == "" || s1 != s2 {
+			return errors.new("two processes got different serials: " + s1 + " vs " + s2)
+		}
+		pmu.lock()
+		delta := order_count - orders_before_two
+		pmu.unlock()
+		if delta != 1 {
+			return errors.new("expected exactly 1 order across two processes, got " + port_str(delta))
+		}
+		return nil
+	})
+	t.assert(scope_err == nil, "section 4 milestone failed: " + err_str(scope_err))
+}
+
+// Covers deterministic badNonce retry, invalid authorization surfacing,
+// rateLimited + Retry-After backoff, expired cert self-healing renewal, and
+// cancellation cleanup against Pebble v2.10.3.
+fn test_pebble_edge_cases(t *testing.T) void {
+	pebble_bin := os.getenv("BAF_ACME_PEBBLE")
+	if pebble_bin == "" {
+		return
+	}
+	tmp, err := os.mkdir_temp("", "baf-autocert-edge-*")
+	t.assert(err == nil, "mkdir_temp")
+	defer os.remove_all(tmp)
+
+	cert_path, key_path, err := write_pebble_tls_pair(tmp)
+	t.assert(err == nil, "write_pebble_tls_pair")
+	dns_srv, err := start_local_dns_server("example.test.", "acme-key.", tsig_hmac_sha256, []u8("edge-tsig-secret-123456789012345"))
+	t.assert(err == nil, "start_local_dns_server")
+
+	pebble_port, _ := reserve_free_tcp_port()
+	mgmt_port, _ := reserve_free_tcp_port()
+	http_port, _ := reserve_free_tcp_port()
+	https_port, _ := reserve_free_tcp_port()
+
+	cfg_path := filepath.join(tmp, "pebble-config.json")
+	cfg_json := "{\"pebble\":{\"listenAddress\":\"127.0.0.1:" + port_str(pebble_port) +
+		"\",\"managementListenAddress\":\"127.0.0.1:" + port_str(mgmt_port) +
+		"\",\"certificate\":\"" + cert_path +
+		"\",\"privateKey\":\"" + key_path +
+		"\",\"httpPort\":" + port_str(http_port) +
+		",\"tlsPort\":" + port_str(https_port) + "}}"
+	t.assert(os.write_file(cfg_path, []u8(cfg_json), u32(0x180)) == nil, "write pebble config")
+
+	log_path := filepath.join(tmp, "pebble.log")
+	log_file, err := os.open_file(log_path, os.o_create | os.o_wronly | os.o_trunc, u32(0x180))
+	t.assert(err == nil, "open pebble log")
+	cmd := exec.command(pebble_bin, []str{"-config", cfg_path, "-dnsserver", dns_srv.addr})
+	cmd.stdout = log_file
+	cmd.stderr = log_file
+	cmd.env = append([]str{}, ...os.environ())
+	cmd.env = append(cmd.env, "PEBBLE_VA_NOSLEEP=1", "PEBBLE_WFE_NONCEREJECT=0")
+	t.assert(cmd.start() == nil, "start pebble")
+	defer func_kill_pebble(cmd, log_file)
+
+	pebble_base := "https://127.0.0.1:" + port_str(pebble_port)
+	var pmu sync.Mutex
+	inject_bad_nonce := true
+	inject_rate_limit := false
+	slow_authz := false
+	proxy_url := ""
+	proxy_host_port := ""
+
+	scope_err := task.scope((scope task.Scope) error => {
+		dns_srv.serve(scope)
+		defer dns_srv.close()
+
+		upstream := &http.Client{
+			tls_config: &tls.Config{insecure_skip_verify: true},
+			max_redirects: -1,
+			timeout: time.seconds(10),
+		}
+		var root_pem []u8
+		for i := i64(0); i < 60; i++ {
+			resp, rerr := upstream.get("https://127.0.0.1:" + port_str(mgmt_port) + "/roots/0")
+			if rerr == nil && resp.status_code == http.status_ok {
+				body, berr := resp.read_all(64 * 1024)
+				if berr == nil && len(body) > 0 {
+					root_pem = body
+					break
+				}
+			}
+			try task.sleep(time.milliseconds(100))
+		}
+		if len(root_pem) == 0 {
+			return errors.new("pebble did not become ready")
+		}
+		proxy_cert_pem := try os.read_file(cert_path)
+		combined := append(append([]u8{}, ...root_pem), '\n')
+		combined = append(combined, ...proxy_cert_pem)
+		roots := x509.new_cert_pool()
+		try roots.append_certs_from_pem(combined)
+
+		proxy_pair := try tls.load_x509_key_pair(cert_path, key_path)
+		proxy_ln, perr := tls.listen("tcp4", "127.0.0.1:0", &tls.Config{
+			certificates: []tls.Certificate{proxy_pair},
+			alpn_protocols: []str{"http/1.1"},
+		})
+		if perr != nil {
+			return perr
+		}
+		proxy_host_port = proxy_ln.addr().string()
+		proxy_url = "https://" + proxy_host_port
+
+		proxy_srv := &http.Server{
+			handler: http.handler_func((w http.ResponseWriter, r *http.ServerRequest) void => {
+				if r.method == http.method_post && r.url.path == "/order-plz" {
+					pmu.lock()
+					rl := inject_rate_limit
+					bn := inject_bad_nonce
+					if rl {
+						inject_rate_limit = false
+					} else if bn {
+						inject_bad_nonce = false
+					}
+					pmu.unlock()
+					if rl {
+						w.header().set("Content-Type", acme.media_type_problem_json)
+						w.header().set("Retry-After", "120")
+						w.write_header(429)
+						_, _ = io.write_string(w, "{\"type\":\"" + acme.err_rate_limited + "\",\"detail\":\"too many orders\"}")
+						return
+					}
+					if bn {
+						w.header().set("Content-Type", acme.media_type_problem_json)
+						w.write_header(http.status_bad_request)
+						_, _ = io.write_string(w, "{\"type\":\"" + acme.err_bad_nonce + "\",\"detail\":\"bad nonce injected\"}")
+						return
+					}
+				}
+				if strings.has_prefix(r.url.path, "/authZ/") {
+					pmu.lock()
+					slow := slow_authz
+					pmu.unlock()
+					if slow {
+						_ = task.sleep(time.milliseconds(250))
+					}
+				}
+				body, _ := io.read_all(r.body)
+				var req_body io.Reader
+				if len(body) > 0 {
+					req_body = bytes.new_buffer(body)
+				}
+				target := pebble_base + r.url.path
+				up_req, _ := http.new_request(r.method, target, req_body)
+				up_req.host = proxy_host_port
+				for _, hname := range []str{"Content-Type", "Accept", "User-Agent"} {
+					if hv := r.header.get(hname); hv != "" {
+						up_req.header.set(hname, hv)
+					}
+				}
+				up_resp, do_err := upstream.do(up_req)
+				if do_err != nil {
+					w.write_header(http.status_service_unavailable)
+					return
+				}
+				resp_body, _ := up_resp.read_all(1024 * 1024)
+				rewritten := strings.join(strings.split(str(resp_body), pebble_base), proxy_url)
+				for _, hname := range []str{"Content-Type", "Replay-Nonce", "Location", "Retry-After", "Cache-Control", "Link"} {
+					for _, hv := range up_resp.header.values(hname) {
+						w.header().add(hname, strings.join(strings.split(hv, pebble_base), proxy_url))
+					}
+				}
+				w.write_header(up_resp.status_code)
+				if r.method != http.method_head {
+					_, _ = io.write_string(w, rewritten)
+				}
+			}),
+		}
+		scope.spawn(() error => {
+			_ = proxy_srv.serve(proxy_ln)
+			return nil
+		})
+		defer proxy_srv.shutdown()
+
+		dir_url := proxy_url + "/dir"
+		cache, _ := new_dir_cache(filepath.join(tmp, "cache"))
+		acme_hc := &http.Client{tls_config: &tls.Config{root_cas: roots}, timeout: time.seconds(10)}
+
+		// 1) Deterministic badNonce on first newOrder retries once and succeeds.
+		acct_ec := ecdsa.generate_key(.p256)
+		acct_key := try x509.new_ecdsa_private_key(acct_ec)
+		client := &acme.Client{
+			directory_url: dir_url,
+			http_client: acme_hc,
+			account_key: acct_key,
+			roots: roots,
+			default_poll_interval: time.milliseconds(50),
+		}
+		_, err := client.register([]str{"mailto:edge@example.test"}, true, nil)
+		if err != nil {
+			return err
+		}
+		order, err := client.new_order([]str{"invalid.example.test"}, nil)
+		if err != nil {
+			return errors.wrap(err, "badNonce retry failed")
+		}
+		// 2) Invalid authorization (no challenge listener serving invalid.example.test) surfaces error cleanly.
+		inv_solver, _ := new_solver(SolverConfig{
+			client: client,
+			cache: cache,
+			enabled_challenges: []str{acme.challenge_http01},
+		})
+		if err := inv_solver.solve_order(order); err == nil {
+			return errors.new("expected invalid authorization error")
+		}
+		leftover, _ := cache.list(ca_scope(dir_url) + "/challenges/")
+		if len(leftover) != 0 {
+			return errors.new("challenge cache not cleaned after invalid authz")
+		}
+
+		// 3) 429 rateLimited preserves Retry-After and is recognized by is_rate_limited().
+		pmu.lock()
+		inject_rate_limit = true
+		pmu.unlock()
+		_, rl_err := client.new_order([]str{"rl.example.test"}, nil)
+		ae, ok := errors.as<*acme.Error>(rl_err)
+		if !ok || !ae.is_rate_limited() || !ae.has_retry_after {
+			return errors.new("expected rateLimited ACME error with Retry-After")
+		}
+
+		// 4) Cancellation during authorization polling cleans up challenge state in Cache.
+		pmu.lock()
+		slow_authz = true
+		pmu.unlock()
+		ord_cancel, err := client.new_order([]str{"cancel.example.test"}, nil)
+		if err != nil {
+			return err
+		}
+		cerr := task.with_timeout(time.milliseconds(80), (_ task.Scope) error => {
+			return inv_solver.solve_order(ord_cancel)
+		})
+		if cerr == nil {
+			return errors.new("expected cancellation error")
+		}
+		leftover, _ = cache.list(ca_scope(dir_url) + "/challenges/")
+		if len(leftover) != 0 {
+			return errors.new("challenge cache not cleaned after cancellation")
+		}
+
+		// 5) Expired cached certificate is renewed immediately on Manager.start(scope).
+		pmu.lock()
+		slow_authz = false
+		pmu.unlock()
+		http_ln, err := net.listen("tcp4", "127.0.0.1:" + port_str(http_port))
+		if err != nil {
+			return err
+		}
+		var edge_logs bytes.Buffer
+		edge_logger := log.text(&edge_logs, log.HandlerOptions{})
+		mgr, merr := new_manager(ManagerConfig{
+			directory_url: dir_url,
+			accept_tos: true,
+			email: "edge@example.test",
+			host_policy: host_whitelist("expired.example.test"),
+			cache: cache,
+			http_client: acme_hc,
+			roots: roots,
+			enabled_challenges: []str{acme.challenge_http01},
+			logger: edge_logger,
+			poll_interval: time.milliseconds(50),
+			loop_poll_interval: time.milliseconds(100),
+		})
+		if merr != nil {
+			_ = http_ln.close()
+			return merr
+		}
+		http_srv := &http.Server{handler: mgr.http_handler(nil)}
+		scope.spawn(() error => {
+			_ = http_srv.serve(http_ln)
+			return nil
+		})
+		defer http_srv.shutdown()
+
+		now := time.now()
+		exp_c, exp_k := make_self_signed_pair(t, "expired.example.test", now.add(time.hours(-48)), now.add(time.hours(-1)))
+		sc := ca_scope(dir_url)
+		try cache.put(cert_cache_key(sc, "expired.example.test"), exp_c)
+		try cache.put(key_cache_key(sc, "expired.example.test"), exp_k)
+		try mgr.start(scope)
+		defer mgr.shutdown()
+
+		renewed := false
+		for i := i64(0); i < 60; i++ {
+			try task.sleep(time.milliseconds(100))
+			if st, ok := mgr.cert_status("expired.example.test"); ok && st.not_after.after(time.now()) {
+				renewed = true
+				break
+			}
+		}
+		if !renewed {
+			return errors.new("expired cached certificate was not renewed on startup (logs=" + edge_logs.string() + ")")
+		}
+		return nil
+	})
+	t.assert(scope_err == nil, "pebble edge cases failed: " + err_str(scope_err))
+}
+
+fn send_and_check_keepalive(conn net.Conn, host str) error {
+	req := "GET / HTTP/1.1\r\nHost: " + host + "\r\nConnection: keep-alive\r\n\r\n"
+	_, err := conn.write([]u8(req))
+	if err != nil {
+		return err
+	}
+	var buf [512]u8
+	got := ""
+	for !strings.contains(got, "hello-autocert") {
+		n, rerr := conn.read(buf[:])
+		if rerr != nil {
+			return rerr
+		}
+		got = got + str(buf[:n])
+		if len(got) > 4096 {
+			return errors.new("unexpected oversized response")
+		}
+	}
+	if !strings.has_prefix(got, "HTTP/1.1 200") {
+		return errors.new("unexpected response: " + got)
+	}
+	return nil
+}

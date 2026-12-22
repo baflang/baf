@@ -1,0 +1,433 @@
+import (
+	"errors"
+	"os"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+fn test_parse_dns_config(t *testing.T) void {
+	conf := parse_dns_config(
+		"# comment\n" +
+		"; another\n" +
+		"nameserver 192.0.2.1\n" +
+		"nameserver   2001:db8::53\n" +
+		"nameserver not-an-ip\n" +
+		"nameserver 192.0.2.3\n" +
+		"nameserver 192.0.2.4\n" +
+		"domain ignored.example\n" +
+		"search a.example b.example. bad..name\n" +
+		"options ndots:3 timeout:99 attempts:0 rotate use-vc edns0\n",
+	)
+	t.assert(len(conf.servers) == 3, "three servers at most")
+	t.assert(conf.servers[0] == "192.0.2.1:53" && conf.servers[1] == "[2001:db8::53]:53" && conf.servers[2] == "192.0.2.3:53", "servers: " + strings.join(conf.servers, ","))
+	t.assert(len(conf.search) == 2 && conf.search[0] == "a.example." && conf.search[1] == "b.example.", "search: " + strings.join(conf.search, ","))
+	t.assert(conf.ndots == 3, "ndots")
+	t.assert(conf.timeout.ns == 30 * time.second, "timeout clamped to 30 s")
+	t.assert(conf.attempts == 2, "attempts:0 ignored")
+	t.assert(conf.rotate && conf.use_tcp, "rotate and use-vc")
+
+	empty := parse_dns_config("search .\n")
+	t.assert(len(empty.servers) == 2 && empty.servers[0] == "127.0.0.1:53" && empty.servers[1] == "[::1]:53", "default servers")
+	t.assert(len(empty.search) == 0, "search . is no search list")
+	t.assert(empty.ndots == 1 && empty.timeout.ns == 5 * time.second && empty.attempts == 2, "defaults")
+
+	last := parse_dns_config("search a.example\ndomain d.example\n")
+	t.assert(len(last.search) == 1 && last.search[0] == "d.example.", "last search or domain line wins")
+}
+
+fn test_dns_name_list(t *testing.T) void {
+	conf := parse_dns_config("search a.example b.example\noptions ndots:2\n")
+	t.assert(strings.join(conf.name_list("host"), " ") == "host.a.example. host.b.example. host.", "short name: search first")
+	t.assert(strings.join(conf.name_list("x.y.z"), " ") == "x.y.z. x.y.z.a.example. x.y.z.b.example.", "long name: as is first")
+	t.assert(strings.join(conf.name_list("rooted."), " ") == "rooted.", "trailing dot: no search")
+}
+
+fn test_lookup_literals_and_localhost(t *testing.T) void {
+	ips, err := lookup_ip("192.0.2.7")
+	t.assert(err == nil && len(ips) == 1 && ips[0] == "192.0.2.7", "IPv4 literal")
+	ips, err = lookup_ip("2001:db8::1")
+	t.assert(err == nil && len(ips) == 1 && ips[0] == "2001:db8::1", "IPv6 literal")
+	ips, err = lookup_host("anything.localhost", true, false)
+	t.assert(err == nil && len(ips) == 1 && ips[0] == "127.0.0.1", "localhost subdomain, IPv4 only")
+	ips, err = lookup_host("localhost.", false, true)
+	t.assert(err == nil && len(ips) == 1 && ips[0] == "::1", "localhost, IPv6 only")
+	_, err = lookup_ip("")
+	dns_err, ok := errors.as<*DNSError>(err)
+	t.assert(ok && dns_err.not_found, "empty name")
+	_, err = lookup_ip("bad name.example")
+	dns_err, ok = errors.as<*DNSError>(err)
+	t.assert(ok && dns_err.not_found && dns_err.error() == "net: lookup bad name.example: no such host", "invalid name is not sent")
+}
+
+fn test_lookup_hosts_file(t *testing.T) void {
+	dir, err := os.mkdir_temp("", "baf-hosts-*")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	defer os.remove_all(dir)
+	path := dir + "/hosts"
+	hosts := "127.0.0.1 localhost\n" +
+		"192.0.2.10   Web.Example web # the web server\n" +
+		"2001:db8::10 web.example\n" +
+		"bogus web.example\n" +
+		"# 192.0.2.99 web.example\n"
+	_ = os.write_file(path, []u8(hosts), 420)
+	ips := lookup_hosts_file(path, "web.example")
+	t.assert(len(ips) == 2 && ips[0] == "192.0.2.10" && ips[1] == "2001:db8::10", "hosts entries: " + strings.join(ips, " "))
+	t.assert(len(lookup_hosts_file(path, "web")) == 1, "alias")
+	t.assert(len(lookup_hosts_file(path, "missing.example")) == 0, "missing name")
+	t.assert(len(lookup_hosts_file(dir + "/none", "web")) == 0, "missing file")
+	v6 := filter_family(ips, false, true)
+	t.assert(len(v6) == 1 && v6[0] == "2001:db8::10", "IPv6 only")
+}
+
+// What a fake server replies with: flags and answers, or nothing.
+type FakeAnswer struct {
+	flags   u16
+	answers []TestRR
+	drop    bool
+}
+
+// A scripted DNS server on loopback UDP and TCP. answer is called for each
+// query with its name and type, and returns the reply's flags and answers,
+// or one with drop set to stay silent. Over UDP, replies with the TC bit set are sent
+// truncated, with no answers.
+type FakeDNS struct {
+	udp     *UDPConn
+	tcp     Listener
+	address str
+	answer  fn(str, u16, bool) FakeAnswer
+	queries []str
+}
+
+fn fake_query(query []u8) (str, u16, bool) {
+	name, end, err := dns_read_name(query, 12)
+	if err != nil || end + 4 > len(query) {
+		return "", 0, false
+	}
+	return name, get_u16(query, end), true
+}
+
+fn (f *FakeDNS) reply_to(query []u8, over_tcp bool) ([]u8, bool) {
+	name, qtype, ok := fake_query(query)
+	if !ok {
+		return nil, false
+	}
+	kind := "A"
+	if qtype == dns_type_aaaa {
+		kind = "AAAA"
+	}
+	proto := "udp"
+	if over_tcp {
+		proto = "tcp"
+	}
+	f.queries = append(f.queries, proto + " " + kind + " " + name)
+	a := f.answer(name, qtype, over_tcp)
+	if a.drop {
+		return nil, false
+	}
+	if a.flags & 0x0200 != 0 {
+		a.answers = nil
+	}
+	return fake_reply(query, a.flags, a.answers), true
+}
+
+fn (f *FakeDNS) serve_udp() error {
+	buf := make([]u8, 2048)
+	for {
+		n, from, err := f.udp.read_from(buf)
+		if err != nil {
+			return nil
+		}
+		if reply, ok := f.reply_to(buf[:n], false); ok {
+			_, _ = f.udp.write_to(reply, from)
+		}
+	}
+	return nil
+}
+
+fn (f *FakeDNS) serve_tcp() error {
+	for {
+		conn, err := f.tcp.accept()
+		if err != nil {
+			return nil
+		}
+		size := make([]u8, 2)
+		if _, rerr := read_exactly(conn, size); rerr == nil {
+			query := make([]u8, i64(get_u16(size, 0)))
+			if _, rerr = read_exactly(conn, query); rerr == nil {
+				if reply, ok := f.reply_to(query, true); ok {
+					framed := put_u16(nil, u16(len(reply)))
+					framed = append(framed, ...reply)
+					_, _ = conn.write(framed)
+				}
+			}
+		}
+		_ = conn.close()
+	}
+	return nil
+}
+
+fn read_exactly(conn Conn, buf []u8) (i64, error) {
+	got := 0
+	for got < len(buf) {
+		n, err := conn.read(buf[got:])
+		if err != nil {
+			return got, err
+		}
+		got += n
+	}
+	return got, nil
+}
+
+// Starts a fake server on a port free for both UDP and TCP, runs body, and
+// stops the server.
+fn with_fake_dns(t *testing.T, answer fn(str, u16, bool) FakeAnswer, body fn(*FakeDNS) void) void {
+	f := new(FakeDNS)
+	f.answer = answer
+	for try_n := 0; try_n < 20 && f.tcp == nil; try_n++ {
+		udp, err := listen_udp("udp4", "127.0.0.1:0")
+		if err != nil {
+			t.error(err.error())
+			return
+		}
+		tcp, terr := listen("tcp4", udp.local_addr().string())
+		if terr != nil {
+			_ = udp.close()
+			continue
+		}
+		f.udp = udp
+		f.tcp = tcp
+		f.address = udp.local_addr().string()
+	}
+	if f.tcp == nil {
+		t.error("no port free for both UDP and TCP")
+		return
+	}
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			return f.serve_udp()
+		})
+		s.spawn(() error => {
+			return f.serve_tcp()
+		})
+		body(f)
+		_ = f.udp.close()
+		_ = f.tcp.close()
+		return nil
+	})
+}
+
+fn ipv4_rr(name str, a u8, b u8, c u8, d u8) TestRR {
+	return TestRR{name: name, rtype: dns_type_a, data: []u8{a, b, c, d}}
+}
+
+fn ipv6_rr(name str, last u8) TestRR {
+	data := []u8{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, last}
+	return TestRR{name: name, rtype: dns_type_aaaa, data: data}
+}
+
+fn resolver_conf(servers []str) *DNSConfig {
+	conf := default_dns_config()
+	conf.servers = servers
+	conf.timeout = time.milliseconds(300)
+	conf.attempts = 1
+	return conf
+}
+
+fn test_resolver_answers(t *testing.T) void {
+	with_fake_dns(t, (name str, qtype u16, over_tcp bool) FakeAnswer => {
+		if name == "both.example." && qtype == dns_type_aaaa {
+			return FakeAnswer{flags: 0x8180, answers: []TestRR{ipv6_rr(name, 1)}}
+		}
+		if name == "both.example." {
+			return FakeAnswer{flags: 0x8180, answers: []TestRR{ipv4_rr(name, 192, 0, 2, 1), ipv4_rr(name, 192, 0, 2, 2)}}
+		}
+		if name == "alias.example." && qtype == dns_type_a {
+			return FakeAnswer{flags: 0x8180, answers: []TestRR{
+				TestRR{name: name, rtype: dns_type_cname, data: name_data("target.example.")},
+				ipv4_rr("target.example.", 192, 0, 2, 9),
+			}}
+		}
+		if name == "v4only.example." && qtype == dns_type_a {
+			return FakeAnswer{flags: 0x8180, answers: []TestRR{ipv4_rr(name, 192, 0, 2, 4)}}
+		}
+		if name == "v4only.example." || name == "alias.example." {
+			return FakeAnswer{flags: 0x8180, answers: nil}
+		}
+		return FakeAnswer{flags: 0x8183, answers: nil}
+	}, (f *FakeDNS) => {
+		conf := resolver_conf([]str{f.address})
+		ips, err := conf.lookup("both.example", true, true)
+		t.assert(err == nil && strings.join(ips, " ") == "192.0.2.1 192.0.2.2 2001:db8::1", "A then AAAA: " + strings.join(ips, " "))
+		ips, err = conf.lookup("both.example", false, true)
+		t.assert(err == nil && strings.join(ips, " ") == "2001:db8::1", "AAAA only")
+		ips, err = conf.lookup("alias.example", true, true)
+		t.assert(err == nil && strings.join(ips, " ") == "192.0.2.9", "CNAME")
+		ips, err = conf.lookup("v4only.example.", true, true)
+		t.assert(err == nil && strings.join(ips, " ") == "192.0.2.4", "no AAAA records")
+		_, err = conf.lookup("missing.example", true, true)
+		dns_err, ok := errors.as<*DNSError>(err)
+		t.assert(ok && dns_err.not_found && !dns_err.timeout, "NXDOMAIN")
+		t.assert(err.error() == "net: lookup missing.example: no such host", err.error())
+	})
+}
+
+fn test_resolver_search_list(t *testing.T) void {
+	with_fake_dns(t, (name str, qtype u16, over_tcp bool) FakeAnswer => {
+		if name == "host.b.example." && qtype == dns_type_a {
+			return FakeAnswer{flags: 0x8180, answers: []TestRR{ipv4_rr(name, 192, 0, 2, 20)}}
+		}
+		return FakeAnswer{flags: 0x8183, answers: nil}
+	}, (f *FakeDNS) => {
+		conf := resolver_conf([]str{f.address})
+		conf.search = []str{"a.example.", "b.example."}
+		ips, err := conf.lookup("host", true, false)
+		t.assert(err == nil && strings.join(ips, " ") == "192.0.2.20", "found under the second suffix")
+		t.assert(strings.join(f.queries, ",") == "udp A host.a.example.,udp A host.b.example.", "queries: " + strings.join(f.queries, ","))
+	})
+}
+
+fn test_resolver_fails_over(t *testing.T) void {
+	// A silent server, a refusing port, and a SERVFAIL server come before the
+	// one that answers.
+	silent, err := listen_udp("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	defer silent.close()
+	closed, cerr := listen_udp("udp4", "127.0.0.1:0")
+	if cerr != nil {
+		t.error(cerr.error())
+		return
+	}
+	refusing := closed.local_addr().string()
+	_ = closed.close()
+	with_fake_dns(t, (name str, qtype u16, over_tcp bool) FakeAnswer => {
+		return FakeAnswer{flags: 0x8182, answers: nil}
+	}, (failing *FakeDNS) => {
+		with_fake_dns(t, (name str, qtype u16, over_tcp bool) FakeAnswer => {
+			if qtype == dns_type_a {
+				return FakeAnswer{flags: 0x8180, answers: []TestRR{ipv4_rr(name, 192, 0, 2, 30)}}
+			}
+			return FakeAnswer{flags: 0x8180, answers: nil}
+		}, (good *FakeDNS) => {
+			conf := resolver_conf([]str{silent.local_addr().string(), refusing, failing.address, good.address})
+			start := time.monotonic_now()
+			ips, lerr := conf.lookup("fail.example", true, true)
+			elapsed := time.monotonic_now() - start
+			t.assert(lerr == nil && strings.join(ips, " ") == "192.0.2.30", "answer from the last server")
+			t.assert(elapsed >= 300 * time.millisecond && elapsed < 2 * time.second, "waited for the silent server once")
+			t.assert(len(failing.queries) == 2, "SERVFAIL server asked both questions")
+
+			conf = resolver_conf([]str{silent.local_addr().string(), failing.address})
+			_, lerr = conf.lookup("fail.example.", true, true)
+			dns_err, ok := errors.as<*DNSError>(lerr)
+			t.assert(ok && !dns_err.not_found && dns_err.server == failing.address, "last failure reported: " + lerr.error())
+			t.assert(dns_err.message == "server misbehaving", dns_err.message)
+
+			conf = resolver_conf([]str{silent.local_addr().string()})
+			conf.attempts = 2
+			start = time.monotonic_now()
+			_, lerr = conf.lookup("quiet.example.", true, true)
+			elapsed = time.monotonic_now() - start
+			dns_err, ok = errors.as<*DNSError>(lerr)
+			t.assert(ok && dns_err.timeout && dns_err.message == "i/o timeout", "timeout: " + lerr.error())
+			t.assert(elapsed >= 600 * time.millisecond && elapsed < 3 * time.second, "two attempts")
+
+			conf = resolver_conf([]str{refusing})
+			_, lerr = conf.lookup("refused.example.", true, false)
+			t.assert(errors.is(lerr, os.Errno{code: 111}), "refused server unwraps to ECONNREFUSED: " + lerr.error())
+		})
+	})
+}
+
+fn test_resolver_ignores_spoofed_replies(t *testing.T) void {
+	silent, err := listen_udp("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	defer silent.close()
+	conf := resolver_conf([]str{silent.local_addr().string()})
+	conf.timeout = time.seconds(2)
+	var ips []str
+	var lookup_err error
+	_ = task.scope((s task.Scope) error => {
+		s.spawn(() error => {
+			ips, lookup_err = conf.lookup("spoof.example.", true, false)
+			return nil
+		})
+		buf := make([]u8, 512)
+		n, from, rerr := silent.read_from(buf)
+		if rerr != nil {
+			return rerr
+		}
+		query := buf[:n]
+		// From another port, with a wrong ID, for another name: all ignored.
+		other, oerr := listen_udp("udp4", "127.0.0.1:0")
+		if oerr == nil {
+			_, _ = other.write_to(fake_reply(query, 0x8180, []TestRR{ipv4_rr("spoof.example.", 6, 6, 6, 6)}), from)
+			_ = other.close()
+		}
+		wrong_id := fake_reply(query, 0x8180, []TestRR{ipv4_rr("spoof.example.", 6, 6, 6, 7)})
+		wrong_id[1] ^= 1
+		_, _ = silent.write_to(wrong_id, from)
+		other_q := dns_query(get_u16(query, 0), "other.example.", dns_type_a)
+		_, _ = silent.write_to(fake_reply(other_q, 0x8180, []TestRR{ipv4_rr("other.example.", 6, 6, 6, 8)}), from)
+		_, _ = silent.write_to(fake_reply(query, 0x8180, []TestRR{ipv4_rr("spoof.example.", 192, 0, 2, 40)}), from)
+		return nil
+	})
+	t.assert(lookup_err == nil && strings.join(ips, " ") == "192.0.2.40", "only the real reply counts: " + strings.join(ips, " "))
+}
+
+fn test_resolver_tcp_fallback(t *testing.T) void {
+	with_fake_dns(t, (name str, qtype u16, over_tcp bool) FakeAnswer => {
+		if qtype == dns_type_a && !over_tcp {
+			return FakeAnswer{flags: 0x8380, answers: nil}
+		}
+		if qtype == dns_type_a {
+			var many []TestRR
+			for i := 0; i < 100; i++ {
+				many = append(many, ipv4_rr(name, 10, 0, 0, u8(i)))
+			}
+			return FakeAnswer{flags: 0x8180, answers: many}
+		}
+		return FakeAnswer{flags: 0x8180, answers: []TestRR{ipv6_rr(name, 5)}}
+	}, (f *FakeDNS) => {
+		conf := resolver_conf([]str{f.address})
+		ips, err := conf.lookup("big.example.", true, true)
+		t.assert(err == nil && len(ips) == 101 && ips[99] == "10.0.0.99" && ips[100] == "2001:db8::5", "A over TCP, AAAA over UDP")
+		joined := strings.join(f.queries, ",")
+		t.assert(strings.contains(joined, "tcp A big.example.") && !strings.contains(joined, "tcp AAAA"), "queries: " + joined)
+
+		f.queries = nil
+		conf.use_tcp = true
+		ips, err = conf.lookup("big.example.", false, true)
+		t.assert(err == nil && strings.join(ips, " ") == "2001:db8::5", "use-vc")
+		t.assert(strings.join(f.queries, ",") == "tcp AAAA big.example.", "use-vc queries: " + strings.join(f.queries, ","))
+	})
+}
+
+fn test_resolver_respects_task_deadline(t *testing.T) void {
+	silent, err := listen_udp("udp4", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	defer silent.close()
+	conf := resolver_conf([]str{silent.local_addr().string()})
+	conf.timeout = time.seconds(5)
+	start := time.monotonic_now()
+	terr := task.with_timeout(time.milliseconds(50), (s task.Scope) error => {
+		_, lerr := conf.lookup("slow.example.", true, true)
+		return lerr
+	})
+	elapsed := time.monotonic_now() - start
+	t.assert(errors.is(terr, task.err_deadline_exceeded()), "task deadline: " + terr.error())
+	t.assert(elapsed < time.second, "stopped at the task deadline")
+}

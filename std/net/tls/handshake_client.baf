@@ -1,0 +1,645 @@
+// The client handshake (RFC 8446, sections 2 and 4): ClientHello,
+// HelloRetryRequest, ServerHello, the server's encrypted flight and the
+// client's Finished.
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
+	"crypto/x509"
+	"errors"
+	"net"
+	"strings"
+)
+
+// The state of one client handshake.
+type ClientHandshake struct {
+	config            *Config
+	hello             *ClientHello
+	key_shares        []PrivateKeyShare
+	transcript        Transcript
+	suite             Suite
+	schedule          KeySchedule
+	client_secret     []u8
+	server_secret     []u8
+	// The client's application traffic secret, installed after its Finished.
+	client_secret_app []u8
+	retry             *ServerHello
+	sent_ccs          bool
+	cert_request      *CertificateRequest
+	state             ConnectionState
+}
+
+// Prepares the first ClientHello and its key shares.
+fn new_client_handshake(config *Config) (*ClientHandshake, error) {
+	try config.check_preferences()
+	if config.server_name == "" && !config.insecure_skip_verify {
+		return nil, errors.new("tls: either server_name or insecure_skip_verify must be set")
+	}
+	hs := &ClientHandshake{config: config}
+	hello := &ClientHello{
+		random: make([]u8, 32),
+		// A nonempty legacy_session_id selects middlebox compatibility
+		// mode (RFC 8446, appendix D.4).
+		session_id: make([]u8, 32),
+		cipher_suites: config.offered_cipher_suites(),
+		supported_groups: config.supported_groups(),
+		key_shares: make([]KeyShare, 0),
+		supported_versions: []u16{version_tls13},
+		signature_algorithms: config.signature_schemes(),
+		alpn_protocols: config.alpn_protocols,
+	}
+	rand.fill(hello.random)
+	rand.fill(hello.session_id)
+	host := strings.trim_suffix(config.server_name, ".")
+	if _, err := net.parse_ip(host); err != nil {
+		hello.server_name = host
+	}
+	remaining_groups := hello.supported_groups
+	for _, group := range config.initial_key_share_groups() {
+		// Key shares must be a subsequence of the supported group list.
+		for len(remaining_groups) > 0 && remaining_groups[0] != group {
+			remaining_groups = remaining_groups[1:]
+		}
+		if len(remaining_groups) == 0 {
+			hs.destroy_shares()
+			return nil, errors.new("tls: key shares must follow the supported group order")
+		}
+		remaining_groups = remaining_groups[1:]
+		private, share := generate_key_share(group)
+		hs.key_shares = append(hs.key_shares, private)
+		hello.key_shares = append(hello.key_shares, KeyShare{group: group, data: share})
+	}
+	hs.hello = parse_client_hello(hello.marshal()) catch err {
+		hs.destroy_shares()
+		return nil, err
+	}
+	return hs, nil
+}
+
+fn contains_u16(list []u16, v u16) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+fn contains_str(list []str, v str) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// Runs the handshake on c, whose in_mutex and out_mutex are held.
+fn (hs *ClientHandshake) run(c *Conn) error {
+	defer hs.clear_secrets()
+	// RFC 8446, section 5.1: the first ClientHello may carry record
+	// version 0x0301 for compatibility.
+	c.out.plaintext_version = 0x0301
+	try c.write_handshake_locked(hs.hello.raw)
+	try c.flush_locked()
+	c.out.plaintext_version = version_tls12
+	hs.transcript.add(hs.hello.raw)
+
+	server_hello := try hs.read_server_hello(c)
+	if server_hello.is_hello_retry_request() {
+		try c.check_retry_boundary()
+		try hs.handle_hello_retry_request(c, server_hello)
+		server_hello = try hs.read_server_hello(c)
+		if server_hello.is_hello_retry_request() {
+			return alert_error(.unexpected_message, "second HelloRetryRequest")
+		}
+	}
+	try hs.process_server_hello(c, server_hello)
+	try hs.read_encrypted_extensions(c)
+	try hs.read_server_certificate(c)
+	try hs.read_server_finished(c)
+	try hs.send_client_finished(c)
+	return nil
+}
+
+// Reads a ServerHello or HelloRetryRequest and checks what the two share.
+fn (hs *ClientHandshake) read_server_hello(c *Conn) (*ServerHello, error) {
+	msg := try c.read_handshake_message()
+	m := try parse_server_hello(msg)
+	if hs.retry != nil && m.supported_version != hs.retry.supported_version {
+		return nil, alert_error(.illegal_parameter, "ServerHello changed the version of the HelloRetryRequest")
+	}
+	if m.supported_version == 0 {
+		return nil, alert_error(.protocol_version, "server does not support TLS 1.3")
+	}
+	if m.supported_version != version_tls13 {
+		return nil, alert_error(.illegal_parameter, "server selected a version that was not offered")
+	}
+	if m.legacy_version != version_tls12 {
+		return nil, decode_error("invalid ServerHello legacy_version")
+	}
+	if !bytes.equal(m.session_id, hs.hello.session_id) {
+		return nil, alert_error(.illegal_parameter, "server did not echo the legacy_session_id")
+	}
+	if m.compression_method != 0 {
+		return nil, alert_error(.illegal_parameter, "server selected a compression method")
+	}
+	if !contains_u16(hs.hello.cipher_suites, m.cipher_suite) {
+		return nil, alert_error(.illegal_parameter, "server selected a cipher suite that was not offered")
+	}
+	for _, ext := range m.extensions {
+		switch ext.kind {
+		case ext_supported_versions, ext_key_share, ext_cookie:
+		default:
+			// The client offers no pre-shared key, and unknown extensions
+			// were not requested either.
+			return nil, alert_error(.unsupported_extension, "server sent an extension that was not offered")
+		}
+	}
+	return m, nil
+}
+
+fn (hs *ClientHandshake) has_key_share(group u16) bool {
+	for _, share := range hs.key_shares {
+		if share.group == group {
+			return true
+		}
+	}
+	return false
+}
+
+// Answers a HelloRetryRequest with a second ClientHello that carries the
+// requested key share and cookie (RFC 8446, section 4.1.4).
+fn (hs *ClientHandshake) handle_hello_retry_request(c *Conn, retry *ServerHello) error {
+	hs.suite = suite_by_id(retry.cipher_suite) or {
+		return alert_error(.illegal_parameter, "server selected an unknown cipher suite")
+	}
+	hs.transcript.set_suite(hs.suite)
+	hs.transcript.restart_for_retry()
+	hs.transcript.add(retry.raw)
+	hs.retry = retry
+
+	hello := hs.hello
+	if retry.selected_group == 0 && len(retry.cookie) == 0 {
+		return alert_error(.illegal_parameter, "HelloRetryRequest would not change the ClientHello")
+	}
+	if retry.selected_group != 0 {
+		if !contains_u16(hello.supported_groups, retry.selected_group) || !group_supported(retry.selected_group) {
+			return alert_error(.illegal_parameter, "HelloRetryRequest selected a group that was not offered")
+		}
+		if hs.has_key_share(retry.selected_group) {
+			return alert_error(.illegal_parameter, "HelloRetryRequest selected a group that already has a key share")
+		}
+		private, share := generate_key_share(retry.selected_group)
+		hs.destroy_shares()
+		hs.key_shares = []PrivateKeyShare{private}
+		hello.key_shares = []KeyShare{KeyShare{group: retry.selected_group, data: share}}
+	}
+	hello.cookie = retry.cookie
+	hs.hello = try parse_client_hello(hello.marshal())
+
+	try hs.send_compatibility_ccs(c)
+	try c.write_handshake_locked(hs.hello.raw)
+	try c.flush_locked()
+	hs.transcript.add(hs.hello.raw)
+	return nil
+}
+
+// Sends the dummy change_cipher_spec of middlebox compatibility mode
+// once, before the client's second flight (RFC 8446, appendix D.4).
+fn (hs *ClientHandshake) send_compatibility_ccs(c *Conn) error {
+	if hs.sent_ccs || len(hs.hello.session_id) == 0 {
+		return nil
+	}
+	hs.sent_ccs = true
+	return c.write_record_locked(content_change_cipher_spec, []u8{1})
+}
+
+// Computes the shared secret and moves to the handshake traffic keys.
+fn (hs *ClientHandshake) process_server_hello(c *Conn, m *ServerHello) error {
+	if hs.retry != nil {
+		if m.cipher_suite != hs.retry.cipher_suite {
+			return alert_error(.illegal_parameter, "ServerHello changed the cipher suite of the HelloRetryRequest")
+		}
+		if hs.retry.selected_group != 0 && m.key_share.group != hs.retry.selected_group {
+			return alert_error(.illegal_parameter, "ServerHello changed the group of the HelloRetryRequest")
+		}
+	} else {
+		hs.suite = suite_by_id(m.cipher_suite) or {
+			return alert_error(.illegal_parameter, "server selected an unknown cipher suite")
+		}
+		hs.transcript.set_suite(hs.suite)
+	}
+	if m.key_share.group == 0 {
+		return alert_error(.missing_extension, "ServerHello without a key share")
+	}
+	var private *PrivateKeyShare
+	for i := 0; i < len(hs.key_shares); i++ {
+		if hs.key_shares[i].group == m.key_share.group {
+			private = &hs.key_shares[i]
+		}
+	}
+	if private == nil {
+		return alert_error(.illegal_parameter, "server key share for a group without a client key share")
+	}
+	secret := try private.shared_secret(m.key_share.data)
+	hs.destroy_shares()
+	defer subtle.clear(secret)
+	hs.transcript.add(m.raw)
+
+	hs.schedule = new_key_schedule(hs.suite, nil)
+	hs.schedule.advance(secret)
+	subtle.clear(secret)
+	hs.client_secret = hs.schedule.derive("c hs traffic", hs.transcript.sum())
+	hs.server_secret = hs.schedule.derive("s hs traffic", hs.transcript.sum())
+	try c.check_key_change_boundary()
+	try c.in.set_traffic_secret(hs.suite, hs.server_secret)
+	// From here the client protects what it sends, alerts included, under
+	// its handshake keys; the compatibility change_cipher_spec goes first.
+	try hs.send_compatibility_ccs(c)
+	try c.out.set_traffic_secret(hs.suite, hs.client_secret)
+
+	hs.state.version = version_tls13
+	hs.state.cipher_suite = hs.suite.id
+	hs.state.group = m.key_share.group
+	hs.state.hybrid_key_exchange = is_hybrid_group(m.key_share.group)
+	hs.state.hello_retry_request = hs.retry != nil
+	hs.state.server_name = hs.hello.server_name
+	return nil
+}
+
+// Reports whether the ClientHello carried an extension of kind, which the
+// server may then answer.
+fn (hs *ClientHandshake) offered(kind u16) bool {
+	return has_extension(hs.hello.extensions, kind)
+}
+
+fn (hs *ClientHandshake) read_encrypted_extensions(c *Conn) error {
+	msg := try c.read_handshake_message()
+	m := try parse_encrypted_extensions(msg)
+	for _, ext := range m.extensions {
+		if !hs.offered(ext.kind) {
+			return alert_error(.unsupported_extension, "server sent an extension that was not offered")
+		}
+	}
+	if m.alpn_protocol != "" && !contains_str(hs.hello.alpn_protocols, m.alpn_protocol) {
+		return alert_error(.illegal_parameter, "server selected an application protocol that was not offered")
+	}
+	if m.early_data {
+		return alert_error(.unsupported_extension, "server accepted early data that was not offered")
+	}
+	hs.state.alpn_protocol = m.alpn_protocol
+	hs.transcript.add(msg)
+	return nil
+}
+
+// Reads an optional CertificateRequest, then the server's Certificate and
+// CertificateVerify.
+fn (hs *ClientHandshake) read_server_certificate(c *Conn) error {
+	msg := try c.read_handshake_message()
+	if msg[0] == msg_certificate_request {
+		request := try parse_certificate_request(msg)
+		if len(request.context) != 0 {
+			return alert_error(.illegal_parameter, "CertificateRequest with a context during the handshake")
+		}
+		hs.cert_request = request
+		hs.transcript.add(msg)
+		msg = try c.read_handshake_message()
+	}
+
+	cert_msg := try parse_certificate(msg)
+	if len(cert_msg.context) != 0 {
+		return alert_error(.illegal_parameter, "server Certificate with a request context")
+	}
+	if len(cert_msg.entries) == 0 {
+		return decode_error("server sent no certificate")
+	}
+	for _, entry := range cert_msg.entries {
+		for _, ext := range entry.extensions {
+			if !hs.offered(ext.kind) {
+				return alert_error(.unsupported_extension, "certificate extension that was not offered")
+			}
+		}
+		cert := x509.parse_certificate(entry.data) catch err {
+			return &AlertError{alert: .bad_certificate, detail: err.error()}
+		}
+		hs.state.peer_certificates = append(hs.state.peer_certificates, cert)
+	}
+	if !hs.config.insecure_skip_verify {
+		try hs.verify_server_certificates()
+	}
+	hs.transcript.add(msg)
+
+	msg = try c.read_handshake_message()
+	verify := try parse_certificate_verify(msg)
+	if !contains_u16(hs.hello.signature_algorithms, verify.scheme) {
+		return alert_error(.illegal_parameter, "CertificateVerify with a signature scheme that was not offered")
+	}
+	// Checked even with insecure_skip_verify, as Go does: the server must
+	// still hold the key of the certificate it sent.
+	if !hs.config.skip_certificate_verify {
+		try verify_handshake_signature(
+			hs.state.peer_certificates[0],
+			verify.scheme,
+			verify.signature,
+			server_signature_context,
+			hs.transcript.sum(),
+		)
+	}
+	hs.state.signature_scheme = verify.scheme
+	hs.transcript.add(msg)
+	return nil
+}
+
+// Verifies the server's certificate chain against the configured roots,
+// and its identity against server_name.
+fn (hs *ClientHandshake) verify_server_certificates() error {
+	certs := hs.state.peer_certificates
+	roots := hs.config.root_cas
+	if roots == nil {
+		roots = x509.system_cert_pool() catch err {
+			return &AlertError{alert: .internal_error, detail: err.error()}
+		}
+	}
+	intermediates := x509.new_cert_pool()
+	for _, cert := range certs[1:] {
+		try intermediates.add_cert(cert)
+	}
+	opts := x509.VerifyOptions{
+		dns_name: strings.trim_suffix(hs.config.server_name, "."),
+		roots: roots,
+		intermediates: intermediates,
+		key_usages: []str{x509.ext_key_usage_server_auth},
+		signature_algorithms: hs.config.certificate_signature_algorithms,
+		trust_anchor_algorithms: hs.config.trust_anchor_algorithms,
+	}
+	hs.state.verified_chains = try verify_peer_chain(certs, &opts, hs.config.require_pq_authentication)
+	return nil
+}
+
+// Verifies a peer's chain, its own certificate first, and with require_pq,
+// keeps the chains with an ML-DSA key in every certificate: path building
+// may also find classical ones.
+fn verify_peer_chain(certs []*x509.Certificate, opts *x509.VerifyOptions, require_pq bool) ([][]*x509.Certificate, error) {
+	chains := certs[0].verify(opts) catch err {
+		return nil, &AlertError{alert: certificate_alert(err), detail: err.error()}
+	}
+	if !require_pq {
+		return chains, nil
+	}
+	var pq [][]*x509.Certificate
+	for _, chain := range chains {
+		if post_quantum_chain(chain) {
+			pq = append(pq, chain)
+		}
+	}
+	if len(pq) == 0 {
+		return nil, alert_error(.bad_certificate, "no certificate chain with ML-DSA keys throughout, as require_pq_authentication asks")
+	}
+	return pq, nil
+}
+
+// Reports whether every certificate in chain has an ML-DSA key, so that
+// each signature in it, and the CertificateVerify by its leaf, is ML-DSA.
+fn post_quantum_chain(chain []*x509.Certificate) bool {
+	for _, cert := range chain {
+		if _, err := cert.public_key.mldsa_key(); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// The alert for a certificate that failed to verify (RFC 8446, section 6.2).
+fn certificate_alert(err error) Alert {
+	verr, ok := errors.as<*x509.VerifyError>(err)
+	if !ok {
+		return .bad_certificate
+	}
+	switch verr.kind {
+	case .expired:
+		return .certificate_expired
+	case .unknown_authority:
+		return .unknown_ca
+	case .unsupported_algorithm:
+		return .unsupported_certificate
+	default:
+		return .bad_certificate
+	}
+}
+
+// The context strings of CertificateVerify signatures (RFC 8446, section
+// 4.4.3).
+const server_signature_context str = "TLS 1.3, server CertificateVerify"
+const client_signature_context str = "TLS 1.3, client CertificateVerify"
+
+// Returns what a CertificateVerify signs: 64 spaces, the context string, a
+// zero byte and the transcript hash.
+fn signed_handshake_message(context str, transcript_hash []u8) []u8 {
+	signed := make([]u8, 0, 64 + len(context) + 1 + len(transcript_hash))
+	for i := 0; i < 64; i++ {
+		signed = append(signed, 0x20)
+	}
+	signed = append(signed, ...[]u8(context))
+	signed = append(signed, 0)
+	return append(signed, ...transcript_hash)
+}
+
+// Checks a CertificateVerify signature by the key in cert over the
+// transcript hash up to the preceding Certificate message.
+fn verify_handshake_signature(cert *x509.Certificate, scheme u16, signature []u8, context str, transcript_hash []u8) error {
+	if !permits_handshake_signature(cert) {
+		return alert_error(.bad_certificate, "certificate key usage does not permit digital signatures")
+	}
+	signed := signed_handshake_message(context, transcript_hash)
+
+	switch scheme {
+	case scheme_mldsa44, scheme_mldsa65, scheme_mldsa87:
+		key := cert.public_key.mldsa_key() catch {
+			return alert_error(.illegal_parameter, "ML-DSA CertificateVerify from a certificate without an ML-DSA key")
+		}
+		if scheme != mldsa_scheme(key.parameters()) {
+			return alert_error(.illegal_parameter, "ML-DSA CertificateVerify for another parameter set than the certificate's key")
+		}
+		if !mldsa.verify(key, signed, signature, nil) {
+			return alert_error(.decrypt_error, "invalid CertificateVerify signature")
+		}
+		return nil
+	case scheme_ed25519:
+		key := cert.public_key.ed25519_key() catch {
+			return alert_error(.illegal_parameter, "Ed25519 CertificateVerify from a certificate without an Ed25519 key")
+		}
+		if !ed25519.verify(key, signed, signature) {
+			return alert_error(.decrypt_error, "invalid CertificateVerify signature")
+		}
+		return nil
+	case scheme_ecdsa_secp256r1_sha256, scheme_ecdsa_secp384r1_sha384:
+		// TLS 1.3 ties each ECDSA scheme to one curve (RFC 8446, section
+		// 4.2.3).
+		key := cert.public_key.ecdsa_key() catch {
+			return alert_error(.illegal_parameter, "ECDSA CertificateVerify from a certificate without a P-256 or P-384 key")
+		}
+		var digest []u8
+		if scheme == scheme_ecdsa_secp256r1_sha256 {
+			if key.curve() != .p256 {
+				return alert_error(.illegal_parameter, "ecdsa_secp256r1_sha256 CertificateVerify from a key not on P-256")
+			}
+			d := sha256.sum256(signed)
+			digest = d[:]
+		} else {
+			if key.curve() != .p384 {
+				return alert_error(.illegal_parameter, "ecdsa_secp384r1_sha384 CertificateVerify from a key not on P-384")
+			}
+			d := sha512.sum384(signed)
+			digest = d[:]
+		}
+		if !ecdsa.verify_asn1(key, digest, signature) {
+			return alert_error(.decrypt_error, "invalid CertificateVerify signature")
+		}
+		return nil
+	case scheme_rsa_pss_rsae_sha256, scheme_rsa_pss_rsae_sha384, scheme_rsa_pss_rsae_sha512:
+		key := cert.public_key.rsa_key() catch {
+			return alert_error(.illegal_parameter, "RSA-PSS CertificateVerify from a certificate without a supported RSA key")
+		}
+		var digest []u8
+		h := rsa.Hash.sha256
+		switch scheme {
+		case scheme_rsa_pss_rsae_sha256:
+			d := sha256.sum256(signed)
+			digest = d[:]
+		case scheme_rsa_pss_rsae_sha384:
+			d := sha512.sum384(signed)
+			digest = d[:]
+			h = .sha384
+		default:
+			d := sha512.sum512(signed)
+			digest = d[:]
+			h = .sha512
+		}
+		if !rsa.verify_pss(key, h, digest, signature) {
+			return alert_error(.decrypt_error, "invalid CertificateVerify signature")
+		}
+		return nil
+	case scheme_rsa_pkcs1_sha256, scheme_rsa_pkcs1_sha384, scheme_rsa_pkcs1_sha512:
+		// Offered for certificates only (RFC 8446, section 4.2.3).
+		return alert_error(.illegal_parameter, "PKCS #1 v1.5 CertificateVerify")
+	}
+	return alert_error(.handshake_failure, "CertificateVerify signature scheme is not supported yet")
+}
+
+// Checks the server's Finished and moves to the application traffic keys
+// for reading.
+fn (hs *ClientHandshake) read_server_finished(c *Conn) error {
+	msg := try c.read_handshake_message()
+	finished := try parse_finished(msg)
+	if len(finished.verify_data) != hs.suite.hash_size {
+		return decode_error("malformed Finished")
+	}
+	if !finished_matches(hs.suite, hs.server_secret, hs.transcript.sum(), finished.verify_data) {
+		return alert_error(.decrypt_error, "server Finished does not match the handshake")
+	}
+	hs.transcript.add(msg)
+
+	hs.schedule.advance(nil)
+	hs.client_secret_app = hs.schedule.derive("c ap traffic", hs.transcript.sum())
+	server_app := hs.schedule.derive("s ap traffic", hs.transcript.sum())
+	defer subtle.clear(server_app)
+	try c.check_key_change_boundary()
+	try c.in.set_traffic_secret(hs.suite, server_app)
+	return nil
+}
+
+// Sends the client's final flight: if the server asked for a certificate,
+// Certificate and, unless it is empty, CertificateVerify; then Finished.
+// Then moves to the application traffic keys for writing.
+fn (hs *ClientHandshake) send_client_finished(c *Conn) error {
+	if hs.cert_request != nil {
+		try hs.send_client_certificate(c)
+	}
+	finished := Finished{verify_data: finished_verify_data(hs.suite, hs.client_secret, hs.transcript.sum())}
+	msg := finished.marshal()
+	try c.write_handshake_locked(msg)
+	hs.transcript.add(msg)
+	try c.flush_locked()
+	try c.out.set_traffic_secret(hs.suite, hs.client_secret_app)
+	return nil
+}
+
+// Sends the first configured certificate whose key can sign with a scheme
+// the server offers, and its CertificateVerify, or an empty Certificate,
+// which leaves it to the server whether to continue (RFC 8446, section
+// 4.4.2.4).
+fn (hs *ClientHandshake) send_client_certificate(c *Conn) error {
+	var chosen *Certificate
+	scheme := u16(0)
+	for i := 0; i < len(hs.config.certificates); i++ {
+		cert := &hs.config.certificates[i]
+		s := signature_scheme_for(cert.private_key, hs.cert_request.signature_algorithms, cert.signature_schemes)
+		if len(cert.chain) == 0 || s == 0 || hs.config.require_pq_authentication && !is_mldsa_scheme(s) {
+			continue
+		}
+		leaf := cert.parsed_leaf() catch err {
+			return &AlertError{alert: .internal_error, detail: "client certificate: " + err.error()}
+		}
+		if !permits_handshake_signature(leaf) {
+			continue
+		}
+		chosen = cert
+		scheme = s
+		break
+	}
+	certificate := CertificateMsg{context: hs.cert_request.context}
+	if chosen != nil {
+		for _, der := range chosen.chain {
+			certificate.entries = append(certificate.entries, CertificateEntry{data: der})
+		}
+	}
+	msg := certificate.marshal()
+	try c.write_handshake_locked(msg)
+	hs.transcript.add(msg)
+	if chosen == nil {
+		return nil
+	}
+	signature := try sign_handshake(chosen.private_key, scheme, client_signature_context, hs.transcript.sum())
+	verify := CertificateVerify{scheme: scheme, signature: signature}
+	msg = verify.marshal()
+	try c.write_handshake_locked(msg)
+	hs.transcript.add(msg)
+	hs.state.client_signature_scheme = scheme
+	return nil
+}
+
+// The signature scheme of an ML-DSA parameter set.
+fn mldsa_scheme(p mldsa.Parameters) u16 {
+	switch p {
+	case .mldsa44:
+		return scheme_mldsa44
+	case .mldsa65:
+		return scheme_mldsa65
+	case .mldsa87:
+		return scheme_mldsa87
+	}
+	return 0
+}
+
+fn (hs *ClientHandshake) destroy_shares() void {
+	for i := range hs.key_shares {
+		hs.key_shares[i].destroy()
+	}
+	hs.key_shares = nil
+}
+
+fn (hs *ClientHandshake) clear_secrets() void {
+	hs.destroy_shares()
+	subtle.clear(hs.schedule.secret)
+	subtle.clear(hs.client_secret)
+	subtle.clear(hs.server_secret)
+	subtle.clear(hs.client_secret_app)
+}

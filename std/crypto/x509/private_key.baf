@@ -1,0 +1,510 @@
+// Private keys in PKCS #8 (RFC 5958): Ed25519 (RFC 8410), ML-DSA (RFC
+// 9881), ECDSA on P-256 and P-384 (RFC 5915), which may also come alone as
+// SEC 1 ECPrivateKey structures, and RSA (RFC 8017), which may also come
+// alone as PKCS #1 RSAPrivateKey structures.
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/mldsa"
+	"crypto/rsa"
+	"crypto/subtle"
+	"encoding/asn1"
+	"encoding/pem"
+	"errors"
+)
+
+// A decoded private key.
+pub type PrivateKey struct {
+	ed25519 *ed25519.PrivateKey
+	ecdsa   *ecdsa.PrivateKey
+	rsa     *rsa.PrivateKey
+	mldsa   *mldsa.PrivateKey
+}
+
+// Returns the Ed25519 key that k holds, or an error if it holds another
+// kind of key.
+pub fn (k *PrivateKey) ed25519_key() (*ed25519.PrivateKey, error) {
+	if k.ed25519 == nil {
+		return nil, errors.new("x509: not an Ed25519 private key")
+	}
+	return k.ed25519, nil
+}
+
+// Returns the ECDSA key that k holds, or an error if it holds another kind
+// of key.
+pub fn (k *PrivateKey) ecdsa_key() (*ecdsa.PrivateKey, error) {
+	if k.ecdsa == nil {
+		return nil, errors.new("x509: not an ECDSA private key")
+	}
+	return k.ecdsa, nil
+}
+
+// Returns the ML-DSA key that k holds, or an error if it holds another
+// kind of key.
+pub fn (k *PrivateKey) mldsa_key() (*mldsa.PrivateKey, error) {
+	if k.mldsa == nil {
+		return nil, errors.new("x509: not an ML-DSA private key")
+	}
+	return k.mldsa, nil
+}
+
+// Returns the RSA key that k holds, or an error if it holds another kind
+// of key.
+pub fn (k *PrivateKey) rsa_key() (*rsa.PrivateKey, error) {
+	if k.rsa == nil {
+		return nil, errors.new("x509: not an RSA private key")
+	}
+	return k.rsa, nil
+}
+
+// Reports whether info holds the public key that belongs to k.
+pub fn (k *PrivateKey) matches(info *PublicKeyInfo) bool {
+	if k.ed25519 != nil {
+		public := info.ed25519_key() catch {
+			return false
+		}
+		return public.equal(k.ed25519.public_key())
+	}
+	if k.ecdsa != nil {
+		public := info.ecdsa_key() catch {
+			return false
+		}
+		return public.equal(k.ecdsa.public_key())
+	}
+	if k.rsa != nil {
+		public := info.rsa_key() catch {
+			return false
+		}
+		return public.equal(k.rsa.public_key())
+	}
+	if k.mldsa != nil {
+		public := info.mldsa_key() catch {
+			return false
+		}
+		return public.equal(k.mldsa.public_key())
+	}
+	return false
+}
+
+// Reports whether encoded, the contents of a certificate's or PKCS #8
+// key's public key BIT STRING, is k's public key.
+fn (k *PrivateKey) public_key_matches(encoded []u8) bool {
+	if k.ed25519 != nil {
+		return bytes.equal(encoded, k.ed25519.public_key().bytes())
+	}
+	if k.ecdsa != nil {
+		return bytes.equal(encoded, k.ecdsa.public_key().bytes())
+	}
+	if k.mldsa != nil {
+		return bytes.equal(encoded, k.mldsa.public_key().bytes())
+	}
+	public := parse_rsa_public_key(encoded) catch {
+		return false
+	}
+	return public.equal(k.rsa.public_key())
+}
+
+// The size of an Ed25519 key's PKCS #8 privateKey contents: the seed in an
+// OCTET STRING of its own (RFC 8410, section 7).
+const ed25519_private_key_size i64 = 2 + ed25519.seed_size
+
+// Parses an unencrypted PKCS #8 private key, a OneAsymmetricKey of version
+// 1 or 2, holding an Ed25519 key, an ML-DSA key, an ECDSA key on P-256 or
+// P-384, or an RSA key. A version 2 key's public key, if present, must
+// match its private key. Attributes are ignored.
+pub fn parse_pkcs8_private_key(der []u8) (*PrivateKey, error) {
+	outer := try asn1.read_single(der, asn1.tag_sequence)
+	r := asn1.new_reader(outer.data)
+	version := try r.read_non_negative_i64()
+	if version != 0 && version != 1 {
+		return nil, errors.new("x509: unsupported PKCS #8 version")
+	}
+	algorithm_value := try r.read(asn1.tag_sequence)
+	algorithm := try parse_algorithm(algorithm_value)
+	key_data := try r.read_octet_string()
+	var public_key []u8
+	has_public_key := false
+	if tag, ok := r.peek_tag(); ok && tag == asn1.explicit_tag(0) {
+		_ = try r.take()
+	}
+	if v, present := try r.read_optional_implicit(1, false); present {
+		if version != 1 {
+			return nil, malformed()
+		}
+		key, n := try asn1.parse_bit_string(v.data)
+		if n != 8 * len(key) {
+			return nil, malformed()
+		}
+		public_key = key
+		has_public_key = true
+	}
+	if !r.empty() {
+		return nil, malformed()
+	}
+
+	var key *PrivateKey
+	switch algorithm.oid {
+	case oid_ed25519:
+		if len(algorithm.parameters) != 0 || len(key_data) != ed25519_private_key_size {
+			return nil, errors.new("x509: invalid Ed25519 private key")
+		}
+		seed := try asn1.read_single(key_data, asn1.tag_octet_string)
+		ed := try ed25519.new_key_from_seed(seed.data)
+		key = &PrivateKey{ed25519: ed}
+	case oid_mldsa44, oid_mldsa65, oid_mldsa87:
+		if len(algorithm.parameters) != 0 {
+			return nil, errors.new("x509: invalid ML-DSA private key parameters")
+		}
+		p, _ := mldsa_parameters(algorithm.oid)
+		key = try parse_mldsa_private_key(p, key_data)
+	case oid_ec_public_key:
+		if len(algorithm.parameters) == 0 {
+			return nil, errors.new("x509: EC private key without a named curve")
+		}
+		key = try parse_ec_private_key(key_data, algorithm.parameters)
+	case oid_rsa_encryption:
+		if len(algorithm.parameters) != 0 && !bytes.equal(algorithm.parameters, asn1.der_null()) {
+			return nil, errors.new("x509: invalid RSA private key parameters")
+		}
+		key = try parse_pkcs1_private_key(key_data)
+	default:
+		return nil, errors.new("x509: unsupported private key algorithm " + algorithm.oid)
+	}
+	if has_public_key && !key.public_key_matches(public_key) {
+		return nil, errors.new("x509: private key does not match its public key")
+	}
+	return key, nil
+}
+
+// Parses the privateKey of an ML-DSA PKCS #8 key (RFC 9881, section 6),
+// one of
+//
+//	seed [0] IMPLICIT OCTET STRING (SIZE (32))
+//	expandedKey OCTET STRING
+//	both SEQUENCE { seed OCTET STRING (SIZE (32)), expandedKey OCTET STRING }
+//
+// A key with both must have an expanded key that its seed produces. A key
+// with only the expanded form is refused: the seed cannot be recovered
+// from it, and keys are kept as their seed.
+fn parse_mldsa_private_key(p mldsa.Parameters, der []u8) (*PrivateKey, error) {
+	invalid := errors.new("x509: invalid ML-DSA private key")
+	if len(der) == 0 {
+		return nil, invalid
+	}
+	switch der[0] {
+	case 0x80:
+		seed := asn1.read_single(der, asn1.implicit_tag(0, false)) catch {
+			return nil, invalid
+		}
+		key := mldsa.new_private_key(p, seed.data) catch {
+			return nil, invalid
+		}
+		return &PrivateKey{mldsa: key}, nil
+	case 0x30:
+		both := asn1.read_single(der, asn1.tag_sequence) catch {
+			return nil, invalid
+		}
+		r := asn1.new_reader(both.data)
+		seed := r.read_octet_string() catch {
+			return nil, invalid
+		}
+		expanded := r.read_octet_string() catch {
+			return nil, invalid
+		}
+		if !r.empty() || len(expanded) != mldsa.expanded_key_size(p) {
+			return nil, invalid
+		}
+		key := mldsa.new_private_key(p, seed) catch {
+			return nil, invalid
+		}
+		actual := key.expanded_bytes()
+		matches := subtle.constant_time_compare(actual, expanded)
+		subtle.clear(actual)
+		if matches != 1 {
+			return nil, errors.new("x509: ML-DSA private key's seed and expanded key do not match")
+		}
+		return &PrivateKey{mldsa: key}, nil
+	case 0x04:
+		return nil, errors.new("x509: ML-DSA private keys without a seed are not supported")
+	}
+	return nil, invalid
+}
+
+// Parses a SEC 1 ECPrivateKey (RFC 5915) on P-256 or P-384. The curve
+// comes from its parameters or, inside PKCS #8, from curve, the DER of the
+// curve's OID; when both are present they must agree. A public key, if
+// present, must match.
+fn parse_ec_private_key(der []u8, curve []u8) (*PrivateKey, error) {
+	outer := try asn1.read_single(der, asn1.tag_sequence)
+	r := asn1.new_reader(outer.data)
+	version := try r.read_non_negative_i64()
+	if version != 1 {
+		return nil, errors.new("x509: unsupported EC private key version")
+	}
+	scalar := try r.read_octet_string()
+	if param_r, has_curve := try r.read_optional_explicit(0); has_curve {
+		oid := try param_r.read(asn1.tag_oid)
+		if !param_r.empty() {
+			return nil, malformed()
+		}
+		if len(curve) != 0 && !bytes.equal(oid.raw, curve) {
+			return nil, errors.new("x509: EC private key names two curves")
+		}
+		curve = oid.raw
+	}
+	var public_key []u8
+	if pub_r, has_pub := try r.read_optional_explicit(1); has_pub {
+		key, n := try pub_r.read_bit_string()
+		if !pub_r.empty() || n != 8 * len(key) {
+			return nil, malformed()
+		}
+		public_key = key
+	}
+	if !r.empty() {
+		return nil, malformed()
+	}
+
+	var kind ecdsa.Curve
+	size := 0
+	if bytes.equal(curve, p256_parameters()) {
+		kind = .p256
+		size = 32
+	} else if bytes.equal(curve, p384_parameters()) {
+		kind = .p384
+		size = 48
+	} else {
+		return nil, errors.new("x509: EC private key on an unsupported curve")
+	}
+	// Some encoders drop leading zero bytes; restore them.
+	if len(scalar) > size {
+		return nil, errors.new("x509: invalid EC private key")
+	}
+	d := make([]u8, size)
+	defer subtle.clear(d)
+	_ = copy(d[size - len(scalar):], scalar)
+	ec := ecdsa.new_private_key(kind, d) catch {
+		return nil, errors.new("x509: invalid EC private key")
+	}
+	if public_key != nil && !bytes.equal(public_key, ec.public_key().bytes()) {
+		return nil, errors.new("x509: EC private key does not match its public key")
+	}
+	return &PrivateKey{ecdsa: ec}, nil
+}
+
+// Parses a PKCS #1 RSAPrivateKey (RFC 8017, appendix A.1.2) with two
+// primes. The private exponent d is read but not used: signing uses the
+// CRT values, which `rsa.new_private_key` checks against the modulus and
+// the public exponent.
+pub fn parse_pkcs1_private_key(der []u8) (*PrivateKey, error) {
+	invalid := errors.new("x509: invalid RSA private key")
+	outer := asn1.read_single(der, asn1.tag_sequence) catch {
+		return nil, invalid
+	}
+	r := asn1.new_reader(outer.data)
+	version := r.read_non_negative_i64() catch {
+		return nil, invalid
+	}
+	if version != 0 {
+		return nil, errors.new("x509: multi-prime RSA keys are not supported")
+	}
+	// n, e, d, p, q, dp, dq, qinv.
+	var fields [8][]u8
+	for i := 0; i < len(fields); i++ {
+		fields[i] = r.read_unsigned_integer() catch {
+			return nil, invalid
+		}
+	}
+	if !r.empty() {
+		return nil, invalid
+	}
+	if len(fields[1]) > 7 {
+		return nil, errors.new("x509: unsupported RSA public exponent")
+	}
+	var e i64
+	for _, b := range fields[1] {
+		e = (e << 8) | i64(b)
+	}
+	key := rsa.new_private_key(fields[0], e, fields[3], fields[4], fields[5], fields[6], fields[7]) catch err {
+		return nil, errors.wrap(err, "x509")
+	}
+	return &PrivateKey{rsa: key}, nil
+}
+
+// Parses the first private key in PEM data: a "PRIVATE KEY" block as
+// PKCS #8, an "EC PRIVATE KEY" block as SEC 1, or an "RSA PRIVATE KEY"
+// block as PKCS #1. Other blocks, such as "EC PARAMETERS", are skipped.
+// Encrypted keys are not supported.
+pub fn parse_pem_private_key(data []u8) (*PrivateKey, error) {
+	for len(data) > 0 {
+		block, rest := try pem.decode(data)
+		if block == nil {
+			break
+		}
+		data = rest
+		var key *PrivateKey
+		var err error
+		switch block.label {
+		case "PRIVATE KEY":
+			key, err = parse_pkcs8_private_key(block.data)
+		case "EC PRIVATE KEY":
+			key, err = parse_ec_private_key(block.data, nil)
+		case "ENCRYPTED PRIVATE KEY":
+			err = errors.new("x509: encrypted private keys are not supported")
+		case "RSA PRIVATE KEY":
+			key, err = parse_pkcs1_private_key(block.data)
+		}
+		// pem.decode owns this buffer and decoded in place. The unused
+		// capacity can still hold the original Base64 text.
+		subtle.clear(block.data[:cap(block.data)])
+		if key != nil || err != nil {
+			return key, err
+		}
+	}
+	return nil, errors.new("x509: no private key in PEM")
+}
+
+// Named-curve OIDs for EC key marshaling (RFC 5480).
+const oid_secp256r1 str = "1.2.840.10045.3.1.7"
+const oid_secp384r1 str = "1.3.132.0.34"
+
+// Wraps an ECDSA private key as an `x509.PrivateKey`.
+pub fn new_ecdsa_private_key(key *ecdsa.PrivateKey) (*PrivateKey, error) {
+	if key == nil {
+		return nil, errors.new("x509: nil ECDSA private key")
+	}
+	return &PrivateKey{ecdsa: key}, nil
+}
+
+// Wraps an Ed25519 private key as an `x509.PrivateKey`.
+pub fn new_ed25519_private_key(key *ed25519.PrivateKey) (*PrivateKey, error) {
+	if key == nil {
+		return nil, errors.new("x509: nil Ed25519 private key")
+	}
+	return &PrivateKey{ed25519: key}, nil
+}
+
+// Builds a `PublicKeyInfo` with encoded DER for an ECDSA P-256 or P-384 public key.
+pub fn new_ecdsa_public_key(key *ecdsa.PublicKey) (*PublicKeyInfo, error) {
+	if key == nil {
+		return nil, errors.new("x509: nil ECDSA public key")
+	}
+	var params []u8
+	switch key.curve() {
+	case .p256:
+		params = p256_parameters()
+	case .p384:
+		params = p384_parameters()
+	}
+	pub_bytes := key.bytes()
+	info := &PublicKeyInfo{
+		algorithm: AlgorithmIdentifier{oid: oid_ec_public_key, parameters: params},
+		bytes: pub_bytes,
+		bit_length: 8 * len(pub_bytes),
+	}
+	info.raw = try marshal_pkix_public_key(info)
+	return info, nil
+}
+
+// Builds a `PublicKeyInfo` with encoded DER for an Ed25519 public key.
+pub fn new_ed25519_public_key(key *ed25519.PublicKey) (*PublicKeyInfo, error) {
+	if key == nil {
+		return nil, errors.new("x509: nil Ed25519 public key")
+	}
+	pub_bytes := key.bytes()
+	info := &PublicKeyInfo{
+		algorithm: AlgorithmIdentifier{oid: oid_ed25519},
+		bytes: pub_bytes,
+		bit_length: 8 * len(pub_bytes),
+	}
+	info.raw = try marshal_pkix_public_key(info)
+	return info, nil
+}
+
+// Returns the `PublicKeyInfo` corresponding to k for ECDSA (P-256, P-384) and
+// Ed25519 private keys.
+pub fn (k *PrivateKey) public_key() (*PublicKeyInfo, error) {
+	if k == nil {
+		return nil, errors.new("x509: nil private key")
+	}
+	if k.ecdsa != nil {
+		return new_ecdsa_public_key(k.ecdsa.public_key())
+	}
+	if k.ed25519 != nil {
+		return new_ed25519_public_key(k.ed25519.public_key())
+	}
+	return nil, errors.new("x509: unsupported private key algorithm for public key extraction")
+}
+
+// Encodes `info` as a DER SubjectPublicKeyInfo (RFC 5280), matching OpenSSL's
+// `pkey -pubout` output byte-for-byte.
+pub fn marshal_pkix_public_key(info *PublicKeyInfo) ([]u8, error) {
+	if info == nil || info.algorithm.oid == "" || info.bit_length <= 0 {
+		return nil, errors.new("x509: invalid public key info")
+	}
+	var b asn1.Builder
+	b.add_sequence((spki *asn1.Builder) => {
+		encode_algorithm_id(spki, info.algorithm)
+		spki.add_bit_string(info.bytes, info.bit_length)
+	})
+	return b.bytes()
+}
+
+// Encodes `key` as an unencrypted DER PKCS #8 PrivateKeyInfo (RFC 5958) for
+// ECDSA (P-256, P-384) and Ed25519 keys, matching OpenSSL's `genpkey` output
+// byte-for-byte.
+pub fn marshal_pkcs8_private_key(key *PrivateKey) ([]u8, error) {
+	if key == nil {
+		return nil, errors.new("x509: nil private key")
+	}
+	if key.ecdsa != nil {
+		curve_oid := oid_secp256r1
+		if key.ecdsa.public_key().curve() == .p384 {
+			curve_oid = oid_secp384r1
+		}
+		scalar := key.ecdsa.bytes()
+		defer subtle.clear(scalar)
+		pub_bytes := key.ecdsa.public_key().bytes()
+		var inner_b asn1.Builder
+		inner_b.add_sequence((seq *asn1.Builder) => {
+			seq.add_i64(1)
+			seq.add_octet_string(scalar)
+			seq.add_explicit(1, (pub_wrap *asn1.Builder) => {
+				pub_wrap.add_bit_string_bytes(pub_bytes)
+			})
+		})
+		inner := try inner_b.bytes()
+		defer subtle.clear(inner)
+
+		var out asn1.Builder
+		out.add_sequence((root *asn1.Builder) => {
+			root.add_i64(0)
+			root.add_sequence((alg *asn1.Builder) => {
+				alg.add_oid(oid_ec_public_key)
+				alg.add_oid(curve_oid)
+			})
+			root.add_octet_string(inner)
+		})
+		return out.bytes()
+	}
+	if key.ed25519 != nil {
+		seed := key.ed25519.seed()
+		defer subtle.clear(seed)
+		var inner_b asn1.Builder
+		inner_b.add_octet_string(seed)
+		inner := try inner_b.bytes()
+		defer subtle.clear(inner)
+
+		var out asn1.Builder
+		out.add_sequence((root *asn1.Builder) => {
+			root.add_i64(0)
+			root.add_sequence((alg *asn1.Builder) => {
+				alg.add_oid(oid_ed25519)
+			})
+			root.add_octet_string(inner)
+		})
+		return out.bytes()
+	}
+	return nil, errors.new("x509: unsupported private key algorithm for PKCS #8 encoding")
+}

@@ -1,0 +1,161 @@
+import (
+	"crypto/subtle"
+)
+
+const sponge_size i64 = 200
+
+// A byte-oriented Keccak sponge. used counts buffered input while absorbing
+// and consumed bytes of the current output block while squeezing.
+type Sponge struct {
+	state     [25]u64
+	buf       [rate128]u8
+	used      i64
+	squeezing bool
+}
+
+fn (s *Sponge) clear() void {
+	subtle.clear(s.state[:])
+	subtle.clear(s.buf[:])
+	s.used = 0
+	s.squeezing = false
+}
+
+fn (s *Sponge) absorb(rate i64, data []u8) void {
+	if s.used != 0 {
+		n := copy(s.buf[s.used:rate], data)
+		s.used += n
+		data = data[n:]
+		if s.used == rate {
+			s.absorb_block(s.buf[:rate])
+			s.used = 0
+		}
+	}
+	for len(data) >= rate {
+		s.absorb_block(data[:rate])
+		data = data[rate:]
+	}
+	if len(data) > 0 {
+		s.used = copy(s.buf[:rate], data)
+	}
+}
+
+runtime fn read_le64(b []u8) u64 {
+	return u64(b[0]) | (u64(b[1]) << 8) | (u64(b[2]) << 16) | (u64(b[3]) << 24) |
+		(u64(b[4]) << 32) | (u64(b[5]) << 40) | (u64(b[6]) << 48) | (u64(b[7]) << 56)
+}
+
+runtime fn put_le64(b []u8, v u64) void {
+	b[0] = u8(v)
+	b[1] = u8(v >> 8)
+	b[2] = u8(v >> 16)
+	b[3] = u8(v >> 24)
+	b[4] = u8(v >> 32)
+	b[5] = u8(v >> 40)
+	b[6] = u8(v >> 48)
+	b[7] = u8(v >> 56)
+}
+
+runtime fn (s *Sponge) absorb_block(data []u8) void {
+	for i := 0; i < len(data) / 8; i++ {
+		s.state[i] = s.state[i] ^ read_le64(data[i * 8:])
+	}
+	s.permute()
+}
+
+fn (s *Sponge) begin_squeeze(rate i64, domain u8) void {
+	// The delimited suffix includes the first bit of pad10*1.
+	s.buf[s.used] = domain
+	for i := s.used + 1; i < rate; i++ {
+		s.buf[i] = 0
+	}
+	s.buf[rate - 1] = s.buf[rate - 1] | 0x80
+	s.absorb_block(s.buf[:rate])
+	s.squeezing = true
+	s.prepare_output(rate)
+}
+
+runtime fn (s *Sponge) prepare_output(rate i64) void {
+	for i := 0; i < rate / 8; i++ {
+		put_le64(s.buf[i * 8:], s.state[i])
+	}
+	s.used = 0
+}
+
+fn (s *Sponge) squeeze(rate i64, domain u8, dst []u8) void {
+	if len(dst) == 0 {
+		return
+	}
+	if !s.squeezing {
+		s.begin_squeeze(rate, domain)
+	}
+	for len(dst) > 0 {
+		if s.used == rate {
+			s.permute()
+			s.prepare_output(rate)
+		}
+		n := copy(dst, s.buf[s.used:rate])
+		s.used += n
+		dst = dst[n:]
+	}
+}
+
+// Keccak-f[1600] round constants from FIPS 202.
+const round_constants [24]u64 = [24]u64{
+	0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+	0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+	0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+	0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+	0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+	0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+}
+
+// Rho rotation offsets, indexed by x + 5*y.
+const rotations [25]u64 = [25]u64{
+	0, 1, 62, 28, 27,
+	36, 44, 6, 55, 20,
+	3, 10, 43, 25, 39,
+	41, 45, 15, 21, 8,
+	18, 2, 61, 56, 14,
+}
+
+runtime fn rotl(value u64, n u64) u64 {
+	return (value << n) | (value >> ((64 - n) & 63))
+}
+
+// Applies the 24 rounds of Keccak-f[1600]. Lanes use FIPS 202's x + 5*y
+// ordering. All indices and rotations depend solely on round dimensions.
+runtime fn (s *Sponge) permute() void {
+	var c [5]u64
+	var d [5]u64
+	var b [25]u64
+	for _, rc := range round_constants {
+		// Theta: compute the parity of each column and mix adjacent columns.
+		for x := 0; x < 5; x++ {
+			c[x] = s.state[x] ^ s.state[x + 5] ^ s.state[x + 10] ^
+				s.state[x + 15] ^ s.state[x + 20]
+		}
+		for x := 0; x < 5; x++ {
+			d[x] = c[(x + 4) % 5] ^ rotl(c[(x + 1) % 5], 1)
+		}
+
+		// Rho and Pi: rotate each lane and move it to its new position.
+		for y := 0; y < 5; y++ {
+			for x := 0; x < 5; x++ {
+				i := x + 5 * y
+				b[y + 5 * ((2 * x + 3 * y) % 5)] = rotl(s.state[i] ^ d[x], rotations[i])
+			}
+		}
+
+		// Chi: combine each row with the next two lanes.
+		for y := 0; y < 5; y++ {
+			for x := 0; x < 5; x++ {
+				row := 5 * y
+				s.state[row + x] = b[row + x] ^ ((b[row + (x + 1) % 5] ^ 0xffffffffffffffff) &
+					b[row + (x + 2) % 5])
+			}
+		}
+
+		// Iota: break symmetry with the round constant.
+		s.state[0] = s.state[0] ^ rc
+	}
+}

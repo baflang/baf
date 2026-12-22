@@ -1,0 +1,466 @@
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/sha3"
+	"encoding/hex"
+	"strconv"
+	"testing"
+)
+
+fn from_hex(value str) []u8 {
+	data, err := hex.decode_string(value)
+	if err != nil {
+		panic("invalid mldsa test fixture")
+	}
+	return data
+}
+
+const q64 u64 = 8380417
+
+// A small deterministic generator for test inputs.
+type Lcg struct {
+	state u64
+}
+
+fn (g *Lcg) next() u64 {
+	g.state = g.state * 6364136223846793005 + 1442695040888963407
+	return g.state >> 16
+}
+
+fn test_montgomery(t *testing.T) void {
+	g := Lcg{state: 1}
+	bad := 0
+	for i := 0; i < 200000; i++ {
+		a := u32(g.next() % q64)
+		b := u32(g.next() % q64)
+		if i < 3 {
+			a = q - 1 - u32(i)
+		}
+		if from_mont(to_mont(a)) != a {
+			bad++
+		}
+		if u64(from_mont(mont_mul(to_mont(a), to_mont(b)))) != u64(a) * u64(b) % q64 {
+			bad++
+		}
+		if u64(fe_add(a, b)) != (u64(a) + u64(b)) % q64 {
+			bad++
+		}
+		if u64(fe_sub(a, b)) != (u64(a) + q64 - u64(b)) % q64 {
+			bad++
+		}
+	}
+	t.assert(bad == 0, "Montgomery arithmetic: " + strconv.itoa(bad) + " wrong")
+	t.assert(from_mont(mont_one) == 1 && from_mont(mont_minus_one) == q - 1, "±1 constants")
+	t.assert(u64(from_mont(mont_mul(mont_inv256, to_mont(256)))) == 1, "256⁻¹ constant")
+}
+
+// x mod± m for even m: the representative in (-m/2, m/2].
+fn centered_mod(x i64, m i64) i64 {
+	r := x % m
+	if r > m / 2 {
+		r -= m
+	}
+	return r
+}
+
+// Decompose (FIPS 204, algorithm 36) as written, for every x < q.
+fn test_decompose_exhaustive(t *testing.T) void {
+	divs := []u32{32, 88}
+	for _, div := range divs {
+		gamma2 := i64((q - 1) / div)
+		bad := 0
+		for x := u32(0); x < q; x++ {
+			r0 := centered_mod(i64(x), 2 * gamma2)
+			r1 := i64(0)
+			if i64(x) - r0 == i64(q) - 1 {
+				r0 = r0 - 1
+			} else {
+				r1 = (i64(x) - r0) / (2 * gamma2)
+			}
+			got1, got0 := decompose(x, div)
+			if i64(got1) != r1 || i64(i32(got0)) != r0 || i64(high_bits(x, div)) != r1 {
+				bad++
+			}
+		}
+		t.assert(bad == 0, "decompose for (q-1)/" + strconv.itoa(i64(div)) + ": " + strconv.itoa(bad) + " wrong")
+	}
+}
+
+// Power2Round (FIPS 204, algorithm 35) and the centered helpers.
+fn test_power2_round_and_norms(t *testing.T) void {
+	bad := 0
+	for x := u32(0); x < q; x += 7 {
+		r0 := centered_mod(i64(x), 8192)
+		r1 := (i64(x) - r0) / 8192
+		hi, lo := power2_round(to_mont(x))
+		lo_value := i64(from_mont(lo))
+		if lo_value > i64(half_q) {
+			lo_value -= i64(q)
+		}
+		if i64(hi) != r1 || lo_value != r0 {
+			bad++
+		}
+		c := i64(x)
+		if c > i64(half_q) {
+			c -= i64(q)
+		}
+		magnitude := c
+		if magnitude < 0 {
+			magnitude = -magnitude
+		}
+		if i64(abs_centered(x)) != magnitude || i64(abs_signed(u32(c))) != magnitude {
+			bad++
+		}
+		if magnitude <= 1 << 19 && i64(offset_centered(x, 1 << 19)) != (1 << 19) - c {
+			bad++
+		}
+	}
+	t.assert(bad == 0, "power2_round and norms: " + strconv.itoa(bad) + " wrong")
+}
+
+// UseHint (FIPS 204, algorithm 40) as written.
+fn test_use_hint(t *testing.T) void {
+	divs := []u32{32, 88}
+	bad := 0
+	for _, div := range divs {
+		m := i64(div / 2)
+		for x := u32(0); x < q; x += 3 {
+			r1, r0 := decompose(x, div)
+			want := i64(r1)
+			if i32(r0) > 0 {
+				want = (want + 1) % m
+			} else {
+				want = (want - 1 + m) % m
+			}
+			if i64(use_hint(to_mont(x), 1, div)) != want || use_hint(to_mont(x), 0, div) != r1 {
+				bad++
+			}
+		}
+	}
+	t.assert(bad == 0, "use_hint: " + strconv.itoa(bad) + " wrong")
+}
+
+// The NTT turns pointwise products into products in Z_q[X]/(X^256 + 1).
+fn test_ntt_multiplication(t *testing.T) void {
+	g := Lcg{state: 7}
+	for round := 0; round < 3; round++ {
+		var a Poly
+		var b Poly
+		for i := 0; i < n; i++ {
+			a.c[i] = to_mont(u32(g.next() % q64))
+			b.c[i] = to_mont(u32(g.next() % q64))
+		}
+		var want [n]u64
+		for i := 0; i < n; i++ {
+			for j := 0; j < n; j++ {
+				p := u64(from_mont(a.c[i])) * u64(from_mont(b.c[j])) % q64
+				if i + j < n {
+					want[i + j] = (want[i + j] + p) % q64
+				} else {
+					want[i + j - n] = (want[i + j - n] + q64 - p) % q64
+				}
+			}
+		}
+		a_hat := a
+		b_hat := b
+		ntt(&a_hat)
+		ntt(&b_hat)
+		var prod Poly
+		ntt_mul(&prod, &a_hat, &b_hat)
+		inverse_ntt(&prod)
+		inverse_ntt(&a_hat)
+		bad := 0
+		for i := 0; i < n; i++ {
+			if u64(from_mont(prod.c[i])) != want[i] || a_hat.c[i] != a.c[i] {
+				bad++
+			}
+		}
+		t.assert(bad == 0, "NTT product, round " + strconv.itoa(round))
+	}
+}
+
+fn test_bit_packing_round_trip(t *testing.T) void {
+	g := Lcg{state: 3}
+	widths := []u32{3, 4, 6, 10, 13, 18, 20}
+	for _, bits := range widths {
+		var f Poly
+		for i := 0; i < n; i++ {
+			f.c[i] = u32(g.next()) & ((u32(1) << bits) - 1)
+		}
+		buf := make([]u8, n * i64(bits) / 8)
+		pack_bits(buf, &f, bits)
+		var back Poly
+		unpack_bits(&back, buf, bits)
+		same := true
+		for i := 0; i < n; i++ {
+			same = same && back.c[i] == f.c[i]
+		}
+		t.assert(same, "pack and unpack " + strconv.itoa(i64(bits)) + " bits")
+	}
+}
+
+fn test_sizes(t *testing.T) void {
+	t.assert(public_key_size(.mldsa44) == public_key_size44, "ML-DSA-44 public key size")
+	t.assert(public_key_size(.mldsa65) == public_key_size65, "ML-DSA-65 public key size")
+	t.assert(public_key_size(.mldsa87) == public_key_size87, "ML-DSA-87 public key size")
+	t.assert(signature_size(.mldsa44) == signature_size44, "ML-DSA-44 signature size")
+	t.assert(signature_size(.mldsa65) == signature_size65, "ML-DSA-65 signature size")
+	t.assert(signature_size(.mldsa87) == signature_size87, "ML-DSA-87 signature size")
+	t.assert(parameters_name(.mldsa65) == "ML-DSA-65", "name")
+	t.assert(expanded_key_size(.mldsa44) == 2560 && expanded_key_size(.mldsa65) == 4032 && expanded_key_size(.mldsa87) == 4896, "expanded key sizes")
+}
+
+// Go's TestAccumulated: keys from a SHAKE128 stream of seeds, each public key
+// and deterministic signature of the empty message absorbed into another
+// SHAKE128, compared by its first 32 bytes.
+fn accumulate(t *testing.T, p Parameters, count i64, expected str) void {
+	var s sha3.Shake
+	var o sha3.Shake
+	var seed [seed_size]u8
+	for i := 0; i < count; i++ {
+		_, _ = s.read(seed[:])
+		key, err := new_private_key(p, seed[:])
+		t.assert(err == nil, "key from seed")
+		pk := key.public_key().bytes()
+		_, _ = o.write(pk)
+		sig, err := key.sign_deterministic(nil, nil)
+		t.assert(err == nil, "sign")
+		_, _ = o.write(sig)
+		parsed, err := new_public_key(p, pk)
+		t.assert(err == nil && parsed.equal(key.public_key()), "public key round trip")
+		t.assert(bytes.equal(parsed.tr[:], key.public.tr[:]), "public key hash")
+		t.assert(verify(parsed, nil, sig, nil), "verify, case " + strconv.itoa(i))
+	}
+	var sum [32]u8
+	_, _ = o.read(sum[:])
+	t.assert(hex.encode_to_string(sum[:]) == expected, parameters_name(p) + " accumulated digest")
+}
+
+fn test_accumulated(t *testing.T) void {
+	accumulate(t, .mldsa44, 100, "d51148e1f9f4fa1a723a6cf42e25f2a99eb5c1b378b3d2dbbd561b1203beeae4")
+	accumulate(t, .mldsa65, 100, "8358a1843220194417cadbc2651295cd8fc65125b5a5c1a239a16dc8b57ca199")
+	accumulate(t, .mldsa87, 100, "8c3ad714777622b8f21ce31bb35f71394f23bc0fcf3c78ace5d608990f3b061b")
+}
+
+fn test_acvp_rejection_paths(t *testing.T) void {
+	for _, tc := range acvp_rejection_cases() {
+		key, err := new_private_key(tc.params, from_hex(tc.seed))
+		t.assert(err == nil, tc.name + ": key")
+		pk := key.public_key().bytes()
+		key_hash := sha256.sum256(append(pk, ...key.expanded_bytes()))
+		t.assert(hex.encode_to_string(key_hash[:]) == tc.key_hash, tc.name + ": key hash")
+		// μ = H(tr || M', 64)
+		xof := sha3.new_shake256()
+		_, _ = xof.write(key.public.tr[:])
+		_, _ = xof.write(from_hex(tc.message))
+		var mu [64]u8
+		_, _ = xof.read(mu[:])
+		var rnd [32]u8
+		sig := sign_internal(key, mu[:], rnd[:])
+		sig_hash := sha256.sum256(sig)
+		t.assert(hex.encode_to_string(sig_hash[:]) == tc.sig_hash, tc.name + ": signature hash")
+		t.assert(verify_internal(key.public_key(), mu[:], sig), tc.name + ": verify")
+		mu[0] ^= 1
+		t.assert(!verify_internal(key.public_key(), mu[:], sig), tc.name + ": wrong message")
+	}
+}
+
+fn test_sign_and_verify(t *testing.T) void {
+	all := []Parameters{.mldsa44, .mldsa65, .mldsa87}
+	message := []u8("a message to sign")
+	context := []u8("context")
+	for _, p := range all {
+		name := parameters_name(p)
+		key := generate_key(p)
+		t.assert(key != nil, name + ": generate")
+		t.assert(key.parameters() == p && key.public_key().parameters() == p, name + ": parameters")
+		again, _ := new_private_key(p, key.bytes())
+		t.assert(again.equal(key) && again.public_key().equal(key.public_key()), name + ": key from its seed")
+		public := key.public_key()
+
+		sig, err := key.sign(message, context)
+		t.assert(err == nil && len(sig) == signature_size(p), name + ": sign")
+		t.assert(verify(public, message, sig, context), name + ": verify")
+		t.assert(!verify(public, message, sig, nil), name + ": wrong context")
+		t.assert(!verify(public, []u8("another message"), sig, context), name + ": wrong message")
+		other := generate_key(p)
+		t.assert(!verify(other.public_key(), message, sig, context), name + ": wrong key")
+		t.assert(!verify(public, message, sig[:len(sig) - 1], context), name + ": truncated")
+
+		hedged, _ := key.sign(message, context)
+		t.assert(!bytes.equal(sig, hedged) && verify(public, message, hedged, context), name + ": hedged signatures differ")
+		d1, _ := key.sign_deterministic(message, context)
+		d2, _ := key.sign_deterministic(message, context)
+		t.assert(bytes.equal(d1, d2) && verify(public, message, d1, context), name + ": deterministic signatures repeat")
+
+		// Every bit of the challenge and z, and each hint byte, matters.
+		bad := 0
+		step := len(sig) / 97 + 1
+		for i := 0; i < len(sig); i += step {
+			mutated := append([]u8{}, ...sig)
+			mutated[i] ^= 0x10
+			if verify(public, message, mutated, context) {
+				bad++
+			}
+		}
+		t.assert(bad == 0, name + ": mutated signatures rejected, " + strconv.itoa(bad) + " accepted")
+
+		long := make([]u8, max_context_size + 1)
+		_, err = key.sign(message, long)
+		t.assert(err != nil, name + ": context too long to sign")
+		t.assert(!verify(public, message, sig, long), name + ": context too long to verify")
+		max_ctx := make([]u8, max_context_size)
+		s, err := key.sign(message, max_ctx)
+		t.assert(err == nil && verify(public, message, s, max_ctx), name + ": longest context")
+	}
+}
+
+fn test_invalid_sizes(t *testing.T) void {
+	_, err := new_private_key(.mldsa65, make([]u8, 31))
+	t.assert(err != nil, "short seed")
+	_, err = new_private_key(.mldsa65, make([]u8, 64))
+	t.assert(err != nil, "long seed")
+	_, err = new_public_key(.mldsa65, make([]u8, public_key_size44))
+	t.assert(err != nil, "public key of another parameter set")
+	key, _ := new_public_key(.mldsa44, make([]u8, public_key_size44))
+	t.assert(!verify(key, nil, make([]u8, signature_size44), nil), "zero signature")
+}
+
+// Hint encodings that HintBitUnpack must reject, built from a valid
+// signature: a count above ω, a decreasing count, positions out of order,
+// and nonzero padding.
+fn test_malformed_hints(t *testing.T) void {
+	p := Parameters.mldsa44
+	pr := params_of(p)
+	key, _ := new_private_key(p, make([]u8, seed_size))
+	message := []u8("hints")
+	sig, _ := key.sign_deterministic(message, nil)
+	public := key.public_key()
+	hint_off := len(sig) - pr.omega - pr.k
+	t.assert(verify(public, message, sig, nil), "valid")
+
+	total := i64(sig[len(sig) - 1])
+	t.assert(total >= 2 && total < pr.omega, "the fixture has a few hints")
+
+	over := append([]u8{}, ...sig)
+	over[len(sig) - 1] = u8(pr.omega + 1)
+	t.assert(!verify(public, message, over, nil), "count above ω")
+
+	// Find a polynomial with at least two hints and swap two positions.
+	swapped := append([]u8{}, ...sig)
+	start := 0
+	found := false
+	for i := 0; i < pr.k; i++ {
+		end := i64(sig[hint_off + pr.omega + i])
+		if end - start >= 2 && !found {
+			a := hint_off + start
+			swapped[a] = sig[a + 1]
+			swapped[a + 1] = sig[a]
+			found = true
+		}
+		start = end
+	}
+	if found {
+		t.assert(!verify(public, message, swapped, nil), "positions out of order")
+	}
+
+	padded := append([]u8{}, ...sig)
+	padded[hint_off + pr.omega - 1] = 1
+	t.assert(!verify(public, message, padded, nil), "nonzero padding")
+
+	decreasing := append([]u8{}, ...sig)
+	decreasing[hint_off + pr.omega] = u8(total)
+	decreasing[hint_off + pr.omega + 1] = 0
+	t.assert(!verify(public, message, decreasing, nil), "decreasing count")
+}
+
+// Signatures over messages and contexts of several lengths match Go's byte
+// for byte, and every mutation gets Go's verdict.
+fn test_go_vectors(t *testing.T) void {
+	for i, tc := range go_cases() {
+		name := parameters_name(tc.params) + " case " + strconv.itoa(i)
+		key, err := new_private_key(tc.params, from_hex(tc.seed))
+		t.assert(err == nil, name + ": key")
+		message := from_hex(tc.message)
+		context := from_hex(tc.context)
+		sig, err := key.sign_deterministic(message, context)
+		t.assert(err == nil, name + ": sign")
+		sum := sha256.sum256(sig)
+		t.assert(hex.encode_to_string(sum[:]) == tc.sig_hash, name + ": signature matches Go's")
+		t.assert(verify(key.public_key(), message, sig, context), name + ": verify")
+		for _, m := range tc.mutations {
+			mutated := append([]u8{}, ...sig)
+			mutated[m.position] ^= m.mask
+			t.assert(verify(key.public_key(), message, mutated, context) == m.valid, name + ": mutation at " + strconv.itoa(m.position))
+		}
+	}
+}
+
+fn wycheproof_public_key(p Parameters, index i64) []u8 {
+	switch p {
+	case .mldsa44:
+		return from_hex(wycheproof_public_keys44()[index])
+	case .mldsa65:
+		return from_hex(wycheproof_public_keys65()[index])
+	case .mldsa87:
+		return from_hex(wycheproof_public_keys87()[index])
+	}
+}
+
+fn test_wycheproof_verify(t *testing.T) void {
+	cases := wycheproof_verify_cases()
+	signatures := make([][]u8, len(cases))
+	for i, tc := range cases {
+		name := "Wycheproof " + parameters_name(tc.params) + " verify tcId " + strconv.itoa(tc.id)
+		if tc.signature != "" {
+			signatures[i] = from_hex(tc.signature)
+		} else {
+			sig := append([]u8{}, ...signatures[tc.base])
+			diff := from_hex(tc.diff)
+			for j := 0; j < len(diff); j += 3 {
+				sig[(i64(diff[j]) << 8) | i64(diff[j + 1])] = diff[j + 2]
+			}
+			signatures[i] = sig
+		}
+		public := new_public_key(tc.params, wycheproof_public_key(tc.params, tc.key)) catch {
+			t.assert(!tc.valid, name + ": public key rejected")
+			continue
+		}
+		got := verify(public, from_hex(tc.message), signatures[i], from_hex(tc.context))
+		t.assert(got == tc.valid, name)
+	}
+}
+
+fn test_wycheproof_sign(t *testing.T) void {
+	for _, tc := range wycheproof_sign_cases() {
+		name := "Wycheproof " + parameters_name(tc.params) + " sign tcId " + strconv.itoa(tc.id)
+		key := new_private_key(tc.params, from_hex(tc.seed)) catch {
+			t.assert(!tc.valid, name + ": seed rejected")
+			continue
+		}
+		pk := key.public_key().bytes()
+		pk_hash := sha256.sum256(pk)
+		t.assert(hex.encode_to_string(pk_hash[:]) == tc.public_hash, name + ": public key")
+		rnd := make([]u8, 32)
+		if tc.rnd != "" {
+			rnd = from_hex(tc.rnd)
+		}
+		var sig []u8
+		if tc.mu != "" {
+			mu := from_hex(tc.mu)
+			sig = sign_internal(key, mu, rnd)
+			t.assert(verify_internal(key.public_key(), mu, sig), name + ": verify")
+		} else {
+			message := from_hex(tc.message)
+			context := from_hex(tc.context)
+			sig = key.sign_with_random(message, context, rnd) catch {
+				t.assert(!tc.valid, name + ": signing refused")
+				continue
+			}
+			t.assert(verify(key.public_key(), message, sig, context), name + ": verify")
+		}
+		t.assert(tc.valid, name + ": should have been refused")
+		sig_hash := sha256.sum256(sig)
+		t.assert(hex.encode_to_string(sig_hash[:]) == tc.sig_hash, name + ": signature")
+	}
+}

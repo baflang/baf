@@ -1,0 +1,440 @@
+// DNS-01 challenge provider interface, SOA zone discovery, and bounded
+// authoritative propagation checking (RFC 8555 §8.4).
+
+import (
+	"crypto/rand"
+	"errors"
+	"net"
+	"strings"
+	"task"
+	"time"
+)
+
+// Default upper bound waiting for authoritative TXT propagation.
+pub const default_propagation_timeout_seconds i64 = 120
+
+// Default interval between authoritative TXT propagation polls.
+pub const default_propagation_interval_seconds i64 = 2
+
+// Default per-DNS-query timeout.
+pub const default_dns_query_timeout_seconds i64 = 5
+
+const max_authoritative_servers i64 = 16
+
+// Provider creating and removing TXT records for ACME `dns-01` validation.
+// Both `zone` and `name` are canonical lowercase FQDNs with trailing dots
+// (for example, `"example.com."` and `"_acme-challenge.example.com."`).
+pub type DNSProvider interface {
+	present(zone str, name str, value str) error
+	clean_up(zone str, name str, value str) error
+}
+
+// Configuration for solving ACME `dns-01` challenges.
+pub type DNS01Config struct {
+	// Provider used to publish and delete `_acme-challenge` TXT records.
+	pub provider              DNSProvider
+	// Optional recursive resolvers ("ip:port" or "ip") used for SOA and NS
+	// discovery. Empty reads `/etc/resolv.conf`.
+	pub resolvers             []str
+	// Optional authoritative nameservers ("ip:port" or "ip") queried directly
+	// during propagation checks, bypassing NS discovery. Useful for
+	// split-horizon setups and loopback testing.
+	pub authoritative_servers []str
+	// Optional zone override (FQDN, e.g. `"example.com."`) skipping SOA discovery.
+	pub zone                  str
+	// Maximum duration to wait for authoritative propagation.
+	// <= 0 defaults to 2 minutes.
+	pub propagation_timeout   time.Duration
+	// Delay between propagation polls. <= 0 defaults to 2 seconds.
+	pub propagation_interval  time.Duration
+	// Timeout per DNS query. <= 0 defaults to 5 seconds.
+	pub query_timeout         time.Duration
+	// Force TCP for DNS discovery and propagation queries.
+	pub use_tcp               bool
+	// Skip authoritative TXT propagation polling when true.
+	pub skip_propagation      bool
+}
+
+fn (c *DNS01Config) resolver_list() []str {
+	if c != nil && len(c.resolvers) > 0 {
+		out := make([]str, 0, len(c.resolvers))
+		for _, r := range c.resolvers {
+			if addr := ensure_dns_port(r); addr != "" {
+				out = append(out, addr)
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return read_system_nameservers()
+}
+
+fn (c *DNS01Config) query_timeout_val() time.Duration {
+	if c != nil && c.query_timeout.ns > 0 {
+		return c.query_timeout
+	}
+	return time.seconds(default_dns_query_timeout_seconds)
+}
+
+fn (c *DNS01Config) propagation_timeout_val() time.Duration {
+	if c != nil && c.propagation_timeout.ns > 0 {
+		return c.propagation_timeout
+	}
+	return time.seconds(default_propagation_timeout_seconds)
+}
+
+fn (c *DNS01Config) propagation_interval_val() time.Duration {
+	if c != nil && c.propagation_interval.ns > 0 {
+		return c.propagation_interval
+	}
+	return time.seconds(default_propagation_interval_seconds)
+}
+
+// Returns the canonical `_acme-challenge.<domain>.` FQDN for `domain`.
+// Leading `*.` wildcard prefixes are stripped per RFC 8555 §8.4.
+pub fn dns01_record_name(domain str) (str, error) {
+	norm := try normalize_dns01_domain(domain)
+	return "_acme-challenge." + norm + ".", nil
+}
+
+// Discovers the authoritative DNS zone containing `fqdn` by walking parent
+// labels and querying `SOA` records (checking both Answer and Authority
+// sections while verifying suffix ownership).
+pub fn find_zone(fqdn str, cfg *DNS01Config) (str, error) {
+	target := canonical_fqdn(fqdn)
+	if !valid_fqdn(target) || target == "." {
+		return "", errors.new("autocert: invalid FQDN for zone lookup: " + fqdn)
+	}
+	if cfg != nil && cfg.zone != "" {
+		override := canonical_fqdn(cfg.zone)
+		if !valid_fqdn(override) || override == "." || !is_in_zone(target, override) {
+			return "", errors.new("autocert: configured zone does not cover " + target)
+		}
+		return override, nil
+	}
+	resolvers := cfg.resolver_list()
+	qtimeout := cfg.query_timeout_val()
+	use_tcp := cfg != nil && cfg.use_tcp
+
+	cur := target
+	var last_err error
+	for cur != "." && cur != "" {
+		try task.check_canceled()
+		resp, err := dns_query_any_server(resolvers, cur, dns_type_soa, true, use_tcp, qtimeout)
+		if err != nil {
+			if is_task_interrupted(err) {
+				return "", err
+			}
+			last_err = err
+		} else {
+			if zone := extract_soa_zone(resp, cur); zone != "" {
+				return zone, nil
+			}
+		}
+		cur = parent_domain(cur)
+	}
+	if last_err != nil {
+		return "", errors.wrap(last_err, "autocert: SOA zone lookup failed for " + target)
+	}
+	return "", errors.new("autocert: no authoritative SOA zone found for " + target)
+}
+
+fn extract_soa_zone(msg *dns_message, candidate str) str {
+	if msg == nil {
+		return ""
+	}
+	rcode := dns_rcode(msg.flags)
+	if rcode != dns_rcode_noerror && rcode != dns_rcode_nxdomain {
+		return ""
+	}
+	for _, rr := range msg.answers {
+		if rr.rtype == dns_type_soa && rr.class == dns_class_in && rr.name != "." && is_in_zone(candidate, rr.name) {
+			return rr.name
+		}
+	}
+	// RFC 2308: NODATA/NXDOMAIN replies include the enclosing zone's SOA in Authority.
+	for _, rr := range msg.authority {
+		if rr.rtype == dns_type_soa && rr.class == dns_class_in && rr.name != "." && is_in_zone(candidate, rr.name) {
+			return rr.name
+		}
+	}
+	return ""
+}
+
+fn is_in_zone(name str, zone str) bool {
+	n := canonical_fqdn(name)
+	z := canonical_fqdn(zone)
+	return n == z || strings.has_suffix(n, "." + z)
+}
+
+fn parent_domain(fqdn str) str {
+	dot := strings.index(fqdn, ".")
+	if dot < 0 || dot + 1 >= len(fqdn) {
+		return "."
+	}
+	return fqdn[dot + 1:]
+}
+
+// Polls all authoritative nameservers for `zone` until every server returns
+// a `TXT` record for `name` matching `expected_value`, or until
+// `cfg.propagation_timeout` elapses or the calling task is canceled.
+pub fn wait_for_dns_propagation(
+	zone str,
+	name str,
+	expected_value str,
+	cfg *DNS01Config,
+) error {
+	if cfg != nil && cfg.skip_propagation {
+		return nil
+	}
+	z := canonical_fqdn(zone)
+	target := canonical_fqdn(name)
+	if !valid_fqdn(z) || !valid_fqdn(target) {
+		return errors.new("autocert: invalid DNS zone or record name")
+	}
+	timeout := cfg.propagation_timeout_val()
+	interval := cfg.propagation_interval_val()
+	qtimeout := cfg.query_timeout_val()
+	use_tcp := cfg != nil && cfg.use_tcp
+
+	deadline := time.monotonic_now() + timeout.ns
+	servers := try discover_authoritative_servers(z, cfg)
+	if len(servers) == 0 {
+		return errors.new("autocert: no authoritative nameservers found for " + z)
+	}
+
+	var last_err error
+	for {
+		try task.check_canceled()
+		all_ready := true
+		for _, srv := range servers {
+			try task.check_canceled()
+			rem_ns := deadline - time.monotonic_now()
+			if rem_ns <= 0 {
+				if last_err != nil {
+					return errors.wrap(last_err, "autocert: dns-01 propagation timed out for " + target)
+				}
+				return errors.new("autocert: dns-01 propagation timed out for " + target)
+			}
+			per_query := qtimeout
+			if rem_ns < per_query.ns {
+				per_query = time.nanoseconds(rem_ns)
+			}
+			ok, err := server_has_txt(srv, target, expected_value, use_tcp, per_query)
+			if err != nil {
+				if is_task_interrupted(err) {
+					return err
+				}
+				last_err = err
+				all_ready = false
+				break
+			}
+			if !ok {
+				last_err = errors.new("TXT record not yet visible on " + srv)
+				all_ready = false
+				break
+			}
+		}
+		if all_ready {
+			return nil
+		}
+		rem_ns := deadline - time.monotonic_now()
+		if rem_ns <= 0 {
+			if last_err != nil {
+				return errors.wrap(last_err, "autocert: dns-01 propagation timed out for " + target)
+			}
+			return errors.new("autocert: dns-01 propagation timed out for " + target)
+		}
+		wait := interval
+		if rem_ns < wait.ns {
+			wait = time.nanoseconds(rem_ns)
+		}
+		try task.sleep(wait)
+	}
+	return errors.new("autocert: dns-01 propagation timed out for " + target)
+}
+
+fn discover_authoritative_servers(zone str, cfg *DNS01Config) ([]str, error) {
+	if cfg != nil && len(cfg.authoritative_servers) > 0 {
+		out := make([]str, 0, len(cfg.authoritative_servers))
+		for _, srv := range cfg.authoritative_servers {
+			addr := ensure_dns_port(srv)
+			if addr != "" {
+				out = append(out, addr)
+			}
+		}
+		return out, nil
+	}
+	resolvers := cfg.resolver_list()
+	qtimeout := cfg.query_timeout_val()
+	use_tcp := cfg != nil && cfg.use_tcp
+
+	resp := try dns_query_any_server(resolvers, zone, dns_type_ns, true, use_tcp, qtimeout)
+	if dns_rcode(resp.flags) != dns_rcode_noerror {
+		return nil, errors.new("autocert: NS lookup for " + zone + " returned " + dns_rcode_name(dns_rcode(resp.flags)))
+	}
+	glue := make(map[str][]str)
+	for _, rr := range resp.additional {
+		if (rr.rtype == dns_type_a || rr.rtype == dns_type_aaaa) && rr.class == dns_class_in {
+			if ip, ok := format_ip_bytes(rr.rdata); ok {
+				glue[rr.name] = append(glue[rr.name], ip)
+			}
+		}
+	}
+	seen_ns := make(map[str]bool)
+	seen_srv := make(map[str]bool)
+	var servers []str
+	for _, rr := range resp.answers {
+		if rr.rtype != dns_type_ns || rr.class != dns_class_in || rr.name != zone {
+			continue
+		}
+		ns_host, err := decode_rr_domain(resp.raw, rr)
+		if err != nil || seen_ns[ns_host] {
+			continue
+		}
+		seen_ns[ns_host] = true
+		ips := glue[ns_host]
+		if len(ips) == 0 {
+			resolved, rerr := resolve_ns_ips(ns_host, resolvers, use_tcp, qtimeout)
+			if rerr == nil {
+				ips = resolved
+			}
+		}
+		for _, ip := range ips {
+			addr := ensure_dns_port(ip)
+			if !seen_srv[addr] {
+				seen_srv[addr] = true
+				servers = append(servers, addr)
+				if len(servers) >= max_authoritative_servers {
+					return servers, nil
+				}
+			}
+		}
+	}
+	return servers, nil
+}
+
+fn resolve_ns_ips(ns_host str, resolvers []str, use_tcp bool, timeout time.Duration) ([]str, error) {
+	var ips []str
+	if resp, err := dns_query_any_server(resolvers, ns_host, dns_type_a, true, use_tcp, timeout); err == nil {
+		for _, rr := range resp.answers {
+			if rr.rtype == dns_type_a && rr.class == dns_class_in && len(rr.rdata) == 4 {
+				if ip, ok := format_ip_bytes(rr.rdata); ok {
+					ips = append(ips, ip)
+				}
+			}
+		}
+	}
+	if resp, err := dns_query_any_server(resolvers, ns_host, dns_type_aaaa, true, use_tcp, timeout); err == nil {
+		for _, rr := range resp.answers {
+			if rr.rtype == dns_type_aaaa && rr.class == dns_class_in && len(rr.rdata) == 16 {
+				if ip, ok := format_ip_bytes(rr.rdata); ok {
+					ips = append(ips, ip)
+				}
+			}
+		}
+	}
+	if len(ips) > 0 {
+		return ips, nil
+	}
+	return net.lookup_ip(strings.trim_suffix(ns_host, "."))
+}
+
+fn server_has_txt(server str, name str, expected str, use_tcp bool, timeout time.Duration) (bool, error) {
+	id := u16(rand.next_u32())
+	query := try build_dns_query(id, name, dns_type_txt, false)
+	raw := try dns_exchange(server, query, use_tcp, timeout)
+	resp := try parse_dns_message(raw)
+	if !dns_is_response(resp.flags) || resp.id != id || dns_opcode(resp.flags) != dns_opcode_query {
+		return false, errors.new("autocert: mismatched DNS response from " + server)
+	}
+	rcode := dns_rcode(resp.flags)
+	if rcode == dns_rcode_nxdomain {
+		return false, nil
+	}
+	if rcode != dns_rcode_noerror {
+		return false, errors.new("autocert: authoritative TXT query on " + server + " returned " + dns_rcode_name(rcode))
+	}
+	target := follow_cname_chain(resp, name)
+	for _, rr := range resp.answers {
+		if rr.rtype == dns_type_txt && rr.class == dns_class_in && rr.name == target {
+			val, err := decode_txt_rdata(rr.rdata)
+			if err == nil && val == expected {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+fn follow_cname_chain(msg *dns_message, start str) str {
+	target := canonical_fqdn(start)
+	for hop := i64(0); hop < dns_max_cname_hops; hop++ {
+		next := ""
+		for _, rr := range msg.answers {
+			if rr.rtype == dns_type_cname && rr.class == dns_class_in && rr.name == target {
+				alias, err := decode_rr_domain(msg.raw, rr)
+				if err == nil {
+					next = alias
+					break
+				}
+			}
+		}
+		if next == "" {
+			break
+		}
+		target = next
+	}
+	return target
+}
+
+fn dns_query_any_server(
+	servers []str,
+	name str,
+	qtype u16,
+	rd bool,
+	use_tcp bool,
+	timeout time.Duration,
+) (*dns_message, error) {
+	var last_err error
+	for _, srv := range servers {
+		try task.check_canceled()
+		id := u16(rand.next_u32())
+		query, err := build_dns_query(id, name, qtype, rd)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := dns_exchange(srv, query, use_tcp, timeout)
+		if err != nil {
+			if is_task_interrupted(err) {
+				return nil, err
+			}
+			last_err = err
+			continue
+		}
+		resp, err := parse_dns_message(raw)
+		if err != nil {
+			last_err = err
+			continue
+		}
+		if !dns_is_response(resp.flags) || resp.id != id || dns_opcode(resp.flags) != dns_opcode_query {
+			last_err = errors.new("autocert: mismatched DNS reply from " + srv)
+			continue
+		}
+		rcode := dns_rcode(resp.flags)
+		if rcode == dns_rcode_servfail || rcode == dns_rcode_refused {
+			last_err = errors.new("autocert: DNS server " + srv + " returned " + dns_rcode_name(rcode))
+			continue
+		}
+		return resp, nil
+	}
+	if last_err != nil {
+		return nil, last_err
+	}
+	return nil, errors.new("autocert: no DNS resolvers configured")
+}
+
+fn is_task_interrupted(err error) bool {
+	return errors.is(err, task.err_canceled()) || errors.is(err, task.err_deadline_exceeded())
+}

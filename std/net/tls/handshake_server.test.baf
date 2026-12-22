@@ -1,0 +1,1080 @@
+// Server handshakes: this package's client against its server over
+// loopback TCP, and hand-made ClientHellos for the server's checks.
+
+import (
+	"crypto/ecdsa"
+	"crypto/x509"
+	"encoding/asn1"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+// The PKCS #8 encoding of the Ed25519 key with tls_chain_leaf_seed.
+fn tls_chain_leaf_key(t *testing.T) *x509.PrivateKey {
+	der := from_hex("302e020100300506032b657004220420" + tls_chain_leaf_seed)
+	key, err := x509.parse_pkcs8_private_key(der)
+	t.assert(err == nil, "leaf key")
+	return key
+}
+
+// The leaf and intermediate of chain.test.baf, with the leaf's key.
+fn server_certificate(t *testing.T) Certificate {
+	return Certificate{
+		chain: [][]u8{from_hex(tls_chain_leaf), from_hex(tls_chain_intermediate)},
+		private_key: tls_chain_leaf_key(t),
+	}
+}
+
+fn bad_signing_certificate(t *testing.T) Certificate {
+	cert := server_certificate(t)
+	cert.chain[0] = from_hex(tls_chain_bad_key_usage_leaf)
+	return cert
+}
+
+// The chain's ECDSA leaf for curve "p256" or "p384", with its key.
+fn ecdsa_server_certificate(t *testing.T, curve str) Certificate {
+	leaf := tls_chain_p256_leaf
+	scalar := tls_chain_p256_leaf_key
+	kind := ecdsa.Curve.p256
+	if curve == "p384" {
+		leaf = tls_chain_p384_leaf
+		scalar = tls_chain_p384_leaf_key
+		kind = .p384
+	}
+	// A SEC 1 ECPrivateKey without its curve, which PKCS #8 carries.
+	ec, err := ecdsa.new_private_key(kind, from_hex(scalar))
+	t.assert(err == nil, "ECDSA key")
+	cert := Certificate{chain: [][]u8{from_hex(leaf), from_hex(tls_chain_intermediate)}}
+	key_pem := pem.encode(pem.Block{label: "EC PRIVATE KEY", data: sec1_key(ec.bytes(), kind)}) catch {
+		panic("PEM")
+	}
+	cert.private_key = x509.parse_pem_private_key(key_pem) catch err {
+		panic(err)
+	}
+	return cert
+}
+
+// Encodes a SEC 1 ECPrivateKey with its named curve.
+fn sec1_key(scalar []u8, curve ecdsa.Curve) []u8 {
+	oid := from_hex("06082a8648ce3d030107")
+	if curve == .p384 {
+		oid = from_hex("06052b81040022")
+	}
+	body := []u8{0x02, 0x01, 0x01, 0x04, u8(len(scalar))}
+	body = append(body, ...scalar)
+	body = append(body, 0xa0, u8(len(oid)))
+	body = append(body, ...oid)
+	out := []u8{0x30, u8(len(body))}
+	return append(out, ...body)
+}
+
+fn server_config(t *testing.T) Config {
+	return Config{certificates: []Certificate{server_certificate(t)}}
+}
+
+// What the server saw of each connection, in the order the handshakes
+// ended.
+type ServerLog struct {
+	mutex  sync.Mutex
+	states []ConnectionState
+	errors []error
+}
+
+fn (l *ServerLog) last_error() error {
+	l.mutex.lock()
+	defer l.mutex.unlock()
+	if len(l.errors) == 0 {
+		return nil
+	}
+	return l.errors[len(l.errors) - 1]
+}
+
+// Waits up to a second for a failed handshake to be logged, since the
+// client can see the server's alert before the server logs its error.
+fn (l *ServerLog) wait_for_error() error {
+	for i := 0; i < 100; i++ {
+		err := l.last_error()
+		if err != nil {
+			return err
+		}
+		_ = task.sleep(time.milliseconds(10))
+	}
+	return nil
+}
+
+fn (l *ServerLog) last_state() ConnectionState {
+	l.mutex.lock()
+	defer l.mutex.unlock()
+	if len(l.states) == 0 {
+		return ConnectionState{}
+	}
+	return l.states[len(l.states) - 1]
+}
+
+// Echoes the connection's data until the client's close_notify, then
+// sends close_notify.
+fn serve_echo(c *Conn) error {
+	buf := make([]u8, 32768)
+	for {
+		n, err := c.read(buf)
+		if n > 0 {
+			try c.write(buf[:n])
+		}
+		if err != nil {
+			if errors.is(err, io.eof()) {
+				return c.close_write()
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+// Runs a server with config on a loopback port that serves each
+// connection with handle, runs body with an InteropServer for its address,
+// then stops the server and waits for its connections to end.
+fn with_server_handler(t *testing.T, config Config, handle fn(*Conn) error, body fn(*InteropServer, *ServerLog) void) void {
+	l, err := listen("tcp", "127.0.0.1:0", &config)
+	t.assert(err == nil, "listen")
+	if err != nil {
+		return
+	}
+	log := &ServerLog{}
+	_ = task.scope(scope => {
+		scope.spawn(() => {
+			for {
+				raw := l.inner.accept() catch {
+					return nil
+				}
+				c := server(raw, &l.config)
+				scope.spawn(() => {
+					err := c.handshake()
+					log.mutex.lock()
+					if err == nil {
+						log.states = append(log.states, c.connection_state())
+					} else {
+						log.errors = append(log.errors, err)
+					}
+					log.mutex.unlock()
+					if err == nil {
+						_ = handle(c)
+					}
+					_ = c.close()
+					return nil
+				})
+			}
+			return nil
+		})
+		body(&InteropServer{address: l.addr().string()}, log)
+		_ = l.close()
+		return nil
+	})
+}
+
+fn with_server(t *testing.T, config Config, body fn(*InteropServer, *ServerLog) void) void {
+	with_server_handler(t, config, serve_echo, body)
+}
+
+fn verified_client_config(t *testing.T) Config {
+	return verifying_config(t, tls_chain_root)
+}
+
+fn test_server_handshake(t *testing.T) void {
+	with_server(t, server_config(t), (s, log) => {
+		state := echo(t, s, verified_client_config(t), pattern(3 << 20), "3 MiB")
+		t.assert(state.version == version_tls13, "version")
+		t.assert(state.group == group_x25519_mlkem768 && state.hybrid_key_exchange, "hybrid group")
+		t.assert(state.signature_scheme == scheme_ed25519, "signature scheme")
+		t.assert(len(state.verified_chains) == 1 && len(state.verified_chains[0]) == 3, "verified chain")
+
+		server_state := log.last_state()
+		t.assert(server_state.version == version_tls13, "server: version")
+		t.assert(server_state.cipher_suite == state.cipher_suite, "server: cipher suite")
+		t.assert(server_state.group == group_x25519_mlkem768 && server_state.hybrid_key_exchange, "server: group")
+		t.assert(server_state.signature_scheme == scheme_ed25519, "server: signature scheme")
+		t.assert(server_state.server_name == "www.example.test", "server: SNI")
+		t.assert(len(server_state.peer_certificates) == 0, "server: no peer certificates")
+
+		for _, id := range []u16{suite_aes_128_gcm_sha256, suite_aes_256_gcm_sha384, suite_chacha20_poly1305_sha256} {
+			config := verified_client_config(t)
+			config.cipher_suites = []u16{id}
+			state = echo(t, s, config, pattern(40000), cipher_suite_name(id))
+			t.assert(state.cipher_suite == id, cipher_suite_name(id) + ": negotiated")
+		}
+
+		// The client's preference decides the cipher suite.
+		config := verified_client_config(t)
+		config.cipher_suites = []u16{suite_chacha20_poly1305_sha256, suite_aes_128_gcm_sha256}
+		state = echo(t, s, config, []u8("order"), "client order")
+		t.assert(state.cipher_suite == suite_chacha20_poly1305_sha256, "client's first cipher suite")
+
+		// Without hardware AES-GCM, ChaCha20-Poly1305 is preferred over client AES-GCM;
+		// with hardware AES-GCM, client preference wins.
+		defaults := (&Config{}).offered_cipher_suites()
+		client_pref := []u16{suite_aes_256_gcm_sha384, suite_chacha20_poly1305_sha256, suite_aes_128_gcm_sha256}
+		sw_suite, sw_ok := select_cipher_suite(client_pref, defaults, false)
+		t.assert(sw_ok && sw_suite.id == suite_chacha20_poly1305_sha256, "software AES prefers ChaCha20")
+		hw_suite, hw_ok := select_cipher_suite(client_pref, defaults, true)
+		t.assert(hw_ok && hw_suite.id == suite_aes_256_gcm_sha384, "hardware AES follows client order")
+		aes_only, aes_ok := select_cipher_suite([]u16{suite_aes_128_gcm_sha256}, defaults, false)
+		t.assert(aes_ok && aes_only.id == suite_aes_128_gcm_sha256, "software AES keeps AES-GCM compatible")
+
+		_ = echo(t, s, verified_client_config(t), nil, "no data")
+
+		// An X25519-only key share gets a HelloRetryRequest for the hybrid
+		// group.
+		config = verified_client_config(t)
+		config.key_share_groups = []u16{group_x25519}
+		state = echo(t, s, config, []u8("retry"), "HelloRetryRequest")
+		t.assert(state.group == group_x25519_mlkem768, "HelloRetryRequest group")
+
+		config = verified_client_config(t)
+		config.require_hybrid_key_exchange = true
+		config.key_share_groups = make([]u16, 0)
+		state = echo(t, s, config, []u8("empty shares"), "empty ClientHello key shares")
+		t.assert(state.hello_retry_request && state.hybrid_key_exchange, "empty shares retry with the required hybrid group")
+
+		// A client without the hybrid group gets X25519.
+		config = verified_client_config(t)
+		config.groups = []u16{group_x25519}
+		state = echo(t, s, config, []u8("classical"), "X25519 client")
+		t.assert(state.group == group_x25519 && !state.hybrid_key_exchange, "X25519")
+
+		// A client with only secp256r1 gets it.
+		config = verified_client_config(t)
+		config.groups = []u16{group_secp256r1}
+		state = echo(t, s, config, []u8("p256"), "secp256r1 client")
+		t.assert(state.group == group_secp256r1 && !state.hybrid_key_exchange, "secp256r1")
+		t.assert(log.last_state().group == group_secp256r1, "server: secp256r1")
+		config.groups = []u16{group_secp384r1}
+		state = echo(t, s, config, []u8("p384"), "secp384r1 client")
+		t.assert(state.group == group_secp384r1 && !state.hybrid_key_exchange, "secp384r1")
+		t.assert(log.last_state().group == group_secp384r1, "server: secp384r1")
+
+		// A secp256r1 key share with X25519 also supported gets a
+		// HelloRetryRequest for the hybrid group.
+		config = verified_client_config(t)
+		config.key_share_groups = []u16{group_secp256r1}
+		state = echo(t, s, config, []u8("retry p256"), "HelloRetryRequest from secp256r1")
+		t.assert(state.group == group_x25519_mlkem768, "hybrid after secp256r1 share")
+
+		// An IP address is not sent as SNI, and the server still answers.
+		config = Config{server_name: "127.0.0.1", insecure_skip_verify: true}
+		_ = echo(t, s, config, []u8("no SNI"), "no SNI")
+		t.assert(log.last_state().server_name == "", "server: no SNI")
+	})
+}
+
+fn test_server_selects_signing_certificate(t *testing.T) void {
+	bad := bad_signing_certificate(t)
+	config := Config{certificates: []Certificate{bad}}
+	with_server(t, config, (s, log) => {
+		client_config := verified_client_config(t)
+		c, err := dial("tcp", s.address, &client_config)
+		t.assert(c == nil, "no certificate that permits digital signatures")
+		expect_remote_alert(t, err, .handshake_failure, "no usable certificate")
+	})
+	config.certificates = append(config.certificates, server_certificate(t))
+	with_server(t, config, (s, log) => {
+		state := echo(t, s, verified_client_config(t), []u8("x"), "skip unsuitable certificate")
+		t.assert(state.peer_certificates[0].key_usage == x509.key_usage_digital_signature, "server selects a signing certificate")
+	})
+}
+
+fn test_server_key_update(t *testing.T) void {
+	with_server(t, server_config(t), (s, log) => {
+		config := verified_client_config(t)
+		c, err := dial("tcp", s.address, &config)
+		t.assert(err == nil, "dial")
+		if err != nil {
+			return
+		}
+		buf := make([]u8, 100)
+		for i := 0; i < 5; i++ {
+			t.assert(c.update_keys(i % 2 == 0) == nil, "send KeyUpdate")
+			_, err = c.write([]u8("after update"))
+			t.assert(err == nil, "write after KeyUpdate")
+			n, err := io.read_full(c, buf[:12])
+			t.assert(err == nil && n == 12 && str(buf[:12]) == "after update", "read after KeyUpdate")
+		}
+		t.assert(c.close() == nil, "close")
+	})
+}
+
+fn test_server_group_policy(t *testing.T) void {
+	config := server_config(t)
+	config.groups = []u16{group_x25519}
+	with_server(t, config, (s, log) => {
+		state := echo(t, s, verified_client_config(t), []u8("x"), "X25519 server")
+		t.assert(state.group == group_x25519, "server's only group")
+
+		// A hybrid-only client fails instead of falling back.
+		client_config := verified_client_config(t)
+		client_config.require_hybrid_key_exchange = true
+		c, err := dial("tcp", s.address, &client_config)
+		t.assert(c == nil, "hybrid required by the client")
+		expect_remote_alert(t, err, .handshake_failure, "client sees handshake_failure")
+	})
+
+	config = server_config(t)
+	config.require_hybrid_key_exchange = true
+	with_server(t, config, (s, log) => {
+		client_config := verified_client_config(t)
+		client_config.groups = []u16{group_x25519}
+		c, err := dial("tcp", s.address, &client_config)
+		t.assert(c == nil, "hybrid required by the server")
+		expect_remote_alert(t, err, .handshake_failure, "classical client sees handshake_failure")
+		expect_alert(t, log.wait_for_error(), .handshake_failure, "server: handshake_failure")
+	})
+}
+
+fn expect_remote_alert(t *testing.T, err error, alert Alert, what str) void {
+	alert_err, ok := errors.as<*AlertError>(err)
+	t.assert(ok && alert_err.remote && alert_err.alert == alert, what)
+	if !ok || alert_err.alert != alert {
+		if err == nil {
+			t.error("    got no error")
+		} else {
+			t.error("    got " + err.error())
+		}
+	}
+}
+
+fn test_server_alpn(t *testing.T) void {
+	config := server_config(t)
+	config.alpn_protocols = []str{"h2", "http/1.1"}
+	with_server(t, config, (s, log) => {
+		client_config := verified_client_config(t)
+		client_config.alpn_protocols = []str{"http/1.1", "h2"}
+		state := echo(t, s, client_config, []u8("x"), "ALPN")
+		t.assert(state.alpn_protocol == "h2", "server's preference")
+		t.assert(log.last_state().alpn_protocol == "h2", "server: ALPN")
+
+		client_config.alpn_protocols = []str{"http/1.1"}
+		state = echo(t, s, client_config, []u8("x"), "ALPN")
+		t.assert(state.alpn_protocol == "http/1.1", "the one in common")
+
+		state = echo(t, s, verified_client_config(t), []u8("x"), "no ALPN")
+		t.assert(state.alpn_protocol == "", "client without ALPN")
+
+		client_config.alpn_protocols = []str{"spdy/3"}
+		c, err := dial("tcp", s.address, &client_config)
+		t.assert(c == nil, "no protocol in common")
+		expect_remote_alert(t, err, .no_application_protocol, "no_application_protocol")
+	})
+
+	// A server without protocols ignores the client's.
+	with_server(t, server_config(t), (s, log) => {
+		client_config := verified_client_config(t)
+		client_config.alpn_protocols = []str{"h2"}
+		state := echo(t, s, client_config, []u8("x"), "server without ALPN")
+		t.assert(state.alpn_protocol == "", "no ALPN")
+	})
+}
+
+fn test_server_selects_certificate_by_name(t *testing.T) void {
+	// The first certificate is for other.test; the client can only verify
+	// the second.
+	other_key, err := x509.parse_pkcs8_private_key(from_hex("302e020100300506032b657004220420" + tls_chain_other_leaf_seed))
+	t.assert(err == nil, "other.test key")
+	other := Certificate{chain: [][]u8{from_hex(tls_chain_other_leaf), from_hex(tls_chain_intermediate)}, private_key: other_key}
+	config := Config{certificates: []Certificate{other, server_certificate(t)}}
+	with_server(t, config, (s, log) => {
+		state := echo(t, s, verified_client_config(t), []u8("x"), "certificate for the SNI name")
+		t.assert(state.peer_certificates[0].subject.common_name == "TLS leaf", "matching certificate")
+
+		// Without a match, the first certificate.
+		client_config := Config{server_name: "other.test", insecure_skip_verify: true}
+		state = echo(t, s, client_config, []u8("x"), "no matching certificate")
+		t.assert(state.peer_certificates[0].subject.common_name == "TLS other leaf", "first certificate")
+	})
+}
+
+fn test_x509_key_pair(t *testing.T) void {
+	dir, err := os.mkdir_temp("", "baf-tls-")
+	t.assert(err == nil, "temporary directory")
+	if err != nil {
+		return
+	}
+	defer os.remove_all(dir)
+	key_pem := "-----BEGIN PRIVATE KEY-----\n" +
+		"MC4CAQAwBQYDK2VwBCIEIFK38p1ISFsM+0vo/4n8N6X6WtZ0kTGb1kKQtZONmv6N\n" +
+		"-----END PRIVATE KEY-----\n"
+	cert_pem := pem_certificate(from_hex(tls_chain_leaf)) + pem_certificate(from_hex(tls_chain_intermediate))
+	t.assert(os.write_file(dir + "/cert.pem", []u8(cert_pem), 0x180) == nil, "write certificate")
+	t.assert(os.write_file(dir + "/key.pem", []u8(key_pem), 0x180) == nil, "write key")
+	cert, err := load_x509_key_pair(dir + "/cert.pem", dir + "/key.pem")
+	t.assert(err == nil, "load key pair")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	t.assert(len(cert.chain) == 2 && cert.leaf != nil && cert.leaf.subject.common_name == "TLS leaf", "chain")
+
+	with_server(t, Config{certificates: []Certificate{cert}}, (s, log) => {
+		state := echo(t, s, verified_client_config(t), []u8("x"), "loaded key pair")
+		t.assert(len(state.verified_chains) == 1, "verified")
+	})
+
+	// The intermediate first: the key does not match it.
+	swapped := pem_certificate(from_hex(tls_chain_intermediate)) + pem_certificate(from_hex(tls_chain_leaf))
+	_, err = x509_key_pair([]u8(swapped), []u8(key_pem))
+	t.assert(err != nil, "key for another certificate")
+}
+
+fn pem_certificate(der []u8) str {
+	data, err := pem.encode(pem.Block{label: "CERTIFICATE", data: der})
+	if err != nil {
+		panic(err)
+	}
+	return str(data)
+}
+
+// A client that sends a fake early data record after its ClientHello: the
+// server must skip it.
+type EarlyDataConn struct {
+	inner net.Conn
+	sent  bool
+}
+
+fn (c *EarlyDataConn) read(buf []u8) (i64, error) {
+	return c.inner.read(buf)
+}
+
+fn (c *EarlyDataConn) write(data []u8) (i64, error) {
+	if c.sent {
+		return c.inner.write(data)
+	}
+	c.sent = true
+	out := append([]u8{}, ...data)
+	out = append(out, content_application_data, 3, 3, 0, 100)
+	out = append(out, ...make([]u8, 100))
+	_ = try c.inner.write(out)
+	return len(data), nil
+}
+
+fn (c *EarlyDataConn) close() error {
+	return c.inner.close()
+}
+
+fn (c *EarlyDataConn) local_addr() net.TCPAddr {
+	return c.inner.local_addr()
+}
+
+fn (c *EarlyDataConn) remote_addr() net.TCPAddr {
+	return c.inner.remote_addr()
+}
+
+// Returns a client over an EarlyDataConn whose ClientHello offers early
+// data.
+fn early_data_client(t *testing.T, address str, config Config) *Conn {
+	raw, err := net.dial("tcp", address)
+	t.assert(err == nil, "dial")
+	c := client(&EarlyDataConn{inner: raw}, &config)
+	hs, err := new_client_handshake(&c.config)
+	t.assert(err == nil, "client handshake")
+	hs.hello.early_data = true
+	hello, err := parse_client_hello(hs.hello.marshal())
+	t.assert(err == nil, "ClientHello")
+	hs.hello = hello
+	c.prepared = hs
+	return c
+}
+
+fn test_server_skips_early_data(t *testing.T) void {
+	with_server(t, server_config(t), (s, log) => {
+		c := early_data_client(t, s.address, verified_client_config(t))
+		_, err := c.write([]u8("after early data"))
+		t.assert(err == nil, "handshake and write")
+		buf := make([]u8, 16)
+		_, err = io.read_full(c, buf)
+		t.assert(err == nil && str(buf) == "after early data", "echo")
+		_ = c.close()
+
+		// After a HelloRetryRequest, early_data must be gone from the
+		// second ClientHello, which this client does not do.
+		config := verified_client_config(t)
+		config.key_share_groups = []u16{group_x25519}
+		c = early_data_client(t, s.address, config)
+		err = c.handshake()
+		expect_remote_alert(t, err, .illegal_parameter, "early_data in the second ClientHello")
+		_ = c.close()
+	})
+}
+
+// Runs a server handshake on the records in input and returns its error
+// and what it wrote.
+fn server_handshake_on(t *testing.T, config Config, input []u8) (error, []u8) {
+	transport := &ScriptConn{input: input}
+	c := server(transport, &config)
+	err := c.handshake()
+	return err, transport.written
+}
+
+fn handshake_record(msg []u8) []u8 {
+	out := []u8{content_handshake, 3, 1, u8(len(msg) >> 8), u8(len(msg))}
+	return append(out, ...msg)
+}
+
+// A ClientHello like this package's client sends, with a hybrid key share.
+fn base_client_hello(t *testing.T) *ClientHello {
+	config := Config{server_name: "www.example.test"}
+	hs, err := new_client_handshake(&config)
+	t.assert(err == nil, "client hello")
+	return hs.hello
+}
+
+fn expect_server_rejects(t *testing.T, hello *ClientHello, alert Alert, what str) void {
+	expect_rejected_with(t, server_config(t), hello, alert, what)
+}
+
+fn expect_rejected_with(t *testing.T, config Config, hello *ClientHello, alert Alert, what str) void {
+	err, written := server_handshake_on(t, config, handshake_record(hello.marshal()))
+	expect_alert(t, err, alert, what)
+	// The alert goes out in plaintext before any ServerHello.
+	t.assert(len(written) == 7 && written[0] == content_alert && written[6] == u8(alert), what + ": alert sent")
+}
+
+fn test_server_checks_client_hello(t *testing.T) void {
+	hello := base_client_hello(t)
+	hello.supported_versions = []u16{version_tls12}
+	expect_server_rejects(t, hello, .protocol_version, "TLS 1.2 only")
+
+	hello = base_client_hello(t)
+	hello.signature_algorithms = nil
+	expect_server_rejects(t, hello, .missing_extension, "no signature_algorithms")
+
+	hello = base_client_hello(t)
+	hello.signature_algorithms = []u16{scheme_ecdsa_secp256r1_sha256, scheme_rsa_pss_rsae_sha256}
+	expect_server_rejects(t, hello, .handshake_failure, "no Ed25519")
+
+	hello = base_client_hello(t)
+	hello.cipher_suites = []u16{0x009c}
+	expect_server_rejects(t, hello, .handshake_failure, "no TLS 1.3 cipher suite")
+
+	hello = base_client_hello(t)
+	hello.supported_groups = []u16{0x0019}
+	hello.key_shares = []KeyShare{KeyShare{group: 0x0019, data: make([]u8, 133)}}
+	expect_server_rejects(t, hello, .handshake_failure, "no group in common")
+
+	hello = base_client_hello(t)
+	hello.supported_groups = []u16{group_secp256r1}
+	hello.key_shares = []KeyShare{KeyShare{group: group_secp256r1, data: make([]u8, 65)}}
+	expect_server_rejects(t, hello, .illegal_parameter, "secp256r1 share not on the curve")
+
+	hello = base_client_hello(t)
+	hello.supported_groups = []u16{group_x25519}
+	expect_server_rejects(t, hello, .illegal_parameter, "key share for a group not offered")
+
+	hello = base_client_hello(t)
+	hello.key_shares[0].data = hello.key_shares[0].data[:100]
+	expect_server_rejects(t, hello, .illegal_parameter, "truncated hybrid key share")
+
+	hello = base_client_hello(t)
+	hello.key_shares = nil
+	hello.supported_groups = nil
+	expect_server_rejects(t, hello, .missing_extension, "no key_share or supported_groups")
+
+	hello = base_client_hello(t)
+	hello.pre_shared_key = []u8{0, 0}
+	expect_server_rejects(t, hello, .missing_extension, "PSK without modes")
+
+	err, _ := server_handshake_on(t, Config{}, handshake_record(base_client_hello(t).marshal()))
+	t.assert(err != nil, "no certificates")
+}
+
+// The server checks that the second ClientHello changes only its key share.
+fn test_server_checks_second_client_hello(t *testing.T) void {
+	first := base_client_hello(t)
+	first.key_shares = []KeyShare{first.key_shares[1]}
+	t.assert(first.key_shares[0].group == group_x25519, "X25519 share")
+
+	second := second_client_hello(first)
+	second.random = make([]u8, 32)
+	expect_retry_rejected(t, first, second, "changed random")
+
+	second = second_client_hello(first)
+	second.cipher_suites = []u16{suite_aes_128_gcm_sha256}
+	expect_retry_rejected(t, first, second, "changed cipher suites")
+
+	second = second_client_hello(first)
+	second.key_shares = first.key_shares
+	expect_retry_rejected(t, first, second, "same key share")
+
+	second = second_client_hello(first)
+	second.cookie = []u8{1, 2, 3}
+	expect_retry_rejected(t, first, second, "unsolicited cookie")
+}
+
+// Returns a second ClientHello for first with a fresh hybrid key share.
+fn second_client_hello(first *ClientHello) *ClientHello {
+	second := *first
+	_, share := generate_key_share(group_x25519_mlkem768)
+	second.key_shares = []KeyShare{KeyShare{group: group_x25519_mlkem768, data: share}}
+	return &second
+}
+
+// A client cannot send its second ClientHello, or part of it, before the
+// HelloRetryRequest that asks for it.
+fn test_server_early_second_client_hello(t *testing.T) void {
+	first := base_client_hello(t)
+	first.key_shares = []KeyShare{first.key_shares[1]}
+	input := append(first.marshal(), msg_client_hello)
+	err, written := server_handshake_on(t, server_config(t), handshake_record(input))
+	expect_alert(t, err, .unexpected_message, "partial ClientHello before HelloRetryRequest")
+	t.assert(len(written) == 7 && written[0] == content_alert, "alert instead of a HelloRetryRequest")
+}
+
+fn expect_retry_rejected(t *testing.T, first *ClientHello, second *ClientHello, what str) void {
+	transport := &ScriptConn{input: handshake_record(first.marshal())}
+	answered := false
+	transport.respond = (data []u8) => {
+		if answered {
+			return nil
+		}
+		answered = true
+		t.assert(data[0] == content_handshake && data[5] == msg_server_hello, what + ": HelloRetryRequest")
+		return handshake_record(second.marshal())
+	}
+	c := server(transport, &Config{certificates: []Certificate{server_certificate(t)}})
+	expect_alert(t, c.handshake(), .illegal_parameter, what)
+}
+
+fn test_server_ecdsa_certificates(t *testing.T) void {
+	curves := []str{"p256", "p384"}
+	schemes := []u16{scheme_ecdsa_secp256r1_sha256, scheme_ecdsa_secp384r1_sha384}
+	for i, curve := range curves {
+		config := Config{certificates: []Certificate{ecdsa_server_certificate(t, curve)}}
+		with_server(t, config, (s, log) => {
+			state := echo(t, s, verified_client_config(t), pattern(10000), curve)
+			t.assert(state.signature_scheme == schemes[i], curve + ": signature scheme")
+			t.assert(len(state.verified_chains) == 1, curve + ": verified")
+			t.assert(log.last_state().signature_scheme == schemes[i], curve + ": server's scheme")
+		})
+	}
+
+	// With Ed25519 and P-256 certificates, a client that does not accept
+	// Ed25519 gets the P-256 one.
+	config := Config{certificates: []Certificate{server_certificate(t), ecdsa_server_certificate(t, "p256")}}
+	hs := ServerHandshake{config: &config, hello: base_client_hello(t)}
+	hs.hello.signature_algorithms = []u16{scheme_ecdsa_secp256r1_sha256}
+	t.assert(hs.negotiate() == nil && hs.scheme == scheme_ecdsa_secp256r1_sha256, "P-256 for a client without Ed25519")
+	t.assert(hs.certificate == &config.certificates[1], "the second certificate")
+	with_server(t, config, (s, log) => {
+		state := echo(t, s, verified_client_config(t), []u8("x"), "Ed25519 first")
+		t.assert(state.signature_scheme == scheme_ed25519, "first certificate the client accepts")
+	})
+
+	// A P-384 key cannot sign ecdsa_secp256r1_sha256.
+	config = Config{certificates: []Certificate{ecdsa_server_certificate(t, "p384")}}
+	hello := base_client_hello(t)
+	hello.signature_algorithms = []u16{scheme_ecdsa_secp256r1_sha256, scheme_ed25519}
+	expect_rejected_with(t, config, hello, .handshake_failure, "P-384 key, P-256 scheme")
+}
+
+// The chain's RSA-2048 leaf, with its PKCS #1 key.
+fn rsa_server_certificate(t *testing.T) Certificate {
+	cert := x509_key_pair(pem.encode(pem.Block{label: "CERTIFICATE", data: from_hex(tls_chain_rsa_leaf)}) catch {
+		panic("PEM")
+	}, []u8(tls_chain_rsa_leaf_key)) catch err {
+		panic(err)
+	}
+	cert.chain = append(cert.chain, from_hex(tls_chain_intermediate))
+	return cert
+}
+
+fn test_server_rsa_certificate(t *testing.T) void {
+	config := Config{certificates: []Certificate{rsa_server_certificate(t)}}
+	with_server(t, config, (s, log) => {
+		state := echo(t, s, verified_client_config(t), pattern(10000), "RSA")
+		t.assert(state.signature_scheme == scheme_rsa_pss_rsae_sha256, "rsa_pss_rsae_sha256")
+		t.assert(len(state.verified_chains) == 1, "verified")
+		t.assert(log.last_state().signature_scheme == scheme_rsa_pss_rsae_sha256, "server's scheme")
+	})
+
+	// The server takes the first PSS hash in its own order that the client
+	// offers, and never PKCS #1 v1.5.
+	for _, offered := range [][]u16{
+		[]u16{scheme_rsa_pss_rsae_sha512, scheme_rsa_pss_rsae_sha384},
+		[]u16{scheme_rsa_pkcs1_sha256, scheme_rsa_pss_rsae_sha512},
+	} {
+		hs := ServerHandshake{config: &config, hello: base_client_hello(t)}
+		hs.hello.signature_algorithms = offered
+		want := scheme_rsa_pss_rsae_sha384
+		if offered[0] == scheme_rsa_pkcs1_sha256 {
+			want = scheme_rsa_pss_rsae_sha512
+		}
+		t.assert(hs.negotiate() == nil && hs.scheme == want, "PSS hash")
+	}
+	hello := base_client_hello(t)
+	hello.signature_algorithms = []u16{scheme_rsa_pkcs1_sha256, scheme_ed25519}
+	expect_rejected_with(t, config, hello, .handshake_failure, "RSA key, PKCS #1 only")
+
+	config.certificates[0].signature_schemes = []u16{scheme_rsa_pss_rsae_sha512, scheme_rsa_pss_rsae_sha384}
+	with_server(t, config, (s, log) => {
+		client_config := verified_client_config(t)
+		state := echo(t, s, client_config, []u8("preferred"), "credential signature preference")
+		t.assert(state.signature_scheme == scheme_rsa_pss_rsae_sha512, "credential prefers SHA-512")
+		client_config.accepted_signature_schemes = []u16{scheme_rsa_pss_rsae_sha384}
+		client_config.certificate_signature_algorithms = []str{x509.oid_ed25519}
+		client_config.trust_anchor_algorithms = []str{x509.oid_ed25519}
+		state = echo(t, s, client_config, []u8("restricted"), "peer signature preference")
+		t.assert(state.signature_scheme == scheme_rsa_pss_rsae_sha384, "intersection of both peers' policies")
+		client_config.trust_anchor_algorithms = []str{x509.oid_mldsa44}
+		conn, err := dial("tcp", s.address, &client_config)
+		t.assert(conn == nil, "unacceptable trust anchor")
+		expect_alert(t, err, .unsupported_certificate, "independent trust anchor policy")
+		client_config.trust_anchor_algorithms = nil
+		client_config.certificate_signature_algorithms = []str{x509.oid_mldsa44}
+		conn, err = dial("tcp", s.address, &client_config)
+		t.assert(conn == nil, "unacceptable certificate signature")
+		expect_alert(t, err, .unsupported_certificate, "independent certificate signature policy")
+		client_config.certificate_signature_algorithms = nil
+		client_config.accepted_signature_schemes = []u16{scheme_rsa_pss_rsae_sha256}
+		conn, err = dial("tcp", s.address, &client_config)
+		t.assert(conn == nil, "no scheme in common")
+		expect_remote_alert(t, err, .handshake_failure, "signature preferences conflict")
+	})
+
+	// Each PSS hash signs what the client's check accepts, under that
+	// scheme only.
+	cert := config.certificates[0]
+	leaf := x509.parse_certificate(cert.chain[0]) catch err {
+		panic(err)
+	}
+	transcript := make([]u8, 48)
+	for _, scheme := range []u16{scheme_rsa_pss_rsae_sha256, scheme_rsa_pss_rsae_sha384, scheme_rsa_pss_rsae_sha512} {
+		signature, err := sign_handshake(cert.private_key, scheme, server_signature_context, transcript)
+		t.assert(err == nil, "sign")
+		t.assert(verify_handshake_signature(leaf, scheme, signature, server_signature_context, transcript) == nil, "verifies")
+		other := scheme_rsa_pss_rsae_sha256
+		if scheme == other {
+			other = scheme_rsa_pss_rsae_sha512
+		}
+		t.assert(verify_handshake_signature(leaf, other, signature, server_signature_context, transcript) != nil, "not under another hash")
+	}
+}
+
+// The PKCS #8 encoding of an ML-DSA seed: version 0, the parameter set's
+// OID (2.16.840.1.101.3.4.3.17 + i) and the seed as [0] IMPLICIT.
+fn mldsa_pkcs8(oid_last u8, seed str) []u8 {
+	der := from_hex("3034020100300b06096086480165030403" + "00" + "04228020" + seed)
+	der[17] = oid_last
+	return der
+}
+
+// The all-ML-DSA chain's leaf of a parameter set, "44", "65" or "87", with
+// its intermediate and key.
+fn mldsa_server_certificate(t *testing.T, set str) Certificate {
+	leaf := tls_mldsa44_leaf
+	seed := tls_mldsa44_leaf_seed
+	oid_last := u8(0x11)
+	if set == "65" {
+		leaf = tls_mldsa65_leaf
+		seed = tls_mldsa65_leaf_seed
+		oid_last = 0x12
+	} else if set == "87" {
+		leaf = tls_mldsa87_leaf
+		seed = tls_mldsa87_leaf_seed
+		oid_last = 0x13
+	}
+	key, err := x509.parse_pkcs8_private_key(mldsa_pkcs8(oid_last, seed))
+	t.assert(err == nil, "ML-DSA key")
+	if err != nil {
+		t.error(err.error())
+	}
+	return Certificate{chain: [][]u8{from_hex(leaf), from_hex(tls_mldsa_intermediate)}, private_key: key}
+}
+
+fn test_server_mldsa_certificates(t *testing.T) void {
+	sets := []str{"44", "65", "87"}
+	schemes := []u16{scheme_mldsa44, scheme_mldsa65, scheme_mldsa87}
+	for i, set := range sets {
+		config := Config{certificates: []Certificate{mldsa_server_certificate(t, set)}}
+		with_server(t, config, (s, log) => {
+			state := echo(t, s, verifying_config(t, tls_mldsa_root), pattern(10000), "ML-DSA-" + set)
+			t.assert(state.signature_scheme == schemes[i], set + ": signature scheme")
+			t.assert(len(state.verified_chains) == 1 && len(state.verified_chains[0]) == 3, set + ": verified")
+			t.assert(log.last_state().signature_scheme == schemes[i], set + ": server's scheme")
+		})
+	}
+
+	// With ML-DSA and Ed25519 certificates, a client that offers both gets
+	// the first, and one that does not offer ML-DSA gets Ed25519.
+	config := Config{certificates: []Certificate{mldsa_server_certificate(t, "65"), server_certificate(t)}}
+	hs := ServerHandshake{config: &config, hello: base_client_hello(t)}
+	hs.hello.signature_algorithms = []u16{scheme_ed25519, scheme_mldsa65}
+	t.assert(hs.negotiate() == nil && hs.scheme == scheme_mldsa65, "ML-DSA-65 first")
+	hs = ServerHandshake{config: &config, hello: base_client_hello(t)}
+	hs.hello.signature_algorithms = []u16{scheme_ed25519, scheme_mldsa44}
+	t.assert(hs.negotiate() == nil && hs.scheme == scheme_ed25519, "Ed25519 for a client without ML-DSA-65")
+	t.assert(hs.certificate == &config.certificates[1], "the second certificate")
+
+	// An ML-DSA-65 key signs only mldsa65.
+	config = Config{certificates: []Certificate{mldsa_server_certificate(t, "65")}}
+	hello := base_client_hello(t)
+	hello.signature_algorithms = []u16{scheme_mldsa44, scheme_mldsa87, scheme_ed25519}
+	expect_rejected_with(t, config, hello, .handshake_failure, "ML-DSA-65 key, other parameter sets")
+
+	// Each signs what the client's check accepts, under its own scheme only.
+	transcript := make([]u8, 32)
+	for i, set := range sets {
+		cert := mldsa_server_certificate(t, set)
+		leaf := x509.parse_certificate(cert.chain[0]) catch err {
+			panic(err)
+		}
+		signature, err := sign_handshake(cert.private_key, schemes[i], server_signature_context, transcript)
+		t.assert(err == nil, set + ": sign")
+		t.assert(verify_handshake_signature(leaf, schemes[i], signature, server_signature_context, transcript) == nil, set + ": verifies")
+		other := schemes[(i + 1) % 3]
+		expect_alert(t, verify_handshake_signature(leaf, other, signature, server_signature_context, transcript), .illegal_parameter, set + ": not under another parameter set")
+		expect_alert(t, verify_handshake_signature(leaf, scheme_ed25519, signature, server_signature_context, transcript), .illegal_parameter, set + ": not as Ed25519")
+		t.assert(verify_handshake_signature(leaf, schemes[i], signature, "TLS 1.3, client CertificateVerify", transcript) != nil, set + ": not for the other side")
+		signature[5] ^= 1
+		expect_alert(t, verify_handshake_signature(leaf, schemes[i], signature, server_signature_context, transcript), .decrypt_error, set + ": tampered")
+	}
+	ed_leaf := x509.parse_certificate(from_hex(tls_chain_leaf)) catch err {
+		panic(err)
+	}
+	expect_alert(t, verify_handshake_signature(ed_leaf, scheme_mldsa44, make([]u8, 2420), server_signature_context, transcript), .illegal_parameter, "ML-DSA scheme from an Ed25519 key")
+}
+
+// require_pq_authentication on either side: ML-DSA throughout or no
+// handshake.
+fn test_require_pq_authentication(t *testing.T) void {
+	pq_client := verifying_config(t, tls_mldsa_root)
+	pq_client.require_pq_authentication = true
+	t.assert(u16s_equal(pq_client.signature_schemes(), []u16{scheme_mldsa44, scheme_mldsa65, scheme_mldsa87}), "offers ML-DSA only")
+
+	// An all-ML-DSA chain.
+	with_server(t, Config{certificates: []Certificate{mldsa_server_certificate(t, "44")}}, (s, log) => {
+		state := echo(t, s, pq_client, []u8("pq"), "all ML-DSA")
+		t.assert(state.signature_scheme == scheme_mldsa44 && len(state.verified_chains) == 1, "ML-DSA-44 over ML-DSA chain")
+	})
+
+	// A server with only an Ed25519 certificate has none the client
+	// accepts.
+	with_server(t, server_config(t), (s, log) => {
+		c, err := dial("tcp", s.address, &pq_client)
+		t.assert(c == nil, "Ed25519 server")
+		expect_remote_alert(t, err, .handshake_failure, "Ed25519 server: handshake_failure")
+	})
+
+	// An ML-DSA leaf under the Ed25519 intermediate and root: its
+	// CertificateVerify is post-quantum but its chain is not.
+	mixed_key, err := x509.parse_pkcs8_private_key(mldsa_pkcs8(0x12, tls_chain_mldsa65_leaf_seed))
+	t.assert(err == nil, "mixed leaf key")
+	mixed := Config{certificates: []Certificate{Certificate{
+		chain: [][]u8{from_hex(tls_chain_mldsa65_leaf), from_hex(tls_chain_intermediate)},
+		private_key: mixed_key,
+	}}}
+	with_server(t, mixed, (s, log) => {
+		state := echo(t, s, verified_client_config(t), []u8("mixed"), "mixed chain, no policy")
+		t.assert(state.signature_scheme == scheme_mldsa65, "mixed chain: ML-DSA-65 CertificateVerify")
+		config := verified_client_config(t)
+		config.require_pq_authentication = true
+		c, err := dial("tcp", s.address, &config)
+		t.assert(c == nil, "mixed chain refused")
+		expect_alert(t, err, .bad_certificate, "mixed chain: bad_certificate")
+
+		// Without verification, only the CertificateVerify scheme counts.
+		config = Config{insecure_skip_verify: true, require_pq_authentication: true}
+		state = echo(t, s, config, []u8("skip"), "mixed chain, unverified")
+		t.assert(state.signature_scheme == scheme_mldsa65, "unverified: ML-DSA-65")
+	})
+
+	// A server that requires it skips classical certificates, and fails a
+	// client that offers no ML-DSA scheme.
+	both := Config{certificates: []Certificate{server_certificate(t), mldsa_server_certificate(t, "87")}, require_pq_authentication: true}
+	hs := ServerHandshake{config: &both, hello: base_client_hello(t)}
+	hs.hello.signature_algorithms = []u16{scheme_ed25519, scheme_mldsa87}
+	t.assert(hs.negotiate() == nil && hs.scheme == scheme_mldsa87 && hs.certificate == &both.certificates[1], "ML-DSA certificate though Ed25519 comes first")
+	hello := base_client_hello(t)
+	hello.signature_algorithms = []u16{scheme_ed25519, scheme_ecdsa_secp256r1_sha256}
+	expect_rejected_with(t, both, hello, .handshake_failure, "client without ML-DSA")
+}
+
+fn expired_server_certificate(t *testing.T) Certificate {
+	base := server_certificate(t)
+	leaf, err := x509.parse_certificate(base.chain[0])
+	t.assert(err == nil, "parse base leaf")
+
+	encode_alg := (b *asn1.Builder, alg x509.AlgorithmIdentifier) => {
+		b.add_sequence((s *asn1.Builder) => {
+			s.add_oid(alg.oid)
+			if len(alg.parameters) > 0 {
+				s.add_raw(alg.parameters)
+			}
+		})
+	}
+	var out asn1.Builder
+	out.add_sequence((root *asn1.Builder) => {
+		root.add_sequence((tbs *asn1.Builder) => {
+			tbs.add_explicit(0, (v *asn1.Builder) => {
+				v.add_i64(leaf.version - 1)
+			})
+			tbs.add_unsigned_integer(leaf.serial_number)
+			encode_alg(tbs, leaf.signature_algorithm)
+			tbs.add_raw(leaf.issuer.raw)
+			tbs.add_sequence((val *asn1.Builder) => {
+				val.add_time(time.unix(1546300800, 0)) // 2019-01-01T00:00:00Z
+				val.add_time(time.unix(1577836800, 0)) // 2020-01-01T00:00:00Z
+			})
+			tbs.add_raw(leaf.subject.raw)
+			tbs.add_raw(leaf.public_key.raw)
+			tbs.add_explicit(3, (wrap *asn1.Builder) => {
+				wrap.add_sequence((exts *asn1.Builder) => {
+					for _, ext := range leaf.extensions {
+						exts.add_sequence((e *asn1.Builder) => {
+							e.add_oid(ext.oid)
+							if ext.critical {
+								e.add_bool(true)
+							}
+							e.add_octet_string(ext.value)
+						})
+					}
+				})
+			})
+		})
+		encode_alg(root, leaf.signature_algorithm)
+		root.add_bit_string_bytes(leaf.signature)
+	})
+	der, err := out.bytes()
+	t.assert(err == nil, "encode expired leaf")
+	return Certificate{chain: [][]u8{der}, private_key: base.private_key}
+}
+
+fn test_get_certificate_and_acme_tls(t *testing.T) void {
+	dynamic := server_certificate(t)
+	t.assert(dynamic.leaf == nil, "leaf starts uncached")
+	var got_sni str
+	var got_alpn []str
+	var got_schemes []u16
+	var got_groups []u16
+	var got_suites []u16
+	calls := 0
+
+	cfg := Config{
+		alpn_protocols: []str{"http/1.1"},
+		get_certificate: (hello *ClientHelloInfo) (*Certificate, error) => {
+			calls++
+			got_sni = hello.server_name
+			got_alpn = append([]str{}, ...hello.alpn_protocols)
+			got_schemes = append([]u16{}, ...hello.signature_schemes)
+			got_groups = append([]u16{}, ...hello.supported_groups)
+			got_suites = append([]u16{}, ...hello.cipher_suites)
+			// Mutating the copy must not affect handshake negotiation.
+			if len(hello.alpn_protocols) > 0 {
+				hello.alpn_protocols[0] = "tampered"
+			}
+			if hello.server_name == "fallback.test" {
+				return nil, nil
+			}
+			if hello.server_name == "fail.test" {
+				return nil, errors.new("lookup failed")
+			}
+			if hello.server_name == "cancel.test" {
+				return nil, task.err_deadline_exceeded()
+			}
+			return &dynamic, nil
+		},
+	}
+
+	// Dynamic cert works with no static certificates, caches leaf, and
+	// receives ClientHello fields.
+	with_server(t, cfg, (s, log) => {
+		client_cfg := verified_client_config(t)
+		client_cfg.alpn_protocols = []str{"http/1.1"}
+		state := echo(t, s, client_cfg, []u8("dyn"), "get_certificate dynamic")
+		t.assert(state.alpn_protocol == "http/1.1", "ALPN unaffected by callback mutation")
+		t.assert(calls == 1 && got_sni == "www.example.test", "callback saw SNI")
+		t.assert(len(got_alpn) == 1 && got_alpn[0] == "http/1.1", "callback saw ALPN")
+		t.assert(len(got_schemes) > 0 && len(got_groups) > 0 && len(got_suites) > 0, "callback saw schemes, groups, suites")
+		t.assert(dynamic.leaf != nil, "leaf cached on returned certificate")
+		first_leaf := dynamic.leaf
+		_ = echo(t, s, client_cfg, []u8("again"), "get_certificate cached reuse")
+		t.assert(dynamic.leaf == first_leaf, "cached leaf reused")
+
+		// Client offering both http/1.1 and acme-tls/1 negotiates http/1.1.
+		both_cfg := verified_client_config(t)
+		both_cfg.alpn_protocols = []str{"http/1.1", acme_tls_alpn}
+		state = echo(t, s, both_cfg, []u8("both"), "mixed ALPN picks http/1.1")
+		t.assert(state.alpn_protocol == "http/1.1", "http/1.1 selected over acme-tls/1")
+
+		// Client offering only acme-tls/1 negotiates it and server closes after handshake.
+		acme_cfg := verified_client_config(t)
+		acme_cfg.alpn_protocols = []str{acme_tls_alpn}
+		c, err := dial("tcp", s.address, &acme_cfg)
+		t.assert(err == nil && c != nil, "acme-tls/1 dial succeeded")
+		if c != nil {
+			defer c.close()
+			t.assert(c.connection_state().alpn_protocol == acme_tls_alpn, "negotiated acme-tls/1")
+			var buf [16]u8
+			n, rerr := c.read(buf[:])
+			t.assert(n == 0 && errors.is(rerr, io.eof()), "server closed acme-tls/1 with close_notify after handshake")
+		}
+
+		// Errors from get_certificate fail the handshake; deadline errors pass through unwrapped.
+		fail_cfg := verified_client_config(t)
+		fail_cfg.server_name = "fail.test"
+		c, err = dial("tcp", s.address, &fail_cfg)
+		t.assert(c == nil, "callback error fails handshake")
+		expect_remote_alert(t, err, .internal_error, "callback error sends internal_error")
+	})
+
+	// Deadline error from get_certificate is preserved directly on the server side.
+	hs := ServerHandshake{config: &cfg, hello: base_client_hello(t)}
+	hs.hello.server_name = "cancel.test"
+	err := hs.negotiate()
+	t.assert(errors.is(err, task.err_deadline_exceeded()), "interrupted error preserved")
+
+	// Returning (nil, nil) falls back to static certificates.
+	fallback_cfg := cfg
+	fallback_cfg.certificates = []Certificate{server_certificate(t)}
+	with_server(t, fallback_cfg, (s, log) => {
+		client_cfg := verified_client_config(t)
+		client_cfg.server_name = "fallback.test"
+		client_cfg.insecure_skip_verify = true
+		client_cfg.alpn_protocols = []str{"http/1.1"}
+		state := echo(t, s, client_cfg, []u8("fb"), "get_certificate fallback")
+		t.assert(state.alpn_protocol == "http/1.1", "fallback handshake succeeded")
+		acme_cfg := verified_client_config(t)
+		acme_cfg.server_name = "fallback.test"
+		acme_cfg.insecure_skip_verify = true
+		acme_cfg.alpn_protocols = []str{acme_tls_alpn}
+		c, err := dial("tcp", s.address, &acme_cfg)
+		t.assert(c == nil, "fallback does not auto-negotiate acme-tls/1")
+		expect_remote_alert(t, err, .no_application_protocol, "fallback rejects acme-tls/1")
+	})
+
+	// Expired certificates returned by get_certificate are rejected clearly.
+	exp := expired_server_certificate(t)
+	exp_cfg := Config{
+		get_certificate: (hello *ClientHelloInfo) (*Certificate, error) => {
+			return &exp, nil
+		},
+	}
+	hs = ServerHandshake{config: &exp_cfg, hello: base_client_hello(t)}
+	err = hs.negotiate()
+	t.assert(err != nil && strings.contains(err.error(), "expired"), "expired dynamic cert rejected clearly")
+	t.assert(exp.leaf != nil, "leaf cached even when expired check runs")
+
+	// Empty chain returned by get_certificate is rejected clearly.
+	empty_cert := Certificate{}
+	empty_cfg := Config{
+		get_certificate: (hello *ClientHelloInfo) (*Certificate, error) => {
+			return &empty_cert, nil
+		},
+	}
+	hs = ServerHandshake{config: &empty_cfg, hello: base_client_hello(t)}
+	err = hs.negotiate()
+	t.assert(err != nil && strings.contains(err.error(), "empty"), "empty dynamic cert rejected")
+}

@@ -1,0 +1,411 @@
++++
+title = "Language Guide"
+description = "Learn Baf syntax, types, generics, implicit interfaces, error handling, comptime attributes, and structured concurrency."
+
+[[sidebar]]
+title = "Language Guide"
+links = [
+  { url = "#getting-started", title = "Getting Started & CLI" },
+  { url = "#packages", title = "Packages & baf.toml" },
+  { url = "#types", title = "Types & Declarations" },
+  { url = "#control-flow", title = "Control Flow & switch" },
+  { url = "#functions", title = "Functions, Methods & Closures" },
+  { url = "#generics", title = "Generics & Interfaces" },
+  { url = "#errors", title = "Error Handling: try, catch, or" },
+  { url = "#dynamic-any", title = "Dynamic any & unbox" },
+  { url = "#comptime", title = "Attributes & comptime" },
+  { url = "#concurrency", title = "Structured Concurrency" },
+  { url = "#gc", title = "Memory & GC" },
+  { url = "#testing", title = "Testing & Benchmarks" },
+]
+
+[[sidebar]]
+title = "Resources"
+links = [
+  { url = "/stdlib/", title = "Standard Library" },
+  { url = "/autocert/", title = "Automatic HTTPS" },
+  { url = "/spec/", title = "Specification" },
+]
++++
+
+# Baf Language Guide
+
+<p class="lead">
+A practical tour of Baf's syntax, type system, compile-time metaprogramming, structured concurrency, and tooling.
+</p>
+
+## Getting Started & CLI {#getting-started}
+
+[Install the prebuilt Baf release](/#quick-start) for Linux x86-64 or ARM64.
+Run `baf version` to verify the installation.
+
+### Hello, Baf {#hello-world}
+
+Create a project and enter its directory.
+
+``` title="New project"
+baf new hello
+cd hello
+```
+
+Baf creates the following two files. Baf requires `baf.toml` even for single-file programs.
+
+``` title="baf.toml"
+name = "hello"
+```
+
+```baf title="main.baf"
+import "fmt"
+
+fn main() void {
+	fmt.println("Hello, world!")
+}
+```
+
+From the project directory, run the program. It prints `Hello, world!`.
+
+``` title="Run"
+baf run
+```
+
+You can also typecheck the source and build a standalone executable.
+
+``` title="Check & Build"
+baf check
+baf build
+./hello
+```
+
+### CLI commands {#cli}
+
+Every Baf executable starts in the root package's `fn main() void` or `fn main() error`.
+Returning `nil` from `fn main() error` exits with status `0`. Returning a
+non-`nil` error prints `err.error()` to stderr and exits with status `1`.
+
+<div class="table-wrap">
+
+| Command | Default Profile | Description |
+| --- | --- | --- |
+| `baf new <name>` | — | Create a project directory with `baf.toml` and `main.baf`; fails if the directory already exists |
+| `baf run [path] [-- <args>...]` | `--debug` | Compile to a temporary static binary and run it, forwarding arguments after `--` |
+| `baf build [path] [-o <out>]` | `--optimized` | Compile static ELF executable (generic CPU by default; supports `--cpu`, `--emit-ir`, and `--report-escapes`) |
+| `baf test [path]` | `--debug` | Run `test_` functions in `*.test.baf` files |
+| `baf bench [path]` | `--optimized` | Run `bench_` functions (host CPU by default) and report ns/op and allocs |
+| `baf check [path]` | — | Typecheck source (supports `--overlay` for editors) |
+| `baf version` | — | Print the installed compiler version |
+
+</div>
+
+Without a path, `baf run`, `baf build` and `baf check` use the package in the
+current directory. Without `-o`, `baf build` names the executable after the last element of
+`name` in `baf.toml` when it builds the project root (`github.com/you/tool` gives
+`tool`), after the directory for any other package (`cmd/server` gives `server`),
+and after the file for a single `.baf` file.
+
+`baf build --report-escapes` prints heap escapes with source locations and reasons to stderr, including imported packages. Reports reflect the selected build profile's stack promotion decisions.
+
+## Packages, Visibility & `baf.toml` {#packages}
+
+Baf searches upward from the working directory for `baf.toml`. An optional top-level `baf = "0.2.5"`
+sets the minimum compiler version (skipped on `0.0.0` builds). Each directory of `.baf` files
+is a package. Every top-level declaration and struct field is **package-private** unless prefixed with `pub`.
+Imports bind to their last path segment by default, or use an explicit alias when avoiding collisions or non-identifier names such as hyphens.
+
+``` title="baf.toml"
+name = "myapp"
+
+[dependencies]
+"example.com/acme/http-tools" = "1.0.0"
+```
+
+```baf title="imports & visibility"
+import (
+    "fmt"
+    "myapp/config"
+    tools "example.com/acme/http-tools"
+)
+
+pub type User struct {
+    pub id i64
+    secret str
+}
+```
+
+## Types & Declarations {#types}
+
+Baf uses `PascalCase` for user-defined types and `snake_case` for variables, functions, fields, and packages.
+Semicolons are inserted automatically at newlines after expressions, identifiers, literals, and closing delimiters.
+
+- **Scalars:** `bool`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `str`, `any`, `error`, and `void` (return type only).
+- **Composites:** pointers `*T`, slices `[]T`, maps `map[K]V` (where `K` is `comparable`), structs, interfaces, and function types `fn(A) B`.
+- **Defaults:** integer literals default to `i64`, byte/char literals (`'a'`, `'\x08'`) to `u8`, and floats to `f64` unless a surrounding type annotation, operand, parameter, or return type provides context.
+- **Struct literals:** `Point{x: 1, y: 2}` names every field it sets; the rest are zero, and positional `Point{1, 2}` is rejected so reordering fields can't change a literal's meaning. Where the context already expects one struct type (a slice or map element, a field, a parameter, a return value, a typed variable), the name can go: `[]Point{{x: 1, y: 2}, {x: 3}}`, `draw({x: 1, y: 2})`, `return {}, nil`. `p := {x: 1}` has no type to take, so write `Point{x: 1}`.
+
+```baf title="declarations.baf"
+const max_items i64 = 64
+
+fn demo() void {
+    count := 10              // i64
+    var mask u64 = 0xff      // u64
+    next := mask + 1         // u64 (inferred from operand)
+
+    nums := []i64{1, 2, 3}
+    nums = append(nums, 4)
+    sub := nums[1:3]         // []i64{2, 3}
+
+    scores := map[str]i64{"alice": 10}
+    val, ok := scores["bob"]
+    _ = val
+    _ = ok
+}
+```
+
+## Control Flow & `switch` {#control-flow}
+
+Conditions in `if`, `for`, and `switch` do not use parentheses.
+`switch` cases never fall through implicitly, and `comptime if` / `comptime for` can generate cases at compile time.
+
+```baf title="control_flow.baf"
+for i := 0; i < 5; i++ {
+    // C-style loop
+}
+
+for idx, item := range []str{"a", "b"} {
+    fmt.printf("%d:%s\n", idx, item)
+}
+
+switch n := compute(); {
+case n < 0:
+    return "negative"
+case n == 0, n == 1:
+    return "small"
+default:
+    return "other"
+}
+```
+
+Use `defer call(...)` to schedule cleanup in LIFO order when the enclosing function returns.
+
+## Functions, Methods & Closures {#functions}
+
+Every function declares an explicit return type (including `void` or multiple-return tuples `(T1, T2)`).
+Arrow closures infer parameter and return types from context when available, and capture mutated variables by reference.
+
+```baf title="functions_closures.baf"
+type Counter struct {
+    n i64
+}
+
+pub fn (c *Counter) inc(delta i64) i64 {
+    c.n += delta
+    return c.n
+}
+
+fn make_adder(base i64) fn(i64) i64 {
+    total := base
+    return delta => {
+        total += delta
+        return total
+    }
+}
+
+fn main() void {
+    c := Counter{n: 5}
+    bump := c.inc // bound method value
+    _ = bump(3)   // c.n == 8
+
+    add := make_adder(10)
+    _ = add(5)    // 15
+}
+```
+
+## Generics & Implicit Interfaces {#generics}
+
+Generics use `<T>` on functions, structs, methods, and interfaces, and are monomorphized at compile time.
+Constraints may be omitted, `comparable`, `any`, or any interface type.
+
+<div class="callout">
+<strong>Method Generics &amp; Interface Satisfaction</strong>
+Non-generic methods (including non-generic methods on an instantiated generic struct like <code>Box&lt;i64&gt;</code>)
+satisfy interfaces implicitly. Generic methods like <code>transform&lt;U&gt;</code> use static dispatch only and do not participate in interface satisfaction.
+</div>
+
+```baf title="generics_interfaces.baf"
+type Mapper<T> interface {
+    map_val(x T) T
+}
+
+type Box<T> struct {
+    value T
+}
+
+fn (b *Box<T>) transform<U>(f fn(T) U) Box<U> {
+    return Box<U>{value: f(b.value)}
+}
+
+fn map_slice<T, U>(items []T, f fn(T) U) []U {
+    out := make([]U, 0, len(items))
+    for _, it := range items {
+        out = append(out, f(it))
+    }
+    return out
+}
+```
+
+## Error Handling: `try`, `catch`, and `or` {#errors}
+
+Baf avoids hidden exceptions. Functions return `error` or `(T, error)`, and callers choose
+between propagation (`try`), inline recovery (`catch`), or non-error fallbacks (`or`).
+
+```baf title="error_handling.baf"
+fn sum_parsed(a str, b str) (i64, error) {
+    // try returns early if parse_i64 fails
+    x := try strconv.atoi(a)
+    y := try strconv.atoi(b)
+    return x + y, nil
+}
+
+fn handle_inline() void {
+    val := strconv.atoi("42") catch err {
+        fmt.printf("bad int: %s\n", err.error())
+        return
+    }
+    _ = val
+
+    // 'or' handles maps, pointers, bools, and (T, bool) tuples
+    cfg := map[str]i64{"port": 8080}
+    port := cfg["port"] or 3000
+    _ = port
+}
+```
+
+Streams such as files and network responses can fail between any two items. Their iterators return an
+`error`, and `try for` propagates it, including an error from cleaning up after
+`break` or `return`. Calls in the body still need their own `try`.
+
+```baf title="try_for.baf"
+fn sum_first_column(input io.Reader) (i64, error) {
+    total := 0
+    try for record := range csv.new_reader(input).records() {
+        total += try strconv.atoi(record[0])
+    }
+    return total, nil
+}
+```
+
+## Dynamic Values: `any` & `unbox<T>` {#dynamic-any}
+
+`any` holds any storable Baf value together with its exact runtime type identity.
+Use `unbox<T>(v)` to extract `(T, bool)` safely, or `switch type` to branch on the dynamic type.
+Both work on any interface value too, and an interface type matches every type that implements it.
+
+```baf title="any_unbox.baf"
+payload := map[str]any{"msg": "ok", "code": 200}
+if code, ok := unbox<i64>(payload["code"]); ok {
+    fmt.printf("status=%d\n", code)
+}
+
+switch type v := payload["msg"] {
+case str:
+    fmt.println(v)          // v is str
+case error:
+    fmt.println(v.error())  // v is error
+case nil:
+    fmt.println("missing")
+}
+```
+
+## Attributes & `comptime` {#comptime}
+
+Define metadata structs with `attr type`, attach them to structs or fields with `@Attr{...}`,
+and inspect them at compile time using `comptime if` and `comptime for f := range fields_of<T>()`.
+This powers zero-reflection-overhead serialization in `encoding/json`.
+
+```baf title="comptime_attrs.baf"
+import "encoding/json"
+
+pub attr type Range struct {
+    pub min i64
+    pub max i64
+}
+
+pub type Account struct {
+    @Range{min: 1, max: 9999}
+    @json.Field{name: "account_id"}
+    pub id i64
+
+    @json.Field{omit_empty: true}
+    pub nick str
+}
+
+fn validate_ranges<T>(v *T) error {
+    comptime for f := range fields_of<T>() {
+        comptime if f.has_attr<Range>() {
+            const r = f.attr<Range>()
+            val := f.get(v)
+            if val < r.min || val > r.max {
+                return errors.new("out of range: " + f.name)
+            }
+        }
+    }
+    return nil
+}
+```
+
+## Structured Concurrency (`task`) {#concurrency}
+
+Tasks run on Baf's M:N scheduler inside lexical scopes. A scope never exits until all child tasks spawned
+with `s.spawn` have settled, and cancellation propagates down the scope tree to sleeping tasks and netpoll I/O.
+
+```baf title="tasks.baf"
+import (
+    "task"
+    "time"
+)
+
+fn fetch_all() error {
+    return task.with_timeout(time.seconds(5), (s task.Scope) error => {
+        s.spawn(() error => {
+            try task.sleep(time.milliseconds(50))
+            return nil
+        })
+        s.spawn(() error => {
+            return nil
+        })
+        return nil
+    })
+}
+```
+
+## Memory Management & GC {#gc}
+
+Heap allocations (`new(T)`, slices, maps, boxed values, and escaped `&local` bindings)
+are managed by a precise shadow-stack mark-and-sweep GC. Every frame holding heap pointers maintains a stack-allocated
+`BafGcFrame`, and type descriptors carry exact pointer offsets derived from LLVM's target `DataLayout`.
+
+## Testing & Benchmarking {#testing}
+
+Place unit tests in `*.test.baf` and microbenchmarks in `*.bench.baf` files alongside package code.
+`baf test` and `baf bench` search the working directory and its subdirectories.
+Pass a directory to search that subtree or a suite file to run just that file's tests or benchmarks.
+Directory searches skip hidden subdirectories, directory symlinks, and nested projects.
+
+```baf title="math_extra.test.baf"
+import "testing"
+
+fn test_addition(t *testing.T) void {
+    t.assert(2 + 2 == 4, "2 + 2 should be 4")
+}
+```
+
+```baf title="math_extra.bench.baf"
+import "bench"
+
+fn bench_alloc(b *bench.B) void {
+    b.reset_timer()
+    for i := 0; i < b.n; i++ {
+        buf := make([]u8, 64)
+        _ = buf
+    }
+}
+```

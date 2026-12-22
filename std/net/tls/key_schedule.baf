@@ -1,0 +1,385 @@
+// Cipher suites, the transcript hash and the key schedule (RFC 8446,
+// section 7).
+
+import (
+	"crypto/aes"
+	"crypto/chacha20poly1305"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/hmac"
+	"crypto/subtle"
+	"crypto/sha256"
+	"crypto/sha512"
+	"hash"
+)
+
+// A TLS 1.3 cipher suite: an AEAD and the hash for HKDF and the transcript.
+type Suite struct {
+	id          u16
+	hash        fn() hash.Hash
+	hash_size   i64
+	key_size    i64
+	new_aead    fn([]u8) (cipher.AEAD, error)
+	// The most records one key may protect before it must be updated.
+	max_records u64
+}
+
+// The AEAD nonce size of every TLS 1.3 cipher suite.
+const iv_size i64 = 12
+
+// RFC 8446, section 5.5: AES-GCM may protect at most 2^24.5 full-size
+// records under one key. Stay a little under that.
+const aes_gcm_max_records u64 = 1 << 24
+
+// ChaCha20-Poly1305 has no practical limit; this keeps the 64-bit
+// sequence number far from wrapping.
+const chacha20_poly1305_max_records u64 = 1 << 62
+
+// Returns the suite with the given code point, or false if it is not one of
+// the three this package implements.
+fn suite_by_id(id u16) (Suite, bool) {
+	switch id {
+	case suite_aes_128_gcm_sha256:
+		return Suite{
+			id: id,
+			hash: sha256.new,
+			hash_size: sha256.size,
+			key_size: 16,
+			new_aead: aes.new_gcm,
+			max_records: aes_gcm_max_records,
+		}, true
+	case suite_aes_256_gcm_sha384:
+		return Suite{
+			id: id,
+			hash: sha512.new384,
+			hash_size: sha512.size384,
+			key_size: 32,
+			new_aead: aes.new_gcm,
+			max_records: aes_gcm_max_records,
+		}, true
+	case suite_chacha20_poly1305_sha256:
+		return Suite{
+			id: id,
+			hash: sha256.new,
+			hash_size: sha256.size,
+			key_size: chacha20poly1305.key_size,
+			new_aead: chacha20poly1305.new,
+			max_records: chacha20_poly1305_max_records,
+		}, true
+	}
+	return Suite{}, false
+}
+
+// Precomputed SHA-256 and SHA-384 digests of the empty input.
+const sha256_empty_digest [32]u8 = [32]u8{
+	0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14,
+	0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f, 0xb9, 0x24,
+	0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c,
+	0xa4, 0x95, 0x99, 0x1b, 0x78, 0x52, 0xb8, 0x55,
+}
+
+const sha384_empty_digest [48]u8 = [48]u8{
+	0x38, 0xb0, 0x60, 0xa7, 0x51, 0xac, 0x96, 0x38,
+	0x4c, 0xd9, 0x32, 0x7e, 0xb1, 0xb1, 0xe3, 0x6a,
+	0x21, 0xfd, 0xb7, 0x11, 0x14, 0xbe, 0x07, 0x43,
+	0x4c, 0x0c, 0xc7, 0xbf, 0x63, 0xf6, 0xe1, 0xda,
+	0x27, 0x4e, 0xde, 0xbf, 0xe7, 0x6f, 0x65, 0xfb,
+	0xd5, 0x1a, 0xd2, 0xf1, 0x48, 0x98, 0xb9, 0x5b,
+}
+
+// Writes HkdfLabel into dst (length || "tls13 " + label || context) and
+// returns the populated slice.
+fn write_hkdf_label(dst []u8, label str, context []u8, length i64) []u8 {
+	out := dst[:0]
+	label_len := 6 + len(label)
+	out = append(out, u8(length >> 8), u8(length), u8(label_len))
+	out = append(out, ...[]u8("tls13 "))
+	out = append(out, ...[]u8(label))
+	out = append(out, u8(len(context)))
+	out = append(out, ...context)
+	return out
+}
+
+// Returns the HkdfLabel structure that HKDF-Expand-Label passes to
+// HKDF-Expand as its info (RFC 8446, section 7.1).
+fn hkdf_label(label str, context []u8, length i64) []u8 {
+	var buf [128]u8
+	need := 2 + 1 + 6 + len(label) + 1 + len(context)
+	if need <= len(buf) {
+		return append([]u8{}, ...write_hkdf_label(buf[:], label, context, length))
+	}
+	return write_hkdf_label(make([]u8, 0, need), label, context, length)
+}
+
+// Single-block HMAC for SHA-256 (block 64, digest 32) and SHA-384 (block 128,
+// digest 48), avoiding interface/heap allocations for the fixed TLS 1.3 key
+// schedule inputs.
+fn hmac_sum_fixed(s Suite, key []u8, part1 []u8, part2 []u8, part3 []u8) []u8 {
+	if s.hash_size == sha256.size {
+		var pad [64]u8
+		var inner_buf [64 + 256]u8
+		var digest [32]u8
+		_ = copy(pad[:], key)
+		for i := 0; i < 64; i++ {
+			pad[i] ^= 0x36
+		}
+		total := len(part1) + len(part2) + len(part3)
+		if total <= 256 {
+			_ = copy(inner_buf[:64], pad[:])
+			pos := 64
+			pos += copy(inner_buf[pos:], part1)
+			pos += copy(inner_buf[pos:], part2)
+			pos += copy(inner_buf[pos:], part3)
+			digest = sha256.sum256(inner_buf[:pos])
+			subtle.clear(inner_buf[:pos])
+		} else {
+			h := sha256.new()
+			_, _ = h.write(pad[:])
+			_, _ = h.write(part1)
+			_, _ = h.write(part2)
+			_, _ = h.write(part3)
+			_ = copy(digest[:], h.sum(nil))
+		}
+		var outer_buf [64 + 32]u8
+		for i := 0; i < 64; i++ {
+			outer_buf[i] = pad[i] ^ 0x36 ^ 0x5c
+		}
+		_ = copy(outer_buf[64:], digest[:])
+		subtle.clear(pad[:])
+		subtle.clear(digest[:])
+		final := sha256.sum256(outer_buf[:])
+		subtle.clear(outer_buf[:])
+		out := make([]u8, 32)
+		_ = copy(out, final[:])
+		return out
+	}
+	var pad [128]u8
+	var inner_buf [128 + 256]u8
+	var digest [48]u8
+	_ = copy(pad[:], key)
+	for i := 0; i < 128; i++ {
+		pad[i] ^= 0x36
+	}
+	total := len(part1) + len(part2) + len(part3)
+	if total <= 256 {
+		_ = copy(inner_buf[:128], pad[:])
+		pos := 128
+		pos += copy(inner_buf[pos:], part1)
+		pos += copy(inner_buf[pos:], part2)
+		pos += copy(inner_buf[pos:], part3)
+		digest = sha512.sum384(inner_buf[:pos])
+		subtle.clear(inner_buf[:pos])
+	} else {
+		h := sha512.new384()
+		_, _ = h.write(pad[:])
+		_, _ = h.write(part1)
+		_, _ = h.write(part2)
+		_, _ = h.write(part3)
+		_ = copy(digest[:], h.sum(nil))
+	}
+	var outer_buf [128 + 48]u8
+	for i := 0; i < 128; i++ {
+		outer_buf[i] = pad[i] ^ 0x36 ^ 0x5c
+	}
+	_ = copy(outer_buf[128:], digest[:])
+	subtle.clear(pad[:])
+	subtle.clear(digest[:])
+	final := sha512.sum384(outer_buf[:])
+	subtle.clear(outer_buf[:])
+	out := make([]u8, 48)
+	_ = copy(out, final[:])
+	return out
+}
+
+// HKDF-Expand-Label(secret, label, context, length). Every TLS 1.3 label
+// expands to at most one hash block.
+fn expand_label(s Suite, secret []u8, label str, context []u8, length i64) []u8 {
+	if length <= s.hash_size && len(secret) <= s.hash_size * 2 + 16 && len(context) <= s.hash_size {
+		var info_buf [128]u8
+		info := write_hkdf_label(info_buf[:], label, context, length)
+		var one [1]u8
+		one[0] = 1
+		block := hmac_sum_fixed(s, secret, info, one[:], nil)
+		if length < len(block) {
+			subtle.clear(block[length:])
+		}
+		return block[:length]
+	}
+	out, err := hkdf.expand(s.hash, secret, hkdf_label(label, context, length), length)
+	if err != nil {
+		// Only the fixed lengths of this file reach here.
+		panic("tls: " + err.error())
+	}
+	return out
+}
+
+// Derive-Secret(secret, label, messages), given the transcript hash of the
+// messages.
+fn derive_secret(s Suite, secret []u8, label str, transcript_hash []u8) []u8 {
+	return expand_label(s, secret, label, transcript_hash, s.hash_size)
+}
+
+// Copies the hash of no input into dst (must hold s.hash_size bytes) and
+// returns the populated prefix.
+fn empty_hash_into(dst []u8, s Suite) []u8 {
+	if s.hash_size == sha256.size {
+		d := sha256_empty_digest
+		_ = copy(dst, d[:])
+		return dst[:sha256.size]
+	}
+	d := sha384_empty_digest
+	_ = copy(dst, d[:])
+	return dst[:sha512.size384]
+}
+
+// Returns the hash of no input, the transcript of Derive-Secret's "derived"
+// step.
+fn empty_hash(s Suite) []u8 {
+	return empty_hash_into(make([]u8, s.hash_size), s)
+}
+
+// KeySchedule tracks the current secret as the handshake moves from the
+// early secret to the handshake secret and the master secret.
+type KeySchedule struct {
+	suite  Suite
+	secret []u8
+}
+
+// Starts a key schedule from a pre-shared key, or from no PSK when psk is
+// nil, and returns the early secret's schedule.
+fn new_key_schedule(s Suite, psk []u8) KeySchedule {
+	var zero [48]u8
+	ikm := psk
+	if ikm == nil {
+		ikm = zero[:s.hash_size]
+	}
+	return KeySchedule{suite: s, secret: hmac_sum_fixed(s, zero[:s.hash_size], ikm, nil, nil)}
+}
+
+// Moves to the next stage: the handshake secret when ikm is the (EC)DHE or
+// hybrid shared secret, then the master secret when ikm is nil.
+fn (k *KeySchedule) advance(ikm []u8) void {
+	var zero [48]u8
+	var empty [48]u8
+	salt := derive_secret(k.suite, k.secret, "derived", empty_hash_into(empty[:], k.suite))
+	if ikm == nil {
+		ikm = zero[:k.suite.hash_size]
+	}
+	next := hmac_sum_fixed(k.suite, salt, ikm, nil, nil)
+	subtle.clear(salt)
+	subtle.clear(k.secret)
+	k.secret = next
+}
+
+// Derives a secret of the current stage from a label and a transcript hash.
+fn (k *KeySchedule) derive(label str, transcript_hash []u8) []u8 {
+	return derive_secret(k.suite, k.secret, label, transcript_hash)
+}
+
+// Returns the verify_data of a Finished message sent under base_key, the
+// sender's handshake traffic secret (RFC 8446, section 4.4.4).
+fn finished_verify_data(s Suite, base_key []u8, transcript_hash []u8) []u8 {
+	finished_key := expand_label(s, base_key, "finished", nil, s.hash_size)
+	out := hmac_sum_fixed(s, finished_key, transcript_hash, nil, nil)
+	subtle.clear(finished_key)
+	return out
+}
+
+// Reports whether a received Finished message's verify_data is correct,
+// comparing in constant time.
+fn finished_matches(s Suite, base_key []u8, transcript_hash []u8, verify_data []u8) bool {
+	return hmac.equal(finished_verify_data(s, base_key, transcript_hash), verify_data)
+}
+
+// Returns the write key and IV for a traffic secret (RFC 8446, section 7.3).
+fn traffic_key_iv(s Suite, secret []u8) ([]u8, []u8) {
+	return expand_label(s, secret, "key", nil, s.key_size), expand_label(s, secret, "iv", nil, iv_size)
+}
+
+// Returns the traffic secret that follows secret after a KeyUpdate
+// (RFC 8446, section 7.2).
+fn next_traffic_secret(s Suite, secret []u8) []u8 {
+	return expand_label(s, secret, "traffic upd", nil, s.hash_size)
+}
+
+// Returns the PSK for a ticket from the resumption master secret and the
+// ticket's nonce (RFC 8446, section 4.6.1).
+fn resumption_psk(s Suite, resumption_master []u8, nonce []u8) []u8 {
+	return expand_label(s, resumption_master, "resumption", nonce, s.hash_size)
+}
+
+// Computes the PSK binder value for a resumption PSK over the transcript hash
+// of the truncated ClientHello (RFC 8446, section 4.2.11.2).
+fn psk_binder_value(s Suite, psk []u8, transcript_hash []u8) []u8 {
+	var empty [48]u8
+	sched := new_key_schedule(s, psk)
+	binder_key := sched.derive("res binder", empty_hash_into(empty[:], s))
+	out := finished_verify_data(s, binder_key, transcript_hash)
+	subtle.clear(binder_key)
+	subtle.clear(sched.secret)
+	return out
+}
+
+// Transcript is the running hash of the handshake messages. Until the
+// cipher suite fixes the hash, it keeps the messages and hashes them when
+// `set_suite` is called.
+type Transcript struct {
+	h          hash.Hash
+	size       i64
+	pending    []u8
+	// Retained after HelloRetryRequest (message_hash || HRR) so a PSK binder
+	// on ClientHello2 can be hashed without mutating the running transcript.
+	hrr_prefix []u8
+}
+
+fn (t *Transcript) set_suite(s Suite) void {
+	t.h = s.hash()
+	t.size = s.hash_size
+	_, _ = t.h.write(t.pending)
+	t.pending = nil
+}
+
+// Adds a complete handshake message, header included.
+fn (t *Transcript) add(msg []u8) void {
+	if t.h == nil {
+		t.pending = append(t.pending, ...msg)
+		return
+	}
+	if len(t.hrr_prefix) > 0 && len(msg) > 0 && msg[0] == msg_server_hello {
+		t.hrr_prefix = append(t.hrr_prefix, ...msg)
+	}
+	_, _ = t.h.write(msg)
+}
+
+// Computes the transcript hash of (hrr_prefix || truncated_client_hello)
+// under s without mutating t. Must be called before adding that ClientHello.
+fn (t *Transcript) sum_for_binder(s Suite, truncated []u8) []u8 {
+	h := s.hash()
+	if len(t.hrr_prefix) > 0 {
+		_, _ = h.write(t.hrr_prefix)
+	}
+	_, _ = h.write(truncated)
+	return h.sum(nil)
+}
+
+// Returns the hash of the messages so far without ending the transcript.
+fn (t *Transcript) sum() []u8 {
+	if t.h == nil {
+		panic("tls: transcript hash used before the cipher suite is known")
+	}
+	return t.h.sum(nil)
+}
+
+// Replaces the transcript so far, which must be the first ClientHello,
+// with the synthetic message_hash message that stands for it after a
+// HelloRetryRequest (RFC 8446, section 4.4.1).
+fn (t *Transcript) restart_for_retry() void {
+	digest := t.sum()
+	t.h.reset()
+	var b Builder
+	msg := begin_message(&b, msg_message_hash)
+	b.add_bytes(digest)
+	b.end(msg)
+	t.hrr_prefix = b.bytes()
+	_, _ = t.h.write(t.hrr_prefix)
+}

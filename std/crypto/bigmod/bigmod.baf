@@ -1,0 +1,566 @@
+//! Constant-time arithmetic modulo an odd number, for elliptic curves,
+//! ECDSA and RSA.
+//!
+//! A `Nat` holds a residue as little-endian 64-bit limbs, as many as its
+//! `Modulus` has. Operations take and return fully reduced values. They run
+//! the same instructions and access the same memory for every value of a
+//! given size, except `exp`, whose time depends on the exponent, which must
+//! be public; `exp_secret` depends only on the exponent's length. Multiplication uses Montgomery's method; `mont_mul` and the
+//! conversions expose it for callers that keep values in Montgomery form.
+//!
+//! This is a low-level building block. Prefer `crypto/ecdh`, `crypto/ecdsa`
+//! and the other packages built on it.
+
+import (
+	"crypto/subtle"
+	"errors"
+	"math"
+)
+
+// The largest supported modulus, in bits.
+pub const max_modulus_bits i64 = 8192
+
+const max_limbs i64 = max_modulus_bits / 64
+
+// Moduli up to this many limbs keep scratch space on the stack: elliptic
+// curves in a small buffer, and RSA up to 4096 bits in a larger one.
+const small_limbs i64 = 9
+const medium_limbs i64 = 64
+
+// An odd modulus greater than one, with the constants Montgomery
+// multiplication needs. A Modulus is immutable and may be shared.
+pub type Modulus struct {
+	m                 []u64
+	bits              i64
+	// -m^-1 mod 2^64.
+	m0inv             u64
+	// R^2 mod m and R mod m, with R = 2^(64·limbs).
+	rr                []u64
+	r                 []u64
+	// 2^(8*(size()-1)) * R mod m, for chunked set_reduced_bytes when size() >= 2.
+	chunk_bytes       i64
+	chunk_factor_mont []u64
+}
+
+// A residue modulo some Modulus. Use it only with the Modulus it was made
+// for. The zero value is not usable: get a Nat from `Modulus.nat`.
+pub type Nat struct {
+	limbs []u64
+}
+
+// Returns the modulus with the given big-endian encoding, which must be
+// odd, greater than one and at most `max_modulus_bits` long.
+pub fn new_modulus(be []u8) (*Modulus, error) {
+	for len(be) > 0 && be[0] == 0 {
+		be = be[1:]
+	}
+	if len(be) == 0 || be[len(be) - 1] & 1 == 0 || (len(be) == 1 && be[0] == 1) {
+		return nil, errors.new("bigmod: modulus must be odd and greater than one")
+	}
+	if len(be) * 8 > max_modulus_bits {
+		return nil, errors.new("bigmod: modulus too large")
+	}
+	n := (len(be) + 7) / 8
+	m := new(Modulus)
+	m.m = make([]u64, n)
+	limbs_from_be(m.m, be)
+	top := m.m[n - 1]
+	m.bits = (n - 1) * 64
+	for top != 0 {
+		m.bits++
+		top >>= 1
+	}
+	// Newton's iteration doubles the correct low bits of m0^-1 each step.
+	inv := u64(1)
+	for i := 0; i < 6; i++ {
+		inv = inv * (2 - m.m[0] * inv)
+	}
+	m.m0inv = u64(0) - inv
+
+	// R mod m and R^2 mod m by doubling 1, which takes 64·n and 128·n steps.
+	x := make([]u64, n)
+	x[0] = 1
+	for i := 0; i < 64 * n; i++ {
+		m.double(x)
+	}
+	m.r = make([]u64, n)
+	_ = copy(m.r, x)
+	for i := 0; i < 64 * n; i++ {
+		m.double(x)
+	}
+	m.rr = x
+	if m.size() >= 2 {
+		cb := m.size() - 1
+		f := make([]u64, n)
+		bit := cb * 8
+		f[bit / 64] = u64(1) << u64(bit % 64)
+		m.mont_mul_limbs(f, f, m.rr)
+		m.chunk_bytes = cb
+		m.chunk_factor_mont = f
+	}
+	return m, nil
+}
+
+// Sets x to 2x mod m.
+fn (m *Modulus) double(x []u64) void {
+	var carry u64
+	for i := 0; i < len(x); i++ {
+		next := x[i] >> 63
+		x[i] = (x[i] << 1) | carry
+		carry = next
+	}
+	m.reduce_once(x, carry)
+}
+
+// Subtracts m from carry·2^(64n) + x unless that would go below zero.
+// Requires the value to be below 2m.
+fn (m *Modulus) reduce_once(x []u64, carry u64) void {
+	n := len(m.m)
+	var d [small_limbs]u64
+	var big []u64
+	var diff []u64
+	if n <= small_limbs {
+		diff = d[:n]
+	} else if n <= medium_limbs {
+		var md [medium_limbs]u64
+		diff = md[:n]
+	} else {
+		big = make([]u64, n)
+		diff = big
+	}
+	var borrow u64
+	for i := 0; i < n; i++ {
+		diff[i], borrow = sub_borrow(x[i], m.m[i], borrow)
+	}
+	// Keep x when it was below m: no carry and a borrow.
+	keep := (carry ^ 1) & borrow
+	select_limbs(x, diff, keep ^ 1)
+	subtle.clear(diff)
+}
+
+// Returns the length of m in bits.
+pub fn (m *Modulus) bit_len() i64 {
+	return m.bits
+}
+
+// Returns the length of m in bytes.
+pub fn (m *Modulus) size() i64 {
+	return (m.bits + 7) / 8
+}
+
+// Returns m as big-endian bytes.
+pub fn (m *Modulus) bytes() []u8 {
+	out := make([]u8, m.size())
+	limbs_to_be(out, m.m)
+	return out
+}
+
+// Returns a new Nat for m, set to zero.
+pub fn (m *Modulus) nat() *Nat {
+	return &Nat{limbs: make([]u64, len(m.m))}
+}
+
+// Returns x = a·b·R^-1 mod m with the Coarsely Integrated Operand Scanning
+// method, for a, b < m. out may alias a or b.
+fn (m *Modulus) mont_mul_limbs(out []u64, a []u64, b []u64) void {
+	n := len(m.m)
+	var small [small_limbs + 2]u64
+	var t []u64
+	if n <= small_limbs {
+		t = small[:n + 2]
+	} else if n <= medium_limbs {
+		var medium [medium_limbs + 2]u64
+		t = medium[:n + 2]
+	} else {
+		t = make([]u64, n + 2)
+	}
+	// Locals, so that stores to t need not reload m's fields.
+	mm := m.m[:n]
+	m0inv := m.m0inv
+	a = a[:n]
+	b = b[:n]
+	for i := 0; i < n; i++ {
+		var c u64
+		bi := b[i]
+		for j := 0; j < n; j++ {
+			c, t[j] = madd(a[j], bi, t[j], c)
+		}
+		s := t[n] + c
+		t[n + 1] = math.add_high(t[n], c)
+		t[n] = s
+
+		q := t[0] * m0inv
+		c, _ = madd(q, mm[0], t[0], 0)
+		for j := 1; j < n; j++ {
+			c, t[j - 1] = madd(q, mm[j], t[j], c)
+		}
+		s = t[n] + c
+		t[n - 1] = s
+		t[n] = t[n + 1] + math.add_high(t[n], c)
+	}
+	// t < 2m, so t[n] is 0 or 1.
+	m.reduce_once(t[:n], t[n])
+	_ = copy(out, t[:n])
+	subtle.clear(t)
+}
+
+// Returns a·b + t + c as (high, low). The sum is below 2^128.
+fn madd(a u64, b u64, t u64, c u64) (u64, u64) {
+	lo := a * b
+	hi := math.mul_high(a, b)
+	s := lo + t
+	hi += math.add_high(lo, t)
+	r := s + c
+	hi += math.add_high(s, c)
+	return hi, r
+}
+
+// Returns x - y - borrow and the borrow out, for a borrow of 0 or 1.
+fn sub_borrow(x u64, y u64, borrow u64) (u64, u64) {
+	d := x - y
+	b1 := math.add_high(d, y)
+	r := d - borrow
+	b2 := math.add_high(r, borrow)
+	return r, b1 | b2
+}
+
+// Sets x to y when choice is 1 and leaves it when choice is 0.
+fn select_limbs(x []u64, y []u64, choice u64) void {
+	mask := subtle.mask(choice)
+	for i := 0; i < len(x); i++ {
+		x[i] ^= mask & (x[i] ^ y[i])
+	}
+}
+
+fn limbs_from_be(out []u64, be []u8) void {
+	for i := 0; i < len(out); i++ {
+		out[i] = 0
+	}
+	for i := 0; i < len(be); i++ {
+		bit := (len(be) - 1 - i) * 8
+		out[bit / 64] |= u64(be[i]) << u64(bit % 64)
+	}
+}
+
+fn limbs_to_be(out []u8, limbs []u64) void {
+	for i := 0; i < len(out); i++ {
+		bit := (len(out) - 1 - i) * 8
+		out[i] = u8(limbs[bit / 64] >> u64(bit % 64))
+	}
+}
+
+// Sets x to the big-endian value be, which must be below m and at most
+// `m.size()` bytes long. On error x is unchanged.
+pub fn (x *Nat) set_bytes(be []u8, m *Modulus) error {
+	if len(be) > m.size() {
+		return errors.new("bigmod: input too long")
+	}
+	v := make([]u64, len(m.m))
+	limbs_from_be(v, be)
+	var borrow u64
+	for i := 0; i < len(v); i++ {
+		_, borrow = sub_borrow(v[i], m.m[i], borrow)
+	}
+	if borrow == 0 {
+		subtle.clear(v)
+		return errors.new("bigmod: input not below the modulus")
+	}
+	_ = copy(x.limbs, v)
+	subtle.clear(v)
+	return nil
+}
+
+// Sets x to the big-endian value be reduced modulo m, for a value below
+// 2^m.bit_len(), such as a hash truncated to the length of a group order.
+// The reduction takes the same time whether or not it subtracts.
+pub fn (x *Nat) set_overflowing_bytes(be []u8, m *Modulus) error {
+	if len(be) > m.size() {
+		return errors.new("bigmod: input too long")
+	}
+	v := make([]u64, len(m.m))
+	limbs_from_be(v, be)
+	top := m.bits % 64
+	if top != 0 && v[len(v) - 1] >> u64(top) != 0 {
+		subtle.clear(v)
+		return errors.new("bigmod: input longer than the modulus")
+	}
+	m.reduce_once(v, 0)
+	_ = copy(x.limbs, v)
+	subtle.clear(v)
+	return nil
+}
+
+// Sets x to the big-endian value be reduced modulo m, for a value of any
+// length, such as an RSA ciphertext reduced modulo one of its primes. The
+// time depends on the lengths of be and m, not on their values.
+pub fn (x *Nat) set_reduced_bytes(be []u8, m *Modulus) *Nat {
+	n := len(m.m)
+	v := make([]u64, n)
+	if m.chunk_bytes > 0 && len(be) > m.chunk_bytes {
+		cb := m.chunk_bytes
+		rem := len(be) % cb
+		pos := 0
+		if rem > 0 {
+			limbs_from_be(v, be[:rem])
+			pos = rem
+		}
+		chunk := make([]u64, n)
+		for pos < len(be) {
+			m.mont_mul_limbs(v, v, m.chunk_factor_mont)
+			limbs_from_be(chunk, be[pos:pos + cb])
+			var carry u64
+			for i := 0; i < n; i++ {
+				vi := v[i]
+				ci := chunk[i]
+				s := vi + carry
+				c1 := math.add_high(vi, carry)
+				v[i] = s + ci
+				carry = c1 + math.add_high(s, ci)
+			}
+			m.reduce_once(v, carry)
+			pos += cb
+		}
+		subtle.clear(chunk)
+		_ = copy(x.limbs, v)
+		subtle.clear(v)
+		return x
+	}
+	// Small moduli or short inputs: shift in one bit at a time so v < 2m.
+	for _, byte := range be {
+		for bit := 7; bit >= 0; bit-- {
+			carry := u64(byte >> u8(bit)) & 1
+			for i := 0; i < n; i++ {
+				next := v[i] >> 63
+				v[i] = (v[i] << 1) | carry
+				carry = next
+			}
+			m.reduce_once(v, carry)
+		}
+	}
+	_ = copy(x.limbs, v)
+	subtle.clear(v)
+	return x
+}
+
+// Returns x as big-endian bytes, `m.size()` long.
+pub fn (x *Nat) bytes(m *Modulus) []u8 {
+	out := make([]u8, m.size())
+	limbs_to_be(out, x.limbs)
+	return out
+}
+
+// Sets x to y and returns x.
+pub fn (x *Nat) set(y *Nat) *Nat {
+	_ = copy(x.limbs, y.limbs)
+	return x
+}
+
+// Sets x to the small value v, which must be below m, and returns x.
+pub fn (x *Nat) set_u64(v u64) *Nat {
+	for i := 0; i < len(x.limbs); i++ {
+		x.limbs[i] = 0
+	}
+	x.limbs[0] = v
+	return x
+}
+
+// Sets the owned limbs to zero using stores that survive optimization.
+pub fn (x *Nat) clear() void {
+	subtle.clear(x.limbs)
+}
+
+// Returns a copy of x.
+pub fn (x *Nat) clone() *Nat {
+	limbs := make([]u64, len(x.limbs))
+	_ = copy(limbs, x.limbs)
+	return &Nat{limbs: limbs}
+}
+
+// Sets x to y when choice is 1 and leaves it when choice is 0. Returns x.
+pub fn (x *Nat) select(choice u64, y *Nat) *Nat {
+	select_limbs(x.limbs, y.limbs, choice)
+	return x
+}
+
+// Returns 1 when x equals y and 0 otherwise.
+pub fn (x *Nat) equal(y *Nat) u64 {
+	var diff u64
+	for i := 0; i < len(x.limbs); i++ {
+		diff |= x.limbs[i] ^ y.limbs[i]
+	}
+	return ((diff | (u64(0) - diff)) >> 63) ^ 1
+}
+
+// Returns 1 when x is zero and 0 otherwise.
+pub fn (x *Nat) is_zero() u64 {
+	var acc u64
+	for i := 0; i < len(x.limbs); i++ {
+		acc |= x.limbs[i]
+	}
+	return ((acc | (u64(0) - acc)) >> 63) ^ 1
+}
+
+// Returns 1 when x is odd, for x in normal (not Montgomery) form.
+pub fn (x *Nat) is_odd() u64 {
+	return x.limbs[0] & 1
+}
+
+// Sets x to x + y mod m and returns x. y may be x.
+pub fn (x *Nat) add(y *Nat, m *Modulus) *Nat {
+	var carry u64
+	for i := 0; i < len(x.limbs); i++ {
+		xi := x.limbs[i]
+		yi := y.limbs[i]
+		s := xi + carry
+		c1 := math.add_high(xi, carry)
+		x.limbs[i] = s + yi
+		carry = c1 + math.add_high(s, yi)
+	}
+	m.reduce_once(x.limbs, carry)
+	return x
+}
+
+// Sets x to x - y mod m and returns x. y may be x.
+pub fn (x *Nat) sub(y *Nat, m *Modulus) *Nat {
+	var borrow u64
+	for i := 0; i < len(x.limbs); i++ {
+		x.limbs[i], borrow = sub_borrow(x.limbs[i], y.limbs[i], borrow)
+	}
+	// Add m back when the subtraction went below zero.
+	mask := subtle.mask(borrow)
+	var carry u64
+	for i := 0; i < len(x.limbs); i++ {
+		addend := m.m[i] & mask
+		s := x.limbs[i] + carry
+		c1 := math.add_high(x.limbs[i], carry)
+		x.limbs[i] = s + addend
+		carry = c1 + math.add_high(s, addend)
+	}
+	return x
+}
+
+// Sets x to a·b·R^-1 mod m, the Montgomery product, and returns x. x may
+// be a or b.
+pub fn (x *Nat) mont_mul(a *Nat, b *Nat, m *Modulus) *Nat {
+	m.mont_mul_limbs(x.limbs, a.limbs, b.limbs)
+	return x
+}
+
+// Converts x to Montgomery form, x·R mod m, and returns x.
+pub fn (x *Nat) to_mont(m *Modulus) *Nat {
+	m.mont_mul_limbs(x.limbs, x.limbs, m.rr)
+	return x
+}
+
+// Converts x from Montgomery form, x·R^-1 mod m, and returns x.
+pub fn (x *Nat) from_mont(m *Modulus) *Nat {
+	var one [small_limbs]u64
+	var o []u64
+	if len(x.limbs) <= small_limbs {
+		o = one[:len(x.limbs)]
+	} else {
+		o = make([]u64, len(x.limbs))
+	}
+	o[0] = 1
+	m.mont_mul_limbs(x.limbs, x.limbs, o)
+	return x
+}
+
+// Sets x to x·y mod m, for x and y in normal form, and returns x.
+pub fn (x *Nat) mul(y *Nat, m *Modulus) *Nat {
+	m.mont_mul_limbs(x.limbs, x.limbs, y.limbs)
+	m.mont_mul_limbs(x.limbs, x.limbs, m.rr)
+	return x
+}
+
+// Sets x to base^e mod m, for base in normal form and a big-endian
+// exponent, and returns x. The time depends on the exponent, which must be
+// public, and not on base.
+pub fn (x *Nat) exp(base *Nat, e []u8, m *Modulus) *Nat {
+	b := base.clone().to_mont(m)
+	acc := make([]u64, len(m.m))
+	_ = copy(acc, m.r)
+	for _, byte := range e {
+		for bit := 7; bit >= 0; bit-- {
+			m.mont_mul_limbs(acc, acc, acc)
+			if (byte >> u8(bit)) & 1 == 1 {
+				m.mont_mul_limbs(acc, acc, b.limbs)
+			}
+		}
+	}
+	_ = copy(x.limbs, acc)
+	subtle.clear(acc)
+	b.clear()
+	return x.from_mont(m)
+}
+
+// The window of `exp_secret`, in bits.
+const window_bits i64 = 4
+
+// Sets x to base^e mod m, for base in normal form and a big-endian
+// exponent, and returns x. The time and memory accesses depend on the
+// length of e but not on its value or on base, so e may be secret, such as
+// an RSA private exponent. Pad e to a fixed length to hide its length.
+pub fn (x *Nat) exp_secret(base *Nat, e []u8, m *Modulus) *Nat {
+	n := len(m.m)
+	// table[i*n:(i+1)*n] = base^i in Montgomery form, for every 4-bit window value.
+	entries := 1 << window_bits
+	table := make([]u64, entries * n)
+	_ = copy(table[:n], m.r)
+	t1 := table[n:2 * n]
+	_ = copy(t1, base.limbs)
+	m.mont_mul_limbs(t1, t1, m.rr)
+	for i := 2; i < entries; i++ {
+		m.mont_mul_limbs(table[i * n:(i + 1) * n], table[(i - 1) * n:i * n], t1)
+	}
+	var acc_small [small_limbs]u64
+	var acc_med [medium_limbs]u64
+	var entry_small [small_limbs]u64
+	var entry_med [medium_limbs]u64
+	var acc []u64
+	var entry []u64
+	if n <= small_limbs {
+		acc = acc_small[:n]
+		entry = entry_small[:n]
+	} else if n <= medium_limbs {
+		acc = acc_med[:n]
+		entry = entry_med[:n]
+	} else {
+		acc = make([]u64, n)
+		entry = make([]u64, n)
+	}
+	_ = copy(acc, m.r)
+	for _, byte := range e {
+		for shift := 8 - window_bits; shift >= 0; shift -= window_bits {
+			for i := 0; i < window_bits; i++ {
+				m.mont_mul_limbs(acc, acc, acc)
+			}
+			w := u64(byte >> u8(shift)) & ((1 << u64(window_bits)) - 1)
+			// Read every entry and keep the one for w.
+			for i := 0; i < entries; i++ {
+				select_limbs(entry, table[i * n:(i + 1) * n], ct_eq(u64(i), w))
+			}
+			m.mont_mul_limbs(acc, acc, entry)
+		}
+	}
+	_ = copy(x.limbs, acc)
+	subtle.clear(acc)
+	subtle.clear(entry)
+	subtle.clear(table)
+	return x.from_mont(m)
+}
+
+// Returns 1 when a equals b and 0 otherwise, for values below 2^63.
+fn ct_eq(a u64, b u64) u64 {
+	return ((a ^ b) - 1) >> 63
+}
+
+// Sets x to y^-1 mod m, for a prime m and y in normal form, by Fermat's
+// little theorem, and returns x. The inverse of zero is zero. The time does
+// not depend on y.
+pub fn (x *Nat) inverse_prime(y *Nat, m *Modulus) *Nat {
+	two := m.nat().set_u64(2)
+	e := m.nat().set_u64(0).sub(two, m)
+	// e = m - 2, as a Nat: 0 - 2 mod m.
+	return x.exp(y, e.bytes(m), m)
+}

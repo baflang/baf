@@ -1,0 +1,174 @@
+import (
+	"io"
+	"os"
+	"slices"
+	"strings"
+)
+
+// An entry used to construct a memory filesystem. The zero value describes
+// an empty regular file. For a directory, set is_dir and leave data empty.
+pub type MemEntry struct {
+	// Contents of a regular file.
+	pub data   []u8
+	// Whether the entry represents a directory.
+	pub is_dir bool
+}
+
+type MemNode struct {
+	info     os.FileInfo
+	data     []u8
+	children []os.DirEntry
+}
+
+// An immutable filesystem in memory, constructed by `new_mem_fs`.
+pub type MemFS struct {
+	nodes map[str]*MemNode
+}
+
+fn make_mem_node(path str, entry MemEntry) *MemNode {
+	node := new(MemNode)
+	node.info.name = base_name(path)
+	node.info.is_dir = entry.is_dir
+	if entry.is_dir {
+		node.info.mode = u32(0x416d) // Directory, 0555.
+	} else {
+		node.info.mode = u32(0x8124) // Regular file, 0444.
+		node.info.size = len(entry.data)
+		node.data = slices.clone(entry.data)
+	}
+	return node
+}
+
+// Builds a memory filesystem from entries keyed by path. Missing parent
+// directories and the root are created automatically. Explicit directories
+// may be used to represent empty directories. Files' contents are copied,
+// and the filesystem can be used concurrently with independent handles.
+// Returns an error for invalid paths, directory data, or file/parent conflicts.
+// Metadata uses read-only permission bits and zero modification times.
+pub fn new_mem_fs(entries map[str]MemEntry) (*MemFS, error) {
+	fs := new(MemFS)
+	fs.nodes = make(map[str]*MemNode)
+	for path, entry := range entries {
+		if !valid_path(path) || (path == "." && !entry.is_dir) ||
+			(entry.is_dir && len(entry.data) != 0) {
+			return nil, path_error("new_mem_fs", path, err_invalid)
+		}
+		fs.nodes[path] = make_mem_node(path, entry)
+	}
+	if _, ok := fs.nodes["."]; !ok {
+		fs.nodes["."] = make_mem_node(".", MemEntry{is_dir: true})
+	}
+
+	for path, _ := range entries {
+		for path != "." {
+			parent := parent_path(path)
+			node, exists := fs.nodes[parent]
+			if exists {
+				if !node.info.is_dir {
+					return nil, path_error("new_mem_fs", parent, err_notdir)
+				}
+				break
+			}
+			fs.nodes[parent] = make_mem_node(parent, MemEntry{is_dir: true})
+			path = parent
+		}
+	}
+
+	for path, node := range fs.nodes {
+		if path != "." {
+			parent := fs.nodes[parent_path(path)]
+			parent.children = append(parent.children, os.DirEntry{
+				name: node.info.name, is_dir: node.info.is_dir,
+			})
+		}
+	}
+	for _, node := range fs.nodes {
+		slices.sort_func(node.children, (a os.DirEntry, b os.DirEntry) => strings.compare(a.name, b.name))
+	}
+	return fs, nil
+}
+
+fn (fs *MemFS) lookup(op str, path str) (*MemNode, error) {
+	if fs == nil || !valid_path(path) {
+		return nil, path_error(op, path, err_invalid)
+	}
+	node, exists := fs.nodes[path]
+	if exists {
+		return node, nil
+	}
+	parent := path
+	for parent != "." {
+		parent = parent_path(parent)
+		node, exists = fs.nodes[parent]
+		if exists {
+			if !node.info.is_dir {
+				return nil, path_error(op, path, err_notdir)
+			}
+			break
+		}
+	}
+	return nil, path_error(op, path, err_noent)
+}
+
+// Opens an independent read-only handle for path.
+pub fn (fs *MemFS) open(path str) (File, error) {
+	node := try fs.lookup("open", path)
+	f := new(MemFile)
+	f.node = node
+	f.path = path
+	return f, nil
+}
+
+// Returns the metadata for path.
+pub fn (fs *MemFS) stat(path str) (os.FileInfo, error) {
+	node := try fs.lookup("stat", path)
+	return node.info, nil
+}
+
+// Returns the directory's entries sorted by name.
+pub fn (fs *MemFS) read_dir(path str) ([]os.DirEntry, error) {
+	node := try fs.lookup("readdir", path)
+	if !node.info.is_dir {
+		return nil, path_error("readdir", path, err_notdir)
+	}
+	return slices.clone(node.children), nil
+}
+
+type MemFile struct {
+	node *MemNode
+	path str
+	pos  i64
+}
+
+pub fn (f *MemFile) read(buf []u8) (i64, error) {
+	if f.node == nil {
+		return 0, path_error("read", f.path, err_badf)
+	}
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	if f.node.info.is_dir {
+		return 0, path_error("read", f.path, err_isdir)
+	}
+	if f.pos == len(f.node.data) {
+		return 0, io.eof()
+	}
+	n := copy(buf, f.node.data[f.pos:])
+	f.pos += n
+	return n, nil
+}
+
+pub fn (f *MemFile) stat() (os.FileInfo, error) {
+	if f.node == nil {
+		return os.FileInfo{}, path_error("stat", f.path, err_badf)
+	}
+	return f.node.info, nil
+}
+
+pub fn (f *MemFile) close() error {
+	if f.node == nil {
+		return path_error("close", f.path, err_badf)
+	}
+	f.node = nil
+	return nil
+}

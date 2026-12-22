@@ -1,0 +1,621 @@
+// RFC 6455 opening handshake for servers (HTTP/1.1 Upgrade via hijack) and
+// clients (ws:// and wss:// dialers).
+
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/tls"
+	"net/url"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+)
+
+const websocket_guid str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const default_handshake_timeout_seconds i64 = 10
+const default_max_response_header_bytes i64 = 16 * 1024
+
+// Configures server-side WebSocket upgrade behavior in `accept`.
+// Its zero value uses secure defaults (same-origin check when Origin is
+// present, no compression, 32 MiB message limit).
+pub type AcceptOptions struct {
+	// Subprotocols offered by the server. The first token matching the client's
+	// Sec-WebSocket-Protocol offer is selected.
+	pub subprotocols           []str
+	// Custom Origin validator. If nil, requests with an Origin header must
+	// match the Host header (case-insensitively, ignoring default ports).
+	pub check_origin           fn(*http.ServerRequest) bool
+	// Enables RFC 7692 permessage-deflate negotiation when not disabled.
+	pub compression            CompressionMode
+	// Maximum incoming message size in bytes. 0 means 32 MiB; negative disables the limit.
+	pub max_message_size       i64
+	// Maximum LZ77 window bits (8..15) for server-to-client compression. 0 means 15.
+	pub server_max_window_bits i64
+	// Maximum LZ77 window bits (8..15) for client-to-server compression. 0 means 15.
+	pub client_max_window_bits i64
+	// Compression level passed to compress/flate. 0 means flate.best_speed.
+	pub compression_level      i64
+}
+
+// Configures client-side WebSocket dialing in `dial_options`.
+pub type DialOptions struct {
+	// Subprotocols to request in Sec-WebSocket-Protocol.
+	pub subprotocols              []str
+	// Extra HTTP headers to send with the opening handshake. Host, Upgrade,
+	// Connection, Sec-WebSocket-Key, Sec-WebSocket-Version, and
+	// Sec-WebSocket-Extensions are managed by the dialer. Origin, User-Agent,
+	// Authorization, and Cookie are forwarded when present.
+	pub header                    http.Header
+	// TLS configuration for wss:// URLs. server_name defaults to the URL host.
+	pub tls_config                *tls.Config
+	// Optional custom dialer. nil means net.dial.
+	pub dial                      fn(network str, address str) (net.Conn, error)
+	// Enables RFC 7692 permessage-deflate negotiation when not disabled.
+	pub compression               CompressionMode
+	// Maximum incoming message size in bytes. 0 means 32 MiB; negative disables the limit.
+	pub max_message_size          i64
+	// Maximum LZ77 window bits (8..15) advertised for client-to-server compression. 0 means 15.
+	pub client_max_window_bits    i64
+	// Compression level passed to compress/flate. 0 means flate.best_speed.
+	pub compression_level         i64
+	// Maximum size of the server's HTTP 101 response head. 0 means 16 KiB.
+	pub max_response_header_bytes i64
+	// Time limit for dialing, TLS handshake, and HTTP upgrade. 0 means 10 seconds;
+	// negative disables the limit.
+	pub handshake_timeout         time.Duration
+}
+
+fn compute_accept(key str) str {
+	var buf [60]u8
+	_ = copy(buf[:24], key)
+	_ = copy(buf[24:], websocket_guid)
+	sum := sha1_sum(buf[:])
+	return base64.standard.encode_to_string(sum[:])
+}
+
+fn valid_client_key(key str) bool {
+	if len(key) != 24 || key[22] != '=' || key[23] != '=' {
+		return false
+	}
+	var decoded [18]u8
+	n, err := base64.standard.decode(decoded[:], []u8(key))
+	return err == nil && n == 16
+}
+
+fn header_has_token(values []str, token str) bool {
+	for _, raw := range values {
+		rest := raw
+		for len(rest) > 0 {
+			part, next, _ := strings.cut(rest, ",")
+			if strings.equal_fold(trim_ows(part), token) {
+				return true
+			}
+			rest = next
+		}
+	}
+	return false
+}
+
+fn split_tokens(values []str) []str {
+	var out []str
+	for _, raw := range values {
+		rest := raw
+		for len(rest) > 0 {
+			part, next, _ := strings.cut(rest, ",")
+			tok := trim_ows(part)
+			if len(tok) > 0 {
+				out = append(out, tok)
+			}
+			rest = next
+		}
+	}
+	return out
+}
+
+fn trim_ows(s str) str {
+	start := 0
+	end := len(s)
+	for start < end && (s[start] == ' ' || s[start] == '\t') {
+		start++
+	}
+	for end > start && (s[end - 1] == ' ' || s[end - 1] == '\t') {
+		end--
+	}
+	return s[start:end]
+}
+
+fn split_host_default_port(hostport str, default_port str) (str, str) {
+	if strings.has_prefix(hostport, "[") {
+		end := strings.index_byte(hostport, ']')
+		if end < 0 {
+			return strings.to_lower(hostport), ""
+		}
+		host := strings.to_lower(hostport[:end + 1])
+		rest := hostport[end + 1:]
+		if len(rest) > 1 && rest[0] == ':' {
+			return host, rest[1:]
+		}
+		return host, default_port
+	}
+	colon := strings.last_index_byte(hostport, ':')
+	if colon < 0 {
+		return strings.to_lower(hostport), default_port
+	}
+	return strings.to_lower(hostport[:colon]), hostport[colon + 1:]
+}
+
+fn default_origin_check(r *http.ServerRequest) bool {
+	origins := r.header.values("origin")
+	if len(origins) == 0 {
+		return true
+	}
+	if len(origins) != 1 {
+		return false
+	}
+	origin := origins[0]
+	if origin == "" {
+		return true
+	}
+	u, err := url.parse(origin)
+	if err != nil || u.host == "" {
+		return false
+	}
+	var default_port str
+	switch u.scheme {
+	case "http", "ws":
+		default_port = "80"
+	case "https", "wss":
+		default_port = "443"
+	default:
+		return false
+	}
+	origin_host, origin_port := split_host_default_port(u.host, default_port)
+	req_host, req_port := split_host_default_port(r.host, default_port)
+	return origin_host == req_host && origin_port == req_port
+}
+
+fn negotiate_subprotocol_server(client_values []str, server_supported []str) str {
+	if len(client_values) == 0 || len(server_supported) == 0 {
+		return ""
+	}
+	offered := split_tokens(client_values)
+	for _, want := range offered {
+		for _, have := range server_supported {
+			if want == have {
+				return have
+			}
+		}
+	}
+	return ""
+}
+
+fn append_bytes(dst []u8, s str) []u8 {
+	start := len(dst)
+	need := start + len(s)
+	if cap(dst) < need {
+		new_cap := cap(dst) * 2
+		if new_cap < need {
+			new_cap = need
+		}
+		next := make([]u8, need, new_cap)
+		_ = copy(next, dst)
+		dst = next
+	} else {
+		dst = dst[:need]
+	}
+	_ = copy(dst[start:], s)
+	return dst
+}
+
+fn append_accept_key(dst []u8, key str) []u8 {
+	var in [60]u8
+	_ = copy(in[:24], key)
+	_ = copy(in[24:], websocket_guid)
+	sum := sha1_sum(in[:])
+	return base64.standard.append_encode(dst, sum[:])
+}
+
+fn fail_upgrade(w http.ResponseWriter, code i64, msg str) error {
+	http.error(w, msg, code)
+	return errors.new("websocket: " + msg)
+}
+
+// Upgrades an HTTP/1.1 request to a WebSocket connection, hijacking the
+// underlying socket and reusing the request's read and response-head buffers.
+// On failure before hijack, an appropriate HTTP error response is written to w.
+pub fn accept(w http.ResponseWriter, r *http.ServerRequest, opts *AcceptOptions) (*Conn, error) {
+	if r == nil || w == nil {
+		return nil, errors.new("websocket: nil request or response writer")
+	}
+	var cfg AcceptOptions
+	if opts != nil {
+		cfg = *opts
+	}
+	if r.method != http.method_get {
+		w.header().set("Allow", "GET")
+		return nil, fail_upgrade(w, http.status_method_not_allowed, "upgrade requires GET")
+	}
+	if r.proto != "HTTP/1.1" {
+		return nil, fail_upgrade(w, http.status_bad_request, "upgrade requires HTTP/1.1")
+	}
+	if r.content_length != 0 {
+		return nil, fail_upgrade(w, http.status_bad_request, "upgrade request must not have a body")
+	}
+	if !header_has_token(r.header.values("connection"), "upgrade") {
+		return nil, fail_upgrade(w, http.status_bad_request, "missing Connection: upgrade header")
+	}
+	if !header_has_token(r.header.values("upgrade"), "websocket") {
+		return nil, fail_upgrade(w, http.status_bad_request, "missing Upgrade: websocket header")
+	}
+	versions := r.header.values("sec-websocket-version")
+	if len(versions) != 1 || versions[0] != "13" {
+		w.header().set("Sec-WebSocket-Version", "13")
+		return nil, fail_upgrade(w, 426, "unsupported Sec-WebSocket-Version")
+	}
+	keys := r.header.values("sec-websocket-key")
+	if len(keys) != 1 || !valid_client_key(keys[0]) {
+		return nil, fail_upgrade(w, http.status_bad_request, "invalid Sec-WebSocket-Key")
+	}
+	if cfg.check_origin != nil {
+		if !cfg.check_origin(r) {
+			return nil, fail_upgrade(w, http.status_forbidden, "origin not allowed")
+		}
+	} else if !default_origin_check(r) {
+		return nil, fail_upgrade(w, http.status_forbidden, "origin not allowed")
+	}
+
+	proto_headers := r.header.values("sec-websocket-protocol")
+	if len(proto_headers) > 0 {
+		tokens := split_tokens(proto_headers)
+		for _, tok := range tokens {
+			if !valid_http_token(tok) {
+				return nil, fail_upgrade(w, http.status_bad_request, "invalid Sec-WebSocket-Protocol")
+			}
+		}
+	}
+	chosen_proto := negotiate_subprotocol_server(proto_headers, cfg.subprotocols)
+
+	deflate_cfg := negotiate_deflate_server(
+		r.header.values("sec-websocket-extensions"),
+		cfg.compression,
+		cfg.server_max_window_bits,
+		cfg.client_max_window_bits,
+		cfg.compression_level,
+	)
+
+	hj := try r.hijack()
+	resp := hj.scratch[:0]
+	if cap(resp) < 160 {
+		resp = make([]u8, 0, 256)
+	}
+	resp = append_bytes(resp, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+	resp = append_accept_key(resp, keys[0])
+	resp = append_bytes(resp, "\r\n")
+	if chosen_proto != "" {
+		resp = append_bytes(resp, "Sec-WebSocket-Protocol: ")
+		resp = append_bytes(resp, chosen_proto)
+		resp = append_bytes(resp, "\r\n")
+	}
+	if deflate_cfg.enabled {
+		resp = append_bytes(resp, "Sec-WebSocket-Extensions: ")
+		resp = append_bytes(resp, deflate_cfg.header_value)
+		resp = append_bytes(resp, "\r\n")
+	}
+	resp = append_bytes(resp, "\r\n")
+
+	if _, err := hj.conn.write(resp); err != nil {
+		_ = hj.conn.close()
+		return nil, errors.wrap(err, "websocket: write handshake response")
+	}
+
+	c := new_conn(hj.conn, false, hj.buf, hj.start, hj.end, resp[:0], cfg.max_message_size, deflate_cfg)
+	c.proto = chosen_proto
+	return c, nil
+}
+
+// Dials a ws:// or wss:// URL with default options.
+pub fn dial(raw_url str) (*Conn, error) {
+	return dial_options(raw_url, nil)
+}
+
+// Dials a ws:// or wss:// URL using opts.
+pub fn dial_options(raw_url str, opts *DialOptions) (*Conn, error) {
+	var cfg DialOptions
+	if opts != nil {
+		cfg = *opts
+	}
+	u, err := url.parse(raw_url)
+	if err != nil {
+		return nil, errors.wrap(err, "websocket: invalid URL")
+	}
+	if u.scheme != "ws" && u.scheme != "wss" {
+		return nil, errors.new("websocket: unsupported URL scheme " + u.scheme)
+	}
+	if u.host == "" {
+		return nil, errors.new("websocket: URL has no host")
+	}
+	if u.fragment != "" {
+		return nil, errors.new("websocket: URL must not contain a fragment")
+	}
+	addr := u.host
+	if u.port() == "" {
+		if u.scheme == "wss" {
+			addr = u.host + ":443"
+		} else {
+			addr = u.host + ":80"
+		}
+	}
+	timeout_ns := cfg.handshake_timeout.ns
+	if timeout_ns == 0 {
+		timeout_ns = time.seconds(default_handshake_timeout_seconds).ns
+	}
+	var conn *Conn
+	if timeout_ns > 0 {
+		err = task.with_timeout(time.nanoseconds(timeout_ns), (scope task.Scope) error => {
+			var dial_err error
+			conn, dial_err = dial_with_parsed(u, addr, &cfg)
+			return dial_err
+		})
+	} else {
+		conn, err = dial_with_parsed(u, addr, &cfg)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return conn, nil
+}
+
+fn dial_with_parsed(u url.URL, addr str, cfg *DialOptions) (*Conn, error) {
+	var raw net.Conn
+	var err error
+	if cfg.dial != nil {
+		raw, err = cfg.dial("tcp", addr)
+	} else {
+		raw, err = net.dial("tcp", addr)
+	}
+	if err != nil {
+		return nil, errors.wrap(err, "websocket: dial " + addr)
+	}
+	conn := raw
+	var tls_st *tls.ConnectionState
+	if u.scheme == "wss" {
+		tcfg := new(tls.Config)
+		if cfg.tls_config != nil {
+			*tcfg = *cfg.tls_config
+		}
+		if tcfg.server_name == "" {
+			tcfg.server_name = u.hostname()
+		}
+		tcfg.alpn_protocols = []str{"http/1.1"}
+		tc := tls.client(raw, tcfg)
+		if hs_err := tc.handshake(); hs_err != nil {
+			_ = raw.close()
+			return nil, errors.wrap(hs_err, "websocket: TLS handshake")
+		}
+		st := tc.connection_state()
+		tls_st = &st
+		conn = tc
+	}
+	ws_conn, hs_err := client_handshake(conn, u, cfg, tls_st)
+	if hs_err != nil {
+		_ = conn.close()
+		return nil, hs_err
+	}
+	return ws_conn, nil
+}
+
+fn client_handshake(conn net.Conn, u url.URL, cfg *DialOptions, tls_st *tls.ConnectionState) (*Conn, error) {
+	var nonce [16]u8
+	rand.fill(nonce[:])
+	key := base64.standard.encode_to_string(nonce[:])
+
+	var offered_protos []str
+	for _, p := range cfg.subprotocols {
+		if !valid_http_token(p) {
+			return nil, errors.new("websocket: invalid subprotocol " + p)
+		}
+		offered_protos = append(offered_protos, p)
+	}
+
+	req := make([]u8, 0, 256)
+	req = append_bytes(req, "GET ")
+	req = append_bytes(req, u.request_uri())
+	req = append_bytes(req, " HTTP/1.1\r\nHost: ")
+	req = append_bytes(req, u.host)
+	req = append_bytes(req, "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ")
+	req = append_bytes(req, key)
+	req = append_bytes(req, "\r\nSec-WebSocket-Version: 13\r\n")
+	if len(offered_protos) > 0 {
+		req = append_bytes(req, "Sec-WebSocket-Protocol: ")
+		req = append_bytes(req, strings.join(offered_protos, ", "))
+		req = append_bytes(req, "\r\n")
+	}
+	if cfg.compression != .disabled {
+		req = append_bytes(req, "Sec-WebSocket-Extensions: ")
+		req = append_bytes(req, format_client_deflate_offer(cfg.compression, cfg.client_max_window_bits))
+		req = append_bytes(req, "\r\n")
+	}
+	// Preserve caller-supplied headers without clobbering handshake headers.
+	if cfg.header.get("origin") != "" {
+		req = append_bytes(req, "Origin: ")
+		req = append_bytes(req, cfg.header.get("origin"))
+		req = append_bytes(req, "\r\n")
+	}
+	if cfg.header.get("user-agent") != "" {
+		req = append_bytes(req, "User-Agent: ")
+		req = append_bytes(req, cfg.header.get("user-agent"))
+		req = append_bytes(req, "\r\n")
+	}
+	if cfg.header.get("authorization") != "" {
+		req = append_bytes(req, "Authorization: ")
+		req = append_bytes(req, cfg.header.get("authorization"))
+		req = append_bytes(req, "\r\n")
+	}
+	if cookies := cfg.header.values("cookie"); len(cookies) > 0 {
+		for _, ck := range cookies {
+			req = append_bytes(req, "Cookie: ")
+			req = append_bytes(req, ck)
+			req = append_bytes(req, "\r\n")
+		}
+	}
+	req = append_bytes(req, "\r\n")
+
+	if _, err := conn.write(req); err != nil {
+		return nil, errors.wrap(err, "websocket: write handshake request")
+	}
+
+	header_limit := cfg.max_response_header_bytes
+	if header_limit == 0 {
+		header_limit = default_max_response_header_bytes
+	}
+	buf := make([]u8, 4096)
+	raw_head, start, end, buf, err := read_http_response_head(conn, buf, header_limit)
+	if err != nil {
+		return nil, err
+	}
+
+	resp_header, status_code, status_text, err := parse_upgrade_response(raw_head)
+	if err != nil {
+		return nil, err
+	}
+	if status_code != 101 {
+		return nil, errors.new("websocket: unexpected HTTP status " + strconv.itoa(status_code) + " " + status_text)
+	}
+	if !header_has_token(resp_header.values("connection"), "upgrade") {
+		return nil, errors.new("websocket: missing Connection: upgrade in response")
+	}
+	if !header_has_token(resp_header.values("upgrade"), "websocket") {
+		return nil, errors.new("websocket: missing Upgrade: websocket in response")
+	}
+	expected_accept := compute_accept(key)
+	accepts := resp_header.values("sec-websocket-accept")
+	if len(accepts) != 1 || accepts[0] != expected_accept {
+		return nil, errors.new("websocket: invalid Sec-WebSocket-Accept")
+	}
+
+	chosen_proto := ""
+	resp_protos := resp_header.values("sec-websocket-protocol")
+	if len(resp_protos) > 0 {
+		if len(resp_protos) != 1 || len(offered_protos) == 0 {
+			return nil, errors.new("websocket: unexpected Sec-WebSocket-Protocol in response")
+		}
+		matched := false
+		for _, p := range offered_protos {
+			if p == resp_protos[0] {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, errors.new("websocket: server selected unoffered subprotocol")
+		}
+		chosen_proto = resp_protos[0]
+	}
+
+	deflate_cfg := try negotiate_deflate_client(
+		resp_header.values("sec-websocket-extensions"),
+		cfg.compression,
+		cfg.client_max_window_bits,
+		cfg.compression_level,
+	)
+
+	c := new_conn(conn, true, buf, start, end, req[:0], cfg.max_message_size, deflate_cfg)
+	c.proto = chosen_proto
+	c.resp_header = resp_header
+	c.tls = tls_st
+	return c, nil
+}
+
+fn read_http_response_head(conn net.Conn, buf []u8, limit i64) (str, i64, i64, []u8, error) {
+	w := i64(0)
+	checked := i64(0)
+	for {
+		for i := checked; i < w; i++ {
+			if buf[i] == '\n' {
+				if i + 1 > limit {
+					return "", 0, 0, nil, errors.new("websocket: response header too large")
+				}
+				if i >= 3 && buf[i - 1] == '\r' && buf[i - 2] == '\n' && buf[i - 3] == '\r' {
+					return str(buf[:i - 3]), i + 1, w, buf, nil
+				}
+			}
+		}
+		if w >= limit {
+			return "", 0, 0, nil, errors.new("websocket: response header too large")
+		}
+		if w >= len(buf) {
+			next_sz := len(buf) * 2
+			if next_sz > limit {
+				next_sz = limit
+			}
+			next := make([]u8, next_sz)
+			_ = copy(next, buf[:w])
+			buf = next
+		}
+		if w >= 3 {
+			checked = w - 3
+		} else {
+			checked = 0
+		}
+		n, err := conn.read(buf[w:])
+		if n > 0 {
+			w += n
+			// Check immediately even if err == io.eof() arrived with the head.
+			continue
+		}
+		if err != nil {
+			if err == io.eof() {
+				return "", 0, 0, nil, errors.new("websocket: unexpected EOF reading handshake response")
+			}
+			return "", 0, 0, nil, errors.wrap(err, "websocket: read handshake response")
+		}
+	}
+	return "", 0, 0, nil, errors.new("websocket: malformed handshake response")
+}
+
+fn parse_upgrade_response(raw str) (http.Header, i64, str, error) {
+	var h http.Header
+	line, rest, has_fields := strings.cut(raw, "\r\n")
+	if !has_fields {
+		rest = ""
+	}
+	proto, after, ok := strings.cut(line, " ")
+	if !ok || proto != "HTTP/1.1" {
+		return h, 0, "", errors.new("websocket: invalid handshake status line")
+	}
+	code_str, reason, _ := strings.cut(after, " ")
+	if len(code_str) != 3 || code_str[0] < '1' || code_str[0] > '9' ||
+		code_str[1] < '0' || code_str[1] > '9' || code_str[2] < '0' || code_str[2] > '9' {
+		return h, 0, "", errors.new("websocket: invalid handshake status code")
+	}
+	code := i64(code_str[0] - '0') * 100 + i64(code_str[1] - '0') * 10 + i64(code_str[2] - '0')
+	for len(rest) > 0 {
+		field, next, found := strings.cut(rest, "\r\n")
+		if !found {
+			next = ""
+		}
+		rest = next
+		colon := strings.index_byte(field, ':')
+		if colon <= 0 {
+			return h, 0, "", errors.new("websocket: malformed response header")
+		}
+		name := field[:colon]
+		val := field[colon + 1:]
+		if !valid_http_token(name) {
+			return h, 0, "", errors.new("websocket: invalid response header name")
+		}
+		for i := 0; i < len(val); i++ {
+			c := val[i]
+			if (c < ' ' && c != '\t') || c == 127 {
+				return h, 0, "", errors.new("websocket: invalid response header value")
+			}
+		}
+		h.add(name, trim_ows(val))
+	}
+	return h, code, reason, nil
+}

@@ -1,0 +1,116 @@
+// The system's trusted root certificates on Linux.
+
+import (
+	"encoding/pem"
+	"errors"
+	"os"
+	"strings"
+	"sync"
+)
+
+// CA bundles of common distributions, tried in order; the first that can
+// be read is used.
+fn system_cert_files() []str {
+	return []str{
+		// Debian, Ubuntu, Arch, Gentoo.
+		"/etc/ssl/certs/ca-certificates.crt",
+		// Fedora and RHEL 6.
+		"/etc/pki/tls/certs/ca-bundle.crt",
+		// openSUSE.
+		"/etc/ssl/ca-bundle.pem",
+		// OpenELEC.
+		"/etc/pki/tls/cacert.pem",
+		// CentOS and RHEL 7.
+		"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+		// Alpine.
+		"/etc/ssl/cert.pem",
+	}
+}
+
+// Directories of individual certificates, read when no bundle is found.
+fn system_cert_dirs() []str {
+	return []str{"/etc/ssl/certs", "/etc/pki/tls/certs"}
+}
+
+var system_once sync.Once
+var system_pool *CertPool
+var system_err error
+
+// Returns the system's trusted root certificates, loaded once from the
+// distribution's CA bundle. SSL_CERT_FILE names a bundle to use instead,
+// and SSL_CERT_DIR a colon-separated list of directories of certificates.
+// Certificates in the bundle that cannot be parsed are skipped. Returns
+// an error if no certificates are found.
+//
+// Each call returns a new pool, which the caller may add to. Revocation is
+// not checked: no CRLs, OCSP or stapled responses are consulted, so a
+// revoked certificate is trusted until it expires.
+pub fn system_cert_pool() (*CertPool, error) {
+	system_once.do(() => {
+		system_pool, system_err = load_system_roots()
+	})
+	if system_err != nil {
+		return nil, system_err
+	}
+	return system_pool.clone(), nil
+}
+
+fn load_system_roots() (*CertPool, error) {
+	pool := new_cert_pool()
+	files := system_cert_files()
+	if file, ok := os.lookup_env("SSL_CERT_FILE"); ok {
+		files = []str{file}
+	}
+	for _, file := range files {
+		data, err := os.read_file(file)
+		if err == nil {
+			add_pem_lenient(pool, data)
+			break
+		}
+	}
+	dirs := system_cert_dirs()
+	if dir, ok := os.lookup_env("SSL_CERT_DIR"); ok {
+		dirs = strings.split(dir, ":")
+	} else if len(pool.certs) > 0 {
+		dirs = nil
+	}
+	for _, dir := range dirs {
+		entries, err := os.read_dir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.is_dir {
+				continue
+			}
+			data, err := os.read_file(dir + "/" + entry.name)
+			if err == nil {
+				add_pem_lenient(pool, data)
+			}
+		}
+	}
+	if len(pool.certs) == 0 {
+		return nil, errors.new("x509: no system root certificates found")
+	}
+	return pool, nil
+}
+
+// Adds every CERTIFICATE block in data that parses, skipping the rest.
+fn add_pem_lenient(pool *CertPool, data []u8) void {
+	for len(data) > 0 {
+		block, rest := pem.decode(data) catch {
+			return
+		}
+		if block == nil {
+			return
+		}
+		data = rest
+		if block.label != "CERTIFICATE" {
+			continue
+		}
+		cert := parse_certificate(block.data) catch {
+			continue
+		}
+		_ = pool.add_cert(cert)
+	}
+}

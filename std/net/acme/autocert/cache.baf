@@ -1,0 +1,224 @@
+//! Automatic ACME certificate management helpers built on `net/acme`,
+//! `net/http`, and `net/tls`.
+//!
+//! This package provides challenge state storage (in-memory and distributed
+//! via `Cache`), the `http-01` handler, the `tls-alpn-01` `get_certificate`
+//! callback, `dns-01` zone discovery and propagation checking with an
+//! RFC 2136 (TSIG) provider, and challenge selection with per-name failure
+//! memory and shielded cleanup.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"net"
+	"net/acme"
+	"strings"
+)
+
+type CacheMissError struct {}
+
+pub fn (e *CacheMissError) error() str {
+	return "autocert: cache miss"
+}
+
+var cache_miss_value CacheMissError
+
+// Returns the sentinel error used by `Cache.get` when a key is not present.
+pub fn err_cache_miss() error {
+	return &cache_miss_value
+}
+
+// Persistent or shared key-value storage with per-key locking used for
+// distributed challenge solving and (by the manager) account and certificate
+// storage.
+//
+// Implementations must return an independent byte slice from `get` so callers
+// may safely clear sensitive material after use.
+//
+// Keys follow the layout `<ca>/accounts/<id>.json`, `<ca>/certs/<name>.pem`,
+// `<ca>/keys/<name>.key`, and `<ca>/challenges/<token>`.
+pub type Cache interface {
+	get(key str) ([]u8, error)
+	put(key str, data []u8) error
+	delete(key str) error
+	list(prefix str) ([]str, error)
+	lock(key str) error
+	unlock(key str) error
+}
+
+// Returns a stable, filesystem-safe `<ca>` key prefix derived from a CA
+// directory URL. Empty defaults to `acme.letsencrypt_directory`.
+pub fn ca_scope(directory_url str) str {
+	raw := strings.trim_space(directory_url)
+	if raw == "" {
+		raw = acme.letsencrypt_directory
+	}
+	raw = strings.trim_suffix(raw, "/")
+	sum := sha256.sum256([]u8(raw))
+	host := extract_scope_host(raw)
+	digest := hex.encode_to_string(sum[:8])
+	if host == "" {
+		return digest
+	}
+	return host + "-" + digest
+}
+
+fn extract_scope_host(raw str) str {
+	rest := raw
+	if idx := strings.index(rest, "://"); idx >= 0 {
+		rest = rest[idx + 3:]
+	}
+	if idx := strings.index(rest, "/"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	if idx := strings.index(rest, "?"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	if idx := strings.index(rest, "#"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	// Strip port if not bare IPv6.
+	if strings.has_prefix(rest, "[") {
+		if end := strings.index(rest, "]"); end > 1 {
+			rest = rest[1:end]
+		}
+	} else if idx := strings.index(rest, ":"); idx >= 0 {
+		rest = rest[:idx]
+	}
+	var b strings.Builder
+	prev_dash := false
+	for i := i64(0); i < len(rest) && b.len() < 48; i++ {
+		c := rest[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' {
+			_ = b.write_byte(c)
+			prev_dash = false
+		} else if !prev_dash && b.len() > 0 {
+			_ = b.write_byte('-')
+			prev_dash = true
+		}
+	}
+	out := strings.trim_suffix(strings.trim_prefix(b.string(), "."), ".")
+	if out == "" || out == "." || out == ".." || strings.contains(out, "..") {
+		return ""
+	}
+	return out
+}
+
+// Returns the cache key for a pending `http-01` challenge token.
+pub fn http01_cache_key(scope str, token str) (str, error) {
+	if !valid_scope(scope) {
+		return "", errors.new("autocert: invalid CA scope")
+	}
+	if !acme.valid_token(token) {
+		return "", errors.new("autocert: invalid http-01 challenge token")
+	}
+	return scope + "/challenges/" + token, nil
+}
+
+// Returns the cache key for a pending `tls-alpn-01` challenge domain.
+// Uses a dot-separated SHA-256 hex digest so keys stay fixed-length,
+// filesystem-safe, and disjoint from base64url `http-01` tokens.
+pub fn tls_alpn01_cache_key(scope str, domain str) (str, error) {
+	if !valid_scope(scope) {
+		return "", errors.new("autocert: invalid CA scope")
+	}
+	norm := try normalize_domain(domain)
+	sum := sha256.sum256([]u8(norm))
+	return scope + "/challenges/tls-alpn-01." + hex.encode_to_string(sum[:]), nil
+}
+
+fn valid_scope(scope str) bool {
+	if len(scope) == 0 || len(scope) > 128 || scope == "." || scope == ".." {
+		return false
+	}
+	for i := i64(0); i < len(scope); i++ {
+		c := scope[i]
+		ok := (c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') ||
+			c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return !strings.contains(scope, "..")
+}
+
+// Normalizes and validates a DNS domain name as a lowercase IDNA A-label
+// without a trailing dot. Rejects empty names, IP literals, dotless names,
+// wildcards, and invalid labels.
+pub fn normalize_domain(name str) (str, error) {
+	trimmed := strings.trim_space(name)
+	for strings.has_suffix(trimmed, ".") {
+		trimmed = trimmed[:len(trimmed) - 1]
+	}
+	if trimmed == "" {
+		return "", errors.new("autocert: empty domain name")
+	}
+	raw := try idna_to_ascii(trimmed)
+	if raw == "" {
+		return "", errors.new("autocert: empty domain name")
+	}
+	if len(raw) > 253 {
+		return "", errors.new("autocert: domain name too long")
+	}
+	if _, err := net.parse_ip(raw); err == nil {
+		return "", errors.new("autocert: IP literal is not a supported domain name: " + raw)
+	}
+	if !strings.contains(raw, ".") {
+		return "", errors.new("autocert: domain name must contain a dot: " + raw)
+	}
+	if !is_valid_hostname(raw) {
+		return "", errors.new("autocert: invalid domain name: " + raw)
+	}
+	return raw, nil
+}
+
+// Normalizes a domain name for `dns-01`, stripping a leading `*.` wildcard
+// prefix if present (RFC 8555 §8.4).
+fn normalize_dns01_domain(name str) (str, error) {
+	raw := strings.trim_space(name)
+	if strings.has_prefix(raw, "*.") {
+		raw = raw[2:]
+	}
+	return normalize_domain(raw)
+}
+
+fn is_valid_hostname(name str) bool {
+	if len(name) == 0 || len(name) > 253 {
+		return false
+	}
+	label_len := i64(0)
+	prev := u8('.')
+	has_non_numeric := false
+	for i := i64(0); i < len(name); i++ {
+		c := name[i]
+		if (c >= 'a' && c <= 'z') || c == '_' {
+			has_non_numeric = true
+			label_len++
+		} else if c >= '0' && c <= '9' {
+			label_len++
+		} else if c == '-' {
+			if prev == '.' {
+				return false
+			}
+			has_non_numeric = true
+			label_len++
+		} else if c == '.' {
+			if prev == '.' || prev == '-' {
+				return false
+			}
+			label_len = 0
+		} else {
+			return false
+		}
+		if label_len > 63 {
+			return false
+		}
+		prev = c
+	}
+	return prev != '.' && prev != '-' && has_non_numeric
+}

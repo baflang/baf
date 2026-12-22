@@ -1,0 +1,669 @@
+// The client handshake and connection, driven by scripted servers: the
+// RFC 8448 trace, and handshakes built from this package's own messages.
+
+import (
+	"crypto/ecdh"
+	"crypto/ed25519"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net"
+	"task"
+	"testing"
+	"time"
+)
+
+// ScriptConn is an in-memory net.Conn. Reads return the server's bytes in
+// chunks. Each write is passed to `respond`, if set, which returns more
+// bytes for the server's side.
+type ScriptConn struct {
+	input              []u8
+	chunk              i64
+	written            []u8
+	respond            fn([]u8) []u8
+	closed             bool
+	closes             i64
+	// Return a short write without an error on the specified write after
+	// this counter is set. Zero leaves writes unchanged.
+	writes_until_short i64
+	// Writes block until the writing task is canceled, like writes to a
+	// peer that has stopped reading.
+	stall              bool
+}
+
+fn (s *ScriptConn) read(buf []u8) (i64, error) {
+	if len(s.input) == 0 {
+		return 0, io.eof()
+	}
+	n := len(buf)
+	if s.chunk > 0 && n > s.chunk {
+		n = s.chunk
+	}
+	if n > len(s.input) {
+		n = len(s.input)
+	}
+	_ = copy(buf, s.input[:n])
+	s.input = s.input[n:]
+	return n, nil
+}
+
+fn (s *ScriptConn) write(data []u8) (i64, error) {
+	if s.writes_until_short > 0 {
+		s.writes_until_short--
+		if s.writes_until_short == 0 {
+			return len(data) / 2, nil
+		}
+	}
+	if s.stall {
+		task.sleep(time.seconds(3600))
+		return 0, task.check_canceled()
+	}
+	s.written = append(s.written, ...data)
+	if s.respond != nil {
+		s.input = append(s.input, ...s.respond(data))
+	}
+	return len(data), nil
+}
+
+fn (s *ScriptConn) close() error {
+	s.closed = true
+	s.closes++
+	return nil
+}
+
+fn (s *ScriptConn) local_addr() net.TCPAddr {
+	return net.TCPAddr{ip: "127.0.0.1", port: 1}
+}
+
+fn (s *ScriptConn) remote_addr() net.TCPAddr {
+	return net.TCPAddr{ip: "127.0.0.1", port: 2}
+}
+
+fn concat_hex(parts []str) []u8 {
+	var out []u8
+	for _, part := range parts {
+		out = append(out, ...from_hex(part))
+	}
+	return out
+}
+
+// Returns a client connection that replays the client of RFC 8448,
+// section 3: its ClientHello and X25519 key, against the server's records.
+fn rfc8448_client(t *testing.T, server []u8, chunk i64) (*Conn, *ScriptConn) {
+	transport := &ScriptConn{input: server, chunk: chunk}
+	// RFC 8448's certificate has an RSA-1024 key, which this package
+	// does not accept.
+	c := client(transport, &Config{insecure_skip_verify: true, skip_certificate_verify: true})
+	hello, err := parse_client_hello(from_hex(rfc8448_client_hello))
+	t.assert(err == nil, "parse ClientHello")
+	key, err := ecdh.new_private_key(.x25519, from_hex(rfc8448_client_private_key))
+	t.assert(err == nil, "client key")
+	c.prepared = &ClientHandshake{
+		config: &c.config,
+		hello: hello,
+		key_shares: []PrivateKeyShare{PrivateKeyShare{group: group_x25519, classical: key}},
+	}
+	return c, transport
+}
+
+fn rfc8448_server_stream() []u8 {
+	return concat_hex([]str{
+		rfc8448_server_hello_record,
+		rfc8448_server_flight_record,
+		rfc8448_new_session_ticket_record,
+		rfc8448_server_data_record,
+		rfc8448_server_alert_record,
+	})
+}
+
+fn run_rfc8448_client(t *testing.T, chunk i64) void {
+	c, transport := rfc8448_client(t, rfc8448_server_stream(), chunk)
+	t.assert(c.handshake() == nil, "handshake")
+	state := c.connection_state()
+	t.assert(state.version == version_tls13, "version")
+	t.assert(state.cipher_suite == suite_aes_128_gcm_sha256, "cipher suite")
+	t.assert(state.group == group_x25519 && !state.hybrid_key_exchange, "group")
+	t.assert(state.signature_scheme == scheme_rsa_pss_rsae_sha256, "signature scheme")
+	t.assert(len(state.peer_certificates) == 1, "peer certificate")
+	t.assert(state.server_name == "server", "server name")
+
+	n, err := c.write(from_hex(rfc8448_client_data))
+	t.assert(err == nil && n == 50, "write")
+	// The NewSessionTicket before the data is read and discarded.
+	data, err := io.read_all(c)
+	t.assert(err == nil && hex_is(data, rfc8448_server_data), "read until close_notify")
+	n, err = c.read(make([]u8, 10))
+	t.assert(n == 0 && errors.is(err, io.eof()), "read after close_notify")
+	t.assert(c.close() == nil && transport.closed, "close")
+
+	want := concat_hex([]str{
+		rfc8448_client_hello_record,
+		rfc8448_client_finished_record,
+		rfc8448_client_data_record,
+		rfc8448_client_alert_record,
+	})
+	t.assert(hex_is(transport.written, hex_of(want)), "client's records")
+}
+
+fn hex_of(b []u8) str {
+	return hex.encode_to_string(b)
+}
+
+fn set_close_notify_timeout(ns i64) void {
+	close_notify_timeout_ns = ns
+}
+
+// close gives up on close_notify when the peer stops reading, even when
+// the closing task has been canceled, and still closes the connection.
+fn test_close_with_stalled_peer(t *testing.T) void {
+	saved := close_notify_timeout_ns
+	close_notify_timeout_ns = 50 * time.millisecond
+	defer set_close_notify_timeout(saved)
+	for _, canceled := range []bool{false, true} {
+		c, transport := rfc8448_client(t, rfc8448_server_stream(), 0)
+		t.assert(c.handshake() == nil, "handshake")
+		transport.stall = true
+		start := time.monotonic_now()
+		if canceled {
+			_ = task.with_timeout(time.milliseconds(1), (scope task.Scope) error => {
+				task.sleep(time.milliseconds(20))
+				t.assert(c.close() == nil, "close when canceled")
+				return nil
+			})
+		} else {
+			t.assert(c.close() == nil, "close")
+		}
+		elapsed := time.monotonic_now() - start
+		t.assert(transport.closed, "underlying connection closed")
+		t.assert(elapsed < 2 * time.second, "close returned in time")
+	}
+}
+
+fn test_client_rfc8448(t *testing.T) void {
+	run_rfc8448_client(t, 0)
+	run_rfc8448_client(t, 1)
+	run_rfc8448_client(t, 13)
+}
+
+// A fake server with the Ed25519 chain in chain.test.baf.
+fn verifying_server(t *testing.T) *FakeServer {
+	s := new_fake_server(t)
+	s.chain = [][]u8{from_hex(tls_chain_leaf), from_hex(tls_chain_intermediate)}
+	key, err := ed25519.new_key_from_seed(from_hex(tls_chain_leaf_seed))
+	t.assert(err == nil, "leaf key")
+	s.leaf_key = key
+	s.scheme = scheme_ed25519
+	return s
+}
+
+fn verifying_config(t *testing.T, root str) Config {
+	roots := x509.new_cert_pool()
+	t.assert(roots.append_certs_from_pem([]u8(root)) == nil, "root")
+	return Config{server_name: "www.example.test", root_cas: roots}
+}
+
+fn test_client_rejects_certificate_without_digital_signature(t *testing.T) void {
+	for _, skip := range []bool{false, true} {
+		s := verifying_server(t)
+		s.chain[0] = from_hex(tls_chain_bad_key_usage_leaf)
+		config := verifying_config(t, tls_chain_root)
+		config.insecure_skip_verify = skip
+		c, _ := s.client(config)
+		expect_alert(t, c.handshake(), .bad_certificate, "leaf key usage forbids TLS signatures")
+	}
+}
+
+fn test_client_verifies_server(t *testing.T) void {
+	s := verifying_server(t)
+	c, _ := s.client(verifying_config(t, tls_chain_root))
+	t.assert(c.handshake() == nil && s.client_finished_ok, "handshake")
+	state := c.connection_state()
+	t.assert(state.signature_scheme == scheme_ed25519, "signature scheme")
+	t.assert(len(state.peer_certificates) == 2, "peer certificates")
+	t.assert(len(state.verified_chains) == 1 && len(state.verified_chains[0]) == 3, "verified chain")
+	t.assert(state.verified_chains[0][2].subject.common_name == "Root", "chain ends at the root")
+}
+
+fn test_client_rejects_unverified_server(t *testing.T) void {
+	// Signed by a different root with the same name.
+	s := verifying_server(t)
+	err := handshake_with(s, verifying_config(t, tls_chain_impostor_root))
+	expect_alert(t, err, .unknown_ca, "unknown root")
+	t.assert(len(s.client_alert) == 2 && s.client_alert[1] == 48, "client sent unknown_ca")
+
+	s = verifying_server(t)
+	config := verifying_config(t, tls_chain_root)
+	config.server_name = "example.org"
+	expect_alert(t, handshake_with(s, config), .bad_certificate, "wrong name")
+
+	// Without the intermediate the chain does not reach the root.
+	s = verifying_server(t)
+	s.chain = s.chain[:1]
+	expect_alert(t, handshake_with(s, verifying_config(t, tls_chain_root)), .unknown_ca, "missing intermediate")
+
+	s = verifying_server(t)
+	s.bad_signature = true
+	expect_alert(t, handshake_with(s, verifying_config(t, tls_chain_root)), .decrypt_error, "bad CertificateVerify")
+	t.assert(!s.client_finished_ok, "no client Finished")
+
+	// insecure_skip_verify skips the chain, not the signature, as in Go.
+	s = verifying_server(t)
+	s.bad_signature = true
+	expect_alert(t, handshake_with(s, Config{server_name: "www.example.test", insecure_skip_verify: true}), .decrypt_error, "bad CertificateVerify without chain checks")
+	t.assert(!s.client_finished_ok, "no client Finished without chain checks")
+	s = verifying_server(t)
+	t.assert(handshake_with(s, Config{server_name: "www.example.test", insecure_skip_verify: true}) == nil, "good CertificateVerify without chain checks")
+
+	// An Ed25519 certificate with a CertificateVerify that claims ECDSA.
+	s = verifying_server(t)
+	s.scheme = scheme_ecdsa_secp256r1_sha256
+	expect_alert(t, handshake_with(s, verifying_config(t, tls_chain_root)), .illegal_parameter, "scheme for another key type")
+
+	s = verifying_server(t)
+	s.scheme = scheme_rsa_pss_rsae_sha256
+	expect_alert(t, handshake_with(s, verifying_config(t, tls_chain_root)), .illegal_parameter, "RSA-PSS from an Ed25519 key")
+
+	// PKCS #1 v1.5 is offered for certificates only.
+	s = verifying_server(t)
+	s.scheme = scheme_rsa_pkcs1_sha256
+	expect_alert(t, handshake_with(s, verifying_config(t, tls_chain_root)), .illegal_parameter, "PKCS #1 v1.5 CertificateVerify")
+}
+
+// Without root_cas the client uses the system's roots, which do not
+// include the test chain's.
+fn test_client_uses_system_roots(t *testing.T) void {
+	if _, err := x509.system_cert_pool(); err != nil {
+		return
+	}
+	s := verifying_server(t)
+	config := verifying_config(t, tls_chain_root)
+	config.root_cas = nil
+	config.key_share_groups = []u16{group_x25519}
+	c := client(&ScriptConn{respond: s.respond}, &config)
+	expect_alert(t, c.handshake(), .unknown_ca, "test root is not a system root")
+}
+
+fn test_client_config_requires_name(t *testing.T) void {
+	transport := &ScriptConn{}
+	c := client(transport, nil)
+	err := c.handshake()
+	t.assert(err != nil && err.error() == "tls: either server_name or insecure_skip_verify must be set", "error")
+	t.assert(transport.closed && c.handshake() == err, "failed handshake closes the transport and retains the error")
+	t.assert(c.close() == nil && transport.closes == 1, "closing again is safe")
+}
+
+fn expect_alert(t *testing.T, err error, alert Alert, what str) void {
+	alert_err, ok := errors.as<*AlertError>(err)
+	t.assert(ok && alert_err.alert == alert && !alert_err.remote, what)
+	if !ok || alert_err.alert != alert {
+		if err == nil {
+			t.error("    got no error")
+		} else {
+			t.error("    got " + err.error())
+		}
+	}
+}
+
+// Runs a handshake against s and returns its error.
+fn handshake_with(s *FakeServer, config Config) error {
+	c, _ := s.client(config)
+	return c.handshake()
+}
+
+fn test_client_fake_server(t *testing.T) void {
+	for _, id := range []u16{suite_aes_128_gcm_sha256, suite_aes_256_gcm_sha384, suite_chacha20_poly1305_sha256} {
+		s := new_fake_server(t)
+		s.suite_id = id
+		s.after = []ScriptRecord{ScriptRecord{content_type: content_application_data, data: []u8("from server")}}
+		c, _ := s.client(Config{})
+		t.assert(c.handshake() == nil, "handshake")
+		t.assert(s.client_finished_ok, "client Finished")
+		t.assert(c.connection_state().cipher_suite == id, "suite")
+		_, err := c.write([]u8("from client"))
+		t.assert(err == nil, "write")
+		buf := make([]u8, 64)
+		n, err := c.read(buf)
+		t.assert(err == nil && str(buf[:n]) == "from server", "read")
+		t.assert(str(s.client_data) == "from client", "server received")
+		_, err = c.read(buf)
+		t.assert(errors.is(err, io.unexpected_eof()), "truncation is not a clean end")
+	}
+}
+
+fn test_client_compatibility_mode(t *testing.T) void {
+	// The client sends one change_cipher_spec after its ClientHello and
+	// accepts one from the server.
+	s := new_fake_server(t)
+	s.ccs_in_flight = true
+	c, transport := s.client(Config{})
+	t.assert(c.handshake() == nil && s.client_finished_ok, "handshake")
+	hello_len := record_header_size + (i64(transport.written[3]) << 8 | i64(transport.written[4]))
+	ccs := transport.written[hello_len:hello_len + 6]
+	t.assert(hex_of(ccs) == "140303000101", "client change_cipher_spec")
+	t.assert(len(s.client_hellos) == 1 && len(s.client_hellos[0].session_id) == 32, "legacy_session_id")
+
+	// After the handshake, change_cipher_spec is an unexpected message.
+	s = new_fake_server(t)
+	s.after = []ScriptRecord{ScriptRecord{content_type: content_change_cipher_spec, data: []u8{1}, plaintext: true}}
+	c, _ = s.client(Config{})
+	_, err := c.read(make([]u8, 1))
+	expect_alert(t, err, .unexpected_message, "change_cipher_spec after the handshake")
+	t.assert(len(s.client_alert) == 2 && s.client_alert[1] == 10, "client sent unexpected_message")
+}
+
+fn test_client_hello_contents(t *testing.T) void {
+	s := new_fake_server(t)
+	config := Config{
+		server_name: "Example.Test.",
+		alpn_protocols: []str{"h2", "http/1.1"},
+		key_share_groups: []u16{group_x25519_mlkem768, group_x25519},
+	}
+	t.assert(handshake_with(s, config) == nil, "handshake")
+	hello := s.client_hellos[0]
+	t.assert(hello.server_name == "Example.Test", "SNI without the trailing dot")
+	t.assert(len(hello.alpn_protocols) == 2 && hello.alpn_protocols[0] == "h2", "ALPN")
+	t.assert(u16s_equal(hello.supported_versions, []u16{version_tls13}), "versions")
+	t.assert(u16s_equal(hello.supported_groups, []u16{group_x25519_mlkem768, group_x25519, group_secp256r1, group_secp384r1}), "groups")
+	t.assert(len(hello.key_shares) == 2, "two key shares")
+	t.assert(len(hello.key_shares[0].data) == 1184 + 32, "hybrid key share size")
+	t.assert(len(hello.psk_modes) == 0 && hello.pre_shared_key == nil, "no PSK")
+
+	s = new_fake_server(t)
+	s.capture_only = true
+	config = Config{server_name: "192.0.2.1", require_hybrid_key_exchange: true, key_share_groups: []u16{group_x25519_mlkem768}}
+	_ = handshake_with(s, config)
+	hello = s.client_hellos[0]
+	t.assert(hello.server_name == "", "no SNI for an IP address")
+	t.assert(u16s_equal(hello.supported_groups, []u16{group_x25519_mlkem768}), "hybrid only")
+}
+
+fn test_client_hello_retry(t *testing.T) void {
+	s := new_fake_server(t)
+	s.retry_group = group_x25519
+	s.retry_cookie = []u8("cookie!")
+	c, _ := s.client(Config{key_share_groups: []u16{group_x25519_mlkem768}})
+	t.assert(c.handshake() == nil && s.client_finished_ok, "handshake after HelloRetryRequest")
+	t.assert(len(s.client_hellos) == 2, "two ClientHellos")
+	second := s.client_hellos[1]
+	t.assert(str(second.cookie) == "cookie!", "cookie echoed")
+	t.assert(len(second.key_shares) == 1 && second.key_shares[0].group == group_x25519, "requested key share")
+	t.assert(hex_of(second.random) == hex_of(s.client_hellos[0].random), "same random")
+	t.assert(c.connection_state().group == group_x25519, "group")
+
+	// A retry for a group that already has a key share changes nothing.
+	s = new_fake_server(t)
+	s.retry_group = group_x25519
+	expect_alert(t, handshake_with(s, Config{}), .illegal_parameter, "retry for an offered key share")
+
+	// A retry for a group that was not offered (secp521r1).
+	s = new_fake_server(t)
+	s.retry_group = 0x0019
+	expect_alert(t, handshake_with(s, Config{}), .illegal_parameter, "retry for an unoffered group")
+
+	// The server cannot start its ServerHello before the second ClientHello.
+	s = new_fake_server(t)
+	s.retry_group = group_secp384r1
+	s.after_retry = []u8{msg_server_hello}
+	expect_alert(t, handshake_with(s, Config{}), .unexpected_message, "partial ServerHello after HelloRetryRequest")
+	t.assert(len(s.client_hellos) == 1, "no second ClientHello")
+
+	s = new_fake_server(t)
+	s.retry_group = group_secp384r1
+	s.bad_legacy_version = true
+	expect_alert(t, handshake_with(s, Config{}), .decode_error, "HelloRetryRequest with invalid legacy_version")
+	s = new_fake_server(t)
+	s.bad_legacy_version = true
+	expect_alert(t, handshake_with(s, Config{}), .decode_error, "ServerHello with invalid legacy_version")
+}
+
+fn test_client_initial_key_shares(t *testing.T) void {
+	// An empty key_share extension differs from omitting the extension.
+	config := Config{server_name: "example.test", key_share_groups: make([]u16, 0)}
+	hs, err := new_client_handshake(&config)
+	t.assert(err == nil, "empty initial key shares")
+	if err != nil {
+		return
+	}
+	t.assert(len(hs.hello.key_shares) == 0 && has_extension(hs.hello.extensions, ext_key_share), "empty key_share extension is present")
+	hello, err := parse_client_hello(hs.hello.marshal())
+	t.assert(err == nil && has_extension(hello.extensions, ext_key_share), "empty extension survives re-encoding")
+
+	s := new_fake_server(t)
+	s.retry_group = group_x25519
+	c, _ := s.client(config)
+	t.assert(c.handshake() == nil && s.client_finished_ok && len(s.client_hellos) == 2, "empty shares trigger HelloRetryRequest")
+	t.assert(len(s.client_hellos[1].key_shares) == 1 && s.client_hellos[1].key_shares[0].group == group_x25519, "second hello has the requested share")
+
+	// The initial shares can be a noncontiguous subset of supported_groups.
+	config.groups = []u16{group_x25519, group_x25519_mlkem768, group_secp256r1}
+	config.key_share_groups = []u16{group_x25519, group_secp256r1}
+	hs, err = new_client_handshake(&config)
+	t.assert(err == nil && len(hs.hello.key_shares) == 2 && hs.hello.key_shares[1].group == group_secp256r1, "custom ordered shares")
+	for _, shares := range [][]u16{
+		[]u16{group_secp256r1, group_x25519},
+		[]u16{group_x25519, group_x25519},
+		[]u16{group_secp384r1},
+	} {
+		config.key_share_groups = shares
+		_, err = new_client_handshake(&config)
+		t.assert(err != nil, "invalid key share selection rejected")
+	}
+	config.require_hybrid_key_exchange = true
+	config.key_share_groups = []u16{group_x25519}
+	_, err = new_client_handshake(&config)
+	t.assert(err != nil, "custom shares respect strict hybrid policy")
+}
+
+// secp256r1 is offered by default without a key share, and used after a
+// HelloRetryRequest for it.
+fn test_client_secp256r1(t *testing.T) void {
+	config := Config{server_name: "example.test"}
+	hs, err := new_client_handshake(&config)
+	t.assert(err == nil, "client hello")
+	if err != nil {
+		return
+	}
+	hello := hs.hello
+	t.assert(contains_u16(hello.supported_groups, group_secp256r1), "secp256r1 offered")
+	t.assert(len(hello.key_shares) == 2 && hello.key_shares[0].group == group_x25519_mlkem768 && hello.key_shares[1].group == group_x25519, "no secp256r1 key share")
+
+	s := new_fake_server(t)
+	s.retry_group = group_secp256r1
+	c, _ := s.client(Config{key_share_groups: []u16{group_x25519}})
+	t.assert(c.handshake() == nil && s.client_finished_ok, "handshake after HelloRetryRequest for secp256r1")
+	second := s.client_hellos[1]
+	t.assert(len(second.key_shares) == 1 && second.key_shares[0].group == group_secp256r1, "secp256r1 key share")
+	t.assert(len(second.key_shares[0].data) == 65 && second.key_shares[0].data[0] == 4, "uncompressed point")
+	state := c.connection_state()
+	t.assert(state.group == group_secp256r1 && !state.hybrid_key_exchange, "secp256r1 negotiated")
+	t.assert(group_name(state.group) == "secp256r1", "group name")
+
+	// With secp256r1 as the only group, the first ClientHello has its share.
+	config = Config{server_name: "example.test", groups: []u16{group_secp256r1}}
+	hs, err = new_client_handshake(&config)
+	t.assert(err == nil && len(hs.hello.key_shares) == 1 && hs.hello.key_shares[0].group == group_secp256r1, "only secp256r1")
+}
+
+fn test_client_secp384r1(t *testing.T) void {
+	s := new_fake_server(t)
+	s.retry_group = group_secp384r1
+	c, _ := s.client(Config{})
+	t.assert(c.handshake() == nil && s.client_finished_ok, "handshake after HelloRetryRequest for secp384r1")
+	second := s.client_hellos[1]
+	t.assert(len(second.key_shares) == 1 && second.key_shares[0].group == group_secp384r1, "secp384r1 key share")
+	t.assert(len(second.key_shares[0].data) == 97 && second.key_shares[0].data[0] == 4, "uncompressed point")
+	state := c.connection_state()
+	t.assert(state.group == group_secp384r1 && state.hello_retry_request && !state.hybrid_key_exchange, "secp384r1 negotiated")
+	key, share := generate_key_share(group_secp384r1)
+	share[len(share) - 1] ^= 1
+	_, err := key.shared_secret(share)
+	expect_alert(t, err, .illegal_parameter, "invalid P-384 point")
+}
+
+// A server's secp256r1 share must be a point on the curve.
+fn test_client_rejects_bad_secp256r1_share(t *testing.T) void {
+	key := ecdh.generate_key(.p256)
+	k := PrivateKeyShare{group: group_secp256r1, classical: key}
+	good := key.public_key().bytes()
+	_, err := k.shared_secret(good)
+	t.assert(err == nil, "valid share")
+
+	off := key.public_key().bytes()
+	off[64] ^= 1
+	_, err = k.shared_secret(off)
+	expect_alert(t, err, .illegal_parameter, "point not on the curve")
+
+	compressed := key.public_key().bytes()[:33]
+	compressed[0] = 2 + (good[64] & 1)
+	_, err = k.shared_secret(compressed)
+	expect_alert(t, err, .illegal_parameter, "compressed point")
+
+	_, err = k.shared_secret([]u8{0})
+	expect_alert(t, err, .illegal_parameter, "point at infinity")
+
+	_, err = k.shared_secret(make([]u8, 65))
+	expect_alert(t, err, .illegal_parameter, "zero point")
+}
+
+fn test_client_rejects_server_hello(t *testing.T) void {
+	s := new_fake_server(t)
+	s.wrong_session_id = true
+	expect_alert(t, handshake_with(s, Config{}), .illegal_parameter, "session id not echoed")
+
+	s = new_fake_server(t)
+	s.unknown_sh_extension = true
+	expect_alert(t, handshake_with(s, Config{}), .unsupported_extension, "unsolicited extension")
+
+	s = new_fake_server(t)
+	s.key_share_group = group_x25519_mlkem768
+	expect_alert(t, handshake_with(s, Config{}), .illegal_parameter, "key share for a group without a share")
+
+	s = new_fake_server(t)
+	s.suite_id = suite_aes_256_gcm_sha384
+	expect_alert(
+		t,
+		handshake_with(s, Config{cipher_suites: []u16{suite_aes_128_gcm_sha256}}),
+		.illegal_parameter,
+		"cipher suite not offered",
+	)
+
+	s = new_fake_server(t)
+	s.split_key_change = true
+	expect_alert(t, handshake_with(s, Config{}), .unexpected_message, "message across the key change")
+}
+
+fn test_client_rejects_server_flight(t *testing.T) void {
+	s := new_fake_server(t)
+	s.bad_finished = true
+	expect_alert(t, handshake_with(s, Config{}), .decrypt_error, "wrong server Finished")
+	t.assert(len(s.client_alert) == 2 && s.client_alert[0] == 2 && s.client_alert[1] == 51, "decrypt_error sent")
+
+	s = new_fake_server(t)
+	s.scheme = 0x0a0a
+	expect_alert(t, handshake_with(s, Config{}), .illegal_parameter, "signature scheme not offered")
+
+	s = new_fake_server(t)
+	s.ee.alpn_protocol = "h2"
+	expect_alert(t, handshake_with(s, Config{}), .unsupported_extension, "ALPN not offered")
+
+	s = new_fake_server(t)
+	s.ee.alpn_protocol = "h2"
+	expect_alert(
+		t,
+		handshake_with(s, Config{alpn_protocols: []str{"http/1.1"}}),
+		.illegal_parameter,
+		"ALPN protocol not offered",
+	)
+
+	s = new_fake_server(t)
+	s.ee.alpn_protocol = "http/1.1"
+	c, _ := s.client(Config{alpn_protocols: []str{"h2", "http/1.1"}})
+	t.assert(c.handshake() == nil && c.connection_state().alpn_protocol == "http/1.1", "ALPN")
+
+	s = new_fake_server(t)
+	s.ee.server_name_ack = true
+	t.assert(handshake_with(s, Config{}) == nil, "server_name acknowledged")
+
+	s = new_fake_server(t)
+	s.ee.early_data = true
+	expect_alert(t, handshake_with(s, Config{}), .unsupported_extension, "early_data not offered")
+
+	s = new_fake_server(t)
+	s.cert_request = true
+	t.assert(handshake_with(s, Config{}) == nil && s.client_finished_ok, "CertificateRequest")
+	t.assert(s.client_empty_cert, "empty client Certificate")
+}
+
+fn test_client_post_handshake(t *testing.T) void {
+	// A KeyUpdate that requests one in return.
+	update := KeyUpdate{request_update: true}
+	s := new_fake_server(t)
+	s.after = []ScriptRecord{
+		ScriptRecord{content_type: content_handshake, data: update.marshal(), update_keys: true},
+		ScriptRecord{content_type: content_handshake, data: update.marshal(), update_keys: true},
+		ScriptRecord{content_type: content_handshake, data: update.marshal(), update_keys: true},
+		ScriptRecord{content_type: content_application_data, data: []u8("new keys")},
+	}
+	c, _ := s.client(Config{})
+	buf := make([]u8, 64)
+	n, err := c.read(buf)
+	t.assert(err == nil && str(buf[:n]) == "new keys", "data after KeyUpdate")
+	t.assert(s.client_key_updates == 0, "reply waits for the next application write")
+	_, err = c.write([]u8("reply"))
+	t.assert(err == nil && str(s.client_data) == "reply", "client data under its new keys")
+	t.assert(s.client_key_updates == 1, "client coalesced three KeyUpdate requests into one reply")
+
+	// Tickets are read and discarded; data split across records arrives.
+	ticket := NewSessionTicket{lifetime: 60, nonce: []u8{0}, ticket: []u8("ticket")}
+	s = new_fake_server(t)
+	s.after = []ScriptRecord{
+		ScriptRecord{content_type: content_handshake, data: ticket.marshal()},
+		ScriptRecord{content_type: content_application_data, data: []u8("ab")},
+		ScriptRecord{content_type: content_application_data, data: nil},
+		ScriptRecord{content_type: content_application_data, data: []u8("cd")},
+		ScriptRecord{content_type: content_alert, data: []u8{1, 0}},
+	}
+	c, _ = s.client(Config{})
+	data, err := io.read_all(c)
+	t.assert(err == nil && str(data) == "abcd", "data around a ticket and an empty record")
+
+	// A KeyUpdate that shares its record with another message.
+	s = new_fake_server(t)
+	both := append(update.marshal(), ...ticket.marshal())
+	s.after = []ScriptRecord{ScriptRecord{content_type: content_handshake, data: both}}
+	c, _ = s.client(Config{})
+	_, err = c.read(buf)
+	expect_alert(t, err, .unexpected_message, "KeyUpdate not at the end of its record")
+
+	// As many empty records as allowed, then one too many.
+	s = new_fake_server(t)
+	for i := 0; i < max_useless_records; i++ {
+		s.after = append(s.after, ScriptRecord{content_type: content_application_data, data: nil})
+	}
+	s.after = append(s.after, ScriptRecord{content_type: content_application_data, data: []u8("end")})
+	c, _ = s.client(Config{})
+	n, err = c.read(buf)
+	t.assert(err == nil && str(buf[:n]) == "end", "data after empty records")
+	s = new_fake_server(t)
+	for i := 0; i <= max_useless_records; i++ {
+		s.after = append(s.after, ScriptRecord{content_type: content_application_data, data: nil})
+	}
+	c, _ = s.client(Config{})
+	_, err = c.read(buf)
+	expect_alert(t, err, .unexpected_message, "empty records")
+
+	// A fatal alert from the server.
+	s = new_fake_server(t)
+	s.after = []ScriptRecord{ScriptRecord{content_type: content_alert, data: []u8{2, 80}}}
+	c, transport := s.client(Config{})
+	_, err = c.read(buf)
+	alert_err, ok := errors.as<*AlertError>(err)
+	t.assert(ok && alert_err.remote && alert_err.alert == .internal_error, "remote alert")
+	_, err2 := c.read(buf)
+	t.assert(err2 == err, "the alert ends reading")
+	n, err2 = c.write([]u8("must not be sent"))
+	t.assert(n == 0 && err2 == err && len(s.client_data) == 0, "the alert ends writing")
+	t.assert(len(s.client_alert) == 0, "no alert in reply")
+	t.assert(transport.closed && c.close() == nil && transport.closes == 1, "the alert closes the transport once")
+}

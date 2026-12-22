@@ -1,0 +1,202 @@
+// Flattened JWS (RFC 7515), JWK (RFC 7517), JWK Thumbprint (RFC 7638),
+// and External Account Binding (RFC 8555 §7.3.4) for ECDSA P-256 (`ES256`).
+
+import (
+	"crypto/ecdsa"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+)
+
+// Public JSON Web Key for an elliptic-curve key (RFC 7517 / RFC 7518 §6.2).
+// Fields are declared in lexicographic order so JSON marshaling matches the
+// canonical thumbprint encoding defined in RFC 7638 §3.
+pub type JWK struct {
+	@json.Field{name: "crv"}
+	pub crv str
+	@json.Field{name: "kty"}
+	pub kty str
+	@json.Field{name: "x"}
+	pub x str
+	@json.Field{name: "y"}
+	pub y str
+}
+
+// Flattened JWS JSON serialization (RFC 7515 §7.2.2).
+pub type JWS struct {
+	@json.Field{name: "protected"}
+	pub protected str
+	// Empty string represents an empty payload for POST-as-GET (RFC 8555 §6.3).
+	@json.Field{name: "payload"}
+	pub payload str
+	@json.Field{name: "signature"}
+	pub signature str
+}
+
+type jws_protected_header struct {
+	@json.Field{name: "alg"}
+	pub alg str
+	@json.Field{name: "jwk", omit_empty: true}
+	pub jwk *JWK
+	@json.Field{name: "kid", omit_empty: true}
+	pub kid str
+	@json.Field{name: "nonce", omit_empty: true}
+	pub nonce str
+	@json.Field{name: "url", omit_empty: true}
+	pub url str
+}
+
+// Extracts an ECDSA P-256 JWK from an X.509 `PublicKeyInfo`.
+pub fn jwk_from_public_key(info *x509.PublicKeyInfo) (*JWK, error) {
+	if info == nil {
+		return nil, errors.new("acme: nil public key")
+	}
+	ec := try info.ecdsa_key()
+	if ec.curve() != .p256 {
+		return nil, errors.new("acme: only ECDSA P-256 keys are supported for ES256")
+	}
+	raw := ec.bytes()
+	if len(raw) != 65 || raw[0] != 0x04 {
+		return nil, errors.new("acme: invalid uncompressed P-256 public key")
+	}
+	return &JWK{
+		crv: "P-256",
+		kty: "EC",
+		x: base64.raw_url.encode_to_string(raw[1:33]),
+		y: base64.raw_url.encode_to_string(raw[33:65]),
+	}, nil
+}
+
+// Extracts an ECDSA P-256 JWK from an X.509 `PrivateKey`.
+pub fn jwk_from_private_key(key *x509.PrivateKey) (*JWK, error) {
+	if key == nil {
+		return nil, errors.new("acme: nil private key")
+	}
+	pub_info := try key.public_key()
+	return jwk_from_public_key(pub_info)
+}
+
+// Computes the unpadded base64url SHA-256 JWK thumbprint (RFC 7638).
+pub fn (jwk *JWK) thumbprint() (str, error) {
+	if jwk == nil || jwk.kty != "EC" || jwk.crv != "P-256" || jwk.x == "" || jwk.y == "" {
+		return "", errors.new("acme: invalid EC P-256 JWK")
+	}
+	canonical := try json.marshal(jwk)
+	sum := sha256.sum256(canonical)
+	return base64.raw_url.encode_to_string(sum[:]), nil
+}
+
+// Computes the unpadded base64url SHA-256 JWK thumbprint of `info` (RFC 7638).
+pub fn jwk_thumbprint(info *x509.PublicKeyInfo) (str, error) {
+	jwk := try jwk_from_public_key(info)
+	return jwk.thumbprint()
+}
+
+// Signs `payload` with `key` using `ES256` (raw 64-byte `r || s`).
+// Pass a non-empty `kid` for account-authenticated requests, or `""` to embed
+// `jwk` (for `newAccount` and certificate-key `revokeCert`). An empty `payload`
+// produces a POST-as-GET JWS with `"payload":""`.
+pub fn sign_jws(key *x509.PrivateKey, kid str, nonce str, target_url str, payload []u8) (*JWS, error) {
+	if nonce == "" {
+		return nil, errors.new("acme: missing JWS nonce")
+	}
+	if target_url == "" {
+		return nil, errors.new("acme: missing JWS url")
+	}
+	return sign_es256(key, kid, kid == "", nonce, target_url, payload)
+}
+
+// Signs an embedded JWS without a `nonce` header (used for the inner JWS of
+// `keyChange` per RFC 8555 §7.3.5).
+pub fn sign_jws_embedded(key *x509.PrivateKey, target_url str, payload []u8) (*JWS, error) {
+	if target_url == "" {
+		return nil, errors.new("acme: missing embedded JWS url")
+	}
+	return sign_es256(key, "", true, "", target_url, payload)
+}
+
+fn sign_es256(
+	key *x509.PrivateKey,
+	kid str,
+	include_jwk bool,
+	nonce str,
+	target_url str,
+	payload []u8,
+) (*JWS, error) {
+	if key == nil {
+		return nil, errors.new("acme: nil signing key")
+	}
+	ec := try key.ecdsa_key()
+	if ec.public_key().curve() != .p256 {
+		return nil, errors.new("acme: only ECDSA P-256 keys are supported for ES256")
+	}
+	header := jws_protected_header{
+		alg: "ES256",
+		kid: kid,
+		nonce: nonce,
+		url: target_url,
+	}
+	if include_jwk {
+		header.jwk = try jwk_from_private_key(key)
+	}
+	protected_json := try json.marshal(&header)
+	protected_b64 := base64.raw_url.encode_to_string(protected_json)
+	payload_b64 := ""
+	if len(payload) > 0 {
+		payload_b64 = base64.raw_url.encode_to_string(payload)
+	}
+	signing_input := protected_b64 + "." + payload_b64
+	digest := sha256.sum256([]u8(signing_input))
+	r, s := ecdsa.sign(ec, digest[:])
+	if len(r) != 32 || len(s) != 32 {
+		return nil, errors.new("acme: unexpected ES256 signature component length")
+	}
+	var sig [64]u8
+	_ = copy(sig[:32], r)
+	_ = copy(sig[32:], s)
+	return &JWS{
+		protected: protected_b64,
+		payload: payload_b64,
+		signature: base64.raw_url.encode_to_string(sig[:]),
+	}, nil
+}
+
+// Builds an `HS256` External Account Binding JWS over `account_jwk`
+// (RFC 8555 §7.3.4).
+pub fn sign_eab(account_jwk *JWK, eab *ExternalAccountBinding, new_account_url str) (*JWS, error) {
+	if account_jwk == nil {
+		return nil, errors.new("acme: nil account JWK")
+	}
+	if eab == nil || eab.kid == "" || eab.hmac_key == "" {
+		return nil, errors.new("acme: invalid external account binding")
+	}
+	if new_account_url == "" {
+		return nil, errors.new("acme: missing newAccount URL for EAB")
+	}
+	mac_key := try base64.raw_url.decode_string(eab.hmac_key)
+	defer subtle.clear(mac_key)
+	if len(mac_key) == 0 {
+		return nil, errors.new("acme: empty external account binding HMAC key")
+	}
+	header := jws_protected_header{
+		alg: "HS256",
+		kid: eab.kid,
+		url: new_account_url,
+	}
+	protected_json := try json.marshal(&header)
+	protected_b64 := base64.raw_url.encode_to_string(protected_json)
+	payload_json := try json.marshal(account_jwk)
+	payload_b64 := base64.raw_url.encode_to_string(payload_json)
+	signing_input := protected_b64 + "." + payload_b64
+	mac := hmac.sum(sha256.new, mac_key, []u8(signing_input))
+	defer subtle.clear(mac)
+	return &JWS{
+		protected: protected_b64,
+		payload: payload_b64,
+		signature: base64.raw_url.encode_to_string(mac),
+	}, nil
+}

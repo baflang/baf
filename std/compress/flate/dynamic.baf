@@ -1,0 +1,180 @@
+// Dynamic Huffman block construction and block-size selection.
+
+type LengthRun struct {
+	symbol u8
+	extra  u8
+}
+
+const run_extra [19]i64 = [19]i64{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7}
+
+type DynamicCodes struct {
+	builder          LengthBuilder
+	literal_lengths  [286]u8
+	distance_lengths [30]u8
+	lengths          [316]u8
+	freq             [19]i64
+	literals         [286]Code
+	distances        [30]Code
+	alphabet         [19]Code
+	runs             [316]LengthRun
+	hlit             i64
+	hdist            i64
+	hclen            i64
+	run_count        i64
+	header_bits      i64
+}
+
+fn (d *DynamicCodes) add_run(symbol u8, extra u8, freq []i64) void {
+	d.runs[d.run_count] = LengthRun{symbol: symbol, extra: extra}
+	d.run_count++
+	freq[symbol]++
+}
+
+fn (d *DynamicCodes) encode_lengths(lengths []u8, freq []i64) void {
+	for i := 0; i < len(lengths); {
+		value := lengths[i]
+		end := i + 1
+		for end < len(lengths) && lengths[end] == value {
+			end++
+		}
+		run := end - i
+		i = end
+		if value == 0 {
+			for run >= 11 {
+				n := run
+				if n > 138 {
+					n = 138
+				}
+				d.add_run(18, u8(n - 11), freq)
+				run -= n
+			}
+			if run >= 3 {
+				d.add_run(17, u8(run - 3), freq)
+				run = 0
+			}
+		} else {
+			d.add_run(value, 0, freq)
+			run--
+			for run >= 3 {
+				n := run
+				if n > 6 {
+					n = 6
+				}
+				d.add_run(16, u8(n - 3), freq)
+				run -= n
+			}
+		}
+		for run > 0 {
+			d.add_run(value, 0, freq)
+			run--
+		}
+	}
+}
+
+fn (d *DynamicCodes) build(literal_freq []i64, distance_freq []i64) void {
+	literal_lengths := d.literal_lengths[:]
+	distance_lengths := d.distance_lengths[:]
+	d.builder.build(literal_freq, literal_lengths, max_code_bits)
+	d.builder.build(distance_freq, distance_lengths, max_code_bits)
+	d.hlit = len(literal_lengths)
+	for d.hlit > 257 && literal_lengths[d.hlit - 1] == 0 {
+		d.hlit--
+	}
+	d.hdist = len(distance_lengths)
+	for d.hdist > 1 && distance_lengths[d.hdist - 1] == 0 {
+		d.hdist--
+	}
+	// A one-bit distance alphabet works with decoders that require a
+	// distance code even in a block containing literals exclusively.
+	if distance_lengths[0] == 0 && d.hdist == 1 {
+		distance_lengths[0] = 1
+	}
+	make_codes(literal_lengths[:], d.literals[:])
+	make_codes(distance_lengths[:], d.distances[:])
+
+	lengths := d.lengths[:]
+	_ = copy(lengths[:d.hlit], literal_lengths[:d.hlit])
+	_ = copy(lengths[d.hlit:], distance_lengths[:d.hdist])
+	freq := d.freq[:]
+	for i := range freq {
+		freq[i] = 0
+	}
+	d.run_count = 0
+	d.encode_lengths(lengths[:d.hlit + d.hdist], freq[:])
+	active := 0
+	for _, frequency := range freq {
+		if frequency != 0 {
+			active++
+		}
+	}
+	if active == 1 {
+		// The code-length alphabet must be complete, even when all runs
+		// happen to use the same symbol.
+		for i := range freq {
+			if freq[i] == 0 {
+				freq[i] = 1
+				break
+			}
+		}
+	}
+	var alphabet_lengths [19]u8
+	d.builder.build(freq, alphabet_lengths[:], 7)
+	make_codes(alphabet_lengths[:], d.alphabet[:])
+	d.hclen = 19
+	for d.hclen > 4 && alphabet_lengths[code_length_order[d.hclen - 1]] == 0 {
+		d.hclen--
+	}
+	d.header_bits = 14 + 3 * d.hclen
+	for i := 0; i < d.run_count; i++ {
+		symbol := d.runs[i].symbol
+		d.header_bits += i64(d.alphabet[symbol].length) + run_extra[symbol]
+	}
+}
+
+fn (d *DynamicCodes) write_header(b *BitWriter) void {
+	b.put(u32(d.hlit - 257), 5)
+	b.put(u32(d.hdist - 1), 5)
+	b.put(u32(d.hclen - 4), 4)
+	for i := 0; i < d.hclen; i++ {
+		b.put(u32(d.alphabet[code_length_order[i]].length), 3)
+	}
+	for i := 0; i < d.run_count; i++ {
+		run := d.runs[i]
+		b.code(d.alphabet[run.symbol])
+		b.put(u32(run.extra), run_extra[run.symbol])
+	}
+}
+
+fn code_cost(freq []i64, codes []Code) i64 {
+	var size i64
+	for i, count := range freq {
+		size += count * i64(codes[i].length)
+	}
+	return size
+}
+
+fn (w *Writer) encode_block(input []u8, final_block bool) void {
+	final_bit := u32(0)
+	if final_block {
+		final_bit = 1
+	}
+	fixed_cost := 3 + w.extra_bits + code_cost(w.literal_freq[:], w.tables.literal_codes[:]) +
+		code_cost(w.distance_freq[:], w.tables.distance_codes[:])
+
+	// Count stored-block alignment relative to the preceding block.
+	stored_cost := 3 + ((8 - ((w.bits.count + 3) & 7)) & 7) + 32 + len(input) * 8
+	dynamic := w.dynamic
+	dynamic.build(w.literal_freq[:], w.distance_freq[:])
+	dynamic_cost := 3 + dynamic.header_bits + w.extra_bits +
+		code_cost(w.literal_freq[:], dynamic.literals[:]) + code_cost(w.distance_freq[:], dynamic.distances[:])
+	if stored_cost < fixed_cost && stored_cost < dynamic_cost {
+		w.bits.stored(input, final_block)
+	} else if dynamic_cost < fixed_cost {
+		w.bits.put(4 | final_bit, 3)
+		dynamic.write_header(&w.bits)
+		w.write_tokens(dynamic.literals[:], dynamic.distances[:])
+	} else {
+		w.bits.put(2 | final_bit, 3)
+		w.write_tokens(w.tables.literal_codes[:], w.tables.distance_codes[:])
+	}
+}

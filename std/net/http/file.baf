@@ -1,0 +1,493 @@
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+const file_chunk_size i64 = 32 * 1024
+
+// Serves the files in filesystem at the paths that requests name, for GET and
+// HEAD. `serve_file` describes the responses.
+//
+// A directory is served as its `index.html`, after a redirect that adds the
+// trailing slash; one without that file is not found, and never listed. Paths
+// with a component that starts with a dot, such as `.git` or `.env`, are not
+// found either, except under `.well-known`. Percent escapes are decoded once,
+// and a path with `..` or an empty component is not found.
+//
+// With `fs.dir_fs`, symbolic links are followed, also out of the directory.
+//
+// ```baf
+// files := http.file_server(fs.dir_fs("public"))
+// try mux.handle("GET /static/", http.strip_prefix("/static", files))
+// ```
+pub fn file_server(filesystem fs.FS) Handler {
+	return handler_func((w, r) => {
+		serve_path(w, r, filesystem)
+	})
+}
+
+fn serve_path(w ResponseWriter, r *ServerRequest, filesystem fs.FS) void {
+	if !allow_file_method(w, r) {
+		return
+	}
+	name, err := url.path_unescape(strings.trim_prefix(r.url.path, "/"))
+	if err != nil {
+		error(w, "400 bad request", status_bad_request)
+		return
+	}
+	is_root := name == ""
+	names_dir := strings.has_suffix(r.url.path, "/")
+	if is_root {
+		name = "."
+	} else {
+		if strings.has_suffix(name, "/") {
+			names_dir = true
+			name = name[:len(name) - 1]
+		}
+		if name == "." || !fs.valid_path(name) || has_hidden_component(name) {
+			not_found(w, r)
+			return
+		}
+	}
+	info, stat_err := fs.stat(filesystem, name)
+	if stat_err != nil {
+		file_error(w, r, stat_err)
+		return
+	}
+	if !info.is_dir {
+		if names_dir {
+			not_found(w, r)
+			return
+		}
+		serve_file(w, r, filesystem, name)
+		return
+	}
+	index := "index.html"
+	if !is_root {
+		index = name + "/index.html"
+	}
+	if !names_dir {
+		index_info, index_err := fs.stat(filesystem, index)
+		if index_err != nil {
+			file_error(w, r, index_err)
+			return
+		}
+		if !is_regular(index_info) {
+			not_found(w, r)
+			return
+		}
+		redirect_to_dir(w, r)
+		return
+	}
+	serve_file(w, r, filesystem, index)
+}
+
+// Redirects to the request's path with a slash added. The location is relative
+// to that path, so it holds behind strip_prefix and cannot name another host.
+fn redirect_to_dir(w ResponseWriter, r *ServerRequest) void {
+	path, _, _ := strings.cut(r.request_uri, "?")
+	location := "./" + path[strings.last_index_byte(path, '/') + 1:] + "/"
+	if r.url.raw_query != "" {
+		location += "?" + r.url.raw_query
+	}
+	w.header().set("Location", location)
+	w.write_header(status_moved_permanently)
+}
+
+fn has_hidden_component(name str) bool {
+	for _, part := range strings.split(name, "/") {
+		if strings.has_prefix(part, ".") && part != ".well-known" {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns a handler that removes prefix from the path of each request before
+// passing it to handler, and replies 404 to paths outside prefix. The prefix
+// matches whole path components, in the percent-encoded form they were sent.
+pub fn strip_prefix(prefix str, handler Handler) Handler {
+	return handler_func((w, r) => {
+		path := r.url.path
+		if !strings.has_prefix(path, prefix) {
+			not_found(w, r)
+			return
+		}
+		rest := path[len(prefix):]
+		if prefix != "" && !strings.has_suffix(prefix, "/") && rest != "" && rest[0] != '/' {
+			not_found(w, r)
+			return
+		}
+		stripped := *r
+		stripped.url.path = rest
+		handler.serve_http(w, &stripped)
+	})
+}
+
+// Replies to a GET or HEAD request with the regular file called name in
+// filesystem, or with 404 if there is none. name is used as it is, so check it
+// before building it from a request; `file_server` does that.
+//
+// Large files are streamed with their length declared. A single byte range
+// gets a 206 response, and conditional requests are answered from the file's
+// modification time and size, through `Last-Modified` and `ETag`; files with a
+// zero modification time, as in `fs.MemFS`, have neither. The content type
+// follows from the name's extension. Set `Content-Type`, `ETag` or other
+// headers, such as `Cache-Control`, on w first to override or add to these.
+pub fn serve_file(w ResponseWriter, r *ServerRequest, filesystem fs.FS, name str) void {
+	if !allow_file_method(w, r) {
+		return
+	}
+	// Opening a named pipe would block, so look at what it is first.
+	info, err := fs.stat(filesystem, name)
+	if err != nil {
+		file_error(w, r, err)
+		return
+	}
+	if !is_regular(info) {
+		not_found(w, r)
+		return
+	}
+	file, open_err := fs.open(filesystem, name)
+	if open_err != nil {
+		file_error(w, r, open_err)
+		return
+	}
+	defer file.close()
+	info, err = file.stat()
+	if err != nil {
+		file_error(w, r, err)
+		return
+	}
+	if !is_regular(info) {
+		not_found(w, r)
+		return
+	}
+	send_file(w, r, file, info, name)
+}
+
+fn allow_file_method(w ResponseWriter, r *ServerRequest) bool {
+	if r.method == method_get || r.method == method_head {
+		return true
+	}
+	w.header().set("Allow", "GET, HEAD")
+	error(w, "405 method not allowed", status_method_not_allowed)
+	return false
+}
+
+// Filesystems other than the disk may leave the type out of the mode.
+fn is_regular(info os.FileInfo) bool {
+	kind := info.mode & os.mode_type_mask
+	return !info.is_dir && (kind == os.mode_regular || kind == 0)
+}
+
+fn file_error(w ResponseWriter, r *ServerRequest, err error) void {
+	const err_notdir i64 = 20
+	const err_nametoolong i64 = 36
+	const err_loop i64 = 40
+	if errors.is(err, os.err_permission()) {
+		error(w, "403 forbidden", status_forbidden)
+		return
+	}
+	code, ok := errors.as<os.Errno>(err)
+	if errors.is(err, os.err_not_exist()) ||
+		(ok && (code.code == err_notdir || code.code == err_nametoolong || code.code == err_loop)) {
+		not_found(w, r)
+		return
+	}
+	error(w, "500 internal server error", status_internal_server_error)
+}
+
+type FileSeeker interface {
+	seek(offset i64, whence i64) (i64, error)
+}
+
+fn send_file(w ResponseWriter, r *ServerRequest, file fs.File, info os.FileInfo, name str) void {
+	header := w.header()
+	if !info.mod_time.is_zero() {
+		if header.get("Last-Modified") == "" {
+			header.set("Last-Modified", time.format_http_date(info.mod_time))
+		}
+		if header.get("ETag") == "" {
+			header.set("ETag", file_etag(info))
+		}
+	}
+	etag := header.get("ETag")
+	if not_modified(r, etag, info.mod_time) {
+		w.write_header(status_not_modified)
+		return
+	}
+	header.set("Accept-Ranges", "bytes")
+
+	start := 0
+	length := info.size
+	status := status_ok
+	if r.method == method_get && range_is_current(r, etag, header.get("Last-Modified")) {
+		start, length, status = parse_range(r.header.get("Range"), info.size)
+	}
+	if status == status_range_not_satisfiable {
+		header.set("Content-Range", "bytes */" + strconv.itoa(info.size))
+		header.del("ETag")
+		header.del("Last-Modified")
+		error(w, "416 range not satisfiable", status)
+		return
+	}
+	if start > 0 {
+		var err error
+		if seeker, ok := unbox<FileSeeker>(file); ok {
+			_, err = seeker.seek(start, os.seek_start)
+		} else {
+			err = skip_bytes(file, start)
+		}
+		if err != nil {
+			error(w, "500 internal server error", status_internal_server_error)
+			return
+		}
+	}
+	if status == status_partial_content {
+		header.set(
+			"Content-Range", "bytes " + strconv.itoa(start) + "-" + strconv.itoa(start + length - 1) +
+			"/" + strconv.itoa(info.size),
+		)
+	}
+	if header.get("Content-Type") == "" {
+		header.set("Content-Type", content_type_by_name(name))
+	}
+	// Middleware that wraps w may change the length of the body.
+	if response, ok := unbox<*ServerResponse>(w); ok && response.status == 0 {
+		response.content_length = length
+		response.has_length = true
+	}
+	w.write_header(status)
+	if r.method == method_head || length == 0 {
+		return
+	}
+
+	size := file_chunk_size
+	if length < size {
+		size = length
+	}
+	buf := make([]u8, size)
+	flushed := false
+	for length > 0 {
+		if length < len(buf) {
+			buf = buf[:length]
+		}
+		n, read_err := file.read(buf)
+		if n > 0 {
+			_, write_err := w.write(buf[:n])
+			if write_err != nil {
+				return
+			}
+			length -= n
+		}
+		if read_err != nil || n == 0 {
+			// The file shrank or failed. The status is out, so all that
+			// is left is to end the response short of its length.
+			return
+		}
+		if length > 0 && !flushed {
+			// Stream the rest. A write reports an error that this has.
+			_ = r.flush()
+			flushed = true
+		}
+	}
+}
+
+fn skip_bytes(file fs.File, count i64) error {
+	buf := make([]u8, 4096)
+	for count > 0 {
+		if count < len(buf) {
+			buf = buf[:count]
+		}
+		n, err := file.read(buf)
+		count -= n
+		if count > 0 {
+			if err != nil {
+				return err
+			}
+			if n == 0 {
+				return io.unexpected_eof()
+			}
+		}
+	}
+	return nil
+}
+
+fn file_etag(info os.FileInfo) str {
+	tag := make([]u8, 0, 40)
+	tag = append(tag, '"')
+	tag = strconv.append_i64(tag, info.mod_time.unix_nano(), 16)
+	tag = append(tag, '-')
+	tag = strconv.append_i64(tag, info.size, 16)
+	tag = append(tag, '"')
+	return str(tag)
+}
+
+// Reports whether the client's copy is current (RFC 9110, section 13).
+fn not_modified(r *ServerRequest, etag str, modified time.Time) bool {
+	tags := r.header.values("If-None-Match")
+	if len(tags) > 0 {
+		// If-Modified-Since is ignored then, even without a match.
+		for _, value := range tags {
+			for _, item := range strings.split(value, ",") {
+				tag := trim_ows(item)
+				if tag == "*" ||
+					(etag != "" && strings.trim_prefix(tag, "W/") == strings.trim_prefix(etag, "W/")) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	since := r.header.get("If-Modified-Since")
+	if since == "" || modified.is_zero() {
+		return false
+	}
+	limit, err := time.parse_http_date(since)
+	return err == nil && modified.unix() <= limit.unix()
+}
+
+// Reports whether If-Range allows a partial response: it has to name the
+// file's current strong entity tag, or its exact modification time.
+fn range_is_current(r *ServerRequest, etag str, last_modified str) bool {
+	condition := r.header.get("If-Range")
+	if condition == "" {
+		return true
+	}
+	if strings.has_prefix(condition, "\"") {
+		return condition == etag
+	}
+	return last_modified != "" && condition == last_modified
+}
+
+// Returns the start, length and response status for a Range header on a file
+// of size bytes. A header that is malformed, or asks for several ranges, is
+// ignored, as RFC 9110 allows: the response is the whole file.
+fn parse_range(value str, size i64) (i64, i64, i64) {
+	if len(value) < 6 || !strings.equal_fold(value[:6], "bytes=") {
+		return 0, size, status_ok
+	}
+	first, last, ok := strings.cut(trim_ows(value[6:]), "-")
+	if !ok || !all_digits(first) || !all_digits(last) || (first == "" && last == "") {
+		return 0, size, status_ok
+	}
+	if first == "" {
+		count := parse_offset(last)
+		if count == 0 || size == 0 {
+			return 0, 0, status_range_not_satisfiable
+		}
+		if count > size {
+			count = size
+		}
+		return size - count, count, status_partial_content
+	}
+	start := parse_offset(first)
+	end := no_limit
+	if last != "" {
+		end = parse_offset(last)
+		if end < start {
+			return 0, size, status_ok
+		}
+	}
+	if start >= size {
+		return 0, 0, status_range_not_satisfiable
+	}
+	if end >= size {
+		end = size - 1
+	}
+	return start, end - start + 1, status_partial_content
+}
+
+fn all_digits(s str) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// Returns the value of a string of digits, or no_limit if it is larger.
+fn parse_offset(digits str) i64 {
+	value, err := strconv.parse_u64(digits, 10)
+	if err != nil || value > u64(no_limit) {
+		return no_limit
+	}
+	return i64(value)
+}
+
+fn content_type_by_name(name str) str {
+	file := name[strings.last_index_byte(name, '/') + 1:]
+	dot := strings.last_index_byte(file, '.')
+	if dot < 0 {
+		return "application/octet-stream"
+	}
+	switch strings.to_lower(file[dot + 1:]) {
+	case "html", "htm":
+		return "text/html; charset=utf-8"
+	case "css":
+		return "text/css; charset=utf-8"
+	case "js", "mjs":
+		return "text/javascript; charset=utf-8"
+	case "json", "map":
+		return "application/json"
+	case "webmanifest":
+		return "application/manifest+json"
+	case "txt", "text", "log":
+		return "text/plain; charset=utf-8"
+	case "md":
+		return "text/markdown; charset=utf-8"
+	case "csv":
+		return "text/csv; charset=utf-8"
+	case "xml":
+		return "text/xml; charset=utf-8"
+	case "svg":
+		return "image/svg+xml"
+	case "png":
+		return "image/png"
+	case "jpg", "jpeg":
+		return "image/jpeg"
+	case "gif":
+		return "image/gif"
+	case "webp":
+		return "image/webp"
+	case "avif":
+		return "image/avif"
+	case "ico":
+		return "image/x-icon"
+	case "woff":
+		return "font/woff"
+	case "woff2":
+		return "font/woff2"
+	case "ttf":
+		return "font/ttf"
+	case "otf":
+		return "font/otf"
+	case "mp3":
+		return "audio/mpeg"
+	case "wav":
+		return "audio/wav"
+	case "ogg":
+		return "audio/ogg"
+	case "mp4":
+		return "video/mp4"
+	case "webm":
+		return "video/webm"
+	case "pdf":
+		return "application/pdf"
+	case "wasm":
+		return "application/wasm"
+	case "zip":
+		return "application/zip"
+	case "gz":
+		return "application/gzip"
+	}
+	return "application/octet-stream"
+}

@@ -1,0 +1,747 @@
+// Compile-time HTML5 contextual auto-escaping pass over a flattened LinkedProgram.
+// Computes the exact EscMode for every {{ expr }} output node once at link/compile
+// time and rejects mismatched quotes/tags or ambiguous branch exit states.
+
+import (
+	"strings"
+	"text/template"
+)
+
+type HtmlState enum u8 {
+	text = 0
+	tag_name
+	tag
+	attr_name
+	after_name
+	before_value
+	html_cmt
+	rcdata
+	raw_text
+	attr_val
+	url
+	js
+	js_dq_str
+	js_sq_str
+	js_block_cmt
+	js_line_cmt
+	css
+	css_dq_str
+	css_sq_str
+	css_block_cmt
+	srcset
+}
+
+type Delim enum u8 {
+	none = 0
+	double_quote
+	single_quote
+	space_or_tag_end
+}
+
+type ElemKind enum u8 {
+	none = 0
+	script
+	style
+	textarea
+	title
+}
+
+type AttrKind enum u8 {
+	none = 0
+	script
+	style
+	url
+	srcset
+}
+
+type UrlPart enum u8 {
+	none = 0
+	pre_query
+	query_or_frag
+}
+
+type Context struct {
+	state          HtmlState
+	delim          Delim
+	elem           ElemKind
+	attr_kind      AttrKind
+	url_part       UrlPart
+	url_has_prefix bool
+	closing_tag    bool
+}
+
+fn eq_ctx(a Context, b Context) bool {
+	return a.state == b.state &&
+		a.delim == b.delim &&
+		a.elem == b.elem &&
+		a.attr_kind == b.attr_kind &&
+		a.url_part == b.url_part &&
+		a.url_has_prefix == b.url_has_prefix &&
+		a.closing_tag == b.closing_tag
+}
+
+fn is_ws(c u8) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\x0c'
+}
+
+fn is_alpha(c u8) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn is_name_char(c u8) bool {
+	return is_alpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':' || c == '.'
+}
+
+fn lower_ascii(s str) str {
+	return strings.to_lower(s)
+}
+
+fn classify_elem(name str) ElemKind {
+	switch lower_ascii(name) {
+	case "script":
+		return .script
+	case "style":
+		return .style
+	case "textarea":
+		return .textarea
+	case "title":
+		return .title
+	default:
+		return .none
+	}
+}
+
+fn classify_attr(name str) AttrKind {
+	ln := lower_ascii(name)
+	if strings.has_prefix(ln, "on") && len(ln) > 2 {
+		return .script
+	}
+	switch ln {
+	case "style":
+		return .style
+	case "srcset":
+		return .srcset
+	case "href", "src", "action", "formaction", "data", "poster", "cite", "background":
+		return .url
+	default:
+		return .none
+	}
+}
+
+fn attr_start_state(ak AttrKind) HtmlState {
+	switch ak {
+	case .script:
+		return .js
+	case .style:
+		return .css
+	case .url:
+		return .url
+	case .srcset:
+		return .srcset
+	default:
+		return .attr_val
+	}
+}
+
+fn elem_body_state(ek ElemKind) HtmlState {
+	switch ek {
+	case .script:
+		return .js
+	case .style:
+		return .css
+	case .textarea, .title:
+		return .rcdata
+	default:
+		return .text
+	}
+}
+
+fn has_safe_literal_url_prefix(prefix str) bool {
+	i := i64(0)
+	for i < len(prefix) && is_ws(prefix[i]) {
+		i++
+	}
+	if i >= len(prefix) {
+		return false
+	}
+	c := prefix[i]
+	if c == '/' || c == '#' || c == '?' {
+		return true
+	}
+	rest := lower_ascii(prefix[i:])
+	return strings.has_prefix(rest, "./") ||
+		strings.has_prefix(rest, "../") ||
+		strings.has_prefix(rest, "http://") ||
+		strings.has_prefix(rest, "https://") ||
+		strings.has_prefix(rest, "mailto:") ||
+		strings.has_prefix(rest, "tel:")
+}
+
+fn find_close_tag(s str, i i64, tag str) i64 {
+	// Look for </tag (case-insensitive) followed by whitespace, '/', or '>'.
+	n := len(s)
+	tn := len(tag)
+	p := i
+	for p < n {
+		rel := strings.index_byte(s[p:], '<')
+		if rel < 0 {
+			return -1
+		}
+		pos := p + rel
+		if pos + 2 + tn <= n && s[pos + 1] == '/' {
+			cand := s[pos + 2:pos + 2 + tn]
+			if strings.equal_fold(cand, tag) {
+				if pos + 2 + tn == n {
+					return pos
+				}
+				after := s[pos + 2 + tn]
+				if after == '>' || after == '/' || is_ws(after) {
+					return pos
+				}
+			}
+		}
+		p = pos + 1
+	}
+	return -1
+}
+
+fn transition_text(c Context, s str, name str, line i64, col i64) (Context, error) {
+	n := len(s)
+	i := i64(0)
+	cur := c
+	for i < n {
+		switch cur.state {
+		case .text:
+			rel := strings.index_byte(s[i:], '<')
+			if rel < 0 {
+				return cur, nil
+			}
+			i += rel
+			if i + 4 <= n && s[i:i + 4] == "<!--" {
+				cur.state = .html_cmt
+				i += 4
+				continue
+			}
+			if i + 1 < n && s[i + 1] == '/' {
+				cur.closing_tag = true
+				cur.state = .tag_name
+				cur.elem = .none
+				cur.attr_kind = .none
+				i += 2
+				continue
+			}
+			if i + 1 < n && (s[i + 1] == '!' || s[i + 1] == '?') {
+				gt := strings.index_byte(s[i:], '>')
+				if gt < 0 {
+					return cur, nil
+				}
+				i += gt + 1
+				continue
+			}
+			if i + 1 < n && is_alpha(s[i + 1]) {
+				cur.closing_tag = false
+				cur.state = .tag_name
+				cur.elem = .none
+				cur.attr_kind = .none
+				i++
+				continue
+			}
+			i++
+		case .html_cmt:
+			end := strings.index(s[i:], "-->")
+			if end < 0 {
+				return cur, nil
+			}
+			cur.state = .text
+			i += end + 3
+		case .tag_name:
+			start := i
+			for i < n && is_name_char(s[i]) {
+				i++
+			}
+			if i > start {
+				if !cur.closing_tag {
+					cur.elem = classify_elem(s[start:i])
+				} else {
+					cur.elem = .none
+				}
+			}
+			cur.state = .tag
+		case .tag:
+			for i < n && is_ws(s[i]) {
+				i++
+			}
+			if i >= n {
+				return cur, nil
+			}
+			ch := s[i]
+			if ch == '>' {
+				i++
+				if cur.closing_tag {
+					cur.state = .text
+					cur.elem = .none
+					cur.closing_tag = false
+				} else {
+					cur.state = elem_body_state(cur.elem)
+				}
+				cur.delim = .none
+				cur.attr_kind = .none
+				cur.url_part = .none
+				cur.url_has_prefix = false
+				continue
+			}
+			if ch == '/' {
+				i++
+				if i < n && s[i] == '>' {
+					i++
+					cur.state = .text
+					cur.elem = .none
+					cur.attr_kind = .none
+					cur.delim = .none
+					cur.closing_tag = false
+					cur.url_part = .none
+					cur.url_has_prefix = false
+				}
+				continue
+			}
+			cur.state = .attr_name
+		case .attr_name:
+			start := i
+			for i < n && !is_ws(s[i]) && s[i] != '=' && s[i] != '>' && s[i] != '/' {
+				i++
+			}
+			if i > start {
+				cur.attr_kind = classify_attr(s[start:i])
+			}
+			cur.state = .after_name
+		case .after_name:
+			for i < n && is_ws(s[i]) {
+				i++
+			}
+			if i >= n {
+				return cur, nil
+			}
+			if s[i] == '=' {
+				i++
+				cur.state = .before_value
+				continue
+			}
+			cur.attr_kind = .none
+			cur.state = .tag
+		case .before_value:
+			for i < n && is_ws(s[i]) {
+				i++
+			}
+			if i >= n {
+				return cur, nil
+			}
+			ch := s[i]
+			if ch == '"' {
+				i++
+				cur.delim = .double_quote
+				cur.state = attr_start_state(cur.attr_kind)
+				cur.url_part = .pre_query
+				cur.url_has_prefix = false
+				continue
+			}
+			if ch == '\'' {
+				i++
+				cur.delim = .single_quote
+				cur.state = attr_start_state(cur.attr_kind)
+				cur.url_part = .pre_query
+				cur.url_has_prefix = false
+				continue
+			}
+			cur.delim = .space_or_tag_end
+			cur.state = attr_start_state(cur.attr_kind)
+			cur.url_part = .pre_query
+			cur.url_has_prefix = false
+		case .attr_val, .url, .srcset:
+			url_start := i
+			for i < n {
+				ch := s[i]
+				if cur.delim == .double_quote && ch == '"' {
+					if cur.state == .url && !cur.url_has_prefix && has_safe_literal_url_prefix(s[url_start:i]) {
+						cur.url_has_prefix = true
+					}
+					i++
+					cur.state = .tag
+					cur.delim = .none
+					cur.attr_kind = .none
+					cur.url_part = .none
+					cur.url_has_prefix = false
+					break
+				}
+				if cur.delim == .single_quote && ch == '\'' {
+					i++
+					cur.state = .tag
+					cur.delim = .none
+					cur.attr_kind = .none
+					cur.url_part = .none
+					cur.url_has_prefix = false
+					break
+				}
+				if cur.delim == .space_or_tag_end && (is_ws(ch) || ch == '>') {
+					cur.state = .tag
+					cur.delim = .none
+					cur.attr_kind = .none
+					cur.url_part = .none
+					cur.url_has_prefix = false
+					break
+				}
+				if cur.state == .url {
+					if ch == '?' || ch == '#' {
+						cur.url_part = .query_or_frag
+					}
+				}
+				i++
+			}
+			if cur.state == .url && !cur.url_has_prefix && i > url_start {
+				if has_safe_literal_url_prefix(s[url_start:i]) {
+					cur.url_has_prefix = true
+				}
+			}
+		case .rcdata:
+			tag_name := "title"
+			if cur.elem == .textarea {
+				tag_name = "textarea"
+			}
+			close := find_close_tag(s, i, tag_name)
+			if close < 0 {
+				return cur, nil
+			}
+			gt := strings.index_byte(s[close:], '>')
+			if gt < 0 {
+				return cur, nil
+			}
+			i = close + gt + 1
+			cur.state = .text
+			cur.elem = .none
+		case .js:
+			// Also watch for attribute delimiter or </script>.
+			close_pos := i64(-1)
+			if cur.delim == .none && cur.elem == .script {
+				close_pos = find_close_tag(s, i, "script")
+			}
+			limit := n
+			if close_pos >= 0 && close_pos < limit {
+				limit = close_pos
+			}
+			ended_attr := false
+			for i < limit {
+				ch := s[i]
+				if cur.delim == .double_quote && ch == '"' {
+					i++
+					cur.state = .tag
+					cur.delim = .none
+					cur.attr_kind = .none
+					ended_attr = true
+					break
+				}
+				if cur.delim == .single_quote && ch == '\'' {
+					i++
+					cur.state = .tag
+					cur.delim = .none
+					cur.attr_kind = .none
+					ended_attr = true
+					break
+				}
+				if ch == '"' {
+					cur.state = .js_dq_str
+					i++
+					break
+				}
+				if ch == '\'' {
+					cur.state = .js_sq_str
+					i++
+					break
+				}
+				if ch == '/' && i + 1 < limit {
+					if s[i + 1] == '/' {
+						cur.state = .js_line_cmt
+						i += 2
+						break
+					}
+					if s[i + 1] == '*' {
+						cur.state = .js_block_cmt
+						i += 2
+						break
+					}
+				}
+				i++
+			}
+			if !ended_attr && i == close_pos && close_pos >= 0 {
+				gt := strings.index_byte(s[close_pos:], '>')
+				if gt < 0 {
+					return cur, nil
+				}
+				i = close_pos + gt + 1
+				cur.state = .text
+				cur.elem = .none
+			}
+		case .js_dq_str:
+			for i < n {
+				ch := s[i]
+				i++
+				if ch == '\\' && i < n {
+					i++
+					continue
+				}
+				if ch == '"' {
+					cur.state = .js
+					break
+				}
+			}
+		case .js_sq_str:
+			for i < n {
+				ch := s[i]
+				i++
+				if ch == '\\' && i < n {
+					i++
+					continue
+				}
+				if ch == '\'' {
+					cur.state = .js
+					break
+				}
+			}
+		case .js_line_cmt:
+			nl := strings.index_byte(s[i:], '\n')
+			if nl < 0 {
+				return cur, nil
+			}
+			i += nl + 1
+			cur.state = .js
+		case .js_block_cmt:
+			end := strings.index(s[i:], "*/")
+			if end < 0 {
+				return cur, nil
+			}
+			i += end + 2
+			cur.state = .js
+		case .css:
+			close_pos := i64(-1)
+			if cur.delim == .none && cur.elem == .style {
+				close_pos = find_close_tag(s, i, "style")
+			}
+			limit := n
+			if close_pos >= 0 && close_pos < limit {
+				limit = close_pos
+			}
+			ended_attr := false
+			for i < limit {
+				ch := s[i]
+				if cur.delim == .double_quote && ch == '"' {
+					i++
+					cur.state = .tag
+					cur.delim = .none
+					cur.attr_kind = .none
+					ended_attr = true
+					break
+				}
+				if cur.delim == .single_quote && ch == '\'' {
+					i++
+					cur.state = .tag
+					cur.delim = .none
+					cur.attr_kind = .none
+					ended_attr = true
+					break
+				}
+				if ch == '"' {
+					cur.state = .css_dq_str
+					i++
+					break
+				}
+				if ch == '\'' {
+					cur.state = .css_sq_str
+					i++
+					break
+				}
+				if ch == '/' && i + 1 < limit && s[i + 1] == '*' {
+					cur.state = .css_block_cmt
+					i += 2
+					break
+				}
+				i++
+			}
+			if !ended_attr && i == close_pos && close_pos >= 0 {
+				gt := strings.index_byte(s[close_pos:], '>')
+				if gt < 0 {
+					return cur, nil
+				}
+				i = close_pos + gt + 1
+				cur.state = .text
+				cur.elem = .none
+			}
+		case .css_dq_str:
+			for i < n {
+				ch := s[i]
+				i++
+				if ch == '\\' && i < n {
+					i++
+					continue
+				}
+				if ch == '"' {
+					cur.state = .css
+					break
+				}
+			}
+		case .css_sq_str:
+			for i < n {
+				ch := s[i]
+				i++
+				if ch == '\\' && i < n {
+					i++
+					continue
+				}
+				if ch == '\'' {
+					cur.state = .css
+					break
+				}
+			}
+		case .css_block_cmt:
+			end := strings.index(s[i:], "*/")
+			if end < 0 {
+				return cur, nil
+			}
+			i += end + 2
+			cur.state = .css
+		case .raw_text:
+			return cur, template.new_template_error(name, line, col, "unsupported raw text context")
+		}
+	}
+	return cur, nil
+}
+
+fn esc_mode_for(c Context) (template.EscMode, error) {
+	switch c.state {
+	case .text:
+		return .html_text, nil
+	case .rcdata:
+		return .html_rcdata, nil
+	case .html_cmt:
+		return .html_comment, nil
+	case .attr_val:
+		switch c.delim {
+		case .double_quote:
+			return .html_attr_dq, nil
+		case .single_quote:
+			return .html_attr_sq, nil
+		default:
+			return .html_attr_uq, nil
+		}
+	case .url:
+		if c.url_part == .query_or_frag {
+			return .url_query, nil
+		}
+		if c.url_has_prefix {
+			return .url_part, nil
+		}
+		return .url_full, nil
+	case .srcset:
+		return .srcset, nil
+	case .js:
+		return .js_value, nil
+	case .js_dq_str:
+		return .js_str_dq, nil
+	case .js_sq_str:
+		return .js_str_sq, nil
+	case .css:
+		return .css_value, nil
+	case .css_dq_str:
+		return .css_str_dq, nil
+	case .css_sq_str:
+		return .css_str_sq, nil
+	default:
+		// Inside tag name, attribute name, or unquoted value transition.
+		return .html_attr_uq, nil
+	}
+}
+
+fn join_ctx(a Context, b Context, name str, line i64, col i64) (Context, error) {
+	if eq_ctx(a, b) {
+		return a, nil
+	}
+	return Context{}, template.new_template_error(
+		name,
+		line,
+		col,
+		"branch/loop exits in incompatible HTML escaping context",
+	)
+}
+
+// escape_program annotates every output node in prog with its compile-time
+// HTML5 EscMode. Call after Twig-like linking so block overrides are verified
+// in their true parent context.
+pub fn escape_program(prog *template.LinkedProgram) error {
+	start := Context{state: .text}
+	_ = try escape_children(prog, prog.root_start, prog.root_len, start)
+	return nil
+}
+
+fn escape_children(prog *template.LinkedProgram, start i32, count i32, c Context) (Context, error) {
+	cur := c
+	for i := i32(0); i < count; i++ {
+		nid := prog.children[i64(start + i)]
+		cur = try escape_node(prog, nid, cur)
+	}
+	return cur, nil
+}
+
+fn escape_node(prog *template.LinkedProgram, nid i32, c Context) (Context, error) {
+	n := prog.nodes[i64(nid)]
+	switch n.kind {
+	case .text:
+		return transition_text(c, n.text, prog.name, n.line, n.col)
+	case .output:
+		if n.raw_override {
+			prog.nodes[i64(nid)].esc = .raw
+			return c, nil
+		}
+		esc := try esc_mode_for(c)
+		prog.nodes[i64(nid)].esc = esc
+		// If we wrote into a URL attribute right at the start, mark prefix present
+		// so subsequent outputs in the same URL attribute only normalize instead of
+		// re-checking scheme!
+		if c.state == .url && c.url_part == .pre_query && !c.url_has_prefix {
+			c.url_has_prefix = true
+		}
+		return c, nil
+	case .if_stmt:
+		if n.branch_len == 0 {
+			return c, nil
+		}
+		has_else := false
+		joined := c
+		first := true
+		for i := i32(0); i < n.branch_len; i++ {
+			br := prog.branches[i64(n.branch_start + i)]
+			if br.cond < 0 {
+				has_else = true
+			}
+			out := try escape_children(prog, br.start, br.len, c)
+			if first {
+				joined = out
+				first = false
+			} else {
+				joined = try join_ctx(joined, out, prog.name, n.line, n.col)
+			}
+		}
+		if !has_else {
+			joined = try join_ctx(joined, c, prog.name, n.line, n.col)
+		}
+		return joined, nil
+	case .for_stmt:
+		body_out := try escape_children(prog, n.body_start, n.body_len, c)
+		_ = try join_ctx(c, body_out, prog.name, n.line, n.col)
+		if n.else_len > 0 {
+			else_out := try escape_children(prog, n.else_start, n.else_len, c)
+			return join_ctx(c, else_out, prog.name, n.line, n.col)
+		}
+		return c, nil
+	case .with_stmt:
+		return escape_children(prog, n.body_start, n.body_len, c)
+	default:
+		return c, nil
+	}
+}

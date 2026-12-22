@@ -1,0 +1,506 @@
+// PKCS #10 certificate signing requests (RFC 2986) and X.509 v3 certificate
+// creation (RFC 5280).
+
+import (
+	"crypto/ecdsa"
+	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/asn1"
+	"errors"
+	"time"
+)
+
+const oid_common_name str = "2.5.4.3"
+const oid_extension_request str = "1.2.840.113549.1.9.14"
+const oid_subject_key_id str = "2.5.29.14"
+const oid_key_usage str = "2.5.29.15"
+const oid_subject_alt_name str = "2.5.29.17"
+const oid_basic_constraints str = "2.5.29.19"
+const oid_authority_key_id str = "2.5.29.35"
+const oid_ext_key_usage str = "2.5.29.37"
+
+const max_serial_bytes i64 = 20
+const valid_key_usage_mask u16 = 0x01ff
+
+// Template for `create_certificate_request` (PKCS #10, RFC 2986).
+pub type CertificateRequest struct {
+	// Optional Common Name. When empty (and no other subject attributes are
+	// supplied), the CSR encodes an empty subject `SEQUENCE {}`.
+	pub common_name      str
+	// DNS subject alternative names.
+	pub dns_names        []str
+	// IP subject alternative names (4-byte IPv4 or 16-byte IPv6).
+	pub ip_addresses     [][]u8
+	// Additional X.509 extensions carried in the `extensionRequest` attribute.
+	pub extra_extensions []Extension
+}
+
+// Template for `create_certificate` (RFC 5280).
+pub type CertificateTemplate struct {
+	// Positive unsigned big-endian serial number (1..20 bytes after stripping
+	// leading zeros).
+	pub serial_number           []u8
+	// Subject distinguished name. When `rdns` is non-empty it is encoded in
+	// strict DER order; otherwise `common_name`, if non-empty, is encoded as a
+	// single CN attribute.
+	pub subject                 Name
+	// Inclusive start of the validity period.
+	pub not_before              time.Time
+	// Inclusive end of the validity period.
+	pub not_after               time.Time
+	// DNS subject alternative names.
+	pub dns_names               []str
+	// IP subject alternative names (4-byte IPv4 or 16-byte IPv6).
+	pub ip_addresses            [][]u8
+	// RFC 822 email subject alternative names.
+	pub email_addresses         []str
+	// URI subject alternative names.
+	pub uris                    []str
+	// Key usage bitmask (`key_usage_*` constants). Marked critical when non-zero.
+	pub key_usage               u16
+	// Extended key usage OIDs.
+	pub ext_key_usage           []str
+	// Whether to emit the BasicConstraints extension (marked critical).
+	pub basic_constraints_valid bool
+	// Whether this certificate is a CA (only emitted when `basic_constraints_valid`).
+	pub is_ca                   bool
+	// Optional path length constraint when `basic_constraints_valid && is_ca`.
+	// Nil omits `pathLenConstraint`.
+	pub max_path_len            *i64
+	// Optional Subject Key Identifier bytes.
+	pub subject_key_id          []u8
+	// Optional Authority Key Identifier bytes. When omitted on a CA-signed
+	// certificate, inherits `parent.subject_key_id` if present.
+	pub authority_key_id        []u8
+	// Additional X.509 extensions emitted verbatim (for example critical
+	// `id-pe-acmeIdentifier`).
+	pub extra_extensions        []Extension
+}
+
+fn encode_algorithm_id(b *asn1.Builder, alg AlgorithmIdentifier) void {
+	b.add_sequence((s *asn1.Builder) => {
+		s.add_oid(alg.oid)
+		if len(alg.parameters) > 0 {
+			s.add_raw(alg.parameters)
+		}
+	})
+}
+
+fn name_is_empty(name Name) bool {
+	return len(name.rdns) == 0 && name.common_name == ""
+}
+
+fn encode_name(b *asn1.Builder, name Name) error {
+	if len(name.rdns) > 0 {
+		var build_err error
+		b.add_sequence((s *asn1.Builder) => {
+			for _, rdn := range name.rdns {
+				if len(rdn) == 0 {
+					build_err = errors.new("x509: empty relative distinguished name")
+					return
+				}
+				var items [][]u8
+				for _, entry := range rdn {
+					var item_b asn1.Builder
+					item_b.add_sequence((seq *asn1.Builder) => {
+						seq.add_oid(entry.oid)
+						seq.add_tlv(entry.tag, entry.value)
+					})
+					item_der, err := item_b.bytes()
+					if err != nil {
+						build_err = err
+						return
+					}
+					items = append(items, item_der)
+				}
+				s.add_set_of(items)
+			}
+		})
+		return build_err
+	}
+	if name.common_name != "" {
+		b.add_sequence((s *asn1.Builder) => {
+			s.add_set((rdn *asn1.Builder) => {
+				rdn.add_sequence((entry *asn1.Builder) => {
+					entry.add_oid(oid_common_name)
+					entry.add_utf8_string(name.common_name)
+				})
+			})
+		})
+		return nil
+	}
+	b.add_sequence((_ *asn1.Builder) => {})
+	return nil
+}
+
+fn valid_san_text(s str, allow_space bool) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := i64(0); i < len(s); i++ {
+		c := s[i]
+		if c < 0x20 || c > 0x7e || (c == 0x20 && !allow_space) {
+			return false
+		}
+	}
+	return true
+}
+
+fn encode_san_extension(
+	dns_names []str,
+	ip_addresses [][]u8,
+	email_addresses []str,
+	uris []str,
+	critical bool,
+) (Extension, bool, error) {
+	if len(dns_names) == 0 && len(ip_addresses) == 0 && len(email_addresses) == 0 && len(uris) == 0 {
+		return Extension{}, false, nil
+	}
+	var b asn1.Builder
+	var build_err error
+	b.add_sequence((seq *asn1.Builder) => {
+		for _, dns := range dns_names {
+			if !valid_dns_name(trim_dot(dns), true) {
+				build_err = errors.new("x509: invalid DNS SAN " + dns)
+				return
+			}
+			seq.add_implicit(2, false, []u8(dns))
+		}
+		for _, ip := range ip_addresses {
+			if len(ip) != 4 && len(ip) != 16 {
+				build_err = errors.new("x509: invalid IP SAN length")
+				return
+			}
+			seq.add_implicit(7, false, ip)
+		}
+		for _, email := range email_addresses {
+			if !valid_san_text(email, true) {
+				build_err = errors.new("x509: invalid email SAN")
+				return
+			}
+			seq.add_implicit(1, false, []u8(email))
+		}
+		for _, uri := range uris {
+			if !valid_san_text(uri, false) {
+				build_err = errors.new("x509: invalid URI SAN")
+				return
+			}
+			seq.add_implicit(6, false, []u8(uri))
+		}
+	})
+	if build_err != nil {
+		return Extension{}, false, build_err
+	}
+	val, err := b.bytes()
+	if err != nil {
+		return Extension{}, false, err
+	}
+	return Extension{oid: oid_subject_alt_name, critical: critical, value: val}, true, nil
+}
+
+fn encode_extensions(b *asn1.Builder, exts []Extension) error {
+	seen := make(map[str]bool)
+	var dup_err error
+	b.add_sequence((seq *asn1.Builder) => {
+		for _, ext := range exts {
+			if seen[ext.oid] {
+				dup_err = errors.new("x509: duplicate extension OID " + ext.oid)
+				return
+			}
+			seen[ext.oid] = true
+			seq.add_sequence((e *asn1.Builder) => {
+				e.add_oid(ext.oid)
+				if ext.critical {
+					e.add_bool(true)
+				}
+				e.add_octet_string(ext.value)
+			})
+		}
+	})
+	return dup_err
+}
+
+fn signature_algorithm_for(key *PrivateKey) (AlgorithmIdentifier, error) {
+	if key == nil {
+		return AlgorithmIdentifier{}, errors.new("x509: nil signing key")
+	}
+	if key.ecdsa != nil {
+		switch key.ecdsa.public_key().curve() {
+		case .p256:
+			return AlgorithmIdentifier{oid: oid_ecdsa_with_sha256}, nil
+		case .p384:
+			return AlgorithmIdentifier{oid: oid_ecdsa_with_sha384}, nil
+		}
+	}
+	if key.ed25519 != nil {
+		return AlgorithmIdentifier{oid: oid_ed25519}, nil
+	}
+	return AlgorithmIdentifier{}, errors.new("x509: unsupported signing key algorithm")
+}
+
+fn sign_tbs(key *PrivateKey, message []u8) (AlgorithmIdentifier, []u8, error) {
+	alg := try signature_algorithm_for(key)
+	if key.ecdsa != nil {
+		var digest []u8
+		if alg.oid == oid_ecdsa_with_sha256 {
+			d := sha256.sum256(message)
+			digest = d[:]
+		} else {
+			d := sha512.sum384(message)
+			digest = d[:]
+		}
+		return alg, ecdsa.sign_asn1(key.ecdsa, digest), nil
+	}
+	return alg, key.ed25519.sign(message), nil
+}
+
+fn validate_serial_number(serial []u8) ([]u8, error) {
+	start := i64(0)
+	for start < len(serial) && serial[start] == 0 {
+		start++
+	}
+	trimmed := serial[start:]
+	if len(trimmed) == 0 {
+		return nil, errors.new("x509: serial number must be positive")
+	}
+	if len(trimmed) > max_serial_bytes {
+		return nil, errors.new("x509: serial number exceeds 20 bytes")
+	}
+	return trimmed, nil
+}
+
+fn encode_key_usage(usage u16) ([]u8, error) {
+	if usage & valid_key_usage_mask != usage {
+		return nil, errors.new("x509: invalid key usage bits")
+	}
+	highest := i64(-1)
+	var raw [2]u8
+	for i := i64(0); i < 9; i++ {
+		if usage & (u16(1) << u16(i)) != 0 {
+			raw[i / 8] |= u8(0x80) >> u8(i % 8)
+			highest = i
+		}
+	}
+	bit_len := highest + 1
+	byte_len := (bit_len + 7) / 8
+	var b asn1.Builder
+	b.add_bit_string(raw[:byte_len], bit_len)
+	return b.bytes()
+}
+
+// Creates a DER-encoded PKCS #10 certification request (RFC 2986) signed by
+// `key` (ECDSA P-256 with SHA-256, ECDSA P-384 with SHA-384, or Ed25519).
+pub fn create_certificate_request(tmpl *CertificateRequest, key *PrivateKey) ([]u8, error) {
+	if tmpl == nil {
+		return nil, errors.new("x509: nil certificate request template")
+	}
+	pub_info := try key.public_key()
+	var exts []Extension
+	san, has_san, err := encode_san_extension(tmpl.dns_names, tmpl.ip_addresses, nil, nil, false)
+	if err != nil {
+		return nil, err
+	}
+	if has_san {
+		exts = append(exts, san)
+	}
+	exts = append(exts, ...tmpl.extra_extensions)
+
+	var cri_b asn1.Builder
+	var name_err error
+	var ext_err error
+	cri_b.add_sequence((cri *asn1.Builder) => {
+		cri.add_i64(0)
+		name_err = encode_name(cri, Name{common_name: tmpl.common_name})
+		if name_err != nil {
+			return
+		}
+		cri.add_raw(pub_info.raw)
+		cri.add_implicit_constructed(0, (attrs *asn1.Builder) => {
+			if len(exts) == 0 {
+				return
+			}
+			attrs.add_sequence((req_attr *asn1.Builder) => {
+				req_attr.add_oid(oid_extension_request)
+				req_attr.add_set((vals *asn1.Builder) => {
+					ext_err = encode_extensions(vals, exts)
+				})
+			})
+		})
+	})
+	if name_err != nil {
+		return nil, name_err
+	}
+	if ext_err != nil {
+		return nil, ext_err
+	}
+	cri_der, err := cri_b.bytes()
+	if err != nil {
+		return nil, err
+	}
+	alg, sig, err := sign_tbs(key, cri_der)
+	if err != nil {
+		return nil, err
+	}
+
+	var out asn1.Builder
+	out.add_sequence((root *asn1.Builder) => {
+		root.add_raw(cri_der)
+		encode_algorithm_id(root, alg)
+		root.add_bit_string_bytes(sig)
+	})
+	return out.bytes()
+}
+
+// Creates a DER-encoded X.509 v3 certificate (RFC 5280) for `public_key`,
+// signed by `signer`. Pass `parent == nil` to create a self-signed certificate;
+// otherwise `parent` provides the issuer DN and (when `authority_key_id` is
+// empty) the Authority Key Identifier, and `signer` must match `parent`.
+pub fn create_certificate(
+	tmpl *CertificateTemplate,
+	parent *Certificate,
+	public_key *PublicKeyInfo,
+	signer *PrivateKey,
+) ([]u8, error) {
+	if tmpl == nil {
+		return nil, errors.new("x509: nil certificate template")
+	}
+	if public_key == nil {
+		return nil, errors.new("x509: nil subject public key")
+	}
+	serial := try validate_serial_number(tmpl.serial_number)
+	if tmpl.not_after.before(tmpl.not_before) {
+		return nil, errors.new("x509: not_after precedes not_before")
+	}
+	spki_der := try marshal_pkix_public_key(public_key)
+	sig_alg := try signature_algorithm_for(signer)
+
+	if parent == nil {
+		if name_is_empty(tmpl.subject) {
+			return nil, errors.new("x509: issuer name must not be empty")
+		}
+		if !signer.matches(public_key) {
+			return nil, errors.new("x509: self-signed signing key does not match public key")
+		}
+	} else {
+		if len(parent.subject.raw) == 0 && name_is_empty(parent.subject) {
+			return nil, errors.new("x509: parent certificate has empty subject")
+		}
+		if !signer.matches(&parent.public_key) {
+			return nil, errors.new("x509: signing key does not match parent certificate")
+		}
+	}
+
+	var exts []Extension
+	if tmpl.basic_constraints_valid {
+		if tmpl.max_path_len != nil && (!tmpl.is_ca || *tmpl.max_path_len < 0) {
+			return nil, errors.new("x509: invalid basic constraints path length")
+		}
+		var bc asn1.Builder
+		bc.add_sequence((s *asn1.Builder) => {
+			if tmpl.is_ca {
+				s.add_bool(true)
+				if tmpl.max_path_len != nil {
+					s.add_i64(*tmpl.max_path_len)
+				}
+			}
+		})
+		val := try bc.bytes()
+		exts = append(exts, Extension{oid: oid_basic_constraints, critical: true, value: val})
+	}
+	if tmpl.key_usage != 0 {
+		val := try encode_key_usage(tmpl.key_usage)
+		exts = append(exts, Extension{oid: oid_key_usage, critical: true, value: val})
+	}
+	if len(tmpl.ext_key_usage) > 0 {
+		var eku asn1.Builder
+		eku.add_sequence((s *asn1.Builder) => {
+			for _, oid := range tmpl.ext_key_usage {
+				s.add_oid(oid)
+			}
+		})
+		val := try eku.bytes()
+		exts = append(exts, Extension{oid: oid_ext_key_usage, critical: false, value: val})
+	}
+	if len(tmpl.subject_key_id) > 0 {
+		var ski asn1.Builder
+		ski.add_octet_string(tmpl.subject_key_id)
+		val := try ski.bytes()
+		exts = append(exts, Extension{oid: oid_subject_key_id, critical: false, value: val})
+	}
+	aki_bytes := tmpl.authority_key_id
+	if len(aki_bytes) == 0 && parent != nil {
+		aki_bytes = parent.subject_key_id
+	}
+	if len(aki_bytes) > 0 {
+		var aki asn1.Builder
+		aki.add_sequence((s *asn1.Builder) => {
+			s.add_implicit(0, false, aki_bytes)
+		})
+		val := try aki.bytes()
+		exts = append(exts, Extension{oid: oid_authority_key_id, critical: false, value: val})
+	}
+	san_critical := name_is_empty(tmpl.subject)
+	san, has_san, err := encode_san_extension(
+		tmpl.dns_names, tmpl.ip_addresses, tmpl.email_addresses, tmpl.uris, san_critical,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if has_san {
+		exts = append(exts, san)
+	}
+	exts = append(exts, ...tmpl.extra_extensions)
+
+	var tbs_b asn1.Builder
+	var build_err error
+	tbs_b.add_sequence((tbs *asn1.Builder) => {
+		tbs.add_explicit(0, (v *asn1.Builder) => {
+			v.add_i64(2)
+		})
+		tbs.add_unsigned_integer(serial)
+		encode_algorithm_id(tbs, sig_alg)
+		if parent != nil && len(parent.subject.raw) > 0 {
+			tbs.add_raw(parent.subject.raw)
+		} else if parent != nil {
+			build_err = encode_name(tbs, parent.subject)
+		} else {
+			build_err = encode_name(tbs, tmpl.subject)
+		}
+		if build_err != nil {
+			return
+		}
+		tbs.add_sequence((validity *asn1.Builder) => {
+			validity.add_time(tmpl.not_before)
+			validity.add_time(tmpl.not_after)
+		})
+		build_err = encode_name(tbs, tmpl.subject)
+		if build_err != nil {
+			return
+		}
+		tbs.add_raw(spki_der)
+		if len(exts) > 0 {
+			tbs.add_explicit(3, (wrap *asn1.Builder) => {
+				build_err = encode_extensions(wrap, exts)
+			})
+		}
+	})
+	if build_err != nil {
+		return nil, build_err
+	}
+	tbs_der, err := tbs_b.bytes()
+	if err != nil {
+		return nil, err
+	}
+	alg, sig, err := sign_tbs(signer, tbs_der)
+	if err != nil {
+		return nil, err
+	}
+
+	var out asn1.Builder
+	out.add_sequence((root *asn1.Builder) => {
+		root.add_raw(tbs_der)
+		encode_algorithm_id(root, alg)
+		root.add_bit_string_bytes(sig)
+	})
+	return out.bytes()
+}

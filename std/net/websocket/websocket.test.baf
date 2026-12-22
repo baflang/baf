@@ -1,0 +1,368 @@
+import (
+	"bytes"
+	"compress/flate"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+fn test_sha1_and_accept_key(t *testing.T) void {
+	empty := sha1_sum(nil)
+	t.assert(hex.encode_to_string(empty[:]) == "da39a3ee5e6b4b0d3255bfef95601890afd80709", "sha1 empty")
+	abc := sha1_sum([]u8("abc"))
+	t.assert(hex.encode_to_string(abc[:]) == "a9993e364706816aba3e25717850c26c9cd0d89d", "sha1 abc")
+	// RFC 6455 section 1.3 example.
+	t.assert(compute_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", "rfc6455 accept")
+	t.assert(valid_client_key("dGhlIHNhbXBsZSBub25jZQ=="), "valid key")
+	t.assert(!valid_client_key("dGhlIHNhbXBsZSBub25jZQ="), "short key")
+	t.assert(!valid_client_key("AAAAAAAAAAAAAAAAAAAAAAAA"), "unpadded key")
+	t.assert(!valid_client_key("dGhlIHNhbXBsZSBub25jZR=="), "nonzero trailing bits")
+}
+
+fn test_utf8_validator(t *testing.T) void {
+	t.assert(valid_utf8([]u8("hello world")), "ascii")
+	t.assert(valid_utf8([]u8("Hi, 世界 🌍")), "multibyte")
+	t.assert(!valid_utf8([]u8{0xc0, 0x80}), "overlong 2-byte")
+	t.assert(!valid_utf8([]u8{0xe0, 0x80, 0xaf}), "overlong 3-byte")
+	t.assert(!valid_utf8([]u8{0xf0, 0x80, 0x80, 0xaf}), "overlong 4-byte")
+	t.assert(!valid_utf8([]u8{0xed, 0xa0, 0x80}), "surrogate start")
+	t.assert(!valid_utf8([]u8{0xed, 0xbf, 0xbf}), "surrogate end")
+	t.assert(!valid_utf8([]u8{0xf4, 0x90, 0x80, 0x80}), "above max code point")
+
+	// Fail fast before remaining bytes arrive.
+	var v utf8_validator
+	t.assert(v.write([]u8{0xe0}) && !v.valid_end(), "incomplete valid prefix")
+	t.assert(!v.write([]u8{0x80}), "overlong rejected on byte 2")
+
+	v.reset()
+	t.assert(v.write([]u8{0xed}), "ed lead")
+	t.assert(!v.write([]u8{0xa0}), "surrogate rejected on byte 2")
+
+	v.reset()
+	t.assert(v.write([]u8{0xf4}), "f4 lead")
+	t.assert(!v.write([]u8{0x90}), "above max rejected on byte 2")
+
+	// Valid 4-byte code point split one byte at a time.
+	v.reset()
+	t.assert(v.write([]u8{0xf0}) && !v.valid_end(), "byte 1")
+	t.assert(v.write([]u8{0x9f}) && !v.valid_end(), "byte 2")
+	t.assert(v.write([]u8{0x98}) && !v.valid_end(), "byte 3")
+	t.assert(v.write([]u8{0x80}) && v.valid_end(), "byte 4 completes emoji")
+}
+
+fn test_deflate_negotiation(t *testing.T) void {
+	cfg := negotiate_deflate_server(
+		[]str{"permessage-deflate; client_max_window_bits; server_max_window_bits=10"},
+		.context_takeover, 0, 12, flate.best_speed,
+	)
+	t.assert(cfg.enabled, "deflate negotiated")
+	t.assert(cfg.tx_window_bits == 10 && cfg.rx_window_bits == 12, "window bits clamped")
+	t.assert(strings.contains(cfg.header_value, "server_max_window_bits=10"), "server window echoed")
+	t.assert(strings.contains(cfg.header_value, "client_max_window_bits=12"), "client window echoed")
+
+	// Must not emit client_max_window_bits unless offered.
+	cfg2 := negotiate_deflate_server([]str{"permessage-deflate"}, .context_takeover, 12, 10, 0)
+	t.assert(cfg2.enabled && !strings.contains(cfg2.header_value, "client_max_window_bits"), "omit unoffered client bits")
+	t.assert(strings.contains(cfg2.header_value, "server_max_window_bits=12"), "emit server bits")
+
+	// Reject malformed parameters and accept subsequent valid offer.
+	cfg3 := negotiate_deflate_server(
+		[]str{"permessage-deflate; server_max_window_bits, permessage-deflate; server_max_window_bits=09, permessage-deflate; server_max_window_bits=\"11\""},
+		.context_takeover, 0, 0, 0,
+	)
+	t.assert(cfg3.enabled && cfg3.tx_window_bits == 11, "fallback to valid quoted offer")
+
+	// Reject invalid response from server.
+	_, err := negotiate_deflate_client([]str{"permessage-deflate; client_max_window_bits=15"}, .context_takeover, 12, 0)
+	t.assert(err != nil, "reject larger client_max_window_bits than offered")
+	_, err = negotiate_deflate_client([]str{"permessage-deflate"}, .disabled, 0, 0)
+	t.assert(err != nil, "reject unexpected extension")
+}
+
+fn test_echo_round_trip_and_buffer_reuse(t *testing.T) void {
+	listener, err := net.listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	addr := listener.addr().string()
+	var server_proto str
+	var reused_rbuf bool
+	var reused_wbuf bool
+	server := http.Server{
+		handler: http.handler_func((w, r) => {
+			ws, aerr := accept(w, r, &AcceptOptions{
+				subprotocols: []str{"chat", "superchat"},
+			})
+			if aerr != nil {
+				return
+			}
+			defer ws.close(status_normal_closure, "done")
+			server_proto = ws.subprotocol()
+			reused_rbuf = cap(ws.rbuf) >= 2032
+			reused_wbuf = cap(ws.wbuf) >= 256
+			for {
+				mt, data, rerr := ws.read_message()
+				if rerr != nil {
+					return
+				}
+				if werr := ws.write_message(mt, data); werr != nil {
+					return
+				}
+			}
+		}),
+	}
+	err = task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer server.shutdown()
+		scope.spawn(() error => {
+			return server.serve(listener)
+		})
+		ws := try dial_options("ws://" + addr + "/ws", &DialOptions{
+			subprotocols: []str{"superchat", "chat"},
+		})
+		defer ws.close(status_normal_closure, "bye")
+		t.assert(ws.subprotocol() == "superchat", "client subprotocol")
+
+		try ws.write_text("")
+		mt, data := try ws.read_message()
+		t.assert(mt == .text && len(data) == 0, "empty text")
+
+		sizes := []i64{1, 125, 126, 127, 65535, 65536, 131072}
+		for _, sz := range sizes {
+			payload := make([]u8, sz)
+			for i := 0; i < sz; i++ {
+				payload[i] = u8((i * 31 + 7) & 0xff)
+			}
+			try ws.write_binary(payload)
+			rmt, rdata := try ws.read_message()
+			t.assert(rmt == .binary && bytes.equal(rdata, payload), "binary size " + strconv.itoa(sz))
+		}
+		try ws.ping([]u8("keepalive"))
+		try ws.write_text("hello 世界")
+		rmt, rdata := try ws.read_message()
+		t.assert(rmt == .text && str(rdata) == "hello 世界", "utf8 echo after ping")
+		t.assert(server_proto == "superchat", "server subprotocol")
+		t.assert(reused_rbuf && reused_wbuf, "upgrade reused http request and response buffers")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+fn test_echo_deflate_modes(t *testing.T) void {
+	modes := []CompressionMode{.context_takeover, .no_context_takeover}
+	for _, mode := range modes {
+		listener, err := net.listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.error(err.error())
+			return
+		}
+		addr := listener.addr().string()
+		server := http.Server{
+			handler: http.handler_func((w, r) => {
+				ws, aerr := accept(w, r, &AcceptOptions{
+					compression: mode,
+					server_max_window_bits: 10,
+					client_max_window_bits: 9,
+				})
+				if aerr != nil {
+					return
+				}
+				defer ws.close(status_normal_closure, "")
+				for {
+					mt, data, rerr := ws.read_message()
+					if rerr != nil {
+						return
+					}
+					if werr := ws.write_message(mt, data); werr != nil {
+						return
+					}
+				}
+			}),
+		}
+		err = task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+			defer server.shutdown()
+			scope.spawn(() error => {
+				return server.serve(listener)
+			})
+			ws := try dial_options("ws://" + addr + "/ws", &DialOptions{
+				compression: mode,
+				client_max_window_bits: 12,
+			})
+			defer ws.close(status_normal_closure, "")
+			t.assert(ws.is_compressed(), "deflate active")
+
+			// Empty message, repeated compressible messages, and >32 KiB payload.
+			try ws.write_text("")
+			mt, data := try ws.read_message()
+			t.assert(mt == .text && len(data) == 0, "empty compressed message")
+
+			rep := strings.repeat("the quick brown fox jumps over the lazy dog ", 40)
+			for i := 0; i < 5; i++ {
+				try ws.write_text(rep)
+				rmt, rdata := try ws.read_message()
+				t.assert(rmt == .text && str(rdata) == rep, "repeated compressed echo")
+			}
+
+			big := make([]u8, 40000)
+			for i := range big {
+				big[i] = u8((i * 13) & 0x3f)
+			}
+			try ws.write_binary(big)
+			bmt, bdata := try ws.read_message()
+			t.assert(bmt == .binary && bytes.equal(bdata, big), "large compressed echo")
+			return nil
+		})
+		if err != nil {
+			t.error(err.error())
+		}
+	}
+}
+
+fn read_raw_close_code(t *testing.T, conn net.Conn) i64 {
+	var hdr [2]u8
+	_, err := io.read_full(conn, hdr[:])
+	if err != nil {
+		t.error("expected close frame: " + err.error())
+		return -1
+	}
+	t.assert(hdr[0] == 0x88, "expected FIN+close opcode, got " + strconv.itoa(i64(hdr[0])))
+	n := i64(hdr[1])
+	if n == 0 {
+		return status_no_status_rcvd
+	}
+	payload := make([]u8, n)
+	_, err = io.read_full(conn, payload)
+	if err != nil {
+		t.error("short close payload: " + err.error())
+		return -1
+	}
+	return i64(payload[0]) * 256 + i64(payload[1])
+}
+
+fn raw_upgrade(addr str) (net.Conn, error) {
+	conn := try net.dial("tcp", addr)
+	req := "GET /ws HTTP/1.1\r\nHost: " + addr + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+		"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+	if _, err := io.write_string(conn, req); err != nil {
+		_ = conn.close()
+		return nil, err
+	}
+	buf := make([]u8, 1024)
+	_, _, _, _, err := read_http_response_head(conn, buf, 1024)
+	if err != nil {
+		_ = conn.close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+fn send_masked_frame(conn net.Conn, b0 u8, payload []u8) error {
+	mask := [4]u8{0x12, 0x34, 0x56, 0x78}
+	var out []u8
+	out = append(out, b0)
+	n := len(payload)
+	if n <= 125 {
+		out = append(out, 0x80 | u8(n))
+	} else {
+		out = append(out, 0x80 | 126, u8(n >> 8), u8(n))
+	}
+	out = append(out, mask[0], mask[1], mask[2], mask[3])
+	for i := 0; i < n; i++ {
+		out = append(out, payload[i] ^ mask[i & 3])
+	}
+	_, err := conn.write(out)
+	return err
+}
+
+fn test_protocol_violations_and_fail_fast_utf8(t *testing.T) void {
+	listener, err := net.listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	addr := listener.addr().string()
+	server := http.Server{
+		handler: http.handler_func((w, r) => {
+			ws, aerr := accept(w, r, &AcceptOptions{})
+			if aerr != nil {
+				return
+			}
+			defer ws.close(status_normal_closure, "")
+			for {
+				mt, data, rerr := ws.read_message()
+				if rerr != nil {
+					return
+				}
+				if werr := ws.write_message(mt, data); werr != nil {
+					return
+				}
+			}
+		}),
+	}
+	err = task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer server.shutdown()
+		scope.spawn(() error => {
+			return server.serve(listener)
+		})
+
+		// 1. Unmasked client frame -> 1002.
+		c1 := try raw_upgrade(addr)
+		defer c1.close()
+		_ = try c1.write([]u8{0x81, 0x00})
+		t.assert(read_raw_close_code(t, c1) == status_protocol_error, "unmasked frame")
+
+		// 2. RSV1 without extension -> 1002.
+		c2 := try raw_upgrade(addr)
+		defer c2.close()
+		try send_masked_frame(c2, 0xc1, []u8("hi"))
+		t.assert(read_raw_close_code(t, c2) == status_protocol_error, "rsv1 without ext")
+
+		// 3. Fragmented ping -> 1002.
+		c3 := try raw_upgrade(addr)
+		defer c3.close()
+		try send_masked_frame(c3, 0x09, nil)
+		t.assert(read_raw_close_code(t, c3) == status_protocol_error, "fragmented ping")
+
+		// 4. Invalid UTF-8 in first fragment fails fast before FIN=1 -> 1007.
+		c4 := try raw_upgrade(addr)
+		defer c4.close()
+		try send_masked_frame(c4, 0x01, []u8{0xce, 0xba, 0xe0, 0x80})
+		t.assert(read_raw_close_code(t, c4) == status_invalid_frame_payload_data, "fail fast utf8")
+
+		// 5. Invalid close code 1005 -> 1002.
+		c5 := try raw_upgrade(addr)
+		defer c5.close()
+		try send_masked_frame(c5, 0x88, []u8{0x03, 0xed})
+		t.assert(read_raw_close_code(t, c5) == status_protocol_error, "invalid close code 1005")
+
+		// 6. 1-byte close frame -> 1002.
+		c6 := try raw_upgrade(addr)
+		defer c6.close()
+		try send_masked_frame(c6, 0x88, []u8{0x03})
+		t.assert(read_raw_close_code(t, c6) == status_protocol_error, "1-byte close frame")
+
+		// 7. Disallowed cross-origin request -> 403.
+		raw := try net.dial("tcp", addr)
+		defer raw.close()
+		_ = try io.write_string(
+			raw, "GET /ws HTTP/1.1\r\nHost: " + addr + "\r\nOrigin: http://evil.example\r\n" +
+			"Upgrade: websocket\r\nConnection: Upgrade\r\n" +
+			"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nConnection: close\r\n\r\n",
+		)
+		resp := str(try io.read_all(raw))
+		t.assert(strings.has_prefix(resp, "HTTP/1.1 403 "), "cross origin rejected")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}

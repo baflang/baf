@@ -1,0 +1,886 @@
+// Bounded DNS wire encoding/decoding (RFC 1035), DNS UPDATE messages
+// (RFC 2136), and TSIG authentication (RFC 8945).
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/sha512"
+	"crypto/subtle"
+	"errors"
+	"hash"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+)
+
+const dns_type_a u16 = 1
+const dns_type_ns u16 = 2
+const dns_type_cname u16 = 5
+const dns_type_soa u16 = 6
+const dns_type_txt u16 = 16
+const dns_type_aaaa u16 = 28
+const dns_type_opt u16 = 41
+const dns_type_tsig u16 = 250
+
+const dns_class_in u16 = 1
+const dns_class_none u16 = 254
+const dns_class_any u16 = 255
+
+const dns_opcode_query u16 = 0
+const dns_opcode_update u16 = 5
+
+const dns_rcode_noerror u16 = 0
+const dns_rcode_formerr u16 = 1
+const dns_rcode_servfail u16 = 2
+const dns_rcode_nxdomain u16 = 3
+const dns_rcode_notimp u16 = 4
+const dns_rcode_refused u16 = 5
+const dns_rcode_yxdomain u16 = 6
+const dns_rcode_yxrrset u16 = 7
+const dns_rcode_nxrrset u16 = 8
+const dns_rcode_notauth u16 = 9
+const dns_rcode_notzone u16 = 10
+const dns_rcode_badsig u16 = 16
+const dns_rcode_badkey u16 = 17
+const dns_rcode_badtime u16 = 18
+
+// EDNS(0) UDP payload size avoiding fragmentation on common paths.
+const dns_edns_udp_size u16 = 1232
+const dns_max_udp_buf i64 = 4096
+const dns_max_tcp_msg i64 = 65535
+const dns_max_cname_hops i64 = 8
+
+// Supported TSIG HMAC algorithms (RFC 8945).
+pub const tsig_hmac_sha256 str = "hmac-sha256."
+pub const tsig_hmac_sha384 str = "hmac-sha384."
+pub const tsig_hmac_sha512 str = "hmac-sha512."
+
+type dns_question struct {
+	name   str
+	qtype  u16
+	qclass u16
+}
+
+type dns_rr struct {
+	name      str
+	rtype     u16
+	class     u16
+	ttl       u32
+	rdata     []u8
+	rr_start  i64
+	rdata_off i64
+}
+
+type dns_message struct {
+	id         u16
+	flags      u16
+	questions  []dns_question
+	answers    []dns_rr
+	authority  []dns_rr
+	additional []dns_rr
+	raw        []u8
+}
+
+type tsig_rr_data struct {
+	key_name    str
+	algorithm   str
+	time_signed u64
+	fudge       u16
+	mac         []u8
+	orig_id     u16
+	err_code    u16
+	other       []u8
+	rr_start    i64
+}
+
+fn dns_put_u16(buf []u8, v u16) []u8 {
+	return append(buf, u8(v >> 8), u8(v))
+}
+
+fn dns_put_u32(buf []u8, v u32) []u8 {
+	return append(buf, u8(v >> 24), u8(v >> 16), u8(v >> 8), u8(v))
+}
+
+fn dns_put_u48(buf []u8, v u64) []u8 {
+	return append(
+		buf,
+		u8(v >> 40),
+		u8(v >> 32),
+		u8(v >> 24),
+		u8(v >> 16),
+		u8(v >> 8),
+		u8(v),
+	)
+}
+
+fn dns_get_u16(msg []u8, off i64) u16 {
+	return u16(msg[off]) << 8 | u16(msg[off + 1])
+}
+
+fn dns_get_u32(msg []u8, off i64) u32 {
+	return u32(msg[off]) << 24 |
+		u32(msg[off + 1]) << 16 |
+		u32(msg[off + 2]) << 8 |
+		u32(msg[off + 3])
+}
+
+fn dns_get_u48(msg []u8, off i64) u64 {
+	return u64(msg[off]) << 40 |
+		u64(msg[off + 1]) << 32 |
+		u64(msg[off + 2]) << 24 |
+		u64(msg[off + 3]) << 16 |
+		u64(msg[off + 4]) << 8 |
+		u64(msg[off + 5])
+}
+
+fn dns_set_u16(msg []u8, off i64, v u16) void {
+	msg[off] = u8(v >> 8)
+	msg[off + 1] = u8(v)
+}
+
+fn dns_opcode(flags u16) u16 {
+	return (flags >> 11) & 0x0f
+}
+
+fn dns_rcode(flags u16) u16 {
+	return flags & 0x0f
+}
+
+fn dns_is_response(flags u16) bool {
+	return (flags & 0x8000) != 0
+}
+
+fn dns_is_truncated(flags u16) bool {
+	return (flags & 0x0200) != 0
+}
+
+fn dns_rcode_name(code u16) str {
+	switch code {
+	case dns_rcode_noerror:
+		return "NOERROR"
+	case dns_rcode_formerr:
+		return "FORMERR"
+	case dns_rcode_servfail:
+		return "SERVFAIL"
+	case dns_rcode_nxdomain:
+		return "NXDOMAIN"
+	case dns_rcode_notimp:
+		return "NOTIMP"
+	case dns_rcode_refused:
+		return "REFUSED"
+	case dns_rcode_yxdomain:
+		return "YXDOMAIN"
+	case dns_rcode_yxrrset:
+		return "YXRRSET"
+	case dns_rcode_nxrrset:
+		return "NXRRSET"
+	case dns_rcode_notauth:
+		return "NOTAUTH"
+	case dns_rcode_notzone:
+		return "NOTZONE"
+	case dns_rcode_badsig:
+		return "BADSIG"
+	case dns_rcode_badkey:
+		return "BADKEY"
+	case dns_rcode_badtime:
+		return "BADTIME"
+	default:
+		return "RCODE(" + strconv.format_i64(i64(code), 10) + ")"
+	}
+}
+
+fn canonical_fqdn(name str) str {
+	trimmed := strings.to_lower(strings.trim_space(name))
+	for strings.has_suffix(trimmed, ".") {
+		trimmed = trimmed[:len(trimmed) - 1]
+	}
+	if trimmed == "" {
+		return "."
+	}
+	return trimmed + "."
+}
+
+fn valid_fqdn(fqdn str) bool {
+	if fqdn == "." {
+		return true
+	}
+	if len(fqdn) < 2 || len(fqdn) > 254 || fqdn[len(fqdn) - 1] != '.' {
+		return false
+	}
+	label_len := i64(0)
+	prev := u8('.')
+	for i := i64(0); i < len(fqdn) - 1; i++ {
+		c := fqdn[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' {
+			label_len++
+		} else if c == '.' {
+			if prev == '.' {
+				return false
+			}
+			label_len = 0
+		} else {
+			return false
+		}
+		if label_len > 63 {
+			return false
+		}
+		prev = c
+	}
+	return prev != '.'
+}
+
+fn encode_dns_name(buf []u8, name str) ([]u8, error) {
+	fqdn := canonical_fqdn(name)
+	if !valid_fqdn(fqdn) {
+		return nil, errors.new("autocert: invalid DNS name: " + name)
+	}
+	if fqdn == "." {
+		return append(buf, 0), nil
+	}
+	start := i64(0)
+	for i := i64(0); i < len(fqdn); i++ {
+		if fqdn[i] == '.' {
+			label_len := i - start
+			if label_len <= 0 || label_len > 63 {
+				return nil, errors.new("autocert: invalid DNS label length: " + name)
+			}
+			buf = append(buf, u8(label_len))
+			for j := start; j < i; j++ {
+				buf = append(buf, fqdn[j])
+			}
+			start = i + 1
+		}
+	}
+	return append(buf, 0), nil
+}
+
+fn read_dns_name(msg []u8, off i64) (str, i64, error) {
+	name := make([]u8, 0, 64)
+	end := i64(-1)
+	pos := off
+	wire := i64(0)
+	for {
+		if pos >= len(msg) {
+			return "", 0, errors.new("autocert: DNS name runs past end of message")
+		}
+		size := i64(msg[pos])
+		if size == 0 {
+			pos++
+			break
+		}
+		if (size & 0xc0) == 0xc0 {
+			if pos + 1 >= len(msg) {
+				return "", 0, errors.new("autocert: truncated DNS compression pointer")
+			}
+			target := ((size & 0x3f) << 8) | i64(msg[pos + 1])
+			if end < 0 {
+				end = pos + 2
+			}
+			// Strictly backwards jumps guarantee termination without cycles.
+			if target >= pos {
+				return "", 0, errors.new("autocert: invalid DNS compression pointer")
+			}
+			pos = target
+			continue
+		}
+		if (size & 0xc0) != 0 {
+			return "", 0, errors.new("autocert: unknown DNS label type")
+		}
+		wire += size + 1
+		if wire > 254 {
+			return "", 0, errors.new("autocert: DNS name exceeds 255 bytes")
+		}
+		if pos + 1 + size > len(msg) {
+			return "", 0, errors.new("autocert: DNS label runs past end of message")
+		}
+		for i := pos + 1; i <= pos + size; i++ {
+			c := msg[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			name = append(name, c)
+		}
+		name = append(name, '.')
+		pos += 1 + size
+	}
+	if end < 0 {
+		end = pos
+	}
+	if len(name) == 0 {
+		return ".", end, nil
+	}
+	return str(name), end, nil
+}
+
+fn parse_dns_message(msg []u8) (*dns_message, error) {
+	if len(msg) < 12 {
+		return nil, errors.new("autocert: DNS message shorter than header")
+	}
+	out := &dns_message{
+		id: dns_get_u16(msg, 0),
+		flags: dns_get_u16(msg, 2),
+		raw: msg,
+	}
+	qdcount := i64(dns_get_u16(msg, 4))
+	ancount := i64(dns_get_u16(msg, 6))
+	nscount := i64(dns_get_u16(msg, 8))
+	arcount := i64(dns_get_u16(msg, 10))
+
+	off := i64(12)
+	for i := i64(0); i < qdcount; i++ {
+		name, next := try read_dns_name(msg, off)
+		if next + 4 > len(msg) {
+			return nil, errors.new("autocert: truncated DNS question")
+		}
+		out.questions = append(out.questions, dns_question{
+			name: name,
+			qtype: dns_get_u16(msg, next),
+			qclass: dns_get_u16(msg, next + 2),
+		})
+		off = next + 4
+	}
+	out.answers, off = try parse_dns_rrs(msg, off, ancount)
+	out.authority, off = try parse_dns_rrs(msg, off, nscount)
+	out.additional, off = try parse_dns_rrs(msg, off, arcount)
+	return out, nil
+}
+
+fn parse_dns_rrs(msg []u8, off i64, count i64) ([]dns_rr, i64, error) {
+	var rrs []dns_rr
+	for i := i64(0); i < count; i++ {
+		if off >= len(msg) {
+			return nil, 0, errors.new("autocert: truncated DNS resource record")
+		}
+		rr_start := off
+		name, next := try read_dns_name(msg, off)
+		if next + 10 > len(msg) {
+			return nil, 0, errors.new("autocert: truncated DNS resource record header")
+		}
+		rtype := dns_get_u16(msg, next)
+		class := dns_get_u16(msg, next + 2)
+		ttl := dns_get_u32(msg, next + 4)
+		rdlen := i64(dns_get_u16(msg, next + 8))
+		rdata_off := next + 10
+		if rdata_off + rdlen > len(msg) {
+			return nil, 0, errors.new("autocert: DNS resource record data runs past end")
+		}
+		rrs = append(rrs, dns_rr{
+			name: name,
+			rtype: rtype,
+			class: class,
+			ttl: ttl,
+			rdata: msg[rdata_off:rdata_off + rdlen],
+			rr_start: rr_start,
+			rdata_off: rdata_off,
+		})
+		off = rdata_off + rdlen
+	}
+	return rrs, off, nil
+}
+
+fn build_dns_query(id u16, name str, qtype u16, rd bool) ([]u8, error) {
+	fqdn := canonical_fqdn(name)
+	msg := make([]u8, 0, 12 + len(fqdn) + 16)
+	msg = dns_put_u16(msg, id)
+	flags := u16(0)
+	if rd {
+		flags = 0x0100
+	}
+	msg = dns_put_u16(msg, flags)
+	msg = dns_put_u16(msg, 1) // QDCOUNT
+	msg = dns_put_u16(msg, 0) // ANCOUNT
+	msg = dns_put_u16(msg, 0) // NSCOUNT
+	msg = dns_put_u16(msg, 1) // ARCOUNT (OPT)
+	msg = try encode_dns_name(msg, fqdn)
+	msg = dns_put_u16(msg, qtype)
+	msg = dns_put_u16(msg, dns_class_in)
+	// EDNS(0) OPT pseudo-RR.
+	msg = append(msg, 0)
+	msg = dns_put_u16(msg, dns_type_opt)
+	msg = dns_put_u16(msg, dns_edns_udp_size)
+	msg = dns_put_u32(msg, 0)
+	msg = dns_put_u16(msg, 0)
+	return msg, nil
+}
+
+fn encode_txt_rdata(value str) ([]u8, error) {
+	raw := []u8(value)
+	if len(raw) == 0 {
+		return []u8{0}, nil
+	}
+	out := make([]u8, 0, len(raw) + (len(raw) / 255) + 1)
+	for off := i64(0); off < len(raw); {
+		chunk := len(raw) - off
+		if chunk > 255 {
+			chunk = 255
+		}
+		out = append(out, u8(chunk))
+		out = append(out, ...raw[off:off + chunk])
+		off += chunk
+	}
+	return out, nil
+}
+
+fn decode_txt_rdata(rdata []u8) (str, error) {
+	var out []u8
+	off := i64(0)
+	for off < len(rdata) {
+		n := i64(rdata[off])
+		off++
+		if off + n > len(rdata) {
+			return "", errors.new("autocert: truncated DNS TXT character-string")
+		}
+		out = append(out, ...rdata[off:off + n])
+		off += n
+	}
+	return str(out), nil
+}
+
+fn decode_rr_domain(msg []u8, rr dns_rr) (str, error) {
+	name, next := try read_dns_name(msg, rr.rdata_off)
+	if next != rr.rdata_off + len(rr.rdata) {
+		return "", errors.new("autocert: trailing bytes in DNS domain record")
+	}
+	return name, nil
+}
+
+fn encode_update_message(id u16, zone str, updates []dns_rr) ([]u8, error) {
+	z := canonical_fqdn(zone)
+	if !valid_fqdn(z) {
+		return nil, errors.new("autocert: invalid DNS zone: " + zone)
+	}
+	msg := make([]u8, 0, 128)
+	msg = dns_put_u16(msg, id)
+	msg = dns_put_u16(msg, dns_opcode_update << 11)
+	msg = dns_put_u16(msg, 1) // ZOCOUNT
+	msg = dns_put_u16(msg, 0) // PRCOUNT
+	msg = dns_put_u16(msg, u16(len(updates)))
+	msg = dns_put_u16(msg, 0) // ADCOUNT (pre-TSIG)
+	msg = try encode_dns_name(msg, z)
+	msg = dns_put_u16(msg, dns_type_soa)
+	msg = dns_put_u16(msg, dns_class_in)
+	for _, rr := range updates {
+		msg = try encode_dns_name(msg, rr.name)
+		msg = dns_put_u16(msg, rr.rtype)
+		msg = dns_put_u16(msg, rr.class)
+		msg = dns_put_u32(msg, rr.ttl)
+		msg = dns_put_u16(msg, u16(len(rr.rdata)))
+		msg = append(msg, ...rr.rdata)
+	}
+	return msg, nil
+}
+
+fn normalize_tsig_alg(alg str) (str, error) {
+	norm := canonical_fqdn(alg)
+	if alg == "" || norm == "." {
+		return tsig_hmac_sha256, nil
+	}
+	switch norm {
+	case tsig_hmac_sha256, tsig_hmac_sha384, tsig_hmac_sha512:
+		return norm, nil
+	default:
+		return "", errors.new("autocert: unsupported TSIG algorithm: " + alg)
+	}
+}
+
+fn tsig_hash_factory(alg str) (fn() hash.Hash, error) {
+	switch alg {
+	case tsig_hmac_sha256:
+		return sha256.new, nil
+	case tsig_hmac_sha384:
+		return sha512.new384, nil
+	case tsig_hmac_sha512:
+		return sha512.new, nil
+	default:
+		return nil, errors.new("autocert: unsupported TSIG algorithm: " + alg)
+	}
+}
+
+fn build_tsig_digest_input(
+	unsigned_msg []u8,
+	key_name str,
+	alg str,
+	time_signed u64,
+	fudge u16,
+	err_code u16,
+	other []u8,
+	request_mac []u8,
+) ([]u8, error) {
+	in := make([]u8, 0, len(request_mac) + len(unsigned_msg) + 128)
+	if len(request_mac) > 0 {
+		in = dns_put_u16(in, u16(len(request_mac)))
+		in = append(in, ...request_mac)
+	}
+	in = append(in, ...unsigned_msg)
+	in = try encode_dns_name(in, key_name)
+	in = dns_put_u16(in, dns_class_any)
+	in = dns_put_u32(in, 0)
+	in = try encode_dns_name(in, alg)
+	in = dns_put_u48(in, time_signed)
+	in = dns_put_u16(in, fudge)
+	in = dns_put_u16(in, err_code)
+	in = dns_put_u16(in, u16(len(other)))
+	in = append(in, ...other)
+	return in, nil
+}
+
+// Appends an RFC 8945 TSIG RR to `msg` (which must contain at least a 12-byte
+// DNS header with its pre-TSIG ARCOUNT), updates ARCOUNT, and returns the
+// signed message along with the computed MAC.
+fn sign_tsig(
+	msg []u8,
+	key_name str,
+	alg str,
+	secret []u8,
+	time_signed u64,
+	fudge u16,
+	orig_id u16,
+	err_code u16,
+	other []u8,
+	request_mac []u8,
+) ([]u8, []u8, error) {
+	if len(msg) < 12 {
+		return nil, nil, errors.new("autocert: DNS message too short for TSIG")
+	}
+	norm_alg := try normalize_tsig_alg(alg)
+	norm_key := canonical_fqdn(key_name)
+	factory := try tsig_hash_factory(norm_alg)
+
+	// RFC 8945: sign with header ID equal to orig_id and pre-TSIG ARCOUNT.
+	unsigned := make([]u8, len(msg))
+	_ = copy(unsigned, msg)
+	dns_set_u16(unsigned, 0, orig_id)
+	digest_in := try build_tsig_digest_input(unsigned, norm_key, norm_alg, time_signed, fudge, err_code, other, request_mac)
+	defer subtle.clear(digest_in)
+	mac := hmac.sum(factory, secret, digest_in)
+
+	rdata := make([]u8, 0, len(norm_alg) + 16 + len(mac) + len(other))
+	rdata = try encode_dns_name(rdata, norm_alg)
+	rdata = dns_put_u48(rdata, time_signed)
+	rdata = dns_put_u16(rdata, fudge)
+	rdata = dns_put_u16(rdata, u16(len(mac)))
+	rdata = append(rdata, ...mac)
+	rdata = dns_put_u16(rdata, orig_id)
+	rdata = dns_put_u16(rdata, err_code)
+	rdata = dns_put_u16(rdata, u16(len(other)))
+	rdata = append(rdata, ...other)
+
+	signed := make([]u8, len(msg), len(msg) + len(norm_key) + 12 + len(rdata))
+	_ = copy(signed, msg)
+	signed = try encode_dns_name(signed, norm_key)
+	signed = dns_put_u16(signed, dns_type_tsig)
+	signed = dns_put_u16(signed, dns_class_any)
+	signed = dns_put_u32(signed, 0)
+	signed = dns_put_u16(signed, u16(len(rdata)))
+	signed = append(signed, ...rdata)
+
+	arcount := dns_get_u16(signed, 10)
+	dns_set_u16(signed, 10, arcount + 1)
+	return signed, mac, nil
+}
+
+fn parse_last_tsig(parsed *dns_message) (*tsig_rr_data, error) {
+	n := len(parsed.additional)
+	if n == 0 {
+		return nil, errors.new("autocert: DNS message missing TSIG record")
+	}
+	rr := parsed.additional[n - 1]
+	if rr.rtype != dns_type_tsig {
+		return nil, errors.new("autocert: last DNS additional record is not TSIG")
+	}
+	if rr.class != dns_class_any || rr.ttl != 0 {
+		return nil, errors.new("autocert: invalid TSIG class or TTL")
+	}
+	alg, next := try read_dns_name(parsed.raw, rr.rdata_off)
+	end := rr.rdata_off + len(rr.rdata)
+	if next + 10 > end {
+		return nil, errors.new("autocert: truncated TSIG fixed fields")
+	}
+	time_signed := dns_get_u48(parsed.raw, next)
+	fudge := dns_get_u16(parsed.raw, next + 6)
+	mac_len := i64(dns_get_u16(parsed.raw, next + 8))
+	pos := next + 10
+	if pos + mac_len + 6 > end {
+		return nil, errors.new("autocert: truncated TSIG MAC")
+	}
+	mac := make([]u8, mac_len)
+	_ = copy(mac, parsed.raw[pos:pos + mac_len])
+	pos += mac_len
+	orig_id := dns_get_u16(parsed.raw, pos)
+	err_code := dns_get_u16(parsed.raw, pos + 2)
+	other_len := i64(dns_get_u16(parsed.raw, pos + 4))
+	pos += 6
+	if pos + other_len != end {
+		return nil, errors.new("autocert: invalid TSIG other data length")
+	}
+	var other []u8
+	if other_len > 0 {
+		other = make([]u8, other_len)
+		_ = copy(other, parsed.raw[pos:pos + other_len])
+	}
+	return &tsig_rr_data{
+		key_name: rr.name,
+		algorithm: alg,
+		time_signed: time_signed,
+		fudge: fudge,
+		mac: mac,
+		orig_id: orig_id,
+		err_code: err_code,
+		other: other,
+		rr_start: rr.rr_start,
+	}, nil
+}
+
+// Verifies the trailing TSIG RR on `parsed` against `key_name`, `alg`, and
+// `secret` (RFC 8945 §5.2). Returns the parsed TSIG record (including its MAC)
+// and a non-zero TSIG error code (`dns_rcode_badkey`, `dns_rcode_badsig`,
+// `dns_rcode_badtime`) when verification fails.
+fn verify_tsig(
+	parsed *dns_message,
+	key_name str,
+	alg str,
+	secret []u8,
+	now_unix u64,
+	request_mac []u8,
+) (*tsig_rr_data, u16, error) {
+	tsig := try parse_last_tsig(parsed)
+	if tsig.err_code != 0 {
+		return tsig, tsig.err_code, errors.new("autocert: TSIG error " + dns_rcode_name(tsig.err_code))
+	}
+	want_key := canonical_fqdn(key_name)
+	want_alg := try normalize_tsig_alg(alg)
+	if tsig.key_name != want_key {
+		return tsig, dns_rcode_badkey, errors.new("autocert: TSIG key name mismatch")
+	}
+	if tsig.algorithm != want_alg {
+		return tsig, dns_rcode_badkey, errors.new("autocert: TSIG algorithm mismatch")
+	}
+	factory := try tsig_hash_factory(want_alg)
+	if tsig.rr_start < 12 || tsig.rr_start > len(parsed.raw) {
+		return tsig, dns_rcode_formerr, errors.new("autocert: invalid TSIG offset")
+	}
+	unsigned := make([]u8, tsig.rr_start)
+	_ = copy(unsigned, parsed.raw[:tsig.rr_start])
+	arcount := dns_get_u16(unsigned, 10)
+	if arcount == 0 {
+		return tsig, dns_rcode_formerr, errors.new("autocert: invalid ARCOUNT before TSIG")
+	}
+	dns_set_u16(unsigned, 0, tsig.orig_id)
+	dns_set_u16(unsigned, 10, arcount - 1)
+
+	digest_in := try build_tsig_digest_input(
+		unsigned,
+		tsig.key_name,
+		tsig.algorithm,
+		tsig.time_signed,
+		tsig.fudge,
+		tsig.err_code,
+		tsig.other,
+		request_mac,
+	)
+	defer subtle.clear(digest_in)
+	expected := hmac.sum(factory, secret, digest_in)
+	defer subtle.clear(expected)
+	if !hmac.equal(tsig.mac, expected) {
+		return tsig, dns_rcode_badsig, errors.new("autocert: TSIG MAC verification failed")
+	}
+	var diff u64
+	if now_unix >= tsig.time_signed {
+		diff = now_unix - tsig.time_signed
+	} else {
+		diff = tsig.time_signed - now_unix
+	}
+	if diff > u64(tsig.fudge) {
+		return tsig, dns_rcode_badtime, errors.new("autocert: TSIG timestamp outside fudge window")
+	}
+	return tsig, 0, nil
+}
+
+fn ensure_dns_port(server str) str {
+	s := strings.trim_space(server)
+	if s == "" {
+		return s
+	}
+	if strings.has_prefix(s, "[") {
+		if strings.contains(s, "]:") {
+			return s
+		}
+		return s + ":53"
+	}
+	if strings.contains(s, ":") {
+		// Bare IPv6 address (multiple colons) vs host:port.
+		if first := strings.index(s, ":"); first >= 0 && strings.contains(s[first + 1:], ":") {
+			return "[" + s + "]:53"
+		}
+		return s
+	}
+	return s + ":53"
+}
+
+fn read_system_nameservers() []str {
+	data, err := os.read_file("/etc/resolv.conf")
+	if err != nil {
+		return []str{"127.0.0.1:53"}
+	}
+	var servers []str
+	for _, raw := range strings.split(str(data), "\n") {
+		line := strings.trim_space(raw)
+		if line == "" || strings.has_prefix(line, "#") || strings.has_prefix(line, ";") {
+			continue
+		}
+		fields := split_ws(line)
+		if len(fields) >= 2 && fields[0] == "nameserver" {
+			ip := fields[1]
+			if _, perr := net.parse_ip(ip); perr == nil {
+				servers = append(servers, ensure_dns_port(ip))
+				if len(servers) >= 3 {
+					break
+				}
+			}
+		}
+	}
+	if len(servers) == 0 {
+		return []str{"127.0.0.1:53"}
+	}
+	return servers
+}
+
+fn split_ws(s str) []str {
+	var out []str
+	start := i64(-1)
+	for i := i64(0); i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			if start >= 0 {
+				out = append(out, s[start:i])
+				start = -1
+			}
+		} else if start < 0 {
+			start = i
+		}
+	}
+	if start >= 0 {
+		out = append(out, s[start:])
+	}
+	return out
+}
+
+fn dns_exchange(server str, query []u8, use_tcp bool, timeout time.Duration) ([]u8, error) {
+	if len(query) < 12 {
+		return nil, errors.new("autocert: DNS query shorter than header")
+	}
+	target := ensure_dns_port(server)
+	if target == "" {
+		return nil, errors.new("autocert: empty DNS server address")
+	}
+	if timeout.ns <= 0 {
+		timeout = time.seconds(5)
+	}
+	if use_tcp {
+		return dns_exchange_tcp(target, query, timeout)
+	}
+	var reply []u8
+	err := task.with_timeout(timeout, (_ task.Scope) error => {
+		conn := try net.dial_udp("udp", target)
+		defer conn.close()
+		if _, err := conn.write(query); err != nil {
+			return err
+		}
+		buf := make([]u8, dns_max_udp_buf)
+		want_id := dns_get_u16(query, 0)
+		for {
+			n, err := conn.read(buf)
+			if err != nil {
+				return err
+			}
+			if n < 12 || dns_get_u16(buf[:n], 0) != want_id {
+				continue
+			}
+			out := make([]u8, n)
+			_ = copy(out, buf[:n])
+			reply = out
+			return nil
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if dns_is_truncated(dns_get_u16(reply, 2)) || len(reply) == dns_max_udp_buf {
+		return dns_exchange_tcp(target, query, timeout)
+	}
+	return reply, nil
+}
+
+fn dns_exchange_tcp(target str, query []u8, timeout time.Duration) ([]u8, error) {
+	if len(query) > dns_max_tcp_msg {
+		return nil, errors.new("autocert: DNS TCP message exceeds 65535 bytes")
+	}
+	var reply []u8
+	err := task.with_timeout(timeout, (_ task.Scope) error => {
+		conn := try net.dial("tcp", target)
+		defer conn.close()
+		frame := make([]u8, 0, 2 + len(query))
+		frame = dns_put_u16(frame, u16(len(query)))
+		frame = append(frame, ...query)
+		for off := i64(0); off < len(frame); {
+			n, err := conn.write(frame[off:])
+			if err != nil {
+				return err
+			}
+			off += n
+		}
+		var len_buf [2]u8
+		try read_exact(conn, len_buf[:])
+		msg_len := i64(dns_get_u16(len_buf[:], 0))
+		if msg_len < 12 || msg_len > dns_max_tcp_msg {
+			return errors.new("autocert: invalid DNS TCP reply length")
+		}
+		body := make([]u8, msg_len)
+		try read_exact(conn, body)
+		reply = body
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return reply, nil
+}
+
+fn read_exact(conn net.Conn, buf []u8) error {
+	for off := i64(0); off < len(buf); {
+		n, err := conn.read(buf[off:])
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return errors.new("autocert: unexpected EOF reading DNS TCP reply")
+		}
+		off += n
+	}
+	return nil
+}
+
+fn format_ip_bytes(rdata []u8) (str, bool) {
+	if len(rdata) == 4 {
+		return strconv.format_i64(i64(rdata[0]), 10) + "." +
+			strconv.format_i64(i64(rdata[1]), 10) + "." +
+			strconv.format_i64(i64(rdata[2]), 10) + "." +
+			strconv.format_i64(i64(rdata[3]), 10), true
+	}
+	if len(rdata) == 16 {
+		var b strings.Builder
+		for i := i64(0); i < 16; i += 2 {
+			if i > 0 {
+				_ = b.write_byte(':')
+			}
+			word := u64(rdata[i]) << 8 | u64(rdata[i + 1])
+			_, _ = b.write_string(strconv.format_u64(word, 16))
+		}
+		return "[" + b.string() + "]", true
+	}
+	return "", false
+}

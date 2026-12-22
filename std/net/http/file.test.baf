@@ -1,0 +1,331 @@
+import (
+	"io"
+	"io/fs"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+// Parses a request with extra header lines, serves it, and returns the
+// response as sent.
+fn exchange(handler Handler, method str, target str, headers str) str {
+	req, _, status := parse_request_head(method + " " + target + " HTTP/1.1\r\nHost: local" + headers, default_max_body_bytes)
+	if req == nil {
+		return "rejected " + strconv.itoa(status)
+	}
+	w := new(ServerResponse)
+	w.head_only = method == method_head
+	handler.serve_http(w, req)
+	var out strings.Builder
+	if w.finish_response(&out) != nil {
+		return "failed"
+	}
+	return out.string()
+}
+
+fn status_line(code i64) str {
+	return "HTTP/1.1 " + strconv.itoa(code) + " "
+}
+
+fn sample_files() fs.FS {
+	files, _ := fs.new_mem_fs(map[str]fs.MemEntry{
+		"index.html": fs.MemEntry{data: []u8("home")},
+		"app.CSS": fs.MemEntry{data: []u8("body{}")},
+		"a b+c.txt": fs.MemEntry{data: []u8("spaced")},
+		"digits": fs.MemEntry{data: []u8("0123456789")},
+		"none": fs.MemEntry{},
+		"docs/index.html": fs.MemEntry{data: []u8("docs")},
+		"bare/x.txt": fs.MemEntry{data: []u8("x")},
+		".env": fs.MemEntry{data: []u8("SECRET")},
+		".git/config": fs.MemEntry{data: []u8("SECRET")},
+		".well-known/security.txt": fs.MemEntry{data: []u8("contact")},
+	})
+	return files
+}
+
+fn test_file_server_paths(t *testing.T) void {
+	server := file_server(sample_files())
+	bodies := map[str]str{
+		"/": "home",
+		"/index.html": "home",
+		"/docs/": "docs",
+		"/a%20b+c.txt": "spaced",
+		"/%64ocs%2Findex.html": "docs",
+		"/.well-known/security.txt": "contact",
+		"/?x=../..": "home",
+	}
+	for path, body := range bodies {
+		got := exchange(server, "GET", path, "")
+		t.assert(strings.has_prefix(got, status_line(200)) && strings.has_suffix(got, "\r\n\r\n" + body), path + ": " + got)
+	}
+	for _, path := range []str{
+		"/missing", "/digits/", "/digits/x", "/bare", "/bare/", "/.env", "/.git/config", "/%2egit/config", "/.git/",
+		"/..", "/../digits", "/docs/../digits", "/docs/%2e%2e/digits", "/docs%2f..%2fdigits", "/..%2f..%2fetc/passwd",
+		"/%252e%252e/digits", "//", "//digits", "/docs//index.html", "/./digits", "/.", "/digits%00", "/digits%00.txt",
+	} {
+		got := exchange(server, "GET", path, "")
+		t.assert(strings.has_prefix(got, status_line(404)) && !strings.contains(got, "SECRET"), path + ": " + got)
+	}
+	t.assert(strings.has_prefix(exchange(server, "GET", "/%zz", ""), status_line(400)), "malformed escape")
+	got := exchange(server, "POST", "/digits", "")
+	t.assert(strings.has_prefix(got, status_line(405)) && strings.contains(got, "GET, HEAD"), "other methods")
+	t.assert(strings.contains(exchange(server, "GET", "/app.CSS", ""), "text/css; charset=utf-8"), "type from extension")
+	t.assert(strings.contains(exchange(server, "GET", "/digits", ""), "application/octet-stream"), "unknown type")
+}
+
+fn test_file_server_redirects(t *testing.T) void {
+	server := file_server(sample_files())
+	got := exchange(server, "GET", "/docs?a=1", "")
+	t.assert(strings.has_prefix(got, status_line(301)) && strings.contains(got, "location: ./docs/?a=1\r\n"), got)
+
+	mounted := strip_prefix("/static", server)
+	t.assert(strings.contains(exchange(mounted, "GET", "/static", ""), "location: ./static/\r\n"), "redirect to the mount point")
+	t.assert(strings.contains(exchange(mounted, "GET", "/static/docs", ""), "location: ./docs/\r\n"), "redirect below it")
+	t.assert(strings.has_suffix(exchange(mounted, "GET", "/static/", ""), "home"), "index of the mount point")
+	t.assert(strings.has_suffix(exchange(mounted, "GET", "/static/digits", ""), "0123456789"), "file below it")
+	for _, path := range []str{"/digits", "/staticdigits", "/static/../digits", "/static//digits"} {
+		t.assert(strings.has_prefix(exchange(mounted, "GET", path, ""), status_line(404)), path)
+	}
+	t.assert(strings.has_suffix(exchange(strip_prefix("/static/", server), "GET", "/static/digits", ""), "0123456789"), "slash in the prefix")
+}
+
+fn test_file_head_and_ranges(t *testing.T) void {
+	server := file_server(sample_files())
+	got := exchange(server, "HEAD", "/digits", "\r\nRange: bytes=0-1")
+	t.assert(
+		strings.has_prefix(got, status_line(200)) && strings.contains(got, "Content-Length: 10\r\n") &&
+		strings.has_suffix(got, "\r\n\r\n"), "HEAD declares the length: " + got,
+	)
+	t.assert(strings.contains(exchange(server, "GET", "/none", ""), "Content-Length: 0\r\n"), "empty file")
+	parts := map[str]str{
+		"0-0": "0", "0-": "0123456789", "2-5": "2345", "8-100": "89", "-3": "789", "-100": "0123456789", "9-9": "9",
+		"3-99999999999999999999": "3456789",
+	}
+	for sent, body := range parts {
+		got = exchange(server, "GET", "/digits", "\r\nRange: bytes=" + sent)
+		first := strings.index_byte("0123456789", body[0])
+		content_range := "content-range: bytes " + strconv.itoa(first) + "-" + strconv.itoa(first + len(body) - 1) + "/10\r\n"
+		t.assert(
+			strings.has_prefix(got, status_line(206)) && strings.contains(got, content_range) &&
+			strings.has_suffix(got, "\r\n\r\n" + body), sent + ": " + got,
+		)
+	}
+	for _, sent := range []str{"10-", "10-20", "-0", "99999999999999999999-"} {
+		got = exchange(server, "GET", "/digits", "\r\nRange: bytes=" + sent)
+		t.assert(strings.has_prefix(got, status_line(416)) && strings.contains(got, "content-range: bytes */10\r\n"), sent + ": " + got)
+	}
+	for _, sent := range []str{"bytes=5-2", "bytes=0-1,3-4", "bytes=-", "bytes=a-b", "bytes=", "lines=0-1", "bytes=+1-2"} {
+		got = exchange(server, "GET", "/digits", "\r\nRange: " + sent)
+		t.assert(strings.has_prefix(got, status_line(200)) && strings.has_suffix(got, "\r\n\r\n0123456789"), sent + ": " + got)
+	}
+}
+
+// Runs body with a directory that is removed afterwards.
+fn with_temp_dir(t *testing.T, body fn(str) error) void {
+	dir, err := os.mkdir_temp("", "baf-http-file-")
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	err = body(dir)
+	_ = os.remove_all(dir)
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+fn header_line(response str, name str) str {
+	_, rest, _ := strings.cut(response, "\r\n" + name + ": ")
+	value, _, _ := strings.cut(rest, "\r\n")
+	return value
+}
+
+fn test_conditional_file_requests(t *testing.T) void {
+	with_temp_dir(t, (dir str) error => {
+		try os.write_file(dir + "/f.txt", []u8("0123456789"), 0x1a4)
+		server := file_server(fs.dir_fs(dir))
+		got := exchange(server, "GET", "/f.txt", "")
+		etag := header_line(got, "etag")
+		modified := header_line(got, "last-modified")
+		t.assert(etag != "" && modified != "" && strings.has_suffix(got, "0123456789"), got)
+		old := "Sun, 06 Nov 1994 08:49:37 GMT"
+		statuses := map[str]i64{
+			"If-None-Match: " + etag: 304,
+			"If-None-Match: \"x\", W/" + etag: 304,
+			"If-None-Match: *": 304,
+			"If-None-Match: \"x\"": 200,
+			"If-Modified-Since: " + modified: 304,
+			"If-Modified-Since: " + old: 200,
+			"If-Modified-Since: nonsense": 200,
+			"If-None-Match: \"x\"\r\nIf-Modified-Since: " + modified: 200,
+			"Range: bytes=2-3": 206,
+			"Range: bytes=2-3\r\nIf-Range: " + etag: 206,
+			"Range: bytes=2-3\r\nIf-Range: " + modified: 206,
+			"Range: bytes=2-3\r\nIf-Range: \"x\"": 200,
+			"Range: bytes=2-3\r\nIf-Range: W/" + etag: 200,
+			"Range: bytes=2-3\r\nIf-Range: " + old: 200,
+		}
+		for headers, status := range statuses {
+			got = exchange(server, "GET", "/f.txt", "\r\n" + headers)
+			t.assert(strings.has_prefix(got, status_line(status)), headers + ": " + got)
+			if status == 304 {
+				t.assert(strings.has_suffix(got, "\r\n\r\n") && header_line(got, "etag") == etag, "304 has the tag and no body")
+			} else if status == 206 {
+				t.assert(strings.has_suffix(got, "\r\n\r\n23"), "seek to the range: " + got)
+			}
+		}
+		custom := handler_func((w, r) => {
+			w.header().set("Content-Type", "text/x-own")
+			w.header().set("ETag", "\"v1\"")
+			serve_file(w, r, fs.dir_fs(dir), "f.txt")
+		})
+		got = exchange(custom, "GET", "/", "")
+		t.assert(header_line(got, "content-type") == "text/x-own" && header_line(got, "etag") == "\"v1\"", "handler's headers win")
+		return nil
+	})
+}
+
+// Claims more or fewer bytes than it has, like a file that changes.
+type ChangingFS struct {
+	size i64
+	data str
+}
+
+type ChangingFile struct {
+	fs     *ChangingFS
+	reader *strings.Reader
+}
+
+pub fn (f *ChangingFS) open(path str) (fs.File, error) {
+	return &ChangingFile{fs: f, reader: strings.new_reader(f.data)}, nil
+}
+
+pub fn (f *ChangingFS) stat(path str) (os.FileInfo, error) {
+	return os.FileInfo{name: path, size: f.size}, nil
+}
+
+pub fn (f *ChangingFS) read_dir(path str) ([]os.DirEntry, error) {
+	return nil, nil
+}
+
+pub fn (f *ChangingFile) read(dst []u8) (i64, error) {
+	return f.reader.read(dst)
+}
+
+pub fn (f *ChangingFile) stat() (os.FileInfo, error) {
+	return f.fs.stat("")
+}
+
+pub fn (f *ChangingFile) close() error {
+	return nil
+}
+
+fn test_large_files_over_tcp(t *testing.T) void {
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	content := strings.repeat("0123456789abcdef", 20000)
+	mux := new_serve_mux()
+	big, _ := fs.new_mem_fs(map[str]fs.MemEntry{"big.bin": fs.MemEntry{data: []u8(content)}})
+	t.assert(mux.handle("GET /files/", strip_prefix("/files", file_server(big))) == nil, "register files")
+	t.assert(mux.handle("GET /wrapped/", surround("w")(strip_prefix("/wrapped", file_server(big)))) == nil, "register wrapped files")
+	t.assert(mux.get("/shrunk", (w, r) => {
+		serve_file(w, r, &ChangingFS{size: len(content), data: content[:100000]}, "x")
+	}) == nil, "register shrinking file")
+	t.assert(mux.get("/grown", (w, r) => {
+		serve_file(w, r, &ChangingFS{size: 100000, data: content}, "x")
+	}) == nil, "register growing file")
+
+	err := task.with_timeout(time.seconds(10), (scope task.Scope) error => {
+		defer listener.close()
+		scope.spawn(() error => {
+			_ = serve(listener, mux)
+			return nil
+		})
+		conn := try net.dial("tcp", listener.addr().string())
+		defer conn.close()
+		reader := new_conn_reader(conn)
+		request := (method str, target str, headers str) (str, error) => {
+			_ = try io.write_string(conn, method + " " + target + " HTTP/1.1\r\nHost: local\r\n" + headers + "\r\n")
+			head, _, _ := reader.read_head(default_max_header_bytes)
+			return head + "\r\n", nil
+		}
+		// All on one connection, so a wrong length breaks the next request.
+		head := try request("GET", "/files/big.bin", "")
+		t.assert(header_line(head, "Content-Length") == strconv.itoa(len(content)) && !strings.contains(head, "chunked"), head)
+		body := make([]u8, len(content))
+		try reader.read_exact(body)
+		t.assert(str(body) == content, "stream the whole file")
+
+		head = try request("HEAD", "/files/big.bin", "")
+		t.assert(header_line(head, "Content-Length") == strconv.itoa(len(content)), "HEAD: " + head)
+
+		head = try request("GET", "/files/big.bin", "Range: bytes=100001-299998\r\n")
+		t.assert(header_line(head, "Content-Length") == "199998", "range: " + head)
+		body = body[:199998]
+		try reader.read_exact(body)
+		t.assert(str(body) == content[100001:299999], "stream a range")
+
+		head = try request("GET", "/grown", "")
+		t.assert(header_line(head, "Content-Length") == "100000", "grown: " + head)
+		body = body[:100000]
+		try reader.read_exact(body)
+		t.assert(str(body) == content[:100000], "send only the declared length")
+
+		head = try request("GET", "/wrapped/big.bin", "")
+		t.assert(strings.contains(head, "Transfer-Encoding: chunked"), "other output before the file: " + head)
+		chunked := IncomingBody{reader: &reader, chunked: true, limit: default_max_body_bytes}
+		all := try io.read_all(&chunked)
+		t.assert(str(all) == "w(" + content + ")w", "output around the file is kept")
+
+		head = try request("GET", "/shrunk", "")
+		t.assert(header_line(head, "Content-Length") == strconv.itoa(len(content)), "shrunk: " + head)
+		rest := try io.read_all(&reader)
+		t.assert(len(rest) == 100000, "a short body ends the connection")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+}
+
+fn test_file_server_on_disk(t *testing.T) void {
+	with_temp_dir(t, (dir str) error => {
+		try os.mkdir(dir + "/public", 0x1ed)
+		try os.write_file(dir + "/secret", []u8("SECRET"), 0x1a4)
+		try os.symlink("loop", dir + "/public/loop")
+		server := file_server(fs.dir_fs(dir + "/public"))
+		for _, path := range []str{
+			"/../secret", "/%2e%2e/secret", "/..%2fsecret", "/loop", "/" + strings.repeat("a", 300), "/",
+		} {
+			got := exchange(server, "GET", path, "")
+			t.assert(strings.has_prefix(got, status_line(404)), path + ": " + got)
+		}
+		return nil
+	})
+	got := exchange(handler_func((w, r) => {
+		serve_file(w, r, fs.dir_fs("/dev"), "null")
+	}), "GET", "/", "")
+	t.assert(strings.has_prefix(got, status_line(404)), "devices are not served")
+}
+
+fn test_fuzz_file_requests(t *testing.T) void {
+	server := file_server(sample_files())
+	t.fuzz([][]u8{
+		[]u8("GET /docs/%2e%2e/digits?x=1 HTTP/1.1\r\nHost: a\r\nRange: bytes=2-5\r\nIf-Range: \"a\""),
+		[]u8("GET /.git/config HTTP/1.1\r\nHost: a\r\nIf-None-Match: \"a\", W/\"b\"\r\nRange: bytes=-3"),
+	}, (data []u8) => {
+		req, _, status := parse_request_head(str(data), default_max_body_bytes)
+		if status != 0 {
+			return
+		}
+		w := new(ServerResponse)
+		server.serve_http(w, req)
+		t.assert(!strings.contains(str(w.body.bytes()), "SECRET"), "hidden files stay hidden")
+	})
+}

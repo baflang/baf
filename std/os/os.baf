@@ -1,0 +1,1201 @@
+//! Files, directories, standard streams, environment variables, and process information.
+
+import (
+	"atomic"
+	"crypto/rand"
+	"errors"
+	"io"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sys"
+	"task"
+	"time"
+	"unsafe"
+)
+
+// Opens a file read-only.
+pub const o_rdonly i64 = 0
+// Opens a file write-only.
+pub const o_wronly i64 = 1
+// Opens a file for reading and writing.
+pub const o_rdwr i64 = 2
+// Creates the file if it does not exist.
+pub const o_create i64 = 64
+// Fails if used with o_create and the file already exists.
+pub const o_excl i64 = 128
+// Truncates the file to zero length when opened for writing.
+pub const o_trunc i64 = 512
+// Appends writes to the end of the file.
+pub const o_append i64 = 1024
+
+// Mask of the file type bits in a mode.
+pub const mode_type_mask u32 = 0xf000
+// File type bits of a named pipe.
+pub const mode_fifo u32 = 0x1000
+// File type bits of a character device.
+pub const mode_char_device u32 = 0x2000
+// File type bits of a directory.
+pub const mode_dir u32 = 0x4000
+// File type bits of a block device.
+pub const mode_block_device u32 = 0x6000
+// File type bits of a regular file.
+pub const mode_regular u32 = 0x8000
+// File type bits of a symbolic link.
+pub const mode_symlink u32 = 0xa000
+// File type bits of a Unix domain socket.
+pub const mode_socket u32 = 0xc000
+// Mask of the permission, setuid, setgid and sticky bits in a mode.
+pub const mode_perm_mask u32 = 0xfff
+
+// Seeks relative to the beginning of the file.
+pub const seek_start i64 = 0
+// Seeks relative to the current file offset.
+pub const seek_current i64 = 1
+// Seeks relative to the end of the file.
+pub const seek_end i64 = 2
+
+const err_eperm i64 = 1
+const err_enoent i64 = 2
+const err_eintr i64 = 4
+const err_ebadf i64 = 9
+const err_eacces i64 = 13
+const err_eexist i64 = 17
+const err_enotdir i64 = 20
+const err_eisdir i64 = 21
+const err_einval i64 = 22
+const err_erange i64 = 34
+const err_enotempty i64 = 39
+
+extern fn baf_os_argc() i64
+extern fn baf_os_arg_copy(index i64, dst *u8, cap i64) i64
+extern fn baf_os_envc() i64
+extern fn baf_os_env_copy(index i64, dst *u8, cap i64) i64
+
+// Records an error and the operation and file path that caused it.
+pub type PathError struct {
+	// Name of the failing operation.
+	pub op   str
+	// File or directory path involved.
+	pub path str
+	// Positive OS errno value.
+	pub code i64
+	// The cause when it is not an errno: a task's cancellation error.
+	cause    error
+}
+
+// Returns the formatted error message for e, such as
+// "open /x: no such file or directory (errno 2)".
+pub fn (e *PathError) error() str {
+	if e.cause != nil {
+		return e.op + " " + e.path + ": " + e.cause.error()
+	}
+	return e.op + " " + e.path + ": " + Errno{code: e.code}.error()
+}
+
+// Returns the error number as an `Errno`, so that
+// `errors.is(err, os.err_not_exist())` and `errors.as<os.Errno>(err)` see it.
+// For a wait that the task's cancellation ended, returns `task.err_canceled()`
+// or `task.err_deadline_exceeded()` instead.
+pub fn (e *PathError) unwrap() error {
+	if e.cause != nil {
+		return e.cause
+	}
+	return Errno{code: e.code}
+}
+
+fn path_error(op str, path str, errno_pos i64) error {
+	e := new(PathError)
+	e.op = op
+	e.path = path
+	e.code = errno_pos
+	return e
+}
+
+// Returns the command-line arguments, starting with the program name.
+pub fn args() []str {
+	n := baf_os_argc()
+	out := make([]str, 0, n)
+	for i := 0; i < n; i++ {
+		slen := baf_os_arg_copy(i, nil, 0)
+		if slen <= 0 {
+			out = append(out, "")
+			continue
+		}
+		buf := make([]u8, slen)
+		_ = baf_os_arg_copy(i, &buf[0], slen)
+		out = append(out, unsafe.str_from_bytes(buf))
+	}
+	return out
+}
+
+var env_mu sync.Mutex
+var env_init bool
+var env_map map[str]str
+var env_order []str
+
+fn ensure_env_locked() void {
+	if env_init {
+		return
+	}
+	env_map = make(map[str]str)
+	n := baf_os_envc()
+	env_order = make([]str, 0, n)
+	for i := 0; i < n; i++ {
+		slen := baf_os_env_copy(i, nil, 0)
+		if slen <= 0 {
+			continue
+		}
+		buf := make([]u8, slen)
+		_ = baf_os_env_copy(i, &buf[0], slen)
+		entry := unsafe.str_from_bytes(buf)
+		k, v, ok := strings.cut(entry, "=")
+		if !ok {
+			continue
+		}
+		_, exists := env_map[k]
+		if !exists {
+			env_order = append(env_order, k)
+		}
+		env_map[k] = v
+	}
+	env_init = true
+}
+
+// Retrieves the value of environment variable key and reports whether it was set.
+pub fn lookup_env(key str) (str, bool) {
+	if key == "" || strings.contains(key, "=") {
+		return "", false
+	}
+	env_mu.lock()
+	defer env_mu.unlock()
+	ensure_env_locked()
+	v, ok := env_map[key]
+	return v, ok
+}
+
+// Retrieves the value of environment variable key, or "" if unset.
+pub fn getenv(key str) str {
+	return lookup_env(key) or ""
+}
+
+// Sets the value of environment variable key in the process-local environment map.
+pub fn setenv(key str, value str) error {
+	if key == "" || strings.contains(key, "=") {
+		return errors.new("os: invalid environment variable name")
+	}
+	env_mu.lock()
+	defer env_mu.unlock()
+	ensure_env_locked()
+	_, exists := env_map[key]
+	if !exists {
+		env_order = append(env_order, key)
+	}
+	env_map[key] = value
+	return nil
+}
+
+// Unsets environment variable key in the process-local environment map.
+pub fn unsetenv(key str) error {
+	if key == "" || strings.contains(key, "=") {
+		return errors.new("os: invalid environment variable name")
+	}
+	env_mu.lock()
+	defer env_mu.unlock()
+	ensure_env_locked()
+	delete(env_map, key)
+	return nil
+}
+
+// Returns a slice of strings representing the environment in "key=value" form.
+pub fn environ() []str {
+	env_mu.lock()
+	defer env_mu.unlock()
+	ensure_env_locked()
+	out := make([]str, 0, len(env_map))
+	for _, k := range env_order {
+		v, ok := env_map[k]
+		if ok {
+			out = append(out, k + "=" + v)
+		}
+	}
+	return out
+}
+
+// exit terminates the process immediately with the given exit status.
+pub fn exit(code i64) void {
+	sys.exit(code)
+}
+
+// Returns the process ID of the caller.
+pub fn getpid() i64 {
+	return sys.syscall1(sys.sys_getpid, 0)
+}
+
+// Returns a rooted path name corresponding to the current working directory.
+pub fn getwd() (str, error) {
+	cap_sz := i64(256)
+	for cap_sz <= 65536 {
+		buf := make([]u8, cap_sz)
+		n := raw_getcwd(buf)
+		if n >= 0 {
+			return str(buf[:n]), nil
+		}
+		if n != -err_erange {
+			return "", path_error("getwd", ".", -n)
+		}
+		cap_sz *= 2
+	}
+	return "", path_error("getwd", ".", 36)
+}
+
+// Changes the current working directory to dir.
+pub fn chdir(dir str) error {
+	rc := raw_chdir(dir)
+	if rc < 0 {
+		return path_error("chdir", dir, -rc)
+	}
+	return nil
+}
+
+// Returns the directory to use for temporary files (TMPDIR or "/tmp").
+pub fn temp_dir() str {
+	d := getenv("TMPDIR")
+	if d != "" {
+		return d
+	}
+	return "/tmp"
+}
+
+// Metadata describing a file or directory.
+pub type FileInfo struct {
+	// Base name of the file.
+	pub name        str
+	// File size in bytes.
+	pub size        i64
+	// File type and permission bits. Compare mode & mode_type_mask with the
+	// mode_* type constants.
+	pub mode        u32
+	// Last modification time.
+	pub mod_time    time.Time
+	// Whether the entry is a directory.
+	pub is_dir      bool
+	// Whether the entry is a symbolic link. Only lstat reports links;
+	// stat follows them.
+	pub is_symlink  bool
+	// ID of the device holding the file.
+	pub dev         u64
+	// Inode number. Together with dev it identifies the file, so hard links
+	// to one file share both.
+	pub ino         u64
+	// Number of hard links.
+	pub nlink       u64
+	// Owner user ID.
+	pub uid         u32
+	// Owner group ID.
+	pub gid         u32
+	// Device ID, for a character or block device.
+	pub rdev        u64
+	// Allocated storage in 512-byte units, whatever the file system's block size.
+	pub blocks      i64
+	// Preferred block size for I/O.
+	pub blksize     i64
+	// Last access time.
+	pub access_time time.Time
+	// Last status change time.
+	pub change_time time.Time
+}
+
+// Summary entry returned when reading a directory.
+pub type DirEntry struct {
+	// Entry name within the parent directory.
+	pub name       str
+	// Whether the entry is a directory. A symbolic link to a directory is not.
+	pub is_dir     bool
+	// Whether the entry is a symbolic link.
+	pub is_symlink bool
+	// File type bits, comparable with the mode_* type constants. Zero if
+	// the type could not be determined.
+	pub kind       u32
+	// Inode number.
+	pub ino        u64
+}
+
+// Represents an open file descriptor.
+pub type File struct {
+	raw_fd i64
+	// The name the File was opened with. For a File opened relative to a
+	// directory, the name relative to parent: the full name is joined only
+	// when asked for, so walking a deep tree does not copy every ancestor's
+	// name once per level.
+	path   str
+	parent *File
+
+	// Netpoller state for waits on a non-blocking descriptor, guarded by
+	// poll_lock: see poll.linux.baf.
+	poll_lock     i32
+	poll_users    i32
+	poll_closing  bool
+	poll_close_fd i64
+	poll_desc     u64
+}
+
+var stdin_file = File{raw_fd: 0, path: "/dev/stdin"}
+var stdout_file = File{raw_fd: 1, path: "/dev/stdout"}
+var stderr_file = File{raw_fd: 2, path: "/dev/stderr"}
+
+// Returns a File representing standard input.
+pub fn stdin() *File {
+	return &stdin_file
+}
+
+// Returns a File representing standard output.
+pub fn stdout() *File {
+	return &stdout_file
+}
+
+// Returns a File representing standard error.
+pub fn stderr() *File {
+	return &stderr_file
+}
+
+// Returns the underlying integer file descriptor, or -1 if nil/closed.
+pub fn (f *File) fd() i64 {
+	if f == nil {
+		return -1
+	}
+	return f.raw_fd
+}
+
+// Returns the file name passed when the File was opened.
+pub fn (f *File) name() str {
+	if f == nil {
+		return ""
+	}
+	if f.parent == nil {
+		return f.path
+	}
+	return join_path(f.parent.name(), f.path)
+}
+
+// Reads up to len(buf) bytes from the file.
+pub fn (f *File) read(buf []u8) (i64, error) {
+	if f == nil || f.raw_fd < 0 {
+		name := ""
+		if f != nil {
+			name = f.name()
+		}
+		return 0, path_error("read", name, err_ebadf)
+	}
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	fd := f.raw_fd
+	n := raw_read(fd, buf)
+	for n == -err_eagain {
+		n = wait_ready(f, fd, false)
+		if n == 0 {
+			n = raw_read(fd, buf)
+		}
+	}
+	if n < 0 {
+		return 0, wait_error("read", f.name(), n)
+	}
+	if n == 0 {
+		return 0, io.eof()
+	}
+	return n, nil
+}
+
+// Writes all bytes of data to the file.
+pub fn (f *File) write(data []u8) (i64, error) {
+	if f == nil || f.raw_fd < 0 {
+		name := ""
+		if f != nil {
+			name = f.name()
+		}
+		return 0, path_error("write", name, err_ebadf)
+	}
+	if len(data) == 0 {
+		return 0, nil
+	}
+	fd := f.raw_fd
+	written := 0
+	for written < len(data) {
+		n := raw_write(fd, data[written:])
+		for n == -err_eagain {
+			n = wait_ready(f, fd, true)
+			if n == 0 {
+				n = raw_write(fd, data[written:])
+			}
+		}
+		if n < 0 {
+			return written, wait_error("write", f.name(), n)
+		}
+		if n == 0 {
+			return written, io.short_write()
+		}
+		written += n
+	}
+	return written, nil
+}
+
+// Writes the string s to the file.
+pub fn (f *File) write_string(s str) (i64, error) {
+	return f.write([]u8(s))
+}
+
+// Sets the file offset for the next read or write and returns the new offset.
+pub fn (f *File) seek(offset i64, whence i64) (i64, error) {
+	if f == nil || f.raw_fd < 0 {
+		name := ""
+		if f != nil {
+			name = f.name()
+		}
+		return 0, path_error("seek", name, err_ebadf)
+	}
+	pos := raw_lseek(f.raw_fd, offset, whence)
+	if pos < 0 {
+		return 0, path_error("seek", f.name(), -pos)
+	}
+	return pos, nil
+}
+
+// Flushes the file's in-core modified data and metadata to disk.
+pub fn (f *File) sync() error {
+	if f == nil || f.raw_fd < 0 {
+		name := ""
+		if f != nil {
+			name = f.name()
+		}
+		return path_error("sync", name, err_ebadf)
+	}
+	rc := raw_fsync(f.raw_fd)
+	if rc < 0 {
+		return path_error("sync", f.name(), -rc)
+	}
+	return nil
+}
+
+// Acquires an advisory `flock(2)` lock on f, blocking until available. When
+// `exclusive` is true, acquires an exclusive write lock; otherwise acquires a
+// shared read lock. Uses the scheduler's blocking-syscall path so other tasks
+// continue running while waiting.
+pub fn (f *File) lock(exclusive bool) error {
+	if f == nil || f.raw_fd < 0 {
+		name := ""
+		if f != nil {
+			name = f.name()
+		}
+		return path_error("lock", name, err_ebadf)
+	}
+	op := lock_sh
+	if exclusive {
+		op = lock_ex
+	}
+	rc := raw_flock(f.raw_fd, op)
+	if rc < 0 {
+		return path_error("lock", f.name(), -rc)
+	}
+	return nil
+}
+
+// Attempts to acquire an advisory `flock(2)` lock on f without blocking.
+// Returns `(true, nil)` if acquired, `(false, nil)` if another open file
+// description holds a conflicting lock, or `(false, err)` on failure.
+pub fn (f *File) try_lock(exclusive bool) (bool, error) {
+	if f == nil || f.raw_fd < 0 {
+		name := ""
+		if f != nil {
+			name = f.name()
+		}
+		return false, path_error("try_lock", name, err_ebadf)
+	}
+	op := lock_sh | lock_nb
+	if exclusive {
+		op = lock_ex | lock_nb
+	}
+	rc := raw_flock(f.raw_fd, op)
+	if rc == -err_eagain {
+		return false, nil
+	}
+	if rc < 0 {
+		return false, path_error("try_lock", f.name(), -rc)
+	}
+	return true, nil
+}
+
+// Releases any advisory `flock(2)` lock held on f's open file description.
+pub fn (f *File) unlock() error {
+	if f == nil || f.raw_fd < 0 {
+		name := ""
+		if f != nil {
+			name = f.name()
+		}
+		return path_error("unlock", name, err_ebadf)
+	}
+	rc := raw_flock(f.raw_fd, lock_un)
+	if rc < 0 {
+		return path_error("unlock", f.name(), -rc)
+	}
+	return nil
+}
+
+fn last_byte(s str, ch u8) i64 {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == ch {
+			return i
+		}
+	}
+	return -1
+}
+
+fn base_name(path str) str {
+	if path == "" {
+		return ""
+	}
+	end := len(path)
+	for end > 1 && path[end - 1] == '/' {
+		end--
+	}
+	if end == 1 && path[0] == '/' {
+		return "/"
+	}
+	trimmed := path[:end]
+	idx := last_byte(trimmed, '/')
+	if idx < 0 {
+		return trimmed
+	}
+	return trimmed[idx + 1:]
+}
+
+fn info_from_raw(path str, st *RawStat) FileInfo {
+	kind := st.mode & mode_type_mask
+	return FileInfo{
+		name: base_name(path),
+		size: st.size,
+		mode: st.mode,
+		mod_time: time.unix(st.mtime, st.mtime_nsec),
+		is_dir: kind == mode_dir,
+		is_symlink: kind == mode_symlink,
+		dev: st.dev,
+		ino: st.ino,
+		nlink: u64(st.nlink),
+		uid: st.uid,
+		gid: st.gid,
+		rdev: st.rdev,
+		blocks: st.blocks,
+		blksize: i64(st.blksize),
+		access_time: time.unix(st.atime, st.atime_nsec),
+		change_time: time.unix(st.ctime, st.ctime_nsec),
+	}
+}
+
+// Reports whether file descriptor fd refers to a terminal.
+pub fn isatty(fd i64) bool {
+	return fd >= 0 && raw_isatty(fd)
+}
+
+// Reports whether the file refers to a terminal.
+pub fn (f *File) is_terminal() bool {
+	return f != nil && isatty(f.raw_fd)
+}
+
+// Returns the FileInfo describing the open file.
+pub fn (f *File) stat() (FileInfo, error) {
+	if f == nil || f.raw_fd < 0 {
+		name := ""
+		if f != nil {
+			name = f.name()
+		}
+		return FileInfo{}, path_error("stat", name, err_ebadf)
+	}
+	var raw RawStat
+	rc := raw_fstat(f.raw_fd, &raw)
+	if rc < 0 {
+		return FileInfo{}, path_error("stat", f.name(), -rc)
+	}
+	// A name relative to a parent has the same base as the joined name.
+	return info_from_raw(f.path, &raw), nil
+}
+
+// Closes the file, rendering it unusable for further I/O.
+pub fn (f *File) close() error {
+	if f == nil || f.raw_fd < 0 {
+		name := ""
+		if f != nil {
+			name = f.name()
+		}
+		return path_error("close", name, err_ebadf)
+	}
+	fd := f.raw_fd
+	f.raw_fd = -1
+	if !close_poll(f, fd) {
+		return nil
+	}
+	rc := raw_close(fd)
+	if rc < 0 {
+		return path_error("close", f.name(), -rc)
+	}
+	return nil
+}
+
+// Wraps an existing file descriptor fd with the given name in a File.
+pub fn new_file(fd i64, name str) *File {
+	if fd < 0 {
+		return nil
+	}
+	f := new(File)
+	f.raw_fd = fd
+	f.path = name
+	return f
+}
+
+// Returns a connected pair of Files: a read end and a write end.
+//
+// Once tasks run, both ends are non-blocking: a read or write that would block
+// parks the task rather than its worker thread. A descriptor handed to another
+// process should be made blocking first.
+pub fn pipe() (*File, *File, error) {
+	fds := make([]i32, 2)
+	rc := raw_pipe(fds, pipe_flags())
+	if rc < 0 {
+		return nil, nil, path_error("pipe", "", -rc)
+	}
+	return new_file(i64(fds[0]), "|0"), new_file(i64(fds[1]), "|1"), nil
+}
+
+// Opens path with the specified o_* flags and permission bits.
+pub fn open_file(path str, flags i64, perm u32) (*File, error) {
+	fd := raw_open(path, flags, perm)
+	if fd < 0 {
+		return nil, path_error("open", path, -fd)
+	}
+	f := new(File)
+	f.raw_fd = fd
+	f.path = path
+	return f, nil
+}
+
+// Opens the named file for reading.
+pub fn open(path str) (*File, error) {
+	return open_file(path, o_rdonly, u32(0))
+}
+
+// Creates or truncates the named file for reading and writing.
+pub fn create(path str) (*File, error) {
+	return open_file(path, o_rdwr | o_create | o_trunc, u32(0x1b6))
+}
+
+// Reads the named file and returns its contents.
+pub fn read_file(path str) ([]u8, error) {
+	f := try open(path)
+	defer f.close()
+	info, serr := f.stat()
+	if serr == nil && !info.is_dir && info.size > 0 && info.size <= 64 * 1024 * 1024 {
+		buf := make([]u8, 0, info.size + 1)
+		chunk := make([]u8, 4096)
+		for {
+			n, rerr := f.read(chunk)
+			for i := 0; i < n; i++ {
+				buf = append(buf, chunk[i])
+			}
+			if rerr != nil {
+				if rerr == io.eof() {
+					return buf, nil
+				}
+				return buf, rerr
+			}
+		}
+	}
+	return io.read_all(f)
+}
+
+// Writes data to the named file, creating or truncating it with perm.
+pub fn write_file(path str, data []u8, perm u32) error {
+	f := try open_file(path, o_wronly | o_create | o_trunc, perm)
+	_, werr := f.write(data)
+	cerr := f.close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+fn parent_dir(path str) str {
+	idx := last_byte(path, '/')
+	if idx < 0 {
+		return "."
+	}
+	end := idx
+	for end > 0 && path[end - 1] == '/' {
+		end--
+	}
+	if end == 0 {
+		return "/"
+	}
+	return path[:end]
+}
+
+// Writes data durably and atomically to path with permission bits perm by
+// writing a uniquely named temporary file in the same directory, calling
+// `fsync` on it, renaming it over path, and calling `fsync` on the parent
+// directory. Pass `0x180` (`0600`) for private keys and other secrets.
+pub fn write_file_atomic(path str, data []u8, perm u32) error {
+	if path == "" || path[len(path) - 1] == '/' {
+		return path_error("write_file_atomic", path, err_einval)
+	}
+	base := base_name(path)
+	if base == "." || base == ".." {
+		return path_error("write_file_atomic", path, err_einval)
+	}
+	dir := parent_dir(path)
+
+	var f *File
+	tmp_path := ""
+	for attempt := 0; attempt < 64; attempt++ {
+		random := random_hex(6)
+		candidate := join_path(dir, ".baf-tmp-" + random)
+		opened, err := open_file(candidate, o_wronly | o_create | o_excl, perm)
+		if err == nil {
+			f = opened
+			tmp_path = candidate
+			break
+		}
+		if !errors.is(err, err_exist()) {
+			return err
+		}
+	}
+	if f == nil {
+		return path_error("write_file_atomic", dir, err_eexist)
+	}
+
+	_, werr := f.write(data)
+	var serr error
+	if werr == nil {
+		serr = f.sync()
+	}
+	cerr := f.close()
+	if werr != nil || serr != nil || cerr != nil {
+		_ = remove(tmp_path)
+		if werr != nil {
+			return werr
+		}
+		if serr != nil {
+			return serr
+		}
+		return cerr
+	}
+
+	rerr := rename(tmp_path, path)
+	if rerr != nil {
+		_ = remove(tmp_path)
+		return rerr
+	}
+
+	dir_f, derr := open(dir)
+	if derr != nil {
+		return derr
+	}
+	dserr := dir_f.sync()
+	dcerr := dir_f.close()
+	if dserr != nil {
+		return dserr
+	}
+	return dcerr
+}
+
+// Returns the FileInfo describing the named file or directory, following
+// symbolic links.
+pub fn stat(path str) (FileInfo, error) {
+	var raw RawStat
+	rc := raw_stat(path, &raw, 0)
+	if rc < 0 {
+		return FileInfo{}, path_error("stat", path, -rc)
+	}
+	return info_from_raw(path, &raw), nil
+}
+
+// Returns the FileInfo describing the named file. If it is a symbolic link,
+// the result describes the link itself rather than its target.
+pub fn lstat(path str) (FileInfo, error) {
+	var raw RawStat
+	rc := raw_stat(path, &raw, at_symlink_nofollow)
+	if rc < 0 {
+		return FileInfo{}, path_error("lstat", path, -rc)
+	}
+	return info_from_raw(path, &raw), nil
+}
+
+// Returns the target of the named symbolic link.
+pub fn readlink(path str) (str, error) {
+	return readlink_in(at_fdcwd, path, path)
+}
+
+fn readlink_in(dirfd i64, name str, path str) (str, error) {
+	size := i64(256)
+	for {
+		buf := make([]u8, size)
+		n := raw_readlinkat(dirfd, name, buf)
+		if n < 0 {
+			return "", path_error("readlink", path, -n)
+		}
+		if n < size {
+			return unsafe.str_from_bytes(buf[:n]), nil
+		}
+		// The target may have been truncated.
+		size *= 2
+	}
+	return "", nil
+}
+
+// Reports whether stat succeeds for path.
+pub fn exists(path str) bool {
+	_, err := stat(path)
+	return err == nil
+}
+
+// Creates a new directory with the given name and permission bits.
+pub fn mkdir(path str, perm u32) error {
+	rc := raw_mkdir(path, perm)
+	if rc < 0 {
+		return path_error("mkdir", path, -rc)
+	}
+	return nil
+}
+
+// Creates a directory named path along with any missing parent directories.
+pub fn mkdir_all(path str, perm u32) error {
+	if path == "" {
+		return path_error("mkdir", path, err_enoent)
+	}
+	info, err := stat(path)
+	if err == nil {
+		if info.is_dir {
+			return nil
+		}
+		return path_error("mkdir", path, err_eexist)
+	}
+
+	i := len(path)
+	for i > 0 && path[i - 1] == '/' {
+		i--
+	}
+	j := i
+	for j > 0 && path[j - 1] != '/' {
+		j--
+	}
+	if j > 1 {
+		try mkdir_all(path[:j - 1], perm)
+	}
+	merr := mkdir(path, perm)
+	if merr != nil {
+		info2, err2 := stat(path)
+		if err2 == nil && info2.is_dir {
+			return nil
+		}
+		return merr
+	}
+	return nil
+}
+
+// Removes the named file or empty directory.
+pub fn remove(path str) error {
+	rc := raw_unlink(path, 0)
+	if rc == 0 {
+		return nil
+	}
+	if rc == -err_eisdir || rc == -err_eperm {
+		rc2 := raw_unlink(path, at_removedir)
+		if rc2 == 0 {
+			return nil
+		}
+		if rc2 != -err_enotdir {
+			return path_error("remove", path, -rc2)
+		}
+	}
+	return path_error("remove", path, -rc)
+}
+
+fn join_path(dir str, name str) str {
+	if dir == "" {
+		return name
+	}
+	if dir[len(dir) - 1] == '/' {
+		return dir + name
+	}
+	return dir + "/" + name
+}
+
+// Reads the named directory and returns its entries sorted by name.
+pub fn read_dir(path str) ([]DirEntry, error) {
+	entries := try read_dir_unsorted(path)
+	slices.sort_func(entries, (a DirEntry, b DirEntry) => strings.compare(a.name, b.name))
+	return entries, nil
+}
+
+// Reads the named directory and returns its entries in the order the file
+// system lists them, without "." and "..".
+pub fn read_dir_unsorted(path str) ([]DirEntry, error) {
+	f := try open_file(path, o_rdonly | o_directory, u32(0))
+	defer f.close()
+	return f.read_dir_unsorted()
+}
+
+// Returns the path of name relative to the directory open as f, for errors
+// and for the name of a File opened from it.
+fn (f *File) path_of(name str) str {
+	if len(name) > 0 && name[0] == '/' {
+		return name
+	}
+	return join_path(f.name(), name)
+}
+
+// Checks that f is open, for a method that resolves names relative to it.
+fn (f *File) dir_fd(op str, name str) (i64, error) {
+	if f == nil || f.raw_fd < 0 {
+		return -1, path_error(op, name, err_ebadf)
+	}
+	return f.raw_fd, nil
+}
+
+// Opens name relative to the directory open as f, with the specified o_*
+// flags and permission bits. An absolute name ignores f. Looking a name up
+// in an open directory costs the kernel one path component rather than the
+// whole path, which matters when walking a deep tree.
+pub fn (f *File) open_at(name str, flags i64, perm u32) (*File, error) {
+	dirfd := try f.dir_fd("open", name)
+	fd := raw_openat(dirfd, name, flags, perm)
+	if fd < 0 {
+		return nil, path_error("open", f.path_of(name), -fd)
+	}
+	child := new(File)
+	child.raw_fd = fd
+	child.path = name
+	if len(name) == 0 || name[0] != '/' {
+		child.parent = f
+	}
+	return child, nil
+}
+
+// Returns the FileInfo describing name relative to the directory open as f,
+// following symbolic links.
+pub fn (f *File) stat_at(name str) (FileInfo, error) {
+	dirfd := try f.dir_fd("stat", name)
+	var raw RawStat
+	rc := raw_statat(dirfd, name, &raw, 0)
+	if rc < 0 {
+		return FileInfo{}, path_error("stat", f.path_of(name), -rc)
+	}
+	return info_from_raw(name, &raw), nil
+}
+
+// Returns the FileInfo describing name relative to the directory open as f.
+// If it is a symbolic link, the result describes the link itself.
+pub fn (f *File) lstat_at(name str) (FileInfo, error) {
+	dirfd := try f.dir_fd("lstat", name)
+	var raw RawStat
+	rc := raw_statat(dirfd, name, &raw, at_symlink_nofollow)
+	if rc < 0 {
+		return FileInfo{}, path_error("lstat", f.path_of(name), -rc)
+	}
+	return info_from_raw(name, &raw), nil
+}
+
+// Returns the target of the symbolic link name relative to the directory
+// open as f.
+pub fn (f *File) readlink_at(name str) (str, error) {
+	dirfd := try f.dir_fd("readlink", name)
+	return readlink_in(dirfd, name, f.path_of(name))
+}
+
+// Lists the directory open as f and returns its entries sorted by name.
+pub fn (f *File) read_dir() ([]DirEntry, error) {
+	entries := try f.read_dir_unsorted()
+	slices.sort_func(entries, (a DirEntry, b DirEntry) => strings.compare(a.name, b.name))
+	return entries, nil
+}
+
+// Lists the directory open as f and returns its entries in the order the
+// file system lists them, without "." and "..". Each call lists the whole
+// directory from the start.
+pub fn (f *File) read_dir_unsorted() ([]DirEntry, error) {
+	if f == nil || f.raw_fd < 0 {
+		return nil, path_error("readdir", f.name(), err_ebadf)
+	}
+	if dirent_buf_busy.swap(true) {
+		return f.read_dir_into(make([]u8, dirent_buf_size))
+	}
+	entries, err := f.read_dir_into(dirent_buf[:])
+	dirent_buf_busy.store(false)
+	return entries, err
+}
+
+// The kernel's records for a directory listing are read into one shared
+// buffer, so walking a tree does not allocate a fresh one per directory.
+// A listing that finds it in use, in another task, allocates its own.
+const dirent_buf_size i64 = 4096
+var dirent_buf [4096]u8
+var dirent_buf_busy atomic.Bool
+
+// Lists the directory open as f using kbuf for the kernel's records. Names
+// are copied out of kbuf.
+fn (f *File) read_dir_into(kbuf []u8) ([]DirEntry, error) {
+	dirfd := f.raw_fd
+	rc := raw_lseek(dirfd, 0, seek_start)
+	if rc < 0 {
+		return nil, path_error("readdir", f.name(), -rc)
+	}
+
+	entries := make([]DirEntry, 0, 16)
+	for {
+		n := raw_getdents(dirfd, kbuf)
+		if n < 0 {
+			return nil, path_error("readdir", f.name(), -n)
+		}
+		if n == 0 {
+			break
+		}
+		off := 0
+		for off < n {
+			name, dtype, ino, reclen := parse_dirent(kbuf[off:n])
+			off += reclen
+			if name == "." || name == ".." {
+				continue
+			}
+			// A dirent type, shifted into place, equals the mode's type bits.
+			kind := u32(dtype) << 12
+			if dtype == dirent_unknown {
+				var raw RawStat
+				if raw_statat(dirfd, name, &raw, at_symlink_nofollow) == 0 {
+					kind = raw.mode & mode_type_mask
+				}
+			}
+			entries = append(entries, DirEntry{
+				name: name, is_dir: kind == mode_dir, is_symlink: kind == mode_symlink,
+				kind: kind, ino: ino,
+			})
+		}
+	}
+	return entries, nil
+}
+
+// Removes path and any children it contains recursively.
+pub fn remove_all(path str) error {
+	if path == "" {
+		return nil
+	}
+	err := remove(path)
+	if err == nil || errors.is(err, err_not_exist()) {
+		return nil
+	}
+	info, serr := stat(path)
+	if serr != nil {
+		if errors.is(serr, err_not_exist()) {
+			return nil
+		}
+		return serr
+	}
+	if !info.is_dir {
+		return err
+	}
+	entries := try read_dir(path)
+	for _, e := range entries {
+		child := join_path(path, e.name)
+		try remove_all(child)
+	}
+	rc := raw_unlink(path, at_removedir)
+	if rc < 0 && -rc != err_enoent {
+		return path_error("remove", path, -rc)
+	}
+	return nil
+}
+
+// Renames (moves) oldpath to newpath.
+pub fn rename(oldpath str, newpath str) error {
+	rc := raw_rename(oldpath, newpath)
+	if rc < 0 {
+		return path_error("rename", oldpath, -rc)
+	}
+	return nil
+}
+
+// Creates newpath as a symbolic link to target. The target need not exist.
+pub fn symlink(target str, newpath str) error {
+	rc := raw_symlink(target, newpath)
+	if rc < 0 {
+		return path_error("symlink", newpath, -rc)
+	}
+	return nil
+}
+
+// Creates newpath as a hard link to the file oldpath.
+pub fn link(oldpath str, newpath str) error {
+	rc := raw_link(oldpath, newpath)
+	if rc < 0 {
+		return path_error("link", newpath, -rc)
+	}
+	return nil
+}
+
+fn random_hex(nbytes i64) str {
+	raw := make([]u8, nbytes)
+	rand.fill(raw)
+	const hex = "0123456789abcdef"
+	out := make([]u8, nbytes * 2)
+	for i := 0; i < nbytes; i++ {
+		b := raw[i]
+		out[i * 2] = hex[b >> 4]
+		out[i * 2 + 1] = hex[b & 15]
+	}
+	return unsafe.str_from_bytes(out)
+}
+
+fn temp_pattern_parts(dir str, pattern str) (str, str, str) {
+	d := dir
+	if d == "" {
+		d = temp_dir()
+	}
+	idx := last_byte(pattern, '*')
+	if idx < 0 {
+		return d, pattern, ""
+	}
+	return d, pattern[:idx], pattern[idx + 1:]
+}
+
+// Creates a new temporary directory in dir with a name derived from pattern.
+pub fn mkdir_temp(dir str, pattern str) (str, error) {
+	d, prefix, suffix := temp_pattern_parts(dir, pattern)
+	for attempt := 0; attempt < 64; attempt++ {
+		random := random_hex(6)
+		name := prefix + random + suffix
+		full := join_path(d, name)
+		err := mkdir(full, u32(0x1c0))
+		if err == nil {
+			return full, nil
+		}
+		if !errors.is(err, err_exist()) {
+			return "", err
+		}
+	}
+	return "", path_error("mkdir_temp", d, err_eexist)
+}
+
+// Creates and opens a new temporary file in dir with a name derived from pattern.
+pub fn create_temp(dir str, pattern str) (*File, error) {
+	d, prefix, suffix := temp_pattern_parts(dir, pattern)
+	for attempt := 0; attempt < 64; attempt++ {
+		random := random_hex(6)
+		name := prefix + random + suffix
+		full := join_path(d, name)
+		f, err := open_file(full, o_rdwr | o_create | o_excl, u32(0x180))
+		if err == nil {
+			return f, nil
+		}
+		if !errors.is(err, err_exist()) {
+			return nil, err
+		}
+	}
+	return nil, path_error("create_temp", d, err_eexist)
+}

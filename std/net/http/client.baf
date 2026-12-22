@@ -1,0 +1,1034 @@
+// HTTP/1.1 client: requests, responses, connection reuse and redirects.
+
+import (
+	"bufio"
+	"bytes"
+	"errors"
+	"io"
+	"net"
+	"net/tls"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"task"
+	"time"
+)
+
+const default_max_redirects = 10
+const default_max_idle_per_host = 4
+const default_idle_conn_timeout_seconds = 90
+const default_max_response_header_bytes = 256 * 1024
+const default_user_agent = "Baf-http-client/1.1"
+
+// The most bytes that closing an unfinished response body skips so that
+// its connection can be reused. Only bytes that have already arrived are
+// skipped: closing never waits for the network.
+const max_close_skip_bytes = 4096
+
+// An HTTP request for a Client to send.
+pub type Request struct {
+	// HTTP method, such as "GET". "" means GET.
+	pub method         str
+	// The absolute http or https URL to request.
+	pub url            url.URL
+	// Header fields to send. The client writes Host, Content-Length,
+	// Transfer-Encoding and Connection itself and ignores them here, except
+	// that `Connection: close` asks for the connection not to be reused.
+	// User-Agent defaults to "Baf-http-client/1.1".
+	pub header         Header
+	// The request body, or nil for none. The client reads it to the end.
+	pub body           io.Reader
+	// The length of body in bytes. -1 means unknown, and the body is then
+	// sent with chunked transfer encoding. Ignored when body is nil.
+	pub content_length i64
+	// Overrides the Host header, which is otherwise url.host.
+	pub host           str
+	// Returns a new reader of the same body, so that the client can send
+	// it again for a 307 or 308 redirect, or to retry on a new connection.
+	// `new_request` sets it for bodies held in memory.
+	pub get_body       fn() (io.Reader, error)
+}
+
+// Returns a request for method and raw_url, with body. For a
+// `*bytes.Buffer` or `*strings.Reader` body it sets `content_length` and
+// `get_body` from the bytes not yet read; for any other non-nil body,
+// content_length is -1 (unknown).
+pub fn new_request(method str, raw_url str, body io.Reader) (*Request, error) {
+	if method == "" {
+		method = method_get
+	}
+	if !valid_token(method) {
+		return nil, errors.new("http: invalid method " + quote(method))
+	}
+	u := try url.parse(raw_url)
+	try check_request_url(u)
+	req := new(Request)
+	req.method = method
+	req.url = u
+	req.body = body
+	switch type b := body {
+	case nil:
+	case *bytes.Buffer:
+		snapshot := b.bytes()
+		req.content_length = len(snapshot)
+		req.get_body = () (io.Reader, error) => {
+			return bytes.new_buffer(snapshot), nil
+		}
+	case *strings.Reader:
+		start := *b
+		req.content_length = b.len()
+		req.get_body = () (io.Reader, error) => {
+			reader := new(strings.Reader)
+			*reader = start
+			return reader, nil
+		}
+	default:
+		req.content_length = -1
+	}
+	return req, nil
+}
+
+// Quotes s for an error message.
+fn quote(s str) str {
+	return "\"" + s + "\""
+}
+
+fn check_request_url(u url.URL) error {
+	if u.scheme != "http" && u.scheme != "https" {
+		if u.scheme == "" {
+			return errors.new("http: URL has no scheme")
+		}
+		return errors.new("http: unsupported URL scheme " + quote(u.scheme))
+	}
+	if u.host == "" {
+		return errors.new("http: URL has no host")
+	}
+	return nil
+}
+
+// A response to a client request. A status code that reports failure,
+// such as 404 or 503, is still a response and not an error.
+pub type Response struct {
+	// The status code, such as 200.
+	pub status_code    i64
+	// The reason phrase as the server sent it, such as "OK".
+	pub status         str
+	// The protocol version, "HTTP/1.1" or "HTTP/1.0".
+	pub proto          str
+	// Response header fields.
+	pub header         Header
+	// The response body. It is never nil, even when the response has no
+	// body. Close it when done: the connection is reused only after the
+	// body has been read to the end or closed.
+	pub body           io.ReadCloser
+	// The length of the body in bytes, or -1 when unknown.
+	pub content_length i64
+	// The request that this is the response to; after redirects, the last
+	// one sent.
+	pub request        *Request
+	// What the TLS handshake negotiated, or nil for plain HTTP.
+	pub tls_state      *tls.ConnectionState
+}
+
+// Reads the whole body and closes it. It fails if the body is longer than
+// limit bytes.
+pub fn (r *Response) read_all(limit i64) ([]u8, error) {
+	defer r.body.close()
+	var out []u8
+	buf := make([]u8, 4096)
+	for {
+		n, err := r.body.read(buf)
+		if n > 0 {
+			if len(out) + n > limit {
+				return nil, errors.new("http: response body exceeds " + strconv.format_i64(limit, 10) + " bytes")
+			}
+			out = append(out, ...buf[:n])
+		}
+		if err != nil {
+			if err == io.eof() {
+				return out, nil
+			}
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// The error `Client.do` returns, naming the request that failed.
+pub type Error struct {
+	// The request method, such as "GET".
+	pub op  str
+	// The URL requested.
+	pub url str
+	// What went wrong.
+	pub err error
+}
+
+// Formats the error as `GET "https://example.com/": cause`.
+pub fn (e *Error) error() str {
+	return e.op + " " + quote(e.url) + ": " + e.err.error()
+}
+
+// Returns the underlying error.
+pub fn (e *Error) unwrap() error {
+	return e.err
+}
+
+// Client sends HTTP/1.1 requests over TCP or TLS and keeps idle
+// connections for reuse. Its zero value is ready to use, and one Client
+// can be used by many tasks at once. Set the fields before its first use.
+// In every timeout and size field, 0 means the default given there and a
+// negative value means no limit.
+//
+// A task scope bounds a request the way it bounds any I/O: under
+// `task.with_timeout`, dialing, the TLS handshake, sending the request and
+// reading the response all stop at the deadline. `timeout` sets such a
+// deadline for each call, and it also bounds reading the body after `do`
+// returns.
+pub type Client struct {
+	// Time limit for each request, from dialing to the end of the response
+	// body, across redirects. 0 means no limit, so that a large download may
+	// take its time; the timeouts below still end a request whose server
+	// stops responding.
+	pub timeout                   time.Duration
+	// Time limit for connecting, looking up the host name included. 0 means
+	// 10 seconds.
+	pub dial_timeout              time.Duration
+	// Time limit for the TLS handshake. 0 means 10 seconds.
+	pub tls_handshake_timeout     time.Duration
+	// Time limit for the response header, once the request has been sent. 0
+	// means 2 minutes.
+	pub response_header_timeout   time.Duration
+	// Time limit for each read of a response body, or for sending 64 KiB of
+	// a request, to make progress. 0 means 2 minutes.
+	pub stall_timeout             time.Duration
+	// TLS settings for https URLs, copied for each connection. When
+	// server_name is empty, the URL's host name is used. ALPN offers only
+	// "http/1.1", whatever alpn_protocols says.
+	pub tls_config                *tls.Config
+	// Redirects to follow per request. 0 means 10; a negative value means
+	// none, and the 3xx response is returned.
+	pub max_redirects             i64
+	// Idle connections kept per scheme, host and port. 0 means 4; a
+	// negative value disables reuse.
+	pub max_idle_per_host         i64
+	// How long an idle connection may wait to be reused. 0 means 90 s; a
+	// negative value means no limit.
+	pub idle_conn_timeout         time.Duration
+	// Limit on the size of a response's status line and header fields.
+	// 0 means 256 KiB.
+	pub max_response_header_bytes i64
+	// Limit on the size of a response body, beyond which it fails. 0 means
+	// no limit, as a body is read as a stream: bound what is kept in memory
+	// with `Response.read_all`.
+	pub max_response_body_bytes   i64
+	// Connects to a "host:port" address. nil means `net.dial`.
+	pub dial                      fn(network str, address str) (net.Conn, error)
+	// Stores the cookies of every response, redirects included, and adds
+	// the matching ones to every request after those already in its
+	// Cookie field. nil means no cookies are kept. See
+	// `net/http/cookiejar`.
+	pub jar                       CookieJar
+
+	mu   sync.Mutex
+	idle map[str][]*ClientConn
+}
+
+// The Client that the package-level `get`, `head` and `post` use.
+var default_client Client
+
+// Sends a GET request with the default client.
+pub fn get(raw_url str) (*Response, error) {
+	return default_client.get(raw_url)
+}
+
+// Sends a HEAD request with the default client.
+pub fn head(raw_url str) (*Response, error) {
+	return default_client.head(raw_url)
+}
+
+// Sends a POST request with the default client.
+pub fn post(raw_url str, content_type str, body io.Reader) (*Response, error) {
+	return default_client.post(raw_url, content_type, body)
+}
+
+// Sends a GET request.
+pub fn (c *Client) get(raw_url str) (*Response, error) {
+	req := new_request(method_get, raw_url, nil) catch err {
+		return nil, &Error{op: method_get, url: raw_url, err: err}
+	}
+	return c.do(req)
+}
+
+// Sends a HEAD request.
+pub fn (c *Client) head(raw_url str) (*Response, error) {
+	req := new_request(method_head, raw_url, nil) catch err {
+		return nil, &Error{op: method_head, url: raw_url, err: err}
+	}
+	return c.do(req)
+}
+
+// Sends a POST request with body and a Content-Type header.
+pub fn (c *Client) post(raw_url str, content_type str, body io.Reader) (*Response, error) {
+	req := new_request(method_post, raw_url, body) catch err {
+		return nil, &Error{op: method_post, url: raw_url, err: err}
+	}
+	req.header.set("Content-Type", content_type)
+	return c.do(req)
+}
+
+// Closes the idle connections the client keeps.
+pub fn (c *Client) close_idle() void {
+	c.mu.lock()
+	idle := c.idle
+	c.idle = nil
+	c.mu.unlock()
+	for _, conns := range idle {
+		for _, cc := range conns {
+			_ = cc.conn.close()
+		}
+	}
+}
+
+// Sends req, follows redirects, and returns the response once its header
+// has arrived. Any status code is a response, not an error; errors are
+// `*http.Error` values that wrap the cause, such as
+// `task.err_deadline_exceeded()`. When the error is nil, close the body.
+pub fn (c *Client) do(req *Request) (*Response, error) {
+	if req == nil {
+		return nil, &Error{op: "", url: "", err: errors.new("http: nil request")}
+	}
+	var deadline time.Time
+	if c.timeout.ns > 0 {
+		deadline = time.now().add(c.timeout)
+	}
+	method := req.method
+	if method == "" {
+		method = method_get
+	}
+	resp := c.follow(req, deadline) catch err {
+		return nil, &Error{op: method, url: req.url.string(), err: err}
+	}
+	return resp, nil
+}
+
+fn is_redirect(code i64) bool {
+	return code == status_moved_permanently || code == status_found || code == 303 ||
+		code == 307 || code == 308
+}
+
+fn (c *Client) follow(first *Request, deadline time.Time) (*Response, error) {
+	max := c.max_redirects
+	if max == 0 {
+		max = default_max_redirects
+	}
+	req := first
+	body := first.body
+	redirects := 0
+	for {
+		sent := c.with_jar_cookies(req)
+		var resp *Response
+		try within(deadline, () error => {
+			resp = try c.send(sent, body)
+			return nil
+		})
+		if c.jar != nil {
+			if cookies := resp.cookies(); len(cookies) > 0 {
+				c.jar.set_cookies(sent.url, cookies)
+			}
+		}
+		if max < 0 || !is_redirect(resp.status_code) {
+			resp.body = with_deadline_body(resp.body, deadline)
+			return resp, nil
+		}
+		location := resp.header.get("location")
+		if location == "" {
+			resp.body = with_deadline_body(resp.body, deadline)
+			return resp, nil
+		}
+		next, next_body, keep := try redirect_request(req, resp, location)
+		if !keep {
+			resp.body = with_deadline_body(resp.body, deadline)
+			return resp, nil
+		}
+		_ = resp.body.close()
+		if redirects >= max {
+			return nil, errors.new("http: stopped after " + strconv.format_i64(max, 10) + " redirects")
+		}
+		redirects++
+		req = next
+		body = next_body
+	}
+	return nil, nil
+}
+
+// Returns req with the jar's cookies for its URL added to a copy of its
+// header, or req itself when there are none. The copy keeps redirects
+// from carrying cookies the jar chose for an earlier URL.
+fn (c *Client) with_jar_cookies(req *Request) *Request {
+	if c.jar == nil {
+		return req
+	}
+	cookies := c.jar.cookies(req.url)
+	if len(cookies) == 0 {
+		return req
+	}
+	sent := new(Request)
+	*sent = *req
+	sent.header = req.header.clone()
+	for _, cookie := range cookies {
+		_ = add_cookie_to_header(&sent.header, cookie)
+	}
+	return sent
+}
+
+// Builds the request that follows a redirect to location, with its body.
+// keep is false when the redirect cannot be followed and the 3xx response
+// should be returned instead: a 307 or 308 whose body cannot be sent again.
+fn redirect_request(req *Request, resp *Response, location str) (*Request, io.Reader, bool, error) {
+	ref := url.parse(location) catch err {
+		return nil, nil, false, errors.wrap(err, "http: invalid redirect location")
+	}
+	target := req.url.resolve_reference(ref)
+	target.fragment = ""
+	try check_request_url(target)
+	if req.url.scheme == "https" && target.scheme == "http" {
+		return nil, nil, false, errors.new("http: refusing redirect from https to http")
+	}
+	next := new(Request)
+	next.url = target
+	next.header = req.header.clone()
+	next.method = req.method
+	if next.method == "" {
+		next.method = method_get
+	}
+	var body io.Reader
+	code := resp.status_code
+	if code != 307 && code != 308 && next.method != method_get && next.method != method_head {
+		next.method = method_get
+		next.header.del("Content-Type")
+	} else if req.body != nil {
+		if req.get_body == nil {
+			return nil, nil, false, nil
+		}
+		body = try req.get_body()
+		next.body = req.body
+		next.get_body = req.get_body
+		next.content_length = req.content_length
+	}
+	if !strings.equal_fold(req.url.hostname(), target.hostname()) {
+		next.header.del("Authorization")
+		next.header.del("Proxy-Authorization")
+		next.header.del("Cookie")
+	}
+	return next, body, true, nil
+}
+
+// Runs f, bounded by deadline unless it is zero.
+fn within(deadline time.Time, f fn() error) error {
+	if deadline.is_zero() {
+		return f()
+	}
+	return task.with_deadline(deadline, (scope task.Scope) error => {
+		return f()
+	})
+}
+
+fn idempotent(method str) bool {
+	return method == method_get || method == method_head || method == method_options ||
+		method == method_put || method == method_delete || method == "TRACE"
+}
+
+// Sends req with body over one connection, retrying once on a new
+// connection when a reused one turns out to have been closed by the server.
+fn (c *Client) send(req *Request, body io.Reader) (*Response, error) {
+	key := req.url.scheme + "://" + dial_address(req.url)
+	for attempt := 0; ; attempt++ {
+		cc, reused := try c.get_conn(req.url, key)
+		resp, nothing_received, err := c.round_trip(cc, req, body)
+		if err == nil {
+			return resp, nil
+		}
+		_ = cc.conn.close()
+		canceled := errors.is(err, task.err_canceled()) || errors.is(err, task.err_deadline_exceeded())
+		if attempt > 0 || !reused || !nothing_received || canceled || !idempotent(req.method) {
+			return nil, err
+		}
+		if req.body != nil {
+			if req.get_body == nil {
+				return nil, err
+			}
+			body = try req.get_body()
+		}
+	}
+	return nil, nil
+}
+
+fn dial_address(u url.URL) str {
+	if u.port() != "" {
+		return u.host
+	}
+	if u.scheme == "https" {
+		return u.host + ":443"
+	}
+	return u.host + ":80"
+}
+
+// A connection to a server and what the client knows about it.
+type ClientConn struct {
+	conn       net.Conn
+	reader     ConnReader
+	key        str
+	tls_state  *tls.ConnectionState
+	idle_since i64
+}
+
+// Returns an idle connection for key, or dials a new one. reused reports
+// that the connection has carried a request before.
+fn (c *Client) get_conn(u url.URL, key str) (*ClientConn, bool, error) {
+	timeout := timeout_ns(c.idle_conn_timeout, default_idle_conn_timeout_seconds)
+	now := time.monotonic_now()
+	var found *ClientConn
+	var expired []*ClientConn
+	c.mu.lock()
+	if c.idle != nil {
+		conns := c.idle[key]
+		for len(conns) > 0 && found == nil {
+			cc := conns[len(conns) - 1]
+			conns = conns[:len(conns) - 1]
+			if timeout > 0 && now - cc.idle_since > timeout {
+				expired = append(expired, cc)
+			} else {
+				found = cc
+			}
+		}
+		c.idle[key] = conns
+	}
+	c.mu.unlock()
+	for _, cc := range expired {
+		_ = cc.conn.close()
+	}
+	if found != nil {
+		return found, true, nil
+	}
+	cc := try c.dial_conn(u, key)
+	return cc, false, nil
+}
+
+fn (c *Client) dial_raw(address str) (net.Conn, error) {
+	if c.dial != nil {
+		return c.dial("tcp", address)
+	}
+	return net.dial("tcp", address)
+}
+
+fn (c *Client) dial_conn(u url.URL, key str) (*ClientConn, error) {
+	address := dial_address(u)
+	dial_limit := start_limit(timeout_ns(c.dial_timeout, default_dial_timeout_seconds))
+	raw, dial_err := c.dial_raw(address)
+	dial_limit.end()
+	if dial_err != nil {
+		return nil, name_timeout(dial_err, "connecting to " + address)
+	}
+	cc := new(ClientConn)
+	cc.key = key
+	cc.conn = raw
+	if u.scheme == "https" {
+		config := new(tls.Config)
+		if c.tls_config != nil {
+			*config = *c.tls_config
+		}
+		if config.server_name == "" {
+			config.server_name = u.hostname()
+		}
+		config.alpn_protocols = []str{"http/1.1"}
+		conn := tls.client(raw, config)
+		limit := start_limit(timeout_ns(c.tls_handshake_timeout, default_tls_handshake_timeout_seconds))
+		handshake_err := conn.handshake()
+		limit.end()
+		if handshake_err != nil {
+			return nil, name_timeout(handshake_err, "in the TLS handshake with " + address)
+		}
+		state := conn.connection_state()
+		cc.tls_state = &state
+		cc.conn = conn
+	}
+	cc.reader = new_conn_reader(cc.conn)
+	return cc, nil
+}
+
+// Returns cc to the idle pool, or closes it when the pool is full.
+fn (c *Client) put_idle(cc *ClientConn) void {
+	max := c.max_idle_per_host
+	if max == 0 {
+		max = default_max_idle_per_host
+	}
+	cc.idle_since = time.monotonic_now()
+	c.mu.lock()
+	if max > 0 {
+		if c.idle == nil {
+			c.idle = make(map[str][]*ClientConn)
+		}
+		conns := c.idle[cc.key]
+		if len(conns) < max {
+			c.idle[cc.key] = append(conns, cc)
+			c.mu.unlock()
+			return
+		}
+	}
+	c.mu.unlock()
+	_ = cc.conn.close()
+}
+
+// Writes req and reads the response head over cc. nothing_received
+// reports that the failure came before any byte of a response.
+fn (c *Client) round_trip(cc *ClientConn, req *Request, body io.Reader) (*Response, bool, error) {
+	method := req.method
+	if method == "" {
+		method = method_get
+	}
+	wants_close := req.header.has_token("connection", "close")
+	stall := timeout_ns(c.stall_timeout, default_client_stall_timeout_seconds)
+	cc.reader.stall_ns = 0
+	cc.reader.writer.stall_ns = stall
+	write_err := write_request(cc.reader.writer, req, method, body, wants_close)
+	if write_err != nil {
+		return nil, true, name_timeout(write_err, "sending the request")
+	}
+	header_limit := start_limit(timeout_ns(c.response_header_timeout, default_response_header_timeout_seconds))
+	resp, nothing, err := c.read_response_head(cc, req, method, wants_close)
+	header_limit.end()
+	if err != nil {
+		return nil, nothing, name_timeout(err, "waiting for the response header")
+	}
+	cc.reader.stall_ns = stall
+	return resp, false, nil
+}
+
+// Reads the head of the response to req, past any interim ones, as
+// round_trip does.
+fn (c *Client) read_response_head(cc *ClientConn, req *Request, method str, wants_close bool) (*Response, bool, error) {
+	limit := size_limit(c.max_response_header_bytes, default_max_response_header_bytes)
+	for {
+		raw, eof, status := cc.reader.read_head(limit)
+		if eof || status != 0 {
+			nothing := cc.reader.r == cc.reader.w
+			if cc.reader.err != nil && cc.reader.err != io.eof() {
+				return nil, nothing, cc.reader.err
+			}
+			if eof {
+				return nil, true, errors.new("http: server closed the connection before responding")
+			}
+			if status == status_request_header_fields_too_large {
+				return nil, false, errors.new("http: response header exceeds " + strconv.format_i64(limit, 10) + " bytes")
+			}
+			return nil, nothing, errors.new("http: malformed response")
+		}
+		resp := new(Response)
+		close_after := false
+		try parse_response_head(raw, resp, &close_after)
+		if resp.status_code < 200 {
+			if resp.status_code == 101 {
+				return nil, false, errors.new("http: unexpected 101 Switching Protocols")
+			}
+			continue
+		}
+		resp.request = req
+		resp.tls_state = cc.tls_state
+		try c.attach_body(cc, resp, method, close_after || wants_close)
+		return resp, false, nil
+	}
+	return nil, false, nil
+}
+
+fn write_request(conn io.Writer, req *Request, method str, body io.Reader, wants_close bool) error {
+	w := bufio.new_writer_size(conn, 4096)
+	host := req.host
+	if host == "" {
+		host = req.url.host
+	}
+	if !valid_field_value(host) || strings.index_byte(host, ' ') >= 0 {
+		return errors.new("http: invalid Host " + quote(host))
+	}
+	_ = try w.write_string(method)
+	try w.write_byte(' ')
+	_ = try w.write_string(req.url.request_uri())
+	_ = try w.write_string(" HTTP/1.1\r\nhost: ")
+	_ = try w.write_string(host)
+	_ = try w.write_string("\r\n")
+	has_user_agent := false
+	n := req.header.len()
+	for i := 0; i < n; i++ {
+		e := req.header.entry(i)
+		if e.name == "host" || e.name == "content-length" || e.name == "transfer-encoding" ||
+			e.name == "connection" {
+			continue
+		}
+		if !valid_token(e.name) {
+			return errors.new("http: invalid header field name " + quote(e.name))
+		}
+		if !valid_field_value(e.value) {
+			return errors.new("http: invalid value for header field " + e.name)
+		}
+		if e.name == "user-agent" {
+			has_user_agent = true
+		}
+		_ = try w.write_string(e.name)
+		_ = try w.write_string(": ")
+		_ = try w.write_string(e.value)
+		_ = try w.write_string("\r\n")
+	}
+	if !has_user_agent {
+		_ = try w.write_string("user-agent: " + default_user_agent + "\r\n")
+	}
+	if wants_close {
+		_ = try w.write_string("connection: close\r\n")
+	}
+	length := req.content_length
+	if body == nil {
+		length = 0
+		if method == method_post || method == method_put || method == method_patch {
+			_ = try w.write_string("content-length: 0\r\n")
+		}
+	} else if length >= 0 {
+		_ = try w.write_string("content-length: ")
+		_ = try w.write_string(strconv.format_i64(length, 10))
+		_ = try w.write_string("\r\n")
+	} else {
+		_ = try w.write_string("transfer-encoding: chunked\r\n")
+	}
+	_ = try w.write_string("\r\n")
+	if body != nil {
+		if length >= 0 {
+			copied := io.copy_n(w, body, length) catch err {
+				if err == io.eof() {
+					return errors.new("http: request body is shorter than content_length")
+				}
+				return err
+			}
+			if copied != length {
+				return errors.new("http: request body is shorter than content_length")
+			}
+		} else {
+			try write_chunked(w, body)
+		}
+	}
+	return w.flush()
+}
+
+fn write_chunked(w *bufio.Writer, body io.Reader) error {
+	buf := make([]u8, 16 * 1024)
+	var size []u8
+	for {
+		n, err := body.read(buf)
+		if n > 0 {
+			size = strconv.append_i64(size[:0], n, 16)
+			_ = try w.write(size)
+			_ = try w.write_string("\r\n")
+			_ = try w.write(buf[:n])
+			_ = try w.write_string("\r\n")
+		}
+		if err != nil {
+			if err == io.eof() {
+				break
+			}
+			return err
+		}
+	}
+	_ = try w.write_string("0\r\n\r\n")
+	return nil
+}
+
+// Parses a status line and header fields into resp, and reports whether
+// the server asked to close the connection. Body framing is left to
+// `attach_body`.
+fn parse_response_head(raw str, resp *Response, close_after *bool) error {
+	line, rest, has_fields := strings.cut(raw, "\r\n")
+	if !has_fields {
+		rest = ""
+	}
+	proto, after, ok := strings.cut(line, " ")
+	if !ok || (proto != "HTTP/1.1" && proto != "HTTP/1.0") {
+		return errors.new("http: malformed status line " + quote(line))
+	}
+	code_text, reason, _ := strings.cut(after, " ")
+	if len(code_text) != 3 || code_text[0] < '1' || code_text[0] > '9' ||
+		code_text[1] < '0' || code_text[1] > '9' || code_text[2] < '0' || code_text[2] > '9' {
+		return errors.new("http: malformed status code " + quote(code_text))
+	}
+	if proto == "HTTP/1.1" {
+		resp.proto = "HTTP/1.1"
+	} else {
+		resp.proto = "HTTP/1.0"
+	}
+	resp.status_code = i64(code_text[0] - '0') * 100 + i64(code_text[1] - '0') * 10 + i64(code_text[2] - '0')
+	resp.status = reason
+	keep_alive := false
+	for len(rest) > 0 {
+		field, next, found := strings.cut(rest, "\r\n")
+		if !found {
+			next = ""
+		}
+		rest = next
+		colon := strings.index_byte(field, ':')
+		if colon <= 0 {
+			return errors.new("http: malformed header line " + quote(field))
+		}
+		raw_name := field[:colon]
+		raw_value := field[colon + 1:]
+		name, known := canonical_header_name(raw_name)
+		if !known && !valid_token(raw_name) || !valid_field_value(raw_value) {
+			return errors.new("http: malformed header line " + quote(field))
+		}
+		value := trim_ows(raw_value)
+		resp.header.add_normalized(name, value)
+		if name == "connection" {
+			if header_value_has_token(value, "close") {
+				*close_after = true
+			}
+			if header_value_has_token(value, "keep-alive") {
+				keep_alive = true
+			}
+		}
+	}
+	if resp.proto == "HTTP/1.0" && !keep_alive {
+		*close_after = true
+	}
+	return nil
+}
+
+// Works out how the body of resp is framed (RFC 9112 section 6.3) and sets
+// resp.body and resp.content_length.
+fn (c *Client) attach_body(cc *ClientConn, resp *Response, method str, close_after bool) error {
+	body := new(ClientBody)
+	body.client = c
+	body.cc = cc
+	body.reusable = !close_after
+	body.limit = size_limit(c.max_response_body_bytes, no_limit)
+	resp.body = body
+	code := resp.status_code
+	if method == method_head || code == status_no_content || code == status_not_modified {
+		resp.content_length = 0
+		if method == method_head {
+			resp.content_length = -1
+			if values := resp.header.values("content-length"); len(values) > 0 {
+				if n, err := parse_content_length(values); err == nil {
+					resp.content_length = n
+				}
+			}
+		}
+		body.finish()
+		return nil
+	}
+	if encodings := resp.header.values("transfer-encoding"); len(encodings) > 0 {
+		last := encodings[len(encodings) - 1]
+		comma := strings.last_index_byte(last, ',')
+		if comma >= 0 {
+			last = last[comma + 1:]
+		}
+		resp.content_length = -1
+		if strings.equal_fold(trim_ows(last), "chunked") && resp.proto == "HTTP/1.1" {
+			body.incoming.chunked = true
+			if len(resp.header.values("content-length")) > 0 {
+				body.reusable = false
+			}
+		} else {
+			body.until_close = true
+			body.reusable = false
+		}
+	} else if values := resp.header.values("content-length"); len(values) > 0 {
+		resp.content_length = try parse_content_length(values)
+		if resp.content_length > body.limit {
+			return body_too_large(body.limit)
+		}
+		body.incoming.remaining = resp.content_length
+		if resp.content_length == 0 {
+			body.finish()
+			return nil
+		}
+	} else {
+		resp.content_length = -1
+		body.until_close = true
+		body.reusable = false
+	}
+	body.incoming.reader = &cc.reader
+	body.incoming.limit = no_limit
+	return nil
+}
+
+fn body_too_large(limit i64) error {
+	return errors.new("http: response body exceeds " + strconv.format_i64(limit, 10) + " bytes")
+}
+
+// Parses Content-Length values; repeated values must agree.
+fn parse_content_length(values []str) (i64, error) {
+	result := i64(-1)
+	for _, value := range values {
+		for _, part := range strings.split(value, ",") {
+			part = trim_ows(part)
+			if len(part) == 0 || len(part) > 18 {
+				return 0, errors.new("http: invalid Content-Length " + quote(value))
+			}
+			for i := 0; i < len(part); i++ {
+				if part[i] < '0' || part[i] > '9' {
+					return 0, errors.new("http: invalid Content-Length " + quote(value))
+				}
+			}
+			n := try strconv.parse_i64(part, 10)
+			if result >= 0 && n != result {
+				return 0, errors.new("http: conflicting Content-Length values")
+			}
+			result = n
+		}
+	}
+	return result, nil
+}
+
+// The body of a client response. Reaching its end returns the connection
+// to the client's pool; closing it early closes the connection unless the
+// rest of the body has already arrived.
+type ClientBody struct {
+	client      *Client
+	cc          *ClientConn
+	incoming    IncomingBody
+	// The bytes the body may still deliver.
+	limit       i64
+	until_close bool
+	reusable    bool
+	done        bool
+	closed      bool
+	err         error
+}
+
+// Reads up to len(dst) bytes of the body.
+pub fn (b *ClientBody) read(dst []u8) (i64, error) {
+	if b.closed {
+		return 0, errors.new("http: read on closed response body")
+	}
+	if b.done {
+		return 0, io.eof()
+	}
+	if b.err != nil {
+		return 0, b.err
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	var n i64
+	var err error
+	if len(dst) - 1 > b.limit {
+		// One more than allowed, to tell a body that is too long.
+		dst = dst[:b.limit + 1]
+	}
+	if b.until_close {
+		n, err = b.cc.reader.read(dst)
+		if err == nil && n == 0 {
+			err = io.eof()
+		}
+		if n > b.limit {
+			err = body_too_large(b.client.max_response_body_bytes)
+			n = b.limit
+		}
+	} else {
+		n, err = b.incoming.read(dst)
+		if n > b.limit {
+			err = body_too_large(b.client.max_response_body_bytes)
+			n = b.limit
+		}
+		if err == nil && b.incoming.done {
+			// The last byte has arrived: hand the connection back now,
+			// so a caller that stops reading without close still frees it.
+			b.finish()
+			return n, nil
+		}
+	}
+	b.limit -= n
+	if err != nil {
+		if err == io.eof() {
+			b.finish()
+			return n, err
+		}
+		err = name_timeout(err, "reading the response body")
+		b.err = err
+		b.release(false)
+	}
+	return n, err
+}
+
+// Closes the body. Unless the body has been read to its end or the rest
+// of it has already arrived, the connection is closed too.
+pub fn (b *ClientBody) close() error {
+	if b.closed {
+		return nil
+	}
+	b.closed = true
+	if b.done || b.cc == nil {
+		return nil
+	}
+	in := &b.incoming
+	if !b.until_close && b.err == nil && !in.chunked && in.remaining <= max_close_skip_bytes &&
+		in.remaining <= b.cc.reader.w - b.cc.reader.r {
+		b.cc.reader.r += in.remaining
+		in.remaining = 0
+		b.release(true)
+		return nil
+	}
+	b.release(false)
+	return nil
+}
+
+// Marks the body as read to its end and releases its connection.
+fn (b *ClientBody) finish() void {
+	b.done = true
+	b.release(b.reusable)
+}
+
+fn (b *ClientBody) release(reuse bool) void {
+	cc := b.cc
+	if cc == nil {
+		return
+	}
+	b.cc = nil
+	b.incoming.reader = nil
+	if reuse && cc.reader.err == nil {
+		b.client.put_idle(cc)
+	} else {
+		_ = cc.conn.close()
+	}
+}
+
+// Bounds each read of a response body by the client's deadline.
+type DeadlineBody struct {
+	body     io.ReadCloser
+	deadline time.Time
+}
+
+// Reads from the body, failing once the deadline has passed.
+pub fn (b *DeadlineBody) read(dst []u8) (i64, error) {
+	var n i64
+	err := task.with_deadline(b.deadline, (scope task.Scope) error => {
+		var read_err error
+		n, read_err = b.body.read(dst)
+		return read_err
+	})
+	return n, err
+}
+
+// Closes the body.
+pub fn (b *DeadlineBody) close() error {
+	return b.body.close()
+}
+
+fn with_deadline_body(body io.ReadCloser, deadline time.Time) io.ReadCloser {
+	if deadline.is_zero() {
+		return body
+	}
+	if cb, ok := unbox<*ClientBody>(body); ok && cb.done {
+		return body
+	}
+	wrapped := new(DeadlineBody)
+	wrapped.body = body
+	wrapped.deadline = deadline
+	return wrapped
+}

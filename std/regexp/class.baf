@@ -1,0 +1,177 @@
+import (
+	"encoding/utf8"
+	"slices"
+)
+
+type CodeRange struct {
+	low  i64
+	high i64
+}
+
+fn (p *Parser) character_class(start i64) (i64, error) {
+	negated := p.take('^')
+	var ranges []CodeRange
+	for p.pos < len(p.pattern) {
+		if len(ranges) != 0 && p.take(']') {
+			return p.class_node(start, ranges, negated), nil
+		}
+		left := try p.class_atom()
+		if left.kind == .class {
+			for _, item := range left.ranges {
+				ranges = append(ranges, item)
+			}
+			continue
+		}
+		high := left.value
+		if p.peek() == '-' && p.pos + 1 < len(p.pattern) && p.pattern[p.pos + 1] != ']' {
+			dash := p.pos
+			p.pos++
+			right := try p.class_atom()
+			if right.kind != .literal {
+				return 0, compile_error(dash, "range endpoint must be a code point")
+			}
+			if right.value < left.value {
+				return 0, compile_error(dash, "reversed character range")
+			}
+			high = right.value
+		}
+		ranges = append(ranges, CodeRange{low: left.value, high: high})
+	}
+	return 0, compile_error(p.pos, "unclosed character class")
+}
+
+fn (p *Parser) class_atom() (Node, error) {
+	start := p.pos
+	if p.take('\\') {
+		return p.escape(start, true)
+	}
+	if p.peek() == '[' && start + 1 < len(p.pattern) && p.pattern[start + 1] == ':' {
+		p.pos += 2
+		negated := p.take('^')
+		ranges := try p.named_class(start)
+		if negated {
+			ranges = complement(ranges)
+		}
+		return Node{kind: .class, offset: start, ranges: ranges}, nil
+	}
+	cp, width := utf8.decode_string(p.pattern[start:])
+	p.pos += width
+	return Node{kind: .literal, offset: start, value: cp}, nil
+}
+
+fn shorthand(ch u8) []CodeRange {
+	var ranges []CodeRange
+	switch ch | 0x20 {
+	case 'd':
+		ranges = []CodeRange{CodeRange{low: '0', high: '9'}}
+	case 's':
+		ranges = []CodeRange{CodeRange{low: 9, high: 10}, CodeRange{low: 12, high: 13}, CodeRange{low: 32, high: 32}}
+	case 'w':
+		ranges = []CodeRange{CodeRange{low: '0', high: '9'}, CodeRange{low: 'A', high: 'Z'}, CodeRange{low: '_', high: '_'}, CodeRange{low: 'a', high: 'z'}}
+	}
+	if ch >= 'a' {
+		return ranges
+	}
+	return complement(ranges)
+}
+
+// Returns the code points outside sorted, disjoint ranges.
+fn complement(ranges []CodeRange) []CodeRange {
+	out := make([]CodeRange, 0, len(ranges) + 1)
+	low := 0
+	for _, item := range ranges {
+		if item.low > low {
+			out = append(out, CodeRange{low: low, high: item.low - 1})
+		}
+		low = item.high + 1
+	}
+	if low > utf8.max_code_point {
+		return out
+	}
+	return append(out, CodeRange{low: low, high: utf8.max_code_point})
+}
+
+fn (p *Parser) class_node(start i64, ranges []CodeRange, negated bool) i64 {
+	ranges = merge_ranges(ranges)
+	if (p.flags & flag_fold) != 0 {
+		ranges = fold_ranges(ranges)
+	}
+	return p.add(Node{kind: .class, offset: start, ranges: ranges, negated: negated})
+}
+
+// Reads the name and closing ":]" of a class such as "[:alpha:]", positioned
+// after the opening "[:" (and any '^'), and returns its ASCII code points.
+fn (p *Parser) named_class(start i64) ([]CodeRange, error) {
+	name_start := p.pos
+	for p.pos < len(p.pattern) && ascii_letter(p.peek()) {
+		p.pos++
+	}
+	name := p.pattern[name_start:p.pos]
+	if !p.take(':') || !p.take(']') {
+		return nil, compile_error(start, "expected ':]' after character class name")
+	}
+	switch name {
+	case "alpha":
+		return []CodeRange{CodeRange{low: 'A', high: 'Z'}, CodeRange{low: 'a', high: 'z'}}, nil
+	case "digit":
+		return []CodeRange{CodeRange{low: '0', high: '9'}}, nil
+	case "alnum":
+		return []CodeRange{CodeRange{low: '0', high: '9'}, CodeRange{low: 'A', high: 'Z'}, CodeRange{low: 'a', high: 'z'}}, nil
+	case "upper":
+		return []CodeRange{CodeRange{low: 'A', high: 'Z'}}, nil
+	case "lower":
+		return []CodeRange{CodeRange{low: 'a', high: 'z'}}, nil
+	case "space":
+		return []CodeRange{CodeRange{low: 9, high: 13}, CodeRange{low: ' ', high: ' '}}, nil
+	case "blank":
+		return []CodeRange{CodeRange{low: 9, high: 9}, CodeRange{low: ' ', high: ' '}}, nil
+	case "punct":
+		return []CodeRange{CodeRange{low: '!', high: '/'}, CodeRange{low: ':', high: '@'}, CodeRange{low: '[', high: '`'}, CodeRange{low: '{', high: '~'}}, nil
+	case "print":
+		return []CodeRange{CodeRange{low: ' ', high: '~'}}, nil
+	case "graph":
+		return []CodeRange{CodeRange{low: '!', high: '~'}}, nil
+	case "cntrl":
+		return []CodeRange{CodeRange{low: 0, high: 31}, CodeRange{low: 127, high: 127}}, nil
+	case "xdigit":
+		return []CodeRange{CodeRange{low: '0', high: '9'}, CodeRange{low: 'A', high: 'F'}, CodeRange{low: 'a', high: 'f'}}, nil
+	case "word":
+		return []CodeRange{CodeRange{low: '0', high: '9'}, CodeRange{low: 'A', high: 'Z'}, CodeRange{low: '_', high: '_'}, CodeRange{low: 'a', high: 'z'}}, nil
+	}
+	return nil, compile_error(start, "invalid character class name")
+}
+
+fn merge_ranges(ranges []CodeRange) []CodeRange {
+	slices.sort_func(ranges, (a, b CodeRange) => a.low - b.low)
+	count := 1
+	for i := 1; i < len(ranges); i++ {
+		item := ranges[i]
+		if item.low > ranges[count - 1].high + 1 {
+			ranges[count] = item
+			count++
+		} else if item.high > ranges[count - 1].high {
+			ranges[count - 1].high = item.high
+		}
+	}
+	return ranges[:count]
+}
+
+fn in_ranges(cp i64, ranges []CodeRange) bool {
+	if len(ranges) == 1 {
+		return cp >= ranges[0].low && cp <= ranges[0].high
+	}
+	low := 0
+	high := len(ranges)
+	for low < high {
+		mid := low + (high - low) / 2
+		interval := ranges[mid]
+		if cp < interval.low {
+			high = mid
+		} else if cp > interval.high {
+			low = mid + 1
+		} else {
+			return true
+		}
+	}
+	return false
+}
