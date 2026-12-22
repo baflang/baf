@@ -385,7 +385,7 @@ The runtime multiplexes tasks onto worker threads with an M:N scheduler, a Linux
 
 Baf searches for `baf.toml` from the command's working directory up through its parent directories. The nearest manifest defines the project root. Its required top-level `name` string sets the project's import prefix (e.g. `"myapp"` or `"example.com/myapp"`). Its last path element also names the executable `baf build` produces for the root package (§13.1).
 
-An optional top-level `baf` string sets the minimum compiler version required to load the project or dependency, written as `major.minor.patch` without a leading `v` (e.g. `baf = "0.2.5"`). Baf compares its base `major.minor.patch` against this floor and skips the comparison on `0.0.0` development builds (syntax is still validated).
+An optional top-level `baf` string sets the minimum compiler version required to load the project or dependency, written as `major.minor.patch` without a leading `v` (e.g. `baf = "0.0.1"`). Baf compares its base `major.minor.patch` against this floor and skips the comparison on `0.0.0` development builds (syntax is still validated).
 
 - Each directory containing `.baf` files is a package. In a project named `myapp`, `import "myapp/config"` loads `config/` next to `baf.toml`, and `import "myapp"` names the root package. A nested `baf.toml` starts a separate project.
 - Relative imports are rejected. An import path that matches both a project or dependency package and a bundled package is ambiguous.

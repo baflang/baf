@@ -106,7 +106,7 @@ and after the file for a single `.baf` file.
 
 ## Packages, Visibility & `baf.toml` {#packages}
 
-Baf searches upward from the working directory for `baf.toml`. An optional top-level `baf = "0.2.5"`
+Baf searches upward from the working directory for `baf.toml`. An optional top-level `baf = "0.0.1"`
 sets the minimum compiler version (skipped on `0.0.0` builds). Each directory of `.baf` files
 is a package. Every top-level declaration and struct field is **package-private** unless prefixed with `pub`.
 Imports bind to their last path segment by default, or use an explicit alias when avoiding collisions or non-identifier names such as hyphens.

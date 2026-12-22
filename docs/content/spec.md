@@ -114,7 +114,7 @@ The runtime multiplexes tasks onto worker threads with an M:N scheduler, a Linux
 
 ## 12. Packages, `baf.toml` & Dependencies {#packages}
 
-The nearest ancestor `baf.toml` sets the project root and import prefix (`name`). The last path element of `name` also names the executable `baf build` produces for the root package (§13). An optional top-level `baf` string (e.g. `baf = "0.2.5"`) sets the minimum compiler version for the project or dependency; `0.0.0` builds skip the comparison while still validating the format. Optional `[dependencies]` map Git repository paths to tags, branches, or commit hashes, fetched on demand into `.baf/deps/`. Relative imports are disallowed.
+The nearest ancestor `baf.toml` sets the project root and import prefix (`name`). The last path element of `name` also names the executable `baf build` produces for the root package (§13). An optional top-level `baf` string (e.g. `baf = "0.0.1"`) sets the minimum compiler version for the project or dependency; `0.0.0` builds skip the comparison while still validating the format. Optional `[dependencies]` map Git repository paths to tags, branches, or commit hashes, fetched on demand into `.baf/deps/`. Relative imports are disallowed.
 
 Optional `[build]` and `[gc]` tables apply to the program being built. Only the root project's `baf.toml` counts: dependencies are compiled into its binary, so their tables are ignored.
 
