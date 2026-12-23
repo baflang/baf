@@ -274,6 +274,14 @@ The programs that a package compiles are in its `testdata` directory, a project
 named `baf_e2e`. `harness.project` copies it to a temporary directory for a
 test, and `harness.checkout` is the repository itself.
 
+## Installation
+
+`tools/quick_start.py` reads the Quick Start from [baflang.dev](https://baflang.dev)
+and prints a script that runs its commands. The [install workflow](../.github/workflows/install.yml)
+runs it in clean containers of Alpine, Debian, Fedora and Ubuntu, on x86-64 and
+ARM64, each time the site is deployed (which follows every release) and once a
+week. A pull request that changes `install.sh` runs it with that installer.
+
 ## Another architecture
 
 `BAF_TARGET=aarch64-unknown-linux-gnu ./build/baf test std` builds the tests
