@@ -631,7 +631,7 @@ void TypeChecker::instantiate_map_funcs(const Type* map, SemaResult& res) {
     const std::pair<const char*, const FuncDecl**> names[] = {
         {"map_make", &funcs.make}, {"map_len", &funcs.len},       {"map_find", &funcs.find}, {"map_slot", &funcs.slot},
         {"map_set", &funcs.set},   {"map_remove", &funcs.remove}, {"map_next", &funcs.next}, {"map_entry", &funcs.entry},
-        {"map_grow", &funcs.grow},   {"map_shrink", &funcs.shrink},
+        {"map_grow", &funcs.grow},   {"map_shrink", &funcs.shrink}, {"map_init", &funcs.init},
     };
     for (const auto& [name, func] : names) {
         const auto it = runtime->generic_funcs.find(name);

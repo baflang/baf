@@ -180,6 +180,7 @@ struct MonoFuncEntry {
 // The functions in std/runtime that implement one map type.
 struct MapFuncs {
     const FuncDecl* make = nullptr;
+    const FuncDecl* init = nullptr;
     const FuncDecl* len = nullptr;
     const FuncDecl* find = nullptr;
     const FuncDecl* slot = nullptr;

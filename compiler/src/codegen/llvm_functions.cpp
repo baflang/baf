@@ -141,6 +141,18 @@ void CodegenImpl::emit_runtime_init(llvm::Value* init_sp) {
     // After the environment is known, which may override these.
     builder_.CreateCall(gc_configure_, {llvm::ConstantInt::get(i64_ty_, gc_settings_.goal_percent),
                                         llvm::ConstantInt::get(i64_ty_, gc_settings_.memory_limit)});
+    auto* fn = llvm::Function::Create(llvm::FunctionType::get(void_ty_, false), llvm::Function::InternalLinkage,
+                                      "__baf_static_init", *mod_);
+    static_init_ = llvm::BasicBlock::Create(*ctx_, "entry", fn);
+    llvm::ReturnInst::Create(*ctx_, static_init_);
+    builder_.CreateCall(fn);
+}
+
+void CodegenImpl::emit_static_roots() {
+    if (static_init_ == nullptr) return;
+    // Filling the maps can already collect.
+    llvm::IRBuilderBase::InsertPointGuard guard(builder_);
+    builder_.SetInsertPoint(static_init_, static_init_->getFirstInsertionPt());
     std::vector<llvm::Constant*> roots;
     const auto add_roots = [&](const Type* type, llvm::GlobalVariable* global) {
         std::vector<uint64_t> offsets;
@@ -151,8 +163,15 @@ void CodegenImpl::emit_runtime_init(llvm::Value* init_sp) {
         }
     };
     for (const auto& object : sema_.static_objects) {
-        // What a boxed value refers to is never freed, since it was made at compile time too.
-        if (!object->is_boxed) add_roots(object->init.type, static_object(*object));
+        // Only the attributes that the program uses are emitted. What a boxed value refers to is
+        // never freed, since it was made at compile time too.
+        const auto emitted = static_objects_.find(object.get());
+        if (emitted == static_objects_.end() || object->kind == StaticObject::Kind::Boxed) continue;
+        const Type* type = object->init.type;
+        if (object->kind == StaticObject::Kind::Map) {
+            type = sema_.func_sigs.at(sema_.map_funcs.at(type).init).params[0]->elem;
+        }
+        add_roots(type, emitted->second);
     }
     for (const auto& [pkg, globals] : globals_) {
         for (const auto& [name, storage] : globals) {

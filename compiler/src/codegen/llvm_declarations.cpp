@@ -253,15 +253,50 @@ std::string CodegenImpl::mangle_func_name(size_t pkg_id, const FuncDecl& fn) con
 
 llvm::GlobalVariable* CodegenImpl::static_object(const StaticObject& object) {
     if (auto it = static_objects_.find(&object); it != static_objects_.end()) return it->second;
-    llvm::Constant* init = emit_const_val(object.init);
+    llvm::Constant* init = nullptr;
+    if (object.kind == StaticObject::Kind::Map) {
+        // An empty map, which emit_static_maps fills.
+        const Type* map_ptr = sema_.func_sigs.at(sema_.map_funcs.at(object.init.type).init).params[0];
+        init = llvm::Constant::getNullValue(to_llvm_type(map_ptr->elem));
+        static_maps_.push_back(&object);
+    } else {
+        init = emit_const_val(object.init);
+    }
     if (mod_->getDataLayout().getTypeAllocSize(init->getType()).isZero()) {
         // Distinct objects need distinct addresses, as in declare_globals.
         init = llvm::Constant::getNullValue(llvm::ArrayType::get(i8_ty_, 1));
     }
-    auto* gv = new llvm::GlobalVariable(*mod_, init->getType(), object.is_boxed, llvm::GlobalValue::InternalLinkage,
+    auto* gv = new llvm::GlobalVariable(*mod_, init->getType(), object.kind == StaticObject::Kind::Boxed,
+                                        llvm::GlobalValue::InternalLinkage,
                                         init, "baf_attr_object");
     static_objects_.emplace(&object, gv);
     return gv;
+}
+
+bool CodegenImpl::emit_static_maps() {
+    if (static_init_ == nullptr || emitted_static_maps_ == static_maps_.size()) return false;
+    // Entries can hold further maps, which this adds.
+    for (; emitted_static_maps_ < static_maps_.size(); ++emitted_static_maps_) {
+        const StaticObject& object = *static_maps_[emitted_static_maps_];
+        const FuncDecl* init = sema_.map_funcs.at(object.init.type).init;
+        const Type* entry_type = sema_.func_sigs.at(init).params[1]->elem;
+        auto* entry_llvm = struct_llvm_types_.at(entry_type);
+        const auto& fields = object.init.struct_fields;
+        std::vector<llvm::Constant*> entries;
+        for (size_t i = 0; i < fields.size(); i += 2) {
+            entries.push_back(
+                llvm::ConstantStruct::get(entry_llvm, {emit_const_val(fields[i]), emit_const_val(fields[i + 1])}));
+        }
+        auto* data = llvm::ConstantArray::get(llvm::ArrayType::get(entry_llvm, entries.size()), entries);
+        auto* gv = new llvm::GlobalVariable(*mod_, data->getType(), true, llvm::GlobalValue::PrivateLinkage, data,
+                                            "baf_attr_entries");
+        auto* count = llvm::ConstantInt::get(i64_ty_, entries.size());
+        llvm::Function* fn = get_llvm_func(init);
+        llvm::IRBuilderBase::InsertPointGuard guard(builder_);
+        builder_.SetInsertPoint(static_init_->getTerminator());
+        builder_.CreateCall(fn, {static_object(object), llvm::ConstantStruct::get(baf_slice_ty_, {gv, count, count})});
+    }
+    return true;
 }
 
 llvm::Constant* CodegenImpl::static_address(const ConstVal& value) {

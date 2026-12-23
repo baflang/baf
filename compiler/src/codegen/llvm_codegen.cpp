@@ -170,13 +170,18 @@ bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
     // A runtime itab can call methods not yet emitted, and their bodies can box
     // more types or convert to more interfaces, so repeat until nothing is new.
     size_t emitted = 0;
+    bool found_more = false;
     do {
         for (; emitted < pending_funcs_.size(); ++emitted) {
             auto [pkg_id, fn] = pending_funcs_[emitted];
             emit_function(pkg_id, *fn);
         }
-    } while (add_runtime_itabs());
+        // Both have to run, even if the first finds something.
+        const bool filled_maps = emit_static_maps();
+        found_more = add_runtime_itabs() || filled_maps;
+    } while (found_more);
     finish_runtime_itabs();
+    emit_static_roots();
 
     match_calling_conventions();
     lower_large_values();

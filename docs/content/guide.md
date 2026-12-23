@@ -438,7 +438,7 @@ so it is ordinary code that can use maps, `append` and any package.
 An `attr fn` can call ordinary functions, which then run during the build. Here `regexp` compiles the pattern, and the
 program contains the compiled result, so nothing is left to do at run time. A bad pattern such as `@regexp("[a-z")`
 does not build: `'@regexp': regexp: unclosed character class at byte 4`. Code that does I/O, starts tasks or uses
-package-level variables cannot run there, and the result cannot hold a map, which rules out patterns with named groups:
+package-level variables cannot run there, and the result cannot hold a closure that the function made:
 
 ```baf title="checks.baf"
 import (

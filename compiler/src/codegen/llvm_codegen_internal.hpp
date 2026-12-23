@@ -229,6 +229,10 @@ private:
 
     // The variable for an object that an attribute points to.
     llvm::GlobalVariable* static_object(const StaticObject& object);
+    // Fills the maps that static_object made since the last call. Returns whether there were any.
+    bool emit_static_maps();
+    // Tells the collector about all static data that was emitted.
+    void emit_static_roots();
     // The address that a constant pointer or slice refers to.
     llvm::Constant* static_address(const ConstVal& value);
     // Moves a constant payload to the slots of an enum value, as emit_enum_construct does.
@@ -533,6 +537,9 @@ private:
     std::vector<StackCandidate> stack_candidates_;
     std::unordered_map<size_t, std::unordered_map<std::string, VarStorage>> globals_;
     std::unordered_map<const StaticObject*, llvm::GlobalVariable*> static_objects_;
+    std::vector<const StaticObject*> static_maps_;
+    size_t emitted_static_maps_ = 0;
+    llvm::BasicBlock* static_init_ = nullptr; // the body of __baf_static_init, complete once every function is emitted
 
     std::map<std::string, DebugUnit> debug_units_; // by package directory
     std::unordered_map<std::string, llvm::DIFile*> debug_files_;

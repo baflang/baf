@@ -454,6 +454,8 @@ private:
             } else if (value.bool_val) {
                 out.data = Slice{&empty_, 0, 0};
             }
+        } else if (type->is_map()) {
+            if (value.object != nullptr) out.data = resolve_map(*value.object);
         } else if (is_boxed(type) && !value.struct_fields.empty()) {
             out.data = new_cell(from_constant(value.struct_fields[0]));
         } else if (value.object != nullptr) {
@@ -471,6 +473,26 @@ private:
         if (known == objects_.end()) objects_.emplace(value.object.get(), at);
         for (const uint32_t index : value.path) at = &at->fields()[index];
         return at;
+    }
+
+    Map* resolve_map(const StaticObject& object) {
+        const auto [it, is_new] = map_objects_.try_emplace(&object, nullptr);
+        if (!is_new) return it->second;
+        Map* const map = &maps_.emplace_back();
+        map_objects_[&object] = map;
+        const auto& fields = object.init.struct_fields;
+        for (size_t i = 0; i < fields.size(); i += 2) {
+            MapEntry entry{from_constant(fields[i]), from_constant(fields[i + 1])};
+            std::string key;
+            encode_key(key, entry.key);
+            const auto [slot, is_new_key] = map->index.try_emplace(std::move(key), map->entries.size());
+            if (is_new_key) {
+                map->entries.push_back(std::move(entry));
+            } else {
+                map->entries[slot->second].value = std::move(entry.value);
+            }
+        }
+        return map;
     }
 
     // ---- Constants
@@ -504,7 +526,7 @@ private:
     }
 
     // Sets the object and path of out to those of the value at `at`.
-    bool locate(const Value* at, bool is_box, ConstVal& out, SourceSpan span) {
+    bool locate(const Value* at, StaticObject::Kind kind, ConstVal& out, SourceSpan span) {
         if (blocks_.empty()) {
             for (const Value& cell : heap_) blocks_[&cell] = Block{&cell + 1, &cell, nullptr, {}};
             for (const Fields& array : arrays_) {
@@ -533,7 +555,18 @@ private:
         out.path = block.path;
         if (begin != block.root) out.path.push_back(static_cast<uint32_t>(at - begin));
 
-        const auto [it, is_new] = static_objects_.try_emplace(block.root, nullptr);
+        return add_object(block.root, kind, out, span, [&]() -> std::optional<ConstVal> {
+            if (block.array == nullptr) return to_constant(*static_cast<const Value*>(block.root), span);
+            ConstVal init;
+            init.type = res_.types.array_of(block.array->front().type, block.array->size());
+            return add_elements(*block.array, init, span) ? std::optional(std::move(init)) : std::nullopt;
+        });
+    }
+
+    // Sets the object of out to the one for root, which convert returns the first time.
+    bool add_object(const void* root, StaticObject::Kind kind, ConstVal& out, SourceSpan span,
+                    const std::function<std::optional<ConstVal>()>& convert) {
+        const auto [it, is_new] = static_objects_.try_emplace(root, nullptr);
         if (!is_new) {
             if (it->second == nullptr) fail(span, "attributes cannot store an object that points to itself");
             out.object = it->second;
@@ -545,18 +578,11 @@ private:
             fail(span, "attributes cannot store objects that nest this deeply");
             return false;
         }
-        std::optional<ConstVal> init;
-        if (block.array != nullptr) {
-            init = ConstVal{};
-            init->type = res_.types.array_of(block.array->front().type, block.array->size());
-            if (!add_elements(*block.array, *init, span)) return false;
-        } else {
-            init = to_constant(*static_cast<const Value*>(block.root), span);
-            if (!init) return false;
-        }
+        auto init = convert();
+        if (!init) return false;
         --nesting_;
-        out.object = std::make_shared<StaticObject>(StaticObject{std::move(*init), is_box});
-        static_objects_[block.root] = out.object;
+        out.object = std::make_shared<StaticObject>(StaticObject{std::move(*init), kind});
+        static_objects_[root] = out.object;
         return true;
     }
 
@@ -616,16 +642,31 @@ private:
             out.i64_val = slice.len;
             out.u64_val = static_cast<uint64_t>(slice.cap);
             out.bool_val = slice.data == &empty_;
-            if (slice.data != nullptr && !out.bool_val && !locate(slice.data, false, out, span)) return std::nullopt;
+            if (slice.data != nullptr && !out.bool_val && !locate(slice.data, StaticObject::Kind::Variable, out, span)) return std::nullopt;
         } else if (type->is_map()) {
-            if (!is_nil(value)) return cannot_store("a map");
+            if (is_nil(value)) return out;
+            const Map* const map = std::get<Map*>(value.data);
+            const bool added = add_object(map, StaticObject::Kind::Map, out, span, [&]() -> std::optional<ConstVal> {
+                ConstVal init;
+                init.type = type;
+                for (const MapEntry& entry : map->entries) {
+                    if (!entry.live) continue;
+                    for (const Value* part : {&entry.key, &entry.value}) {
+                        auto converted = to_constant(*part, span);
+                        if (!converted) return std::nullopt;
+                        init.struct_fields.push_back(std::move(*converted));
+                    }
+                }
+                return init;
+            });
+            if (!added) return std::nullopt;
         } else if (is_boxed(type)) {
             if (is_nil(value)) return out;
             if (value.ptr()->type->is_pointer()) {
                 auto pointer = to_constant(*value.ptr(), span);
                 if (!pointer) return std::nullopt;
                 out.struct_fields.push_back(std::move(*pointer));
-            } else if (!locate(value.ptr(), true, out, span)) {
+            } else if (!locate(value.ptr(), StaticObject::Kind::Boxed, out, span)) {
                 return std::nullopt;
             }
         } else if (type->is_func()) {
@@ -633,7 +674,7 @@ private:
             if (func.closure != nullptr) return cannot_store("a closure that was made at compile time");
             out.func = func.decl;
         } else if (type->is_pointer()) {
-            if (!is_nil(value) && !locate(value.ptr(), false, out, span)) return std::nullopt;
+            if (!is_nil(value) && !locate(value.ptr(), StaticObject::Kind::Variable, out, span)) return std::nullopt;
         } else if (type->is_array()) {
             if (!add_elements(value.fields(), out, span)) return std::nullopt;
         } else if (type->is_struct()) {
@@ -2210,7 +2251,8 @@ private:
 
     std::unordered_map<const Type*, uint64_t> cells_;
     std::unordered_map<const StaticObject*, Value*> objects_;                               // by from_constant
-    std::unordered_map<const void*, std::shared_ptr<const StaticObject>> static_objects_; // by the root of a block
+    std::unordered_map<const StaticObject*, Map*> map_objects_;                            // by from_constant
+    std::unordered_map<const void*, std::shared_ptr<const StaticObject>> static_objects_; // by the root of a block, or map
     std::map<const Value*, Block> blocks_; // by the first value
     size_t nesting_ = 0;
     std::map<uint64_t, std::string_view> addresses_;

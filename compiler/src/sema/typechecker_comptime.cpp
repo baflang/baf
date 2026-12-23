@@ -20,8 +20,8 @@ bool TypeChecker::is_valid_attr_field_type(const Type* ty) const noexcept {
     if (ty->is_bool() || ty->is_numeric() || ty->is_string() || ty->is_func()) {
         return true;
     }
-    // The elements of a slice and the value of an interface are checked once they are known.
-    if (ty->is_slice() || ty->is_interface() || ty->is_any()) return true;
+    // The elements of slices and maps and the value of an interface are checked once they are known.
+    if (ty->is_slice() || ty->is_map() || ty->is_interface() || ty->is_any()) return true;
     if (ty->is_pointer()) return ty->elem->is_user_struct();
     if (ty->is_array()) return is_valid_attr_field_type(ty->elem);
     if (ty->is_payload_enum()) {
@@ -211,7 +211,7 @@ std::optional<ConstVal> TypeChecker::eval_const_as(const Expr* e, const Type* to
     if (value->type->is_pointer()) {
         out.struct_fields.push_back(std::move(*value));
     } else {
-        out.object = std::make_shared<StaticObject>(StaticObject{std::move(*value), true});
+        out.object = std::make_shared<StaticObject>(StaticObject{std::move(*value), StaticObject::Kind::Boxed});
     }
     return out;
 }
@@ -626,6 +626,23 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
                 }
             }
         }
+        return cv;
+    }
+    if (const auto* lit = std::get_if<MapLitExpr>(&e->node); lit != nullptr && attr_spec_ != nullptr) {
+        const Type* type = check_expr(e, res, expected_ty);
+        if (type == nullptr) return std::nullopt;
+        ConstVal entries;
+        entries.type = type;
+        for (const auto& entry : lit->entries) {
+            for (const auto& [expr, to] : {std::pair{entry.key.get(), type->key}, std::pair{entry.val.get(), type->val}}) {
+                auto value = eval_const_as(expr, to, res, report_error);
+                if (!value || value->type != to) return std::nullopt;
+                entries.struct_fields.push_back(std::move(*value));
+            }
+        }
+        ConstVal cv;
+        cv.type = type;
+        cv.object = std::make_shared<StaticObject>(StaticObject{std::move(entries), StaticObject::Kind::Map});
         return cv;
     }
     if (const auto* call = std::get_if<CallExpr>(&e->node)) {

@@ -63,9 +63,11 @@ struct ConstVal {
     double f64_val = 0.0;
     std::string str_val;
     // The fields of a struct, or the leading elements of an array, whose other elements are zero.
+    // For the object of a map, the key and value of each entry in turn.
     std::vector<ConstVal> struct_fields;
     const FuncDecl* func = nullptr; // null for a nil function value
-    // What a pointer points into, or the array of a slice; null for nil. A slice has its length in
+    // What a pointer points into, the array of a slice, or a map, whose object has the type of the
+    // map itself; null for nil. A slice has its length in
     // i64_val and its capacity in u64_val, and one that is empty but not nil sets bool_val. An
     // interface or any holds its value here if that is no pointer, and otherwise in struct_fields.
     std::shared_ptr<const StaticObject> object;
@@ -78,8 +80,13 @@ struct ConstVal {
 // A variable that an attribute makes, such as with `&T{...}`. It exists once per annotation, for
 // the whole run of the program, and starts out as init.
 struct StaticObject {
+    enum class Kind {
+        Variable,
+        Boxed, // the value of an interface, which never changes
+        Map,   // a map itself, with its entries in init; not a variable that holds a map
+    };
     ConstVal init;
-    bool is_boxed = false; // the value of an interface, which never changes
+    Kind kind = Kind::Variable;
 };
 
 struct AttrInstance {
