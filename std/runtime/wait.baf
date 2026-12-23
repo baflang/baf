@@ -9,8 +9,12 @@ const wait_queue_count u64 = 251
 
 // The tasks that wait for any of the addresses with the same hash.
 type WaitQueue struct {
-	mutex Mutex
-	tasks TaskList
+	mutex   Mutex
+	tasks   TaskList
+	// Those whose wait can also end otherwise, linked by poll_next, with the
+	// newest first. A timer or a cancellation puts the task on a list of ready
+	// ones while it is still here, so this list cannot use Task.next.
+	signals unsafe.Ptr<Task>
 }
 
 var wait_queues [251]WaitQueue
@@ -149,5 +153,82 @@ runtime fn task_sem_release(sema u64) void {
 	queue.mutex.unlock()
 	if t != nil {
 		make_ready(t)
+	}
+}
+
+// Registers t for a wake of the word at the given address. Returns false if the
+// word no longer has the expected value.
+runtime fn add_signal_waiter(t *Task, word u64, expected i32) bool {
+	queue := wait_queue(word)
+	queue.mutex.lock()
+	must_wait := atomic.load(unsafe.ref_from<i32>(word), atomic.acquire) == expected
+	if must_wait {
+		t.wait_addr = word
+		t.poll_previous = null<Task>()
+		t.poll_next = queue.signals
+		if !queue.signals.is_null() {
+			queue.signals.ref().poll_previous = unsafe.ptr_of(t)
+		}
+		queue.signals = unsafe.ptr_of(t)
+	}
+	queue.mutex.unlock()
+	return must_wait
+}
+
+// The caller has locked the queue, and t is in it.
+runtime fn (queue *WaitQueue) remove_signal_waiter(t *Task) void {
+	if t.poll_previous.is_null() {
+		queue.signals = t.poll_next
+	} else {
+		t.poll_previous.ref().poll_next = t.poll_next
+	}
+	if !t.poll_next.is_null() {
+		t.poll_next.ref().poll_previous = t.poll_previous
+	}
+	t.poll_previous = null<Task>()
+	t.poll_next = null<Task>()
+	t.wait_addr = 0
+}
+
+// Unregisters t, unless a wake already did.
+runtime fn end_signal_wait(t *Task, word u64) void {
+	queue := wait_queue(word)
+	queue.mutex.lock()
+	if t.wait_addr != 0 {
+		queue.remove_signal_waiter(t)
+	}
+	queue.mutex.unlock()
+}
+
+// Wakes the task that waits for the word in baf_task_signal_wait, if one does.
+// The caller has changed the word. With handoff, the woken task runs next on
+// this worker; otherwise it is queued normally.
+extern runtime fn baf_task_signal_wake(word *i32, handoff bool) void {
+	if !baf_rt_threaded {
+		return
+	}
+	addr := unsafe.ptr_of(word).addr()
+	queue := wait_queue(addr)
+	var woken *Task = nil
+	queue.mutex.lock()
+	for t := queue.signals.ref(); t != nil; t = t.poll_next.ref() {
+		if t.wait_addr == addr {
+			queue.remove_signal_waiter(t)
+			// Under the lock, so that the task cannot end this wait and start
+			// another one before the claim.
+			if t.claim_wake() {
+				t.woken_by = woken_by_other
+				woken = t
+			}
+			break
+		}
+	}
+	queue.mutex.unlock()
+	if woken != nil {
+		if handoff {
+			make_ready_next(woken)
+		} else {
+			make_ready(woken)
+		}
 	}
 }

@@ -1,0 +1,147 @@
+// A task that was just woken runs before others that are ready. That must not
+// keep the others waiting, whatever the number of CPUs.
+import (
+	"atomic"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"sys"
+	"task"
+	"time"
+	"unsafe"
+)
+
+const limit i64 = 10 * time.second
+// It precedes the number of sched_getaffinity on every architecture.
+const sys_sched_setaffinity i64 = sys.sys_sched_getaffinity - 1
+
+// Two tasks wake each other until a third one has run.
+fn wake_each_other() error {
+	ping := task.channel<bool>(0)
+	pong := task.channel<bool>(0)
+	var has_run atomic.Bool
+	started := time.monotonic_now()
+	try task.scope(s => {
+		s.spawn(() error => {
+			try for v := range ping.items() {
+				try pong.send(v)
+			}
+			return nil
+		})
+		// Once both tasks are running, so that this one waits in a queue.
+		for i := 0; !has_run.load() && time.monotonic_now() - started < limit; i++ {
+			try ping.send(true)
+			_ = try pong.recv()
+			if i == 100 {
+				s.spawn(() error => {
+					has_run.store(true)
+					return nil
+				})
+			}
+		}
+		ping.close()
+		return nil
+	})
+	fmt.printf("third task ran in time: %s\n", yes_no(time.monotonic_now() - started < limit))
+	return nil
+}
+
+fn yes_no(b bool) str {
+	if b {
+		return "yes"
+	}
+	return "no"
+}
+
+// A task must not wait for the one that woke it to stop computing, if there is
+// another CPU.
+fn wake_and_compute() error {
+	c := task.channel<bool>(0)
+	var has_run atomic.Bool
+	started := time.monotonic_now()
+	try task.scope(s => {
+		s.spawn(() error => {
+			_ = try c.recv()
+			has_run.store(true)
+			return nil
+		})
+		try task.sleep(time.milliseconds(5))
+		try c.send(true)
+		for !has_run.load() && time.monotonic_now() - started < limit {}
+		return nil
+	})
+	fmt.printf("woken task ran in time: %s\n", yes_no(time.monotonic_now() - started < limit))
+	return nil
+}
+
+// The same while tasks wait for the network and for timers, which idle workers
+// have to look after as well.
+fn wake_and_compute_with_events() error {
+	listener := try net.listen("tcp", "127.0.0.1:0")
+	defer listener.close()
+	err := task.scope(s => {
+		s.spawn(() error => {
+			_ = try listener.accept()
+			return nil
+		})
+		s.spawn(() error => task.sleep(time.seconds(1000)))
+		try wake_and_compute()
+		s.cancel()
+		return nil
+	})
+	if errors.is(err, task.err_canceled()) {
+		return nil
+	}
+	return err
+}
+
+// Runs this program again on one CPU, the first that it may use.
+fn run_on_one_cpu() error {
+	mask := make([]u64, 128)
+	address := unsafe.slice_ptr(mask).addr()
+	size := sys.syscall3(sys.sys_sched_getaffinity, 0, u64(len(mask) * 8), address)
+	if size < 0 {
+		return error_from("sched_getaffinity")
+	}
+	all := append([]u64{}, ...mask)
+	is_set := false
+	for i, word := range mask {
+		mask[i] = 0
+		if !is_set && word != 0 {
+			mask[i] = word & (0 - word)
+			is_set = true
+		}
+	}
+	if sys.syscall3(sys_sched_setaffinity, 0, u64(size), address) < 0 {
+		return error_from("sched_setaffinity")
+	}
+	command := exec.command(os.args()[0], []str{"one"})
+	command.stdout = os.stdout()
+	err := command.run()
+	_ = sys.syscall3(sys_sched_setaffinity, 0, u64(size), unsafe.slice_ptr(all).addr())
+	return err
+}
+
+fn error_from(call str) error {
+	return errors.new(call + " failed")
+}
+
+fn main() error {
+	if len(os.args()) > 1 {
+		return wake_each_other()
+	}
+	// First, while nothing can move this task to another thread, since the call
+	// only changes the thread that makes it.
+	try run_on_one_cpu()
+	try wake_each_other()
+	if os.cpu_count() > 1 {
+		try wake_and_compute()
+		try wake_and_compute_with_events()
+	} else {
+		fmt.println("woken task ran in time: yes")
+		fmt.println("woken task ran in time: yes")
+	}
+	return nil
+}

@@ -147,5 +147,4 @@ Optional `[build]` and `[gc]` tables apply to the program being built. Only the 
 
 ## 14. Future / Planned Features {#planned}
 
-- Typed channels and `select` on the task scheduler
 - DWARF debug info emission in LLVM codegen

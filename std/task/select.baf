@@ -1,0 +1,621 @@
+import (
+	"atomic"
+	"iter"
+	"sync"
+	"time"
+	"unsafe"
+)
+
+extern runtime fn baf_task_random() u32
+
+// Case is an immutable description of an operation that `select` can wait for:
+// a receive, a send, or a timer. Its result has type R. A case may be reused
+// and shared across tasks.
+pub type Case<R> interface {
+	// Whether this case fails if its channel is closed, and it currently is.
+	check_closed_send() bool
+	// Tries to perform the operation without waiting.
+	try_start() (R, bool)
+	// Creates mutable per-selection state for blocking waits.
+	bind() BoundCase<R>
+}
+
+// Source is a `Case` that can happen many times, as `select_each` needs: a
+// receive or a timer.
+pub type Source<R> interface {
+	check_closed_send() bool
+	try_start() (R, bool)
+	bind() BoundCase<R>
+	repeats() void
+}
+
+// Mutable per-selection state for one case while waiting.
+type BoundCase<R> interface {
+	// The lock of the channel, or nil for a timer.
+	channel_lock() *sync.Mutex
+	// How long a timer takes.
+	delay() time.Duration
+
+	// The channel is locked for these.
+	state() i32
+	start() (bool, *Waiter)
+	add(w *Waiter, index i32) void
+	remove() void
+
+	// Whether the wait ended since the channel was closed.
+	was_closed() bool
+	// Takes over the result of a wait that this case ended.
+	finish_wait() void
+	// Whether select has to fail if the channel is closed.
+	fails_when_closed() bool
+	result() R
+}
+
+type RecvCase<T, R> struct {
+	channel *Channel<T>
+	convert fn(T) R
+}
+
+type BoundRecvCase<T, R> struct {
+	channel *Channel<T>
+	convert fn(T) R
+	value   T
+	entry   Entry<T>
+}
+
+// on_recv returns a case that receives a value from c. The result is convert
+// called with the value, after `select` has made its choice.
+pub fn (c *Channel<T>) on_recv<R>(convert fn(T) R) Source<R> {
+	if c == nil {
+		panic("task: nil channel")
+	}
+	return &RecvCase<T, R>{channel: c, convert: convert}
+}
+
+// on_recv returns a case that receives a value from r. The result is convert
+// called with the value, after `select` has made its choice.
+pub fn (r Receiver<T>) on_recv<R>(convert fn(T) R) Source<R> {
+	if r.channel == nil {
+		panic("task: nil receiver")
+	}
+	return r.channel.on_recv<R>(convert)
+}
+
+fn (r *RecvCase<T, R>) check_closed_send() bool {
+	return false
+}
+
+fn (r *RecvCase<T, R>) try_start() (R, bool) {
+	r.channel.mu.lock()
+	v, received, other := r.channel.start_recv()
+	r.channel.mu.unlock()
+	if other != nil {
+		other.wake()
+	}
+	if !received {
+		var none R
+		return none, false
+	}
+	return r.convert(v), true
+}
+
+fn (r *RecvCase<T, R>) bind() BoundCase<R> {
+	return &BoundRecvCase<T, R>{channel: r.channel, convert: r.convert}
+}
+
+fn (r *RecvCase<T, R>) repeats() void {}
+
+fn (r *BoundRecvCase<T, R>) channel_lock() *sync.Mutex {
+	return &r.channel.mu
+}
+
+fn (r *BoundRecvCase<T, R>) delay() time.Duration {
+	return time.Duration{}
+}
+
+fn (r *BoundRecvCase<T, R>) state() i32 {
+	return r.channel.recv_state()
+}
+
+fn (r *BoundRecvCase<T, R>) start() (bool, *Waiter) {
+	v, received, other := r.channel.start_recv()
+	r.value = v
+	return received, other
+}
+
+fn (r *BoundRecvCase<T, R>) add(w *Waiter, index i32) void {
+	r.entry.waiter = w
+	r.entry.index = index
+	r.entry.closed = false
+	r.channel.receivers.add(&r.entry)
+}
+
+fn (r *BoundRecvCase<T, R>) remove() void {
+	r.channel.receivers.remove(&r.entry)
+	var none T
+	r.entry.value = none
+}
+
+fn (r *BoundRecvCase<T, R>) was_closed() bool {
+	return r.entry.closed
+}
+
+fn (r *BoundRecvCase<T, R>) finish_wait() void {
+	var none T
+	r.value = r.entry.value
+	r.entry.value = none
+}
+
+fn (r *BoundRecvCase<T, R>) fails_when_closed() bool {
+	return false
+}
+
+fn (r *BoundRecvCase<T, R>) result() R {
+	var none T
+	v := r.value
+	r.value = none
+	return r.convert(v)
+}
+
+type SendCase<T, R> struct {
+	channel *Channel<T>
+	value   T
+	after   R
+}
+
+type BoundSendCase<T, R> struct {
+	channel *Channel<T>
+	value   T
+	after   R
+	entry   Entry<T>
+}
+
+// on_send returns a case that sends v to c. It is only sent if `select` chooses
+// this case, whose result is result.
+pub fn (c *Channel<T>) on_send<R>(v T, result R) Case<R> {
+	if c == nil {
+		panic("task: nil channel")
+	}
+	return &SendCase<T, R>{channel: c, value: v, after: result}
+}
+
+// on_send returns a case that sends v to s. It is only sent if `select` chooses
+// this case, whose result is result.
+pub fn (s Sender<T>) on_send<R>(v T, result R) Case<R> {
+	if s.channel == nil {
+		panic("task: nil sender")
+	}
+	return s.channel.on_send<R>(v, result)
+}
+
+fn (s *SendCase<T, R>) check_closed_send() bool {
+	s.channel.mu.lock()
+	closed := s.channel.closed
+	s.channel.mu.unlock()
+	return closed
+}
+
+fn (s *SendCase<T, R>) try_start() (R, bool) {
+	s.channel.mu.lock()
+	if s.channel.closed {
+		s.channel.mu.unlock()
+		var none R
+		return none, false
+	}
+	sent, other := s.channel.start_send(s.value)
+	s.channel.mu.unlock()
+	if other != nil {
+		other.wake()
+	}
+	if !sent {
+		var none R
+		return none, false
+	}
+	return s.after, true
+}
+
+fn (s *SendCase<T, R>) bind() BoundCase<R> {
+	return &BoundSendCase<T, R>{channel: s.channel, value: s.value, after: s.after}
+}
+
+fn (s *BoundSendCase<T, R>) channel_lock() *sync.Mutex {
+	return &s.channel.mu
+}
+
+fn (s *BoundSendCase<T, R>) delay() time.Duration {
+	return time.Duration{}
+}
+
+fn (s *BoundSendCase<T, R>) state() i32 {
+	return s.channel.send_state()
+}
+
+fn (s *BoundSendCase<T, R>) start() (bool, *Waiter) {
+	if s.channel.closed {
+		return false, nil
+	}
+	return s.channel.start_send(s.value)
+}
+
+fn (s *BoundSendCase<T, R>) add(w *Waiter, index i32) void {
+	s.entry.value = s.value
+	s.entry.waiter = w
+	s.entry.index = index
+	s.entry.closed = false
+	s.channel.senders.add(&s.entry)
+}
+
+fn (s *BoundSendCase<T, R>) remove() void {
+	s.channel.senders.remove(&s.entry)
+	var none T
+	s.entry.value = none
+}
+
+fn (s *BoundSendCase<T, R>) was_closed() bool {
+	return s.entry.closed
+}
+
+fn (s *BoundSendCase<T, R>) finish_wait() void {}
+
+fn (s *BoundSendCase<T, R>) fails_when_closed() bool {
+	return true
+}
+
+fn (s *BoundSendCase<T, R>) result() R {
+	return s.after
+}
+
+type TimerCase<R> struct {
+	d     time.Duration
+	value R
+}
+
+// after returns a case that happens once `select` has waited for d. A channel
+// that is ready comes first, so a duration of 0 stands for "nothing is ready".
+// In `select_each`, the time starts again after each result.
+pub fn after<R>(d time.Duration, result R) Source<R> {
+	return &TimerCase<R>{d: d, value: result}
+}
+
+fn (t *TimerCase<R>) check_closed_send() bool {
+	return false
+}
+
+fn (t *TimerCase<R>) try_start() (R, bool) {
+	var none R
+	return none, false
+}
+
+fn (t *TimerCase<R>) bind() BoundCase<R> {
+	return t
+}
+
+fn (t *TimerCase<R>) channel_lock() *sync.Mutex {
+	return nil
+}
+
+fn (t *TimerCase<R>) delay() time.Duration {
+	return t.d
+}
+
+fn (t *TimerCase<R>) state() i32 {
+	return op_blocked
+}
+
+fn (t *TimerCase<R>) start() (bool, *Waiter) {
+	return false, nil
+}
+
+fn (t *TimerCase<R>) add(w *Waiter, index i32) void {}
+
+fn (t *TimerCase<R>) remove() void {}
+
+fn (t *TimerCase<R>) was_closed() bool {
+	return false
+}
+
+fn (t *TimerCase<R>) finish_wait() void {}
+
+fn (t *TimerCase<R>) fails_when_closed() bool {
+	return false
+}
+
+fn (t *TimerCase<R>) result() R {
+	return t.value
+}
+
+fn (t *TimerCase<R>) repeats() void {}
+
+// select waits until one of the cases can happen, performs only that one, and
+// returns its result. Ready cases are tried in a random order, so that a busy
+// channel cannot keep the others waiting.
+//
+// ```baf
+// type Event enum { idle, line(str), resize(i64) }
+//
+// event := try task.select<Event>(
+//     lines.on_recv(s => Event.line(s)),
+//     sizes.on_recv(w => Event.resize(w)),
+//     task.after(time.seconds(30), Event.idle),
+// )
+// ```
+//
+// A receive no longer counts once its channel is closed and every value was
+// received. If that leaves no channel, select returns `err_closed()`, even if
+// there is a timer. It also does so if the channel of a send is closed. If select
+// returns an error, no case happened.
+//
+// A nil case is ignored, so that a variable can switch a case on and off.
+// select panics if every case is nil.
+pub fn select<R>(cases ...Case<R>) (R, error) {
+	v, ok, err := select_ready<R>(cases)
+	if ok || err != nil {
+		return v, err
+	}
+	return new_selection<R>(cases).wait()
+}
+
+// Performs a case that needs no wait, locking one channel at a time in a
+// uniform random order. Allocates nothing for up to 16 cases.
+fn select_ready<R>(cases []Case<R>) (R, bool, error) {
+	var none R
+	if err := check_canceled(); err != nil {
+		return none, false, err
+	}
+	for _, c := range cases {
+		if c != nil && c.check_closed_send() {
+			return none, false, err_closed()
+		}
+	}
+	n := len(cases)
+	if n == 0 {
+		return none, false, nil
+	}
+	if n == 1 {
+		if cases[0] != nil {
+			v, ok := cases[0].try_start()
+			if ok {
+				return v, true, nil
+			}
+		}
+		return none, false, nil
+	}
+	if n <= 16 {
+		var order [16]i32
+		for i := 0; i < n; i++ {
+			order[i] = i32(i)
+		}
+		for i := 0; i < n; i++ {
+			j := i + i64(baf_task_random()) % (n - i)
+			idx := order[j]
+			order[j] = order[i]
+			c := cases[idx]
+			if c != nil {
+				v, ok := c.try_start()
+				if ok {
+					return v, true, nil
+				}
+			}
+		}
+		return none, false, nil
+	}
+	order := make([]i32, n)
+	for i := 0; i < n; i++ {
+		order[i] = i32(i)
+	}
+	for i := 0; i < n; i++ {
+		j := i + i64(baf_task_random()) % (n - i)
+		idx := order[j]
+		order[j] = order[i]
+		c := cases[idx]
+		if c != nil {
+			v, ok := c.try_start()
+			if ok {
+				return v, true, nil
+			}
+		}
+	}
+	return none, false, nil
+}
+
+// select_each returns an iterator over the results of `select`, for `try for`.
+// It ends once every channel is closed and all values were received.
+pub fn select_each<R>(sources ...Source<R>) iter.TrySeq<R> {
+	return (yield fn(R) bool) error => {
+		cases := make([]Case<R>, 0, len(sources))
+		for _, source := range sources {
+			if source != nil {
+				cases = append(cases, source)
+			}
+		}
+		s := new_selection<R>(cases)
+		for {
+			v, ok, err := select_ready<R>(cases)
+			if !ok && err == nil {
+				v, err = s.wait()
+			}
+			if err != nil {
+				if err == err_closed() {
+					return nil
+				}
+				return err
+			}
+			if !yield(v) {
+				return nil
+			}
+		}
+		return nil
+	}
+}
+
+type Selection<R> struct {
+	cases     []BoundCase<R>
+	// The locks of the channels, each once and by address, so that two tasks
+	// cannot wait for each other's.
+	locks     []*sync.Mutex
+	waiter    *Waiter
+	// Which timer ends first, or -1.
+	timer     i64
+	timer_end time.Duration
+}
+
+fn new_selection<R>(cases []Case<R>) *Selection<R> {
+	s := &Selection<R>{waiter: new(Waiter), timer: -1}
+	s.cases = make([]BoundCase<R>, 0, len(cases))
+	s.locks = make([]*sync.Mutex, 0, len(cases))
+	for _, c := range cases {
+		if c == nil {
+			continue
+		}
+		b := c.bind()
+		idx := len(s.cases)
+		s.cases = append(s.cases, b)
+		lock := b.channel_lock()
+		if lock != nil {
+			s.add_lock(lock)
+		} else if s.timer < 0 || b.delay().ns < s.timer_end.ns {
+			s.timer = idx
+			s.timer_end = b.delay()
+		}
+	}
+	if len(s.cases) == 0 {
+		panic("task: select without cases")
+	}
+	return s
+}
+
+fn (s *Selection<R>) add_lock(lock *sync.Mutex) void {
+	at := len(s.locks)
+	for at > 0 && unsafe.ref_addr(s.locks[at - 1]) > unsafe.ref_addr(lock) {
+		at--
+	}
+	if at > 0 && s.locks[at - 1] == lock {
+		return
+	}
+	s.locks = append(s.locks, lock)
+	for i := len(s.locks) - 1; i > at; i-- {
+		s.locks[i] = s.locks[i - 1]
+	}
+	s.locks[at] = lock
+}
+
+fn (s *Selection<R>) lock() void {
+	for _, lock := range s.locks {
+		lock.lock()
+	}
+}
+
+fn (s *Selection<R>) unlock() void {
+	for _, lock := range s.locks {
+		lock.unlock()
+	}
+}
+
+fn (s *Selection<R>) wait() (R, error) {
+	index, err := s.choose()
+	if err != nil {
+		var none R
+		return none, err
+	}
+	return s.cases[index].result(), nil
+}
+
+// Performs one case and returns its index.
+fn (s *Selection<R>) choose() (i64, error) {
+	deadline := i64(0)
+	if s.timer >= 0 {
+		deadline = deadline_after(s.timer_end)
+	}
+	for {
+		try check_canceled()
+		s.lock()
+		index, other, open, err := s.start_ready()
+		if index >= 0 || err != nil {
+			s.unlock()
+			if other != nil {
+				other.wake()
+			}
+			return index, err
+		}
+		if s.timer >= 0 && s.timer_end.ns <= 0 {
+			s.unlock()
+			return s.timer, nil
+		}
+		atomic.store(&s.waiter.state, wait_pending, atomic.relaxed)
+		for i, c := range s.cases {
+			// The state is not op_ready, unless it counts another case that was just added.
+			if c.state() != op_closed {
+				c.add(s.waiter, i32(i))
+			}
+		}
+		s.unlock()
+
+		claimed, wait_err := s.waiter.wait(deadline)
+		// The claim took that case off its queue.
+		if claimed < 0 || open > 1 {
+			s.lock()
+			for i, c := range s.cases {
+				if i64(i) != i64(claimed) {
+					c.remove()
+				}
+			}
+			s.unlock()
+		}
+		if claimed == wait_forever {
+			panic(blocks_forever_message)
+		}
+		if claimed < 0 {
+			return s.timer, wait_err
+		}
+		if !s.cases[claimed].was_closed() {
+			s.cases[claimed].finish_wait()
+			return i64(claimed), nil
+		}
+		// Look again, since other cases may go on.
+	}
+	return -1, nil
+}
+
+// Performs one of the ready cases, if there are any, and returns its index and
+// whom to wake. Otherwise returns -1 and the number of channel cases that can
+// still become ready, or an error if waiting for them makes no sense.
+fn (s *Selection<R>) start_ready() (i64, *Waiter, i64, error) {
+	for {
+		open := i64(0)
+		closed := i64(0)
+		ready := u32(0)
+		chosen := i64(-1)
+		for i, c := range s.cases {
+			if c.channel_lock() == nil {
+				continue
+			}
+			state := c.state()
+			if state == op_closed {
+				if c.fails_when_closed() {
+					return -1, nil, 0, err_closed()
+				}
+				closed++
+			} else if state == op_blocked {
+				open++
+			} else {
+				ready++
+				if ready == 1 || baf_task_random() % ready == 0 {
+					chosen = i
+				}
+			}
+		}
+		if chosen < 0 {
+			if open == 0 && closed > 0 {
+				return -1, nil, 0, err_closed()
+			}
+			return -1, nil, open, nil
+		}
+		started, other := s.cases[chosen].start()
+		if started {
+			return chosen, other, 0, nil
+		}
+		// Only tasks that no longer wait were at the other end. They are off the
+		// queue now, so the state is another one.
+	}
+	return -1, nil, 0, nil
+}

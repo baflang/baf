@@ -1,0 +1,563 @@
+import (
+	"atomic"
+	"iter"
+	"sync"
+	"time"
+	"unsafe"
+)
+
+extern fn baf_task_signal_wait(word *i32, expected i32, deadline_ns i64) i32
+@unsafe.no_escape()
+extern runtime fn baf_task_signal_wake(word *i32, handoff bool) void
+
+type ChannelClosedError struct {}
+
+// Returns "task: channel closed".
+pub fn (e *ChannelClosedError) error() str {
+	return "task: channel closed"
+}
+
+var channel_closed_singleton ChannelClosedError
+
+// Returns the sentinel error of an operation on a closed channel.
+pub fn err_closed() error {
+	return &channel_closed_singleton
+}
+
+// Values of Waiter.state. A positive value is one more than the index of the
+// operation that completed.
+const wait_pending i32 = 0
+const wait_ended i32 = -1
+
+// Special return values of Waiter.wait when no operation completed.
+const wait_stopped i32 = -1
+const wait_forever i32 = -2
+const blocks_forever_message str = "task: channel operation blocks forever, as no other task runs"
+
+// One wait of a task, for one or more channel operations. Whoever changes the
+// state from wait_pending decides how the wait ends: a task at the other end of
+// a channel, or the waiting task itself after a cancellation or a timeout.
+type Waiter struct {
+	state i32
+}
+
+// Completes the operation at index. Returns false if the wait is already over.
+fn (w *Waiter) claim(index i32) bool {
+	return atomic.compare_and_swap(&w.state, wait_pending, index + 1, atomic.acq_rel, atomic.acquire)
+}
+
+fn (w *Waiter) wake() void {
+	baf_task_signal_wake(&w.state, true)
+}
+
+fn (w *Waiter) wake_normal() void {
+	baf_task_signal_wake(&w.state, false)
+}
+
+// Waits until the state changes, the deadline on the monotonic clock unless it
+// is 0, or a cancellation. Returns the index of the operation that completed,
+// wait_forever if no other task can end the wait, or wait_stopped and the error
+// of the cancellation, which is nil after the deadline.
+fn (w *Waiter) wait(deadline i64) (i32, error) {
+	for {
+		state := atomic.load(&w.state, atomic.acquire)
+		if state > 0 {
+			return state - 1, nil
+		}
+		reason := baf_task_signal_wait(&w.state, wait_pending, deadline)
+		if reason < 0 {
+			atomic.store(&w.state, wait_ended, atomic.release)
+			return wait_forever, nil
+		}
+		if reason == cancel_none && (deadline == 0 || time.monotonic_now() < deadline) {
+			continue
+		}
+		// An operation that completed in the meantime counts.
+		if atomic.compare_and_swap(&w.state, wait_pending, wait_ended, atomic.acq_rel, atomic.acquire) {
+			return wait_stopped, error_from_reason(reason)
+		}
+	}
+	return wait_stopped, nil
+}
+
+// An operation of a waiting task, in the queue of its channel.
+type Entry<T> struct {
+	waiter   *Waiter
+	// The waiter if this is its only operation, which saves an allocation.
+	own      Waiter
+	index    i32
+	// The channel was closed instead of completing the operation.
+	closed   bool
+	queued   bool
+	// The value to send, or the one that was received.
+	value    T
+	previous *Entry<T>
+	next     *Entry<T>
+}
+
+type EntryQueue<T> struct {
+	head *Entry<T>
+	tail *Entry<T>
+}
+
+fn (q *EntryQueue<T>) add(e *Entry<T>) void {
+	e.queued = true
+	e.next = nil
+	e.previous = q.tail
+	if q.tail == nil {
+		q.head = e
+	} else {
+		q.tail.next = e
+	}
+	q.tail = e
+}
+
+fn (q *EntryQueue<T>) remove(e *Entry<T>) void {
+	if !e.queued {
+		return
+	}
+	if e.previous == nil {
+		q.head = e.next
+	} else {
+		e.previous.next = e.next
+	}
+	if e.next == nil {
+		q.tail = e.previous
+	} else {
+		e.next.previous = e.previous
+	}
+	e.previous = nil
+	e.next = nil
+	e.queued = false
+}
+
+// What an operation can do right now.
+const op_blocked i32 = 0
+const op_ready i32 = 1
+const op_closed i32 = 2
+
+// Channel passes values between tasks, in the order they were sent. Any number
+// of tasks may send and receive. Make one with `channel`, and do not copy it.
+//
+// Every operation that can wait ends early if the task's scope is cancelled or
+// its deadline passes, and also fails if it already was. An operation that
+// returns an error had no effect.
+//
+// ```baf
+// lines := task.channel<str>(16)
+// try task.scope(s => {
+//     s.spawn(() error => {
+//         defer lines.close()
+//         return lines.send("hello")
+//     })
+//     try for line := range lines.items() {
+//         fmt.println(line)
+//     }
+//     return nil
+// })
+// ```
+//
+// A task that stops receiving early should close the channel or cancel the
+// scope. Otherwise tasks that send may wait forever, and so does the scope.
+pub type Channel<T> struct {
+	mu        sync.Mutex
+	closed    bool
+	// A ring of the values that were sent and not received yet.
+	buffer    []T
+	first     i64
+	count     i64
+	// Tasks that wait. There are receivers only while the buffer is empty, and
+	// senders only while it is full.
+	senders   EntryQueue<T>
+	receivers EntryQueue<T>
+}
+
+// Sender is the sending side of a `*Channel<T>`, for functions that only send.
+pub type Sender<T> struct {
+	channel *Channel<T>
+}
+
+// Receiver is the receiving side of a `*Channel<T>`, for functions that only receive.
+pub type Receiver<T> struct {
+	channel *Channel<T>
+}
+
+// sender returns a send-only handle for c.
+pub fn (c *Channel<T>) sender() Sender<T> {
+	if c == nil {
+		panic("task: nil channel")
+	}
+	return Sender<T>{channel: c}
+}
+
+// receiver returns a receive-only handle for c.
+pub fn (c *Channel<T>) receiver() Receiver<T> {
+	if c == nil {
+		panic("task: nil channel")
+	}
+	return Receiver<T>{channel: c}
+}
+
+pub fn (s Sender<T>) send(v T) error {
+	if s.channel == nil {
+		panic("task: nil sender")
+	}
+	return s.channel.send(v)
+}
+
+pub fn (s Sender<T>) try_send(v T) (bool, error) {
+	if s.channel == nil {
+		panic("task: nil sender")
+	}
+	return s.channel.try_send(v)
+}
+
+pub fn (s Sender<T>) send_timeout(v T, d time.Duration) error {
+	if s.channel == nil {
+		panic("task: nil sender")
+	}
+	return s.channel.send_timeout(v, d)
+}
+
+pub fn (s Sender<T>) close() void {
+	if s.channel == nil {
+		panic("task: nil sender")
+	}
+	s.channel.close()
+}
+
+pub fn (r Receiver<T>) recv() (T, error) {
+	if r.channel == nil {
+		panic("task: nil receiver")
+	}
+	return r.channel.recv()
+}
+
+pub fn (r Receiver<T>) try_recv() (T, bool, error) {
+	if r.channel == nil {
+		panic("task: nil receiver")
+	}
+	return r.channel.try_recv()
+}
+
+pub fn (r Receiver<T>) recv_timeout(d time.Duration) (T, error) {
+	if r.channel == nil {
+		panic("task: nil receiver")
+	}
+	return r.channel.recv_timeout(d)
+}
+
+pub fn (r Receiver<T>) items() iter.TrySeq<T> {
+	if r.channel == nil {
+		panic("task: nil receiver")
+	}
+	return r.channel.items()
+}
+
+pub fn (r Receiver<T>) close() void {
+	if r.channel == nil {
+		panic("task: nil receiver")
+	}
+	r.channel.close()
+}
+
+// channel returns a new channel that holds up to capacity values that were not
+// received yet. With a capacity of 0, each `send` waits for a task that receives.
+pub fn channel<T>(capacity i64) *Channel<T> {
+	if capacity < 0 {
+		panic("task: negative channel capacity")
+	}
+	c := new(Channel<T>)
+	if capacity > 0 {
+		c.buffer = make([]T, capacity)
+	}
+	return c
+}
+
+// The caller of the functions below, up to send, has locked the channel. Those
+// that return a *Waiter completed the wait of another task, which the caller
+// has to wake after it unlocked the channel.
+
+fn (c *Channel<T>) send_state() i32 {
+	if c.closed {
+		return op_closed
+	}
+	if c.count < len(c.buffer) || c.receivers.head != nil {
+		return op_ready
+	}
+	return op_blocked
+}
+
+fn (c *Channel<T>) recv_state() i32 {
+	if c.count > 0 || c.senders.head != nil {
+		return op_ready
+	}
+	if c.closed {
+		return op_closed
+	}
+	return op_blocked
+}
+
+fn (c *Channel<T>) push(v T) void {
+	at := c.first + c.count
+	if at >= len(c.buffer) {
+		at -= len(c.buffer)
+	}
+	c.buffer[at] = v
+	c.count++
+}
+
+// Sends v if that needs no wait, and returns whether it did.
+fn (c *Channel<T>) start_send(v T) (bool, *Waiter) {
+	var none T
+	for c.receivers.head != nil {
+		e := c.receivers.head
+		c.receivers.remove(e)
+		// Before the claim, which lets the receiver go on.
+		e.value = v
+		w := e.waiter
+		if w.claim(e.index) {
+			return true, w
+		}
+		e.value = none
+	}
+	if c.count == len(c.buffer) {
+		return false, nil
+	}
+	c.push(v)
+	return true, nil
+}
+
+// Takes the value of the first sender that still waits.
+fn (c *Channel<T>) take_sender() (T, *Waiter) {
+	var none T
+	for c.senders.head != nil {
+		e := c.senders.head
+		c.senders.remove(e)
+		// Before the claim, which lets the sender go on.
+		v := e.value
+		w := e.waiter
+		if w.claim(e.index) {
+			return v, w
+		}
+	}
+	return none, nil
+}
+
+// Receives a value if that needs no wait, and returns whether it did.
+fn (c *Channel<T>) start_recv() (T, bool, *Waiter) {
+	if c.count == 0 {
+		v, w := c.take_sender()
+		return v, w != nil, w
+	}
+	var none T
+	v := c.buffer[c.first]
+	c.buffer[c.first] = none
+	c.first++
+	if c.first == len(c.buffer) {
+		c.first = 0
+	}
+	c.count--
+	sent, w := c.take_sender()
+	if w != nil {
+		c.push(sent)
+	}
+	return v, true, w
+}
+
+// send adds v to the channel, waiting while it is full. It returns
+// `err_closed()` if the channel is closed, also while it waits.
+pub fn (c *Channel<T>) send(v T) error {
+	_, err := c.send_or_wait(v, true, 0)
+	return err
+}
+
+// try_send adds v to the channel if that needs no wait, and returns whether it
+// did. It returns `err_closed()` if the channel is closed.
+pub fn (c *Channel<T>) try_send(v T) (bool, error) {
+	return c.send_or_wait(v, false, 0)
+}
+
+// send_timeout is like `send`, but returns `err_deadline_exceeded()` if the
+// value cannot be sent within d. Unlike `send` inside `with_timeout`, it never
+// reports a timeout after the value was already sent.
+pub fn (c *Channel<T>) send_timeout(v T, d time.Duration) error {
+	sent, err := c.send_or_wait(v, d.ns > 0, deadline_after(d))
+	if err == nil && !sent {
+		err = err_deadline_exceeded()
+	}
+	return err
+}
+
+fn (c *Channel<T>) send_or_wait(v T, may_wait bool, deadline i64) (bool, error) {
+	try check_canceled()
+	c.mu.lock()
+	if c.closed {
+		c.mu.unlock()
+		return false, err_closed()
+	}
+	sent, other := c.start_send(v)
+	if sent || !may_wait {
+		c.mu.unlock()
+		if other != nil {
+			other.wake()
+		}
+		return sent, nil
+	}
+	e := &Entry<T>{value: v}
+	e.waiter = &e.own
+	c.senders.add(e)
+	c.mu.unlock()
+
+	index, err := e.waiter.wait(deadline)
+	if index < 0 {
+		c.mu.lock()
+		c.senders.remove(e)
+		c.mu.unlock()
+		if index == wait_forever {
+			panic(blocks_forever_message)
+		}
+		return false, err
+	}
+	if e.closed {
+		return false, err_closed()
+	}
+	return true, nil
+}
+
+// recv returns the next value, waiting while there is none. Once the channel is
+// closed and every value was received, it returns `err_closed()`.
+pub fn (c *Channel<T>) recv() (T, error) {
+	v, _, err := c.recv_or_wait(true, 0)
+	return v, err
+}
+
+// try_recv returns the next value and true, or false if there is none yet.
+// Once the channel is closed and every value was received, it returns `err_closed()`.
+pub fn (c *Channel<T>) try_recv() (T, bool, error) {
+	return c.recv_or_wait(false, 0)
+}
+
+// recv_timeout is like `recv`, but returns `err_deadline_exceeded()` if there is
+// no value within d. Unlike `recv` inside `with_timeout`, it never loses a value
+// that arrives at the last moment.
+pub fn (c *Channel<T>) recv_timeout(d time.Duration) (T, error) {
+	v, received, err := c.recv_or_wait(d.ns > 0, deadline_after(d))
+	if err == nil && !received {
+		err = err_deadline_exceeded()
+	}
+	return v, err
+}
+
+// Returns the time on the monotonic clock in d.
+fn deadline_after(d time.Duration) i64 {
+	now := time.monotonic_now()
+	if d.ns > 9223372036854775807 - now {
+		return 9223372036854775807
+	}
+	return now + d.ns
+}
+
+fn (c *Channel<T>) recv_or_wait(may_wait bool, deadline i64) (T, bool, error) {
+	var none T
+	try check_canceled()
+	c.mu.lock()
+	v, received, other := c.start_recv()
+	if received || c.closed || !may_wait {
+		is_closed := c.closed
+		c.mu.unlock()
+		if other != nil {
+			other.wake()
+		}
+		if !received && is_closed {
+			return none, false, err_closed()
+		}
+		return v, received, nil
+	}
+	e := new(Entry<T>)
+	e.waiter = &e.own
+	c.receivers.add(e)
+	c.mu.unlock()
+
+	index, err := e.waiter.wait(deadline)
+	if index < 0 {
+		c.mu.lock()
+		c.receivers.remove(e)
+		c.mu.unlock()
+		if index == wait_forever {
+			panic(blocks_forever_message)
+		}
+		return none, false, err
+	}
+	if e.closed {
+		return none, false, err_closed()
+	}
+	return e.value, true, nil
+}
+
+// items returns an iterator that receives values until the channel is closed and
+// every value was received. Use it with `try for`, which passes on the error of
+// a cancellation. Leaving the loop does not close the channel.
+pub fn (c *Channel<T>) items() iter.TrySeq<T> {
+	return (yield fn(T) bool) error => {
+		for {
+			v, err := c.recv()
+			if err != nil {
+				if err == err_closed() {
+					return nil
+				}
+				return err
+			}
+			if !yield(v) {
+				return nil
+			}
+		}
+		return nil
+	}
+}
+
+// close ends the channel. Tasks that wait to send, and later sends, get
+// `err_closed()`. Values that were already sent can still be received. Either
+// side may close a channel, and closing it again does nothing.
+pub fn (c *Channel<T>) close() void {
+	var fixed [8]*Waiter
+	count := 0
+	var extra []*Waiter
+	c.mu.lock()
+	c.closed = true
+	for c.senders.head != nil {
+		e := c.senders.head
+		c.senders.remove(e)
+		e.closed = true
+		w := e.waiter
+		if w.claim(e.index) {
+			if count < len(fixed) {
+				fixed[count] = w
+				count++
+			} else {
+				extra = append(extra, w)
+			}
+		}
+	}
+	for c.receivers.head != nil {
+		e := c.receivers.head
+		c.receivers.remove(e)
+		e.closed = true
+		w := e.waiter
+		if w.claim(e.index) {
+			if count < len(fixed) {
+				fixed[count] = w
+				count++
+			} else {
+				extra = append(extra, w)
+			}
+		}
+	}
+	c.mu.unlock()
+	for i := 0; i < count; i++ {
+		fixed[i].wake_normal()
+	}
+	for _, w := range extra {
+		w.wake_normal()
+	}
+}

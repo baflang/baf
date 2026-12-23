@@ -1,0 +1,681 @@
+//! Tests of the channels in `task`. They have their own package since the size of its
+//! debug info slows down the stack traces that the tests of `task.contain` make.
+
+import (
+	"atomic"
+	"errors"
+	"task"
+	"testing"
+	"time"
+)
+
+extern fn baf_gc_collect() void
+
+fn panic_message(err error) str {
+	p := errors.as<*task.PanicError>(err) or {
+		return ""
+	}
+	return p.message
+}
+
+type Message enum {
+	idle, text(str), number(i64), sent
+}
+
+// Lets other tasks run until they are likely to wait.
+fn settle() void {
+	_ = task.sleep(time.milliseconds(5))
+}
+
+fn test_channel_keeps_order(t *testing.T) void {
+	for capacity := range 4 {
+		c := task.channel<i64>(capacity)
+		next := 0
+		err := task.scope(s => {
+			s.spawn(() error => {
+				defer c.close()
+				for i := range 1000 {
+					try c.send(i)
+				}
+				return nil
+			})
+			try for v := range c.items() {
+				if v != next {
+					return errors.new("wrong order")
+				}
+				next++
+			}
+			return nil
+		})
+		t.assert(err == nil, "values arrive in order")
+		t.assert(next == 1000, "every value arrives")
+	}
+}
+
+fn test_channel_capacity(t *testing.T) void {
+	c := task.channel<i64>(2)
+	for i := range 3 {
+		sent, err := c.try_send(i)
+		t.assert(err == nil && sent == (i < 2), "try_send stops at the capacity")
+	}
+	v, ok, err := c.try_recv()
+	t.assert(err == nil && ok && v == 0, "try_recv takes the oldest value")
+	sent, _ := c.try_send(7)
+	t.assert(sent, "a receive makes room")
+	first, _ := c.recv()
+	second, _ := c.recv()
+	t.assert(first == 1 && second == 7, "the ring wraps around")
+	_, ok, err = c.try_recv()
+	t.assert(!ok && err == nil, "try_recv does not wait")
+
+	direct := task.channel<i64>(0)
+	sent, _ = direct.try_send(1)
+	t.assert(!sent, "a channel without capacity needs a receiver")
+	t.assert(panic_message(task.contain(() error => {
+		_ = task.channel<i64>(-1)
+		return nil
+	})) == "task: negative channel capacity", "negative capacity panics")
+}
+
+fn test_channel_direct_send_waits(t *testing.T) void {
+	c := task.channel<str>(0)
+	var received atomic.Bool
+	early := false
+	got := ""
+	err := task.scope(s => {
+		s.spawn(() error => {
+			settle()
+			received.store(true)
+			got = try c.recv()
+			return nil
+		})
+		try c.send("x")
+		early = !received.load()
+		return nil
+	})
+	t.assert(err == nil && got == "x" && !early, "send waits for the receiver")
+}
+
+fn test_channel_close(t *testing.T) void {
+	c := task.channel<i64>(2)
+	_ = c.send(1)
+	_ = c.send(2)
+	c.close()
+	c.close()
+	t.assert(c.send(3) == task.err_closed(), "send after close")
+	_, err := c.try_send(3)
+	t.assert(err == task.err_closed(), "try_send after close")
+	a, a_err := c.recv()
+	b, b_ok, b_err := c.try_recv()
+	t.assert(a == 1 && a_err == nil && b == 2 && b_ok && b_err == nil, "close keeps sent values")
+	_, err = c.recv()
+	t.assert(err == task.err_closed(), "recv after the last value")
+	_, _, err = c.try_recv()
+	t.assert(err == task.err_closed(), "try_recv after the last value")
+	_, err = c.recv_timeout(time.seconds(10))
+	t.assert(err == task.err_closed(), "recv_timeout after the last value")
+	t.assert(task.err_closed().error() == "task: channel closed", "message")
+}
+
+fn test_channel_close_wakes_tasks(t *testing.T) void {
+	empty := task.channel<i64>(0)
+	full := task.channel<i64>(1)
+	_ = full.send(1)
+	var closed atomic.I64
+	err := task.scope(s => {
+		for range 4 {
+			s.spawn(() error => {
+				_, err := empty.recv()
+				if err == task.err_closed() {
+					_ = closed.add(1)
+				}
+				return nil
+			})
+			s.spawn(() error => {
+				if full.send(2) == task.err_closed() {
+					_ = closed.add(1)
+				}
+				return nil
+			})
+		}
+		settle()
+		empty.close()
+		full.close()
+		return nil
+	})
+	t.assert(err == nil && closed.load() == 8, "close wakes every task that waits")
+	v, _ := full.recv()
+	_, last := full.recv()
+	t.assert(v == 1 && last == task.err_closed(), "failed sends leave no value")
+}
+
+fn test_channel_deadlines(t *testing.T) void {
+	c := task.channel<i64>(0)
+	started := time.monotonic_now()
+	_, err := c.recv_timeout(time.milliseconds(20))
+	t.assert(err == task.err_deadline_exceeded(), "recv_timeout ends")
+	t.assert(time.monotonic_now() - started >= 20 * time.millisecond, "recv_timeout waits long enough")
+	_, err = c.recv_timeout(time.milliseconds(-1))
+	t.assert(err == task.err_deadline_exceeded(), "a negative timeout does not wait")
+	err = task.with_timeout(time.milliseconds(20), s => c.send(1))
+	t.assert(err == task.err_deadline_exceeded(), "the scope's deadline ends send")
+	started = time.monotonic_now()
+	err = c.send_timeout(1, time.milliseconds(20))
+	t.assert(err == task.err_deadline_exceeded(), "send_timeout ends")
+	t.assert(time.monotonic_now() - started >= 20 * time.millisecond, "send_timeout waits long enough")
+	err = c.send_timeout(1, time.milliseconds(-1))
+	t.assert(err == task.err_deadline_exceeded(), "negative send_timeout does not wait")
+	buffered := task.channel<i64>(1)
+	t.assert(buffered.send_timeout(5, time.milliseconds(0)) == nil, "send_timeout of 0 uses open space")
+	t.assert(buffered.send_timeout(6, time.milliseconds(0)) == task.err_deadline_exceeded(), "send_timeout of 0 fails when full")
+	v, now_err := buffered.recv_timeout(time.milliseconds(0))
+	t.assert(v == 5 && now_err == nil, "recv_timeout of 0 takes a value that is there")
+	buffered.close()
+	t.assert(buffered.send_timeout(7, time.seconds(1)) == task.err_closed(), "send_timeout on closed channel")
+}
+
+fn test_channel_break_leaves_it_open(t *testing.T) void {
+	c := task.channel<i64>(4)
+	for i := range 4 {
+		_ = c.send(i)
+	}
+	take_one := () error => {
+		try for range c.items() {
+			break
+		}
+		return nil
+	}
+	t.assert(take_one() == nil, "break ends the loop")
+	v, err := c.recv()
+	t.assert(v == 1 && err == nil, "only one value was taken")
+}
+
+fn produce(out task.Sender<i64>) error {
+	defer out.close()
+	try out.send(40)
+	try out.send_timeout(2, time.seconds(1))
+	return nil
+}
+
+fn sum(in task.Receiver<i64>) (i64, error) {
+	total := 0
+	try for v := range in.items() {
+		total += v
+	}
+	return total, nil
+}
+
+fn test_channel_directions(t *testing.T) void {
+	c := task.channel<i64>(2)
+	t.assert(produce(c.sender()) == nil, "Sender")
+	total, err := sum(c.receiver())
+	t.assert(total == 42 && err == nil, "Receiver")
+
+	// Receiver can close and participate in select.
+	d := task.channel<i64>(1)
+	s := d.sender()
+	r := d.receiver()
+	res, sel_err := task.select<i64>(s.on_send(9, 1))
+	t.assert(sel_err == nil && res == 1, "Sender.on_send")
+	got, sel_err2 := task.select<i64>(r.on_recv(v => v))
+	t.assert(sel_err2 == nil && got == 9, "Receiver.on_recv")
+	r.close()
+	t.assert(s.send(10) == task.err_closed(), "Receiver.close stops Sender")
+}
+
+fn test_select_mixes_types(t *testing.T) void {
+	texts := task.channel<str>(4)
+	numbers := task.channel<i64>(4)
+	text := ""
+	total := 0
+	err := task.scope(s => {
+		s.spawn(() error => {
+			defer texts.close()
+			for _, part := range []str{"a", "b", "c"} {
+				try texts.send(part)
+			}
+			return nil
+		})
+		s.spawn(() error => {
+			defer numbers.close()
+			for i := range 1000 {
+				try numbers.send(i)
+			}
+			return nil
+		})
+		try for m := range task.select_each<Message>(
+			texts.on_recv(v => Message.text(v)),
+			nil,
+			numbers.on_recv(v => Message.number(v)),
+			task.after(time.seconds(100), Message.idle),
+		) {
+			switch m {
+			case .text(v):
+				text += v
+			case .number(v):
+				total += v
+			case .idle, .sent:
+				return errors.new("unexpected message")
+			}
+		}
+		return nil
+	})
+	t.assert(err == nil, "ends once both channels are closed")
+	t.assert(text == "abc" && total == 499500, "every value arrives in order")
+}
+
+fn test_select_is_fair(t *testing.T) void {
+	var counts [3]i64
+	cases := []task.Source<i64>{}
+	for i := range 3 {
+		c := task.channel<i64>(3000)
+		for range 3000 {
+			_ = c.send(i)
+		}
+		cases = append(cases, c.on_recv(v => v))
+	}
+	take := () error => {
+		n := 0
+		try for v := range task.select_each<i64>(...cases) {
+			counts[v]++
+			n++
+			if n == 3000 {
+				break
+			}
+		}
+		return nil
+	}
+	t.assert(take() == nil, "select_each works")
+	for i := range 3 {
+		t.assert(counts[i] > 800 && counts[i] < 1200, "each ready channel gets its share")
+	}
+
+	// Ready channels after several idle channels must still have equal chances.
+	idle_and_busy := []task.Source<i64>{}
+	for range 6 {
+		empty := task.channel<i64>(1)
+		idle_and_busy = append(idle_and_busy, empty.on_recv(v => -1))
+	}
+	var busy_counts [2]i64
+	for i := range 2 {
+		full := task.channel<i64>(4000)
+		for range 4000 {
+			_ = full.send(i)
+		}
+		idle_and_busy = append(idle_and_busy, full.on_recv(v => v))
+	}
+	take_skew := () error => {
+		n := 0
+		try for v := range task.select_each<i64>(...idle_and_busy) {
+			busy_counts[v]++
+			n++
+			if n == 4000 {
+				break
+			}
+		}
+		return nil
+	}
+	t.assert(take_skew() == nil, "select_each with idle channels works")
+	t.assert(busy_counts[0] > 1700 && busy_counts[0] < 2300, "first busy channel after idle channels is not favored")
+	t.assert(busy_counts[1] > 1700 && busy_counts[1] < 2300, "second busy channel after idle channels gets equal share")
+}
+
+fn test_select_timers(t *testing.T) void {
+	c := task.channel<i64>(1)
+	first, _ := task.select<i64>(c.on_recv(v => v), task.after(time.milliseconds(30), -2), task.after(time.milliseconds(5), -1))
+	t.assert(first == -1, "the earlier timer wins")
+	none, _ := task.select<i64>(c.on_recv(v => v), task.after(time.milliseconds(0), -3))
+	t.assert(none == -3, "a timer of 0 does not wait")
+	_ = c.send(9)
+	value, _ := task.select<i64>(task.after(time.milliseconds(0), -3), c.on_recv(v => v))
+	t.assert(value == 9, "a ready channel comes before a timer")
+	alone, err := task.select<i64>(task.after(time.milliseconds(1), 4))
+	t.assert(alone == 4 && err == nil, "a timer alone works")
+
+	idle := 0
+	wait_idle := () error => {
+		try for range task.select_each<i64>(c.on_recv(v => v), task.after(time.milliseconds(1), -1)) {
+			idle++
+			if idle == 3 {
+				break
+			}
+		}
+		return nil
+	}
+	t.assert(wait_idle() == nil && idle == 3, "a timer in select_each starts again")
+}
+
+fn test_select_closed_channels(t *testing.T) void {
+	closed := task.channel<i64>(1)
+	_ = closed.send(1)
+	closed.close()
+	open := task.channel<i64>(1)
+	v, err := task.select<i64>(closed.on_recv(v => v), task.after(time.seconds(100), -1))
+	t.assert(v == 1 && err == nil, "values left in a closed channel count")
+	_, err = task.select<i64>(closed.on_recv(v => v), task.after(time.seconds(100), -1))
+	t.assert(err == task.err_closed(), "a timer does not keep select going")
+	v, err = task.select<i64>(closed.on_recv(v => v), open.on_send(5, 2))
+	t.assert(v == 2 && err == nil, "a send goes on when a receive is closed")
+	_, err = task.select<i64>(closed.on_send(5, 2), open.on_recv(v => v))
+	t.assert(err == task.err_closed(), "a send to a closed channel fails")
+	v, _ = open.recv()
+	t.assert(v == 5, "select that fails performs no case")
+
+	other := task.channel<i64>(0)
+	late := task.channel<i64>(0)
+	result := 0
+	var send_err error
+	scope_err := task.scope(s => {
+		s.spawn(() error => {
+			result = try task.select<i64>(other.on_recv(v => v), late.on_recv(v => v))
+			return nil
+		})
+		s.spawn(() error => {
+			_, send_err = task.select<i64>(late.on_send(1, 1))
+			return nil
+		})
+		return nil
+	})
+	t.assert(scope_err == nil && result == 1 && send_err == nil, "two selects meet")
+
+	result = 0
+	scope_err = task.scope(s => {
+		s.spawn(() error => {
+			result = try task.select<i64>(other.on_recv(v => v), late.on_recv(v => v))
+			return nil
+		})
+		settle()
+		other.close()
+		settle()
+		return late.send(8)
+	})
+	t.assert(scope_err == nil && result == 8, "a close while waiting only drops that channel")
+}
+
+fn test_select_misuse_and_reuse(t *testing.T) void {
+	var none task.Case<i64>
+	t.assert(panic_message(task.contain(() error => {
+		_, err := task.select<i64>(none)
+		return err
+	})) == "task: select without cases", "only nil cases")
+
+	// Cases are immutable and may be reused in the same select and across tasks.
+	c := task.channel<i64>(4)
+	src := c.on_recv(v => v)
+	_ = c.send(3)
+	v, err := task.select<i64>(src, src)
+	t.assert(v == 3 && err == nil, "same case twice on fast path")
+
+	var total atomic.I64
+	shared_err := task.scope(s => {
+		for range 4 {
+			s.spawn(() error => {
+				try for n := range task.select_each<i64>(src) {
+					_ = total.add(n)
+				}
+				return nil
+			})
+		}
+		s.spawn(() error => {
+			defer c.close()
+			for i := 1; i <= 1000; i++ {
+				try c.send(i)
+			}
+			return nil
+		})
+		return nil
+	})
+	t.assert(shared_err == nil && total.load() == 500500, "shared Source works concurrently across tasks")
+}
+
+fn test_select_same_channel(t *testing.T) void {
+	// Both tasks can send and receive on the same channel, and must meet.
+	c := task.channel<i64>(0)
+	var sent atomic.I64
+	var received atomic.I64
+	err := task.scope(s => {
+		for range 2 {
+			s.spawn(() error => {
+				for range 2000 {
+					v := try task.select<i64>(c.on_send(1, 0), c.on_recv(v => v))
+					if v == 1 {
+						_ = received.add(1)
+					} else {
+						_ = sent.add(1)
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	t.assert(err == nil && sent.load() == 2000 && received.load() == 2000, "each send meets a receive")
+}
+
+fn test_select_opposite_orders(t *testing.T) void {
+	a := task.channel<i64>(0)
+	b := task.channel<i64>(0)
+	var total atomic.I64
+	err := task.scope(s => {
+		for range 2 {
+			s.spawn(() error => {
+				for range 3000 {
+					_ = total.add(try task.select<i64>(a.on_recv(v => v), b.on_recv(v => v)))
+				}
+				return nil
+			})
+			s.spawn(() error => {
+				for range 3000 {
+					_ = try task.select<i64>(b.on_send(1, 0), a.on_send(1, 0))
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	t.assert(err == nil && total.load() == 6000, "no deadlock and no lost value")
+}
+
+// Passes values on, and holds up to limit of them.
+fn relay(in task.Receiver<i64>, out task.Sender<i64>, limit i64) error {
+	defer out.close()
+	var held []i64
+	for {
+		var recv task.Case<Message>
+		var send task.Case<Message>
+		if len(held) < limit {
+			recv = in.on_recv(v => Message.number(v))
+		}
+		if len(held) > 0 {
+			send = out.on_send(held[0], Message.sent)
+		}
+		step := task.select<Message>(recv, send) catch err {
+			if err == task.err_closed() {
+				return nil
+			}
+			return err
+		}
+		switch step {
+		case .number(v):
+			held = append(held, v)
+		case .sent:
+			held = held[1:]
+		case .idle, .text:
+			return errors.new("unexpected message")
+		}
+	}
+	return nil
+}
+
+fn test_select_relay(t *testing.T) void {
+	in := task.channel<i64>(0)
+	out := task.channel<i64>(0)
+	next := 0
+	err := task.scope(s => {
+		s.spawn(() error => relay(in.receiver(), out.sender(), 5))
+		s.spawn(() error => {
+			defer in.close()
+			for i := range 2000 {
+				try in.send(i)
+			}
+			return nil
+		})
+		try for v := range out.items() {
+			if v != next {
+				return errors.new("wrong order")
+			}
+			next++
+		}
+		return nil
+	})
+	t.assert(err == nil && next == 2000, "the relay empties its storage after the input closed")
+}
+
+// Senders and receivers race with timeouts, cancellations and close. A send that
+// succeeded must be received exactly once, and one that failed not at all.
+fn test_channel_accounts_for_every_value(t *testing.T) void {
+	for round := range 24 {
+		capacity := round % 3
+		a := task.channel<i64>(capacity)
+		b := task.channel<i64>(capacity)
+		var sent atomic.I64
+		var received atomic.I64
+		var senders atomic.I64
+		_ = senders.add(8)
+		err := task.supervise(s => {
+			for id := range 8 {
+				s.spawn(() error => {
+					for i := range 400 {
+						v := id * 1000 + i + 1
+						var send_err error
+						if i % 4 == 0 {
+							_, send_err = task.select<i64>(a.on_send(v, 0), b.on_send(v, 0))
+						} else if i % 4 == 1 {
+							send_err = b.send_timeout(v, time.microseconds(i % 40))
+						} else if i % 4 == 2 {
+							_ = task.with_timeout(time.microseconds(i % 40), s => {
+								send_err = b.send(v)
+								return nil
+							})
+						} else {
+							send_err = a.send(v)
+						}
+						if send_err == nil {
+							_ = sent.add(v)
+						}
+					}
+					if senders.add(-1) == 0 {
+						a.close()
+						b.close()
+					}
+					return nil
+				})
+				s.spawn(() error => {
+					for i := 0; ; i++ {
+						v := 0
+						var err error
+						if id % 2 == 0 {
+							v, err = task.select<i64>(a.on_recv(v => v), b.on_recv(v => v), task.after(time.microseconds(i % 50), 0))
+						} else {
+							if i % 2 == 0 {
+								v, err = a.recv_timeout(time.microseconds(i % 50))
+							} else {
+								_ = task.with_timeout(time.microseconds(i % 50), s => {
+									v, err = b.recv()
+									return nil
+								})
+							}
+						}
+						if err == nil {
+							_ = received.add(v)
+						} else if err == task.err_closed() {
+							if id % 2 == 0 {
+								return nil
+							}
+							// Wait for the other channel as well.
+							for {
+								v, err = task.select<i64>(a.on_recv(v => v), b.on_recv(v => v))
+								if err != nil {
+									return nil
+								}
+								_ = received.add(v)
+							}
+						}
+					}
+					return nil
+				})
+			}
+			return nil
+		})
+		t.assert(err == nil, "no task failed")
+		t.assert(sent.load() == received.load() && sent.load() > 0, "every sent value is received once")
+	}
+}
+
+type Node struct {
+	value i64
+	text  str
+}
+
+fn test_channel_values_survive_collection(t *testing.T) void {
+	for capacity := range 3 {
+		c := task.channel<*Node>(capacity)
+		total := 0
+		err := task.scope(s => {
+			for id := range 4 {
+				s.spawn(() error => {
+					for i := range 50 {
+						n := &Node{value: i, text: "node " + "text"}
+						if id % 2 == 0 {
+							try c.send(n)
+						} else {
+							_ = try task.select<i64>(c.on_send(n, 0))
+						}
+					}
+					return nil
+				})
+			}
+			for i := range 200 {
+				if i % 10 == 0 {
+					baf_gc_collect()
+				}
+				n := try task.select<*Node>(c.on_recv(n => n))
+				if n.text != "node text" {
+					return errors.new("damaged value")
+				}
+				total += n.value
+			}
+			return nil
+		})
+		t.assert(err == nil && total == 4 * 1225, "values with references stay intact")
+	}
+}
+
+fn test_select_waits_in_both_directions(t *testing.T) void {
+	for round := range 4 {
+		c := task.channel<i64>(0)
+		result := 0
+		other := 0
+		err := task.scope(s => {
+			s.spawn(() error => {
+				if round < 2 {
+					result = try task.select<i64>(c.on_recv(v => v), c.on_send(5, -1))
+				} else {
+					result = try task.select<i64>(c.on_send(5, -1), c.on_recv(v => v))
+				}
+				return nil
+			})
+			settle()
+			if round % 2 == 0 {
+				other = try c.recv_timeout(time.seconds(5))
+				return nil
+			}
+			return task.with_timeout(time.seconds(5), s => c.send(6))
+		})
+		if round % 2 == 0 {
+			t.assert(err == nil && result == -1 && other == 5, "a waiting select can send")
+		} else {
+			t.assert(err == nil && result == 6, "a waiting select can receive")
+		}
+	}
+}

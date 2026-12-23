@@ -235,6 +235,9 @@ type Wait struct {
 	deadline    i64
 	// The cancellation of this scope, unless 0.
 	cancel_node u64
+	// A change of the i32 at this address from the expected value, unless 0.
+	word        u64
+	expected    i32
 }
 
 runtime fn (t *Task) wait(w *Wait) void {
@@ -255,6 +258,9 @@ runtime fn (t *Task) register(w *Wait) bool {
 		}
 	}
 	if !w.poll.is_null() && !w.poll.ref().add_waiter(w.side.ref(), t) {
+		return false
+	}
+	if w.word != 0 && !add_signal_waiter(t, w.word, w.expected) {
 		return false
 	}
 	if w.deadline > 0 {
@@ -288,6 +294,9 @@ runtime fn after_wait(t *Task, wait u64) void {
 runtime fn (t *Task) end_wait(w *Wait) void {
 	if t.woken_by != woken_by_poll && !w.poll.is_null() {
 		w.poll.ref().remove_waiter(t)
+	}
+	if w.word != 0 {
+		end_signal_wait(t, w.word)
 	}
 	if w.deadline > 0 {
 		timers_mutex.lock()
@@ -443,4 +452,53 @@ extern runtime fn baf_task_sleep_cancellable(ns i64) i32 {
 	}
 	baf_time_sleep_ns(ns)
 	return cancel_reason(unthreaded_cancel_node)
+}
+
+// Returned by baf_task_signal_wait if nothing can ever end the wait.
+const waits_forever i32 = -1
+
+// Waits while the word has the expected value, until baf_task_signal_wake, the
+// deadline on the monotonic clock unless it is 0, or a cancellation. It can also
+// return early. Returns why the current scope was cancelled, or cancel_none.
+// Only one task at a time may wait for a word.
+extern runtime fn baf_task_signal_wait(word *i32, expected i32, deadline i64) i32 {
+	node := current_cancel_node()
+	reason := cancel_reason(node)
+	if reason != cancel_none || atomic.load(word, atomic.acquire) != expected {
+		return reason
+	}
+	if node != 0 {
+		scope_deadline := cancel_node_at(node).deadline
+		if scope_deadline > 0 && (deadline == 0 || scope_deadline < deadline) {
+			deadline = scope_deadline
+		}
+	}
+	if !baf_rt_threaded {
+		// No other task can change the word.
+		if deadline == 0 {
+			return waits_forever
+		}
+		left := deadline - baf_time_monotonic_ns()
+		if left > 0 {
+			baf_time_sleep_ns(left)
+		}
+		return cancel_reason(node)
+	}
+	t := current_task()
+	w := Wait{deadline: deadline, cancel_node: node, word: unsafe.ptr_of(word).addr(), expected: expected}
+	t.wait(&w)
+	t.end_wait(&w)
+	return cancel_reason(node)
+}
+
+// The state of a program without tasks.
+var unthreaded_random u32 = 0x9e3779b9
+
+// Returns a random number for choices that need not be unpredictable.
+extern runtime fn baf_task_random() u32 {
+	if baf_rt_threaded {
+		return current_worker().next_random()
+	}
+	unthreaded_random = unthreaded_random * 1664525 + 1013904223
+	return unthreaded_random >> 16
 }

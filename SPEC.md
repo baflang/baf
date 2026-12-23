@@ -504,6 +504,7 @@ The runtime multiplexes tasks onto worker threads with an M:N scheduler, a Linux
 - Tasks share the process heap and file descriptors. The garbage collector coordinates tasks at safepoints and traces the shadow stacks of running and blocked tasks.
 - Blocking operations integrated with the scheduler park the task so the worker thread can run other tasks.
 - Tasks that access the same memory, with at least one of them writing, must synchronize through `sync`, `task`, or `atomic`. The standard `atomic` package provides atomic integer and `bool` types, and functions that operate on an ordinary variable or field with an explicit memory ordering. Orderings must be compile-time values.
+- `task.Channel<T>` passes values between tasks, and `task.select` waits for the first of several channel operations and timers. Both are library code without syntax of their own. See [design/channels.md](design/channels.md).
 - A panic in any task ends the process, unless `task.contain` contains it. A panic in a child of a scope that was made inside `contain` cancels the scope, waits for its other children, and continues in the task that made the scope.
 - Returning from `main` waits for all tasks to drain. The `baf test` runner waits for all tasks started by each test before reporting results.
 
@@ -636,5 +637,4 @@ Pass `--no-recursive` to run the suite in a single package directory without sea
 
 ## 14. Future / Planned Features
 - Arrays: `[...]T{}` literals, `==`, map keys, and generics over the length
-- Typed channels and `select` on the task scheduler
 - DWARF debug info emission in LLVM codegen

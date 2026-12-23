@@ -1,0 +1,104 @@
+import (
+	"testing"
+	"time"
+)
+
+type Node struct {
+	value i64
+	text  str
+}
+
+fn test_channel_cancellation(t *testing.T) void {
+	empty := channel<i64>(0)
+	full := channel<i64>(1)
+	_ = full.send(1)
+	var recv_err error
+	var send_err error
+	var select_err error
+	err := scope(s => {
+		s.spawn(() error => {
+			_, recv_err = empty.recv()
+			return nil
+		})
+		s.spawn(() error => {
+			send_err = full.send(2)
+			return nil
+		})
+		s.spawn(() error => {
+			_, select_err = select<i64>(empty.on_recv(v => v), full.on_send(3, 0), after(time.seconds(100), 0))
+			return nil
+		})
+		_ = sleep(time.milliseconds(5))
+		s.cancel()
+		return nil
+	})
+	t.assert(err == err_canceled(), "the scope was cancelled")
+	t.assert(recv_err == err_canceled() && send_err == err_canceled(), "cancellation ends recv and send")
+	t.assert(select_err == err_canceled(), "cancellation ends select")
+	t.assert(empty.receivers.head == nil && empty.senders.head == nil, "no receiver is left")
+	t.assert(full.receivers.head == nil && full.senders.head == nil, "no sender is left")
+
+	var ready_err error
+	_ = scope(s => {
+		s.cancel()
+		_, ready_err = full.recv()
+		return nil
+	})
+	v, ok, _ := full.try_recv()
+	t.assert(ready_err == err_canceled() && ok && v == 1, "a cancelled task receives nothing")
+}
+
+fn test_channel_forgets_received_values(t *testing.T) void {
+	c := channel<*Node>(2)
+	_ = c.send(&Node{value: 1})
+	_, _ = c.recv()
+	t.assert(c.buffer[0] == nil, "a received value is not kept alive")
+}
+
+// The channel may close after select looked at it and before it sends.
+fn test_select_sends_nothing_after_close(t *testing.T) void {
+	c := channel<i64>(1)
+	send := c.on_send(1, 0)
+	c.close()
+	_, ok := send.try_start()
+	t.assert(!ok && c.count == 0, "try_start on closed channel takes no value")
+	bound := send.bind()
+	sent, _ := bound.start()
+	t.assert(!sent && c.count == 0, "bound start on closed channel takes no value")
+}
+
+// A failed claim during start_send must not retain the value on the losing entry.
+fn test_failed_claim_forgets_value(t *testing.T) void {
+	c := channel<*Node>(1)
+	w := new(Waiter)
+	_ = w.claim(0)
+	e := &Entry<*Node>{waiter: w, index: 1}
+	c.mu.lock()
+	c.receivers.add(e)
+	sent, other := c.start_send(&Node{value: 7})
+	c.mu.unlock()
+	t.assert(sent && other == nil, "buffered channel accepts value after skipping claimed waiter")
+	t.assert(e.value == nil, "losing entry does not retain sent reference")
+}
+
+// Closing with more than 8 waiters exercises the overflow slice path outside c.mu.
+fn test_channel_close_many_waiters(t *testing.T) void {
+	c := channel<i64>(0)
+	closed := 0
+	err := scope(s => {
+		for range 16 {
+			s.spawn(() error => {
+				_, recv_err := c.recv()
+				if recv_err != err_closed() {
+					return recv_err
+				}
+				return nil
+			})
+		}
+		_ = sleep(time.milliseconds(5))
+		c.close()
+		closed = 16
+		return nil
+	})
+	t.assert(err == nil && closed == 16, "close wakes more than 8 waiters")
+}

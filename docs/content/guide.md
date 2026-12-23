@@ -537,6 +537,55 @@ fn fetch_all() error {
 }
 ```
 
+### Channels {#channels}
+
+A `task.Channel<T>` passes values between tasks. `send` waits while the channel is full and `recv` while it
+is empty, and both return an error when the scope is cancelled. `try for` receives until the channel is closed:
+
+```baf title="channel.baf"
+import (
+    "fmt"
+    "task"
+)
+
+type Event enum { tick, line(str), resize(i64) }
+
+fn main() error {
+    events := task.channel<Event>(16) // holds up to 16 values
+    return task.scope(s => {
+        s.spawn(() error => {
+            defer events.close()
+            try events.send(.line("hello"))
+            return events.send(.resize(80))
+        })
+        try for event := range events.items() {
+            switch event {
+            case .tick: fmt.println("tick")
+            case .line(text): fmt.println(text)
+            case .resize(width): fmt.printf("%d columns\n", width)
+            }
+        }
+        return nil
+    })
+}
+```
+
+To wait on several channels, `task.select_each` turns their values into one type, here for a `lines`
+channel of `str` and a `sizes` channel of `i64`:
+
+```baf
+try for event := range task.select_each<Event>(
+    lines.on_recv(text => Event.line(text)),
+    sizes.on_recv(width => Event.resize(width)),
+    task.after(time.seconds(1), Event.tick), // after a second without a value
+) {
+    ...
+}
+```
+
+`task.select` waits only once, and can also send with `on_send`. A task that stops receiving early should
+close the channel or cancel the scope, since tasks that send would otherwise wait forever.
+
 ### Containing panics {#panics}
 
 A panic means that the program has a bug, and it ends the process. Return an `error` for failures that

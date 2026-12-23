@@ -7,6 +7,8 @@ import (
 )
 
 const worker_stack_size u64 = 65536
+// How many tasks in a row a worker takes from next_task while others queue.
+const max_next_streak i32 = 32
 
 var idle_mutex Mutex
 // Workers that sleep, newest first.
@@ -164,13 +166,16 @@ runtime fn (w *Worker) next_random() u32 {
 	return x
 }
 
-// Tries every other worker once, from a random one on.
+// Tries every other worker's queue first, and then their next_task slot, from a
+// random worker on. Checking regular queues first lets a worker run its own
+// handed-off task when other work is available elsewhere.
 runtime fn (w *Worker) steal() *Task {
 	n := atomic.load(&worker_count, atomic.acquire)
 	if n == 1 {
 		return nil
 	}
-	i := i64(w.next_random()) % n
+	start := i64(w.next_random()) % n
+	i := start
 	for left := n; left > 0; left-- {
 		victim := worker_at(i)
 		if victim != w {
@@ -184,9 +189,24 @@ runtime fn (w *Worker) steal() *Task {
 			i = 0
 		}
 	}
+	i = start
+	for left := n; left > 0; left-- {
+		victim := worker_at(i)
+		if victim != w {
+			t := atomic.load(&victim.next_task, atomic.acquire)
+			if t != 0 && atomic.compare_and_swap(&victim.next_task, t, 0, atomic.seq_cst, atomic.relaxed) {
+				return task_at(t)
+			}
+		}
+		i++
+		if i == n {
+			i = 0
+		}
+	}
 	return nil
 }
 
+// Whether another worker has a ready task.
 runtime fn (w *Worker) can_steal() bool {
 	for i := 0; i < atomic.load(&worker_count, atomic.acquire); i++ {
 		victim := worker_at(i)
@@ -297,7 +317,17 @@ runtime fn (w *Worker) find_task() *Task {
 			}
 		}
 
-		t := w.pop()
+		t := w.take_next()
+		if t != nil {
+			if w.next_streak < max_next_streak {
+				w.next_streak++
+				return t
+			}
+			// Two tasks that keep waking each other must not hold up the others.
+			w.push_or_share(t)
+		}
+		w.next_streak = 0
+		t = w.pop()
 		if t != nil {
 			return t
 		}
@@ -459,6 +489,10 @@ runtime fn (w *Worker) sleep() *Task {
 extern runtime fn baf_task_block_begin() void {
 	w := current_worker()
 	var list TaskList
+	next := w.take_next()
+	if next != nil {
+		list.add(next)
+	}
 	for t := w.pop(); t != nil; t = w.pop() {
 		list.add(t)
 	}

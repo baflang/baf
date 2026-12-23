@@ -46,13 +46,14 @@ type Task struct {
 	cancel_node   u64
 	park_state    i32
 	woken_by      i32
-	// The futex or semaphore that the task waits for.
+	// The futex, semaphore or signal that the task waits for.
 	wait_addr     u64
 	wake_time     i64
 	timer_index   i64
 	has_timer     bool
 	is_main       bool
 	wait_side     unsafe.Ptr<PollSide>
+	// Links in PollSide.waiters or WaitQueue.signals.
 	poll_previous unsafe.Ptr<Task>
 	poll_next     unsafe.Ptr<Task>
 	stack         TaskStack
@@ -93,6 +94,12 @@ type Worker struct {
 	queue_tail      u32
 	padding3        [8]u64
 	queue           [256]u64
+	padding6        [8]u64
+	// The address of a task to run before those in the queue, or 0.
+	next_task       u64
+	// How many tasks in a row came from next_task.
+	next_streak     i32
+	padding7        [8]u64
 	// Whether a pause has to wait for this worker.
 	state           i32
 	// Nonzero while the worker sleeps on it, in the list of idle workers.
@@ -215,8 +222,26 @@ runtime fn (w *Worker) slot(index u32) *u64 {
 	return &w.queue[i64(index & (queue_capacity - 1))]
 }
 
+// Whether this worker has ready tasks, as opposed to running ones.
 runtime fn (w *Worker) has_queued() bool {
-	return atomic.load(&w.queue_head, atomic.seq_cst) != atomic.load(&w.queue_tail, atomic.seq_cst)
+	return atomic.load(&w.queue_head, atomic.seq_cst) != atomic.load(&w.queue_tail, atomic.seq_cst) ||
+		atomic.load(&w.next_task, atomic.seq_cst) != 0
+}
+
+// Makes t the next task of this worker, and queues the one that was.
+runtime fn (w *Worker) set_next(t *Task) void {
+	previous := atomic.swap(&w.next_task, t.address(), atomic.seq_cst)
+	if previous != 0 {
+		w.push_or_share(task_at(previous))
+	}
+}
+
+// Takes the next task of this worker, or returns nil.
+runtime fn (w *Worker) take_next() *Task {
+	if atomic.load(&w.next_task, atomic.relaxed) == 0 {
+		return nil
+	}
+	return task_at(atomic.swap(&w.next_task, 0, atomic.acq_rel))
 }
 
 // Adds a task to this worker's own queue. Returns false if it is full.
@@ -320,6 +345,19 @@ runtime fn (w *Worker) take_shared() *Task {
 // Makes a task ready to run, and wakes a worker for it if none is looking.
 runtime fn make_ready(t *Task) void {
 	current_worker().push_or_share(t)
+	wake_for_ready_task()
+}
+
+// The same for a task that the running one hands something to. It runs as soon
+// as the running one parks, on the same worker, which is much faster than if
+// another worker had to notice it. If the running one does not park soon,
+// another worker takes it.
+runtime fn make_ready_next(t *Task) void {
+	current_worker().set_next(t)
+	wake_for_ready_task()
+}
+
+runtime fn wake_for_ready_task() void {
 	if target_workers <= 1 {
 		return
 	}
@@ -641,8 +679,7 @@ runtime fn can_spin() bool {
 	if target_workers <= 1 {
 		return false
 	}
-	w := current_worker()
-	return atomic.load(&w.queue_head, atomic.relaxed) == atomic.load(&w.queue_tail, atomic.relaxed)
+	return !current_worker().has_queued()
 }
 
 // Starts the scheduler, on the main thread. roots has the addresses of the

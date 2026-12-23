@@ -6,7 +6,7 @@ Remaining work for Baf across language features, networking, tooling, and librar
 
 - [x] **Primitive-backed unions.** Run-time conversion, variant names, methods, generic enums, and comparable payload equality are implemented. See [design/enums.md](design/enums.md).
 - [ ] **Array follow-ups.** `[...]T{}` literals and length generics (`==` and map keys are done).
-- [ ] **Typed channels and `select` (as needed).** Or perhaps send, recv := make(chan, int) or something along those lines; syntax fully undecided right now
+- [x] **Channels and waiting on several.** `task.Channel<T>`, `task.select` and `task.select_each` are library code without new syntax. See [design/channels.md](design/channels.md).
 
 ## 2. Networking and TLS
 
