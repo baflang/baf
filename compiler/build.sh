@@ -132,8 +132,10 @@ sed -i "s/^const version str = .*/const version str = \"$VERSION\"/" "$SOURCE/co
 
 # Writes the manifest for a compiler that is linked statically or not.
 write_manifest() {
-    local static="$1" library libraries=(LLVM) lld_libraries=() search=("$LIB_DIR") system
-    system="$("$LLVM_CONFIG" --link-static --system-libs)"
+    local static="$1" library libraries=(LLVM) lld_libraries=() search=("$LIB_DIR") system=""
+    # Fails without static libraries.
+    system="$("$LLVM_CONFIG" --link-static --system-libs 2>/dev/null)" || [[ "$static" != true ]] ||
+        die "$LLVM_CONFIG has no static libraries"
     if [[ "$static" == true ]]; then
         libraries=()
         for library in "$LIB_DIR"/libLLVM*.a; do
