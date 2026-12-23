@@ -1,0 +1,368 @@
+// Time zones: TZif data (RFC 9636) and the rules of POSIX TZ strings.
+
+import "errors"
+
+// A time zone: how far the clocks of a region are ahead of UTC, and when that
+// changes. A nil zone is UTC. `time/tz` loads zones by name from the system.
+pub type Zone struct {
+	name   str
+	starts []i64
+	kinds  []ZoneKind
+	first  ZoneKind
+	rule   *ZoneRule
+}
+
+type ZoneKind struct {
+	offset i64
+	name   str
+	is_dst bool
+}
+
+// What applies after the last known change.
+type ZoneRule struct {
+	standard ZoneKind
+	summer   ZoneKind
+	start    YearlyChange
+	end      YearlyChange
+}
+
+type ChangeForm enum {
+	// The day-th weekday, from Sunday as 0, in the week-th week of month. Week
+	// 5 is the last.
+	weekday
+	// Day 1 to 365 of the year, never counting February 29.
+	day_without_leap
+	// Day 0 to 365 of the year.
+	day
+}
+
+type YearlyChange struct {
+	form    ChangeForm
+	month   i64
+	week    i64
+	day     i64
+	seconds i64
+}
+
+// Returns a zone that is always offset seconds ahead of UTC.
+pub fn fixed_zone(name str, offset i64) *Zone {
+	return &Zone{name: name, first: {offset: offset, name: name}}
+}
+
+// Returns the name of the zone, such as "Europe/Paris".
+pub fn (z *Zone) string() str {
+	if z == nil {
+		return "UTC"
+	}
+	return z.name
+}
+
+// Parses the contents of a TZif file, as in /usr/share/zoneinfo.
+pub fn parse_zone(name str, data []u8) (*Zone, error) {
+	r := ZoneReader{data: data}
+	version := try r.header()
+	width := i64(4)
+	if version >= '2' {
+		// The data with 32-bit times comes first. Skip to that with 64 bits.
+		_ = try r.take(r.block_size(4))
+		_ = try r.header()
+		width = 8
+	}
+	if r.leap_count != 0 {
+		return nil, errors.new("time: zone counts leap seconds")
+	}
+	if r.type_count == 0 || r.name_size == 0 {
+		return nil, bad_zone()
+	}
+	times := try r.take(r.time_count * width)
+	indexes := try r.take(r.time_count)
+	types := try r.take(r.type_count * 6)
+	names := try r.take(r.name_size)
+	_ = try r.take(r.std_count + r.ut_count)
+
+	kinds := make([]ZoneKind, r.type_count)
+	for i := range r.type_count {
+		entry := types[i * 6:i * 6 + 6]
+		offset := big_endian(entry[:4])
+		start := i64(entry[5])
+		if start >= len(names) || offset <= -86400 || offset >= 86400 {
+			return nil, bad_zone()
+		}
+		end := start
+		for end < len(names) && names[end] != 0 {
+			end++
+		}
+		kinds[i] = ZoneKind{offset: offset, name: str(names[start:end]), is_dst: entry[4] != 0}
+	}
+	z := &Zone{name: name, first: kinds[0]}
+	for i := range r.time_count {
+		start := big_endian(times[i * width:(i + 1) * width])
+		if i64(indexes[i]) >= len(kinds) || i > 0 && start <= z.starts[i - 1] {
+			return nil, bad_zone()
+		}
+		z.starts = append(z.starts, start)
+		z.kinds = append(z.kinds, kinds[indexes[i]])
+	}
+	if width == 8 {
+		rest := r.data[r.pos:]
+		if len(rest) < 2 || rest[0] != '\n' || rest[len(rest) - 1] != '\n' {
+			return nil, bad_zone()
+		}
+		if len(rest) > 2 {
+			z.rule = try parse_rule(str(rest[1:len(rest) - 1]))
+		}
+	}
+	return z, nil
+}
+
+// Parses the rule of a POSIX TZ string, such as
+// "CET-1CEST,M3.5.0,M10.5.0/3". Offsets in it count west of UTC.
+pub fn parse_zone_rule(rule str) (*Zone, error) {
+	parsed := try parse_rule(rule)
+	return &Zone{name: rule, first: parsed.standard, rule: parsed}, nil
+}
+
+// Returns what z observes at sec seconds since the Unix epoch.
+fn (z *Zone) find(sec i64) ZoneKind {
+	if z == nil {
+		return ZoneKind{name: "UTC"}
+	}
+	count := len(z.starts)
+	if z.rule != nil && (count == 0 || sec >= z.starts[count - 1]) {
+		return z.rule.find(sec)
+	}
+	// Find the first change after sec.
+	low := i64(0)
+	high := count
+	for low < high {
+		mid := (low + high) / 2
+		if z.starts[mid] <= sec {
+			low = mid + 1
+		} else {
+			high = mid
+		}
+	}
+	if low == 0 {
+		return z.first
+	}
+	return z.kinds[low - 1]
+}
+
+fn (r *ZoneRule) find(sec i64) ZoneKind {
+	if r.summer.name == "" {
+		return r.standard
+	}
+	days, _ := floor_div(sec + r.standard.offset, 86400)
+	year := date_of_epoch_days(days).year
+	start := r.start.clock_seconds(year) - r.standard.offset
+	end := r.end.clock_seconds(year) - r.summer.offset
+	is_summer := sec >= start && sec < end
+	if end < start {
+		is_summer = sec >= start || sec < end
+	}
+	if is_summer {
+		return r.summer
+	}
+	return r.standard
+}
+
+// Returns what clocks show at the change in year, in seconds since the Unix
+// epoch as if they were in UTC.
+fn (c YearlyChange) clock_seconds(year i64) i64 {
+	var days i64
+	switch c.form {
+	case .weekday:
+		first := Date{year: year, month: c.month, day: 1}
+		day := 1 + (c.day - i64(first.weekday()) + 7) % 7 + (c.week - 1) * 7
+		if day > days_in_month(year, c.month) {
+			day -= 7
+		}
+		days = first.epoch_days() + day - 1
+	case .day_without_leap:
+		days = Date{year: year, month: 1, day: 1}.epoch_days() + c.day - 1
+		if is_leap_year(year) && c.day >= 60 {
+			days++
+		}
+	case .day:
+		days = Date{year: year, month: 1, day: 1}.epoch_days() + c.day
+	}
+	return days * 86400 + c.seconds
+}
+
+fn bad_zone() error {
+	return errors.new("time: malformed time zone data")
+}
+
+fn big_endian(b []u8) i64 {
+	// The first byte has the sign.
+	n := i64(i8(b[0]))
+	for _, c := range b[1:] {
+		n = n << 8 | i64(c)
+	}
+	return n
+}
+
+type ZoneReader struct {
+	data       []u8
+	pos        i64
+	ut_count   i64
+	std_count  i64
+	leap_count i64
+	time_count i64
+	type_count i64
+	name_size  i64
+}
+
+fn (r *ZoneReader) take(n i64) ([]u8, error) {
+	if n > len(r.data) - r.pos {
+		return nil, bad_zone()
+	}
+	r.pos += n
+	return r.data[r.pos - n:r.pos], nil
+}
+
+// Reads a header and returns the version in it.
+fn (r *ZoneReader) header() (u8, error) {
+	head := try r.take(44)
+	if str(head[:4]) != "TZif" {
+		return 0, bad_zone()
+	}
+	var counts [6]i64
+	for i := range 6 {
+		counts[i] = big_endian(head[20 + i * 4:24 + i * 4])
+		if counts[i] < 0 {
+			return 0, bad_zone()
+		}
+	}
+	r.ut_count = counts[0]
+	r.std_count = counts[1]
+	r.leap_count = counts[2]
+	r.time_count = counts[3]
+	r.type_count = counts[4]
+	r.name_size = counts[5]
+	return head[4], nil
+}
+
+// Returns the size of the data after the header if times have width bytes.
+fn (r *ZoneReader) block_size(width i64) i64 {
+	return r.time_count * (width + 1) + r.type_count * 6 + r.name_size + r.leap_count * (width + 4) +
+		r.std_count + r.ut_count
+}
+
+fn parse_rule(s str) (*ZoneRule, error) {
+	p := RuleParser{text: s}
+	rule := &ZoneRule{}
+	rule.standard.name = try p.name()
+	rule.standard.offset = -(try p.time(24))
+	if p.pos == len(s) {
+		return rule, nil
+	}
+	rule.summer = ZoneKind{name: try p.name(), offset: rule.standard.offset + 3600, is_dst: true}
+	if p.pos < len(s) && s[p.pos] != ',' {
+		rule.summer.offset = -(try p.time(24))
+	}
+	if p.pos == len(s) {
+		// Without dates, those of the United States apply by convention.
+		p = RuleParser{text: ",M3.2.0,M11.1.0"}
+	}
+	rule.start = try p.change()
+	rule.end = try p.change()
+	if p.pos != len(p.text) {
+		return nil, bad_rule()
+	}
+	return rule, nil
+}
+
+fn bad_rule() error {
+	return errors.new("time: malformed time zone rule")
+}
+
+type RuleParser struct {
+	text str
+	pos  i64
+}
+
+// Consumes c if it is next.
+fn (p *RuleParser) accept(c u8) bool {
+	if p.pos < len(p.text) && p.text[p.pos] == c {
+		p.pos++
+		return true
+	}
+	return false
+}
+
+fn (p *RuleParser) number(low i64, high i64) (i64, error) {
+	n, used, ok := leading_digits(p.text[p.pos:], 1, 3)
+	if !ok || n < low || n > high {
+		return 0, bad_rule()
+	}
+	p.pos += used
+	return n, nil
+}
+
+// Reads a name of letters, or of any characters between < and >.
+fn (p *RuleParser) name() (str, error) {
+	quoted := p.accept('<')
+	start := p.pos
+	for p.pos < len(p.text) {
+		c := p.text[p.pos]
+		is_letter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if c == '>' || !quoted && !is_letter {
+			break
+		}
+		p.pos++
+	}
+	name := p.text[start:p.pos]
+	if len(name) < 3 || quoted && !p.accept('>') {
+		return "", bad_rule()
+	}
+	return name, nil
+}
+
+// Reads a time such as "-3:30" as seconds.
+fn (p *RuleParser) time(max_hours i64) (i64, error) {
+	sign := i64(1)
+	if p.accept('-') {
+		sign = -1
+	} else {
+		_ = p.accept('+')
+	}
+	total := try p.number(0, max_hours) * 3600
+	if p.accept(':') {
+		total += try p.number(0, 59) * 60
+		if p.accept(':') {
+			total += try p.number(0, 59)
+		}
+	}
+	return sign * total, nil
+}
+
+fn (p *RuleParser) change() (YearlyChange, error) {
+	if !p.accept(',') {
+		return YearlyChange{}, bad_rule()
+	}
+	var c YearlyChange
+	if p.accept('M') {
+		c.form = .weekday
+		c.month = try p.number(1, 12)
+		if !p.accept('.') {
+			return YearlyChange{}, bad_rule()
+		}
+		c.week = try p.number(1, 5)
+		if !p.accept('.') {
+			return YearlyChange{}, bad_rule()
+		}
+		c.day = try p.number(0, 6)
+	} else if p.accept('J') {
+		c.form = .day_without_leap
+		c.day = try p.number(1, 365)
+	} else {
+		c.form = .day
+		c.day = try p.number(0, 365)
+	}
+	c.seconds = 2 * 3600
+	if p.accept('/') {
+		c.seconds = try p.time(167)
+	}
+	return c, nil
+}

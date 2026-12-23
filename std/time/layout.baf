@@ -1,0 +1,436 @@
+// Formatting and parsing with layouts like those of strftime.
+
+import (
+	"errors"
+	"strings"
+)
+
+type Directive struct {
+	code   u8
+	// '-', '.', ':' or 0.
+	flag   u8
+	// Number of digits of a fraction, or 0.
+	digits i64
+}
+
+// Reads the directive after the percent sign before layout[start]. Returns
+// where it ends, and false if there is no such directive.
+fn read_directive(layout str, start i64) (Directive, i64, bool) {
+	var d Directive
+	pos := start
+	if pos < len(layout) && (layout[pos] == '-' || layout[pos] == '.' || layout[pos] == ':') {
+		d.flag = layout[pos]
+		pos++
+	}
+	if pos < len(layout) && (layout[pos] == '3' || layout[pos] == '6' || layout[pos] == '9') {
+		d.digits = i64(layout[pos] - '0')
+		pos++
+	}
+	if pos >= len(layout) {
+		return d, pos, false
+	}
+	d.code = layout[pos]
+	pos++
+	if d.code == 'f' {
+		return d, pos, d.flag == '.' || d.flag == 0 && d.digits > 0
+	}
+	if d.digits > 0 {
+		return d, pos, false
+	}
+	switch d.flag {
+	case '-':
+		return d, pos, strings.index_byte("mdjHIMS", d.code) >= 0
+	case ':':
+		return d, pos, d.code == 'z'
+	case '.':
+		return d, pos, false
+	default:
+		return d, pos, strings.index_byte("YymBbdejAaHIMSpzZFTR%", d.code) >= 0
+	}
+}
+
+// Formats t in UTC. See `DateTime.format`.
+pub fn (t Time) format(layout str) str {
+	return t.utc().format(layout)
+}
+
+// Formats d by a layout such as "%A, %B %-d, %Y at %-I:%M %p". The directives
+// are those of strftime:
+//
+// - Dates: `%Y`, `%y`, `%m`, `%B` (December), `%b` (Dec), `%d`, `%e` (padded with a space), `%j` (day of
+//   the year), `%A` (Sunday), `%a` (Sun), and `%F` for `%Y-%m-%d`
+// - Times: `%H`, `%I` (01 to 12), `%M`, `%S`, `%p` (AM or PM), `%T` for `%H:%M:%S`, and `%R` for `%H:%M`
+// - Fractions of a second: `%3f`, `%6f` and `%9f` digits, the same with a dot as in `%.3f`, and `%.f` for as
+//   many as needed, or nothing
+// - Zones: `%z` (+0100), `%:z` (+01:00), and `%Z` (CET)
+//
+// `%-d` leaves out the padding, also of other numbers, and `%%` is a percent
+// sign. Anything else stays as it is.
+pub fn (d DateTime) format(layout str) str {
+	return str(d.append_format(make([]u8, 0, len(layout) + 32), layout))
+}
+
+// Appends d formatted like `format` does to dst.
+pub fn (d DateTime) append_format(dst []u8, layout str) []u8 {
+	out := dst
+	pos := i64(0)
+	for pos < len(layout) {
+		if layout[pos] != '%' {
+			out = append(out, layout[pos])
+			pos++
+			continue
+		}
+		directive, end, ok := read_directive(layout, pos + 1)
+		if ok {
+			out = d.append_directive(out, directive)
+		} else {
+			out = append(out, ...layout[pos:end])
+		}
+		pos = end
+	}
+	return out
+}
+
+fn (d DateTime) append_directive(out []u8, directive Directive) []u8 {
+	width := i64(2)
+	if directive.flag == '-' {
+		width = 1
+	}
+	switch directive.code {
+	case 'Y':
+		if d.date.year < 0 {
+			return append_padded(append(out, '-'), -d.date.year, 4)
+		}
+		return append_padded(out, d.date.year, 4)
+	case 'y':
+		_, short := floor_div(d.date.year, 100)
+		return append_padded(out, short, 2)
+	case 'm':
+		return append_padded(out, d.date.month, width)
+	case 'B':
+		return append(out, ...month_names[d.date.month - 1])
+	case 'b':
+		return append(out, ...month_names[d.date.month - 1][:3])
+	case 'd':
+		return append_padded(out, d.date.day, width)
+	case 'e':
+		if d.date.day < 10 {
+			return append_padded(append(out, ' '), d.date.day, 1)
+		}
+		return append_padded(out, d.date.day, 2)
+	case 'j':
+		if width == 2 {
+			width = 3
+		}
+		return append_padded(out, d.date.year_day(), width)
+	case 'A':
+		return append(out, ...d.date.weekday().string())
+	case 'a':
+		return append(out, ...d.date.weekday().string()[:3])
+	case 'H':
+		return append_padded(out, d.hour, width)
+	case 'I':
+		return append_padded(out, (d.hour + 11) % 12 + 1, width)
+	case 'M':
+		return append_padded(out, d.minute, width)
+	case 'S':
+		return append_padded(out, d.second, width)
+	case 'p':
+		if d.hour < 12 {
+			return append(out, ..."AM")
+		}
+		return append(out, ..."PM")
+	case 'f':
+		return append_fraction(out, d.nanosecond, directive)
+	case 'z':
+		return append_offset(out, d.offset, directive.flag == ':')
+	case 'Z':
+		return append(out, ...d.zone_name())
+	case 'F':
+		return d.append_format(out, "%Y-%m-%d")
+	case 'T':
+		return d.append_format(out, "%H:%M:%S")
+	case 'R':
+		return d.append_format(out, "%H:%M")
+	default:
+		return append(out, '%')
+	}
+}
+
+// Appends n, which is not negative, with at least width digits.
+fn append_padded(out []u8, n i64, width i64) []u8 {
+	size := width
+	scale := i64(1)
+	for range width - 1 {
+		scale *= 10
+	}
+	for n / scale >= 10 {
+		scale *= 10
+		size++
+	}
+	padded := out
+	for range size {
+		padded = append(padded, '0' + u8(n / scale % 10))
+		scale /= 10
+	}
+	return padded
+}
+
+fn append_fraction(out []u8, nanosecond i64, directive Directive) []u8 {
+	n := nanosecond
+	digits := directive.digits
+	if digits == 0 {
+		if n == 0 {
+			return out
+		}
+		digits = 9
+		for n % 10 == 0 {
+			n /= 10
+			digits--
+		}
+	} else {
+		for range 9 - digits {
+			n /= 10
+		}
+	}
+	if directive.flag == '.' {
+		return append_padded(append(out, '.'), n, digits)
+	}
+	return append_padded(out, n, digits)
+}
+
+// Appends an offset, with seconds only if it has any.
+fn append_offset(out []u8, offset i64, has_colon bool) []u8 {
+	sign := u8('+')
+	n := offset
+	if n < 0 {
+		sign = '-'
+		n = -n
+	}
+	text := append_padded(append(out, sign), n / 3600, 2)
+	if has_colon {
+		text = append(text, ':')
+	}
+	text = append_padded(text, n % 3600 / 60, 2)
+	if n % 60 == 0 {
+		return text
+	}
+	if has_colon {
+		text = append(text, ':')
+	}
+	return append_padded(text, n % 60, 2)
+}
+
+// Parses s by a layout with the directives of `DateTime.format`, except `%j`
+// and `%Z`, whose names are ambiguous. The date has to be complete. The time
+// defaults to midnight and the offset to that of UTC.
+//
+// Numbers may lack their padding, and names may be in any case. A weekday has
+// to be that of the date. `%y` is a year from 1969 to 2068.
+pub fn parse(layout str, s str) (DateTime, error) {
+	return parse_in(layout, s, nil)
+}
+
+// Like `parse`, but a time without an offset is one that clocks in zone show.
+// With an offset, the result is in zone as well.
+pub fn parse_in(layout str, s str, zone *Zone) (DateTime, error) {
+	p := LayoutParser{text: s, weekday: -1}
+	try p.read(layout)
+	if p.pos != len(s) || !p.has_year || !p.date.is_valid() {
+		return DateTime{}, p.mismatch()
+	}
+	if p.weekday >= 0 && p.weekday != i64(p.date.weekday()) {
+		return DateTime{}, p.mismatch()
+	}
+	hour := p.hour
+	if p.has_half {
+		if hour < 1 || hour > 12 {
+			return DateTime{}, p.mismatch()
+		}
+		hour = hour % 12 + p.half * 12
+	}
+	if !p.has_offset {
+		return p.date.at(hour, p.minute, p.second, zone).add(nanoseconds(p.nanosecond)), nil
+	}
+	own := zone
+	if zone == nil && p.offset != 0 {
+		own = fixed_zone(str(append_offset(nil, p.offset, true)), p.offset)
+	}
+	clock := p.date.at(hour, p.minute, p.second, nil).time().unix()
+	return unix(clock - p.offset, p.nanosecond).in_zone(own), nil
+}
+
+type LayoutParser struct {
+	text       str
+	pos        i64
+	date       Date
+	has_year   bool
+	weekday    i64
+	hour       i64
+	has_half   bool
+	half       i64
+	minute     i64
+	second     i64
+	nanosecond i64
+	offset     i64
+	has_offset bool
+}
+
+fn (p *LayoutParser) mismatch() error {
+	return errors.new("time: \"" + p.text + "\" does not match the layout")
+}
+
+fn (p *LayoutParser) read(layout str) error {
+	pos := i64(0)
+	for pos < len(layout) {
+		if layout[pos] != '%' {
+			try p.expect(layout[pos])
+			pos++
+			continue
+		}
+		directive, end, ok := read_directive(layout, pos + 1)
+		if !ok || directive.code == 'j' || directive.code == 'Z' {
+			return errors.new("time: cannot parse the directive \"" + layout[pos:end] + "\"")
+		}
+		try p.read_directive(directive)
+		pos = end
+	}
+	return nil
+}
+
+fn (p *LayoutParser) read_directive(directive Directive) error {
+	switch directive.code {
+	case 'Y':
+		p.date.year = try p.number(4, 4, 0, 9999)
+		p.has_year = true
+	case 'y':
+		p.date.year = 1900 + try p.number(2, 2, 0, 99)
+		if p.date.year < 1969 {
+			p.date.year += 100
+		}
+		p.has_year = true
+	case 'm':
+		p.date.month = try p.number(1, 2, 1, 12)
+	case 'B', 'b':
+		names := month_names
+		p.date.month = 1 + try p.name(names[:], directive.code == 'b')
+	case 'e':
+		if p.pos < len(p.text) && p.text[p.pos] == ' ' {
+			p.pos++
+		}
+		p.date.day = try p.number(1, 2, 1, 31)
+	case 'd':
+		p.date.day = try p.number(1, 2, 1, 31)
+	case 'A', 'a':
+		names := weekday_names
+		p.weekday = try p.name(names[:], directive.code == 'a')
+	case 'H':
+		p.hour = try p.number(1, 2, 0, 23)
+	case 'I':
+		p.hour = try p.number(1, 2, 1, 12)
+	case 'M':
+		p.minute = try p.number(1, 2, 0, 59)
+	case 'S':
+		p.second = try p.number(1, 2, 0, 59)
+	case 'p':
+		p.half = try p.name([]str{"AM", "PM"}, false)
+		p.has_half = true
+	case 'f':
+		try p.fraction(directive)
+	case 'z':
+		try p.zone_offset(directive.flag == ':')
+	case 'F':
+		try p.read("%Y-%m-%d")
+	case 'T':
+		try p.read("%H:%M:%S")
+	case 'R':
+		try p.read("%H:%M")
+	default:
+		try p.expect('%')
+	}
+	return nil
+}
+
+fn (p *LayoutParser) expect(c u8) error {
+	if p.pos >= len(p.text) || p.text[p.pos] != c {
+		return p.mismatch()
+	}
+	p.pos++
+	return nil
+}
+
+// Reads up to max_digits digits, and leaves any further ones.
+fn (p *LayoutParser) number(min_digits i64, max_digits i64, low i64, high i64) (i64, error) {
+	n := i64(0)
+	start := p.pos
+	for p.pos < len(p.text) && p.pos - start < max_digits && is_ascii_digit(p.text[p.pos]) {
+		n = n * 10 + i64(p.text[p.pos] - '0')
+		p.pos++
+	}
+	if p.pos - start < min_digits || n < low || n > high {
+		return 0, p.mismatch()
+	}
+	return n, nil
+}
+
+// Reads one of names, or the first 3 letters of one, and returns its index.
+fn (p *LayoutParser) name(names []str, is_short bool) (i64, error) {
+	for i, name := range names {
+		size := len(name)
+		if is_short {
+			size = 3
+		}
+		if len(p.text) - p.pos >= size && strings.equal_fold(p.text[p.pos:p.pos + size], name[:size]) {
+			p.pos += size
+			return i, nil
+		}
+	}
+	return 0, p.mismatch()
+}
+
+fn (p *LayoutParser) fraction(directive Directive) error {
+	if directive.flag == '.' {
+		if directive.digits == 0 && (p.pos >= len(p.text) || p.text[p.pos] != '.') {
+			return nil
+		}
+		try p.expect('.')
+	}
+	min_digits := directive.digits
+	max_digits := directive.digits
+	if directive.digits == 0 {
+		min_digits = 1
+		max_digits = 9
+	}
+	start := p.pos
+	p.nanosecond = try p.number(min_digits, max_digits, 0, 999999999)
+	for range 9 - (p.pos - start) {
+		p.nanosecond *= 10
+	}
+	return nil
+}
+
+// Reads Z or an offset in hours and minutes.
+fn (p *LayoutParser) zone_offset(has_colon bool) error {
+	p.has_offset = true
+	p.offset = 0
+	if p.pos >= len(p.text) {
+		return p.mismatch()
+	}
+	sign := p.text[p.pos]
+	p.pos++
+	if sign == 'Z' {
+		return nil
+	}
+	if sign != '+' && sign != '-' {
+		return p.mismatch()
+	}
+	p.offset = try p.number(2, 2, 0, 23) * 3600
+	if has_colon {
+		try p.expect(':')
+	}
+	p.offset += try p.number(2, 2, 0, 59) * 60
+	if sign == '-' {
+		p.offset = -p.offset
+	}
+	return nil
+}

@@ -618,6 +618,38 @@ stack, misuse of a `sync` type, and missing randomness end the process even insi
 `http.Server` contains the panics of handlers: it closes the connection and calls `on_panic`, which by default
 prints the panic and its trace.
 
+## Dates, Times & Time Zones {#time}
+
+A `time.Time` is an instant. A `time.Date` is a day of the calendar, and a `time.DateTime` is what the calendar and
+the clocks in a time zone show at an instant. `time/tz` loads zones from the time zone database of the system:
+
+```baf title="dates.baf"
+import (
+    "fmt"
+    "time"
+    "time/tz"
+)
+
+fn main() error {
+    paris := try tz.load("Europe/Paris")
+    start := time.Date{year: 2026, month: 3, day: 28}.at(9, 0, 0, paris)
+    next := start.add_days(1)
+    fmt.println(next.format("%A, %B %-d, %R %Z"))         // Sunday, March 29, 09:00 CEST
+    fmt.println(next.time().sub(start.time()).string())   // 23h0m0s: the clocks changed
+
+    due := try time.parse_in("%F %R", "2026-12-23 17:30", paris)
+    fmt.println(due.time().string())                      // 2026-12-23T16:30:00Z
+    fmt.println(time.now().in_zone(tz.local()).string())
+
+    timeout := try time.parse_duration("1h30m")
+    fmt.printf("%d minutes\n", timeout.milliseconds() / 60000) // 90 minutes
+    return nil
+}
+```
+
+Layouts use the directives of `strftime`; [`DateTime.format`](../stdlib/#time) lists them. A minimal container image
+may lack the database: install its `tzdata` package.
+
 ## Memory Management & GC {#gc}
 
 Heap allocations (`new(T)`, slices, maps, boxed values, and escaped `&local` bindings)

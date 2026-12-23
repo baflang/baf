@@ -23,6 +23,7 @@
     { title: "Dynamic Values: any & unbox<T>", page: "Guide", url: "./guide/#dynamic-any", desc: "Runtime type-safe boxing and unboxing with unbox<T>(val)." },
     { title: "Attributes & comptime", page: "Guide", url: "./guide/#comptime", desc: "attr type structs, @Attr annotations, comptime if, comptime for fields_of<T>()." },
     { title: "Structured Concurrency (task)", page: "Guide", url: "./guide/#concurrency", desc: "task.scope, task.with_timeout, task.supervise, task.shield, s.spawn, M:N netpoller." },
+    { title: "Dates, Times & Time Zones", page: "Guide", url: "./guide/#time", desc: "time.Date, DateTime, strftime layouts, parse_duration, and zones with time/tz." },
     { title: "Memory & Garbage Collection", page: "Guide", url: "./guide/#gc", desc: "Precise shadow-stack mark-and-sweep GC, escape analysis, BafGcFrame." },
     { title: "Testing & Benchmarking", page: "Guide", url: "./guide/#testing", desc: "xxx.test.baf and xxx.bench.baf files, testing.T, bench.B, baf test, baf bench." },
     { title: "Automatic HTTPS", page: "Guide", url: "./autocert/", desc: "Deploy net/acme/autocert: challenges, firewalls, staging, rate limits, certbot migration." },
