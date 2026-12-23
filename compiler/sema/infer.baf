@@ -367,6 +367,88 @@ fn knows_params(lit *syntax.FuncLit, hint *ClosureHint) bool {
 	return true
 }
 
+// Returns the type parameter that pattern is, or "" if it is another type.
+fn (inf *Inference) type_param(pattern *syntax.TypeExpr) str {
+	named := pattern.as_named()
+	if named != nil && named.pkg == "" && len(named.args) == 0 && inf.params[named.name] {
+		return named.name
+	}
+	return ""
+}
+
+// What an expression is made of if it consists only of numeric literals.
+type UntypedNumber enum {
+	none, integer, char, float
+}
+
+fn untyped_number(e *syntax.Expr) UntypedNumber {
+	switch e.node {
+	case .int_lit(n):
+		if n.is_char {
+			return .char
+		}
+		return .integer
+	case .float_lit(_):
+		return .float
+	case .unary(n):
+		switch n.op {
+		case .plus, .minus:
+			return untyped_number(n.operand)
+		default:
+			return .none
+		}
+	case .binary(n):
+		switch n.op {
+		case .plus, .minus, .star, .slash, .percent, .amp, .pipe, .caret, .shl, .shr:
+		default:
+			return .none
+		}
+		left := untyped_number(n.left)
+		right := untyped_number(n.right)
+		if left == .none || right == .none {
+			return .none
+		}
+		if right == .float {
+			return right
+		}
+		return left
+	default:
+		return .none
+	}
+}
+
+// Returns the type of the type parameter name of tmpl, which only the arguments
+// at the indexes in numbers can tell. A `float` constraint or a literal with a
+// fraction makes it f64. Otherwise the first literal decides, as it does alone.
+fn (inf *Inference) default_number(
+	name str, tmpl *syntax.FuncDecl, pkg i64, args []*syntax.Expr, numbers []i64,
+	pattern_of fn(i64) *syntax.TypeExpr,
+) *Type {
+	types := inf.c.types
+	for _, param := range tmpl.type_params {
+		if param.name == name && inf.c.builtin_constraint(param.constraint, pkg) == "float" {
+			return types.f64_t
+		}
+	}
+	var first UntypedNumber = .none
+	for _, i := range numbers {
+		if inf.type_param(pattern_of(i)) != name {
+			continue
+		}
+		kind := untyped_number(args[i])
+		if kind == .float {
+			return types.f64_t
+		}
+		if first == .none {
+			first = kind
+		}
+	}
+	if first == .char {
+		return types.u8_t
+	}
+	return types.i64_t
+}
+
 // Checks the arguments of a call of the generic function tmpl, and infers its
 // type arguments from them. Returns nil after an error.
 fn (c *Checker) infer_call(
@@ -399,7 +481,22 @@ fn (c *Checker) infer_call(
 		c.error(span, "conflicting inferred type arguments in generic call")
 		return false
 	}
-	// First check all arguments that are no closures.
+	// Checks the argument i, whose literals get the type hint, and binds what
+	// its type tells.
+	bind := (i i64, hint *Type) bool => {
+		arg := n.args[i]
+		t := c.check_expr(arg, hint)
+		if t == nil {
+			return false
+		}
+		if n.is_spread && i + 1 == len(n.args) && is_variadic && t.is_slice() {
+			t = t.elem
+		}
+		return unify(i, t)
+	}
+	// First check all arguments that are no closures. A number without a type of
+	// its own waits for the others, as in `min(1, x)`, which can tell its type.
+	var numbers []i64
 	for i, arg := range n.args {
 		pattern := pattern_of(i)
 		// An untyped `{...}` does not bind type parameters: it is checked against
@@ -407,24 +504,34 @@ fn (c *Checker) infer_call(
 		if pattern == nil || arg.as_func_lit() != nil || arg.is_untyped_brace() {
 			continue
 		}
-		// An earlier argument may fix the type of a numeric literal here.
-		spreads := n.is_spread && i + 1 == len(n.args)
+		is_spread := n.is_spread && i + 1 == len(n.args)
+		name := inf.type_param(pattern)
+		if !is_spread && name != "" && untyped_number(arg) != .none {
+			numbers = append(numbers, i)
+			continue
+		}
+		// An earlier argument may fix the type of a literal in this one.
 		var hint *Type = nil
-		named := pattern.as_named()
-		if !spreads && named != nil && named.pkg == "" && len(named.args) == 0 {
-			bound := inf.bindings[named.name]
+		if !is_spread && name != "" {
+			bound := inf.bindings[name]
 			if bound != nil && bound.is_plain_numeric() {
 				hint = bound
 			}
 		}
-		t := c.check_expr(arg, hint)
-		if t == nil {
+		if !bind(i, hint) {
 			return nil
 		}
-		if spreads && is_variadic && t.is_slice() {
-			t = t.elem
+	}
+	for _, i := range numbers {
+		name := inf.type_param(pattern_of(i))
+		hint := inf.bindings[name]
+		if hint == nil {
+			hint = inf.default_number(name, tmpl, pkg, n.args, numbers, pattern_of)
 		}
-		if !unify(i, t) {
+		if !hint.is_plain_numeric() {
+			hint = nil
+		}
+		if !bind(i, hint) {
 			return nil
 		}
 	}

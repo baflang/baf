@@ -18,7 +18,7 @@
     { title: "Types & Declarations", page: "Guide", url: "./guide/#types", desc: "i8..i64, u8..u64, f32, f64, bool, str, any, slices, maps, structs, pointers." },
     { title: "Control Flow & switch", page: "Guide", url: "./guide/#control-flow", desc: "if/else, for/range loops, non-fallthrough switch, tagless switch, defer." },
     { title: "Functions, Methods & Closures", page: "Guide", url: "./guide/#functions", desc: "Explicit return types, void, multi-return tuples, receivers, arrow closures, bound methods." },
-    { title: "Generics & Implicit Interfaces", page: "Guide", url: "./guide/#generics", desc: "Monomorphized <T>, comparable constraint, implicit interfaces, Mapper<T>." },
+    { title: "Generics & Implicit Interfaces", page: "Guide", url: "./guide/#generics", desc: "Monomorphized <T>, comparable, ordered, number, integer and float constraints, implicit interfaces, Mapper<T>." },
     { title: "Error Handling: try, catch, or", page: "Guide", url: "./guide/#errors", desc: "error interface, try propagation, catch blocks, or fallbacks for maps/ptrs/tuples." },
     { title: "Dynamic Values: any & unbox<T>", page: "Guide", url: "./guide/#dynamic-any", desc: "Runtime type-safe boxing and unboxing with unbox<T>(val)." },
     { title: "Attributes & comptime", page: "Guide", url: "./guide/#comptime", desc: "attr type structs, @Attr annotations, comptime if, comptime for fields_of<T>()." },

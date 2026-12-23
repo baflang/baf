@@ -1,0 +1,384 @@
+// Exponentials, logarithms and powers. The method and the polynomials are those
+// of Arm's optimized routines, except for expm1, which is FreeBSD's. See LICENSE.
+
+// Returns e^x.
+pub fn exp<T float>(x T) T {
+	return T(exp_f64(f64(x)))
+}
+
+// Returns 2^x.
+pub fn exp2<T float>(x T) T {
+	return T(exp2_f64(f64(x)))
+}
+
+// Returns e^x - 1, which is more accurate than `exp(x) - 1` for x near 0.
+pub fn expm1<T float>(x T) T {
+	return T(expm1_f64(f64(x)))
+}
+
+// Returns the natural logarithm of x. It is -inf for 0 and NaN for a negative x.
+pub fn log<T float>(x T) T {
+	return T(log_f64(f64(x)))
+}
+
+// Returns the logarithm of x to base 2, which is exact for a power of 2.
+pub fn log2<T float>(x T) T {
+	return T(log_scaled(f64(x), 1.4426950407214463, 1.6751713164886512e-10))
+}
+
+// Returns the logarithm of x to base 10, which is exact for a power of 10.
+pub fn log10<T float>(x T) T {
+	return T(log_scaled(f64(x), 0.4342944818781689, 2.5082946711645275e-11))
+}
+
+// Returns log(1 + x), which is more accurate than `log(1 + x)` for x near 0.
+pub fn log1p<T float>(x T) T {
+	return T(log1p_f64(f64(x)))
+}
+
+// Returns x raised to the power y.
+//
+// - pow(x, 0) and pow(1, y) are 1, even for NaN.
+// - A negative x has a power only for integers y. It is NaN for others.
+// - pow(0, y) is infinite for a negative y. It is negative if x is -0.0 and y is odd.
+pub fn pow<T float>(x T, y T) T {
+	return T(pow_f64(f64(x), f64(y)))
+}
+
+fn exp_f64(x f64) f64 {
+	if is_nan(x) {
+		return x
+	}
+	return exp_sum(x, 0.0, false)
+}
+
+fn exp2_f64(x f64) f64 {
+	if is_nan(x) {
+		return x
+	}
+	if x >= 1024.0 {
+		return inf
+	}
+	if x <= -1075.0 {
+		return 0.0
+	}
+	// x = k/128 + r
+	steps := x * 128.0 + round_shift
+	k := f64_bits(steps)
+	r := x - (steps - round_shift) / 128.0
+	return exp_from(k, r * ln2, 0, abs(x) >= 928.0)
+}
+
+// 1.5 * 2^52. Adding it rounds a number to an integer, which is then in the lower
+// bits of the sum.
+const round_shift f64 = 6755399441055744.0
+
+// Returns e^(x + tail), negated if is_negative. The magnitude of tail must be
+// below 2^-15 and that of x. x may be infinite.
+fn exp_sum(x f64, tail f64, is_negative bool) f64 {
+	sign_bias := u64(0)
+	if is_negative {
+		sign_bias = 0x800 << 7
+	}
+	size := abs(x)
+	if size < 5.551115123125783e-17 {
+		if is_negative {
+			return -1.0 - x
+		}
+		return 1.0 + x
+	}
+	if size >= 1024.0 {
+		result := inf
+		if x < 0.0 {
+			result = 0.0
+		}
+		if is_negative {
+			return -result
+		}
+		return result
+	}
+	// x = k*ln(2)/128 + r. ln(2)/128 is the sum of two constants, so that r is accurate.
+	steps := x * 184.6649652337873 + round_shift
+	k := f64_bits(steps)
+	count := steps - round_shift
+	r := x + count * -0.005415212348111709 + count * -1.2864023111638346e-14 + tail
+	return exp_from(k, r, sign_bias, size >= 512.0)
+}
+
+// Returns 2^(k/128) * e^r, where r is at most ln(2)/256 and k is in the lower bits
+// of steps. sign_bias goes to the sign bit. is_extreme says that the result may
+// be too large or too small for the direct way.
+fn exp_from(steps u64, r f64, sign_bias u64, is_extreme bool) f64 {
+	index := i64(steps & 127) * 2
+	scale_bits := exp_table[index + 1] + ((steps + sign_bias) << 45)
+	square := r * r
+	rest := f64_from_bits(exp_table[index]) + r + square * (0.49999999999996786 + r * 0.16666666666665886) +
+		square * square * (0.0416666808410674 + r * 0.008333335853059549)
+	if is_extreme {
+		return exp_extreme(rest, scale_bits, steps)
+	}
+	scale := f64_from_bits(scale_bits)
+	return scale + scale * rest
+}
+
+// Returns scale * (1 + rest), where the exponent in scale_bits may have overflowed
+// into the sign bit.
+fn exp_extreme(rest f64, scale_bits u64, steps u64) f64 {
+	if steps & 0x80000000 == 0 {
+		scale := f64_from_bits(scale_bits - (1009 << 52))
+		return (scale + scale * rest) * 5.486124068793689e+303
+	}
+	scale := f64_from_bits(scale_bits + (1022 << 52))
+	y := scale + scale * rest
+	if abs(y) < 1.0 {
+		// The result is subnormal. Round to its precision here, not twice.
+		one := copysign(1.0, y)
+		low := scale - y + scale * rest
+		high := one + y
+		low += one - high + y
+		y = copysign(high + low - one, y)
+	}
+	return y * min_normal
+}
+
+fn expm1_f64(x f64) f64 {
+	size := abs(x)
+	if is_nan(x) || size < 5.551115123125783e-17 {
+		return x
+	}
+	if x > 709.782712893384 {
+		return inf
+	}
+	if x < -38.816242111356935 {
+		return -1.0
+	}
+	// x = k*ln(2) + r, where c is what rounding took from r.
+	k := 0
+	c := 0.0
+	if size > 0.34657359027997264 {
+		if size < 1.0397207708399179 {
+			k = 1
+		} else {
+			k = i64(1.4426950408889634 * size + 0.5)
+		}
+		if x < 0.0 {
+			k = -k
+		}
+		high := x - f64(k) * 6.93147180369123816490e-01
+		low := f64(k) * 1.90821492927058770002e-10
+		x = high - low
+		c = high - x - low
+	}
+	half := 0.5 * x
+	square := x * half
+	r1 := 1.0 + square * (-3.33333333333331316428e-02 + square * (1.58730158725481460165e-03 +
+		square * (-7.93650757867487942473e-05 + square * (4.00821782732936239552e-06 +
+			square * -2.01099218183624371326e-07))))
+	t := 3.0 - r1 * half
+	below := square * ((r1 - t) / (6.0 - x * t))
+	if k == 0 {
+		return x - (x * below - square)
+	}
+	below = x * (below - c) - c - square
+	// The result is 2^k * (1 + x - below) - 1.
+	if k == -1 {
+		return 0.5 * (x - below) - 0.5
+	}
+	if k == 1 {
+		if x < -0.25 {
+			return -2.0 * (below - (x + 0.5))
+		}
+		return 1.0 + 2.0 * (x - below)
+	}
+	if k < 0 || k > 56 {
+		y := x - below + 1.0
+		if k == 1024 {
+			return y * 2.0 * two1023 - 1.0
+		}
+		return y * power_of_two(k) - 1.0
+	}
+	if k < 20 {
+		return (x - below + (1.0 - power_of_two(-k))) * power_of_two(k)
+	}
+	return (x - (below + power_of_two(-k)) + 1.0) * power_of_two(k)
+}
+
+// Returns log(x) as a sum whose first number is the nearest to it, for a finite x
+// above 0. Its relative error is below 2^-67.
+fn log_parts(x f64) (f64, f64) {
+	bits := f64_bits(x)
+	if x < min_normal {
+		bits = f64_bits(x * two52) - (52 << 52)
+	}
+	// x = 2^k * z. c is near z, and r = z/c - 1.
+	offset := bits - 0x3fe6955500000000
+	index := i64(offset >> 45 & 127) * 3
+	k := f64(i64(offset) >> 52)
+	z_bits := bits - (offset & 0xfff0000000000000)
+	z := f64_from_bits(z_bits)
+	inverse := log_table[index]
+	log_c := log_table[index + 1]
+	log_c_tail := log_table[index + 2]
+	// Split r so that r_high and its square are exact.
+	z_high := f64_from_bits((z_bits + (1 << 31)) & high_mask)
+	r_high := z_high * inverse - 1.0
+	r_low := (z - z_high) * inverse
+	r := r_high + r_low
+
+	// k*ln(2) + log(c) + r
+	t1 := k * 0.6931471805598903 + log_c
+	t2 := t1 + r
+	low1 := k * 5.497923018708371e-14 + log_c_tail
+	low2 := t1 - t2 + r
+	// - r*r/2
+	half := -0.5 * r
+	half_square := r * half
+	half_high := -0.5 * r_high
+	half_high_square := r_high * half_high
+	high := t2 + half_high_square
+	low3 := r_low * (half + half_high)
+	low4 := t2 - high + half_high_square
+	// + r^3/3 - ...
+	rest := r * half_square * (-0.6666666666666679 + r * 0.5000000000000007 +
+		half_square * (0.7999999995323976 + r * -0.6666666663487739 +
+			half_square * (-1.142909628459501 + r * 1.0000415263675542)))
+	low := low1 + low2 + low3 + low4 + rest
+	sum := high + low
+	return sum, high - sum + low
+}
+
+// Returns the logarithm of a number that log_parts does not take, and whether x is one.
+fn log_special(x f64) (f64, bool) {
+	if x > 0.0 && x <= max_f64 {
+		return 0.0, false
+	}
+	if x == 0.0 {
+		return -inf, true
+	}
+	if x < 0.0 {
+		return nan, true
+	}
+	return x, true
+}
+
+fn log_f64(x f64) f64 {
+	special, is_special := log_special(x)
+	if is_special {
+		return special
+	}
+	high, _ := log_parts(x)
+	return high
+}
+
+// Returns log(x) * (scale_high + scale_low), where scale_high has 32 bits.
+fn log_scaled(x f64, scale_high f64, scale_low f64) f64 {
+	special, is_special := log_special(x)
+	if is_special {
+		return special
+	}
+	sum, tail := log_parts(x)
+	high := high_part(sum)
+	low := sum - high + tail
+	return high * scale_high + (sum * scale_low + low * scale_high)
+}
+
+fn log1p_f64(x f64) f64 {
+	size := abs(x)
+	if size < 1.4901161193847656e-08 {
+		if size < 1.1102230246251565e-16 {
+			return x
+		}
+		return x - x * x * (0.5 - x * 0.3333333333333333)
+	}
+	special, is_special := log_special(1.0 + x)
+	if is_special {
+		return special
+	}
+	// What rounding takes from 1 + x changes its logarithm by about lost / sum.
+	sum := 1.0 + x
+	lost := x - (sum - 1.0)
+	if x >= 1.0 {
+		lost = 1.0 - (sum - x)
+	}
+	high, low := log_parts(sum)
+	return high + (low + lost / sum)
+}
+
+type Parity enum {
+	fraction, odd, even
+}
+
+// Returns what kind of integer a finite y other than 0 is, if any.
+fn parity(y f64) Parity {
+	mantissa, exponent := integer_parts(abs(y))
+	if exponent > 0 {
+		return .even
+	}
+	if exponent < -52 {
+		return .fraction
+	}
+	one := u64(1) << u64(-exponent)
+	if mantissa & (one - 1) != 0 {
+		return .fraction
+	}
+	if mantissa & one != 0 {
+		return .odd
+	}
+	return .even
+}
+
+fn pow_f64(x f64, y f64) f64 {
+	if y == 0.0 || x == 1.0 {
+		return 1.0
+	}
+	if is_nan(x) || is_nan(y) {
+		return nan
+	}
+	size := abs(x)
+	if is_inf(y) {
+		if size == 1.0 {
+			return 1.0
+		}
+		if (size < 1.0) == (y > 0.0) {
+			return 0.0
+		}
+		return inf
+	}
+	is_negative := false
+	if signbit(x) {
+		kind := parity(y)
+		if kind == .fraction && x != 0.0 && !is_inf(x) {
+			return nan
+		}
+		is_negative = kind == .odd
+	}
+	if x == 0.0 || is_inf(x) {
+		result := 0.0
+		if (x == 0.0) == (y < 0.0) {
+			result = inf
+		}
+		if is_negative {
+			return -result
+		}
+		return result
+	}
+	log_high, log_low := log_parts(size)
+	// Beyond these, the result is infinite, 0, or as close to 1 as a number can be.
+	if abs(y) >= 9.223372036854775808e18 {
+		if size == 1.0 {
+			return 1.0
+		}
+		if (size > 1.0) == (y > 0.0) {
+			return inf
+		}
+		return 0.0
+	}
+	if abs(y) < 2.710505431213761e-20 {
+		return 1.0
+	}
+	// Split both factors into halves of 26 bits, whose product is exact.
+	y_high := f64_from_bits(f64_bits(y) & (0xffffffffffffffff << 27))
+	log_half := f64_from_bits(f64_bits(log_high) & (0xffffffffffffffff << 27))
+	log_rest := log_high - log_half + log_low
+	return exp_sum(y_high * log_half, (y - y_high) * log_half + y * log_rest, is_negative)
+}

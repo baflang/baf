@@ -215,10 +215,21 @@ fn (b *Box<T>) transform<U>(f fn(T) U) Box<U> {
 fn contains<T comparable>(items []T, target T) bool { ... }
 ```
 
-- Constraints on type parameters may be omitted (unconstrained), `comparable`, `any`, or an interface type (including a parameterized generic interface such as `Mapper<T>`).
+- Constraints on type parameters may be omitted (unconstrained), one of the built-in constraints below, `any`, or an interface type (including a parameterized generic interface such as `Mapper<T>`).
+
+  | Constraint | Types it allows |
+  | :--- | :--- |
+  | `comparable` | Types that `==` applies to and that can be map keys |
+  | `ordered` | Types that `<` applies to: integers, floats and `str` |
+  | `number` | Integers and floats |
+  | `integer` | `i8` to `i64` and `u8` to `u64` |
+  | `float` | `f32` and `f64` |
+
+  `ordered`, `number`, `integer` and `float` have this meaning only as constraints, and an interface or alias of that name in the same package hides them. Enums satisfy none of the four.
 - Generic functions, types, and methods are **monomorphized** at compile time.
 - Nested generic closing delimiters (`Box<Box<i64>>`) are parsed without whitespace ambiguity.
 - Type arguments on generic calls are inferred from arguments when possible and can be supplied explicitly (`identity<i64>(42)`).
+- Arguments made only of numeric literals take the type that the other arguments give a type parameter, wherever they stand: for `x` of type `u8`, both `min(x, 3)` and `min(3, x)` are of type `u8`. If there are only literals, the type is `f64` when the constraint is `float` or one of them is a floating-point literal, and otherwise that of the first (`i64`, or `u8` for a character).
 
 ### 6.2 Implicit Interfaces
 Interfaces define a set of method signatures. Any concrete type (or pointer type) implementing all required methods satisfies the interface implicitly without an `implements` clause:

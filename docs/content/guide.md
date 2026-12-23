@@ -229,7 +229,18 @@ fn main() void {
 ## Generics & Implicit Interfaces {#generics}
 
 Generics use `<T>` on functions, structs, methods, and interfaces, and are monomorphized at compile time.
-Constraints may be omitted, `comparable`, `any`, or any interface type.
+Constraints may be omitted, `any`, any interface type, or built in: `comparable` (works with `==`),
+`ordered` (works with `<`: numbers and `str`), `number`, `integer` and `float`.
+
+```baf
+fn largest<T ordered>(items []T, fallback T) T {
+    best := fallback
+    for _, item := range items {
+        if item > best { best = item }
+    }
+    return best
+}
+```
 
 <div class="callout">
 <strong>Method Generics &amp; Interface Satisfaction</strong>

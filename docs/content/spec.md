@@ -81,7 +81,7 @@ Executables start in root package `fn main() void` or `fn main() error`.
 
 ## 6. Generics, Interfaces & `any` {#generics}
 
-- **Monomorphization:** Generic functions, structs, and methods `<T>` compile to specialized code; constraints may be unconstrained, `comparable`, `any`, or an interface.
+- **Monomorphization:** Generic functions, structs, and methods `<T>` compile to specialized code; constraints may be unconstrained, `comparable`, `ordered` (numbers and `str`), `number`, `integer`, `float`, `any`, or an interface. Numeric literals take the type that the other arguments of a call give a type parameter.
 - **Implicit interfaces:** Fat pointers `{type_info*, data*}`. Generic methods use static dispatch only and do not satisfy interface methods; non-generic methods on generic types (e.g. `Box<i64>`) do participate. Interface-to-interface widening preserves `nil` and the dynamic type, and does not allocate.
 - **`any` & `unbox<T>`:** Preserves exact source type identity. `unbox<T>(v)` returns `(T, bool)` (zero value + `false` on mismatch) for an interface or `any` value `v`; an interface `T` succeeds when the dynamic type implements it. Typed `nil` retains its type and unboxes cleanly.
 
