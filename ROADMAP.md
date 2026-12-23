@@ -15,8 +15,8 @@ Remaining work for Baf across language features, networking, tooling, and librar
   - AArch64 test suites and assembly review (including the AArch64 `clone` path in [insncount](std/crypto/internal/insncount)).
   - `crypto/x509`: RFC 4518 string preparation for `DirectoryName` comparisons, caller-selected initial policy OIDs, and policy qualifier outputs.
   - Post-quantum authentication: recheck the ML-DSA TLS binding and code points once [draft-ietf-tls-mldsa](https://datatracker.ietf.org/doc/draft-ietf-tls-mldsa/) is final, and verify hybrid key agreement + PQ auth against it.
-  - Vectors: finish KAT, [Wycheproof](https://github.com/C2SP/wycheproof), and NIST ACVP coverage (including malformed inputs and implicit rejection).
-  - Fuzzing: coverage guidance and fuzz targets for `net/http` request/response parsing.
+  - Vectors: finish KAT and NIST ACVP coverage (including malformed inputs and implicit rejection).
+  - Fuzzing: coverage guidance and fuzz targets for `net/http` response parsing.
   - Interoperability: cover remaining cipher suites, groups, signature schemes, strict-policy rejections, and downgrades in [tools/tls_interop.sh](tools/tls_interop.sh).
   - Regression & security: run full debug/optimized suites on both Linux architectures, complete independent security review, document algorithms/limits in [std/README.md](std/README.md), and revisit TLS/NIST guidance and post-quantum trust anchors before each release.
 - [ ] **TLS performance (AArch64).** x86-64 AES-NI/PCLMULQDQ, P-256 Montgomery/table, `bigmod`, cipher preference, record scratch reuse, non-blocking `getrandom`, `runtime fn` hot crypto loops, and fixed key-schedule HMAC are done (Linode 1 vCPU: keep-alive `9,902 req/s` vs Go `9,602` at `36.5%` vs `65.4%` CPU; `--disable-keepalive` `1,320 req/s` / `76.0 ms` vs paired Go `1,119 req/s` / `89.8 ms`). AArch64 crypto extensions/SIMD and AArch64 benchmarking remain.

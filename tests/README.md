@@ -52,13 +52,22 @@ and clearing survive optimization regardless of performance-counter access.
 runs a target on every prefix of each seed and on 2000 mutations of them,
 deterministically, so it runs in every `baf test`. A panic prints the input
 in hex after its stack trace. The parsers that face the network have
-targets: `std/net/tls/fuzz.test.baf`, `std/crypto/x509/fuzz.test.baf` and
-`std/net/dnsmsg_fuzz.test.baf`. For a longer search, raise the count and
+targets: `std/net/tls/fuzz.test.baf`, `std/net/http/fuzz.test.baf`,
+`std/crypto/x509/fuzz.test.baf` and `std/net/dnsmsg_fuzz.test.baf`. For a longer search, raise the count and
 change the seed:
 
 ```sh
 BAF_FUZZ_ITERATIONS=200000 BAF_FUZZ_SEED=7 ./build/baf test -O std/net/tls
 ```
+
+### Wycheproof vectors
+
+The `wycheproof*.test.baf` files in `std/crypto` hold the vectors of
+[C2SP/wycheproof](https://github.com/C2SP/wycheproof) for every algorithm there
+that it covers. The `tools/gen_wycheproof*` scripts write them, and their
+headers say what to download and which cases are left out for size;
+[tools/gen_wycheproof.py](../tools/gen_wycheproof.py) takes `--all` for a
+one-off run of every case.
 
 ### X.509 conformance
 

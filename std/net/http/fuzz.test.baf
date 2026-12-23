@@ -1,0 +1,245 @@
+// Fuzz targets for the server's side of HTTP/1.x: request heads, bodies and
+// pipelined connections. See std/testing/fuzz.baf for how to run them longer.
+
+import (
+	"encoding/hex"
+	"io"
+	"net"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// A connection that reads input, at most chunk bytes at a time, and keeps
+// what is written to it.
+type FuzzConn struct {
+	input   []u8
+	chunk   i64
+	written strings.Builder
+}
+
+fn (c *FuzzConn) read(buf []u8) (i64, error) {
+	if len(c.input) == 0 {
+		return 0, io.eof()
+	}
+	if len(buf) > c.chunk {
+		buf = buf[:c.chunk]
+	}
+	n := copy(buf, c.input)
+	c.input = c.input[n:]
+	return n, nil
+}
+
+fn (c *FuzzConn) write(data []u8) (i64, error) {
+	return c.written.write(data)
+}
+
+fn (c *FuzzConn) close() error {
+	return nil
+}
+
+fn (c *FuzzConn) local_addr() net.TCPAddr {
+	return net.TCPAddr{ip: "127.0.0.1", port: 1}
+}
+
+fn (c *FuzzConn) remote_addr() net.TCPAddr {
+	return net.TCPAddr{ip: "127.0.0.1", port: 2}
+}
+
+fn fuzz_request_seeds() [][]u8 {
+	var seeds [][]u8
+	for _, seed := range []str{
+		// Pipelined requests: no body, a fixed length, and none again.
+		"GET /a/b?x=1&y=%20z HTTP/1.1\r\nHost: baf.test\r\nCookie: a=1; b=\"two\"\r\nAccept: */*\r\n\r\n" +
+		"POST /p HTTP/1.1\r\nhost: baf.test:80\r\nContent-Length: 5\r\nX-Empty:\r\n\r\nhello" +
+		"HEAD /last HTTP/1.1\r\nHost: b\r\nConnection: close\r\n\r\n",
+		// Chunks with an extension and a trailer, then another request.
+		"POST /c HTTP/1.1\r\nHost: b\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"5;ext=1\r\nhello\r\n00c\r\n big wide wo\r\n0\r\nX-Sum: 1\r\n\r\n" +
+		"GET /next HTTP/1.1\r\nHost: b\r\n\r\n",
+		// Both framings, which must never be accepted together.
+		"POST / HTTP/1.1\r\nHost: b\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n" +
+		"0\r\n\r\nGET /smuggled HTTP/1.1\r\nHost: b\r\n\r\n",
+		"PUT /e HTTP/1.1\r\nHost: b\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabcGET / HTTP/1.1\r\nHost: b\r\n\r\n",
+		"GET /old HTTP/1.0\r\nConnection: keep-alive, x\r\n\r\nGET /old2 HTTP/1.0\r\n\r\n",
+		"POST /f HTTP/1.1\r\nHost: b\r\nContent-Type: application/x-www-form-urlencoded\r\n" +
+		"Content-Length: 15\r\n\r\na=1&b=%41+c&d=;GET / HTTP/1.1\r\nHost: b\r\n\r\n",
+		"POST /m HTTP/1.1\r\nHost: b\r\nContent-Type: multipart/form-data; boundary=XX\r\n" +
+		"Content-Length: 85\r\n\r\n--XX\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../a.txt\"\r\n\r\n" +
+		"data\r\n--XX--\r\nGET / HTTP/1.1\r\nHost: b\r\n\r\n",
+	} {
+		seeds = append(seeds, []u8(seed))
+	}
+	return seeds
+}
+
+// Everything that a head says and a handler relies on, one item per line.
+fn describe_head(req *ServerRequest) str {
+	var out strings.Builder
+	for _, s := range []str{
+		req.method, req.request_uri, req.url.path, req.url.raw_query, req.proto, req.host,
+		strconv.itoa(req.content_length),
+	} {
+		_, _ = out.write_string(s + "\n")
+	}
+	for i := 0; i < req.header.len(); i++ {
+		e := req.header.entry(i)
+		_, _ = out.write_string(e.name + ":" + e.value + "\n")
+	}
+	return out.string()
+}
+
+fn test_fuzz_request_head(t *testing.T) void {
+	limit := i64(4096)
+	var seeds [][]u8
+	for _, seed := range fuzz_request_seeds() {
+		head, _, _ := strings.cut(str(seed), "\r\n\r\n")
+		seeds = append(seeds, []u8(head))
+	}
+	t.fuzz(seeds, (data []u8) => {
+		req, wants_close, status := parse_request_head(str(data), limit)
+		if status != 0 {
+			t.assert(req == nil && wants_close && status_text(status) != "", "a refused head closes the connection")
+			return
+		}
+		t.assert(valid_token(req.method) && req.request_uri[0] == '/', "method and target")
+		t.assert(req.content_length >= -1 && req.content_length <= limit, "body length within the limit")
+		lengths := len(req.header.values("Content-Length"))
+		encodings := len(req.header.values("Transfer-Encoding"))
+		t.assert(lengths + encodings <= 1, "one framing")
+		t.assert((req.content_length == -1) == (encodings == 1), "chunked only if the head says so")
+		t.assert(req.content_length <= 0 || lengths == 1, "a length only if the head says so")
+		t.assert(req.proto == "HTTP/1.0" || len(req.header.values("Host")) == 1, "one host")
+
+		// What was accepted means the same once written out again, so no
+		// name or value holds a separator.
+		var again strings.Builder
+		_, _ = again.write_string(req.method + " " + req.request_uri + " " + req.proto)
+		for i := 0; i < req.header.len(); i++ {
+			e := req.header.entry(i)
+			t.assert(valid_token(e.name) && valid_field_value(e.value), "header field")
+			_, _ = again.write_string("\r\n" + e.name + ": " + e.value)
+		}
+		reparsed, closes, status := parse_request_head(again.string(), limit)
+		t.assert(status == 0 && closes == wants_close, "an accepted head is accepted again")
+		if status == 0 {
+			t.assert(describe_head(reparsed) == describe_head(req), "a head survives a round trip")
+		}
+
+		_, _ = req.url.query()
+		_ = req.cookies()
+	})
+}
+
+// Serves input as one connection that delivers at most chunk bytes a read.
+// Returns what the handler saw, and the responses without their dates.
+fn serve_fuzz_input(input []u8, chunk i64) str {
+	var seen strings.Builder
+	server := &Server{
+		max_request_header_bytes: 300,
+		max_request_body_bytes: 200,
+		handler: handler_func((w, r) => {
+			_, _ = seen.write_string(describe_head(r))
+			is_form := strings.contains(r.header.get("Content-Type"), "form")
+			if is_form {
+				form, err := r.parse_form(150)
+				if err != nil {
+					_, _ = seen.write_string("form error: " + err.error() + "\n")
+				} else {
+					_, _ = seen.write_string("form: " + form.values.encode() + "\n")
+					for _, file := range form.files {
+						_, _ = seen.write_string("file: " + file.filename + "=" + str(file.data) + "\n")
+					}
+				}
+			}
+			// Read to the end: whether an unread body can be skipped depends
+			// on how much of it has arrived.
+			body, err := io.read_all(r.body)
+			if !is_form {
+				// What a refused form leaves behind varies in the same way.
+				_, _ = seen.write_string("body: " + str(body) + "\n")
+			}
+			if err != nil {
+				_, _ = seen.write_string("body error: " + err.error() + "\n")
+			}
+			_, _ = io.write_string(w, "ok")
+		}),
+	}
+	conn := &FuzzConn{input: input, chunk: chunk}
+	server.serve_conn(conn, &ServerConn{conn: conn}, server.limits())
+	for _, line := range strings.split(conn.written.string(), "\r\n") {
+		if !strings.has_prefix(strings.to_lower(line), "date:") {
+			_, _ = seen.write_string(line + "\n")
+		}
+	}
+	return seen.string()
+}
+
+// Where one request ends and the next begins must not depend on how the
+// network splits them.
+fn test_fuzz_connection(t *testing.T) void {
+	t.fuzz(fuzz_request_seeds(), (data []u8) => {
+		whole := serve_fuzz_input(data, 1 << 20)
+		for _, chunk := range []i64{1, 7} {
+			pieces := serve_fuzz_input(data, chunk)
+			if pieces != whole {
+				t.error(
+					"input " + hex.encode_to_string(data) + " in pieces of " + strconv.itoa(chunk) +
+					" gives:\n" + pieces + "instead of:\n" + whole,
+				)
+			}
+		}
+	})
+}
+
+// The seeds must reach the code that the targets are for.
+fn test_fuzz_request_seeds(t *testing.T) void {
+	wants := []str{
+		"/last", "body: hello big wide wo\n", "HTTP/1.1 400 ", "HTTP/1.1 100 Continue", "/old2",
+		"form: a=1&b=A+c", "file: a.txt=data\n",
+	}
+	for i, seed := range fuzz_request_seeds() {
+		seen := serve_fuzz_input(seed, 1 << 20)
+		t.assert(strings.contains(seen, wants[i]), "seed " + strconv.itoa(i) + ": " + seen)
+		t.assert(!strings.contains(seen, "error:"), "seed " + strconv.itoa(i) + " has valid bodies: " + seen)
+		t.assert(!strings.contains(seen, "/smuggled"), "bytes after a refused head are dropped")
+	}
+}
+
+// A lenient reading of a chunked body can disagree with a proxy's about where
+// the request ends. The fuzz targets cannot tell, since a lenient reader is
+// at least consistent, so each malformed body here must be refused and close
+// the connection.
+fn test_malformed_chunks(t *testing.T) void {
+	head := "POST /c HTTP/1.1\r\nHost: b\r\nTransfer-Encoding: chunked\r\n\r\n"
+	next := "GET /smuggled HTTP/1.1\r\nHost: b\r\n\r\n"
+	for _, body := range []str{
+		"5\r\nhelloXX0\r\n\r\n",
+		"5\r\nhello\n0\r\n\r\n",
+		"5\r\nhello0\r\n\r\n",
+		"5\nhello\r\n0\r\n\r\n",
+		"5\r\nhello\r\n0\n\r\n",
+		"\r\n\r\n",
+		";ext\r\nhello\r\n0\r\n\r\n",
+		"0x5\r\nhello\r\n0\r\n\r\n",
+		"+5\r\nhello\r\n0\r\n\r\n",
+		"-5\r\nhello\r\n0\r\n\r\n",
+		" 5\r\nhello\r\n0\r\n\r\n",
+		"5 \r\nhello\r\n0\r\n\r\n",
+		"5_0\r\nhello\r\n0\r\n\r\n",
+		"5;a=\rb\r\nhello\r\n0\r\n\r\n",
+		"10000000000000005\r\nhello\r\n0\r\n\r\n",
+		"ffffffffffffffff\r\nhello\r\n0\r\n\r\n",
+		"c9\r\n" + strings.repeat("a", 201) + "\r\n0\r\n\r\n",
+		"0\r\nContent-Length: 1\r\n\r\n",
+		"0\r\nTransfer-Encoding: chunked\r\n\r\n",
+		"0\r\nno colon\r\n\r\n",
+		"0\r\nA : b\r\n\r\n",
+	} {
+		seen := serve_fuzz_input([]u8(head + body + next), 1 << 20)
+		t.assert(strings.contains(seen, "body error: "), "refused: " + hex.encode_to_string([]u8(body)))
+		t.assert(!strings.contains(seen, "/smuggled\n"), "connection closed after " + hex.encode_to_string([]u8(body)))
+	}
+	seen := serve_fuzz_input([]u8(head + "5\r\nhello\r\n0\r\n\r\n" + next), 1 << 20)
+	t.assert(strings.contains(seen, "/smuggled\n"), "a well-formed body keeps the connection open")
+}
