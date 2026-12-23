@@ -1,51 +1,32 @@
 FROM alpine:3.25
 
+# Alpine has static libraries of LLVM, but not of LLD.
 RUN apk add --no-cache \
-    bash build-base git cmake samurai clang23 python3 tomlplusplus-dev linux-headers curl tar xz
+    bash build-base clang23 cmake curl curl-dev git libxml2-dev libxml2-static linux-headers \
+    llvm23-dev llvm23-gtest llvm23-static samurai tar tomlplusplus-dev xz zlib-dev zlib-static \
+    zstd-dev zstd-static
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 
 ARG LLVM_VERSION
-ARG LLVM_TARGET
 
-RUN mkdir -p /tmp/llvm-src /tmp/llvm-build; \
+RUN prefix=/usr/lib/llvm23; \
+    installed="$("$prefix/bin/llvm-config" --version)"; \
+    if [[ "$installed" != "$LLVM_VERSION" ]]; then \
+        echo "Alpine has LLVM $installed; update LLVM_VERSION from $LLVM_VERSION" >&2; \
+        exit 1; \
+    fi; \
+    mkdir /tmp/llvm; \
     curl -fsSL "https://github.com/llvm/llvm-project/archive/refs/tags/llvmorg-${LLVM_VERSION}.tar.gz" \
-        | tar -xz -C /tmp/llvm-src --strip-components=1; \
-    cmake -G Ninja -S /tmp/llvm-src/llvm -B /tmp/llvm-build \
+        | tar -xz -C /tmp/llvm --strip-components=1 --wildcards \
+            '*/cmake/*' '*/libunwind/include/*' '*/lld/*'; \
+    cmake -G Ninja -S /tmp/llvm/lld -B /tmp/llvm/build \
         -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_INSTALL_PREFIX=/opt/llvm-static \
-        -DLLVM_ENABLE_PROJECTS="lld" \
-        -DLLVM_TARGETS_TO_BUILD="${LLVM_TARGET}" \
+        -DCMAKE_INSTALL_PREFIX="$prefix" \
+        -DLLVM_DIR="$prefix/lib/cmake/llvm" \
         -DBUILD_SHARED_LIBS=OFF \
-        -DLLVM_BUILD_LLVM_DYLIB=OFF \
-        -DLLVM_LINK_LLVM_DYLIB=OFF \
-        -DLLVM_ENABLE_ZLIB=OFF \
-        -DLLVM_ENABLE_ZSTD=OFF \
-        -DLLVM_ENABLE_LIBXML2=OFF \
-        -DLLVM_ENABLE_LIBEDIT=OFF \
-        -DLLVM_ENABLE_CURL=OFF \
-        -DLLVM_ENABLE_HTTPLIB=OFF \
-        -DLLVM_INCLUDE_TESTS=OFF \
-        -DLLVM_INCLUDE_UTILS=OFF \
-        -DLLVM_INCLUDE_EXAMPLES=OFF \
-        -DLLVM_INCLUDE_BENCHMARKS=OFF \
-        -DLLVM_INCLUDE_DOCS=OFF \
-        -DLLVM_ENABLE_OCAMLDOC=OFF \
-        -DLLVM_ENABLE_BINDINGS=OFF \
-        -DLLVM_TOOL_LLVM_EXEGESIS_BUILD=OFF \
-        -DLLVM_TOOL_LLVM_MCA_BUILD=OFF \
-        -DLLVM_TOOL_LLI_BUILD=OFF \
-        -DLLVM_TOOL_OPT_BUILD=OFF \
-        -DLLVM_TOOL_LLC_BUILD=OFF \
-        -DLLVM_TOOL_LLVM_LTO_BUILD=OFF \
-        -DLLVM_TOOL_LLVM_LTO2_BUILD=OFF \
-        -DLLVM_TOOL_LTO_BUILD=OFF \
-        -DLLVM_TOOL_LLVM_DWARFDUMP_BUILD=OFF \
-        -DLLVM_TOOL_LLVM_OBJDUMP_BUILD=OFF \
-        -DLLVM_TOOL_LLVM_READOBJ_BUILD=OFF \
-        -DLLVM_TOOL_DSYMUTIL_BUILD=OFF \
-        -DLLVM_TOOL_LLVM_JITLINK_BUILD=OFF \
-        -DLLVM_TOOL_LLVM_RTDYLD_BUILD=OFF; \
-    cmake --build /tmp/llvm-build --parallel; \
-    cmake --install /tmp/llvm-build; \
-    rm -rf /tmp/llvm-src /tmp/llvm-build
+        -DLLD_BUILD_TOOLS=OFF \
+        -DLLVM_INCLUDE_TESTS=OFF; \
+    cmake --build /tmp/llvm/build --parallel; \
+    cmake --install /tmp/llvm/build; \
+    rm -rf /tmp/llvm

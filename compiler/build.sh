@@ -95,7 +95,6 @@ build_seed() {
     git_here archive "$SEED_COMMIT" CMakeLists.txt LICENSE baf.toml compiler std tests/cli | tar -x -C "$dir"
     local args=(
         -S "$dir" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release "-DLLVM_DIR=$("$LLVM_CONFIG" --cmakedir)"
-        "-DBAF_STATIC_LLVM=$([[ $STATIC == true ]] && echo ON || echo OFF)"
     )
     if [[ -d "$LIB_DIR/cmake/lld" ]]; then
         args+=("-DLLD_DIR=$LIB_DIR/cmake/lld")
@@ -139,6 +138,9 @@ if [[ "$STATIC" == true ]]; then
     for library in "$LIB_DIR"/libLLVM*.a; do
         library="$(basename "$library" .a)"
         libraries+=("${library#lib}")
+    done
+    for library in $("$LLVM_CONFIG" --link-static --system-libs); do
+        libraries+=("${library#-l}")
     done
 fi
 if [[ "$STATIC" == true || ! -e "$LIB_DIR/liblldELF.so" && ! -e /usr/lib/liblldELF.so ]]; then
