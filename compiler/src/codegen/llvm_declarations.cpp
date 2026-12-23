@@ -578,6 +578,9 @@ llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
     if (sig.hints.no_builtins) {
         lfn->addFnAttr("no-builtins");
     }
+    if (sig.hints.no_escape) {
+        lfn->addFnAttr("baf-no-escape");
+    }
     if (sig.hints.no_inline) {
         lfn->addFnAttr(llvm::Attribute::NoInline);
     }

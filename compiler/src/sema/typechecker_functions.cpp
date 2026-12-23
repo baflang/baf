@@ -77,6 +77,8 @@ void TypeChecker::check_func_hints(const FuncDecl& fn, SemaResult& res) {
             hints.no_split_stack = true;
         } else if (owner == "runtime" && info.name == "NoBuiltins") {
             hints.no_builtins = true;
+        } else if (owner == "unsafe" && info.name == "NoEscape") {
+            hints.no_escape = true;
         } else if (owner == "simd" && info.name == "Target") {
             hints.target_features = attr.value.struct_fields.at(0).str_val;
         } else if (owner != "hint") {

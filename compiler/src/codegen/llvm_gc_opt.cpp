@@ -585,9 +585,7 @@ void CodegenImpl::optimize_gc_storage() {
         borrowing.insert(llvm::cast<llvm::Function>(callee.getCallee()));
     }
     for (llvm::Function& f : *mod_) {
-        const llvm::StringRef name = f.getName();
-        if (name == "baf_task_sem_release" || name == "baf_task_futex_wake" || name == "baf_task_can_spin" ||
-            name == "baf_crypto_has_sha256" || name == "baf_crypto_sha256_blocks" || name == "baf_crypto_sha256_pbkdf2") {
+        if (f.hasFnAttribute("baf-no-escape")) {
             borrowing.insert(&f);
         }
     }

@@ -26,6 +26,7 @@ struct FuncHints {
     bool preserve_most = false;
     bool no_split_stack = false; // from @runtime.NoSplitStack
     bool no_builtins = false;    // from @runtime.NoBuiltins
+    bool no_escape = false;      // from @unsafe.NoEscape
     std::string target_features;  // from @simd.Target, such as "+aes,+ssse3"
 };
 

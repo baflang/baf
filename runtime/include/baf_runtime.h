@@ -301,29 +301,6 @@ int64_t baf_os_spawn(BafString path, const BafString* argv, int64_t argc,
                      int64_t stdin_fd, int64_t stdout_fd, int64_t stderr_fd,
                      int64_t* pid_out);
 
-/* Hardware-accelerated AES and AES-GCM (std/crypto/aes, x86-64 AES-NI/PCLMULQDQ) */
-bool baf_crypto_has_aes_gcm(void);
-void baf_crypto_aes_expand_enc_key(uint64_t key_addr, int64_t key_len, uint64_t enc_keys_addr);
-void baf_crypto_aes_expand_dec_key(uint64_t enc_keys_addr, int64_t rounds, uint64_t dec_keys_addr);
-void baf_crypto_aes_encrypt_block(uint64_t enc_keys_addr, int64_t rounds, uint64_t dst_addr, uint64_t src_addr);
-void baf_crypto_aes_decrypt_block(uint64_t dec_keys_addr, int64_t rounds, uint64_t dst_addr, uint64_t src_addr);
-void baf_crypto_aes_gcm_init(uint64_t enc_keys_addr, int64_t rounds, uint64_t h_powers_addr);
-void baf_crypto_aes_gcm_seal(uint64_t enc_keys_addr, int64_t rounds, uint64_t h_powers_addr,
-                             uint64_t nonce_addr, uint64_t aad_addr, int64_t aad_len,
-                             uint64_t pt_addr, int64_t pt_len, uint64_t ct_addr, uint64_t tag_addr);
-bool baf_crypto_aes_gcm_open(uint64_t enc_keys_addr, int64_t rounds, uint64_t h_powers_addr,
-                             uint64_t nonce_addr, uint64_t aad_addr, int64_t aad_len,
-                             uint64_t ct_addr, int64_t ct_len, uint64_t tag_addr, uint64_t pt_addr);
-
-/* Hardware-accelerated SHA-256 and PBKDF2-HMAC-SHA256 (std/crypto/sha256,
-   x86-64 SHA-NI / AArch64 SHA2 crypto extensions) */
-bool baf_crypto_has_sha256(void);
-void baf_crypto_sha256_blocks(uint32_t* state, const uint8_t* data, int64_t num_blocks);
-void baf_crypto_sha256_pbkdf2(const uint8_t* password, int64_t password_len,
-                              const uint8_t* salt, int64_t salt_len,
-                              int64_t iterations,
-                              uint8_t* out, int64_t out_len);
-
 #ifdef __cplusplus
 }
 #endif
