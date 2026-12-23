@@ -1,0 +1,511 @@
+import (
+	"fmt"
+	"strconv"
+)
+
+// Splits source text into tokens.
+pub type Lexer struct {
+	source       str
+	diag         *Diagnostics
+	// The spans of the comments so far.
+	pub comments []Span
+	pos          i64
+	line         u32
+	col          u32
+}
+
+pub fn new_lexer(source str, diag *Diagnostics) *Lexer {
+	return &Lexer{source: source, diag: diag, line: 1, col: 1}
+}
+
+fn is_digit(c u8) bool {
+	return c >= '0' && c <= '9'
+}
+
+fn is_ident_start(c u8) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_'
+}
+
+fn is_ident_part(c u8) bool {
+	return is_ident_start(c) || is_digit(c)
+}
+
+// Returns the value of a hexadecimal digit, or -1.
+fn hex_value(c u8) i64 {
+	switch {
+	case is_digit(c):
+		return i64(c - '0')
+	case c >= 'a' && c <= 'f':
+		return i64(c - 'a') + 10
+	case c >= 'A' && c <= 'F':
+		return i64(c - 'A') + 10
+	}
+	return -1
+}
+
+// Whether text is a valid name, and not a keyword.
+pub fn is_identifier(text str) bool {
+	if text == "" || !is_ident_start(text[0]) {
+		return false
+	}
+	for i := 1; i < len(text); i++ {
+		if !is_ident_part(text[i]) {
+			return false
+		}
+	}
+	return keyword_kind(text) == .ident
+}
+
+fn (l *Lexer) at_end() bool {
+	return l.pos >= len(l.source)
+}
+
+// Returns the byte after the next ahead ones, or 0 at the end.
+fn (l *Lexer) peek(ahead i64) u8 {
+	if l.pos + ahead >= len(l.source) {
+		return 0
+	}
+	return l.source[l.pos + ahead]
+}
+
+fn (l *Lexer) advance() u8 {
+	c := l.source[l.pos]
+	l.pos++
+	if c == '\n' {
+		l.line++
+		l.col = 1
+	} else {
+		l.col++
+	}
+	return c
+}
+
+fn (l *Lexer) loc() Loc {
+	return Loc{line: l.line, col: l.col, offset: u32(l.pos)}
+}
+
+// Reports an error at one position.
+fn (l *Lexer) error_at(at Loc, message str) void {
+	l.diag.error(at.to(at), message)
+}
+
+fn (l *Lexer) token(kind TokenKind, start Loc) Token {
+	return Token{kind: kind, span: start.to(l.loc()), text: l.source[i64(start.offset):l.pos]}
+}
+
+// Whether a line that ends with this kind of token ends a statement.
+fn ends_statement(kind TokenKind) bool {
+	switch kind {
+	case .ident, .int_lit, .float_lit, .string_lit, .char_lit, .kw_true, .kw_false, .kw_nil, .kw_map, .kw_return,
+		.kw_break, .kw_continue, .plus_plus, .minus_minus, .r_paren, .r_bracket, .r_brace, .gt, .shr:
+		return true
+	default:
+		return false
+	}
+}
+
+// Skips spaces and comments. Returns whether there was a line break.
+fn (l *Lexer) skip_space() bool {
+	saw_newline := false
+	for !l.at_end() {
+		c := l.peek(0)
+		start := l.loc()
+		switch {
+		case c == ' ' || c == '\t' || c == '\r':
+			l.advance()
+		case c == '\n':
+			saw_newline = true
+			l.advance()
+		case c == '/' && l.peek(1) == '/':
+			for !l.at_end() && l.peek(0) != '\n' {
+				l.advance()
+			}
+			l.comments = append(l.comments, start.to(l.loc()))
+		case c == '/' && l.peek(1) == '*':
+			l.advance()
+			l.advance()
+			for !l.at_end() && !(l.peek(0) == '*' && l.peek(1) == '/') {
+				if l.advance() == '\n' {
+					saw_newline = true
+				}
+			}
+			is_closed := !l.at_end()
+			if is_closed {
+				l.advance()
+				l.advance()
+			}
+			l.comments = append(l.comments, start.to(l.loc()))
+			if !is_closed {
+				l.error_at(start, "unterminated block comment")
+			}
+		default:
+			return saw_newline
+		}
+	}
+	return saw_newline
+}
+
+fn (l *Lexer) skip_digits() void {
+	for is_digit(l.peek(0)) {
+		l.advance()
+	}
+}
+
+fn (l *Lexer) lex_number() Token {
+	start := l.loc()
+	base := u64(10)
+	is_float := false
+	if l.peek(0) == '0' && (l.peek(1) == 'x' || l.peek(1) == 'X') {
+		base = 16
+		l.advance()
+		l.advance()
+		if hex_value(l.peek(0)) < 0 {
+			l.error_at(start, "invalid hexadecimal literal")
+			return l.token(.error, start)
+		}
+		for hex_value(l.peek(0)) >= 0 {
+			l.advance()
+		}
+	} else {
+		l.skip_digits()
+		if l.peek(0) == '.' && is_digit(l.peek(1)) {
+			is_float = true
+			l.advance()
+			l.skip_digits()
+		}
+		if l.peek(0) == 'e' || l.peek(0) == 'E' {
+			is_float = true
+			l.advance()
+			if l.peek(0) == '+' || l.peek(0) == '-' {
+				l.advance()
+			}
+			if !is_digit(l.peek(0)) {
+				l.error_at(start, "invalid floating-point exponent")
+				return l.token(.float_lit, start)
+			}
+			l.skip_digits()
+		}
+	}
+
+	if is_float {
+		token := l.token(.float_lit, start)
+		token.float = strconv.parse_f64(token.text) catch {
+			l.diag.error(token.span, fmt.sprintf("invalid float literal '%s'", token.text))
+			return token
+		}
+		if token.float == 0.0 && !is_zero(token.text) {
+			l.diag.error(token.span, fmt.sprintf("invalid float literal '%s'", token.text))
+		}
+		return token
+	}
+	token := l.token(.int_lit, start)
+	digits := token.text
+	if base == 16 {
+		digits = digits[2:]
+	}
+	largest := u64(0) - 1
+	for i := range len(digits) {
+		digit := u64(hex_value(digits[i]))
+		if token.int > (largest - digit) / base {
+			l.diag.error(token.span, fmt.sprintf("integer literal '%s' out of range", token.text))
+			token.int = 0
+			break
+		}
+		token.int = token.int * base + digit
+	}
+	return token
+}
+
+// Returns the byte that an escape sequence stands for, without \x and the quotes.
+fn escaped_byte(c u8) (u8, bool) {
+	switch c {
+	case 'n':
+		return '\n', true
+	case 'r':
+		return '\r', true
+	case 't':
+		return '\t', true
+	case '0':
+		return 0, true
+	case '\\', '"':
+		return c, true
+	}
+	return c, false
+}
+
+fn (l *Lexer) report_escape(c u8) void {
+	l.error_at(l.loc(), "unknown escape sequence '\\" + str([]u8{c}) + "'")
+}
+
+fn (l *Lexer) lex_string() Token {
+	start := l.loc()
+	l.advance()
+	var value []u8
+	has_escapes := false
+	is_closed := false
+	for !l.at_end() {
+		c := l.advance()
+		if c == '"' {
+			is_closed = true
+			break
+		}
+		if c == '\n' {
+			l.error_at(start, "unterminated string literal")
+			break
+		}
+		if c != '\\' {
+			if has_escapes {
+				value = append(value, c)
+			}
+			continue
+		}
+		if !has_escapes {
+			has_escapes = true
+			value = []u8(l.source[i64(start.offset) + 1:l.pos - 1])
+		}
+		if l.at_end() {
+			l.error_at(start, "unterminated escape sequence in string literal")
+			break
+		}
+		escape := l.advance()
+		b, ok := escaped_byte(escape)
+		if !ok {
+			l.report_escape(escape)
+		}
+		value = append(value, b)
+	}
+	if !is_closed {
+		l.error_at(start, "unterminated string literal")
+	}
+	token := l.token(.string_lit, start)
+	if has_escapes {
+		token.string = str(value)
+	} else if is_closed {
+		token.string = token.text[1:len(token.text) - 1]
+	}
+	return token
+}
+
+fn (l *Lexer) lex_char() Token {
+	start := l.loc()
+	l.advance()
+	if l.at_end() || l.peek(0) == '\n' {
+		l.error_at(start, "unterminated character literal")
+		return l.token(.error, start)
+	}
+	if l.peek(0) == '\'' {
+		l.advance()
+		l.error_at(start, "empty character literal")
+		return l.token(.error, start)
+	}
+	value := l.advance()
+	if value == '\\' {
+		if l.at_end() || l.peek(0) == '\n' {
+			l.error_at(start, "unterminated escape sequence in character literal")
+			return l.token(.error, start)
+		}
+		value = l.lex_char_escape()
+	}
+
+	if l.at_end() || l.peek(0) == '\n' {
+		l.error_at(start, "unterminated character literal")
+	} else if l.peek(0) == '\'' {
+		l.advance()
+	} else {
+		l.error_at(start, "character literal contains more than one byte")
+		for !l.at_end() && l.peek(0) != '\'' && l.peek(0) != '\n' {
+			l.advance()
+		}
+		if l.peek(0) == '\'' {
+			l.advance()
+		}
+	}
+	token := l.token(.char_lit, start)
+	token.int = u64(value)
+	return token
+}
+
+// Reads the rest of an escape sequence in a character literal.
+fn (l *Lexer) lex_char_escape() u8 {
+	escape := l.advance()
+	if escape == '\'' {
+		return escape
+	}
+	if escape == 'x' {
+		if hex_value(l.peek(0)) < 0 || hex_value(l.peek(1)) < 0 {
+			l.error_at(l.loc(), "invalid hex escape in character literal")
+			return 0
+		}
+		high := hex_value(l.advance())
+		return u8(high * 16 + hex_value(l.advance()))
+	}
+	b, ok := escaped_byte(escape)
+	if !ok {
+		l.report_escape(escape)
+	}
+	return b
+}
+
+// Skips the next byte if it is c.
+fn (l *Lexer) accept(c u8) bool {
+	if l.peek(0) != c || l.at_end() {
+		return false
+	}
+	l.advance()
+	return true
+}
+
+// Returns with_assign if an equals sign follows, and otherwise plain.
+fn (l *Lexer) or_assign(plain TokenKind, with_assign TokenKind) TokenKind {
+	if l.accept('=') {
+		return with_assign
+	}
+	return plain
+}
+
+fn (l *Lexer) lex_operator() TokenKind {
+	start := l.loc()
+	c := l.advance()
+	switch c {
+	case '+':
+		if l.accept('+') {
+			return .plus_plus
+		}
+		return l.or_assign(.plus, .plus_assign)
+	case '-':
+		if l.accept('-') {
+			return .minus_minus
+		}
+		return l.or_assign(.minus, .minus_assign)
+	case '*':
+		return l.or_assign(.star, .star_assign)
+	case '/':
+		return l.or_assign(.slash, .slash_assign)
+	case '%':
+		return l.or_assign(.percent, .percent_assign)
+	case '=':
+		if l.accept('>') {
+			return .fat_arrow
+		}
+		return l.or_assign(.assign, .eq)
+	case ':':
+		return l.or_assign(.colon, .colon_assign)
+	case '!':
+		return l.or_assign(.bang, .neq)
+	case '<':
+		if l.accept('<') {
+			return l.or_assign(.shl, .shl_assign)
+		}
+		return l.or_assign(.lt, .le)
+	case '>':
+		if l.accept('>') {
+			return l.or_assign(.shr, .shr_assign)
+		}
+		return l.or_assign(.gt, .ge)
+	case '&':
+		if l.accept('&') {
+			return .and_and
+		}
+		return l.or_assign(.amp, .amp_assign)
+	case '|':
+		if l.accept('|') {
+			return .or_or
+		}
+		return l.or_assign(.pipe, .pipe_assign)
+	case '^':
+		return l.or_assign(.caret, .caret_assign)
+	case '(':
+		return .l_paren
+	case ')':
+		return .r_paren
+	case '{':
+		return .l_brace
+	case '}':
+		return .r_brace
+	case '[':
+		return .l_bracket
+	case ']':
+		return .r_bracket
+	case ',':
+		return .comma
+	case '.':
+		if l.peek(0) == '.' && l.peek(1) == '.' {
+			l.advance()
+			l.advance()
+			return .ellipsis
+		}
+		return .dot
+	case ';':
+		return .semicolon
+	case '@':
+		return .at
+	}
+	l.error_at(start, "unexpected character '" + str([]u8{c}) + "'")
+	return .error
+}
+
+fn (l *Lexer) lex_token() Token {
+	start := l.loc()
+	c := l.peek(0)
+	switch {
+	case is_ident_start(c):
+		for is_ident_part(l.peek(0)) {
+			l.advance()
+		}
+		token := l.token(.ident, start)
+		token.kind = keyword_kind(token.text)
+		return token
+	case is_digit(c):
+		return l.lex_number()
+	case c == '"':
+		return l.lex_string()
+	case c == '\'':
+		return l.lex_char()
+	}
+	kind := l.lex_operator()
+	return l.token(kind, start)
+}
+
+// Returns all tokens. The last one is .eof.
+pub fn (l *Lexer) tokenize() []Token {
+	tokens := make([]Token, 0, len(l.source) / 4 + 2)
+	// Whether a line break here ends a statement.
+	can_end := false
+	for {
+		saw_newline := l.skip_space()
+		at := l.loc()
+		newline := Token{kind: .semicolon, is_newline: true, span: at.to(at), text: ";"}
+		if l.at_end() {
+			if can_end {
+				tokens = append(tokens, newline)
+			}
+			return append(tokens, Token{span: at.to(at)})
+		}
+		if saw_newline && can_end {
+			// A bare map keyword can introduce a type or literal across a newline.
+			n := len(tokens)
+			continues_map := tokens[n - 1].kind == .kw_map && l.peek(0) == '[' &&
+				(n < 2 || tokens[n - 2].kind != .dot)
+			if !continues_map {
+				tokens = append(tokens, newline)
+			}
+		}
+		token := l.lex_token()
+		can_end = ends_statement(token.kind)
+		tokens = append(tokens, token)
+	}
+	return tokens
+}
+
+// Whether a float literal is written as zero, rather than too small for f64.
+fn is_zero(text str) bool {
+	for i := range len(text) {
+		if text[i] == 'e' || text[i] == 'E' {
+			break
+		}
+		if text[i] != '0' && text[i] != '.' {
+			return false
+		}
+	}
+	return true
+}

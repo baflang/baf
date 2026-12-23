@@ -1,0 +1,379 @@
+import "fmt"
+
+// Returns `name := init`, where name is the hidden variable of a switch.
+fn hidden_var(name str, init *Expr) *Stmt {
+	return &Stmt{span: init.span, node: .short_var(&ShortVar{name: name, init: init})}
+}
+
+// Puts a switch in a block with its init statement if that is not nil, since
+// both share a scope.
+fn with_init(init *Stmt, s *Stmt) *Stmt {
+	if init == nil {
+		return s
+	}
+	return &Stmt{span: s.span, node: .block(&Block{span: s.span, stmts: []*Stmt{init, s}})}
+}
+
+// Parses the rest of a switch statement.
+fn (p *Parser) parse_switch() *Stmt {
+	start := p.previous().span.start
+	if p.accept(.kw_type) {
+		return p.parse_type_switch(start)
+	}
+	s := &Switch{}
+	saved := p.allow_struct_lit
+	p.allow_struct_lit = false
+	is_ok := p.parse_switch_header(s)
+	p.allow_struct_lit = saved
+	if !is_ok {
+		return nil
+	}
+
+	var context *EnumSwitch = nil
+	if s.tag != nil {
+		// A space keeps the name from clashing with any other.
+		context = &EnumSwitch{value_name: fmt.sprintf("switch enum %d", p.enum_switch_count)}
+		p.enum_switch_count++
+	}
+	if !p.parse_switch_body(s, nil, context) {
+		return nil
+	}
+	stmt := &Stmt{span: p.span_from(start), node: .switch_stmt(s)}
+	if context == nil || !context.is_used {
+		return stmt
+	}
+	// A case binds a payload. The value goes in a hidden variable, from which
+	// each such case reads it.
+	init := s.init
+	s.init = hidden_var(context.value_name, s.tag)
+	s.tag = &Expr{span: s.tag.span, node: .ident(context.value_name)}
+	return with_init(init, stmt)
+}
+
+fn (p *Parser) parse_switch_header(s *Switch) bool {
+	if p.at(.l_brace) {
+		return true
+	}
+	if !p.at(.semicolon) {
+		first := p.parse_simple_stmt(true)
+		if first == nil {
+			return false
+		}
+		if !p.at(.semicolon) {
+			s.tag = stmt_expr(first)
+			if s.tag == nil {
+				p.diag.error(first.span, "expected ';' after switch init statement")
+				return false
+			}
+			return true
+		}
+		s.init = first
+	}
+	p.accept_header_semicolon()
+	if !p.at(.l_brace) {
+		s.tag = p.parse_expr()
+		return s.tag != nil
+	}
+	return true
+}
+
+// Parses the cases in their braces, and the end of the statement. The contexts
+// can be nil.
+fn (p *Parser) parse_switch_body(s *Switch, types *TypeSwitch, enums *EnumSwitch) bool {
+	if !p.expect(.l_brace, "expected '{' in switch statement") {
+		return false
+	}
+	p.mark(.switch_block)
+	p.skip_semicolons()
+	saved_types := p.type_switch
+	saved_enums := p.enum_switch
+	p.type_switch = types
+	p.enum_switch = enums
+	clauses, ok := p.parse_clauses()
+	p.type_switch = saved_types
+	p.enum_switch = saved_enums
+	if !ok {
+		return false
+	}
+	s.clauses = clauses
+	p.expect(.r_brace, "expected '}' closing switch")
+	p.end_statement()
+	return true
+}
+
+// Parses the rest of `switch type [init;] [v :=] x { ... }`. The value goes in
+// a hidden variable. Each case that binds v starts with `v := hidden`, which
+// sema gives the type of the case.
+fn (p *Parser) parse_type_switch(start Loc) *Stmt {
+	saved := p.allow_struct_lit
+	p.allow_struct_lit = false
+	var init *Stmt = nil
+	head := p.parse_simple_stmt(true)
+	if head != nil && p.accept_header_semicolon() {
+		init = head
+		head = p.parse_simple_stmt(true)
+	}
+	p.allow_struct_lit = saved
+	if head == nil {
+		return nil
+	}
+
+	context := &TypeSwitch{value_name: fmt.sprintf("switch type %d", p.type_switch_count)}
+	p.type_switch_count++
+	value := stmt_expr(head)
+	switch head.node {
+	case .short_var(v):
+		if v.name != "_" {
+			context.bind_name = v.name
+			context.bind_span = v.name_span
+		}
+		value = v.init
+	default:
+	}
+	if value == nil {
+		p.diag.error(head.span, "expected 'name := value' or a value after 'switch type'")
+		return nil
+	}
+	s := &Switch{
+		is_type_switch: true, init: hidden_var(context.value_name, value),
+		tag: &Expr{span: value.span, node: .ident(context.value_name)},
+	}
+	if !p.parse_switch_body(s, context, nil) {
+		return nil
+	}
+	return with_init(init, &Stmt{span: p.span_from(start), node: .switch_stmt(s)})
+}
+
+// Parses cases up to the closing brace. The last result is false after an error.
+fn (p *Parser) parse_clauses() ([]SwitchClause, bool) {
+	var clauses []SwitchClause
+	for !p.at_end() && !p.at(.r_brace) {
+		var clause SwitchClause
+		if p.accept(.kw_comptime) {
+			p.mark(.case_start)
+			if p.accept(.kw_if) {
+				clause = p.parse_clause_if()
+			} else if p.accept(.kw_for) {
+				clause = p.parse_clause_for()
+			} else {
+				p.error("expected 'if' or 'for' after 'comptime' in switch body")
+			}
+			p.skip_semicolons()
+		} else {
+			clause = p.parse_case()
+		}
+		switch clause {
+		case .none:
+			return clauses, false
+		default:
+			clauses = append(clauses, clause)
+		}
+	}
+	return clauses, true
+}
+
+// Parses the types that a case of a type switch lists.
+fn (p *Parser) parse_case_types(c *SwitchCase) bool {
+	for {
+		if p.at(.kw_nil) {
+			if c.has_nil {
+				p.error("duplicate 'nil' in switch type case")
+			}
+			p.advance()
+			c.has_nil = true
+		} else {
+			t := p.parse_type()
+			if t == nil {
+				return false
+			}
+			c.types = append(c.types, t)
+		}
+		if !p.accept(.comma) {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns the variant and the name in the pattern `.variant(name)`, or nils.
+fn variant_pattern(e *Expr) (*Expr, *Expr) {
+	switch e.node {
+	case .call(c):
+		if len(c.args) != 1 || c.is_spread {
+			return nil, nil
+		}
+		_, is_name := ident_name(c.args[0])
+		if !is_name {
+			return nil, nil
+		}
+		switch c.callee.node {
+		case .variant:
+			return c.callee, c.args[0]
+		default:
+		}
+	default:
+	}
+	return nil, nil
+}
+
+// Parses the values that a case lists. Returns the name that it binds a
+// payload to, or nil.
+fn (p *Parser) parse_case_values(c *SwitchCase) (*Expr, bool) {
+	c.exprs = p.parse_expr_list()
+	if c.exprs == nil {
+		return nil, false
+	}
+	var binding *Expr = nil
+	for i, e := range c.exprs {
+		variant, arg := variant_pattern(e)
+		if variant == nil {
+			continue
+		}
+		name, _ := ident_name(arg)
+		if name == "_" {
+			c.exprs[i] = variant
+		} else if p.enum_switch != nil && len(c.exprs) == 1 {
+			p.enum_switch.is_used = true
+			c.exprs[i] = variant
+			binding = arg
+		}
+	}
+	return binding, true
+}
+
+// Returns .none after an error.
+fn (p *Parser) parse_case() SwitchClause {
+	start := p.start()
+	c := &SwitchCase{}
+	var payload *Expr = nil
+	if p.accept(.kw_case) {
+		p.mark(.case_start)
+		is_ok := false
+		if p.type_switch != nil {
+			is_ok = p.parse_case_types(c)
+		} else {
+			payload, is_ok = p.parse_case_values(c)
+		}
+		if !is_ok {
+			return .none
+		}
+	} else if p.accept(.kw_default) {
+		p.mark(.case_start)
+		c.is_default = true
+	} else {
+		p.error("expected 'case', 'default', or 'comptime' in switch body")
+		return .none
+	}
+	if !p.expect(.colon, "expected ':' after switch case") {
+		return .none
+	}
+	p.mark(.case_colon)
+	p.skip_semicolons()
+	head := p.span_from(start)
+	if payload != nil {
+		name, _ := ident_name(payload)
+		c.bind(name, payload.span, p.enum_switch.value_name, head)
+	}
+	if p.type_switch != nil && p.type_switch.bind_name != "" {
+		c.bind(p.type_switch.bind_name, p.type_switch.bind_span, p.type_switch.value_name, head)
+	}
+
+	for !p.at_end() && !p.at_case_end() {
+		stmt := p.parse_stmt()
+		if stmt != nil {
+			c.body = append(c.body, stmt)
+		} else {
+			for !p.at_end() && !p.at(.semicolon) && !p.at(.r_brace) && !p.at(.kw_case) && !p.at(.kw_default) {
+				p.advance()
+			}
+		}
+		p.skip_semicolons()
+	}
+	c.span = p.span_from(start)
+	return .single(c)
+}
+
+fn (p *Parser) at_case_end() bool {
+	return p.at(.r_brace) || p.at(.kw_case) || p.at(.kw_default) || p.looks_like_comptime_clause(0)
+}
+
+// Starts the body with `name := value_name`.
+fn (c *SwitchCase) bind(name str, name_span Span, value_name str, span Span) void {
+	value := &Expr{span: span, node: .ident(value_name)}
+	c.body = append(c.body, &Stmt{
+		span: span,
+		node: .short_var(&ShortVar{name: name, init: value, name_span: name_span}),
+	})
+	c.binds = true
+}
+
+// Parses `{ cases }`.
+fn (p *Parser) parse_clause_block(open_message str, close_message str) ([]SwitchClause, bool) {
+	if !p.expect(.l_brace, open_message) {
+		return nil, false
+	}
+	p.mark(.clause_block)
+	p.skip_semicolons()
+	clauses, ok := p.parse_clauses()
+	return clauses, ok && p.expect(.r_brace, close_message)
+}
+
+// Parses the rest of a comptime if around cases. Returns .none after an error.
+fn (p *Parser) parse_clause_if() SwitchClause {
+	start := p.previous().span.start
+	c := &ComptimeSwitchIf{cond: p.parse_header_expr()}
+	if c.cond == nil {
+		return .none
+	}
+	ok := false
+	c.then_clauses, ok = p.parse_clause_block(
+		"expected '{' after 'comptime if' condition in switch",
+		"expected '}' closing 'comptime if' in switch",
+	)
+	if !ok {
+		return .none
+	}
+	if p.accept(.kw_else) {
+		if p.accept(.kw_comptime) {
+			if !p.expect(.kw_if, "expected 'if' after 'else comptime'") {
+				return .none
+			}
+			nested := p.parse_clause_if()
+			switch nested {
+			case .none:
+				return .none
+			default:
+				c.else_clauses = []SwitchClause{nested}
+			}
+		} else {
+			c.else_clauses, ok = p.parse_clause_block(
+				"expected '{' after 'else' in switch",
+				"expected '}' closing 'else' in switch",
+			)
+			if !ok {
+				return .none
+			}
+		}
+	}
+	c.span = p.span_from(start)
+	return .comptime_if(c)
+}
+
+// Parses the rest of a comptime for around cases. Returns .none after an error.
+fn (p *Parser) parse_clause_for() SwitchClause {
+	start := p.previous().span.start
+	name, over, ok := p.parse_comptime_range()
+	if !ok {
+		return .none
+	}
+	c := &ComptimeSwitchFor{name: name, range_over: over}
+	c.clauses, ok = p.parse_clause_block(
+		"expected '{' in 'comptime for' switch body",
+		"expected '}' closing 'comptime for' in switch",
+	)
+	if !ok {
+		return .none
+	}
+	c.span = p.span_from(start)
+	return .comptime_for(c)
+}

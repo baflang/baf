@@ -1,0 +1,584 @@
+import "fmt"
+
+fn (p *Parser) parse_block() *Block {
+	start := p.start()
+	if !p.expect(.l_brace, "expected '{'") {
+		return nil
+	}
+	p.mark(.block)
+	saved := p.allow_struct_lit
+	p.allow_struct_lit = true
+	block := &Block{}
+	p.skip_semicolons()
+	for !p.at_end() && !p.at(.r_brace) {
+		stmt := p.parse_stmt()
+		if stmt != nil {
+			block.stmts = append(block.stmts, stmt)
+		} else {
+			for !p.at_end() && !p.at(.semicolon) && !p.at(.r_brace) {
+				p.advance()
+			}
+		}
+		p.skip_semicolons()
+	}
+	p.allow_struct_lit = saved
+	p.expect(.r_brace, "expected '}'")
+	block.span = p.span_from(start)
+	return block
+}
+
+// Parses a block as a statement of its own.
+fn (p *Parser) parse_block_stmt() *Stmt {
+	block := p.parse_block()
+	if block == nil {
+		return nil
+	}
+	return &Stmt{span: block.span, node: .block(block)}
+}
+
+fn (p *Parser) parse_stmt() *Stmt {
+	start := p.start()
+	var node StmtNode
+	switch p.peek(0).kind {
+	case .l_brace:
+		s := p.parse_block_stmt()
+		if s != nil {
+			p.end_statement()
+		}
+		return s
+	case .kw_var, .kw_const:
+		return p.parse_local_var()
+	case .kw_if:
+		p.advance()
+		return p.parse_if()
+	case .kw_for:
+		p.advance()
+		return p.parse_for(false)
+	case .kw_try:
+		if p.peek(1).kind == .kw_for {
+			p.advance()
+			p.advance()
+			return p.parse_for(true)
+		}
+	case .kw_switch:
+		p.advance()
+		return p.parse_switch()
+	case .kw_comptime:
+		p.advance()
+		if p.accept(.kw_if) {
+			return p.parse_comptime_if()
+		}
+		if p.accept(.kw_for) {
+			return p.parse_comptime_for()
+		}
+		p.error("expected 'if' or 'for' after 'comptime'")
+		return nil
+	case .kw_defer:
+		p.advance()
+		call := p.parse_expr()
+		if call == nil {
+			return nil
+		}
+		node = .defer_stmt(call)
+	case .kw_return:
+		p.advance()
+		ret := &Return{}
+		if !p.at(.semicolon) && !p.at(.r_brace) && !p.at_end() {
+			ret.values = p.parse_expr_list()
+			if ret.values == nil {
+				return nil
+			}
+		}
+		node = .return_stmt(ret)
+	case .kw_break:
+		p.advance()
+		node = .break_stmt
+	case .kw_continue:
+		p.advance()
+		node = .continue_stmt
+	default:
+	}
+	switch node {
+	case .none:
+		s := p.parse_simple_stmt(true)
+		if s != nil {
+			p.end_statement()
+		}
+		return s
+	default:
+		p.end_statement()
+		return &Stmt{span: p.span_from(start), node: node}
+	}
+}
+
+// Parses one or more expressions. Returns nil after an error.
+fn (p *Parser) parse_expr_list() []*Expr {
+	var list []*Expr
+	for {
+		e := p.parse_expr()
+		if e == nil {
+			return nil
+		}
+		list = append(list, e)
+		if !p.accept(.comma) {
+			return list
+		}
+	}
+	return nil
+}
+
+fn (p *Parser) parse_local_var() *Stmt {
+	start := p.start()
+	is_const := p.advance().kind == .kw_const
+	if !p.at(.ident) {
+		if is_const {
+			p.error("expected constant name")
+		} else {
+			p.error("expected variable name")
+		}
+		return nil
+	}
+	name := p.advance()
+	v := &LocalVar{name: name.text, name_span: name.span}
+	if !p.at(.assign) {
+		v.var_type = p.parse_type()
+	}
+	has_init := false
+	if is_const {
+		if !p.expect(.assign, "expected '=' in const statement") {
+			return nil
+		}
+		has_init = true
+	} else {
+		has_init = p.accept(.assign)
+	}
+	if has_init {
+		v.init = p.parse_expr()
+		if v.init == nil {
+			return nil
+		}
+	} else if v.var_type == nil {
+		p.error("var statement requires a type or initializer")
+		return nil
+	}
+	p.end_statement()
+	if is_const {
+		return &Stmt{span: p.span_from(start), node: .const_decl(v)}
+	}
+	return &Stmt{span: p.span_from(start), node: .var_decl(v)}
+}
+
+fn is_assign_op(kind TokenKind) bool {
+	switch kind {
+	case .assign, .plus_assign, .minus_assign, .star_assign, .slash_assign, .percent_assign, .amp_assign, .pipe_assign,
+		.caret_assign, .shl_assign, .shr_assign:
+		return true
+	default:
+		return false
+	}
+}
+
+// Returns the name if e is just a name.
+fn ident_name(e *Expr) (str, bool) {
+	switch e.node {
+	case .ident(name):
+		return name, true
+	default:
+		return "", false
+	}
+}
+
+const no_short_decl str = "short variable declaration ':=' not allowed here"
+const short_decl_target str = "left-hand side of ':=' must be an identifier"
+
+// Parses an expression, assignment or short declaration, without its end.
+fn (p *Parser) parse_simple_stmt(allow_short_decl bool) *Stmt {
+	start := p.start()
+	left := p.parse_expr()
+	if left == nil {
+		return nil
+	}
+	if p.accept(.comma) {
+		return p.parse_multi_assign(left, allow_short_decl)
+	}
+	if p.accept(.colon_assign) {
+		if !allow_short_decl {
+			p.diag.error(p.previous().span, no_short_decl)
+			return nil
+		}
+		name, ok := ident_name(left)
+		if !ok {
+			p.diag.error(left.span, short_decl_target)
+			return nil
+		}
+		init := p.parse_expr()
+		if init == nil {
+			return nil
+		}
+		return &Stmt{
+			span: start.to(init.span.end),
+			node: .short_var(&ShortVar{name: name, init: init, name_span: left.span}),
+		}
+	}
+	if is_assign_op(p.peek(0).kind) {
+		op := p.advance().kind
+		value := p.parse_expr()
+		if value == nil {
+			return nil
+		}
+		return &Stmt{span: start.to(value.span.end), node: .assign(&Assign{op: op, target: left, value: value})}
+	}
+	if p.at(.plus_plus) || p.at(.minus_minus) {
+		op := p.advance().kind
+		return &Stmt{span: p.span_from(start), node: .inc_dec(&IncDec{op: op, target: left})}
+	}
+	return &Stmt{span: left.span, node: .expr(left)}
+}
+
+// Parses the rest of an assignment to more than one target.
+fn (p *Parser) parse_multi_assign(first *Expr, allow_short_decl bool) *Stmt {
+	rest := p.parse_expr_list()
+	if rest == nil {
+		return nil
+	}
+	assign := &MultiAssign{targets: append([]*Expr{first}, ...rest)}
+	if p.accept(.colon_assign) {
+		if !allow_short_decl {
+			p.diag.error(p.previous().span, no_short_decl)
+			return nil
+		}
+		for _, target := range assign.targets {
+			_, ok := ident_name(target)
+			if !ok {
+				p.diag.error(target.span, short_decl_target)
+				return nil
+			}
+		}
+		assign.is_short_decl = true
+	} else if !p.accept(.assign) {
+		p.error("expected ':=' or '=' in multi-target assignment")
+		return nil
+	}
+	assign.values = p.parse_expr_list()
+	if assign.values == nil {
+		return nil
+	}
+	span := first.span.start.to(assign.values[len(assign.values) - 1].span.end)
+	comma_ok := as_comma_ok(assign)
+	if comma_ok != nil {
+		return &Stmt{span: span, node: .comma_ok(comma_ok)}
+	}
+	return &Stmt{span: span, node: .multi_assign(assign)}
+}
+
+// Returns the statement as a map lookup `val, ok := map[key]`, or nil if it is not one.
+fn as_comma_ok(assign *MultiAssign) *CommaOk {
+	if len(assign.targets) != 2 || len(assign.values) != 1 {
+		return nil
+	}
+	val, is_name := ident_name(assign.targets[0])
+	ok, is_ok_name := ident_name(assign.targets[1])
+	if !is_name || !is_ok_name {
+		return nil
+	}
+	switch assign.values[0].node {
+	case .index(i):
+		return &CommaOk{
+			val_name: val, ok_name: ok, is_short_decl: assign.is_short_decl, map_expr: i.base,
+			key_expr: i.index, val_span: assign.targets[0].span, ok_span: assign.targets[1].span,
+		}
+	default:
+		return nil
+	}
+}
+
+// Returns the expression of a statement that is nothing else, or nil.
+fn stmt_expr(s *Stmt) *Expr {
+	switch s.node {
+	case .expr(e):
+		return e
+	default:
+		return nil
+	}
+}
+
+fn (p *Parser) accept_header_semicolon() bool {
+	if !p.accept(.semicolon) {
+		return false
+	}
+	p.mark(.header_semicolon)
+	return true
+}
+
+// Parses the rest of an if statement.
+fn (p *Parser) parse_if() *Stmt {
+	start := p.previous().span.start
+	saved := p.allow_struct_lit
+	p.allow_struct_lit = false
+	s := &If{}
+	is_ok := p.parse_if_header(s)
+	p.allow_struct_lit = saved
+	if !is_ok {
+		return nil
+	}
+	s.then_block = p.parse_block()
+	if s.then_block == nil {
+		return nil
+	}
+	if p.accept(.kw_else) {
+		if p.accept(.kw_if) {
+			// This one ends the statement.
+			s.else_stmt = p.parse_if()
+			if s.else_stmt == nil {
+				return nil
+			}
+			return &Stmt{span: p.span_from(start), node: .if_stmt(s)}
+		}
+		s.else_stmt = p.parse_block_stmt()
+		if s.else_stmt == nil {
+			return nil
+		}
+	}
+	p.end_statement()
+	return &Stmt{span: p.span_from(start), node: .if_stmt(s)}
+}
+
+fn (p *Parser) parse_if_header(s *If) bool {
+	first := p.parse_simple_stmt(true)
+	if first == nil {
+		return false
+	}
+	if p.accept_header_semicolon() {
+		s.init = first
+		s.cond = p.parse_expr()
+		return s.cond != nil
+	}
+	s.cond = stmt_expr(first)
+	if s.cond == nil {
+		p.diag.error(first.span, "expected ';' and condition after if init statement")
+		return false
+	}
+	return true
+}
+
+// Whether the header of a for loop has a `range`, perhaps after one or two names.
+fn (p *Parser) at_range_clause() bool {
+	if p.at(.kw_range) {
+		return true
+	}
+	i := 1
+	if p.peek(1).kind == .comma && p.peek(2).kind == .ident {
+		i = 3
+	}
+	return p.at(.ident) && p.peek(i).kind == .colon_assign && p.peek(i + 1).kind == .kw_range
+}
+
+// Parses the rest of a for loop.
+fn (p *Parser) parse_for(is_try bool) *Stmt {
+	start := p.previous().span.start
+	if p.at_range_clause() {
+		return p.parse_for_range(is_try, start)
+	}
+	if is_try {
+		p.diag.error(p.previous().span, "'try for' requires a 'range' clause")
+	}
+	loop := &For{}
+	if !p.at(.l_brace) {
+		saved := p.allow_struct_lit
+		p.allow_struct_lit = false
+		is_ok := p.parse_for_header(loop)
+		p.allow_struct_lit = saved
+		if !is_ok {
+			return nil
+		}
+	}
+	loop.body = p.parse_block()
+	if loop.body == nil {
+		return nil
+	}
+	p.end_statement()
+	return &Stmt{span: p.span_from(start), node: .for_stmt(loop)}
+}
+
+fn (p *Parser) parse_for_header(loop *For) bool {
+	if !p.at(.semicolon) {
+		first := p.parse_simple_stmt(true)
+		if first == nil {
+			return false
+		}
+		if !p.at(.semicolon) {
+			loop.cond = stmt_expr(first)
+			if loop.cond == nil {
+				p.diag.error(first.span, "for condition must be an expression")
+				return false
+			}
+			return true
+		}
+		loop.init = first
+	}
+	p.accept_header_semicolon()
+	if !p.at(.semicolon) {
+		loop.cond = p.parse_expr()
+		if loop.cond == nil {
+			return false
+		}
+	}
+	if !p.expect(.semicolon, "expected ';' in for clause") {
+		return false
+	}
+	p.mark(.header_semicolon)
+	if !p.at(.l_brace) {
+		loop.post = p.parse_simple_stmt(false)
+		return loop.post != nil
+	}
+	return true
+}
+
+fn (p *Parser) parse_for_range(is_try bool, start Loc) *Stmt {
+	loop := &ForRange{key_name: "_", is_try: is_try}
+	if !p.accept(.kw_range) {
+		key := p.advance()
+		loop.has_key = true
+		loop.key_name = key.text
+		loop.key_span = key.span
+		if p.accept(.comma) {
+			val := p.advance()
+			loop.val_name = val.text
+			loop.val_span = val.span
+		}
+		p.advance()
+		p.advance()
+	}
+	loop.iterable = p.parse_header_expr()
+	if loop.iterable == nil {
+		return nil
+	}
+	loop.body = p.parse_block()
+	if loop.body == nil {
+		return nil
+	}
+	p.end_statement()
+	return &Stmt{span: p.span_from(start), node: .for_range(loop)}
+}
+
+// Parses an expression that a block follows.
+fn (p *Parser) parse_header_expr() *Expr {
+	saved := p.allow_struct_lit
+	p.allow_struct_lit = false
+	e := p.parse_expr()
+	p.allow_struct_lit = saved
+	return e
+}
+
+// Parses the rest of a comptime if statement.
+fn (p *Parser) parse_comptime_if() *Stmt {
+	start := p.previous().span.start
+	s := &ComptimeIf{cond: p.parse_header_expr()}
+	if s.cond == nil {
+		return nil
+	}
+	s.then_block = p.parse_block()
+	if s.then_block == nil {
+		return nil
+	}
+	if p.accept(.kw_else) {
+		if p.accept(.kw_comptime) {
+			if !p.expect(.kw_if, "expected 'if' after 'else comptime'") {
+				return nil
+			}
+			s.else_stmt = p.parse_comptime_if()
+			if s.else_stmt == nil {
+				return nil
+			}
+			return &Stmt{span: p.span_from(start), node: .comptime_if(s)}
+		}
+		s.else_stmt = p.parse_block_stmt()
+		if s.else_stmt == nil {
+			return nil
+		}
+	}
+	p.end_statement()
+	return &Stmt{span: p.span_from(start), node: .comptime_if(s)}
+}
+
+// Parses the rest of a comptime for statement.
+fn (p *Parser) parse_comptime_for() *Stmt {
+	start := p.previous().span.start
+	loop := &ComptimeFor{}
+	name, over, ok := p.parse_comptime_range()
+	if !ok {
+		return nil
+	}
+	loop.name = name
+	loop.range_over = over
+	loop.body = p.parse_block()
+	if loop.body == nil {
+		return nil
+	}
+	p.end_statement()
+	return &Stmt{span: p.span_from(start), node: .comptime_for(loop)}
+}
+
+// Parses `name := range fields_of<T>()`, or the same with another range that
+// is known at compile time. The last result is false after an error.
+fn (p *Parser) parse_comptime_range() (str, ComptimeRange, bool) {
+	var r ComptimeRange
+	if !p.at(.ident) {
+		p.error("expected loop variable name in 'comptime for'")
+		return "", r, false
+	}
+	name := p.advance().text
+	if !p.expect(.colon_assign, "expected ':=' in 'comptime for'") ||
+		!p.expect(.kw_range, "expected 'range' in 'comptime for'") {
+		return "", r, false
+	}
+	start := p.start()
+	what := p.peek(0).text
+	if p.at(.ident) && p.peek(1).kind == .dot && p.peek(2).kind == .ident && p.peek(2).text == "attrs" {
+		r.kind = .field_attrs
+		r.field = what
+		p.advance()
+		p.advance()
+		p.advance()
+		if !p.expect(.l_paren, "expected '(' after 'attrs'") {
+			return "", r, false
+		}
+		p.mark(.attached_list)
+		if !p.expect(.r_paren, "expected ')' after 'attrs('") {
+			return "", r, false
+		}
+		r.span = p.span_from(start)
+		return name, r, true
+	}
+	switch {
+	case p.at_word("fields_of"):
+		r.kind = .fields
+	case p.at_word("variants_of"):
+		r.kind = .variants
+	case p.at_word("attrs_of"):
+		r.kind = .type_attrs
+	default:
+		p.error("expected 'fields_of<T>()', 'variants_of<T>()', 'attrs_of<T>()' or '<field>.attrs()' in 'comptime for'")
+		return "", r, false
+	}
+	p.advance()
+	if !p.expect(.lt, fmt.sprintf("expected '<' after '%s'", what)) {
+		return "", r, false
+	}
+	p.mark(.generic_list)
+	r.target_type = p.parse_type()
+	if r.target_type == nil {
+		return "", r, false
+	}
+	p.accept(.comma)
+	if !p.expect_gt(fmt.sprintf("expected '>' closing '%s<...>'", what)) ||
+		!p.expect(.l_paren, fmt.sprintf("expected '(' after '%s<...>'", what)) {
+		return "", r, false
+	}
+	p.mark(.attached_list)
+	if !p.expect(.r_paren, fmt.sprintf("expected ')' after '%s<...>('", what)) {
+		return "", r, false
+	}
+	r.span = p.span_from(start)
+	return name, r, true
+}

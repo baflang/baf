@@ -1,0 +1,226 @@
+// The command `baf fmt`.
+
+import (
+	"baf/compiler/syntax"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+const format_usage str = "Usage: baf fmt [--check] [path ...]\n       baf fmt --stdin [filename]\nFormat .baf files in place, recursively for directories (defaults to '.').\nUse --check to list files that need formatting and return a nonzero status.\nUse --stdin to format source from stdin and write it to stdout."
+
+// Prints a line to standard error.
+fn print_error(text str) void {
+	_, _ = os.stderr().write_string(text + "\n")
+}
+
+// Returns what went wrong, without the name of the file.
+fn reason(err error) str {
+	errno, ok := errors.as<os.Errno>(err)
+	if ok {
+		return os.strerror(errno.code)
+	}
+	return err.error()
+}
+
+// Orders paths as a walk through the directories does.
+fn compare_paths(a str, b str) i64 {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := range n {
+		if a[i] == b[i] {
+			continue
+		}
+		if a[i] == '/' || b[i] != '/' && a[i] < b[i] {
+			return -1
+		}
+		return 1
+	}
+	return len(a) - len(b)
+}
+
+// Returns the absolute form of path, or path itself if there is none.
+fn absolute(path str) str {
+	result := filepath.abs(path) catch {
+		return path
+	}
+	return result
+}
+
+// Adds the source files at path to files. Returns false after an error.
+fn collect_files(path str, files map[str]bool) bool {
+	info := os.stat(path) catch err {
+		print_error(fmt.sprintf("cannot inspect '%s': %s", path, reason(err)))
+		return false
+	}
+	is_file := info.mode & os.mode_type_mask == os.mode_regular
+	if is_file && filepath.ext(path) == ".baf" {
+		files[absolute(path)] = true
+		return true
+	}
+	if !info.is_dir {
+		print_error(fmt.sprintf("expected a .baf file or directory: '%s'", path))
+		return false
+	}
+	// A trailing slash makes walk_dir follow a link to a directory.
+	err := filepath.walk_dir(path + "/", (at str, entry os.DirEntry, err error) error => {
+		if err != nil {
+			return err
+		}
+		if entry.is_dir {
+			if len(at) > len(path) + 1 && entry.name[0] == '.' {
+				return fs.skip_dir()
+			}
+		} else if entry.kind == os.mode_regular && filepath.ext(at) == ".baf" {
+			files[absolute(at)] = true
+		}
+		return nil
+	})
+	if err != nil {
+		print_error(fmt.sprintf("cannot read directory '%s': %s", path, reason(err)))
+		return false
+	}
+	return true
+}
+
+// Follows path while it is a symbolic link.
+fn resolve_link(path str) str {
+	for range 40 {
+		target := os.readlink(path) catch {
+			return path
+		}
+		if !filepath.is_abs(target) {
+			target = filepath.join(filepath.dir(path), target)
+		}
+		path = target
+	}
+	return path
+}
+
+// Replaces a file's contents at once, so that a failure cannot truncate it. A
+// symbolic link stays one.
+fn replace_file(path str, source str) error {
+	target := resolve_link(path)
+	info := try os.stat(target)
+	temporary := try os.create_temp(filepath.dir(target), ".baf-fmt-*")
+	_, err := temporary.write_string(source)
+	if err == nil {
+		err = temporary.chmod(info.mode & os.mode_perm_mask)
+	}
+	close_err := temporary.close()
+	if err == nil {
+		err = close_err
+	}
+	if err == nil {
+		err = os.rename(temporary.name(), target)
+	}
+	if err != nil {
+		_ = os.remove(temporary.name())
+	}
+	return err
+}
+
+// Returns false after an error, or if the file is not formatted and only_check is set.
+fn format_file(path str, only_check bool) bool {
+	source := os.read_file(path) catch err {
+		print_error(fmt.sprintf("cannot open '%s': %s", path, reason(err)))
+		return false
+	}
+	formatted := syntax.format(str(source), path) catch err {
+		_, _ = os.stderr().write_string(err.error())
+		return false
+	}
+	if formatted == str(source) {
+		return true
+	}
+	if !only_check {
+		err := replace_file(path, formatted)
+		if err != nil {
+			print_error(fmt.sprintf("cannot write '%s': %s", path, reason(err)))
+			return false
+		}
+	}
+	fmt.println(path)
+	return !only_check
+}
+
+fn format_stdin(filename str) i64 {
+	source := io.read_all(os.stdin()) catch {
+		print_error("cannot read stdin")
+		return 1
+	}
+	formatted := syntax.format(str(source), filename) catch err {
+		_, _ = os.stderr().write_string(err.error())
+		return 1
+	}
+	_, err := os.stdout().write_string(formatted)
+	if err != nil {
+		return 1
+	}
+	return 0
+}
+
+// Runs `baf fmt` with the arguments after its name. Returns the exit status.
+pub fn format_command(args []str) i64 {
+	only_check := false
+	use_stdin := false
+	only_paths := false
+	var paths []str
+	for _, arg := range args {
+		switch {
+		case only_paths || !strings.has_prefix(arg, "-"):
+			paths = append(paths, arg)
+		case arg == "--":
+			only_paths = true
+		case arg == "-h" || arg == "--help":
+			print_error(format_usage)
+			return 0
+		case arg == "--check":
+			only_check = true
+		case arg == "--stdin":
+			use_stdin = true
+		default:
+			print_error(fmt.sprintf("unknown flag '%s'", arg))
+			return 1
+		}
+	}
+	if use_stdin {
+		if only_check || len(paths) > 1 {
+			print_error(format_usage)
+			return 1
+		}
+		if len(paths) == 0 {
+			return format_stdin("<stdin>")
+		}
+		return format_stdin(paths[0])
+	}
+
+	if len(paths) == 0 {
+		paths = []str{"."}
+	}
+	files := map[str]bool{}
+	status := 0
+	for _, path := range paths {
+		if !collect_files(path, files) {
+			status = 1
+		}
+	}
+	names := make([]str, 0, len(files))
+	for name := range files {
+		names = append(names, name)
+	}
+	slices.sort_func(names, compare_paths)
+	for _, name := range names {
+		if !format_file(name, only_check) {
+			status = 1
+		}
+	}
+	return status
+}

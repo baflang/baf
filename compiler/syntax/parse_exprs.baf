@@ -1,0 +1,551 @@
+import "fmt"
+
+// Returns how tightly a binary operator binds, or 0 for any other token.
+fn precedence(kind TokenKind) i64 {
+	switch kind {
+	case .or_or:
+		return 1
+	case .and_and:
+		return 2
+	case .eq, .neq, .lt, .le, .gt, .ge:
+		return 3
+	case .plus, .minus, .pipe, .caret:
+		return 4
+	case .star, .slash, .percent, .shl, .shr, .amp:
+		return 5
+	case .kw_catch, .kw_or:
+		return 6
+	default:
+		return 0
+	}
+}
+
+fn (p *Parser) parse_expr() *Expr {
+	if p.at(.ident) && p.peek(1).kind == .fat_arrow || p.at(.l_paren) && p.looks_like_func_lit() {
+		return p.parse_func_lit()
+	}
+	return p.parse_binary(1)
+}
+
+// Parses operators with at least the given precedence.
+fn (p *Parser) parse_binary(lowest i64) *Expr {
+	left := p.parse_unary()
+	for left != nil {
+		kind := p.peek(0).kind
+		level := precedence(kind)
+		if level == 0 || level < lowest {
+			break
+		}
+		p.advance()
+		var node ExprNode
+		switch kind {
+		case .kw_catch:
+			node = p.parse_catch(left)
+		case .kw_or:
+			node = p.parse_or(left)
+		default:
+			right := p.parse_binary(level + 1)
+			if right != nil {
+				node = .binary(&Binary{op: kind, left: left, right: right})
+			}
+		}
+		switch node {
+		case .nil_lit:
+			return nil
+		default:
+			left = &Expr{span: p.span_from(left.span.start), node: node}
+		}
+	}
+	return left
+}
+
+// Parses the rest of `operand catch err { ... }`. Returns .nil_lit after an error.
+fn (p *Parser) parse_catch(operand *Expr) ExprNode {
+	c := &Catch{operand: operand}
+	if p.at(.ident) {
+		name := p.advance()
+		c.binding = name.text
+		c.binding_span = name.span
+	}
+	if !p.at(.l_brace) {
+		p.error("expected '{' or error binding name followed by '{' after 'catch'")
+		return .nil_lit
+	}
+	c.handler = p.parse_block()
+	if c.handler == nil {
+		return .nil_lit
+	}
+	return .catch_expr(c)
+}
+
+// Parses the rest of `operand or fallback`. Returns .nil_lit after an error.
+fn (p *Parser) parse_or(operand *Expr) ExprNode {
+	o := &Or{operand: operand}
+	if p.at(.l_brace) {
+		o.fallback_block = p.parse_block()
+	} else {
+		o.fallback = p.parse_binary(precedence(.kw_or))
+	}
+	if o.fallback == nil && o.fallback_block == nil {
+		return .nil_lit
+	}
+	return .or_expr(o)
+}
+
+fn (p *Parser) parse_unary() *Expr {
+	start := p.start()
+	kind := p.peek(0).kind
+	switch kind {
+	case .kw_try:
+		p.advance()
+		operand := p.parse_unary()
+		if operand == nil {
+			return nil
+		}
+		return &Expr{span: start.to(operand.span.end), node: .try_expr(&Try{operand: operand})}
+	case .minus, .bang, .star, .amp, .plus:
+		p.advance()
+		p.mark(.prefix)
+		operand := p.parse_unary()
+		if operand == nil {
+			return nil
+		}
+		return &Expr{span: start.to(operand.span.end), node: .unary(&Unary{op: kind, operand: operand})}
+	default:
+		return p.parse_postfix()
+	}
+}
+
+// Parses the arguments of a call, after its parenthesis.
+fn (p *Parser) parse_call_args(callee *Expr) *Expr {
+	p.mark(.attached_list)
+	call := &Call{callee: callee}
+	saved := p.allow_struct_lit
+	p.allow_struct_lit = true
+	for !p.at(.r_paren) {
+		if call.is_spread {
+			p.error("only the last argument can be spread with '...'")
+		}
+		call.is_spread = p.accept(.ellipsis) || call.is_spread
+		arg := p.parse_expr()
+		if arg == nil {
+			p.allow_struct_lit = saved
+			return nil
+		}
+		if p.at(.ellipsis) {
+			p.error("write '...' before the argument to spread it, as in 'f(...xs)'")
+			p.advance()
+		}
+		call.args = append(call.args, arg)
+		if !p.accept(.comma) {
+			break
+		}
+	}
+	p.allow_struct_lit = saved
+	if !p.expect(.r_paren, "expected ')' after arguments") {
+		return nil
+	}
+	return &Expr{span: p.span_from(callee.span.start), node: .call(call)}
+}
+
+// Parses the rest of `base[index]` or `base[low:high]`.
+fn (p *Parser) parse_index(base *Expr) *Expr {
+	p.mark(.index_bracket)
+	var low *Expr = nil
+	if !p.at(.colon) {
+		low = p.parse_nested_expr()
+		if low == nil {
+			return nil
+		}
+	}
+	if !p.accept(.colon) {
+		if !p.expect(.r_bracket, "expected ']' closing index expression") {
+			return nil
+		}
+		return &Expr{span: p.span_from(base.span.start), node: .index(&Index{base: base, index: low})}
+	}
+	p.mark(.slice_colon)
+	var high *Expr = nil
+	if !p.at(.r_bracket) {
+		high = p.parse_nested_expr()
+		if high == nil {
+			return nil
+		}
+	}
+	if !p.expect(.r_bracket, "expected ']' closing slice expression") {
+		return nil
+	}
+	return &Expr{span: p.span_from(base.span.start), node: .slice(&Slice{base: base, low: low, high: high})}
+}
+
+// Returns the import and the name in `pkg.Name` or `Name`. The last result is
+// whether e has one of these forms.
+fn type_name(e *Expr) (str, str, bool) {
+	switch e.node {
+	case .ident(name):
+		return "", name, true
+	case .field(f):
+		switch f.base.node {
+		case .ident(pkg):
+			return pkg, f.name, true
+		default:
+		}
+	default:
+	}
+	return "", "", false
+}
+
+// Whether e is a name or a field, which type arguments can follow.
+fn can_be_generic(e *Expr) bool {
+	switch e.node {
+	case .ident, .field:
+		return true
+	default:
+		return false
+	}
+}
+
+fn (p *Parser) parse_postfix() *Expr {
+	e := p.parse_primary()
+	for e != nil {
+		start := e.span.start
+		switch {
+		case p.accept(.l_paren):
+			e = p.parse_call_args(e)
+		case p.accept(.l_bracket):
+			e = p.parse_index(e)
+		case p.accept(.dot):
+			if !p.at(.ident) && !p.at(.kw_attr) && !p.at(.kw_map) {
+				p.error("expected field or method name after '.'")
+				return nil
+			}
+			field := &Field{base: e, name: p.advance().text}
+			e = &Expr{span: p.span_from(start), node: .field(field)}
+		case p.at(.lt) && can_be_generic(e) && p.looks_like_type_args():
+			type_args := p.parse_type_args()
+			if p.diag.has_errors && len(type_args) == 0 {
+				return nil
+			}
+			if !p.allow_struct_lit || !p.at(.l_brace) {
+				inst := &GenericInst{target: e, type_args: type_args}
+				e = &Expr{span: p.span_from(start), node: .generic_inst(inst)}
+				continue
+			}
+			pkg, name, ok := type_name(e)
+			if !ok {
+				p.diag.error(e.span, "expected struct type before '{'")
+				return nil
+			}
+			e = p.parse_struct_lit(pkg, name, type_args, start)
+		case p.at(.l_brace) && p.allow_struct_lit:
+			pkg, name, ok := type_name(e)
+			if !ok {
+				return e
+			}
+			e = p.parse_struct_lit(pkg, name, nil, start)
+		default:
+			return e
+		}
+	}
+	return nil
+}
+
+fn (p *Parser) parse_primary() *Expr {
+	t := p.peek(0)
+	start := t.span.start
+	var node ExprNode
+	switch t.kind {
+	case .int_lit, .char_lit:
+		node = .int_lit(IntLit{value: t.int, is_char: t.kind == .char_lit})
+	case .float_lit:
+		node = .float_lit(t.float)
+	case .string_lit:
+		node = .string_lit(t.string)
+	case .kw_true, .kw_false:
+		node = .bool_lit(t.kind == .kw_true)
+	case .kw_nil:
+		node = .nil_lit
+	case .dot:
+		if p.peek(1).kind != .ident {
+			return p.report_no_expr()
+		}
+		p.advance()
+		p.mark(.variant_dot)
+		node = .variant(p.peek(0).text)
+	case .kw_fn:
+		p.error("function literals use '=>' syntax (e.g. 'x => expr' or '(x T) => { ... }')")
+		return nil
+	case .l_bracket:
+		return p.parse_bracket_lit()
+	case .kw_map:
+		if p.peek(1).kind == .l_bracket {
+			p.advance()
+			t := p.parse_map_type()
+			if t == nil {
+				return nil
+			}
+			return p.parse_map_lit(t, start)
+		}
+		node = .ident(t.text)
+	case .ident:
+		if p.peek(1).kind == .l_paren && (t.text == "new" || t.text == "make") {
+			return p.parse_new_or_make()
+		}
+		node = .ident(t.text)
+	case .l_paren:
+		p.advance()
+		inner := p.parse_nested_expr()
+		if inner != nil {
+			p.expect(.r_paren, "expected ')'")
+		}
+		return inner
+	case .l_brace:
+		// A struct literal whose type the context gives. In the header of an
+		// `if`, `for` or `switch`, a brace opens the block instead.
+		if !p.allow_struct_lit {
+			return p.report_no_expr()
+		}
+		return p.parse_struct_lit("", "", nil, start)
+	default:
+		return p.report_no_expr()
+	}
+	p.advance()
+	return &Expr{span: p.span_from(start), node: node}
+}
+
+fn (p *Parser) report_no_expr() *Expr {
+	p.error(fmt.sprintf("expected expression, got '%s'", p.next_text()))
+	return nil
+}
+
+fn (p *Parser) parse_new_or_make() *Expr {
+	start := p.start()
+	is_new := p.advance().text == "new"
+	p.advance()
+	p.mark(.attached_list)
+	t := p.parse_type()
+	if t == nil {
+		return nil
+	}
+	if is_new {
+		p.accept(.comma)
+		if !p.expect(.r_paren, "expected ')' after type in new(...)") {
+			return nil
+		}
+		return &Expr{span: p.span_from(start), node: .new_object(&New{object_type: t})}
+	}
+	var args []*Expr
+	for p.accept(.comma) && !p.at(.r_paren) {
+		arg := p.parse_nested_expr()
+		if arg == nil {
+			return nil
+		}
+		args = append(args, arg)
+	}
+	if !p.expect(.r_paren, "expected ')' after make(...)") {
+		return nil
+	}
+	return &Expr{span: p.span_from(start), node: .make(&Make{made_type: t, args: args})}
+}
+
+// Parses the parameters of a function literal, which can leave out their types.
+fn (p *Parser) parse_func_lit_params() []Param {
+	var params []Param
+	if !p.expect(.l_paren, "expected '('") {
+		return params
+	}
+	p.mark(.list)
+	if p.accept(.r_paren) {
+		return params
+	}
+	// Names since the last type.
+	var names []*Token
+	for !p.at_end() && !p.at(.r_paren) {
+		if !p.at(.ident) {
+			p.error("expected parameter name")
+			return params
+		}
+		names = append(names, p.advance())
+		is_variadic := false
+		if can_start_type(p.peek(0).kind) || p.at(.ellipsis) {
+			is_variadic = p.accept(.ellipsis)
+			if is_variadic && len(names) > 1 {
+				p.diag.error(p.previous().span, shared_variadic)
+			}
+			t := p.parse_type()
+			if t == nil {
+				return params
+			}
+			params = add_params(params, names, t, is_variadic)
+			names = nil
+		}
+		if !p.accept(.comma) || p.at(.r_paren) {
+			break
+		}
+		if is_variadic {
+			p.diag.error(p.previous().span, early_variadic)
+		}
+	}
+	params = add_params(params, names, nil, false)
+	p.expect(.r_paren, "expected ')' after closure parameter list")
+	return params
+}
+
+fn (p *Parser) parse_func_lit() *Expr {
+	start := p.start()
+	f := &FuncLit{}
+	if p.at(.ident) {
+		name := p.advance()
+		f.params = []Param{{span: name.span, name: name.text}}
+		p.advance()
+	} else {
+		f.params = p.parse_func_lit_params()
+		if p.diag.has_errors {
+			return nil
+		}
+		if !p.at(.fat_arrow) && !p.at_end() {
+			f.result = p.parse_result()
+			if f.result == nil && p.diag.has_errors {
+				return nil
+			}
+		}
+		if !p.expect(.fat_arrow, "expected '=>' in closure literal") {
+			return nil
+		}
+	}
+	f.arrow_span = p.previous().span
+	if p.at(.l_brace) {
+		f.body = p.parse_block()
+	} else {
+		f.body_expr = p.parse_expr()
+	}
+	if f.body == nil && f.body_expr == nil {
+		return nil
+	}
+	return &Expr{span: p.span_from(start), node: .func_lit(f)}
+}
+
+// Parses a struct literal from its brace on. The name is empty if the context
+// gives its type.
+fn (p *Parser) parse_struct_lit(pkg str, name str, type_args []*TypeExpr, start Loc) *Expr {
+	p.expect(.l_brace, "expected '{'")
+	if name == "" {
+		p.mark(.literal)
+	} else {
+		p.mark(.attached_literal)
+	}
+	lit := &StructLit{pkg: pkg, name: name, type_args: type_args}
+	has_named := false
+	has_positional := false
+	for !p.at_end() && !p.at(.r_brace) {
+		var field FieldValue
+		field_start := p.start()
+		if p.at(.ident) && p.peek(1).kind == .colon {
+			field.name = p.advance().text
+			p.advance()
+			has_named = true
+		} else {
+			has_positional = true
+		}
+		field.value = p.parse_nested_expr()
+		if field.value == nil {
+			return nil
+		}
+		field.span = field_start.to(field.value.span.end)
+		lit.fields = append(lit.fields, field)
+		if !p.accept(.comma) {
+			break
+		}
+	}
+	if has_named && has_positional {
+		p.diag.error(p.span_from(start), "cannot mix named and positional fields in struct literal")
+	}
+	if !p.expect(.r_brace, "expected '}' closing struct literal") {
+		return nil
+	}
+	return &Expr{span: p.span_from(start), node: .struct_lit(lit)}
+}
+
+// Parses `[]T{...}`, `[]T(...)` or `[N]T{...}`.
+fn (p *Parser) parse_bracket_lit() *Expr {
+	start := p.start()
+	t := p.parse_type()
+	if t == nil {
+		return nil
+	}
+	switch t.node {
+	case .array:
+		if !p.at(.l_brace) {
+			p.error("expected '{' in array literal")
+			return nil
+		}
+		elems, ok := p.parse_elems()
+		if !ok {
+			return nil
+		}
+		return &Expr{span: p.span_from(start), node: .array_lit(&ArrayLit{array_type: t, elems: elems})}
+	case .slice(s):
+		if !p.accept(.l_paren) {
+			elems, ok := p.parse_elems()
+			if !ok {
+				return nil
+			}
+			return &Expr{span: p.span_from(start), node: .slice_lit(&SliceLit{elem_type: s.elem, elems: elems})}
+		}
+		p.mark(.attached_paren)
+		arg := p.parse_nested_expr()
+		if arg == nil || !p.expect(.r_paren, "expected ')' after slice conversion argument") {
+			return nil
+		}
+		return &Expr{span: p.span_from(start), node: .slice_conv(&SliceConv{elem_type: s.elem, arg: arg})}
+	default:
+		return nil
+	}
+}
+
+// Parses `{a, b, ...}`. The last result is false after an error.
+fn (p *Parser) parse_elems() ([]*Expr, bool) {
+	if !p.expect(.l_brace, "expected '{' in slice literal") {
+		return nil, false
+	}
+	p.mark(.attached_literal)
+	var elems []*Expr
+	for !p.at_end() && !p.at(.r_brace) {
+		elem := p.parse_nested_expr()
+		if elem == nil {
+			return nil, false
+		}
+		elems = append(elems, elem)
+		if !p.accept(.comma) {
+			break
+		}
+	}
+	return elems, p.expect(.r_brace, "expected '}' closing slice literal")
+}
+
+fn (p *Parser) parse_map_lit(t *MapType, start Loc) *Expr {
+	if !p.expect(.l_brace, "expected '{' in map literal") {
+		return nil
+	}
+	p.mark(.attached_literal)
+	lit := &MapLit{key_type: t.key, val_type: t.val}
+	for !p.at_end() && !p.at(.r_brace) {
+		entry_start := p.start()
+		key := p.parse_nested_expr()
+		if key == nil || !p.expect(.colon, "expected ':' after map literal key") {
+			return nil
+		}
+		val := p.parse_nested_expr()
+		if val == nil {
+			return nil
+		}
+		lit.entries = append(lit.entries, MapEntry{span: entry_start.to(val.span.end), key: key, val: val})
+		if !p.accept(.comma) {
+			break
+		}
+	}
+	if !p.expect(.r_brace, "expected '}' closing map literal") {
+		return nil
+	}
+	return &Expr{span: p.span_from(start), node: .map_lit(lit)}
+}

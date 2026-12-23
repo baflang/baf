@@ -1,0 +1,246 @@
+fn can_start_type(kind TokenKind) bool {
+	switch kind {
+	case .ident, .star, .l_bracket, .kw_map, .kw_fn:
+		return true
+	default:
+		return false
+	}
+}
+
+// Parses `<T, ...>`. Returns an empty list after an error, or a partial one.
+fn (p *Parser) parse_type_args() []*TypeExpr {
+	var args []*TypeExpr
+	if !p.expect(.lt, "expected '<' starting type argument list") {
+		return args
+	}
+	p.mark(.generic_list)
+	for !p.at_end() && !p.at_gt() {
+		t := p.parse_type()
+		if t == nil {
+			return args
+		}
+		args = append(args, t)
+		if p.at_gt() || !p.accept(.comma) {
+			break
+		}
+	}
+	if len(args) == 0 {
+		p.error("expected at least one type argument")
+	}
+	p.expect_gt("expected '>' closing type argument list")
+	return args
+}
+
+// Parses what a function returns. Returns nil without an error if there is no type.
+fn (p *Parser) parse_result() *TypeExpr {
+	if !p.accept(.l_paren) {
+		if can_start_type(p.peek(0).kind) {
+			return p.parse_type()
+		}
+		return nil
+	}
+	p.mark(.list)
+	start := p.previous().span.start
+	if p.accept(.r_paren) {
+		p.diag.error(p.span_from(start), "empty return type list '()' is not allowed (use 'void')")
+		return nil
+	}
+	var elems []*TypeExpr
+	for {
+		t := p.parse_type()
+		if t == nil {
+			return nil
+		}
+		elems = append(elems, t)
+		if !p.accept(.comma) || p.at(.r_paren) {
+			break
+		}
+	}
+	if !p.expect(.r_paren, "expected ')' closing return type list") {
+		return nil
+	}
+	if len(elems) == 1 {
+		return elems[0]
+	}
+	return &TypeExpr{span: p.span_from(start), node: .tuple(&TupleType{elems: elems})}
+}
+
+// Parses an expression that may contain struct literals, since it is in brackets.
+fn (p *Parser) parse_nested_expr() *Expr {
+	saved := p.allow_struct_lit
+	p.allow_struct_lit = true
+	e := p.parse_expr()
+	p.allow_struct_lit = saved
+	return e
+}
+
+fn (p *Parser) parse_type() *TypeExpr {
+	start := p.start()
+	var node TypeNode
+	switch p.peek(0).kind {
+	case .star:
+		p.advance()
+		p.mark(.prefix)
+		elem := p.parse_type()
+		if elem == nil {
+			return nil
+		}
+		node = .pointer(&PointerType{elem: elem})
+	case .l_bracket:
+		p.advance()
+		node = p.parse_bracket_type()
+	case .kw_map:
+		p.advance()
+		m := p.parse_map_type()
+		if m == nil {
+			return nil
+		}
+		node = .map_type(m)
+	case .kw_fn:
+		p.advance()
+		node = p.parse_func_type()
+	case .ident:
+		node = p.parse_named_type()
+	default:
+		p.error("expected type name")
+	}
+	switch node {
+	case .none:
+		return nil
+	default:
+		return &TypeExpr{span: p.span_from(start), node: node}
+	}
+}
+
+// Parses the rest of `[]T` or `[N]T`.
+fn (p *Parser) parse_bracket_type() TypeNode {
+	var length *Expr = nil
+	message := "expected ']' in slice type"
+	if !p.at(.r_bracket) {
+		if p.at(.ellipsis) {
+			p.error("array length '...' is not supported yet; write the length")
+			return .none
+		}
+		length = p.parse_nested_expr()
+		if length == nil {
+			return .none
+		}
+		message = "expected ']' after array length"
+	}
+	if !p.expect(.r_bracket, message) {
+		return .none
+	}
+	p.mark(.type_bracket_close)
+	elem := p.parse_type()
+	if elem == nil {
+		return .none
+	}
+	if length != nil {
+		return .array(&ArrayType{len: length, elem: elem})
+	}
+	return .slice(&SliceType{elem: elem})
+}
+
+// Parses the rest of `map[K]V`.
+fn (p *Parser) parse_map_type() *MapType {
+	if !p.expect(.l_bracket, "expected '[' after 'map'") {
+		return nil
+	}
+	key := p.parse_type()
+	if key == nil || !p.expect(.r_bracket, "expected ']' after map key type") {
+		return nil
+	}
+	p.mark(.type_bracket_close)
+	val := p.parse_type()
+	if val == nil {
+		return nil
+	}
+	return &MapType{key: key, val: val}
+}
+
+fn (p *Parser) parse_named_type() TypeNode {
+	named := &NamedType{name: p.advance().text}
+	if p.accept(.dot) {
+		if !p.at(.ident) {
+			p.error("expected type name after '.'")
+			return .none
+		}
+		named.pkg = named.name
+		named.name = p.advance().text
+	}
+	if p.at(.lt) {
+		named.args = p.parse_type_args()
+	}
+	return .named(named)
+}
+
+// Returns how many names the next parameters of a function type share a type
+// with, as in `a, b T`, or 0 if the type has no name before it.
+fn (p *Parser) count_type_names() i64 {
+	if !p.at(.ident) {
+		return 0
+	}
+	n := 1
+	for p.peek(n * 2 - 1).kind == .comma && p.peek(n * 2).kind == .ident {
+		n++
+	}
+	next := p.peek(n * 2 - 1).kind
+	if can_start_type(next) || next == .ellipsis {
+		return n
+	}
+	return 0
+}
+
+const shared_variadic str = "variadic parameter cannot share a type with multiple names"
+const early_variadic str = "variadic parameter must be the last parameter"
+const missing_func_result str = "expected return type in function type (use 'void' for no return value)"
+
+// Parses the rest of `fn(A, B) C`.
+fn (p *Parser) parse_func_type() TypeNode {
+	if !p.expect(.l_paren, "expected '(' in function type") {
+		return .none
+	}
+	p.mark(.attached_list)
+	f := &FuncType{}
+	for !p.at_end() && !p.at(.r_paren) {
+		if f.is_variadic {
+			p.error(early_variadic)
+		}
+		names := p.count_type_names()
+		for range names * 2 - 1 {
+			p.advance()
+		}
+		if p.accept(.ellipsis) {
+			f.is_variadic = true
+			if names > 1 {
+				p.diag.error(p.previous().span, shared_variadic)
+			}
+		}
+		t := p.parse_type()
+		if t == nil {
+			return .none
+		}
+		for i := 1; i < names; i++ {
+			f.params = append(f.params, t.clone())
+		}
+		f.params = append(f.params, t)
+		if !p.accept(.comma) {
+			break
+		}
+	}
+	if !p.expect(.r_paren, "expected ')' closing function type parameters") {
+		return .none
+	}
+	if !p.at(.l_paren) && !can_start_type(p.peek(0).kind) {
+		p.error(missing_func_result)
+		return .none
+	}
+	f.result = p.parse_result()
+	if f.result == nil {
+		if !p.diag.has_errors {
+			p.error(missing_func_result)
+		}
+		return .none
+	}
+	return .func(f)
+}

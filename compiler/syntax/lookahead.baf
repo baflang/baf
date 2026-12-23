@@ -1,0 +1,220 @@
+// Decisions that need more than the next few tokens. Positions are relative to
+// the next token, and -1 stands for a syntax error.
+
+// Whether a type cannot continue past this token.
+fn ends_type(kind TokenKind) bool {
+	return kind == .eof || kind == .l_brace || kind == .r_brace || kind == .semicolon
+}
+
+// Returns the position after the closing bracket, where i is after the opening one.
+fn (p *Parser) skip_brackets(i i64, open TokenKind, close TokenKind) i64 {
+	for depth := 1; depth > 0; i++ {
+		kind := p.peek(i).kind
+		if ends_type(kind) {
+			return -1
+		}
+		if kind == open {
+			depth++
+		} else if kind == close {
+			depth--
+		}
+	}
+	return i
+}
+
+// Returns the position after the type at i.
+fn (p *Parser) skip_type(i i64) i64 {
+	switch p.peek(i).kind {
+	case .star:
+		return p.skip_type(i + 1)
+	case .l_bracket:
+		end := p.skip_brackets(i + 1, .l_bracket, .r_bracket)
+		if end < 0 {
+			return -1
+		}
+		return p.skip_type(end)
+	case .kw_map:
+		if p.peek(i + 1).kind != .l_bracket {
+			return -1
+		}
+		end := p.skip_type(i + 2)
+		if end < 0 || p.peek(end).kind != .r_bracket {
+			return -1
+		}
+		return p.skip_type(end + 1)
+	case .kw_fn:
+		if p.peek(i + 1).kind != .l_paren {
+			return -1
+		}
+		end := p.skip_brackets(i + 2, .l_paren, .r_paren)
+		if end < 0 {
+			return -1
+		}
+		return p.skip_result(end)
+	case .ident:
+		i++
+		if p.peek(i).kind == .dot && p.peek(i + 1).kind == .ident {
+			i += 2
+		}
+		if p.peek(i).kind == .lt {
+			return p.skip_type_args(i, false)
+		}
+		return i
+	default:
+		return -1
+	}
+}
+
+// Returns the position after the result types of a function at i.
+fn (p *Parser) skip_result(i i64) i64 {
+	if p.peek(i).kind == .l_paren {
+		return p.skip_brackets(i + 1, .l_paren, .r_paren)
+	}
+	return p.skip_type(i)
+}
+
+// Whether this token can be in a list of types.
+fn can_be_in_type_args(kind TokenKind, in_brackets bool) bool {
+	switch kind {
+	case .int_lit, .plus, .minus, .slash, .percent:
+		// Only the length of an array can hold these.
+		return in_brackets
+	case .ident, .dot, .comma, .star, .kw_map, .kw_fn, .lt, .gt, .shr:
+		return true
+	default:
+		return false
+	}
+}
+
+// Returns the position after the `>` that matches the `<` at i. If strict, all
+// tokens in between must be able to occur in types.
+fn (p *Parser) skip_type_args(i i64, strict bool) i64 {
+	angles := 0
+	parens := 0
+	brackets := 0
+	for {
+		kind := p.peek(i).kind
+		i++
+		is_nested := parens > 0 || brackets > 0
+		switch {
+		case kind == .eof:
+			return -1
+		case kind == .lt && !is_nested:
+			angles++
+		case (kind == .gt || kind == .shr) && !is_nested:
+			angles--
+			if kind == .shr {
+				angles--
+			}
+			if angles < 0 {
+				return -1
+			}
+			if angles == 0 {
+				return i
+			}
+		case kind == .l_paren:
+			parens++
+		case kind == .r_paren:
+			parens--
+		case kind == .l_bracket:
+			brackets++
+		case kind == .r_bracket:
+			brackets--
+		case strict && !can_be_in_type_args(kind, brackets > 0):
+			return -1
+		}
+		if parens < 0 || brackets < 0 {
+			return -1
+		}
+	}
+	return -1
+}
+
+// Whether the `<` that is next starts type arguments and is not a comparison.
+fn (p *Parser) looks_like_type_args() bool {
+	end := p.skip_type_args(0, true)
+	if end < 0 {
+		return false
+	}
+	switch p.peek(end).kind {
+	case .l_brace:
+		return p.allow_struct_lit
+	case .l_paren, .semicolon, .r_paren, .comma, .r_brace, .r_bracket:
+		return true
+	case .dot:
+		return p.peek(end + 1).kind == .ident
+	default:
+		return false
+	}
+}
+
+// Whether the parenthesis that is next starts the parameters of a function literal.
+fn (p *Parser) looks_like_func_lit() bool {
+	brackets := 0
+	parens := 0
+	end := 0
+	for {
+		kind := p.peek(end).kind
+		end++
+		if ends_type(kind) {
+			return false
+		}
+		switch kind {
+		case .l_paren:
+			parens++
+		case .r_paren:
+			parens--
+		case .l_bracket:
+			brackets++
+		case .r_bracket:
+			brackets--
+		default:
+		}
+		if brackets < 0 {
+			return false
+		}
+		if parens == 0 {
+			break
+		}
+	}
+	if p.peek(end).kind == .fat_arrow {
+		return true
+	}
+	end = p.skip_result(end)
+	return end >= 0 && p.peek(end).kind == .fat_arrow
+}
+
+// Whether the `comptime` at i, in the body of a switch, contains cases rather
+// than statements of the case before it.
+fn (p *Parser) looks_like_comptime_clause(i i64) bool {
+	next := p.peek(i + 1).kind
+	if p.peek(i).kind != .kw_comptime || next != .kw_if && next != .kw_for {
+		return false
+	}
+	parens := 0
+	brackets := 0
+	for i += 2; ; i++ {
+		kind := p.peek(i).kind
+		is_nested := parens > 0 || brackets > 0
+		switch {
+		case kind == .eof || kind == .semicolon && !is_nested:
+			return false
+		case kind == .l_paren:
+			parens++
+		case kind == .r_paren && parens > 0:
+			parens--
+		case kind == .l_bracket:
+			brackets++
+		case kind == .r_bracket && brackets > 0:
+			brackets--
+		case kind == .l_brace && !is_nested:
+			i++
+			for p.peek(i).kind == .semicolon {
+				i++
+			}
+			first := p.peek(i).kind
+			return first == .kw_case || first == .kw_default || p.looks_like_comptime_clause(i)
+		}
+	}
+	return false
+}

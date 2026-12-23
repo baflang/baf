@@ -1,0 +1,227 @@
+import "fmt"
+
+// Annotates a token for the formatter, where punctuation alone cannot tell
+// apart constructs such as type arguments and comparisons.
+pub type Role enum {
+	none
+	block
+	switch_block
+	clause_block
+	list
+	attached_list
+	generic_list
+	generic_close
+	literal
+	attached_literal
+	attached_paren
+	type_bracket_close
+	index_bracket
+	slice_colon
+	prefix
+	header_semicolon
+	case_start
+	case_colon
+	attribute_end
+	// The `.` of `.name`, which is spaced like the start of an operand.
+	variant_dot
+}
+
+// While parsing the cases of a `switch type`.
+type TypeSwitch struct {
+	// The hidden variable that holds the switch's value.
+	value_name str
+	// The name that its cases bind, or empty.
+	bind_name  str
+	bind_span  Span
+}
+
+// While parsing the cases of a switch with a value.
+type EnumSwitch struct {
+	// The hidden variable that holds the value if a case binds an enum's
+	// payload, as in `case .name(v):`.
+	value_name str
+	is_used    bool
+}
+
+// Builds the syntax tree of a file. Functions that return a node return nil
+// after an error, which they have reported.
+type Parser struct {
+	tokens            []Token
+	diag              *Diagnostics
+	// The role of each token, or empty if nobody wants them.
+	roles             []Role
+	pos               i64
+	// A `>>` that closes two lists of type arguments counts as two tokens. This
+	// is set between them.
+	has_pending_gt    bool
+	// Whether `name {` starts a struct literal, and not a block.
+	allow_struct_lit  bool
+	// Nil outside of such switches.
+	type_switch       *TypeSwitch
+	enum_switch       *EnumSwitch
+	type_switch_count i64
+	enum_switch_count i64
+}
+
+// Parses the tokens of a file, and reports errors to diag. If roles is not
+// empty, it has an element for each token, and this sets it.
+pub fn parse(tokens []Token, diag *Diagnostics, roles []Role) *File {
+	p := &Parser{tokens: tokens, diag: diag, roles: roles, allow_struct_lit: true}
+	return p.parse_file()
+}
+
+fn (p *Parser) mark(role Role) void {
+	if len(p.roles) > 0 {
+		p.roles[p.pos - 1] = role
+	}
+}
+
+// Returns the token after the next ahead ones.
+fn (p *Parser) peek(ahead i64) *Token {
+	i := p.pos + ahead
+	if i >= len(p.tokens) {
+		i = len(p.tokens) - 1
+	}
+	return &p.tokens[i]
+}
+
+fn (p *Parser) previous() *Token {
+	if p.pos == 0 {
+		return &p.tokens[0]
+	}
+	return &p.tokens[p.pos - 1]
+}
+
+fn (p *Parser) start() Loc {
+	return p.peek(0).span.start
+}
+
+// Returns the span from start to the end of the previous token.
+fn (p *Parser) span_from(start Loc) Span {
+	return start.to(p.previous().span.end)
+}
+
+fn (p *Parser) at(kind TokenKind) bool {
+	return p.peek(0).kind == kind
+}
+
+// Whether the next token is this name, which is not reserved.
+fn (p *Parser) at_word(word str) bool {
+	return p.at(.ident) && p.peek(0).text == word
+}
+
+fn (p *Parser) at_end() bool {
+	return p.at(.eof)
+}
+
+fn (p *Parser) advance() *Token {
+	if !p.at_end() {
+		p.pos++
+	}
+	return p.previous()
+}
+
+// Skips the next token if it is of this kind.
+fn (p *Parser) accept(kind TokenKind) bool {
+	if !p.at(kind) {
+		return false
+	}
+	p.advance()
+	return true
+}
+
+fn (p *Parser) error(message str) void {
+	p.diag.error(p.peek(0).span, message)
+}
+
+fn (p *Parser) next_text() str {
+	t := p.peek(0)
+	if t.text == "" {
+		return t.kind.text()
+	}
+	return t.text
+}
+
+fn (p *Parser) error_got(message str) void {
+	p.error(fmt.sprintf("%s; got '%s'", message, p.next_text()))
+}
+
+// Skips the next token, or reports an error if it is of another kind.
+fn (p *Parser) expect(kind TokenKind, message str) bool {
+	if p.accept(kind) {
+		return true
+	}
+	p.error_got(message)
+	return false
+}
+
+fn (p *Parser) at_gt() bool {
+	return p.has_pending_gt || p.at(.gt) || p.at(.shr)
+}
+
+// Skips the `>` that closes a list of types.
+fn (p *Parser) expect_gt(message str) bool {
+	if p.has_pending_gt {
+		p.has_pending_gt = false
+		return true
+	}
+	if !p.at_gt() {
+		p.error_got(message)
+		return false
+	}
+	p.has_pending_gt = p.at(.shr)
+	p.advance()
+	p.mark(.generic_close)
+	return true
+}
+
+fn (p *Parser) skip_semicolons() void {
+	for p.accept(.semicolon) {}
+}
+
+fn (p *Parser) end_statement() bool {
+	if p.at(.semicolon) {
+		p.skip_semicolons()
+		return true
+	}
+	if p.at(.r_brace) || p.at_end() {
+		return true
+	}
+	p.error("expected ';' or newline after statement")
+	return false
+}
+
+fn (p *Parser) parse_file() *File {
+	file := &File{}
+	p.skip_semicolons()
+	for p.accept(.kw_import) {
+		p.parse_imports(file)
+		p.skip_semicolons()
+	}
+	for !p.at_end() {
+		switch decl := p.parse_decl(); decl {
+		case .none:
+			p.skip_to_decl()
+		default:
+			file.decls = append(file.decls, decl)
+		}
+		p.skip_semicolons()
+	}
+	return file
+}
+
+// Skips the rest of a declaration with an error.
+fn (p *Parser) skip_to_decl() void {
+	p.has_pending_gt = false
+	for !p.at_end() {
+		switch p.peek(0).kind {
+		case .semicolon:
+			p.skip_semicolons()
+			return
+		case .kw_pub, .kw_extern, .kw_intrinsic, .kw_fn, .kw_type, .kw_var, .kw_const:
+			return
+		default:
+			p.advance()
+		}
+	}
+}

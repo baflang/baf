@@ -1,0 +1,680 @@
+import "fmt"
+
+const attr_targets str = "attributes are only supported on functions, structs, enums, type aliases and struct fields"
+const missing_result str = "expected return type (use 'void' for no return value)"
+const missing_method_result str = "expected method return type (use 'void' for no return value)"
+
+fn (p *Parser) parse_import() (Import, bool) {
+	start := p.start()
+	var spec Import
+	if p.at(.ident) {
+		spec.alias = p.advance().text
+	}
+	if !p.at(.string_lit) {
+		p.error("expected import path string literal")
+		return spec, false
+	}
+	spec.path = p.advance().string
+	spec.span = p.span_from(start)
+	return spec, true
+}
+
+// Parses the rest of an import declaration.
+fn (p *Parser) parse_imports(file *File) void {
+	if p.accept(.l_paren) {
+		p.mark(.block)
+		p.skip_semicolons()
+		for !p.at_end() && !p.at(.r_paren) {
+			spec, ok := p.parse_import()
+			if ok {
+				file.imports = append(file.imports, spec)
+			}
+			for !ok && !p.at_end() && !p.at(.semicolon) && !p.at(.r_paren) {
+				p.advance()
+			}
+			if p.at(.semicolon) {
+				p.skip_semicolons()
+			} else if !p.at(.r_paren) {
+				p.error("expected newline or ')' in import list")
+				break
+			}
+		}
+		p.expect(.r_paren, "expected ')' closing import group")
+	} else {
+		spec, ok := p.parse_import()
+		if ok {
+			file.imports = append(file.imports, spec)
+		}
+	}
+	p.expect(.semicolon, "expected newline or ';' after import declaration")
+}
+
+// Parses the attributes before a declaration or a field.
+fn (p *Parser) parse_attrs() []Attr {
+	var attrs []Attr
+	for p.accept(.at) {
+		start := p.previous().span.start
+		value := p.parse_attr(start)
+		if value == nil {
+			return attrs
+		}
+		attrs = append(attrs, Attr{span: start.to(value.span.end), value: value})
+		p.mark(.attribute_end)
+		p.skip_semicolons()
+	}
+	return attrs
+}
+
+fn (p *Parser) parse_attr(start Loc) *Expr {
+	if !p.at(.ident) {
+		p.error("expected attribute struct name after '@'")
+		return nil
+	}
+	first := p.advance()
+	pkg := ""
+	name := first.text
+	if p.accept(.dot) {
+		if !p.at(.ident) {
+			p.error("expected attribute struct name after '.'")
+			return nil
+		}
+		pkg = name
+		name = p.advance().text
+	}
+	name_span := first.span.start.to(p.previous().span.end)
+	var type_args []*TypeExpr
+	if p.at(.lt) {
+		args_span := p.peek(0).span
+		type_args = p.parse_type_args()
+		if len(type_args) == 0 {
+			return nil
+		}
+		if p.at(.l_paren) {
+			p.diag.error(args_span, "an attribute function takes its type argument from what it annotates")
+		}
+	}
+	if p.accept(.l_paren) {
+		callee := &Expr{span: first.span, node: .ident(first.text)}
+		if pkg != "" {
+			callee = &Expr{span: name_span, node: .field(&Field{base: callee, name: name})}
+		}
+		return p.parse_call_args(callee)
+	}
+	if !p.at(.l_brace) {
+		p.error("expected '{' or '(' after attribute name (use @Attr{...} or @func(...))")
+		return nil
+	}
+	saved := p.allow_struct_lit
+	p.allow_struct_lit = true
+	lit := p.parse_struct_lit(pkg, name, type_args, start)
+	p.allow_struct_lit = saved
+	return lit
+}
+
+// The words before a declaration.
+type Modifiers struct {
+	is_public    bool
+	is_attr      bool
+	is_extern    bool
+	is_intrinsic bool
+	is_runtime   bool
+	is_asm       bool
+	// The token of `extern "library"`, or nil.
+	library      *Token
+}
+
+// Skips a word that is only a modifier before `fn`, so that it stays available as a name.
+fn (p *Parser) accept_func_modifier(word str) bool {
+	if !p.at_word(word) || p.peek(1).kind != .kw_fn {
+		return false
+	}
+	p.advance()
+	return true
+}
+
+fn (p *Parser) parse_modifiers() (Modifiers, bool) {
+	m := Modifiers{is_public: p.accept(.kw_pub)}
+	m.is_attr = p.accept(.kw_attr)
+	m.is_extern = p.accept(.kw_extern)
+	if m.is_extern && p.at(.string_lit) {
+		m.library = p.advance()
+		if m.library.string == "" {
+			p.diag.error(m.library.span, "expected a library name such as \"c\" after 'extern'")
+		}
+	}
+	m.is_intrinsic = p.accept(.kw_intrinsic)
+	m.is_runtime = p.accept_func_modifier("runtime")
+	m.is_asm = p.accept_func_modifier("asm")
+
+	last := p.previous().span
+	switch {
+	case m.is_asm && (m.is_extern || m.is_intrinsic || m.is_runtime || m.is_attr):
+		p.diag.error(last, "'asm' cannot be combined with another function modifier")
+	case m.is_extern && m.is_intrinsic:
+		p.diag.error(last, "function cannot be both 'extern' and 'intrinsic'")
+	case m.is_intrinsic && m.is_runtime:
+		p.diag.error(last, "function cannot be both 'intrinsic' and 'runtime'")
+	case m.is_attr && (m.is_extern || m.is_intrinsic || m.is_runtime || !p.at(.kw_type) && !p.at(.kw_fn)):
+		p.error("'attr' is only supported on 'fn' and 'type ... struct' declarations")
+	case m.is_extern && !p.at(.kw_fn):
+		p.error("'extern' is only supported on 'fn' declarations")
+	case m.is_intrinsic && !p.at(.kw_fn):
+		p.error("'intrinsic' is only supported on 'fn' declarations")
+	default:
+		return m, true
+	}
+	return m, false
+}
+
+// Returns .none after an error.
+fn (p *Parser) parse_decl() Decl {
+	start := p.start()
+	attrs := p.parse_attrs()
+	if p.diag.has_errors && p.at_end() {
+		return .none
+	}
+	if len(attrs) > 0 {
+		start = p.start()
+	}
+	m, ok := p.parse_modifiers()
+	if !ok {
+		return .none
+	}
+	switch p.peek(0).kind {
+	case .kw_fn:
+		p.advance()
+		f := p.parse_func(&m, start)
+		if f == nil {
+			return .none
+		}
+		f.attrs = attrs
+		return .func(f)
+	case .kw_type:
+		p.advance()
+		return p.parse_type_decl(&m, attrs, start)
+	case .kw_var, .kw_const:
+		is_const := p.advance().kind == .kw_const
+		if len(attrs) > 0 {
+			p.diag.error(attrs[0].span, attr_targets)
+		}
+		g := p.parse_global(is_const, start)
+		if g == nil {
+			return .none
+		}
+		g.is_public = m.is_public
+		if is_const {
+			return .const_decl(g)
+		}
+		return .var_decl(g)
+	default:
+		p.error(fmt.sprintf("expected top-level declaration, got '%s'", p.next_text()))
+		p.advance()
+		return .none
+	}
+}
+
+fn (p *Parser) parse_func(m *Modifiers, start Loc) *FuncDecl {
+	f := &FuncDecl{
+		is_public: m.is_public, is_extern: m.is_extern, is_intrinsic: m.is_intrinsic,
+		is_runtime: m.is_runtime, is_attr: m.is_attr, is_asm: m.is_asm,
+	}
+	ok := false
+	if m.is_asm {
+		// The assembly defines the symbol.
+		f.is_extern = true
+		f.is_runtime = true
+		ok = p.parse_asm_func(f)
+	} else {
+		ok = p.parse_plain_func(f)
+	}
+	if !ok {
+		return nil
+	}
+	f.span = p.span_from(start)
+	if m.library != nil {
+		if f.is_exported {
+			p.diag.error(m.library.span, "'extern' function with a body cannot name a library")
+		}
+		f.library = m.library.string
+	}
+	if f.is_attr && f.receiver != nil {
+		p.diag.error(f.receiver.span, "'attr' function cannot be a method")
+		return nil
+	}
+	if f.is_attr && len(f.type_params) > 1 {
+		p.diag.error(
+			f.type_params[1].span,
+			"'attr' function takes at most one type parameter, the type it annotates",
+		)
+		return nil
+	}
+	return f
+}
+
+// Parses the rest of `<T, U constraint>`.
+fn (p *Parser) parse_type_params() []TypeParam {
+	var params []TypeParam
+	if !p.expect(.lt, "expected '<' starting type parameter list") {
+		return params
+	}
+	p.mark(.generic_list)
+	for !p.at_end() && !p.at_gt() {
+		if !p.at(.ident) {
+			p.error("expected type parameter name")
+			return params
+		}
+		name := p.advance()
+		param := TypeParam{span: name.span, name: name.text}
+		if !p.at(.comma) && !p.at_gt() {
+			param.constraint = p.parse_type()
+			if param.constraint == nil {
+				return params
+			}
+			param.span.end = param.constraint.span.end
+		}
+		params = append(params, param)
+		if !p.accept(.comma) {
+			break
+		}
+	}
+	if len(params) == 0 {
+		p.error("type parameter list cannot be empty")
+	}
+	p.expect_gt("expected '>' closing type parameter list")
+	return params
+}
+
+// Adds a parameter for each of the names, which share a type.
+fn add_params(params []Param, names []*Token, param_type *TypeExpr, is_variadic bool) []Param {
+	for i, name := range names {
+		is_last := i == len(names) - 1
+		param := Param{span: name.span, name: name.text, param_type: param_type, is_variadic: is_variadic && is_last}
+		if !is_last {
+			param.param_type = param_type.clone()
+		}
+		params = append(params, param)
+	}
+	return params
+}
+
+fn (p *Parser) parse_params() []Param {
+	var params []Param
+	if !p.expect(.l_paren, "expected '('") {
+		return params
+	}
+	p.mark(.attached_list)
+	if p.accept(.r_paren) {
+		return params
+	}
+	for !p.at_end() && !p.at(.r_paren) {
+		var names []*Token
+		for {
+			if !p.at(.ident) {
+				p.error("expected parameter name")
+				return params
+			}
+			names = append(names, p.advance())
+			if !p.accept(.comma) {
+				break
+			}
+		}
+		is_variadic := p.accept(.ellipsis)
+		if is_variadic && len(names) > 1 {
+			p.diag.error(p.previous().span, shared_variadic)
+		}
+		t := p.parse_type()
+		if t == nil {
+			return params
+		}
+		params = add_params(params, names, t, is_variadic)
+		if !p.accept(.comma) || p.at(.r_paren) {
+			break
+		}
+		if is_variadic {
+			p.diag.error(p.previous().span, early_variadic)
+		}
+	}
+	p.expect(.r_paren, "expected ')' after parameter list")
+	return params
+}
+
+// Parses an assembly function, whose body has a string literal for each line.
+fn (p *Parser) parse_asm_func(f *FuncDecl) bool {
+	if !p.at(.ident) {
+		p.error("expected function name after 'asm fn'")
+		return false
+	}
+	f.name = p.advance().text
+	f.params = p.parse_params()
+	if p.at(.l_brace) {
+		p.error(missing_result)
+		return false
+	}
+	f.result = p.parse_result()
+	if f.result == nil || !p.expect(.l_brace, "expected '{' for function body") {
+		return false
+	}
+	p.skip_semicolons()
+	for !p.at(.r_brace) {
+		if !p.at(.string_lit) {
+			p.error("expected a string literal with a line of assembly")
+			return false
+		}
+		f.asm_lines = append(f.asm_lines, p.advance().string)
+		if !p.expect(.semicolon, "expected newline or ';' after a line of assembly") {
+			return false
+		}
+		p.skip_semicolons()
+	}
+	p.advance()
+	p.end_statement()
+	return true
+}
+
+// Parses the rest of `(name T)`.
+fn (p *Parser) parse_receiver() *Receiver {
+	start := p.previous().span.start
+	if !p.at(.ident) {
+		p.error("expected receiver name")
+		return nil
+	}
+	name := p.advance()
+	t := p.parse_type()
+	if t == nil || !p.expect(.r_paren, "expected ')' after receiver") {
+		return nil
+	}
+	return &Receiver{span: p.span_from(start), name: name.text, receiver_type: t, name_span: name.span}
+}
+
+fn (p *Parser) parse_plain_func(f *FuncDecl) bool {
+	if p.accept(.l_paren) {
+		if f.is_extern {
+			p.diag.error(p.previous().span, "extern functions cannot have a receiver")
+		} else if f.is_intrinsic {
+			p.diag.error(p.previous().span, "intrinsic functions cannot have a receiver")
+		}
+		f.receiver = p.parse_receiver()
+		if f.receiver == nil {
+			return false
+		}
+	}
+	if !p.at(.ident) && !p.at(.kw_map) {
+		p.error("expected function name")
+		return false
+	}
+	f.name = p.advance().text
+	if p.at(.lt) {
+		if f.is_extern {
+			p.error("extern functions cannot be generic")
+		}
+		f.type_params = p.parse_type_params()
+	}
+	f.params = p.parse_params()
+	if p.at(.l_brace) || p.at(.semicolon) || p.at_end() {
+		p.error(missing_result)
+		return false
+	}
+	f.result = p.parse_result()
+	if f.result == nil {
+		if !p.diag.has_errors {
+			p.error(missing_result)
+		}
+		return false
+	}
+
+	if f.is_extern && p.at(.l_brace) {
+		f.is_extern = false
+		f.is_exported = true
+	}
+	if f.is_extern {
+		p.expect(.semicolon, "expected newline or ';' after extern declaration")
+		return true
+	}
+	if f.is_intrinsic {
+		if p.at(.l_brace) {
+			p.error("intrinsic function cannot have a body")
+			return false
+		}
+		p.expect(.semicolon, "expected newline or ';' after intrinsic declaration")
+		return true
+	}
+	if !p.at(.l_brace) {
+		p.error("expected '{' for function body")
+		return false
+	}
+	f.body = p.parse_block()
+	if f.body == nil {
+		return false
+	}
+	p.end_statement()
+	return true
+}
+
+// Parses the rest of a type declaration.
+fn (p *Parser) parse_type_decl(m *Modifiers, attrs []Attr, start Loc) Decl {
+	if !p.at(.ident) {
+		p.error("expected type name")
+		return .none
+	}
+	name := p.advance().text
+	var type_params []TypeParam
+	if p.at(.lt) {
+		type_params = p.parse_type_params()
+	}
+	kind := ""
+	// `enum` is a keyword only here.
+	is_enum := p.at_word("enum")
+	switch {
+	case p.accept(.kw_struct):
+		s := &StructDecl{is_public: m.is_public, is_attr: m.is_attr, name: name, type_params: type_params, attrs: attrs}
+		if !p.parse_struct(s) {
+			return .none
+		}
+		s.span = p.span_from(start)
+		return .struct_decl(s)
+	case p.accept(.kw_interface):
+		kind = "interface"
+	case is_enum:
+		p.advance()
+		kind = "enum"
+	case p.accept(.assign):
+		kind = "type alias"
+	default:
+		p.error(fmt.sprintf(
+			"expected 'struct', 'interface', 'enum' or '=' after type name; got '%s'",
+			p.peek(0).kind.text(),
+		))
+		return .none
+	}
+
+	if m.is_attr {
+		p.diag.error(start.to(start), fmt.sprintf("'attr' cannot be used on %s declarations", kind))
+	}
+	switch kind {
+	case "interface":
+		if len(attrs) > 0 {
+			p.diag.error(attrs[0].span, attr_targets)
+		}
+		i := &InterfaceDecl{is_public: m.is_public, name: name, type_params: type_params}
+		if !p.parse_interface(i) {
+			return .none
+		}
+		i.span = p.span_from(start)
+		return .interface_decl(i)
+	case "enum":
+		e := &EnumDecl{is_public: m.is_public, name: name, type_params: type_params, attrs: attrs}
+		if !p.parse_enum(e) {
+			return .none
+		}
+		e.span = p.span_from(start)
+		return .enum_decl(e)
+	}
+	target := p.parse_type()
+	if target == nil {
+		return .none
+	}
+	p.expect(.semicolon, "expected newline or ';' after type alias declaration")
+	return .alias(&AliasDecl{
+		span: p.span_from(start), is_public: m.is_public, name: name, type_params: type_params,
+		target: target, attrs: attrs,
+	})
+}
+
+// Parses a declaration's opening brace.
+fn (p *Parser) open_body(message str) bool {
+	if !p.expect(.l_brace, message) {
+		return false
+	}
+	p.mark(.block)
+	p.skip_semicolons()
+	return true
+}
+
+fn (p *Parser) parse_struct(s *StructDecl) bool {
+	if !p.open_body("expected '{' in struct declaration") {
+		return false
+	}
+	for !p.at_end() && !p.at(.r_brace) {
+		attrs := p.parse_attrs()
+		if p.at(.r_brace) {
+			if len(attrs) > 0 {
+				p.diag.error(attrs[0].span, "dangling attribute at end of struct")
+			}
+			break
+		}
+		start := p.start()
+		field := StructField{is_public: p.accept(.kw_pub), attrs: attrs}
+		if !p.at(.ident) {
+			p.error("expected field name")
+			return false
+		}
+		field.name = p.advance().text
+		field.field_type = p.parse_type()
+		if field.field_type == nil {
+			return false
+		}
+		field.span = p.span_from(start)
+		s.fields = append(s.fields, field)
+		if !p.end_statement() {
+			return false
+		}
+	}
+	p.expect(.r_brace, "expected '}' closing struct")
+	p.end_statement()
+	return true
+}
+
+fn (p *Parser) parse_enum(e *EnumDecl) bool {
+	if !p.at(.l_brace) {
+		e.backing = p.parse_type()
+		if e.backing == nil {
+			return false
+		}
+	}
+	if !p.open_body("expected '{' in enum declaration") {
+		return false
+	}
+	for !p.at_end() && !p.at(.r_brace) {
+		start := p.start()
+		if !p.at(.ident) {
+			p.error("expected enum variant name")
+			return false
+		}
+		variant := EnumVariant{name: p.advance().text}
+		if p.accept(.l_paren) {
+			p.mark(.attached_paren)
+			variant.payload = p.parse_type()
+			if variant.payload == nil || !p.expect(.r_paren, "expected ')' after enum variant payload type") {
+				return false
+			}
+		}
+		if p.accept(.assign) {
+			variant.value = p.parse_expr()
+			if variant.value == nil {
+				return false
+			}
+		}
+		variant.span = p.span_from(start)
+		e.variants = append(e.variants, variant)
+		if p.accept(.comma) {
+			p.skip_semicolons()
+		} else if !p.end_statement() {
+			return false
+		}
+	}
+	p.expect(.r_brace, "expected '}' closing enum")
+	p.end_statement()
+	return true
+}
+
+fn (p *Parser) parse_interface(i *InterfaceDecl) bool {
+	if !p.open_body("expected '{' in interface declaration") {
+		return false
+	}
+	for !p.at_end() && !p.at(.r_brace) {
+		start := p.start()
+		if !p.at(.ident) {
+			p.error("expected method name")
+			return false
+		}
+		method := InterfaceMethod{name: p.advance().text}
+		method.params = p.parse_params()
+		if p.at(.semicolon) || p.at(.r_brace) || p.at_end() {
+			p.error(missing_method_result)
+			return false
+		}
+		method.result = p.parse_result()
+		if method.result == nil {
+			if !p.diag.has_errors {
+				p.error(missing_method_result)
+			}
+			return false
+		}
+		method.span = p.span_from(start)
+		i.methods = append(i.methods, method)
+		if !p.end_statement() {
+			return false
+		}
+	}
+	p.expect(.r_brace, "expected '}' closing interface")
+	p.end_statement()
+	return true
+}
+
+// Parses the rest of a variable or constant outside of functions.
+fn (p *Parser) parse_global(is_const bool, start Loc) *GlobalDecl {
+	kind := "var"
+	noun := "variable"
+	if is_const {
+		kind = "const"
+		noun = "constant"
+	}
+	if !p.at(.ident) {
+		p.error(fmt.sprintf("expected %s name", noun))
+		return nil
+	}
+	g := &GlobalDecl{name: p.advance().text}
+	if !p.at(.assign) {
+		g.var_type = p.parse_type()
+	}
+	if is_const {
+		if !p.expect(.assign, "expected '=' in const declaration") {
+			return nil
+		}
+	} else if !p.accept(.assign) {
+		if g.var_type == nil {
+			p.error("var declaration requires a type or initializer")
+			return nil
+		}
+		p.expect(.semicolon, "expected newline or ';' after var declaration")
+		g.span = p.span_from(start)
+		return g
+	}
+	g.init = p.parse_expr()
+	if g.init == nil {
+		return nil
+	}
+	p.expect(.semicolon, fmt.sprintf("expected newline or ';' after %s declaration", kind))
+	g.span = p.span_from(start)
+	return g
+}
