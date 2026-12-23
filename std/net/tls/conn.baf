@@ -72,6 +72,8 @@ pub type Conn struct {
 	// Several requests received in the meantime need only one reply.
 	// Atomic so the reader can request an update without waiting for a writer.
 	key_update_pending atomic.Bool
+	// Whether a write to conn started that has not returned.
+	is_flushing        bool
 }
 
 // Returns a client-side TLS connection over conn, taking ownership of the
@@ -196,7 +198,11 @@ pub fn (c *Conn) handshake() error {
 		return c.handshake_err
 	}
 	c.in_mutex.lock()
+	defer c.in_mutex.unlock()
 	c.out_mutex.lock()
+	defer c.out_mutex.unlock()
+	// The result if a callback of the configuration panics.
+	c.handshake_err = errors.new("tls: handshake did not finish")
 	c.in_handshake = true
 	err := c.terminal_error()
 	if err == nil {
@@ -218,6 +224,7 @@ pub fn (c *Conn) handshake() error {
 	c.in_handshake = false
 	c.skip_early_data = 0
 	c.useless_count = 0
+	c.handshake_err = err
 	if err == nil {
 		c.handshake_done = true
 		if !c.is_client && c.state.alpn_protocol == acme_tls_alpn {
@@ -231,12 +238,9 @@ pub fn (c *Conn) handshake() error {
 		}
 	} else {
 		c.state = ConnectionState{}
-		c.handshake_err = err
 		c.in_err = err
 		c.fail_connection(err, true)
 	}
-	c.out_mutex.unlock()
-	c.in_mutex.unlock()
 	return err
 }
 
@@ -639,7 +643,13 @@ fn (c *Conn) flush_locked() error {
 	if len(c.out_buf) == 0 {
 		return c.out_err
 	}
+	if c.is_flushing {
+		// The last write panicked, so the peer may have part of a record.
+		return c.fail_write_locked(errors.new("tls: an earlier write did not finish"))
+	}
+	c.is_flushing = true
 	n, err := c.conn.write(c.out_buf)
+	c.is_flushing = false
 	if err == nil && n != len(c.out_buf) {
 		err = io.short_write()
 	}

@@ -77,7 +77,7 @@ Executables start in root package `fn main() void` or `fn main() error`.
 - `for { ... }`, `for cond { ... }`, `for init; cond; post { ... }`, and `for k, v := range iterable { ... }`
 - `switch [init;] [tag] { case ...: ... default: ... }` — no implicit fallthrough; supports `comptime if` and `comptime for` clauses.
 - `switch type [init;] [v :=] x { case T: ... case I, nil: ... default: ... }` — runs the first case listing the dynamic type of an interface or `any` value; an interface case matches types that implement it. In a case that lists one type, `v` has that type.
-- `defer call(...)` — LIFO execution on function return; arguments evaluated at the `defer` site.
+- `defer call(...)` — LIFO execution on function return; arguments evaluated at the `defer` site. A panic runs deferred calls only inside `task.contain`.
 
 ## 6. Generics, Interfaces & `any` {#generics}
 

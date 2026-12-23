@@ -504,14 +504,18 @@ pub fn (m *Manager) get_certificate(hello *tls.ClientHelloInfo) (*tls.Certificat
 	m.inflight[norm] = call
 	m.mu.unlock()
 
-	cert, ierr := m.issue_with_fallback(norm, "", false)
-	call.cert = cert
-	call.err = ierr
+	defer m.finish_call(norm, call)
+	// What waiting callers get if issuing panics.
+	call.err = errors.new("autocert: issuing a certificate for " + norm + " did not finish")
+	call.cert, call.err = m.issue_with_fallback(norm, "", false)
+	return call.cert, call.err
+}
+
+fn (m *Manager) finish_call(norm str, call *issue_call) void {
 	m.mu.lock()
 	delete(m.inflight, norm)
 	m.mu.unlock()
 	call.wg.done()
-	return cert, ierr
 }
 
 // Returns the current status snapshot (including `next_renewal`) for `name`.
@@ -764,6 +768,18 @@ fn (m *Manager) issue_with_fallback(norm str, replaces str, is_renewal bool) (*t
 	return cert, nil
 }
 
+fn (m *Manager) ensure_ca_account(ca *ca_backend) error {
+	ca.acct_mu.lock()
+	defer ca.acct_mu.unlock()
+	return ensure_account(ca.client, m.cache, m.account_id, m.cfg.email, ca.accept_tos, ca.eab)
+}
+
+fn (m *Manager) recover_ca_account(ca *ca_backend) error {
+	ca.acct_mu.lock()
+	defer ca.acct_mu.unlock()
+	return recover_account_url(ca.client, m.cache, m.account_id, m.cfg.email)
+}
+
 fn (m *Manager) issue_from_backend(ca *ca_backend, norm str, replaces str, is_renewal bool) (*tls.Certificate, error) {
 	if m.cache != nil {
 		lkey := cert_lock_key(ca.scope, norm)
@@ -779,12 +795,7 @@ fn (m *Manager) issue_from_backend(ca *ca_backend, norm str, replaces str, is_re
 		}
 	}
 
-	ca.acct_mu.lock()
-	aerr := ensure_account(ca.client, m.cache, m.account_id, m.cfg.email, ca.accept_tos, ca.eab)
-	ca.acct_mu.unlock()
-	if aerr != nil {
-		return nil, aerr
-	}
+	try m.ensure_ca_account(ca)
 
 	cert_key, used_next_key := try m.obtain_cert_key(ca.scope, norm)
 	cert_pub := try cert_key.public_key()
@@ -802,9 +813,7 @@ fn (m *Manager) issue_from_backend(ca *ca_backend, norm str, replaces str, is_re
 	order, oerr := ca.client.new_order([]str{norm}, opts)
 	if oerr != nil {
 		if ae, ok := errors.as<*acme.Error>(oerr); ok && ae.is_account_does_not_exist() {
-			ca.acct_mu.lock()
-			rerr := recover_account_url(ca.client, m.cache, m.account_id, m.cfg.email)
-			ca.acct_mu.unlock()
+			rerr := m.recover_ca_account(ca)
 			if rerr == nil {
 				order, oerr = ca.client.new_order([]str{norm}, opts)
 			}

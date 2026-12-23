@@ -75,6 +75,7 @@ import (
 	"net"
 	"net/tls"
 	"io"
+	"os"
 	"task"
 	"sync"
 	"time"
@@ -172,6 +173,10 @@ pub type Server struct {
 	// it. When non-nil, `listen_and_serve` serves HTTPS (defaulting `addr` to
 	// ":443") and fails if it has no certificates or `get_certificate`.
 	pub tls_config               *tls.Config
+	// Called when a handler panics, with the client's address. The server
+	// has closed the connection, and goes on with the others. nil writes the
+	// panic and its trace to standard error.
+	pub on_panic                 fn(str, *task.PanicError) void
 
 	mu       sync.Mutex
 	listener net.Listener
@@ -298,7 +303,20 @@ fn (s *Server) stop_serving() void {
 // responses to finish. Call from a separate task and use `task.with_timeout`
 // to bound the wait.
 pub fn (s *Server) shutdown() error {
+	running := s.begin_shutdown()
+	for running {
+		try task.sleep(time.milliseconds(1))
+		s.mu.lock()
+		running = s.listener != nil
+		s.mu.unlock()
+	}
+	return nil
+}
+
+// Closes the listener and idle connections. Returns whether the server runs.
+fn (s *Server) begin_shutdown() bool {
 	s.mu.lock()
+	defer s.mu.unlock()
 	if !s.closing.load() {
 		// A connection sets active before it reads closing, so either it
 		// sees closing or it is seen active here.
@@ -312,15 +330,7 @@ pub fn (s *Server) shutdown() error {
 			}
 		}
 	}
-	running := s.listener != nil
-	s.mu.unlock()
-	for running {
-		try task.sleep(time.milliseconds(1))
-		s.mu.lock()
-		running = s.listener != nil
-		s.mu.unlock()
-	}
-	return nil
+	return s.listener != nil
 }
 
 fn (s *Server) track(conn net.Conn) *ServerConn {
@@ -408,12 +418,27 @@ fn (s *Server) accept_loop(listener net.Listener, limits *ServerLimits) error {
 			}
 			scope.spawn(() error => {
 				defer s.untrack(entry)
-				s.serve_conn(conn, entry, limits)
+				err := task.contain(() error => {
+					s.serve_conn(conn, entry, limits)
+					return nil
+				})
+				if panicked, ok := unbox<*task.PanicError>(err); ok {
+					s.report_panic(conn.remote_addr().string(), panicked)
+				}
 				return nil
 			})
 		}
 		return nil
 	})
+}
+
+fn (s *Server) report_panic(remote_addr str, panicked *task.PanicError) void {
+	if s.on_panic != nil {
+		s.on_panic(remote_addr, panicked)
+		return
+	}
+	text := "http: serving " + remote_addr + ": " + panicked.error() + "\n" + panicked.trace
+	_, _ = os.stderr().write([]u8(text))
 }
 
 // Closes connections whose time has passed, until canceled. A task scope

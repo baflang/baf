@@ -62,8 +62,8 @@ locations that code emitted for one function borrowed from another.
 [trace.baf](../std/runtime/trace.baf)
 
 1. `baf_rt_traceback(loc)` is called after the panic message, from
-   `runtime.finish` (check panics), `finish_panic` (`panic`), the GC and slice
-   panics, and the stack overflow handler (from the faulting registers).
+   `runtime.finish` (check panics and `panic`) and the stack overflow handler
+   (from the faulting registers).
 2. It walks the chain of frame pointers. Each frame record holds the caller's
    frame pointer and the return address. The walk stops at a zero frame
    pointer (`_start` and new task stacks clear it) or at a record that does not
@@ -95,7 +95,8 @@ A deep stack shows its first 100 and last 20 return addresses, with
 
 The trace reader does not allocate. It runs on the overflow handler's 64 KiB
 signal stack, and its tables are in `.bss`. One trace prints at a time: a
-second thread that panics meanwhile waits for the first to exit.
+second thread that panics meanwhile waits for the first to exit, or to finish its
+report if the panic is contained. [panics.md](panics.md) covers those.
 
 ## Cost
 

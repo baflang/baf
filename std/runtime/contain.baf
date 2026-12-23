@@ -1,0 +1,191 @@
+// Containing panics. baf_task_contain calls a function, and a panic in it makes
+// the call return instead of ending the process.
+//
+// This does without unwind tables. Every function with deferred calls keeps
+// their list in a slot of its root frame, whose number is in the upper half of
+// RootFrame.count. A panic walks the root frames of the task up to those that
+// existed when the boundary was made and runs the deferred calls it finds, on
+// top of the stack of the code that panicked. Then it restores the registers
+// and the stack pointer that the boundary saved. Functions pay nothing for
+// this unless something panics.
+
+import (
+	"atomic"
+	"unsafe"
+)
+
+// A running call of baf_task_contain or baf_rt_test_run, on the stack of the task.
+type Boundary struct {
+	outer       unsafe.Ptr<Boundary>
+	// What to restore: the stack pointer, the newest root frame, the segment
+	// of the stack and its limit, and the innermost cancel scope.
+	sp          u64
+	roots       u64
+	segment     u64
+	stack_guard u64
+	cancel_node u64
+	// Whether it runs a test: the panic is reported on standard error at once.
+	is_test     bool
+	// The address and size of the report, which is not in the collected heap.
+	text        u64
+	text_len    i64
+	message_len i64
+}
+
+// The compiler's BafDeferNode. The thunk is the address of code that takes env.
+type DeferNode struct {
+	next  u64
+	thunk u64
+	env   u64
+}
+
+// What baf_task_contain tells of a panic. The report is a message, a line
+// break, and a trace. baf_task_free_report frees it.
+type PanicReport struct {
+	text        u64
+	text_len    i64
+	message_len i64
+}
+
+// The address of the innermost boundary of a program without tasks. Others have it in each task.
+var unthreaded_boundary u64
+
+runtime fn boundary_slot() *u64 {
+	if baf_rt_threaded {
+		return &current_task().boundary
+	}
+	return &unthreaded_boundary
+}
+
+runtime fn current_boundary() unsafe.Ptr<Boundary> {
+	// The collector's threads have no task.
+	if baf_rt_threaded && !is_worker(thread_word(0)) {
+		return null<Boundary>()
+	}
+	return unsafe.from_addr<Boundary>(*boundary_slot())
+}
+
+// Whether a panic can continue at b. A test that panics while it has other
+// tasks ends the process, since they might wait for it forever.
+runtime fn (b *Boundary) can_contain() bool {
+	return !b.is_test || !baf_rt_threaded || count_live_tasks() <= 1
+}
+
+// Copies the report of a panic to b. It replaces that of an earlier panic if a
+// deferred call panicked.
+runtime fn (b *Boundary) keep_report() void {
+	if b.is_test {
+		return
+	}
+	free_report(b.text, b.text_len)
+	b.text_len = panic_text_len
+	b.message_len = panic_message_len
+	b.text = map_pages(u64(b.text_len))
+	if b.text == 0 {
+		b.text_len = 0
+		b.message_len = 0
+		return
+	}
+	copy_forward(unsafe.from_addr<u8>(b.text), unsafe.ptr_of(&panic_text[0]), b.text_len)
+}
+
+runtime fn free_report(text u64, n i64) void {
+	if text != 0 {
+		unmap_pages(text, u64(n))
+	}
+}
+
+// Runs the deferred calls of the functions that b called, and continues after
+// the call that made b. A deferred call that panics gets here again, and goes
+// on with the calls that are left: each is taken off its list before it runs.
+runtime fn (b *Boundary) unwind() void {
+	top := baf_gc_top_slot()
+	// Keeps the node alive while its call runs.
+	own := RootFrame{count: 1}
+	baf_gc_push_frame(&own)
+	for frame := own.prev; frame != b.roots; {
+		f := unsafe.from_addr<RootFrame>(frame).ref()
+		slot := i64(f.count >> 32)
+		if slot != 0 {
+			head := unsafe.ptr_of(&f.roots[0]).add(slot - 1)
+			for head.load() != 0 {
+				own.roots[0] = head.load()
+				node := unsafe.from_addr<DeferNode>(own.roots[0]).ref()
+				head.store(node.next)
+				unsafe.func_from<fn() void>(node.thunk, node.env)()
+			}
+		}
+		frame = f.prev
+	}
+	*top = b.roots
+	leave_cancel_scopes(b.cancel_node)
+	set_stack_segment(b.segment, b.stack_guard)
+	resume_boundary(b.sp, b.stack_guard)
+}
+
+// Calls code(env). Returns true if it panicked.
+runtime fn (b *Boundary) run(code u64, env u64) bool {
+	slot := boundary_slot()
+	b.outer = unsafe.from_addr<Boundary>(*slot)
+	b.roots = *baf_gc_top_slot()
+	b.segment = stack_segment()
+	b.stack_guard = stack_guard()
+	b.cancel_node = current_cancel_node()
+	*slot = unsafe.ptr_of(b).addr()
+	panicked := call_in_boundary(&b.sp, code, env) != 0
+	*slot = b.outer.addr()
+	return panicked
+}
+
+// Calls code(env). If it panics, returns true and stores the report.
+extern runtime fn baf_task_contain(code u64, env u64, report *PanicReport) bool {
+	var b Boundary
+	if !b.run(code, env) {
+		return false
+	}
+	*report = PanicReport{text: b.text, text_len: b.text_len, message_len: b.message_len}
+	return true
+}
+
+extern runtime fn baf_task_free_report(report *PanicReport) void {
+	free_report(report.text, report.text_len)
+	*report = PanicReport{}
+}
+
+// Whether a panic of the running task, and of the tasks that it starts, can be
+// contained. Those of tasks that a test starts end the process.
+extern runtime fn baf_task_is_contained() bool {
+	b := current_boundary()
+	return !b.is_null() && !b.ref().is_test
+}
+
+// Panics with the message and trace of a panic that was contained before.
+extern runtime fn baf_task_resume_panic(message str, trace str) void {
+	begin_panic()
+	write_str(panic_fd, message)
+	panic_message_len = panic_text_len
+	write_str(panic_fd, "\n")
+	write_str(panic_fd, trace)
+	end_report()
+}
+
+// Leaves the cancel scopes inside of the one at target that a panic skipped.
+extern runtime fn baf_task_cancel_leave_inner(target u64) void {
+	leave_cancel_scopes(target)
+}
+
+runtime fn leave_cancel_scopes(target u64) void {
+	for node := current_cancel_node(); node != target && node != 0; node = current_cancel_node() {
+		baf_task_cancel_exit(node, cancel_node_at(node).outer)
+	}
+}
+
+// Calls the test at code with its testing.T. Returns true if it panicked.
+extern runtime fn baf_rt_test_run(code *u8, t *u8) bool {
+	b := Boundary{is_test: true}
+	panicked := b.run(unsafe.ptr_of(code).addr(), unsafe.ptr_of(t).addr())
+	if panicked {
+		baf_rt_set_fuzz_input(0, -1)
+	}
+	return panicked
+}

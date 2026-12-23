@@ -1,0 +1,293 @@
+import (
+	"atomic"
+	"errors"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+fn panic_message(err error) str {
+	if p, ok := unbox<*PanicError>(err); ok {
+		return p.message
+	}
+	return "not a panic"
+}
+
+fn at(values []i64, i i64) i64 {
+	return values[i]
+}
+
+fn test_contain_returns_errors_and_panics(t *testing.T) void {
+	t.assert(contain(() error => nil) == nil, "no error")
+	plain := errors.new("plain")
+	t.assert(contain(() error => plain) == plain, "an error passes through")
+
+	err := contain(() error => {
+		_ = at([]i64{1, 2}, 7)
+		return nil
+	})
+	p, ok := unbox<*PanicError>(err)
+	t.assert(ok && p.message == "index out of range [7] with length 2", "a failed check")
+	t.assert(ok && strings.contains(p.trace, "contain.test.baf:18:9 in at"), "the trace has the failed check")
+	t.assert(err.error() == "panic: index out of range [7] with length 2", "error()")
+
+	var missing map[str]i64
+	var pointer *PanicError
+	var stringer error
+	zero := 0
+	t.assert(panic_message(contain(() error => {
+		missing["x"] = 1
+		return nil
+	})) == "assignment to entry in nil map", "a nil map")
+	t.assert(panic_message(contain(() error => errors.new(pointer.message))) == "nil pointer dereference", "a nil pointer")
+	t.assert(panic_message(contain(() error => errors.new(stringer.error()))) == "call on nil interface", "a nil interface")
+	t.assert(panic_message(contain(() error => {
+		zero = 1 / zero
+		return nil
+	})) == "integer divide by zero", "a division by zero")
+	t.assert(strings.has_prefix(panic_message(contain(() error => {
+		_ = make([]i64, zero - 1)
+		return nil
+	})), "invalid slice make("), "an invalid size")
+	t.assert(panic_message(contain(() error => {
+		panic(42)
+		return nil
+	})) == "42", "a number")
+	t.assert(panic_message(contain(() error => {
+		panic(errors.new("bad"))
+		return nil
+	})) == "bad", "an error value")
+	t.assert(panic_message(contain(() error => {
+		panic("")
+		return nil
+	})) == "", "an empty message")
+	long := strings.repeat("x", 100000)
+	message := panic_message(contain(() error => {
+		panic(long)
+		return nil
+	}))
+	t.assert(len(message) == 65536 && strings.has_prefix(long, message), "a long message is cut")
+}
+
+type Log struct {
+	text str
+}
+
+fn (l *Log) add(s str) void {
+	l.text += s
+}
+
+fn (l *Log) panic_with(s str) void {
+	l.text += s
+	panic(s)
+}
+
+fn defer_and_panic(l *Log, depth i64) i64 {
+	defer l.add(str([]u8{'0' + u8(depth)}))
+	defer l.add("-")
+	if depth == 0 {
+		panic("deep")
+	}
+	return defer_and_panic(l, depth - 1) + 1
+}
+
+fn test_contain_runs_deferred_calls(t *testing.T) void {
+	l := new(Log)
+	err := contain(() error => {
+		defer l.add("end")
+		_ = defer_and_panic(l, 3)
+		l.add("not reached")
+		return nil
+	})
+	t.assert(panic_message(err) == "deep" && l.text == "-0-1-2-3end", "order of deferred calls: " + l.text)
+
+	// Each deferred call runs once, though others panic.
+	l = new(Log)
+	err = contain(() error => {
+		defer l.add("a")
+		defer l.panic_with("b")
+		defer l.add("c")
+		defer l.panic_with("d")
+		return nil
+	})
+	t.assert(panic_message(err) == "b" && l.text == "dcba", "deferred calls that panic: " + l.text)
+
+	// In a loop, also over an iterator, whose body is a function of its own.
+	l = new(Log)
+	seq := (yield fn(str) bool) void => {
+		defer l.add("|")
+		_ = yield("x") && yield("y") && yield("z")
+	}
+	err = contain(() error => {
+		for s := range seq {
+			defer l.add(s)
+			if s == "y" {
+				panic("in a loop")
+			}
+		}
+		return nil
+	})
+	t.assert(panic_message(err) == "in a loop" && l.text == "|yx", "deferred calls of loops: " + l.text)
+}
+
+fn test_contain_nests(t *testing.T) void {
+	l := new(Log)
+	err := contain(() error => {
+		defer l.add("outer")
+		inner := contain(() error => {
+			defer l.add("inner ")
+			panic("one")
+			return nil
+		})
+		l.add(panic_message(inner) + " ")
+		// A deferred call can contain its own panics while another goes on.
+		contain_more := () void => {
+			l.add(panic_message(contain(() error => {
+				panic("three")
+				return nil
+			})) + " ")
+		}
+		defer contain_more()
+		panic("two")
+		return nil
+	})
+	t.assert(panic_message(err) == "two" && l.text == "inner one three outer", "nested calls: " + l.text)
+
+	// An error that contain returned is not a panic of the function that returns it.
+	again := contain(() error => err)
+	t.assert(again == err, "a returned PanicError passes through")
+}
+
+fn test_contain_releases_mutexes(t *testing.T) void {
+	var m sync.Mutex
+	var once sync.Once
+	for i := 0; i < 3; i++ {
+		_ = contain(() error => {
+			m.lock()
+			defer m.unlock()
+			_ = at(nil, i)
+			return nil
+		})
+		_ = contain(() error => {
+			once.do(() => panic("once"))
+			return nil
+		})
+	}
+	t.assert(m.try_lock(), "the mutex is free")
+	ran := false
+	once.do(() => {
+		ran = true
+	})
+	t.assert(ran, "Once runs again after a panic")
+}
+
+// Uses more stack than a task starts with.
+fn recurse(n i64, values []i64) i64 {
+	if n == 0 {
+		return values[len(values)]
+	}
+	return (recurse(n - 1, values) * 3 + n) % 1000003
+}
+
+fn test_contain_in_many_tasks(t *testing.T) void {
+	var contained atomic.I64
+	err := scope((s Scope) error => {
+		for n := 0; n < 64; n++ {
+			i := n
+			s.spawn(() error => {
+				for j := 0; j < 20; j++ {
+					data := make([]i64, i + 1)
+					data[i] = i * j
+					err := contain(() error => {
+						kept := make([]i64, 100)
+						kept[99] = i
+						check := () void => {
+							// Collects and moves to other workers while the panic goes on.
+							_ = sleep(time.nanoseconds(1000))
+							garbage := make([][]i64, 0)
+							for k := 0; k < 50; k++ {
+								garbage = append(garbage, make([]i64, 64))
+							}
+							if len(garbage) == 50 && kept[99] == i {
+								_ = contained.add(1)
+							}
+						}
+						defer check()
+						if j % 4 == 0 {
+							baf_gc_collect()
+						}
+						_ = recurse(100 + j * 50, data)
+						return nil
+					})
+					if !strings.has_prefix(err.error(), "panic: index out of range") || data[i] != i * j {
+						return errors.new("wrong result: " + err.error())
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	t.assert(err == nil, "tasks go on after panics")
+	t.assert(contained.load() == 64 * 20, "every deferred call ran once")
+}
+
+fn test_contain_child_panic(t *testing.T) void {
+	for _, run := range []fn(fn(Scope) error) error{scope, supervise} {
+		var sibling_err error
+		reached := false
+		err := contain(() error => {
+			result := run((s Scope) error => {
+				s.spawn(() error => {
+					sibling_err = sleep(time.seconds(10))
+					return nil
+				})
+				s.spawn(() error => {
+					// A scope of a child passes panics on too.
+					return scope((inner Scope) error => {
+						inner.spawn(() error => {
+							_ = at(nil, 3)
+							return nil
+						})
+						return nil
+					})
+				})
+				return nil
+			})
+			reached = true
+			return result
+		})
+		p, ok := unbox<*PanicError>(err)
+		t.assert(ok && p.message == "index out of range [3] with length 0", "the child's panic")
+		t.assert(ok && strings.contains(p.trace, " in at\n"), "the child's trace")
+		t.assert(errors.is(sibling_err, err_canceled()) && !reached, "the scope ended")
+	}
+}
+
+fn test_contain_scope_body_panic(t *testing.T) void {
+	var child_done atomic.Bool
+	var local Local<str>
+	outer := scope((s Scope) error => {
+		err := contain(() error => {
+			return with_timeout(time.seconds(10), (inner Scope) error => {
+				inner.spawn(() error => {
+					_ = sleep(time.seconds(10))
+					child_done.store(true)
+					return nil
+				})
+				return local.with("bound", () error => {
+					return shield(time.seconds(10), (_ Scope) error => {
+						panic("body")
+						return nil
+					})
+				})
+			})
+		})
+		t.assert(panic_message(err) == "body" && child_done.load(), "the scope waited for its child")
+		t.assert(local.get() == "" && check_canceled() == nil, "outside of the scope again")
+		s.spawn(() error => sleep(time.milliseconds(1)))
+		return sleep(time.milliseconds(1))
+	})
+	t.assert(outer == nil, "the outer scope works on")
+}

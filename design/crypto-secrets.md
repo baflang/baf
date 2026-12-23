@@ -101,7 +101,10 @@ until collection and reuse. Stack slots, registers and compiler temporaries can
 retain values, and slices and value assignments can create additional copies.
 The API guarantees erasure of the addressed storage; it cannot find all copies,
 erase immutable strings, or control swap, core dumps or the operating system's
-copies of data. A panic terminates the process and does not run pending defers.
+copies of data. A panic terminates the process and does not run pending defers,
+unless `task.contain` contains it. Then deferred clears run, but a clear that is
+not deferred is skipped, and the secret stays in memory until it is collected and
+reused. Contained panics carry their message, so never put a secret in one.
 
 | Package | Sensitive storage and explicit erasure | Other storage and lifetime |
 | --- | --- | --- |

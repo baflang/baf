@@ -5,12 +5,17 @@
 //! and cancellable sleeps yield to the scheduler and wake on cancellation
 //! or deadline expiration. A `Local` carries task-local values, such as
 //! request IDs, from a task to the children it spawns.
+//!
+//! A panic ends the process, unless it happens inside `contain`, which
+//! returns it as an error. Use `contain` where unrelated work meets, such as
+//! around each job of a queue. Ordinary failures should be errors.
 
 import (
 	"atomic"
 	"errors"
 	"sync"
 	"time"
+	"unsafe"
 )
 
 extern fn baf_task_cancel_enter(deadline_ns i64, has_deadline bool, shielded bool, prev_out *u64) u64
@@ -22,6 +27,11 @@ extern fn baf_task_sleep_cancellable(ns i64) i32
 extern fn baf_task_locals() *local_binding
 extern fn baf_task_set_locals(head *local_binding) void
 extern runtime fn baf_rt_is_threaded() bool
+extern fn baf_task_contain(code u64, env u64, report *panic_report) bool
+extern fn baf_task_free_report(report *panic_report) void
+extern fn baf_task_is_contained() bool
+extern fn baf_task_resume_panic(message str, trace str) void
+extern fn baf_task_cancel_leave_inner(cancel_handle u64) void
 
 intrinsic fn start_task(cancel u64, state *ScopeState, f fn() error, runner fn(*ScopeState, fn() error) void) void
 
@@ -66,6 +76,83 @@ fn error_from_reason(reason i32) error {
 	return nil
 }
 
+// PanicError is a panic that `contain` contained.
+pub type PanicError struct {
+	// What the program passed to `panic`, or what the failed check reports.
+	pub message str
+	// Where it happened: the stack trace that an uncontained panic prints.
+	pub trace   str
+}
+
+// Returns "panic: " and the message.
+pub fn (e *PanicError) error() str {
+	return "panic: " + e.message
+}
+
+// The runtime's PanicReport: a message, a line break, and a trace.
+type panic_report struct {
+	text        u64
+	text_len    i64
+	message_len i64
+}
+
+type contained_call struct {
+	f   fn() error
+	err error
+}
+
+fn run_contained(c *contained_call) void {
+	c.err = c.f()
+}
+
+// Calls f. Returns its error, or how it panicked.
+fn call_contained(f fn() error) (error, *PanicError) {
+	c := new(contained_call)
+	c.f = f
+	var report panic_report
+	if !baf_task_contain(unsafe.func_addr(run_contained), unsafe.ref_addr(c), &report) {
+		return c.err, nil
+	}
+	e := new(PanicError)
+	if report.text != 0 {
+		text := str(unsafe.slice_from<u8>(report.text, report.text_len))
+		e.message = text[:report.message_len]
+		if report.message_len < report.text_len {
+			e.trace = text[report.message_len + 1:]
+		}
+		baf_task_free_report(&report)
+	}
+	return nil, e
+}
+
+// contain calls f and returns its error. If f panics, contain returns a
+// `*PanicError` instead of letting the process end. Nothing is printed, so
+// report the error and its trace.
+//
+// The deferred calls of the functions that the panic leaves run first, as if
+// they had returned. A deferred call that panics replaces the panic, and the
+// others still run. A panic in a child task of a scope inside f cancels that
+// scope and waits for its tasks. Then it goes on in the task that made the
+// scope.
+//
+// Data that f was changing may be left half changed. A mutex stays locked
+// unless a deferred call unlocks it, so use `defer m.unlock()` around code that
+// can panic.
+//
+// Some errors end the process even here, because nothing can safely go on:
+// running out of memory or stack, misuse of a `sync` type, and
+// `crypto/rand` without random bytes.
+pub fn contain(f fn() error) error {
+	if f == nil {
+		panic("task: nil task function")
+	}
+	err, panicked := call_contained(f)
+	if panicked != nil {
+		return panicked
+	}
+	return err
+}
+
 type ScopeState struct {
 	mu        sync.Mutex
 	wg        sync.WaitGroup
@@ -73,6 +160,34 @@ type ScopeState struct {
 	first_err error
 	fail_fast bool
 	closed    atomic.Bool
+	// Whether a panic of the task that made the scope would be contained. If
+	// so, the panics of its children go on in that task.
+	contained bool
+	panicked  *PanicError
+	// Set when run_scope has left the scope.
+	left      bool
+}
+
+// Records the first panic of a child, which run_scope passes on.
+fn (s *ScopeState) record_panic(e *PanicError) void {
+	s.mu.lock()
+	if s.panicked == nil {
+		s.panicked = e
+	}
+	s.mu.unlock()
+	baf_task_cancel(s.cancel, cancel_canceled)
+}
+
+// Ends the scope if a panic in its body skipped the end of run_scope.
+fn (s *ScopeState) abandon(outer u64) void {
+	if s.left {
+		return
+	}
+	baf_task_cancel_leave_inner(s.cancel)
+	baf_task_cancel(s.cancel, cancel_canceled)
+	s.wg.wait()
+	s.closed.store(true)
+	baf_task_cancel_exit(s.cancel, outer)
 }
 
 fn (s *ScopeState) record_error(err error) void {
@@ -88,7 +203,16 @@ fn (s *ScopeState) record_error(err error) void {
 }
 
 fn run_child(state *ScopeState, f fn() error) void {
-	err := f()
+	var err error
+	if state.contained {
+		var panicked *PanicError
+		err, panicked = call_contained(f)
+		if panicked != nil {
+			state.record_panic(panicked)
+		}
+	} else {
+		err = f()
+	}
 	if err != nil {
 		state.record_error(err)
 	}
@@ -129,6 +253,10 @@ fn run_scope(deadline_ns i64, has_deadline bool, shielded bool, fail_fast bool, 
 	state := new(ScopeState)
 	state.cancel = cancel
 	state.fail_fast = fail_fast
+	state.contained = baf_task_is_contained()
+	if state.contained {
+		defer state.abandon(prev)
+	}
 
 	body_err := body(Scope{state: state})
 	if body_err != nil {
@@ -151,7 +279,11 @@ fn run_scope(deadline_ns i64, has_deadline bool, shielded bool, fail_fast bool, 
 		result = error_from_reason(baf_task_cancel_reason(cancel))
 	}
 
+	state.left = true
 	baf_task_cancel_exit(cancel, prev)
+	if state.panicked != nil {
+		baf_task_resume_panic(state.panicked.message, state.panicked.trace)
+	}
 	return result
 }
 

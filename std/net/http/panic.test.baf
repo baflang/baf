@@ -1,0 +1,134 @@
+import (
+	"atomic"
+	"io"
+	"net"
+	"net/tls"
+	"os"
+	"strings"
+	"sync"
+	"task"
+	"testing"
+	"time"
+)
+
+// Sends a request for path on a new connection and returns all of the response.
+fn request_once(addr str, path str) (str, error) {
+	conn := try net.dial("tcp", addr)
+	defer conn.close()
+	_ = try io.write_string(conn, "GET " + path + " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+	data := try io.read_all(conn)
+	return str(data), nil
+}
+
+// A handler that panics loses its connection, and the server goes on.
+fn test_server_contains_panics(t *testing.T) void {
+	var mu sync.Mutex
+	var reports []str
+	count := 0
+	is_traced := true
+	server := &Server{
+		handler: handler_func((w, req) => {
+			mu.lock()
+			defer mu.unlock()
+			count++
+			_, _ = io.write_string(w, "partial")
+			var values []i64
+			if req.url.path == "/index" {
+				count += values[count]
+			} else if req.url.path == "/child" {
+				_ = task.scope((s task.Scope) error => {
+					s.spawn(() error => {
+						panic("in a child")
+						return nil
+					})
+					return nil
+				})
+			}
+		}),
+		on_panic: (remote_addr, panicked) => {
+			mu.lock()
+			is_traced = is_traced && strings.has_prefix(remote_addr, "127.0.0.1:") &&
+				strings.contains(panicked.trace, "http/panic.test.baf:")
+			reports = append(reports, panicked.message)
+			mu.unlock()
+		},
+	}
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	addr := listener.addr().string()
+	err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer server.shutdown()
+		scope.spawn(() error => server.serve(listener))
+		waiting := try net.dial("tcp", addr)
+		defer waiting.close()
+		for _, path := range []str{"/index", "/child", "/index"} {
+			t.assert(try request_once(addr, path) == "", "no response from " + path)
+			text := try request_once(addr, "/")
+			t.assert(strings.has_suffix(text, "\r\n\r\npartial"), "the server goes on after " + path)
+		}
+		// A connection from before the panics.
+		_ = try io.write_string(waiting, "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+		t.assert(strings.has_suffix(str(try io.read_all(waiting)), "partial"), "other connections stay open")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+	// Connections report independently, so in any order.
+	all := strings.join(reports, ", ")
+	t.assert(
+		len(reports) == 3 && len(strings.split(all, "index out of range [")) == 3 && strings.contains(all, "in a child"),
+		"every panic is reported: " + all,
+	)
+	t.assert(is_traced, "reports have an address and a trace")
+}
+
+// A TLS callback that panics loses its connection only.
+fn test_server_contains_handshake_panics(t *testing.T) void {
+	var calls atomic.I64
+	var reports atomic.I64
+	server := &Server{
+		handler: handler_func((w, req) => {
+			_, _ = io.write_string(w, "secure")
+		}),
+		on_panic: (_, panicked) => {
+			if panicked.message == "no certificate" {
+				_ = reports.add(1)
+			}
+		},
+	}
+	dir := write_https_files(t)
+	defer os.remove_all(dir)
+	cfg, cfg_err := tls.config_from_files(dir + "/chain.pem", dir + "/key.pem")
+	t.assert(cfg_err == nil, "config_from_files")
+	cfg.get_certificate = _ => {
+		if calls.add(1) == 1 {
+			panic("no certificate")
+		}
+		return nil, nil
+	}
+	server.tls_config = cfg
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
+	}
+	addr := listener.addr().string()
+	err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer server.shutdown()
+		scope.spawn(() error => server.serve_tls(listener))
+		config := https_client_config(nil)
+		_, dial_err := tls.dial("tcp", addr, &config)
+		t.assert(dial_err != nil, "the first handshake fails")
+		conn := try tls.dial("tcp", addr, &config)
+		defer conn.close()
+		_ = try io.write_string(conn, "GET / HTTP/1.1\r\nHost: www.example.test\r\nConnection: close\r\n\r\n")
+		t.assert(strings.has_suffix(str(try io.read_all(conn)), "secure"), "the second handshake works")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+	t.assert(reports.load() == 1, "the panic is reported")
+}

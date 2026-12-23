@@ -525,6 +525,27 @@ fn fetch_all() error {
 }
 ```
 
+### Containing panics {#panics}
+
+A panic means that the program has a bug, and it ends the process. Return an `error` for failures that
+callers should expect. Where unrelated work meets, such as the jobs of a queue, `task.contain` keeps a bug in
+one job from ending the others:
+
+```baf title="contain.baf"
+fn run_job(job fn() error) void {
+    err := task.contain(job)
+    if p, ok := unbox<*task.PanicError>(err); ok {
+        fmt.printf("job failed: %s\n%s", p.error(), p.trace)
+    }
+}
+```
+
+Deferred calls run while a contained panic leaves their functions, so unlock with `defer m.unlock()`. A panic in
+a child task cancels its scope and continues in the task that made the scope. Running out of memory or
+stack, misuse of a `sync` type, and missing randomness end the process even inside `contain`.
+`http.Server` contains the panics of handlers: it closes the connection and calls `on_panic`, which by default
+prints the panic and its trace.
+
 ## Memory Management & GC {#gc}
 
 Heap allocations (`new(T)`, slices, maps, boxed values, and escaped `&local` bindings)

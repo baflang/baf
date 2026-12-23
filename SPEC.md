@@ -194,7 +194,7 @@ An executable starts in the root package's `fn main() void` or `fn main() error`
   - A value switch on an enum must list every variant, or have a `default` case. Its cases must be variants of that enum, each listed once. A switch that lists every variant counts as handling every value, so one whose cases all return ends its function.
   - Cases do **not** fall through implicitly. `break` exits the `switch` (or enclosing `for` if outside `switch`); `continue` continues the enclosing `for` loop.
   - `comptime if` and `comptime for` are supported inside `switch` to generate `case` clauses at compile time.
-- **`defer`:** `defer call_expr(...)` schedules a function or method call to execute in LIFO order when the enclosing function returns (before the return completes). Arguments are evaluated when `defer` executes.
+- **`defer`:** `defer call_expr(...)` schedules a function or method call to execute in LIFO order when the enclosing function returns (before the return completes). Arguments are evaluated when `defer` executes. A panic runs deferred calls only if `task.contain` contains it.
 
 ---
 
@@ -472,7 +472,7 @@ pub type Account struct {
 | `shrink(m)` | Replaces map `m`'s table with the smallest one that holds its entries, freeing the room that deletions left behind, and returns whether `m` is now that small (`bool`). A small table is replaced at once; an empty map gives up its table. A large table moves its entries a bounded batch at a time: each `shrink` call and each later insertion moves some, so no call pauses in proportion to the map's size. `for !shrink(m) {}` finishes the move now. Returns `true` for a `nil` map or one that is already as small as it can be. A function or variable named `shrink` hides this builtin. |
 | `copy(dst, src)` | Copies elements from `src` (`[]T` or `str` when `dst` is `[]u8`) into `dst` and returns element count (`i64`). |
 | `delete(m, k)` | Removes key `k` from map `m` (`void`). |
-| `panic(v)` | Terminates with a runtime panic (`str`, `error`, numeric, `bool`, or `nil`). Writes `panic: <v>` and the panic's source location to standard error. |
+| `panic(v)` | Terminates with a runtime panic (`str`, `error`, numeric, `bool`, or `nil`). Writes `panic: <v>`, the panic's source location and a stack trace to standard error, and runs no deferred calls. Inside `task.contain`, it instead runs the deferred calls of the functions it leaves and `contain` returns a `*task.PanicError`. The checks that the compiler inserts, such as for an index out of range, panic in the same way. See [design/panics.md](design/panics.md) for the errors that always end the process. |
 | `unbox<T>(a)` | Unboxes an interface or `any` value to `(T, bool)`; `T` may be an interface. |
 | `enum_from<T>(x)` | Converts a runtime integer `x` to integer-backed enum `(T, bool)`, returning `(zero, false)` if `x` does not match any variant. |
 
@@ -504,6 +504,7 @@ The runtime multiplexes tasks onto worker threads with an M:N scheduler, a Linux
 - Tasks share the process heap and file descriptors. The garbage collector coordinates tasks at safepoints and traces the shadow stacks of running and blocked tasks.
 - Blocking operations integrated with the scheduler park the task so the worker thread can run other tasks.
 - Tasks that access the same memory, with at least one of them writing, must synchronize through `sync`, `task`, or `atomic`. The standard `atomic` package provides atomic integer and `bool` types, and functions that operate on an ordinary variable or field with an explicit memory ordering. Orderings must be compile-time values.
+- A panic in any task ends the process, unless `task.contain` contains it. A panic in a child of a scope that was made inside `contain` cancels the scope, waits for its other children, and continues in the task that made the scope.
 - Returning from `main` waits for all tasks to drain. The `baf test` runner waits for all tasks started by each test before reporting results.
 
 ---
