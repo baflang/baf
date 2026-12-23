@@ -3,6 +3,7 @@
 
 import (
 	"hint"
+	"strings"
 	"sys"
 )
 
@@ -16,8 +17,13 @@ extern runtime fn baf_html_escape_attr_into(dst_addr u64, src_addr u64, len i64)
 
 // write_escaped_str appends s to state using the compile-time selected EscMode.
 pub fn (s *RenderState) write_escaped_str(val str, esc EscMode) void {
-	n := len(val)
-	if n == 0 {
+	if len(val) == 0 {
+		// Nothing would leave out a value that the code around it needs.
+		if esc == .js_value {
+			s.write_str("\"\"")
+		} else if esc == .js_regexp {
+			s.write_str("(?:)")
+		}
 		return
 	}
 	switch esc {
@@ -34,6 +40,10 @@ pub fn (s *RenderState) write_escaped_str(val str, esc EscMode) void {
 		s.write_byte('"')
 		s.write_js_str(val)
 		s.write_byte('"')
+	case .js_tmpl:
+		s.write_js_tmpl(val)
+	case .js_regexp:
+		s.write_js_regexp(val)
 	case .url_full:
 		s.write_url_full(val)
 	case .url_part:
@@ -45,11 +55,180 @@ pub fn (s *RenderState) write_escaped_str(val str, esc EscMode) void {
 	case .css_value:
 		s.write_css_value(val)
 	case .srcset:
-		s.write_url_norm(val)
+		s.write_srcset(val)
+	case .html_name:
+		s.write_html_name(val)
 	case .html_comment:
-		// Strip dynamic output inside HTML comments.
+		// Strip dynamic output inside comments.
 		return
 	}
+}
+
+// Appends trusted content of a kind, unescaped only where that kind belongs.
+fn (s *RenderState) write_safe_str(kind SafeKind, val str, esc EscMode) void {
+	if safe_matches(kind, esc) {
+		s.write_str(val)
+		return
+	}
+	if kind == .url && (esc == .url_full || esc == .url_part || esc == .url_query) {
+		// Any scheme will do, but the URL still has to stay in its attribute.
+		s.write_url_norm(val)
+	} else if kind == .srcset && esc == .srcset {
+		s.write_html_attr(val)
+	} else if kind == .js_str && esc == .js_value {
+		s.write_byte('"')
+		s.write_str(val)
+		s.write_byte('"')
+	} else {
+		s.write_escaped_str(val, esc)
+	}
+}
+
+// Escapes the output since s.mark for the attribute value that contains it.
+// code is an AttrEsc.
+fn (s *RenderState) escape_attr_output(code u16, value_start bool) void {
+	attr_esc := AttrEsc.quoted
+	if code == u16(AttrEsc.unquoted) {
+		attr_esc = .unquoted
+	} else if code == u16(AttrEsc.unquoted_escaped) {
+		attr_esc = .unquoted_escaped
+	}
+	start := s.mark
+	if len(s.buf) == start {
+		if value_start {
+			// Without a value, the next attribute would become the value.
+			s.write_str("&#32;")
+		}
+		return
+	}
+	is_clean := true
+	for _, c := range s.buf[start:] {
+		if needs_attr_escape(c, attr_esc) {
+			is_clean = false
+			break
+		}
+	}
+	if is_clean {
+		return
+	}
+	val := str(s.buf[start:])
+	s.buf = s.buf[:start]
+	from := 0
+	for i := 0; i < len(val); i++ {
+		if !needs_attr_escape(val[i], attr_esc) {
+			continue
+		}
+		s.write_str(val[from:i])
+		from = i + 1
+		switch val[i] {
+		case '&':
+			s.write_str("&amp;")
+		case '<':
+			s.write_str("&lt;")
+		case '>':
+			s.write_str("&gt;")
+		default:
+			s.write_str("&#")
+			s.write_i64(i64(val[i]))
+			s.write_byte(';')
+		}
+	}
+	s.write_str(val[from:])
+}
+
+fn needs_attr_escape(c u8, attr_esc AttrEsc) bool {
+	switch c {
+	case '&':
+		return attr_esc != .unquoted_escaped
+	case '<', '>', '"', '\'':
+		return true
+	case '=', '`':
+		return attr_esc != .quoted
+	default:
+		return c <= ' ' && attr_esc != .quoted
+	}
+}
+
+// Appends val if it can be part of a tag or attribute name.
+fn (s *RenderState) write_html_name(val str) void {
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		if !(is_ascii_alnum(c) || c == '-' || c == '_' || c == ':' || c == '.') {
+			s.write_str("ZgotmplZ")
+			return
+		}
+	}
+	s.write_str(val)
+}
+
+// Appends the image candidates of a srcset attribute, such as "a.png 1x, b.png 2x".
+fn (s *RenderState) write_srcset(val str) void {
+	for i, candidate := range strings.split(val, ",") {
+		if i > 0 {
+			s.write_byte(',')
+		}
+		candidate = strings.trim_space(candidate)
+		if i > 0 && candidate != "" {
+			s.write_byte(' ')
+		}
+		end := 0
+		for end < len(candidate) && candidate[end] > ' ' {
+			end++
+		}
+		s.write_url_full(candidate[:end])
+		descriptor := strings.trim_space(candidate[end:])
+		if descriptor == "" {
+			continue
+		}
+		s.write_byte(' ')
+		is_valid := true
+		for j := 0; j < len(descriptor); j++ {
+			c := descriptor[j]
+			is_valid = is_valid && (is_ascii_alnum(c) || c == '.' || c == ' ')
+		}
+		if is_valid {
+			s.write_str(descriptor)
+		} else {
+			s.write_str("ZgotmplZ")
+		}
+	}
+}
+
+fn is_ascii_alnum(c u8) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+// Appends text for a JavaScript template literal, where it cannot start a ${...}.
+fn (s *RenderState) write_js_tmpl(val str) void {
+	from := 0
+	for i := 0; i < len(val); i++ {
+		if val[i] == '$' || val[i] == '{' {
+			s.write_js_str(val[from:i])
+			s.write_js_char_code(val[i])
+			from = i + 1
+		}
+	}
+	s.write_js_str(val[from:])
+}
+
+// Appends text that a JavaScript regular expression matches literally.
+fn (s *RenderState) write_js_regexp(val str) void {
+	from := 0
+	for i := 0; i < len(val); i++ {
+		if val[i] < 0x80 && !is_ascii_alnum(val[i]) {
+			s.write_js_str(val[from:i])
+			s.write_js_char_code(val[i])
+			from = i + 1
+		}
+	}
+	s.write_js_str(val[from:])
+}
+
+fn (s *RenderState) write_js_char_code(c u8) void {
+	hex := "0123456789abcdef"
+	s.write_str("\\u00")
+	s.write_byte(hex[i64(c >> 4)])
+	s.write_byte(hex[i64(c & 0x0f)])
 }
 
 pub fn (s *RenderState) write_html_text(val str) void {

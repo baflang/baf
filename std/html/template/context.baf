@@ -1,6 +1,11 @@
 // Compile-time HTML5 contextual auto-escaping pass over a flattened LinkedProgram.
 // Computes the exact EscMode for every {{ expr }} output node once at link/compile
-// time and rejects mismatched quotes/tags or ambiguous branch exit states.
+// time and rejects outputs in places where no escaping is safe, and branches
+// that end in different contexts.
+//
+// Like a browser, it first finds where an attribute value or the body of a
+// <script> or <style> ends, and only then reads what is inside as a URL,
+// JavaScript or CSS.
 
 import (
 	"strings"
@@ -9,6 +14,7 @@ import (
 
 type HtmlState enum u8 {
 	text = 0
+	tag_open // after '<' or '</' at the end of a text
 	tag_name
 	tag
 	attr_name
@@ -16,19 +22,21 @@ type HtmlState enum u8 {
 	before_value
 	html_cmt
 	rcdata
-	raw_text
 	attr_val
 	url
+	srcset
+	srcdoc
 	js
 	js_dq_str
 	js_sq_str
+	js_tmpl
+	js_regexp
 	js_block_cmt
 	js_line_cmt
 	css
 	css_dq_str
 	css_sq_str
 	css_block_cmt
-	srcset
 }
 
 type Delim enum u8 {
@@ -52,6 +60,8 @@ type AttrKind enum u8 {
 	style
 	url
 	srcset
+	srcdoc
+	ambiguous // branches end in different attributes
 }
 
 type UrlPart enum u8 {
@@ -60,24 +70,58 @@ type UrlPart enum u8 {
 	query_or_frag
 }
 
+// What a '/' in JavaScript starts.
+type JsSlash enum u8 {
+	regexp = 0
+	division
+	unknown // branches differ
+}
+
 type Context struct {
-	state          HtmlState
-	delim          Delim
-	elem           ElemKind
-	attr_kind      AttrKind
-	url_part       UrlPart
-	url_has_prefix bool
-	closing_tag    bool
+	state        HtmlState
+	delim        Delim // of the attribute value, or none outside of one
+	elem         ElemKind
+	attr_kind    AttrKind
+	closing_tag  bool
+	name         str // the tag or attribute name so far, in lower case
+	name_dynamic bool // whether an output or a branch is part of the name
+	value_start  bool // whether the attribute value may still be empty
+
+	url_part    UrlPart
+	url_head    str // the literal start of a URL that has no scheme or path yet
+	url_dynamic bool // whether that start contains an output
+	url_safe    bool // whether literal text settles that later text is not the scheme
+	url_script  bool // whether the URL's scheme runs scripts, or is not literal
+
+	js_slash  JsSlash
+	js_class  bool // in a character class of a regular expression
+	js_braces []i64 // open braces in each enclosing ${...}; never changed in place
 }
 
 fn eq_ctx(a Context, b Context) bool {
+	if len(a.js_braces) != len(b.js_braces) {
+		return false
+	}
+	for i, n := range a.js_braces {
+		if n != b.js_braces[i] {
+			return false
+		}
+	}
 	return a.state == b.state &&
 		a.delim == b.delim &&
 		a.elem == b.elem &&
 		a.attr_kind == b.attr_kind &&
+		a.closing_tag == b.closing_tag &&
+		a.name == b.name &&
+		a.name_dynamic == b.name_dynamic &&
+		a.value_start == b.value_start &&
 		a.url_part == b.url_part &&
-		a.url_has_prefix == b.url_has_prefix &&
-		a.closing_tag == b.closing_tag
+		a.url_head == b.url_head &&
+		a.url_dynamic == b.url_dynamic &&
+		a.url_safe == b.url_safe &&
+		a.url_script == b.url_script &&
+		a.js_slash == b.js_slash &&
+		a.js_class == b.js_class
 }
 
 fn is_ws(c u8) bool {
@@ -88,16 +132,20 @@ fn is_alpha(c u8) bool {
 	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
-fn is_name_char(c u8) bool {
-	return is_alpha(c) || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == ':' || c == '.'
+fn is_digit(c u8) bool {
+	return c >= '0' && c <= '9'
 }
 
-fn lower_ascii(s str) str {
-	return strings.to_lower(s)
+fn skip_ws(s str) str {
+	i := 0
+	for i < len(s) && is_ws(s[i]) {
+		i++
+	}
+	return s[i:]
 }
 
 fn classify_elem(name str) ElemKind {
-	switch lower_ascii(name) {
+	switch name {
 	case "script":
 		return .script
 	case "style":
@@ -111,17 +159,38 @@ fn classify_elem(name str) ElemKind {
 	}
 }
 
+fn elem_name(ek ElemKind) str {
+	switch ek {
+	case .script:
+		return "script"
+	case .style:
+		return "style"
+	case .textarea:
+		return "textarea"
+	case .title:
+		return "title"
+	default:
+		return ""
+	}
+}
+
+// Takes a name in lower case.
 fn classify_attr(name str) AttrKind {
-	ln := lower_ascii(name)
-	if strings.has_prefix(ln, "on") && len(ln) > 2 {
+	// SVG spells some names with a namespace, such as xlink:href.
+	if colon := strings.index_byte(name, ':'); colon >= 0 {
+		name = name[colon + 1:]
+	}
+	if strings.has_prefix(name, "on") && len(name) > 2 {
 		return .script
 	}
-	switch ln {
+	switch name {
 	case "style":
 		return .style
-	case "srcset":
+	case "srcset", "imagesrcset":
 		return .srcset
-	case "href", "src", "action", "formaction", "data", "poster", "cite", "background":
+	case "srcdoc":
+		return .srcdoc
+	case "href", "src", "action", "formaction", "data", "poster", "cite", "background", "manifest", "ping":
 		return .url
 	default:
 		return .none
@@ -138,6 +207,8 @@ fn attr_start_state(ak AttrKind) HtmlState {
 		return .url
 	case .srcset:
 		return .srcset
+	case .srcdoc:
+		return .srcdoc
 	default:
 		return .attr_val
 	}
@@ -156,25 +227,24 @@ fn elem_body_state(ek ElemKind) HtmlState {
 	}
 }
 
-fn has_safe_literal_url_prefix(prefix str) bool {
-	i := i64(0)
-	for i < len(prefix) && is_ws(prefix[i]) {
-		i++
+// Reports whether no name with this start has a meaning to browsers.
+fn is_data_name(name str) bool {
+	return strings.has_prefix(name, "data-") || strings.has_prefix(name, "aria-")
+}
+
+// Reports whether a tag name that starts with a literal prefix is an ordinary
+// element however it continues, so that an output can complete it.
+fn is_ordinary_tag_prefix(prefix str) bool {
+	special := []str{
+		"script", "style", "textarea", "title", "iframe", "object", "embed", "applet", "base", "link", "meta",
+		"template", "noscript", "noembed", "noframes", "plaintext", "xmp", "svg", "math",
 	}
-	if i >= len(prefix) {
-		return false
+	for _, name := range special {
+		if strings.has_prefix(name, prefix) {
+			return false
+		}
 	}
-	c := prefix[i]
-	if c == '/' || c == '#' || c == '?' {
-		return true
-	}
-	rest := lower_ascii(prefix[i:])
-	return strings.has_prefix(rest, "./") ||
-		strings.has_prefix(rest, "../") ||
-		strings.has_prefix(rest, "http://") ||
-		strings.has_prefix(rest, "https://") ||
-		strings.has_prefix(rest, "mailto:") ||
-		strings.has_prefix(rest, "tel:")
+	return true
 }
 
 fn find_close_tag(s str, i i64, tag str) i64 {
@@ -205,477 +275,819 @@ fn find_close_tag(s str, i i64, tag str) i64 {
 	return -1
 }
 
-fn transition_text(c Context, s str, name str, line i64, col i64) (Context, error) {
+// Returns the character that a named character reference stands for, or 0.
+// Knows those for ASCII, which can have a meaning in URLs, JavaScript or CSS.
+fn named_entity(name str) u8 {
+	switch name {
+	case "quot", "QUOT":
+		return '"'
+	case "apos":
+		return '\''
+	case "amp", "AMP":
+		return '&'
+	case "lt", "LT":
+		return '<'
+	case "gt", "GT":
+		return '>'
+	case "grave", "DiacriticalGrave":
+		return '`'
+	case "sol":
+		return '/'
+	case "bsol":
+		return '\\'
+	case "colon":
+		return ':'
+	case "semi":
+		return ';'
+	case "comma":
+		return ','
+	case "period":
+		return '.'
+	case "quest":
+		return '?'
+	case "num":
+		return '#'
+	case "dollar":
+		return '$'
+	case "equals":
+		return '='
+	case "plus":
+		return '+'
+	case "ast", "midast":
+		return '*'
+	case "excl":
+		return '!'
+	case "lpar":
+		return '('
+	case "rpar":
+		return ')'
+	case "lcub", "lbrace":
+		return '{'
+	case "rcub", "rbrace":
+		return '}'
+	case "lsqb", "lbrack":
+		return '['
+	case "rsqb", "rbrack":
+		return ']'
+	case "Tab":
+		return '\t'
+	case "NewLine":
+		return '\n'
+	default:
+		return 0
+	}
+}
+
+// Returns the ASCII character of the reference at the start of s, which starts
+// with '&', and the length of the reference; or 0 if it is not one.
+fn decode_entity(s str) (u8, i64) {
 	n := len(s)
-	i := i64(0)
-	cur := c
-	for i < n {
-		switch cur.state {
-		case .text:
-			rel := strings.index_byte(s[i:], '<')
-			if rel < 0 {
-				return cur, nil
+	if n > 2 && s[1] == '#' {
+		i := 2
+		base := 10
+		if s[2] == 'x' || s[2] == 'X' {
+			i = 3
+			base = 16
+		}
+		start := i
+		code := 0
+		for i < n {
+			digit := 0
+			if is_digit(s[i]) {
+				digit = i64(s[i] - '0')
+			} else if base == 16 && is_alpha(s[i]) && (s[i] | 0x20) <= 'f' {
+				digit = i64((s[i] | 0x20) - 'a') + 10
+			} else {
+				break
 			}
-			i += rel
-			if i + 4 <= n && s[i:i + 4] == "<!--" {
-				cur.state = .html_cmt
-				i += 4
-				continue
-			}
-			if i + 1 < n && s[i + 1] == '/' {
-				cur.closing_tag = true
-				cur.state = .tag_name
-				cur.elem = .none
-				cur.attr_kind = .none
-				i += 2
-				continue
-			}
-			if i + 1 < n && (s[i + 1] == '!' || s[i + 1] == '?') {
-				gt := strings.index_byte(s[i:], '>')
-				if gt < 0 {
-					return cur, nil
-				}
-				i += gt + 1
-				continue
-			}
-			if i + 1 < n && is_alpha(s[i + 1]) {
-				cur.closing_tag = false
-				cur.state = .tag_name
-				cur.elem = .none
-				cur.attr_kind = .none
-				i++
-				continue
+			if code < 0x110000 {
+				code = code * base + digit
 			}
 			i++
-		case .html_cmt:
-			end := strings.index(s[i:], "-->")
-			if end < 0 {
-				return cur, nil
+		}
+		if i == start || code == 0 || code >= 128 {
+			return 0, 0
+		}
+		if i < n && s[i] == ';' {
+			i++
+		}
+		return u8(code), i
+	}
+	i := 1
+	for i < n && (is_alpha(s[i]) || is_digit(s[i])) {
+		i++
+	}
+	name := s[1:i]
+	c := named_entity(name)
+	if i < n && s[i] == ';' {
+		return c, i + 1
+	}
+	// The oldest references also work without a semicolon.
+	switch strings.to_lower(name) {
+	case "quot", "amp", "lt", "gt":
+		if i < n && s[i] == '=' {
+			return 0, 0
+		}
+		return c, i
+	default:
+		return 0, 0
+	}
+}
+
+// Replaces the character references in the literal text of an attribute value,
+// as a browser does before it reads the value as a URL or code.
+fn decode_entities(s str) str {
+	if strings.index_byte(s, '&') < 0 {
+		return s
+	}
+	out := make([]u8, 0, len(s))
+	i := 0
+	for i < len(s) {
+		if s[i] == '&' {
+			c, size := decode_entity(s[i:])
+			if c != 0 {
+				out = append(out, c)
+				i += size
+				continue
 			}
-			cur.state = .text
-			i += end + 3
+		}
+		out = append(out, s[i])
+		i++
+	}
+	return str(out)
+}
+
+// Where a text or an output is in its source, for errors.
+type Place struct {
+	name str
+	line i64
+	col  i64
+}
+
+fn (p Place) error(msg str) error {
+	return template.new_template_error(p.name, p.line, p.col, msg)
+}
+
+fn transition_text(c Context, s str, at Place) (Context, error) {
+	cur := c
+	for len(s) > 0 {
+		if cur.delim != .none {
+			cur, s = try step_attr_value(cur, s, at)
+			continue
+		}
+		switch cur.state {
+		case .text:
+			cur, s = step_html(cur, s)
+		case .tag_open:
+			s = cur.name + s
+			cur = Context{}
 		case .tag_name:
-			start := i
-			for i < n && is_name_char(s[i]) {
+			i := 0
+			for i < len(s) && !is_ws(s[i]) && s[i] != '/' && s[i] != '>' {
 				i++
 			}
-			if i > start {
-				if !cur.closing_tag {
-					cur.elem = classify_elem(s[start:i])
-				} else {
-					cur.elem = .none
+			cur.name += strings.to_lower(s[:i])
+			s = s[i:]
+			if len(s) > 0 {
+				elem := ElemKind.none
+				if !cur.closing_tag && !cur.name_dynamic {
+					elem = classify_elem(cur.name)
 				}
+				cur = Context{state: .tag, elem: elem, closing_tag: cur.closing_tag}
 			}
-			cur.state = .tag
 		case .tag:
-			for i < n && is_ws(s[i]) {
-				i++
+			for len(s) > 0 && (is_ws(s[0]) || s[0] == '/') {
+				s = s[1:]
 			}
-			if i >= n {
-				return cur, nil
-			}
-			ch := s[i]
-			if ch == '>' {
-				i++
-				if cur.closing_tag {
-					cur.state = .text
-					cur.elem = .none
-					cur.closing_tag = false
-				} else {
-					cur.state = elem_body_state(cur.elem)
-				}
-				cur.delim = .none
-				cur.attr_kind = .none
-				cur.url_part = .none
-				cur.url_has_prefix = false
+			if len(s) == 0 {
 				continue
 			}
-			if ch == '/' {
-				i++
-				if i < n && s[i] == '>' {
-					i++
-					cur.state = .text
-					cur.elem = .none
-					cur.attr_kind = .none
-					cur.delim = .none
-					cur.closing_tag = false
-					cur.url_part = .none
-					cur.url_has_prefix = false
-				}
-				continue
+			if s[0] != '>' {
+				cur.state = .attr_name
+			} else if cur.closing_tag {
+				cur = Context{}
+				s = s[1:]
+			} else {
+				// A '/' before the '>' has no effect on HTML elements.
+				cur = Context{state: elem_body_state(cur.elem), elem: cur.elem}
+				s = s[1:]
 			}
-			cur.state = .attr_name
 		case .attr_name:
-			start := i
-			for i < n && !is_ws(s[i]) && s[i] != '=' && s[i] != '>' && s[i] != '/' {
+			i := 0
+			if s[0] == '=' && cur.name == "" && !cur.name_dynamic {
+				i = 1
+			}
+			for i < len(s) && !is_ws(s[i]) && s[i] != '=' && s[i] != '>' && s[i] != '/' {
 				i++
 			}
-			if i > start {
-				cur.attr_kind = classify_attr(s[start:i])
+			if i > 0 && cur.name_dynamic && !is_data_name(cur.name) {
+				return cur, at.error("text right after a dynamic attribute name; put a space between them")
 			}
-			cur.state = .after_name
+			cur.name += strings.to_lower(s[:i])
+			s = s[i:]
+			if len(s) > 0 {
+				kind := classify_attr(cur.name)
+				if cur.name_dynamic && !is_data_name(cur.name) {
+					kind = .ambiguous
+				}
+				cur = Context{state: .after_name, elem: cur.elem, closing_tag: cur.closing_tag, attr_kind: kind}
+			}
 		case .after_name:
-			for i < n && is_ws(s[i]) {
-				i++
-			}
-			if i >= n {
-				return cur, nil
-			}
-			if s[i] == '=' {
-				i++
-				cur.state = .before_value
+			s = skip_ws(s)
+			if len(s) == 0 {
 				continue
 			}
-			cur.attr_kind = .none
-			cur.state = .tag
+			if s[0] != '=' {
+				cur.attr_kind = .none
+				cur.state = .tag
+				continue
+			}
+			if cur.attr_kind == .ambiguous {
+				return cur, at.error("a dynamic attribute name must start with a literal 'data-' or 'aria-' to have a value")
+			}
+			cur.state = .before_value
+			s = s[1:]
 		case .before_value:
-			for i < n && is_ws(s[i]) {
-				i++
+			s = skip_ws(s)
+			if len(s) == 0 {
+				continue
 			}
-			if i >= n {
+			switch s[0] {
+			case '"':
+				cur = begin_value(cur, .double_quote)
+				s = s[1:]
+			case '\'':
+				cur = begin_value(cur, .single_quote)
+				s = s[1:]
+			case '>':
+				cur = end_value(cur)
+			default:
+				cur = begin_value(cur, .space_or_tag_end)
+			}
+		case .html_cmt:
+			end := strings.index(s, "-->")
+			if end < 0 {
 				return cur, nil
 			}
-			ch := s[i]
-			if ch == '"' {
-				i++
-				cur.delim = .double_quote
-				cur.state = attr_start_state(cur.attr_kind)
-				cur.url_part = .pre_query
-				cur.url_has_prefix = false
-				continue
-			}
-			if ch == '\'' {
-				i++
-				cur.delim = .single_quote
-				cur.state = attr_start_state(cur.attr_kind)
-				cur.url_part = .pre_query
-				cur.url_has_prefix = false
-				continue
-			}
-			cur.delim = .space_or_tag_end
-			cur.state = attr_start_state(cur.attr_kind)
-			cur.url_part = .pre_query
-			cur.url_has_prefix = false
-		case .attr_val, .url, .srcset:
-			url_start := i
-			for i < n {
-				ch := s[i]
-				if cur.delim == .double_quote && ch == '"' {
-					if cur.state == .url && !cur.url_has_prefix && has_safe_literal_url_prefix(s[url_start:i]) {
-						cur.url_has_prefix = true
-					}
-					i++
-					cur.state = .tag
-					cur.delim = .none
-					cur.attr_kind = .none
-					cur.url_part = .none
-					cur.url_has_prefix = false
-					break
-				}
-				if cur.delim == .single_quote && ch == '\'' {
-					i++
-					cur.state = .tag
-					cur.delim = .none
-					cur.attr_kind = .none
-					cur.url_part = .none
-					cur.url_has_prefix = false
-					break
-				}
-				if cur.delim == .space_or_tag_end && (is_ws(ch) || ch == '>') {
-					cur.state = .tag
-					cur.delim = .none
-					cur.attr_kind = .none
-					cur.url_part = .none
-					cur.url_has_prefix = false
-					break
-				}
-				if cur.state == .url {
-					if ch == '?' || ch == '#' {
-						cur.url_part = .query_or_frag
-					}
-				}
-				i++
-			}
-			if cur.state == .url && !cur.url_has_prefix && i > url_start {
-				if has_safe_literal_url_prefix(s[url_start:i]) {
-					cur.url_has_prefix = true
-				}
-			}
-		case .rcdata:
-			tag_name := "title"
-			if cur.elem == .textarea {
-				tag_name = "textarea"
-			}
-			close := find_close_tag(s, i, tag_name)
+			cur = Context{}
+			s = s[end + 3:]
+		default:
+			// The body of an element whose content is not HTML.
+			tag := elem_name(cur.elem)
+			close := find_close_tag(s, 0, tag)
 			if close < 0 {
-				return cur, nil
+				return step_content(cur, s, at)
 			}
-			gt := strings.index_byte(s[close:], '>')
-			if gt < 0 {
-				return cur, nil
-			}
-			i = close + gt + 1
-			cur.state = .text
-			cur.elem = .none
-		case .js:
-			// Also watch for attribute delimiter or </script>.
-			close_pos := i64(-1)
-			if cur.delim == .none && cur.elem == .script {
-				close_pos = find_close_tag(s, i, "script")
-			}
-			limit := n
-			if close_pos >= 0 && close_pos < limit {
-				limit = close_pos
-			}
-			ended_attr := false
-			for i < limit {
-				ch := s[i]
-				if cur.delim == .double_quote && ch == '"' {
-					i++
-					cur.state = .tag
-					cur.delim = .none
-					cur.attr_kind = .none
-					ended_attr = true
-					break
-				}
-				if cur.delim == .single_quote && ch == '\'' {
-					i++
-					cur.state = .tag
-					cur.delim = .none
-					cur.attr_kind = .none
-					ended_attr = true
-					break
-				}
-				if ch == '"' {
-					cur.state = .js_dq_str
-					i++
-					break
-				}
-				if ch == '\'' {
-					cur.state = .js_sq_str
-					i++
-					break
-				}
-				if ch == '/' && i + 1 < limit {
-					if s[i + 1] == '/' {
-						cur.state = .js_line_cmt
-						i += 2
-						break
-					}
-					if s[i + 1] == '*' {
-						cur.state = .js_block_cmt
-						i += 2
-						break
-					}
-				}
-				i++
-			}
-			if !ended_attr && i == close_pos && close_pos >= 0 {
-				gt := strings.index_byte(s[close_pos:], '>')
-				if gt < 0 {
-					return cur, nil
-				}
-				i = close_pos + gt + 1
-				cur.state = .text
-				cur.elem = .none
-			}
-		case .js_dq_str:
-			for i < n {
-				ch := s[i]
-				i++
-				if ch == '\\' && i < n {
-					i++
-					continue
-				}
-				if ch == '"' {
-					cur.state = .js
-					break
-				}
-			}
-		case .js_sq_str:
-			for i < n {
-				ch := s[i]
-				i++
-				if ch == '\\' && i < n {
-					i++
-					continue
-				}
-				if ch == '\'' {
-					cur.state = .js
-					break
-				}
-			}
-		case .js_line_cmt:
-			nl := strings.index_byte(s[i:], '\n')
-			if nl < 0 {
-				return cur, nil
-			}
-			i += nl + 1
-			cur.state = .js
-		case .js_block_cmt:
-			end := strings.index(s[i:], "*/")
-			if end < 0 {
-				return cur, nil
-			}
-			i += end + 2
-			cur.state = .js
-		case .css:
-			close_pos := i64(-1)
-			if cur.delim == .none && cur.elem == .style {
-				close_pos = find_close_tag(s, i, "style")
-			}
-			limit := n
-			if close_pos >= 0 && close_pos < limit {
-				limit = close_pos
-			}
-			ended_attr := false
-			for i < limit {
-				ch := s[i]
-				if cur.delim == .double_quote && ch == '"' {
-					i++
-					cur.state = .tag
-					cur.delim = .none
-					cur.attr_kind = .none
-					ended_attr = true
-					break
-				}
-				if cur.delim == .single_quote && ch == '\'' {
-					i++
-					cur.state = .tag
-					cur.delim = .none
-					cur.attr_kind = .none
-					ended_attr = true
-					break
-				}
-				if ch == '"' {
-					cur.state = .css_dq_str
-					i++
-					break
-				}
-				if ch == '\'' {
-					cur.state = .css_sq_str
-					i++
-					break
-				}
-				if ch == '/' && i + 1 < limit && s[i + 1] == '*' {
-					cur.state = .css_block_cmt
-					i += 2
-					break
-				}
-				i++
-			}
-			if !ended_attr && i == close_pos && close_pos >= 0 {
-				gt := strings.index_byte(s[close_pos:], '>')
-				if gt < 0 {
-					return cur, nil
-				}
-				i = close_pos + gt + 1
-				cur.state = .text
-				cur.elem = .none
-			}
-		case .css_dq_str:
-			for i < n {
-				ch := s[i]
-				i++
-				if ch == '\\' && i < n {
-					i++
-					continue
-				}
-				if ch == '"' {
-					cur.state = .css
-					break
-				}
-			}
-		case .css_sq_str:
-			for i < n {
-				ch := s[i]
-				i++
-				if ch == '\\' && i < n {
-					i++
-					continue
-				}
-				if ch == '\'' {
-					cur.state = .css
-					break
-				}
-			}
-		case .css_block_cmt:
-			end := strings.index(s[i:], "*/")
-			if end < 0 {
-				return cur, nil
-			}
-			i += end + 2
-			cur.state = .css
-		case .raw_text:
-			return cur, template.new_template_error(name, line, col, "unsupported raw text context")
+			_ = try step_content(cur, s[:close], at)
+			cur = Context{state: .tag, closing_tag: true}
+			s = s[close + 2 + len(tag):]
 		}
 	}
 	return cur, nil
 }
 
-fn esc_mode_for(c Context) (template.EscMode, error) {
-	switch c.state {
-	case .text:
-		return .html_text, nil
-	case .rcdata:
-		return .html_rcdata, nil
-	case .html_cmt:
-		return .html_comment, nil
-	case .attr_val:
-		switch c.delim {
-		case .double_quote:
-			return .html_attr_dq, nil
-		case .single_quote:
-			return .html_attr_sq, nil
-		default:
-			return .html_attr_uq, nil
+// Moves through HTML text up to the next tag or comment. Returns what is left.
+fn step_html(c Context, s str) (Context, str) {
+	lt := strings.index_byte(s, '<')
+	if lt < 0 {
+		return c, ""
+	}
+	s = s[lt:]
+	if s == "<" || s == "</" {
+		return Context{state: .tag_open, name: s}, ""
+	}
+	if strings.has_prefix(s, "<!--") {
+		return Context{state: .html_cmt}, s[4:]
+	}
+	if s[1] == '!' || s[1] == '?' {
+		gt := strings.index_byte(s, '>')
+		if gt < 0 {
+			return c, ""
 		}
-	case .url:
-		if c.url_part == .query_or_frag {
-			return .url_query, nil
-		}
-		if c.url_has_prefix {
-			return .url_part, nil
-		}
-		return .url_full, nil
-	case .srcset:
-		return .srcset, nil
-	case .js:
-		return .js_value, nil
-	case .js_dq_str:
-		return .js_str_dq, nil
-	case .js_sq_str:
-		return .js_str_sq, nil
-	case .css:
-		return .css_value, nil
-	case .css_dq_str:
-		return .css_str_dq, nil
-	case .css_sq_str:
-		return .css_str_sq, nil
-	default:
-		// Inside tag name, attribute name, or unquoted value transition.
-		return .html_attr_uq, nil
+		return c, s[gt + 1:]
+	}
+	if is_alpha(s[1]) {
+		return Context{state: .tag_name}, s[1:]
+	}
+	if s[1] == '/' && is_alpha(s[2]) {
+		return Context{state: .tag_name, closing_tag: true}, s[2:]
+	}
+	return c, s[1:]
+}
+
+fn begin_value(c Context, delim Delim) Context {
+	return Context{
+		state: attr_start_state(c.attr_kind),
+		delim: delim,
+		elem: c.elem,
+		attr_kind: c.attr_kind,
+		closing_tag: c.closing_tag,
+		value_start: true,
+		url_part: .pre_query,
 	}
 }
 
-fn join_ctx(a Context, b Context, name str, line i64, col i64) (Context, error) {
+fn end_value(c Context) Context {
+	return Context{state: .tag, elem: c.elem, closing_tag: c.closing_tag}
+}
+
+// Moves through an attribute value, up to its end if that is in s. Returns what is left.
+fn step_attr_value(c Context, s str, at Place) (Context, str, error) {
+	end := 0
+	for end < len(s) {
+		ch := s[end]
+		if c.delim == .double_quote && ch == '"' || c.delim == .single_quote && ch == '\'' ||
+			c.delim == .space_or_tag_end && (is_ws(ch) || ch == '>') {
+			break
+		}
+		end++
+	}
+	if end > 0 {
+		c.value_start = false
+		c = try step_content(c, decode_entities(s[:end]), at)
+	}
+	if end == len(s) {
+		return c, "", nil
+	}
+	if c.delim != .space_or_tag_end {
+		end++
+	}
+	return end_value(c), s[end:], nil
+}
+
+// Moves through literal text whose end the HTML around it has settled: that of
+// an attribute value, or the body of a <script> or <style>.
+fn step_content(c Context, s str, at Place) (Context, error) {
+	for len(s) > 0 {
+		switch c.state {
+		case .url:
+			return step_url(c, s), nil
+		case .js:
+			c, s = try step_js(c, s, at)
+		case .js_dq_str:
+			c, s = step_quoted(c, s, '"', .js)
+		case .js_sq_str:
+			c, s = step_quoted(c, s, '\'', .js)
+		case .js_tmpl:
+			c, s = step_js_tmpl(c, s)
+		case .js_regexp:
+			c, s = step_js_regexp(c, s)
+		case .js_line_cmt:
+			c, s = step_js_line_cmt(c, s)
+		case .js_block_cmt:
+			c, s = step_block_cmt(c, s, .js)
+		case .css:
+			c, s = step_css(c, s)
+		case .css_dq_str:
+			c, s = step_quoted(c, s, '"', .css)
+		case .css_sq_str:
+			c, s = step_quoted(c, s, '\'', .css)
+		case .css_block_cmt:
+			c, s = step_block_cmt(c, s, .css)
+		default:
+			return c, nil
+		}
+	}
+	return c, nil
+}
+
+// Returns the URL scheme s without the characters that browsers ignore in it.
+fn clean_scheme(s str) str {
+	out := make([]u8, 0, len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] > ' ' {
+			out = append(out, s[i])
+		}
+	}
+	return strings.to_lower(str(out))
+}
+
+fn step_url(c Context, s str) Context {
+	if !c.url_safe && !c.url_script {
+		i := 0
+		for i < len(s) && s[i] != '/' && s[i] != '?' && s[i] != '#' && s[i] != ':' {
+			i++
+		}
+		if i == len(s) {
+			if !c.url_dynamic {
+				c.url_head += s
+			}
+			return c
+		}
+		if s[i] == ':' {
+			scheme := clean_scheme(c.url_head + s[:i])
+			c.url_script = c.url_dynamic || scheme == "javascript" || scheme == "vbscript"
+		}
+		c.url_safe = !c.url_script
+		c.url_head = ""
+		c.url_dynamic = false
+	}
+	if strings.index_byte(s, '?') >= 0 || strings.index_byte(s, '#') >= 0 {
+		c.url_part = .query_or_frag
+	}
+	return c
+}
+
+fn is_js_name_char(c u8) bool {
+	return is_alpha(c) || is_digit(c) || c == '_' || c == '$' || c >= 0x80
+}
+
+// Returns what a '/' after the JavaScript s starts, where before is what it
+// would have started in front of s.
+fn slash_after(s str, before JsSlash) JsSlash {
+	n := len(s)
+	for n > 0 && is_ws(s[n - 1]) {
+		n--
+	}
+	if n == 0 {
+		return before
+	}
+	c := s[n - 1]
+	switch c {
+	case '+', '-':
+		// x++ / 2 divides, but in x + /re/ the slash starts a regular expression.
+		start := n
+		for start > 0 && s[start - 1] == c {
+			start--
+		}
+		if (n - start) % 2 == 0 {
+			return .division
+		}
+		return .regexp
+	case '.':
+		if n > 1 && is_digit(s[n - 2]) {
+			return .division
+		}
+		return .regexp
+	case ')', ']', '"', '\'', '`':
+		return .division
+	default:
+		if !is_js_name_char(c) {
+			return .regexp
+		}
+	}
+	start := n
+	for start > 0 && is_js_name_char(s[start - 1]) {
+		start--
+	}
+	switch s[start:n] {
+	case "await", "break", "case", "continue", "delete", "do", "else", "finally", "in", "instanceof", "of", "return",
+		"throw", "try", "typeof", "void", "yield":
+		return .regexp
+	default:
+		return .division
+	}
+}
+
+// Reports whether only whitespace is between the end of s and the start of its line.
+fn is_line_start(s str) bool {
+	i := len(s)
+	for i > 0 && s[i - 1] != '\n' && s[i - 1] != '\r' {
+		if !is_ws(s[i - 1]) {
+			return false
+		}
+		i--
+	}
+	return true
+}
+
+fn step_js(c Context, s str, at Place) (Context, str, error) {
+	for i := 0; i < len(s); i++ {
+		next := HtmlState.js
+		size := 1
+		switch s[i] {
+		case '"':
+			next = .js_dq_str
+		case '\'':
+			next = .js_sq_str
+		case '`':
+			next = .js_tmpl
+		case '/':
+			slash := slash_after(s[:i], c.js_slash)
+			if strings.has_prefix(s[i:], "//") {
+				next = .js_line_cmt
+				size = 2
+			} else if strings.has_prefix(s[i:], "/*") {
+				next = .js_block_cmt
+				size = 2
+			} else if slash == .regexp {
+				next = .js_regexp
+			} else if slash == .unknown {
+				return c, "", at.error("cannot tell whether '/' divides or starts a regular expression after these branches; add parentheses")
+			} else {
+				c.js_slash = .regexp
+				return c, s[i + 1:], nil
+			}
+		case '<':
+			// JavaScript also has the comments of HTML, which end with the line.
+			if strings.has_prefix(s[i:], "<!--") {
+				next = .js_line_cmt
+				size = 4
+			}
+		case '-':
+			if strings.has_prefix(s[i:], "-->") && is_line_start(s[:i]) {
+				next = .js_line_cmt
+				size = 3
+			}
+		case '{', '}':
+			depth := len(c.js_braces)
+			if depth == 0 {
+				continue
+			}
+			open := c.js_braces[depth - 1]
+			if s[i] == '}' && open == 0 {
+				c.js_braces = c.js_braces[:depth - 1]
+				c.state = .js_tmpl
+				return c, s[i + 1:], nil
+			}
+			braces := append([]i64{}, ...c.js_braces)
+			if s[i] == '{' {
+				braces[depth - 1] = open + 1
+			} else {
+				braces[depth - 1] = open - 1
+			}
+			c.js_braces = braces
+		default:
+		}
+		if next != .js {
+			c.js_slash = slash_after(s[:i], c.js_slash)
+			c.js_class = false
+			c.state = next
+			return c, s[i + size:], nil
+		}
+	}
+	c.js_slash = slash_after(s, c.js_slash)
+	return c, "", nil
+}
+
+// Moves through a string literal, whose end leads to state after.
+fn step_quoted(c Context, s str, quote u8, after HtmlState) (Context, str) {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+		} else if s[i] == quote {
+			c.state = after
+			c.js_slash = .regexp
+			if after == .js {
+				c.js_slash = .division
+			}
+			return c, s[i + 1:]
+		}
+	}
+	return c, ""
+}
+
+fn step_js_tmpl(c Context, s str) (Context, str) {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+		} else if s[i] == '`' {
+			c.state = .js
+			c.js_slash = .division
+			return c, s[i + 1:]
+		} else if strings.has_prefix(s[i:], "${") {
+			c.state = .js
+			c.js_slash = .regexp
+			c.js_braces = append(append([]i64{}, ...c.js_braces), 0)
+			return c, s[i + 2:]
+		}
+	}
+	return c, ""
+}
+
+fn step_js_regexp(c Context, s str) (Context, str) {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			i++
+		case '[':
+			c.js_class = true
+		case ']':
+			c.js_class = false
+		case '/':
+			if !c.js_class {
+				c.state = .js
+				c.js_slash = .division
+				return c, s[i + 1:]
+			}
+		default:
+		}
+	}
+	return c, ""
+}
+
+fn step_js_line_cmt(c Context, s str) (Context, str) {
+	for i := 0; i < len(s); i++ {
+		// The line separators U+2028 and U+2029 end a line, too.
+		is_separator := i + 2 < len(s) && s[i] == 0xe2 && s[i + 1] == 0x80 && (s[i + 2] == 0xa8 || s[i + 2] == 0xa9)
+		if s[i] == '\n' || s[i] == '\r' || is_separator {
+			c.state = .js
+			return c, s[i + 1:]
+		}
+	}
+	return c, ""
+}
+
+fn step_block_cmt(c Context, s str, after HtmlState) (Context, str) {
+	end := strings.index(s, "*/")
+	if end < 0 {
+		return c, ""
+	}
+	c.state = after
+	return c, s[end + 2:]
+}
+
+fn step_css(c Context, s str) (Context, str) {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' {
+			i++
+		} else if s[i] == '"' {
+			c.state = .css_dq_str
+			return c, s[i + 1:]
+		} else if s[i] == '\'' {
+			c.state = .css_sq_str
+			return c, s[i + 1:]
+		} else if strings.has_prefix(s[i:], "/*") {
+			c.state = .css_block_cmt
+			return c, s[i + 2:]
+		}
+	}
+	return c, ""
+}
+
+// How to escape an output.
+type Escaping struct {
+	mode        template.EscMode
+	attr_esc    template.AttrEsc
+	value_start bool
+}
+
+// Returns how to escape an output in context c, and the context after it.
+fn step_output(c Context, at Place) (Escaping, Context, error) {
+	esc := Escaping{}
+	if c.state == .before_value {
+		c = begin_value(c, .space_or_tag_end)
+	}
+	unquoted := c.delim == .space_or_tag_end
+	// An unquoted value that turns out empty would make the next attribute the value.
+	esc.value_start = unquoted && c.value_start
+	c.value_start = false
+	if c.delim != .none {
+		esc.attr_esc = .quoted
+		if unquoted {
+			esc.attr_esc = .unquoted
+		}
+	}
+	switch c.state {
+	case .text:
+		esc.mode = .html_text
+	case .tag_open:
+		return esc, c, at.error("a tag name cannot start with an output; write &lt; for a literal '<'")
+	case .tag_name:
+		if !is_ordinary_tag_prefix(c.name) {
+			return esc, c, at.error("an output cannot complete the tag name '" + c.name + "'")
+		}
+		c.name_dynamic = true
+		esc.mode = .html_name
+	case .tag, .after_name:
+		c = Context{state: .attr_name, elem: c.elem, closing_tag: c.closing_tag, name_dynamic: true}
+		esc.mode = .html_name
+	case .attr_name:
+		if !is_data_name(c.name) {
+			return esc, c, at.error("an output can only complete an attribute name that starts with 'data-' or 'aria-'")
+		}
+		c.name_dynamic = true
+		esc.mode = .html_name
+	case .html_cmt, .js_block_cmt, .js_line_cmt, .css_block_cmt:
+		esc.mode = .html_comment
+	case .rcdata:
+		esc.mode = .html_rcdata
+	case .attr_val:
+		switch c.delim {
+		case .double_quote:
+			esc = Escaping{mode: .html_attr_dq}
+		case .single_quote:
+			esc = Escaping{mode: .html_attr_sq}
+		default:
+			esc.mode = .raw // attr_esc does it all.
+		}
+	case .url:
+		if c.url_script {
+			return esc, c, at.error("cannot output into a URL whose scheme is 'javascript:' or not literal")
+		}
+		if c.url_part == .query_or_frag {
+			esc.mode = .url_query
+		} else if c.url_safe {
+			esc.mode = .url_part
+		} else {
+			esc.mode = .url_full
+			c.url_dynamic = true
+			c.url_head = ""
+		}
+	case .srcset:
+		esc.mode = .srcset
+	case .srcdoc:
+		esc.mode = .html_text
+	case .js:
+		esc.mode = .js_value
+		c.js_slash = .division
+	case .js_dq_str:
+		esc.mode = .js_str_dq
+	case .js_sq_str:
+		esc.mode = .js_str_sq
+	case .js_tmpl:
+		esc.mode = .js_tmpl
+	case .js_regexp:
+		esc.mode = .js_regexp
+	case .css:
+		esc.mode = .css_value
+	case .css_dq_str:
+		esc.mode = .css_str_dq
+	case .css_sq_str:
+		esc.mode = .css_str_sq
+	default:
+		return esc, c, at.error("cannot output here")
+	}
+	if c.state == .url || c.state == .srcset {
+		// These are already safe in quotes.
+		esc.attr_esc = .none
+		if unquoted {
+			esc.attr_esc = .unquoted_escaped
+		}
+	}
+	return esc, c, nil
+}
+
+// Returns the context after a tag name or an unquoted value that c is in, if
+// the next text ends it. Anything else there is an error, because another
+// branch has ended it already.
+fn end_before_attr(c Context) Context {
+	elem := c.elem
+	if c.state == .tag_name && !c.name_dynamic {
+		if !c.closing_tag {
+			elem = classify_elem(c.name)
+		}
+	} else if c.delim != .space_or_tag_end {
+		return c
+	}
+	return Context{state: .attr_name, elem: elem, closing_tag: c.closing_tag, name_dynamic: true}
+}
+
+fn is_between_attrs(s HtmlState) bool {
+	return s == .tag || s == .attr_name || s == .after_name
+}
+
+// Returns a context that is right after either of two branches: one that
+// escapes at least as much as both, and rejects what only one of them allows.
+fn join_ctx(a Context, b Context, at Place) (Context, error) {
 	if eq_ctx(a, b) {
 		return a, nil
 	}
-	return Context{}, template.new_template_error(
-		name,
-		line,
-		col,
-		"branch/loop exits in incompatible HTML escaping context",
-	)
+	if a.state != b.state {
+		a = end_before_attr(a)
+		b = end_before_attr(b)
+	}
+	if is_between_attrs(a.state) && is_between_attrs(b.state) && a.elem == b.elem && a.closing_tag == b.closing_tag {
+		joined := Context{state: .after_name, elem: a.elem, closing_tag: a.closing_tag, attr_kind: .ambiguous}
+		if a.state == .attr_name || b.state == .attr_name {
+			joined = Context{state: .attr_name, elem: a.elem, closing_tag: a.closing_tag, name_dynamic: true}
+		}
+		return joined, nil
+	}
+	joined := a
+	joined.value_start = a.value_start || b.value_start
+	joined.url_safe = a.url_safe && b.url_safe
+	joined.url_script = a.url_script || b.url_script
+	joined.url_head = ""
+	joined.url_dynamic = false
+	if !joined.url_safe && !joined.url_script {
+		joined.url_dynamic = a.url_dynamic || b.url_dynamic || a.url_safe || b.url_safe || a.url_head != b.url_head
+		if !joined.url_dynamic {
+			joined.url_head = a.url_head
+		}
+	}
+	if a.js_slash != b.js_slash {
+		joined.js_slash = .unknown
+	}
+	// Everything else must be the same.
+	other := b
+	other.value_start = joined.value_start
+	other.url_safe = joined.url_safe
+	other.url_script = joined.url_script
+	other.url_head = joined.url_head
+	other.url_dynamic = joined.url_dynamic
+	other.js_slash = joined.js_slash
+	if !eq_ctx(joined, other) {
+		return Context{}, at.error("branch/loop exits in incompatible HTML escaping context")
+	}
+	return joined, nil
 }
 
 // escape_program annotates every output node in prog with its compile-time
 // HTML5 EscMode. Call after Twig-like linking so block overrides are verified
 // in their true parent context.
 pub fn escape_program(prog *template.LinkedProgram) error {
-	start := Context{state: .text}
-	_ = try escape_children(prog, prog.root_start, prog.root_len, start)
+	_ = try escape_children(prog, prog.root_start, prog.root_len, Context{})
 	return nil
 }
 
@@ -690,57 +1102,64 @@ fn escape_children(prog *template.LinkedProgram, start i32, count i32, c Context
 
 fn escape_node(prog *template.LinkedProgram, nid i32, c Context) (Context, error) {
 	n := prog.nodes[i64(nid)]
+	at := Place{name: prog.name, line: n.line, col: n.col}
 	switch n.kind {
 	case .text:
-		return transition_text(c, n.text, prog.name, n.line, n.col)
+		return transition_text(c, n.text, at)
 	case .output:
+		esc, next := try step_output(c, at)
 		if n.raw_override {
-			prog.nodes[i64(nid)].esc = .raw
-			return c, nil
+			esc = Escaping{mode: .raw}
 		}
-		esc := try esc_mode_for(c)
-		prog.nodes[i64(nid)].esc = esc
-		// If we wrote into a URL attribute right at the start, mark prefix present
-		// so subsequent outputs in the same URL attribute only normalize instead of
-		// re-checking scheme!
-		if c.state == .url && c.url_part == .pre_query && !c.url_has_prefix {
-			c.url_has_prefix = true
-		}
-		return c, nil
+		prog.nodes[i64(nid)].esc = esc.mode
+		prog.nodes[i64(nid)].attr_esc = esc.attr_esc
+		prog.nodes[i64(nid)].value_start = esc.value_start
+		return next, nil
 	case .if_stmt:
 		if n.branch_len == 0 {
 			return c, nil
 		}
 		has_else := false
 		joined := c
-		first := true
 		for i := i32(0); i < n.branch_len; i++ {
 			br := prog.branches[i64(n.branch_start + i)]
 			if br.cond < 0 {
 				has_else = true
 			}
 			out := try escape_children(prog, br.start, br.len, c)
-			if first {
+			if i == 0 {
 				joined = out
-				first = false
 			} else {
-				joined = try join_ctx(joined, out, prog.name, n.line, n.col)
+				joined = try join_ctx(joined, out, at)
 			}
 		}
 		if !has_else {
-			joined = try join_ctx(joined, c, prog.name, n.line, n.col)
+			joined = try join_ctx(joined, c, at)
 		}
 		return joined, nil
 	case .for_stmt:
-		body_out := try escape_children(prog, n.body_start, n.body_len, c)
-		_ = try join_ctx(c, body_out, prog.name, n.line, n.col)
+		// The body also runs in the context that it ends in.
+		joined := c
+		for round := 0; true; round++ {
+			out := try escape_children(prog, n.body_start, n.body_len, joined)
+			next := try join_ctx(joined, out, at)
+			if eq_ctx(next, joined) {
+				break
+			}
+			if round == 4 {
+				return c, at.error("branch/loop exits in incompatible HTML escaping context")
+			}
+			joined = next
+		}
 		if n.else_len > 0 {
 			else_out := try escape_children(prog, n.else_start, n.else_len, c)
-			return join_ctx(c, else_out, prog.name, n.line, n.col)
+			return join_ctx(joined, else_out, at)
 		}
-		return c, nil
+		return joined, nil
 	case .with_stmt:
-		return escape_children(prog, n.body_start, n.body_len, c)
+		// The body is skipped if there is no value.
+		out := try escape_children(prog, n.body_start, n.body_len, c)
+		return join_ctx(c, out, at)
 	default:
 		return c, nil
 	}
