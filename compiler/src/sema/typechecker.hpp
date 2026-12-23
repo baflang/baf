@@ -455,7 +455,10 @@ private:
                                              const std::vector<const Type*>& cache_key_args,
                                              const std::string& owner_struct_name,
                                              SourceSpan span, SemaResult& res);
-    bool check_type_param_constraints(const std::vector<TypeParam>& params,
+    // Checks args against the constraints of the generic declaration decl. Those are resolved, and
+    // the methods they need looked up, in pkg_id, the package that declares it.
+    bool check_type_param_constraints(size_t pkg_id, const void* decl,
+                                      const std::vector<TypeParam>& params,
                                       const std::vector<const Type*>& args,
                                       SourceSpan span, SemaResult& res);
     void drain_mono_worklist(SemaResult& res);
@@ -547,8 +550,19 @@ private:
     ConstVal make_zero_const_val(const Type* ty) const;
     std::optional<ConstVal> eval_const_expr(const Expr* e, const Type* expected_ty, SemaResult& res,
                                             bool report_error = true);
+    // annotated is the type of the target: that of a field, or the declared type. Null for a function.
     void check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out, SemaResult& res,
-                     AttrTarget target);
+                     AttrTarget target, const Type* annotated);
+    // Checks the attribute functions of a file, which must happen before attributes call them.
+    void check_attr_funcs(const File& file, SemaResult& res);
+    void check_attr_func(const FuncDecl& fn, SemaResult& res);
+    void check_attr_func_instance(const FuncDecl& fn, const FuncDecl& tmpl, size_t pkg_id,
+                                  const std::unordered_map<std::string, size_t>* file_imports,
+                                  std::unordered_map<std::string, const Type*> bindings, SemaResult& res);
+    // Checks `@func(...)`, and returns the type of the attribute it makes, or null after an error.
+    const Type* check_attr_call(const Expr& expr, const Type* annotated, SemaResult& res);
+    std::optional<ConstVal> eval_attr_call(const Expr& expr, const Type* annotated, SemaResult& res);
+    size_t error_count() const noexcept;
     // Evaluates the attributes of a struct and its fields.
     void check_struct_attrs(const StructDecl& decl, const Type* type, SemaResult& res);
     // Evaluates the attributes of the package-level declarations of a file.
@@ -673,6 +687,8 @@ private:
     // package's declarations are, so those of generic instances wait until they are.
     std::vector<PendingInstanceAttrs> pending_instance_attrs_;
     bool defer_instance_attrs_ = false;
+    // The attribute functions checked so far, and whether each can be called.
+    std::unordered_map<const FuncDecl*, bool> attr_funcs_;
     std::map<std::pair<const FuncDecl*, std::vector<const Type*>>, const FuncDecl*> mono_func_cache_;
     std::map<std::pair<const Type*, std::string>, GenericMethodTemplate> generic_methods_;
     std::vector<MonoWorkItem> mono_worklist_;

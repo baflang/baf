@@ -453,7 +453,7 @@ const Type* TypeChecker::instantiate_generic_enum(size_t pkg_id, const std::stri
                                              name, tmpl->type_params.size(), type_args.size()));
         return nullptr;
     }
-    if (!check_type_param_constraints(tmpl->type_params, type_args, span, res)) {
+    if (!check_type_param_constraints(pkg_id, tmpl, tmpl->type_params, type_args, span, res)) {
         return nullptr;
     }
 

@@ -15,7 +15,7 @@
 | **Error & optional handling** | Built-in `error` interface, `try`, `catch`, and `or` |
 | **Generics** | `<T>` on functions, types, methods, and interfaces via monomorphization |
 | **Interfaces** | Implicit structural satisfaction (`error` built in; generic interfaces supported) |
-| **Metaprogramming** | User-defined `attr` structs, `@Attr` annotations, `comptime if`, `comptime for` |
+| **Metaprogramming** | User-defined `attr` structs, `@Attr` annotations, `attr fn`, `comptime if`, `comptime for` |
 | **Concurrency** | Structured task scopes on an M:N scheduler with integrated netpoller & timer heap |
 | **Memory management** | Precise shadow-stack mark-and-sweep GC with escape analysis |
 | **Linking & runtime** | Freestanding runtime (`no libc`, `no libstdc++`), `_start` entry point, static `ld.lld` |
@@ -323,6 +323,40 @@ pub type Account struct {
   ```
 
   A field lists the attributes of its alias before its own. When both have an attribute of the same type, only the field's own remains, in its own place; in a chain of aliases, the one nearest the field wins in the same way. The attributes do not carry through `[]EmailAddr`, `*EmailAddr` or a type argument, and `has_attr<EmailAddr, A>()`, `type_attr<EmailAddr, A>()` and `attrs_of<EmailAddr>()` see only those of the target type.
+- **Attribute functions:** `attr fn name(...) A { ... }` declares a function that returns an `attr` struct `A`, and `@name(...)` or `@pkg.name(...)` attaches the value that the call returns, computed at compile time. It then counts as an attribute of type `A` like any other, including for duplicates.
+
+  ```baf
+  pub type TextRule enum { req, min(i64), max(i64) }
+
+  pub attr fn text<T>(rules ...TextRule) Text {
+      comptime if !is_string<T>() {
+          panic("only works on str")
+      }
+      t := Text{}
+      for _, r := range rules {
+          switch r {
+          case .min(n): t.min = n
+          case .max(n): t.max = n
+          case .req: t.req = true
+          }
+      }
+      return t
+  }
+
+  pub type User struct {
+      @text(.min(3), .max(32), .req)
+      pub name str
+      @text(.min(3)) // error: '@text' on type 'i64': only works on str
+      pub age i64
+  }
+  ```
+
+  - Arguments follow the rules of an ordinary call, so variants, `{...}` literals, variadic and spread arguments work. They can use constants but not package-level variables.
+  - The function may take one type parameter. `@name(...)` sets it to the annotated type: the type of the field, the declared struct or enum, or the target of the alias. Its constraint is checked too. An ordinary call gives it explicitly, `text<str>(.req)`.
+  - `panic(message)` with a `str` rejects the use: the message is reported as a compile-time error at the annotation.
+  - The body can use numbers, `bool`, `str`, enums, structs and slices, local variables, assignment, `if`, `for`, `range` over slices, strings and integers, `switch`, `comptime if`, `len`, indexing, slicing, numeric conversions, `unsafe.size_of`, `unsafe.align_of`, `panic`, and calls to other `attr` functions. Anything else, such as pointers, maps, arrays, closures, assignment to slice elements, `append`, `has_attr` or a call to a function that is not `attr`, is an error where the function is declared, or for a generic one, when it is instantiated.
+  - Out-of-range indexes, division by zero, and calls that run or nest for too long are errors at the annotation.
+  - An `attr` function cannot be a method, `extern`, `intrinsic` or `runtime`, and cannot return an attribute the compiler acts on, such as `unsafe.Packed` or those of `std/hint`. At run time it can be called like any other function.
 - Functions take only the attributes of `std/hint` and `@source.TrackCaller{}`. The `std/hint` attributes guide code generation without changing behavior: `@hint.Cold{}` (rarely called; never inlined and placed apart from hot code), `@hint.NoInline{}`, and `@hint.PreserveMost{}` (the function saves almost all registers, so callers keep values in registers across the call; not allowed on methods, generic or `extern` functions). `@hint.Cold{}` and `@hint.NoInline{}` cannot be combined. The `std/hint` attributes apply only to functions. The intrinsics `hint.likely(cond)` and `hint.unlikely(cond)` return `cond` and mark which way a branch usually goes.
 - `@source.TrackCaller{}` makes each call to a function pass the call's location as a hidden argument. Inside such a function, `source.caller()` returns that location as a `source.Location` (`file`, `function`, `line`, `column`), and `panic` reports it. Elsewhere, `source.caller()` is an error, including inside closures. `source.here()` returns the location of its own call in any function. A tracked function that calls another tracked function passes on the location it received. A tracked function used as a function value or a bound method value reports where the value was made, and a tracked method called through an interface reports its own declaration. Checks the compiler inserts, such as bounds checks, report their own position. Intrinsic and `extern` functions cannot be tracked.
 

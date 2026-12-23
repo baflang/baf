@@ -56,7 +56,7 @@ void TypeChecker::record_closure_capture(const std::string& name, const VarEntry
 void TypeChecker::check_func_hints(const FuncDecl& fn, SemaResult& res) {
     if (fn.attrs.empty()) return;
     std::vector<AttrInstance> attrs;
-    check_attrs(fn.attrs, attrs, res, AttrTarget::Function);
+    check_attrs(fn.attrs, attrs, res, AttrTarget::Function, nullptr);
     auto sig = res.func_sigs.find(&fn);
     if (sig == res.func_sigs.end()) return;
     FuncHints& hints = sig->second.hints;

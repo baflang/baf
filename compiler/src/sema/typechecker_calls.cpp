@@ -9,10 +9,7 @@ using sema_detail::classify_intrinsic;
 using sema_detail::direct_call_kind;
 using sema_detail::method_cache_args;
 
-namespace {
-
-// Restores the arguments a call was written with, after an earlier check packed them.
-void unpack_variadic_args(const CallExpr& call) {
+void sema_detail::unpack_variadic_args(const CallExpr& call) {
     if (!call.packed) {
         return;
     }
@@ -26,10 +23,8 @@ void unpack_variadic_args(const CallExpr& call) {
     call.packed = false;
 }
 
-} // namespace
-
 const Type* TypeChecker::check_call(const CallExpr& call, const Expr* call_expr, SemaResult& res) {
-    unpack_variadic_args(call);
+    sema_detail::unpack_variadic_args(call);
     const Type* type = check_call_target(call, call_expr, res);
     if (call.spread && !spread_checked_.contains(&call)) {
         diag_.report_error(call.args.back()->span, "'...' can only pass a slice to a variadic parameter");
@@ -550,7 +545,7 @@ const Type* TypeChecker::check_call_target(const CallExpr& call, const Expr* cal
                                                    bindings, ordered_args, checked_args, call_expr->span, res)) {
                 return nullptr;
             }
-            if (!check_type_param_constraints(tmpl->type_params, ordered_args, call_expr->span, res)) {
+            if (!check_type_param_constraints(current_pkg_id_, tmpl, tmpl->type_params, ordered_args, call_expr->span, res)) {
                 return nullptr;
             }
             const FuncDecl* inst = instantiate_generic_func(
@@ -637,7 +632,7 @@ const Type* TypeChecker::check_call_target(const CallExpr& call, const Expr* cal
                                                                bindings, ordered_args, checked_args, call_expr->span, res)) {
                             return nullptr;
                         }
-                        if (!check_type_param_constraints(tmpl->type_params, ordered_args, call_expr->span, res)) {
+                        if (!check_type_param_constraints(*dep_id, tmpl, tmpl->type_params, ordered_args, call_expr->span, res)) {
                             return nullptr;
                         }
                         const FuncDecl* inst = instantiate_generic_func(
@@ -781,7 +776,7 @@ const Type* TypeChecker::check_call_target(const CallExpr& call, const Expr* cal
                                                    bindings, ordered_args, checked_args, call_expr->span, res)) {
                 return nullptr;
             }
-            if (!check_type_param_constraints(tmpl->type_params, ordered_args, call_expr->span, res)) {
+            if (!check_type_param_constraints(gm.pkg_id, tmpl, tmpl->type_params, ordered_args, call_expr->span, res)) {
                 return nullptr;
             }
             const FuncDecl* inst = instantiate_generic_func(

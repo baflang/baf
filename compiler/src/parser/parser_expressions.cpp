@@ -118,43 +118,48 @@ std::unique_ptr<Expr> Parser::parse_unary() {
     return parse_postfix();
 }
 
+std::unique_ptr<Expr> Parser::parse_call_args(std::unique_ptr<Expr> callee) {
+    mark(SyntaxRole::AttachedList);
+    std::vector<std::unique_ptr<Expr>> args;
+    bool spread = false;
+    bool saved_allow = allow_struct_lit_;
+    allow_struct_lit_ = true;
+    if (!check(TokenKind::RParen)) {
+        do {
+            if (spread) {
+                diag_.report_error(peek().span, "only the last argument can be spread with '...'");
+            }
+            spread = match(TokenKind::Ellipsis) || spread;
+            auto arg = parse_expr();
+            if (!arg) {
+                allow_struct_lit_ = saved_allow;
+                return nullptr;
+            }
+            if (check(TokenKind::Ellipsis)) {
+                diag_.report_error(peek().span, "write '...' before the argument to spread it, as in 'f(...xs)'");
+                advance();
+            }
+            args.push_back(std::move(arg));
+        } while (match(TokenKind::Comma) && !check(TokenKind::RParen));
+    }
+    allow_struct_lit_ = saved_allow;
+    if (!expect(TokenKind::RParen, "expected ')' after arguments")) {
+        return nullptr;
+    }
+    SourceSpan span{callee->span.start, prev().span.end};
+    CallExpr call{std::move(callee), std::move(args)};
+    call.spread = spread;
+    return std::make_unique<Expr>(Expr{span, std::move(call)});
+}
+
 std::unique_ptr<Expr> Parser::parse_postfix() {
     auto expr = parse_primary();
     if (!expr) return nullptr;
 
     while (true) {
         if (match(TokenKind::LParen)) {
-            mark(SyntaxRole::AttachedList);
-            std::vector<std::unique_ptr<Expr>> args;
-            bool spread = false;
-            bool saved_allow = allow_struct_lit_;
-            allow_struct_lit_ = true;
-            if (!check(TokenKind::RParen)) {
-                do {
-                    if (spread) {
-                        diag_.report_error(peek().span, "only the last argument can be spread with '...'");
-                    }
-                    spread = match(TokenKind::Ellipsis) || spread;
-                    auto arg = parse_expr();
-                    if (!arg) {
-                        allow_struct_lit_ = saved_allow;
-                        return nullptr;
-                    }
-                    if (check(TokenKind::Ellipsis)) {
-                        diag_.report_error(peek().span, "write '...' before the argument to spread it, as in 'f(...xs)'");
-                        advance();
-                    }
-                    args.push_back(std::move(arg));
-                } while (match(TokenKind::Comma) && !check(TokenKind::RParen));
-            }
-            allow_struct_lit_ = saved_allow;
-            if (!expect(TokenKind::RParen, "expected ')' after arguments")) {
-                return nullptr;
-            }
-            SourceSpan span{expr->span.start, prev().span.end};
-            CallExpr call{std::move(expr), std::move(args)};
-            call.spread = spread;
-            expr = std::make_unique<Expr>(Expr{span, std::move(call)});
+            expr = parse_call_args(std::move(expr));
+            if (!expr) return nullptr;
         } else if (match(TokenKind::LBracket)) {
             mark(SyntaxRole::IndexBracket);
             bool saved_allow = allow_struct_lit_;

@@ -62,6 +62,7 @@ std::vector<AttrSpec> Parser::parse_attrs() {
             diag_.report_error(peek().span, "expected attribute struct name after '@'");
             return attrs;
         }
+        const SourceSpan first_span = peek().span;
         std::string first = advance().lexeme;
         std::string pkg_alias;
         std::string type_name;
@@ -75,8 +76,26 @@ std::vector<AttrSpec> Parser::parse_attrs() {
         } else {
             type_name = std::move(first);
         }
+        const SourceLoc name_end = prev().span.end;
+        if (match(TokenKind::LParen)) {
+            std::unique_ptr<Expr> callee;
+            if (pkg_alias.empty()) {
+                callee = std::make_unique<Expr>(Expr{first_span, IdentExpr{std::move(type_name)}});
+            } else {
+                const SourceSpan callee_span{first_span.start, name_end};
+                auto pkg = std::make_unique<Expr>(Expr{first_span, IdentExpr{std::move(pkg_alias)}});
+                callee = std::make_unique<Expr>(Expr{callee_span, FieldExpr{std::move(pkg), std::move(type_name)}});
+            }
+            auto call = parse_call_args(std::move(callee));
+            if (!call) return attrs;
+            const SourceSpan span{start, call->span.end};
+            attrs.push_back(AttrSpec{span, std::move(call)});
+            mark(SyntaxRole::AttributeEnd);
+            consume_semicolons();
+            continue;
+        }
         if (!check(TokenKind::LBrace)) {
-            diag_.report_error(peek().span, "expected '{' after attribute type name (use @Attr{...})");
+            diag_.report_error(peek().span, "expected '{' or '(' after attribute name (use @Attr{...} or @func(...))");
             return attrs;
         }
         bool saved_allow = allow_struct_lit_;
@@ -119,8 +138,9 @@ std::optional<Decl> Parser::parse_top_decl() {
         diag_.report_error(prev().span, "function cannot be both 'intrinsic' and 'runtime'");
         return std::nullopt;
     }
-    if (is_attr && (is_extern || is_intrinsic || !check(TokenKind::KwType))) {
-        diag_.report_error(peek().span, "'attr' is only supported on 'type ... struct' declarations");
+    if (is_attr && (is_extern || is_intrinsic || is_runtime ||
+                    !(check(TokenKind::KwType) || check(TokenKind::KwFn)))) {
+        diag_.report_error(peek().span, "'attr' is only supported on 'fn' and 'type ... struct' declarations");
         return std::nullopt;
     }
     if (is_extern && !check(TokenKind::KwFn)) {
@@ -136,6 +156,16 @@ std::optional<Decl> Parser::parse_top_decl() {
         auto fn = parse_func_decl(is_public, is_extern, is_intrinsic, start);
         if (!fn) return std::nullopt;
         fn->is_runtime = is_runtime;
+        fn->is_attr = is_attr;
+        if (is_attr && fn->receiver) {
+            diag_.report_error(fn->receiver->span, "'attr' function cannot be a method");
+            return std::nullopt;
+        }
+        if (is_attr && fn->type_params.size() > 1) {
+            diag_.report_error(fn->type_params[1].span,
+                               "'attr' function takes at most one type parameter, the type it annotates");
+            return std::nullopt;
+        }
         fn->attrs = std::move(attrs);
         SourceSpan span = fn->span;
         return Decl{span, std::move(*fn)};

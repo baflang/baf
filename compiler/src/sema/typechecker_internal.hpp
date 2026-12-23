@@ -58,6 +58,18 @@ struct TypeLayout {
 // targets, which are all 64-bit.
 TypeLayout layout_of(const Type* ty) noexcept;
 
+ConstVal make_int_const(const Type* ty, uint64_t raw_val);
+// Converts a numeric constant as a conversion does at runtime. Returns false if either type is not numeric.
+bool convert_const_numeric(const ConstVal& src, const Type* dst_ty, ConstVal& out);
+// Folds an integer operation with the wrapping and shift behavior it has at
+// runtime. Operands are sign- or zero-extended to 64 bits. Returns nullopt and
+// sets error if the operation is invalid.
+std::optional<ConstVal> fold_int_binary(TokenKind op, const Type* ty, uint64_t a, uint64_t b,
+                                        std::string_view& error);
+
+// Restores the arguments a call was written with, after an earlier check packed them.
+void unpack_variadic_args(const CallExpr& call);
+
 // The call kind for a direct call to fn, which belongs to pkg.
 ResolvedCall::Kind direct_call_kind(const PackageSema& pkg, const FuncDecl& fn) noexcept;
 

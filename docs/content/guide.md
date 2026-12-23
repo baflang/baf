@@ -395,6 +395,43 @@ pub fn validate<T>(v *T) error {
 }
 ```
 
+An `attr fn` makes an attribute at compile time, so a library can offer a shorter way to write one and reject
+uses that make no sense. Its type parameter is the type of the annotated field, and `panic` reports a compile-time
+error at the annotation:
+
+```baf title="valid.baf"
+pub attr type Text struct {
+    pub min i64
+    pub max i64
+    pub req bool
+}
+
+pub type TextRule enum { req, min(i64), max(i64) }
+
+pub attr fn text<T>(rules ...TextRule) Text {
+    comptime if !is_string<T>() {
+        panic("only works on str")
+    }
+    t := Text{}
+    for _, r := range rules {
+        switch r {
+        case .min(n): t.min = n
+        case .max(n): t.max = n
+        case .req: t.req = true
+        }
+    }
+    return t
+}
+
+pub type User struct {
+    @text(.min(3), .max(32), .req)
+    pub name str
+
+    // @text(.req) here is an error: '@text' on type 'i64': only works on str
+    pub age i64
+}
+```
+
 ## Structured Concurrency (`task`) {#concurrency}
 
 Tasks run on Baf's M:N scheduler inside lexical scopes. A scope never exits until all child tasks spawned

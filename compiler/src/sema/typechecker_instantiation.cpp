@@ -52,11 +52,14 @@ std::string format_generic_name(std::string_view base, const std::vector<const T
 
 } // namespace
 
-bool TypeChecker::check_type_param_constraints(const std::vector<TypeParam>& params,
+bool TypeChecker::check_type_param_constraints(size_t pkg_id, const void* decl,
+                                               const std::vector<TypeParam>& params,
                                                const std::vector<const Type*>& args,
                                                SourceSpan span, SemaResult& res) {
-    sema_detail::ContextGuard guard(
-        current_pkg_id_, current_pkg_id_, current_file_imports_, current_file_imports_, type_param_scopes_);
+    const PackageSema& pkg = res.packages[pkg_id];
+    const std::unordered_map<std::string, size_t>* imports = pkg_id == current_pkg_id_ ? current_file_imports_ : nullptr;
+    if (auto it = pkg.decl_file_imports.find(decl); it != pkg.decl_file_imports.end()) imports = it->second;
+    sema_detail::ContextGuard guard(current_pkg_id_, pkg_id, current_file_imports_, imports, type_param_scopes_);
     std::unordered_map<std::string, const Type*> tp_bindings;
     for (size_t i = 0; i < params.size() && i < args.size(); ++i) {
         if (args[i] != nullptr) {
@@ -90,13 +93,18 @@ bool TypeChecker::check_type_param_constraints(const std::vector<TypeParam>& par
                     }
                 }
             }
-            const Type* cty = resolve_type_expr(params[i].constraint.get(), res);
-            if (!cty) return false;
-            if (cty->is_any()) continue;
-            if (!cty->is_interface()) {
-                diag_.report_error(params[i].constraint->span,
-                                   std::format("invalid type constraint '{}'", cty->name));
-                return false;
+            const Type* cty = nullptr;
+            {
+                const std::string_view file = declaration_file(decl);
+                DiagnosticEngine::FileScope file_scope(diag_, file.empty() ? diag_.file() : file);
+                cty = resolve_type_expr(params[i].constraint.get(), res);
+                if (!cty) return false;
+                if (cty->is_any()) continue;
+                if (!cty->is_interface()) {
+                    diag_.report_error(params[i].constraint->span,
+                                       std::format("invalid type constraint '{}'", cty->name));
+                    return false;
+                }
             }
             std::string reason;
             if (!satisfies_interface(arg, cty, res, &reason)) {
@@ -125,7 +133,7 @@ const Type* TypeChecker::instantiate_generic_struct(size_t pkg_id, const std::st
                                              name, tmpl->type_params.size(), type_args.size()));
         return nullptr;
     }
-    if (!check_type_param_constraints(tmpl->type_params, type_args, span, res)) {
+    if (!check_type_param_constraints(pkg_id, tmpl, tmpl->type_params, type_args, span, res)) {
         return nullptr;
     }
 
@@ -285,7 +293,7 @@ const Type* TypeChecker::instantiate_generic_interface(size_t pkg_id, const std:
                                              name, tmpl->type_params.size(), type_args.size()));
         return nullptr;
     }
-    if (!check_type_param_constraints(tmpl->type_params, type_args, span, res)) {
+    if (!check_type_param_constraints(pkg_id, tmpl, tmpl->type_params, type_args, span, res)) {
         return nullptr;
     }
 
@@ -389,7 +397,7 @@ const Type* TypeChecker::instantiate_generic_alias(size_t pkg_id, const std::str
                                              name, tmpl->type_params.size(), type_args.size()));
         return nullptr;
     }
-    if (!check_type_param_constraints(tmpl->type_params, type_args, span, res)) {
+    if (!check_type_param_constraints(pkg_id, tmpl, tmpl->type_params, type_args, span, res)) {
         return nullptr;
     }
     auto key = std::make_tuple(pkg_id, name, type_args);
@@ -492,6 +500,11 @@ const FuncDecl* TypeChecker::instantiate_generic_func(
     }
     unsafe_use_site_ = outer_use_site;
 
+    if (tmpl->is_attr) {
+        // Checked now, because an attribute may be about to call it.
+        check_attr_func_instance(*cloned, *tmpl, pkg_id, file_imports, std::move(bindings), res);
+        return cloned;
+    }
     mono_worklist_.push_back(MonoWorkItem{cloned, pkg_id, file_imports, std::move(bindings), declaration_file(tmpl)});
     return cloned;
 }
@@ -562,7 +575,7 @@ void TypeChecker::mark_packed_structs(const File& file, SemaResult& res) {
 
 void TypeChecker::mark_packed_struct(const StructDecl& decl, StructInfo& info, const SemaResult& res) {
     for (const AttrSpec& spec : decl.attrs) {
-        const auto* lit = std::get_if<StructLitExpr>(&spec.literal->node);
+        const auto* lit = std::get_if<StructLitExpr>(&spec.value->node);
         if (lit == nullptr || lit->type_name != "Packed") continue;
         const auto pkg_id = lit->pkg_alias.empty() ? std::optional(current_pkg_id_) : lookup_import(lit->pkg_alias);
         if (pkg_id && res.packages[*pkg_id].std_package_path == "unsafe") {

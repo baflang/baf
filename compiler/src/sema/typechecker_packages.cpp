@@ -650,6 +650,14 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
         check_globals(lf.ast, p_sema, res);
     }
 
+    // Attributes call these, so they are checked ahead of the other functions
+    for (const auto& lf : pkg.files) {
+        diag_.set_file(lf.path);
+        auto imp_it = pkg.file_imports.find(&lf.ast);
+        current_file_imports_ = (imp_it != pkg.file_imports.end()) ? &imp_it->second : nullptr;
+        check_attr_funcs(lf.ast, res);
+    }
+
     // Validate & evaluate attributes, which can use the values of constants
     defer_instance_attrs_ = false;
     check_pending_instance_attrs(res);
@@ -668,7 +676,7 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
 
         for (const auto& decl : lf.ast.decls) {
             if (const auto* fn = std::get_if<FuncDecl>(&decl.node)) {
-                if (!fn->is_extern && !fn->is_intrinsic && res.func_sigs.contains(fn)) {
+                if (!fn->is_extern && !fn->is_intrinsic && !fn->is_attr && res.func_sigs.contains(fn)) {
                     check_function(*fn, res);
                 }
                 check_runtime_mode(*fn, res);

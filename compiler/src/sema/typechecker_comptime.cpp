@@ -9,8 +9,11 @@
 
 namespace baf_lang {
 
+using sema_detail::convert_const_numeric;
+using sema_detail::fold_int_binary;
 using sema_detail::is_untyped_float_lit;
 using sema_detail::is_untyped_int_lit;
+using sema_detail::make_int_const;
 
 bool TypeChecker::is_valid_attr_field_type(const Type* ty) const noexcept {
     if (ty == nullptr) return false;
@@ -85,7 +88,9 @@ bool eval_type_predicate(std::string_view name, const Type* t) noexcept {
     return false;
 }
 
-ConstVal make_int_const(const Type* ty, uint64_t raw_val) {
+} // namespace
+
+ConstVal sema_detail::make_int_const(const Type* ty, uint64_t raw_val) {
     ConstVal cv;
     cv.type = ty;
     if (ty->is_float()) {
@@ -98,7 +103,7 @@ ConstVal make_int_const(const Type* ty, uint64_t raw_val) {
     return cv;
 }
 
-bool convert_const_numeric(const ConstVal& src, const Type* dst_ty, ConstVal& out) {
+bool sema_detail::convert_const_numeric(const ConstVal& src, const Type* dst_ty, ConstVal& out) {
     if (!src.type || !dst_ty || !src.type->is_numeric() || !dst_ty->is_plain_numeric()) {
         return false;
     }
@@ -136,11 +141,8 @@ bool convert_const_numeric(const ConstVal& src, const Type* dst_ty, ConstVal& ou
     return true;
 }
 
-// Folds an integer operation with the wrapping and shift behavior it has at
-// runtime. Operands are sign- or zero-extended to 64 bits. Returns nullopt and
-// sets error if the operation is invalid.
-std::optional<ConstVal> fold_int_binary(TokenKind op, const Type* ty, uint64_t a, uint64_t b,
-                                        std::string_view& error) {
+std::optional<ConstVal> sema_detail::fold_int_binary(TokenKind op, const Type* ty, uint64_t a, uint64_t b,
+                                                     std::string_view& error) {
     const bool is_signed = ty->is_signed();
     const auto sa = static_cast<int64_t>(a);
     const auto sb = static_cast<int64_t>(b);
@@ -186,8 +188,6 @@ std::optional<ConstVal> fold_int_binary(TokenKind op, const Type* ty, uint64_t a
     convert_const_numeric(make_int_const(ty, v), ty, wrapped);
     return wrapped;
 }
-
-} // namespace
 
 std::optional<ConstVal> TypeChecker::eval_const_expr(
     const Expr* e, const Type* expected_ty, SemaResult& res, bool report_error) {
@@ -636,19 +636,16 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
 }
 
 void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out,
-                              SemaResult& res, AttrTarget target) {
+                              SemaResult& res, AttrTarget target, const Type* annotated) {
     out.clear();
     if (specs.empty()) return;
     // A generic struct is instantiated wherever it is used, so names local to that place must not apply
     PackageScopeGuard scope_guard(*this, current_pkg_id_, res);
     std::unordered_set<const Type*> seen;
     for (const auto& spec : specs) {
-        const auto* slit = std::get_if<StructLitExpr>(&spec.literal->node);
-        if (slit == nullptr) {
-            diag_.report_error(spec.span, "expected attribute struct literal");
-            continue;
-        }
-        const Type* attr_ty = check_struct_lit(*slit, spec.span, res);
+        const auto* slit = std::get_if<StructLitExpr>(&spec.value->node);
+        const Type* attr_ty = slit != nullptr ? check_struct_lit(*slit, spec.span, res)
+                                              : check_attr_call(*spec.value, annotated, res);
         if (attr_ty == nullptr) {
             continue;
         }
@@ -672,7 +669,8 @@ void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<At
                                std::format("duplicate attribute '@{}'", attr_ty->name));
             continue;
         }
-        auto cv = eval_const_expr(spec.literal.get(), attr_ty, res, true);
+        auto cv = slit != nullptr ? eval_const_expr(spec.value.get(), attr_ty, res, true)
+                                  : eval_attr_call(*spec.value, annotated, res);
         if (!cv) {
             continue;
         }
@@ -714,18 +712,18 @@ std::vector<AttrInstance> TypeChecker::alias_attrs(const TypeExpr* te, SemaResul
 
     const PackageSema& pkg = res.packages[pkg_id];
     const TypeAliasDecl* decl = nullptr;
+    const Type* target = nullptr;
     std::vector<const Type*> type_args;
     if (auto it = pkg.type_aliases.find(named->name); it != pkg.type_aliases.end()) {
         decl = it->second;
-        // Null after an error, such as a cycle.
-        if (resolve_type_alias(pkg_id, decl, te->span, res) == nullptr) return {};
+        target = resolve_type_alias(pkg_id, decl, te->span, res);
+        if (target == nullptr) return {}; // after an error, such as a cycle
     } else if (auto git = pkg.generic_type_aliases.find(named->name); git != pkg.generic_type_aliases.end()) {
         decl = git->second;
         for (const auto& arg : named->type_args) type_args.push_back(resolve_type_expr(arg.get(), res));
-        if (std::ranges::contains(type_args, nullptr) ||
-            instantiate_generic_alias(pkg_id, named->name, type_args, te->span, res) == nullptr) {
-            return {};
-        }
+        if (std::ranges::contains(type_args, nullptr)) return {};
+        target = instantiate_generic_alias(pkg_id, named->name, type_args, te->span, res);
+        if (target == nullptr) return {};
     } else {
         return {};
     }
@@ -747,7 +745,7 @@ std::vector<AttrInstance> TypeChecker::alias_attrs(const TypeExpr* te, SemaResul
         PackageScopeGuard scope_guard(*this, pkg_id, res);
         attrs = alias_attrs(decl->target.get(), res);
         std::vector<AttrInstance> own;
-        check_attrs(decl->attrs, own, res, AttrTarget::Alias);
+        check_attrs(decl->attrs, own, res, AttrTarget::Alias, target);
         add_nearer_attrs(attrs, std::move(own));
     }
     alias_attrs_.emplace(key, attrs);
@@ -756,14 +754,14 @@ std::vector<AttrInstance> TypeChecker::alias_attrs(const TypeExpr* te, SemaResul
 
 void TypeChecker::check_struct_attrs(const StructDecl& decl, const Type* type, SemaResult& res) {
     StructInfo& info = *type->struct_info;
-    check_attrs(decl.attrs, info.attrs, res, AttrTarget::Struct);
+    check_attrs(decl.attrs, info.attrs, res, AttrTarget::Struct, type);
     apply_packed_attr(type, decl.span, res);
     for (const auto& f : decl.fields) {
         const auto fit = info.field_map.find(f.name);
         if (fit == info.field_map.end()) continue;
         std::vector<AttrInstance> attrs = alias_attrs(f.type.get(), res);
         std::vector<AttrInstance> own;
-        check_attrs(f.attrs, own, res, AttrTarget::Field);
+        check_attrs(f.attrs, own, res, AttrTarget::Field, info.fields[fit->second].type);
         add_nearer_attrs(attrs, std::move(own));
         info.fields[fit->second].attrs = std::move(attrs);
     }
@@ -777,7 +775,7 @@ void TypeChecker::check_declared_attrs(const File& file, SemaResult& res) {
             if (struct_decl_infos_.contains(st)) check_struct_attrs(*st, pkg.named_structs.at(st->name), res);
         } else if (const auto* en = std::get_if<EnumDecl>(&decl.node)) {
             if (auto it = pkg.named_enums.find(en->name); it != pkg.named_enums.end()) {
-                check_attrs(en->attrs, it->second->enum_info->attrs, res, AttrTarget::Enum);
+                check_attrs(en->attrs, it->second->enum_info->attrs, res, AttrTarget::Enum, it->second);
             }
         } else if (const auto* ta = std::get_if<TypeAliasDecl>(&decl.node)) {
             if (auto it = pkg.type_aliases.find(ta->name); it != pkg.type_aliases.end() && it->second == ta) {
@@ -811,7 +809,7 @@ void TypeChecker::check_instance_attrs(PendingInstanceAttrs instance, SemaResult
     if (instance.struct_decl != nullptr) {
         check_struct_attrs(*instance.struct_decl, instance.type, res);
     } else {
-        check_attrs(instance.enum_decl->attrs, instance.type->enum_info->attrs, res, AttrTarget::Enum);
+        check_attrs(instance.enum_decl->attrs, instance.type->enum_info->attrs, res, AttrTarget::Enum, instance.type);
     }
 }
 

@@ -260,7 +260,7 @@ function indexSource(source) {
   function afterAttributes(i) {
     while (value(i) === "@") {
       const body = i + (value(i + 2) === "." ? 4 : 2);
-      if (value(body) !== "{" || tokens[body].pair === undefined) break;
+      if (!["{", "("].includes(value(body)) || tokens[body].pair === undefined) break;
       i = tokens[body].pair + 1;
       while (value(i) === ";") i++;
     }

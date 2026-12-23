@@ -181,6 +181,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     defer_mono_enum_finalize_ = false;
     enum_inst_depth_ = 0;
     alias_attrs_.clear();
+    attr_funcs_.clear();
     pending_instance_attrs_.clear();
     defer_instance_attrs_ = false;
     suppress_use_ident_ = nullptr;
@@ -504,6 +505,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
 
     push_scope(); // package-level globals scope
     check_globals(file, res.packages[0], res);
+    check_attr_funcs(file, res);
 
     defer_instance_attrs_ = false;
     check_pending_instance_attrs(res);
@@ -511,7 +513,7 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
 
     for (const auto& decl : file.decls) {
         if (const auto* fn = std::get_if<FuncDecl>(&decl.node)) {
-            if (!fn->is_extern && !fn->is_intrinsic && res.func_sigs.contains(fn)) {
+            if (!fn->is_extern && !fn->is_intrinsic && !fn->is_attr && res.func_sigs.contains(fn)) {
                 check_function(*fn, res);
             }
             check_runtime_mode(*fn, res);
@@ -582,6 +584,7 @@ SemaResult TypeChecker::analyze_program(const Program& prog) {
     defer_mono_enum_finalize_ = false;
     enum_inst_depth_ = 0;
     alias_attrs_.clear();
+    attr_funcs_.clear();
     pending_instance_attrs_.clear();
     defer_instance_attrs_ = false;
     suppress_use_ident_ = nullptr;

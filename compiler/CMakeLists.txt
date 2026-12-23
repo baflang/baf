@@ -13,6 +13,7 @@ add_library(baf_compiler STATIC
     src/parser/parser_types.cpp
     src/sema/typechecker.cpp
     src/sema/typechecker_assignments.cpp
+    src/sema/typechecker_attr_functions.cpp
     src/sema/typechecker_calls.cpp
     src/sema/typechecker_composites.cpp
     src/sema/typechecker_comptime.cpp

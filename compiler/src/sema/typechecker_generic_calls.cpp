@@ -591,7 +591,7 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
                                            id->name, tmpl->type_params.size(), targs.size()));
             return nullptr;
         }
-        if (!check_type_param_constraints(tmpl->type_params, targs, gi_expr->span, res)) {
+        if (!check_type_param_constraints(current_pkg_id_, tmpl, tmpl->type_params, targs, gi_expr->span, res)) {
             return nullptr;
         }
         std::unordered_map<std::string, const Type*> bindings;
@@ -648,7 +648,7 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
                                                        tmpl->type_params.size(), targs.size()));
                         return nullptr;
                     }
-                    if (!check_type_param_constraints(tmpl->type_params, targs, gi_expr->span, res)) {
+                    if (!check_type_param_constraints(*dep_id, tmpl, tmpl->type_params, targs, gi_expr->span, res)) {
                         return nullptr;
                     }
                     std::unordered_map<std::string, const Type*> bindings;
@@ -709,7 +709,7 @@ const Type* TypeChecker::check_generic_inst_expr(const GenericInstExpr& gi, cons
                                            fe->field, tmpl->type_params.size(), targs.size()));
             return nullptr;
         }
-        if (!check_type_param_constraints(tmpl->type_params, targs, gi_expr->span, res)) {
+        if (!check_type_param_constraints(gm.pkg_id, tmpl, tmpl->type_params, targs, gi_expr->span, res)) {
             return nullptr;
         }
         std::unordered_map<std::string, const Type*> bindings = gm.receiver_bindings;

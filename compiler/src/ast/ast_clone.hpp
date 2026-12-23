@@ -360,6 +360,7 @@ inline std::unique_ptr<FuncDecl> clone_func_decl(const FuncDecl& fn) {
     out->is_intrinsic = fn.is_intrinsic;
     out->is_exported = fn.is_exported;
     out->is_runtime = fn.is_runtime;
+    out->is_attr = fn.is_attr;
     if (fn.receiver.has_value()) {
         out->receiver = Receiver{fn.receiver->span, fn.receiver->name, clone_type_expr(fn.receiver->type.get()),
                                  fn.receiver->name_span};
@@ -377,7 +378,7 @@ inline std::unique_ptr<FuncDecl> clone_func_decl(const FuncDecl& fn) {
     out->body = clone_block(fn.body.get());
     out->attrs.reserve(fn.attrs.size());
     for (const auto& attr : fn.attrs) {
-        out->attrs.push_back(AttrSpec{attr.span, clone_expr(attr.literal.get())});
+        out->attrs.push_back(AttrSpec{attr.span, clone_expr(attr.value.get())});
     }
     return out;
 }

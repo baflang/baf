@@ -366,3 +366,28 @@ test("renaming a target-specific API updates alternate implementations", async (
   assert.equal(changed(edit, "pkg/api.linux_aarch64.baf"), "pub fn read() void {}\n");
   assert.equal(changed(edit, "client/client.linux_aarch64.baf"), 'import "pkg"\nfn run() void { pkg.read() }\n');
 });
+
+test("fields and types after an attribute function call resolve", async (t) => {
+  const source = `import "pkg"
+@pkg.text(.min(3), {a: 1})
+type User struct {
+    @pkg.text(.req)
+    @pkg.Note{text: "x"}
+    name str
+}
+fn main(u User) void {
+    _ = u.name
+}
+`;
+  const { providers, at } = await fixture(t, {
+    "main.baf": source,
+    "pkg/api.baf": `pub attr type Text struct {}
+// Makes a Text.
+pub attr fn text() Text { return Text{} }
+`,
+  }, bindingHovers(source, { u: "User" }));
+  const field = await providers.hover.provideHover(...at("main.baf", "u.name", "name"), cancellation);
+  assert.match(field.contents.value, /name str/);
+  const func = await providers.hover.provideHover(...at("main.baf", "pkg.text(.req)", "text"), cancellation);
+  assert.match(func.contents.value, /attr fn text\(\) Text/);
+});
