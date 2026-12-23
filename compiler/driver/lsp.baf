@@ -1,0 +1,521 @@
+// The command `baf lsp`, a language server for editors.
+//
+// One loop reads the messages of the editor and answers them. It checks open
+// files when there is nothing to read, so a check never delays a message by
+// more than its own time, and quick changes are checked once.
+//
+// Each message and each check runs in task.contain. A bug in the compiler that
+// panics costs one answer, and not the server. Every check parses its files
+// again, so nothing half finished is left for the next one.
+
+import (
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"task"
+	"time"
+)
+
+// How long there must be no change before the server checks files.
+const change_delay i64 = 200000000
+
+// What a check of a file found out.
+type Analysis struct {
+	revision    i64 // of the server's documents
+	diagnostics []syntax.Diagnostic
+	hovers      []HoverItem
+	loaded      *LoadedProgram // or nil if it could not be loaded
+}
+
+// A file that is open in the editor.
+type Document struct {
+	uri      str
+	path     str // without symbolic links, or empty if it is not a file
+	text     str
+	version  i64
+	// The last check of it, or nil if there was none or that of another file
+	// in its package has the same diagnostics.
+	analysis *Analysis
+}
+
+type LanguageServer struct {
+	connection      *Connection
+	encoding        Encoding
+	is_initialized  bool
+	is_shut_down    bool
+	can_watch       bool // whether the client can tell about changes of files
+	check_on_save   bool
+	check_on_change bool
+	documents       map[str]*Document // by URI
+	revision        i64 // counts the changes of files
+	queue           []*Document // to check, the first one first
+	due             i64 // when to check them, as a monotonic time
+	sent            map[str]str // the last diagnostics of each file that has some, by path
+}
+
+// Runs `baf lsp`, and returns the exit status.
+fn serve_editor() i64 {
+	server := &LanguageServer{
+		connection: &Connection{}, encoding: .utf16, check_on_save: true, check_on_change: true,
+		documents: map[str]*Document{}, sent: map[str]str{},
+	}
+	for {
+		message, is_complete, err := server.connection.next()
+		if err != nil {
+			log_error(err.error())
+			return 1
+		}
+		if is_complete {
+			if message.obj["method"].s == "exit" {
+				if server.is_shut_down {
+					return 0
+				}
+				return 1
+			}
+			server.receive(message)
+			continue
+		}
+		if len(server.queue) > 0 && !input_ready(server.due - time.monotonic_now()) {
+			if time.monotonic_now() >= server.due {
+				server.check_next()
+			}
+			continue
+		}
+		err = server.connection.read()
+		if err != nil {
+			if !errors.is(err, io.eof()) {
+				log_error(err.error())
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// Calls work. If it panics, this logs that and returns false.
+fn contained(what str, work fn() void) bool {
+	err := task.contain(() error => {
+		work()
+		return nil
+	})
+	if err == nil {
+		return true
+	}
+	log_error(what + " failed: " + err.error())
+	bug, is_panic := errors.as<*task.PanicError>(err)
+	if is_panic {
+		print_error(bug.trace)
+	}
+	return false
+}
+
+fn (s *LanguageServer) receive(message json.Value) void {
+	method := message.obj["method"].s
+	params := message.obj["params"]
+	id, is_request := message.obj["id"]
+	if method == "" {
+		return // the answer to a request of the server
+	}
+	if !is_request {
+		if s.is_initialized {
+			_ = contained(method, () => s.notice(method, params))
+		}
+		return
+	}
+	if !contained(method, () => s.answer(id, method, params)) {
+		respond_error(id, lsp_internal_error, "internal compiler error; see the log of the language server")
+	}
+}
+
+// Answers a request.
+fn (s *LanguageServer) answer(id json.Value, method str, params json.Value) void {
+	if s.is_shut_down {
+		respond_error(id, lsp_invalid_request, "the server is shut down")
+		return
+	}
+	if !s.is_initialized && method != "initialize" {
+		respond_error(id, lsp_not_initialized, "the server is not initialized")
+		return
+	}
+	switch method {
+	case "initialize":
+		s.initialize(id, params)
+	case "shutdown":
+		s.is_shut_down = true
+		s.queue = nil
+		respond(id, json.null_val())
+	case "textDocument/codeAction":
+		respond(id, s.import_actions(s.document_of(params), params))
+	case "baf/imports":
+		respond(id, s.import_options(s.document_of(params), params.obj["name"].s))
+	case "baf/hovers":
+		respond(id, s.hovers_in(s.document_of(params), params.obj["text"].s))
+	case "textDocument/formatting":
+		respond(id, s.format(s.document_of(params)))
+	case "textDocument/hover":
+		hover, found := s.hover(s.document_of(params), params.obj["position"])
+		if found {
+			respond(id, hover)
+		} else {
+			respond(id, json.null_val())
+		}
+	default:
+		respond_error(id, lsp_method_not_found, fmt.sprintf("unknown method '%s'", method))
+	}
+}
+
+fn (s *LanguageServer) initialize(id json.Value, params json.Value) void {
+	s.is_initialized = true
+	capabilities := params.obj["capabilities"]
+	encoding := "utf-16"
+	for _, offered := range capabilities.obj["general"].obj["positionEncodings"].arr {
+		if offered.s == "utf-8" {
+			encoding = "utf-8"
+			s.encoding = .utf8
+		}
+	}
+	s.can_watch = capabilities.obj["workspace"].obj["didChangeWatchedFiles"].obj["dynamicRegistration"].b
+	s.configure(params.obj["initializationOptions"])
+	respond(id, InitializeResult{
+		capabilities: ServerCapabilities{
+			position_encoding: encoding, formatting: true, hover: true,
+			code_action: CodeActionOptions{kinds: []str{"quickfix", add_imports_kind}},
+			sync: SyncOptions{open_close: true, change: 1, save: true}, // 1 sends all of the text
+		},
+		info: ServerInfo{name: "baf", version: version},
+	})
+}
+
+fn (s *LanguageServer) configure(settings json.Value) void {
+	on_save := settings.obj["checkOnSave"]
+	if on_save.kind == .bool {
+		s.check_on_save = on_save.b
+	}
+	on_change := settings.obj["checkOnChange"]
+	if on_change.kind == .bool {
+		s.check_on_change = on_change.b
+	}
+}
+
+// Asks the client to tell about files that others change.
+fn (s *LanguageServer) watch_files() void {
+	watchers := []FileWatcher{FileWatcher{glob: "**/*.baf"}, FileWatcher{glob: "**/baf.toml"}}
+	write_message(ServerRequest<RegistrationParams>{
+		jsonrpc: "2.0", id: "watch", method: "client/registerCapability", params: RegistrationParams{
+			registrations: []Registration{Registration{
+				id: "watch", method: "workspace/didChangeWatchedFiles", options: WatchOptions{watchers: watchers},
+			}},
+		},
+	})
+}
+
+// Handles a notification.
+fn (s *LanguageServer) notice(method str, params json.Value) void {
+	item := params.obj["textDocument"]
+	uri := item.obj["uri"].s
+	switch method {
+	case "initialized":
+		if s.can_watch {
+			s.watch_files()
+		}
+	case "workspace/didChangeConfiguration":
+		s.configure(params.obj["settings"].obj["baf"])
+	case "textDocument/didOpen":
+		path := path_of_uri(uri)
+		if path != "" {
+			path = canonical(path)
+		}
+		doc := &Document{uri: uri, path: path, text: item.obj["text"].s, version: i64(item.obj["version"].num)}
+		s.documents[uri] = doc
+		s.revision++
+		if s.check_on_save {
+			s.enqueue(doc, 0)
+		}
+	case "textDocument/didChange":
+		doc := s.documents[uri]
+		changes := params.obj["contentChanges"].arr
+		if doc == nil || len(changes) == 0 {
+			return
+		}
+		doc.text = changes[len(changes) - 1].obj["text"].s
+		doc.version = i64(item.obj["version"].num)
+		s.revision++
+		if s.check_on_change {
+			s.enqueue_all(doc, change_delay)
+		}
+	case "textDocument/didSave":
+		s.revision++
+		if s.check_on_save {
+			s.enqueue_all(s.documents[uri], 0)
+		}
+	case "workspace/didChangeWatchedFiles":
+		s.revision++
+		if s.check_on_save {
+			s.enqueue_all(nil, change_delay)
+		}
+	case "textDocument/didClose":
+		doc := s.documents[uri]
+		if doc == nil {
+			return
+		}
+		delete(s.documents, uri)
+		s.dequeue(doc)
+		s.revision++
+		s.publish()
+		// The others see the saved file again. Its check could have stood for theirs.
+		s.enqueue_all(nil, 0)
+	case "baf/check":
+		if s.documents[uri] != nil {
+			s.enqueue(s.documents[uri], 0)
+		}
+	default:
+	}
+}
+
+fn (s *LanguageServer) document_of(params json.Value) *Document {
+	return s.documents[params.obj["textDocument"].obj["uri"].s]
+}
+
+fn (s *LanguageServer) dequeue(doc *Document) void {
+	var left []*Document
+	for _, other := range s.queue {
+		if other != doc {
+			left = append(left, other)
+		}
+	}
+	s.queue = left
+}
+
+// Plans to check doc before the others, after a delay.
+fn (s *LanguageServer) enqueue(doc *Document, delay i64) void {
+	s.due = time.monotonic_now() + delay
+	if doc.path == "" {
+		return
+	}
+	s.dequeue(doc)
+	s.queue = append([]*Document{doc}, ...s.queue)
+}
+
+// Plans to check all documents, since any could import what changed. first,
+// if not nil, comes before the others.
+fn (s *LanguageServer) enqueue_all(first *Document, delay i64) void {
+	for _, uri := range sorted_keys(s.documents) {
+		s.enqueue(s.documents[uri], delay)
+	}
+	if first != nil {
+		s.enqueue(first, delay)
+	}
+}
+
+// Returns the sources in the editor by path.
+fn (s *LanguageServer) sources() map[str]str {
+	sources := map[str]str{}
+	for _, doc := range s.documents {
+		if doc.path != "" {
+			sources[doc.path] = doc.text
+		}
+	}
+	return sources
+}
+
+// Checks the program that doc belongs to, with text as the source of doc. Returns the diagnostics of all of
+// its files, and the paths of the files in the package of doc.
+fn (s *LanguageServer) analyze(doc *Document, text str) (*Analysis, map[str]bool) {
+	result := &Analysis{revision: s.revision}
+	members := map[str]bool{}
+	sources := s.sources()
+	sources[doc.path] = text
+	loaded, err := load_for_editor(doc.path, sources)
+	if err != nil {
+		wrong, is_located := errors.as<*SourceError>(err)
+		if is_located {
+			result.diagnostics = wrong.diag.all
+		} else {
+			message := strings.trim_prefix(strings.trim_suffix(err.error(), "\n"), "error: ")
+			result.diagnostics = []syntax.Diagnostic{syntax.Diagnostic{file: doc.path, message: message}}
+		}
+		return result, members
+	}
+	result.loaded = loaded
+	pkg := loaded.program.packages[loaded.program.root]
+	diag := &syntax.Diagnostics{}
+	res := sema.check(loaded.program, diag, doc.path)
+	result.diagnostics = diag.all
+	result.hovers = hover_items(res, pkg, doc.path)
+	for _, file := range pkg.files {
+		members[file.path] = true
+	}
+	return result, members
+}
+
+fn load_for_editor(path str, sources map[str]str) (*LoadedProgram, error) {
+	project := try find_project(filepath.dir(path))
+	return load_program_in(project, path, .main, sources, false)
+}
+
+// Checks the first document in the queue, and shows what changed.
+fn (s *LanguageServer) check_next() void {
+	doc := s.queue[0]
+	s.queue = s.queue[1:]
+	// After a panic, the last diagnostics stay.
+	_ = contained("checking " + doc.path, () => {
+		analysis, members := s.analyze(doc, doc.text)
+		doc.analysis = analysis
+		var left []*Document
+		for _, other := range s.queue {
+			if members[other.path] && is_test_file(other.path) == is_test_file(doc.path) &&
+				is_bench_file(other.path) == is_bench_file(doc.path) {
+				other.analysis = nil
+			} else {
+				left = append(left, other)
+			}
+		}
+		s.queue = left
+		s.publish()
+	})
+}
+
+// Sends the diagnostics of the files for which they changed.
+fn (s *LanguageServer) publish() void {
+	by_file := map[str][]syntax.Diagnostic{}
+	open := map[str]*Document{}
+	seen := map[str]bool{}
+	for _, uri := range sorted_keys(s.documents) {
+		doc := s.documents[uri]
+		open[doc.path] = doc
+		if doc.analysis == nil {
+			continue
+		}
+		for _, item := range doc.analysis.diagnostics {
+			file := item.file
+			if file == "" {
+				file = doc.path
+			}
+			// Programs that share a package have the same diagnostics for it.
+			key := fmt.sprintf("%s:%d:%d:%s", file, item.span.start.line, item.span.start.col, item.message)
+			if !seen[key] {
+				seen[key] = true
+				by_file[file] = append(by_file[file], item)
+			}
+		}
+	}
+	for path := range s.sent {
+		if by_file[path] == nil {
+			by_file[path] = []syntax.Diagnostic{}
+		}
+	}
+	for _, path := range sorted_keys(by_file) {
+		s.publish_file(path, by_file[path], open[path])
+	}
+}
+
+// Sends the diagnostics of a file, which is open if doc is not nil.
+fn (s *LanguageServer) publish_file(path str, items []syntax.Diagnostic, doc *Document) void {
+	text := ""
+	params := PublishDiagnostics{uri: uri_of_path(path), diagnostics: []LspDiagnostic{}}
+	if doc != nil {
+		text = doc.text
+		params.uri = doc.uri
+	} else if len(items) > 0 {
+		// Without the text, the positions are only the lines.
+		text = str(os.read_file(path) catch {
+			return
+		})
+	}
+	for _, item := range items {
+		severity := severity_error
+		if item.is_warning {
+			severity = severity_warning
+		}
+		params.diagnostics = append(params.diagnostics, LspDiagnostic{
+			place: s.encoding.first_line(text, item.span), severity: severity, source: "baf", message: item.message,
+		})
+	}
+	content := json.marshal_string(&params) catch err {
+		log_error(err.error())
+		return
+	}
+	if s.sent[path] == content {
+		return
+	}
+	if len(items) == 0 {
+		delete(s.sent, path)
+	} else {
+		s.sent[path] = content
+	}
+	if doc != nil {
+		params.version = doc.version
+	}
+	write_message(Notification<PublishDiagnostics>{
+		jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: params,
+	})
+}
+
+// Returns the edits that format doc: none if it is formatted or has syntax errors.
+fn (s *LanguageServer) format(doc *Document) []TextEdit {
+	if doc == nil {
+		return []TextEdit{}
+	}
+	formatted := syntax.format(doc.text, doc.path) catch {
+		return []TextEdit{}
+	}
+	return s.encoding.edits(doc.text, formatted)
+}
+
+// Returns what is known about doc with the current changes. This does not
+// replace doc.analysis, whose diagnostics the editor shows.
+fn (s *LanguageServer) current_analysis(doc *Document) *Analysis {
+	if doc.analysis != nil && doc.analysis.revision == s.revision {
+		return doc.analysis
+	}
+	analysis, _ := s.analyze(doc, doc.text)
+	return analysis
+}
+
+// Answers the request `baf/hovers` of the VS Code extension, which completes
+// members of variables. Returns what there is to show in text, a version of
+// doc that differs from the editor's where that has a syntax error.
+fn (s *LanguageServer) hovers_in(doc *Document, text str) []HoverItem {
+	var hovers []HoverItem
+	if doc != nil && doc.path != "" {
+		if text == doc.text {
+			hovers = s.current_analysis(doc).hovers
+		} else {
+			analysis, _ := s.analyze(doc, text)
+			hovers = analysis.hovers
+		}
+	}
+	if hovers == nil {
+		return []HoverItem{}
+	}
+	return hovers
+}
+
+// Returns the types of the variable or lambda arrow at a position, if there is one.
+fn (s *LanguageServer) hover(doc *Document, position json.Value) (LspHover, bool) {
+	if doc == nil || doc.path == "" {
+		return LspHover{}, false
+	}
+	offset := s.encoding.offset(doc.text, read_position(position))
+	for _, item := range s.current_analysis(doc).hovers {
+		if item.start <= offset && offset < item.end {
+			value := ""
+			for _, signature := range item.signatures {
+				value += "```baf\n" + signature + "\n```\n"
+			}
+			return LspHover{
+				contents: MarkupContent{kind: "markdown", value: value},
+				place: LspRange{
+					start: s.encoding.position_at(doc.text, item.start), end: s.encoding.position_at(doc.text, item.end),
+				},
+			}, true
+		}
+	}
+	return LspHover{}, false
+}

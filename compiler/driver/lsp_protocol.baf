@@ -1,0 +1,403 @@
+// The parts of the Language Server Protocol that `baf lsp` uses.
+
+import (
+	"baf/compiler/syntax"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sys"
+	"unsafe"
+)
+
+// JSON has only the public fields of these types.
+
+const lsp_invalid_request i64 = -32600
+const lsp_method_not_found i64 = -32601
+const lsp_internal_error i64 = -32603
+const lsp_not_initialized i64 = -32002
+
+const severity_error i64 = 1
+const severity_warning i64 = 2
+
+type Response<T> struct {
+	pub id      json.Value
+	pub jsonrpc str
+	pub result  T
+}
+
+type ResponseError struct {
+	pub code    i64
+	pub message str
+}
+
+type ErrorResponse struct {
+	pub error   ResponseError
+	pub id      json.Value
+	pub jsonrpc str
+}
+
+type Notification<T> struct {
+	pub jsonrpc str
+	pub method  str
+	pub params  T
+}
+
+type ServerRequest<T> struct {
+	pub id      str
+	pub jsonrpc str
+	pub method  str
+	pub params  T
+}
+
+// A place in a document, counted from 0. See Encoding for characters.
+type LspPosition struct {
+	pub character i64
+	pub line      i64
+}
+
+fn read_position(value json.Value) LspPosition {
+	return LspPosition{line: i64(value.obj["line"].num), character: i64(value.obj["character"].num)}
+}
+
+type LspRange struct {
+	pub end   LspPosition
+	pub start LspPosition
+}
+
+type LspDiagnostic struct {
+	pub message str
+	@json.rename("range")
+	pub place    LspRange
+	pub severity i64
+	pub source   str
+}
+
+type PublishDiagnostics struct {
+	pub diagnostics []LspDiagnostic
+	pub uri         str
+	@json.omit_empty()
+	pub version i64 // of an open document
+}
+
+type TextEdit struct {
+	@json.rename("newText")
+	pub new_text str
+	@json.rename("range")
+	pub place LspRange
+}
+
+type MarkupContent struct {
+	pub kind  str
+	pub value str
+}
+
+type LspHover struct {
+	pub contents MarkupContent
+	@json.rename("range")
+	pub place LspRange
+}
+
+type SyncOptions struct {
+	pub change i64
+	@json.rename("openClose")
+	pub open_close bool
+	pub save       bool
+}
+
+type CodeActionOptions struct {
+	@json.rename("codeActionKinds")
+	pub kinds []str
+}
+
+type WorkspaceEdit struct {
+	pub changes map[str][]TextEdit // by URI
+}
+
+type CodeAction struct {
+	pub edit  WorkspaceEdit
+	pub kind  str
+	pub title str
+}
+
+// A package that an editor could add an import of.
+type ImportOption struct {
+	pub dir   str
+	pub edits []TextEdit
+	pub name  str
+	pub path  str
+}
+
+type ServerCapabilities struct {
+	@json.rename("codeActionProvider")
+	pub code_action CodeActionOptions
+	@json.rename("documentFormattingProvider")
+	pub formatting bool
+	@json.rename("hoverProvider")
+	pub hover bool
+	@json.rename("positionEncoding")
+	pub position_encoding str
+	@json.rename("textDocumentSync")
+	pub sync SyncOptions
+}
+
+type ServerInfo struct {
+	pub name    str
+	pub version str
+}
+
+type InitializeResult struct {
+	pub capabilities ServerCapabilities
+	@json.rename("serverInfo")
+	pub info ServerInfo
+}
+
+type FileWatcher struct {
+	@json.rename("globPattern")
+	pub glob str
+}
+
+type WatchOptions struct {
+	pub watchers []FileWatcher
+}
+
+type Registration struct {
+	pub id     str
+	pub method str
+	@json.rename("registerOptions")
+	pub options WatchOptions
+}
+
+type RegistrationParams struct {
+	pub registrations []Registration
+}
+
+// Messages on standard input and output.
+type Connection struct {
+	pending []u8 // what has been read of the next messages
+}
+
+// Takes the next message, or returns false if it has not all been read.
+fn (c *Connection) next() (json.Value, bool, error) {
+	end := strings.index(str(c.pending), "\r\n\r\n")
+	if end < 0 {
+		return json.null_val(), false, nil
+	}
+	size := -1
+	for _, line := range strings.split(str(c.pending[:end]), "\r\n") {
+		name, value, _ := strings.cut(line, ":")
+		if strings.to_lower(name) == "content-length" {
+			size = try strconv.atoi(strings.trim_space(value))
+		}
+	}
+	if size < 0 {
+		return json.null_val(), false, errors.new("a message has no valid Content-Length")
+	}
+	start := end + 4
+	if len(c.pending) - start < size {
+		return json.null_val(), false, nil
+	}
+	message := try json.parse(c.pending[start:start + size])
+	c.pending = c.pending[start + size:]
+	return message, true, nil
+}
+
+// Reads some more, waiting for it if needed.
+fn (c *Connection) read() error {
+	chunk := make([]u8, 65536)
+	n := try os.stdin().read(chunk)
+	c.pending = append(c.pending, ...chunk[:n])
+	return nil
+}
+
+fn write_message<T>(message T) void {
+	text := json.marshal_string(&message) catch err {
+		log_error(err.error())
+		return
+	}
+	print_out(fmt.sprintf("Content-Length: %d\r\n\r\n%s", len(text), text))
+}
+
+fn respond<T>(id json.Value, result T) void {
+	write_message(Response<T>{jsonrpc: "2.0", id: id, result: result})
+}
+
+fn respond_error(id json.Value, code i64, message str) void {
+	write_message(ErrorResponse{jsonrpc: "2.0", id: id, error: ResponseError{code: code, message: message}})
+}
+
+// Editors show standard error in the log of the language server.
+fn log_error(message str) void {
+	print_error("baf lsp: " + message)
+}
+
+// struct pollfd.
+type PollFd struct {
+	fd      i32
+	events  i16
+	revents i16
+}
+
+type Timespec struct {
+	sec  i64
+	nsec i64
+}
+
+// Reports whether there is something to read on standard input, or its end,
+// after waiting up to nanoseconds for it. A task cannot wait for it instead,
+// because a program that links LLVM cannot start tasks.
+fn input_ready(nanoseconds i64) bool {
+	if nanoseconds < 0 {
+		nanoseconds = 0
+	}
+	poll := new(PollFd)
+	poll.events = 1
+	limit := new(Timespec)
+	limit.sec = nanoseconds / 1000000000
+	limit.nsec = nanoseconds % 1000000000
+	// After an error, which can only be a signal, the caller waits again.
+	return sys.syscall6(
+		sys.sys_ppoll, unsafe.ptr_of(poll).addr(), 1, unsafe.ptr_of(limit).addr(), 0, 8, 0,
+	) > 0
+}
+
+// Returns the path of a file URI, or an empty string for any other.
+fn path_of_uri(uri str) str {
+	if !strings.has_prefix(uri, "file://") {
+		return ""
+	}
+	rest := uri[len("file://"):]
+	slash := strings.index(rest, "/")
+	if slash < 0 {
+		return ""
+	}
+	return url.path_unescape(rest[slash:]) catch {
+		return ""
+	}
+}
+
+fn uri_of_path(path str) str {
+	parts := strings.split(path, "/")
+	for i, part := range parts {
+		parts[i] = url.path_escape(part)
+	}
+	return "file://" + strings.join(parts, "/")
+}
+
+// How the client counts the characters of a line.
+type Encoding enum {
+	utf8
+	utf16
+}
+
+fn (e Encoding) length(text str) i64 {
+	if e == .utf8 {
+		return len(text)
+	}
+	n := 0
+	for i := range len(text) {
+		// Continuation bytes do not count, and four bytes make a surrogate pair.
+		if text[i] & 192 != 128 {
+			n++
+		}
+		if text[i] >= 240 {
+			n++
+		}
+	}
+	return n
+}
+
+// Returns the position of loc in the source text.
+fn (e Encoding) position(text str, loc syntax.Loc) LspPosition {
+	if loc.line == 0 {
+		return LspPosition{}
+	}
+	// The file could have become shorter since it was checked.
+	offset := i64(loc.offset)
+	start := offset - i64(loc.col) + 1
+	if start < 0 || offset > len(text) {
+		return LspPosition{line: i64(loc.line) - 1}
+	}
+	return LspPosition{line: i64(loc.line) - 1, character: e.length(text[start:offset])}
+}
+
+// Returns the range of span in text, or its first line if there are more, so
+// that an error in a function does not underline all of it.
+fn (e Encoding) first_line(text str, span syntax.Span) LspRange {
+	start := e.position(text, span.start)
+	if span.end.offset <= span.start.offset || i64(span.end.offset) > len(text) {
+		return LspRange{start: start, end: start}
+	}
+	if span.end.line == span.start.line {
+		return LspRange{start: start, end: e.position(text, span.end)}
+	}
+	line, _, _ := strings.cut(text[span.start.offset:], "\n")
+	width := e.length(strings.trim_suffix(line, "\r"))
+	return LspRange{start: start, end: LspPosition{line: start.line, character: start.character + width}}
+}
+
+// Returns the position of a byte offset in text.
+fn (e Encoding) position_at(text str, offset i64) LspPosition {
+	before := text[:offset]
+	return LspPosition{
+		line: len(strings.split(before, "\n")) - 1,
+		character: e.length(before[strings.last_index_byte(before, '\n') + 1:]),
+	}
+}
+
+// Returns the edits that turn one text into another: at most one, without what
+// is the same at the start and the end.
+fn (e Encoding) edits(from str, to str) []TextEdit {
+	if from == to {
+		return []TextEdit{}
+	}
+	limit := len(from)
+	if len(to) < limit {
+		limit = len(to)
+	}
+	start := 0
+	for start < limit && from[start] == to[start] {
+		start++
+	}
+	// An edit cannot start or end inside of a character.
+	for start > 0 && (start < len(from) && from[start] & 192 == 128 || start < len(to) && to[start] & 192 == 128) {
+		start--
+	}
+	same := 0
+	for same < limit - start && from[len(from) - same - 1] == to[len(to) - same - 1] {
+		same++
+	}
+	for same > 0 && from[len(from) - same] & 192 == 128 {
+		same--
+	}
+	end := len(from) - same
+	return []TextEdit{TextEdit{
+		new_text: to[start:len(to) - same],
+		place: LspRange{start: e.position_at(from, start), end: e.position_at(from, end)},
+	}}
+}
+
+// Returns the byte offset of a position in text. One after the end of a line is at its end.
+fn (e Encoding) offset(text str, at LspPosition) i64 {
+	offset := 0
+	for range at.line {
+		next := strings.index_byte(text[offset:], '\n')
+		if next < 0 {
+			return len(text)
+		}
+		offset += next + 1
+	}
+	line, _, _ := strings.cut(text[offset:], "\n")
+	width := 0
+	for width < len(line) && e.length(line[:width]) < at.character {
+		width++
+		for width < len(line) && line[width] & 192 == 128 {
+			width++
+		}
+	}
+	return offset + width
+}

@@ -1,0 +1,338 @@
+import (
+	"baf/tests/harness"
+	"bufio"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os/exec"
+	"source"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// An editor that runs `baf lsp`.
+type Client struct {
+	t       *testing.T
+	cmd     *exec.Cmd
+	input   io.WriteCloser
+	output  *bufio.Reader
+	next_id i64
+}
+
+fn uri_of(path str) str {
+	parts := strings.split(path, "/")
+	for i, part := range parts {
+		parts[i] = url.path_escape(part)
+	}
+	return "file://" + strings.join(parts, "/")
+}
+
+fn quote(text str) str {
+	return json.marshal_string(&text) catch err {
+		panic(err)
+	}
+}
+
+// Starts a server. options are the members of the capabilities of the client.
+fn start(t *testing.T, dir *harness.Dir, capabilities str) (*Client, json.Value) {
+	// The limit ends the test if the server does not answer.
+	cmd := exec.command("timeout", []str{"60", harness.compiler(), "lsp"})
+	cmd.dir = "/"
+	cmd.env = dir.env
+	input := cmd.stdin_pipe() catch err {
+		panic(err)
+	}
+	output := cmd.stdout_pipe() catch err {
+		panic(err)
+	}
+	err := cmd.start()
+	if err != nil {
+		panic(err)
+	}
+	c := &Client{t: t, cmd: cmd, input: input, output: bufio.new_reader(output)}
+	result := c.request("initialize", "{\"capabilities\":" + capabilities + "}")
+	c.notify("initialized", "{}")
+	return c, result.obj["result"]
+}
+
+fn (c *Client) send(message str) void {
+	_, err := c.input.write([]u8(fmt.sprintf("Content-Length: %d\r\n\r\n%s", len(message), message)))
+	if err != nil {
+		panic(err)
+	}
+}
+
+fn (c *Client) notify(method str, params str) void {
+	c.send(fmt.sprintf("{\"jsonrpc\":\"2.0\",\"method\":\"%s\",\"params\":%s}", method, params))
+}
+
+fn (c *Client) receive() json.Value {
+	size := 0
+	for {
+		line, _, err := c.output.read_line()
+		if err != nil {
+			panic(err)
+		}
+		if len(line) == 0 {
+			break
+		}
+		size = strconv.atoi(strings.trim_prefix(str(line), "Content-Length: ")) catch err {
+			panic(err)
+		}
+	}
+	body := make([]u8, size)
+	_, err := io.read_full(c.output, body)
+	if err != nil {
+		panic(err)
+	}
+	return json.parse(body) catch err {
+		panic(err)
+	}
+}
+
+// Returns the answer to a request, without the notifications before it.
+fn (c *Client) request(method str, params str) json.Value {
+	c.next_id++
+	c.send(fmt.sprintf("{\"jsonrpc\":\"2.0\",\"id\":%d,\"method\":\"%s\",\"params\":%s}", c.next_id, method, params))
+	for {
+		message := c.receive()
+		if message.obj["method"].s == "" && i64(message.obj["id"].num) == c.next_id {
+			return message
+		}
+	}
+	return json.null_val()
+}
+
+fn (c *Client) open(path str, text str) void {
+	c.notify("textDocument/didOpen", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s,\"languageId\":\"baf\",\"version\":1,\"text\":%s}}", quote(uri_of(path)), quote(text),
+	))
+}
+
+fn (c *Client) change(path str, text str) void {
+	c.notify("textDocument/didChange", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s,\"version\":2},\"contentChanges\":[{\"text\":%s}]}", quote(uri_of(path)), quote(text),
+	))
+}
+
+fn document(path str) str {
+	return "{\"textDocument\":{\"uri\":" + quote(uri_of(path)) + "}}"
+}
+
+fn show_range(place json.Value) str {
+	start := place.obj["start"]
+	end := place.obj["end"]
+	return fmt.sprintf(
+		"%d:%d-%d:%d", i64(start.obj["line"].num), i64(start.obj["character"].num), i64(end.obj["line"].num),
+		i64(end.obj["character"].num),
+	)
+}
+
+// Waits for the next diagnostics, which must be about path, and compares them with want.
+@source.track_caller()
+fn (c *Client) expect_diagnostics(path str, want ...str) void {
+	message := c.receive()
+	for message.obj["method"].s != "textDocument/publishDiagnostics" {
+		message = c.receive()
+	}
+	params := message.obj["params"]
+	harness.equal(c.t, "the file with diagnostics", params.obj["uri"].s, uri_of(path))
+	var got []str
+	for _, item := range params.obj["diagnostics"].arr {
+		got = append(got, fmt.sprintf(
+			"%s %d %s", show_range(item.obj["range"]), i64(item.obj["severity"].num), item.obj["message"].s,
+		))
+	}
+	harness.equal(c.t, "diagnostics", strings.join(got, "\n"), strings.join(want, "\n"))
+}
+
+fn (c *Client) stop() void {
+	_ = c.request("shutdown", "null")
+	c.notify("exit", "null")
+	err := c.cmd.wait()
+	c.t.assert(err == nil, "the server should exit with status 0")
+}
+
+const plain_main str = "import \"baf_e2e/editor/dep\"\n\nfn main() void {\n\t_ = dep.value()\n}\n"
+
+fn test_lsp_diagnostics(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	c, capabilities := start(t, dir, "{}")
+	harness.equal(t, "encoding", capabilities.obj["capabilities"].obj["positionEncoding"].s, "utf-16")
+	main := dir.join("editor/main.baf")
+	dep := dir.join("editor/dep/value.baf")
+	// Columns count UTF-16 units, of which the emoji has two.
+	c.open(main, "fn main() void {\n\t_ = \"é😀\" + missing\n}\n")
+	c.expect_diagnostics(main, "1:13-1:20 1 undefined identifier 'missing'")
+	c.change(main, "fn main() void {\n\tx := \n}\n")
+	c.expect_diagnostics(main, "2:0-2:1 1 expected expression, got '}'")
+	c.change(main, "import \"baf_e2e/none\"\n\nfn main() void {}\n")
+	c.expect_diagnostics(main, "0:7-0:21 1 package 'baf_e2e/none' not found")
+	c.change(main, plain_main)
+	c.expect_diagnostics(main)
+	// An unsaved change breaks the package that imports the file.
+	c.open(dep, "pub fn other() i64 { return 1 }\n")
+	c.change(dep, "pub fn other() i64 { return true }\n")
+	c.expect_diagnostics(dep, "0:21-0:32 1 cannot return 'bool' from function returning 'i64'")
+	c.stop()
+}
+
+// The variables of the program have types also in the presence of other errors.
+fn test_lsp_hover_and_format(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	c, _ := start(t, dir, "{\"general\":{\"positionEncodings\":[\"utf-8\",\"utf-16\"]}}")
+	main := dir.join("editor/main.baf")
+	c.open(main, "fn main() void {\n\tname := \"é\"\n\t_ = \"é\" + name\n\t_ = none\n}\n")
+	hover := (character i64) json.Value => {
+		return c.request("textDocument/hover", fmt.sprintf(
+			"{\"textDocument\":{\"uri\":%s},\"position\":{\"line\":2,\"character\":%d}}", quote(uri_of(main)), character,
+		)).obj["result"]
+	}
+	// In UTF-8, "é" counts as two.
+	found := hover(12)
+	harness.equal(t, "hover", found.obj["contents"].obj["value"].s, "```baf\nname str\n```\n")
+	harness.equal(t, "hover range", show_range(found.obj["range"]), "2:12-2:16")
+	t.assert(hover(0).kind == .null, "there is no hover for a space")
+
+	// The extension asks about text that differs from the document.
+	types := c.request("baf/hovers", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s},\"text\":%s}", quote(uri_of(main)), quote("fn main() void {\n\tn := 1\n\t_ = n\n}\n"),
+	)).obj["result"].arr
+	harness.equal(t, "types", fmt.sprintf("%d %s", len(types), types[0].obj["signatures"].arr[0].s), "2 n i64")
+
+	edits := c.request("textDocument/formatting", document(main)).obj["result"].arr
+	t.assert(len(edits) == 0, "the file is formatted")
+	c.change(main, "fn main() void {\n_ = 1\n}\n")
+	edits = c.request("textDocument/formatting", document(main)).obj["result"].arr
+	harness.equal(t, "edits", fmt.sprintf("%d", len(edits)), "1")
+	harness.equal(t, "edit", show_range(edits[0].obj["range"]) + edits[0].obj["newText"].s, "1:0-1:0\t")
+	c.change(main, "fn main( {")
+	edits = c.request("textDocument/formatting", document(main)).obj["result"].arr
+	t.assert(len(edits) == 0, "a file with a syntax error is not formatted")
+	c.stop()
+}
+
+fn test_lsp_errors(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	c, _ := start(t, dir, "{}")
+	answer := c.request("textDocument/none", "{}")
+	harness.equal(t, "unknown method", fmt.sprintf("%d", i64(answer.obj["error"].obj["code"].num)), "-32601")
+	answer = c.request("textDocument/hover", document("/none.baf"))
+	t.assert(answer.obj["result"].kind == .null, "a file that is not open has no hovers")
+	c.open("/none.baf", "fn main() void {}\n")
+	c.expect_diagnostics("/none.baf", "0:0-0:0 1 baf.toml not found in '/' or any parent directory")
+	c.stop()
+}
+
+// Returns text with the edits that the action to add missing imports makes.
+fn (c *Client) add_imports(path str, text str) str {
+	c.change(path, text)
+	actions := c.request("textDocument/codeAction", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s},\"range\":{},\"context\":{\"only\":[\"source.addMissingImports\"]}}",
+		quote(uri_of(path)),
+	)).obj["result"].arr
+	if len(actions) == 0 {
+		return text
+	}
+	edit := actions[0].obj["edit"].obj["changes"].obj[uri_of(path)].arr[0]
+	return apply(text, edit)
+}
+
+// Applies an edit to a text that is all ASCII.
+fn apply(text str, edit json.Value) str {
+	lines := strings.split(text, "\n")
+	offset := (at json.Value) i64 => {
+		n := i64(at.obj["character"].num)
+		for _, line := range lines[:i64(at.obj["line"].num)] {
+			n += len(line) + 1
+		}
+		return n
+	}
+	place := edit.obj["range"]
+	return text[:offset(place.obj["start"])] + edit.obj["newText"].s + text[offset(place.obj["end"]):]
+}
+
+fn test_lsp_missing_imports(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	c, _ := start(t, dir, "{}")
+	main := dir.join("editor/main.baf")
+	c.open(main, "")
+	body := "fn main() void {\n\t_ = fmt.sprintf(\"%s %d\", strings.to_upper(\"a\"), dep.value())\n}\n"
+	list := "import (\n\t\"baf_e2e/editor/dep\"\n\t\"fmt\"\n\t\"strings\"\n)\n\n"
+	harness.equal(t, "no imports", c.add_imports(main, body), list + body)
+	harness.equal(t, "one import", c.add_imports(main, "import \"fmt\"\n\n" + body), list + body)
+	some := "import (\n\t\"fmt\"\n)\n\n"
+	harness.equal(t, "a list", c.add_imports(main, some + body), list + body)
+	harness.equal(t, "nothing missing", c.add_imports(main, list + body), list + body)
+	harness.equal(
+		t, "a comment about the file", c.add_imports(main, "//! Prints.\n\n// Starts.\n" + body),
+		"//! Prints.\n\n" + list + "// Starts.\n" + body,
+	)
+
+	// Types and attributes use packages too.
+	types := "type T struct {\n\t@json.omit_empty()\n\tpub b strings.Builder\n}\n\nfn main() void {}\n"
+	harness.equal(
+		t, "types", c.add_imports(main, types),
+		"import (\n\t\"encoding/json\"\n\t\"strings\"\n)\n\n" + types,
+	)
+
+	// Neither a variable nor a member that no package has names a package.
+	for _, text := range []str{
+		"fn main() void {\n\tpath := missing()\n\t_ = path.base(\"a\")\n}\n",
+		"fn main() void {\n\tstrings.no_such_function()\n}\n",
+	} {
+		harness.equal(t, "no package", c.add_imports(main, text), text)
+	}
+	c.stop()
+}
+
+// Two packages have the function that this uses, so the user has to choose,
+// unless another file of the package has done so.
+fn test_lsp_import_choices(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	dir.write("app/a/log/log.baf", "pub fn note() void {}\n")
+	dir.write("app/b/log/log.baf", "pub fn note() void {}\n")
+	dir.write("app/loop/loop.baf", "import \"baf_e2e/app\"\n\npub fn turn() void {\n\tapp.main()\n}\n")
+	main := dir.join("app/main.baf")
+	text := "fn main() void {\n\tlog.note()\n}\n"
+	dir.write("app/main.baf", text)
+	c, _ := start(t, dir, "{}")
+	c.open(main, text)
+	c.expect_diagnostics(main, "1:1-1:4 1 undefined identifier 'log'")
+	actions := c.request("textDocument/codeAction", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s},\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":2}},\"context\":{}}",
+		quote(uri_of(main)),
+	)).obj["result"].arr
+	var titles []str
+	for _, action := range actions {
+		titles = append(titles, action.obj["title"].s)
+	}
+	harness.equal(
+		t, "choices", strings.join(titles, "\n"),
+		"Import \"baf_e2e/app/a/log\"\nImport \"baf_e2e/app/b/log\"",
+	)
+	harness.equal(t, "ambiguous", c.add_imports(main, text), text)
+
+	sibling := "import \"baf_e2e/app/b/log\"\n\npub fn other() void {\n\tlog.note()\n}\n"
+	c.open(dir.join("app/other.baf"), sibling)
+	harness.equal(t, "as in a sibling", c.add_imports(main, text), "import \"baf_e2e/app/b/log\"\n\n" + text)
+	circular := "fn main() void {\n\tloop.turn()\n}\n"
+	harness.equal(t, "circular", c.add_imports(main, circular), circular)
+
+	options := c.request("baf/imports", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s},\"name\":\"log\"}", quote(uri_of(main)),
+	)).obj["result"].arr
+	var paths []str
+	for _, option := range options {
+		paths = append(paths, option.obj["path"].s)
+	}
+	harness.equal(t, "options", strings.join(paths, " "), "baf_e2e/app/a/log baf_e2e/app/b/log log")
+	c.stop()
+}

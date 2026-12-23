@@ -1,9 +1,8 @@
 const fs = require("fs");
 const path = require("path");
 
-const { parseDiagnosticLine, parseDiagnostics, registerDiagnostics } = require("./diagnostics");
+const { createServer } = require("./client");
 const { registerLanguageFeatures, suiteKind } = require("./language");
-const { registerFormatting } = require("./formatting");
 
 /**
  * Resolve compiler binary and optional BAF_STD_DIR / BAF_RUNTIME_LIB environment
@@ -116,9 +115,9 @@ function registerSuiteFeatures(vscode) {
 
 function activate(context) {
   const vscode = require("vscode");
-  const diagnostics = registerDiagnostics(vscode, resolveTooling);
-  context.subscriptions.push(diagnostics, registerFormatting(vscode, resolveTooling),
-    ...registerLanguageFeatures(vscode, resolveTooling),
+  const server = createServer(vscode, resolveTooling);
+  context.subscriptions.push(server,
+    ...registerLanguageFeatures(vscode, resolveTooling, server),
     ...registerSuiteFeatures(vscode));
 
   context.subscriptions.push(
@@ -128,7 +127,7 @@ function activate(context) {
         vscode.window.showInformationMessage("Open a .baf file to check.");
         return;
       }
-      diagnostics.check(editor.document);
+      server.check(editor.document);
     }),
     vscode.commands.registerCommand("baf.run", () => {
       const editor = vscode.window.activeTextEditor;
@@ -148,8 +147,6 @@ function deactivate() {}
 module.exports = {
   activate,
   deactivate,
-  parseDiagnosticLine,
-  parseDiagnostics,
   registerSuiteFeatures,
   resolveTooling,
 };

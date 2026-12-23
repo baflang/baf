@@ -40,10 +40,9 @@ function sameRenameSymbol(a, b) {
     suiteKind(a.index.file) === suiteKind(b.index.file));
 }
 
-function registerLanguageFeatures(vscode, resolveTooling) {
+function registerLanguageFeatures(vscode, resolveTooling, server) {
   const openIndexes = new WeakMap();
   const diskIndexes = new Map();
-  const pendingHovers = new WeakMap();
 
   function openIndex(document) {
     let index = openIndexes.get(document);
@@ -86,7 +85,7 @@ function registerLanguageFeatures(vscode, resolveTooling) {
     let hoverResult;
 
     async function hoverAt(start, end) {
-      const hovers = await (hoverResult ??= compilerHovers(document, { root, tooling }, incompleteDot));
+      const hovers = await (hoverResult ??= compilerHovers(document, root, incompleteDot));
       const byteStart = Buffer.byteLength(root.source.slice(0, start));
       const byteEnd = byteStart + Buffer.byteLength(root.source.slice(start, end));
       return hovers.find((item) => item.start === byteStart && item.end === byteEnd);
@@ -133,10 +132,21 @@ function registerLanguageFeatures(vscode, resolveTooling) {
       return importDirectories.get(key);
     }
 
+    async function packageIn(dir, from) {
+      return (await loadDirectory(dir)).filter((file) => !suiteKind(file.file) && matchesTarget(file.file, from));
+    }
+
     async function importPackage(symbol) {
       const dir = await importDirectory(symbol);
-      return dir ? (await loadDirectory(dir)).filter((file) => !suiteKind(file.file) &&
-        matchesTarget(file.file, symbol.index.file)) : [];
+      return dir ? packageIn(dir, symbol.index.file) : [];
+    }
+
+    const publicSymbols = (files) => files.flatMap((file) =>
+      file.symbols.filter((item) => item.public && item.scopeStart === undefined));
+
+    // Returns the public symbols of the package in a directory.
+    async function exported(dir) {
+      return publicSymbols(await packageIn(dir, root.file));
     }
 
     function imports(index) {
@@ -192,8 +202,7 @@ function registerLanguageFeatures(vscode, resolveTooling) {
     async function membersOf(expression, from, depth) {
       const symbol = expression?.symbol;
       if (symbol?.kind === "Module") {
-        const files = await importPackage(symbol);
-        return files.flatMap((file) => file.symbols.filter((item) => item.public && item.scopeStart === undefined));
+        return publicSymbols(await importPackage(symbol));
       }
       const type = expression?.type ?? (TYPES.has(symbol?.kind) ? { text: symbol.name, index: symbol.index }
         : await typeOf(symbol, depth));
@@ -361,43 +370,15 @@ function registerLanguageFeatures(vscode, resolveTooling) {
     }
 
     return { root, tooling, visible, expressionAt, membersOf, resolve, imports, importPackage, loadDirectory, loadFile, open,
-      hoverAt, typeOf };
+      hoverAt, typeOf, exported };
   }
 
-  function compilerHovers(document, { root, tooling }, incompleteDot) {
-    // A dangling selector is a parse error. Typecheck its receiver in the
-    // overlay instead, preserving every source offset for the hover lookup.
+  function compilerHovers(document, root, incompleteDot) {
+    // A dangling selector is a parse error. Typecheck its receiver
+    // instead, preserving every source offset for the hover lookup.
     const source = incompleteDot === undefined ? root.source :
       root.source.slice(0, incompleteDot) + " " + root.source.slice(incompleteDot + 1);
-    const overlays = { [root.file]: source };
-    for (const open of vscode.workspace.textDocuments) {
-      if (open !== document && open.isDirty && open.languageId === "baf" && open.uri.scheme === "file") {
-        overlays[open.uri.fsPath] = open.getText();
-      }
-    }
-    const input = JSON.stringify(overlays);
-    const pending = pendingHovers.get(document);
-    if (pending?.input === input) return pending.result;
-
-    const result = new Promise((resolve) => {
-      const { compilerPath, env, cwd } = tooling;
-      const args = ["check", root.file, "--overlay", "--hover-info"];
-      const child = execFile(compilerPath, args, { env, cwd, timeout: 20000, maxBuffer: 8 * 1024 * 1024 }, (error, stdout) => {
-        try {
-          const hovers = error ? [] : JSON.parse(stdout);
-          resolve(Array.isArray(hovers) ? hovers : []);
-        } catch {
-          resolve([]);
-        }
-      });
-      child.stdin.on("error", () => {});
-      child.stdin.end(input);
-    });
-    pendingHovers.set(document, { input, result });
-    result.then(() => {
-      if (pendingHovers.get(document)?.result === result) pendingHovers.delete(document);
-    });
-    return result;
+    return server.hovers(document, source);
   }
 
   function tokenBefore(tokens, offset) {
@@ -646,13 +627,36 @@ function registerLanguageFeatures(vscode, resolveTooling) {
         const candidates = member
           ? await query.membersOf(await query.expressionAt(tokens, dotIndex - 1, root, context), root, 0)
           : context.values();
+        // A name that means nothing here can be a package to import.
+        const base = member ? tokens[dotIndex - 1] : undefined;
+        const isPackage = isName(base) && !context.has(base.value) && tokens[dotIndex - 2]?.value !== ".";
+        const importable = isPackage || (!member && word) ? await server.imports(document, base?.value) : [];
+        const packages = await Promise.all(importable.map(async (option) => ({
+          ...option, symbols: isPackage ? await query.exported(option.dir) : undefined,
+        })));
         if (cancellation.isCancellationRequested || document.version !== root.version) return undefined;
         const seen = new Set();
         const items = [];
         for (const symbol of candidates) {
           if (seen.has(symbol.name)) continue;
           seen.add(symbol.name);
-          const item = new vscode.CompletionItem(symbol.name, vscode.CompletionItemKind[symbol.kind]);
+          items.push(completionItem(symbol.name, symbol));
+        }
+        for (const { name, path: importPath, edits, symbols } of packages) {
+          if (!symbols && context.has(name)) continue;
+          for (const symbol of symbols ?? [{ name, kind: "Module", signature: `import "${importPath}"` }]) {
+            // The path tells apart packages that have the same name.
+            const item = completionItem({ label: symbol.name, description: importPath }, symbol);
+            item.additionalTextEdits = edits.map(({ range: { start, end }, newText }) => vscode.TextEdit.replace(
+              new vscode.Range(new vscode.Position(start.line, start.character), new vscode.Position(end.line, end.character)),
+              newText));
+            items.push(item);
+          }
+        }
+        return items;
+
+        function completionItem(label, symbol) {
+          const item = new vscode.CompletionItem(label, vscode.CompletionItemKind[symbol.kind]);
           item.detail = symbol.signature.replace(/\s+/g, " ");
           if (symbol.doc) item.documentation = markdown(symbol);
           if (word) {
@@ -662,9 +666,8 @@ function registerLanguageFeatures(vscode, resolveTooling) {
               replacing: new vscode.Range(start, document.positionAt(word.end)),
             };
           }
-          items.push(item);
+          return item;
         }
-        return items;
       },
     }, "."),
   ];

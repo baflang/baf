@@ -41,7 +41,7 @@ function document(file, text) {
   };
 }
 
-async function fixture(t, sources, compilerHovers = [], expectedHoverSource) {
+async function fixture(t, sources, compilerHovers = [], expectedHoverSource, imports = () => []) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "baf-editor-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const files = new Map();
@@ -55,19 +55,15 @@ async function fixture(t, sources, compilerHovers = [], expectedHoverSource) {
   // fixture supplies the same directory response without requiring a build.
   const compiler = path.join(root, "baf");
   await fs.writeFile(compiler, `#!/usr/bin/env node
-if (process.argv[2] === "resolve-import") {
-  console.log(require("node:path").join(__dirname, process.argv[3]));
-} else {
-  const expected = ${JSON.stringify(expectedHoverSource ?? null)};
-  if (expected !== null) {
-    const overlays = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
-    if (overlays[process.argv[3]] !== expected) process.exit(1);
-  }
-  process.stdout.write(JSON.stringify(${JSON.stringify(compilerHovers)}));
-}
+console.log(require("node:path").join(__dirname, process.argv[3]));
 `, { mode: 0o755 });
+  const server = {
+    hovers: async (_, source) => expectedHoverSource === undefined || source === expectedHoverSource ? compilerHovers : [],
+    imports: async (_, name) => imports(root, name),
+  };
   const providers = {};
   const vscode = {
+    TextEdit: { replace: (range, newText) => ({ range, newText }) },
     Position, Range, Uri, WorkspaceEdit,
     MarkdownString: class {
       value = "";
@@ -77,7 +73,7 @@ if (process.argv[2] === "resolve-import") {
     },
     Hover: class { constructor(contents, range) { Object.assign(this, { contents, range }); } },
     CompletionItem: class { constructor(label, kind) { Object.assign(this, { label, kind }); } },
-    CompletionItemKind: { Field: "Field", Method: "Method" },
+    CompletionItemKind: { Field: "Field", Function: "Function", Method: "Method", Module: "Module" },
     Location: class { constructor(uri, range) { Object.assign(this, { uri, range }); } },
     workspace: {
       textDocuments: [files.get("main.baf")],
@@ -93,7 +89,7 @@ if (process.argv[2] === "resolve-import") {
   };
   registerLanguageFeatures(vscode, (uri) => ({
     compilerPath: compiler, cwd: path.dirname(uri.fsPath), env: process.env,
-  }));
+  }), server);
 
   function at(file, fragment, word, last = false) {
     const doc = files.get(file);
@@ -208,6 +204,34 @@ pub fn handle(f fn(Writer, *Request) void) void {}
     }
     assert.equal(doc.getText(), source);
   }
+});
+
+test("completion of a package that is not imported adds its import", async (t) => {
+  const edit = { range: { start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }, newText: 'import "pkg"\n\n' };
+  const imports = (root, name) => [undefined, "pkg"].includes(name)
+    ? [{ name: "pkg", path: "pkg", dir: path.join(root, "pkg"), edits: [edit] }] : [];
+  const sources = (body) => ({
+    "main.baf": `fn main() void {\n    ${body}\n}\n`,
+    "pkg/api.baf": "pub fn hello() void {}\nfn hidden() void {}\n",
+    "pkg/api.test.baf": "pub fn test_only() void {}\n",
+  });
+  async function complete(body) {
+    const { providers, files } = await fixture(t, sources(body), [], undefined, imports);
+    const doc = files.get("main.baf");
+    const position = doc.positionAt(doc.getText().indexOf(body) + body.length);
+    return providers.completion.provideCompletionItems(doc, position, cancellation);
+  }
+  const expected = [{ range: new Range(new Position(0, 0), new Position(0, 0)), newText: 'import "pkg"\n\n' }];
+  for (const body of ["pkg.", "pkg.he"]) {
+    const items = await complete(body);
+    assert.deepEqual(items.map(({ label }) => label), [{ label: "hello", description: "pkg" }]);
+    assert.deepEqual(items[0].additionalTextEdits, expected);
+  }
+  const item = (await complete("pk")).find(({ label }) => label.label === "pkg");
+  assert.equal(item.kind, "Module");
+  assert.deepEqual(item.additionalTextEdits, expected);
+  // A variable hides the package.
+  assert.deepEqual(await complete("pkg := 1\n    pkg."), []);
 });
 
 test("package hover and definitions resolve imports and unsaved sibling declarations", async (t) => {

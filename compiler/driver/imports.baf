@@ -1,0 +1,392 @@
+// Adds the imports that a file lacks, for editors.
+
+import (
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"baf/compiler/target"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const add_imports_kind str = "source.addMissingImports"
+
+// A package that a file can import.
+type Importable struct {
+	path str
+	dir  str
+}
+
+// Adds the packages in root whose directory has the given name, or all if it
+// is empty. prefix is the import path of root.
+fn find_importable(root str, prefix str, name str, found []Importable) []Importable {
+	machine := target.current()
+	seen := map[str]bool{}
+	_ = filepath.walk_dir(root + "/", (path str, entry os.DirEntry, err error) error => {
+		if err != nil {
+			return nil // leaves out what cannot be read
+		}
+		if entry.is_dir {
+			if len(path) > len(root) + 1 && (entry.name[0] == '.' || is_file(filepath.join(path, manifest_name))) {
+				return fs.skip_dir()
+			}
+			return nil
+		}
+		dir := filepath.dir(path)
+		if seen[dir] || filepath.ext(entry.name) != ".baf" || !includes_file(entry.name, .main) ||
+			!machine.matches(entry.name) {
+			return nil
+		}
+		seen[dir] = true
+		below, _ := path_below(root, dir)
+		import_path := filepath.join(prefix, below)
+		base := filepath.base(import_path)
+		if is_package_path(import_path) && syntax.is_identifier(base) && (name == "" || base == name) {
+			found = append(found, Importable{path: import_path, dir: dir})
+		}
+		return nil
+	})
+	return found
+}
+
+// Returns the packages of the standard library, the project and the
+// dependencies that it has used, in the order of their paths.
+fn (p *Project) importable(name str) []Importable {
+	found := find_importable(p.std_dir, "", name, nil)
+	found = find_importable(canonical(p.manifest.root), p.manifest.name, name, found)
+	for _, dependency := range p.fetched {
+		found = find_importable(canonical(dependency.root), dependency.name, name, found)
+	}
+	by_path := map[str]Importable{}
+	for _, item := range found {
+		// The standard library is a part of Baf's own project, where both paths lead to it.
+		if p.standard_path(item.dir) == "" || p.standard_path(item.dir) == item.path {
+			by_path[item.path] = item
+		}
+	}
+	var sorted []Importable
+	for _, path := range sorted_keys(by_path) {
+		sorted = append(sorted, by_path[path])
+	}
+	return sorted
+}
+
+// Reports whether pkg declares a public name.
+fn exports(pkg *sema.SourcePackage, name str) bool {
+	for _, file := range pkg.files {
+		for _, decl := range file.ast.decls {
+			found := false
+			switch decl {
+			case .func(d):
+				found = d.is_public && d.receiver == nil && d.name == name
+			case .struct_decl(d):
+				found = d.is_public && d.name == name
+			case .interface_decl(d):
+				found = d.is_public && d.name == name
+			case .var_decl(d):
+				found = d.is_public && d.name == name
+			case .const_decl(d):
+				found = d.is_public && d.name == name
+			case .enum_decl(d):
+				found = d.is_public && d.name == name
+			case .alias(d):
+				found = d.is_public && d.name == name
+			case .none:
+			}
+			if found {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Returns the names that text selects from name, as in `name.member`, or
+// nothing if it also declares a variable called name. The checker can miss
+// such a variable if its value has an error, so it says little about packages.
+fn selected_names(text str, name str) map[str]bool {
+	tokens := syntax.new_lexer(text, &syntax.Diagnostics{}).tokenize()
+	names := map[str]bool{}
+	for i := 0; i + 2 < len(tokens); i++ {
+		if tokens[i].kind != .ident || tokens[i].text != name || i > 0 && tokens[i - 1].kind == .dot {
+			continue
+		}
+		next := tokens[i + 1].kind
+		if next == .dot && tokens[i + 2].kind == .ident {
+			names[tokens[i + 2].text] = true
+		} else if next == .colon_assign || next == .comma ||
+			i > 0 && (tokens[i - 1].kind == .kw_var || tokens[i - 1].kind == .kw_const) {
+			return map[str]bool{}
+		}
+	}
+	return names
+}
+
+// Returns the packages called name that have all of members and do not import
+// the package in dir, which would be circular.
+fn (l *Loader) candidates(name str, members map[str]bool, dir str) []Importable {
+	var found []Importable
+	for _, item := range l.project.importable(name) {
+		if item.dir == dir {
+			continue
+		}
+		l.visiting = map[str]bool{dir: true}
+		resolved := l.project.resolve_import(item.path, l.project.manifest) catch {
+			continue
+		}
+		id := l.load_directory(resolved.dir, item.path, .main, resolved.manifest, "") catch {
+			continue
+		}
+		has_all := true
+		for member := range members {
+			has_all = has_all && exports(l.packages[id], member)
+		}
+		if has_all {
+			found = append(found, item)
+		}
+	}
+	return found
+}
+
+// Returns text with an import of path, in the order of the paths if the others are.
+fn with_import(text str, path str) str {
+	diag := &syntax.Diagnostics{}
+	lexer := syntax.new_lexer(text, diag)
+	tokens := lexer.tokenize()
+	file := syntax.parse(tokens, diag, nil)
+	line := "\"" + path + "\""
+	first := 0
+	for first < len(tokens) && tokens[first].kind != .kw_import {
+		first++
+	}
+	if first + 1 >= len(tokens) {
+		at := after_file_comment(text, tokens, lexer.comments)
+		return text[:at] + "import " + line + "\n\n" + text[at:]
+	}
+	start := i64(tokens[first].span.start.offset)
+	if tokens[first + 1].kind != .l_paren {
+		if len(file.imports) == 0 {
+			return text // what follows `import` is not finished
+		}
+		// Makes `import "a"` a list.
+		only := file.imports[0].span
+		old := text[only.start.offset:only.end.offset]
+		lines := "\t" + old + "\n\t" + line
+		if strings.compare(path, file.imports[0].path) < 0 {
+			lines = "\t" + line + "\n\t" + old
+		}
+		return text[:start] + "import (\n" + lines + "\n)" + text[only.end.offset:]
+	}
+	close := first + 2
+	for close < len(tokens) && tokens[close].kind != .r_paren {
+		close++
+	}
+	if close == len(tokens) {
+		return text
+	}
+	end := tokens[close].span.start
+	for _, item := range file.imports {
+		at := item.span.start
+		if at.offset > end.offset {
+			break
+		}
+		if strings.compare(path, item.path) < 0 {
+			return text[:at.offset] + line + "\n\t" + text[at.offset:]
+		}
+	}
+	// The `)` is on a line of its own, except in a list that is not formatted.
+	return text[:end.offset] + "\t" + line + "\n" + text[end.offset:]
+}
+
+// Returns where the first import of a file goes: after the comments about the
+// file, which an empty line separates from the first declaration.
+fn after_file_comment(text str, tokens []syntax.Token, comments []syntax.Span) i64 {
+	at := 0
+	first := len(text)
+	if len(tokens) > 0 {
+		first = i64(tokens[0].span.start.offset)
+	}
+	for _, comment := range comments {
+		end := i64(comment.end.offset)
+		if end > first {
+			break
+		}
+		next := end
+		breaks := 0
+		for next < first && (text[next] == '\n' || text[next] == '\r' || text[next] == '\t' || text[next] == ' ') {
+			if text[next] == '\n' {
+				breaks++
+			}
+			next++
+		}
+		if breaks > 1 {
+			at = next
+		}
+	}
+	return at
+}
+
+// Returns the names in doc that refer to nothing and are used like packages,
+// with the names selected from each.
+fn missing_packages(analysis *Analysis, doc *Document, text str) map[str]map[str]bool {
+	missing := map[str]map[str]bool{}
+	for _, item := range analysis.diagnostics {
+		if item.undefined != "" && item.file == doc.path && missing[item.undefined] == nil {
+			members := selected_names(text, item.undefined)
+			if len(members) > 0 {
+				missing[item.undefined] = members
+			}
+		}
+	}
+	return missing
+}
+
+fn (s *LanguageServer) loader_for(project *Project) *Loader {
+	return &Loader{
+		project: project, target: target.current(), overlays: s.sources(), loaded: map[str]i64{},
+		visiting: map[str]bool{},
+	}
+}
+
+// Picks the only candidate, or the only one that other files of the package import.
+fn pick_import(candidates []Importable, pkg *sema.SourcePackage) str {
+	if len(candidates) == 1 {
+		return candidates[0].path
+	}
+	picked := ""
+	for _, item := range candidates {
+		is_used := false
+		for _, file := range pkg.files {
+			for _, other := range file.ast.imports {
+				is_used = is_used || other.path == item.path && other.alias == ""
+			}
+		}
+		if is_used {
+			if picked != "" {
+				return ""
+			}
+			picked = item.path
+		}
+	}
+	return picked
+}
+
+// Returns the text of doc with the imports that it lacks. This leaves out
+// those for which there are several packages.
+fn (s *LanguageServer) add_missing_imports(doc *Document) str {
+	text := doc.text
+	analysis := s.current_analysis(doc)
+	tried := map[str]bool{}
+	// An error in a declaration can hide those in the code that uses it.
+	for range 5 {
+		if analysis.loaded == nil {
+			return text
+		}
+		program := analysis.loaded.program
+		pkg := program.packages[program.root]
+		project := find_project(filepath.dir(doc.path)) catch {
+			return text
+		}
+		loader := s.loader_for(project)
+		missing := missing_packages(analysis, doc, text)
+		before := text
+		for _, name := range sorted_keys(missing) {
+			if tried[name] {
+				continue
+			}
+			tried[name] = true
+			path := pick_import(loader.candidates(name, missing[name], pkg.dir), pkg)
+			if path != "" {
+				text = with_import(text, path)
+			}
+		}
+		if text == before {
+			return text
+		}
+		analysis, _ = s.analyze(doc, text)
+	}
+	return text
+}
+
+// Answers a request for code actions: to add all missing imports, or for the
+// range of an error, to import one of the packages that it could mean.
+fn (s *LanguageServer) import_actions(doc *Document, params json.Value) []CodeAction {
+	actions := []CodeAction{}
+	if doc == nil || doc.path == "" {
+		return actions
+	}
+	only := params.obj["context"].obj["only"].arr
+	for _, kind := range only {
+		if kind.s == add_imports_kind || kind.s == "source" {
+			edits := s.encoding.edits(doc.text, s.add_missing_imports(doc))
+			if len(edits) > 0 {
+				actions = append(actions, code_action(doc, add_imports_kind, "Add missing imports", edits))
+			}
+		}
+	}
+	wants_fixes := len(only) == 0
+	for _, kind := range only {
+		wants_fixes = wants_fixes || kind.s == "quickfix"
+	}
+	// Without a check of this text, there is no error in the editor to fix yet.
+	analysis := doc.analysis
+	if !wants_fixes || analysis == nil || analysis.revision != s.revision || analysis.loaded == nil {
+		return actions
+	}
+	start := s.encoding.offset(doc.text, read_position(params.obj["range"].obj["start"]))
+	end := s.encoding.offset(doc.text, read_position(params.obj["range"].obj["end"]))
+	missing := missing_packages(analysis, doc, doc.text)
+	project := find_project(filepath.dir(doc.path)) catch {
+		return actions
+	}
+	loader := s.loader_for(project)
+	seen := map[str]bool{}
+	for _, item := range analysis.diagnostics {
+		if item.file != doc.path || missing[item.undefined] == nil || seen[item.undefined] ||
+			i64(item.span.end.offset) < start || i64(item.span.start.offset) > end {
+			continue
+		}
+		seen[item.undefined] = true
+		for _, found := range loader.candidates(item.undefined, missing[item.undefined], filepath.dir(doc.path)) {
+			edits := s.encoding.edits(doc.text, with_import(doc.text, found.path))
+			actions = append(actions, code_action(doc, "quickfix", fmt.sprintf("Import \"%s\"", found.path), edits))
+		}
+	}
+	return actions
+}
+
+fn code_action(doc *Document, kind str, title str, edits []TextEdit) CodeAction {
+	return CodeAction{kind: kind, title: title, edit: WorkspaceEdit{changes: map[str][]TextEdit{doc.uri: edits}}}
+}
+
+// Answers the request `baf/imports` of the VS Code extension, which completes
+// names of packages that a file does not import yet: those called name, or all.
+fn (s *LanguageServer) import_options(doc *Document, name str) []ImportOption {
+	options := []ImportOption{}
+	if doc == nil || doc.path == "" {
+		return options
+	}
+	dir := filepath.dir(doc.path)
+	project := find_project(dir) catch {
+		return options
+	}
+	var found []Importable
+	if name == "" {
+		// It would take long to load every package to find circular imports.
+		found = project.importable("")
+	} else {
+		found = s.loader_for(project).candidates(name, map[str]bool{}, dir)
+	}
+	for _, item := range found {
+		if item.dir != dir {
+			options = append(options, ImportOption{
+				name: filepath.base(item.path), path: item.path, dir: item.dir,
+				edits: s.encoding.edits(doc.text, with_import(doc.text, item.path)),
+			})
+		}
+	}
+	return options
+}

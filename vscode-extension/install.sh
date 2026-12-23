@@ -29,11 +29,12 @@ NAME="$(node -p "require('./package.json').name")"
 VERSION="$(node -p "require('./package.json').version")"
 VSIX_FILE="${SCRIPT_DIR}/${NAME}-${VERSION}.vsix"
 
+npm ci --omit=dev --no-audit --no-fund
+
 echo "Packaging ${NAME} v${VERSION}..."
 "${VSCE_CMD[@]}" package \
     --allow-missing-repository \
     --skip-license \
-    --no-dependencies \
     -o "$VSIX_FILE"
 
 echo "Installing ${VSIX_FILE} using ${CODE_BIN}..."

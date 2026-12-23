@@ -573,6 +573,7 @@ A goal of 100 lets the heap reach about twice its live size before a collection 
   - `baf test [path] [--debug | --optimized | -O] [--no-recursive] [--jobs <n>]`
   - `baf bench [path] [--debug | --optimized | -O] [--no-recursive]`
   - `baf check [path] [--overlay [--hover-info]] [--report-escapes]`
+  - `baf lsp`
   - `baf resolve-import <import-path>`
   - `baf version`
 
@@ -595,6 +596,8 @@ For `baf build`, `baf run`, and `baf check`, pass a directory to compile the pac
 `baf build --report-escapes` prints source locations and reasons for heap escapes to stderr, including those in imported packages. It reports boxed locals, `new(T)` and `&T{...}` allocations that remain on the heap, closure environments, method receivers, interface boxes, and captured defer arguments. Reports reflect the selected build profile's stack promotion decisions.
 
 `baf check --report-escapes` reports heap escapes as hints without producing an executable. It defaults to the optimized profile and supports unsaved source overlays.
+
+`baf lsp` is a language server for editors. It speaks the Language Server Protocol on standard input and output, and finds the project of each open file from its nearest `baf.toml`.
 
 `baf run` forwards arguments following `--` to the executable. They are available in `os.args()[1:]`, in their original order.
 
