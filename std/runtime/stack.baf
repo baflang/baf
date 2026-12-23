@@ -1,0 +1,123 @@
+// Stack overflows. A stack that grows past its end runs into memory that
+// faults. The handler for that runs on a separate stack, and reports the
+// overflow. After any other fault it restores the default action and returns,
+// so that the instruction faults again and ends the process.
+
+import (
+	"atomic"
+	"sys"
+	"unsafe"
+)
+
+// The most that a task's stack can take, and the most for one segment.
+const max_task_stack u64 = 67108864
+
+const signal_segv i64 = 11
+const signal_bus i64 = 7
+const action_with_info u64 = 4
+
+// Room for the kernel's signal frame, which is several KiB with AVX-512 or
+// AMX, for the handler and a stack trace, and for the guard page.
+const signal_stack_size u64 = 69632
+
+// The lowest address that the main thread's stack may grow to, or 0 if it has
+// no limit. It is an estimate: the program does not know how much of the stack
+// was in use when it started.
+var main_stack_low u64
+const main_stack_slack u64 = 1048576
+
+// Nonzero once the main thread's thread pointer refers to a Worker.
+var tasks_started i32
+
+// The kernel's struct sigaltstack.
+type SignalStack struct {
+	start u64
+	flags u64
+	size  u64
+}
+
+runtime fn install_signal_stack() void {
+	base := map_stack(signal_stack_size, map_private_anonymous)
+	if base == 0 {
+		fail_to_start("out of memory allocating signal stack", 0)
+	}
+	stack := SignalStack{start: base + page_size, size: signal_stack_size - page_size}
+	r := sys.syscall3(sys_sigaltstack, unsafe.ptr_of(&stack).addr(), 0, 0)
+	if r != 0 {
+		fail_to_start("could not set signal stack", -r)
+	}
+}
+
+// Prepares the main thread. Every program calls it, whether it has tasks or not.
+runtime fn install_overflow_handler() void {
+	install_signal_stack()
+	var limit [2]u64
+	this_process := u64(0)
+	stack_limit := u64(3)
+	r := sys.syscall6(sys_prlimit64, this_process, stack_limit, 0, unsafe.ptr_of(&limit[0]).addr(), 0, 0)
+	if r == 0 && limit[0] < frame_address() {
+		main_stack_low = frame_address() - limit[0]
+	}
+	action := SignalAction{
+		handler: unsafe.func_addr(handle_fault),
+		flags: action_with_info | action_on_stack | action_restorer,
+		restorer: unsafe.func_addr(signal_restorer),
+	}
+	_ = set_signal_action(signal_segv, &action, nil)
+	_ = set_signal_action(signal_bus, &action, nil)
+}
+
+// The stack limit describes the interrupted stack, not this one, so it clears
+// the limit before it calls anything.
+@NoSplitStack{}
+runtime fn handle_fault(sig i32, info u64, context u64) void {
+	set_stack_guard(0)
+	check_fault(i64(sig), info, context)
+}
+
+runtime fn check_fault(sig i64, info u64, context u64) void {
+	addr := load_word(info + 16)
+	if sig == signal_segv {
+		t := faulting_task()
+		if t == nil || t.is_main {
+			has_limit := main_stack_low != 0
+			if has_limit && addr < main_stack_low + main_stack_slack && addr + main_stack_slack >= main_stack_low {
+				pc, fp := fault_position(context)
+				report_overflow("stack overflow in main (limit set by ulimit -s)", pc, fp)
+			}
+		} else if t.grow_stack(addr, context) {
+			return
+		}
+	}
+	default_action := SignalAction{}
+	_ = set_signal_action(sig, &default_action, nil)
+}
+
+// Returns the task that this thread runs, or nil if there is none. The thread
+// may be one of the collector's.
+runtime fn faulting_task() *Task {
+	if atomic.load(&tasks_started, atomic.acquire) == 0 {
+		return nil
+	}
+	w := thread_word(0)
+	for i := 0; i < atomic.load(&worker_count, atomic.acquire); i++ {
+		if atomic.load(&workers[i], atomic.acquire) == w {
+			return current_task()
+		}
+	}
+	return nil
+}
+
+// Prints the panic message and the stack from the code at pc on.
+runtime fn report_overflow(message str, pc u64, fp u64) void {
+	write_str(sys.stderr, "panic: ")
+	write_str(sys.stderr, message)
+	write_str(sys.stderr, "\n")
+	baf_rt_trace_fault(pc, fp)
+	baf_sys_exit(1)
+}
+
+runtime fn report_no_stack_memory() void {
+	write_str(sys.stderr, "panic: out of memory growing task stack\n")
+	baf_sys_exit(1)
+}

@@ -1,0 +1,372 @@
+// The stacks of tasks on x86-64, which are chains of segments.
+//
+// Every compiled function (built with LLVM's split-stack prologue) first
+// compares its stack pointer, less its frame, with the limit at %fs:112. If the
+// frame would not fit, the prologue calls __morestack, which runs the rest of
+// the function on the next segment and switches back when it returns. A task
+// starts on one small segment. Each new one is at least twice the size of the
+// one before. It stays with the task after the call that needed it returns, so
+// that a call that crosses the same boundary again only switches the stack
+// pointer. Spare segments go back to the worker's cache when the task parks.
+// Segments need no guard pages and no memory mappings of their own.
+//
+// Stacks never move, since frames and values on them are referred to by address.
+
+import "unsafe"
+
+// The lowest bytes of a segment, below its limit. They hold the header, and
+// leave room for the frames that LLVM lets a small function place below the
+// limit, for __morestack's frame record, and for the few routines without a
+// check: context switches, signal handlers, and PreserveMost functions.
+const segment_reserve u64 = 512
+
+// Class c has segments of 1024 << c bytes, up to 64 MiB.
+const segment_min_shift i64 = 10
+const segment_class_count i64 = 17
+const first_segment_class i64 = 1
+// Smaller classes are carved from blocks and never unmapped.
+const mapped_segment_class i64 = 6
+const segment_block u64 = 262144
+const max_shared_segments i64 = 4
+
+// The offsets of the fields are fixed, see __morestack.
+type Segment struct {
+	// The segment that the stack continues from.
+	previous unsafe.Ptr<Segment>
+	// The segment that it continued on last, kept for the next time.
+	next     unsafe.Ptr<Segment>
+	limit    u64
+	// One past the highest byte.
+	top      u64
+	// __morestack's frame record on the previous segment.
+	old_sp   u64
+	size     u64
+	class    i64
+	reserved u64
+}
+
+type TaskStack struct {
+	first unsafe.Ptr<Segment>
+	// The bytes of all segments.
+	size  u64
+}
+
+// Free segments of each class, linked by next.
+type StackCache struct {
+	free  [segment_class_count]unsafe.Ptr<Segment>
+	count [segment_class_count]i64
+}
+
+var shared_segments_mutex Mutex
+var shared_segments StackCache
+// The rest of the newest block.
+var segment_block_at u64
+var segment_block_end u64
+
+// The thread pointer from the start of the process until baf_task_init, so
+// that the check in every function reads a limit of 0. _start sets it.
+var baf_boot_tls ThreadHeader
+
+// Returns the smallest class with segments of n bytes, or segment_class_count
+// if there is none.
+runtime fn segment_class(n u64) i64 {
+	class := 0
+	for class < segment_class_count && u64(1) << u64(class + segment_min_shift) < n {
+		class++
+	}
+	return class
+}
+
+runtime fn (cache *StackCache) take(class i64) unsafe.Ptr<Segment> {
+	s := cache.free[class]
+	if !s.is_null() {
+		cache.free[class] = s.ref().next
+		cache.count[class]--
+	}
+	return s
+}
+
+runtime fn (cache *StackCache) add(s *Segment) void {
+	s.next = cache.free[s.class]
+	cache.free[s.class] = unsafe.ptr_of(s)
+	cache.count[s.class]++
+}
+
+// Returns null if there is no memory.
+runtime fn (w *Worker) alloc_segment(class i64) unsafe.Ptr<Segment> {
+	s := w.stack_cache.take(class)
+	if s.is_null() {
+		s = take_shared_segment(class)
+	}
+	if !s.is_null() {
+		s.ref().previous = null<Segment>()
+		s.ref().next = null<Segment>()
+	}
+	return s
+}
+
+runtime fn take_shared_segment(class i64) unsafe.Ptr<Segment> {
+	size := u64(1) << u64(class + segment_min_shift)
+	shared_segments_mutex.lock()
+	s := shared_segments.take(class)
+	addr := u64(0)
+	if s.is_null() && class < mapped_segment_class {
+		if segment_block_end - segment_block_at < size {
+			segment_block_at = map_pages(segment_block)
+			segment_block_end = segment_block_at
+			if segment_block_at != 0 {
+				segment_block_end += segment_block
+			}
+		}
+		if segment_block_at != 0 {
+			addr = segment_block_at
+			segment_block_at += size
+		}
+	}
+	shared_segments_mutex.unlock()
+	if !s.is_null() {
+		return s
+	}
+	if class >= mapped_segment_class {
+		addr = map_pages(size)
+	}
+	s = unsafe.from_addr<Segment>(addr)
+	if addr != 0 {
+		s.store(Segment{limit: addr + segment_reserve, top: addr + size, size: size, class: class})
+	}
+	return s
+}
+
+runtime fn (w *Worker) free_segment(s *Segment) void {
+	most := i64(32)
+	if s.class >= mapped_segment_class {
+		most = 2
+	}
+	if w.stack_cache.count[s.class] < most {
+		w.stack_cache.add(s)
+		return
+	}
+	shared_segments_mutex.lock()
+	is_kept := s.class < mapped_segment_class || shared_segments.count[s.class] < max_shared_segments
+	if is_kept {
+		shared_segments.add(s)
+	}
+	shared_segments_mutex.unlock()
+	if !is_kept {
+		unmap_pages(unsafe.ptr_of(s).addr(), s.size)
+	}
+}
+
+runtime fn (t *Task) make_stack(w *Worker) bool {
+	first := w.alloc_segment(first_segment_class)
+	if first.is_null() {
+		return false
+	}
+	t.stack.first = first
+	t.stack.size = first.ref().size
+	return true
+}
+
+runtime fn (t *Task) reset_stack() void {
+	t.segment = t.stack.first
+	t.stack_guard = t.segment.ref().limit
+}
+
+runtime fn (t *Task) stack_top() u64 {
+	return t.stack.first.ref().top
+}
+
+// Frees the segments after the one that the task is on.
+runtime fn (t *Task) trim_stack(w *Worker) void {
+	if t.segment.is_null() {
+		return
+	}
+	spare := t.segment.ref().next
+	if spare.is_null() {
+		return
+	}
+	t.segment.ref().next = null<Segment>()
+	for !spare.is_null() {
+		s := spare.ref()
+		spare = s.next
+		t.stack.size -= s.size
+		w.free_segment(s)
+	}
+}
+
+runtime fn (t *Task) free_stack(w *Worker) void {
+	t.segment = t.stack.first
+	t.trim_stack(w)
+	w.free_segment(t.stack.first.ref())
+}
+
+// Runs at the end of a task, on its stack.
+runtime fn (t *Task) close_stack() void {}
+
+// A segment has no guard page, so a fault does not mean an overflow.
+runtime fn (t *Task) grow_stack(addr u64, context u64) bool {
+	return false
+}
+
+// Returns the program counter and the frame pointer of a signal's ucontext.
+runtime fn fault_position(context u64) (u64, u64) {
+	registers := context + 40
+	return load_word(registers + 16 * 8), load_word(registers + 10 * 8)
+}
+
+// Finds or makes a segment with n bytes above its limit, after the one that the
+// task is on. __morestack calls it on the scheduler's stack, with the stack
+// limit 0. fp and pc are its frame record and its return address.
+extern runtime fn baf_morestack_slow(task u64, n u64, fp u64, pc u64) u64 {
+	t := task_at(task)
+	w := current_worker()
+	// The one that it has is too small.
+	t.trim_stack(w)
+	s := t.segment.ref()
+	class := segment_class(larger(n + segment_reserve, s.size * 2))
+	if class == segment_class_count || t.stack.size + (u64(1) << u64(class + segment_min_shift)) > max_task_stack {
+		report_overflow("stack overflow (task stack limit is 64 MiB)", pc, fp)
+	}
+	next := w.alloc_segment(class)
+	if next.is_null() {
+		report_no_stack_memory()
+	}
+	next.ref().previous = t.segment
+	s.next = next
+	t.stack.size += next.ref().size
+	return next.addr()
+}
+
+// Called by a function's prologue when its frame does not fit above the stack
+// limit, with the size of the frame in r10 and that of its stack arguments in
+// r11. The return address points at a ret that follows the call. The
+// function's body starts one byte later.
+//
+// On the current segment, this leaves a frame record whose return address is
+// the function's caller, so that walks along the frame pointers pass through.
+// It copies the stack arguments to the top of the next segment and calls the
+// body there. When the body returns, it switches back and returns through the
+// function's ret, which keeps predictions of calls and returns paired.
+//
+// Only rax, r10 and r11 are free at the start.
+//
+// The offsets are those of Task.segment (8), Task.stack_guard (16),
+// Worker.current (8), Worker.scheduler_sp (24), Worker.stack_guard (112), and
+// in Segment those of previous (0), next (8), limit (16), top (24) and
+// old_sp (32).
+asm fn __morestack() void {
+	"popq %rax" // the address of the function's ret
+	"pushq %rbp" // the frame record: the caller's rbp and return address
+	"movq %rsp, %rbp"
+	"pushq %rax" // -8(%rbp)
+	"pushq %rdi" // -16(%rbp)
+	"pushq %rsi" // -24(%rbp)
+	"pushq %rdx" // -32(%rbp)
+	"pushq %rcx" // -40(%rbp)
+	"movq %fs:8, %rdi" // the task
+	"movq 8(%rdi), %rsi" // its segment
+	"movq 8(%rsi), %rdx" // the next one
+	"leaq 32(%r10,%r11), %rcx" // the bytes needed above its limit
+	"testq %rdx, %rdx"
+	"jz 2f"
+	"movq 24(%rdx), %rax"
+	"subq 16(%rdx), %rax"
+	"cmpq %rcx, %rax"
+	"jae 3f"
+	// Get another segment, on the scheduler's stack, which is idle while a task runs.
+	"2:"
+	"movq $0, %fs:112"
+	"movq %fs:24, %rax"
+	"subq $256, %rax"
+	"andq $-16, %rax"
+	"movq %rax, %rsp"
+	"pushq %r8"
+	"pushq %r9"
+	"pushq %r10"
+	"pushq %r11"
+	"subq $128, %rsp"
+	"movdqu %xmm0, 0(%rsp)"
+	"movdqu %xmm1, 16(%rsp)"
+	"movdqu %xmm2, 32(%rsp)"
+	"movdqu %xmm3, 48(%rsp)"
+	"movdqu %xmm4, 64(%rsp)"
+	"movdqu %xmm5, 80(%rsp)"
+	"movdqu %xmm6, 96(%rsp)"
+	"movdqu %xmm7, 112(%rsp)"
+	"movq %rcx, %rsi"
+	"movq %rbp, %rdx"
+	"movq -8(%rbp), %rcx"
+	"callq baf_morestack_slow"
+	"movdqu 0(%rsp), %xmm0"
+	"movdqu 16(%rsp), %xmm1"
+	"movdqu 32(%rsp), %xmm2"
+	"movdqu 48(%rsp), %xmm3"
+	"movdqu 64(%rsp), %xmm4"
+	"movdqu 80(%rsp), %xmm5"
+	"movdqu 96(%rsp), %xmm6"
+	"movdqu 112(%rsp), %xmm7"
+	"addq $128, %rsp"
+	"popq %r11"
+	"popq %r10"
+	"popq %r9"
+	"popq %r8"
+	"movq %rax, %rdx"
+	"movq %fs:8, %rdi"
+	"leaq -40(%rbp), %rsp"
+	// Switch to the segment at rdx.
+	"3:"
+	"movq %rbp, 32(%rdx)"
+	"movq %rdx, 8(%rdi)"
+	"movq 16(%rdx), %rax"
+	"movq %rax, 16(%rdi)"
+	"movq %rax, %fs:112"
+	"movq 24(%rdx), %rax"
+	"subq %r11, %rax"
+	"andq $-16, %rax" // where the stack arguments go
+	"xorl %ecx, %ecx"
+	"4:"
+	"cmpq %r11, %rcx"
+	"jae 5f"
+	"movq 16(%rbp,%rcx), %rsi"
+	"movq %rsi, (%rax,%rcx)"
+	"addq $8, %rcx"
+	"jmp 4b"
+	"5:"
+	"movq -8(%rbp), %r10"
+	"incq %r10" // the body, after the ret
+	"movq -16(%rbp), %rdi"
+	"movq -24(%rbp), %rsi"
+	"movq -32(%rbp), %rdx"
+	"movq -40(%rbp), %rcx"
+	"movq %rax, %rsp"
+	"callq *%r10"
+	// The results may be in rax, rdx, rcx and r8, since LLVM returns up to four
+	// words in registers, and in xmm0 to xmm3. So only rsi, rdi, r10 and r11
+	// are free. The task may have moved to another worker meanwhile.
+	"movq %fs:8, %r10"
+	"movq 8(%r10), %rsi"
+	"movq (%rsi), %rdi"
+	"movq %rdi, 8(%r10)"
+	"movq 16(%rdi), %r11"
+	"movq %r11, 16(%r10)"
+	"movq %r11, %fs:112"
+	"movq 32(%rsi), %rsp"
+	"movq -8(%rsp), %r11" // the address of the function's ret
+	"popq %rbp"
+	"pushq %r11"
+	"retq"
+	".globl baf_morestack_end"
+	"baf_morestack_end:"
+	// lld needs this symbol to link split-stack objects. A function that calls
+	// code without the prologue would go there.
+	".globl __morestack_non_split"
+	".set __morestack_non_split, __morestack"
+}
+
+extern runtime fn baf_morestack_end() void
+
+// Whether pc is in __morestack, whose frame record can be anywhere relative to
+// the next one.
+runtime fn grows_stack(pc u64) bool {
+	return pc >= unsafe.func_addr(__morestack) && pc < unsafe.func_addr(baf_morestack_end)
+}

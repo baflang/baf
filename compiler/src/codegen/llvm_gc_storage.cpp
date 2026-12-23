@@ -1,4 +1,4 @@
-#include "baf_size_classes.hpp"
+#include "codegen/size_classes.hpp"
 #include "codegen/llvm_codegen_internal.hpp"
 
 namespace baf_lang::codegen_detail {

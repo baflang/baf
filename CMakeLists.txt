@@ -43,7 +43,6 @@ message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (${LLVM_CMAKE_DIR})")
 find_package(LLD REQUIRED CONFIG)
 message(STATUS "Found LLD (${LLD_CMAKE_DIR})")
 
-add_subdirectory(runtime)
 add_subdirectory(compiler)
 
 include(GNUInstallDirs)

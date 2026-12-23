@@ -1,3 +1,4 @@
+#include "codegen/target.hpp"
 #include "driver/loader.hpp"
 
 #include "diag/diagnostic.hpp"
@@ -98,7 +99,7 @@ struct LoaderState {
     explicit LoaderState(Project& project) : project(project) {}
 
     Project& project;
-    const llvm::Triple target{llvm::sys::getDefaultTargetTriple()};
+    const llvm::Triple target{target_triple_name()};
     SourceOverlays overlays;
     std::vector<LoadedPackage> packages; // post-order (deps before dependents)
     std::unordered_map<std::string, size_t> key_to_id;
@@ -311,7 +312,7 @@ std::expected<std::vector<std::string>, std::string> ProgramLoader::discover_tes
         }
     }
 
-    const llvm::Triple target{llvm::sys::getDefaultTargetTriple()};
+    const llvm::Triple target{target_triple_name()};
     std::set<std::string> packages;
     const fs::recursive_directory_iterator end;
     for (fs::recursive_directory_iterator entry(directory, ec); !ec && entry != end; entry.increment(ec)) {

@@ -1,0 +1,153 @@
+// Futexes and semaphores that block a task instead of its thread.
+
+import (
+	"atomic"
+	"unsafe"
+)
+
+const wait_queue_count u64 = 251
+
+// The tasks that wait for any of the addresses with the same hash.
+type WaitQueue struct {
+	mutex Mutex
+	tasks TaskList
+}
+
+var wait_queues [251]WaitQueue
+
+runtime fn wait_queue(addr u64) *WaitQueue {
+	return &wait_queues[i64((addr >> 2) % wait_queue_count)]
+}
+
+// Removes the first task that waits for addr, at or after previous's next
+// one. Returns nil if there is none.
+runtime fn (queue *WaitQueue) take(addr u64) *Task {
+	list := &queue.tasks
+	var previous *Task = nil
+	for t := list.head.ref(); t != nil; t = t.next.ref() {
+		if t.wait_addr != addr {
+			previous = t
+			continue
+		}
+		if previous == nil {
+			return list.take()
+		}
+		previous.next = t.next
+		if t.next.is_null() {
+			list.tail = unsafe.ptr_of(previous)
+		}
+		t.next = null<Task>()
+		list.count--
+		return t
+	}
+	return nil
+}
+
+type FutexWait struct {
+	word     u64
+	expected i32
+}
+
+runtime fn after_futex_wait(t *Task, wait u64) void {
+	w := unsafe.ref_from<FutexWait>(wait)
+	word := w.word
+	expected := w.expected
+	queue := wait_queue(word)
+	queue.mutex.lock()
+	must_wait := atomic.load(unsafe.ref_from<i32>(word), atomic.acquire) == expected
+	if must_wait {
+		t.wait_addr = word
+		queue.tasks.add(t)
+	}
+	queue.mutex.unlock()
+	if !must_wait {
+		make_ready(t)
+	}
+}
+
+// Waits for a wake of the word at the given address, if it has the expected value.
+runtime fn task_futex_wait(word u64, expected i32) void {
+	if atomic.load(unsafe.ref_from<i32>(word), atomic.acquire) == expected {
+		w := FutexWait{word: word, expected: expected}
+		park(unsafe.func_addr(after_futex_wait), unsafe.ptr_of(&w).addr())
+	}
+}
+
+runtime fn task_futex_wake(word u64, count i32) void {
+	queue := wait_queue(word)
+	var list TaskList
+	queue.mutex.lock()
+	for ; count > 0; count-- {
+		t := queue.take(word)
+		if t == nil {
+			break
+		}
+		t.wait_addr = 0
+		list.add(t)
+	}
+	queue.mutex.unlock()
+	make_all_ready(&list)
+}
+
+type SemaphoreWait struct {
+	addr    u64
+	is_lifo bool
+}
+
+runtime fn try_acquire(sema *u32) bool {
+	for {
+		count := atomic.load(sema, atomic.acquire)
+		if count == 0 {
+			return false
+		}
+		if atomic.compare_and_swap(sema, count, count - 1, atomic.acquire, atomic.relaxed) {
+			return true
+		}
+	}
+	return false
+}
+
+runtime fn after_sem_wait(t *Task, wait u64) void {
+	w := unsafe.ref_from<SemaphoreWait>(wait)
+	queue := wait_queue(w.addr)
+	queue.mutex.lock()
+	acquired := try_acquire(unsafe.ref_from<u32>(w.addr))
+	if !acquired {
+		t.wait_addr = w.addr
+		tasks := &queue.tasks
+		if w.is_lifo && !tasks.head.is_null() {
+			t.next = tasks.head
+			tasks.head = unsafe.ptr_of(t)
+			tasks.count++
+		} else {
+			tasks.add(t)
+		}
+	}
+	queue.mutex.unlock()
+	if acquired {
+		make_ready(t)
+	}
+}
+
+runtime fn task_sem_acquire(sema u64, is_lifo u64) void {
+	if !try_acquire(unsafe.ref_from<u32>(sema)) {
+		w := SemaphoreWait{addr: sema, is_lifo: is_lifo != 0}
+		park(unsafe.func_addr(after_sem_wait), unsafe.ptr_of(&w).addr())
+	}
+}
+
+// Hands the semaphore to the first task that waits for it, if there is one.
+runtime fn task_sem_release(sema u64) void {
+	queue := wait_queue(sema)
+	queue.mutex.lock()
+	t := queue.take(sema)
+	if t == nil {
+		_ = atomic.add(unsafe.ref_from<u32>(sema), 1, atomic.release)
+	} else {
+		t.wait_addr = 0
+	}
+	queue.mutex.unlock()
+	if t != nil {
+		make_ready(t)
+	}
+}

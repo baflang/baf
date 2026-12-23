@@ -53,8 +53,6 @@ add_library(baf_compiler STATIC
 
 target_include_directories(baf_compiler PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
-    # The size-class table the inlined allocation fast path shares with the runtime.
-    "${PROJECT_SOURCE_DIR}/runtime/include"
 )
 target_include_directories(baf_compiler SYSTEM PRIVATE
     ${LLVM_INCLUDE_DIRS}
@@ -72,10 +70,10 @@ set_source_files_properties(src/driver/project.cpp PROPERTIES
     COMPILE_DEFINITIONS "BAF_VERSION=\"${BAF_VERSION}\""
 )
 
-target_link_libraries(baf_compiler PRIVATE baf_runtime_embedded)
 
 set(BAF_LLVM_COMPONENTS core native irreader bitreader linker ipo passes target support)
 if (BAF_STATIC_LLVM)
+    target_compile_definitions(baf_compiler PRIVATE BAF_NATIVE_TARGET_ONLY)
     if (NOT TARGET LLVMCore)
         message(FATAL_ERROR
             "BAF_STATIC_LLVM=ON was requested, but static LLVM component libraries "

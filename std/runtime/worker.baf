@@ -1,0 +1,466 @@
+// How workers find tasks, sleep when there are none, and are woken.
+
+import (
+	"atomic"
+	"hint"
+	"unsafe"
+)
+
+const worker_stack_size u64 = 69632 // with the guard page
+
+var idle_mutex Mutex
+// Workers that sleep, newest first.
+var idle_workers unsafe.Ptr<Worker>
+var idle_count i64
+// Workers that look for a task before they sleep. Whoever makes a task ready
+// leaves it to them.
+var spinning_workers i64
+
+// Nonzero while a worker waits for timers and network events. Only it may poll.
+var is_polling i32
+// Set when a worker has been woken to take over polling.
+var poll_handoff i32
+// Nonzero while an idle worker frees memory.
+var is_reclaiming i32
+
+// Removes the newest idle worker from the list, or returns nil.
+runtime fn take_idle_worker() *Worker {
+	if atomic.load(&idle_count, atomic.seq_cst) == 0 {
+		return nil
+	}
+	idle_mutex.lock()
+	first := idle_workers
+	if !first.is_null() {
+		w := first.ref()
+		idle_workers = w.next_idle
+		w.next_idle = null<Worker>()
+		_ = atomic.add(&idle_count, -1, atomic.seq_cst)
+		atomic.store(&w.parked, 0, atomic.release)
+	}
+	idle_mutex.unlock()
+	return first.ref()
+}
+
+// Removes w from the list of idle workers. Returns false if another worker did.
+runtime fn (w *Worker) leave_idle_list() bool {
+	idle_mutex.lock()
+	was_idle := w.parked != 0
+	if was_idle {
+		link := &idle_workers
+		for (*link).ref() != w {
+			link = &(*link).ref().next_idle
+		}
+		*link = w.next_idle
+		w.next_idle = null<Worker>()
+		_ = atomic.add(&idle_count, -1, atomic.seq_cst)
+		atomic.store(&w.parked, 0, atomic.release)
+	}
+	idle_mutex.unlock()
+	return was_idle
+}
+
+// Wakes a worker, or starts one if none is idle. With may_exceed, it starts one
+// beyond the target if all are in system calls.
+runtime fn wake_worker(may_exceed bool) void {
+	w := take_idle_worker()
+	if w != nil {
+		futex_wake(&w.parked, 1)
+		return
+	}
+	is_short := atomic.load(&worker_count, atomic.relaxed) < target_workers
+	if is_short || may_exceed && atomic.load(&unblocked_workers, atomic.acquire) <= 0 {
+		workers_mutex.lock()
+		is_short = worker_count < target_workers
+		if is_short || may_exceed && atomic.load(&unblocked_workers, atomic.acquire) <= 0 {
+			start_worker()
+			workers_mutex.unlock()
+			return
+		}
+		workers_mutex.unlock()
+	}
+	if atomic.load(&is_polling, atomic.seq_cst) != 0 {
+		interrupt_poll()
+	}
+}
+
+// Wakes up to n idle workers, and starts new ones if there are fewer.
+runtime fn wake_workers(n i64) void {
+	for ; n > 0; n-- {
+		w := take_idle_worker()
+		if w == nil {
+			break
+		}
+		futex_wake(&w.parked, 1)
+	}
+	if n > 0 && atomic.load(&worker_count, atomic.relaxed) < target_workers {
+		workers_mutex.lock()
+		for ; n > 0 && worker_count < target_workers; n-- {
+			start_worker()
+		}
+		workers_mutex.unlock()
+	}
+}
+
+// Starts a worker, if there is memory for it. The caller holds workers_mutex.
+runtime fn start_worker() void {
+	if worker_count >= max_workers {
+		return
+	}
+	block := alloc_block(u64(unsafe.size_of<Worker>()))
+	if block == 0 {
+		return
+	}
+	stack := map_stack(worker_stack_size, map_private_anonymous)
+	if stack == 0 {
+		free_block(block)
+		return
+	}
+	w := unsafe.ref_from<Worker>(block)
+	w.self = block
+	w.cache = unsafe.ptr_of(&w.gc_cache).addr()
+	w.random = 0x9e3779b9 ^ u32(worker_count) * 2654435761 | 1
+	w.state = worker_blocked
+	if start_thread(stack + worker_stack_size, &w.tid, block, unsafe.func_addr(run_worker)) < 0 {
+		unmap_pages(stack, worker_stack_size)
+		free_block(block)
+		return
+	}
+	// A pause cannot miss the new worker, since it waits for this one.
+	atomic.store(&workers[worker_count], block, atomic.release)
+	atomic.store(&worker_count, worker_count + 1, atomic.release)
+	_ = atomic.add(&unblocked_workers, 1, atomic.relaxed)
+}
+
+// The entry of the thread of every worker except the main one.
+runtime fn run_worker() void {
+	install_signal_stack()
+	w := current_worker()
+	w.leave_blocked()
+	w.run_tasks()
+}
+
+runtime fn (w *Worker) next_random() u32 {
+	x := w.random
+	x ^= x << 13
+	x ^= x >> 17
+	x ^= x << 5
+	w.random = x
+	return x
+}
+
+// Tries every other worker once, from a random one on.
+runtime fn (w *Worker) steal() *Task {
+	n := atomic.load(&worker_count, atomic.acquire)
+	if n == 1 {
+		return nil
+	}
+	i := i64(w.next_random()) % n
+	for left := n; left > 0; left-- {
+		victim := worker_at(i)
+		if victim != w {
+			t := w.steal_from(victim)
+			if t != nil {
+				return t
+			}
+		}
+		i++
+		if i == n {
+			i = 0
+		}
+	}
+	return nil
+}
+
+runtime fn (w *Worker) can_steal() bool {
+	for i := 0; i < atomic.load(&worker_count, atomic.acquire); i++ {
+		victim := worker_at(i)
+		if victim != w && victim.has_queued() {
+			return true
+		}
+	}
+	return false
+}
+
+runtime fn begin_polling() bool {
+	return atomic.load(&is_polling, atomic.relaxed) == 0 &&
+		atomic.compare_and_swap(&is_polling, 0, 1, atomic.seq_cst, atomic.relaxed)
+}
+
+runtime fn end_polling() void {
+	atomic.store(&is_polling, 0, atomic.release)
+}
+
+// Gives out tasks that became ready at once. Returns one of them to run, or nil.
+runtime fn (w *Worker) spread(list *TaskList) *Task {
+	first := list.take()
+	if first == nil || list.count == 0 {
+		return first
+	}
+	keep := i64(queue_capacity)
+	if target_workers > 1 {
+		keep = (list.count + 1) / target_workers
+		if keep > 16 {
+			keep = 16
+		}
+	}
+	extra := list.count
+	for ; keep > 0 && list.count > 0; keep-- {
+		t := list.take()
+		if !w.push(t) {
+			// share_tasks adds it back at the end, which is as good a place.
+			list.add(t)
+			break
+		}
+	}
+	if list.count > 0 {
+		share_tasks(list)
+	}
+	if target_workers > 1 {
+		if extra >= target_workers {
+			extra = target_workers - 1
+		}
+		wake_workers(extra)
+	}
+	return first
+}
+
+// Handles the timers and events that are due, without waiting.
+runtime fn (w *Worker) poll_now() *Task {
+	list := w.poll(false)
+	end_polling()
+	return w.spread(&list)
+}
+
+// Tasks and freeing memory can occupy a worker for a long time. Before either,
+// this leaves an idle worker waiting for timers and network events.
+runtime fn hand_off_polling() void {
+	if atomic.load(&poll_handoff, atomic.relaxed) != 0 {
+		atomic.store(&poll_handoff, 0, atomic.relaxed)
+	}
+	if atomic.load(&is_polling, atomic.seq_cst) != 0 || !has_poll_sources() ||
+		atomic.load(&spinning_workers, atomic.seq_cst) > 0 {
+		return
+	}
+	if atomic.load(&idle_count, atomic.seq_cst) == 0 && atomic.load(&worker_count, atomic.relaxed) >= target_workers {
+		return
+	}
+	if atomic.swap(&poll_handoff, 1, atomic.acq_rel) == 0 {
+		wake_worker(false)
+	}
+}
+
+// Frees a little memory, so that the caller can soon look for tasks again. It
+// can wait milliseconds for the kernel, so only one worker at a time does this.
+runtime fn reclaim_while_idle() bool {
+	if !has_retired_mappings() && !has_pending_sweep() || atomic.swap(&is_reclaiming, 1, atomic.acquire) != 0 {
+		return false
+	}
+	hand_off_polling()
+	reclaimed := unmap_retired(unmap_batch) || assist_sweep()
+	atomic.store(&is_reclaiming, 0, atomic.release)
+	return reclaimed
+}
+
+// Returns the next task to run. Sleeps while there is none.
+runtime fn (w *Worker) find_task() *Task {
+	for {
+		w.pause_if_requested()
+
+		// Now and then, look first where a busy worker would never get to.
+		w.tick++
+		if w.tick % 61 == 0 {
+			t := w.take_shared()
+			if t != nil {
+				return t
+			}
+			if has_poll_sources() && begin_polling() {
+				t = w.poll_now()
+				if t != nil {
+					return t
+				}
+			}
+		}
+
+		t := w.pop()
+		if t != nil {
+			return t
+		}
+		t = w.take_shared()
+		if t != nil {
+			return t
+		}
+		for i := 0; i < 2; i++ {
+			t = w.steal()
+			if t != nil {
+				return t
+			}
+		}
+
+		has_sources := has_poll_sources()
+		if has_sources && begin_polling() {
+			t = w.poll_now()
+			if t != nil {
+				return t
+			}
+			if reclaim_while_idle() {
+				continue
+			}
+			// Nobody spins for a program that waits for events.
+			t = w.sleep()
+			if t != nil {
+				return t
+			}
+			continue
+		}
+		if reclaim_while_idle() {
+			continue
+		}
+		if atomic.load(&worker_count, atomic.acquire) > 1 && begin_spinning() {
+			found, look_again := w.spin(has_sources)
+			if found != nil {
+				return found
+			}
+			if look_again {
+				continue
+			}
+		}
+		t = w.sleep()
+		if t != nil {
+			return t
+		}
+	}
+	return nil
+}
+
+// Joins the workers that spin, unless half of them do.
+runtime fn begin_spinning() bool {
+	for {
+		n := atomic.load(&spinning_workers, atomic.relaxed)
+		if n >= (target_workers + 1) / 2 {
+			return false
+		}
+		if atomic.compare_and_swap(&spinning_workers, n, n + 1, atomic.seq_cst, atomic.relaxed) {
+			return true
+		}
+	}
+	return false
+}
+
+// Looks for tasks for a moment, since starting many in a row would otherwise
+// put this worker to sleep and wake it each time. Returns a task or nil, and
+// whether the caller should look everywhere again before it sleeps.
+runtime fn (w *Worker) spin(has_sources bool) (*Task, bool) {
+	rounds := 64
+	pauses := 16
+	if has_sources {
+		rounds = 16
+		pauses = 8
+	}
+	var found *Task = nil
+	was_interrupted := false
+	for ; rounds > 0 && found == nil; rounds-- {
+		for i := 0; i < pauses; i++ {
+			atomic.spin_hint()
+		}
+		if stop_requested() || has_sources && atomic.load(&is_polling, atomic.relaxed) == 0 {
+			was_interrupted = true
+			break
+		}
+		found = w.take_shared()
+		if found == nil {
+			found = w.steal()
+		}
+	}
+	is_last := atomic.add(&spinning_workers, -1, atomic.seq_cst) == 1
+	if found != nil {
+		// Whoever made more tasks ready meanwhile relied on this worker.
+		if is_last && atomic.load(&idle_count, atomic.relaxed) > 0 && (has_shared_tasks() || w.has_queued()) {
+			wake_worker(false)
+		}
+		return found, false
+	}
+	return nil, was_interrupted || is_last && (has_shared_tasks() || w.can_steal())
+}
+
+// Whether there may be something to do for a worker that is about to sleep. It
+// must first make itself visible to those who would wake it.
+runtime fn (w *Worker) must_stay_awake() bool {
+	return atomic.load(&baf_stop_requested.value, atomic.seq_cst) != 0 || has_shared_tasks()
+}
+
+// Waits for timers and events if no other worker does, or else to be woken.
+// Returns a task that became ready, or nil if the worker should look for one.
+runtime fn (w *Worker) sleep() *Task {
+	for {
+		w.pause_if_requested()
+		check_drained()
+		if begin_polling() {
+			atomic.store(&poll_handoff, 0, atomic.relaxed)
+			atomic.fence(atomic.seq_cst)
+			if w.must_stay_awake() || w.can_steal() || w.has_queued() {
+				end_polling()
+				return nil
+			}
+			list := w.poll(true)
+			end_polling()
+			t := w.spread(&list)
+			if t != nil {
+				return t
+			}
+			continue
+		}
+
+		idle_mutex.lock()
+		if w.must_stay_awake() {
+			idle_mutex.unlock()
+			return nil
+		}
+		if atomic.load(&is_polling, atomic.seq_cst) == 0 {
+			idle_mutex.unlock()
+			continue
+		}
+		atomic.store(&w.parked, 1, atomic.relaxed)
+		w.next_idle = idle_workers
+		idle_workers = unsafe.ptr_of(w)
+		_ = atomic.add(&idle_count, 1, atomic.seq_cst)
+		idle_mutex.unlock()
+
+		if (w.can_steal() || w.has_queued()) && w.leave_idle_list() {
+			return nil
+		}
+		w.enter_blocked()
+		for atomic.load(&w.parked, atomic.acquire) != 0 {
+			futex_wait(&w.parked, 1)
+		}
+		w.leave_blocked()
+		return nil
+	}
+	return nil
+}
+
+// Call before a system call that can block, from a task. Another worker takes
+// over this one's tasks.
+extern runtime fn baf_task_block_begin() void {
+	w := current_worker()
+	var list TaskList
+	for t := w.pop(); t != nil; t = w.pop() {
+		list.add(t)
+	}
+	if list.count > 0 {
+		share_tasks(&list)
+	}
+	running := atomic.add(&unblocked_workers, -1, atomic.seq_cst) - 1
+	// Someone must stay free to run ready tasks and, while tasks wait for
+	// timers or events, to poll for them. If every worker were blocked, a
+	// sleeping task would not wake before a system call returned.
+	if has_shared_tasks() ||
+		running <= 0 && atomic.load(&is_polling, atomic.seq_cst) == 0 && has_poll_sources() {
+		wake_worker(true)
+	}
+	w.enter_blocked()
+}
+
+extern runtime fn baf_task_block_end() void {
+	_ = atomic.add(&unblocked_workers, 1, atomic.relaxed)
+	current_worker().leave_blocked()
+}

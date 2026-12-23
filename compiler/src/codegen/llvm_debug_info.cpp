@@ -4,7 +4,7 @@
 // file ("net/http/server.baf") and its compilation directory is the package's
 // real directory. Files are named by their base name in that directory, so
 // debuggers find the sources, and the runtime's stack traces map a directory
-// back to the import path through the compile units (runtime/src/trace.cpp).
+// back to the import path through the compile units (std/runtime/trace.baf).
 //
 // Debug builds describe functions, types and local variables. Optimized
 // builds describe only functions (with inlined calls) and lines, which is

@@ -1,0 +1,700 @@
+// Tasks and the workers that run them. Each worker is a thread with a queue of
+// ready tasks. A task runs until it parks, and then goes on on any worker.
+
+import (
+	"atomic"
+	"hint"
+	"sys"
+	"unsafe"
+)
+
+const queue_capacity u32 = 256
+const max_workers i64 = 128
+const max_task_threads i64 = 64
+// How many finished tasks a worker keeps, how many it moves at a time, and how
+// many all workers share.
+const worker_free_tasks i64 = 64
+const free_task_batch i64 = 32
+const shared_free_tasks i64 = 4096
+
+type Task struct {
+	// The address of the newest RootFrame. The offsets of the first three
+	// fields are fixed, see __morestack.
+	roots         u64
+	// The stack segment that the task runs on, and its limit. Both are 0 for
+	// the main task, which runs on the thread's own stack.
+	segment       unsafe.Ptr<Segment>
+	stack_guard   u64
+	// The stack pointer while the task does not run.
+	sp            u64
+	// The task calls code(env), or child_runner(scope, code, env).
+	code          u64
+	env           u64
+	child_runner  u64
+	scope         u64
+	// The newest of the task's local bindings. Children start with it, and the
+	// list never changes in place.
+	locals        u64
+	// The next task in the queue or list that this one is in.
+	next          unsafe.Ptr<Task>
+	all_previous  unsafe.Ptr<Task>
+	all_next      unsafe.Ptr<Task>
+	// The mark phase that has the task's roots: task_scan_epoch once they were
+	// scanned, plus scan_busy before that.
+	scan_epoch    u64
+	// The address of the innermost CancelNode, or 0.
+	cancel_node   u64
+	park_state    i32
+	woken_by      i32
+	// The futex or semaphore that the task waits for.
+	wait_addr     u64
+	wake_time     i64
+	timer_index   i64
+	has_timer     bool
+	is_main       bool
+	wait_side     unsafe.Ptr<PollSide>
+	poll_previous unsafe.Ptr<Task>
+	poll_next     unsafe.Ptr<Task>
+	stack         TaskStack
+}
+
+const worker_running i32 = 0
+const worker_blocked i32 = 1
+
+// Starts with the fields of ThreadHeader. The padding keeps words that other
+// workers write apart from those that only this one uses.
+type Worker struct {
+	self            u64
+	current         unsafe.Ptr<Task>
+	cache           u64
+	// The stack pointer of the scheduler while a task runs, whose offset is
+	// fixed, see __morestack.
+	scheduler_sp    u64
+	next_idle       unsafe.Ptr<Worker>
+	// What to call with the task that parks and this argument.
+	after_park      u64
+	after_park_arg  u64
+	free_tasks      unsafe.Ptr<Task>
+	free_task_count i64
+	reserved        [5]u64
+	stack_guard     u64
+	stack_cache     StackCache
+	tick            u32
+	random          u32
+	tid             i32
+	padding1        [8]u64
+	// The next task to run or steal, and one past the last.
+	queue_head      u32
+	padding2        [8]u64
+	queue_tail      u32
+	padding3        [8]u64
+	queue           [256]u64
+	// Whether a pause has to wait for this worker.
+	state           i32
+	// Nonzero while the worker sleeps on it, in the list of idle workers.
+	parked          i32
+	padding4        [8]u64
+	// Tasks that this worker started, minus those that finished on it.
+	live_tasks      i64
+	padding5        [8]u64
+	gc_cache        ThreadCache
+}
+
+var main_worker Worker
+var main_task Task
+
+// The addresses of the workers. They are never freed.
+var workers [max_workers]u64
+var worker_count i64
+var workers_mutex Mutex
+// How many workers run tasks at once.
+var target_workers i64
+// Workers that are not in a blocking system call.
+var unblocked_workers i64
+
+var tasks_mutex Mutex
+// Every task, including finished ones that wait for reuse.
+var all_tasks unsafe.Ptr<Task>
+
+var shared_mutex Mutex
+// Ready tasks that any worker can take.
+var shared_tasks TaskList
+
+var free_tasks_mutex Mutex
+var free_tasks TaskList
+
+// The task that waits for all others to finish.
+var drain_mutex Mutex
+var drain_waiter unsafe.Ptr<Task>
+var is_draining i32
+
+runtime fn current_worker() *Worker {
+	return unsafe.ref_from<Worker>(thread_word(0))
+}
+
+runtime fn current_task() *Task {
+	return unsafe.ref_from<Task>(thread_word(8))
+}
+
+runtime fn worker_at(i i64) *Worker {
+	return unsafe.ref_from<Worker>(atomic.load(&workers[i], atomic.relaxed))
+}
+
+runtime fn task_at(addr u64) *Task {
+	return unsafe.ref_from<Task>(addr)
+}
+
+runtime fn (t *Task) address() u64 {
+	return unsafe.ptr_of(t).addr()
+}
+
+type TaskList struct {
+	head  unsafe.Ptr<Task>
+	tail  unsafe.Ptr<Task>
+	count i64
+}
+
+runtime fn (list *TaskList) add(t *Task) void {
+	t.next = null<Task>()
+	p := unsafe.ptr_of(t)
+	if list.head.is_null() {
+		list.head = p
+	} else {
+		list.tail.ref().next = p
+	}
+	list.tail = p
+	list.count++
+}
+
+// Removes the first task. Returns nil if there is none.
+runtime fn (list *TaskList) take() *Task {
+	first := list.head
+	if first.is_null() {
+		return nil
+	}
+	t := first.ref()
+	list.head = t.next
+	if list.head.is_null() {
+		list.tail = null<Task>()
+	}
+	t.next = null<Task>()
+	list.count--
+	return t
+}
+
+// Moves the tasks of other to the end of list.
+runtime fn (list *TaskList) append(other *TaskList) void {
+	if other.head.is_null() {
+		return
+	}
+	if list.head.is_null() {
+		list.head = other.head
+	} else {
+		list.tail.ref().next = other.head
+	}
+	list.tail = other.tail
+	list.count += other.count
+	*other = TaskList{}
+}
+
+runtime fn share_tasks(list *TaskList) void {
+	shared_mutex.lock()
+	shared_tasks.append(list)
+	shared_mutex.unlock()
+}
+
+runtime fn has_shared_tasks() bool {
+	return atomic.load(&shared_tasks.count, atomic.seq_cst) > 0
+}
+
+runtime fn (w *Worker) slot(index u32) *u64 {
+	return &w.queue[i64(index & (queue_capacity - 1))]
+}
+
+runtime fn (w *Worker) has_queued() bool {
+	return atomic.load(&w.queue_head, atomic.seq_cst) != atomic.load(&w.queue_tail, atomic.seq_cst)
+}
+
+// Adds a task to this worker's own queue. Returns false if it is full.
+runtime fn (w *Worker) push(t *Task) bool {
+	tail := atomic.load(&w.queue_tail, atomic.relaxed)
+	if tail - atomic.load(&w.queue_head, atomic.acquire) >= queue_capacity {
+		return false
+	}
+	atomic.store(w.slot(tail), t.address(), atomic.relaxed)
+	atomic.store(&w.queue_tail, tail + 1, atomic.release)
+	return true
+}
+
+// The same, but if the queue is full it moves half of it to the shared tasks.
+runtime fn (w *Worker) push_or_share(t *Task) void {
+	for !w.push(t) {
+		var batch [128]u64
+		n := queue_capacity / 2
+		head := atomic.load(&w.queue_head, atomic.acquire)
+		for i := u32(0); i < n; i++ {
+			batch[i64(i)] = atomic.load(w.slot(head + i), atomic.relaxed)
+		}
+		// This fails if another worker stole some.
+		if atomic.compare_and_swap(&w.queue_head, head, head + n, atomic.seq_cst, atomic.relaxed) {
+			var list TaskList
+			for i := u32(0); i < n; i++ {
+				list.add(task_at(batch[i64(i)]))
+			}
+			list.add(t)
+			share_tasks(&list)
+			return
+		}
+	}
+}
+
+// Takes the next task of this worker's own queue, or returns nil.
+runtime fn (w *Worker) pop() *Task {
+	for {
+		head := atomic.load(&w.queue_head, atomic.relaxed)
+		if head == atomic.load(&w.queue_tail, atomic.acquire) {
+			return nil
+		}
+		t := atomic.load(w.slot(head), atomic.relaxed)
+		if atomic.compare_and_swap(&w.queue_head, head, head + 1, atomic.seq_cst, atomic.relaxed) {
+			return task_at(t)
+		}
+	}
+	return nil
+}
+
+// Takes half of the tasks in the queue of another worker, while this one's is
+// empty. Returns one of them and queues the rest, or returns nil.
+runtime fn (w *Worker) steal_from(victim *Worker) *Task {
+	for {
+		head := atomic.load(&victim.queue_head, atomic.acquire)
+		available := i32(atomic.load(&victim.queue_tail, atomic.seq_cst) - head)
+		if available <= 0 {
+			return nil
+		}
+		n := (u32(available) + 1) / 2
+		if n > queue_capacity / 2 {
+			n = queue_capacity / 2
+		}
+		first := atomic.load(victim.slot(head), atomic.relaxed)
+		// Nobody reads these slots before the tail moves.
+		tail := atomic.load(&w.queue_tail, atomic.relaxed)
+		for i := u32(1); i < n; i++ {
+			atomic.store(w.slot(tail + i - 1), atomic.load(victim.slot(head + i), atomic.relaxed), atomic.relaxed)
+		}
+		if atomic.compare_and_swap(&victim.queue_head, head, head + n, atomic.seq_cst, atomic.relaxed) {
+			if n > 1 {
+				atomic.store(&w.queue_tail, tail + n - 1, atomic.release)
+			}
+			return task_at(first)
+		}
+	}
+	return nil
+}
+
+// Takes one of the shared tasks and queues this worker's part of the rest.
+runtime fn (w *Worker) take_shared() *Task {
+	if atomic.load(&shared_tasks.count, atomic.acquire) == 0 {
+		return nil
+	}
+	shared_mutex.lock()
+	first := shared_tasks.take()
+	n := i64(31)
+	if target_workers > 1 && shared_tasks.count / target_workers < n {
+		n = shared_tasks.count / target_workers
+	}
+	for ; n > 0 && !shared_tasks.head.is_null(); n-- {
+		if atomic.load(&w.queue_tail, atomic.relaxed) - atomic.load(&w.queue_head, atomic.acquire) >= queue_capacity {
+			break
+		}
+		_ = w.push(shared_tasks.take())
+	}
+	shared_mutex.unlock()
+	return first
+}
+
+// Makes a task ready to run, and wakes a worker for it if none is looking.
+runtime fn make_ready(t *Task) void {
+	current_worker().push_or_share(t)
+	if target_workers <= 1 {
+		return
+	}
+	can_start := atomic.load(&worker_count, atomic.relaxed) < target_workers
+	if !can_start && atomic.load(&idle_count, atomic.relaxed) == 0 && atomic.load(&is_polling, atomic.relaxed) == 0 {
+		return
+	}
+	atomic.fence(atomic.seq_cst)
+	if can_start || atomic.load(&spinning_workers, atomic.seq_cst) == 0 && has_sleeping_worker() {
+		wake_worker(false)
+	}
+}
+
+// Whether an idle worker is parked, or polls and was not woken yet.
+runtime fn has_sleeping_worker() bool {
+	return atomic.load(&idle_count, atomic.relaxed) > 0 ||
+		atomic.load(&is_polling, atomic.relaxed) != 0 && atomic.load(&poll_wake_pending, atomic.relaxed) == 0
+}
+
+runtime fn make_all_ready(list *TaskList) void {
+	n := list.count
+	if n == 0 {
+		return
+	}
+	share_tasks(list)
+	if n > target_workers {
+		n = target_workers
+	}
+	for ; n > 0; n-- {
+		wake_worker(false)
+	}
+}
+
+// Stops the running task and calls after(task, arg) on the scheduler's stack.
+// That function hands the task to whatever makes it ready again.
+runtime fn park(after u64, arg u64) void {
+	w := current_worker()
+	w.after_park = after
+	w.after_park_arg = arg
+	t := w.current.ref()
+	// The scheduler's stack has no limit. The scheduler sets the task's again
+	// before it goes on.
+	set_stack_guard(0)
+	switch_context(&t.sp, w.scheduler_sp)
+}
+
+runtime fn (w *Worker) finish_park() void {
+	t := w.current.ref()
+	w.current = null<Task>()
+	// Before the call, which may let the task go on on another worker.
+	t.trim_stack(w)
+	unsafe.func_from<fn(u64) void>(w.after_park, t.address())(w.after_park_arg)
+}
+
+// The entry of the main worker's scheduler, when the main task first parks.
+runtime fn run_main_scheduler() void {
+	w := current_worker()
+	w.finish_park()
+	w.run_tasks()
+}
+
+runtime fn (w *Worker) run_tasks() void {
+	for {
+		t := w.find_task()
+		hand_off_polling()
+		w.current = unsafe.ptr_of(t)
+		t.ensure_scanned()
+		set_stack_guard(t.stack_guard)
+		switch_context(&w.scheduler_sp, t.sp)
+		w.finish_park()
+	}
+}
+
+// Sets the fields that a new task and a reused one start with.
+runtime fn (t *Task) reset() void {
+	t.roots = 0
+	t.next = null<Task>()
+	t.wait_addr = 0
+	t.has_timer = false
+	t.park_state = park_none
+	t.woken_by = woken_by_none
+	t.wait_side = null<PollSide>()
+	t.reset_stack()
+}
+
+// Takes a finished task for reuse, or returns nil.
+runtime fn (w *Worker) take_free_task() *Task {
+	if w.free_tasks.is_null() {
+		if atomic.load(&free_tasks.count, atomic.relaxed) == 0 {
+			return nil
+		}
+		free_tasks_mutex.lock()
+		for w.free_task_count < free_task_batch {
+			t := free_tasks.take()
+			if t == nil {
+				break
+			}
+			t.next = w.free_tasks
+			w.free_tasks = unsafe.ptr_of(t)
+			w.free_task_count++
+		}
+		free_tasks_mutex.unlock()
+		if w.free_tasks.is_null() {
+			return nil
+		}
+	}
+	t := w.free_tasks.ref()
+	w.free_tasks = t.next
+	w.free_task_count--
+	return t
+}
+
+@hint.NoInline{}
+runtime fn (w *Worker) make_task() *Task {
+	block := alloc_block(u64(unsafe.size_of<Task>()))
+	if block == 0 {
+		return nil
+	}
+	t := task_at(block)
+	if !t.make_stack(w) {
+		free_block(block)
+		return nil
+	}
+	tasks_mutex.lock()
+	t.scan_epoch = atomic.load(&task_scan_epoch, atomic.relaxed)
+	t.all_next = all_tasks
+	all_tasks.ref().all_previous = unsafe.ptr_of(t)
+	all_tasks = unsafe.ptr_of(t)
+	tasks_mutex.unlock()
+	return t
+}
+
+runtime fn (w *Worker) destroy_task(t *Task) void {
+	t.ensure_scanned()
+	tasks_mutex.lock()
+	if scan_cursor == t.address() {
+		atomic.store(&scan_cursor, t.all_next.addr(), atomic.release)
+	}
+	if t.all_previous.is_null() {
+		all_tasks = t.all_next
+	} else {
+		t.all_previous.ref().all_next = t.all_next
+	}
+	if !t.all_next.is_null() {
+		t.all_next.ref().all_previous = t.all_previous
+	}
+	tasks_mutex.unlock()
+	t.free_stack(w)
+	free_block(t.address())
+}
+
+// Keeps a finished task for reuse.
+runtime fn (w *Worker) recycle_task(t *Task) void {
+	if w.free_task_count >= worker_free_tasks {
+		var excess TaskList
+		free_tasks_mutex.lock()
+		for i := 0; i < free_task_batch; i++ {
+			old := w.free_tasks.ref()
+			w.free_tasks = old.next
+			w.free_task_count--
+			if free_tasks.count < shared_free_tasks {
+				free_tasks.add(old)
+			} else {
+				excess.add(old)
+			}
+		}
+		free_tasks_mutex.unlock()
+		for old := excess.take(); old != nil; old = excess.take() {
+			w.destroy_task(old)
+		}
+	}
+	t.next = w.free_tasks
+	w.free_tasks = unsafe.ptr_of(t)
+	w.free_task_count++
+}
+
+runtime fn count_live_tasks() i64 {
+	n := 0
+	for i := 0; i < atomic.load(&worker_count, atomic.acquire); i++ {
+		n += atomic.load(&worker_at(i).live_tasks, atomic.acquire)
+	}
+	return n
+}
+
+// Wakes the task that drains if no other is left.
+runtime fn check_drained() void {
+	if hint.likely(atomic.load(&is_draining, atomic.seq_cst) == 0) {
+		return
+	}
+	drain_mutex.lock()
+	waiter := drain_waiter
+	if waiter.is_null() || count_live_tasks() > 1 {
+		drain_mutex.unlock()
+		return
+	}
+	drain_waiter = null<Task>()
+	drain_mutex.unlock()
+	make_ready(waiter.ref())
+}
+
+runtime fn after_exit(t *Task, _ u64) void {
+	w := current_worker()
+	atomic.store(&w.live_tasks, w.live_tasks - 1, atomic.release)
+	w.recycle_task(t)
+	check_drained()
+}
+
+runtime fn after_drain(t *Task, _ u64) void {
+	drain_mutex.lock()
+	drain_waiter = unsafe.ptr_of(t)
+	drain_mutex.unlock()
+	check_drained()
+}
+
+runtime fn after_yield(t *Task, _ u64) void {
+	current_worker().push_or_share(t)
+}
+
+// The entry of every task except the main one.
+runtime fn run_task() void {
+	t := current_task()
+	if t.child_runner != 0 {
+		unsafe.func_from<fn(u64, u64) void>(t.child_runner, t.scope)(t.code, t.env)
+	} else {
+		unsafe.func_from<fn() void>(t.code, t.env)()
+	}
+	t.close_stack()
+	t.child_runner = 0
+	t.scope = 0
+	t.code = 0
+	t.env = 0
+	t.roots = 0
+	t.locals = 0
+	atomic.store(&t.cancel_node, 0, atomic.release)
+	park(unsafe.func_addr(after_exit), 0)
+	trap()
+}
+
+@hint.Cold{}
+runtime fn fail_to_start(what str, errno i64) void {
+	write_str(sys.stderr, "panic: ")
+	write_str(sys.stderr, what)
+	if errno != 0 {
+		write_str(sys.stderr, ", Linux errno ")
+		write_int(sys.stderr, errno)
+	}
+	finish(nil)
+}
+
+runtime fn start_task(code u64, env u64, child_runner u64, scope u64, cancel_node u64) void {
+	w := current_worker()
+	t := w.take_free_task()
+	if t != nil {
+		// It may still be on the markers' list.
+		t.ensure_scanned()
+	} else {
+		t = w.make_task()
+		if t == nil {
+			fail_to_start("out of memory creating task", 0)
+		}
+	}
+	t.reset()
+	t.code = code
+	t.env = env
+	t.child_runner = child_runner
+	t.scope = scope
+	t.locals = w.current.ref().locals
+	atomic.store(&t.cancel_node, cancel_node, atomic.release)
+	t.sp = new_context(t.stack_top(), unsafe.func_addr(run_task))
+	atomic.store(&w.live_tasks, w.live_tasks + 1, atomic.release)
+	make_ready(t)
+	// With a single worker, let new tasks run before there are too many.
+	if target_workers == 1 && i64(w.queue_tail - w.queue_head) >= worker_free_tasks {
+		park(unsafe.func_addr(after_yield), 0)
+	}
+}
+
+runtime fn address_of(p *u8) u64 {
+	return unsafe.ptr_of(p).addr()
+}
+
+// Starts a task that calls code(env).
+extern runtime fn baf_task_spawn_scoped(code *u8, env *u8, cancel_node u64) void {
+	start_task(address_of(code), address_of(env), 0, 0, cancel_node)
+}
+
+// Starts a task that calls runner(scope, code, env).
+extern runtime fn baf_task_spawn_child(runner *u8, scope *u8, code *u8, env *u8, cancel_node u64) void {
+	start_task(address_of(code), address_of(env), address_of(runner), address_of(scope), cancel_node)
+}
+
+// Waits until every other task has finished.
+extern runtime fn baf_task_drain() void {
+	atomic.store(&is_draining, 1, atomic.seq_cst)
+	for count_live_tasks() > 1 {
+		park(unsafe.func_addr(after_drain), 0)
+	}
+	atomic.store(&is_draining, 0, atomic.release)
+}
+
+// Returns the newest local binding of the running task.
+extern runtime fn baf_task_locals() *u8 {
+	if !baf_rt_threaded {
+		return nil
+	}
+	return unsafe.ref_from<u8>(current_task().locals)
+}
+
+extern runtime fn baf_task_set_locals(binding *u8) void {
+	if baf_rt_threaded {
+		current_task().locals = address_of(binding)
+	}
+}
+
+// Whether a mutex should wait a little for its holder, which can only help if
+// the holder runs on another worker and this one has nothing else to do.
+runtime fn can_spin() bool {
+	if target_workers <= 1 {
+		return false
+	}
+	w := current_worker()
+	return atomic.load(&w.queue_head, atomic.relaxed) == atomic.load(&w.queue_tail, atomic.relaxed)
+}
+
+// Starts the scheduler, on the main thread. roots has the addresses of the
+// global variables that hold references.
+extern runtime fn baf_task_init(roots *u8, count i64) void {
+	baf_gc_register_globals(roots, count)
+
+	t := &main_task
+	t.is_main = true
+	all_tasks = unsafe.ptr_of(t)
+
+	w := &main_worker
+	w.self = unsafe.ptr_of(w).addr()
+	w.current = unsafe.ptr_of(t)
+	w.cache = unsafe.ptr_of(&w.gc_cache).addr()
+	w.random = 0x12345678
+	w.live_tasks = 1
+	stack := map_stack(worker_stack_size, map_private_anonymous)
+	if stack == 0 {
+		fail_to_start("out of memory allocating scheduler stack", 0)
+	}
+	w.scheduler_sp = new_context(stack + worker_stack_size, unsafe.func_addr(run_main_scheduler))
+	workers[0] = w.self
+	worker_count = 1
+	unblocked_workers = 1
+	target_workers = cpu_count()
+	if target_workers > max_task_threads {
+		target_workers = max_task_threads
+	}
+
+	start_polling()
+	if !set_thread_pointer(w.self) {
+		fail_to_start("could not initialize native tasks", 0)
+	}
+	atomic.store(&tasks_started, 1, atomic.release)
+	baf_task_hooks = SchedulerHooks{
+		lock_heap: unsafe.func_addr(lock_world),
+		unlock_heap: unsafe.func_addr(unlock_world),
+		each_cache: unsafe.func_addr(visit_caches),
+		sum_pending: unsafe.func_addr(sum_pending),
+		stop_world: unsafe.func_addr(pause_workers),
+		resume_world: unsafe.func_addr(resume_workers),
+		running_workers: unsafe.func_addr(count_running),
+		mark_all_roots: unsafe.func_addr(visit_all_roots),
+		park_for_pause: unsafe.func_addr(wait_out_pause),
+		set_reclaiming: unsafe.func_addr(set_worker_reclaiming),
+		futex_wait: unsafe.func_addr(task_futex_wait),
+		futex_wake: unsafe.func_addr(task_futex_wake),
+		sleep: unsafe.func_addr(sleep_task),
+		can_spin: unsafe.func_addr(can_spin),
+		sem_acquire: unsafe.func_addr(task_sem_acquire),
+		sem_release: unsafe.func_addr(task_sem_release),
+		block_begin: unsafe.func_addr(baf_task_block_begin),
+		block_end: unsafe.func_addr(baf_task_block_end),
+		mark_open_roots: unsafe.func_addr(visit_open_roots),
+		scan_parked_tasks: unsafe.func_addr(scan_some_tasks),
+		task_scans_pending: unsafe.func_addr(has_unscanned_tasks),
+	}
+	baf_rt_threaded = true
+}

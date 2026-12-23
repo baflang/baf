@@ -1,0 +1,298 @@
+// Pauses of all workers for the garbage collector, and the roots of tasks.
+
+import (
+	"atomic"
+	"hint"
+	"unsafe"
+)
+
+// Held by the worker that uses the heap for itself.
+var world_mutex Mutex
+// Changes whenever a worker blocks during a pause, and when the pause ends.
+var world_changed i32
+
+// A task's frames change only while it runs, so the opening pause scans just
+// the running tasks and leaves the rest. Markers go through them from
+// scan_cursor, and a worker scans a task that is still left before it resumes
+// it. Either way the scan sees the frames as they were when the cycle opened,
+// which is what snapshot marking needs. New tasks join the list at its head,
+// behind the cursor, already marked as scanned.
+const scan_busy u64 = 1
+// Even. The opening pause advances it.
+var task_scan_epoch u64
+// The address of the next task for the markers, or 0. Written under tasks_mutex.
+var scan_cursor u64
+var running_task_scans i64
+
+runtime fn announce_change() void {
+	_ = atomic.add(&world_changed, 1, atomic.seq_cst)
+	futex_wake(&world_changed, wake_all)
+}
+
+runtime fn pause_requested() bool {
+	return atomic.load(&baf_stop_requested.value, atomic.seq_cst) != 0
+}
+
+runtime fn wait_for_resume() void {
+	for {
+		change := atomic.load(&world_changed, atomic.seq_cst)
+		if !pause_requested() {
+			return
+		}
+		futex_wait(&world_changed, change)
+	}
+}
+
+@hint.NoInline{}
+runtime fn (w *Worker) wait_out_pause() void {
+	for {
+		atomic.store(&w.state, worker_blocked, atomic.seq_cst)
+		announce_change()
+		wait_for_resume()
+		atomic.store(&w.state, worker_running, atomic.seq_cst)
+		if !pause_requested() {
+			return
+		}
+	}
+}
+
+runtime fn wait_out_pause() void {
+	current_worker().wait_out_pause()
+}
+
+runtime fn (w *Worker) pause_if_requested() void {
+	if atomic.load(&baf_stop_requested.value, atomic.acquire) != 0 {
+		w.wait_out_pause()
+	}
+}
+
+// Call before the worker's thread sleeps, so that pauses do not wait for it.
+runtime fn (w *Worker) enter_blocked() void {
+	atomic.store(&w.state, worker_blocked, atomic.seq_cst)
+	if hint.unlikely(pause_requested()) {
+		announce_change()
+	}
+}
+
+runtime fn (w *Worker) leave_blocked() void {
+	atomic.store(&w.state, worker_running, atomic.seq_cst)
+	if hint.unlikely(pause_requested()) {
+		w.wait_out_pause()
+	}
+}
+
+runtime fn set_worker_reclaiming(reclaiming u64) void {
+	if reclaiming != 0 {
+		current_worker().enter_blocked()
+	} else {
+		current_worker().leave_blocked()
+	}
+}
+
+// Takes world_mutex. Meanwhile the worker counts as blocked, since the holder
+// may pause the others.
+runtime fn lock_world() void {
+	w := current_worker()
+	for {
+		atomic.store(&w.state, worker_blocked, atomic.seq_cst)
+		if pause_requested() {
+			announce_change()
+			wait_for_resume()
+			continue
+		}
+		world_mutex.lock()
+		atomic.store(&w.state, worker_running, atomic.seq_cst)
+		if !pause_requested() {
+			return
+		}
+		world_mutex.unlock()
+	}
+}
+
+runtime fn unlock_world() void {
+	world_mutex.unlock()
+}
+
+runtime fn is_paused(self *Worker) bool {
+	for i := 0; i < atomic.load(&worker_count, atomic.acquire); i++ {
+		w := worker_at(i)
+		if w != self && atomic.load(&w.state, atomic.seq_cst) == worker_running {
+			return false
+		}
+	}
+	return true
+}
+
+runtime fn pause_workers() void {
+	self := current_worker()
+	atomic.store(&baf_stop_requested.value, 1, atomic.seq_cst)
+	for {
+		change := atomic.load(&world_changed, atomic.seq_cst)
+		for i := 0; i < 65; i++ {
+			if is_paused(self) {
+				return
+			}
+			atomic.spin_hint()
+		}
+		futex_wait(&world_changed, change)
+	}
+}
+
+runtime fn resume_workers() void {
+	atomic.store(&baf_stop_requested.value, 0, atomic.seq_cst)
+	announce_change()
+}
+
+runtime fn count_running() u32 {
+	n := u32(0)
+	for i := 0; i < atomic.load(&worker_count, atomic.acquire); i++ {
+		if atomic.load(&worker_at(i).state, atomic.relaxed) == worker_running {
+			n++
+		}
+	}
+	return n
+}
+
+// Calls visit with the address of each worker's ThreadCache.
+runtime fn visit_caches(visit u64) void {
+	for i := 0; i < atomic.load(&worker_count, atomic.acquire); i++ {
+		call_hook_with(visit, worker_at(i).cache)
+	}
+}
+
+runtime fn sum_pending(objects *u64, n *u64) void {
+	for i := 0; i < atomic.load(&worker_count, atomic.acquire); i++ {
+		cache := &worker_at(i).gc_cache
+		*objects += atomic.load(&cache.pending_objects, atomic.relaxed)
+		*n += atomic.load(&cache.pending_bytes, atomic.relaxed)
+	}
+}
+
+runtime fn visit_root_at(visit u64, value u64, context u64) void {
+	if value != 0 {
+		unsafe.func_from<fn(u64) void>(visit, value)(context)
+	}
+}
+
+runtime fn (t *Task) visit_roots(visit u64, context u64) void {
+	visit_root_at(visit, t.env, context)
+	visit_root_at(visit, t.scope, context)
+	visit_root_at(visit, t.locals, context)
+	walk_frames(t.roots, visit, context)
+}
+
+runtime fn visit_globals(visit u64, context u64) void {
+	for i := 0; i < global_root_count; i++ {
+		visit_root_at(visit, global_roots.add(i).load().load(), context)
+	}
+}
+
+runtime fn visit_all_roots(visit u64, context u64) void {
+	visit_globals(visit, context)
+	for t := all_tasks; !t.is_null(); t = t.ref().all_next {
+		t.ref().visit_roots(visit, context)
+	}
+}
+
+// Runs in the opening pause.
+runtime fn visit_open_roots(visit u64, context u64) void {
+	visit_globals(visit, context)
+	epoch := task_scan_epoch + 2
+	atomic.store(&task_scan_epoch, epoch, atomic.relaxed)
+	// Tasks on workers, even in a system call, may change their frames once
+	// the pause ends.
+	for i := 0; i < worker_count; i++ {
+		t := worker_at(i).current
+		if !t.is_null() && t.ref().scan_epoch != epoch {
+			t.ref().visit_roots(visit, context)
+			t.ref().scan_epoch = epoch
+		}
+	}
+	tasks_mutex.lock()
+	atomic.store(&scan_cursor, all_tasks.addr(), atomic.release)
+	tasks_mutex.unlock()
+}
+
+runtime fn visit_task_roots(visit u64, context u64, task u64) void {
+	task_at(task).visit_roots(visit, context)
+}
+
+// Call before the task runs, is reused, or is freed. Outside of a mark phase,
+// or once the task is scanned, this is one comparison.
+runtime fn (t *Task) ensure_scanned() void {
+	epoch := atomic.load(&task_scan_epoch, atomic.relaxed)
+	if hint.unlikely(atomic.load(&t.scan_epoch, atomic.relaxed) != epoch) {
+		t.scan_before_use(epoch)
+	}
+}
+
+@hint.NoInline{}
+runtime fn (t *Task) scan_before_use(epoch u64) void {
+	// Counted first, so that the cycle cannot close in between.
+	_ = atomic.add(&running_task_scans, 1, atomic.seq_cst)
+	for {
+		seen := atomic.load(&t.scan_epoch, atomic.acquire)
+		if seen == epoch {
+			break
+		}
+		if seen == epoch | scan_busy {
+			atomic.spin_hint() // A marker is at it.
+		} else if atomic.compare_and_swap(&t.scan_epoch, seen, epoch | scan_busy, atomic.acq_rel, atomic.acquire) {
+			_ = baf_gc_shade_roots(unsafe.func_addr(visit_task_roots), t.address())
+			atomic.store(&t.scan_epoch, epoch, atomic.release)
+			break
+		}
+	}
+	_ = atomic.add(&running_task_scans, -1, atomic.seq_cst)
+}
+
+type TaskBatch struct {
+	tasks [64]u64
+	count i64
+}
+
+runtime fn visit_batch_roots(visit u64, context u64, batch u64) void {
+	b := unsafe.ref_from<TaskBatch>(batch)
+	for i := 0; i < b.count; i++ {
+		task_at(b.tasks[i]).visit_roots(visit, context)
+	}
+}
+
+// Scans up to limit tasks that the opening pause left. Returns the number of
+// roots and tasks, or 0 if there was no task left to claim.
+runtime fn scan_some_tasks(limit u64) u64 {
+	if atomic.load(&scan_cursor, atomic.acquire) == 0 {
+		return 0
+	}
+	var batch TaskBatch
+	n := i64(smaller(limit, 64))
+	epoch := atomic.load(&task_scan_epoch, atomic.relaxed)
+	_ = atomic.add(&running_task_scans, 1, atomic.seq_cst)
+	tasks_mutex.lock()
+	next := scan_cursor
+	for next != 0 && batch.count < n {
+		t := task_at(next)
+		seen := atomic.load(&t.scan_epoch, atomic.acquire)
+		if seen != epoch && seen != epoch | scan_busy &&
+			atomic.compare_and_swap(&t.scan_epoch, seen, epoch | scan_busy, atomic.acq_rel, atomic.relaxed) {
+			batch.tasks[batch.count] = next
+			batch.count++
+		}
+		next = t.all_next.addr()
+	}
+	atomic.store(&scan_cursor, next, atomic.release)
+	tasks_mutex.unlock()
+	words := u64(0)
+	if batch.count > 0 {
+		words = baf_gc_shade_roots(unsafe.func_addr(visit_batch_roots), unsafe.ptr_of(&batch).addr())
+		for i := 0; i < batch.count; i++ {
+			atomic.store(&task_at(batch.tasks[i]).scan_epoch, epoch, atomic.release)
+		}
+	}
+	_ = atomic.add(&running_task_scans, -1, atomic.seq_cst)
+	return words + u64(batch.count)
+}
+
+runtime fn has_unscanned_tasks() bool {
+	return atomic.load(&running_task_scans, atomic.seq_cst) != 0 || atomic.load(&scan_cursor, atomic.seq_cst) != 0
+}

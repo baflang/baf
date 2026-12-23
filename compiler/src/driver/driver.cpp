@@ -1,6 +1,5 @@
 #include "driver/driver.hpp"
 
-#include "codegen/embedded_runtime.hpp"
 #include "diag/diagnostic.hpp"
 #include "driver/build_cache.hpp"
 #include "driver/loader.hpp"
@@ -434,21 +433,6 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
 
     const std::string out_bin = opts.output_path.empty() ? prog.output_name : opts.output_path;
 
-    TempFileGuard rt_archive_guard{make_temp_path("baf_rt", ".a")};
-    {
-        std::ofstream rt_ofs(rt_archive_guard.path, std::ios::binary);
-        if (!rt_ofs) {
-            return std::unexpected(
-                std::format("cannot write runtime archive '{}'", rt_archive_guard.path));
-        }
-        rt_ofs.write(reinterpret_cast<const char*>(kEmbeddedRuntimeArchive),
-                     static_cast<std::streamsize>(kEmbeddedRuntimeArchiveSize));
-        if (!rt_ofs) {
-            return std::unexpected(
-                std::format("failed writing runtime archive '{}'", rt_archive_guard.path));
-        }
-    }
-
     LibraryInputs inputs;
     if (!libraries.empty()) {
         auto found = library_inputs(prog.link, libraries);
@@ -461,10 +445,9 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
     link_args.push_back(obj_guard.path.c_str());
     const std::string runtime_object = runtime.object();
     if (prog.has_prebuilt_runtime()) {
+        // Before the libraries, whose libgcc also has a __morestack.
         link_args.push_back(runtime_object.c_str());
     }
-    // Before the libraries, whose libgcc also has a __morestack.
-    link_args.push_back(rt_archive_guard.path.c_str());
     for (const auto& input : inputs.after) link_args.push_back(input.c_str());
     if (strip) {
         link_args.push_back("--strip-debug");

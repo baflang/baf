@@ -1,3 +1,4 @@
+#include "codegen/target.hpp"
 #include "codegen/llvm_codegen_internal.hpp"
 
 #include <llvm/Analysis/CGSCCPassManager.h>
@@ -48,6 +49,14 @@ void ensure_llvm_targets_initialized() {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
         llvm::InitializeNativeTargetAsmParser();
+        // Releases contain only the native target.
+#if !defined(BAF_NATIVE_TARGET_ONLY)
+        llvm::InitializeAllTargetInfos();
+        llvm::InitializeAllTargets();
+        llvm::InitializeAllTargetMCs();
+        llvm::InitializeAllAsmPrinters();
+        llvm::InitializeAllAsmParsers();
+#endif
     });
 }
 
@@ -83,7 +92,7 @@ void CodegenImpl::report_heap_escape(std::string_view file, SourceSpan span, std
 bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
     ensure_llvm_targets_initialized();
 
-    llvm::Triple target_triple(llvm::sys::getDefaultTargetTriple());
+    llvm::Triple target_triple(target_triple_name());
     if (!target_triple.isOSLinux() ||
         (target_triple.getArch() != llvm::Triple::x86_64 &&
          target_triple.getArch() != llvm::Triple::aarch64)) {

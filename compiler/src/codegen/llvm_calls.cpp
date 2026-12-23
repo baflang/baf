@@ -84,7 +84,10 @@ llvm::AtomicOrdering to_llvm_ordering(const ConstVal& order) {
 // Returns the address of the word at a constant byte offset from the thread pointer.
 llvm::Value* CodegenImpl::thread_word_ptr(llvm::Value* offset) {
     if (mod_->getTargetTriple().getArch() == llvm::Triple::aarch64) {
-        llvm::Value* base = builder_.CreateIntrinsic(llvm::Intrinsic::thread_pointer, {ptr_ty_}, {});
+        // A task can go on on another thread after a context switch. LLVM would
+        // keep the result of llvm.thread.pointer across that.
+        auto* type = llvm::FunctionType::get(ptr_ty_, false);
+        llvm::Value* base = builder_.CreateCall(llvm::InlineAsm::get(type, "mrs $0, tpidr_el0", "=r", true));
         return builder_.CreateGEP(i8_ty_, base, offset);
     }
     constexpr unsigned fs_address_space = 257;

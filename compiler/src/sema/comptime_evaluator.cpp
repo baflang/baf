@@ -3,7 +3,7 @@
 #include "sema/typechecker_internal.hpp"
 
 // Which bytes the runtime scans for is part of a compiled regexp.
-#include "../../../runtime/src/rare_pair.hpp"
+#include "sema/rare_pair.hpp"
 
 #include <algorithm>
 #include <bit>

@@ -1,0 +1,347 @@
+// Lets tasks wait until files are ready, with an edge-triggered epoll instance.
+
+import (
+	"atomic"
+	"sys"
+	"unsafe"
+)
+
+const epoll_in u64 = 0x1
+const epoll_out u64 = 0x4
+const epoll_error u64 = 0x8
+const epoll_hang_up u64 = 0x10
+const epoll_read_hang_up u64 = 0x2000
+const epoll_edge u64 = 0x80000000
+
+const epoll_ctl_add u64 = 1
+const epoll_ctl_remove u64 = 2
+const epoll_ctl_modify u64 = 3
+
+const errno_no_system_call i64 = 38
+const poll_batch i64 = 128
+
+// Reading from or writing to a descriptor.
+type PollSide struct {
+	// Set by an event that found no task to wake. The next wait takes it.
+	is_ready u32
+	waiters  unsafe.Ptr<Task>
+}
+
+type PollDesc struct {
+	mutex      Mutex
+	has_write  i32
+	is_closing bool
+	reading    PollSide
+	writing    PollSide
+	next_free  unsafe.Ptr<PollDesc>
+}
+
+const poll_desc_block u64 = 65536
+const poll_desc_size u64 = 64
+
+var free_polls_mutex Mutex
+var free_polls unsafe.Ptr<PollDesc>
+var open_polls i64
+
+var epoll_fd i64 = -1
+// Written to interrupt the worker that polls.
+var poll_wake_fd i64 = -1
+var poll_wake_pending i32
+// Only the worker that polls uses it.
+var poll_events [256]u64
+
+runtime fn has_poll_sources() bool {
+	return atomic.load(&open_polls, atomic.acquire) > 0 || atomic.load(&timer_count, atomic.acquire) > 0
+}
+
+// Registers fd or changes its events. Later events carry data.
+runtime fn control_epoll(op u64, fd i64, events u64, data u64) i64 {
+	var event [2]u64
+	at := unsafe.ptr_of(&event[0]).cast<u8>()
+	store_u32(at, 0, events)
+	store_u64(at, epoll_data_offset, data)
+	return sys.syscall6(sys_epoll_ctl, u64(epoll_fd), op, u64(fd), at.addr(), 0, 0)
+}
+
+runtime fn start_polling() void {
+	epoll_fd = sys.syscall1(sys_epoll_create1, open_close_on_exec)
+	if epoll_fd < 0 {
+		fail_to_start("could not create epoll instance", -epoll_fd)
+	}
+	poll_wake_fd = sys.syscall3(sys_eventfd2, 0, event_nonblock_cloexec, 0)
+	if poll_wake_fd < 0 {
+		fail_to_start("could not create eventfd", -poll_wake_fd)
+	}
+	r := control_epoll(epoll_ctl_add, poll_wake_fd, epoll_in | epoll_edge, 0)
+	if r < 0 {
+		fail_to_start("could not register eventfd with epoll", -r)
+	}
+}
+
+runtime fn interrupt_poll() void {
+	if atomic.swap(&poll_wake_pending, 1, atomic.seq_cst) == 0 {
+		one := u64(1)
+		_ = sys.syscall3(sys.sys_write, u64(poll_wake_fd), unsafe.ptr_of(&one).addr(), 8)
+	}
+}
+
+runtime fn clear_interrupt() void {
+	count := u64(0)
+	for sys.syscall3(sys.sys_read, u64(poll_wake_fd), unsafe.ptr_of(&count).addr(), 8) == -errno_interrupted {}
+	atomic.store(&poll_wake_pending, 0, atomic.release)
+}
+
+// Waits for events for at most timeout nanoseconds, or forever if it is negative.
+runtime fn wait_for_events(timeout i64) i64 {
+	events := unsafe.ptr_of(&poll_events[0]).addr()
+	if timeout > 0 {
+		time := [2]i64{timeout / 1000000000, timeout % 1000000000}
+		n := sys.syscall6(sys_epoll_pwait2, u64(epoll_fd), events, u64(poll_batch), unsafe.ptr_of(&time[0]).addr(), 0, 8)
+		if n != -errno_no_system_call {
+			return n
+		}
+		timeout = (timeout + 999999) / 1000000
+	}
+	return sys.syscall6(sys_epoll_pwait, u64(epoll_fd), events, u64(poll_batch), u64(timeout), 0, 0)
+}
+
+// Returns the tasks whose timers and events are due. If blocking, it waits
+// until there are some, or until interrupt_poll. The caller has set is_polling.
+runtime fn (w *Worker) poll(blocking bool) TaskList {
+	var list TaskList
+	timeout := take_due_timers(&list)
+	if list.count > 0 {
+		return list
+	}
+	n := i64(0)
+	if !blocking {
+		if atomic.load(&open_polls, atomic.acquire) == 0 {
+			return list
+		}
+		n = wait_for_events(0)
+	} else {
+		w.enter_blocked()
+		n = wait_for_events(timeout)
+		w.leave_blocked()
+	}
+	for i := 0; i < n; i++ {
+		event := unsafe.ptr_of(&poll_events[0]).cast<u8>().add(i * epoll_event_size)
+		data := event.add(epoll_data_offset).cast<u64>().load_unaligned()
+		if data == 0 {
+			clear_interrupt()
+			continue
+		}
+		events := u64(event.cast<u32>().load())
+		is_closed := events & (epoll_error | epoll_hang_up | epoll_read_hang_up) != 0
+		p := unsafe.ref_from<PollDesc>(data)
+		p.mutex.lock()
+		if is_closed || events & epoll_in != 0 {
+			p.reading.wake(&list)
+		}
+		if is_closed || events & epoll_out != 0 {
+			p.writing.wake(&list)
+		}
+		p.mutex.unlock()
+	}
+	if timeout >= 0 {
+		_ = take_due_timers(&list)
+	}
+	return list
+}
+
+// Adds the waiting tasks to list. If there are none, it leaves the side ready.
+runtime fn (side *PollSide) wake(list *TaskList) void {
+	woke := false
+	p := side.waiters
+	side.waiters = null<Task>()
+	for !p.is_null() {
+		t := p.ref()
+		p = t.poll_next
+		t.poll_previous = null<Task>()
+		t.poll_next = null<Task>()
+		t.wait_side = null<PollSide>()
+		if t.claim_wake() {
+			t.woken_by = woken_by_poll
+			list.add(t)
+			woke = true
+		}
+	}
+	if !woke {
+		atomic.store(&side.is_ready, 1, atomic.release)
+	}
+}
+
+// Returns false if the side is ready, or if the descriptor is closed.
+runtime fn (p *PollDesc) add_waiter(side *PollSide, t *Task) bool {
+	p.mutex.lock()
+	must_wait := !p.is_closing && atomic.swap(&side.is_ready, 0, atomic.acq_rel) == 0
+	if must_wait {
+		t.poll_previous = null<Task>()
+		t.poll_next = side.waiters
+		if !side.waiters.is_null() {
+			side.waiters.ref().poll_previous = unsafe.ptr_of(t)
+		}
+		side.waiters = unsafe.ptr_of(t)
+		t.wait_side = unsafe.ptr_of(side)
+	}
+	p.mutex.unlock()
+	return must_wait
+}
+
+runtime fn (p *PollDesc) remove_waiter(t *Task) void {
+	p.mutex.lock()
+	if !t.wait_side.is_null() {
+		if t.poll_previous.is_null() {
+			t.wait_side.ref().waiters = t.poll_next
+		} else {
+			t.poll_previous.ref().poll_next = t.poll_next
+		}
+		if !t.poll_next.is_null() {
+			t.poll_next.ref().poll_previous = t.poll_previous
+		}
+		t.poll_previous = null<Task>()
+		t.poll_next = null<Task>()
+		t.wait_side = null<PollSide>()
+	}
+	p.mutex.unlock()
+}
+
+runtime fn (p *PollDesc) wait(side *PollSide) i32 {
+	t := current_task()
+	node := t.cancel_node
+	reason := cancel_reason(node)
+	if reason != cancel_none {
+		return reason
+	}
+	if atomic.swap(&side.is_ready, 0, atomic.acq_rel) != 0 {
+		return cancel_reason(node)
+	}
+	w := Wait{poll: unsafe.ptr_of(p), side: unsafe.ptr_of(side), cancel_node: node}
+	if node != 0 {
+		w.deadline = cancel_node_at(node).deadline
+	}
+	t.wait(&w)
+	was_ready := t.woken_by == woken_by_poll
+	t.end_wait(&w)
+	reason = cancel_reason(node)
+	if reason != cancel_none && was_ready {
+		// The caller will not use the file now, so leave the event for the next.
+		atomic.store(&side.is_ready, 1, atomic.release)
+	}
+	return reason
+}
+
+runtime fn take_free_poll() *PollDesc {
+	free_polls_mutex.lock()
+	if free_polls.is_null() {
+		block := map_pages(poll_desc_block)
+		if block == 0 {
+			heap_panic("out of memory allocating netpoller slab")
+		}
+		for at := u64(0); at < poll_desc_block; at += poll_desc_size {
+			p := unsafe.from_addr<PollDesc>(block + at)
+			p.ref().next_free = free_polls
+			free_polls = p
+		}
+	}
+	p := free_polls.ref()
+	free_polls = p.next_free
+	free_polls_mutex.unlock()
+	return p
+}
+
+// Registers a descriptor, for reading and perhaps for writing. Returns a
+// handle for the functions below, or 0 if epoll does not support the file.
+extern runtime fn baf_netpoll_open(fd i64, want_write bool) u64 {
+	p := take_free_poll()
+	p.mutex.lock()
+	p.is_closing = false
+	p.reading = PollSide{}
+	p.writing = PollSide{}
+	p.has_write = 0
+	events := epoll_in | epoll_read_hang_up | epoll_edge
+	if want_write {
+		p.has_write = 1
+		events |= epoll_out
+	}
+	p.mutex.unlock()
+	handle := unsafe.ptr_of(p).addr()
+	if control_epoll(epoll_ctl_add, fd, events, handle) < 0 {
+		baf_netpoll_free(handle)
+		return 0
+	}
+	_ = atomic.add(&open_polls, 1, atomic.release)
+	return handle
+}
+
+// Also registers the descriptor for writing. Returns false if it already was.
+extern runtime fn baf_netpoll_enable_write(handle u64, fd i64) bool {
+	if handle == 0 || fd < 0 || epoll_fd < 0 {
+		return false
+	}
+	p := unsafe.ref_from<PollDesc>(handle)
+	if atomic.load(&p.has_write, atomic.acquire) != 0 {
+		return false
+	}
+	p.mutex.lock()
+	enabled := p.has_write == 0 && !p.is_closing &&
+		control_epoll(epoll_ctl_modify, fd, epoll_in | epoll_out | epoll_read_hang_up | epoll_edge, handle) >= 0
+	if enabled {
+		atomic.store(&p.has_write, 1, atomic.release)
+	}
+	p.mutex.unlock()
+	return enabled
+}
+
+// Waits until the file may have data. Returns why the current scope was
+// cancelled, or 0.
+extern runtime fn baf_netpoll_wait_read(handle u64) i32 {
+	if handle == 0 {
+		return cancel_reason(current_task().cancel_node)
+	}
+	p := unsafe.ref_from<PollDesc>(handle)
+	return p.wait(&p.reading)
+}
+
+// The same until the file may have room for data.
+extern runtime fn baf_netpoll_wait_write(handle u64) i32 {
+	if handle == 0 {
+		return cancel_reason(current_task().cancel_node)
+	}
+	p := unsafe.ref_from<PollDesc>(handle)
+	return p.wait(&p.writing)
+}
+
+// Wakes the tasks that wait, and those that will.
+extern runtime fn baf_netpoll_close(handle u64, fd i64) void {
+	if handle == 0 {
+		return
+	}
+	if fd >= 0 && epoll_fd >= 0 {
+		_ = control_epoll(epoll_ctl_remove, fd, 0, 0)
+	}
+	p := unsafe.ref_from<PollDesc>(handle)
+	var list TaskList
+	p.mutex.lock()
+	was_open := !p.is_closing
+	p.is_closing = true
+	p.reading.wake(&list)
+	p.writing.wake(&list)
+	p.mutex.unlock()
+	if was_open {
+		_ = atomic.add(&open_polls, -1, atomic.release)
+	}
+	make_all_ready(&list)
+}
+
+// Frees a handle that is closed and that no task waits for.
+extern runtime fn baf_netpoll_free(handle u64) void {
+	if handle == 0 {
+		return
+	}
+	p := unsafe.from_addr<PollDesc>(handle)
+	free_polls_mutex.lock()
+	p.ref().next_free = free_polls
+	free_polls = p
+	free_polls_mutex.unlock()
+}

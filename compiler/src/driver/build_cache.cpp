@@ -1,3 +1,4 @@
+#include "codegen/target.hpp"
 #include "driver/build_cache.hpp"
 
 #include "driver/driver.hpp"
@@ -91,7 +92,7 @@ fs::path build_cache_entry(const Program& prog, const CompileOptions& opts) {
 
     llvm::SHA256 hash;
     if (!hash_toolchain(hash)) return {};
-    hash_field(hash, llvm::sys::getDefaultTargetTriple());
+    hash_field(hash, target_triple_name());
     hash_number(hash, static_cast<int>(opts.profile));
     const std::string_view target_cpu =
         opts.target_cpu.empty() ? std::string_view("generic") : std::string_view(opts.target_cpu);

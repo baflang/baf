@@ -42,8 +42,7 @@ walking the stack at run time.
   no linkage name, so gdb shows them and `break Stack.top` works.
 - Prologue code (frame setup, parameter stores) has no line, so a breakpoint
   on a function stops after its parameters are stored.
-- Every function is compiled with `"frame-pointer"="all"`, and so is the C++
-  runtime (`-fno-omit-frame-pointer`).
+- Every function is compiled with `"frame-pointer"="all"`.
 
 Two details keep traces accurate in optimized code:
 
@@ -60,7 +59,7 @@ locations that code emitted for one function borrowed from another.
 
 ## How the runtime prints the trace
 
-[trace.cpp](../runtime/src/trace.cpp)
+[trace.baf](../std/runtime/trace.baf)
 
 1. `baf_rt_traceback(loc)` is called after the panic message, from
    `runtime.finish` (check panics), `finish_panic` (`panic`), the GC and slice
@@ -89,7 +88,7 @@ Frames are left out of the trace in three cases:
   deferred call names its `defer` statement, though it runs at the function's
   end. For a tracked function, the frames inside it are left out too.
 - Frames in `std/runtime`.
-- Frames without debug info: the C++ runtime, wrappers and thunks.
+- Frames without debug info: assembly functions, wrappers and thunks.
 
 A deep stack shows its first 100 and last 20 return addresses, with
 `... N frames elided ...` between them.

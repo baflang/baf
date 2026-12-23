@@ -1,0 +1,107 @@
+// The stacks of tasks on AArch64, where LLVM has no split-stack prologues.
+//
+// Each stack reserves 64 MiB of address space but starts with only its top
+// 64 KiB accessible. When a task touches the page below that, the fault handler
+// opens more and the task goes on. Compiled code probes each page of a large
+// frame, so running past the end hits the lowest page, which reports a stack
+// overflow. A finished task gives the pages that it grew back to the kernel,
+// so a cached stack holds no more than a shallow task touches.
+
+import (
+	"sys"
+	"unsafe"
+)
+
+const task_mapping u64 = 67112960 // max_task_stack and a guard page
+const initial_stack u64 = 65536
+const stack_growth u64 = 1048576
+const madvise_dont_need u64 = 4
+
+type Segment struct {
+	unused u64
+}
+
+type TaskStack struct {
+	base u64
+	// The lowest accessible address.
+	low  u64
+}
+
+type StackCache struct {
+	unused u64
+}
+
+runtime fn (t *Task) make_stack(w *Worker) bool {
+	// The kernel only provides pages that are touched, so this costs address space.
+	base := map_with(task_mapping, map_private_anonymous | map_no_reserve)
+	if base == 0 {
+		return false
+	}
+	if sys.syscall3(sys_mprotect, base, task_mapping - initial_stack, 0) != 0 {
+		unmap_pages(base, task_mapping)
+		return false
+	}
+	t.stack = TaskStack{base: base, low: base + task_mapping - initial_stack}
+	return true
+}
+
+runtime fn (t *Task) reset_stack() void {}
+
+runtime fn (t *Task) stack_top() u64 {
+	return t.stack.base + task_mapping
+}
+
+runtime fn (t *Task) trim_stack(w *Worker) void {}
+
+runtime fn (t *Task) free_stack(w *Worker) void {
+	unmap_pages(t.stack.base, task_mapping)
+}
+
+// Runs at the end of a task, on its stack. All live frames are in the part
+// that stays accessible.
+runtime fn (t *Task) close_stack() void {
+	low := t.stack.low
+	initial_low := t.stack.base + task_mapping - initial_stack
+	if low >= initial_low {
+		return
+	}
+	_ = sys.syscall3(sys_madvise, low, initial_low - low, madvise_dont_need)
+	if sys.syscall3(sys_mprotect, low, initial_low - low, 0) == 0 {
+		t.stack.low = initial_low
+	}
+}
+
+// Handles a fault at addr. Returns false if it is not below the stack.
+runtime fn (t *Task) grow_stack(addr u64, context u64) bool {
+	end := t.stack.base + page_size
+	if addr < t.stack.base || addr >= t.stack.low {
+		return false
+	}
+	if addr < end {
+		pc, fp := fault_position(context)
+		report_overflow("stack overflow (task stack limit is 64 MiB)", pc, fp)
+	}
+	low := addr & (0 - page_size)
+	if low - end > stack_growth {
+		low -= stack_growth
+	} else {
+		low = end
+	}
+	if sys.syscall3(sys_mprotect, low, t.stack.low - low, prot_read_write) != 0 {
+		report_no_stack_memory()
+	}
+	t.stack.low = low
+	return true
+}
+
+// Returns the program counter and the frame pointer of a signal's ucontext.
+runtime fn fault_position(context u64) (u64, u64) {
+	// The registers x0 to x30, sp and pc follow the fault address at 176.
+	registers := context + 184
+	return load_word(registers + 32 * 8), load_word(registers + 29 * 8)
+}
+
+// Whether pc is in code that adds a segment to a task's stack.
+runtime fn grows_stack(pc u64) bool {
+	return false
+}

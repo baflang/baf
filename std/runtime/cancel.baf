@@ -1,0 +1,443 @@
+// Cancellation, timers, and waits that either can end.
+
+import (
+	"atomic"
+	"hint"
+	"unsafe"
+)
+
+const cancel_none i32 = 0
+const cancel_requested i32 = 1
+const cancel_deadline i32 = 2
+
+// What a task's wait is doing. A waker only claims a task that is waiting. One
+// that comes while the task still registers makes it not wait at all.
+const park_none i32 = 0
+const park_registering i32 = 1
+const park_waiting i32 = 2
+const park_woken_early i32 = 3
+const park_woken i32 = 4
+
+const woken_by_none i32 = 0
+const woken_by_poll i32 = 1
+const woken_by_other i32 = 2
+
+// A scope that can be cancelled. Cancelling it also cancels those inside it,
+// except for shielded ones, which have no parent.
+type CancelNode struct {
+	mutex            Mutex
+	// One of the constants above.
+	state            i32
+	parent           unsafe.Ptr<CancelNode>
+	first_child      unsafe.Ptr<CancelNode>
+	previous_sibling unsafe.Ptr<CancelNode>
+	next_sibling     unsafe.Ptr<CancelNode>
+	// On the monotonic clock, or 0 for none.
+	deadline         i64
+}
+
+// The address of the innermost scope of a program without tasks. Others have it in each task.
+var unthreaded_cancel_node u64
+
+// A heap of the tasks with a timer, with the earliest at index 0.
+var timers_mutex Mutex
+var timers unsafe.Ptr<u64>
+var timer_count i64
+var timer_capacity i64
+
+runtime fn timer_at(i i64) *Task {
+	return task_at(timers.add(i).load())
+}
+
+runtime fn place_timer(i i64, t *Task) void {
+	timers.add(i).store(t.address())
+	t.timer_index = i
+}
+
+// Moves t up from the free place i to where it belongs.
+runtime fn sift_timer_up(i i64, t *Task) void {
+	for i > 0 {
+		parent := (i - 1) / 2
+		if t.wake_time >= timer_at(parent).wake_time {
+			break
+		}
+		place_timer(i, timer_at(parent))
+		i = parent
+	}
+	place_timer(i, t)
+}
+
+runtime fn sift_timer_down(i i64, t *Task) void {
+	for {
+		child := i * 2 + 1
+		if child >= timer_count {
+			break
+		}
+		if child + 1 < timer_count && timer_at(child + 1).wake_time < timer_at(child).wake_time {
+			child++
+		}
+		if t.wake_time <= timer_at(child).wake_time {
+			break
+		}
+		place_timer(i, timer_at(child))
+		i = child
+	}
+	place_timer(i, t)
+}
+
+runtime fn add_timer(t *Task) void {
+	if timer_count == timer_capacity {
+		capacity := timer_capacity * 2
+		if capacity == 0 {
+			capacity = 512
+		}
+		bigger := map_pages(u64(capacity * 8))
+		if bigger == 0 {
+			heap_panic("out of memory growing timer heap")
+		}
+		if timer_count > 0 {
+			copy_forward(unsafe.from_addr<u8>(bigger), timers.cast<u8>(), timer_count * 8)
+			unmap_pages(timers.addr(), u64(timer_capacity * 8))
+		}
+		timers = unsafe.from_addr<u64>(bigger)
+		timer_capacity = capacity
+	}
+	t.has_timer = true
+	atomic.store(&timer_count, timer_count + 1, atomic.release)
+	sift_timer_up(timer_count - 1, t)
+}
+
+runtime fn remove_timer(t *Task) void {
+	t.has_timer = false
+	atomic.store(&timer_count, timer_count - 1, atomic.release)
+	i := t.timer_index
+	if i == timer_count {
+		return
+	}
+	last := timer_at(timer_count)
+	if i > 0 && last.wake_time < timer_at((i - 1) / 2).wake_time {
+		sift_timer_up(i, last)
+	} else {
+		sift_timer_down(i, last)
+	}
+}
+
+// Adds the tasks whose timers are due to list. Returns the nanoseconds until
+// the next one, or -1 if there is none.
+runtime fn take_due_timers(list *TaskList) i64 {
+	if atomic.load(&timer_count, atomic.acquire) == 0 {
+		return -1
+	}
+	now := baf_time_monotonic_ns()
+	left := i64(-1)
+	timers_mutex.lock()
+	for timer_count > 0 {
+		t := timer_at(0)
+		if t.wake_time > now {
+			left = t.wake_time - now
+			break
+		}
+		remove_timer(t)
+		if t.claim_wake() {
+			t.woken_by = woken_by_other
+			list.add(t)
+		}
+	}
+	timers_mutex.unlock()
+	return left
+}
+
+// Returns true if the caller now has to make the waiting task ready.
+runtime fn (t *Task) claim_wake() bool {
+	for {
+		state := atomic.load(&t.park_state, atomic.seq_cst)
+		if state == park_registering {
+			if atomic.compare_and_swap(&t.park_state, state, park_woken_early, atomic.seq_cst, atomic.seq_cst) {
+				return false
+			}
+		} else if state == park_waiting {
+			if atomic.compare_and_swap(&t.park_state, state, park_woken, atomic.seq_cst, atomic.seq_cst) {
+				return true
+			}
+		} else {
+			return false
+		}
+	}
+	return false
+}
+
+runtime fn cancel_node_at(addr u64) *CancelNode {
+	return unsafe.ref_from<CancelNode>(addr)
+}
+
+runtime fn (node *CancelNode) cancel_tree(reason i32) void {
+	node.mutex.lock()
+	if atomic.load(&node.state, atomic.relaxed) == cancel_none {
+		atomic.store(&node.state, reason, atomic.seq_cst)
+	}
+	for child := node.first_child; !child.is_null(); child = child.ref().next_sibling {
+		child.ref().cancel_tree(reason)
+	}
+	node.mutex.unlock()
+}
+
+@hint.NoInline{}
+runtime fn (node *CancelNode) cancel(reason i32) void {
+	node.cancel_tree(reason)
+	if !baf_rt_threaded {
+		return
+	}
+	var list TaskList
+	tasks_mutex.lock()
+	atomic.fence(atomic.seq_cst)
+	for p := all_tasks; !p.is_null(); p = p.ref().all_next {
+		t := p.ref()
+		own := atomic.load(&t.cancel_node, atomic.acquire)
+		if own != 0 && atomic.load(&cancel_node_at(own).state, atomic.acquire) != cancel_none && t.claim_wake() {
+			t.woken_by = woken_by_other
+			list.add(t)
+		}
+	}
+	tasks_mutex.unlock()
+	make_all_ready(&list)
+}
+
+// Returns why the scope at addr is cancelled, or cancel_none. The address may be 0.
+runtime fn cancel_reason(addr u64) i32 {
+	if addr == 0 {
+		return cancel_none
+	}
+	node := cancel_node_at(addr)
+	state := atomic.load(&node.state, atomic.acquire)
+	if state == cancel_none && hint.unlikely(node.deadline != 0) {
+		return node.check_deadline()
+	}
+	return state
+}
+
+@hint.NoInline{}
+runtime fn (node *CancelNode) check_deadline() i32 {
+	if baf_time_monotonic_ns() < node.deadline {
+		return cancel_none
+	}
+	node.cancel(cancel_deadline)
+	return atomic.load(&node.state, atomic.acquire)
+}
+
+// A wait that ends when any of these happens.
+type Wait struct {
+	// Data for one side of a descriptor, unless null.
+	poll        unsafe.Ptr<PollDesc>
+	side        unsafe.Ptr<PollSide>
+	// A time on the monotonic clock, unless 0.
+	deadline    i64
+	// The cancellation of this scope, unless 0.
+	cancel_node u64
+}
+
+runtime fn (t *Task) wait(w *Wait) void {
+	t.woken_by = woken_by_none
+	atomic.store(&t.park_state, park_registering, atomic.release)
+	park(unsafe.func_addr(after_wait), unsafe.ptr_of(w).addr())
+}
+
+// Registers the task with whatever can end its wait. Returns false if
+// something already did.
+runtime fn (t *Task) register(w *Wait) bool {
+	if w.cancel_node != 0 {
+		// Either this sees the cancellation, or whoever cancels sees that the
+		// task registers.
+		atomic.fence(atomic.seq_cst)
+		if atomic.load(&cancel_node_at(w.cancel_node).state, atomic.acquire) != cancel_none {
+			return false
+		}
+	}
+	if !w.poll.is_null() && !w.poll.ref().add_waiter(w.side.ref(), t) {
+		return false
+	}
+	if w.deadline > 0 {
+		if baf_time_monotonic_ns() >= w.deadline {
+			return false
+		}
+		timers_mutex.lock()
+		t.wake_time = w.deadline
+		add_timer(t)
+		is_first := t.timer_index == 0
+		timers_mutex.unlock()
+		if is_first && atomic.load(&is_polling, atomic.seq_cst) != 0 {
+			interrupt_poll()
+		}
+	}
+	return true
+}
+
+runtime fn after_wait(t *Task, wait u64) void {
+	if t.register(unsafe.ref_from<Wait>(wait)) &&
+		atomic.compare_and_swap(&t.park_state, park_registering, park_waiting, atomic.seq_cst, atomic.seq_cst) {
+		// The task may already run again, so nothing may touch it or the wait.
+		return
+	}
+	t.woken_by = woken_by_other
+	atomic.store(&t.park_state, park_woken, atomic.release)
+	make_ready(t)
+}
+
+// Takes the task off the lists that its wait put it on.
+runtime fn (t *Task) end_wait(w *Wait) void {
+	if t.woken_by != woken_by_poll && !w.poll.is_null() {
+		w.poll.ref().remove_waiter(t)
+	}
+	if w.deadline > 0 {
+		timers_mutex.lock()
+		if t.has_timer {
+			remove_timer(t)
+		}
+		timers_mutex.unlock()
+	}
+	t.woken_by = woken_by_none
+	atomic.store(&t.park_state, park_none, atomic.release)
+}
+
+runtime fn sleep_task(ns i64) i32 {
+	t := current_task()
+	node := t.cancel_node
+	reason := cancel_reason(node)
+	if reason != cancel_none || ns <= 0 {
+		return reason
+	}
+	deadline := baf_time_monotonic_ns() + ns
+	if node != 0 && cancel_node_at(node).deadline > 0 && cancel_node_at(node).deadline < deadline {
+		deadline = cancel_node_at(node).deadline
+	}
+	w := Wait{deadline: deadline, cancel_node: node}
+	t.wait(&w)
+	t.end_wait(&w)
+	return cancel_reason(node)
+}
+
+// Returns the address of the innermost scope.
+runtime fn current_cancel_node() u64 {
+	if baf_rt_threaded {
+		return current_task().cancel_node
+	}
+	return unthreaded_cancel_node
+}
+
+runtime fn set_current_cancel_node(addr u64) void {
+	if baf_rt_threaded {
+		atomic.store(&current_task().cancel_node, addr, atomic.release)
+	} else {
+		unthreaded_cancel_node = addr
+	}
+}
+
+// Enters a scope inside of the current one. Returns it, and stores the current
+// one in outer for baf_task_cancel_exit.
+extern runtime fn baf_task_cancel_enter(deadline i64, has_deadline bool, is_shielded bool, outer *u64) u64 {
+	outer_addr := current_cancel_node()
+	*outer = outer_addr
+	block := alloc_block(u64(unsafe.size_of<CancelNode>()))
+	if block == 0 {
+		heap_panic("out of memory allocating cancel scope")
+	}
+	node := cancel_node_at(block)
+	if has_deadline {
+		node.deadline = deadline
+		if deadline <= 0 {
+			node.deadline = 1
+		}
+	}
+	if !is_shielded && outer_addr != 0 {
+		parent := cancel_node_at(outer_addr)
+		parent.mutex.lock()
+		if parent.deadline > 0 && (node.deadline == 0 || parent.deadline < node.deadline) {
+			node.deadline = parent.deadline
+		}
+		node.state = atomic.load(&parent.state, atomic.acquire)
+		node.parent = unsafe.ptr_of(parent)
+		node.next_sibling = parent.first_child
+		if !parent.first_child.is_null() {
+			parent.first_child.ref().previous_sibling = unsafe.ptr_of(node)
+		}
+		parent.first_child = unsafe.ptr_of(node)
+		parent.mutex.unlock()
+	}
+	if node.deadline > 0 && baf_time_monotonic_ns() >= node.deadline {
+		_ = atomic.compare_and_swap(&node.state, cancel_none, cancel_deadline, atomic.seq_cst, atomic.relaxed)
+	}
+	set_current_cancel_node(block)
+	return block
+}
+
+extern runtime fn baf_task_cancel_exit(scope u64, outer u64) void {
+	set_current_cancel_node(outer)
+	if scope == 0 {
+		return
+	}
+	node := cancel_node_at(scope)
+	if !node.parent.is_null() {
+		parent := node.parent.ref()
+		parent.mutex.lock()
+		if node.previous_sibling.is_null() {
+			parent.first_child = node.next_sibling
+		} else {
+			node.previous_sibling.ref().next_sibling = node.next_sibling
+		}
+		if !node.next_sibling.is_null() {
+			node.next_sibling.ref().previous_sibling = node.previous_sibling
+		}
+		parent.mutex.unlock()
+	}
+	if baf_rt_threaded {
+		// Wait for any CancelNode.cancel that may have seen the scope in a task.
+		tasks_mutex.lock()
+		tasks_mutex.unlock()
+	}
+	free_block(scope)
+}
+
+extern runtime fn baf_task_cancel(scope u64, reason i32) void {
+	if reason == cancel_none {
+		reason = cancel_requested
+	}
+	if scope != 0 {
+		cancel_node_at(scope).cancel(reason)
+	}
+}
+
+extern runtime fn baf_task_cancel_reason(scope u64) i32 {
+	return cancel_reason(scope)
+}
+
+extern runtime fn baf_task_current_cancel_reason() i32 {
+	return cancel_reason(current_cancel_node())
+}
+
+// Returns the deadline of the innermost scope, or 0. In a program with tasks
+// it returns 0, since waiting there takes the deadline into account.
+extern runtime fn baf_task_unthreaded_deadline() i64 {
+	if baf_rt_threaded || unthreaded_cancel_node == 0 {
+		return 0
+	}
+	return cancel_node_at(unthreaded_cancel_node).deadline
+}
+
+// Sleeps until the time is over or the scope is cancelled. Returns why it was.
+extern runtime fn baf_task_sleep_cancellable(ns i64) i32 {
+	if baf_rt_threaded {
+		return sleep_task(ns)
+	}
+	reason := cancel_reason(unthreaded_cancel_node)
+	if reason != cancel_none {
+		return reason
+	}
+	deadline := baf_task_unthreaded_deadline()
+	if deadline > 0 {
+		left := deadline - baf_time_monotonic_ns()
+		if left < ns {
+			ns = left
+		}
+	}
+	baf_time_sleep_ns(ns)
+	return cancel_reason(unthreaded_cancel_node)
+}

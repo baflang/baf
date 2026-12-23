@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Writes runtime/src/byte_rank.inc: how common each byte is in typical text.
+"""Writes compiler/src/sema/byte_rank.inc: how common each byte is in typical text.
 
 Substring search scans for the needle's two rarest bytes, so a good guess at
 byte frequencies keeps false candidates few. The counts come from the
 repository's own source and documentation, a mix of code and English prose.
 Bytes that never occur rank by value among themselves, all below the others.
 
-Usage: python3 tools/gen_byte_rank_table.py > runtime/src/byte_rank.inc
+Usage: python3 tools/gen_byte_rank_table.py > compiler/src/sema/byte_rank.inc
 """
 import os
 import sys
