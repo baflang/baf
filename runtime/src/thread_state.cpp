@@ -95,6 +95,10 @@ void baf_task_futex_wake(int32_t* word, int32_t count) {
     baf_thread_detail::futex_wake(word, count);
 }
 
+void baf_task_sleep_ns(int64_t ns) {
+    baf_thread_detail::task_sleep_ns(ns);
+}
+
 bool baf_task_can_spin() {
     if (baf_rt_threaded && baf_thread_detail::hooks.task_can_spin != nullptr) {
         return baf_thread_detail::hooks.task_can_spin();

@@ -1,0 +1,289 @@
+// Delivery of Unix signals to std/os/signal.
+//
+// Each Notifier owns a slot holding the signals it wants, the signals that
+// arrived since it last looked, and an eventfd. The handler records a signal
+// in the pending bits of every slot that wants it and bumps the slot's
+// eventfd, so a task can wait for it on the netpoller.
+//
+// The handler may run on any thread while a slot changes. It counts itself in
+// the slot's running word before it reads the mask, and a slot is torn down
+// only after its mask is cleared and no handler is inside it.
+
+import (
+	"atomic"
+	"sys"
+	"unsafe"
+)
+
+const errno_no_space i64 = 28
+const errno_bad_fd i64 = 9
+
+const max_signal i64 = 64
+const signal_slot_count i64 = 128
+
+// Signals 4, 7, 8, 9, 11 and 19 cannot be caught, or report a fault in the
+// instruction that raised them, so returning from a handler would only raise
+// them again.
+const unhandled_signals u64 = 0x405c8
+
+const signal_ignore u64 = 1
+const action_restart u64 = 0x10000000
+const action_restorer u64 = 0x04000000
+const action_on_stack u64 = 0x08000000
+const event_nonblock_cloexec u64 = 0x80800
+
+// The kernel's struct sigaction.
+type SignalAction struct {
+	handler  u64
+	flags    u64
+	restorer u64
+	mask     u64
+}
+
+type SignalSlot struct {
+	mask    u64
+	pending u64
+	// The eventfd, or -1. Holds no meaning before the slot is used.
+	fd      i64
+	running u32
+	used    bool
+}
+
+type PollFd struct {
+	fd      i32
+	events  i16
+	revents i16
+}
+
+var signal_slots [signal_slot_count]SignalSlot
+// Protects the variables here, except for what the handler uses.
+var signal_mutex Mutex
+// Signals set to be ignored by baf_signal_ignore.
+var ignored_signals u64
+// Signals whose action at startup is in original_actions.
+var saved_signals u64
+var original_actions [max_signal]SignalAction
+
+runtime fn signal_bit(sig i64) u64 {
+	return u64(1) << u64(sig - 1)
+}
+
+runtime fn atomic_or(p *u64, bits u64) void {
+	old := atomic.load(p, atomic.relaxed)
+	for !atomic.compare_and_swap(p, old, old | bits, atomic.seq_cst, atomic.relaxed) {
+		old = atomic.load(p, atomic.relaxed)
+	}
+}
+
+// Runs on the thread's alternate signal stack where it has one, so a signal
+// frame never lands on a small task stack segment. The stack limit describes
+// the interrupted stack, not this one, so it is cleared while the handler runs.
+@NoSplitStack{}
+runtime fn handle_signal(sig i32) void {
+	guard := stack_guard()
+	set_stack_guard(0)
+	record_signal(i64(sig))
+	set_stack_guard(guard)
+}
+
+runtime fn record_signal(sig i64) void {
+	bit := signal_bit(sig)
+	one := u64(1)
+	for i := 0; i < signal_slot_count; i++ {
+		s := &signal_slots[i]
+		_ = atomic.add(&s.running, 1, atomic.seq_cst)
+		if atomic.load(&s.mask, atomic.seq_cst) & bit != 0 {
+			atomic_or(&s.pending, bit)
+			fd := atomic.load(&s.fd, atomic.acquire)
+			if fd >= 0 {
+				_ = sys.syscall3(sys.sys_write, u64(fd), unsafe.ptr_of(&one).addr(), 8)
+			}
+		}
+		_ = atomic.add(&s.running, 0xffffffff, atomic.seq_cst)
+	}
+}
+
+// Sets the action for a signal, unless action is nil, and stores the one before in old.
+runtime fn set_signal_action(sig i64, action *SignalAction, old *SignalAction) i64 {
+	return sys.syscall6(sys_rt_sigaction, u64(sig), unsafe.ptr_of(action).addr(), unsafe.ptr_of(old).addr(), 8, 0, 0)
+}
+
+runtime fn valid_signals(mask u64) bool {
+	return mask != 0 && mask & unhandled_signals == 0
+}
+
+// Points each signal in mask at the handler, at being ignored, or at its
+// startup action, according to the slots and the ignored set.
+runtime fn update_actions_locked(mask u64) i64 {
+	wanted := u64(0)
+	for i := 0; i < signal_slot_count; i++ {
+		wanted |= signal_slots[i].mask
+	}
+	first_error := i64(0)
+	for sig := 1; sig <= max_signal; sig++ {
+		bit := signal_bit(sig)
+		if mask & bit == 0 {
+			continue
+		}
+		action := SignalAction{}
+		if ignored_signals & bit != 0 {
+			action.handler = signal_ignore
+		} else if wanted & bit != 0 {
+			action.handler = unsafe.func_addr(handle_signal)
+			action.flags = action_restart | action_restorer | action_on_stack
+			action.restorer = unsafe.func_addr(signal_restorer)
+			// Block every signal while the handler runs, so it never nests.
+			action.mask = all_bits
+		} else if saved_signals & bit != 0 {
+			action = original_actions[sig - 1]
+		} else {
+			continue
+		}
+		old := SignalAction{}
+		r := set_signal_action(sig, &action, &old)
+		if r < 0 {
+			if first_error == 0 {
+				first_error = r
+			}
+			continue
+		}
+		if saved_signals & bit == 0 {
+			original_actions[sig - 1] = old
+			saved_signals |= bit
+		}
+	}
+	return first_error
+}
+
+// Stops delivery to a slot, closes its eventfd and frees it.
+runtime fn (s *SignalSlot) close_locked() void {
+	mask := atomic.swap(&s.mask, 0, atomic.seq_cst)
+	_ = update_actions_locked(mask)
+	for atomic.load(&s.running, atomic.seq_cst) != 0 {
+		atomic.spin_hint()
+	}
+	close_fd(atomic.swap(&s.fd, -1, atomic.acq_rel))
+	atomic.store(&s.pending, 0, atomic.seq_cst)
+	s.used = false
+}
+
+// Starts delivering the signals in mask, where bit n-1 stands for signal n.
+// Returns the slot, or a negated errno.
+extern runtime fn baf_signal_subscribe(mask u64) i64 {
+	if !valid_signals(mask) {
+		return -errno_invalid
+	}
+	signal_mutex.lock()
+	index := subscribe_locked(mask)
+	signal_mutex.unlock()
+	return index
+}
+
+runtime fn subscribe_locked(mask u64) i64 {
+	index := 0
+	for index < signal_slot_count && signal_slots[index].used {
+		index++
+	}
+	if index == signal_slot_count {
+		return -errno_no_space
+	}
+	fd := sys.syscall3(sys_eventfd2, 0, event_nonblock_cloexec, 0)
+	if fd < 0 {
+		return fd
+	}
+	s := &signal_slots[index]
+	s.used = true
+	atomic.store(&s.pending, 0, atomic.seq_cst)
+	atomic.store(&s.fd, fd, atomic.release)
+	atomic.store(&s.mask, mask, atomic.seq_cst)
+	r := update_actions_locked(mask)
+	if r < 0 {
+		s.close_locked()
+		return r
+	}
+	return index
+}
+
+extern runtime fn baf_signal_unsubscribe(slot i64) void {
+	signal_mutex.lock()
+	s := &signal_slots[slot]
+	if s.used {
+		s.close_locked()
+	}
+	signal_mutex.unlock()
+}
+
+// Returns the slot's eventfd.
+extern runtime fn baf_signal_fd(slot i64) i64 {
+	return atomic.load(&signal_slots[slot].fd, atomic.acquire)
+}
+
+// Clears the slot's eventfd and returns the signals that arrived since the last call.
+extern runtime fn baf_signal_take(slot i64) u64 {
+	s := &signal_slots[slot]
+	fd := atomic.load(&s.fd, atomic.acquire)
+	if fd >= 0 {
+		count := u64(0)
+		for sys.syscall3(sys.sys_read, u64(fd), unsafe.ptr_of(&count).addr(), 8) == -errno_interrupted {}
+	}
+	return atomic.swap(&s.pending, 0, atomic.seq_cst)
+}
+
+// Blocks the thread until the slot's eventfd is readable. For programs that do
+// not run tasks, which have no netpoller. Returns 0 or a negated errno.
+extern runtime fn baf_signal_block(slot i64) i64 {
+	s := &signal_slots[slot]
+	fd := atomic.load(&s.fd, atomic.acquire)
+	if fd < 0 {
+		return -errno_bad_fd
+	}
+	poll_in := i16(1)
+	p := PollFd{fd: i32(fd), events: poll_in}
+	r := -errno_interrupted
+	for r == -errno_interrupted && atomic.load(&s.pending, atomic.seq_cst) == 0 {
+		r = sys.syscall6(sys.sys_ppoll, unsafe.ptr_of(&p).addr(), 1, 0, 0, 0, 0)
+	}
+	if r < 0 && r != -errno_interrupted {
+		return r
+	}
+	return 0
+}
+
+// Sets the signals in mask to be ignored. Returns 0 or a negated errno.
+extern runtime fn baf_signal_ignore(mask u64) i64 {
+	if !valid_signals(mask) {
+		return -errno_invalid
+	}
+	signal_mutex.lock()
+	ignored_signals |= mask
+	r := update_actions_locked(mask)
+	signal_mutex.unlock()
+	return r
+}
+
+// Stops delivering the signals in mask to every slot, ends ignoring them, and
+// restores their startup actions. Returns 0 or a negated errno.
+extern runtime fn baf_signal_reset(mask u64) i64 {
+	if !valid_signals(mask) {
+		return -errno_invalid
+	}
+	signal_mutex.lock()
+	for i := 0; i < signal_slot_count; i++ {
+		// Only the holder of the mutex writes the mask.
+		s := &signal_slots[i]
+		atomic.store(&s.mask, s.mask & (mask ^ all_bits), atomic.seq_cst)
+	}
+	ignored_signals &= mask ^ all_bits
+	r := update_actions_locked(mask)
+	signal_mutex.unlock()
+	return r
+}
+
+// Reports whether sig is currently ignored, by baf_signal_ignore or since startup.
+extern runtime fn baf_signal_ignored(sig i64) bool {
+	if sig < 1 || sig > max_signal {
+		return false
+	}
+	old := SignalAction{}
+	return set_signal_action(sig, nil, &old) == 0 && old.handler == signal_ignore
+}

@@ -1,6 +1,5 @@
 set(BAF_RUNTIME_SOURCES
     src/sys.cpp
-    src/alloc.cpp
     src/thread_state.cpp
     src/inline_fastpaths.cpp
     src/gc.cpp
@@ -10,9 +9,6 @@ set(BAF_RUNTIME_SOURCES
     src/gc_footprint.cpp
     src/gc_settings.cpp
     src/tasks.cpp
-    src/time.cpp
-    src/os.cpp
-    src/signal.cpp
     src/trace.cpp
 )
 

@@ -419,7 +419,6 @@ bool CodegenImpl::link_embedded_runtime() {
                name == "baf_gc_push_frame" ||
                name == "baf_gc_pop_frame" ||
                name == "baf_gc_alloc" ||
-               name == "baf_time_monotonic_ns" ||
                name == "baf_json_scan_string" ||
                name.starts_with("baf_html_") ||
                name.starts_with("baf_slice_") ||

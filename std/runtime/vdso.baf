@@ -1,0 +1,160 @@
+// Finds functions in the vDSO, a shared library that the kernel maps into every
+// process. Its functions do the work of some system calls without entering the kernel.
+
+import "unsafe"
+
+type ElfHeader struct {
+	magic           u32
+	class           u8
+	unused          [11]u8
+	kind            u16
+	machine         u16
+	version         u32
+	entry           u64
+	segments_offset u64
+	sections_offset u64
+	flags           u32
+	header_size     u16
+	segment_size    u16
+	segment_count   u16
+	section_size    u16
+	section_count   u16
+	names_index     u16
+}
+
+type ElfSegment struct {
+	kind        u32
+	flags       u32
+	offset      u64
+	vaddr       u64
+	paddr       u64
+	file_size   u64
+	memory_size u64
+	alignment   u64
+}
+
+type ElfSymbol struct {
+	name    u32
+	info    u8
+	other   u8
+	section u16
+	value   u64
+	size    u64
+}
+
+const elf_magic u32 = 0x464c457f
+const elf_class_64 u8 = 2
+const segment_load u32 = 1
+const segment_dynamic u32 = 2
+
+type SymbolTable struct {
+	bias    u64
+	symbols unsafe.Ptr<ElfSymbol>
+	strings unsafe.Ptr<u8>
+}
+
+// Returns the address of symbol i if it is a function with the given name, or 0.
+runtime fn (t *SymbolTable) function_at(i u32, name str) u64 {
+	symbol := t.symbols.add(i64(i)).load()
+	if symbol.info & 15 != 2 || symbol.section == 0 {
+		return 0
+	}
+	s := t.strings.add(i64(symbol.name))
+	if zero_ended_len(s) != len(name) || compare_bytes(s, unsafe.str_ptr(name), len(name)) != 0 {
+		return 0
+	}
+	return t.bias + symbol.value
+}
+
+runtime fn gnu_symbol_hash(name str) u32 {
+	h := u32(5381)
+	for i := 0; i < len(name); i++ {
+		h = h * 33 + u32(name[i])
+	}
+	return h
+}
+
+// Looks up a function in the ELF image at base. Returns 0 if it is not there.
+runtime fn find_vdso_function(base u64, name str) u64 {
+	header := unsafe.from_addr<ElfHeader>(base).load()
+	if header.magic != elf_magic || header.class != elf_class_64 {
+		return 0
+	}
+	table := SymbolTable{}
+	dynamic := unsafe.from_addr<u64>(0)
+	loaded := false
+	segments := unsafe.from_addr<ElfSegment>(base + header.segments_offset)
+	for i := 0; i < i64(header.segment_count); i++ {
+		segment := segments.add(i).load()
+		if segment.kind == segment_load && !loaded {
+			table.bias = base + segment.offset - segment.vaddr
+			loaded = true
+		} else if segment.kind == segment_dynamic {
+			dynamic = unsafe.from_addr<u64>(base + segment.offset)
+		}
+	}
+	if !loaded || dynamic.is_null() {
+		return 0
+	}
+
+	sysv_hash := unsafe.from_addr<u32>(0)
+	gnu_hash := unsafe.from_addr<u32>(0)
+	for dynamic.load() != 0 {
+		tag := dynamic.load()
+		at := dynamic.add(1).load()
+		if at < base {
+			at += table.bias
+		}
+		if tag == 4 { // DT_HASH
+			sysv_hash = unsafe.from_addr<u32>(at)
+		} else if tag == 5 { // DT_STRTAB
+			table.strings = unsafe.from_addr<u8>(at)
+		} else if tag == 6 { // DT_SYMTAB
+			table.symbols = unsafe.from_addr<ElfSymbol>(at)
+		} else if tag == 0x6ffffef5 { // DT_GNU_HASH
+			gnu_hash = unsafe.from_addr<u32>(at)
+		}
+		dynamic = dynamic.add(2)
+	}
+	if table.strings.is_null() || table.symbols.is_null() {
+		return 0
+	}
+
+	if !gnu_hash.is_null() {
+		// The table starts with the number of buckets, the index of the first
+		// symbol in it, and the size of a Bloom filter in 64-bit words.
+		bucket_count := gnu_hash.load()
+		first := gnu_hash.add(1).load()
+		buckets := gnu_hash.add(4 + 2 * i64(gnu_hash.add(2).load()))
+		chains := buckets.add(i64(bucket_count))
+		if bucket_count == 0 {
+			return 0
+		}
+		h := gnu_symbol_hash(name)
+		i := buckets.add(i64(h % bucket_count)).load()
+		for i >= first {
+			// The lowest bit marks the end of the chain.
+			entry := chains.add(i64(i - first)).load()
+			if entry | 1 == h | 1 {
+				found := table.function_at(i, name)
+				if found != 0 {
+					return found
+				}
+			}
+			if entry & 1 != 0 {
+				break
+			}
+			i++
+		}
+	}
+	if !sysv_hash.is_null() {
+		symbol_count := sysv_hash.add(1).load()
+		for i := u32(1); i < symbol_count; i++ {
+			found := table.function_at(i, name)
+			if found != 0 {
+				return found
+			}
+		}
+	}
+	return 0
+}

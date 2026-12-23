@@ -1,0 +1,237 @@
+// Starts programs in new processes, for std/os/exec.
+
+import (
+	"sys"
+	"unsafe"
+)
+
+const errno_io i64 = 5
+const errno_exec_format i64 = 8
+const errno_no_memory i64 = 12
+const errno_not_found i64 = 2
+const errno_name_too_long i64 = 36
+
+const max_path i64 = 4096
+const signal_child u64 = 17
+const open_write_only u64 = 1
+const open_close_on_exec u64 = 0x80000
+const fcntl_set_flags u64 = 2
+const fcntl_dup_close_on_exec u64 = 1030
+const at_working_directory i64 = -100
+
+// Copies a path to buf and ends it with a zero byte. Returns 0 or a negated errno.
+runtime fn copy_path(path str, buf *[max_path]u8) i64 {
+	if len(path) == 0 {
+		return -errno_not_found
+	}
+	if len(path) >= max_path {
+		return -errno_name_too_long
+	}
+	if has_zero(path) {
+		return -errno_invalid
+	}
+	to := unsafe.ptr_of(&(*buf)[0])
+	copy_forward(to, unsafe.str_ptr(path), len(path))
+	to.add(len(path)).store(0)
+	return 0
+}
+
+runtime fn has_zero(s str) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// A list of zero-ended strings for the kernel, stored after one another at text.
+type StringPacker struct {
+	list u64
+	text u64
+}
+
+runtime fn (p *StringPacker) add_all(strings unsafe.Ptr<RawString>, count i64) void {
+	for i := 0; i < count; i++ {
+		s := strings.add(i).load()
+		store_word(p.list, p.text)
+		p.list += 8
+		copy_forward(unsafe.from_addr<u8>(p.text), s.data, s.len)
+		p.text += u64(s.len)
+		unsafe.from_addr<u8>(p.text).store(0)
+		p.text++
+	}
+	store_word(p.list, 0)
+	p.list += 8
+}
+
+// Returns the bytes that the strings take with their zero bytes, or a negated
+// errno if one of them contains a zero byte.
+runtime fn packed_size(strings unsafe.Ptr<RawString>, count i64) i64 {
+	n := 0
+	for i := 0; i < count; i++ {
+		s := strings.add(i).load()
+		if has_zero(unsafe.str_from(s.data.addr(), s.len)) {
+			return -errno_invalid
+		}
+		n += s.len + 1
+	}
+	return n
+}
+
+runtime fn close_fd(fd i64) void {
+	_ = sys.syscall1(sys.sys_close, u64(fd))
+}
+
+runtime fn dup_above_stdio(fd i64) i64 {
+	return sys.syscall3(sys.sys_fcntl, u64(fd), fcntl_dup_close_on_exec, 3)
+}
+
+// Runs the program in the child process, which has a copy of the parent's
+// memory but only one of its threads. Another one may have held a lock, so this
+// takes none. Returns a negated errno if it cannot.
+runtime fn run_child(path u64, args u64, env u64, dir u64, files *[3]i64) i64 {
+	if dir != 0 {
+		r := sys.syscall1(sys.sys_chdir, dir)
+		if r < 0 {
+			return r
+		}
+	}
+	// First move the files out of the way of descriptors 0 to 2.
+	for i := 0; i < 3; i++ {
+		fd := (*files)[i]
+		if fd < 0 {
+			flags := open_close_on_exec
+			if i > 0 {
+				flags |= open_write_only
+			}
+			fd = sys.syscall6(sys.sys_openat, u64(at_working_directory), sys.str_data_addr("/dev/null\0"), flags, 0, 0, 0)
+			if fd < 0 {
+				return fd
+			}
+		}
+		(*files)[i] = fd
+	}
+	for i := 0; i < 3; i++ {
+		fd := (*files)[i]
+		if fd < 3 && fd != i {
+			fd = dup_above_stdio(fd)
+			if fd < 0 {
+				return fd
+			}
+			(*files)[i] = fd
+		}
+	}
+	for i := 0; i < 3; i++ {
+		fd := (*files)[i]
+		r := i64(0)
+		if fd == i {
+			r = sys.syscall3(sys.sys_fcntl, u64(fd), fcntl_set_flags, 0)
+		} else {
+			r = sys.syscall3(sys_dup3, u64(fd), u64(i), 0)
+		}
+		if r < 0 {
+			return r
+		}
+	}
+	r := sys.syscall3(sys_execve, path, args, env)
+	if r < 0 {
+		return r
+	}
+	return -errno_exec_format
+}
+
+// Starts the program at path and stores its process ID in pid. A descriptor
+// below 0 stands for /dev/null. Returns 0 or a negated errno, also if the
+// program could not be run.
+extern runtime fn baf_os_spawn(path str, args *RawString, arg_count i64, env *RawString, env_count i64, dir str, stdin_fd i64, stdout_fd i64, stderr_fd i64, pid *i64) i64 {
+	var path_buf [max_path]u8
+	r := copy_path(path, &path_buf)
+	if r < 0 {
+		return r
+	}
+	var dir_buf [max_path]u8
+	dir_addr := u64(0)
+	if len(dir) > 0 {
+		r = copy_path(dir, &dir_buf)
+		if r < 0 {
+			return r
+		}
+		dir_addr = unsafe.ptr_of(&dir_buf[0]).addr()
+	}
+
+	arg_size := packed_size(unsafe.ptr_of(args), arg_count)
+	if arg_size < 0 {
+		return arg_size
+	}
+	env_size := packed_size(unsafe.ptr_of(env), env_count)
+	if env_size < 0 {
+		return env_size
+	}
+	list_size := (arg_count + env_count + 2) * 8
+	block := alloc_block(u64(list_size + arg_size + env_size))
+	if block == 0 {
+		return -errno_no_memory
+	}
+	packer := StringPacker{list: block, text: block + u64(list_size)}
+	packer.add_all(unsafe.ptr_of(args), arg_count)
+	env_list := packer.list
+	packer.add_all(unsafe.ptr_of(env), env_count)
+
+	// The child reports an error through a pipe, which running the program closes.
+	var pipe [2]i32
+	r = sys.syscall3(sys.sys_pipe2, unsafe.ptr_of(&pipe[0]).addr(), open_close_on_exec, 0)
+	if r < 0 {
+		free_block(block)
+		return r
+	}
+	report_from := i64(pipe[0])
+	report_to := i64(pipe[1])
+	if report_to < 3 {
+		moved := dup_above_stdio(report_to)
+		close_fd(report_to)
+		if moved < 0 {
+			close_fd(report_from)
+			free_block(block)
+			return moved
+		}
+		report_to = moved
+	}
+
+	child := sys.syscall6(sys_clone, signal_child, 0, 0, 0, 0, 0)
+	if child == 0 {
+		close_fd(report_from)
+		files := [3]i64{stdin_fd, stdout_fd, stderr_fd}
+		failure := run_child(unsafe.ptr_of(&path_buf[0]).addr(), block, env_list, dir_addr, &files)
+		_ = write_all(report_to, unsafe.ptr_of(&failure).cast<u8>(), 8)
+		for {
+			_ = sys.syscall1(sys_exit, 127)
+		}
+	}
+	close_fd(report_to)
+	free_block(block)
+	if child < 0 {
+		close_fd(report_from)
+		return child
+	}
+
+	failure := i64(0)
+	n := i64(0)
+	for {
+		// The child writes all 8 bytes at once or none.
+		n = sys.syscall3(sys.sys_read, u64(report_from), unsafe.ptr_of(&failure).addr(), 8)
+		if n != -errno_interrupted {
+			break
+		}
+	}
+	close_fd(report_from)
+	if n > 0 {
+		for sys.syscall6(sys.sys_wait4, u64(child), 0, 0, 0, 0, 0) == -errno_interrupted {}
+		if n != 8 || failure >= 0 {
+			return -errno_io
+		}
+		return failure
+	}
+	*pid = child
+	return 0
+}

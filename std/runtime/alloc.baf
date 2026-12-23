@@ -1,0 +1,156 @@
+// Memory that the garbage collector does not manage: pages from the kernel,
+// and small blocks for the runtime's own objects.
+
+import (
+	"sys"
+	"unsafe"
+)
+
+const page_size u64 = 4096
+const prot_read_write u64 = 3
+const map_private_anonymous u64 = 0x22
+const map_no_reserve u64 = 0x4000
+
+const all_bits u64 = 0xffffffffffffffff
+
+runtime fn round_up(n u64, alignment u64) u64 {
+	return (n + alignment - 1) & (0 - alignment)
+}
+
+runtime fn load_word(addr u64) u64 {
+	return unsafe.from_addr<u64>(addr).load()
+}
+
+runtime fn store_word(addr u64, value u64) void {
+	unsafe.from_addr<u64>(addr).store(value)
+}
+
+runtime fn clear_memory(addr u64, n u64) void {
+	fill(unsafe.from_addr<u8>(addr), 0, i64(n))
+}
+
+// Maps n bytes of zeroed memory, rounded up to whole pages. Returns 0 on failure.
+runtime fn map_pages(n u64) u64 {
+	return map_with(n, map_private_anonymous)
+}
+
+runtime fn map_with(n u64, flags u64) u64 {
+	if n == 0 {
+		n = 1
+	}
+	no_file := all_bits
+	r := sys.syscall6(sys.sys_mmap, 0, round_up(n, page_size), prot_read_write, flags, no_file, 0)
+	if r < 0 && r >= -4095 {
+		return 0
+	}
+	return u64(r)
+}
+
+runtime fn unmap_pages(addr u64, n u64) void {
+	if addr != 0 && n != 0 {
+		_ = sys.syscall3(sys.sys_munmap, addr, round_up(n, page_size), 0)
+	}
+}
+
+// Blocks have a 16-byte header with the index of their class, or with the
+// length of their own mapping.
+type BlockHeader struct {
+	class i64
+	size  u64
+}
+
+const block_header_size u64 = 16
+const block_class_count i64 = 10
+const own_mapping i64 = -1
+
+// Class c has blocks of 32 << c bytes. A free block holds the address of the next.
+var free_blocks [block_class_count]u64
+var free_blocks_mutex Mutex
+
+runtime fn block_class(n u64) i64 {
+	for class := 0; class < block_class_count; class++ {
+		if n <= u64(32) << u64(class) {
+			return class
+		}
+	}
+	return own_mapping
+}
+
+// Adds blocks to a class. Returns false if there is no memory.
+runtime fn add_blocks(class i64) bool {
+	size := u64(32) << u64(class)
+	stride := size + block_header_size
+	n := u64(65536)
+	if stride * 4 > n {
+		n = round_up(stride * 4, page_size)
+	}
+	base := map_pages(n)
+	if base == 0 {
+		return false
+	}
+	for at := u64(0); at + stride <= n; at += stride {
+		unsafe.from_addr<BlockHeader>(base + at).store(BlockHeader{class: class, size: size})
+		block := base + at + block_header_size
+		store_word(block, free_blocks[class])
+		free_blocks[class] = block
+	}
+	return true
+}
+
+// Returns the address of n zeroed bytes, aligned to 16, or 0 if there is no memory.
+runtime fn alloc_block(n u64) u64 {
+	class := block_class(n)
+	if class == own_mapping {
+		size := round_up(n + block_header_size, page_size)
+		base := map_pages(size)
+		if base == 0 {
+			return 0
+		}
+		unsafe.from_addr<BlockHeader>(base).store(BlockHeader{class: class, size: size})
+		return base + block_header_size
+	}
+	threaded := baf_rt_threaded
+	if threaded {
+		free_blocks_mutex.lock()
+	}
+	block := u64(0)
+	if free_blocks[class] != 0 || add_blocks(class) {
+		block = free_blocks[class]
+		free_blocks[class] = load_word(block)
+	}
+	if threaded {
+		free_blocks_mutex.unlock()
+	}
+	if block != 0 {
+		clear_memory(block, n)
+	}
+	return block
+}
+
+runtime fn free_block(block u64) void {
+	if block == 0 {
+		return
+	}
+	header := unsafe.from_addr<BlockHeader>(block - block_header_size).load()
+	if header.class == own_mapping {
+		unmap_pages(block - block_header_size, header.size)
+		return
+	}
+	threaded := baf_rt_threaded
+	if threaded {
+		free_blocks_mutex.lock()
+	}
+	store_word(block, free_blocks[header.class])
+	free_blocks[header.class] = block
+	if threaded {
+		free_blocks_mutex.unlock()
+	}
+}
+
+extern runtime fn baf_os_alloc(n u64) *u8 {
+	return unsafe.ref_from<u8>(alloc_block(n))
+}
+
+extern runtime fn baf_os_free(block *u8) void {
+	free_block(unsafe.ptr_of(block).addr())
+}

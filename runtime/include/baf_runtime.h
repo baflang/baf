@@ -121,6 +121,7 @@ int64_t baf_rt_index_pair(uint64_t haystack_addr, int64_t haystack_len, uint64_t
 
 void* baf_os_alloc(uint64_t size);
 void baf_os_free(void* ptr);
+void baf_task_sleep_ns(int64_t ns);
 
 /* Precise shadow-stack GC */
 typedef struct BafGcFastAlloc {

@@ -92,16 +92,4 @@ void baf_task_safepoint(void) {
     }
 }
 
-int64_t baf_time_monotonic_ns(void) {
-    struct timespec ts{};
-    if (__builtin_expect(baf_vdso_clock_gettime != nullptr, 1)) {
-        if (__builtin_expect(baf_vdso_clock_gettime(CLOCK_MONOTONIC, &ts) == 0, 1)) {
-            return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
-        }
-    }
-    (void)baf_sys_detail::syscall(SYS_clock_gettime, CLOCK_MONOTONIC,
-                                  reinterpret_cast<uint64_t>(&ts));
-    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
-}
-
 } // extern "C"
