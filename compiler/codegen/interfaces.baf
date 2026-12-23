@@ -1,0 +1,224 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// The package of a check that private methods do not limit.
+const any_package i64 = -1
+
+// Returns the function in a method table that calls method for a value of type ty.
+fn (g *Generator) method_thunk(
+	ty *sema.Type, method *sema.MethodSig, name str,
+) *llvm.Value {
+	thunk := g.mod.add_function(name, g.closure_code_type(method.params, method.result), .internal)
+	g.apart(() => {
+		g.b.at_end(g.ctx.add_block(thunk, "entry"))
+		args := thunk.params()
+		args[0].set_name("data")
+		base := ty
+		if ty.is_pointer() {
+			base = ty.elem
+		}
+		func := base.methods()[method.name]
+		target := g.func(func)
+		if !ty.is_pointer() || !g.res.sigs[func].receiver.is_pointer() {
+			args[0] = g.b.load(g.llvm_type(base), args[0], "recv.val")
+		}
+		// An interface call cannot pass its location, so a tracked method reports its declaration.
+		g.return_call(method.result, g.b.call(target, g.add_location(func, args, nil), ""))
+	})
+	return thunk
+}
+
+// Returns the method table of ty for iface: the type's descriptor, and then a function for each method.
+fn (g *Generator) itable(ty *sema.Type, iface *sema.Type) *llvm.Value {
+	known := g.itables[ty]
+	if known == nil {
+		known = map[*sema.Type]*llvm.Value{}
+		g.itables[ty] = known
+		g.ithunks[ty] = map[str]*llvm.Value{}
+	}
+	if table := known[iface]; table != nil {
+		return table
+	}
+	entries := []*llvm.Value{g.type_desc(ty)}
+	id := g.itable_counter
+	g.itable_counter++
+	thunks := g.ithunks[ty]
+	for i, method := range iface.interface_info.methods {
+		// A method's thunk is the same in every table of ty.
+		thunk := thunks[method.name]
+		if thunk == nil {
+			thunk = g.method_thunk(ty, method, fmt.sprintf("__baf_ithunk_%d_%d_%s", id, i, method.name))
+			thunks[method.name] = thunk
+		}
+		entries = append(entries, thunk)
+	}
+	init := g.ptr_ty.const_array(entries)
+	table := g.mod.add_global(fmt.sprintf("__baf_itab_%d", id), init.ty(), .internal, init, true)
+	table.set_unnamed_addr()
+	known[iface] = table
+	return table
+}
+
+fn (g *Generator) iface_value(tag *llvm.Value, data *llvm.Value) *llvm.Value {
+	return g.b.with(g.b.with(g.iface_ty.undef(), tag, 0, ""), data, 1, "")
+}
+
+// Converts a value of type from to an interface or any.
+fn (g *Generator) box(
+	value *llvm.Value, from *sema.Type, iface *sema.Type, f *Func, span syntax.Span,
+) *llvm.Value {
+	if from == iface {
+		return value
+	}
+	if from.is_interface() || from.is_any() {
+		return g.convert_iface(value, from, iface)
+	}
+	g.note_boxed(from)
+	// An any uses the interface layout with a type descriptor in place of the method table.
+	tag := g.type_desc(from)
+	reason := "boxed as any"
+	if !iface.is_any() {
+		tag = g.itable(from, iface)
+		reason = "boxed as interface"
+	}
+	if from.is_pointer() {
+		return g.iface_value(tag, value)
+	}
+	if g.opts.report_escapes {
+		g.report_escape(span, "value of type '" + from.name + "'", reason)
+	}
+	data := g.gc_alloc(f, from, "iface.box")
+	g.b.store(value, data)
+	return g.iface_value(tag, data)
+}
+
+// Records that values of a type are stored in interfaces.
+fn (g *Generator) note_boxed(ty *sema.Type) void {
+	if !g.is_boxed[ty] {
+		g.is_boxed[ty] = true
+		g.boxed_types = append(g.boxed_types, ty)
+	}
+}
+
+// Returns the variable whose address stands for an interface in the lists of method tables.
+fn (g *Generator) iface_key(iface *sema.Type, pkg i64) *llvm.Value {
+	known := g.iface_keys[iface]
+	if known == nil {
+		known = map[i64]*llvm.Value{}
+		g.iface_keys[iface] = known
+	}
+	if key := known[pkg]; key != nil {
+		return key
+	}
+	// Not unnamed_addr: the key's address must be distinct from every other key's.
+	key := g.mod.add_global("__baf_ikey_" + iface.name, g.i8_ty, .private_linkage, g.i8_ty.int(0), true)
+	key.set_align(1)
+	known[pkg] = key
+	g.iface_targets = append(g.iface_targets, IfaceTarget{iface: iface, pkg: pkg, key: key})
+	return key
+}
+
+// Returns the descriptor of the type that an interface or any holds, or nil.
+fn (g *Generator) dynamic_type_desc(value *llvm.Value, ty *sema.Type) *llvm.Value {
+	tag := g.b.extract(value, 0, "dyn.tag")
+	if ty.is_any() {
+		return tag
+	}
+	// Slot 0 of a method table is the descriptor. A nil interface reads a null slot instead.
+	if g.null_itab == nil {
+		g.null_itab = g.mod.add_global("__baf_null_itab", g.ptr_ty, .private_linkage, g.nil_ptr, true)
+		g.null_itab.set_unnamed_addr()
+	}
+	is_nil := g.b.icmp(.eq, tag, g.nil_ptr, "dyn.is_nil")
+	slot := g.b.select(is_nil, g.null_itab, tag, "dyn.slot")
+	load := g.b.load(g.ptr_ty, slot, "dyn.desc")
+	load.set_metadata(g.ctx, g.attrs.invariant_load, g.ctx.metadata_node(nil))
+	return load
+}
+
+// Looks a type's method table for iface up at run time. It is nil if the type has not all methods.
+fn (g *Generator) find_itab(desc *llvm.Value, iface *sema.Type, pkg i64) *llvm.Value {
+	address := g.b.call(g.rt.itab_find, []*llvm.Value{desc, g.iface_key(iface, pkg)}, "itab.addr")
+	return g.b.int_to_ptr(address, g.ptr_ty, "itab")
+}
+
+// Reports whether a method table for the interface from also serves for to.
+fn is_leading_part(from *sema.Type, to *sema.Type) bool {
+	if from.is_any() || len(to.interface_info.methods) > len(from.interface_info.methods) {
+		return false
+	}
+	for i, method := range to.interface_info.methods {
+		if from.interface_info.methods[i].name != method.name {
+			return false
+		}
+	}
+	return true
+}
+
+fn (g *Generator) convert_iface(value *llvm.Value, from *sema.Type, to *sema.Type) *llvm.Value {
+	if from == to {
+		return value
+	}
+	data := g.b.extract(value, 1, "conv.data")
+	if to.is_any() {
+		return g.iface_value(g.dynamic_type_desc(value, from), data)
+	}
+	if is_leading_part(from, to) {
+		return value
+	}
+	// The source's methods were checked when the value was stored, so privacy does not apply.
+	return g.iface_value(g.find_itab(g.dynamic_type_desc(value, from), to, any_package), data)
+}
+
+// Makes the method tables that a conversion at run time can need. Reports whether that added
+// anything to generate, after which this has to run again.
+fn (g *Generator) add_runtime_itabs() bool {
+	pending := len(g.pending)
+	types := len(g.boxed_types)
+	targets := len(g.iface_targets)
+	for i, ty := range g.boxed_types[:types] {
+		for k, to := range g.iface_targets[:targets] {
+			if (i >= g.paired_types || k >= g.paired_targets) && g.implements(ty, to.iface, to.pkg) {
+				entry := ItabEntry{key: to.key, itab: g.itable(ty, to.iface)}
+				g.runtime_itabs[ty] = append(g.runtime_itabs[ty], entry)
+			}
+		}
+	}
+	g.paired_types = types
+	g.paired_targets = targets
+	return len(g.pending) != pending || len(g.boxed_types) != types || len(g.iface_targets) != targets
+}
+
+// Gives the descriptors of types the lists of their method tables.
+fn (g *Generator) finish_runtime_itabs() void {
+	for _, ty := range g.boxed_types {
+		itabs := g.runtime_itabs[ty]
+		if len(itabs) == 0 {
+			continue
+		}
+		var entries []*llvm.Value
+		for _, entry := range itabs {
+			entries = append(entries, entry.key, entry.itab)
+		}
+		init := g.ptr_ty.const_array(append(entries, g.nil_ptr))
+		list := g.mod.add_global("__baf_itabs_" + ty.name, init.ty(), .private_linkage, init, true)
+		list.set_unnamed_addr()
+		desc := g.type_desc(ty)
+		fields := make([]*llvm.Value, g.type_desc_ty.field_count())
+		for i := range fields {
+			fields[i] = desc.initializer().operand(i)
+		}
+		fields[5] = list
+		desc.set_initializer(g.type_desc_ty.const_struct(fields))
+	}
+}
+
+// Reports whether values of type ty have the methods of iface for code in pkg.
+fn (g *Generator) implements(ty *sema.Type, iface *sema.Type, pkg i64) bool {
+	_, ok := g.res.satisfies(ty, iface, pkg)
+	return ok
+}

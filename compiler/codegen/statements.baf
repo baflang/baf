@@ -1,0 +1,554 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+)
+
+fn (g *Generator) block(block *syntax.Block, f *Func) void {
+	outer := g.begin_debug_block(f, block.span)
+	f.open_scope()
+	g.stmts(block.stmts, f)
+	if !g.b.is_done() {
+		g.clear_scope_roots(f, f.top_scope())
+	}
+	f.close_scope()
+	f.di_scope = outer
+}
+
+// Generates statements up to the first one that cannot be reached.
+fn (g *Generator) stmts(stmts []*syntax.Stmt, f *Func) void {
+	for _, s := range stmts {
+		if g.b.is_done() {
+			return
+		}
+		g.stmt(s, f)
+	}
+}
+
+fn (g *Generator) stmt(s *syntax.Stmt, f *Func) void {
+	span := f.span
+	loc := g.b.location()
+	g.enter_span(f, s.span)
+	g.stmt_node(s, f)
+	f.span = span
+	g.b.set_location(loc)
+}
+
+// Makes span the position that location constants and debug info use.
+fn (g *Generator) enter_span(f *Func, span syntax.Span) void {
+	f.span = span
+	g.set_debug_location(f, span)
+}
+
+fn is_blank(e *syntax.Expr) bool {
+	switch e.node {
+	case .ident(name):
+		return name == "_"
+	default:
+		return false
+	}
+}
+
+// Declares a local variable that starts out as value.
+fn (g *Generator) declare_var(
+	f *Func, v *sema.Variable, name str, ty *sema.Type, value *llvm.Value, span syntax.Span,
+) void {
+	g.init_var(f, v, g.alloc_var(f, v, name, ty, span, 0), value)
+}
+
+fn (g *Generator) init_var(f *Func, v *sema.Variable, vs *Storage, value *llvm.Value) void {
+	g.store_var(f, vs, value)
+	f.declare(v, vs)
+}
+
+fn (g *Generator) store_var(f *Func, vs *Storage, value *llvm.Value) void {
+	g.b.store(value, g.address(vs))
+	g.sync_roots(f, vs)
+}
+
+fn (g *Generator) stmt_node(s *syntax.Stmt, f *Func) void {
+	switch s.node {
+	case .none:
+	case .block(n):
+		g.block(n, f)
+	case .var_decl(n):
+		if n.name == "_" {
+			if n.init != nil {
+				g.expr(n.init, f)
+			}
+			g.clear_temp_roots(f)
+			return
+		}
+		ty := g.res.stmt_types[s]
+		v := g.res.stmt_vars[s].first
+		vs := g.alloc_var(f, v, n.name, ty, s.span, 0)
+		value := g.llvm_type(ty).zero()
+		if n.init != nil {
+			value = g.expr(n.init, f)
+		}
+		g.init_var(f, v, vs, value)
+		g.clear_temp_roots(f)
+	case .const_decl(n):
+		g.const_stmt(s, n, f)
+	case .short_var(n):
+		g.short_var(s, n, f)
+	case .comma_ok(n):
+		g.comma_ok(s, n, f)
+	case .multi_assign(n):
+		g.multi_assign(s, n, f)
+	case .assign(n):
+		g.assign(n, f)
+	case .inc_dec(n):
+		g.inc_dec(n, f)
+	case .if_stmt(n):
+		g.if_stmt(n, f)
+	case .for_stmt(n):
+		g.for_stmt(n, f)
+	case .for_range(n):
+		g.for_range(s, n, f)
+	case .switch_stmt(n):
+		g.switch_stmt(s, n, f)
+	case .defer_stmt(call):
+		g.delayed_call(call, f)
+	case .return_stmt(n):
+		g.return_stmt(n, f)
+	case .break_stmt:
+		g.clear_temp_roots(f)
+		g.leave_scopes(f, f.loops[len(f.loops) - 1].depth)
+		g.b.br(f.loops[len(f.loops) - 1].break_block)
+	case .continue_stmt:
+		g.clear_temp_roots(f)
+		i := len(f.loops) - 1
+		for f.loops[i].continue_block == nil {
+			i--
+		}
+		g.leave_scopes(f, f.loops[i].depth)
+		g.b.br(f.loops[i].continue_block)
+	case .comptime_if(n):
+		if g.res.comptime_if_taken[s] {
+			g.block(n.then_block, f)
+		} else if n.else_stmt != nil {
+			g.stmt(n.else_stmt, f)
+		}
+	case .comptime_for(_):
+		for _, block := range g.res.unrolled_blocks[s] {
+			if g.b.is_done() {
+				break
+			}
+			g.block(block, f)
+		}
+	case .expr(e):
+		g.expr(e, f)
+		if g.b.is_done() {
+			f.active_temps = nil
+		} else {
+			g.clear_temp_roots(f)
+		}
+	}
+}
+
+// Clears the roots of the variables in all scopes above the first depth ones.
+fn (g *Generator) leave_scopes(f *Func, depth i64) void {
+	for i := len(f.scopes); i > depth; i-- {
+		g.clear_scope_roots(f, f.scopes[i - 1])
+	}
+}
+
+fn (g *Generator) const_stmt(s *syntax.Stmt, n *syntax.LocalVar, f *Func) void {
+	ty := g.res.stmt_types[s]
+	v := g.res.stmt_vars[s].first
+	is_comptime := n.init != nil && g.res.comptime_values[n.init] != nil && (v == nil || !v.escapes)
+	value := g.expr(n.init, f)
+	if is_comptime {
+		vs := &Storage{ty: ty, ptr: g.entry_alloca(f, g.llvm_type(ty), n.name), name: n.name}
+		g.b.store(value, vs.ptr)
+		f.declare(v, vs)
+	} else {
+		g.declare_var(f, v, n.name, ty, value, s.span)
+	}
+	g.clear_temp_roots(f)
+}
+
+fn (g *Generator) short_var(s *syntax.Stmt, n *syntax.ShortVar, f *Func) void {
+	ty := g.res.stmt_types[s]
+	v := g.res.stmt_vars[s].first
+	vs := g.alloc_var(f, v, n.name, ty, s.span, 0)
+	value := g.expr(n.init, f)
+	if binding, ok := g.res.payload_bindings[s]; ok {
+		value = g.enum_payload(value, binding.enum_type, binding.variant, f.value)
+	}
+	if g.res.type_switch_bindings[s] != nil {
+		value = g.type_switch_value(s, value, g.res.expr_types[n.init], ty, f)
+	}
+	g.init_var(f, v, vs, value)
+	g.clear_temp_roots(f)
+}
+
+// Converts the value of a type switch, of type tag, to the type that its case already matched.
+fn (g *Generator) type_switch_value(
+	s *syntax.Stmt, value *llvm.Value, tag *sema.Type, ty *sema.Type, f *Func,
+) *llvm.Value {
+	data := g.b.extract(value, 1, "tsw.data")
+	if ty.is_interface() {
+		if itab := f.switch_itabs[s]; itab != nil {
+			return g.iface_value(itab, data)
+		}
+		return g.convert_iface(value, tag, ty)
+	}
+	if ty.is_pointer() {
+		return data
+	}
+	return g.b.load(g.llvm_type(ty), data, "tsw.value")
+}
+
+fn (g *Generator) comma_ok(s *syntax.Stmt, n *syntax.CommaOk, f *Func) void {
+	map_type := g.res.expr_types[n.map_expr]
+	map_ptr := g.expr(n.map_expr, f)
+	key := g.map_probe_key(map_type, n.key_expr, f)
+	value, found := g.map_get(f, map_type, map_ptr, key)
+	if n.is_short_decl {
+		vars := g.res.stmt_vars[s]
+		if n.val_name != "_" {
+			g.declare_var(f, vars.first, n.val_name, map_type.val, value, s.span)
+		}
+		if n.ok_name != "_" {
+			g.declare_var(f, vars.second, n.ok_name, g.res.types.builtin("bool"), found, s.span)
+		}
+	} else {
+		targets := g.res.comma_ok_targets[s]
+		if n.val_name != "_" {
+			g.store_var(f, g.lookup(f, targets.first, n.val_name), value)
+		}
+		if n.ok_name != "_" {
+			g.b.store(found, g.address(g.lookup(f, targets.second, n.ok_name)))
+		}
+	}
+	g.clear_temp_roots(f)
+}
+
+// Returns the map and index expressions that an assignment to an element of a map is about.
+fn (g *Generator) map_element(target *syntax.Expr) (*syntax.Index, bool) {
+	switch target.node {
+	case .index(n):
+		return n, g.res.expr_types[n.base].is_map()
+	default:
+		return nil, false
+	}
+}
+
+fn (g *Generator) assign(n *syntax.Assign, f *Func) void {
+	if is_blank(n.target) {
+		g.expr(n.value, f)
+		g.clear_temp_roots(f)
+		return
+	}
+	if index, ok := g.map_element(n.target); ok {
+		ty := g.res.expr_types[index.base]
+		funcs := g.res.map_funcs[ty]
+		map_ptr := g.expr(index.base, f)
+		key := g.expr(index.index, f)
+		// The right side can change the map. Get the slot after evaluating it.
+		value := g.expr(n.value, f)
+		if n.op == .assign {
+			g.map_call(funcs.set, []*llvm.Value{map_ptr, key, value}, "")
+		} else if ty.val.is_integer() && (n.op == .plus_assign || n.op == .minus_assign) {
+			slot := g.map_call(funcs.slot, []*llvm.Value{map_ptr, key}, "map.slot")
+			cur := g.b.load(g.llvm_type(ty.val), slot, "")
+			g.b.store(g.compound_op(n.op, ty.val, cur, value, f), slot)
+		} else {
+			// The operation can panic or allocate, so leave the map alone until it is done.
+			cur, _ := g.map_get(f, ty, map_ptr, key)
+			updated := g.compound_op(n.op, ty.val, cur, value, f)
+			g.map_call(funcs.set, []*llvm.Value{map_ptr, key, updated}, "")
+		}
+		g.clear_temp_roots(f)
+		return
+	}
+	ptr, vs := g.lvalue(n.target, f)
+	ty := g.res.expr_types[n.target]
+	value := g.expr(n.value, f)
+	if n.op != .assign {
+		cur := g.b.load(g.llvm_type(ty), ptr, "")
+		value = g.compound_op(n.op, ty, cur, value, f)
+	}
+	g.b.store(value, ptr)
+	if vs != nil {
+		g.sync_roots(f, vs)
+	}
+	g.clear_temp_roots(f)
+}
+
+fn (g *Generator) inc_dec(n *syntax.IncDec, f *Func) void {
+	var ptr *llvm.Value = nil
+	ty := g.res.expr_types[n.target]
+	if index, ok := g.map_element(n.target); ok {
+		map_ty := g.res.expr_types[index.base]
+		map_ptr := g.expr(index.base, f)
+		key := g.expr(index.index, f)
+		ptr = g.map_call(g.res.map_funcs[map_ty].slot, []*llvm.Value{map_ptr, key}, "map.slot")
+		ty = map_ty.val
+	} else {
+		ptr, _ = g.lvalue(n.target, f)
+	}
+	cur := g.b.load(g.llvm_type(ty), ptr, "")
+	g.b.store(g.step(n.op, ty, cur), ptr)
+	g.clear_temp_roots(f)
+}
+
+fn (g *Generator) step(op syntax.TokenKind, ty *sema.Type, cur *llvm.Value) *llvm.Value {
+	if ty.is_float() {
+		one := g.llvm_type(ty).real(1.0)
+		if op == .plus_plus {
+			return g.b.binary(.fadd, cur, one, "")
+		}
+		return g.b.binary(.fsub, cur, one, "")
+	}
+	one := g.llvm_type(ty).int(1)
+	if op == .plus_plus {
+		return g.b.add(cur, one, "")
+	}
+	return g.b.sub(cur, one, "")
+}
+
+// Applies the operator of an assignment such as `x += y`.
+fn (g *Generator) compound_op(
+	op syntax.TokenKind, ty *sema.Type, x *llvm.Value, y *llvm.Value, f *Func,
+) *llvm.Value {
+	if ty.is_string() {
+		return g.concat(x, y, f)
+	}
+	return g.arithmetic(f, binary_op(op), ty, x, y)
+}
+
+fn binary_op(op syntax.TokenKind) syntax.TokenKind {
+	switch op {
+	case .plus_assign:
+		return .plus
+	case .minus_assign:
+		return .minus
+	case .star_assign:
+		return .star
+	case .slash_assign:
+		return .slash
+	case .percent_assign:
+		return .percent
+	case .amp_assign:
+		return .amp
+	case .pipe_assign:
+		return .pipe
+	case .caret_assign:
+		return .caret
+	case .shl_assign:
+		return .shl
+	case .shr_assign:
+		return .shr
+	default:
+		return op
+	}
+}
+
+fn (g *Generator) if_stmt(n *syntax.If, f *Func) void {
+	f.open_scope()
+	if n.init != nil {
+		g.stmt(n.init, f)
+	}
+	cond := g.expr(n.cond, f)
+	g.clear_temp_roots(f)
+	then_block := g.ctx.add_block(f.value, "if.then")
+	var else_block *llvm.Block = nil
+	if n.else_stmt != nil {
+		else_block = g.ctx.add_block(f.value, "if.else")
+	}
+	end := g.ctx.add_block(f.value, "if.end")
+	if else_block == nil {
+		g.b.cond_br(cond, then_block, end)
+	} else {
+		g.b.cond_br(cond, then_block, else_block)
+	}
+
+	g.b.at_end(then_block)
+	g.block(n.then_block, f)
+	reaches_end := g.br_if_open(end)
+	if else_block == nil {
+		reaches_end = true
+	} else {
+		g.b.at_end(else_block)
+		g.stmt(n.else_stmt, f)
+		if g.br_if_open(end) {
+			reaches_end = true
+		}
+	}
+	if reaches_end {
+		g.b.at_end(end)
+		g.clear_scope_roots(f, f.top_scope())
+	} else {
+		end.delete()
+	}
+	f.close_scope()
+}
+
+// Continues in a block unless the current one already ends elsewhere. Reports whether it did.
+fn (g *Generator) br_if_open(to *llvm.Block) bool {
+	if g.b.is_done() {
+		return false
+	}
+	g.b.br(to)
+	return true
+}
+
+fn (f *Func) push_loop(break_block *llvm.Block, continue_block *llvm.Block) void {
+	f.loops = append(
+		f.loops, LoopTarget{break_block: break_block, continue_block: continue_block, depth: len(f.scopes)},
+	)
+}
+
+fn (f *Func) pop_loop() void {
+	f.loops = f.loops[:len(f.loops) - 1]
+}
+
+fn (g *Generator) for_stmt(n *syntax.For, f *Func) void {
+	f.open_scope()
+	if n.init != nil {
+		g.stmt(n.init, f)
+	}
+	cond_block := g.ctx.add_block(f.value, "for.cond")
+	body := g.ctx.add_block(f.value, "for.body")
+	post := g.ctx.add_block(f.value, "for.post")
+	end := g.ctx.add_block(f.value, "for.end")
+
+	g.b.br(cond_block)
+	g.b.at_end(cond_block)
+	if n.cond != nil {
+		cond := g.expr(n.cond, f)
+		g.clear_temp_roots(f)
+		g.b.cond_br(cond, body, end)
+	} else {
+		g.b.br(body)
+	}
+
+	f.push_loop(end, post)
+	g.b.at_end(body)
+	g.block(n.body, f)
+	g.br_if_open(post)
+	f.pop_loop()
+
+	g.b.at_end(post)
+	if n.post != nil {
+		g.stmt(n.post, f)
+	}
+	g.safepoint_poll(f)
+	g.b.br(cond_block)
+
+	g.b.at_end(end)
+	g.clear_scope_roots(f, f.top_scope())
+	f.close_scope()
+}
+
+fn (g *Generator) return_stmt(n *syntax.Return, f *Func) void {
+	var value *llvm.Value = nil
+	if len(n.values) == 1 {
+		v := g.expr(n.values[0], f)
+		if f.result != nil && !f.result.is_void() {
+			value = v
+		}
+	} else if len(n.values) > 1 {
+		value = g.llvm_type(f.result).undef()
+		for i, e := range n.values {
+			value = g.b.with(value, g.expr(e, f), i, "")
+		}
+	}
+	if g.b.is_done() {
+		return
+	}
+	if f.iter_state != nil {
+		if value != nil && f.iter_ret_box != nil {
+			g.b.store(value, f.iter_ret_box)
+		}
+		g.b.store(g.const_bool(true), f.iter_ret_flag)
+		g.b.store(g.i32_ty.int(1), f.iter_state)
+		f.active_temps = nil
+		g.pop_frame(f)
+		g.b.ret(g.const_bool(false))
+		return
+	}
+	if f.has_defers {
+		if value != nil {
+			g.store_var(f, f.result_storage, value)
+		}
+		g.clear_temp_roots(f)
+		g.b.br(f.defer_exit)
+		return
+	}
+	f.active_temps = nil
+	g.pop_frame(f)
+	if value != nil {
+		g.b.ret(value)
+	} else {
+		g.b.ret_void()
+	}
+}
+
+fn (g *Generator) multi_assign(s *syntax.Stmt, n *syntax.MultiAssign, f *Func) void {
+	types := g.res.multi_stmt_types[s]
+	var values []*llvm.Value
+	source := g.res.expr_types[n.values[0]]
+	if len(n.values) == 1 && source.is_tuple() {
+		tuple := g.expr(n.values[0], f)
+		for i, target := range n.targets {
+			value := g.b.extract(tuple, i, "")
+			if !is_blank(target) {
+				ty := g.res.expr_types[target]
+				if n.is_short_decl {
+					ty = types[i]
+					if g.res.multi_redecl_targets[target] {
+						ty = g.lookup_expr(f, target).ty
+					}
+				}
+				if ty != nil && ty.is_interface() && source.tuple_elems[i] != ty {
+					value = g.box(value, source.tuple_elems[i], ty, f, n.values[0].span)
+				}
+			}
+			values = append(values, value)
+		}
+	} else {
+		for _, e := range n.values {
+			values = append(values, g.expr(e, f))
+		}
+	}
+
+	for i, target := range n.targets {
+		if is_blank(target) {
+			continue
+		}
+		if n.is_short_decl {
+			if g.res.multi_redecl_targets[target] {
+				g.store_var(f, g.lookup_expr(f, target), values[i])
+			} else {
+				g.declare_var(f, g.res.expr_vars[target], ident_name(target), types[i], values[i], target.span)
+			}
+			continue
+		}
+		if index, ok := g.map_element(target); ok {
+			map_ptr := g.expr(index.base, f)
+			key := g.expr(index.index, f)
+			set := g.res.map_funcs[g.res.expr_types[index.base]].set
+			g.map_call(set, []*llvm.Value{map_ptr, key, values[i]}, "")
+			continue
+		}
+		ptr, vs := g.lvalue(target, f)
+		g.b.store(values[i], ptr)
+		if vs != nil {
+			g.sync_roots(f, vs)
+		}
+	}
+	g.clear_temp_roots(f)
+}
+
+fn ident_name(e *syntax.Expr) str {
+	switch e.node {
+	case .ident(name):
+		return name
+	default:
+		return ""
+	}
+}

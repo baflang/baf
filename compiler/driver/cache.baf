@@ -1,0 +1,290 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/codegen"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"baf/compiler/target"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"hash"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// The names of files in cache entries.
+const program_object str = "program.o"
+const libraries_file str = "libraries"
+const runtime_object str = "runtime.o"
+const runtime_bitcode_file str = "runtime.bc"
+
+// The cache of object files. An entry is a directory with everything that a
+// successful build made, named after a hash of all that went into it.
+type Cache struct {
+	dir       str // empty if there is none
+	toolchain str // identifies the compiler
+}
+
+fn open_cache() *Cache {
+	cache := &Cache{dir: cache_directory()}
+	if cache.dir != "" {
+		cache.toolchain = identify_toolchain() catch {
+			return &Cache{}
+		}
+	}
+	return cache
+}
+
+fn cache_directory() str {
+	dir := os.getenv("BAF_CACHE_DIR")
+	if dir == "off" {
+		return ""
+	}
+	if dir != "" {
+		return filepath.join(dir, "objects-v1")
+	}
+	dir = os.getenv("XDG_CACHE_HOME")
+	if dir != "" {
+		return filepath.join(dir, "baf/objects-v1")
+	}
+	dir = os.getenv("HOME")
+	if dir != "" {
+		return filepath.join(dir, ".cache/baf/objects-v1")
+	}
+	return ""
+}
+
+// Describes the executable and every loaded shared library (including LLVM and
+// LLD), so that a new build of the compiler or toolchain invalidates cached
+// objects even when the version has not changed. The cache is local to the machine.
+fn identify_toolchain() (str, error) {
+	maps := try os.read_file("/proc/self/maps")
+	files := map[str]bool{}
+	for _, line := range strings.split(str(maps), "\n") {
+		slash := strings.index_byte(line, '/')
+		if slash >= 0 {
+			files[line[slash:]] = true
+		}
+	}
+	var out []str
+	for _, path := range sorted_keys(files) {
+		info := try os.stat(path)
+		out = append(out, fmt.sprintf(
+			"%s:%d:%d:%d:%d:%d", path, info.dev, info.ino, info.size, info.mod_time.unix_nano(),
+			info.change_time.unix_nano(),
+		))
+	}
+	return strings.join(out, "\n"), nil
+}
+
+// Hashes the inputs of a build.
+type KeyHash struct {
+	h hash.Hash
+}
+
+// Adds a field with its length, so that adjacent fields cannot alias each other.
+fn (k *KeyHash) add(field str) void {
+	_, _ = k.h.write([]u8(fmt.sprintf("%d:", len(field)) + field))
+}
+
+fn (k *KeyHash) add_int(n i64) void {
+	k.add(fmt.sprintf("%d", n))
+}
+
+fn (k *KeyHash) hex() str {
+	return hex.encode_to_string(k.h.sum(nil))
+}
+
+fn (c *Cache) new_key() *KeyHash {
+	key := &KeyHash{h: sha256.new()}
+	key.add(c.toolchain)
+	key.add(target.current().triple)
+	return key
+}
+
+// Returns the directory for the object file of a program, or an empty string if it is not cached.
+fn (c *Cache) program_entry(loaded *LoadedProgram, opts *Options) str {
+	// A report of escapes comes from the compiler's passes.
+	if c.dir == "" || opts.report_escapes {
+		return ""
+	}
+	prog := loaded.program
+	key := c.new_key()
+	key.add_int(i64(opts.profile))
+	key.add(opts.cpu)
+	if opts.cpu == "native" {
+		llvm.initialize_host_target()
+		key.add(llvm.host_cpu_name())
+		key.add(llvm.host_cpu_features())
+	}
+	key.add(opts.input) // Also used as LLVM's module identifier.
+	key.add_int(i64(prog.mode))
+	key.add_int(opts.results_fd) // The test program contains this descriptor.
+	key.add_int(prog.root)
+	key.add_int(loaded.manifest.gc.goal) // Compiled into the startup code.
+	key.add_int(loaded.manifest.gc.memory_limit)
+	key.add_int(len(prog.packages))
+	for _, pkg := range prog.packages {
+		key.add_int(pkg.id)
+		key.add(pkg.dir)
+		key.add(pkg.name)
+		key.add(pkg.std_path)
+		key.add_int(len(pkg.files))
+		for _, file := range pkg.files {
+			key.add(file.path)
+			key.add(file.source_path) // Panics and source.Location show it.
+			// The loader hashes the same bytes it parses. A concurrent edit can
+			// never associate an object with a newer, uncompiled source version.
+			key.add(hex.encode_to_string(file.hash[:]))
+			key.add_int(len(file.imports))
+			for _, name := range sorted_keys(file.imports) {
+				key.add(name)
+				key.add_int(file.imports[name])
+			}
+		}
+	}
+	return filepath.join(c.dir, key.hex())
+}
+
+// Returns the libraries of a cached program, and whether it is there.
+fn (c *Cache) cached_program(entry str) ([]str, bool) {
+	if entry == "" || !os.exists(filepath.join(entry, program_object)) {
+		return nil, false
+	}
+	names := os.read_file(filepath.join(entry, libraries_file)) catch {
+		return nil, true
+	}
+	return strings.split(strings.trim_suffix(str(names), "\n"), "\n"), true
+}
+
+// Makes an entry with the files that fill writes to the directory it gets. A
+// rename publishes it complete, also when several builds make the same one.
+fn publish(entry str, fill fn(str) error) error {
+	parent := filepath.dir(entry)
+	try os.mkdir_all(parent, 0x1ed)
+	staging := try os.mkdir_temp(parent, "build-*")
+	defer os.remove_all(staging)
+	try fill(staging)
+	err := os.rename(staging, entry)
+	if err != nil && !os.exists(entry) {
+		return err
+	}
+	return nil
+}
+
+// Keeps the object file of a program. A cache that cannot be written is no error.
+fn (c *Cache) store_program(entry str, object str, libraries []str) void {
+	if entry == "" || os.exists(entry) {
+		return
+	}
+	_ = publish(entry, dir => {
+		try os.write_file(filepath.join(dir, program_object), try os.read_file(object), 0x1a4)
+		if len(libraries) == 0 {
+			return nil
+		}
+		names := strings.join(libraries, "\n") + "\n"
+		return os.write_file(filepath.join(dir, libraries_file), []u8(names), 0x1a4)
+	})
+}
+
+// The prebuilt runtime that programs link.
+type RuntimeFiles struct {
+	dir          str
+	is_temporary bool // because there is no cache
+}
+
+fn (r *RuntimeFiles) dispose() void {
+	if r.is_temporary {
+		_ = os.remove_all(r.dir)
+	}
+}
+
+// Finds the prebuilt runtime for a program, or builds it.
+fn (c *Cache) prepare_runtime(prog *sema.Program) (*RuntimeFiles, error) {
+	source := ""
+	for _, pkg := range prog.packages {
+		if pkg.std_path == "runtime" {
+			source = pkg.dir
+		}
+	}
+	if c.dir != "" {
+		entry := filepath.join(c.dir, "runtime-" + c.runtime_key(prog))
+		if os.exists(entry) {
+			return &RuntimeFiles{dir: entry}, nil
+		}
+		var failure error = nil
+		_ = publish(entry, dir => {
+			failure = compile_runtime(source, dir)
+			return failure
+		})
+		if failure != nil {
+			return nil, failure
+		}
+		if os.exists(entry) {
+			return &RuntimeFiles{dir: entry}, nil
+		}
+	}
+	// The cache is off or cannot be written.
+	dir := os.mkdir_temp("", "baf_runtime-*") catch {
+		return nil, errors.new("cannot create a temporary directory")
+	}
+	files := &RuntimeFiles{dir: dir, is_temporary: true}
+	if err := compile_runtime(source, dir); err != nil {
+		files.dispose()
+		return nil, err
+	}
+	return files, nil
+}
+
+// Hashes the runtime and everything it imports.
+fn (c *Cache) runtime_key(prog *sema.Program) str {
+	var pending []i64
+	for _, pkg := range prog.packages {
+		if pkg.std_path == "runtime" {
+			pending = append(pending, pkg.id)
+		}
+	}
+	used := map[i64]bool{}
+	var sources []str
+	for len(pending) > 0 {
+		id := pending[len(pending) - 1]
+		pending = pending[:len(pending) - 1]
+		if used[id] {
+			continue
+		}
+		used[id] = true
+		for _, file := range prog.packages[id].files {
+			sources = append(sources, file.source_path + ":" + hex.encode_to_string(file.hash[:]))
+			for _, imported := range file.imports {
+				pending = append(pending, imported)
+			}
+		}
+	}
+	slices.sort_func(sources, strings.compare)
+	key := c.new_key()
+	for _, source := range sources {
+		key.add(source)
+	}
+	return key.hex()
+}
+
+// Compiles the runtime in the directory source to files in the directory out.
+fn compile_runtime(source str, out str) error {
+	loaded := try load_program(source, .main, nil, true)
+	diag := &syntax.Diagnostics{}
+	res := sema.check(loaded.program, diag, "")
+	if !diag.has_errors {
+		res.uses_spawn = true
+		opts := codegen.Options{module: "runtime", is_optimized: true, runtime_code: .unit, test_results_fd: -1}
+		g := codegen.new_generator(loaded.program, res, opts, diag)
+		defer g.dispose()
+		if g.generate(false, true) && g.write_runtime_bitcode(filepath.join(out, runtime_bitcode_file)) &&
+			g.write_object(filepath.join(out, runtime_object)) {
+			return nil
+		}
+	}
+	return errors.new(diag.format(source, false, false))
+}

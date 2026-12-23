@@ -1,0 +1,209 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+)
+
+// A payload moves between its own representation and an enum's slots through an
+// array of 8-byte words. No collection can happen while the pointers are only there.
+
+fn (g *Generator) word_ptr(words *llvm.Type, base *llvm.Value, index i64) *llvm.Value {
+	return g.b.gep(words, base, []*llvm.Value{g.const_i64(0), g.const_i64(index)}, "")
+}
+
+fn (g *Generator) enum_construct(
+	n *syntax.Call, e *syntax.Expr, rc *sema.ResolvedCall, f *Func,
+) *llvm.Value {
+	b := g.b
+	info := rc.ty.enum_info
+	variant := info.variants[rc.index]
+	payload := g.expr(n.args[0], f)
+	value := g.struct_types[rc.ty].zero()
+	value = b.with(value, g.llvm_type(info.backing).uint(variant.uint), 0, "enum.tag")
+	words := variant.payload.payload_words()
+	if len(words) > 0 {
+		words_ty := llvm.array_type(g.i64_ty, u64(len(words)))
+		slot := g.entry_alloca(f, words_ty, "enum.words")
+		b.store(words_ty.zero(), slot)
+		b.store(payload, slot)
+		pointer := 1
+		scalar := 1 + i64(info.ptr_slots)
+		for i, is_pointer := range words {
+			ptr := g.word_ptr(words_ty, slot, i)
+			if is_pointer {
+				value = b.with(value, b.load(g.ptr_ty, ptr, ""), pointer, "")
+				pointer++
+			} else {
+				value = b.with(value, b.load(g.i64_ty, ptr, ""), scalar, "")
+				scalar++
+			}
+		}
+	}
+	return g.rooted(f, e, rc.ty, value)
+}
+
+// What each word of a constant holds: an address, or the bits of smaller values.
+type ConstWords struct {
+	g         *Generator
+	addresses []*llvm.Value
+	bits      []u64
+}
+
+fn (w *ConstWords) add(value *llvm.Value, offset i64) void {
+	g := w.g
+	ty := value.ty()
+	if value.is_zero() {
+		return
+	}
+	if ty.is_pointer() {
+		w.addresses[offset / 8] = value
+	} else if ty.is_struct() {
+		for i := range ty.field_count() {
+			w.add(value.const_elem(i), offset + i64(g.data.offset(ty, i)))
+		}
+	} else if ty.is_array() {
+		for i := range i64(ty.array_len()) {
+			w.add(value.const_elem(i), offset + i * i64(g.data.size(ty.elem())))
+		}
+	} else {
+		if ty.is_float() {
+			value = g.b.bitcast(value, g.ctx.int_type(i64(g.data.bits(ty))), "")
+		}
+		raw := value.uint_value()
+		// By bytes, since a packed struct can put a value across two words.
+		for i := range (value.ty().int_width() + 7) / 8 {
+			at := offset + i
+			w.bits[at / 8] = w.bits[at / 8] | (raw >> u64(8 * i) & 0xff) << u64(at % 8 * 8)
+		}
+	}
+}
+
+// Puts the payload of a constant into the fields of its enum's struct.
+fn (g *Generator) set_payload_slots(
+	payload *sema.ConstVal, info *sema.EnumInfo, slots []*llvm.Value,
+) void {
+	words := payload.ty.payload_words()
+	held := &ConstWords{g: g, addresses: make([]*llvm.Value, len(words)), bits: make([]u64, len(words))}
+	held.add(g.const_val(payload), 0)
+	pointer := 1
+	scalar := 1 + i64(info.ptr_slots)
+	for i, is_pointer := range words {
+		address := held.addresses[i]
+		if is_pointer {
+			slots[pointer] = address
+			if address == nil {
+				slots[pointer] = g.nil_ptr
+			}
+			pointer++
+			continue
+		}
+		// The word of a function or a method table is an address too.
+		if address != nil {
+			slots[scalar] = address.const_ptr_to_int(g.i64_ty)
+		} else {
+			slots[scalar] = g.i64_ty.uint(held.bits[i])
+		}
+		scalar++
+	}
+}
+
+fn (g *Generator) enum_payload(
+	value *llvm.Value, ty *sema.Type, index i64, func *llvm.Value,
+) *llvm.Value {
+	info := ty.enum_info
+	payload := info.variants[index].payload
+	words := payload.payload_words()
+	if len(words) == 0 {
+		return g.llvm_type(payload).zero()
+	}
+	words_ty := llvm.array_type(g.i64_ty, u64(len(words)))
+	slot := g.func_alloca(func, words_ty, "enum.words")
+	pointer := 1
+	scalar := 1 + i64(info.ptr_slots)
+	for i, is_pointer := range words {
+		ptr := g.word_ptr(words_ty, slot, i)
+		if is_pointer {
+			g.b.store(g.b.extract(value, pointer, ""), ptr)
+			pointer++
+		} else {
+			g.b.store(g.b.extract(value, scalar, ""), ptr)
+			scalar++
+		}
+	}
+	return g.b.load(g.llvm_type(payload), slot, "enum.payload")
+}
+
+// Returns the value of a variant in the type that an enum's tag or value has.
+fn variant_value(ty *llvm.Type, v *sema.VariantInfo, is_signed bool) *llvm.Value {
+	if is_signed {
+		return ty.int(v.int)
+	}
+	return ty.uint(v.uint)
+}
+
+fn (g *Generator) enum_name(value *llvm.Value, ty *sema.Type, func *llvm.Value) *llvm.Value {
+	info := ty.enum_info
+	empty := g.const_str(g.nil_ptr, 0)
+	if len(info.variants) == 0 {
+		return empty
+	}
+	tag := value
+	if info.has_payloads {
+		tag = g.b.extract(value, 0, "enum.tag")
+	}
+	is_signed := !info.has_payloads && ty.is_signed()
+	unknown := g.ctx.add_block(func, "enum.name.def")
+	end := g.ctx.add_block(func, "enum.name.end")
+	cases := g.b.switch_on(tag, unknown, len(info.variants))
+	g.b.at_end(unknown)
+	g.b.br(end)
+	merge := &Merge{}
+	merge.add(unknown, empty)
+	for _, v := range info.variants {
+		block := g.ctx.add_block(func, "enum.name.case")
+		cases.add_case(variant_value(tag.ty(), v, is_signed), block)
+		g.b.at_end(block)
+		g.b.br(end)
+		merge.add(block, g.const_str(g.global_string(v.name, "__baf_enum_name"), len(v.name)))
+	}
+	return g.merge(merge, end, g.str_ty, "enum.name")
+}
+
+// Reports whether the integer type ty can hold the value of a variant.
+fn can_hold(ty *sema.Type, v *sema.VariantInfo, is_signed bool) bool {
+	bits := ty.bit_width()
+	if is_signed && v.int < 0 {
+		return ty.is_signed() && (bits == 64 || v.int >= -(1 << bits - 1))
+	}
+	if ty.is_signed() {
+		bits--
+	}
+	return bits == 64 || v.uint >> u64(bits) == 0
+}
+
+fn (g *Generator) enum_from(
+	value *llvm.Value, from *sema.Type, ty *sema.Type, func *llvm.Value,
+) *llvm.Value {
+	backing := g.llvm_type(ty)
+	result := g.ctx.struct_type([]*llvm.Type{backing, g.bool_ty})
+	variants := ty.enum_info.variants
+	unknown := g.ctx.add_block(func, "enum.from.miss")
+	end := g.ctx.add_block(func, "enum.from.end")
+	cases := g.b.switch_on(value, unknown, len(variants))
+	g.b.at_end(unknown)
+	g.b.br(end)
+	merge := &Merge{}
+	merge.add(unknown, result.const_struct([]*llvm.Value{backing.int(0), g.const_bool(false)}))
+	for _, v := range variants {
+		if !can_hold(from, v, ty.is_signed()) {
+			continue
+		}
+		block := g.ctx.add_block(func, "enum.from.hit")
+		cases.add_case(variant_value(value.ty(), v, ty.is_signed()), block)
+		g.b.at_end(block)
+		g.b.br(end)
+		found := variant_value(backing, v, ty.is_signed())
+		merge.add(block, result.const_struct([]*llvm.Value{found, g.const_bool(true)}))
+	}
+	return g.merge(merge, end, result, "enum.from")
+}

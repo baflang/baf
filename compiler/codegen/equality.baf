@@ -1,0 +1,377 @@
+//! Comparing and hashing values.
+
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+)
+
+// The values that reach the end of a branching computation, with where each comes from.
+type Merge struct {
+	blocks []*llvm.Block
+	values []*llvm.Value
+}
+
+fn (m *Merge) add(block *llvm.Block, value *llvm.Value) void {
+	m.blocks = append(m.blocks, block)
+	m.values = append(m.values, value)
+}
+
+// Goes on at end, where the value is the one that belongs to the block it comes from.
+fn (g *Generator) merge(m *Merge, end *llvm.Block, ty *llvm.Type, name str) *llvm.Value {
+	g.b.at_end(end)
+	phi := g.b.phi(ty, name)
+	for i, block := range m.blocks {
+		phi.add_incoming(m.values[i], block)
+	}
+	return phi
+}
+
+// Adds a variable to the entry of a function that has no Func.
+fn (g *Generator) func_alloca(func *llvm.Value, ty *llvm.Type, name str) *llvm.Value {
+	g.alloca_builder.at_start(func.entry())
+	return g.alloca_builder.alloca(ty, name)
+}
+
+fn (g *Generator) equal(ty *sema.Type, x *llvm.Value, y *llvm.Value, func *llvm.Value) *llvm.Value {
+	return g.same(ty, x, y, func, false)
+}
+
+// Compares map keys, where a float is equal to itself whatever it is.
+fn (g *Generator) map_key_eq(x *llvm.Value, y *llvm.Value, ty *sema.Type, func *llvm.Value) *llvm.Value {
+	return g.same(ty, x, y, func, true)
+}
+
+fn (g *Generator) same(
+	ty *sema.Type, x *llvm.Value, y *llvm.Value, func *llvm.Value, is_key bool,
+) *llvm.Value {
+	b := g.b
+	if ty.is_float() {
+		if !is_key {
+			return b.fcmp(.oeq, x, y, "")
+		}
+		bits := g.ctx.int_type(ty.bit_width())
+		return b.icmp(.eq, b.bitcast(x, bits, ""), b.bitcast(y, bits, ""), "")
+	}
+	if ty.is_string() {
+		return g.same_str(x, y, func)
+	}
+	if ty.is_slice() || ty.is_func() {
+		return b.icmp(.eq, b.extract(x, 0, ""), b.extract(y, 0, ""), "")
+	}
+	if ty.is_interface() || ty.is_any() {
+		args := []*llvm.Value{
+			b.extract(x, 0, ""), b.extract(x, 1, ""), b.extract(y, 0, ""), b.extract(y, 1, ""),
+			g.const_bool(ty.is_any()),
+		}
+		return b.call(g.rt.iface_eq, args, "")
+	}
+	if ty.is_payload_enum() {
+		return g.same_enum(ty, x, y, func, is_key)
+	}
+	if ty.is_array() {
+		return g.same_array(ty, x, y, func, is_key)
+	}
+	if ty.is_struct() || ty.is_tuple() {
+		return g.same_fields(part_types(ty), x, y, func)
+	}
+	return b.icmp(.eq, x, y, "")
+}
+
+fn (g *Generator) same_bytes(x *llvm.Value, y *llvm.Value, size *llvm.Value) *llvm.Value {
+	order := g.b.call(g.rt.memcmp, []*llvm.Value{x, y, size}, "")
+	return g.b.icmp(.eq, order, g.i32_ty.int(0), "")
+}
+
+fn (g *Generator) same_str(x *llvm.Value, y *llvm.Value, func *llvm.Value) *llvm.Value {
+	b := g.b
+	x_data := b.extract(x, 0, "")
+	x_len := b.extract(x, 1, "")
+	y_data := b.extract(y, 0, "")
+	same_len := b.icmp(.eq, x_len, b.extract(y, 1, ""), "")
+	compare := g.ctx.add_block(func, "str.cmp")
+	end := g.ctx.add_block(func, "str.cmp.end")
+	merge := &Merge{}
+	merge.add(b.block(), g.const_bool(false))
+	b.cond_br(same_len, compare, end)
+
+	b.at_end(compare)
+	merge.add(compare, g.same_bytes(x_data, y_data, x_len))
+	b.br(end)
+	return g.merge(merge, end, g.bool_ty, "")
+}
+
+fn (g *Generator) same_enum(
+	ty *sema.Type, x *llvm.Value, y *llvm.Value, func *llvm.Value, is_key bool,
+) *llvm.Value {
+	b := g.b
+	variants := ty.enum_info.variants
+	x_tag := b.extract(x, 0, "enum.ltag")
+	y_tag := b.extract(y, 0, "enum.rtag")
+	same_tag := b.icmp(.eq, x_tag, y_tag, "enum.tageq")
+	match := g.ctx.add_block(func, "enum.eq.match")
+	end := g.ctx.add_block(func, "enum.eq.end")
+	merge := &Merge{}
+	merge.add(b.block(), g.const_bool(false))
+	b.cond_br(same_tag, match, end)
+
+	b.at_end(match)
+	unknown := g.ctx.add_block(func, "enum.eq.def")
+	cases := b.switch_on(x_tag, unknown, len(variants))
+	b.at_end(unknown)
+	b.br(end)
+	merge.add(unknown, g.const_bool(false))
+	for i, v := range variants {
+		block := g.ctx.add_block(func, "enum.eq.case")
+		cases.add_case(x_tag.ty().uint(v.uint), block)
+		b.at_end(block)
+		is_same := g.const_bool(true)
+		if v.payload != nil {
+			x_payload := g.enum_payload(x, ty, i, func)
+			y_payload := g.enum_payload(y, ty, i, func)
+			is_same = g.same(v.payload, x_payload, y_payload, func, is_key)
+		}
+		merge.add(b.block(), is_same)
+		b.br(end)
+	}
+	return g.merge(merge, end, g.bool_ty, "enum.eq")
+}
+
+// Reports whether values of a type are equal exactly if their bytes are.
+fn is_plain_bytes(ty *sema.Type) bool {
+	return ty.is_plain_integer() || ty.is_array() && is_plain_bytes(ty.elem)
+}
+
+fn (g *Generator) same_array(
+	ty *sema.Type, x *llvm.Value, y *llvm.Value, func *llvm.Value, is_key bool,
+) *llvm.Value {
+	if ty.array_len == 0 {
+		return g.const_bool(true)
+	}
+	b := g.b
+	array := g.llvm_type(ty)
+	x_slot := g.func_alloca(func, array, "arr.eq.lbuf")
+	y_slot := g.func_alloca(func, array, "arr.eq.rbuf")
+	b.store(x, x_slot)
+	b.store(y, y_slot)
+	if is_plain_bytes(ty.elem) {
+		return g.same_bytes(x_slot, y_slot, g.const_i64(i64(g.data.size(array))))
+	}
+	before := b.block()
+	cond := g.ctx.add_block(func, "arr.eq.cond")
+	body := g.ctx.add_block(func, "arr.eq.body")
+	step := g.ctx.add_block(func, "arr.eq.inc")
+	all := g.ctx.add_block(func, "arr.eq.true")
+	end := g.ctx.add_block(func, "arr.eq.end")
+	b.br(cond)
+
+	b.at_end(cond)
+	i := b.phi(g.i64_ty, "arr.eq.i")
+	i.add_incoming(g.const_i64(0), before)
+	b.cond_br(b.icmp(.ult, i, g.i64_ty.uint(ty.array_len), ""), body, all)
+
+	b.at_end(body)
+	elem := g.llvm_type(ty.elem)
+	x_ptr := b.gep(array, x_slot, []*llvm.Value{g.const_i64(0), i}, "")
+	y_ptr := b.gep(array, y_slot, []*llvm.Value{g.const_i64(0), i}, "")
+	x_elem := b.load(elem, x_ptr, "arr.eq.l")
+	y_elem := b.load(elem, y_ptr, "arr.eq.r")
+	is_same := g.same(ty.elem, x_elem, y_elem, func, is_key)
+	merge := &Merge{}
+	merge.add(b.block(), g.const_bool(false))
+	b.cond_br(is_same, step, end)
+
+	b.at_end(step)
+	i.add_incoming(b.add(i, g.const_i64(1), ""), step)
+	b.br(cond)
+
+	b.at_end(all)
+	b.br(end)
+	merge.add(all, g.const_bool(true))
+	return g.merge(merge, end, g.bool_ty, "arr.eq")
+}
+
+fn (g *Generator) same_fields(
+	fields []*sema.Type, x *llvm.Value, y *llvm.Value, func *llvm.Value,
+) *llvm.Value {
+	b := g.b
+	if len(fields) == 0 {
+		return g.const_bool(true)
+	}
+	if len(fields) == 1 {
+		x_field := b.extract(x, 0, "")
+		return g.equal(fields[0], x_field, b.extract(y, 0, ""), func)
+	}
+	end := g.ctx.add_block(func, "agg.eq.end")
+	merge := &Merge{}
+	for i, field := range fields {
+		x_field := b.extract(x, i, "")
+		is_same := g.equal(field, x_field, b.extract(y, i, ""), func)
+		if i == len(fields) - 1 {
+			merge.add(b.block(), is_same)
+			b.br(end)
+			break
+		}
+		merge.add(b.block(), g.const_bool(false))
+		next := g.ctx.add_block(func, "agg.eq.next")
+		b.cond_br(is_same, next, end)
+		b.at_end(next)
+	}
+	return g.merge(merge, end, g.bool_ty, "")
+}
+
+// Orders strings by unsigned bytes, then by length, matching strings.compare.
+fn (g *Generator) string_order(op syntax.TokenKind, x *llvm.Value, y *llvm.Value) *llvm.Value {
+	b := g.b
+	x_data := b.extract(x, 0, "")
+	x_len := b.extract(x, 1, "")
+	y_data := b.extract(y, 0, "")
+	y_len := b.extract(y, 1, "")
+	shared := b.select(b.icmp(.slt, x_len, y_len, ""), x_len, y_len, "")
+	bytes := b.call(g.rt.memcmp, []*llvm.Value{x_data, y_data, shared}, "")
+	zero := g.i32_ty.int(0)
+	predicate := llvm.IntPredicate.sge
+	switch op {
+	case .lt:
+		predicate = .slt
+	case .le:
+		predicate = .sle
+	case .gt:
+		predicate = .sgt
+	default:
+	}
+	by_bytes := b.icmp(predicate, bytes, zero, "")
+	by_len := b.icmp(predicate, x_len, y_len, "")
+	return b.select(b.icmp(.ne, bytes, zero, ""), by_bytes, by_len, "")
+}
+
+// Multiplies in 128 bits and combines the halves.
+fn (g *Generator) fold(x *llvm.Value, y *llvm.Value) *llvm.Value {
+	b := g.b
+	wide := g.ctx.int_type(128)
+	x_wide := b.zext(x, wide, "")
+	product := b.mul(x_wide, b.zext(y, wide, ""), "")
+	low := b.trunc(product, g.i64_ty, "")
+	return b.xor(low, b.trunc(b.lshr(product, wide.int(64), ""), g.i64_ty, ""), "")
+}
+
+const hash_factor1 u64 = 0x9e3779b97f4a7c15
+const hash_factor2 u64 = 0xbf58476d1ce4e5b9
+
+fn (g *Generator) map_key_hash(
+	key *llvm.Value, seed *llvm.Value, ty *sema.Type, func *llvm.Value,
+) *llvm.Value {
+	b := g.b
+	if ty.is_payload_enum() {
+		return g.hash_enum(key, seed, ty, func)
+	}
+	if ty.is_array() {
+		return g.hash_array(key, seed, ty, func)
+	}
+	if ty.is_string() {
+		return g.hash_str(key, seed, func)
+	}
+	bits := key
+	if ty.is_pointer() {
+		bits = b.ptr_to_int(key, g.i64_ty, "")
+	} else {
+		if ty.is_float() {
+			bits = b.bitcast(key, g.ctx.int_type(ty.bit_width()), "")
+		}
+		bits = b.zext(bits, g.i64_ty, "")
+	}
+	return g.fold(b.xor(bits, seed, ""), g.i64_ty.uint(hash_factor2))
+}
+
+fn (g *Generator) hash_enum(
+	key *llvm.Value, seed *llvm.Value, ty *sema.Type, func *llvm.Value,
+) *llvm.Value {
+	b := g.b
+	variants := ty.enum_info.variants
+	tag := b.extract(key, 0, "enum.ktag")
+	tag_hash := g.fold(b.xor(b.zext(tag, g.i64_ty, ""), seed, ""), g.i64_ty.uint(hash_factor1))
+	unknown := g.ctx.add_block(func, "enum.hash.def")
+	end := g.ctx.add_block(func, "enum.hash.end")
+	cases := b.switch_on(tag, unknown, len(variants))
+	b.at_end(unknown)
+	b.br(end)
+	merge := &Merge{}
+	merge.add(unknown, tag_hash)
+	for i, v := range variants {
+		block := g.ctx.add_block(func, "enum.hash.case")
+		cases.add_case(tag.ty().uint(v.uint), block)
+		b.at_end(block)
+		hash := tag_hash
+		if v.payload != nil {
+			hash = g.map_key_hash(g.enum_payload(key, ty, i, func), tag_hash, v.payload, func)
+		}
+		merge.add(b.block(), hash)
+		b.br(end)
+	}
+	return g.merge(merge, end, g.i64_ty, "enum.hash")
+}
+
+fn (g *Generator) hash_array(
+	key *llvm.Value, seed *llvm.Value, ty *sema.Type, func *llvm.Value,
+) *llvm.Value {
+	if ty.array_len == 0 {
+		return g.fold(seed, g.i64_ty.uint(hash_factor1))
+	}
+	b := g.b
+	array := g.llvm_type(ty)
+	slot := g.func_alloca(func, array, "arr.hbuf")
+	b.store(key, slot)
+	before := b.block()
+	cond := g.ctx.add_block(func, "arr.hash.cond")
+	body := g.ctx.add_block(func, "arr.hash.body")
+	done := g.ctx.add_block(func, "arr.hash.done")
+	b.br(cond)
+
+	b.at_end(cond)
+	i := b.phi(g.i64_ty, "arr.hash.i")
+	hash := b.phi(g.i64_ty, "arr.hash.h")
+	i.add_incoming(g.const_i64(0), before)
+	hash.add_incoming(seed, before)
+	b.cond_br(b.icmp(.ult, i, g.i64_ty.uint(ty.array_len), ""), body, done)
+
+	b.at_end(body)
+	ptr := b.gep(array, slot, []*llvm.Value{g.const_i64(0), i}, "")
+	elem := b.load(g.llvm_type(ty.elem), ptr, "arr.hash.el")
+	next_hash := g.map_key_hash(elem, hash, ty.elem, func)
+	i.add_incoming(b.add(i, g.const_i64(1), ""), b.block())
+	hash.add_incoming(next_hash, b.block())
+	b.br(cond)
+
+	b.at_end(done)
+	return hash
+}
+
+fn (g *Generator) hash_str(key *llvm.Value, seed *llvm.Value, func *llvm.Value) *llvm.Value {
+	b := g.b
+	data := b.extract(key, 0, "")
+	size := b.extract(key, 1, "")
+	before := b.block()
+	cond := g.ctx.add_block(func, "str.hash.cond")
+	body := g.ctx.add_block(func, "str.hash.body")
+	done := g.ctx.add_block(func, "str.hash.done")
+	b.br(cond)
+
+	b.at_end(cond)
+	i := b.phi(g.i64_ty, "str.hash.i")
+	hash := b.phi(g.i64_ty, "str.hash.h")
+	i.add_incoming(g.const_i64(0), before)
+	hash.add_incoming(seed, before)
+	b.cond_br(b.icmp(.slt, i, size, ""), body, done)
+
+	b.at_end(body)
+	byte := b.load(g.i8_ty, b.gep(g.i8_ty, data, []*llvm.Value{i}, ""), "")
+	mixed := b.xor(hash, b.zext(byte, g.i64_ty, ""), "")
+	next_hash := b.mul(mixed, g.const_i64(0x100000001b3), "")
+	i.add_incoming(b.add(i, g.const_i64(1), ""), body)
+	hash.add_incoming(next_hash, body)
+	b.br(cond)
+
+	b.at_end(done)
+	last := b.xor(hash, size, "")
+	return g.fold(last, b.xor(seed, g.i64_ty.uint(hash_factor2), ""))
+}

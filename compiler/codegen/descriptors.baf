@@ -1,0 +1,147 @@
+//! What the runtime knows about types: sizes, references, equality.
+
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"fmt"
+)
+
+// Adds the offsets of the references in a value of type ty at offset base.
+fn (g *Generator) add_ref_offsets(ty *sema.Type, base i64, out []i64) []i64 {
+	if starts_with_ref(ty) {
+		return append(out, base)
+	}
+	if ends_with_ref(ty) {
+		return append(out, base + 8)
+	}
+	if ty.is_array() {
+		if ref_count(ty.elem) > 0 {
+			stride := g.size_of(ty.elem)
+			for i := range i64(ty.array_len) {
+				out = g.add_ref_offsets(ty.elem, base + i * stride, out)
+			}
+		}
+		return out
+	}
+	for i, part := range part_types(ty) {
+		if ref_count(part) > 0 {
+			out = g.add_ref_offsets(part, base + i64(g.data.offset(g.llvm_type(ty), i)), out)
+		}
+	}
+	return out
+}
+
+fn (g *Generator) make_desc(label str, size i64, offsets []i64, make_eq fn() *llvm.Value) *llvm.Value {
+	name := g.global_string(label, "__baf_tname_" + label)
+	offsets_ptr := g.nil_ptr
+	if len(offsets) > 0 {
+		init := g.i64_ty.const_array(g.const_i64s(offsets))
+		offsets_ptr = g.mod.add_global("__baf_toffsets_" + label, init.ty(), .private_linkage, init, true)
+		offsets_ptr.set_unnamed_addr()
+	}
+	init := g.type_desc_ty.const_struct([]*llvm.Value{
+		name, g.const_i64(size), g.const_i64(len(offsets)), offsets_ptr, make_eq(), g.nil_ptr,
+	})
+	desc := g.mod.add_global("__baf_tdesc_" + label, g.type_desc_ty, .private_linkage, init, true)
+	desc.set_unnamed_addr()
+	return desc
+}
+
+fn (g *Generator) const_i64s(values []i64) []*llvm.Value {
+	out := make([]*llvm.Value, len(values))
+	for i, value := range values {
+		out[i] = g.const_i64(value)
+	}
+	return out
+}
+
+// Returns a descriptor for objects that only generated code uses.
+fn (g *Generator) layout_desc(label str, size i64, offsets []i64) *llvm.Value {
+	return g.make_desc(label, size, offsets, () => g.nil_ptr)
+}
+
+fn (g *Generator) defer_node_type_desc() *llvm.Value {
+	if g.defer_node_desc == nil {
+		g.defer_node_desc = g.layout_desc("BafDeferNode", i64(g.data.size(g.defer_node_ty)), []i64{0, 16})
+	}
+	return g.defer_node_desc
+}
+
+// Reports whether values of type ty in interfaces can be compared.
+fn is_box_comparable(ty *sema.Type) bool {
+	switch ty.kind {
+	case .void_kind, .nil_kind, .slice, .map_kind, .func:
+		return false
+	case .array:
+		return is_box_comparable(ty.elem)
+	case .struct_kind, .tuple:
+		if ty.is_payload_enum() {
+			return ty.is_comparable()
+		}
+		for _, part := range part_types(ty) {
+			if !is_box_comparable(part) {
+				return false
+			}
+		}
+		return true
+	default:
+		return true
+	}
+}
+
+// Returns a function that compares two objects of type ty by address, or nil if they are not comparable.
+fn (g *Generator) eq_func(ty *sema.Type) *llvm.Value {
+	if ty.is_pointer() {
+		return g.rt.ptr_eq
+	}
+	if !is_box_comparable(ty) {
+		return g.nil_ptr
+	}
+	if known := g.eq_funcs[ty]; known != nil {
+		return known
+	}
+	func := g.mod.add_function(
+		fmt.sprintf("__baf_eq_%d", g.eq_counter),
+		llvm.function_type(g.bool_ty, []*llvm.Type{g.ptr_ty, g.ptr_ty}), .internal,
+	)
+	g.eq_counter++
+	g.eq_funcs[ty] = func
+	g.apart(() => {
+		g.b.at_end(g.ctx.add_block(func, "entry"))
+		func.param(0).set_name("lhs")
+		func.param(1).set_name("rhs")
+		llvm_ty := g.llvm_type(ty)
+		if is_empty(llvm_ty) {
+			g.b.ret(g.const_bool(true))
+		} else {
+			x := g.b.load(llvm_ty, func.param(0), "lhs.val")
+			y := g.b.load(llvm_ty, func.param(1), "rhs.val")
+			g.b.ret(g.equal(ty, x, y, func))
+		}
+	})
+	return func
+}
+
+fn is_empty(ty *llvm.Type) bool {
+	if ty.is_array() {
+		return ty.array_len() == 0 || is_empty(ty.elem())
+	}
+	if !ty.is_struct() {
+		return false
+	}
+	for i := range ty.field_count() {
+		if !is_empty(ty.field(i)) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (g *Generator) type_desc(ty *sema.Type) *llvm.Value {
+	if known := g.type_descs[ty]; known != nil {
+		return known
+	}
+	desc := g.make_desc(ty.name, g.size_of(ty), g.add_ref_offsets(ty, 0, nil), () => g.eq_func(ty))
+	g.type_descs[ty] = desc
+	return desc
+}

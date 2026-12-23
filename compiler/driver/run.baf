@@ -1,0 +1,184 @@
+import (
+	"baf/compiler/sema"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sys"
+)
+
+const fcntl_dup u64 = 0
+
+// Creates a file in memory, which the programs that the compiler runs inherit.
+fn memory_file(name str) (*os.File, error) {
+	text := append([]u8(name), 0)
+	fd := sys.syscall3(sys.sys_memfd_create, sys.slice_data_addr(text), 0, 0)
+	if fd < 0 {
+		return nil, errors.new(fmt.sprintf("cannot create a file in memory: %s", os.strerror(-fd)))
+	}
+	if fd < 3 {
+		// This process was started without a standard stream, whose place the file must not take.
+		low := fd
+		fd = sys.syscall3(sys.sys_fcntl, u64(low), fcntl_dup, 3)
+		_ = sys.syscall1(sys.sys_close, u64(low))
+	}
+	return os.new_file(fd, name), nil
+}
+
+// Runs a program with this one's input and output. Returns its exit status, or
+// 128 and the number of the signal that ended it.
+fn run_program(path str, args []str) (i64, error) {
+	options := exec.ProcessOptions{stdin: os.stdin(), stdout: os.stdout(), stderr: os.stderr()}
+	process := try exec.start_process(path, append([]str{path}, ...args), options)
+	state := try process.wait()
+	if state.exited() {
+		return state.exit_code(), nil
+	}
+	return 128 + state.signal(), nil
+}
+
+// Builds a program in a temporary place and runs it. should_run, unless it is
+// nil, sees the program before that; if it returns false, the program is
+// skipped, which counts as success.
+fn run_compiled(opts Options, should_run fn(*sema.Program) bool) (i64, error) {
+	loaded := try load_program(opts.input, opts.mode, nil, true)
+	if should_run != nil && !should_run(loaded.program) {
+		return 0, nil
+	}
+	opts.output = try temp_file("baf_program_*")
+	opts.emit_ir = false
+	defer os.remove(opts.output)
+	// Never stripped: a failing run or test needs its stack trace.
+	try compile_loaded(loaded, &opts, false)
+	return run_program(opts.output, opts.program_args)
+}
+
+// Reports whether a program has benchmarks: free functions called bench_* in
+// the root package's test or benchmark files.
+fn has_benchmarks(prog *sema.Program) bool {
+	for _, file := range prog.packages[prog.root].files {
+		if !file.is_test && !file.is_bench {
+			continue
+		}
+		for _, decl := range file.ast.decls {
+			switch decl {
+			case .func(func):
+				if func.receiver == nil && !func.is_extern && !func.is_intrinsic &&
+					strings.has_prefix(func.name, "bench_") {
+					return true
+				}
+			default:
+			}
+		}
+	}
+	return false
+}
+
+type SuiteResult struct {
+	status          i64 // the first exit status that is not 0
+	failed_packages i64
+}
+
+fn run_packages(opts Options) (SuiteResult, error) {
+	result := SuiteResult{}
+	packages := []str{opts.input}
+	if opts.recursive && is_dir(opts.input) {
+		packages = try discover_packages(opts.input, opts.mode)
+	}
+	is_bench := opts.mode == .benchmark
+	// Across several packages, name each one that has benchmarks and skip the rest.
+	announced := 0
+	for _, pkg := range packages {
+		is_announced := false
+		announce := () void => {
+			if !is_announced {
+				is_announced = true
+				announced++
+				print_out("==> " + pkg + "\n")
+			}
+		}
+		var should_run fn(*sema.Program) bool = nil
+		if is_bench && len(packages) > 1 {
+			should_run = prog => {
+				if !has_benchmarks(prog) {
+					return false
+				}
+				announce()
+				return true
+			}
+		}
+		opts.input = pkg
+		status, err := run_compiled(opts, should_run)
+		if err != nil {
+			if is_bench && len(packages) == 1 {
+				return result, err
+			}
+			status = 1
+		}
+		if status == 0 {
+			continue
+		}
+		if !is_bench {
+			print_out("✗ " + pkg + "\n")
+		} else if len(packages) > 1 {
+			announce()
+		}
+		if err != nil {
+			print_error(strings.trim_suffix(err.error(), "\n"))
+		}
+		result.failed_packages++
+		if result.status == 0 {
+			result.status = status
+		}
+	}
+	if is_bench && announced == 0 && len(packages) != 1 {
+		print_out("No benchmarks found\n")
+	}
+	return result, nil
+}
+
+fn test_command(opts Options) (i64, error) {
+	// Keep outcomes separate from stdout, which tests can write to directly.
+	results := try memory_file("baf-test-results")
+	defer results.close()
+	opts.results_fd = results.fd()
+	suite := try run_packages(opts)
+	_ = try results.seek(0, os.seek_start)
+	passed := 0
+	failed := 0
+	for _, c := range try io.read_all(results) {
+		if c == 'P' {
+			passed++
+		} else if c == 'F' {
+			failed++
+		}
+	}
+	summary := fmt.sprintf("%d passed, %d failed", passed, failed)
+	if suite.failed_packages == 1 {
+		summary += ", 1 package failed"
+	} else if suite.failed_packages > 1 {
+		summary += fmt.sprintf(", %d packages failed", suite.failed_packages)
+	}
+	print_out(summary + "\n")
+	if suite.status == 0 && failed > 0 {
+		return 1, nil
+	}
+	return suite.status, nil
+}
+
+// Runs `baf run`, `baf test` or `baf bench`. Returns the exit status.
+fn run_command(command str, opts Options) (i64, error) {
+	switch command {
+	case "test":
+		opts.mode = .test
+		return test_command(opts)
+	case "bench":
+		opts.mode = .benchmark
+		suite := try run_packages(opts)
+		return suite.status, nil
+	default:
+		return run_compiled(opts, nil)
+	}
+}

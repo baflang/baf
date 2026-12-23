@@ -1,0 +1,346 @@
+//! DWARF debug info.
+//!
+//! Each package is one compile unit. Its name is the import path of its first
+//! file ("net/http/server.baf") and its compilation directory is the package's
+//! real directory. Files are named by their base name in that directory, so
+//! debuggers find the sources, and the runtime's stack traces map a directory
+//! back to the import path through the compile units (std/runtime/trace.baf).
+//!
+//! Debug builds describe functions, types and local variables. Optimized
+//! builds describe only functions (with inlined calls) and lines, which is
+//! what stack traces need.
+
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"fmt"
+	"path/filepath"
+)
+
+type DebugUnit struct {
+	builder *llvm.DIBuilder
+	unit    *llvm.Metadata
+}
+
+// Encodings and operations of DWARF.
+const ate_boolean u32 = 2
+const ate_float u32 = 4
+const ate_signed u32 = 5
+const ate_unsigned u32 = 7
+const ate_unsigned_char u32 = 8
+const op_deref u64 = 0x06
+const op_plus_uconst u64 = 0x23
+
+fn absolute_dir(file str) str {
+	full := filepath.abs(file) catch {
+		return filepath.dir(file)
+	}
+	return filepath.dir(full)
+}
+
+fn (g *Generator) init_debug_info() void {
+	g.mod.add_flag("Dwarf Version", 4) // keeps the runtime's reader simple: plain string and address forms
+	g.mod.add_flag("Debug Info Version", 3)
+}
+
+fn (g *Generator) debug_unit(file str) DebugUnit {
+	// Keyed by directory, which is the package, also for instances of generic functions.
+	dir := absolute_dir(file)
+	if known, ok := g.debug_units[dir]; ok {
+		return known
+	}
+	builder := g.mod.new_debug_builder()
+	unit_file := builder.file(g.res.source_paths[file] or file, dir)
+	unit := DebugUnit{builder: builder, unit: builder.compile_unit(unit_file, "baf", g.opts.is_optimized)}
+	g.debug_units[dir] = unit
+	g.debug_unit_list = append(g.debug_unit_list, unit)
+	return unit
+}
+
+fn (g *Generator) debug_file(file str) *llvm.Metadata {
+	if known := g.debug_files[file]; known != nil {
+		return known
+	}
+	out := g.debug_unit(file).builder.file(filepath.base(file), absolute_dir(file))
+	g.debug_files[file] = out
+	return out
+}
+
+type DebugField struct {
+	name str
+	ty   *llvm.Metadata
+}
+
+// Describes the fields of a struct with their layout in LLVM.
+fn (g *Generator) debug_members(
+	scope *llvm.Metadata, ty *llvm.Type, fields []DebugField,
+) []*llvm.Metadata {
+	d := g.debug_unit_list[0].builder
+	out := make([]*llvm.Metadata, len(fields))
+	for i, field := range fields {
+		out[i] = d.member(scope, field.name, g.data.bits(ty.field(i)), g.data.offset(ty, i) * 8, field.ty)
+	}
+	return out
+}
+
+fn (g *Generator) debug_record(name str, ty *llvm.Type, fields []DebugField) *llvm.Metadata {
+	return g.debug_unit_list[0].builder.struct_type(name, g.data.bits(ty), g.debug_members(nil, ty, fields))
+}
+
+// Returns the description of a type, or nil if values of it have none.
+fn (g *Generator) debug_type(ty *sema.Type) *llvm.Metadata {
+	if ty == nil || ty.is_void() || ty.is_nil() {
+		return nil
+	}
+	if known, ok := g.debug_types[ty]; ok {
+		return known
+	}
+	out := g.make_debug_type(ty)
+	g.debug_types[ty] = out
+	return out
+}
+
+fn (g *Generator) make_debug_type(ty *sema.Type) *llvm.Metadata {
+	d := g.debug_unit_list[0].builder
+	number := (encoding u32) *llvm.Metadata => d.basic_type(ty.name, u64(ty.bit_width()), encoding)
+	switch ty.kind {
+	case .void_kind, .nil_kind:
+		return nil
+	case .bool_kind:
+		return number(ate_boolean)
+	case .i8_kind, .i16_kind, .i32_kind, .i64_kind:
+		return number(ate_signed)
+	case .u8_kind:
+		return number(ate_unsigned_char)
+	case .u16_kind, .u32_kind, .u64_kind:
+		return number(ate_unsigned)
+	case .f32_kind, .f64_kind:
+		return number(ate_float)
+	case .str_kind:
+		byte := d.basic_type("u8", 8, ate_unsigned_char)
+		size := d.basic_type("i64", 64, ate_signed)
+		return g.debug_record("str", g.str_ty, []DebugField{
+			DebugField{name: "data", ty: d.pointer_type(byte, "")}, DebugField{name: "len", ty: size},
+		})
+	case .pointer:
+		// Recursive types go through a struct, which is known before its fields.
+		return d.pointer_type(g.debug_type(ty.elem), ty.name)
+	case .slice:
+		elem := g.debug_type(ty.elem)
+		size := d.basic_type("i64", 64, ate_signed)
+		return g.debug_record(ty.name, g.slice_ty, []DebugField{
+			DebugField{name: "data", ty: d.pointer_type(elem, "")}, DebugField{name: "len", ty: size},
+			DebugField{name: "cap", ty: size},
+		})
+	case .array:
+		return d.array_type(g.data.bits(g.llvm_type(ty)), g.debug_type(ty.elem), i64(ty.array_len))
+	case .map_kind:
+		return d.pointer_type(d.opaque_struct(ty.name), ty.name)
+	case .struct_kind:
+		llvm_ty := g.llvm_type(ty)
+		out := d.struct_type(ty.name, g.data.bits(llvm_ty), nil)
+		g.debug_types[ty] = out
+		var fields []DebugField
+		for i, field := range ty.struct_info.fields {
+			if i < llvm_ty.field_count() {
+				fields = append(fields, DebugField{name: field.name, ty: g.debug_type(field.ty)})
+			}
+		}
+		return d.set_members(out, g.debug_members(out, llvm_ty, fields))
+	case .interface_kind, .any_kind:
+		opaque := d.pointer_type(nil, "")
+		return g.debug_record(
+			ty.name, g.iface_ty, []DebugField{DebugField{name: "type", ty: opaque}, DebugField{name: "data", ty: opaque}},
+		)
+	case .func:
+		opaque := d.pointer_type(nil, "")
+		return g.debug_record(
+			ty.name, g.closure_ty, []DebugField{DebugField{name: "fn", ty: opaque}, DebugField{name: "env", ty: opaque}},
+		)
+	case .tuple:
+		var fields []DebugField
+		for i, elem := range ty.tuple_elems {
+			fields = append(fields, DebugField{name: fmt.sprintf("_%d", i), ty: g.debug_type(elem)})
+		}
+		return g.debug_record(ty.name, g.llvm_type(ty), fields)
+	}
+}
+
+// Describes the function that f generates. sig is nil for a closure.
+fn (g *Generator) begin_debug_function(f *Func, file str, name str, at syntax.Loc, sig *sema.FuncSig) void {
+	// The prologue (frame setup, parameter stores) has no line, so a breakpoint
+	// on the function stops after it, with the parameters in place.
+	g.b.set_location(nil)
+	if len(file) == 0 {
+		return
+	}
+	unit := g.debug_unit(file)
+	var types []*llvm.Metadata
+	if !g.opts.is_optimized && sig != nil {
+		types = append(types, g.debug_type(sig.result))
+		if sig.receiver != nil {
+			types = append(types, g.debug_type(sig.receiver))
+		}
+		for _, p := range sig.params {
+			types = append(types, g.debug_type(p))
+		}
+	}
+	f.di_file = g.debug_file(file)
+	f.di_builder = unit.builder
+	// No linkage name: debuggers then show and break on the source name, as in "Point.move".
+	f.di_scope = unit.builder.function(
+		unit.unit, name, f.di_file, at.line, unit.builder.function_type(types), f.value.has_local_linkage(),
+		g.opts.is_optimized,
+	)
+	g.debug_functions[f.di_scope] = f.di_scope
+	f.value.set_subprogram(f.di_scope)
+}
+
+fn (g *Generator) set_debug_location(f *Func, span syntax.Span) void {
+	if f.di_scope != nil {
+		g.b.set_location(g.ctx.location(span.start.line, span.start.col, f.di_scope))
+	}
+}
+
+// Enters a block. Returns the scope to go back to.
+fn (g *Generator) begin_debug_block(f *Func, span syntax.Span) *llvm.Metadata {
+	outer := f.di_scope
+	if outer != nil && !g.opts.is_optimized {
+		f.di_scope = f.di_builder.lexical_block(outer, f.di_file, span.start.line, span.start.col)
+		g.debug_functions[f.di_scope] = g.debug_functions[outer]
+	}
+	return outer
+}
+
+fn (g *Generator) declare_debug_variable(f *Func, name str, vs *Storage, span syntax.Span, arg_no i64) void {
+	if g.opts.is_optimized || f.di_scope == nil || len(name) == 0 || name == "_" {
+		return
+	}
+	ty := g.debug_type(vs.ty)
+	// Find the stack slot: a variable's own alloca, a slot of the GC frame, or
+	// a frame slot that holds the address of its heap box.
+	base, offset := g.constant_offset(vs.ptr)
+	if ty == nil || !base.is_op(.alloca) {
+		return
+	}
+	var ops []u64
+	if offset != 0 {
+		ops = append(ops, op_plus_uconst, u64(offset))
+	}
+	if vs.is_box {
+		ops = append(ops, op_deref)
+	}
+	line := span.start.line
+	var v *llvm.Metadata = nil
+	if arg_no > 0 {
+		v = f.di_builder.parameter(f.di_scope, name, arg_no, f.di_file, line, ty)
+	} else {
+		v = f.di_builder.local_variable(f.di_scope, name, f.di_file, line, ty)
+	}
+	f.di_builder.declare(base, v, ops, g.ctx.location(line, span.start.col, f.di_scope), g.b.block())
+}
+
+fn (g *Generator) declare_debug_capture(f *Func, name str, ty *sema.Type, index i64, span syntax.Span) void {
+	if g.opts.is_optimized || f.di_scope == nil || f.env_slot == nil {
+		return
+	}
+	described := g.debug_type(ty)
+	base, offset := g.constant_offset(f.env_slot)
+	if described == nil || !base.is_op(.alloca) {
+		return
+	}
+	// frame slot -> environment -> the captured variable's box -> its value
+	ops := []u64{op_plus_uconst, u64(offset), op_deref}
+	if index > 0 {
+		ops = append(ops, op_plus_uconst, u64(index) * 8)
+	}
+	ops = append(ops, op_deref)
+	line := span.start.line
+	v := f.di_builder.local_variable(f.di_scope, name, f.di_file, line, described)
+	f.di_builder.declare(base, v, ops, g.ctx.location(line, span.start.col, f.di_scope), g.b.block())
+}
+
+// Returns what a pointer is a constant number of bytes away from, and that number.
+fn (g *Generator) constant_offset(ptr *llvm.Value) (*llvm.Value, i64) {
+	total := 0
+	for ptr.is_gep() {
+		offset, ok := g.gep_offset(ptr)
+		if !ok {
+			break
+		}
+		total += offset
+		ptr = ptr.operand(0)
+	}
+	return ptr, total
+}
+
+// Returns the number of bytes that a getelementptr adds, if that is constant.
+fn (g *Generator) gep_offset(gep *llvm.Value) (i64, bool) {
+	ty := gep.gep_type()
+	total := 0
+	for i := 1; i < gep.operand_count(); i++ {
+		operand := gep.operand(i)
+		if !operand.is_const_int() {
+			return 0, false
+		}
+		index := operand.int_value()
+		if i == 1 {
+			total += index * i64(g.data.size(ty))
+		} else if ty.is_struct() {
+			total += i64(g.data.offset(ty, index))
+			ty = ty.field(index)
+		} else {
+			ty = ty.elem()
+			total += index * i64(g.data.size(ty))
+		}
+	}
+	return total, true
+}
+
+// Later passes add instructions without locations, and code emitted for one
+// function can borrow another's location. Calls in a function with debug info
+// need a location in that function (the verifier insists, for inlining), so
+// this gives them the nearest one before them.
+fn (g *Generator) finish_debug_info() void {
+	if len(g.debug_unit_list) == 0 {
+		return
+	}
+	for _, unit := range g.debug_unit_list {
+		unit.builder.finalize()
+	}
+	for _, func := range g.mod.defined_functions() {
+		sp := func.subprogram()
+		// main and the tests would lose their names in traces inlined into the entry point.
+		is_entry := sp == nil && func.name() == "__baf_entry"
+		for _, block := range func.blocks() {
+			var last *llvm.Metadata = nil
+			for inst := block.first(); inst != nil; inst = inst.next_inst() {
+				loc := inst.debug_loc()
+				if sp == nil {
+					if loc != nil {
+						inst.set_debug_loc(nil)
+					}
+					if is_entry && inst.is_op(.call) && inst.called().is_function() &&
+						inst.called().subprogram() != nil {
+						inst.add_call_attr(g.ctx.attribute(g.attrs.no_inline, 0))
+					}
+					continue
+				}
+				if loc != nil && loc.inlined_at() == nil && g.debug_functions[loc.scope()] != sp {
+					inst.set_debug_loc(nil)
+					loc = nil
+				}
+				if loc != nil {
+					last = loc
+				} else if inst.is_op(.call) {
+					if last != nil {
+						inst.set_debug_loc(last)
+					} else {
+						inst.set_debug_loc(g.ctx.location(0, 0, sp))
+					}
+				}
+			}
+		}
+	}
+}

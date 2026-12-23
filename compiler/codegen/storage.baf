@@ -1,0 +1,410 @@
+//! Local variables, temporaries, and the frames that show the collector their references.
+
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+)
+
+const max_small_bytes i64 = 4096
+
+// The allocator's slot sizes, as in std/runtime.
+const size_classes [30]i64 = [30]i64{
+	8, 16, 24, 32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024, 1312,
+	1568, 1968, 2240, 2624, 3152, 3936, 4096,
+}
+
+// Returns the size of the slot for an object of size bytes, at most max_small_bytes.
+fn slot_size(size i64) i64 {
+	i := 0
+	for size_classes[i] < size {
+		i++
+	}
+	return size_classes[i]
+}
+
+fn (g *Generator) root_slot(f *Func, slot i64) *llvm.Value {
+	if g.opts.is_optimized {
+		return f.frame.slots[slot]
+	}
+	roots := g.b.field_ptr(f.gc_frame_type, f.gc_frame, 2, "gc.roots")
+	return g.b.gep(f.roots_type, roots, []*llvm.Value{g.const_i64(0), g.const_i64(slot)}, "gc.slot")
+}
+
+// Reports whether a value of type ty is, or starts with, a reference.
+fn starts_with_ref(ty *sema.Type) bool {
+	return ty.is_pointer() || ty.is_map() || ty.is_slice() || ty.is_string()
+}
+
+// Reports whether a value of type ty is a pair whose second word is the reference.
+fn ends_with_ref(ty *sema.Type) bool {
+	return ty.is_func() || ty.is_interface() || ty.is_any()
+}
+
+fn part_types(ty *sema.Type) []*sema.Type {
+	if ty.is_tuple() {
+		return ty.tuple_elems
+	}
+	if !ty.is_struct() {
+		return nil
+	}
+	fields := ty.struct_info.fields
+	out := make([]*sema.Type, len(fields))
+	for i, field := range fields {
+		out[i] = field.ty
+	}
+	return out
+}
+
+fn ref_count(ty *sema.Type) i64 {
+	if ty == nil || ty.is_void() || ty.is_nil() {
+		return 0
+	}
+	if starts_with_ref(ty) || ends_with_ref(ty) {
+		return 1
+	}
+	if ty.is_array() {
+		return i64(ty.array_len) * ref_count(ty.elem)
+	}
+	total := 0
+	for _, part := range part_types(ty) {
+		total += ref_count(part)
+	}
+	return total
+}
+
+// Stores the references in a value to root slots, starting at slot. Returns the slot after them.
+fn (g *Generator) store_temp_roots(f *Func, value *llvm.Value, ty *sema.Type, slot i64) i64 {
+	if ty.is_pointer() || ty.is_map() {
+		g.b.store(value, g.root_slot(f, slot))
+		return slot + 1
+	}
+	if starts_with_ref(ty) {
+		g.b.store(g.b.extract(value, 0, "str_or_slice.root"), g.root_slot(f, slot))
+		return slot + 1
+	}
+	if ends_with_ref(ty) {
+		g.b.store(g.b.extract(value, 1, "fn_or_iface.root"), g.root_slot(f, slot))
+		return slot + 1
+	}
+	if ty.is_array() {
+		if ref_count(ty.elem) > 0 {
+			for i := range i64(ty.array_len) {
+				slot = g.store_temp_roots(f, g.b.extract(value, i, ""), ty.elem, slot)
+			}
+		}
+		return slot
+	}
+	for i, part := range part_types(ty) {
+		if ref_count(part) > 0 {
+			slot = g.store_temp_roots(f, g.b.extract(value, i, ""), part, slot)
+		}
+	}
+	return slot
+}
+
+// Keeps the references in the value of e alive until the end of the statement
+// if the scan before found that something can collect while it is in use.
+fn (g *Generator) record_temp_root(f *Func, e *syntax.Expr, ty *sema.Type, value *llvm.Value) void {
+	if ty == nil {
+		return
+	}
+	found, ok := f.temp_slots[e]
+	if !ok {
+		return
+	}
+	start := f.var_root_count + found.base
+	end := g.store_temp_roots(f, value, ty, start)
+	for slot := start; slot < end; slot++ {
+		f.active_temps = append(f.active_temps, slot)
+	}
+}
+
+// Does record_temp_root, and returns the value.
+fn (g *Generator) rooted(f *Func, e *syntax.Expr, ty *sema.Type, value *llvm.Value) *llvm.Value {
+	g.record_temp_root(f, e, ty, value)
+	return value
+}
+
+// Copies the references in a variable to the root slots that mirror them.
+fn (g *Generator) sync_roots(f *Func, vs *Storage) void {
+	if !vs.is_box && !vs.is_capture && vs.root_count > 0 {
+		g.copy_roots(f, vs.ptr, vs.ty, vs.root_base)
+	}
+}
+
+fn (g *Generator) copy_roots(f *Func, ptr *llvm.Value, ty *sema.Type, slot i64) i64 {
+	if starts_with_ref(ty) || ends_with_ref(ty) {
+		if ends_with_ref(ty) {
+			ptr = g.b.field_ptr(g.llvm_type(ty), ptr, 1, "")
+		} else if !ty.is_pointer() && !ty.is_map() {
+			ptr = g.b.field_ptr(g.llvm_type(ty), ptr, 0, "")
+		}
+		g.b.store(g.b.load(g.ptr_ty, ptr, ""), g.root_slot(f, slot))
+		return slot + 1
+	}
+	if ty.is_array() {
+		if ref_count(ty.elem) > 0 {
+			for i := range i64(ty.array_len) {
+				elem := g.b.gep(g.llvm_type(ty), ptr, []*llvm.Value{g.const_i64(0), g.const_i64(i)}, "")
+				slot = g.copy_roots(f, elem, ty.elem, slot)
+			}
+		}
+		return slot
+	}
+	for i, part := range part_types(ty) {
+		if ref_count(part) > 0 {
+			slot = g.copy_roots(f, g.b.field_ptr(g.llvm_type(ty), ptr, i, ""), part, slot)
+		}
+	}
+	return slot
+}
+
+fn (g *Generator) entry_alloca(f *Func, ty *llvm.Type, name str) *llvm.Value {
+	g.alloca_builder.at_start(f.value.entry())
+	return g.alloca_builder.alloca(ty, name)
+}
+
+fn (g *Generator) safepoint_poll(f *Func) void {
+	if g.res.uses_spawn && !f.is_runtime() {
+		g.b.call(g.rt.task_safepoint, nil, "")
+	}
+}
+
+// Allocates size bytes on the heap.
+fn (g *Generator) gc_alloc_size(f *Func, size i64, desc *llvm.Value, name str) *llvm.Value {
+	if g.res.uses_spawn || size > max_small_bytes {
+		return g.b.call(g.rt.gc_alloc, []*llvm.Value{desc}, name)
+	}
+	// The runtime arms the fast path with a span of this type's size class.
+	desc_ptr := g.b.field_ptr(g.gc_fast_ty, g.rt.gc_fast, 0, "")
+	cur_ptr := g.b.field_ptr(g.gc_fast_ty, g.rt.gc_fast, 1, "")
+	end_ptr := g.b.field_ptr(g.gc_fast_ty, g.rt.gc_fast, 2, "")
+	fast_desc := g.b.load(g.ptr_ty, desc_ptr, "fast.desc")
+	cur := g.b.load(g.ptr_ty, cur_ptr, "fast.cur")
+	end := g.b.load(g.ptr_ty, end_ptr, "fast.end")
+	is_desc := g.b.icmp(.eq, fast_desc, desc, "fast.desc_ok")
+	has_room := g.b.icmp(.ult, cur, end, "fast.cur_ok")
+	ok := g.b.and_of(is_desc, has_room, "fast.ok")
+
+	fast := g.ctx.add_block(f.value, "alloc.fast")
+	slow := g.ctx.add_block(f.value, "alloc.slow")
+	merge := g.ctx.add_block(f.value, "alloc.merge")
+	g.b.cond_br(ok, fast, slow)
+
+	g.b.at_end(fast)
+	next := g.b.gep(g.i8_ty, cur, []*llvm.Value{g.const_i64(slot_size(size))}, "fast.next")
+	g.b.store(next, cur_ptr)
+	g.b.br(merge)
+
+	g.b.at_end(slow)
+	slow_ptr := g.b.call(g.rt.gc_alloc_slow, []*llvm.Value{desc}, "slow.ptr")
+	g.b.br(merge)
+
+	g.b.at_end(merge)
+	phi := g.b.phi(g.ptr_ty, name)
+	phi.add_incoming(cur, fast)
+	phi.add_incoming(slow_ptr, slow)
+	return phi
+}
+
+fn (g *Generator) gc_alloc(f *Func, ty *sema.Type, name str) *llvm.Value {
+	return g.gc_alloc_size(f, g.size_of(ty), g.type_desc(ty), name)
+}
+
+// Allocates an object that an optimized build puts on the stack if it does not
+// outlive the function.
+fn (g *Generator) local_alloc(
+	f *Func, ty *sema.Type, name str, span syntax.Span, description str,
+) *llvm.Value {
+	llvm_ty := g.llvm_type(ty)
+	size := i64(g.data.size(llvm_ty))
+	desc := g.type_desc(ty)
+	if g.opts.is_optimized && size > 0 && size <= 4096 {
+		// Objects with references can only live in the shadow frame, whose
+		// words the collector scans, so they need pointer alignment and a
+		// modest size to keep root scanning cheap.
+		has_refs := ref_count(ty) > 0
+		if !has_refs || size <= 512 && g.data.align(llvm_ty) <= 8 && f.gc_frame != nil {
+			allocation := g.b.call(g.rt.gc_alloc, []*llvm.Value{desc}, name)
+			g.stack_candidates = append(g.stack_candidates, &StackCandidate{
+				allocation: allocation, ty: llvm_ty, has_refs: has_refs, span: span, file: g.file,
+				description: description,
+			})
+			return allocation
+		}
+	}
+	reason := "ineligible for stack promotion"
+	if !g.opts.is_optimized {
+		reason = "debug build"
+	} else if size > 4096 {
+		reason = "object exceeds stack promotion size limit"
+	}
+	g.report_escape(span, description, reason)
+	return g.gc_alloc_size(f, size, desc, name)
+}
+
+// Makes room for a variable, which is nil if it has no name. arg_no is the
+// number of a parameter, starting at 1, or 0.
+fn (g *Generator) alloc_var(
+	f *Func, v *sema.Variable, name str, ty *sema.Type, span syntax.Span, arg_no i64,
+) *Storage {
+	vs := g.alloc_storage(f, v, name, ty, span, true)
+	g.declare_debug_variable(f, name, vs, span, arg_no)
+	return vs
+}
+
+fn (g *Generator) alloc_storage(
+	f *Func, v *sema.Variable, name str, ty *sema.Type, span syntax.Span, is_local bool,
+) *Storage {
+	vs := &Storage{ty: ty, name: name}
+	if f.gc_frame == nil {
+		vs.ptr = g.entry_alloca(f, g.llvm_type(ty), name)
+		return vs
+	}
+	is_box := v != nil && v.escapes
+	if is_box || ty.is_pointer() || ty.is_map() {
+		slot := f.next_slot
+		f.next_slot++
+		vs.ptr = g.root_slot(f, slot)
+		if is_box {
+			vs.is_box = true
+			description := ""
+			if g.opts.report_escapes {
+				description = "variable '" + name + "'"
+			}
+			g.b.store(g.local_alloc(f, ty, name + ".box", span, description), vs.ptr)
+		} else {
+			vs.is_slot = true
+		}
+		if f.frame != nil && is_local {
+			f.frame.locals = append(f.frame.locals, LocalRoots{address: vs.ptr, first: slot, count: 1})
+		}
+		return vs
+	}
+	vs.ptr = g.entry_alloca(f, g.llvm_type(ty), name)
+	vs.root_count = ref_count(ty)
+	if vs.root_count > 0 {
+		vs.root_base = f.next_slot
+		f.next_slot += vs.root_count
+		if f.frame != nil && is_local {
+			f.frame.locals = append(
+				f.frame.locals, LocalRoots{address: vs.ptr, first: vs.root_base, count: vs.root_count},
+			)
+		}
+	}
+	return vs
+}
+
+// Returns the address of a variable's value.
+fn (g *Generator) address(vs *Storage) *llvm.Value {
+	if vs.is_box || vs.is_capture {
+		return g.b.load(g.ptr_ty, vs.ptr, "box.addr")
+	}
+	return vs.ptr
+}
+
+// Returns where a variable is. name is for a package-level one, for which v is nil.
+fn (g *Generator) lookup(f *Func, v *sema.Variable, name str) *Storage {
+	if v != nil {
+		if vs := f.storage[v]; vs != nil {
+			return vs
+		}
+	}
+	return g.globals[f.pkg][name]
+}
+
+fn (g *Generator) lookup_expr(f *Func, e *syntax.Expr) *Storage {
+	return g.lookup(f, g.res.var_uses[e], ident_name(e))
+}
+
+fn (g *Generator) pop_frame(f *Func) void {
+	if f.gc_frame == nil {
+		return
+	}
+	prev := g.b.load(g.ptr_ty, g.b.field_ptr(f.gc_frame_type, f.gc_frame, 0, ""), "gc.prev")
+	pop := g.b.store(prev, f.gc_top_slot)
+	if f.frame != nil {
+		f.frame.pops = append(f.frame.pops, pop)
+	}
+}
+
+fn (g *Generator) clear_temp_roots(f *Func) void {
+	g.clear_temps_since(f, 0)
+	f.active_temps = nil
+}
+
+fn (g *Generator) clear_scope_roots(f *Func, scope []*Storage) void {
+	if f.gc_frame == nil {
+		return
+	}
+	for _, vs := range scope {
+		if vs.is_capture {
+			continue
+		}
+		if vs.is_slot || vs.is_box {
+			g.b.store(g.nil_ptr, vs.ptr)
+		} else {
+			for i := range vs.root_count {
+				g.b.store(g.nil_ptr, g.root_slot(f, vs.root_base + i))
+			}
+		}
+	}
+}
+
+// Links a frame with the function's root slots into the collector's list, and
+// sets up what deferred calls need.
+fn (g *Generator) setup_frame(f *Func, has_env bool) void {
+	if f.root_count > 0 {
+		f.roots_type = llvm.array_type(g.ptr_ty, u64(f.root_count))
+		frame_type := g.ctx.struct_type([]*llvm.Type{g.ptr_ty, g.i64_ty, f.roots_type})
+		f.gc_frame_type = frame_type
+		f.gc_frame = g.entry_alloca(f, frame_type, "gc.frame")
+
+		prev_ptr := g.b.field_ptr(frame_type, f.gc_frame, 0, "")
+		f.gc_top_slot = g.rt.gc_top
+		if g.res.uses_spawn {
+			f.gc_top_slot = g.b.call(g.rt.gc_top_slot, nil, "gc.top.slot")
+		}
+		old_top := g.b.load(g.ptr_ty, f.gc_top_slot, "gc.old_top")
+		prev := g.b.store(old_top, prev_ptr)
+		count_ptr := g.b.field_ptr(frame_type, f.gc_frame, 1, "")
+		count := g.b.store(g.const_i64(f.root_count), count_ptr)
+		roots := g.b.field_ptr(frame_type, f.gc_frame, 2, "")
+		init := g.b.store(f.roots_type.zero(), roots)
+		push := g.b.store(f.gc_frame, f.gc_top_slot)
+		if g.opts.is_optimized {
+			frame := &GcFrame{
+				func: f.value, storage: f.gc_frame, prev: prev, count: count, init: init, push: push,
+				slots: make([]*llvm.Value, f.root_count),
+			}
+			for slot := range f.root_count {
+				frame.slots[slot] = g.b.gep(
+					f.roots_type, roots, []*llvm.Value{g.const_i64(0), g.const_i64(slot)}, "gc.slot",
+				)
+			}
+			f.frame = frame
+			g.gc_frames[f.value] = frame
+		}
+	}
+	if has_env && f.gc_frame != nil {
+		f.env_slot = g.take_slot(f)
+		g.b.store(f.value.param(0), f.env_slot)
+	}
+	if f.has_delayed_calls {
+		f.call_env_root = g.take_slot(f)
+	}
+	if f.has_defers {
+		f.defer_head = g.take_slot(f)
+		g.b.store(g.nil_ptr, f.defer_head)
+		if f.result != nil && !f.result.is_void() {
+			f.result_storage = g.alloc_storage(f, nil, "defer.ret", f.result, syntax.Span{}, false)
+		}
+		f.defer_exit = g.ctx.add_block(f.value, "defer.exit")
+	}
+}
+
+fn (g *Generator) take_slot(f *Func) *llvm.Value {
+	f.next_slot++
+	return g.root_slot(f, f.next_slot - 1)
+}

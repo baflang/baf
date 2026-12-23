@@ -1,0 +1,439 @@
+import (
+	"baf/compiler/llvm"
+	"fmt"
+)
+
+// Codegen treats arrays as values, like structs, but LLVM handles an aggregate
+// value element by element: a load or store of a large array becomes as many
+// instructions, and is slow to compile. This pass gives each large value a
+// stack slot and moves it with memmove instead. A function takes a large
+// argument as a pointer to the caller's copy, which it only reads, and returns
+// a large result through a pointer to a slot of its caller.
+
+// Values up to this size stay in registers, which suits small arrays.
+const max_register_bytes u64 = 64
+
+fn contains_array(ty *llvm.Type) bool {
+	if ty.is_struct() {
+		for i := range ty.field_count() {
+			if contains_array(ty.field(i)) {
+				return true
+			}
+		}
+	}
+	return ty.is_array()
+}
+
+type LargeValues struct {
+	g         *Generator
+	b         *llvm.Builder
+	large     map[*llvm.Type]bool // whether a type is large
+	func      *llvm.Value
+	addresses map[*llvm.Value]*llvm.Value
+	results   map[*llvm.Value]*llvm.Value // the parameter that points to a function's result
+	replaced  map[*llvm.Value]*llvm.Value // old functions
+	rewritten map[*llvm.Value]bool // calls
+	phis      []*llvm.Value
+	dead      []*llvm.Value
+	is_dead   map[*llvm.Value]bool
+}
+
+fn (l *LargeValues) is_large(ty *llvm.Type) bool {
+	if !ty.is_struct() && !ty.is_array() {
+		return false
+	}
+	if known, ok := l.large[ty]; ok {
+		return known
+	}
+	out := contains_array(ty) && l.g.data.size(ty) > max_register_bytes
+	l.large[ty] = out
+	return out
+}
+
+// Returns the type that a function of type ty has once its large values are
+// passed in memory, or nil if it has none.
+fn (l *LargeValues) lowered_type(ty *llvm.Type) *llvm.Type {
+	ptr := l.g.ptr_ty
+	result := ty.result()
+	var params []*llvm.Type
+	is_changed := l.is_large(result)
+	if is_changed {
+		params = append(params, ptr)
+		result = l.g.void_ty
+	}
+	for _, param := range ty.params() {
+		if l.is_large(param) {
+			param = ptr
+			is_changed = true
+		}
+		params = append(params, param)
+	}
+	if !is_changed {
+		return nil
+	}
+	return llvm.function_type(result, params)
+}
+
+// Recreates every function whose signature has a large value. Returns the old functions.
+fn (l *LargeValues) rewrite_signatures() []*llvm.Value {
+	g := l.g
+	var out []*llvm.Value
+	for _, old := range g.mod.functions() {
+		ty := l.lowered_type(old.value_type())
+		if ty == nil {
+			continue
+		}
+		func := g.mod.add_function("", ty, .external)
+		func.copy_function_from(old)
+		func.take_name(old)
+		func.take_body(old)
+		if sp := old.subprogram(); sp != nil {
+			func.set_subprogram(sp)
+			old.set_subprogram(nil)
+		}
+		next := 0
+		if l.is_large(old.value_type().result()) {
+			func.param(0).set_name("sret")
+			l.results[func] = func.param(0)
+			next = 1
+		}
+		for i := range old.param_count() {
+			param := old.param(i)
+			replacement := func.param(next + i)
+			replacement.set_name(param.name())
+			if l.is_large(param.ty()) {
+				l.addresses[param] = replacement
+			} else {
+				param.replace_uses(replacement)
+			}
+		}
+		l.replaced[old] = func
+		out = append(out, old)
+	}
+	return out
+}
+
+fn (l *LargeValues) fail(what str) void {
+	panic(fmt.sprintf("%s in %s", what, l.func.name()))
+}
+
+fn (l *LargeValues) is_involved(inst *llvm.Value) bool {
+	if l.is_large(inst.ty()) {
+		return true
+	}
+	for i := range inst.operand_count() {
+		if l.is_large(inst.operand(i).ty()) {
+			return true
+		}
+	}
+	return inst.is_op(.call) && l.lowered_type(inst.call_type()) != nil
+}
+
+fn (l *LargeValues) kill(inst *llvm.Value) void {
+	if !l.is_dead[inst] {
+		l.is_dead[inst] = true
+		l.dead = append(l.dead, inst)
+	}
+}
+
+// Rewrites the body of a function. keep is an instruction to leave alone, or nil.
+fn (l *LargeValues) lower(func *llvm.Value, keep *llvm.Value) void {
+	l.func = func
+	var work []*llvm.Value
+	for block := func.entry(); block != nil; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if inst != keep && l.is_involved(inst) {
+				work = append(work, inst)
+			}
+		}
+	}
+	if len(work) == 0 {
+		return
+	}
+	for _, inst := range work {
+		is_large := l.is_large(inst.ty())
+		// A load is copied where something needs its address, unless its store copies it directly.
+		if is_large && !inst.is_op(.load) {
+			l.address(inst)
+		}
+		if inst.is_op(.store) {
+			l.lower_store(inst)
+		} else if inst.is_op(.ret) {
+			l.store_value(inst, l.results[func], inst.operand(0))
+			l.b.before(inst)
+			l.b.ret_void()
+			l.kill(inst)
+		} else if inst.is_op(.call) {
+			l.rewrite_call(inst)
+		} else if inst.is_op(.extract_value) && !is_large {
+			base := l.address(inst.operand(0))
+			l.b.before(inst)
+			load := l.b.load(inst.ty(), l.element_ptr(base, inst.operand(0).ty(), inst.indices()), "")
+			load.set_align(1)
+			inst.replace_uses(load)
+			l.kill(inst)
+		} else if !is_large {
+			l.fail("unexpected use of a large value")
+		}
+	}
+	for i := 0; i < len(l.phis); i++ {
+		l.lower_phi(l.phis[i])
+	}
+	l.phis = nil
+	for _, inst := range work {
+		if inst.is_op(.load) && l.is_large(inst.ty()) && l.addresses[inst] == nil {
+			l.kill(inst)
+		}
+	}
+	for _, inst := range l.dead {
+		if !inst.ty().is_void() {
+			inst.replace_uses(inst.ty().poison())
+		}
+	}
+	for _, inst := range l.dead {
+		inst.erase()
+	}
+	l.dead = nil
+	l.is_dead = map[*llvm.Value]bool{}
+}
+
+fn (l *LargeValues) slot(ty *llvm.Type, name str) *llvm.Value {
+	return l.g.func_alloca(l.func, ty, name)
+}
+
+// Copies a value of type ty. A copy that moves references must be seen by the write barriers.
+fn (l *LargeValues) copy_value(dst *llvm.Value, src *llvm.Value, ty *llvm.Type) void {
+	move := l.b.memmove(dst, src, l.g.i64_ty.uint(l.g.data.store_size(ty)), 1)
+	if holds_pointer(ty) {
+		l.g.mark_refs(move)
+	}
+}
+
+// Stores value to dst before the instruction at, without making it an SSA value.
+fn (l *LargeValues) store_value(at *llvm.Value, dst *llvm.Value, value *llvm.Value) void {
+	ty := value.ty()
+	if value.is_undef() {
+		return
+	}
+	if value.is_constant() && value.is_zero() {
+		l.b.before(at)
+		clear := l.b.memset(dst, l.g.i8_ty.int(0), l.g.i64_ty.uint(l.g.data.store_size(ty)), 1)
+		// Clearing references overwrites them, which needs the write barrier.
+		if holds_pointer(ty) {
+			l.g.mark_refs(clear)
+		}
+		return
+	}
+	src := l.address(value)
+	l.b.before(at)
+	l.copy_value(dst, src, ty)
+}
+
+fn (l *LargeValues) element_ptr(base *llvm.Value, ty *llvm.Type, indices []i64) *llvm.Value {
+	path := []*llvm.Value{l.g.i32_ty.int(0)}
+	current := ty
+	for _, index := range indices {
+		if current.is_struct() {
+			path = append(path, l.g.i32_ty.int(index))
+			current = current.field(index)
+		} else {
+			path = append(path, l.g.const_i64(index))
+			current = current.elem()
+		}
+	}
+	return l.b.gep(ty, base, path, "")
+}
+
+// Returns the address of memory that holds the large value v and does not change while v is used.
+fn (l *LargeValues) address(v *llvm.Value) *llvm.Value {
+	if known := l.addresses[v]; known != nil {
+		return known
+	}
+	ty := v.ty()
+	if v.is_undef() {
+		slot := l.slot(ty, "undef")
+		l.addresses[v] = slot
+		return slot
+	}
+	if v.is_constant() {
+		global := l.g.mod.add_global("large.const", ty, .private_linkage, v, true)
+		global.set_unnamed_addr()
+		l.addresses[v] = global
+		return global
+	}
+	if v.is_op(.call) {
+		l.rewrite_call(v)
+		return l.addresses[v]
+	}
+	if v.is_op(.phi) {
+		slot := l.slot(ty, "large.phi")
+		l.addresses[v] = slot
+		l.phis = append(l.phis, v)
+		l.kill(v)
+		return slot
+	}
+	var out *llvm.Value = nil
+	if v.is_op(.load) {
+		out = l.slot(ty, "large.load")
+		l.b.before(v)
+		l.copy_value(out, v.operand(0), ty)
+	} else if v.is_op(.insert_value) {
+		out = l.slot(ty, "large.agg")
+		l.addresses[v] = out
+		l.store_value(v, out, v.operand(0))
+		l.b.before(v)
+		field := l.element_ptr(out, ty, v.indices())
+		inserted := v.operand(1)
+		if l.is_large(inserted.ty()) {
+			l.store_value(v, field, inserted)
+		} else {
+			l.b.store(inserted, field).set_align(1)
+		}
+	} else if v.is_op(.extract_value) {
+		base := l.address(v.operand(0))
+		l.b.before(v)
+		out = l.element_ptr(base, v.operand(0).ty(), v.indices())
+	} else if v.is_op(.select) {
+		yes := l.address(v.operand(1))
+		no := l.address(v.operand(2))
+		l.b.before(v)
+		out = l.b.select(v.operand(0), yes, no, "")
+	} else {
+		l.fail("cannot lower a large value")
+	}
+	l.addresses[v] = out
+	l.kill(v)
+	return out
+}
+
+// Reports whether an instruction can write to memory. It is not exact about calls.
+fn may_write(inst *llvm.Value) bool {
+	return inst.is_op(.store) || inst.is_op(.call) || inst.is_op(.fence) || inst.is_op(.cmp_xchg) ||
+		inst.is_op(.atomic_rmw) || inst.is_op(.load) && !inst.is_simple()
+}
+
+fn (l *LargeValues) lower_store(store *llvm.Value) void {
+	value := store.operand(0)
+	if !l.is_large(value.ty()) {
+		l.fail("unexpected store of a large value")
+	}
+	l.b.before(store)
+	// A value loaded just to be stored is copied once, from where it was loaded.
+	if value.is_op(.load) && value.has_one_use() && value.inst_block() == store.inst_block() &&
+		l.addresses[value] == nil && value.is_simple() && store.is_simple() {
+		is_changed := false
+		for inst := value.next_inst(); inst != store; inst = inst.next_inst() {
+			is_changed = is_changed || may_write(inst)
+		}
+		if !is_changed {
+			l.copy_value(store.operand(1), value.operand(0), value.ty())
+			l.addresses[value] = value.operand(0)
+			l.kill(value)
+			l.kill(store)
+			return
+		}
+	}
+	l.store_value(store, store.operand(1), value)
+	l.kill(store)
+}
+
+fn (l *LargeValues) rewrite_call(call *llvm.Value) void {
+	if l.rewritten[call] {
+		return
+	}
+	l.rewritten[call] = true
+	ty := l.lowered_type(call.call_type())
+	if ty == nil {
+		l.fail("unexpected call with a large value")
+	}
+	var args []*llvm.Value
+	is_large := l.is_large(call.ty())
+	if is_large {
+		slot := l.slot(call.ty(), "large.ret")
+		l.addresses[call] = slot
+		args = append(args, slot)
+	}
+	for i := range call.arg_count() {
+		arg := call.operand(i)
+		if l.is_large(arg.ty()) {
+			arg = l.address(arg)
+		}
+		args = append(args, arg)
+	}
+	callee := call.called()
+	if func := l.replaced[callee]; func != nil {
+		callee = func
+	}
+	l.b.before(call)
+	lowered := l.b.call_ptr(ty, callee, args, "")
+	lowered.set_call_conv(call.call_conv())
+	call.copy_call_attrs_to(lowered)
+	call.copy_metadata_to(lowered)
+	// The callee reads this frame's slots, so the call cannot be a tail call.
+	lowered.set_tail_call(.none)
+	if !is_large && !call.ty().is_void() {
+		call.replace_uses(lowered)
+	}
+	l.kill(call)
+}
+
+fn (l *LargeValues) lower_phi(phi *llvm.Value) void {
+	slot := l.addresses[phi]
+	for i := range phi.incoming_count() {
+		value := phi.incoming_value(i)
+		// The codegen only merges large values where control flow joins, never in a loop.
+		if value.is_op(.phi) && value.inst_block() == phi.inst_block() {
+			l.fail("unsupported cycle of large values")
+		}
+		l.store_value(phi.incoming_block(i).terminator(), slot, value)
+	}
+}
+
+fn rename_funcs<K>(funcs map[K]*llvm.Value, renamed map[*llvm.Value]*llvm.Value) void {
+	for key, func := range funcs {
+		if replacement := renamed[func]; replacement != nil {
+			funcs[key] = replacement
+		}
+	}
+}
+
+fn (g *Generator) lower_large_values() void {
+	l := &LargeValues{
+		g: g, b: g.b, large: map[*llvm.Type]bool{}, addresses: map[*llvm.Value]*llvm.Value{},
+		results: map[*llvm.Value]*llvm.Value{}, replaced: map[*llvm.Value]*llvm.Value{},
+		rewritten: map[*llvm.Value]bool{}, is_dead: map[*llvm.Value]bool{},
+	}
+	old_funcs := l.rewrite_signatures()
+	// Later passes find functions through these maps.
+	rename_funcs(g.funcs, l.replaced)
+	rename_funcs(g.runner_bridges, l.replaced)
+	for _, wrappers := range g.wrappers {
+		rename_funcs(wrappers, l.replaced)
+	}
+	for _, thunks := range g.bound_thunks {
+		rename_funcs(thunks, l.replaced)
+	}
+	for _, old := range old_funcs {
+		if frame := g.gc_frames[old]; frame != nil {
+			delete(g.gc_frames, old)
+			frame.func = l.replaced[old]
+			g.gc_frames[frame.func] = frame
+		}
+	}
+	for _, func := range g.mod.defined_functions() {
+		// The optimizer finds a frame's initialization by its store.
+		var keep *llvm.Value = nil
+		if frame := g.gc_frames[func]; frame != nil {
+			keep = frame.init
+		}
+		l.lower(func, keep)
+		// Large values can make a large frame, which must touch each page of the stack in turn.
+		if !func.has_string_attr("probe-stack") {
+			func.add_attr(g.ctx.string_attr("probe-stack", "inline-asm"))
+		}
+	}
+	for _, old := range old_funcs {
+		old.replace_uses(l.replaced[old])
+		old.delete_function()
+	}
+}

@@ -1,0 +1,410 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+)
+
+// A switch statement that is being generated.
+type SwitchGen struct {
+	g         *Generator
+	f         *Func
+	n         *syntax.Switch
+	tag_type  *sema.Type
+	cases     []*syntax.SwitchCase
+	blocks    []*llvm.Block // of the cases
+	otherwise *llvm.Block
+}
+
+// Returns the bits of an integer constant.
+fn (g *Generator) const_int(e *syntax.Expr) (u64, bool) {
+	if value := g.res.comptime_values[e]; value != nil && value.ty != nil && value.ty.is_integer() {
+		if value.ty.is_signed() {
+			return u64(value.int), true
+		}
+		return value.uint, true
+	}
+	switch e.node {
+	case .int_lit(n):
+		return n.value, true
+	case .unary(n):
+		value, ok := g.const_int(n.operand)
+		if n.op == .minus {
+			return 0 - value, ok
+		}
+		return value, ok && n.op == .plus
+	default:
+		return 0, false
+	}
+}
+
+fn (g *Generator) const_text(e *syntax.Expr) (str, bool) {
+	if value := g.res.comptime_values[e]; value != nil && value.ty != nil && value.ty.is_string() {
+		return value.text, true
+	}
+	switch e.node {
+	case .string_lit(text):
+		return text, true
+	default:
+		return "", false
+	}
+}
+
+fn (g *Generator) switch_stmt(s *syntax.Stmt, n *syntax.Switch, f *Func) void {
+	f.open_scope()
+	if n.init != nil {
+		g.stmt(n.init, f)
+	}
+	end := g.ctx.add_block(f.value, "sw.end")
+	sw := &SwitchGen{
+		g: g, f: f, n: n, tag_type: g.res.stmt_types[s], cases: g.res.switch_cases[s], otherwise: end,
+	}
+	for _, c := range sw.cases {
+		name := "sw.case"
+		if c.is_default {
+			name = "sw.default"
+		}
+		block := g.ctx.add_block(f.value, name)
+		sw.blocks = append(sw.blocks, block)
+		if c.is_default {
+			sw.otherwise = block
+		}
+	}
+	sw.dispatch()
+
+	temps := f.active_temps
+	f.active_temps = nil
+	clear_temps := () void => {
+		for _, slot := range temps {
+			g.b.store(g.nil_ptr, g.root_slot(f, slot))
+		}
+	}
+	f.push_loop(end, nil)
+	for i, c := range sw.cases {
+		g.b.at_end(sw.blocks[i])
+		clear_temps()
+		f.open_scope()
+		g.stmts(c.body, f)
+		if !g.b.is_done() {
+			g.clear_scope_roots(f, f.top_scope())
+			g.b.br(end)
+		}
+		f.close_scope()
+	}
+	f.pop_loop()
+	if end.as_value().first_use() != nil {
+		g.b.at_end(end)
+		clear_temps()
+		g.clear_scope_roots(f, f.top_scope())
+	} else {
+		end.delete()
+	}
+	f.close_scope()
+}
+
+// Generates the choice of a case.
+fn (sw *SwitchGen) dispatch() void {
+	if sw.n.tag == nil {
+		sw.in_order(nil)
+		return
+	}
+	if sw.tag_type.is_payload_enum() {
+		sw.by_variant()
+	} else if sw.n.is_type_switch {
+		sw.by_type()
+	} else if sw.tag_type.is_integer() && sw.by_int() || sw.tag_type.is_string() && sw.by_text() {
+		return
+	} else {
+		sw.in_order(sw.n.tag)
+	}
+}
+
+// Compares with the value of each case in turn. Without a tag, each case is a condition.
+fn (sw *SwitchGen) in_order(tag *syntax.Expr) void {
+	g := sw.g
+	var value *llvm.Value = nil
+	if tag != nil {
+		value = g.expr(tag, sw.f)
+	}
+	for i, c := range sw.cases {
+		if c.is_default {
+			continue
+		}
+		next := g.ctx.add_block(sw.f.value, "sw.next")
+		for k, e := range c.exprs {
+			cond := g.expr(e, sw.f)
+			if value != nil {
+				cond = g.equal(sw.tag_type, value, cond, sw.f.value)
+			}
+			sw.try_case(cond, sw.blocks[i], next, k == len(c.exprs) - 1, "sw.or")
+		}
+		g.b.at_end(next)
+	}
+	g.b.br(sw.otherwise)
+}
+
+// Goes to block if cond holds, and otherwise on to the next condition of the case or to next.
+fn (sw *SwitchGen) try_case(
+	cond *llvm.Value, block *llvm.Block, next *llvm.Block, is_last bool, name str,
+) void {
+	if is_last {
+		sw.g.b.cond_br(cond, block, next)
+		return
+	}
+	other := sw.g.ctx.add_block(sw.f.value, name)
+	sw.g.b.cond_br(cond, block, other)
+	sw.g.b.at_end(other)
+}
+
+fn (sw *SwitchGen) by_variant() void {
+	g := sw.g
+	tag := g.b.extract(g.expr(sw.n.tag, sw.f), 0, "enum.tag")
+	jump := g.b.switch_on(tag, sw.otherwise, len(sw.cases))
+	seen := map[u64]bool{}
+	for i, c := range sw.cases {
+		for _, e := range c.exprs {
+			value := g.res.comptime_values[e].elems[0].uint
+			if !seen[value] {
+				seen[value] = true
+				jump.add_case(tag.ty().uint(value), sw.blocks[i])
+			}
+		}
+	}
+}
+
+// Generates a switch on constant integers. Reports whether all cases are constant.
+fn (sw *SwitchGen) by_int() bool {
+	g := sw.g
+	var values []u64
+	var blocks []*llvm.Block
+	seen := map[u64]bool{}
+	for i, c := range sw.cases {
+		for _, e := range c.exprs {
+			value, ok := g.const_int(e)
+			if !ok {
+				return false
+			}
+			if !seen[value] {
+				seen[value] = true
+				values = append(values, value)
+				blocks = append(blocks, sw.blocks[i])
+			}
+		}
+	}
+	jump := g.b.switch_on(g.expr(sw.n.tag, sw.f), sw.otherwise, len(values))
+	ty := g.llvm_type(sw.tag_type)
+	for i, value := range values {
+		jump.add_case(ty.int(i64(value)), blocks[i])
+	}
+	return true
+}
+
+type TextCase struct {
+	key   str
+	index i64 // of the case
+}
+
+fn (sw *SwitchGen) by_text() bool {
+	g := sw.g
+	var texts []TextCase
+	seen := map[str]bool{}
+	for i, c := range sw.cases {
+		for _, e := range c.exprs {
+			key, ok := g.const_text(e)
+			if !ok {
+				return false
+			}
+			if !seen[key] {
+				seen[key] = true
+				texts = append(texts, TextCase{key: key, index: i})
+			}
+		}
+	}
+	value := g.expr(sw.converted_bytes() or sw.n.tag, sw.f)
+	data := g.b.extract(value, 0, "sw.sptr")
+	size := g.b.extract(value, 1, "sw.slen")
+	if len(texts) >= 5 {
+		sw.by_table(texts, data, size)
+		return true
+	}
+	for _, text := range texts {
+		next := g.ctx.add_block(sw.f.value, "sw.next")
+		same_len := g.b.icmp(.eq, size, g.const_i64(len(text.key)), "")
+		if len(text.key) == 0 {
+			g.b.cond_br(same_len, sw.blocks[text.index], next)
+		} else {
+			compare := g.ctx.add_block(sw.f.value, "sw.scmp")
+			g.b.cond_br(same_len, compare, next)
+			g.b.at_end(compare)
+			key := g.global_string(text.key, ".str_sw_k")
+			is_same := g.same_bytes(data, key, g.const_i64(len(text.key)))
+			g.b.cond_br(is_same, sw.blocks[text.index], next)
+		}
+		g.b.at_end(next)
+	}
+	g.b.br(sw.otherwise)
+	return true
+}
+
+// Returns the slice of a tag `str(bytes)`, which needs no copy, or nil.
+fn (sw *SwitchGen) converted_bytes() *syntax.Expr {
+	switch sw.n.tag.node {
+	case .call(call):
+		rc := sw.g.res.calls[call]
+		if rc != nil && rc.kind == .conversion && rc.ty.is_string() && len(call.args) == 1 &&
+			sw.g.res.expr_types[call.args[0]].is_slice() {
+			return call.args[0]
+		}
+	default:
+	}
+	return nil
+}
+
+// Returns n bytes of s from index at as a little-endian number.
+fn read_bytes(s str, at i64, n i64) u64 {
+	out := u64(0)
+	for i := range n {
+		out = out | u64(s[at + i]) << u64(8 * i)
+	}
+	return out
+}
+
+// The next three functions match std/runtime/str_switch.baf.
+
+fn short_key_bits(s str) u64 {
+	n := len(s)
+	if n >= 4 {
+		return read_bytes(s, n - 4, 4) << 32 | read_bytes(s, 0, 4)
+	}
+	if n >= 2 {
+		return u64(s[n - 1]) << 16 | read_bytes(s, 0, 2)
+	}
+	if n == 1 {
+		return u64(s[0])
+	}
+	return 0
+}
+
+fn hash_key(bits u64, size i64, more u64) u64 {
+	h := (bits ^ (u64(size) * hash_factor1)) * hash_factor2
+	h = h ^ (more * hash_factor1)
+	return h ^ (h >> 32)
+}
+
+fn hash_long_key(s str) u64 {
+	n := len(s)
+	first := u64(0)
+	last := u64(0)
+	if n >= 8 {
+		first = read_bytes(s, 0, 8)
+		last = read_bytes(s, n - 8, 8)
+		if n > 16 {
+			last = last ^ (read_bytes(s, n / 2 - 4, 8) * hash_factor2)
+		}
+	} else if n >= 4 {
+		first = read_bytes(s, 0, 4)
+		last = read_bytes(s, n - 4, 4)
+	} else if n >= 2 {
+		first = read_bytes(s, 0, 2)
+		last = u64(s[n - 1])
+	} else if n == 1 {
+		first = u64(s[0])
+	}
+	return hash_key(first, n, last)
+}
+
+// Finds the case in a hash table with open addressing, which the runtime searches.
+fn (sw *SwitchGen) by_table(texts []TextCase, data *llvm.Value, size *llvm.Value) void {
+	g := sw.g
+	count := 1
+	is_short := true
+	for _, text := range texts {
+		is_short = is_short && len(text.key) <= 8
+	}
+	for count < len(texts) * 2 {
+		count *= 2
+	}
+	mask := u64(count - 1)
+	key_type := g.ptr_ty
+	name := ".str_sw_long"
+	find := g.rt.str_switch_long
+	if is_short {
+		key_type = g.i64_ty
+		name = ".str_sw_short"
+		find = g.rt.str_switch_short
+	}
+	entry := g.ctx.struct_type([]*llvm.Type{key_type, g.i32_ty, g.i32_ty})
+	slots := make([]*llvm.Value, count)
+	for _, text := range texts {
+		bits := short_key_bits(text.key)
+		hash := hash_key(bits, len(text.key), 0)
+		if !is_short {
+			hash = hash_long_key(text.key)
+		}
+		at := hash & mask
+		for slots[i64(at)] != nil {
+			at = (at + 1) & mask
+		}
+		key := g.i64_ty.uint(bits)
+		if !is_short {
+			key = g.global_string(text.key, ".str_sw_key")
+		}
+		slots[i64(at)] = entry.const_struct(
+			[]*llvm.Value{key, g.i32_ty.int(len(text.key)), g.i32_ty.int(text.index)},
+		)
+	}
+	empty := entry.const_struct([]*llvm.Value{key_type.zero(), g.i32_ty.int(0), g.i32_ty.int(-1)})
+	for i, slot := range slots {
+		if slot == nil {
+			slots[i] = empty
+		}
+	}
+	init := entry.const_array(slots)
+	table := g.mod.add_global(name, init.ty(), .internal, init, true)
+	table.set_unnamed_addr()
+	found := g.b.call(find, []*llvm.Value{data, size, table, g.i64_ty.uint(mask)}, "sw.cid")
+	jump := g.b.switch_on(found, sw.otherwise, len(sw.cases))
+	for i, c := range sw.cases {
+		if !c.is_default {
+			jump.add_case(g.i32_ty.int(i), sw.blocks[i])
+		}
+	}
+}
+
+// Tests each listed type in order against the dynamic type of the tag.
+fn (sw *SwitchGen) by_type() void {
+	g := sw.g
+	b := g.b
+	desc := g.dynamic_type_desc(g.expr(sw.n.tag, sw.f), sw.tag_type)
+	for i, c := range sw.cases {
+		if c.is_default {
+			continue
+		}
+		var conds []*llvm.Value
+		if c.has_nil {
+			conds = append(conds, b.icmp(.eq, desc, g.nil_ptr, "tsw.nil"))
+		}
+		for _, ty := range g.res.type_switch_cases[c] {
+			if !ty.is_interface() {
+				conds = append(conds, b.icmp(.eq, desc, g.type_desc(ty), "tsw.is"))
+			} else if !sw.tag_type.is_any() && g.implements(sw.tag_type, ty, any_package) {
+				// Every value of the tag's type implements ty, so only nil fails.
+				conds = append(conds, b.icmp(.ne, desc, g.nil_ptr, "tsw.impl"))
+			} else {
+				itab := g.find_itab(desc, ty, sw.f.pkg)
+				conds = append(conds, b.icmp(.ne, itab, g.nil_ptr, "tsw.impl"))
+				if c.binds && !c.has_nil && len(c.types) == 1 {
+					sw.f.switch_itabs[c.body[0]] = itab
+				}
+			}
+		}
+		next := g.ctx.add_block(sw.f.value, "tsw.next")
+		for k, cond := range conds {
+			sw.try_case(cond, sw.blocks[i], next, k == len(conds) - 1, "tsw.or")
+		}
+		if len(conds) == 0 {
+			b.br(next)
+		}
+		b.at_end(next)
+	}
+	b.br(sw.otherwise)
+}

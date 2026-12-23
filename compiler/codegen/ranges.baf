@@ -1,0 +1,588 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// Returns err from the current function, with zero values for any other results.
+fn (g *Generator) error_return(err *llvm.Value, f *Func) void {
+	result := err
+	if f.result != g.res.types.builtin("error") {
+		result = g.b.with(g.llvm_type(f.result).zero(), err, len(f.result.tuple_elems) - 1, "")
+	}
+	if f.iter_state != nil {
+		g.b.store(result, f.iter_ret_box)
+		g.b.store(g.const_bool(true), f.iter_ret_flag)
+		g.leave_yield(f, 1, false)
+	} else if f.has_defers {
+		g.store_var(f, f.result_storage, result)
+		g.clear_temps_since(f, 0)
+		g.b.br(f.defer_exit)
+	} else {
+		g.pop_frame(f)
+		g.b.ret(result)
+	}
+}
+
+// Returns from the function made of a loop's body: whether to go on, after setting the loop's state.
+fn (g *Generator) leave_yield(f *Func, state i64, goes_on bool) void {
+	g.b.store(g.i32_ty.int(state), f.iter_state)
+	g.pop_frame(f)
+	g.b.ret(g.const_bool(goes_on))
+}
+
+// A variable of a range loop.
+type RangeVar struct {
+	v    *sema.Variable
+	ty   *sema.Type
+	name str
+	vs   *Storage // nil if the loop does not name the variable
+}
+
+fn (v *RangeVar) is_used() bool {
+	return len(v.name) > 0 && v.name != "_"
+}
+
+fn (g *Generator) range_vars(s *syntax.Stmt, n *syntax.ForRange, key *sema.Type, val *sema.Type) []*RangeVar {
+	vars := g.res.stmt_vars[s]
+	key_var := &RangeVar{v: vars.first, ty: key, name: n.key_name}
+	if !n.has_key {
+		key_var.name = ""
+	}
+	return []*RangeVar{key_var, &RangeVar{v: vars.second, ty: val, name: n.val_name}}
+}
+
+fn (g *Generator) alloc_range_var(f *Func, v *RangeVar, span syntax.Span, number i64) void {
+	v.vs = g.alloc_var(f, v.v, v.name, v.ty, span, number)
+	if v.vs.is_box && g.opts.report_escapes {
+		g.report_escape(span, "variable '" + v.name + "'", "per-iteration box")
+	}
+	f.declare(v.v, v.vs)
+}
+
+// Gives a variable that a closure captures a new box for this iteration.
+fn (g *Generator) renew_box(v *RangeVar, name str) void {
+	if v.vs != nil && v.vs.is_box {
+		g.b.store(g.b.call(g.rt.gc_alloc, []*llvm.Value{g.type_desc(v.ty)}, name), v.vs.ptr)
+	}
+}
+
+fn (g *Generator) range_body(n *syntax.ForRange, f *Func, end *llvm.Block, post *llvm.Block) void {
+	f.push_loop(end, post)
+	g.block(n.body, f)
+	g.br_if_open(post)
+	f.pop_loop()
+}
+
+fn (g *Generator) for_range(s *syntax.Stmt, n *syntax.ForRange, f *Func) void {
+	ty := g.res.stmt_types[s]
+	if ty.is_func() {
+		loop := &IterLoop{g: g, f: f, s: s, n: n, info: g.res.push_iters[s]}
+		loop.generate()
+		return
+	}
+	key, val := g.range_types(ty)
+	vars := g.range_vars(s, n, key, val)
+	// Ranging over an array reads a copy of it, which is needed only for the values.
+	var iterable *llvm.Value = nil
+	if !ty.is_array() || vars[1].is_used() || g.may_have_effects(n.iterable) {
+		iterable = g.expr(n.iterable, f)
+	}
+	var data *llvm.Value = nil
+	if ty.is_array() && vars[1].is_used() {
+		// The iterable's temporary roots keep the copy's references alive.
+		data = g.entry_alloca(f, g.llvm_type(ty), "range.array")
+		g.b.store(iterable, data)
+	}
+	temps := f.active_temps
+	f.active_temps = nil
+
+	f.open_scope()
+	for _, v := range vars {
+		if v.is_used() {
+			g.alloc_range_var(f, v, s.span, 0)
+		}
+	}
+	cond := g.ctx.add_block(f.value, "range.cond")
+	body := g.ctx.add_block(f.value, "range.body")
+	post := g.ctx.add_block(f.value, "range.post")
+	end := g.ctx.add_block(f.value, "range.end")
+	if ty.is_plain_integer() {
+		g.range_int(n, f, iterable, vars[0], cond, body, post, end)
+	} else if ty.is_map() {
+		g.range_map(n, f, iterable, ty, vars, cond, body, post, end)
+	} else {
+		size := g.i64_ty.uint(ty.array_len)
+		if !ty.is_array() {
+			data = g.b.extract(iterable, 0, "range.data")
+			size = g.b.extract(iterable, 1, "range.len")
+		}
+		g.range_elems(n, f, data, size, vars, cond, body, post, end)
+	}
+	g.b.at_end(end)
+	g.clear_scope_roots(f, f.top_scope())
+	f.close_scope()
+	f.active_temps = append(f.active_temps, ...temps)
+	g.clear_temp_roots(f)
+}
+
+fn (g *Generator) range_int(
+	n *syntax.ForRange, f *Func, count *llvm.Value, v *RangeVar, cond *llvm.Block, body *llvm.Block,
+	post *llvm.Block, end *llvm.Block,
+) void {
+	b := g.b
+	ty := count.ty()
+	is_empty := llvm.IntPredicate.eq
+	if v.ty.is_signed() {
+		is_empty = .sle
+	}
+	b.cond_br(b.icmp(is_empty, count, ty.int(0), "range.empty"), end, cond)
+
+	b.at_end(cond)
+	last := b.sub(count, ty.int(1), "range.last")
+	index := g.entry_alloca(f, ty, "range.idx")
+	b.store(ty.int(0), index)
+	b.br(body)
+
+	b.at_end(body)
+	cur := b.load(ty, index, "")
+	if v.vs != nil {
+		g.renew_box(v, "rk.box")
+		b.store(cur, g.address(v.vs))
+	}
+	g.range_body(n, f, end, post)
+
+	next := g.ctx.add_block(f.value, "range.next")
+	b.at_end(post)
+	cur = b.load(ty, index, "")
+	b.cond_br(b.icmp(.eq, cur, last, ""), end, next)
+	b.at_end(next)
+	b.store(b.add(cur, ty.int(1), ""), index)
+	g.safepoint_poll(f)
+	b.br(body)
+}
+
+fn (g *Generator) range_elems(
+	n *syntax.ForRange, f *Func, data *llvm.Value, size *llvm.Value, vars []*RangeVar, cond *llvm.Block,
+	body *llvm.Block, post *llvm.Block, end *llvm.Block,
+) void {
+	b := g.b
+	index := g.entry_alloca(f, g.i64_ty, "range.idx")
+	b.store(g.const_i64(0), index)
+	b.br(cond)
+
+	b.at_end(cond)
+	cur := b.load(g.i64_ty, index, "")
+	b.cond_br(b.icmp(.slt, cur, size, ""), body, end)
+
+	b.at_end(body)
+	key := vars[0]
+	if key.vs != nil {
+		g.renew_box(key, "rk.box")
+		b.store(cur, g.address(key.vs))
+	}
+	val := vars[1]
+	if val.vs != nil {
+		g.renew_box(val, "rv.box")
+		elem := g.llvm_type(val.ty)
+		g.store_var(f, val.vs, b.load(elem, b.gep(elem, data, []*llvm.Value{cur}, ""), ""))
+	}
+	g.range_body(n, f, end, post)
+
+	b.at_end(post)
+	b.store(b.add(b.load(g.i64_ty, index, ""), g.const_i64(1), ""), index)
+	g.safepoint_poll(f)
+	b.br(cond)
+}
+
+fn (g *Generator) range_map(
+	n *syntax.ForRange, f *Func, m *llvm.Value, ty *sema.Type, vars []*RangeVar, cond *llvm.Block,
+	body *llvm.Block, post *llvm.Block, end *llvm.Block,
+) void {
+	b := g.b
+	funcs := g.res.map_funcs[ty]
+	index := g.entry_alloca(f, g.i64_ty, "range.map_index")
+	b.store(g.const_i64(0), index)
+	b.br(cond)
+
+	b.at_end(cond)
+	from := b.load(g.i64_ty, index, "")
+	slot := g.map_call(funcs.next, []*llvm.Value{m, from}, "range.slot")
+	b.cond_br(b.icmp(.sge, slot, g.const_i64(0), ""), body, end)
+
+	b.at_end(body)
+	b.store(b.add(slot, g.const_i64(1), ""), index)
+	for _, v := range vars {
+		g.renew_box(v, "range.box")
+	}
+	// The allocations can pause this task, so find the entry after them.
+	entry := g.map_call(funcs.entry, []*llvm.Value{m, slot}, "range.entry")
+	entry_ty := g.struct_types[g.res.sigs[funcs.entry].result.elem]
+	for i, v := range vars {
+		ptr := b.field_ptr(entry_ty, entry, i, "")
+		if v.vs != nil {
+			g.store_var(f, v.vs, b.load(g.llvm_type(v.ty), ptr, ""))
+		}
+	}
+	g.range_body(n, f, end, post)
+
+	b.at_end(post)
+	g.safepoint_poll(f)
+	b.br(cond)
+}
+
+// The states of a loop over an iterator function, which its environment starts with.
+const iter_ready i64 = 0
+const iter_stopped i64 = 1
+const iter_exited i64 = 2
+const iter_running i64 = 3
+
+// A loop over an iterator function that is being generated. Its body becomes a
+// function of its own, which the iterator function calls for each iteration.
+type IterLoop struct {
+	g            *Generator
+	f            *Func // that the loop is in
+	s            *syntax.Stmt
+	n            *syntax.ForRange
+	info         *sema.PushIter
+	id           i64
+	env_ty       *llvm.Type
+	state        *llvm.Value // the address of the state
+	// Indexes of the environment's fields, or 0 for one that this loop does not need. The boxes of
+	// captured variables follow the state.
+	ret_flag     i64
+	ret_box      i64
+	defer_head   i64
+	caller_loc   i64
+	ret_flag_ptr *llvm.Value
+	ret_box_ptr  *llvm.Value
+}
+
+fn (l *IterLoop) field(env *llvm.Value, index i64, name str) *llvm.Value {
+	return l.g.b.field_ptr(l.env_ty, env, index, name)
+}
+
+fn (l *IterLoop) load_field(env *llvm.Value, index i64, name str) *llvm.Value {
+	return l.g.b.load(l.g.ptr_ty, l.field(env, index, ""), name)
+}
+
+fn (l *IterLoop) panic_with(reason i64, loc *llvm.Value) void {
+	l.g.b.call(l.g.rt.range_iter_panic, []*llvm.Value{l.g.const_i64(reason), loc}, "")
+	l.g.b.unreachable()
+}
+
+fn (l *IterLoop) yield_types() []*sema.Type {
+	return l.info.iter_type.func_params[0].func_params
+}
+
+fn (l *IterLoop) generate() void {
+	g := l.g
+	b := g.b
+	f := l.f
+	iterable := g.expr(l.n.iterable, f)
+	code := b.extract(iterable, 0, "iter.fn")
+	iter_env := b.extract(iterable, 1, "iter.env")
+	is_nil := b.icmp(.eq, code, g.nil_ptr, "iter.nil")
+	nil_block := g.ctx.add_block(f.value, "iter.nil")
+	ok_block := g.ctx.add_block(f.value, "iter.ok")
+	b.cond_br(is_nil, nil_block, ok_block)
+
+	b.at_end(nil_block)
+	outer_span := f.span
+	outer_loc := b.location()
+	g.enter_span(f, l.n.iterable.span)
+	l.panic_with(0, g.site_location(f, l.n.iterable.span))
+	f.span = outer_span
+	b.set_location(outer_loc)
+
+	b.at_end(ok_block)
+	temps := f.active_temps
+	f.active_temps = nil
+	env := l.make_env()
+	yield_func := g.mod.add_function(
+		fmt.sprintf("__baf_iter_yield_%d", l.id),
+		g.closure_code_type(l.yield_types(), g.res.types.builtin("bool")), .internal,
+	)
+	g.apart(() => l.body(yield_func))
+
+	result := g.void_ty
+	if l.n.is_try {
+		result = g.iface_ty
+	}
+	call_ty := llvm.function_type(result, []*llvm.Type{g.ptr_ty, g.closure_ty})
+	err := b.call_ptr(call_ty, code, []*llvm.Value{iter_env, g.closure_value(yield_func, env)}, "")
+	b.store(g.i32_ty.int(iter_exited), l.state)
+	f.active_temps = append(f.active_temps, ...temps)
+	if l.n.is_try {
+		l.check_error(err)
+	}
+	l.finish()
+}
+
+fn (l *IterLoop) make_env() *llvm.Value {
+	g := l.g
+	b := g.b
+	f := l.f
+	fields := []*llvm.Type{g.i32_ty}
+	var traced []i64
+	add := (is_traced bool) i64 => {
+		index := len(fields)
+		fields = append(fields, g.ptr_ty)
+		if is_traced {
+			traced = append(traced, index)
+		}
+		return index
+	}
+	for range l.info.captures {
+		add(true)
+	}
+	has_box := l.info.may_return && f.result != nil && !f.result.is_void()
+	if l.info.may_return {
+		l.ret_flag = add(false)
+		if has_box {
+			l.ret_box = add(true)
+		}
+	}
+	if l.info.has_defer {
+		l.defer_head = add(false)
+	}
+	if f.caller_loc != nil {
+		l.caller_loc = add(false)
+	}
+	l.env_ty = g.ctx.struct_type(fields)
+	offsets := make([]i64, len(traced))
+	for i, index := range traced {
+		offsets[i] = i64(g.data.offset(l.env_ty, index))
+	}
+	l.id = g.closure_counter
+	g.closure_counter++
+	size := i64(g.data.size(l.env_ty))
+	desc := g.layout_desc(fmt.sprintf("IterEnv_%d", l.id), size, offsets)
+	g.report_escape(l.s.span, "range iterator environment", "passed to iterator function")
+	env := g.gc_alloc_size(f, size, desc, "iter.env")
+	l.state = l.field(env, 0, "iter.state")
+	b.store(g.i32_ty.int(iter_ready), l.state)
+
+	slot := f.var_root_count + f.push_iter_slots[l.s]
+	b.store(env, g.root_slot(f, slot))
+	f.active_temps = append(f.active_temps, slot)
+
+	for i, v := range l.info.captures {
+		box := b.load(g.ptr_ty, f.storage[v].ptr, "cap.box")
+		b.store(box, l.field(env, 1 + i, ""))
+	}
+	if l.info.may_return {
+		l.ret_flag_ptr = f.iter_ret_flag
+		if l.ret_flag_ptr == nil {
+			l.ret_flag_ptr = g.entry_alloca(f, g.bool_ty, "iter.ret_flag")
+			b.store(g.const_bool(false), l.ret_flag_ptr)
+		}
+		b.store(l.ret_flag_ptr, l.field(env, l.ret_flag, ""))
+		if has_box {
+			l.ret_box_ptr = f.iter_ret_box
+			if l.ret_box_ptr == nil {
+				l.ret_box_ptr = g.gc_alloc(f, f.result, "iter.ret_box")
+			}
+			b.store(l.ret_box_ptr, l.field(env, l.ret_box, ""))
+		}
+	}
+	if l.info.has_defer {
+		head := f.iter_defer_head
+		if head == nil {
+			head = f.defer_head
+		}
+		b.store(head, l.field(env, l.defer_head, ""))
+	}
+	if f.caller_loc != nil {
+		b.store(f.caller_loc, l.field(env, l.caller_loc, ""))
+	}
+	return env
+}
+
+// Generates the function made of the loop's body.
+fn (l *IterLoop) body(func *llvm.Value) void {
+	g := l.g
+	b := g.b
+	outer := l.f
+	captures := l.info.captures
+	loc := g.site_location(outer, l.s.span)
+	types := l.yield_types()
+	var key *sema.Type = nil
+	var val *sema.Type = nil
+	if len(types) > 0 {
+		key = types[0]
+	}
+	if len(types) > 1 {
+		val = types[1]
+	}
+	vars := g.range_vars(l.s, l.n, key, val)[:len(types)]
+
+	f := new_func(func)
+	f.pkg = outer.pkg
+	f.result = outer.result
+	f.shown_name = outer.shown_name
+	f.span = l.s.span
+	f.end = l.s.span.end
+	for _, v := range vars {
+		if v.is_used() {
+			f.var_root_count += var_roots(v.v, v.ty)
+		}
+	}
+	g.prescan_block(l.n.body, f)
+	// Defers belong to the function that the loop is in.
+	f.has_defers = false
+	needs_frame := len(captures) > 0 || l.ret_box > 0 || l.info.has_defer || f.var_root_count > 0 ||
+		f.temp_root_count > 0 || g.block_may_gc(l.n.body)
+	if needs_frame {
+		f.var_root_count++ // the environment
+		f.root_count = f.var_root_count + f.temp_root_count
+	}
+
+	entry := g.ctx.add_block(func, "entry")
+	ready := g.ctx.add_block(func, "iter.ready")
+	stopped := g.ctx.add_block(func, "iter.panic_stopped")
+	exited := g.ctx.add_block(func, "iter.panic_exited")
+	reentered := g.ctx.add_block(func, "iter.panic_reent")
+	go_on := g.ctx.add_block(func, "iter.cont")
+	leave := g.ctx.add_block(func, "iter.break")
+
+	b.at_end(entry)
+	b.set_location(nil)
+	if outer.di_scope != nil {
+		outer.closure_count++
+		name := fmt.sprintf("%s.iter%d", outer.shown_name, outer.closure_count)
+		g.begin_debug_function(f, g.file, name, l.s.span.start, nil)
+	}
+	g.setup_frame(f, needs_frame)
+	env := func.param(0)
+	env.set_name("env")
+	f.iter_state = l.field(env, 0, "iter.state")
+	state := b.load(g.i32_ty, f.iter_state, "iter.state_val")
+	cases := b.switch_on(state, reentered, 3)
+	cases.add_case(g.i32_ty.int(iter_ready), ready)
+	cases.add_case(g.i32_ty.int(iter_stopped), stopped)
+	cases.add_case(g.i32_ty.int(iter_exited), exited)
+	for i, block := range []*llvm.Block{stopped, exited, reentered} {
+		b.at_end(block)
+		l.panic_with(i + 1, loc)
+	}
+
+	b.at_end(ready)
+	b.store(g.i32_ty.int(iter_running), f.iter_state)
+	if l.ret_flag > 0 {
+		f.iter_ret_flag = l.load_field(env, l.ret_flag, "iter.ret_flag_ptr")
+	}
+	if l.ret_box > 0 {
+		f.iter_ret_box = l.load_field(env, l.ret_box, "iter.ret_box_ptr")
+	}
+	if l.defer_head > 0 {
+		f.iter_defer_head = l.load_field(env, l.defer_head, "iter.defer_head")
+	}
+	if l.caller_loc > 0 {
+		f.caller_loc = l.load_field(env, l.caller_loc, "caller.loc")
+	}
+	f.open_scope()
+	for i, v := range captures {
+		slot := l.field(env, 1 + i, "cap." + v.name)
+		g.declare_debug_capture(f, v.name, v.ty, 1 + i, l.s.span)
+		f.declare(v, &Storage{ty: v.ty, ptr: slot, name: v.name, is_capture: true})
+	}
+	for i, v := range vars {
+		if v.is_used() {
+			value := func.param(1 + i)
+			value.set_name(v.name)
+			g.alloc_range_var(f, v, l.s.span, 1 + i)
+			g.store_var(f, v.vs, value)
+		}
+	}
+	g.range_body(l.n, f, leave, go_on)
+	if go_on.as_value().first_use() != nil {
+		b.at_end(go_on)
+		g.leave_yield(f, iter_ready, true)
+	} else {
+		go_on.delete()
+	}
+	if leave.as_value().first_use() != nil {
+		b.at_end(leave)
+		g.leave_yield(f, iter_stopped, false)
+	} else {
+		leave.delete()
+	}
+}
+
+fn (l *IterLoop) is_error(err *llvm.Value) *llvm.Value {
+	return l.g.b.icmp(.ne, l.g.b.extract(err, 0, ""), l.g.nil_ptr, "iter.is_err")
+}
+
+// Returns the error of the iterator function, if it has one.
+fn (l *IterLoop) check_error(err *llvm.Value) void {
+	g := l.g
+	b := g.b
+	f := l.f
+	failed := g.ctx.add_block(f.value, "iter.failed")
+	done := g.ctx.add_block(f.value, "iter.done")
+	if l.info.may_return {
+		// An error that the body returned wins. Any other result is replaced by the iterator's error.
+		propagate := g.ctx.add_block(f.value, "iter.propagate")
+		returned := g.ctx.add_block(f.value, "iter.body_ret")
+		b.cond_br(l.is_error(err), failed, done)
+		b.at_end(failed)
+		b.cond_br(b.load(g.bool_ty, l.ret_flag_ptr, ""), returned, propagate)
+		b.at_end(returned)
+		result := b.load(g.llvm_type(f.result), l.ret_box_ptr, "")
+		b.cond_br(l.is_error(g.error_part(result, f.result, "")), done, propagate)
+		b.at_end(propagate)
+	} else {
+		b.cond_br(l.is_error(err), failed, done)
+		b.at_end(failed)
+	}
+	g.error_return(err, f)
+	b.at_end(done)
+}
+
+// Goes on after the loop, or returns what the loop's body returned.
+fn (l *IterLoop) finish() void {
+	g := l.g
+	b := g.b
+	f := l.f
+	end := g.ctx.add_block(f.value, "iter.end")
+	if l.info.may_return {
+		ret := g.ctx.add_block(f.value, "iter.ret")
+		b.cond_br(b.load(g.bool_ty, l.ret_flag_ptr, "iter.did_ret"), ret, end)
+		b.at_end(ret)
+		l.return_result()
+	} else {
+		b.br(end)
+	}
+	b.at_end(end)
+	g.clear_temp_roots(f)
+}
+
+fn (l *IterLoop) return_result() void {
+	g := l.g
+	b := g.b
+	f := l.f
+	if f.iter_state != nil {
+		g.leave_yield(f, iter_stopped, false)
+		return
+	}
+	var value *llvm.Value = nil
+	if l.ret_box > 0 {
+		value = b.load(g.llvm_type(f.result), l.ret_box_ptr, "iter.ret_val")
+	}
+	if f.has_defers {
+		if value != nil {
+			g.store_var(f, f.result_storage, value)
+		}
+		g.clear_temps_since(f, 0)
+		b.br(f.defer_exit)
+		return
+	}
+	g.pop_frame(f)
+	if value != nil {
+		b.ret(value)
+	} else {
+		b.ret_void()
+	}
+}

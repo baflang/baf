@@ -1,0 +1,117 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/target"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+// The linking of an executable.
+type LinkJob struct {
+	settings  LinkSettings
+	object    str // of the program
+	runtime   str // the object file of the prebuilt runtime, or empty
+	libraries []str
+	output    str
+	strip     bool
+}
+
+fn find_in(dirs []str, name str) (str, error) {
+	for _, dir := range dirs {
+		path := filepath.join(dir, name)
+		if os.exists(path) {
+			return path, nil
+		}
+	}
+	return "", errors.new(fmt.sprintf(
+		"cannot find '%s', which the C library provides; programs that call libraries need the C library's development files",
+		name,
+	))
+}
+
+// Returns the linker inputs before and after the program's own objects. A
+// program that calls libraries starts through the C library's startup files.
+fn (job *LinkJob) library_inputs() ([]str, []str, error) {
+	arch := "x86_64"
+	loaders := []str{"/lib64/ld-linux-x86-64.so.2", "/lib/ld-musl-x86_64.so.1"}
+	if target.current().arch == .aarch64 {
+		arch = "aarch64"
+		loaders = []str{"/lib/ld-linux-aarch64.so.1", "/lib/ld-musl-aarch64.so.1"}
+	}
+	dirs := append([]str{}, ...job.settings.search)
+	dirs = append(
+		dirs, "/usr/lib/" + arch + "-linux-gnu", "/lib/" + arch + "-linux-gnu", "/usr/lib64", "/usr/local/lib",
+		"/usr/lib", "/lib",
+	)
+	var before []str
+	if job.settings.is_static {
+		before = append(before, "-static")
+	} else {
+		for _, loader := range loaders {
+			if os.exists(loader) {
+				before = append(before, "--dynamic-linker=" + loader)
+				break
+			}
+		}
+		if len(before) == 0 {
+			return nil, nil, errors.new("cannot find the dynamic loader of the C library")
+		}
+	}
+	before = append(before, try find_in(dirs, "crt1.o"), try find_in(dirs, "crti.o"))
+	var after []str
+	for _, dir := range dirs {
+		after = append(after, "-L" + dir)
+	}
+	after = append(after, "--start-group")
+	for _, library := range job.libraries {
+		inputs, ok := job.settings.libraries[library]
+		if !ok {
+			inputs = []str{library}
+		}
+		for _, input := range inputs {
+			if !strings.contains(input, "/") {
+				input = "-l" + input
+			}
+			after = append(after, input)
+		}
+	}
+	return before, append(after, "-lc", "--end-group", try find_in(dirs, "crtn.o")), nil
+}
+
+fn (job *LinkJob) run() error {
+	args := []str{"ld.lld", "--gc-sections", "-e", "_start", "-o", job.output}
+	var after []str
+	if len(job.libraries) == 0 {
+		args = append(args, "-static")
+	} else {
+		before, inputs, err := job.library_inputs()
+		if err != nil {
+			return err
+		}
+		args = append(args, ...before)
+		after = inputs
+	}
+	args = append(args, job.object)
+	if job.runtime != "" {
+		// Before the libraries, whose libgcc also has a __morestack.
+		args = append(args, job.runtime)
+	}
+	args = append(args, ...after)
+	if job.strip {
+		args = append(args, "--strip-debug")
+	}
+	messages := try memory_file("linker messages")
+	defer messages.close()
+	if llvm.link(args, messages.fd()) {
+		return nil
+	}
+	_ = try messages.seek(0, os.seek_start)
+	text := str(try io.read_all(messages))
+	if text == "" {
+		text = "lld failed"
+	}
+	return errors.new("linker failed: " + text)
+}

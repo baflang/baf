@@ -1,0 +1,141 @@
+import (
+	"baf/compiler/llvm"
+)
+
+// The order in which the blocks and instructions of a function run. It stays
+// valid while the blocks and what they jump to stay the same; instructions
+// that are added later have no position.
+type Flow struct {
+	func      *llvm.Value
+	positions map[*llvm.Value]i64 // of instructions, counted through the function
+	numbers   map[*llvm.Block]i64 // of blocks that can be reached, in reverse postorder
+	parents   []i64 // the immediate dominator of each numbered block; nil until needed
+}
+
+fn new_flow(func *llvm.Value) *Flow {
+	flow := &Flow{func: func, positions: map[*llvm.Value]i64{}, numbers: map[*llvm.Block]i64{}}
+	count := 0
+	for block := func.entry(); block != nil; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			flow.positions[inst] = count
+			count++
+		}
+	}
+	return flow
+}
+
+// Reports whether x comes before y, which is in the same block.
+fn (flow *Flow) comes_before(x *llvm.Value, y *llvm.Value) bool {
+	return flow.positions[x] < flow.positions[y]
+}
+
+type Visit struct {
+	block      *llvm.Block
+	successors []*llvm.Block
+	next       i64
+}
+
+// Returns the blocks that can be reached, each before those that only it leads to.
+fn reverse_postorder(func *llvm.Value) []*llvm.Block {
+	var order []*llvm.Block
+	seen := map[*llvm.Block]bool{}
+	entry := func.entry()
+	seen[entry] = true
+	stack := []*Visit{&Visit{block: entry, successors: entry.successors()}}
+	for len(stack) > 0 {
+		top := stack[len(stack) - 1]
+		if top.next == len(top.successors) {
+			order = append(order, top.block)
+			stack = stack[:len(stack) - 1]
+			continue
+		}
+		next := top.successors[top.next]
+		top.next++
+		if !seen[next] {
+			seen[next] = true
+			stack = append(stack, &Visit{block: next, successors: next.successors()})
+		}
+	}
+	for i := range len(order) / 2 {
+		k := len(order) - 1 - i
+		order[i], order[k] = order[k], order[i]
+	}
+	return order
+}
+
+// Finds the immediate dominators with the algorithm of Cooper, Harvey and Kennedy.
+fn (flow *Flow) find_dominators() void {
+	order := reverse_postorder(flow.func)
+	predecessors := make([][]i64, len(order))
+	for i, block := range order {
+		flow.numbers[block] = i
+	}
+	for i, block := range order {
+		for _, next := range block.successors() {
+			to := flow.numbers[next]
+			predecessors[to] = append(predecessors[to], i)
+		}
+	}
+	parents := make([]i64, len(order))
+	for i := range parents {
+		parents[i] = -1
+	}
+	parents[0] = 0
+	for is_changed := true; is_changed; {
+		is_changed = false
+		for i := 1; i < len(order); i++ {
+			parent := -1
+			for _, from := range predecessors[i] {
+				if parents[from] < 0 {
+					continue
+				}
+				if parent < 0 {
+					parent = from
+					continue
+				}
+				for parent != from {
+					if parent > from {
+						parent = parents[parent]
+					} else {
+						from = parents[from]
+					}
+				}
+			}
+			if parents[i] != parent {
+				parents[i] = parent
+				is_changed = true
+			}
+		}
+	}
+	flow.parents = parents
+}
+
+// Reports whether every way to the block y goes through x.
+fn (flow *Flow) block_dominates(x *llvm.Block, y *llvm.Block) bool {
+	if x == y {
+		return true
+	}
+	if flow.parents == nil {
+		flow.find_dominators()
+	}
+	at, is_reachable := flow.numbers[y]
+	if !is_reachable {
+		return true
+	}
+	to, ok := flow.numbers[x]
+	if !ok {
+		return false
+	}
+	for at > to {
+		at = flow.parents[at]
+	}
+	return at == to
+}
+
+// Reports whether the instruction x always runs before y does.
+fn (flow *Flow) dominates(x *llvm.Value, y *llvm.Value) bool {
+	if x.inst_block() == y.inst_block() {
+		return flow.comes_before(x, y)
+	}
+	return flow.block_dominates(x.inst_block(), y.inst_block())
+}

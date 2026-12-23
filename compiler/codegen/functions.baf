@@ -1,0 +1,517 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"fmt"
+	"strings"
+)
+
+// Reserves the slots that deferred calls need, and fixes the size of the frame.
+fn (f *Func) finish_scan() void {
+	if f.has_defers {
+		f.var_root_count += 1 + ref_count(f.result)
+	}
+	f.root_count = f.var_root_count + f.temp_root_count
+}
+
+// Stores a parameter in a variable.
+fn (g *Generator) param_var(
+	f *Func, v *sema.Variable, name str, ty *sema.Type, span syntax.Span, value *llvm.Value, number i64,
+) void {
+	value.set_name(name)
+	g.init_var(f, v, g.alloc_var(f, v, name, ty, span, number), value)
+}
+
+// Returns v, unless it is nil.
+fn var_at(vars []*sema.Variable, i i64) *sema.Variable {
+	if i < len(vars) {
+		return vars[i]
+	}
+	return nil
+}
+
+fn (g *Generator) return_zero(f *Func) void {
+	if f.result.is_void() {
+		g.b.ret_void()
+	} else {
+		g.b.ret(g.llvm_type(f.result).zero())
+	}
+}
+
+// Ends a function whose last statement can be reached, and runs its deferred calls.
+fn (g *Generator) end_function(f *Func) void {
+	if !g.b.is_done() {
+		if f.has_defers {
+			if !f.result.is_void() {
+				g.store_var(f, f.result_storage, g.llvm_type(f.result).zero())
+			}
+			g.b.br(f.defer_exit)
+		} else {
+			g.pop_frame(f)
+			g.return_zero(f)
+		}
+	}
+	g.run_deferred_calls(f)
+}
+
+// Generates the body of a function of the program.
+fn (g *Generator) function(pkg i64, func *syntax.FuncDecl) void {
+	value := g.func(func)
+	sig := g.res.sigs[func]
+	saved_file := g.file
+	g.file = sig.source_file
+	g.diag.file = sig.source_file
+	params := g.res.param_vars[func]
+	receiver_var := g.res.receiver_vars[func]
+
+	f := new_func(value)
+	f.pkg = pkg
+	f.decl = func
+	f.result = sig.result
+	f.shown_name = g.shown_name(func)
+	f.span = func.span
+	f.end = func.span.end
+	if g.may_gc_funcs[func] {
+		if sig.receiver != nil {
+			f.var_root_count += var_roots(receiver_var, sig.receiver)
+		}
+		for i, ty := range sig.params {
+			f.var_root_count += var_roots(var_at(params, i), ty)
+		}
+		g.prescan_block(func.body, f)
+		f.finish_scan()
+	}
+
+	g.b.at_end(g.ctx.add_block(value, "entry"))
+	g.begin_debug_function(f, sig.source_file, f.shown_name, func.span.start, sig)
+	g.setup_frame(f, false)
+	f.open_scope()
+	arg := 0
+	if sig.receiver != nil {
+		receiver := func.receiver
+		g.param_var(f, receiver_var, receiver.name, sig.receiver, receiver.span, value.param(0), 1)
+		arg = 1
+	}
+	for i, p := range func.params {
+		g.param_var(f, var_at(params, i), p.name, sig.params[i], p.span, value.param(arg), arg + 1)
+		arg++
+	}
+	if sig.track_caller {
+		f.caller_loc = value.param(arg)
+		f.caller_loc.set_name("caller.loc")
+	}
+	g.stmts(func.body.stmts, f)
+	g.end_function(f)
+	g.b.set_location(nil)
+	g.file = saved_file
+	g.diag.file = saved_file
+}
+
+fn (g *Generator) start_asm() void {
+	if g.arch == .aarch64 {
+		g.mod.append_asm(
+			".text\n" +
+			".globl _start\n" +
+			".type _start, %function\n" +
+			"_start:\n" +
+			"    mov x29, xzr\n" +
+			"    mov x0, sp\n" +
+			"    bl __baf_entry\n" +
+			"    brk #0\n",
+		)
+		return
+	}
+	g.mod.append_asm(
+		".text\n" +
+		".globl _start\n" +
+		".type _start, @function\n" +
+		"_start:\n" +
+		// Point the thread pointer at a block whose stack limit (%fs:112) is
+		// 0, before the first function's split-stack check reads it.
+		"    mov $158, %eax\n" + // arch_prctl
+		"    mov $0x1002, %edi\n" + // ARCH_SET_FS
+		"    lea baf_boot_tls(%rip), %rsi\n" +
+		"    syscall\n" +
+		"    xor %rbp, %rbp\n" +
+		"    mov %rsp, %rdi\n" +
+		"    and $-16, %rsp\n" +
+		"    call __baf_entry\n" +
+		"    ud2\n",
+	)
+}
+
+fn (g *Generator) init_runtime(init_sp *llvm.Value) void {
+	g.b.call(g.rt.init, nil, "")
+	g.b.call(g.rt.os_init_args, []*llvm.Value{init_sp}, "")
+	// After the environment is known, which may override these.
+	g.b.call(
+		g.rt.gc_configure, []*llvm.Value{g.const_i64(g.opts.gc_goal), g.const_i64(g.opts.gc_memory_limit)}, "",
+	)
+	func := g.mod.add_function("__baf_static_init", llvm.function_type(g.void_ty, nil), .internal)
+	g.static_init = g.ctx.add_block(func, "entry")
+	g.apart(() => {
+		g.b.at_end(g.static_init)
+		g.b.ret_void()
+	})
+	g.b.call(func, nil, "")
+}
+
+// Tells the collector which package-level variables hold references.
+fn (g *Generator) static_roots() void {
+	if g.static_init == nil {
+		return
+	}
+	var roots []*llvm.Value
+	for _, object := range g.res.static_objects {
+		// Only the attributes that the program uses are emitted. What a boxed value refers to is
+		// never freed, since it was made at compile time too.
+		v := g.static_objects[object]
+		if v == nil || object.kind == .boxed {
+			continue
+		}
+		ty := object.init.ty
+		if object.kind == .map_object {
+			ty = g.map_object_type(ty)
+		}
+		for _, offset := range g.add_ref_offsets(ty, 0, nil) {
+			roots = append(roots, g.const_offset(v, offset))
+		}
+	}
+	for _, vs := range g.global_vars {
+		for _, offset := range g.add_ref_offsets(vs.ty, 0, nil) {
+			roots = append(roots, g.const_offset(vs.ptr, offset))
+		}
+	}
+	if !g.res.uses_spawn && len(roots) == 0 {
+		return
+	}
+	table := g.nil_ptr
+	if len(roots) > 0 {
+		init := g.ptr_ty.const_array(roots)
+		table = g.mod.add_global("__baf_global_roots", init.ty(), .private_linkage, init, true)
+	}
+	init := g.rt.gc_register_globals
+	if g.res.uses_spawn {
+		init = g.rt.task_init
+	}
+	g.apart(() => {
+		// Filling the maps can already collect.
+		g.b.at_start(g.static_init)
+		g.b.call(init, []*llvm.Value{table, g.const_i64(len(roots))}, "")
+	})
+}
+
+// Generates the entry point, which runs main, the tests or the benchmarks.
+fn (g *Generator) start_wrapper() void {
+	entry := g.mod.add_function("__baf_entry", llvm.function_type(g.void_ty, []*llvm.Type{g.ptr_ty}), .external)
+	g.b.at_end(g.ctx.add_block(entry, "entry"))
+	g.init_runtime(entry.param(0))
+	exit_code := g.const_i64(0)
+	switch g.prog.mode {
+	case .main:
+		exit_code = g.call_main(entry)
+	case .test:
+		exit_code = g.call_tests()
+	case .benchmark:
+		g.call_benchmarks()
+	}
+	g.b.call(g.rt.shutdown, nil, "")
+	g.b.call(g.rt.exit, []*llvm.Value{exit_code}, "")
+	g.b.unreachable()
+	if len(g.res.libraries) == 0 {
+		g.start_asm()
+	} else {
+		g.c_main(entry)
+	}
+}
+
+// The C library's startup code calls main, with an argv that still points into
+// the initial stack: the argument count is in the word before it.
+fn (g *Generator) c_main(entry *llvm.Value) void {
+	func := g.mod.add_function("main", llvm.function_type(g.i32_ty, []*llvm.Type{g.i32_ty, g.ptr_ty}), .external)
+	g.b.at_end(g.ctx.add_block(func, "entry"))
+	init_sp := g.b.plain_gep(g.i64_ty, func.param(1), []*llvm.Value{g.const_i64(-1)}, "init.sp")
+	g.b.call(entry, []*llvm.Value{init_sp}, "")
+	g.b.unreachable()
+}
+
+// Returns the exit code.
+fn (g *Generator) call_main(entry *llvm.Value) *llvm.Value {
+	main_func := g.res.entry_main
+	returns_error := g.res.sigs[main_func].result == g.res.types.builtin("error")
+	f := new_func(entry)
+	if returns_error {
+		f.root_count = 1
+	}
+	g.setup_frame(f, false)
+
+	result := g.b.call(g.func(main_func), g.add_location(main_func, nil, nil), "")
+	exit_code := g.const_i64(0)
+	if returns_error {
+		itab := g.b.extract(result, 0, "main.error.itab")
+		failed := g.b.is_not_null(itab, "main.failed")
+		report := g.ctx.add_block(entry, "main.report_error")
+		finish := g.ctx.add_block(entry, "main.finish")
+		g.b.cond_br(failed, report, finish)
+
+		g.b.at_end(report)
+		data := g.b.extract(result, 1, "main.error.data")
+		slot := g.root_slot(f, 0)
+		g.b.store(data, slot)
+		message := g.error_message(itab, data)
+		text := g.b.extract(message, 0, "main.message.data")
+		size := g.b.extract(message, 1, "main.message.len")
+		if g.res.uses_spawn {
+			// Another task can collect while this task is blocked writing to stderr.
+			g.b.store(text, slot)
+			g.b.call(g.rt.task_block_begin, nil, "")
+		}
+		newline := g.global_string("\n", "__baf_main_error_newline")
+		g.b.call(g.rt.sys_write, []*llvm.Value{g.const_i64(2), text, size}, "")
+		g.b.call(g.rt.sys_write, []*llvm.Value{g.const_i64(2), newline, g.const_i64(1)}, "")
+		if g.res.uses_spawn {
+			g.b.call(g.rt.task_block_end, nil, "")
+		}
+		g.b.br(finish)
+
+		g.b.at_end(finish)
+		exit_code = g.b.zext(failed, g.i64_ty, "main.exit_code")
+	}
+	g.pop_frame(f)
+	g.drain_tasks()
+	return exit_code
+}
+
+fn (g *Generator) drain_tasks() void {
+	if g.res.uses_spawn {
+		g.b.call(g.rt.task_drain, nil, "")
+	}
+}
+
+// Returns the exit code.
+fn (g *Generator) call_tests() *llvm.Value {
+	g.b.call(g.rt.test_begin, []*llvm.Value{g.const_i64(g.opts.test_results_fd)}, "")
+
+	// A frame with one slot keeps a test's testing.T alive.
+	slots := llvm.array_type(g.ptr_ty, 1)
+	frame_type := g.ctx.struct_type([]*llvm.Type{g.ptr_ty, g.i64_ty, slots})
+	frame := g.b.alloca(frame_type, "test.gc.frame")
+	g.b.store(g.nil_ptr, g.b.field_ptr(frame_type, frame, 0, ""))
+	g.b.store(g.const_i64(1), g.b.field_ptr(frame_type, frame, 1, ""))
+	g.b.store(slots.zero(), g.b.field_ptr(frame_type, frame, 2, ""))
+	g.b.call(g.rt.gc_push_frame, []*llvm.Value{frame}, "")
+	slot := g.b.field_ptr(frame_type, frame, 2, "")
+
+	for _, test := range g.res.test_funcs {
+		func := test.func
+		name := g.global_string(strings.trim_prefix(func.name, "test_"), "__baf_testname_" + func.name)
+		value := g.func(func)
+		failed := g.const_bool(false)
+		if test.takes_t {
+			ty := g.res.sigs[func].params[0].elem
+			t := g.b.call(g.rt.gc_alloc, []*llvm.Value{g.type_desc(ty)}, "testing.T")
+			g.b.store(t, slot)
+			g.b.call(value, g.add_location(func, []*llvm.Value{t}, nil), "")
+			g.drain_tasks()
+			failed = g.b.load(g.bool_ty, g.b.field_ptr(g.struct_types[ty], t, 0, ""), "")
+			g.b.store(g.nil_ptr, slot)
+		} else {
+			g.b.call(value, g.add_location(func, nil, nil), "")
+			g.drain_tasks()
+		}
+		g.b.call(g.rt.test_end, []*llvm.Value{name, failed}, "")
+	}
+
+	g.b.call(g.rt.gc_pop_frame, []*llvm.Value{frame}, "")
+	return g.b.sext(g.b.call(g.rt.test_summary, nil, ""), g.i64_ty, "")
+}
+
+fn (g *Generator) call_benchmarks() void {
+	funcs := g.res.benchmark_funcs
+	if len(funcs) == 0 {
+		message := "No benchmarks found\n"
+		data := g.global_string(message, "__baf_no_benchmarks")
+		g.b.call(g.rt.sys_write, []*llvm.Value{g.const_i64(1), data, g.const_i64(len(message))}, "")
+		return
+	}
+	prefix := "bench_"
+	width := 0
+	for _, func := range funcs {
+		if len(func.name) - len(prefix) > width {
+			width = len(func.name) - len(prefix)
+		}
+	}
+	runner := g.func(g.res.benchmark_runner)
+	for _, func := range funcs {
+		label := func.name[len(prefix):]
+		label += strings.repeat(" ", width - len(label))
+		name := g.const_str(g.global_string(label, "__baf_benchname_" + func.name), width)
+		g.b.call(runner, []*llvm.Value{name, g.const_closure(g.wrapper(func, nil))}, "")
+	}
+}
+
+// Returns the code of a method value, whose environment holds the receiver.
+fn (g *Generator) bound_thunk(func *syntax.FuncDecl, loc *llvm.Value) *llvm.Value {
+	known := g.bound_thunks[func]
+	if known == nil {
+		known = map[*llvm.Value]*llvm.Value{}
+		g.bound_thunks[func] = known
+	}
+	if thunk := known[loc]; thunk != nil {
+		return thunk
+	}
+	sig := g.res.sigs[func]
+	target := g.func(func)
+	thunk := g.mod.add_function(
+		fmt.sprintf("__baf_bm_%s_%d", target.name(), g.wrapper_counter),
+		g.closure_code_type(sig.params, sig.result), .internal,
+	)
+	g.wrapper_counter++
+	g.apart(() => {
+		g.b.at_end(g.ctx.add_block(thunk, "entry"))
+		args := thunk.params()
+		args[0] = g.b.load(g.llvm_type(sig.receiver), args[0], "bm.recv")
+		g.return_call(sig.result, g.b.call(target, g.add_location(func, args, loc), ""))
+	})
+	known[loc] = thunk
+	return thunk
+}
+
+fn (g *Generator) bound_method(
+	e *syntax.Expr, n *syntax.Field, method *sema.BoundMethod, f *Func,
+) *llvm.Value {
+	sig := g.res.sigs[method.func]
+	var receiver *llvm.Value = nil
+	if method.auto_addr {
+		receiver, _ = g.lvalue(n.base, f)
+	} else {
+		receiver = g.expr(n.base, f)
+		if method.auto_deref {
+			receiver = g.b.load(g.llvm_type(sig.receiver), receiver, "")
+		}
+	}
+	// A tracked method gets a thunk for each place it becomes a value, which passes that place on.
+	var loc *llvm.Value = nil
+	if sig.track_caller {
+		loc = g.site_location(f, e.span)
+	}
+	thunk := g.bound_thunk(method.func, loc)
+	desc := g.type_desc(sig.receiver)
+	g.report_escape(e.span, "bound method receiver", "stored in method value")
+	env := g.gc_alloc_size(f, g.size_of(sig.receiver), desc, "bm.env")
+	g.b.store(receiver, env)
+	return g.rooted(f, e, g.res.expr_types[e], g.closure_value(thunk, env))
+}
+
+// Allocates an environment with the addresses of captured variables, which are all on the heap.
+fn (g *Generator) capture_env(
+	f *Func, captures []*sema.Variable, label str, name str,
+) *llvm.Value {
+	env_type := g.env_type(len(captures))
+	offsets := make([]i64, len(captures))
+	for i := range offsets {
+		offsets[i] = i * 8
+	}
+	env := g.gc_alloc_size(f, len(captures) * 8, g.layout_desc(label, len(captures) * 8, offsets), name)
+	for i, v := range captures {
+		box := g.b.load(g.ptr_ty, f.storage[v].ptr, "cap.box")
+		g.b.store(box, g.b.field_ptr(env_type, env, i, ""))
+	}
+	return env
+}
+
+fn (g *Generator) env_type(count i64) *llvm.Type {
+	fields := make([]*llvm.Type, count)
+	for i := range fields {
+		fields[i] = g.ptr_ty
+	}
+	return g.ctx.struct_type(fields)
+}
+
+// Makes captured variables known in the code of a closure.
+fn (g *Generator) declare_captures(f *Func, captures []*sema.Variable, env *llvm.Value, span syntax.Span) void {
+	if len(captures) == 0 {
+		return
+	}
+	env_type := g.env_type(len(captures))
+	for i, v := range captures {
+		slot := g.b.field_ptr(env_type, env, i, "cap." + v.name)
+		g.declare_debug_capture(f, v.name, v.ty, i, span)
+		f.declare(v, &Storage{ty: v.ty, ptr: slot, name: v.name, is_capture: true})
+	}
+}
+
+fn (g *Generator) func_lit(e *syntax.Expr, n *syntax.FuncLit, f *Func) *llvm.Value {
+	captures := g.res.closure_captures[n]
+	ty := g.res.closure_types[n]
+	has_env := len(captures) > 0
+	id := g.closure_counter
+	g.closure_counter++
+	code := g.mod.add_function(
+		fmt.sprintf("__baf_closure_%d", id), g.closure_code_type(ty.func_params, ty.func_result), .internal,
+	)
+	g.apart(() => g.closure_body(e, n, f, code))
+	if !has_env {
+		return g.const_closure(code)
+	}
+	g.report_escape(e.span, "closure environment", "captures local variables")
+	env := g.capture_env(f, captures, fmt.sprintf("ClosEnv_%d", id), "clos.env")
+	return g.rooted(f, e, ty, g.closure_value(code, env))
+}
+
+fn (g *Generator) closure_body(e *syntax.Expr, n *syntax.FuncLit, outer *Func, code *llvm.Value) void {
+	captures := g.res.closure_captures[n]
+	params := g.res.lit_param_vars[n]
+	ty := g.res.closure_types[n]
+	f := new_func(code)
+	f.pkg = outer.pkg
+	f.result = ty.func_result
+	f.shown_name = outer.shown_name
+	f.span = e.span
+	f.end = e.span.end
+
+	needs_frame := len(captures) > 0 || n.body != nil && g.block_may_gc(n.body) || g.may_gc(n.body_expr)
+	for _, v := range params {
+		needs_frame = needs_frame || escapes(v)
+	}
+	if needs_frame {
+		if len(captures) > 0 {
+			f.var_root_count++ // the environment
+		}
+		for i, param := range ty.func_params {
+			f.var_root_count += var_roots(var_at(params, i), param)
+		}
+		if n.body != nil {
+			g.prescan_block(n.body, f)
+		} else {
+			g.count_roots(n.body_expr, f, true)
+		}
+		f.finish_scan()
+	}
+
+	g.b.at_end(g.ctx.add_block(code, "entry"))
+	if outer.di_scope != nil {
+		outer.closure_count++
+		name := fmt.sprintf("%s.func%d", outer.shown_name, outer.closure_count)
+		g.begin_debug_function(f, g.file, name, e.span.start, nil)
+	}
+	g.setup_frame(f, len(captures) > 0)
+	f.open_scope()
+	env := code.param(0)
+	env.set_name("env")
+	g.declare_captures(f, captures, env, e.span)
+	for i, p := range n.params {
+		g.param_var(f, var_at(params, i), p.name, ty.func_params[i], p.span, code.param(i + 1), i + 1)
+	}
+
+	if n.body != nil {
+		g.stmts(n.body.stmts, f)
+	} else {
+		value := g.expr(n.body_expr, f)
+		if !g.b.is_done() {
+			g.pop_frame(f)
+			g.return_call(ty.func_result, value)
+		}
+	}
+	g.end_function(f)
+}

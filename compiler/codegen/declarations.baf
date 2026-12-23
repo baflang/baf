@@ -1,0 +1,791 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// The functions of std/runtime that generated code calls.
+type Runtime struct {
+	init                *llvm.Value
+	shutdown            *llvm.Value
+	os_init_args        *llvm.Value
+	gc_configure        *llvm.Value
+	task_init           *llvm.Value
+	gc_register_globals *llvm.Value
+	task_spawn_scoped   *llvm.Value
+	task_spawn_child    *llvm.Value
+	task_safepoint      *llvm.Value
+	task_drain          *llvm.Value
+	task_block_begin    *llvm.Value
+	task_block_end      *llvm.Value
+	gc_top_slot         *llvm.Value
+	exit                *llvm.Value
+	sys_write           *llvm.Value
+	memcmp              *llvm.Value
+	str_switch_short    *llvm.Value
+	str_switch_long     *llvm.Value
+	gc_push_frame       *llvm.Value
+	gc_pop_frame        *llvm.Value
+	gc_alloc            *llvm.Value
+	gc_alloc_slow       *llvm.Value
+	gc_top              *llvm.Value // a variable
+	gc_fast             *llvm.Value // a variable
+	slice_make          *llvm.Value
+	slice_append        *llvm.Value
+	slice_grow          *llvm.Value
+	slice_append_slice  *llvm.Value
+	str_from_bytes      *llvm.Value
+	bytes_from_str      *llvm.Value
+	str_concat          *llvm.Value
+	slice_copy          *llvm.Value
+	// Each check panic takes the location of the check last.
+	bounds_panic        *llvm.Value
+	slice_bounds_panic  *llvm.Value
+	nil_iface_panic     *llvm.Value
+	nil_ptr_panic       *llvm.Value
+	div_zero_panic      *llvm.Value
+	neg_shift_panic     *llvm.Value
+	range_iter_panic    *llvm.Value
+	ptr_eq              *llvm.Value
+	iface_eq            *llvm.Value
+	itab_find           *llvm.Value
+	test_begin          *llvm.Value
+	test_end            *llvm.Value
+	test_summary        *llvm.Value
+	printf              *llvm.Value
+	sprintf             *llvm.Value
+	printf_any          *llvm.Value
+	sprintf_any         *llvm.Value
+	panic_str           *llvm.Value
+	panic_arg           *llvm.Value
+}
+
+fn (g *Generator) named_struct(name str, fields []*llvm.Type) *llvm.Type {
+	ty := g.ctx.named_struct(name)
+	ty.set_body(fields, false)
+	return ty
+}
+
+fn (g *Generator) init_types() void {
+	g.ptr_ty = g.ctx.pointer_type()
+	g.i8_ty = g.ctx.int_type(8)
+	g.i16_ty = g.ctx.int_type(16)
+	g.i32_ty = g.ctx.int_type(32)
+	g.i64_ty = g.ctx.int_type(64)
+	g.f32_ty = g.ctx.float_type()
+	g.f64_ty = g.ctx.double_type()
+	g.bool_ty = g.ctx.int_type(1)
+	g.void_ty = g.ctx.void_type()
+	g.nil_ptr = g.ptr_ty.zero()
+
+	// data, len
+	g.str_ty = g.named_struct("BafString", []*llvm.Type{g.ptr_ty, g.i64_ty})
+	// data, len, cap
+	g.slice_ty = g.named_struct("BafSlice", []*llvm.Type{g.ptr_ty, g.i64_ty, g.i64_ty})
+	// name, size, ptr_count, offsets, eq_fn, itabs
+	g.type_desc_ty = g.named_struct(
+		"BafTypeDesc", []*llvm.Type{g.ptr_ty, g.i64_ty, g.i64_ty, g.ptr_ty, g.ptr_ty, g.ptr_ty},
+	)
+	// type or method table, data
+	g.iface_ty = g.named_struct("BafInterface", []*llvm.Type{g.ptr_ty, g.ptr_ty})
+	// tag, integer, float, string data
+	g.fmt_arg_ty = g.named_struct("BafFmtArg", []*llvm.Type{g.i64_ty, g.i64_ty, g.f64_ty, g.ptr_ty})
+	// desc, cur, end
+	g.gc_fast_ty = g.named_struct("BafGcFastAlloc", []*llvm.Type{g.ptr_ty, g.ptr_ty, g.ptr_ty})
+	// code, environment
+	g.closure_ty = g.named_struct("BafClosure", []*llvm.Type{g.ptr_ty, g.ptr_ty})
+	// file, function, line, column: the layout of source.Location
+	g.location_ty = g.named_struct("BafLocation", []*llvm.Type{g.str_ty, g.str_ty, g.i32_ty, g.i32_ty})
+	// next, thunk, environment
+	g.defer_node_ty = g.named_struct("BafDeferNode", []*llvm.Type{g.ptr_ty, g.ptr_ty, g.ptr_ty})
+}
+
+// Declares a function, or returns the one that has the name.
+fn (g *Generator) extern_func(name str, result *llvm.Type, params []*llvm.Type) *llvm.Value {
+	func := g.mod.function(name)
+	if func == nil {
+		func = g.mod.add_function(name, llvm.function_type(result, params), .external)
+	}
+	return func
+}
+
+fn (g *Generator) declare_runtime() void {
+	none := g.void_ty
+	ptr := g.ptr_ty
+	i64t := g.i64_ty
+	declare := (name str, result *llvm.Type, params []*llvm.Type) *llvm.Value => g.extern_func(name, result, params)
+	types := (list ...*llvm.Type) []*llvm.Type => list
+	rt := Runtime{}
+	rt.init = declare("baf_rt_init", none, nil)
+	rt.shutdown = declare("baf_rt_shutdown", none, nil)
+	rt.os_init_args = declare("baf_os_init_args", none, types(ptr))
+	rt.gc_configure = declare("baf_gc_configure", none, types(i64t, i64t))
+	rt.task_init = declare("baf_task_init", none, types(ptr, i64t))
+	rt.gc_register_globals = declare("baf_gc_register_globals", none, types(ptr, i64t))
+	rt.task_spawn_scoped = declare("baf_task_spawn_scoped", none, types(ptr, ptr, i64t))
+	rt.task_spawn_child = declare("baf_task_spawn_child", none, types(ptr, ptr, ptr, ptr, i64t))
+	rt.task_safepoint = declare("baf_task_safepoint", none, nil)
+	rt.task_drain = declare("baf_task_drain", none, nil)
+	rt.task_block_begin = declare("baf_task_block_begin", none, nil)
+	rt.task_block_end = declare("baf_task_block_end", none, nil)
+	rt.gc_top_slot = declare("baf_gc_top_slot", ptr, nil)
+	rt.exit = declare("baf_sys_exit", none, types(i64t))
+	rt.sys_write = declare("baf_sys_write", i64t, types(i64t, ptr, i64t))
+	rt.memcmp = declare("baf_rt_memcmp", g.i32_ty, types(ptr, ptr, i64t))
+	rt.str_switch_short = declare("baf_str_switch_short", g.i32_ty, types(ptr, i64t, ptr, i64t))
+	rt.str_switch_long = declare("baf_str_switch_long", g.i32_ty, types(ptr, i64t, ptr, i64t))
+	rt.gc_push_frame = declare("baf_gc_push_frame", none, types(ptr))
+	rt.gc_pop_frame = declare("baf_gc_pop_frame", none, types(ptr))
+	rt.gc_alloc = declare("baf_gc_alloc", ptr, types(ptr))
+	rt.gc_alloc_slow = declare("baf_gc_alloc_slow", ptr, types(ptr))
+	g.set_attr(rt.gc_alloc_slow, g.attrs.cold)
+	g.set_attr(rt.gc_alloc_slow, g.attrs.no_unwind)
+	rt.gc_top = g.mod.add_global("baf_gc_top", ptr, .external, nil, false)
+	rt.gc_fast = g.mod.add_global("baf_gc_fast", g.gc_fast_ty, .external, nil, false)
+	rt.slice_make = declare("baf_slice_make_into", none, types(ptr, i64t, i64t, ptr))
+	rt.slice_append = declare("baf_slice_append_into", none, types(ptr, ptr, ptr, ptr))
+	rt.slice_grow = declare("baf_slice_grow_into", none, types(ptr, ptr, i64t, ptr))
+	rt.slice_append_slice = declare("baf_slice_append_slice_into", none, types(ptr, ptr, ptr, i64t, ptr))
+	rt.str_from_bytes = declare("baf_str_from_bytes_into", none, types(ptr, ptr, ptr))
+	rt.bytes_from_str = declare("baf_bytes_from_str_into", none, types(ptr, ptr, ptr))
+	rt.str_concat = declare("baf_str_concat_into", none, types(ptr, ptr, ptr, ptr))
+	rt.slice_copy = declare("baf_slice_copy", i64t, types(ptr, ptr, i64t, i64t))
+	rt.bounds_panic = declare("baf_rt_bounds_panic", none, types(i64t, i64t, ptr))
+	rt.slice_bounds_panic = declare("baf_rt_slice_bounds_panic", none, types(i64t, i64t, i64t, ptr))
+	rt.nil_iface_panic = declare("baf_rt_nil_iface_panic", none, types(ptr))
+	rt.nil_ptr_panic = declare("baf_rt_nil_ptr_panic", none, types(ptr))
+	rt.div_zero_panic = declare("baf_rt_div_zero_panic", none, types(ptr))
+	rt.neg_shift_panic = declare("baf_rt_neg_shift_panic", none, types(ptr))
+	rt.range_iter_panic = declare("baf_rt_range_iter_panic", none, types(i64t, ptr))
+	rt.ptr_eq = declare("baf_rt_ptr_eq", g.bool_ty, types(ptr, ptr))
+	rt.iface_eq = declare("baf_rt_iface_eq", g.bool_ty, types(ptr, ptr, ptr, ptr, g.bool_ty))
+	rt.itab_find = declare("baf_rt_itab_find", i64t, types(ptr, ptr))
+	rt.test_begin = declare("baf_rt_test_begin", none, types(i64t))
+	rt.test_end = declare("baf_rt_test_end", none, types(ptr, g.bool_ty))
+	rt.test_summary = declare("baf_rt_test_summary", g.i32_ty, nil)
+	rt.printf = declare("baf_rt_printf", none, types(ptr, i64t, ptr, i64t))
+	rt.sprintf = declare("baf_rt_sprintf", g.str_ty, types(ptr, i64t, ptr, i64t))
+	rt.printf_any = declare("baf_rt_printf_any", none, types(ptr, i64t, ptr, ptr))
+	rt.sprintf_any = declare("baf_rt_sprintf_any", g.str_ty, types(ptr, i64t, ptr, ptr))
+	rt.panic_str = declare("baf_rt_panic_str", none, types(ptr, i64t, ptr))
+	rt.panic_arg = declare("baf_rt_panic_arg", none, types(ptr, ptr))
+	for _, func := range []*llvm.Value{
+		rt.bounds_panic, rt.slice_bounds_panic, rt.nil_iface_panic, rt.nil_ptr_panic, rt.div_zero_panic,
+		rt.neg_shift_panic, rt.range_iter_panic, rt.panic_str, rt.panic_arg,
+	} {
+		g.set_attr(func, g.attrs.no_return)
+		g.set_attr(func, g.attrs.cold)
+		g.set_attr(func, g.attrs.no_unwind)
+		// Merged calls get line 0 in the debug info, which stack traces show.
+		g.set_attr(func, g.attrs.no_merge)
+	}
+	g.rt = rt
+}
+
+fn sorted_types(types map[str]*sema.Type) []*sema.Type {
+	names := make([]str, 0, len(types))
+	for name := range types {
+		names = append(names, name)
+	}
+	slices.sort_func(names, strings.compare)
+	return slices.map(names, name => types[name])
+}
+
+fn (g *Generator) declare_structs() void {
+	var all []*sema.Type
+	add := (ty *sema.Type, name str) void => {
+		g.struct_types[ty] = g.ctx.named_struct(name)
+		all = append(all, ty)
+	}
+	for _, pkg := range g.res.packages {
+		for _, ty := range sorted_types(pkg.structs) {
+			add(ty, fmt.sprintf("baf.struct.p%d.%s", pkg.id, ty.name))
+		}
+	}
+	for _, pkg := range g.res.packages {
+		for _, ty := range sorted_types(pkg.enums) {
+			if ty.is_payload_enum() {
+				add(ty, fmt.sprintf("baf.enum.p%d.%s", pkg.id, ty.name))
+			}
+		}
+	}
+	index := 0
+	for _, mono := range g.res.mono_structs {
+		add(mono.ty, fmt.sprintf("baf.mono_struct.p%d.%s.%d", mono.pkg, mono.ty.name, index))
+		index++
+	}
+	for _, mono := range g.res.mono_enums {
+		add(mono.ty, fmt.sprintf("baf.mono_enum.p%d.%s.%d", mono.pkg, mono.ty.name, index))
+		index++
+	}
+	for _, ty := range all {
+		info := ty.struct_info
+		fields := slices.map(info.fields, field => g.llvm_type(field.ty))
+		if info.is_vector {
+			fields = []*llvm.Type{llvm.vector_type(g.i8_ty, 16)}
+		}
+		g.struct_types[ty].set_body(fields, info.is_packed)
+	}
+}
+
+fn (g *Generator) llvm_type(ty *sema.Type) *llvm.Type {
+	if ty == nil {
+		return g.void_ty
+	}
+	switch ty.kind {
+	case .void_kind:
+		return g.void_ty
+	case .bool_kind:
+		return g.bool_ty
+	case .i8_kind, .u8_kind:
+		return g.i8_ty
+	case .i16_kind, .u16_kind:
+		return g.i16_ty
+	case .i32_kind, .u32_kind:
+		return g.i32_ty
+	case .i64_kind, .u64_kind:
+		return g.i64_ty
+	case .f32_kind:
+		return g.f32_ty
+	case .f64_kind:
+		return g.f64_ty
+	case .str_kind:
+		return g.str_ty
+	case .slice:
+		return g.slice_ty
+	case .array:
+		return llvm.array_type(g.llvm_type(ty.elem), ty.array_len)
+	case .nil_kind, .pointer, .map_kind:
+		return g.ptr_ty
+	case .struct_kind:
+		return g.struct_types[ty]
+	case .func:
+		return g.closure_ty
+	case .tuple:
+		return g.ctx.struct_type(slices.map(ty.tuple_elems, elem => g.llvm_type(elem)))
+	case .interface_kind, .any_kind:
+		return g.iface_ty
+	}
+}
+
+fn (g *Generator) size_of(ty *sema.Type) i64 {
+	return i64(g.data.size(g.llvm_type(ty)))
+}
+
+fn (g *Generator) const_i64(n i64) *llvm.Value {
+	return g.i64_ty.int(n)
+}
+
+fn (g *Generator) const_bool(value bool) *llvm.Value {
+	if value {
+		return g.bool_ty.uint(1)
+	}
+	return g.bool_ty.uint(0)
+}
+
+fn (g *Generator) const_str(data *llvm.Value, len i64) *llvm.Value {
+	return g.str_ty.const_struct([]*llvm.Value{data, g.const_i64(len)})
+}
+
+fn (g *Generator) const_closure(code *llvm.Value) *llvm.Value {
+	return g.closure_ty.const_struct([]*llvm.Value{code, g.nil_ptr})
+}
+
+// Returns the address of text with a zero byte after it.
+fn (g *Generator) global_string(text str, name str) *llvm.Value {
+	init := g.ctx.string(text, true)
+	v := g.mod.add_global(name, init.ty(), .private_linkage, init, true)
+	v.set_unnamed_addr()
+	return v
+}
+
+fn (g *Generator) is_std_runtime(pkg i64) bool {
+	return g.res.packages[pkg].std_path == "runtime"
+}
+
+// Reports whether func has one definition that the prebuilt runtime shares with
+// programs. Each program has its own instances of generic functions.
+fn (g *Generator) is_shared_runtime(pkg i64, func *syntax.FuncDecl) bool {
+	if g.opts.runtime_code == .whole || !g.is_std_runtime(pkg) {
+		return false
+	}
+	_, is_instance := g.res.mono_names[func]
+	return !is_instance
+}
+
+fn (g *Generator) mangle(pkg i64, func *syntax.FuncDecl) str {
+	if name, ok := g.res.mono_names[func]; ok {
+		return name
+	}
+	if func.is_extern || func.is_exported {
+		return func.name
+	}
+	name := func.name
+	is_shared := g.is_shared_runtime(pkg, func)
+	if func.receiver != nil {
+		base := receiver_base(g.res.sigs[func])
+		if is_shared {
+			return "baf_rt." + base.name + "." + name
+		}
+		return fmt.sprintf("baf_m_p%d_%s_%s", pkg, base.name, name)
+	}
+	if is_shared {
+		return "baf_rt." + name
+	}
+	return fmt.sprintf("baf_fn_p%d_%s", pkg, name)
+}
+
+// Returns the type whose method sig is of.
+fn receiver_base(sig *sema.FuncSig) *sema.Type {
+	if sig.receiver.is_pointer() {
+		return sig.receiver.elem
+	}
+	return sig.receiver
+}
+
+// Returns the variable for an object that an attribute points to.
+fn (g *Generator) static_object(object *sema.StaticObject) *llvm.Value {
+	if known := g.static_objects[object]; known != nil {
+		return known
+	}
+	var init *llvm.Value = nil
+	if object.kind == .map_object {
+		// An empty map, which fill_static_maps fills.
+		init = g.llvm_type(g.map_object_type(object.init.ty)).zero()
+		g.static_maps = append(g.static_maps, object)
+	} else {
+		init = g.const_val(object.init)
+	}
+	if g.data.size(init.ty()) == 0 {
+		// Distinct objects need distinct addresses, as in declare_globals.
+		init = llvm.array_type(g.i8_ty, 1).zero()
+	}
+	v := g.mod.add_global("baf_attr_object", init.ty(), .internal, init, object.kind == .boxed)
+	g.static_objects[object] = v
+	return v
+}
+
+// Returns the type of the object that a map of type ty points to.
+fn (g *Generator) map_object_type(ty *sema.Type) *sema.Type {
+	return g.res.sigs[g.res.map_funcs[ty].init].params[0].elem
+}
+
+// Fills the maps that static_object made since the last call. Reports whether there were any.
+fn (g *Generator) fill_static_maps() bool {
+	if g.static_init == nil || g.emitted_static_maps == len(g.static_maps) {
+		return false
+	}
+	// Entries can hold further maps, which this adds.
+	for ; g.emitted_static_maps < len(g.static_maps); g.emitted_static_maps++ {
+		object := g.static_maps[g.emitted_static_maps]
+		init := g.res.map_funcs[object.init.ty].init
+		entry_ty := g.llvm_type(g.res.sigs[init].params[1].elem)
+		parts := object.init.elems
+		var entries []*llvm.Value
+		for i := 0; i < len(parts); i += 2 {
+			entries = append(
+				entries, entry_ty.const_struct([]*llvm.Value{g.const_val(parts[i]), g.const_val(parts[i + 1])}),
+			)
+		}
+		data := entry_ty.const_array(entries)
+		v := g.mod.add_global("baf_attr_entries", data.ty(), .private_linkage, data, true)
+		count := g.const_i64(len(entries))
+		func := g.func(init)
+		target := g.static_object(object)
+		b := g.ctx.new_builder()
+		b.before(g.static_init.terminator())
+		b.call(func, []*llvm.Value{target, g.slice_ty.const_struct([]*llvm.Value{v, count, count})}, "")
+		b.dispose()
+	}
+	return true
+}
+
+// Returns the address that a constant pointer or slice refers to.
+fn (g *Generator) static_address(value *sema.ConstVal) *llvm.Value {
+	base := g.static_object(value.object)
+	ty := value.object.init.ty
+	offset := 0
+	for _, index := range value.path {
+		if ty.is_array() {
+			ty = ty.elem
+			offset += i64(index) * g.size_of(ty)
+		} else {
+			offset += i64(g.data.offset(g.llvm_type(ty), i64(index)))
+			ty = ty.struct_info.fields[index].ty
+		}
+	}
+	return g.const_offset(base, offset)
+}
+
+fn (g *Generator) const_offset(base *llvm.Value, offset i64) *llvm.Value {
+	if offset == 0 {
+		return base
+	}
+	return llvm.const_gep(g.i8_ty, base, g.const_i64(offset))
+}
+
+fn (g *Generator) declare_globals() void {
+	g.globals = make([]map[str]*Storage, len(g.prog.packages))
+	for i := range g.globals {
+		g.globals[i] = map[str]*Storage{}
+	}
+	for _, pkg := range g.prog.packages {
+		for _, file := range pkg.files {
+			for _, decl := range file.ast.decls {
+				switch decl {
+				case .var_decl(global):
+					g.global_var(pkg.id, global)
+				case .const_decl(global):
+					ty := g.res.global_types[global]
+					v := g.mod.add_global(
+						fmt.sprintf("baf_c_p%d_%s", pkg.id, global.name), g.llvm_type(ty), .internal,
+						g.global_init(global.init, ty), true,
+					)
+					g.globals[pkg.id][global.name] = &Storage{ty: ty, ptr: v, name: global.name}
+				default:
+				}
+			}
+		}
+	}
+}
+
+fn (g *Generator) global_var(pkg i64, global *syntax.GlobalDecl) void {
+	ty := g.res.global_types[global]
+	llvm_ty := g.llvm_type(ty)
+	init := g.global_init(global.init, ty)
+	if g.data.size(llvm_ty) == 0 {
+		// Distinct variables need distinct addresses, which the linker does not
+		// keep for empty ones: sentinel errors such as task.err_canceled() are
+		// pointers to them.
+		llvm_ty = llvm.array_type(g.i8_ty, 1)
+		init = llvm_ty.zero()
+	}
+	// Names that start with 'baf_' in std/runtime are symbols that generated code uses.
+	is_runtime := g.is_std_runtime(pkg)
+	is_exported := is_runtime && strings.has_prefix(global.name, "baf_")
+	is_shared := is_runtime && g.opts.runtime_code != .whole
+	if is_runtime && g.opts.runtime_code == .separate {
+		init = nil
+	}
+	name := global.name
+	linkage := llvm.Linkage.external
+	if !is_exported && is_shared {
+		name = "baf_rt.var." + name
+	} else if !is_exported {
+		name = fmt.sprintf("baf_g_p%d_%s", pkg, name)
+		linkage = .internal
+	}
+	var declared *llvm.Value = nil
+	if is_exported {
+		declared = g.mod.global(name)
+	}
+	v := g.mod.add_global(name, llvm_ty, linkage, init, false)
+	if declared != nil {
+		declared.replace_uses(v)
+		v.take_name(declared)
+		if g.rt.gc_top == declared {
+			g.rt.gc_top = v
+		} else if g.rt.gc_fast == declared {
+			g.rt.gc_fast = v
+		}
+		declared.delete_global()
+	}
+	if is_runtime && g.data.size(llvm_ty) >= 64 {
+		v.set_align(64) // keep hot tables off shared cache lines
+	}
+	vs := &Storage{ty: ty, ptr: v, name: global.name}
+	g.globals[pkg][global.name] = vs
+	g.global_vars = append(g.global_vars, vs)
+}
+
+fn (g *Generator) global_init(e *syntax.Expr, ty *sema.Type) *llvm.Value {
+	if e == nil {
+		return g.llvm_type(ty).zero()
+	}
+	if !ty.is_any() {
+		return g.const_val(g.res.comptime_values[e])
+	}
+	switch e.node {
+	case .call(call):
+		rc := g.res.calls[call]
+		if rc.kind == .conversion && rc.ty.is_any() {
+			e = call.args[0]
+		}
+	default:
+	}
+	value := g.res.comptime_values[e]
+	if value == nil || value.ty.is_nil() {
+		return g.iface_ty.zero()
+	}
+	g.note_boxed(value.ty)
+	data := g.const_val(value)
+	payload := g.mod.add_global(".any.payload", data.ty(), .private_linkage, data, true)
+	return g.iface_ty.const_struct([]*llvm.Value{g.type_desc(value.ty), payload})
+}
+
+// Returns a constant source.Location for a position in a file, shared by equal positions.
+fn (g *Generator) location_constant(file str, function str, at syntax.Loc) *llvm.Value {
+	shown := g.res.source_paths[file] or file
+	key := fmt.sprintf("%s:%d:%d:%s", shown, at.line, at.col, function)
+	if known := g.locations[key]; known != nil {
+		return known
+	}
+	init := g.location_ty.const_struct([]*llvm.Value{
+		g.location_string(shown), g.location_string(function), g.i32_ty.uint(u64(at.line)),
+		g.i32_ty.uint(u64(at.col)),
+	})
+	v := g.mod.add_global("__baf_loc", g.location_ty, .private_linkage, init, true)
+	v.set_unnamed_addr()
+	v.set_align(8)
+	g.locations[key] = v
+	return v
+}
+
+fn (g *Generator) location_string(text str) *llvm.Value {
+	data := g.location_strings[text]
+	if data == nil {
+		data = g.nil_ptr
+		if len(text) > 0 {
+			data = g.global_string(text, "__baf_loc_str")
+		}
+		g.location_strings[text] = data
+	}
+	return g.const_str(data, len(text))
+}
+
+// Returns the location of a position in the function being generated.
+fn (g *Generator) site_location(f *Func, span syntax.Span) *llvm.Value {
+	return g.location_constant(g.file, f.shown_name, span.start)
+}
+
+// Returns the location that a call at span passes on: a tracked function passes on its own caller's.
+fn (g *Generator) call_location(f *Func, span syntax.Span) *llvm.Value {
+	if f.caller_loc != nil {
+		return f.caller_loc
+	}
+	return g.site_location(f, span)
+}
+
+// Returns the name a location shows for a function: "name" or "Type.method".
+fn (g *Generator) shown_name(func *syntax.FuncDecl) str {
+	sig := g.res.sigs[func]
+	if sig.receiver != nil {
+		return receiver_base(sig).name + "." + func.name
+	}
+	return func.name
+}
+
+fn (g *Generator) decl_location(func *syntax.FuncDecl) *llvm.Value {
+	return g.location_constant(g.res.sigs[func].source_file, g.shown_name(func), func.span.start)
+}
+
+// Appends the hidden location argument of a call of func if it is tracked. A
+// nil loc stands for the function's declaration.
+fn (g *Generator) add_location(func *syntax.FuncDecl, args []*llvm.Value, loc *llvm.Value) []*llvm.Value {
+	if func == nil || !g.res.sigs[func].track_caller {
+		return args
+	}
+	if loc == nil {
+		loc = g.decl_location(func)
+	}
+	return append(args, loc)
+}
+
+// Ends a function that only passes on the result of a call.
+fn (g *Generator) return_call(result *sema.Type, value *llvm.Value) void {
+	if result.is_void() {
+		g.b.ret_void()
+	} else {
+		g.b.ret(value)
+	}
+}
+
+// Generates a function apart from the one at hand.
+fn (g *Generator) apart(emit fn() void) void {
+	saved := g.b
+	g.b = g.ctx.new_builder()
+	emit()
+	g.b.dispose()
+	g.b = saved
+}
+
+// Returns the type of code that a function value calls, which takes an environment first.
+fn (g *Generator) closure_code_type(params []*sema.Type, result *sema.Type) *llvm.Type {
+	types := make([]*llvm.Type, 0, len(params) + 1)
+	types = append(types, g.ptr_ty)
+	for _, p := range params {
+		types = append(types, g.llvm_type(p))
+	}
+	return llvm.function_type(g.llvm_type(result), types)
+}
+
+// Returns the code of a function value for func. loc is the location that a
+// tracked function gets through it, or nil for its declaration.
+fn (g *Generator) wrapper(func *syntax.FuncDecl, loc *llvm.Value) *llvm.Value {
+	sig := g.res.sigs[func]
+	// Only a tracked function needs a wrapper for each place it becomes a value.
+	if !sig.track_caller {
+		loc = nil
+	}
+	known := g.wrappers[func]
+	if known == nil {
+		known = map[*llvm.Value]*llvm.Value{}
+		g.wrappers[func] = known
+	}
+	if w := known[loc]; w != nil {
+		return w
+	}
+	target := g.func(func)
+	wrap := g.mod.add_function(
+		fmt.sprintf("__baf_fnwrap_%s_%d", target.name(), g.wrapper_counter),
+		g.closure_code_type(sig.params, sig.result), .internal,
+	)
+	g.wrapper_counter++
+	g.apart(() => {
+		g.b.at_end(g.ctx.add_block(wrap, "entry"))
+		args := g.add_location(func, wrap.params()[1:], loc)
+		g.return_call(sig.result, g.b.call(target, args, ""))
+	})
+	known[loc] = wrap
+	return wrap
+}
+
+fn (g *Generator) asm_function(func *syntax.FuncDecl) void {
+	mark := "@"
+	if g.arch == .aarch64 {
+		mark = "%"
+	}
+	name := func.name
+	lines := []str{
+		".section .text." + name + ",\"ax\"," + mark + "progbits", ".p2align 4", ".globl " + name,
+		".type " + name + ", " + mark + "function", name + ":",
+	}
+	lines = append(lines, ...func.asm_lines)
+	lines = append(lines, ".size " + name + ", .-" + name, ".text", "")
+	g.mod.append_asm(strings.join(lines, "\n"))
+}
+
+// Returns the LLVM function for func, and makes sure that its body is generated.
+fn (g *Generator) func(func *syntax.FuncDecl) *llvm.Value {
+	if known := g.funcs[func]; known != nil {
+		return known
+	}
+	sig := g.res.sigs[func]
+	var params []*llvm.Type
+	if sig.receiver != nil {
+		params = append(params, g.llvm_type(sig.receiver))
+	}
+	for _, p := range sig.params {
+		params = append(params, g.llvm_type(p))
+	}
+	if sig.track_caller {
+		params = append(params, g.ptr_ty) // the caller's location
+	}
+	ty := llvm.function_type(g.llvm_type(sig.result), params)
+	name := g.mangle(sig.pkg, func)
+	is_shared := g.is_shared_runtime(sig.pkg, func)
+	var out *llvm.Value = nil
+	if func.is_extern || func.is_exported {
+		out = g.mod.function(name)
+		if out != nil && out.value_type() != ty {
+			if func.is_exported {
+				g.diag.error(
+					func.span, fmt.sprintf("exported function '%s' does not match its other declarations", name),
+				)
+			}
+			out = nil
+		}
+		if out != nil && func.is_extern {
+			g.funcs[func] = out
+			return out
+		}
+	}
+	if out == nil {
+		linkage := llvm.Linkage.internal
+		if func.is_extern || func.is_exported || is_shared {
+			linkage = .external
+		}
+		out = g.mod.add_function(name, ty, linkage)
+	}
+	if len(func.library) > 0 {
+		// C callers extend a narrow integer to 32 bits.
+		if kind := g.extension(sig.result); kind != 0 {
+			out.add_result_attr(g.ctx.attribute(kind, 0))
+		}
+		for i, p := range sig.params {
+			if kind := g.extension(p); kind != 0 {
+				out.add_param_attr(i, g.ctx.attribute(kind, 0))
+			}
+		}
+	}
+	is_prebuilt := g.opts.runtime_code == .separate && is_shared
+	if g.is_unit() && is_shared && !func.is_runtime && !func.is_extern && !func.is_intrinsic {
+		// Its code would depend on whether the program starts tasks.
+		g.diag.error(
+			func.span, fmt.sprintf("function '%s' of std/runtime must be a 'runtime fn' or generic", func.name),
+		)
+	}
+	if func.is_asm && !is_prebuilt {
+		g.asm_function(func)
+	}
+	if func.is_exported && g.opts.runtime_code == .whole {
+		// Lets the linker drop it from programs that do not need it.
+		out.set_section(".text." + name)
+	}
+	g.funcs[func] = out
+	if !func.is_extern && !func.is_intrinsic && !is_prebuilt {
+		g.pending = append(g.pending, PendingFunc{pkg: sig.pkg, decl: func})
+	}
+	hints := sig.hints
+	if hints.cold {
+		// LLVM may still inline a small cold function, which would put its code back on the hot path.
+		g.set_attr(out, g.attrs.cold)
+		g.set_attr(out, g.attrs.no_inline)
+		g.set_attr(out, g.attrs.opt_size)
+	}
+	if hints.no_split_stack {
+		g.set_string_attr(out, "baf-no-split-stack", "")
+		// Inlined, its body would get the caller's check.
+		g.set_attr(out, g.attrs.no_inline)
+	}
+	if len(hints.target_features) > 0 {
+		features := hints.target_features
+		if len(g.features) > 0 {
+			features = g.features + "," + features
+		}
+		g.set_string_attr(out, "target-features", features)
+	}
+	if func.is_exported && !is_prebuilt && !strings.has_prefix(name, "baf_") {
+		// The C library's definition wins in a program that links it.
+		out.set_linkage(.weak_any)
+	}
+	if hints.no_builtins {
+		g.set_string_attr(out, "no-builtins", "")
+	}
+	if hints.no_escape {
+		g.set_string_attr(out, "baf-no-escape", "")
+	}
+	if hints.no_inline {
+		g.set_attr(out, g.attrs.no_inline)
+	}
+	if hints.preserve_most {
+		// Calls take the convention from the callee in match_calling_conventions.
+		out.set_calling_conv(llvm.conv_preserve_most)
+		g.preserving = append(g.preserving, out)
+	}
+	return out
+}
+
+// Returns the attribute that says how C extends a value of type ty, or 0.
+fn (g *Generator) extension(ty *sema.Type) u32 {
+	if ty == nil || !ty.is_bool() && !(ty.is_integer() && ty.bit_width() < 32) {
+		return 0
+	}
+	if ty.is_signed() {
+		return g.attrs.sign_ext
+	}
+	return g.attrs.zero_ext
+}

@@ -1,0 +1,558 @@
+//! Moves objects and root slots to ordinary stack memory where that is safe.
+
+import (
+	"baf/compiler/llvm"
+	"slices"
+)
+
+// Where a function can collect garbage.
+type Collections struct {
+	last_call   map[*llvm.Block]*llvm.Value // the last call in a block that can
+	can_collect map[*llvm.Block]bool // blocks after whose start one can still happen
+}
+
+fn is_intrinsic_call(call *llvm.Value) bool {
+	return call.called().intrinsic_kind() != 0
+}
+
+fn find_collections(func *llvm.Value, non_collecting map[*llvm.Value]bool) *Collections {
+	out := &Collections{last_call: map[*llvm.Block]*llvm.Value{}, can_collect: map[*llvm.Block]bool{}}
+	for block := func.entry(); block != nil; block = block.next() {
+		for inst := block.last(); inst != nil; inst = inst.prev_inst() {
+			if inst.is_op(.call) && !is_intrinsic_call(inst) && !non_collecting[inst.called()] {
+				out.last_call[block] = inst
+				out.can_collect[block] = true
+				break
+			}
+		}
+	}
+	mark_predecessors(func, out.can_collect)
+	return out
+}
+
+// Adds the blocks that lead to one of blocks.
+fn mark_predecessors(func *llvm.Value, blocks map[*llvm.Block]bool) void {
+	var pending []*llvm.Block
+	for block := func.entry(); block != nil; block = block.next() {
+		if blocks[block] {
+			pending = append(pending, block)
+		}
+	}
+	for len(pending) > 0 {
+		block := pending[len(pending) - 1]
+		pending = pending[:len(pending) - 1]
+		for _, from := range block.predecessors() {
+			if !blocks[from] {
+				blocks[from] = true
+				pending = append(pending, from)
+			}
+		}
+	}
+}
+
+// Returns the first instruction of a block that other code can go before.
+fn first_insertion(block *llvm.Block) *llvm.Value {
+	inst := block.first()
+	for inst.is_op(.phi) {
+		inst = inst.next_inst()
+	}
+	return inst
+}
+
+// Clears the slots of a variable where it is not used any more but garbage can still be collected.
+fn (g *Generator) clear_dead_roots(
+	func *llvm.Value, roots []*llvm.Value, uses map[*llvm.Value]bool, flow *Flow, collections *Collections,
+) void {
+	last_use := map[*llvm.Block]*llvm.Value{}
+	live := map[*llvm.Block]bool{}
+	for use := range uses {
+		block := use.inst_block()
+		live[block] = true
+		if last := last_use[block]; last == nil || flow.comes_before(last, use) {
+			last_use[block] = use
+		}
+	}
+	// Ignoring kills is conservative at reassignments and loop backedges.
+	// It also lets this pass avoid inserting repeated clears in dead regions.
+	mark_predecessors(func, live)
+
+	clear_before := (inst *llvm.Value) void => {
+		g.b.before(inst)
+		for _, slot := range roots {
+			g.b.store(g.nil_ptr, slot)
+		}
+	}
+	cleared := map[*llvm.Block]bool{}
+	for block := func.entry(); block != nil; block = block.next() {
+		if !live[block] {
+			continue
+		}
+		next_is_live := false
+		next_collects := false
+		successors := block.successors()
+		for _, next := range successors {
+			next_is_live = next_is_live || live[next]
+			next_collects = next_collects || collections.can_collect[next]
+		}
+		if next_is_live {
+			for _, next := range successors {
+				if !live[next] && collections.can_collect[next] && !cleared[next] {
+					cleared[next] = true
+					clear_before(first_insertion(next))
+				}
+			}
+			continue
+		}
+		last := last_use[block]
+		if last == nil ||
+			len(roots) == 1 && is_simple_store_to(last, roots[0]) && is_nil_ptr(last.operand(0)) {
+			continue
+		}
+		call := collections.last_call[block]
+		if !next_collects && (call == nil || !flow.comes_before(last, call)) {
+			continue
+		}
+		if last.is_op(.phi) {
+			clear_before(first_insertion(block))
+		} else if !last.is_terminator() {
+			clear_before(last.next_inst())
+		}
+	}
+}
+
+// The slot is only storage if every use follows a local definition in one
+// block and no collection can occur anywhere in that block.
+fn can_omit_root(
+	slot *llvm.Value, uses map[*llvm.Value]bool, flow *Flow, collections *Collections,
+) bool {
+	var first *llvm.Value = nil
+	for use := range uses {
+		if first != nil && first.inst_block() != use.inst_block() {
+			return false
+		}
+		if first == nil || flow.comes_before(use, first) {
+			first = use
+		}
+	}
+	return first != nil && is_simple_store_to(first, slot) && collections.last_call[first.inst_block()] == nil
+}
+
+fn move_before(inst *llvm.Value, at *llvm.Value, b *llvm.Builder) void {
+	b.before(at)
+	loc := inst.debug_loc()
+	inst.detach()
+	b.insert(inst)
+	inst.set_debug_loc(loc)
+}
+
+// Removes an instruction that nothing uses and that has no effect, and then
+// those that only it used.
+fn delete_dead(v *llvm.Value) void {
+	if !v.is_instruction() || v.first_use() != nil {
+		return
+	}
+	is_pure := v.is_op(.load) && v.is_simple() || v.is_op(.gep) || v.is_op(.extract_value) ||
+		v.is_op(.insert_value) || v.is_op(.bitcast) || v.is_op(.select) || v.is_op(.int_to_ptr) ||
+		v.is_op(.ptr_to_int) || v.is_op(.phi) || v.is_op(.icmp) || v.is_op(.alloca)
+	if !is_pure {
+		return
+	}
+	operands := make([]*llvm.Value, v.operand_count())
+	for i := range operands {
+		operands[i] = v.operand(i)
+	}
+	v.erase()
+	for i, operand := range operands {
+		// An operand that is there twice is gone after the first time.
+		if !slices.contains(operands[:i], operand) {
+			delete_dead(operand)
+		}
+	}
+}
+
+// Moves the setup of a frame out of the entry, past blocks that cannot collect,
+// so that a function's fast path does without it.
+fn (g *Generator) sink_frame_push(frame *GcFrame, flow *Flow, collections *Collections) void {
+	func := frame.func
+	entry := func.entry()
+	if len(frame.root_objects) > 0 || frame.push.inst_block() != entry || collections.last_call[entry] != nil {
+		return
+	}
+	prefix := map[*llvm.Block]bool{}
+	push_block := entry
+	for collections.last_call[push_block] == nil {
+		prefix[push_block] = true
+		var next *llvm.Block = nil
+		count := 0
+		for _, to := range push_block.successors() {
+			if collections.can_collect[to] {
+				next = to
+				count++
+			}
+		}
+		if count != 1 || prefix[next] {
+			break
+		}
+		from := next.predecessors()
+		if len(from) != 1 || from[0] != push_block {
+			break
+		}
+		push_block = next
+	}
+	if push_block == entry {
+		return
+	}
+	for block := range collections.can_collect {
+		if !prefix[block] && !flow.block_dominates(push_block, block) {
+			return
+		}
+	}
+	reachable := map[*llvm.Block]bool{}
+	reachable[push_block] = true
+	work := []*llvm.Block{push_block}
+	for len(work) > 0 {
+		block := work[len(work) - 1]
+		work = work[:len(work) - 1]
+		for _, to := range block.successors() {
+			if !reachable[to] {
+				reachable[to] = true
+				work = append(work, to)
+			}
+		}
+	}
+	for block := range prefix {
+		if reachable[block] {
+			return
+		}
+	}
+	for _, pop := range frame.pops {
+		if reachable[pop.inst_block()] && !flow.block_dominates(push_block, pop.inst_block()) {
+			return
+		}
+	}
+
+	top := frame.push.operand(1)
+	old_top := frame.prev.operand(0)
+	prev_ptr := frame.prev.operand(1)
+	count_ptr := frame.count.operand(1)
+	roots_ptr := frame.init.operand(1)
+	if !old_top.is_op(.load) || !prev_ptr.is_op(.gep) || !count_ptr.is_op(.gep) || !roots_ptr.is_op(.gep) {
+		return
+	}
+	moves_top := top.is_op(.call) && top.inst_block() == entry
+	if moves_top {
+		for _, user := range top.users() {
+			if user != old_top && user != frame.push && !slices.contains(frame.pops, user) {
+				return
+			}
+		}
+	}
+
+	var mirrored []*llvm.Value
+	for _, slot := range frame.slots {
+		needs_mirror := false
+		for _, user := range slot.users() {
+			if !user.is_instruction() {
+				return
+			}
+			if flow.block_dominates(push_block, user.inst_block()) {
+				continue
+			}
+			if reachable[user.inst_block()] ||
+				!(user.is_op(.load) && user.is_simple()) && !is_simple_store_to(user, slot) {
+				return
+			}
+			needs_mirror = true
+		}
+		if needs_mirror {
+			mirrored = append(mirrored, slot)
+		}
+	}
+
+	// Remove pops on non-collecting fast paths that never pushed the frame.
+	var kept_pops []*llvm.Value
+	for _, pop := range frame.pops {
+		if reachable[pop.inst_block()] {
+			kept_pops = append(kept_pops, pop)
+			continue
+		}
+		prev := pop.operand(0)
+		pop.erase()
+		delete_dead(prev)
+	}
+	frame.pops = kept_pops
+
+	at := first_insertion(push_block)
+	moved := append([]*llvm.Value{prev_ptr, count_ptr, roots_ptr}, ...frame.slots)
+	if moves_top {
+		moved = append(moved, top)
+	}
+	for _, inst := range append(moved, old_top, frame.prev, frame.count, frame.init) {
+		move_before(inst, at, g.b)
+	}
+	for _, slot := range mirrored {
+		g.b.before(frame.storage.next_inst())
+		mirror := g.b.alloca(g.ptr_ty, "gc.mirror")
+		g.b.store(g.nil_ptr, mirror)
+		for _, user := range slot.users() {
+			if flow.block_dominates(push_block, user.inst_block()) {
+				continue
+			}
+			for i := range user.operand_count() {
+				if user.operand(i) == slot {
+					user.set_operand(i, mirror)
+				}
+			}
+		}
+		g.b.before(at)
+		g.b.store(g.b.load(g.ptr_ty, mirror, "gc.mirror.val"), slot)
+	}
+	move_before(frame.push, at, g.b)
+}
+
+// Replaces a root slot with a variable that the collector does not see.
+fn (g *Generator) move_slot_to_stack(slot *llvm.Value, func *llvm.Value) void {
+	storage := g.func_alloca(func, g.ptr_ty, "local.ptr")
+	g.b.before(storage.next_inst())
+	g.b.store(g.nil_ptr, storage)
+	slot.replace_uses(storage)
+}
+
+// The bytes that a function's objects may take on the stack.
+const max_stack_bytes i64 = 8192
+
+type Promotion struct {
+	candidate *StackCandidate
+	spills    []*llvm.Value
+}
+
+fn (g *Generator) promote(p Promotion) void {
+	allocation := p.candidate.allocation
+	func := allocation.inst_func()
+	storage := g.func_alloca(func, p.candidate.ty, "local.object")
+	if p.candidate.has_refs {
+		// Frame compaction moves this object into the shadow frame.
+		frame := g.gc_frames[func]
+		frame.root_objects = append(frame.root_objects, storage)
+	}
+	g.b.before(allocation)
+	g.b.store(p.candidate.ty.zero(), storage)
+	allocation.replace_uses(storage)
+	allocation.erase()
+	for _, slot := range p.spills {
+		g.move_slot_to_stack(slot, func)
+	}
+}
+
+// Replaces the call of an allocation that stays on the heap with the inline code for it.
+fn (g *Generator) allocate_inline(candidate *StackCandidate) void {
+	allocation := candidate.allocation
+	block := allocation.inst_block()
+	desc := allocation.operand(0)
+	var rest []*llvm.Value
+	for inst := allocation.next_inst(); inst != nil; inst = inst.next_inst() {
+		rest = append(rest, inst)
+	}
+	g.b.at_end(block)
+	g.b.set_location(nil)
+	for _, inst := range rest {
+		inst.detach()
+	}
+	f := new_func(allocation.inst_func())
+	ptr := g.gc_alloc_size(f, i64(g.data.size(candidate.ty)), desc, allocation.name())
+	for _, inst := range rest {
+		g.b.insert(inst)
+	}
+	if last := g.b.block(); last != block {
+		last.replace_successor_phi_uses(block)
+	}
+	allocation.replace_uses(ptr)
+	allocation.erase()
+}
+
+fn (g *Generator) place_allocations(uses *ReferenceUses) void {
+	var promotions []Promotion
+	var on_heap []*StackCandidate
+	stack_bytes := map[*llvm.Value]i64{}
+	for _, candidate := range g.stack_candidates {
+		func := candidate.allocation.inst_func()
+		size := i64(g.data.size(candidate.ty))
+		reason := "stack lifetime could not be proven"
+		if stack_bytes[func] + size > max_stack_bytes {
+			reason = "function stack allocation budget exceeded"
+		} else if candidate.has_refs && g.gc_frames[func] == nil {
+			reason = "GC frame unavailable for stack promotion"
+		} else {
+			spills, ok := uses.stack_candidate(candidate.allocation)
+			if ok {
+				stack_bytes[func] = stack_bytes[func] + size
+				promotions = append(promotions, Promotion{candidate: candidate, spills: spills})
+				continue
+			}
+		}
+		on_heap = append(on_heap, candidate)
+		g.report_escape_in(candidate.file, candidate.span, candidate.description, reason)
+	}
+	for _, p := range promotions {
+		g.promote(p)
+	}
+	for _, candidate := range on_heap {
+		g.allocate_inline(candidate)
+	}
+}
+
+// Returns the functions that cannot start a collection.
+fn (g *Generator) find_non_collecting(borrowing map[*llvm.Value]bool) map[*llvm.Value]bool {
+	out := map[*llvm.Value]bool{}
+	for func := range borrowing {
+		out[func] = true
+	}
+	if g.res.uses_spawn {
+		out[g.rt.printf] = false
+	}
+	for decl, func := range g.funcs {
+		if decl.is_extern && decl.is_runtime ||
+			!decl.is_extern && !decl.is_intrinsic && !g.may_gc_funcs[decl] {
+			out[func] = true
+		}
+	}
+	rt := &g.rt
+	for _, func := range []*llvm.Value{
+		rt.bounds_panic, rt.slice_bounds_panic, rt.nil_iface_panic, rt.nil_ptr_panic, rt.div_zero_panic,
+		rt.neg_shift_panic, rt.panic_str, rt.panic_arg, rt.gc_top_slot,
+	} {
+		out[func] = true
+	}
+	return out
+}
+
+fn (g *Generator) optimize_gc_storage() void {
+	var frames []*GcFrame
+	slots := map[*llvm.Value]bool{}
+	borrowing := map[*llvm.Value]bool{}
+	for _, func := range g.mod.functions() {
+		if frame := g.gc_frames[func]; frame != nil {
+			frames = append(frames, frame)
+			for _, slot := range frame.slots {
+				slots[slot] = true
+			}
+		}
+		if func.has_string_attr("baf-no-escape") {
+			borrowing[func] = true
+		}
+	}
+	// These runtime functions consume their arguments within the call and
+	// neither return nor retain a reference to them.
+	for _, func := range []*llvm.Value{g.rt.printf, g.rt.memcmp, g.rt.str_switch_short, g.rt.str_switch_long} {
+		borrowing[func] = true
+	}
+	g.place_allocations(g.new_reference_uses(slots, borrowing))
+
+	non_collecting := g.find_non_collecting(borrowing)
+	uses := g.new_reference_uses(slots, borrowing)
+	for _, frame := range frames {
+		collections := find_collections(frame.func, non_collecting)
+		flow := uses.flow(frame.func)
+		for _, local := range frame.locals {
+			roots := frame.slots[local.first:local.first + local.count]
+			if roots[0].first_use() == nil {
+				continue
+			}
+			local_uses, ok := uses.local_root(local.address, roots)
+			if !ok {
+				continue
+			}
+			if local.address == roots[0] && can_omit_root(roots[0], local_uses, flow, collections) {
+				g.move_slot_to_stack(roots[0], frame.func)
+			} else {
+				g.clear_dead_roots(frame.func, roots, local_uses, flow, collections)
+			}
+		}
+		g.sink_frame_push(frame, flow, collections)
+	}
+	for _, frame := range frames {
+		g.compact_frame(frame)
+	}
+}
+
+// Removes a frame that has no slots left.
+fn remove_frame(frame *GcFrame) void {
+	for _, pop := range frame.pops {
+		prev := pop.operand(0)
+		pop.erase()
+		delete_dead(prev)
+	}
+	frame.push.erase()
+	for _, store := range []*llvm.Value{frame.count, frame.init, frame.prev} {
+		value := store.operand(0)
+		ptr := store.operand(1)
+		store.erase()
+		delete_dead(value)
+		delete_dead(ptr)
+	}
+}
+
+// Replaces a getelementptr with one for another type or index.
+fn (g *Generator) replace_gep(old *llvm.Value, ty *llvm.Type, base *llvm.Value, index *llvm.Value) *llvm.Value {
+	g.b.before(old)
+	out := g.b.gep(ty, base, []*llvm.Value{old.operand(1), index}, "")
+	out.set_no_wrap_flags(old.no_wrap_flags())
+	out.take_name(old)
+	old.replace_uses(out)
+	old.erase()
+	return out
+}
+
+// Drops the unused slots of a frame, and adds the promoted objects that hold
+// references. The collector can skip the frame altogether when its last slot
+// has become ordinary storage.
+fn (g *Generator) compact_frame(frame *GcFrame) void {
+	var retained []*llvm.Value
+	for _, slot := range frame.slots {
+		if slot.first_use() == nil {
+			slot.erase()
+		} else {
+			retained = append(retained, slot)
+		}
+	}
+	if len(retained) == len(frame.slots) && len(frame.root_objects) == 0 {
+		return
+	}
+	if len(retained) == 0 && len(frame.root_objects) == 0 {
+		remove_frame(frame)
+		return
+	}
+	words := len(retained)
+	for _, object := range frame.root_objects {
+		words += (i64(g.data.size(object.allocated_type())) + 7) / 8
+	}
+	roots_type := llvm.array_type(g.ptr_ty, u64(words))
+	frame_type := g.ctx.struct_type([]*llvm.Type{g.ptr_ty, g.i64_ty, roots_type})
+	g.b.before(frame.storage)
+	storage := g.b.alloca(frame_type, "gc.compact")
+	frame.storage.replace_uses(storage)
+	frame.storage.erase()
+	g.replace_gep(frame.prev.operand(1), frame_type, storage, g.i32_ty.int(0))
+	g.replace_gep(frame.count.operand(1), frame_type, storage, g.i32_ty.int(1))
+	roots := g.replace_gep(frame.init.operand(1), frame_type, storage, g.i32_ty.int(2))
+	frame.init.set_operand(0, roots_type.zero())
+	frame.count.set_operand(0, g.const_i64(words))
+	for i, slot := range retained {
+		g.replace_gep(slot, roots_type, roots, g.const_i64(i))
+	}
+	// Objects follow the slots. The frame's initial null store zeroes them
+	// before the frame is pushed, and the collector scans every word.
+	// Non-reference words are ignored unless they match a heap object.
+	next := len(retained)
+	g.b.before(storage.next_inst())
+	var places []*llvm.Value
+	for _, object := range frame.root_objects {
+		base := g.b.field_ptr(frame_type, storage, 2, "gc.object.base")
+		places = append(places, g.b.gep(roots_type, base, []*llvm.Value{g.const_i64(0), g.const_i64(next)}, "gc.object"))
+		next += (i64(g.data.size(object.allocated_type())) + 7) / 8
+	}
+	for i, object := range frame.root_objects {
+		object.replace_uses(places[i])
+		object.erase()
+	}
+}

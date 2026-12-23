@@ -1,24 +1,122 @@
 import (
+	"baf/compiler/codegen"
 	"baf/compiler/sema"
 	"baf/compiler/syntax"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 )
 
 fn stderr_wants_color() bool {
 	return os.isatty(2) && os.getenv("NO_COLOR") == "" && os.getenv("TERM") != "dumb"
 }
 
-fn compile_loaded(loaded *LoadedProgram, opts *Options) error {
+// Reports whether the runtime of a program is compiled apart from it.
+fn has_prebuilt_runtime(prog *sema.Program) bool {
+	return prog.packages[prog.root].std_path != "runtime"
+}
+
+fn (loaded *LoadedProgram) generator(
+	res *sema.Result, opts *Options, runtime_bitcode []u8, diag *syntax.Diagnostics,
+) *codegen.Generator {
+	settings := loaded.manifest.gc
+	runtime_code := codegen.RuntimeCode.whole
+	if has_prebuilt_runtime(loaded.program) {
+		runtime_code = .separate
+	}
+	return codegen.new_generator(loaded.program, res, codegen.Options{
+		module: opts.input, is_optimized: opts.profile == .optimized, cpu: opts.cpu,
+		report_escapes: opts.report_escapes, runtime_code: runtime_code, runtime_bitcode: runtime_bitcode,
+		test_results_fd: opts.results_fd, gc_goal: settings.goal, gc_memory_limit: settings.memory_limit,
+	}, diag)
+}
+
+// Checks a program and generates its object file, unless opts ask for something
+// else. Returns the libraries that it calls.
+fn compile_program(
+	loaded *LoadedProgram, opts *Options, object str, runtime_bitcode []u8,
+) ([]str, error) {
 	diag := &syntax.Diagnostics{}
-	_ = sema.check(loaded.program, diag, "")
+	res := sema.check(loaded.program, diag, "")
+	failed := () error => errors.new(diag.format(opts.input, false, false))
 	if diag.has_errors {
-		return errors.new(diag.format(opts.input, false, false))
+		return nil, failed()
+	}
+	if !opts.check_only && !opts.emit_ir && opts.mode == .main && res.entry_main == nil {
+		return nil, errors.new(fmt.sprintf(
+			"%s:1:1: error: executable requires an entry point 'fn main()' or 'fn main() error'", opts.input,
+		))
+	}
+	if !opts.check_only || opts.report_escapes {
+		g := loaded.generator(res, opts, runtime_bitcode, diag)
+		defer g.dispose()
+		if !g.generate(opts.check_only, !opts.check_only && !opts.emit_ir) {
+			return nil, failed()
+		}
+		if opts.emit_ir && !opts.check_only {
+			if opts.output == "" {
+				print_out(g.ir())
+			} else {
+				os.write_file(opts.output, []u8(g.ir()), 0x1b6) catch {
+					return nil, errors.new(fmt.sprintf("cannot write IR to '%s'", opts.output))
+				}
+			}
+		} else if !opts.check_only && !g.write_object(object) {
+			return nil, failed()
+		}
 	}
 	_, _ = os.stderr().write_string(diag.format(opts.input, true, stderr_wants_color()))
+	return res.libraries, nil
+}
+
+// Returns the path of a new file for the time of a build. The caller removes it.
+fn temp_file(pattern str) (str, error) {
+	file := try os.create_temp("", pattern)
+	try file.close()
+	return file.name(), nil
+}
+
+// Builds the executable of a program, or does what else opts ask for. strip
+// leaves debug info out of the executable.
+fn compile_loaded(loaded *LoadedProgram, opts *Options, strip bool) error {
+	if opts.check_only || opts.emit_ir {
+		_ = try compile_program(loaded, opts, "", nil)
+		return nil
+	}
+	job := &LinkJob{settings: loaded.manifest.link, strip: strip, output: opts.output}
+	if job.output == "" {
+		job.output = loaded.output_name
+	}
+	cache := open_cache()
+	is_separate := has_prebuilt_runtime(loaded.program)
+	runtime_dir := ""
+	if is_separate {
+		runtime := try cache.prepare_runtime(loaded.program)
+		defer runtime.dispose()
+		runtime_dir = runtime.dir
+		job.runtime = filepath.join(runtime.dir, runtime_object)
+	}
+	entry := cache.program_entry(loaded, opts)
+	if libraries, found := cache.cached_program(entry); found {
+		job.object = filepath.join(entry, program_object)
+		job.libraries = libraries
+		return job.run()
+	}
+	job.object = try temp_file("baf_obj_*.o")
+	defer os.remove(job.object)
+	var bitcode []u8
+	if is_separate && opts.profile == .optimized {
+		bitcode = try os.read_file(filepath.join(runtime_dir, runtime_bitcode_file))
+	}
+	job.libraries = try compile_program(loaded, opts, job.object, bitcode)
+	try job.run()
+	cache.store_program(entry, job.object, job.libraries)
 	return nil
 }
 
 fn compile(opts *Options) error {
-	return compile_loaded(try load_program(opts.input, opts.mode, nil, true), opts)
+	loaded := try load_program(opts.input, opts.mode, nil, true)
+	strip := opts.strip == .strip || opts.strip == .from_manifest && loaded.manifest.strip
+	return compile_loaded(loaded, opts, strip)
 }

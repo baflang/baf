@@ -1,0 +1,961 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// The values that a deferred call evaluated when the defer ran.
+type CallInputs struct {
+	receiver *llvm.Value
+	args     []*llvm.Value
+	location *llvm.Value // or nil
+}
+
+// A call that is being generated.
+type CallSite struct {
+	g      *Generator
+	f      *Func
+	n      *syntax.Call
+	e      *syntax.Expr
+	rc     *sema.ResolvedCall
+	inputs *CallInputs // of a deferred call, or nil
+}
+
+// Returns the receiver of a method call or the function value that a call is
+// of, with the type that the call takes it as; nil for other calls.
+fn (g *Generator) call_receiver(n *syntax.Call, rc *sema.ResolvedCall) (*syntax.Expr, *sema.Type) {
+	if rc.kind == .closure {
+		return n.callee, g.res.expr_types[n.callee]
+	}
+	if rc.kind != .interface_method && rc.kind != .method {
+		return nil, nil
+	}
+	callee := n.callee
+	switch callee.node {
+	case .generic_inst(inst):
+		callee = inst.target
+	default:
+	}
+	switch callee.node {
+	case .field(field):
+		if rc.kind == .method {
+			return field.base, g.res.sigs[rc.func].receiver
+		}
+		return field.base, g.res.expr_types[field.base]
+	default:
+		return nil, nil
+	}
+}
+
+fn (g *Generator) receiver(
+	base *syntax.Expr, ty *sema.Type, rc *sema.ResolvedCall, f *Func,
+) *llvm.Value {
+	if rc.auto_addr {
+		ptr, _ := g.lvalue(base, f)
+		return ptr
+	}
+	value := g.expr(base, f)
+	if rc.auto_deref {
+		g.nil_check(f, value)
+		return g.b.load(g.llvm_type(ty), value, "")
+	}
+	return value
+}
+
+fn (g *Generator) call_params(rc *sema.ResolvedCall, receiver *sema.Type) []*sema.Type {
+	switch rc.kind {
+	case .closure:
+		return receiver.func_params
+	case .interface_method:
+		return rc.iface.interface_info.methods[rc.index].params
+	default:
+		return g.res.sigs[rc.func].params
+	}
+}
+
+// Generates the arguments of a call `f(g())`, where g returns several values.
+fn (g *Generator) tuple_args(arg *syntax.Expr, params []*sema.Type, f *Func) []*llvm.Value {
+	from := g.res.expr_types[arg].tuple_elems
+	tuple := g.expr(arg, f)
+	out := make([]*llvm.Value, len(params))
+	for i, ty := range params {
+		value := g.b.extract(tuple, i, "")
+		if ty.is_interface() && from[i] != ty {
+			value = g.box(value, from[i], ty, f, arg.span)
+		}
+		out[i] = value
+	}
+	return out
+}
+
+// Calls the method error of a value of type error.
+fn (g *Generator) error_message(itab *llvm.Value, data *llvm.Value) *llvm.Value {
+	slot := g.b.gep(g.ptr_ty, itab, []*llvm.Value{g.const_i64(1)}, "error.fn_slot")
+	func := g.b.load(g.ptr_ty, slot, "error.fn")
+	ty := llvm.function_type(g.str_ty, []*llvm.Type{g.ptr_ty})
+	return g.b.call_ptr(ty, func, []*llvm.Value{data}, "error.message")
+}
+
+fn (g *Generator) nothing() *llvm.Value {
+	return g.void_ty.undef()
+}
+
+fn (g *Generator) call(n *syntax.Call, e *syntax.Expr, f *Func, inputs *CallInputs) *llvm.Value {
+	call := &CallSite{g: g, f: f, n: n, e: e, rc: g.res.calls[n], inputs: inputs}
+	return call.generate()
+}
+
+fn (c *CallSite) arg(i i64) *llvm.Value {
+	if c.inputs != nil {
+		return c.inputs.args[i]
+	}
+	return c.g.expr(c.n.args[i], c.f)
+}
+
+fn (c *CallSite) arg_type(i i64) *sema.Type {
+	return c.g.res.expr_types[c.n.args[i]]
+}
+
+// Returns a type argument of the generic intrinsic that is called.
+fn (c *CallSite) type_arg(i i64) *sema.Type {
+	return c.g.res.sigs[c.rc.func].type_args[i]
+}
+
+fn (c *CallSite) result_type() *sema.Type {
+	return c.g.res.expr_types[c.e]
+}
+
+// Keeps the result alive if the code around the call needs that.
+fn (c *CallSite) rooted(value *llvm.Value) *llvm.Value {
+	return c.g.rooted(c.f, c.e, c.result_type(), value)
+}
+
+// Returns the location this call reports or passes on. A deferred call has that of where it was written.
+fn (c *CallSite) location() *llvm.Value {
+	if c.inputs != nil && c.inputs.location != nil {
+		return c.inputs.location
+	}
+	return c.g.call_location(c.f, c.e.span)
+}
+
+fn (c *CallSite) receiver_value() *llvm.Value {
+	if c.inputs != nil {
+		return c.inputs.receiver
+	}
+	base, ty := c.g.call_receiver(c.n, c.rc)
+	return c.g.receiver(base, ty, c.rc, c.f)
+}
+
+fn (c *CallSite) add_args(args []*llvm.Value, params []*sema.Type) []*llvm.Value {
+	if c.inputs != nil {
+		return append(args, ...c.inputs.args)
+	}
+	if len(c.n.args) == 1 && len(params) > 1 && c.arg_type(0).is_tuple() {
+		return append(args, ...c.g.tuple_args(c.n.args[0], params, c.f))
+	}
+	for _, arg := range c.n.args {
+		args = append(args, c.g.expr(arg, c.f))
+	}
+	return args
+}
+
+fn (c *CallSite) all_args() []*llvm.Value {
+	out := make([]*llvm.Value, len(c.n.args))
+	for i := range out {
+		out[i] = c.arg(i)
+	}
+	return out
+}
+
+fn (c *CallSite) generate() *llvm.Value {
+	g := c.g
+	b := g.b
+	rc := c.rc
+	switch rc.kind {
+	case .direct, .method:
+		var args []*llvm.Value
+		if rc.kind == .method {
+			args = append(args, c.receiver_value())
+		}
+		sig := g.res.sigs[rc.func]
+		args = c.add_args(args, sig.params)
+		if sig.track_caller {
+			args = append(args, c.location())
+		}
+		return c.rooted(b.call(g.func(rc.func), args, ""))
+	case .interface_method:
+		return c.interface_call()
+	case .closure:
+		ty := g.res.expr_types[c.n.callee]
+		value := c.receiver_value()
+		code := b.extract(value, 0, "clos.fn")
+		env := b.extract(value, 1, "clos.env")
+		args := c.add_args([]*llvm.Value{env}, ty.func_params)
+		return c.rooted(b.call_ptr(g.closure_code_type(ty.func_params, ty.func_result), code, args, ""))
+	case .conversion:
+		return c.conversion()
+	case .enum_construct:
+		return g.enum_construct(c.n, c.e, rc, c.f)
+	case .enum_from:
+		return g.enum_from(g.expr(c.n.args[0], c.f), c.arg_type(0), rc.ty, c.f.value)
+	case .enum_name:
+		var value *llvm.Value = nil
+		switch c.n.callee.node {
+		case .field(field):
+			value = g.expr(field.base, c.f)
+		default:
+		}
+		if rc.auto_deref {
+			g.nil_check(c.f, value)
+			value = b.load(g.llvm_type(rc.ty), value, "enum.val")
+		}
+		return g.enum_name(value, rc.ty, c.f.value)
+	case .builtin_len:
+		return c.length()
+	case .builtin_cap:
+		return b.extract(g.expr(c.n.args[0], c.f), 2, "slice.cap")
+	case .builtin_append:
+		if c.n.is_spread {
+			return c.append_all()
+		}
+		return c.append_values()
+	case .builtin_grow:
+		return c.grow_value()
+	case .builtin_shrink:
+		return g.map_call(g.res.map_funcs[c.arg_type(0)].shrink, []*llvm.Value{c.arg(0)}, "map.shrunk")
+	case .builtin_delete:
+		m := c.arg(0)
+		var key *llvm.Value = nil
+		if c.inputs != nil {
+			// A deferred delete captured its key when the defer ran, so it was copied then.
+			key = c.inputs.args[1]
+		} else {
+			key = g.map_probe_key(c.arg_type(0), c.n.args[1], c.f)
+		}
+		g.map_call(g.res.map_funcs[c.arg_type(0)].remove, []*llvm.Value{m, key}, "")
+		return g.nothing()
+	case .builtin_copy:
+		return c.copy_elems()
+	case .builtin_unbox:
+		return c.unbox()
+	case .builtin_panic:
+		return c.panic_call()
+	case .fmt_printf, .fmt_sprintf:
+		return c.format()
+	case .sqrt_f64:
+		return c.unary("llvm.sqrt")
+	case .syscall1, .syscall3, .syscall6:
+		return c.syscall()
+	case .str_data_addr, .slice_data_addr:
+		return b.ptr_to_int(b.extract(c.arg(0), 0, "data.ptr"), g.i64_ty, "data.addr")
+	case .str_from_bytes:
+		// The string shares the slice's bytes. Escape analysis follows the data
+		// pointer through these instructions, as it does for a slice expression.
+		bytes := c.arg(0)
+		s := b.with(g.str_ty.undef(), b.extract(bytes, 0, "bytes.ptr"), 0, "")
+		return b.with(s, b.extract(bytes, 1, "bytes.len"), 1, "str")
+	case .task_start:
+		return c.start_task()
+	case .size_of:
+		return g.const_i64(g.size_of(c.type_arg(0)))
+	case .align_of:
+		return g.const_i64(g.data.align(g.llvm_type(c.type_arg(0))))
+	case .atomic_load, .atomic_store, .atomic_swap, .atomic_add, .atomic_compare_and_swap, .atomic_fence:
+		return c.atomic()
+	case .simd:
+		return g.simd(rc.func, c.all_args(), c.e.span)
+	default:
+		return c.low_level()
+	}
+}
+
+// Generates a call of one of the operations of std/unsafe, std/math and the like.
+fn (c *CallSite) low_level() *llvm.Value {
+	g := c.g
+	b := g.b
+	switch c.rc.kind {
+	case .ref_addr:
+		return b.ptr_to_int(c.arg(0), g.i64_ty, "ref.addr")
+	case .ref_from:
+		return c.rooted(b.int_to_ptr(c.arg(0), g.ptr_ty, "ref.from"))
+	case .str_from:
+		size := c.arg(1)
+		return c.rooted(g.str_value(b.int_to_ptr(c.arg(0), g.ptr_ty, ""), size))
+	case .slice_from:
+		size := c.arg(1)
+		return c.rooted(g.slice_value(b.int_to_ptr(c.arg(0), g.ptr_ty, ""), size, size))
+	case .func_addr:
+		func := g.res.func_values[c.n.args[0]]
+		if func == nil {
+			g.diag.error(c.e.span, "'unsafe.func_addr' requires the name of a function")
+			return g.const_i64(0)
+		}
+		return b.ptr_to_int(g.func(func), g.i64_ty, "func.addr")
+	case .func_from:
+		code := b.int_to_ptr(c.arg(0), g.ptr_ty, "")
+		return c.rooted(g.closure_value(code, b.int_to_ptr(c.arg(1), g.ptr_ty, "")))
+	case .thread_word:
+		load := b.load(g.i64_ty, g.thread_word(c.arg(0)), "thread.word")
+		load.set_align(8)
+		load.set_volatile()
+		return load
+	case .set_thread_word:
+		value := c.arg(1)
+		store := b.store(value, g.thread_word(c.arg(0)))
+		store.set_align(8)
+		store.set_volatile()
+		return g.nothing()
+	case .frame_address:
+		func := g.mod.intrinsic_func("llvm.frameaddress", []*llvm.Type{g.ptr_ty})
+		return b.ptr_to_int(b.call(func, []*llvm.Value{g.i32_ty.int(0)}, ""), g.i64_ty, "frame.address")
+	case .trap:
+		b.call(g.mod.intrinsic_func("llvm.trap", nil), nil, "")
+		b.unreachable()
+		b.at_end(g.ctx.add_block(c.f.value, "trap.dead"))
+		return g.nothing()
+	case .leading_zeros:
+		return c.count_zeros("llvm.ctlz")
+	case .trailing_zeros:
+		return c.count_zeros("llvm.cttz")
+	case .count_ones:
+		return c.unary("llvm.ctpop")
+	case .atomic_spin_hint:
+		if g.arch == .aarch64 {
+			yield_hint := g.i32_ty.int(1)
+			b.call(g.mod.intrinsic_func("llvm.aarch64.hint", nil), []*llvm.Value{yield_hint}, "")
+		} else {
+			b.call(g.mod.intrinsic_func("llvm.x86.sse2.pause", nil), nil, "")
+		}
+		return g.nothing()
+	case .key_bits:
+		key := c.arg(0)
+		if key.ty().is_pointer() {
+			return b.ptr_to_int(key, g.i64_ty, "key.bits")
+		}
+		if key.ty() == g.f64_ty {
+			key = b.bitcast(key, g.i64_ty, "")
+		} else if key.ty() == g.f32_ty {
+			key = b.bitcast(key, g.i32_ty, "")
+		}
+		return b.zext(key, g.i64_ty, "key.bits")
+	case .key_hash:
+		key := c.arg(0)
+		return g.map_key_hash(key, c.arg(1), c.type_arg(0), c.f.value)
+	case .key_eq:
+		x := c.arg(0)
+		return g.map_key_eq(x, c.arg(1), c.type_arg(0), c.f.value)
+	case .source_here:
+		return b.load(g.llvm_type(c.result_type()), g.site_location(c.f, c.e.span), "source.loc")
+	case .source_caller:
+		// The type checker allows caller() only where the function has its caller's location.
+		return b.load(g.llvm_type(c.result_type()), c.location(), "source.loc")
+	case .likely:
+		return c.expect(true, "likely")
+	case .unlikely:
+		return c.expect(false, "unlikely")
+	case .mul_high:
+		wide := g.ctx.int_type(128)
+		x := b.zext(c.arg(0), wide, "")
+		product := b.mul_no_carry(x, b.zext(c.arg(1), wide, ""), "")
+		return b.trunc(b.lshr(product, wide.int(64), ""), g.i64_ty, "mul.high")
+	case .add_high:
+		// The carry out of a + b, computed in 128 bits so that it lowers to
+		// add-with-carry rather than a comparison and branch.
+		wide := g.ctx.int_type(128)
+		x := b.zext(c.arg(0), wide, "")
+		sum := b.add_no_carry(x, b.zext(c.arg(1), wide, ""), "")
+		return b.trunc(b.lshr(sum, wide.int(64), ""), g.i64_ty, "add.high")
+	case .secret_mask:
+		// Hide the mask's range from LLVM. Given knowledge that it is all
+		// zeros or all ones, LLVM can turn bitwise selection into a branch
+		// or a select between two source addresses. A tied register operand
+		// leaves the bits unchanged without exposing their value to LLVM.
+		ty := llvm.function_type(g.i64_ty, []*llvm.Type{g.i64_ty})
+		opaque := llvm.inline_asm_pure(ty, "", "=r,0")
+		return b.call_ptr(ty, opaque, []*llvm.Value{b.neg(c.arg(0), "")}, "secret.mask")
+	case .clear_secret, .clear_secret_value:
+		return c.clear_secret()
+	case .bit_cast:
+		// The type checker made sure that both types have the same size and hold
+		// no references. A round trip through memory works for every such pair,
+		// and LLVM folds it into a bitcast or register move.
+		to := g.llvm_type(c.type_arg(0))
+		from := g.llvm_type(c.type_arg(1))
+		slot := g.entry_alloca(c.f, from, "bitcast.slot")
+		align := g.data.align(from)
+		if g.data.align(to) > align {
+			align = g.data.align(to)
+		}
+		slot.set_align(align)
+		b.store(c.arg(0), slot)
+		return b.load(to, slot, "bitcast")
+	case .raw_load, .raw_load_unaligned:
+		// Pointees hold no collected references, so neither roots nor write barriers apply.
+		ptr := b.int_to_ptr(c.arg(0), g.ptr_ty, "raw.ptr")
+		load := b.load(g.llvm_type(c.type_arg(0)), ptr, "raw.load")
+		if c.rc.kind == .raw_load_unaligned {
+			load.set_align(1)
+		}
+		return load
+	case .raw_store, .raw_store_unaligned:
+		ptr := b.int_to_ptr(c.arg(0), g.ptr_ty, "raw.ptr")
+		store := b.store(c.arg(1), ptr)
+		if c.rc.kind == .raw_store_unaligned {
+			store.set_align(1)
+		}
+		return g.nothing()
+	default:
+		panic("a call that has no code")
+	}
+}
+
+fn (c *CallSite) unary(name str) *llvm.Value {
+	value := c.arg(0)
+	func := c.g.mod.intrinsic_func(name, []*llvm.Type{value.ty()})
+	return c.g.b.call(func, []*llvm.Value{value}, "")
+}
+
+fn (c *CallSite) count_zeros(name str) *llvm.Value {
+	value := c.arg(0)
+	func := c.g.mod.intrinsic_func(name, []*llvm.Type{value.ty()})
+	return c.g.b.call(func, []*llvm.Value{value, c.g.const_bool(false)}, "")
+}
+
+fn (c *CallSite) expect(expected bool, name str) *llvm.Value {
+	g := c.g
+	func := g.mod.intrinsic_func("llvm.expect", []*llvm.Type{g.bool_ty})
+	return g.b.call(func, []*llvm.Value{c.arg(0), g.const_bool(expected)}, name)
+}
+
+// Returns the address of the word at a constant byte offset from the thread pointer.
+fn (g *Generator) thread_word(offset *llvm.Value) *llvm.Value {
+	if g.arch == .aarch64 {
+		// A task can go on on another thread after a context switch. LLVM would
+		// keep the result of llvm.thread.pointer across that.
+		ty := llvm.function_type(g.ptr_ty, nil)
+		base := g.b.call_ptr(ty, llvm.inline_asm(ty, "mrs $0, tpidr_el0", "=r"), nil, "")
+		return g.b.plain_gep(g.i8_ty, base, []*llvm.Value{offset}, "")
+	}
+	return g.b.int_to_ptr(offset, g.ctx.pointer_type_in(257), "") // the address space of %fs
+}
+
+fn (c *CallSite) clear_secret() *llvm.Value {
+	// A volatile memset cannot be removed as a dead store. Only types
+	// without traced references reach this intrinsic, so no GC write
+	// barrier is needed.
+	g := c.g
+	data := c.arg(0)
+	size := g.const_i64(g.size_of(c.type_arg(0)))
+	if c.rc.kind == .clear_secret {
+		count := g.b.extract(data, 1, "secret.len")
+		data = g.b.extract(data, 0, "secret.ptr")
+		size = g.b.mul(count, size, "")
+	} else {
+		g.nil_check(c.f, data)
+	}
+	func := g.mod.intrinsic_func("llvm.memset", []*llvm.Type{g.ptr_ty, g.i64_ty})
+	g.b.call(func, []*llvm.Value{data, g.i8_ty.int(0), size, g.const_bool(true)}, "")
+	return g.nothing()
+}
+
+fn (c *CallSite) length() *llvm.Value {
+	g := c.g
+	ty := c.arg_type(0)
+	if ty.is_array() {
+		// Only an operand that calls a function has an effect to keep.
+		if g.may_have_effects(c.n.args[0]) {
+			g.expr(c.n.args[0], c.f)
+		}
+		return g.i64_ty.uint(ty.array_len)
+	}
+	value := g.expr(c.n.args[0], c.f)
+	if ty.is_map() {
+		return g.map_call(g.res.map_funcs[ty].length, []*llvm.Value{value}, "map.len")
+	}
+	return g.b.extract(value, 1, "len")
+}
+
+fn (c *CallSite) unbox() *llvm.Value {
+	g := c.g
+	b := g.b
+	target := c.rc.ty
+	source := c.arg_type(0)
+	boxed := c.arg(0)
+	data := b.extract(boxed, 1, "any.data")
+	value_type := g.llvm_type(target)
+	zero := value_type.zero()
+	var matches *llvm.Value = nil
+	var value *llvm.Value = nil
+	if target.is_interface() {
+		var itab *llvm.Value = nil
+		if !source.is_any() && g.implements(source, target, any_package) {
+			// Every value of the source type implements target, so only nil fails.
+			value = g.convert_iface(boxed, source, target)
+			itab = b.extract(value, 0, "unbox.itab")
+		} else {
+			itab = g.find_itab(g.dynamic_type_desc(boxed, source), target, c.f.pkg)
+			value = g.iface_value(itab, data)
+		}
+		matches = b.icmp(.ne, itab, g.nil_ptr, "unbox.matches")
+		value = b.select(matches, value, zero, "unbox.value")
+	} else {
+		matches = b.icmp(.eq, g.dynamic_type_desc(boxed, source), g.type_desc(target), "any.matches")
+		if target.is_pointer() {
+			value = b.select(matches, data, zero, "")
+		} else {
+			from := b.block()
+			load := g.ctx.add_block(c.f.value, "unbox.load")
+			done := g.ctx.add_block(c.f.value, "unbox.done")
+			b.cond_br(matches, load, done)
+			b.at_end(load)
+			payload := b.load(value_type, data, "")
+			b.br(done)
+			b.at_end(done)
+			value = b.phi(value_type, "")
+			value.add_incoming(zero, from)
+			value.add_incoming(payload, load)
+		}
+	}
+	out := b.with(g.llvm_type(c.result_type()).undef(), value, 0, "")
+	return c.rooted(b.with(out, matches, 1, ""))
+}
+
+fn (c *CallSite) append_all() *llvm.Value {
+	g := c.g
+	tmp := g.entry_alloca(c.f, g.slice_ty, "app.s")
+	s := c.rooted(g.expr(c.n.args[0], c.f))
+	// A str source has the same data and length fields as a slice.
+	source := g.expr(c.n.args[1], c.f)
+	data := g.b.extract(source, 0, "app.src_data")
+	size := g.b.extract(source, 1, "app.src_len")
+	g.b.store(s, tmp)
+	desc := g.type_desc(c.arg_type(0).elem)
+	g.b.call(g.rt.slice_append_slice, []*llvm.Value{tmp, desc, data, size, tmp}, "")
+	return c.rooted(g.b.load(g.slice_ty, tmp, "app.res"))
+}
+
+fn (c *CallSite) append_values() *llvm.Value {
+	g := c.g
+	b := g.b
+	elem := c.arg_type(0).elem
+	elem_ty := g.llvm_type(elem)
+	desc := g.type_desc(elem)
+	slice_tmp := g.entry_alloca(c.f, g.slice_ty, "app.s")
+	elem_tmp := g.entry_alloca(c.f, elem_ty, "app.e")
+	s := c.rooted(g.expr(c.n.args[0], c.f))
+	for i := 1; i < len(c.n.args); i++ {
+		value := g.expr(c.n.args[i], c.f)
+		data := b.extract(s, 0, "app.data")
+		size := b.extract(s, 1, "app.len")
+		has_room := b.icmp(.slt, size, b.extract(s, 2, "app.cap"), "app.has_cap")
+		fast := g.ctx.add_block(c.f.value, "app.fast")
+		slow := g.ctx.add_block(c.f.value, "app.grow")
+		merge := g.ctx.add_block(c.f.value, "app.merge")
+		b.cond_br(has_room, fast, slow)
+
+		b.at_end(fast)
+		b.store(value, b.gep(elem_ty, data, []*llvm.Value{size}, "app.dst"))
+		longer := b.add_no_overflow(size, g.const_i64(1), "app.new_len")
+		fast_slice := b.with(s, longer, 1, "app.fast_slice")
+		b.br(merge)
+
+		b.at_end(slow)
+		b.store(s, slice_tmp)
+		b.store(value, elem_tmp)
+		b.call(g.rt.slice_append, []*llvm.Value{slice_tmp, desc, elem_tmp, slice_tmp}, "")
+		slow_slice := b.load(g.slice_ty, slice_tmp, "app.grow_slice")
+		b.br(merge)
+
+		b.at_end(merge)
+		s = b.phi(g.slice_ty, "app.res")
+		s.add_incoming(fast_slice, fast)
+		s.add_incoming(slow_slice, slow)
+		c.rooted(s)
+	}
+	return s
+}
+
+fn (c *CallSite) grow_value() *llvm.Value {
+	g := c.g
+	ty := c.arg_type(0)
+	target := g.expr(c.n.args[0], c.f)
+	if ty.is_map() {
+		n := g.index_value(c.n.args[1], c.f)
+		g.map_call(g.res.map_funcs[ty].grow_map, []*llvm.Value{target, n}, "")
+		return g.nothing()
+	}
+	c.rooted(target)
+	n := g.index_value(c.n.args[1], c.f)
+	tmp := g.entry_alloca(c.f, g.slice_ty, "grow.s")
+	g.b.store(target, tmp)
+	g.b.call(g.rt.slice_grow, []*llvm.Value{tmp, g.type_desc(ty.elem), n, tmp}, "")
+	return c.rooted(g.b.load(g.slice_ty, tmp, "grow.res"))
+}
+
+fn (c *CallSite) copy_elems() *llvm.Value {
+	g := c.g
+	b := g.b
+	elem := c.arg_type(0).elem
+	dst := g.expr(c.n.args[0], c.f)
+	src := g.expr(c.n.args[1], c.f)
+	dst_data := b.extract(dst, 0, "copy.dst_data")
+	dst_len := b.extract(dst, 1, "copy.dst_len")
+	src_data := b.extract(src, 0, "copy.src_data")
+	src_len := b.extract(src, 1, "copy.src_len")
+	size := g.size_of(elem)
+	zero := g.const_i64(0)
+	has_dst := b.icmp(.ne, dst_data, g.nil_ptr, "copy.dst_nn")
+	dst_ok := b.and_of(has_dst, b.icmp(.sgt, dst_len, zero, "copy.dst_pos"), "")
+	has_src := b.icmp(.ne, src_data, g.nil_ptr, "copy.src_nn")
+	src_ok := b.and_of(has_src, b.icmp(.sgt, src_len, zero, "copy.src_pos"), "")
+	can_copy := b.and_of(dst_ok, src_ok, "copy.can")
+	start := b.block()
+	copying := g.ctx.add_block(c.f.value, "copy.do")
+	done := g.ctx.add_block(c.f.value, "copy.done")
+	b.cond_br(can_copy, copying, done)
+
+	b.at_end(copying)
+	count := b.select(b.icmp(.slt, dst_len, src_len, "copy.cmp"), dst_len, src_len, "copy.n")
+	if size > 0 {
+		bytes := count
+		if size > 1 {
+			bytes = b.mul(count, g.const_i64(size), "copy.bytes")
+		}
+		move := b.memmove(dst_data, src_data, bytes, 1)
+		if ref_count(elem) > 0 {
+			g.mark_refs(move)
+		}
+	}
+	b.br(done)
+
+	b.at_end(done)
+	out := b.phi(g.i64_ty, "copy.res")
+	out.add_incoming(zero, start)
+	out.add_incoming(count, copying)
+	return out
+}
+
+// Tags a memmove or memset that writes references, for insert_write_barriers.
+fn (g *Generator) mark_refs(inst *llvm.Value) void {
+	inst.set_metadata(g.ctx, g.attrs.refs, g.ctx.metadata_node(nil))
+}
+
+// Returns the table with which the runtime recognizes the values of a []any that it formats.
+fn (g *Generator) fmt_any_descs() *llvm.Value {
+	if g.fmt_any_table == nil {
+		var descs []*llvm.Value
+		for _, name := range []str{
+			"bool", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "str",
+		} {
+			descs = append(descs, g.type_desc(g.res.types.builtin(name)))
+		}
+		init := g.ptr_ty.const_array(descs)
+		g.fmt_any_table = g.mod.add_global("__baf_fmt_any_descs", init.ty(), .private_linkage, init, true)
+	}
+	return g.fmt_any_table
+}
+
+// Returns the runtime's form of a value to format or panic with.
+fn (g *Generator) fmt_arg(ty *sema.Type, value *llvm.Value) *llvm.Value {
+	b := g.b
+	arg := g.fmt_arg_ty.zero()
+	if ty.is_signed() {
+		return b.with(b.with(arg, g.const_i64(0), 0, ""), b.sext(value, g.i64_ty, ""), 1, "")
+	}
+	if ty.is_unsigned() {
+		return b.with(b.with(arg, g.const_i64(1), 0, ""), b.zext(value, g.i64_ty, ""), 1, "")
+	}
+	if ty.is_float() {
+		return b.with(b.with(arg, g.const_i64(2), 0, ""), b.fpext(value, g.f64_ty, ""), 2, "")
+	}
+	if ty.is_bool() {
+		return b.with(b.with(arg, g.const_i64(3), 0, ""), b.zext(value, g.i64_ty, ""), 1, "")
+	}
+	if ty.is_string() {
+		data := b.extract(value, 0, "")
+		size := b.extract(value, 1, "")
+		return b.with(b.with(b.with(arg, g.const_i64(4), 0, ""), size, 1, ""), data, 3, "")
+	}
+	return arg
+}
+
+fn (c *CallSite) format_arg(i i64) *llvm.Value {
+	value := c.arg(i)
+	if c.rc.kind == .fmt_sprintf && c.inputs == nil {
+		c.g.record_temp_root(c.f, c.n.args[i], c.arg_type(i), value)
+	}
+	return value
+}
+
+fn (c *CallSite) format() *llvm.Value {
+	g := c.g
+	b := g.b
+	is_sprintf := c.rc.kind == .fmt_sprintf
+	format := c.format_arg(0)
+	args := []*llvm.Value{b.extract(format, 0, "fmt.data"), b.extract(format, 1, "fmt.len")}
+	print := g.rt.printf
+	sprint := g.rt.sprintf
+	if c.n.is_spread {
+		// The arguments are a []any, which the runtime converts to format arguments.
+		values := c.format_arg(1)
+		tmp := g.entry_alloca(c.f, g.slice_ty, "fmt.values")
+		b.store(values, tmp)
+		args = append(args, tmp, g.fmt_any_descs())
+		print = g.rt.printf_any
+		sprint = g.rt.sprintf_any
+	} else {
+		count := len(c.n.args) - 1
+		list := g.nil_ptr
+		if count > 0 {
+			list_ty := llvm.array_type(g.fmt_arg_ty, u64(count))
+			list = g.entry_alloca(c.f, list_ty, "fmt.args")
+			for i := range count {
+				arg := g.fmt_arg(c.arg_type(i + 1), c.format_arg(i + 1))
+				b.store(arg, b.gep(list_ty, list, []*llvm.Value{g.const_i64(0), g.const_i64(i)}, ""))
+			}
+		}
+		args = append(args, list, g.const_i64(count))
+	}
+	if is_sprintf {
+		return c.rooted(b.call(sprint, args, "sprintf.res"))
+	}
+	b.call(print, args, "")
+	return g.nothing()
+}
+
+fn (c *CallSite) panic_str(data *llvm.Value, size *llvm.Value, loc *llvm.Value) void {
+	c.g.b.call(c.g.rt.panic_str, []*llvm.Value{data, size, loc}, "")
+	c.g.b.unreachable()
+}
+
+fn (c *CallSite) panic_nil(loc *llvm.Value) void {
+	c.panic_str(c.g.global_string("nil", "__baf_panic_nil"), c.g.const_i64(3), loc)
+}
+
+fn (c *CallSite) panic_call() *llvm.Value {
+	g := c.g
+	b := g.b
+	ty := c.arg_type(0)
+	value := c.arg(0)
+	loc := c.location()
+	if g.res.iface_coercions[c.n.args[0]] != nil || ty.is_interface() {
+		itab := b.extract(value, 0, "panic.itab")
+		data := b.extract(value, 1, "panic.data")
+		nil_block := g.ctx.add_block(c.f.value, "panic.nil")
+		err_block := g.ctx.add_block(c.f.value, "panic.err")
+		b.cond_br(b.icmp(.eq, itab, g.nil_ptr, "panic.is_nil"), nil_block, err_block)
+		b.at_end(nil_block)
+		c.panic_nil(loc)
+		b.at_end(err_block)
+		message := g.error_message(itab, data)
+		text := b.extract(message, 0, "panic.mdata")
+		c.panic_str(text, b.extract(message, 1, "panic.mlen"), loc)
+	} else if ty.is_string() {
+		text := b.extract(value, 0, "panic.sdata")
+		c.panic_str(text, b.extract(value, 1, "panic.slen"), loc)
+	} else if ty.is_nil() {
+		c.panic_nil(loc)
+	} else {
+		tmp := g.entry_alloca(c.f, g.fmt_arg_ty, "panic.arg")
+		b.store(g.fmt_arg(ty, value), tmp)
+		b.call(g.rt.panic_arg, []*llvm.Value{tmp, loc}, "")
+		b.unreachable()
+	}
+	return g.nothing()
+}
+
+fn (c *CallSite) syscall() *llvm.Value {
+	g := c.g
+	args := c.all_args()
+	types := make([]*llvm.Type, len(args))
+	for i := range types {
+		types[i] = g.i64_ty
+	}
+	text := "syscall"
+	constraints := "={rax},{rax},{rdi}"
+	rest := []str{",{rsi}", ",{rdx}", ",{r10}", ",{r8}", ",{r9}"}
+	clobbers := ",~{rcx},~{r11},~{memory}"
+	if g.arch == .aarch64 {
+		text = "svc #0"
+		constraints = "={x0},{x8},0"
+		rest = []str{",{x1}", ",{x2}", ",{x3}", ",{x4}", ",{x5}"}
+		clobbers = ",~{memory}"
+	}
+	for _, register := range rest[:len(args) - 2] {
+		constraints += register
+	}
+	ty := llvm.function_type(g.i64_ty, types)
+	// Entering a blocking call lets the collector run, which runtime-mode code must not allow.
+	may_block := g.res.uses_spawn && !c.f.is_runtime()
+	if may_block {
+		g.b.call(g.rt.task_block_begin, nil, "")
+	}
+	out := g.b.call_ptr(ty, llvm.inline_asm(ty, text, constraints + clobbers), args, "syscall.ret")
+	if may_block {
+		g.b.call(g.rt.task_block_end, nil, "")
+	}
+	return out
+}
+
+fn (c *CallSite) start_task() *llvm.Value {
+	g := c.g
+	b := g.b
+	if !g.res.uses_spawn {
+		// The type checker found no spawn that the program can reach, so it does
+		// not start the task runtime. Reaching one anyway is a compiler bug.
+		message := "internal error: a task was spawned in a program built without the task runtime"
+		text := g.global_string(message, "__baf_spawn_unreachable")
+		c.panic_str(text, g.const_i64(len(message)), c.location())
+		b.at_end(g.ctx.add_block(c.f.value, "spawn.dead"))
+		return g.nothing()
+	}
+	cancel := c.arg(0)
+	state := c.arg(1)
+	closure := c.arg(2)
+	code := b.extract(closure, 0, "task.fn")
+	env := b.extract(closure, 1, "task.env")
+	runner := g.res.func_values[c.n.args[3]]
+	bridge := g.runner_bridges[runner]
+	if bridge == nil {
+		target := g.func(runner)
+		ty := llvm.function_type(g.void_ty, []*llvm.Type{g.ptr_ty, g.ptr_ty, g.ptr_ty})
+		bridge = g.mod.add_function(
+			fmt.sprintf("__baf_task_runner_bridge_%d", len(g.runner_bridges)), ty, .internal,
+		)
+		g.runner_bridges[runner] = bridge
+		g.apart(() => {
+			g.b.at_end(g.ctx.add_block(bridge, "entry"))
+			task := g.closure_value(bridge.param(1), bridge.param(2))
+			g.b.call(target, []*llvm.Value{bridge.param(0), task}, "").set_tail_call(.tail)
+			g.b.ret_void()
+		})
+	}
+	b.call(g.rt.task_spawn_child, []*llvm.Value{bridge, state, code, env, cancel}, "")
+	return g.nothing()
+}
+
+fn (c *CallSite) conversion() *llvm.Value {
+	g := c.g
+	b := g.b
+	from := c.arg_type(0)
+	to := c.rc.ty
+	value := g.expr(c.n.args[0], c.f)
+	if to.is_any() {
+		return c.rooted(value)
+	}
+	if from == to {
+		return value
+	}
+	to_ty := g.llvm_type(to)
+	if to.is_string() && from.is_slice() {
+		bytes := g.entry_alloca(c.f, g.slice_ty, "sconv.b")
+		out := g.entry_alloca(c.f, g.str_ty, "sconv.out")
+		b.store(value, bytes)
+		b.call(g.rt.str_from_bytes, []*llvm.Value{bytes, g.byte_desc(), out}, "")
+		return c.rooted(b.load(g.str_ty, out, "sconv.res"))
+	}
+	if from.is_float() && to.is_float() {
+		if from.bit_width() < to.bit_width() {
+			return b.fpext(value, to_ty, "")
+		}
+		return b.fptrunc(value, to_ty, "")
+	}
+	if from.is_integer() && to.is_float() {
+		if from.is_signed() {
+			return b.signed_to_float(value, to_ty, "")
+		}
+		return b.unsigned_to_float(value, to_ty, "")
+	}
+	if from.is_float() && to.is_integer() {
+		if to.is_signed() {
+			return b.float_to_signed(value, to_ty, "")
+		}
+		return b.float_to_unsigned(value, to_ty, "")
+	}
+	if from.is_integer() && to.is_integer() {
+		if from.bit_width() > to.bit_width() {
+			return b.trunc(value, to_ty, "")
+		}
+		if from.is_signed() {
+			return b.sext(value, to_ty, "")
+		}
+		return b.zext(value, to_ty, "")
+	}
+	return value
+}
+
+fn (c *CallSite) interface_call() *llvm.Value {
+	g := c.g
+	b := g.b
+	value := c.receiver_value()
+	itab := b.extract(value, 0, "iface.itab")
+	data := b.extract(value, 1, "iface.data")
+	is_nil := b.icmp(.eq, itab, g.nil_ptr, "iface.is_nil")
+	g.panic_if(c.f, is_nil, "iface.panic", "iface.ok", g.rt.nil_iface_panic, nil)
+	slot := b.gep(g.ptr_ty, itab, []*llvm.Value{g.const_i64(1 + c.rc.index)}, "iface.fn_slot")
+	func := b.load(g.ptr_ty, slot, "iface.fn")
+	method := c.rc.iface.interface_info.methods[c.rc.index]
+	args := c.add_args([]*llvm.Value{data}, method.params)
+	return c.rooted(b.call_ptr(g.closure_code_type(method.params, method.result), func, args, ""))
+}
+
+fn (c *CallSite) ordering(i i64) llvm.Ordering {
+	switch c.g.res.comptime_values[c.n.args[i]].int {
+	case sema.order_relaxed:
+		return .monotonic
+	case sema.order_acquire:
+		return .acquire
+	case sema.order_release:
+		return .release
+	case sema.order_acquire_release:
+		return .acquire_release
+	default:
+		return .sequentially_consistent
+	}
+}
+
+fn (c *CallSite) atomic() *llvm.Value {
+	g := c.g
+	b := g.b
+	kind := c.rc.kind
+	orders := 1
+	if kind == .atomic_compare_and_swap {
+		orders = 2
+	}
+	var args []*llvm.Value
+	for i := range len(c.n.args) - orders {
+		args = append(args, c.arg(i))
+	}
+	if kind == .atomic_fence {
+		b.fence(c.ordering(0))
+		return g.nothing()
+	}
+	// LLVM has no atomic i1 operations, so a bool uses its whole byte.
+	ty := g.llvm_type(c.type_arg(0))
+	memory_ty := ty
+	if ty == g.bool_ty {
+		memory_ty = g.i8_ty
+	}
+	ptr := args[0]
+	g.nil_check(c.f, ptr)
+	switch kind {
+	case .atomic_load:
+		load := b.load(memory_ty, ptr, "atomic.load")
+		load.set_ordering(c.ordering(1))
+		return b.trunc(load, ty, "")
+	case .atomic_store:
+		b.store(b.zext(args[1], memory_ty, ""), ptr).set_ordering(c.ordering(2))
+		return g.nothing()
+	case .atomic_swap:
+		value := b.zext(args[1], memory_ty, "")
+		return b.trunc(b.atomic_rmw(.xchg, ptr, value, c.ordering(2)), ty, "")
+	case .atomic_add:
+		return b.add(b.atomic_rmw(.add, ptr, args[1], c.ordering(2)), args[1], "")
+	default:
+		old := b.zext(args[1], memory_ty, "")
+		value := b.zext(args[2], memory_ty, "")
+		swap := b.compare_exchange(ptr, old, value, c.ordering(3), c.ordering(4))
+		return b.extract(swap, 1, "atomic.swapped")
+	}
+}

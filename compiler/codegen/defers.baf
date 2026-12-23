@@ -1,0 +1,174 @@
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// Generates the end of a function with deferred calls, which runs them last to first.
+fn (g *Generator) run_deferred_calls(f *Func) void {
+	if f.defer_exit == nil {
+		return
+	}
+	g.b.at_end(f.defer_exit)
+	g.set_debug_location(f, syntax.Span{start: f.end, end: f.end})
+	loop := g.ctx.add_block(f.value, "defer.loop")
+	run := g.ctx.add_block(f.value, "defer.run")
+	done := g.ctx.add_block(f.value, "defer.done")
+
+	g.b.br(loop)
+	g.b.at_end(loop)
+	node := g.b.load(g.ptr_ty, f.defer_head, "defer.cur")
+	g.b.cond_br(g.b.icmp(.eq, node, g.nil_ptr, "defer.empty"), done, run)
+
+	g.b.at_end(run)
+	thunk := g.b.load(g.ptr_ty, g.b.field_ptr(g.defer_node_ty, node, 1, "defer.thunk_ptr"), "defer.thunk")
+	env := g.b.load(g.ptr_ty, g.b.field_ptr(g.defer_node_ty, node, 2, "defer.env_ptr"), "defer.env")
+	g.b.call_ptr(g.thunk_type(), thunk, []*llvm.Value{env}, "")
+	after := g.b.load(g.ptr_ty, f.defer_head, "defer.cur_after")
+	next := g.b.load(g.ptr_ty, g.b.field_ptr(g.defer_node_ty, after, 0, "defer.next_ptr"), "defer.next")
+	g.b.store(next, f.defer_head)
+	g.b.br(loop)
+
+	g.b.at_end(done)
+	if f.result.is_void() {
+		g.pop_frame(f)
+		g.b.ret_void()
+	} else {
+		value := g.b.load(g.llvm_type(f.result), g.address(f.result_storage), "defer.ret_val")
+		g.pop_frame(f)
+		g.b.ret(value)
+	}
+}
+
+fn (g *Generator) thunk_type() *llvm.Type {
+	return llvm.function_type(g.void_ty, []*llvm.Type{g.ptr_ty})
+}
+
+// Evaluates the receiver and arguments of a call now, and leaves the call
+// itself for the end of the function.
+fn (g *Generator) delayed_call(e *syntax.Expr, f *Func) void {
+	switch e.node {
+	case .call(call):
+		g.delay(e, call, f)
+	default:
+	}
+}
+
+fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
+	rc := g.res.calls[call]
+	base, receiver_type := g.call_receiver(call, rc)
+	var types []*sema.Type
+	if receiver_type != nil {
+		types = append(types, receiver_type)
+	}
+	is_tuple := len(call.args) == 1 && g.res.expr_types[call.args[0]].is_tuple()
+	if is_tuple {
+		types = append(types, ...g.call_params(rc, receiver_type))
+	} else {
+		for _, arg := range call.args {
+			ty := g.res.iface_coercions[arg]
+			if ty == nil {
+				ty = g.res.expr_types[arg]
+			}
+			types = append(types, ty)
+		}
+	}
+
+	// A panic or a call to a tracked function reports where the defer was written. In a tracked
+	// function that is its caller's location, which only exists at run time, so the environment keeps it.
+	var location *llvm.Value = nil
+	if rc.kind == .builtin_panic ||
+		(rc.kind == .direct || rc.kind == .method) && rc.func != nil && g.res.sigs[rc.func].track_caller {
+		location = g.call_location(f, e.span)
+	}
+	keeps_location := location != nil && !location.is_constant()
+
+	id := g.delayed_counter
+	g.delayed_counter++
+	env := g.nil_ptr
+	var env_type *llvm.Type = nil
+	if len(types) > 0 || keeps_location {
+		var fields []*llvm.Type
+		for _, ty := range types {
+			fields = append(fields, g.llvm_type(ty))
+		}
+		if keeps_location {
+			// Locations are constants outside the heap, so the collector need not trace this field.
+			fields = append(fields, g.ptr_ty)
+		}
+		env_type = g.ctx.struct_type(fields)
+		var offsets []i64
+		for i, ty := range types {
+			if ref_count(ty) > 0 {
+				offsets = g.add_ref_offsets(ty, i64(g.data.offset(env_type, i)), offsets)
+			}
+		}
+		size := i64(g.data.size(env_type))
+		desc := g.layout_desc(fmt.sprintf("deferEnv_%d", id), size, offsets)
+		g.report_escape(e.span, "deferred call environment", "retained until defer runs")
+		env = g.gc_alloc_size(f, size, desc, "call.env")
+		g.b.store(env, f.call_env_root)
+
+		// Store each value before evaluating the next, which may collect.
+		field := 0
+		if receiver_type != nil {
+			g.b.store(g.receiver(base, receiver_type, rc, f), g.b.field_ptr(env_type, env, field, ""))
+			field++
+		}
+		if is_tuple {
+			for _, value := range g.tuple_args(call.args[0], g.call_params(rc, receiver_type), f) {
+				g.b.store(value, g.b.field_ptr(env_type, env, field, ""))
+				field++
+			}
+		} else {
+			for _, arg := range call.args {
+				g.b.store(g.expr(arg, f), g.b.field_ptr(env_type, env, field, ""))
+				field++
+			}
+		}
+		if keeps_location {
+			g.b.store(location, g.b.field_ptr(env_type, env, field, ""))
+		}
+	}
+
+	thunk := g.mod.add_function(fmt.sprintf("__baf_defer_thunk_%d", id), g.thunk_type(), .internal)
+	g.apart(() => {
+		g.b.at_end(g.ctx.add_block(thunk, "entry"))
+		inputs := &CallInputs{location: location}
+		if keeps_location {
+			inputs.location = g.b.load(
+				g.ptr_ty, g.b.field_ptr(env_type, thunk.param(0), len(types), ""), "defer.loc",
+			)
+		}
+		for i, ty := range types {
+			value := g.b.load(g.llvm_type(ty), g.b.field_ptr(env_type, thunk.param(0), i, ""), "")
+			if i == 0 && receiver_type != nil {
+				inputs.receiver = value
+			} else {
+				inputs.args = append(inputs.args, value)
+			}
+		}
+		inner := new_func(thunk)
+		inner.shown_name = f.shown_name
+		inner.span = e.span
+		g.call(call, e, inner, inputs)
+		if !g.b.is_done() {
+			g.b.ret_void()
+		}
+	})
+
+	node := g.gc_alloc_size(f, i64(g.data.size(g.defer_node_ty)), g.defer_node_type_desc(), "defer.node")
+	head := f.defer_head
+	if f.iter_defer_head != nil {
+		head = f.iter_defer_head
+	}
+	g.b.store(g.b.load(g.ptr_ty, head, "defer.old_head"), g.b.field_ptr(g.defer_node_ty, node, 0, ""))
+	g.b.store(thunk, g.b.field_ptr(g.defer_node_ty, node, 1, ""))
+	g.b.store(env, g.b.field_ptr(g.defer_node_ty, node, 2, ""))
+	g.b.store(node, head)
+	if env_type != nil {
+		g.b.store(g.nil_ptr, f.call_env_root)
+	}
+	g.clear_temp_roots(f)
+}

@@ -1,0 +1,823 @@
+//! Turns a checked program into machine code with LLVM.
+
+import (
+	"baf/compiler/llvm"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"baf/compiler/target"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+)
+
+// How the functions and variables of std/runtime that are not generic are compiled.
+pub type RuntimeCode enum {
+	whole // with the program, which is the runtime itself or its tests
+	separate // not at all: the program links them from the prebuilt runtime
+	unit // into the prebuilt runtime
+}
+
+pub type Options struct {
+	pub module          str
+	pub is_optimized    bool
+	pub cpu             str // "generic", "native" or a name that LLVM knows; empty for "generic"
+	pub report_escapes  bool // print why objects are on the heap
+	pub runtime_code    RuntimeCode
+	// The prebuilt runtime's small functions, for an optimized program to inline.
+	pub runtime_bitcode []u8
+	pub test_results_fd i64 // or -1
+	pub gc_goal         i64
+	pub gc_memory_limit i64
+}
+
+// Where a variable is.
+type Storage struct {
+	ty         *sema.Type
+	ptr        *llvm.Value
+	name       str
+	is_slot    bool // in a root slot, which holds the reference itself
+	is_box     bool // on the heap, with its address in a root slot at ptr
+	is_capture bool // on the heap, with its address in a closure's environment at ptr
+	// The root slots that mirror the references in a variable outside the frame's roots.
+	root_base  i64
+	root_count i64
+}
+
+type LoopTarget struct {
+	break_block    *llvm.Block
+	continue_block *llvm.Block // nil for a switch
+	depth          i64 // the number of scopes outside
+}
+
+type SlotRange struct {
+	base  i64
+	count i64
+}
+
+type LocalRoots struct {
+	address *llvm.Value
+	first   i64
+	count   i64
+}
+
+// The instructions that set up the shadow stack frame of a function in an
+// optimized build, which optimize_gc_storage changes.
+type GcFrame struct {
+	func         *llvm.Value
+	storage      *llvm.Value
+	prev         *llvm.Value
+	count        *llvm.Value
+	init         *llvm.Value
+	push         *llvm.Value
+	pops         []*llvm.Value
+	slots        []*llvm.Value
+	locals       []LocalRoots
+	// Promoted objects that contain references. Each one is placed in the
+	// frame's root array so the collector scans its words while the frame
+	// is live.
+	root_objects []*llvm.Value
+}
+
+// An allocation that could move to the stack.
+type StackCandidate struct {
+	allocation  *llvm.Value
+	ty          *llvm.Type
+	has_refs    bool
+	span        syntax.Span
+	file        str
+	description str
+}
+
+// The state of the function that is being generated.
+type Func struct {
+	pkg               i64
+	value             *llvm.Value
+	decl              *syntax.FuncDecl // nil for closures
+	result            *sema.Type // nil for generated code
+	root_count        i64
+	var_root_count    i64
+	temp_root_count   i64
+	temp_root_cursor  i64
+	root_variables    bool // whether temporaries read from variables need roots
+	gc_frame          *llvm.Value
+	frame             *GcFrame // in an optimized build
+	gc_frame_type     *llvm.Type
+	gc_top_slot       *llvm.Value
+	roots_type        *llvm.Type
+	next_slot         i64
+	has_defers        bool
+	has_delayed_calls bool
+	call_env_root     *llvm.Value
+	defer_head        *llvm.Value
+	defer_exit        *llvm.Block
+	result_storage    *Storage
+	temp_slots        map[*syntax.Expr]SlotRange
+	iface_temp_slots  map[*syntax.Expr]i64
+	any_tuple_slots   map[*syntax.Expr]i64
+	active_temps      []i64
+	scopes            [][]*Storage
+	storage           map[*sema.Variable]*Storage
+	loops             []LoopTarget
+	// For a case of a `switch type` that binds an interface it found by lookup, the method table found.
+	switch_itabs      map[*syntax.Stmt]*llvm.Value
+	// The innermost expression or statement being generated, which the inserted checks report.
+	span              syntax.Span
+	shown_name        str // the function name that locations in this code show
+	caller_loc        *llvm.Value // the hidden location argument of a tracked function
+	// The innermost scope and the file in the debug info, or nil without any.
+	di_scope          *llvm.Metadata
+	di_file           *llvm.Metadata
+	di_builder        *llvm.DIBuilder
+	env_slot          *llvm.Value // the frame slot that holds a closure's environment
+	end               syntax.Loc // the end of the function, where deferred calls run
+	closure_count     i64 // names closures "outer.func1", "outer.func2", ...
+	// The state of a loop over an iterator function, inside the closure made of its body.
+	iter_state        *llvm.Value
+	iter_ret_flag     *llvm.Value
+	iter_ret_box      *llvm.Value
+	iter_defer_head   *llvm.Value
+	push_iter_slots   map[*syntax.Stmt]i64
+}
+
+fn new_func(value *llvm.Value) *Func {
+	return &Func{
+		value: value, temp_slots: map[*syntax.Expr]SlotRange{}, iface_temp_slots: map[*syntax.Expr]i64{},
+		any_tuple_slots: map[*syntax.Expr]i64{}, storage: map[*sema.Variable]*Storage{},
+		switch_itabs: map[*syntax.Stmt]*llvm.Value{}, push_iter_slots: map[*syntax.Stmt]i64{},
+	}
+}
+
+fn (f *Func) is_runtime() bool {
+	return f.decl != nil && f.decl.is_runtime
+}
+
+fn (f *Func) open_scope() void {
+	f.scopes = append(f.scopes, nil)
+}
+
+fn (f *Func) close_scope() void {
+	f.scopes = f.scopes[:len(f.scopes) - 1]
+}
+
+fn (f *Func) top_scope() []*Storage {
+	return f.scopes[len(f.scopes) - 1]
+}
+
+// Makes a variable, which is nil if it has no name, known in the innermost scope.
+fn (f *Func) declare(v *sema.Variable, vs *Storage) void {
+	f.scopes[len(f.scopes) - 1] = append(f.scopes[len(f.scopes) - 1], vs)
+	if v != nil {
+		f.storage[v] = vs
+	}
+}
+
+type Escape struct {
+	file        str
+	loc         syntax.Loc
+	description str
+	reason      str
+}
+
+type PendingFunc struct {
+	pkg  i64
+	decl *syntax.FuncDecl
+}
+
+type IfaceTarget struct {
+	iface *sema.Type
+	pkg   i64
+	key   *llvm.Value
+}
+
+// A key of a type's itab list with the table for it.
+type ItabEntry struct {
+	key  *llvm.Value
+	itab *llvm.Value
+}
+
+pub type Generator struct {
+	prog           *sema.Program
+	res            *sema.Result
+	opts           Options
+	diag           *syntax.Diagnostics
+	file           str // of the code being generated
+	arch           target.Arch
+	ctx            *llvm.Context
+	mod            *llvm.Module
+	b              *llvm.Builder
+	alloca_builder *llvm.Builder // adds variables to the entry of a function
+	machine        *llvm.TargetMachine
+	data           *llvm.TargetData
+	features       str // of the target machine
+
+	ptr_ty        *llvm.Type
+	i8_ty         *llvm.Type
+	i16_ty        *llvm.Type
+	i32_ty        *llvm.Type
+	i64_ty        *llvm.Type
+	f32_ty        *llvm.Type
+	f64_ty        *llvm.Type
+	bool_ty       *llvm.Type
+	void_ty       *llvm.Type
+	str_ty        *llvm.Type
+	slice_ty      *llvm.Type
+	type_desc_ty  *llvm.Type
+	iface_ty      *llvm.Type
+	fmt_arg_ty    *llvm.Type
+	gc_fast_ty    *llvm.Type
+	closure_ty    *llvm.Type
+	location_ty   *llvm.Type
+	defer_node_ty *llvm.Type
+	nil_ptr       *llvm.Value
+	rt            Runtime
+	attrs         Attrs
+
+	closure_counter i64
+	wrapper_counter i64
+	delayed_counter i64
+	itable_counter  i64
+	eq_counter      i64
+	defer_node_desc *llvm.Value
+	fmt_any_table   *llvm.Value
+	null_itab       *llvm.Value
+
+	struct_types        map[*sema.Type]*llvm.Type
+	type_descs          map[*sema.Type]*llvm.Value
+	eq_funcs            map[*sema.Type]*llvm.Value
+	itables             map[*sema.Type]map[*sema.Type]*llvm.Value
+	ithunks             map[*sema.Type]map[str]*llvm.Value
+	// Concrete types stored in an interface or any, and interfaces converted
+	// to at run time, in the order first seen.
+	boxed_types         []*sema.Type
+	is_boxed            map[*sema.Type]bool
+	iface_targets       []IfaceTarget
+	iface_keys          map[*sema.Type]map[i64]*llvm.Value
+	// How many boxed types and targets add_runtime_itabs has paired so far.
+	paired_types        i64
+	paired_targets      i64
+	runtime_itabs       map[*sema.Type][]ItabEntry
+	funcs               map[*syntax.FuncDecl]*llvm.Value
+	pending             []PendingFunc
+	preserving          []*llvm.Value // functions with a calling convention of their own
+	wrappers            map[*syntax.FuncDecl]map[*llvm.Value]*llvm.Value
+	bound_thunks        map[*syntax.FuncDecl]map[*llvm.Value]*llvm.Value
+	runner_bridges      map[*syntax.FuncDecl]*llvm.Value
+	locations           map[str]*llvm.Value
+	location_strings    map[str]*llvm.Value
+	may_gc_funcs        map[*syntax.FuncDecl]bool
+	gc_frames           map[*llvm.Value]*GcFrame
+	stack_candidates    []*StackCandidate
+	globals             []map[str]*Storage // of each package
+	global_vars         []*Storage // without the constants
+	static_objects      map[*sema.StaticObject]*llvm.Value
+	static_maps         []*sema.StaticObject
+	emitted_static_maps i64
+	static_init         *llvm.Block // the body of __baf_static_init, complete once every function is emitted
+	escapes             map[str]Escape
+
+	debug_units     map[str]DebugUnit // by package directory
+	debug_unit_list []DebugUnit
+	debug_files     map[str]*llvm.Metadata
+	debug_functions map[*llvm.Metadata]*llvm.Metadata // that lexical blocks are in
+	debug_types     map[*sema.Type]*llvm.Metadata
+}
+
+// Numbers of LLVM attributes and metadata kinds.
+type Attrs struct {
+	always_inline  u32
+	cold           u32
+	inline_hint    u32
+	naked          u32
+	no_inline      u32
+	no_merge       u32
+	no_return      u32
+	no_unwind      u32
+	opt_size       u32
+	sign_ext       u32
+	will_return    u32
+	zero_ext       u32
+	invariant_load u32
+	refs           u32
+}
+
+pub fn new_generator(prog *sema.Program, res *sema.Result, opts Options, diag *syntax.Diagnostics) *Generator {
+	ctx := llvm.new_context()
+	return &Generator{
+		prog: prog, res: res, opts: opts, diag: diag, ctx: ctx, mod: ctx.new_module(opts.module),
+		b: ctx.new_builder(), alloca_builder: ctx.new_builder(), struct_types: map[*sema.Type]*llvm.Type{},
+		type_descs: map[*sema.Type]*llvm.Value{}, eq_funcs: map[*sema.Type]*llvm.Value{},
+		itables: map[*sema.Type]map[*sema.Type]*llvm.Value{}, ithunks: map[*sema.Type]map[str]*llvm.Value{},
+		is_boxed: map[*sema.Type]bool{}, iface_keys: map[*sema.Type]map[i64]*llvm.Value{},
+		runtime_itabs: map[*sema.Type][]ItabEntry{}, funcs: map[*syntax.FuncDecl]*llvm.Value{},
+		wrappers: map[*syntax.FuncDecl]map[*llvm.Value]*llvm.Value{},
+		bound_thunks: map[*syntax.FuncDecl]map[*llvm.Value]*llvm.Value{},
+		runner_bridges: map[*syntax.FuncDecl]*llvm.Value{}, locations: map[str]*llvm.Value{},
+		location_strings: map[str]*llvm.Value{}, may_gc_funcs: map[*syntax.FuncDecl]bool{},
+		gc_frames: map[*llvm.Value]*GcFrame{}, static_objects: map[*sema.StaticObject]*llvm.Value{},
+		escapes: map[str]Escape{}, debug_units: map[str]DebugUnit{}, debug_files: map[str]*llvm.Metadata{},
+		debug_functions: map[*llvm.Metadata]*llvm.Metadata{}, debug_types: map[*sema.Type]*llvm.Metadata{},
+	}
+}
+
+fn (g *Generator) fail(message str) bool {
+	g.diag.error(syntax.Span{}, message)
+	return false
+}
+
+fn (g *Generator) report_escape(span syntax.Span, description str, reason str) void {
+	g.report_escape_in(g.file, span, description, reason)
+}
+
+fn (g *Generator) report_escape_in(file str, span syntax.Span, description str, reason str) void {
+	if !g.opts.report_escapes {
+		return
+	}
+	shown := file
+	if len(shown) == 0 {
+		shown = g.mod.identifier()
+	}
+	key := fmt.sprintf("%s:%d:%d:%s", shown, span.start.line, span.start.col, description)
+	if _, found := g.escapes[key]; !found {
+		g.escapes[key] = Escape{file: shown, loc: span.start, description: description, reason: reason}
+	}
+}
+
+fn compare_escapes(a Escape, b Escape) i64 {
+	if order := strings.compare(a.file, b.file); order != 0 {
+		return order
+	}
+	if a.loc.line != b.loc.line {
+		return i64(a.loc.line) - i64(b.loc.line)
+	}
+	if a.loc.col != b.loc.col {
+		return i64(a.loc.col) - i64(b.loc.col)
+	}
+	return strings.compare(a.description, b.description)
+}
+
+fn (g *Generator) print_escapes(prefix str) void {
+	all := make([]Escape, 0, len(g.escapes))
+	for _, e := range g.escapes {
+		all = append(all, e)
+	}
+	slices.sort_func(all, compare_escapes)
+	for _, e := range all {
+		line := fmt.sprintf(
+			"%s:%d:%d: %s%s escapes to heap (%s)\n", e.file, e.loc.line, e.loc.col, prefix, e.description, e.reason,
+		)
+		_, _ = os.stderr().write_string(line)
+	}
+}
+
+fn (g *Generator) is_unit() bool {
+	return g.opts.runtime_code == .unit
+}
+
+fn (g *Generator) init_attrs() void {
+	g.attrs = Attrs{
+		always_inline: llvm.attr_kind("alwaysinline"),
+		cold: llvm.attr_kind("cold"),
+		inline_hint: llvm.attr_kind("inlinehint"),
+		naked: llvm.attr_kind("naked"),
+		no_inline: llvm.attr_kind("noinline"),
+		no_merge: llvm.attr_kind("nomerge"),
+		no_return: llvm.attr_kind("noreturn"),
+		no_unwind: llvm.attr_kind("nounwind"),
+		opt_size: llvm.attr_kind("optsize"),
+		sign_ext: llvm.attr_kind("signext"),
+		will_return: llvm.attr_kind("willreturn"),
+		zero_ext: llvm.attr_kind("zeroext"),
+		invariant_load: g.ctx.metadata_kind("invariant.load"),
+		refs: g.ctx.metadata_kind("baf.refs"),
+	}
+}
+
+fn (g *Generator) set_attr(func *llvm.Value, kind u32) void {
+	func.add_attr(g.ctx.attribute(kind, 0))
+}
+
+fn (g *Generator) set_string_attr(func *llvm.Value, name str, value str) void {
+	func.add_attr(g.ctx.string_attr(name, value))
+}
+
+// Sets up LLVM for the target. Reports whether it supports it.
+fn (g *Generator) init_target() bool {
+	where := target.current()
+	g.arch = where.arch
+	llvm.initialize_host_target()
+	name := "X86"
+	if where.arch == .aarch64 {
+		name = "AArch64"
+	}
+	if where.arch != target.host().arch && !llvm.initialize_target(name) {
+		return g.fail(fmt.sprintf("unsupported target '%s'", where.triple))
+	}
+	machine_target := llvm.find_target(where.triple) catch err {
+		return g.fail(fmt.sprintf("LLVM target lookup failed: %s", err.error()))
+	}
+	cpu := "generic"
+	var features []str
+	if g.opts.cpu == "native" {
+		cpu = llvm.host_cpu_name()
+		features = append(features, llvm.host_cpu_features())
+	} else if len(g.opts.cpu) > 0 && g.opts.cpu != "generic" {
+		cpu = g.opts.cpu
+		if !machine_target.knows_cpu(where.triple, cpu) {
+			return g.fail(fmt.sprintf("unknown target CPU '%s'", cpu))
+		}
+	}
+	if where.arch == .aarch64 {
+		features = append(features, "-outline-atomics")
+	}
+	level := i32(0)
+	if g.opts.is_optimized {
+		level = 3
+	}
+	g.features = strings.join(features, ",")
+	g.machine = machine_target.new_machine(where.triple, cpu, g.features, level)
+	if g.machine == nil {
+		return g.fail("failed to create LLVM TargetMachine")
+	}
+	g.data = g.machine.data()
+	g.mod.set_target(where.triple, g.data)
+	return true
+}
+
+// Generates code for the program. Reports whether it succeeded; the
+// diagnostics say why not. If only_escapes is set, the only result is the
+// report of what is on the heap. Otherwise, prune drops the parts that nothing
+// uses and optimizes the rest in an optimized build.
+pub fn (g *Generator) generate(only_escapes bool, prune bool) bool {
+	if !g.init_target() {
+		return false
+	}
+	g.init_attrs()
+	g.init_debug_info()
+	g.init_types()
+	g.declare_runtime()
+	g.declare_structs()
+	g.declare_globals()
+	g.find_may_gc_funcs()
+
+	if !only_escapes && (g.prog.mode != .main || g.res.entry_main != nil) {
+		g.start_wrapper()
+		// The runtime's assembly may call these even if no Baf code does.
+		if g.opts.runtime_code != .separate {
+			g.each_func(func => {
+				if func.is_exported {
+					g.func(func)
+				}
+			})
+		}
+	} else {
+		g.each_func(func => {
+			if !func.is_extern && !func.is_intrinsic && g.res.sigs[func] != nil {
+				g.func(func)
+			}
+		})
+		for _, mono := range g.res.mono_funcs {
+			if !mono.decl.is_extern && !mono.decl.is_intrinsic && g.res.sigs[mono.decl] != nil {
+				g.func(mono.decl)
+			}
+		}
+	}
+
+	// A runtime itab can call methods not yet emitted, and their bodies can box
+	// more types or convert to more interfaces, so repeat until nothing is new.
+	emitted := 0
+	for {
+		for ; emitted < len(g.pending); emitted++ {
+			next := g.pending[emitted]
+			g.function(next.pkg, next.decl)
+		}
+		// Both have to run, even if the first finds something.
+		filled_maps := g.fill_static_maps()
+		if !g.add_runtime_itabs() && !filled_maps {
+			break
+		}
+	}
+	g.finish_runtime_itabs()
+	if !g.is_unit() {
+		g.static_roots()
+	}
+
+	g.match_calling_conventions()
+	g.lower_large_values()
+	g.align_packed_accesses()
+	if g.opts.is_optimized {
+		g.optimize_gc_storage()
+	}
+	if only_escapes {
+		g.print_escapes("hint: ")
+		return !g.diag.has_errors
+	}
+	g.print_escapes("")
+	g.insert_write_barriers()
+	g.finish_debug_info()
+	if g.is_unit() {
+		// Stack traces leave out the functions without debug info.
+		g.mod.strip_debug_info()
+	}
+	if err := g.mod.verify(); err != nil {
+		return g.fail(fmt.sprintf("LLVM IR verification failed:\n%s", err.error()))
+	}
+	if prune {
+		if !g.run_passes("globaldce") {
+			return false
+		}
+		if g.opts.is_optimized && len(g.opts.runtime_bitcode) > 0 && !g.link_runtime_bitcode() {
+			return false
+		}
+	}
+	if g.opts.is_optimized && !g.run_passes("default<O3>") {
+		return false
+	}
+	if g.is_unit() {
+		g.share_runtime_symbols()
+	}
+	return !g.diag.has_errors
+}
+
+fn (g *Generator) run_passes(passes str) bool {
+	if err := g.mod.run_passes(passes, g.machine); err != nil {
+		return g.fail(fmt.sprintf("LLVM failed: %s", err.error()))
+	}
+	return true
+}
+
+fn (g *Generator) each_func(use fn(*syntax.FuncDecl) void) void {
+	for _, pkg := range g.prog.packages {
+		for _, file := range pkg.files {
+			for _, decl := range file.ast.decls {
+				switch decl {
+				case .func(func):
+					use(func)
+				default:
+				}
+			}
+		}
+	}
+}
+
+// Gives everything in the prebuilt runtime that its small functions may use a
+// name that programs can refer to.
+fn (g *Generator) share_runtime_symbols() void {
+	for _, func := range g.mod.defined_functions() {
+		share(func)
+	}
+	for _, global := range g.mod.globals() {
+		if !global.is_declaration() && !global.is_global_constant() {
+			share(global)
+		}
+	}
+}
+
+fn share(value *llvm.Value) void {
+	if value.has_local_linkage() {
+		value.set_name(value.name() + ".rt")
+		value.set_linkage(.external)
+	}
+}
+
+// Functions of the prebuilt runtime with at most this many instructions are
+// worth inlining into programs.
+const max_inline_instructions i64 = 60
+
+fn (g *Generator) is_worth_inlining(func *llvm.Value) bool {
+	if func.has_attr(g.attrs.no_inline) || func.linkage() == i32(llvm.Linkage.available_externally) ||
+		func.linkage() == i32(llvm.Linkage.weak_any) || func.calling_conv() != llvm.conv_c {
+		return false
+	}
+	if func.has_attr(g.attrs.inline_hint) {
+		return true
+	}
+	count := 0
+	for _, block := range func.blocks() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			count++
+		}
+	}
+	return count <= max_inline_instructions
+}
+
+// Writes the functions of the prebuilt runtime that are worth inlining as
+// bitcode, without debug info, so that their code gets the location of the call.
+pub fn (g *Generator) write_runtime_bitcode(path str) bool {
+	mod := g.mod.clone()
+	defer mod.dispose()
+	mod.remove_asm()
+	for _, func := range mod.defined_functions() {
+		if !g.is_worth_inlining(func) {
+			func.delete_body()
+		}
+	}
+	for _, global := range mod.globals() {
+		if !global.is_declaration() && !global.has_local_linkage() {
+			global.set_initializer(nil)
+			global.set_linkage(.external)
+		}
+	}
+	if err := mod.run_passes("globaldce,strip-dead-prototypes", g.machine); err != nil {
+		return g.fail(fmt.sprintf("LLVM failed: %s", err.error()))
+	}
+	if !mod.write_bitcode(path) {
+		return g.fail(fmt.sprintf("cannot write '%s'", path))
+	}
+	return true
+}
+
+// Lets LLVM inline the prebuilt runtime's small functions. The linker resolves
+// the calls that remain.
+fn (g *Generator) link_runtime_bitcode() bool {
+	parsed := g.ctx.parse_bitcode(g.opts.runtime_bitcode) catch err {
+		return g.fail(fmt.sprintf("failed to parse the runtime's bitcode: %s", err.error()))
+	}
+	var functions []str
+	for _, func := range parsed.defined_functions() {
+		functions = append(functions, func.name())
+	}
+	if !g.mod.link(parsed) {
+		return g.fail("failed to link the runtime's bitcode")
+	}
+	for _, name := range functions {
+		func := g.mod.function(name)
+		if func != nil && !func.is_declaration() {
+			func.set_linkage(.available_externally)
+		}
+	}
+	if !g.res.uses_spawn {
+		threaded := g.mod.global("baf_rt_threaded")
+		if threaded != nil {
+			threaded.set_initializer(threaded.value_type().zero())
+			threaded.set_global_constant()
+			threaded.set_linkage(.available_externally)
+		}
+	}
+	if err := g.mod.verify(); err != nil {
+		return g.fail(fmt.sprintf("LLVM IR verification failed after linking the runtime:\n%s", err.error()))
+	}
+	return true
+}
+
+// Calls are emitted with the C calling convention. Gives each call to a
+// function with another convention, from @hint.PreserveMost, that convention.
+// Function values reach such a function through a wrapper that calls it.
+fn (g *Generator) match_calling_conventions() void {
+	for _, func := range g.preserving {
+		for _, user := range func.users() {
+			if !user.is_instruction() || !user.is_op(.call) || user.called() != func {
+				panic(fmt.sprintf(
+					"'%s' is used other than by a call, but has a calling convention that callers cannot know",
+					func.name(),
+				))
+			}
+			user.set_call_conv(func.calling_conv())
+		}
+	}
+}
+
+// Loads and stores are emitted with the natural alignment of their type. Lower
+// it for fields reached through a packed struct.
+fn (g *Generator) align_packed_accesses() void {
+	has_packed := false
+	for _, ty := range g.struct_types {
+		has_packed = has_packed || ty.is_packed()
+	}
+	if !has_packed {
+		return
+	}
+	for _, func := range g.mod.defined_functions() {
+		for _, block := range func.blocks() {
+			for inst := block.first(); inst != nil; inst = inst.next_inst() {
+				if inst.is_op(.load) {
+					inst.set_align(g.access_align(inst.operand(0), inst.align()))
+				} else if inst.is_op(.store) {
+					inst.set_align(g.access_align(inst.operand(1), inst.align()))
+				}
+			}
+		}
+	}
+}
+
+fn (g *Generator) access_align(ptr *llvm.Value, natural i64) i64 {
+	// Constant addresses may have been folded to byte offsets, which hide
+	// the struct type but leave an exact offset from a global.
+	base, offset := g.constant_offset(ptr)
+	if base.is_global_variable() {
+		align := base.align()
+		if align == 0 {
+			align = g.data.align(base.value_type())
+		}
+		if offset != 0 {
+			align = min(align, offset & -offset)
+		}
+		return min(natural, align)
+	}
+	for at := ptr; at.is_gep(); at = at.operand(0) {
+		source := at.gep_type()
+		if source.is_struct() && source.is_packed() {
+			return 1
+		}
+	}
+	return natural
+}
+
+fn min(a i64, b i64) i64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+pub fn (g *Generator) ir() str {
+	return g.mod.text()
+}
+
+// A split-stack prologue that finds no room sets r10 before it calls
+// __morestack, but the callers of a preserve_most or preserve_all function
+// keep values in r10 (and __morestack uses other registers they keep). So
+// such a function becomes a shim without the prologue, whose frame only saves
+// registers, around a C-convention body that has one.
+fn (g *Generator) split_preserving_functions() void {
+	for _, shim := range g.mod.defined_functions() {
+		conv := shim.calling_conv()
+		if conv != llvm.conv_preserve_most && conv != llvm.conv_preserve_all ||
+			shim.has_string_attr("baf-no-split-stack") {
+			continue
+		}
+		body := g.mod.add_function(shim.name() + ".body", shim.value_type(), .internal)
+		shim.copy_attrs_to(body)
+		g.set_attr(body, g.attrs.no_inline)
+		body.take_body(shim)
+		for i := range shim.param_count() {
+			body.param(i).take_name(shim.param(i))
+			shim.param(i).replace_uses(body.param(i))
+		}
+		body.set_subprogram(shim.subprogram())
+		shim.set_subprogram(nil)
+
+		b := g.ctx.new_builder()
+		b.at_end(g.ctx.add_block(shim, "entry"))
+		call := b.call(body, shim.params(), "")
+		body.copy_attrs_to_call(call)
+		if shim.value_type().result().is_void() {
+			b.ret_void()
+		} else {
+			b.ret(call)
+		}
+		b.dispose()
+		g.set_string_attr(shim, "baf-no-split-stack", "")
+	}
+}
+
+// Programs leave out the parts of the prebuilt runtime that they do not use,
+// for which each function and variable needs a section of its own. A group
+// gives it one, also for the jump tables of a function.
+fn (g *Generator) separate_sections() void {
+	for _, func := range g.mod.defined_functions() {
+		func.set_group(g.mod, func.name())
+	}
+	for _, global := range g.mod.globals() {
+		if global.is_declaration() {
+			continue
+		}
+		if global.linkage() == i32(llvm.Linkage.private_linkage) {
+			if global.initializer().ty().is_array() && global.initializer().ty().elem() == g.i8_ty {
+				continue // the linker merges strings, and drops those that nothing uses
+			}
+			global.set_linkage(.internal)
+		}
+		global.set_group(g.mod, global.name())
+	}
+}
+
+pub fn (g *Generator) write_object(path str) bool {
+	// Stack traces walk the chain of frame pointers. On x86-64, task stacks
+	// are segmented: each function checks for room and continues on a new
+	// segment when its frame does not fit (see the runtime's __morestack).
+	split_stack := g.arch == .x86_64
+	if split_stack {
+		g.split_preserving_functions()
+	}
+	for _, func := range g.mod.defined_functions() {
+		g.set_string_attr(func, "frame-pointer", "all")
+		if split_stack && !func.has_attr(g.attrs.naked) && !func.has_string_attr("baf-no-split-stack") {
+			g.set_string_attr(func, "split-stack", "")
+		}
+	}
+	if g.is_unit() {
+		g.separate_sections()
+	}
+	if err := g.machine.write_object(g.mod, path); err != nil {
+		return g.fail(fmt.sprintf("cannot write object file '%s': %s", path, err.error()))
+	}
+	return true
+}
+
+// Frees what LLVM allocated for the program.
+pub fn (g *Generator) dispose() void {
+	g.b.dispose()
+	g.alloca_builder.dispose()
+	g.mod.dispose()
+}
