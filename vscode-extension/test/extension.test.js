@@ -3,7 +3,8 @@ const path = require("node:path");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const { test } = require("node:test");
-const { parseDiagnostics, registerSuiteFeatures } = require("../extension");
+const { parseDiagnostics, registerSuiteFeatures, resolveTooling } = require("../extension");
+const { indexSource } = require("../symbols");
 const { registerFormatting } = require("../formatting");
 
 class Position {
@@ -135,4 +136,26 @@ process.stdout.write(input.trim() + "\n");
   doc.getText = () => "invalid";
   assert.deepEqual(await provider.provideDocumentFormattingEdits(doc, {}, token), []);
   assert.equal(require("../package.json").contributes.configurationDefaults["[baf]"]["editor.formatOnSave"], true);
+});
+
+test("the compiler is build/baf of the workspace, or else the installed one", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "baf-tooling-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const vscode = { workspace: {
+    getConfiguration: () => ({ get: (_, fallback) => fallback }),
+    getWorkspaceFolder: () => ({ uri: { fsPath: root } }),
+  } };
+  const uri = { fsPath: path.join(root, "main.baf") };
+  // Older checkouts built the compiler here, and may still have it.
+  await fs.mkdir(path.join(root, "build", "compiler"), { recursive: true });
+  await fs.writeFile(path.join(root, "build", "compiler", "baf"), "");
+  assert.equal(resolveTooling(uri, vscode).compilerPath, "baf");
+  await fs.writeFile(path.join(root, "build", "baf"), "");
+  assert.equal(resolveTooling(uri, vscode).compilerPath, path.join(root, "build", "baf"));
+});
+
+test("assembly functions are symbols", () => {
+  const index = indexSource('asm fn cpuid(leaf u32) void {\n\t"cpuid"\n\t"retq"\n}\n\nfn after() void {}\n');
+  const functions = index.symbols.filter(({ kind }) => kind === "Function");
+  assert.deepEqual(functions.map(({ signature }) => signature), ["asm fn cpuid(leaf u32) void", "fn after() void"]);
 });

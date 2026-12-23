@@ -23,7 +23,7 @@ function resolveTooling(docUri, vscodeApi) {
 
   if (root) {
     if (compilerPath === "baf") {
-      const localBin = path.join(root, "build", "compiler", "baf");
+      const localBin = path.join(root, "build", "baf");
       if (fs.existsSync(localBin)) {
         compilerPath = localBin;
       }
@@ -151,4 +151,5 @@ module.exports = {
   parseDiagnosticLine,
   parseDiagnostics,
   registerSuiteFeatures,
+  resolveTooling,
 };
