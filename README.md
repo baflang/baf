@@ -83,4 +83,4 @@ baffin serve docs
 
 ## License
 
-Baf is available under the [MIT License](LICENSE).
+Baf is available under the [MIT License](LICENSE). Releases also contain LLVM, LLD, musl and other software, under the licenses in [THIRD-PARTY-NOTICES.txt](compiler/THIRD-PARTY-NOTICES.txt).
