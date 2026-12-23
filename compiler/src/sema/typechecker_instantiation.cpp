@@ -507,7 +507,8 @@ const FuncDecl* TypeChecker::instantiate_generic_func(
 
     if (tmpl->is_attr) {
         // Checked now, because an attribute may be about to call it.
-        check_attr_func_instance(*cloned, *tmpl, pkg_id, file_imports, std::move(bindings), res);
+        check_apart(pkg_id, declaration_file(tmpl), file_imports, std::move(bindings), res,
+                    [&] { check_attr_func(*cloned, res); });
         return cloned;
     }
     mono_worklist_.push_back(MonoWorkItem{cloned, pkg_id, file_imports, std::move(bindings), declaration_file(tmpl)});
@@ -665,7 +666,7 @@ void TypeChecker::drain_mono_worklist(SemaResult& res) {
         ContextGuard guard(current_pkg_id_, item.pkg_id, current_file_imports_,
                            item.file_imports, type_param_scopes_);
         type_param_scopes_.push_back(std::move(item.type_bindings));
-        check_function(*item.decl, res);
+        if (!func_states_.contains(item.decl)) check_function(*item.decl, res);
         check_runtime_mode(*item.decl, res);
     }
     mono_worklist_.clear();

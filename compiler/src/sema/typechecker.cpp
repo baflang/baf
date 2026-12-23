@@ -151,6 +151,8 @@ std::optional<size_t> TypeChecker::lookup_import(const std::string& alias) const
 
 std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std::string_view std_package_path) {
     declaration_files_.clear();
+    func_states_.clear();
+    attrs_incomplete_pkg_.reset();
     SemaResult res;
     res.packages.resize(1);
     res.packages[0].id = 0;
@@ -505,15 +507,17 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
 
     push_scope(); // package-level globals scope
     check_globals(file, res.packages[0], res);
+    attrs_incomplete_pkg_ = current_pkg_id_;
     check_attr_funcs(file, res);
 
     defer_instance_attrs_ = false;
     check_pending_instance_attrs(res);
     check_declared_attrs(file, res);
+    attrs_incomplete_pkg_.reset();
 
     for (const auto& decl : file.decls) {
         if (const auto* fn = std::get_if<FuncDecl>(&decl.node)) {
-            if (!fn->is_extern && !fn->is_intrinsic && !fn->is_attr && res.func_sigs.contains(fn)) {
+            if (!fn->is_extern && !fn->is_intrinsic && !func_states_.contains(fn) && res.func_sigs.contains(fn)) {
                 check_function(*fn, res);
             }
             check_runtime_mode(*fn, res);
@@ -560,6 +564,8 @@ std::expected<SemaResult, std::string> TypeChecker::check_program(const Program&
 SemaResult TypeChecker::analyze_program(const Program& prog) {
     DiagnosticEngine::FileScope file_scope(diag_, {});
     declaration_files_.clear();
+    func_states_.clear();
+    attrs_incomplete_pkg_.reset();
     SemaResult res;
     res.packages.resize(prog.packages.size());
     scopes_.clear();

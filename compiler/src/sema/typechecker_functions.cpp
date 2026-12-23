@@ -123,6 +123,8 @@ void TypeChecker::check_source_caller(const CallExpr& call, const SemaResult& re
 void TypeChecker::check_function(const FuncDecl& fn, SemaResult& res) {
     FuncSig& sig = res.func_sigs.at(&fn);
     sig.source_file = diag_.file();
+    func_states_[&fn] = FuncState::Checking;
+    const size_t errors = error_count();
     const FuncDecl* outer_func = std::exchange(current_func_, &fn);
     FuncScopeFrame frame;
     frame.scope_base = scopes_.size();
@@ -163,6 +165,7 @@ void TypeChecker::check_function(const FuncDecl& fn, SemaResult& res) {
     pop_scope();
     func_frames_.pop_back();
     current_func_ = outer_func;
+    func_states_[&fn] = error_count() == errors ? FuncState::Checked : FuncState::Failed;
     if (func_frames_.empty()) {
         // Codegen keeps escaped locals on the heap. Runtime-mode functions cannot allocate, so
         // the runtime-mode check rejects their large locals instead.

@@ -405,6 +405,7 @@ void TypeChecker::register_package_declarations(const LoadedPackage& pkg, SemaRe
                 claim_top_name(cd->name, cd->span);
                 p_sema.globals[cd->name] = GlobalSymbol{pkg.id, cd->name, nullptr, cd->is_public, true};
             } else if (const auto* fn = std::get_if<FuncDecl>(&decl.node)) {
+                p_sema.decl_file_imports[fn] = current_file_imports_;
                 if (fn->receiver.has_value()) {
                     std::string st_name;
                     std::vector<std::string> param_names;
@@ -651,6 +652,7 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
     }
 
     // Attributes call these, so they are checked ahead of the other functions
+    attrs_incomplete_pkg_ = current_pkg_id_;
     for (const auto& lf : pkg.files) {
         diag_.set_file(lf.path);
         auto imp_it = pkg.file_imports.find(&lf.ast);
@@ -667,6 +669,7 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
         current_file_imports_ = (imp_it != pkg.file_imports.end()) ? &imp_it->second : nullptr;
         check_declared_attrs(lf.ast, res);
     }
+    attrs_incomplete_pkg_.reset();
 
     // Typecheck all function & method bodies
     for (const auto& lf : pkg.files) {
@@ -676,7 +679,7 @@ void TypeChecker::check_package(const LoadedPackage& pkg, SemaResult& res,
 
         for (const auto& decl : lf.ast.decls) {
             if (const auto* fn = std::get_if<FuncDecl>(&decl.node)) {
-                if (!fn->is_extern && !fn->is_intrinsic && !fn->is_attr && res.func_sigs.contains(fn)) {
+                if (!fn->is_extern && !fn->is_intrinsic && !func_states_.contains(fn) && res.func_sigs.contains(fn)) {
                     check_function(*fn, res);
                 }
                 check_runtime_mode(*fn, res);

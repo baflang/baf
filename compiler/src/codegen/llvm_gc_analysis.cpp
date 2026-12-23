@@ -192,7 +192,7 @@ void CodegenImpl::scan_stmt_may_gc(const Stmt* s, bool& direct_gc, std::vector<c
         } else if constexpr (std::is_same_v<T, CommaOkStmt>) {
             scan_expr(scan_expr, node.map_expr.get());
             scan_expr(scan_expr, node.key_expr.get());
-            if (node.is_short_decl && node.val_name != "_" && sema_.escaped_vars.contains(s)) {
+            if (node.is_short_decl && (sema_.escaped_vars.contains(s) || sema_.escaped_vars.contains(&node.ok_name))) {
                 direct_gc = true;
             }
         } else if constexpr (std::is_same_v<T, MultiAssignStmt>) {
@@ -731,6 +731,9 @@ void CodegenImpl::prescan_stmt(const Stmt* s, FuncCtx& fctx) {
             if (node.is_short_decl && node.val_name != "_") {
                 const Type* vty = sema_.stmt_types.at(s);
                 fctx.var_root_count += count_var_roots(s, vty);
+            }
+            if (node.is_short_decl && node.ok_name != "_") {
+                fctx.var_root_count += count_var_roots(&node.ok_name, sema_.types.bool_t());
             }
             fctx.temp_root_cursor = base_cursor;
         } else if constexpr (std::is_same_v<T, MultiAssignStmt>) {

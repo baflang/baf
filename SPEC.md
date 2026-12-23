@@ -354,8 +354,21 @@ pub type Account struct {
   - Arguments follow the rules of an ordinary call, so variants, `{...}` literals, variadic and spread arguments work. They can use constants but not package-level variables.
   - The function may take one type parameter. `@name(...)` sets it to the annotated type: the type of the field, the declared struct or enum, or the target of the alias. Its constraint is checked too. An ordinary call gives it explicitly, `text<str>(.req)`.
   - `panic(message)` with a `str` rejects the use: the message is reported as a compile-time error at the annotation.
-  - The body can use numbers, `bool`, `str`, enums, structs and slices, local variables, assignment, `if`, `for`, `range` over slices, strings and integers, `switch`, `comptime if`, `len`, indexing, slicing, numeric conversions, `unsafe.size_of`, `unsafe.align_of`, `panic`, and calls to other `attr` functions. Anything else, such as reading through a pointer, calling a function value, maps, arrays, closures, assignment to slice elements, `append`, `has_attr` or a call to a function that is not `attr`, is an error where the function is declared, or for a generic one, when it is instantiated.
-  - Out-of-range indexes, division by zero, and calls that run or nest for too long are errors at the annotation.
+  - The function runs during the build and can call any ordinary function, including those of other packages, with pointers, maps, closures, `append` and `defer` working as at run time. A library can so check an argument with the code that uses it later:
+
+    ```baf
+    pub attr fn regexp(pattern str) Regexp {
+        _ = re.compile(pattern) catch err { panic(err.error()) }
+        return Regexp{pattern: pattern}
+    }
+
+    @regexp("[a-z") // error: '@regexp': regexp: unclosed character class at byte 4
+    ```
+
+  - It cannot use package-level variables, start tasks, do I/O, print, make system calls, call an `extern` function outside those that `std/strings` and `std/regexp` need, or format floats. What the body of the `attr` function does itself is reported where it is declared, or for a generic one, when it is instantiated. What a function it calls does is reported at the annotation, with the calls that led there, and only if that code is reached.
+  - The attributes of a package are collected before its functions can see them, so code that runs for one cannot use `has_attr`, `type_attr`, `attrs_of` or the attribute members of a field on a type of that package or on a generic type.
+  - Out-of-range indexes, nil pointers, division by zero, a panic in a called function, and code that runs for too long, nests too deeply or uses too much memory are errors at the annotation.
+  - The result is stored in the program, so it cannot hold a slice with elements, a map, an interface value, an enum payload, or a closure made by the function.
   - It can return a function that it was given, and make objects with `&T{...}`, as described below.
   - An `attr` function cannot be a method, `extern`, `intrinsic` or `runtime`, and cannot return an attribute the compiler acts on, such as `unsafe.Packed` or those of `std/hint`. At run time it can be called like any other function.
 - **Functions in attributes:** a value of an attribute can hold a function, given by name or as a lambda. The lambda is stored at compile time and runs at run time, so its body is ordinary code without the limits of an `attr` function. It can use package-level names, and the type parameters of a generic type it is written on, but there are no local variables for it to capture. Parameter types and the return type come from the parameter or field it is given to.

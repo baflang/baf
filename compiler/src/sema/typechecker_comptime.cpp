@@ -581,6 +581,7 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
     }
     if (const auto* call = std::get_if<CallExpr>(&e->node)) {
         if (auto cty = try_check_comptime_call(*call, e, res)) {
+            if (*cty == nullptr) return std::nullopt; // reported
             res.expr_types[e] = *cty;
             if (auto cit = res.comptime_expr_values.find(e); cit != res.comptime_expr_values.end()) {
                 return cit->second;
@@ -729,7 +730,8 @@ void add_nearer_attrs(std::vector<AttrInstance>& attrs, std::vector<AttrInstance
 
 const std::vector<AttrInstance>& TypeChecker::type_attrs(const Type* type, SemaResult& res) {
     static const std::vector<AttrInstance> none;
-    check_pending_instance_attrs(res);
+    // While those of a package are collected, a function only gets here for a type that is complete.
+    if (!attrs_incomplete_pkg_ || func_frames_.empty()) check_pending_instance_attrs(res);
     if (type->is_enum()) return type->enum_info->attrs;
     if (type->is_struct()) return type->struct_info->attrs;
     return none;
@@ -889,11 +891,13 @@ void TypeChecker::for_each_comptime_item(const ComptimeRange& range, const std::
                                                        "range fields_of<T>()'", range.field));
             return;
         }
+        if (!can_read_attrs(field->struct_type, range.span, "attrs")) return;
         attrs = field->struct_type->struct_info->fields[field->field_index].attrs;
     } else {
         const Type* target_ty = resolve_type_expr(range.target_type.get(), res);
         if (target_ty == nullptr) return;
         if (range.kind == Kind::TypeAttrs) {
+            if (!can_read_attrs(target_ty, range.span, "attrs_of")) return;
             attrs = type_attrs(target_ty, res);
         } else {
             const bool is_variants = range.kind == Kind::Variants;
@@ -904,7 +908,7 @@ void TypeChecker::for_each_comptime_item(const ComptimeRange& range, const std::
                                                is_variants ? "an enum" : "a struct", target_ty->name));
                 return;
             }
-            if (!is_variants) check_pending_instance_attrs(res);
+            if (!is_variants && !attrs_incomplete_pkg_) check_pending_instance_attrs(res);
             const size_t count = is_variants ? target_ty->enum_info->variants.size()
                                              : target_ty->struct_info->fields.size();
             for (size_t i = 0; i < count; ++i) {
@@ -1048,6 +1052,7 @@ std::optional<const Type*> TypeChecker::try_check_comptime_call(
                                        std::format("'{}' requires an 'attr' struct type, got '{}'", id->name, t2->name));
                     return nullptr;
                 }
+                if (!can_read_attrs(t1, call_expr->span, id->name)) return nullptr;
                 const AttrInstance* found = nullptr;
                 for (const auto& a : type_attrs(t1, res)) {
                     if (a.type == t2) {
@@ -1116,6 +1121,7 @@ std::optional<const Type*> TypeChecker::try_check_comptime_call(
                                                fe->field, attr_ty->name));
                 return nullptr;
             }
+            if (!can_read_attrs(binding->struct_type, call_expr->span, fe->field)) return nullptr;
             const StructFieldInfo& sf = binding->struct_type->struct_info->fields[binding->field_index];
             const AttrInstance* found = nullptr;
             for (const auto& a : sf.attrs) {

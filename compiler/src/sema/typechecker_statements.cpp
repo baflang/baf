@@ -160,9 +160,17 @@ void TypeChecker::check_stmt(const Stmt& stmt, SemaResult& res) {
                     declare_local(node.val_name, mty->val, false, &stmt, stmt.span, res, node.val_span);
                 }
                 if (node.ok_name != "_") {
-                    declare_local(node.ok_name, res.types.bool_t(), false, &stmt, stmt.span, res, node.ok_span);
+                    declare_local(node.ok_name, res.types.bool_t(), false, &node.ok_name, stmt.span, res, node.ok_span);
                 }
             } else {
+                auto& targets = res.comma_ok_targets[&stmt];
+                for (const auto& [name, decl] : {std::pair{&node.val_name, &targets.first},
+                                                 std::pair{&node.ok_name, &targets.second}}) {
+                    const auto found = *name != "_" ? lookup_var_with_scope(*name) : std::nullopt;
+                    if (!found) continue;
+                    record_closure_capture(*name, found->first, found->second, res);
+                    *decl = found->first.decl_node;
+                }
                 if (node.val_name != "_") {
                     auto ve = lookup_var(node.val_name);
                     if (ve) record_editor_hover(res, node.val_span, ve->type, node.val_name);

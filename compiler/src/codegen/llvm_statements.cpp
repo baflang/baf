@@ -106,7 +106,7 @@ void CodegenImpl::emit_stmt(const Stmt& stmt, FuncCtx& fctx) {
                     fctx.scopes.back().emplace(node.val_name, vs);
                 }
                 if (node.ok_name != "_") {
-                    VarStorage os = alloc_local_var(fctx, node.ok_name, sema_.types.bool_t(), nullptr);
+                    VarStorage os = alloc_local_var(fctx, node.ok_name, sema_.types.bool_t(), &node.ok_name, stmt.span);
                     builder_.CreateStore(ok_val, get_var_addr(os));
                     fctx.scopes.back().emplace(node.ok_name, os);
                 }

@@ -434,7 +434,11 @@ pub type User struct {
 
 An attribute can also hold a function. The lambda below is stored at compile time and runs when `validate` calls it,
 so it is ordinary code that can use maps, `append` and any package. `&T{...}` gives each annotation a variable of its
-own, which can keep something worth computing once, such as a compiled regular expression:
+own, which can keep something worth computing once, such as a compiled regular expression.
+
+An `attr fn` can call ordinary functions, which then run during the build. Here `regexp` compiles the pattern only to
+check it, so `@regexp("[a-z")` does not build: `'@regexp': regexp: unclosed character class at byte 4`. Code that does
+I/O, starts tasks or uses package-level variables cannot run there.
 
 ```baf title="checks.baf"
 import (
@@ -463,6 +467,7 @@ pub attr type Regexp struct {
 }
 
 pub attr fn regexp(pattern str) Regexp {
+    _ = re.compile(pattern) catch err { panic(err.error()) }
     return Regexp{pattern: pattern, compiled: &Compiled{}}
 }
 

@@ -11,6 +11,7 @@ add_library(baf_compiler STATIC
     src/parser/parser_lookahead.cpp
     src/parser/parser_statements.cpp
     src/parser/parser_types.cpp
+    src/sema/comptime_evaluator.cpp
     src/sema/typechecker.cpp
     src/sema/typechecker_assignments.cpp
     src/sema/typechecker_attr_functions.cpp

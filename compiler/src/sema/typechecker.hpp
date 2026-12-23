@@ -235,6 +235,8 @@ struct SemaResult {
     std::unordered_map<const Stmt*, const Type*> stmt_types;
     std::unordered_map<const Stmt*, std::vector<const Type*>> multi_stmt_types;
     std::unordered_set<const Expr*> multi_redecl_targets;
+    // The declarations of the variables that `v, ok = m[k]` assigns to; null for `_` and package-level ones.
+    std::unordered_map<const Stmt*, std::pair<const void*, const void*>> comma_ok_targets;
     std::unordered_map<const VarDecl*, const Type*> global_var_types;
     std::unordered_map<const ConstDecl*, const Type*> global_const_types;
     std::unordered_map<const CallExpr*, ResolvedCall> calls;
@@ -558,9 +560,15 @@ private:
     // Checks the attribute functions of a file, which must happen before attributes call them.
     void check_attr_funcs(const File& file, SemaResult& res);
     void check_attr_func(const FuncDecl& fn, SemaResult& res);
-    void check_attr_func_instance(const FuncDecl& fn, const FuncDecl& tmpl, size_t pkg_id,
-                                  const std::unordered_map<std::string, size_t>* file_imports,
-                                  std::unordered_map<std::string, const Type*> bindings, SemaResult& res);
+    // Runs check to check a function on its own, while another may be half checked.
+    void check_apart(size_t pkg_id, std::string_view file, const std::unordered_map<std::string, size_t>* file_imports,
+                     std::unordered_map<std::string, const Type*> bindings, SemaResult& res,
+                     const std::function<void()>& check);
+    // Makes sure that the body of fn is checked, so that an attribute can run it now. Returns what
+    // stops that, if anything: an empty string after an error that was reported.
+    std::optional<std::string> prepare_for_comptime(const FuncDecl& fn, SemaResult& res);
+    // Reports an error and returns false in a function that is checked before the attributes of type are known.
+    bool can_read_attrs(const Type* type, SourceSpan span, std::string_view name);
     // Checks `@func(...)`, and returns the type of the attribute it makes, or null after an error.
     const Type* check_attr_call(const Expr& expr, const Type* annotated, SemaResult& res);
     std::optional<ConstVal> eval_attr_call(const Expr& expr, const Type* annotated, SemaResult& res);
@@ -699,6 +707,11 @@ private:
     bool defer_instance_attrs_ = false;
     // The attribute functions checked so far, and whether each can be called.
     std::unordered_map<const FuncDecl*, bool> attr_funcs_;
+    // The package whose attributes are being collected, which calls functions.
+    std::optional<size_t> attrs_incomplete_pkg_;
+    const FuncDecl* attrs_error_func_ = nullptr; // the last one that can_read_attrs reported
+    enum class FuncState { Checking, Failed, Checked };
+    std::unordered_map<const FuncDecl*, FuncState> func_states_; // of the functions whose bodies were reached
     std::map<std::pair<const FuncDecl*, std::vector<const Type*>>, const FuncDecl*> mono_func_cache_;
     std::map<std::pair<const Type*, std::string>, GenericMethodTemplate> generic_methods_;
     std::vector<MonoWorkItem> mono_worklist_;
