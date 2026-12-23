@@ -16,6 +16,13 @@ RUN prefix=/usr/lib/llvm23; \
         echo "Alpine has LLVM $installed; update LLVM_VERSION from $LLVM_VERSION" >&2; \
         exit 1; \
     fi; \
+    # LLD refers to every target in these lists, which would link them all into Baf. \
+    case "$(uname -m)" in \
+        x86_64) target=X86 ;; \
+        aarch64) target=AArch64 ;; \
+    esac; \
+    sed -i -E "/^LLVM_[A-Z_]+\\(/{/\\($target\\)/!d}" "$prefix"/include/llvm/Config/*.def; \
+    grep -q "^LLVM_TARGET($target)" "$prefix/include/llvm/Config/Targets.def"; \
     mkdir /tmp/llvm; \
     curl -fsSL "https://github.com/llvm/llvm-project/archive/refs/tags/llvmorg-${LLVM_VERSION}.tar.gz" \
         | tar -xz -C /tmp/llvm --strip-components=1 --wildcards \
