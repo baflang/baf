@@ -41,7 +41,9 @@ while [[ $# -gt 0 ]]; do
         --strip) STRIP=--strip ;;
         -o)
             [[ $# -ge 2 ]] || die "missing argument after -o"
-            OUT="$(realpath -m "$2")"
+            # The realpath of BusyBox does not take a file that does not exist.
+            mkdir -p "$(dirname "$2")"
+            OUT="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
             shift
             ;;
         *) die "unknown option '$1'" ;;
