@@ -201,12 +201,6 @@ fn test_lsp_hover_and_format(t *testing.T) void {
 	harness.equal(t, "hover range", show_range(found.obj["range"]), "2:12-2:16")
 	t.assert(hover(0).kind == .null, "there is no hover for a space")
 
-	// The extension asks about text that differs from the document.
-	types := c.request("baf/hovers", fmt.sprintf(
-		"{\"textDocument\":{\"uri\":%s},\"text\":%s}", quote(uri_of(main)), quote("fn main() void {\n\tn := 1\n\t_ = n\n}\n"),
-	)).obj["result"].arr
-	harness.equal(t, "types", fmt.sprintf("%d %s", len(types), types[0].obj["signatures"].arr[0].s), "2 n i64")
-
 	edits := c.request("textDocument/formatting", document(main)).obj["result"].arr
 	t.assert(len(edits) == 0, "the file is formatted")
 	c.change(main, "fn main() void {\n_ = 1\n}\n")
@@ -337,17 +331,35 @@ fn test_lsp_import_choices(t *testing.T) void {
 	circular := "fn main() void {\n\tloop.turn()\n}\n"
 	harness.equal(t, "circular", c.add_imports(main, circular), circular)
 
-	paths := c.importable(main, "log")
-	harness.equal(t, "options", strings.join(paths, " "), "baf_e2e/app/a/log baf_e2e/app/b/log log")
+	// Member completion on unimported `log.` offers options from non-circular packages.
+	c.change(main, "fn main() void {\n\tlog.\n}\n")
+	log_items := c.request_at("textDocument/completion", main, 1, 5).obj["result"].arr
+	var log_paths []str
+	seen_paths := map[str]bool{}
+	for _, item := range log_items {
+		p := item.obj["labelDetails"].obj["description"].s
+		if p != "" && !seen_paths[p] {
+			seen_paths[p] = true
+			log_paths = append(log_paths, p)
+		}
+	}
+	slices.sort_func(log_paths, strings.compare)
+	harness.equal(t, "options", strings.join(log_paths, " "), "baf_e2e/app/a/log baf_e2e/app/b/log log")
 	c.stop()
 }
 
-// Returns the paths of the packages called name that a file could import, or of all.
-fn (c *Client) importable(path str, name str) []str {
-	options := c.request("baf/imports", fmt.sprintf(
-		"{\"textDocument\":{\"uri\":%s},\"name\":\"%s\"}", quote(uri_of(path)), name,
-	)).obj["result"].arr
-	return slices.map(options, option => option.obj["path"].s)
+// Returns the paths of the unimported packages offered by completion for prefix.
+fn (c *Client) importable_via_completion(path str, prefix str) []str {
+	c.change(path, "fn main() void {\n\t" + prefix + "\n}\n")
+	items := c.request_at("textDocument/completion", path, 1, 1 + len(prefix)).obj["result"].arr
+	var paths []str
+	for _, item := range items {
+		p := item.obj["labelDetails"].obj["description"].s
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths
 }
 
 // Dependencies in baf.toml can be imported before any file does so. The server
@@ -370,10 +382,14 @@ fn test_lsp_dependencies(t *testing.T) void {
 	main := dir.join("editor/main.baf")
 	c, _ := start(t, dir, "{}")
 	c.open(main, "")
-	found := slices.filter(c.importable(main, ""), path => strings.has_prefix(path, "example.com/"))
+	found := slices.filter(c.importable_via_completion(main, "d"), path => strings.has_prefix(path, "example.com/"))
 	harness.equal(t, "all", strings.join(found, " "), "example.com/db example.com/db/pool example.com/later")
-	harness.equal(t, "by name", strings.join(c.importable(main, "db"), " "), name)
-	harness.equal(t, "not in the cache", strings.join(c.importable(main, "later"), " "), "")
+	c.change(main, "fn main() void {\n\tdb.\n}\n")
+	db_items := c.request_at("textDocument/completion", main, 1, 4).obj["result"].arr
+	harness.equal(t, "by name", fmt.sprintf("%d:%s", len(db_items), db_items[0].obj["label"].s), "1:connect")
+	c.change(main, "fn main() void {\n\tlater.\n}\n")
+	later_items := c.request_at("textDocument/completion", main, 1, 7).obj["result"].arr
+	harness.equal(t, "not in the cache", fmt.sprintf("%d", len(later_items)), "0")
 	text := "fn main() void {\n\tdb.connect()\n}\n"
 	harness.equal(t, "on save", c.add_imports(main, text), "import \"example.com/db\"\n\n" + text)
 	c.stop()
@@ -410,5 +426,268 @@ fn test_lsp_unused_imports(t *testing.T) void {
 	} {
 		harness.equal(t, "stays", c.remove_imports(main, text), text)
 	}
+	c.stop()
+}
+
+fn (c *Client) request_at(method str, path str, line i64, character i64) json.Value {
+	return c.request(method, fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s},\"position\":{\"line\":%d,\"character\":%d}}",
+		quote(uri_of(path)), line, character,
+	))
+}
+
+fn test_lsp_full_hover_and_definitions(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	dir.write("editor/dep/value.baf", "//! Dep helpers.\n\n// Returns a fixed number.\npub fn value() i64 {\n\treturn 42\n}\n")
+	main := dir.join("editor/main.baf")
+	src := "import \"baf_e2e/editor/dep\"\n\n" +
+		"// A 2D point.\ntype Point struct {\n\tpub x i64 // horizontal\n\tpub y i64\n}\n\n" +
+		"// Sums coordinates.\nfn (p *Point) sum() i64 {\n\treturn p.x + p.y\n}\n\n" +
+		"type Kind enum {\n\tzero\n\tone\n}\n\n" +
+		"fn main() void {\n\tp := &Point{x: dep.value(), y: 2}\n\tk := Kind.one\n\t_ = p.sum()\n\t_ = k\n}\n"
+	dir.write("editor/main.baf", src)
+	c, _ := start(t, dir, "{}")
+	c.open(main, src)
+
+	// Struct hover includes full declaration and doc comment.
+	h := c.request_at("textDocument/hover", main, 19, 8).obj["result"].obj["contents"].obj["value"].s
+	t.assert(strings.contains(h, "type Point struct"), "struct hover should include declaration: " + h)
+	t.assert(strings.contains(h, "A 2D point."), "struct hover should include doc comment: " + h)
+
+	// Field hover on trailing comment via named struct literal key `x:`.
+	hf := c.request_at("textDocument/hover", main, 19, 13).obj["result"].obj["contents"].obj["value"].s
+	t.assert(strings.contains(hf, "pub x i64"), "field hover should include field decl: " + hf)
+	t.assert(strings.contains(hf, "horizontal"), "field hover should include trailing comment: " + hf)
+
+	// Imported function hover includes doc comment and signature.
+	hdep := c.request_at("textDocument/hover", main, 19, 21).obj["result"].obj["contents"].obj["value"].s
+	t.assert(strings.contains(hdep, "pub fn value() i64"), "imported fn hover: " + hdep)
+	t.assert(strings.contains(hdep, "Returns a fixed number."), "imported fn doc: " + hdep)
+
+	// Imported package hover includes `//!` package doc.
+	hpkg := c.request_at("textDocument/hover", main, 19, 17).obj["result"].obj["contents"].obj["value"].s
+	t.assert(strings.contains(hpkg, "Dep helpers."), "package hover should include //! doc: " + hpkg)
+
+	// Method hover includes receiver signature and doc.
+	hm := c.request_at("textDocument/hover", main, 21, 8).obj["result"].obj["contents"].obj["value"].s
+	t.assert(strings.contains(hm, "fn (p *Point) sum() i64"), "method hover: " + hm)
+	t.assert(strings.contains(hm, "Sums coordinates."), "method doc: " + hm)
+
+	// Go to definition on `dep.value` jumps to dep/value.baf line 3.
+	def := c.request_at("textDocument/definition", main, 19, 21).obj["result"]
+	harness.equal(t, "def uri", def.obj["uri"].s, uri_of(dir.join("editor/dep/value.baf")))
+	harness.equal(t, "def line", fmt.sprintf("%d", i64(def.obj["range"].obj["start"].obj["line"].num)), "3")
+
+	// Go to definition on `dep` namespace jumps to dep/value.baf line 0.
+	pdef := c.request_at("textDocument/definition", main, 19, 17).obj["result"]
+	harness.equal(t, "pkg def uri", pdef.obj["uri"].s, uri_of(dir.join("editor/dep/value.baf")))
+	harness.equal(t, "pkg def line", fmt.sprintf("%d", i64(pdef.obj["range"].obj["start"].obj["line"].num)), "0")
+
+	// Go to definition on enum variant `Kind.one` jumps to line 15.
+	vdef := c.request_at("textDocument/definition", main, 20, 12).obj["result"]
+	harness.equal(t, "variant def line", fmt.sprintf("%d", i64(vdef.obj["range"].obj["start"].obj["line"].num)), "15")
+
+	// Go to typeDefinition on local variable `p` (type *Point) jumps to `Point` on line 3.
+	tdef := c.request_at("textDocument/typeDefinition", main, 21, 5).obj["result"]
+	harness.equal(t, "type def uri", tdef.obj["uri"].s, uri_of(main))
+	harness.equal(t, "type def line", fmt.sprintf("%d", i64(tdef.obj["range"].obj["start"].obj["line"].num)), "3")
+
+	// Document symbols list structs (with children), enums (with variants), methods, functions.
+	ds := c.request("textDocument/documentSymbol", document(main)).obj["result"].arr
+	var sym_names []str
+	for _, item := range ds {
+		sym_names = append(sym_names, item.obj["name"].s)
+	}
+	harness.equal(t, "doc symbols", strings.join(sym_names, ","), "Point,(*Point).sum,Kind,main")
+	t.assert(len(ds[0].obj["children"].arr) == 2, "Point should have 2 field children")
+	t.assert(len(ds[2].obj["children"].arr) == 2, "Kind should have 2 variant children")
+
+	// Workspace symbols find `value` across packages.
+	ws := c.request("workspace/symbol", "{\"query\":\"val\"}").obj["result"].arr
+	found_val := false
+	for _, item := range ws {
+		if item.obj["name"].s == "value" {
+			found_val = true
+		}
+	}
+	t.assert(found_val, "workspace/symbol should find dep.value")
+	c.stop()
+}
+
+fn test_lsp_references_implementation_and_rename(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	dep_path := dir.join("editor/dep/value.baf")
+	dir.write("editor/dep/value.baf", "pub type Greeter interface {\n\tgreet() str\n}\n\npub type Bot struct {\n\tpub tag str\n}\n\npub fn (b *Bot) greet() str {\n\treturn b.tag\n}\n\npub fn value() i64 {\n\treturn 1\n}\n")
+	main := dir.join("editor/main.baf")
+	src := "import \"baf_e2e/editor/dep\"\n\nfn run(g dep.Greeter) str {\n\treturn g.greet()\n}\n\nfn main() void {\n\tb := &dep.Bot{tag: \"hi\"}\n\t_ = run(b)\n\t_ = b.tag\n\t_ = dep.value()\n}\n"
+	dir.write("editor/main.baf", src)
+	c, _ := start(t, dir, "{}")
+	c.open(main, src)
+	c.open(dep_path, dir.read("editor/dep/value.baf"))
+
+	// References to `Bot.tag` across dep and main (decl + b.tag + struct literal key + b.tag in main).
+	refs := c.request("textDocument/references", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s},\"position\":{\"line\":9,\"character\":8},\"context\":{\"includeDeclaration\":true}}",
+		quote(uri_of(main)),
+	)).obj["result"].arr
+	harness.equal(t, "tag refs count", fmt.sprintf("%d", len(refs)), "4")
+
+	// Implementation of interface `Greeter` finds `Bot`.
+	impls := c.request_at("textDocument/implementation", dep_path, 0, 10).obj["result"].arr
+	harness.equal(t, "iface impls count", fmt.sprintf("%d", len(impls)), "1")
+	harness.equal(t, "iface impl line", fmt.sprintf("%d", i64(impls[0].obj["range"].obj["start"].obj["line"].num)), "4")
+
+	// Implementation of interface method `Greeter.greet` finds `Bot.greet`.
+	mimpls := c.request_at("textDocument/implementation", dep_path, 1, 2).obj["result"].arr
+	harness.equal(t, "method impls count", fmt.sprintf("%d", len(mimpls)), "1")
+	harness.equal(t, "method impl line", fmt.sprintf("%d", i64(mimpls[0].obj["range"].obj["start"].obj["line"].num)), "8")
+
+	// Prepare rename on `dep.Bot.tag` succeeds.
+	prep := c.request_at("textDocument/prepareRename", main, 9, 8).obj["result"]
+	harness.equal(t, "prepareRename placeholder", prep.obj["placeholder"].s, "tag")
+
+	// Rename `tag` -> `label` updates both dep/value.baf and main.baf.
+	ren := c.request("textDocument/rename", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s},\"position\":{\"line\":9,\"character\":8},\"newName\":\"label\"}",
+		quote(uri_of(main)),
+	)).obj["result"].obj["changes"]
+	harness.equal(t, "rename dep edits", fmt.sprintf("%d", len(ren.obj[uri_of(dep_path)].arr)), "2")
+	harness.equal(t, "rename main edits", fmt.sprintf("%d", len(ren.obj[uri_of(main)].arr)), "2")
+
+	// Rename implicit import `dep` -> `d` inserts explicit alias and updates references in main.baf.
+	iren := c.request("textDocument/rename", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s},\"position\":{\"line\":10,\"character\":6},\"newName\":\"d\"}",
+		quote(uri_of(main)),
+	)).obj["result"].obj["changes"].obj[uri_of(main)].arr
+	has_alias_insert := false
+	for _, ed := range iren {
+		if ed.obj["newText"].s == "d " {
+			has_alias_insert = true
+		}
+	}
+	t.assert(has_alias_insert, "renaming implicit import should insert explicit alias")
+	t.assert(len(iren) == 4, fmt.sprintf("expected 4 edits for import rename, got %d", len(iren)))
+	c.stop()
+}
+
+fn test_lsp_signature_help_and_completion(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	main := dir.join("editor/main.baf")
+	src := "import \"fmt\"\n\n// Adds two numbers.\nfn add(a i64, b i64) i64 {\n\treturn a + b\n}\n\ntype Box struct {\n\tpub width i64\n\tpub height i64\n}\n\nfn (b *Box) area() i64 {\n\treturn b.width * b.height\n}\n\ntype Color enum {\n\tred\n\tgreen\n}\n\nfn main() void {\n\t_ = add(1, \n}\n"
+	dir.write("editor/main.baf", src)
+	c, _ := start(t, dir, "{}")
+	c.open(main, src)
+
+	// Signature help inside incomplete call `add(1, ` shows second parameter active.
+	sh := c.request_at("textDocument/signatureHelp", main, 22, 12).obj["result"]
+	sigs := sh.obj["signatures"].arr
+	harness.equal(t, "sig count", fmt.sprintf("%d", len(sigs)), "1")
+	harness.equal(t, "sig label", sigs[0].obj["label"].s, "fn add(a i64, b i64) i64")
+	harness.equal(t, "active param", fmt.sprintf("%d", i64(sh.obj["activeParameter"].num)), "1")
+	harness.equal(t, "param count", fmt.sprintf("%d", len(sigs[0].obj["parameters"].arr)), "2")
+
+	// Variadic signature help clamps activeParameter to last parameter.
+	c.change(main, "import \"fmt\"\n\nfn main() void {\n\t_ = fmt.sprintf(\"%s %d\", \"a\", 1, \n}\n")
+	vsh := c.request_at("textDocument/signatureHelp", main, 3, 34).obj["result"]
+	harness.equal(t, "variadic active", fmt.sprintf("%d", i64(vsh.obj["activeParameter"].num)), "1")
+
+	// Member completion on struct value (`b.`) returns fields and methods.
+	member_src := "type Box struct {\n\tpub width i64\n\tpub height i64\n}\n\nfn (b *Box) area() i64 {\n\treturn b.width * b.height\n}\n\nfn main() void {\n\tb := &Box{width: 2, height: 3}\n\t_ = b.\n}\n"
+	c.change(main, member_src)
+	comp := c.request_at("textDocument/completion", main, 11, 7).obj["result"].arr
+	var labels []str
+	for _, item := range comp {
+		labels = append(labels, item.obj["label"].s)
+	}
+	slices.sort_func(labels, strings.compare)
+	harness.equal(t, "member completions", strings.join(labels, ","), "area,height,width")
+
+	// Struct literal field completion omits already-set fields (`Box{width: 1, `).
+	lit_src := "type Box struct {\n\tpub width i64\n\tpub height i64\n}\n\nfn main() void {\n\t_ = Box{width: 1, }\n}\n"
+	c.change(main, lit_src)
+	lcomp := c.request_at("textDocument/completion", main, 6, 19).obj["result"].arr
+	harness.equal(t, "struct lit completion", fmt.sprintf("%d:%s", len(lcomp), lcomp[0].obj["label"].s), "1:height")
+
+	// Auto-import member completion on unimported package (`strings.`).
+	c.change(main, "fn main() void {\n\t_ = strings.\n}\n")
+	acomp := c.request_at("textDocument/completion", main, 1, 13).obj["result"].arr
+	found_upper := false
+	for _, item := range acomp {
+		if item.obj["label"].s == "to_upper" && len(item.obj["additionalTextEdits"].arr) > 0 {
+			found_upper = true
+		}
+	}
+	t.assert(found_upper, "auto-import completion should offer strings.to_upper with import edit")
+
+	// Inferred lambda parameter completion (`apply(u => u.)`).
+	lambda_src := "type User struct {\n\tpub name str\n}\n\nfn apply(f fn(User) void) void {}\n\nfn main() void {\n\tapply(u => u.)\n}\n"
+	c.change(main, lambda_src)
+	lam_comp := c.request_at("textDocument/completion", main, 7, 14).obj["result"].arr
+	harness.equal(t, "lambda param completion", fmt.sprintf("%d:%s", len(lam_comp), lam_comp[0].obj["label"].s), "1:name")
+
+	// Enum shorthand completion inside switch (`case .`).
+	enum_src := "type Color enum {\n\tred\n\tgreen\n}\n\nfn main() void {\n\tc := Color.red\n\tswitch c {\n\tcase .\n\t}\n}\n"
+	c.change(main, enum_src)
+	ecomp := c.request_at("textDocument/completion", main, 8, 7).obj["result"].arr
+	var elabels []str
+	for _, item := range ecomp {
+		elabels = append(elabels, item.obj["label"].s)
+	}
+	slices.sort_func(elabels, strings.compare)
+	harness.equal(t, "enum shorthand completion", strings.join(elabels, ","), "green,red")
+	c.stop()
+}
+
+fn test_lsp_rename_edge_cases(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	dir.write("plat/os.linux.baf", "pub fn current_os() str { return \"linux\" }\n")
+	dir.write("plat/os.darwin.baf", "pub fn current_os() str { return \"darwin\" }\n")
+	linux_path := dir.join("plat/os.linux.baf")
+	darwin_path := dir.join("plat/os.darwin.baf")
+	c, _ := start(t, dir, "{}")
+	c.open(linux_path, dir.read("plat/os.linux.baf"))
+
+	// Target-specific API rename updates alternate platform file too.
+	ren := c.request("textDocument/rename", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s},\"position\":{\"line\":0,\"character\":8},\"newName\":\"platform_name\"}",
+		quote(uri_of(linux_path)),
+	)).obj["result"].obj["changes"]
+	harness.equal(t, "linux edit", fmt.sprintf("%d", len(ren.obj[uri_of(linux_path)].arr)), "1")
+	harness.equal(t, "darwin edit", fmt.sprintf("%d", len(ren.obj[uri_of(darwin_path)].arr)), "1")
+
+	// Local rename rejects same-scope collision.
+	local_path := dir.join("editor/main.baf")
+	c.open(local_path, "fn main() void {\n\ta := 1\n\tb := 2\n\t_ = a + b\n}\n")
+	bad := c.request("textDocument/rename", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s},\"position\":{\"line\":1,\"character\":1},\"newName\":\"b\"}",
+		quote(uri_of(local_path)),
+	))
+	t.assert(bad.obj["error"].kind == .object, "renaming to existing local in same scope should fail")
+	c.stop()
+}
+
+fn test_lsp_semantic_tokens_and_incremental_sync(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	main := dir.join("editor/main.baf")
+	src := "type Item struct {\n\tpub id i64\n}\n\nfn main() void {\n\tx := Item{id: 1}\n\t_ = x.id\n}\n"
+	dir.write("editor/main.baf", src)
+	c, caps := start(t, dir, "{}")
+	harness.equal(t, "incremental sync kind", fmt.sprintf("%d", i64(caps.obj["capabilities"].obj["textDocumentSync"].obj["change"].num)), "2")
+	c.open(main, src)
+
+	toks := c.request("textDocument/semanticTokens/full", document(main)).obj["result"].obj["data"].arr
+	t.assert(len(toks) > 0 && len(toks) % 5 == 0, "semantic tokens should be non-empty 5-tuples")
+
+	// Incremental change: replace `x.id` with `x.missing` on line 6.
+	c.notify("textDocument/didChange", fmt.sprintf(
+		"{\"textDocument\":{\"uri\":%s,\"version\":2},\"contentChanges\":[{\"range\":{\"start\":{\"line\":6,\"character\":7},\"end\":{\"line\":6,\"character\":9}},\"text\":\"missing\"}]}",
+		quote(uri_of(main)),
+	))
+	c.expect_diagnostics(main, "6:5-6:14 1 struct 'Item' has no field or method 'missing'")
 	c.stop()
 }

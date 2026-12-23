@@ -31,7 +31,7 @@ Remaining work for Baf across language features, networking, tooling, and librar
 ## 3. Tooling
 
 - [ ] **Package-level incremental builds.** Reuse unchanged package objects ([cache.baf](compiler/driver/cache.baf)).
-- [ ] **Compiler-backed LSP.** `baf lsp` ([lsp.baf](compiler/driver/lsp.baf)) has diagnostics, formatting, hover types, and adding and removing imports. Definition, references and rename need the positions of names in the syntax tree; completion needs a parser that keeps what it read of incomplete code. Then remove the JS source index of [vscode-extension](vscode-extension/README.md).
+- [x] **Compiler-backed LSP.** `baf lsp` ([lsp.baf](compiler/driver/lsp.baf)) provides diagnostics, formatting, hover, completion, signature help, definition, type definition, implementation, references, document/workspace symbols, semantic tokens, rename, incremental sync, and adding/removing imports. The JS source index in [vscode-extension](vscode-extension/README.md) has been removed.
 
 ## 4. Later
 

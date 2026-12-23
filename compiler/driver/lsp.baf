@@ -31,6 +31,7 @@ type Analysis struct {
 	diagnostics []syntax.Diagnostic
 	hovers      []HoverItem
 	loaded      *LoadedProgram // or nil if it could not be loaded
+	res         *sema.Result // or nil if it could not be loaded
 }
 
 // A file that is open in the editor.
@@ -53,6 +54,7 @@ type LanguageServer struct {
 	check_on_save   bool
 	check_on_change bool
 	documents       map[str]*Document // by URI
+	workspace_roots []str // canonical paths of workspace folders
 	revision        i64 // counts the changes of files
 	queue           []*Document // to check, the first one first
 	due             i64 // when to check them, as a monotonic time
@@ -152,19 +154,62 @@ fn (s *LanguageServer) answer(id json.Value, method str, params json.Value) void
 		respond(id, json.null_val())
 	case "textDocument/codeAction":
 		respond(id, s.import_actions(s.document_of(params), params))
-	case "baf/imports":
-		respond(id, s.import_options(s.document_of(params), params.obj["name"].s))
-	case "baf/hovers":
-		respond(id, s.hovers_in(s.document_of(params), params.obj["text"].s))
 	case "textDocument/formatting":
 		respond(id, s.format(s.document_of(params)))
 	case "textDocument/hover":
-		hover, found := s.hover(s.document_of(params), params.obj["position"])
+		hover, found := s.full_hover(s.document_of(params), params.obj["position"])
 		if found {
 			respond(id, hover)
 		} else {
 			respond(id, json.null_val())
 		}
+	case "textDocument/definition":
+		loc, found := s.definition(s.document_of(params), params.obj["position"])
+		if found {
+			respond(id, loc)
+		} else {
+			respond(id, json.null_val())
+		}
+	case "textDocument/typeDefinition":
+		loc, found := s.type_definition(s.document_of(params), params.obj["position"])
+		if found {
+			respond(id, loc)
+		} else {
+			respond(id, json.null_val())
+		}
+	case "textDocument/documentSymbol":
+		respond(id, s.document_symbols(s.document_of(params)))
+	case "workspace/symbol":
+		respond(id, s.workspace_symbols(params.obj["query"].s))
+	case "textDocument/references":
+		respond(id, s.references(s.document_of(params), params))
+	case "textDocument/implementation":
+		respond(id, s.implementation(s.document_of(params), params.obj["position"]))
+	case "textDocument/prepareRename":
+		res, err := s.prepare_rename(s.document_of(params), params.obj["position"])
+		if err != nil {
+			respond_error(id, lsp_invalid_params, err.error())
+		} else {
+			respond(id, res)
+		}
+	case "textDocument/rename":
+		edit, err := s.rename(s.document_of(params), params)
+		if err != nil {
+			respond_error(id, lsp_invalid_params, err.error())
+		} else {
+			respond(id, edit)
+		}
+	case "textDocument/signatureHelp":
+		help, found := s.signature_help(s.document_of(params), params.obj["position"])
+		if found {
+			respond(id, help)
+		} else {
+			respond(id, json.null_val())
+		}
+	case "textDocument/completion":
+		respond(id, s.completion(s.document_of(params), params))
+	case "textDocument/semanticTokens/full":
+		respond(id, s.semantic_tokens(s.document_of(params)))
 	default:
 		respond_error(id, lsp_method_not_found, fmt.sprintf("unknown method '%s'", method))
 	}
@@ -181,12 +226,35 @@ fn (s *LanguageServer) initialize(id json.Value, params json.Value) void {
 		}
 	}
 	s.can_watch = capabilities.obj["workspace"].obj["didChangeWatchedFiles"].obj["dynamicRegistration"].b
+	for _, folder := range params.obj["workspaceFolders"].arr {
+		if path := path_of_uri(folder.obj["uri"].s); path != "" {
+			s.workspace_roots = append(s.workspace_roots, canonical(path))
+		}
+	}
+	if len(s.workspace_roots) == 0 {
+		if root_uri := params.obj["rootUri"].s; root_uri != "" {
+			if path := path_of_uri(root_uri); path != "" {
+				s.workspace_roots = append(s.workspace_roots, canonical(path))
+			}
+		} else if root_path := params.obj["rootPath"].s; root_path != "" {
+			s.workspace_roots = append(s.workspace_roots, canonical(root_path))
+		}
+	}
 	s.configure(params.obj["initializationOptions"])
 	respond(id, InitializeResult{
 		capabilities: ServerCapabilities{
 			position_encoding: encoding, formatting: true, hover: true,
+			definition: true, type_definition: true, implementation: true,
+			references: true, document_symbol: true, workspace_symbol: true,
+			rename: RenameOptions{prepare_provider: true},
+			semantic_tokens: SemanticTokensOptions{legend: semantic_token_legend(), full: true},
+			signature_help: SignatureHelpOptions{
+				trigger_characters: []str{"(", ","},
+				retrigger_characters: []str{","},
+			},
+			completion: CompletionOptions{trigger_characters: []str{"."}},
 			code_action: CodeActionOptions{kinds: []str{"quickfix", add_imports_kind, remove_imports_kind}},
-			sync: SyncOptions{open_close: true, change: 1, save: true}, // 1 sends all of the text
+			sync: SyncOptions{open_close: true, change: 2, save: true}, // 2 supports incremental and full changes
 		},
 		info: ServerInfo{name: "baf", version: version},
 	})
@@ -243,7 +311,17 @@ fn (s *LanguageServer) notice(method str, params json.Value) void {
 		if doc == nil || len(changes) == 0 {
 			return
 		}
-		doc.text = changes[len(changes) - 1].obj["text"].s
+		for _, change := range changes {
+			range_val := change.obj["range"]
+			new_text := change.obj["text"].s
+			if range_val.kind == .object {
+				start := s.encoding.offset(doc.text, read_position(range_val.obj["start"]))
+				end := s.encoding.offset(doc.text, read_position(range_val.obj["end"]))
+				doc.text = doc.text[:start] + new_text + doc.text[end:]
+			} else {
+				doc.text = new_text
+			}
+		}
 		doc.version = i64(item.obj["version"].num)
 		s.revision++
 		if s.check_on_change {
@@ -274,6 +352,7 @@ fn (s *LanguageServer) notice(method str, params json.Value) void {
 		if s.documents[uri] != nil {
 			s.enqueue(s.documents[uri], 0)
 		}
+	case "$/cancelRequest":
 	default:
 	}
 }
@@ -346,6 +425,7 @@ fn (s *LanguageServer) analyze(doc *Document, text str) (*Analysis, map[str]bool
 	pkg := loaded.program.packages[loaded.program.root]
 	diag := &syntax.Diagnostics{}
 	res := sema.check(loaded.program, diag, doc.path)
+	result.res = res
 	result.diagnostics = diag.all
 	result.hovers = hover_items(res, pkg, doc.path)
 	for _, file := range pkg.files {
@@ -476,46 +556,4 @@ fn (s *LanguageServer) current_analysis(doc *Document) *Analysis {
 	}
 	analysis, _ := s.analyze(doc, doc.text)
 	return analysis
-}
-
-// Answers the request `baf/hovers` of the VS Code extension, which completes
-// members of variables. Returns what there is to show in text, a version of
-// doc that differs from the editor's where that has a syntax error.
-fn (s *LanguageServer) hovers_in(doc *Document, text str) []HoverItem {
-	var hovers []HoverItem
-	if doc != nil && doc.path != "" {
-		if text == doc.text {
-			hovers = s.current_analysis(doc).hovers
-		} else {
-			analysis, _ := s.analyze(doc, text)
-			hovers = analysis.hovers
-		}
-	}
-	if hovers == nil {
-		return []HoverItem{}
-	}
-	return hovers
-}
-
-// Returns the types of the variable or lambda arrow at a position, if there is one.
-fn (s *LanguageServer) hover(doc *Document, position json.Value) (LspHover, bool) {
-	if doc == nil || doc.path == "" {
-		return LspHover{}, false
-	}
-	offset := s.encoding.offset(doc.text, read_position(position))
-	for _, item := range s.current_analysis(doc).hovers {
-		if item.start <= offset && offset < item.end {
-			value := ""
-			for _, signature := range item.signatures {
-				value += "```baf\n" + signature + "\n```\n"
-			}
-			return LspHover{
-				contents: MarkupContent{kind: "markdown", value: value},
-				place: LspRange{
-					start: s.encoding.position_at(doc.text, item.start), end: s.encoding.position_at(doc.text, item.end),
-				},
-			}, true
-		}
-	}
-	return LspHover{}, false
 }

@@ -1,0 +1,927 @@
+// Compiler-backed hover, go-to-definition, go-to-type-definition, document symbols,
+// and workspace symbols for `baf lsp`.
+
+import (
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// Finds the source file for path in a loaded program, or nil.
+fn find_source_file(loaded *LoadedProgram, path str) *sema.SourceFile {
+	if loaded == nil {
+		return nil
+	}
+	for _, pkg := range loaded.program.packages {
+		for _, file := range pkg.files {
+			if file.path == path {
+				return file
+			}
+		}
+	}
+	return nil
+}
+
+// Finds the symbol references in file covering byte offset.
+// Prefers exact interior matches (`start <= offset < end`), falling back to `offset == end`.
+fn refs_at_offset(res *sema.Result, file str, offset i64) []sema.SymbolRef {
+	if res == nil {
+		return nil
+	}
+	var inside []sema.SymbolRef
+	var at_end []sema.SymbolRef
+	for _, ref := range res.refs {
+		if ref.file != file {
+			continue
+		}
+		start := i64(ref.span.start.offset)
+		end := i64(ref.span.end.offset)
+		if start <= offset && offset < end {
+			inside = append(inside, ref)
+		} else if start < end && offset == end {
+			at_end = append(at_end, ref)
+		}
+	}
+	hits := inside
+	if len(hits) == 0 {
+		hits = at_end
+	}
+	if len(hits) <= 1 {
+		return hits
+	}
+	// Keep the narrowest span.
+	best := i64(hits[0].span.end.offset - hits[0].span.start.offset)
+	for _, ref := range hits[1:] {
+		width := i64(ref.span.end.offset - ref.span.start.offset)
+		if width < best {
+			best = width
+		}
+	}
+	var narrow []sema.SymbolRef
+	for _, ref := range hits {
+		if i64(ref.span.end.offset - ref.span.start.offset) == best {
+			narrow = append(narrow, ref)
+		}
+	}
+	return narrow
+}
+
+// Builds a TypeNamer for a file in a loaded program.
+fn namer_for(analysis *Analysis, file_path str) *TypeNamer {
+	pkg := analysis.loaded.program.packages[analysis.loaded.program.root]
+	namer := &TypeNamer{res: analysis.res, pkg: pkg.id}
+	for _, sf := range pkg.files {
+		if sf.path == file_path {
+			namer.imports = sf.imports
+		}
+	}
+	return namer
+}
+
+// Returns the file in pkg that carries `//!` package docs, or its first file.
+fn package_entry_file(pkg *sema.SourcePackage) *sema.SourceFile {
+	if pkg == nil || len(pkg.files) == 0 {
+		return nil
+	}
+	for _, file := range pkg.files {
+		if file_package_doc(file.source) != "" {
+			return file
+		}
+	}
+	return pkg.files[0]
+}
+
+// Finds the AST declaration in def_file whose name_span matches def_span.
+fn find_decl_in_file(sf *sema.SourceFile, def_span syntax.Span) (syntax.Decl, bool) {
+	if sf == nil || sf.ast == nil {
+		return .none, false
+	}
+	for _, d := range sf.ast.decls {
+		switch d {
+		case .func(f):
+			if f.name_span.start.offset == def_span.start.offset {
+				return d, true
+			}
+		case .struct_decl(s):
+			if s.name_span.start.offset == def_span.start.offset {
+				return d, true
+			}
+		case .interface_decl(i):
+			if i.name_span.start.offset == def_span.start.offset {
+				return d, true
+			}
+		case .enum_decl(e):
+			if e.name_span.start.offset == def_span.start.offset {
+				return d, true
+			}
+		case .alias(a):
+			if a.name_span.start.offset == def_span.start.offset {
+				return d, true
+			}
+		case .var_decl(g):
+			if g.name_span.start.offset == def_span.start.offset {
+				return d, true
+			}
+		case .const_decl(g):
+			if g.name_span.start.offset == def_span.start.offset {
+				return d, true
+			}
+		case .none:
+		}
+	}
+	return .none, false
+}
+
+// Finds the import statement in sf for an import alias or span.
+fn find_import_in_file(sf *sema.SourceFile, ref sema.SymbolRef, prog *sema.Program) (syntax.Import, bool) {
+	if sf == nil || sf.ast == nil {
+		return syntax.Import{}, false
+	}
+	for _, imp := range sf.ast.imports {
+		if imp.alias_span.start.offset == ref.span.start.offset ||
+			imp.path_span.start.offset == ref.span.start.offset {
+			return imp, true
+		}
+	}
+	for _, imp := range sf.ast.imports {
+		if imp.alias != "" && imp.alias == ref.name {
+			return imp, true
+		}
+		if imp.alias == "" && ref.pkg >= 0 && ref.pkg < len(prog.packages) {
+			if dep, ok := sf.imports[ref.name]; ok && dep == ref.pkg {
+				target := prog.packages[ref.pkg]
+				if target.std_path == imp.path || filepath.base(target.dir) == ref.name &&
+					(imp.path == ref.name || strings.has_suffix(imp.path, "/" + ref.name)) {
+					return imp, true
+				}
+			}
+		}
+	}
+	return syntax.Import{}, false
+}
+
+// Formats rich markdown hover content for resolved symbol references at one position.
+fn hover_for_refs(analysis *Analysis, doc *Document, refs []sema.SymbolRef) (str, bool) {
+	ref := refs[0]
+	for _, candidate := range refs {
+		if candidate.ty != nil {
+			ref = candidate
+			break
+		}
+	}
+	namer := namer_for(analysis, doc.path)
+	prog := analysis.loaded.program
+
+	switch ref.kind {
+	case .local_var, .param:
+		sigs := map[str]bool{}
+		for _, r := range refs {
+			if r.ty != nil {
+				sigs[r.name + " " + namer.name(r.ty)] = true
+			}
+		}
+		if len(sigs) == 0 {
+			return format_hover_markdown(ref.name, ""), true
+		}
+		value := ""
+		for _, sig := range sorted_keys(sigs) {
+			value += "```baf\n" + sig + "\n```\n"
+		}
+		if sf := find_source_file(analysis.loaded, ref.def_file); sf != nil {
+			// Check for a leading comment above the local declaration's line.
+			line_start := strings.last_index_byte(sf.source[:i64(ref.def_span.start.offset)], '\n') + 1
+			doc_text := leading_doc(sf.source, sf.comments, line_start)
+			if doc_text != "" {
+				value += "\n" + doc_text + "\n"
+			}
+		}
+		return value, true
+
+	case .pkg_import:
+		cur_sf := find_source_file(analysis.loaded, doc.path)
+		code := "import \"" + ref.name + "\""
+		doc_text := ""
+		if imp, ok := find_import_in_file(cur_sf, ref, prog); ok {
+			if imp.alias != "" {
+				code = fmt.sprintf("import %s \"%s\"", imp.alias, imp.path)
+			} else {
+				code = fmt.sprintf("import \"%s\"", imp.path)
+			}
+			if cur_sf != nil {
+				doc_text = leading_doc(cur_sf.source, cur_sf.comments, i64(imp.span.start.offset))
+			}
+		}
+		value := format_hover_markdown(code, doc_text)
+		if ref.pkg >= 0 && ref.pkg < len(prog.packages) {
+			for _, pdoc := range package_docs(prog.packages[ref.pkg]) {
+				value += "\n" + pdoc + "\n"
+			}
+		}
+		return value, true
+
+	case .builtin_type, .builtin_func:
+		if info, ok := find_builtin(ref.name); ok {
+			return format_hover_markdown(info.signature, info.doc), true
+		}
+		return format_hover_markdown(ref.name, ""), true
+
+	case .type_param:
+		if sf := find_source_file(analysis.loaded, ref.def_file); sf != nil {
+			// Show the TypeParam's full source (including constraint) if found.
+			for _, d := range sf.ast.decls {
+				var tparams []syntax.TypeParam
+				switch d {
+				case .func(f):
+					tparams = f.type_params
+				case .struct_decl(s):
+					tparams = s.type_params
+				case .interface_decl(i):
+					tparams = i.type_params
+				case .enum_decl(e):
+					tparams = e.type_params
+				case .alias(a):
+					tparams = a.type_params
+				default:
+				}
+				for _, tp := range tparams {
+					if tp.name_span.start.offset == ref.def_span.start.offset {
+						return format_hover_markdown(span_text(sf.source, tp.span), ""), true
+					}
+				}
+			}
+		}
+		return format_hover_markdown(ref.name, ""), true
+
+	case .field:
+		sf := find_source_file(analysis.loaded, ref.def_file)
+		if sf != nil {
+			for _, d := range sf.ast.decls {
+				switch d {
+				case .struct_decl(s):
+					if s.name != ref.owner {
+						continue
+					}
+					for _, f := range s.fields {
+						if f.name_span.start.offset == ref.def_span.start.offset {
+							code := span_text(sf.source, f.span)
+							if ref.ty != nil && len(s.type_params) > 0 {
+								prefix := ""
+								if f.is_public {
+									prefix = "pub "
+								}
+								code = prefix + f.name + " " + namer.name(ref.ty)
+							}
+							doc_text := decl_doc(sf.source, sf.comments, f.attrs, f.span)
+							if doc_text == "" {
+								doc_text = trailing_doc(sf.source, sf.comments, i64(f.span.end.offset))
+							}
+							return format_hover_markdown(code, doc_text), true
+						}
+					}
+				default:
+				}
+			}
+		}
+		if ref.ty != nil {
+			return format_hover_markdown(ref.name + " " + namer.name(ref.ty), ""), true
+		}
+		return format_hover_markdown(ref.name, ""), true
+
+	case .interface_method:
+		if ref.def_file == "" && ref.owner == "error" && ref.name == "error" {
+			return format_hover_markdown("error() str", "Returns the error message."), true
+		}
+		sf := find_source_file(analysis.loaded, ref.def_file)
+		if sf != nil {
+			for _, d := range sf.ast.decls {
+				switch d {
+				case .interface_decl(i):
+					if i.name != ref.owner {
+						continue
+					}
+					for _, m := range i.methods {
+						if m.name_span.start.offset == ref.def_span.start.offset {
+							code := span_text(sf.source, m.span)
+							doc_text := leading_doc(sf.source, sf.comments, i64(m.span.start.offset))
+							if doc_text == "" {
+								doc_text = trailing_doc(sf.source, sf.comments, i64(m.span.end.offset))
+							}
+							return format_hover_markdown(code, doc_text), true
+						}
+					}
+				default:
+				}
+			}
+		}
+		return format_hover_markdown(ref.name, ""), true
+
+	case .enum_variant:
+		sf := find_source_file(analysis.loaded, ref.def_file)
+		if sf != nil {
+			for _, d := range sf.ast.decls {
+				switch d {
+				case .enum_decl(e):
+					if e.name != ref.owner {
+						continue
+					}
+					for _, v := range e.variants {
+						if v.name_span.start.offset == ref.def_span.start.offset {
+							code := e.name + "." + span_text(sf.source, v.span)
+							doc_text := leading_doc(sf.source, sf.comments, i64(v.span.start.offset))
+							if doc_text == "" {
+								doc_text = trailing_doc(sf.source, sf.comments, i64(v.span.end.offset))
+							}
+							return format_hover_markdown(code, doc_text), true
+						}
+					}
+				default:
+				}
+			}
+		}
+		return format_hover_markdown(ref.owner + "." + ref.name, ""), true
+
+	default:
+		sf := find_source_file(analysis.loaded, ref.def_file)
+		if sf != nil {
+			if decl, ok := find_decl_in_file(sf, ref.def_span); ok {
+				switch decl {
+				case .func(f):
+					code := func_header(sf.source, f)
+					doc_text := decl_doc(sf.source, sf.comments, f.attrs, f.span)
+					return format_hover_markdown(code, doc_text), true
+				case .struct_decl(s):
+					code := span_text(sf.source, s.span)
+					doc_text := decl_doc(sf.source, sf.comments, s.attrs, s.span)
+					return format_hover_markdown(code, doc_text), true
+				case .interface_decl(i):
+					code := span_text(sf.source, i.span)
+					doc_text := leading_doc(sf.source, sf.comments, i64(i.span.start.offset))
+					return format_hover_markdown(code, doc_text), true
+				case .enum_decl(e):
+					code := span_text(sf.source, e.span)
+					doc_text := decl_doc(sf.source, sf.comments, e.attrs, e.span)
+					return format_hover_markdown(code, doc_text), true
+				case .alias(a):
+					code := span_text(sf.source, a.span)
+					doc_text := decl_doc(sf.source, sf.comments, a.attrs, a.span)
+					return format_hover_markdown(code, doc_text), true
+				case .var_decl(g):
+					code := span_text(sf.source, g.span)
+					doc_text := leading_doc(sf.source, sf.comments, i64(g.span.start.offset))
+					return format_hover_markdown(code, doc_text), true
+				case .const_decl(g):
+					code := span_text(sf.source, g.span)
+					doc_text := leading_doc(sf.source, sf.comments, i64(g.span.start.offset))
+					return format_hover_markdown(code, doc_text), true
+				case .none:
+				}
+			}
+		}
+		if ref.ty != nil {
+			return format_hover_markdown(ref.name + " " + namer.name(ref.ty), ""), true
+		}
+	}
+	return "", false
+}
+
+// Finds the token in source covering byte offset (for keyword / builtin fallback).
+fn token_at_offset(source str, offset i64) (syntax.Token, bool) {
+	tokens := syntax.new_lexer(source, &syntax.Diagnostics{}).tokenize()
+	for _, tok := range tokens {
+		if tok.kind == .eof || tok.kind == .semicolon {
+			continue
+		}
+		start := i64(tok.span.start.offset)
+		end := i64(tok.span.end.offset)
+		if start <= offset && offset < end {
+			return tok, true
+		}
+	}
+	for _, tok := range tokens {
+		if tok.kind == .eof || tok.kind == .semicolon {
+			continue
+		}
+		start := i64(tok.span.start.offset)
+		end := i64(tok.span.end.offset)
+		if start < end && offset == end {
+			return tok, true
+		}
+	}
+	return syntax.Token{}, false
+}
+
+// Answers `textDocument/hover` with compiler types, full declarations, docs, and builtins.
+fn (s *LanguageServer) full_hover(doc *Document, position json.Value) (LspHover, bool) {
+	if doc == nil || doc.path == "" {
+		return LspHover{}, false
+	}
+	offset := s.encoding.offset(doc.text, read_position(position))
+	analysis := s.current_analysis(doc)
+
+	// 1. Check lambda arrow hovers (and local hovers recorded in analysis.hovers).
+	for _, item := range analysis.hovers {
+		if item.start <= offset && offset < item.end {
+			// Check if this is a lambda arrow (`=>`); for named identifiers prefer full symbol refs below.
+			if item.end - item.start == 2 && item.start >= 0 && item.end <= len(doc.text) &&
+				doc.text[item.start:item.end] == "=>" {
+				value := ""
+				for _, sig := range item.signatures {
+					value += "```baf\n" + sig + "\n```\n"
+				}
+				return LspHover{
+					contents: MarkupContent{kind: "markdown", value: value},
+					place: LspRange{
+						start: s.encoding.position_at(doc.text, item.start),
+						end: s.encoding.position_at(doc.text, item.end),
+					},
+				}, true
+			}
+		}
+	}
+
+	// 2. Check resolved symbol references from sema.
+	if analysis.loaded != nil && analysis.res != nil {
+		refs := refs_at_offset(analysis.res, doc.path, offset)
+		if len(refs) > 0 {
+			if value, ok := hover_for_refs(analysis, doc, refs); ok {
+				span := refs[0].span
+				return LspHover{
+					contents: MarkupContent{kind: "markdown", value: value},
+					place: LspRange{
+						start: s.encoding.position_at(doc.text, i64(span.start.offset)),
+						end: s.encoding.position_at(doc.text, i64(span.end.offset)),
+					},
+				}, true
+			}
+		}
+	}
+
+	// 3. Fallback to hovers table (e.g., if a local variable wasn't in refs).
+	for _, item := range analysis.hovers {
+		if item.start <= offset && offset < item.end || item.start < item.end && offset == item.end {
+			value := ""
+			for _, sig := range item.signatures {
+				value += "```baf\n" + sig + "\n```\n"
+			}
+			return LspHover{
+				contents: MarkupContent{kind: "markdown", value: value},
+				place: LspRange{
+					start: s.encoding.position_at(doc.text, item.start),
+					end: s.encoding.position_at(doc.text, item.end),
+				},
+			}, true
+		}
+	}
+
+	// 4. Fallback to builtins and keywords (works even with syntax errors!).
+	if tok, ok := token_at_offset(doc.text, offset); ok {
+		if info, found := find_builtin(tok.text); found {
+			return LspHover{
+				contents: MarkupContent{kind: "markdown", value: format_hover_markdown(info.signature, info.doc)},
+				place: LspRange{
+					start: s.encoding.position_at(doc.text, i64(tok.span.start.offset)),
+					end: s.encoding.position_at(doc.text, i64(tok.span.end.offset)),
+				},
+			}, true
+		}
+		if is_baf_keyword(tok.text) {
+			return LspHover{
+				contents: MarkupContent{kind: "markdown", value: format_hover_markdown(tok.text, "")},
+				place: LspRange{
+					start: s.encoding.position_at(doc.text, i64(tok.span.start.offset)),
+					end: s.encoding.position_at(doc.text, i64(tok.span.end.offset)),
+				},
+			}, true
+		}
+	}
+	return LspHover{}, false
+}
+
+// Helper to build an LspLocation from a file path and byte span.
+fn (s *LanguageServer) location_of(loaded *LoadedProgram, file_path str, span syntax.Span) (LspLocation, bool) {
+	if file_path == "" {
+		return LspLocation{}, false
+	}
+	text := ""
+	uri := uri_of_path(file_path)
+	if doc := s.open_doc_by_path(file_path); doc != nil {
+		text = doc.text
+		uri = doc.uri
+	} else if sf := find_source_file(loaded, file_path); sf != nil {
+		text = sf.source
+	} else {
+		data := os.read_file(file_path) catch {
+			return LspLocation{}, false
+		}
+		text = str(data)
+	}
+	start := i64(span.start.offset)
+	end := i64(span.end.offset)
+	if start < 0 {
+		start = 0
+	}
+	if start > len(text) {
+		start = len(text)
+	}
+	if end < start {
+		end = start
+	}
+	if end > len(text) {
+		end = len(text)
+	}
+	return LspLocation{
+		uri: uri,
+		place: LspRange{
+			start: s.encoding.position_at(text, start),
+			end: s.encoding.position_at(text, end),
+		},
+	}, true
+}
+
+fn (s *LanguageServer) open_doc_by_path(path str) *Document {
+	for _, doc := range s.documents {
+		if doc.path == path {
+			return doc
+		}
+	}
+	return nil
+}
+
+// Answers `textDocument/definition`.
+fn (s *LanguageServer) definition(doc *Document, position json.Value) (LspLocation, bool) {
+	if doc == nil || doc.path == "" {
+		return LspLocation{}, false
+	}
+	analysis := s.current_analysis(doc)
+	if analysis.loaded == nil || analysis.res == nil {
+		return LspLocation{}, false
+	}
+	offset := s.encoding.offset(doc.text, read_position(position))
+	refs := refs_at_offset(analysis.res, doc.path, offset)
+	if len(refs) == 0 {
+		return LspLocation{}, false
+	}
+	ref := refs[0]
+	if ref.kind == .pkg_import {
+		prog := analysis.loaded.program
+		if ref.pkg >= 0 && ref.pkg < len(prog.packages) {
+			entry := package_entry_file(prog.packages[ref.pkg])
+			if entry != nil {
+				return s.location_of(analysis.loaded, entry.path, syntax.Span{})
+			}
+		}
+		return LspLocation{}, false
+	}
+	if ref.def_file == "" {
+		return LspLocation{}, false
+	}
+	return s.location_of(analysis.loaded, ref.def_file, ref.def_span)
+}
+
+// Unwraps pointers, slices, and arrays to find the underlying user-declared type.
+fn unwrap_named_type(t *sema.Type) *sema.Type {
+	for t != nil {
+		if t.is_pointer() || t.is_slice() || t.is_array() {
+			t = t.elem
+			continue
+		}
+		return t
+	}
+	return nil
+}
+
+// Finds the file and name_span declaring a user type (struct, interface, or enum).
+fn find_type_definition(loaded *LoadedProgram, t *sema.Type) (str, syntax.Span, bool) {
+	if loaded == nil || t == nil {
+		return "", syntax.Span{}, false
+	}
+	pkg_id := -1
+	name := ""
+	if t.enum_info != nil {
+		pkg_id = t.enum_info.pkg
+		name = t.enum_info.generic_template
+		if name == "" {
+			name = t.enum_info.name
+		}
+	} else if t.struct_info != nil {
+		pkg_id = t.struct_info.pkg
+		name = t.struct_info.generic_template
+		if name == "" {
+			name = t.struct_info.name
+		}
+	} else if t.interface_info != nil {
+		pkg_id = t.interface_info.pkg
+		name = t.interface_info.generic_template
+		if name == "" {
+			name = t.interface_info.name
+		}
+	} else {
+		return "", syntax.Span{}, false
+	}
+	if pkg_id < 0 || pkg_id >= len(loaded.program.packages) {
+		return "", syntax.Span{}, false
+	}
+	for _, sf := range loaded.program.packages[pkg_id].files {
+		for _, d := range sf.ast.decls {
+			switch d {
+			case .struct_decl(s):
+				if s.name == name {
+					return sf.path, s.name_span, true
+				}
+			case .interface_decl(i):
+				if i.name == name {
+					return sf.path, i.name_span, true
+				}
+			case .enum_decl(e):
+				if e.name == name {
+					return sf.path, e.name_span, true
+				}
+			default:
+			}
+		}
+	}
+	return "", syntax.Span{}, false
+}
+
+// Answers `textDocument/typeDefinition`.
+fn (s *LanguageServer) type_definition(doc *Document, position json.Value) (LspLocation, bool) {
+	if doc == nil || doc.path == "" {
+		return LspLocation{}, false
+	}
+	analysis := s.current_analysis(doc)
+	if analysis.loaded == nil || analysis.res == nil {
+		return LspLocation{}, false
+	}
+	offset := s.encoding.offset(doc.text, read_position(position))
+	refs := refs_at_offset(analysis.res, doc.path, offset)
+	if len(refs) == 0 {
+		return LspLocation{}, false
+	}
+	var ty *sema.Type = nil
+	for _, r := range refs {
+		if r.ty != nil {
+			ty = r.ty
+			break
+		}
+	}
+	target := unwrap_named_type(ty)
+	file, span, ok := find_type_definition(analysis.loaded, target)
+	if !ok {
+		return LspLocation{}, false
+	}
+	return s.location_of(analysis.loaded, file, span)
+}
+
+fn (e Encoding) span_range(text str, span syntax.Span) LspRange {
+	start := i64(span.start.offset)
+	end := i64(span.end.offset)
+	if start < 0 {
+		start = 0
+	}
+	if start > len(text) {
+		start = len(text)
+	}
+	if end < start {
+		end = start
+	}
+	if end > len(text) {
+		end = len(text)
+	}
+	return LspRange{start: e.position_at(text, start), end: e.position_at(text, end)}
+}
+
+// Answers `textDocument/documentSymbol` (hierarchical outline of a file).
+fn (s *LanguageServer) document_symbols(doc *Document) []DocumentSymbol {
+	out := []DocumentSymbol{}
+	if doc == nil {
+		return out
+	}
+	diag := &syntax.Diagnostics{}
+	tokens := syntax.new_lexer(doc.text, diag).tokenize()
+	file := syntax.parse(tokens, diag, nil)
+	if file == nil {
+		return out
+	}
+	for _, d := range file.decls {
+		switch d {
+		case .func(f):
+			kind := sym_function
+			name := f.name
+			if f.receiver != nil {
+				kind = sym_method
+				recv := span_text(doc.text, f.receiver.receiver_type.span)
+				if recv != "" {
+					name = "(" + recv + ")." + f.name
+				}
+			}
+			out = append(out, DocumentSymbol{
+				name: name, detail: func_header(doc.text, f), kind: kind,
+				place: s.encoding.span_range(doc.text, f.span),
+				selection_range: s.encoding.span_range(doc.text, f.name_span),
+			})
+		case .struct_decl(st):
+			var children []DocumentSymbol
+			for _, field := range st.fields {
+				children = append(children, DocumentSymbol{
+					name: field.name, detail: span_text(doc.text, field.field_type.span), kind: sym_field,
+					place: s.encoding.span_range(doc.text, field.span),
+					selection_range: s.encoding.span_range(doc.text, field.name_span),
+				})
+			}
+			out = append(out, DocumentSymbol{
+				name: st.name, kind: sym_struct,
+				place: s.encoding.span_range(doc.text, st.span),
+				selection_range: s.encoding.span_range(doc.text, st.name_span),
+				children: children,
+			})
+		case .interface_decl(iface):
+			var children []DocumentSymbol
+			for _, m := range iface.methods {
+				children = append(children, DocumentSymbol{
+					name: m.name, detail: span_text(doc.text, m.span), kind: sym_method,
+					place: s.encoding.span_range(doc.text, m.span),
+					selection_range: s.encoding.span_range(doc.text, m.name_span),
+				})
+			}
+			out = append(out, DocumentSymbol{
+				name: iface.name, kind: sym_interface,
+				place: s.encoding.span_range(doc.text, iface.span),
+				selection_range: s.encoding.span_range(doc.text, iface.name_span),
+				children: children,
+			})
+		case .enum_decl(en):
+			var children []DocumentSymbol
+			for _, v := range en.variants {
+				detail := ""
+				if v.payload != nil {
+					detail = "(" + span_text(doc.text, v.payload.span) + ")"
+				}
+				children = append(children, DocumentSymbol{
+					name: v.name, detail: detail, kind: sym_enum_member,
+					place: s.encoding.span_range(doc.text, v.span),
+					selection_range: s.encoding.span_range(doc.text, v.name_span),
+				})
+			}
+			out = append(out, DocumentSymbol{
+				name: en.name, kind: sym_enum,
+				place: s.encoding.span_range(doc.text, en.span),
+				selection_range: s.encoding.span_range(doc.text, en.name_span),
+				children: children,
+			})
+		case .alias(al):
+			out = append(out, DocumentSymbol{
+				name: al.name, detail: "= " + span_text(doc.text, al.target.span), kind: sym_struct,
+				place: s.encoding.span_range(doc.text, al.span),
+				selection_range: s.encoding.span_range(doc.text, al.name_span),
+			})
+		case .var_decl(g):
+			detail := ""
+			if g.var_type != nil {
+				detail = span_text(doc.text, g.var_type.span)
+			}
+			out = append(out, DocumentSymbol{
+				name: g.name, detail: detail, kind: sym_variable,
+				place: s.encoding.span_range(doc.text, g.span),
+				selection_range: s.encoding.span_range(doc.text, g.name_span),
+			})
+		case .const_decl(g):
+			detail := ""
+			if g.var_type != nil {
+				detail = span_text(doc.text, g.var_type.span)
+			}
+			out = append(out, DocumentSymbol{
+				name: g.name, detail: detail, kind: sym_constant,
+				place: s.encoding.span_range(doc.text, g.span),
+				selection_range: s.encoding.span_range(doc.text, g.name_span),
+			})
+		case .none:
+		}
+	}
+	return out
+}
+
+// Collects all `.baf` file paths in the project(s) of open documents and workspace roots.
+fn (s *LanguageServer) project_baf_files() []str {
+	roots := map[str]bool{}
+	for _, root := range s.workspace_roots {
+		if root != "" {
+			roots[canonical(root)] = true
+		}
+	}
+	for _, doc := range s.documents {
+		if doc.path == "" {
+			continue
+		}
+		if proj, err := find_project(filepath.dir(doc.path)); err == nil {
+			roots[canonical(proj.manifest.root)] = true
+		}
+	}
+	files := map[str]bool{}
+	for _, root := range sorted_keys(roots) {
+		_ = filepath.walk_dir(root + "/", (path str, entry os.DirEntry, err error) error => {
+			if err != nil {
+				return nil
+			}
+			if entry.is_dir {
+				if len(path) > len(root) + 1 && (entry.name[0] == '.' || entry.name == "build" ||
+					entry.name == "node_modules") {
+					return fs.skip_dir()
+				}
+				return nil
+			}
+			if filepath.ext(entry.name) == ".baf" {
+				files[canonical(path)] = true
+			}
+			return nil
+		})
+	}
+	for _, doc := range s.documents {
+		if doc.path != "" {
+			files[doc.path] = true
+		}
+	}
+	return sorted_keys(files)
+}
+
+// Answers `workspace/symbol`.
+fn (s *LanguageServer) workspace_symbols(query str) []SymbolInformation {
+	out := []SymbolInformation{}
+	needle := strings.to_lower(strings.trim_space(query))
+	matches := (name str) bool => needle == "" || strings.contains(strings.to_lower(name), needle)
+	sources := s.sources()
+	for _, path := range s.project_baf_files() {
+		text, is_open := sources[path]
+		if !is_open {
+			data := os.read_file(path) catch {
+				continue
+			}
+			text = str(data)
+		}
+		diag := &syntax.Diagnostics{}
+		tokens := syntax.new_lexer(text, diag).tokenize()
+		file := syntax.parse(tokens, diag, nil)
+		if file == nil {
+			continue
+		}
+		uri := uri_of_path(path)
+		if doc := s.open_doc_by_path(path); doc != nil {
+			uri = doc.uri
+		}
+		pkg_name := filepath.base(filepath.dir(path))
+		add := (name str, kind i64, container str, span syntax.Span) void => {
+			if !matches(name) {
+				return
+			}
+			out = append(out, SymbolInformation{
+				name: name, kind: kind, container_name: container,
+				location: LspLocation{uri: uri, place: s.encoding.span_range(text, span)},
+			})
+		}
+		for _, d := range file.decls {
+			switch d {
+			case .func(f):
+				if f.receiver != nil {
+					owner := span_text(text, f.receiver.receiver_type.span)
+					add(f.name, sym_method, strings.trim_prefix(owner, "*"), f.name_span)
+				} else {
+					add(f.name, sym_function, pkg_name, f.name_span)
+				}
+			case .struct_decl(st):
+				add(st.name, sym_struct, pkg_name, st.name_span)
+				for _, field := range st.fields {
+					add(field.name, sym_field, st.name, field.name_span)
+				}
+			case .interface_decl(iface):
+				add(iface.name, sym_interface, pkg_name, iface.name_span)
+				for _, m := range iface.methods {
+					add(m.name, sym_method, iface.name, m.name_span)
+				}
+			case .enum_decl(en):
+				add(en.name, sym_enum, pkg_name, en.name_span)
+				for _, v := range en.variants {
+					add(v.name, sym_enum_member, en.name, v.name_span)
+				}
+			case .alias(al):
+				add(al.name, sym_struct, pkg_name, al.name_span)
+			case .var_decl(g):
+				add(g.name, sym_variable, pkg_name, g.name_span)
+			case .const_decl(g):
+				add(g.name, sym_constant, pkg_name, g.name_span)
+			case .none:
+			}
+		}
+	}
+	slices.sort_func(out, (a, b) => {
+		if cmp := strings.compare(a.name, b.name); cmp != 0 {
+			return cmp
+		}
+		return strings.compare(a.location.uri, b.location.uri)
+	})
+	return out
+}

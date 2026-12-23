@@ -1,0 +1,1663 @@
+// Compiler-backed signature help and completion for `baf lsp`.
+
+import (
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"encoding/json"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// Finds the enclosing call's opening paren index, callee end token index, and active parameter index
+// for a cursor at byte offset. Returns false if the cursor is not inside call arguments.
+fn find_enclosing_call(tokens []syntax.Token, offset i64) (i64, i64, i64, bool) {
+	// Find index of the last real token starting strictly before offset.
+	last := -1
+	for i, tok := range tokens {
+		if tok.kind == .eof {
+			break
+		}
+		if i64(tok.span.start.offset) < offset {
+			last = i
+		} else {
+			break
+		}
+	}
+	if last < 0 {
+		return 0, 0, 0, false
+	}
+	paren_depth := 0
+	bracket_depth := 0
+	brace_depth := 0
+	commas := 0
+	for i := last; i >= 0; i-- {
+		kind := tokens[i].kind
+		switch kind {
+		case .r_paren:
+			paren_depth++
+		case .l_paren:
+			if paren_depth > 0 {
+				paren_depth--
+			} else if bracket_depth == 0 && brace_depth == 0 {
+				// Found the enclosing `(`. Check what precedes it.
+				prev := i - 1
+				for prev >= 0 && tokens[prev].kind == .semicolon {
+					prev--
+				}
+				if prev < 0 {
+					return 0, 0, 0, false
+				}
+				// Skip generic type argument list `<...>` before `(`.
+				callee_idx := prev
+				if tokens[callee_idx].kind == .gt || tokens[callee_idx].kind == .shr {
+					depth := 1
+					if tokens[callee_idx].kind == .shr {
+						depth = 2
+					}
+					j := callee_idx - 1
+					for j >= 0 && depth > 0 {
+						if tokens[j].kind == .gt {
+							depth++
+						} else if tokens[j].kind == .shr {
+							depth += 2
+						} else if tokens[j].kind == .lt {
+							depth--
+						} else if tokens[j].kind == .l_brace || tokens[j].kind == .r_brace ||
+							tokens[j].kind == .semicolon {
+							break
+						}
+						j--
+					}
+					if depth == 0 && j >= 0 {
+						callee_idx = j
+					}
+				}
+				ck := tokens[callee_idx].kind
+				if ck == .ident || ck == .kw_map || ck == .kw_attr || ck == .r_paren || ck == .r_bracket {
+					// Make sure this isn't a function declaration `fn foo(` or method `fn (r T) foo(`.
+					if ck == .ident && callee_idx > 0 && tokens[callee_idx - 1].kind == .kw_fn {
+						return 0, 0, 0, false
+					}
+					return i, callee_idx, commas, true
+				}
+				return 0, 0, 0, false
+			}
+		case .r_bracket:
+			bracket_depth++
+		case .l_bracket:
+			if bracket_depth > 0 {
+				bracket_depth--
+			} else {
+				return 0, 0, 0, false
+			}
+		case .r_brace:
+			brace_depth++
+		case .l_brace:
+			if brace_depth > 0 {
+				brace_depth--
+			} else {
+				return 0, 0, 0, false
+			}
+		case .comma:
+			if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 {
+				commas++
+			}
+		default:
+		}
+	}
+	return 0, 0, 0, false
+}
+
+// Repairs an incomplete call at open_paren_offset so `sema` can resolve the callee while
+// keeping every byte offset before open_paren_offset identical.
+fn repair_call_source(source str, open_paren_offset i64) str {
+	if open_paren_offset < 0 || open_paren_offset >= len(source) {
+		return source
+	}
+	// Find matching ')' on the same or following lines, or stop at newline / '}'.
+	depth := 0
+	end := open_paren_offset
+	found_close := false
+	for i := open_paren_offset; i < len(source); i++ {
+		c := source[i]
+		if c == '(' {
+			depth++
+		} else if c == ')' {
+			depth--
+			if depth == 0 {
+				end = i + 1
+				found_close = true
+				break
+			}
+		} else if c == '\n' && depth == 1 {
+			end = i
+			break
+		}
+	}
+	if !found_close && end == open_paren_offset {
+		end = len(source)
+	}
+	return source[:open_paren_offset] + "()" + source[end:]
+}
+
+// Formats a parameter list from AST params into ParameterInformation entries.
+fn ast_param_infos(source str, params []syntax.Param) ([]ParameterInformation, bool) {
+	var infos []ParameterInformation
+	variadic := false
+	for _, p := range params {
+		label := p.name
+		if p.param_type != nil {
+			ttext := span_text(source, p.param_type.span)
+			if p.is_variadic {
+				variadic = true
+				label = p.name + " ..." + ttext
+			} else {
+				label = p.name + " " + ttext
+			}
+		}
+		infos = append(infos, ParameterInformation{label: label})
+	}
+	return infos, variadic
+}
+
+// Formats a SignatureInformation for a function type (e.g. closure/variable/field).
+fn func_type_signature(name str, t *sema.Type, namer *TypeNamer, doc_text str) SignatureInformation {
+	var params []ParameterInformation
+	var param_strs []str
+	for i, pt := range t.func_params {
+		is_last := i == len(t.func_params) - 1
+		ps := namer.name(pt)
+		if t.func_variadic && is_last && pt.is_slice() {
+			ps = "..." + namer.name(pt.elem)
+		}
+		param_strs = append(param_strs, ps)
+		params = append(params, ParameterInformation{label: ps})
+	}
+	prefix := "fn"
+	if name != "" {
+		prefix = name
+	}
+	label := prefix + "(" + strings.join(param_strs, ", ") + ") " + namer.name(t.func_result)
+	var md *MarkupContent = nil
+	if doc_text != "" {
+		md = &MarkupContent{kind: "markdown", value: doc_text}
+	}
+	return SignatureInformation{label: label, documentation: md, parameters: params}
+}
+
+// Answers `textDocument/signatureHelp`.
+fn (s *LanguageServer) signature_help(doc *Document, position json.Value) (SignatureHelp, bool) {
+	if doc == nil || doc.path == "" {
+		return SignatureHelp{}, false
+	}
+	offset := s.encoding.offset(doc.text, read_position(position))
+	tokens := syntax.new_lexer(doc.text, &syntax.Diagnostics{}).tokenize()
+	open_idx, callee_idx, active_param, ok := find_enclosing_call(tokens, offset)
+	if !ok {
+		return SignatureHelp{}, false
+	}
+	callee_tok := tokens[callee_idx]
+
+	// Check built-in functions first when callee is a plain identifier (not `x.len(...)`).
+	is_plain_ident := callee_tok.kind == .ident && (callee_idx == 0 || tokens[callee_idx - 1].kind != .dot)
+	if is_plain_ident {
+		if info, found := find_builtin(callee_tok.text); found && info.is_func {
+			var params []ParameterInformation
+			variadic := false
+			for _, p := range info.params {
+				if strings.has_suffix(p, "...") {
+					variadic = true
+				}
+				params = append(params, ParameterInformation{label: p})
+			}
+			ap := active_param
+			if variadic && len(params) > 0 && ap >= len(params) {
+				ap = len(params) - 1
+			}
+			var md *MarkupContent = nil
+			if info.doc != "" {
+				md = &MarkupContent{kind: "markdown", value: info.doc}
+			}
+			return SignatureHelp{
+				signatures: []SignatureInformation{SignatureInformation{
+					label: info.signature, documentation: md, parameters: params,
+				}},
+				active_signature: 0,
+				active_parameter: ap,
+			}, true
+		}
+	}
+
+	// Analyze the document; if it doesn't load cleanly, try repairing the incomplete call.
+	analysis := s.current_analysis(doc)
+	if analysis.loaded == nil || analysis.res == nil {
+		repaired := repair_call_source(doc.text, i64(tokens[open_idx].span.start.offset))
+		analysis, _ = s.analyze(doc, repaired)
+	}
+	if analysis.loaded == nil || analysis.res == nil {
+		return SignatureHelp{}, false
+	}
+	callee_offset := i64(callee_tok.span.start.offset)
+	refs := refs_at_offset(analysis.res, doc.path, callee_offset)
+	if len(refs) == 0 {
+		// Try repairing even if the document parsed (e.g. unbalanced parens later or incomplete arg).
+		repaired := repair_call_source(doc.text, i64(tokens[open_idx].span.start.offset))
+		if repaired != doc.text {
+			analysis, _ = s.analyze(doc, repaired)
+			if analysis.loaded != nil && analysis.res != nil {
+				refs = refs_at_offset(analysis.res, doc.path, callee_offset)
+			}
+		}
+	}
+	if len(refs) == 0 {
+		return SignatureHelp{}, false
+	}
+	ref := refs[0]
+	for _, r := range refs {
+		if r.ty != nil {
+			ref = r
+			break
+		}
+	}
+
+	namer := namer_for(analysis, doc.path)
+	var sig_info SignatureInformation
+	variadic := false
+	found_sig := false
+
+	switch ref.kind {
+	case .func_decl, .method_decl:
+		sf := find_source_file(analysis.loaded, ref.def_file)
+		if sf != nil {
+			if decl, has_decl := find_decl_in_file(sf, ref.def_span); has_decl {
+				switch decl {
+				case .func(f):
+					params, is_var := ast_param_infos(sf.source, f.params)
+					variadic = is_var
+					doc_text := decl_doc(sf.source, sf.comments, f.attrs, f.span)
+					var md *MarkupContent = nil
+					if doc_text != "" {
+						md = &MarkupContent{kind: "markdown", value: doc_text}
+					}
+					sig_info = SignatureInformation{
+						label: func_header(sf.source, f), documentation: md, parameters: params,
+					}
+					found_sig = true
+				default:
+				}
+			}
+		}
+	case .interface_method:
+		if ref.def_file == "" && ref.owner == "error" && ref.name == "error" {
+			sig_info = SignatureInformation{
+				label: "error() str",
+				documentation: &MarkupContent{kind: "markdown", value: "Returns the error message."},
+			}
+			found_sig = true
+		} else if sf := find_source_file(analysis.loaded, ref.def_file); sf != nil {
+			for _, d := range sf.ast.decls {
+				switch d {
+				case .interface_decl(iface):
+					if iface.name != ref.owner {
+						continue
+					}
+					for _, m := range iface.methods {
+						if m.name_span.start.offset == ref.def_span.start.offset {
+							params, is_var := ast_param_infos(sf.source, m.params)
+							variadic = is_var
+							doc_text := leading_doc(sf.source, sf.comments, i64(m.span.start.offset))
+							var md *MarkupContent = nil
+							if doc_text != "" {
+								md = &MarkupContent{kind: "markdown", value: doc_text}
+							}
+							sig_info = SignatureInformation{
+								label: span_text(sf.source, m.span), documentation: md, parameters: params,
+							}
+							found_sig = true
+						}
+					}
+				default:
+				}
+			}
+		}
+	case .enum_variant:
+		if sf := find_source_file(analysis.loaded, ref.def_file); sf != nil {
+			for _, d := range sf.ast.decls {
+				switch d {
+				case .enum_decl(en):
+					if en.name != ref.owner {
+						continue
+					}
+					for _, v := range en.variants {
+						if v.name_span.start.offset == ref.def_span.start.offset && v.payload != nil {
+							payload := span_text(sf.source, v.payload.span)
+							doc_text := leading_doc(sf.source, sf.comments, i64(v.span.start.offset))
+							var md *MarkupContent = nil
+							if doc_text != "" {
+								md = &MarkupContent{kind: "markdown", value: doc_text}
+							}
+							sig_info = SignatureInformation{
+								label: en.name + "." + v.name + "(" + payload + ")",
+								documentation: md,
+								parameters: []ParameterInformation{ParameterInformation{label: payload}},
+							}
+							found_sig = true
+						}
+					}
+				default:
+				}
+			}
+		}
+	default:
+		if ref.ty != nil && ref.ty.is_func() {
+			sig_info = func_type_signature(ref.name, ref.ty, namer, "")
+			variadic = ref.ty.func_variadic
+			found_sig = true
+		}
+	}
+
+	if !found_sig {
+		return SignatureHelp{}, false
+	}
+	ap := active_param
+	if variadic && len(sig_info.parameters) > 0 && ap >= len(sig_info.parameters) {
+		ap = len(sig_info.parameters) - 1
+	}
+	return SignatureHelp{
+		signatures: []SignatureInformation{sig_info},
+		active_signature: 0,
+		active_parameter: ap,
+	}, true
+}
+
+// --- Completion ---
+
+// Reports whether byte offset falls inside a comment or string/char literal.
+fn inside_comment_or_string(source str, tokens []syntax.Token, comments []syntax.Span, offset i64) bool {
+	for _, c := range comments {
+		start := i64(c.start.offset)
+		end := i64(c.end.offset)
+		if start < offset && offset < end {
+			return true
+		}
+		if offset == end && start + 2 <= len(source) && source[start:start + 2] == "//" {
+			return true
+		}
+	}
+	for _, tok := range tokens {
+		if tok.kind == .string_lit || tok.kind == .char_lit {
+			start := i64(tok.span.start.offset)
+			end := i64(tok.span.end.offset)
+			if start < offset && offset < end {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Replaces bytes [start:end) in source with spaces (preserving newlines and all other byte offsets).
+fn blank_range(source str, start i64, end i64) str {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(source) {
+		end = len(source)
+	}
+	if start >= end {
+		return source
+	}
+	buf := make([]u8, len(source))
+	copy(buf, source)
+	for i := start; i < end; i++ {
+		if buf[i] != '\n' && buf[i] != '\r' {
+			buf[i] = ' '
+		}
+	}
+	return str(buf)
+}
+
+// Finds the narrowest expression in res.expr_types whose span ends at target_end.
+fn expr_type_ending_at(res *sema.Result, target_end i64) *sema.Type {
+	if res == nil {
+		return nil
+	}
+	var best *sema.Type = nil
+	best_width := i64(-1)
+	for expr, ty := range res.expr_types {
+		if ty == nil {
+			continue
+		}
+		if i64(expr.span.end.offset) == target_end {
+			width := i64(expr.span.end.offset - expr.span.start.offset)
+			if best == nil || width < best_width {
+				best = ty
+				best_width = width
+			}
+		}
+	}
+	return best
+}
+
+// Collapses consecutive whitespace characters into single spaces.
+fn collapse_spaces(s str) str {
+	var out []u8
+	in_space := false
+	for i := range len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			if len(out) > 0 && !in_space {
+				out = append(out, ' ')
+				in_space = true
+			}
+		} else {
+			out = append(out, c)
+			in_space = false
+		}
+	}
+	if len(out) > 0 && out[len(out) - 1] == ' ' {
+		out = out[:len(out) - 1]
+	}
+	return str(out)
+}
+
+// Builds a CompletionItem with optional markdown doc.
+fn make_completion(label str, kind i64, detail str, doc_text str) CompletionItem {
+	var md *MarkupContent = nil
+	if doc_text != "" {
+		md = &MarkupContent{kind: "markdown", value: doc_text}
+	}
+	return CompletionItem{
+		label: label, kind: kind, detail: collapse_spaces(detail), documentation: md,
+	}
+}
+
+// Collects all exported (or all if same_pkg) declarations from a SourcePackage as completion items.
+fn package_decl_completions(pkg *sema.SourcePackage, same_pkg bool) []CompletionItem {
+	var items []CompletionItem
+	seen := map[str]bool{}
+	for _, sf := range pkg.files {
+		for _, d := range sf.ast.decls {
+			switch d {
+			case .func(f):
+				if f.receiver != nil || (!same_pkg && !f.is_public) || seen[f.name] {
+					continue
+				}
+				seen[f.name] = true
+				items = append(items, make_completion(
+					f.name, comp_function, func_header(sf.source, f),
+					decl_doc(sf.source, sf.comments, f.attrs, f.span),
+				))
+			case .struct_decl(st):
+				if (!same_pkg && !st.is_public) || seen[st.name] {
+					continue
+				}
+				seen[st.name] = true
+				detail := "type " + st.name + " struct"
+				if st.is_public {
+					detail = "pub " + detail
+				}
+				items = append(items, make_completion(
+					st.name, comp_struct, detail,
+					decl_doc(sf.source, sf.comments, st.attrs, st.span),
+				))
+			case .interface_decl(iface):
+				if (!same_pkg && !iface.is_public) || seen[iface.name] {
+					continue
+				}
+				seen[iface.name] = true
+				detail := "type " + iface.name + " interface"
+				if iface.is_public {
+					detail = "pub " + detail
+				}
+				items = append(items, make_completion(
+					iface.name, comp_interface, detail,
+					leading_doc(sf.source, sf.comments, i64(iface.span.start.offset)),
+				))
+			case .enum_decl(en):
+				if (!same_pkg && !en.is_public) || seen[en.name] {
+					continue
+				}
+				seen[en.name] = true
+				detail := "type " + en.name + " enum"
+				if en.is_public {
+					detail = "pub " + detail
+				}
+				items = append(items, make_completion(
+					en.name, comp_enum, detail,
+					decl_doc(sf.source, sf.comments, en.attrs, en.span),
+				))
+			case .alias(al):
+				if (!same_pkg && !al.is_public) || seen[al.name] {
+					continue
+				}
+				seen[al.name] = true
+				items = append(items, make_completion(
+					al.name, comp_struct, span_text(sf.source, al.span),
+					decl_doc(sf.source, sf.comments, al.attrs, al.span),
+				))
+			case .var_decl(g):
+				if (!same_pkg && !g.is_public) || seen[g.name] {
+					continue
+				}
+				seen[g.name] = true
+				items = append(items, make_completion(
+					g.name, comp_variable, span_text(sf.source, g.span),
+					leading_doc(sf.source, sf.comments, i64(g.span.start.offset)),
+				))
+			case .const_decl(g):
+				if (!same_pkg && !g.is_public) || seen[g.name] {
+					continue
+				}
+				seen[g.name] = true
+				items = append(items, make_completion(
+					g.name, comp_constant, span_text(sf.source, g.span),
+					leading_doc(sf.source, sf.comments, i64(g.span.start.offset)),
+				))
+			case .none:
+			}
+		}
+	}
+	return items
+}
+
+// Collects fields and methods of a resolved type t as completion items.
+fn member_completions_for_type(
+	loaded *LoadedProgram, res *sema.Result, t *sema.Type, current_pkg i64, namer *TypeNamer,
+) []CompletionItem {
+	var items []CompletionItem
+	if t == nil {
+		return items
+	}
+	if t.is_pointer() {
+		t = t.elem
+	}
+	if t == nil {
+		return items
+	}
+	seen := map[str]bool{}
+
+	if t.is_interface() {
+		info := t.interface_info
+		if info.pkg < 0 || info.pkg >= len(loaded.program.packages) {
+			// Builtin `error` interface.
+			if info.name == "error" {
+				items = append(items, make_completion("error", comp_method, "error() str", "Returns the error message."))
+			}
+			return items
+		}
+		tmpl := info.generic_template
+		if tmpl == "" {
+			tmpl = info.name
+		}
+		for _, sf := range loaded.program.packages[info.pkg].files {
+			for _, d := range sf.ast.decls {
+				switch d {
+				case .interface_decl(iface):
+					if iface.name != tmpl {
+						continue
+					}
+					for _, m := range iface.methods {
+						if seen[m.name] {
+							continue
+						}
+						seen[m.name] = true
+						doc_text := leading_doc(sf.source, sf.comments, i64(m.span.start.offset))
+						if doc_text == "" {
+							doc_text = trailing_doc(sf.source, sf.comments, i64(m.span.end.offset))
+						}
+						items = append(items, make_completion(m.name, comp_method, span_text(sf.source, m.span), doc_text))
+					}
+				default:
+				}
+			}
+		}
+		return items
+	}
+
+	if !t.can_have_methods() {
+		return items
+	}
+	owner_pkg := t.owner_pkg()
+	same_pkg := owner_pkg == current_pkg
+	tmpl := ""
+	if t.is_enum() {
+		tmpl = t.enum_info.generic_template
+		if tmpl == "" {
+			tmpl = t.enum_info.name
+		}
+	} else {
+		tmpl = t.struct_info.generic_template
+		if tmpl == "" {
+			tmpl = t.struct_info.name
+		}
+	}
+
+	if owner_pkg >= 0 && owner_pkg < len(loaded.program.packages) {
+		pkg := loaded.program.packages[owner_pkg]
+		if t.is_user_struct() {
+			for _, sf := range pkg.files {
+				for _, d := range sf.ast.decls {
+					switch d {
+					case .struct_decl(st):
+						if st.name != tmpl {
+							continue
+						}
+						for i, f := range st.fields {
+							if (!same_pkg && !f.is_public) || seen[f.name] {
+								continue
+							}
+							seen[f.name] = true
+							detail := span_text(sf.source, f.span)
+							if i < len(t.struct_info.fields) && t.struct_info.fields[i].ty != nil &&
+								len(st.type_params) > 0 {
+								detail = f.name + " " + namer.name(t.struct_info.fields[i].ty)
+							}
+							doc_text := decl_doc(sf.source, sf.comments, f.attrs, f.span)
+							if doc_text == "" {
+								doc_text = trailing_doc(sf.source, sf.comments, i64(f.span.end.offset))
+							}
+							items = append(items, make_completion(f.name, comp_field, detail, doc_text))
+						}
+					default:
+					}
+				}
+			}
+		}
+		// Methods (both non-generic and generic receiver methods).
+		for _, sf := range pkg.files {
+			for _, d := range sf.ast.decls {
+				switch d {
+				case .func(f):
+					if f.receiver == nil || (!same_pkg && !f.is_public) || seen[f.name] {
+						continue
+					}
+					if receiver_base_name(f.receiver) != tmpl {
+						continue
+					}
+					seen[f.name] = true
+					items = append(items, make_completion(
+						f.name, comp_method, func_header(sf.source, f),
+						decl_doc(sf.source, sf.comments, f.attrs, f.span),
+					))
+				default:
+				}
+			}
+		}
+	}
+	if t.is_enum() && !seen["name"] {
+		items = append(items, make_completion("name", comp_method, "name() str", "Returns the name of the enum variant."))
+	}
+	return items
+}
+
+fn receiver_base_name(r *syntax.Receiver) str {
+	if r == nil || r.receiver_type == nil {
+		return ""
+	}
+	te := r.receiver_type
+	switch te.node {
+	case .pointer(p):
+		te = p.elem
+	default:
+	}
+	named := te.as_named()
+	if named == nil {
+		return ""
+	}
+	return named.name
+}
+
+// Collects enum variants of a resolved enum type as completion items.
+fn enum_variant_completions(loaded *LoadedProgram, t *sema.Type) []CompletionItem {
+	var items []CompletionItem
+	if loaded == nil || t == nil || t.enum_info == nil {
+		return items
+	}
+	pkg_id := t.enum_info.pkg
+	tmpl := t.enum_info.generic_template
+	if tmpl == "" {
+		tmpl = t.enum_info.name
+	}
+	if pkg_id < 0 || pkg_id >= len(loaded.program.packages) {
+		return items
+	}
+	for _, sf := range loaded.program.packages[pkg_id].files {
+		for _, d := range sf.ast.decls {
+			switch d {
+			case .enum_decl(en):
+				if en.name != tmpl {
+					continue
+				}
+				for _, v := range en.variants {
+					doc_text := leading_doc(sf.source, sf.comments, i64(v.span.start.offset))
+					if doc_text == "" {
+						doc_text = trailing_doc(sf.source, sf.comments, i64(v.span.end.offset))
+					}
+					items = append(items, make_completion(
+						v.name, comp_enum_member, en.name + "." + span_text(sf.source, v.span), doc_text,
+					))
+				}
+			default:
+			}
+		}
+	}
+	return items
+}
+
+// Collects local variables and parameters lexically visible at offset by walking the enclosing AST.
+fn collect_local_completions(
+	file *syntax.File, source str, res *sema.Result, file_path str, offset i64, namer *TypeNamer,
+) map[str]CompletionItem {
+	locals := map[str]CompletionItem{}
+	if file == nil {
+		return locals
+	}
+	type_at := (span syntax.Span) str => {
+		if res == nil || namer == nil {
+			return ""
+		}
+		for _, ref := range res.refs {
+			if ref.file == file_path && ref.span.start.offset == span.start.offset && ref.ty != nil {
+				return namer.name(ref.ty)
+			}
+		}
+		return ""
+	}
+	add_local := (name str, span syntax.Span, kind i64, fallback_type str) void => {
+		if name == "" || name == "_" || i64(span.start.offset) > offset {
+			return
+		}
+		t := type_at(span)
+		if t == "" {
+			t = fallback_type
+		}
+		detail := name
+		if t != "" {
+			detail = name + " " + t
+		}
+		locals[name] = make_completion(name, kind, detail, "")
+	}
+
+	var walk_expr_for_locals fn(e *syntax.Expr) void
+	var walk_stmt_for_locals fn(s *syntax.Stmt) void
+	var walk_block_for_locals fn(b *syntax.Block) void
+
+	walk_block_for_locals = (b *syntax.Block) void => {
+		if b == nil || offset < i64(b.span.start.offset) || offset > i64(b.span.end.offset) {
+			return
+		}
+		for _, stmt := range b.stmts {
+			if i64(stmt.span.start.offset) > offset {
+				break
+			}
+			walk_stmt_for_locals(stmt)
+		}
+	}
+
+	walk_expr_for_locals = (e *syntax.Expr) void => {
+		if e == nil || offset < i64(e.span.start.offset) || offset > i64(e.span.end.offset) {
+			return
+		}
+		switch e.node {
+		case .func_lit(fl):
+			for _, p := range fl.params {
+				ft := ""
+				if p.param_type != nil {
+					ft = span_text(source, p.param_type.span)
+				}
+				add_local(p.name, p.span, comp_variable, ft)
+			}
+			walk_block_for_locals(fl.body)
+			walk_expr_for_locals(fl.body_expr)
+		case .catch_expr(c):
+			walk_expr_for_locals(c.operand)
+			if c.handler != nil && offset >= i64(c.handler.span.start.offset) &&
+				offset <= i64(c.handler.span.end.offset) {
+				add_local(c.binding, c.binding_span, comp_variable, "error")
+				walk_block_for_locals(c.handler)
+			}
+		case .or_expr(o):
+			walk_expr_for_locals(o.operand)
+			walk_expr_for_locals(o.fallback)
+			walk_block_for_locals(o.fallback_block)
+		case .call(c):
+			walk_expr_for_locals(c.callee)
+			for _, a := range c.args {
+				walk_expr_for_locals(a)
+			}
+		case .binary(b):
+			walk_expr_for_locals(b.left)
+			walk_expr_for_locals(b.right)
+		case .unary(u):
+			walk_expr_for_locals(u.operand)
+		case .field(f):
+			walk_expr_for_locals(f.base)
+		case .index(idx):
+			walk_expr_for_locals(idx.base)
+			walk_expr_for_locals(idx.index)
+		case .slice(sl):
+			walk_expr_for_locals(sl.base)
+			walk_expr_for_locals(sl.low)
+			walk_expr_for_locals(sl.high)
+		case .struct_lit(sl):
+			for _, f := range sl.fields {
+				walk_expr_for_locals(f.value)
+			}
+		case .slice_lit(sl):
+			for _, el := range sl.elems {
+				walk_expr_for_locals(el)
+			}
+		case .array_lit(al):
+			for _, el := range al.elems {
+				walk_expr_for_locals(el)
+			}
+		case .map_lit(ml):
+			for _, ent := range ml.entries {
+				walk_expr_for_locals(ent.key)
+				walk_expr_for_locals(ent.val)
+			}
+		case .try_expr(t):
+			walk_expr_for_locals(t.operand)
+		default:
+		}
+	}
+
+	walk_stmt_for_locals = (s *syntax.Stmt) void => {
+		if s == nil {
+			return
+		}
+		inside := offset >= i64(s.span.start.offset) && offset <= i64(s.span.end.offset)
+		switch s.node {
+		case .var_decl(v):
+			if !inside {
+				ft := ""
+				if v.var_type != nil {
+					ft = span_text(source, v.var_type.span)
+				}
+				add_local(v.name, v.name_span, comp_variable, ft)
+			} else {
+				walk_expr_for_locals(v.init)
+			}
+		case .const_decl(v):
+			if !inside {
+				ft := ""
+				if v.var_type != nil {
+					ft = span_text(source, v.var_type.span)
+				}
+				add_local(v.name, v.name_span, comp_constant, ft)
+			} else {
+				walk_expr_for_locals(v.init)
+			}
+		case .short_var(v):
+			if !inside {
+				add_local(v.name, v.name_span, comp_variable, "")
+			} else {
+				walk_expr_for_locals(v.init)
+			}
+		case .comma_ok(v):
+			if v.is_short_decl && !inside {
+				add_local(v.val_name, v.val_span, comp_variable, "")
+				add_local(v.ok_name, v.ok_span, comp_variable, "bool")
+			}
+		case .multi_assign(m):
+			if m.is_short_decl && !inside {
+				for _, t := range m.targets {
+					if name := t.as_ident(); name != "" {
+						add_local(name, t.span, comp_variable, "")
+					}
+				}
+			} else if inside {
+				for _, val := range m.values {
+					walk_expr_for_locals(val)
+				}
+			}
+		case .block(b):
+			if inside {
+				walk_block_for_locals(b)
+			}
+		case .if_stmt(st):
+			if inside {
+				if st.init != nil {
+					walk_stmt_for_locals(st.init)
+				}
+				walk_expr_for_locals(st.cond)
+				walk_block_for_locals(st.then_block)
+				if st.else_stmt != nil {
+					walk_stmt_for_locals(st.else_stmt)
+				}
+			}
+		case .for_stmt(st):
+			if inside {
+				if st.init != nil {
+					walk_stmt_for_locals(st.init)
+				}
+				walk_expr_for_locals(st.cond)
+				walk_block_for_locals(st.body)
+			}
+		case .for_range(st):
+			if inside {
+				walk_expr_for_locals(st.iterable)
+				if st.body != nil && offset >= i64(st.body.span.start.offset) &&
+					offset <= i64(st.body.span.end.offset) {
+					if st.has_key {
+						add_local(st.key_name, st.key_span, comp_variable, "")
+					}
+					if st.val_name != "" {
+						add_local(st.val_name, st.val_span, comp_variable, "")
+					}
+					walk_block_for_locals(st.body)
+				}
+			}
+		case .switch_stmt(st):
+			if inside {
+				if st.init != nil {
+					walk_stmt_for_locals(st.init)
+				}
+				walk_expr_for_locals(st.tag)
+				for _, clause := range st.clauses {
+					switch clause {
+					case .single(sc):
+						if offset >= i64(sc.span.start.offset) && offset <= i64(sc.span.end.offset) {
+							for _, body_stmt := range sc.body {
+								if i64(body_stmt.span.start.offset) > offset {
+									break
+								}
+								walk_stmt_for_locals(body_stmt)
+							}
+						}
+					default:
+					}
+				}
+			}
+		case .assign(a):
+			if inside {
+				walk_expr_for_locals(a.value)
+			}
+		case .return_stmt(r):
+			if inside {
+				for _, val := range r.values {
+					walk_expr_for_locals(val)
+				}
+			}
+		case .defer_stmt(e):
+			if inside {
+				walk_expr_for_locals(e)
+			}
+		case .expr(e):
+			if inside {
+				walk_expr_for_locals(e)
+			}
+		default:
+		}
+	}
+
+	for _, d := range file.decls {
+		switch d {
+		case .func(f):
+			if offset < i64(f.span.start.offset) || offset > i64(f.span.end.offset) {
+				continue
+			}
+			for _, tp := range f.type_params {
+				add_local(tp.name, tp.name_span, comp_type_param, span_text(source, tp.span))
+			}
+			if f.receiver != nil {
+				add_local(
+					f.receiver.name, f.receiver.name_span, comp_variable,
+					span_text(source, f.receiver.receiver_type.span),
+				)
+			}
+			for _, p := range f.params {
+				ft := ""
+				if p.param_type != nil {
+					ft = span_text(source, p.param_type.span)
+				}
+				add_local(p.name, p.span, comp_variable, ft)
+			}
+			walk_block_for_locals(f.body)
+		case .struct_decl(st):
+			if offset >= i64(st.span.start.offset) && offset <= i64(st.span.end.offset) {
+				for _, tp := range st.type_params {
+					add_local(tp.name, tp.name_span, comp_type_param, span_text(source, tp.span))
+				}
+			}
+		case .interface_decl(iface):
+			if offset >= i64(iface.span.start.offset) && offset <= i64(iface.span.end.offset) {
+				for _, tp := range iface.type_params {
+					add_local(tp.name, tp.name_span, comp_type_param, span_text(source, tp.span))
+				}
+			}
+		case .enum_decl(en):
+			if offset >= i64(en.span.start.offset) && offset <= i64(en.span.end.offset) {
+				for _, tp := range en.type_params {
+					add_local(tp.name, tp.name_span, comp_type_param, span_text(source, tp.span))
+				}
+			}
+		default:
+		}
+	}
+	return locals
+}
+
+// Reads a package's files from disk/overlays for auto-import member completion.
+fn (s *LanguageServer) exported_package_completions(dir str) []CompletionItem {
+	if dir == "" {
+		return nil
+	}
+	project := find_project(dir) catch {
+		return nil
+	}
+	loader := s.loader_for(project)
+	id := loader.load_directory(dir, filepath.base(dir), .main, project.manifest, "") catch {
+		return nil
+	}
+	return package_decl_completions(loader.packages[id], false)
+}
+
+// Checks if the cursor is inside a struct literal's field-name position (`Type{ | }` or `Type{ a: 1, | }`).
+// Returns the struct type's missing field completions if so.
+fn (s *LanguageServer) struct_lit_completions(
+	doc *Document, tokens []syntax.Token, prev_idx i64, word_idx i64, offset i64,
+) ([]CompletionItem, bool) {
+	// Find enclosing `{` at depth 0.
+	brace_idx := -1
+	depth := 0
+	scan_from := prev_idx
+	if word_idx >= 0 && word_idx == prev_idx {
+		scan_from = prev_idx - 1
+	}
+	for i := scan_from; i >= 0; i-- {
+		k := tokens[i].kind
+		if k == .r_brace || k == .r_paren || k == .r_bracket {
+			depth++
+		} else if k == .l_brace || k == .l_paren || k == .l_bracket {
+			if depth > 0 {
+				depth--
+			} else if k == .l_brace {
+				brace_idx = i
+				break
+			} else {
+				return nil, false
+			}
+		}
+	}
+	if brace_idx <= 0 {
+		return nil, false
+	}
+	// Must be immediately after `{` or `,` (not after `:`).
+	before := scan_from
+	for before >= 0 && tokens[before].kind == .semicolon {
+		before--
+	}
+	if before != brace_idx && (before < 0 || tokens[before].kind != .comma) {
+		return nil, false
+	}
+	// Check if token before `{` is a type name (or `>` closing type args).
+	type_end_idx := brace_idx - 1
+	if tokens[type_end_idx].kind != .ident && tokens[type_end_idx].kind != .gt {
+		return nil, false
+	}
+	// Repair by blanking the incomplete word if any so the file parses cleanly.
+	text := doc.text
+	if word_idx >= 0 {
+		text = blank_range(text, i64(tokens[word_idx].span.start.offset), i64(tokens[word_idx].span.end.offset))
+	}
+	analysis, _ := s.analyze(doc, text)
+	if analysis.loaded == nil || analysis.res == nil {
+		return nil, false
+	}
+	// Find the struct literal AST node whose span covers brace_idx.
+	brace_off := i64(tokens[brace_idx].span.start.offset)
+	var struct_type *sema.Type = nil
+	used := map[str]bool{}
+	for expr, ty := range analysis.res.expr_types {
+		if ty == nil || !ty.is_user_struct() {
+			continue
+		}
+		if sl := expr.as_struct_lit(); sl != nil {
+			if i64(expr.span.start.offset) <= brace_off && brace_off < i64(expr.span.end.offset) {
+				struct_type = ty
+				for _, f := range sl.fields {
+					if f.name != "" {
+						used[f.name] = true
+					}
+				}
+			}
+		}
+	}
+	if struct_type == nil {
+		return nil, false
+	}
+	current_pkg := analysis.loaded.program.root
+	namer := namer_for(analysis, doc.path)
+	var items []CompletionItem
+	all_members := member_completions_for_type(analysis.loaded, analysis.res, struct_type, current_pkg, namer)
+	for _, item := range all_members {
+		if item.kind == comp_field && !used[item.label] {
+			items = append(items, item)
+		}
+	}
+	return items, len(items) > 0
+}
+
+// Answers `textDocument/completion`.
+fn (s *LanguageServer) completion(doc *Document, params json.Value) []CompletionItem {
+	out := []CompletionItem{}
+	if doc == nil || doc.path == "" {
+		return out
+	}
+	offset := s.encoding.offset(doc.text, read_position(params.obj["position"]))
+	lexer := syntax.new_lexer(doc.text, &syntax.Diagnostics{})
+	tokens := lexer.tokenize()
+	if inside_comment_or_string(doc.text, tokens, lexer.comments, offset) {
+		return out
+	}
+
+	// Locate the token ending at or before offset, and any identifier prefix being typed.
+	prev_idx := -1
+	for i, tok := range tokens {
+		if tok.kind == .eof {
+			break
+		}
+		if i64(tok.span.start.offset) < offset {
+			prev_idx = i
+		} else {
+			break
+		}
+	}
+	word_idx := -1
+	if prev_idx >= 0 && (tokens[prev_idx].kind == .ident || is_baf_keyword(tokens[prev_idx].text)) &&
+		offset <= i64(tokens[prev_idx].span.end.offset) {
+		word_idx = prev_idx
+	}
+
+	dot_idx := prev_idx
+	if word_idx >= 0 {
+		dot_idx = word_idx - 1
+	}
+	is_dot := dot_idx >= 0 && tokens[dot_idx].kind == .dot &&
+		!strings.contains(doc.text[i64(tokens[dot_idx].span.end.offset):offset], "\n")
+
+	if is_dot {
+		return s.dot_completion(doc, tokens, dot_idx, word_idx, offset)
+	}
+
+	// Check struct literal field-name completion (`Foo{ | }`).
+	if sl_items, ok := s.struct_lit_completions(doc, tokens, prev_idx, word_idx, offset); ok {
+		return sl_items
+	}
+
+	// General scope completion: locals + package decls + imports + builtins + keywords + unimported packages.
+	analysis := s.current_analysis(doc)
+	if analysis.loaded == nil && word_idx >= 0 {
+		repaired := blank_range(doc.text, i64(tokens[word_idx].span.start.offset), i64(tokens[word_idx].span.end.offset))
+		analysis, _ = s.analyze(doc, repaired)
+	}
+
+	seen := map[str]bool{}
+	add_item := (item CompletionItem) void => {
+		if seen[item.label] {
+			return
+		}
+		seen[item.label] = true
+		out = append(out, item)
+	}
+
+	// 1. Local variables & params in scope.
+	var file_ast *syntax.File = nil
+	var namer *TypeNamer = nil
+	if analysis.loaded != nil {
+		if sf := find_source_file(analysis.loaded, doc.path); sf != nil {
+			file_ast = sf.ast
+		}
+		if analysis.res != nil {
+			namer = namer_for(analysis, doc.path)
+		}
+	}
+	if file_ast == nil {
+		diag := &syntax.Diagnostics{}
+		file_ast = syntax.parse(tokens, diag, nil)
+	}
+	locals := collect_local_completions(file_ast, doc.text, analysis.res, doc.path, offset, namer)
+	for _, name := range sorted_keys(locals) {
+		add_item(locals[name])
+	}
+
+	// 2. Current package declarations & imported packages.
+	if analysis.loaded != nil {
+		root_pkg := analysis.loaded.program.packages[analysis.loaded.program.root]
+		for _, item := range package_decl_completions(root_pkg, true) {
+			add_item(item)
+		}
+		if sf := find_source_file(analysis.loaded, doc.path); sf != nil {
+			for _, alias := range sorted_keys(sf.imports) {
+				if alias == "_" {
+					continue
+				}
+				dep := analysis.loaded.program.packages[sf.imports[alias]]
+				docs := strings.join(package_docs(dep), "\n\n")
+				path_label := dep.std_path
+				if path_label == "" {
+					path_label = dep.name
+				}
+				add_item(make_completion(alias, comp_module, "import \"" + path_label + "\"", docs))
+			}
+		}
+	} else if file_ast != nil {
+		// Fallback when current file has syntax errors: parse own file declarations + imports.
+		tmp_pkg := &sema.SourcePackage{
+			files: []*sema.SourceFile{&sema.SourceFile{path: doc.path, source: doc.text, comments: lexer.comments, ast: file_ast}},
+		}
+		for _, item := range package_decl_completions(tmp_pkg, true) {
+			add_item(item)
+		}
+		for _, imp := range file_ast.imports {
+			alias := imp.alias
+			if alias == "" {
+				alias = filepath.base(imp.path)
+			}
+			if alias != "" && alias != "_" {
+				add_item(make_completion(alias, comp_module, "import \"" + imp.path + "\"", ""))
+			}
+		}
+	}
+
+	// 3. Builtins and keywords.
+	for _, info := range builtin_infos() {
+		kind := comp_type_param
+		if info.is_func {
+			kind = comp_function
+		}
+		add_item(make_completion(info.name, kind, info.signature, info.doc))
+	}
+	for _, kw := range baf_keywords() {
+		add_item(make_completion(kw, comp_keyword, kw, ""))
+	}
+
+	// 4. Auto-importable packages (when typing a prefix word).
+	if word_idx >= 0 {
+		for _, opt := range s.import_options(doc, "") {
+			if seen[opt.name] {
+				continue
+			}
+			item := make_completion(opt.name, comp_module, "import \"" + opt.path + "\"", "")
+			item.label_details = &CompletionItemLabelDetails{description: opt.path}
+			item.additional_text_edits = opt.edits
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+// Closes any unclosed `(`, `[`, or `{` opened on the line containing offset,
+// inserting the closing delimiters at the end of that line so incomplete code can parse.
+fn close_line_delimiters(source str, offset i64) str {
+	if offset < 0 || offset > len(source) {
+		return source
+	}
+	line_start := strings.last_index_byte(source[:offset], '\n') + 1
+	line_end := strings.index_byte(source[offset:], '\n')
+	if line_end < 0 {
+		line_end = len(source)
+	} else {
+		line_end += offset
+	}
+	var stack []u8
+	for i := line_start; i < line_end; i++ {
+		c := source[i]
+		switch c {
+		case '(':
+			stack = append(stack, ')')
+		case '[':
+			stack = append(stack, ']')
+		case ')':
+			if len(stack) > 0 && stack[len(stack) - 1] == ')' {
+				stack = stack[:len(stack) - 1]
+			}
+		case ']':
+			if len(stack) > 0 && stack[len(stack) - 1] == ']' {
+				stack = stack[:len(stack) - 1]
+			}
+		default:
+		}
+	}
+	if len(stack) == 0 {
+		return source
+	}
+	var closers []u8
+	for i := len(stack) - 1; i >= 0; i-- {
+		closers = append(closers, stack[i])
+	}
+	return source[:line_end] + str(closers) + source[line_end:]
+}
+
+// Handles member completion (`expr.|` / `expr.pre|`) and shorthand enum completion (`.|`).
+fn (s *LanguageServer) dot_completion(
+	doc *Document, tokens []syntax.Token, dot_idx i64, word_idx i64, offset i64,
+) []CompletionItem {
+	out := []CompletionItem{}
+	recv_idx := dot_idx - 1
+	for recv_idx >= 0 && tokens[recv_idx].kind == .semicolon {
+		recv_idx--
+	}
+
+	// Check whether there is a receiver expression before `.`, or if this is `.variant` shorthand.
+	has_receiver := recv_idx >= 0 && (tokens[recv_idx].kind == .ident ||
+		tokens[recv_idx].kind == .r_paren || tokens[recv_idx].kind == .r_bracket ||
+		tokens[recv_idx].kind == .r_brace || tokens[recv_idx].kind == .gt ||
+		tokens[recv_idx].kind == .kw_map)
+
+	// Blank `.` (and any partial member prefix) so the receiver parses and typechecks cleanly!
+	blank_end := i64(tokens[dot_idx].span.end.offset)
+	if word_idx >= 0 {
+		blank_end = i64(tokens[word_idx].span.end.offset)
+	}
+	repaired := blank_range(doc.text, i64(tokens[dot_idx].span.start.offset), blank_end)
+
+	if !has_receiver {
+		// Shorthand `.variant` completion: find expected enum type from surrounding switch/var/call if possible.
+		return s.enum_shorthand_completion(doc, tokens, dot_idx, repaired)
+	}
+
+	recv_tok := tokens[recv_idx]
+	recv_end := i64(recv_tok.span.end.offset)
+	recv_start := i64(recv_tok.span.start.offset)
+
+	analysis, _ := s.analyze(doc, repaired)
+	if analysis.loaded == nil {
+		closed := close_line_delimiters(repaired, recv_end)
+		if closed != repaired {
+			analysis, _ = s.analyze(doc, closed)
+		}
+	}
+	// If the receiver is a plain identifier, check imports and auto-imports too.
+	is_plain_ident := recv_tok.kind == .ident && (recv_idx == 0 || tokens[recv_idx - 1].kind != .dot)
+
+	if analysis.loaded != nil && analysis.res != nil {
+		current_pkg := analysis.loaded.program.root
+		namer := namer_for(analysis, doc.path)
+
+		// 1. Check if the receiver is an imported package or an enum type name via SymbolRef.
+		refs := refs_at_offset(analysis.res, doc.path, recv_start)
+		if len(refs) > 0 {
+			ref := refs[0]
+			if ref.kind == .pkg_import && ref.pkg >= 0 && ref.pkg < len(analysis.loaded.program.packages) {
+				return package_decl_completions(analysis.loaded.program.packages[ref.pkg], false)
+			}
+			if ref.kind == .enum_type && ref.ty != nil {
+				return enum_variant_completions(analysis.loaded, ref.ty)
+			}
+		}
+
+		// 2. Check resolved expression type ending at recv_end (handles chained calls, indexing, inferred lambdas, etc.).
+		recv_ty := expr_type_ending_at(analysis.res, recv_end)
+		if recv_ty == nil && len(refs) > 0 {
+			for _, r := range refs {
+				if r.ty != nil {
+					recv_ty = r.ty
+					break
+				}
+			}
+		}
+		if recv_ty != nil {
+			members := member_completions_for_type(analysis.loaded, analysis.res, recv_ty, current_pkg, namer)
+			if len(members) > 0 {
+				return members
+			}
+		}
+
+		// 3. Check if receiver is a package name in the current file's imports (e.g. `fmt.`),
+		// because blanking `.` turns `fmt.` into standalone `fmt` which isn't a value expression!
+		if is_plain_ident {
+			if sf := find_source_file(analysis.loaded, doc.path); sf != nil {
+				if dep_id, ok := sf.imports[recv_tok.text]; ok {
+					return package_decl_completions(analysis.loaded.program.packages[dep_id], false)
+				}
+			}
+			// Check if receiver is a local/package enum type name (`MyEnum.`).
+			sp := analysis.res.packages[current_pkg]
+			if et := sp.enums[recv_tok.text]; et != nil {
+				return enum_variant_completions(analysis.loaded, et)
+			}
+		}
+	}
+
+	// 4. Even if full analysis failed, check current file's imports or auto-import candidates for `name.`.
+	if is_plain_ident {
+		// Check if already imported in this file.
+		file_diag := &syntax.Diagnostics{}
+		file_ast := syntax.parse(tokens, file_diag, nil)
+		if file_ast != nil {
+			if proj, err := find_project(filepath.dir(doc.path)); err == nil {
+				for _, imp := range file_ast.imports {
+					alias := imp.alias
+					if alias == "" {
+						alias = filepath.base(imp.path)
+					}
+					if alias == recv_tok.text {
+						if resolved, rerr := proj.resolve_import(imp.path, proj.manifest); rerr == nil {
+							return s.exported_package_completions(resolved.dir)
+						}
+					}
+				}
+			}
+		}
+
+		// Check if it's an unimported package (auto-import member completion!).
+		// Make sure it's not shadowed by a local or package symbol.
+		is_shadowed := false
+		if analysis.loaded != nil && analysis.res != nil {
+			if len(refs_at_offset(analysis.res, doc.path, recv_start)) > 0 {
+				is_shadowed = true
+			}
+		}
+		if !is_shadowed {
+			for _, opt := range s.import_options(doc, recv_tok.text) {
+				for _, sym := range s.exported_package_completions(opt.dir) {
+					sym.label_details = &CompletionItemLabelDetails{description: opt.path}
+					sym.additional_text_edits = opt.edits
+					out = append(out, sym)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// Completes `.variant` shorthand by checking enclosing switch tag type (or nearby enum types).
+fn (s *LanguageServer) enum_shorthand_completion(
+	doc *Document, tokens []syntax.Token, dot_idx i64, repaired str,
+) []CompletionItem {
+	dot_off := i64(tokens[dot_idx].span.start.offset)
+	// If inside `case .|`, blank the incomplete `case ...` line so `switch tag { ... }` parses.
+	text := repaired
+	line_start := strings.last_index_byte(doc.text[:dot_off], '\n') + 1
+	line_end := strings.index_byte(doc.text[dot_off:], '\n')
+	if line_end < 0 {
+		line_end = len(doc.text)
+	} else {
+		line_end += dot_off
+	}
+	if strings.has_prefix(strings.trim_space(doc.text[line_start:line_end]), "case") {
+		text = blank_range(doc.text, line_start, line_end)
+	}
+	analysis, _ := s.analyze(doc, text)
+	if analysis.loaded == nil || analysis.res == nil {
+		return []CompletionItem{}
+	}
+	sf := find_source_file(analysis.loaded, doc.path)
+	if sf == nil || sf.ast == nil {
+		return []CompletionItem{}
+	}
+	// Walk statements to find an enclosing switch statement whose tag has an enum type.
+	var found_enum *sema.Type = nil
+	var find_switch fn(stmts []*syntax.Stmt) void
+	find_switch = (stmts []*syntax.Stmt) void => {
+		for _, st := range stmts {
+			if st == nil || dot_off < i64(st.span.start.offset) || dot_off > i64(st.span.end.offset) {
+				continue
+			}
+			switch st.node {
+			case .block(b):
+				find_switch(b.stmts)
+			case .if_stmt(i):
+				if i.then_block != nil {
+					find_switch(i.then_block.stmts)
+				}
+				if i.else_stmt != nil {
+					find_switch([]*syntax.Stmt{i.else_stmt})
+				}
+			case .for_stmt(f):
+				if f.body != nil {
+					find_switch(f.body.stmts)
+				}
+			case .for_range(f):
+				if f.body != nil {
+					find_switch(f.body.stmts)
+				}
+			case .switch_stmt(sw):
+				if sw.tag != nil {
+					if t := analysis.res.expr_types[sw.tag]; t != nil && t.is_enum() {
+						found_enum = t
+					}
+				}
+				for _, c := range sw.clauses {
+					switch c {
+					case .single(sc):
+						find_switch(sc.body)
+					default:
+					}
+				}
+			default:
+			}
+		}
+	}
+	for _, d := range sf.ast.decls {
+		switch d {
+		case .func(f):
+			if f.body != nil && dot_off >= i64(f.body.span.start.offset) && dot_off <= i64(f.body.span.end.offset) {
+				find_switch(f.body.stmts)
+			}
+		default:
+		}
+	}
+	if found_enum != nil {
+		return enum_variant_completions(analysis.loaded, found_enum)
+	}
+	return []CompletionItem{}
+}
+
+// --- Semantic Tokens ---
+
+fn semantic_token_legend() SemanticTokensLegend {
+	return SemanticTokensLegend{
+		token_types: []str{
+			"namespace", "type", "struct", "interface", "enum", "typeParameter",
+			"function", "method", "parameter", "variable", "property", "enumMember",
+		},
+		token_modifiers: []str{"declaration", "readonly", "defaultLibrary"},
+	}
+}
+
+fn semantic_token_class(ref sema.SymbolRef) (i64, i64, bool) {
+	mods := i64(0)
+	if ref.is_decl {
+		mods |= 1
+	}
+	switch ref.kind {
+	case .pkg_import:
+		return 0, mods, true
+	case .alias_type:
+		return 1, mods, true
+	case .builtin_type:
+		return 1, mods | 4, true
+	case .struct_type:
+		return 2, mods, true
+	case .interface_type:
+		return 3, mods, true
+	case .enum_type:
+		return 4, mods, true
+	case .type_param:
+		return 5, mods, true
+	case .func_decl:
+		return 6, mods, true
+	case .builtin_func:
+		return 6, mods | 4, true
+	case .method_decl, .interface_method:
+		return 7, mods, true
+	case .param:
+		return 8, mods, true
+	case .local_var, .global_var:
+		return 9, mods, true
+	case .global_const:
+		return 9, mods | 2, true
+	case .field:
+		return 10, mods, true
+	case .enum_variant:
+		return 11, mods | 2, true
+	}
+}
+
+type SemanticSpan struct {
+	start i64
+	end   i64
+	kind  i64
+	mods  i64
+}
+
+// Answers `textDocument/semanticTokens/full`.
+fn (s *LanguageServer) semantic_tokens(doc *Document) SemanticTokens {
+	data := []i64{}
+	if doc == nil || doc.path == "" {
+		return SemanticTokens{data: data}
+	}
+	analysis := s.current_analysis(doc)
+	if analysis.res == nil {
+		return SemanticTokens{data: data}
+	}
+	var spans []SemanticSpan
+	seen := map[i64]bool{}
+	for _, ref := range analysis.res.refs {
+		if ref.file != doc.path {
+			continue
+		}
+		start := i64(ref.span.start.offset)
+		end := i64(ref.span.end.offset)
+		if start < 0 || end <= start || end > len(doc.text) {
+			continue
+		}
+		// Skip string literals (e.g. import path `"fmt"`) and multi-line tokens.
+		if doc.text[start] == '"' || strings.contains(doc.text[start:end], "\n") {
+			continue
+		}
+		if seen[start] {
+			continue
+		}
+		kind, mods, ok := semantic_token_class(ref)
+		if !ok {
+			continue
+		}
+		seen[start] = true
+		spans = append(spans, SemanticSpan{start: start, end: end, kind: kind, mods: mods})
+	}
+	slices.sort_func(spans, (a, b) => a.start - b.start)
+	prev_line := i64(0)
+	prev_char := i64(0)
+	for _, item := range spans {
+		pos := s.encoding.position_at(doc.text, item.start)
+		length := s.encoding.length(doc.text[item.start:item.end])
+		if length <= 0 {
+			continue
+		}
+		delta_line := pos.line - prev_line
+		delta_char := pos.character
+		if delta_line == 0 {
+			delta_char = pos.character - prev_char
+		}
+		data = append(data, delta_line, delta_char, length, item.kind, item.mods)
+		prev_line = pos.line
+		prev_char = pos.character
+	}
+	return SemanticTokens{data: data}
+}

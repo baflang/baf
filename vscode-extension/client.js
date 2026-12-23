@@ -2,9 +2,10 @@ const { spawn } = require("node:child_process");
 
 /**
  * Runs the language server, `baf lsp`, from when the first Baf file is open.
- * VS Code shows its diagnostics, formatting and code actions. Hover, completion
- * and navigation use the source index in language.js, which asks the server
- * for the types of variables and for packages to import.
+ * `baf lsp` provides diagnostics, hover, completion, signature help,
+ * go-to-definition, go-to-type-definition, go-to-implementation, references,
+ * document/workspace symbols, rename, formatting, semantic tokens, and import
+ * code actions.
  */
 function createServer(vscode, resolveTooling) {
   const isBaf = (doc) => doc.languageId === "baf" && ["file", "untitled"].includes(doc.uri.scheme);
@@ -34,8 +35,6 @@ function createServer(vscode, resolveTooling) {
         checkOnSave: config.get("checkOnSave", true),
         checkOnChange: config.get("checkOnChange", true),
       },
-      // language.js shows the server's types together with documentation.
-      middleware: { provideHover: () => undefined },
     });
     ready = client.start().then(() => true, (error) => {
       vscode.window.showErrorMessage(
@@ -43,14 +42,6 @@ function createServer(vscode, resolveTooling) {
         "update Baf or set baf.compilerPath.");
       return false;
     });
-  }
-
-  async function request(method, params, fallback) {
-    try {
-      return ready && await ready && client.isRunning() ? await client.sendRequest(method, params) : fallback;
-    } catch {
-      return fallback;
-    }
   }
 
   const textDocument = (doc) => ({ uri: client.code2ProtocolConverter.asUri(doc.uri) });
@@ -64,14 +55,6 @@ function createServer(vscode, resolveTooling) {
   vscode.workspace.textDocuments.forEach(start);
 
   return {
-    // Returns the types that the compiler gives to the names in source, by byte offsets.
-    async hovers(doc, source) {
-      return ready ? request("baf/hovers", { textDocument: textDocument(doc), text: source }, []) : [];
-    },
-    // Returns the packages called name that doc could import, or all, and the edits that import them.
-    async imports(doc, name = "") {
-      return ready ? request("baf/imports", { textDocument: textDocument(doc), name }, []) : [];
-    },
     async check(doc) {
       start(doc);
       if (await ready && client.isRunning()) await client.sendNotification("baf/check", { textDocument: textDocument(doc) });

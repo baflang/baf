@@ -2,7 +2,10 @@ const fs = require("fs");
 const path = require("path");
 
 const { createServer } = require("./client");
-const { registerLanguageFeatures, suiteKind } = require("./language");
+
+function suiteKind(file) {
+  return /^.+\.(test|bench)\.baf$/.exec(path.basename(file))?.[1];
+}
 
 /**
  * Resolve compiler binary and optional BAF_STD_DIR / BAF_RUNTIME_LIB environment
@@ -117,7 +120,6 @@ function activate(context) {
   const vscode = require("vscode");
   const server = createServer(vscode, resolveTooling);
   context.subscriptions.push(server,
-    ...registerLanguageFeatures(vscode, resolveTooling, server),
     ...registerSuiteFeatures(vscode));
 
   context.subscriptions.push(
@@ -149,4 +151,5 @@ module.exports = {
   deactivate,
   registerSuiteFeatures,
   resolveTooling,
+  suiteKind,
 };

@@ -1,0 +1,831 @@
+// Compiler-backed references, go-to-implementation, and rename for `baf lsp`.
+
+import (
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"baf/compiler/target"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// A reference occurrence (file + byte span) found in the workspace.
+type RefHit struct {
+	file    str
+	span    syntax.Span
+	is_decl bool
+}
+
+// Splits a target-specific filename like `foo.linux_x86_64.test.baf` into
+// (base_prefix_with_suite, target_tag, is_target_specific).
+fn split_target_file(path str) (str, str, bool) {
+	dir := filepath.dir(path)
+	name := filepath.base(path)
+	if !strings.has_suffix(name, ".baf") {
+		return "", "", false
+	}
+	stem := strings.trim_suffix(name, ".baf")
+	suite := ""
+	if strings.has_suffix(stem, ".test") {
+		suite = ".test"
+		stem = strings.trim_suffix(stem, ".test")
+	} else if strings.has_suffix(stem, ".bench") {
+		suite = ".bench"
+		stem = strings.trim_suffix(stem, ".bench")
+	}
+	dot := strings.last_index_byte(stem, '.')
+	if dot <= 0 {
+		return "", "", false
+	}
+	tag := stem[dot + 1:]
+	system, arch, has_arch := strings.cut(tag, "_")
+	if system != "linux" && system != "darwin" && system != "windows" {
+		return "", "", false
+	}
+	if has_arch && arch != "x86_64" && arch != "aarch64" {
+		return "", "", false
+	}
+	return filepath.join(dir, stem[:dot]) + suite, tag, true
+}
+
+// Reports whether ref refers to the same logical symbol as target.
+fn same_ref_target(ref sema.SymbolRef, target sema.SymbolRef, doc_path str) bool {
+	if target.kind == .pkg_import {
+		return ref.kind == .pkg_import && ref.file == doc_path && ref.name == target.name && ref.pkg == target.pkg
+	}
+	if ref.def_file == "" || target.def_file == "" {
+		return false
+	}
+	return ref.def_file == target.def_file &&
+		ref.def_span.start.offset == target.def_span.start.offset &&
+		ref.def_span.end.offset == target.def_span.end.offset
+}
+
+// Reports whether a symbol declared in target can be referenced outside its declaring package.
+fn is_exported_symbol(loaded *LoadedProgram, target sema.SymbolRef) bool {
+	switch target.kind {
+	case .local_var, .param, .type_param, .pkg_import, .builtin_type, .builtin_func:
+		return false
+	case .interface_method:
+		return true
+	case .enum_variant:
+		sf := find_source_file(loaded, target.def_file)
+		if sf == nil {
+			return true
+		}
+		for _, d := range sf.ast.decls {
+			switch d {
+			case .enum_decl(e):
+				if e.name == target.owner {
+					return e.is_public
+				}
+			default:
+			}
+		}
+		return true
+	case .field:
+		sf := find_source_file(loaded, target.def_file)
+		if sf == nil {
+			return true
+		}
+		for _, d := range sf.ast.decls {
+			switch d {
+			case .struct_decl(s):
+				if s.name != target.owner {
+					continue
+				}
+				for _, f := range s.fields {
+					if f.name_span.start.offset == target.def_span.start.offset {
+						return f.is_public
+					}
+				}
+			default:
+			}
+		}
+		return true
+	default:
+		sf := find_source_file(loaded, target.def_file)
+		if decl, ok := find_decl_in_file(sf, target.def_span); ok {
+			switch decl {
+			case .func(f):
+				return f.is_public
+			case .struct_decl(s):
+				return s.is_public
+			case .interface_decl(i):
+				return i.is_public
+			case .enum_decl(e):
+				return e.is_public
+			case .alias(a):
+				return a.is_public
+			case .var_decl(g):
+				return g.is_public
+			case .const_decl(g):
+				return g.is_public
+			case .none:
+			}
+		}
+		return true
+	}
+}
+
+// Loads a package directory with all test and benchmark files if possible, falling back to main mode.
+fn load_dir_for_refs(path str, sources map[str]str) (*LoadedProgram, bool) {
+	project := find_project(filepath.dir(path)) catch {
+		return nil, false
+	}
+	loaded := load_program_in(project, path, .benchmark, sources, false) catch {
+		fallback := load_program_in(project, path, .main, sources, false) catch {
+			return nil, false
+		}
+		return fallback, true
+	}
+	return loaded, true
+}
+
+// Reads text of path from editor overlays or disk.
+fn read_source_text(path str, sources map[str]str) (str, bool) {
+	if text, ok := sources[path]; ok {
+		return text, true
+	}
+	data := os.read_file(path) catch {
+		return "", false
+	}
+	return str(data), true
+}
+
+// Groups workspace .baf files by package directory.
+fn (s *LanguageServer) workspace_package_dirs() []str {
+	dirs := map[str]bool{}
+	for _, path := range s.project_baf_files() {
+		dirs[filepath.dir(path)] = true
+	}
+	return sorted_keys(dirs)
+}
+
+// Picks a representative file in dir for the current target (preferring a bench/test file so all sibling files load).
+fn pick_dir_entry(dir str, files []str) str {
+	machine := target.current()
+	best := ""
+	for _, f := range files {
+		if filepath.dir(f) != dir || !machine.matches(filepath.base(f)) {
+			continue
+		}
+		if is_bench_file(f) {
+			return f
+		}
+		if is_test_file(f) && (best == "" || !is_test_file(best)) {
+			best = f
+		} else if best == "" {
+			best = f
+		}
+	}
+	return best
+}
+
+// Collects all references to target across the relevant scope (file, package, or workspace).
+fn (s *LanguageServer) collect_references(
+	doc *Document, analysis *Analysis, target sema.SymbolRef, include_decl bool, for_rename bool,
+) []RefHit {
+	sources := s.sources()
+	seen := map[str]bool{}
+	var hits []RefHit
+
+	add_hit := (file str, span syntax.Span, is_decl bool) void => {
+		if is_decl && !include_decl {
+			return
+		}
+		if span.end.offset <= span.start.offset {
+			return
+		}
+		key := fmt.sprintf("%s:%d:%d", file, span.start.offset, span.end.offset)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		hits = append(hits, RefHit{file: file, span: span, is_decl: is_decl})
+	}
+
+	// File-local symbols: local_var, param, type_param, pkg_import.
+	if target.kind == .local_var || target.kind == .param || target.kind == .type_param ||
+		target.kind == .pkg_import {
+		for _, ref := range analysis.res.refs {
+			if same_ref_target(ref, target, doc.path) {
+				// For implicit imports (`import "fmt"`), skip the string literal when renaming
+				// (rename handles inserting the explicit alias separately).
+				if for_rename && target.kind == .pkg_import {
+					cur_sf := find_source_file(analysis.loaded, doc.path)
+					if imp, ok := find_import_in_file(cur_sf, ref, analysis.loaded.program); ok {
+						if ref.span.start.offset == imp.path_span.start.offset {
+							continue
+						}
+					}
+				}
+				add_hit(ref.file, ref.span, ref.is_decl)
+			}
+		}
+		return hits
+	}
+
+	// Package-level or member symbol: scan declaring package + (if exported) workspace packages.
+	all_files := s.project_baf_files()
+	dirs := map[str]bool{}
+	if target.def_file != "" {
+		dirs[filepath.dir(target.def_file)] = true
+	}
+	dirs[filepath.dir(doc.path)] = true
+	if is_exported_symbol(analysis.loaded, target) {
+		for _, f := range all_files {
+			text, ok := read_source_text(f, sources)
+			if ok && strings.contains(text, target.name) {
+				dirs[filepath.dir(f)] = true
+			}
+		}
+	}
+
+	for _, dir := range sorted_keys(dirs) {
+		entry := pick_dir_entry(dir, all_files)
+		if entry == "" {
+			if dir == filepath.dir(doc.path) {
+				entry = doc.path
+			} else if target.def_file != "" && dir == filepath.dir(target.def_file) {
+				entry = target.def_file
+			} else {
+				continue
+			}
+		}
+		loaded, ok := load_dir_for_refs(entry, sources)
+		if !ok {
+			continue
+		}
+		res := sema.check(loaded.program, &syntax.Diagnostics{}, "*")
+		for _, ref := range res.refs {
+			if same_ref_target(ref, target, doc.path) {
+				add_hit(ref.file, ref.span, ref.is_decl)
+			}
+		}
+	}
+
+	// For target-specific declarations (e.g. `foo.linux.baf` / `foo.darwin.baf`),
+	// also include matching declarations in alternate-platform sibling files.
+	if for_rename && target.def_file != "" {
+		base_key, tag, is_target := split_target_file(target.def_file)
+		if is_target {
+			dir := filepath.dir(target.def_file)
+			for _, f := range all_files {
+				if filepath.dir(f) != dir || f == target.def_file {
+					continue
+				}
+				other_key, other_tag, other_is_target := split_target_file(f)
+				if !other_is_target || other_key != base_key || other_tag == tag {
+					continue
+				}
+				text, ok := read_source_text(f, sources)
+				if !ok || !strings.contains(text, target.name) {
+					continue
+				}
+				diag := &syntax.Diagnostics{}
+				tokens := syntax.new_lexer(text, diag).tokenize()
+				file := syntax.parse(tokens, diag, nil)
+				if file == nil {
+					continue
+				}
+				for _, d := range file.decls {
+					switch d {
+					case .func(fn_decl):
+						owner := ""
+						if fn_decl.receiver != nil {
+							owner = strings.trim_prefix(span_text(text, fn_decl.receiver.receiver_type.span), "*")
+						}
+						if fn_decl.name == target.name && owner == target.owner &&
+							(target.kind == .func_decl && owner == "" || target.kind == .method_decl && owner != "") {
+							add_hit(f, fn_decl.name_span, true)
+						}
+					case .struct_decl(st):
+						if st.name == target.name && target.kind == .struct_type {
+							add_hit(f, st.name_span, true)
+						}
+						if st.name == target.owner && target.kind == .field {
+							for _, fld := range st.fields {
+								if fld.name == target.name {
+									add_hit(f, fld.name_span, true)
+								}
+							}
+						}
+					case .interface_decl(iface):
+						if iface.name == target.name && target.kind == .interface_type {
+							add_hit(f, iface.name_span, true)
+						}
+						if iface.name == target.owner && target.kind == .interface_method {
+							for _, m := range iface.methods {
+								if m.name == target.name {
+									add_hit(f, m.name_span, true)
+								}
+							}
+						}
+					case .enum_decl(en):
+						if en.name == target.name && target.kind == .enum_type {
+							add_hit(f, en.name_span, true)
+						}
+						if en.name == target.owner && target.kind == .enum_variant {
+							for _, v := range en.variants {
+								if v.name == target.name {
+									add_hit(f, v.name_span, true)
+								}
+							}
+						}
+					case .alias(al):
+						if al.name == target.name && target.kind == .alias_type {
+							add_hit(f, al.name_span, true)
+						}
+					case .var_decl(g):
+						if g.name == target.name && target.kind == .global_var {
+							add_hit(f, g.name_span, true)
+						}
+					case .const_decl(g):
+						if g.name == target.name && target.kind == .global_const {
+							add_hit(f, g.name_span, true)
+						}
+					case .none:
+					}
+				}
+			}
+		}
+	}
+
+	return hits
+}
+
+// Answers `textDocument/references`.
+fn (s *LanguageServer) references(doc *Document, params json.Value) []LspLocation {
+	out := []LspLocation{}
+	if doc == nil || doc.path == "" {
+		return out
+	}
+	analysis := s.current_analysis(doc)
+	if analysis.loaded == nil || analysis.res == nil {
+		return out
+	}
+	offset := s.encoding.offset(doc.text, read_position(params.obj["position"]))
+	refs := refs_at_offset(analysis.res, doc.path, offset)
+	if len(refs) == 0 {
+		return out
+	}
+	include_decl := params.obj["context"].obj["includeDeclaration"].b
+	hits := s.collect_references(doc, analysis, refs[0], include_decl, false)
+	for _, hit := range hits {
+		if loc, ok := s.location_of(analysis.loaded, hit.file, hit.span); ok {
+			out = append(out, loc)
+		}
+	}
+	slices.sort_func(out, (a, b) => {
+		if cmp := strings.compare(a.uri, b.uri); cmp != 0 {
+			return cmp
+		}
+		if a.place.start.line != b.place.start.line {
+			return a.place.start.line - b.place.start.line
+		}
+		return a.place.start.character - b.place.start.character
+	})
+	return out
+}
+
+// Answers `textDocument/implementation`:
+// - On an interface or interface method: returns implementing structs/enums (or their methods).
+// - On a struct/enum or method: returns interfaces (or interface methods) that it satisfies.
+fn (s *LanguageServer) implementation(doc *Document, position json.Value) []LspLocation {
+	out := []LspLocation{}
+	if doc == nil || doc.path == "" {
+		return out
+	}
+	analysis := s.current_analysis(doc)
+	if analysis.loaded == nil || analysis.res == nil {
+		return out
+	}
+	offset := s.encoding.offset(doc.text, read_position(position))
+	refs := refs_at_offset(analysis.res, doc.path, offset)
+	if len(refs) == 0 {
+		return out
+	}
+	target := refs[0]
+	seen := map[str]bool{}
+	add_loc := (loaded *LoadedProgram, file str, span syntax.Span) void => {
+		key := fmt.sprintf("%s:%d:%d", file, span.start.offset, span.end.offset)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		if loc, ok := s.location_of(loaded, file, span); ok {
+			out = append(out, loc)
+		}
+	}
+
+	satisfies_either := (res *sema.Result, concrete *sema.Type, iface *sema.Type) bool => {
+		_, ok := res.satisfies(concrete, iface, -1)
+		if ok {
+			return true
+		}
+		_, ptr_ok := res.satisfies(res.types.pointer_to(concrete), iface, -1)
+		return ptr_ok
+	}
+
+	sources := s.sources()
+	all_files := s.project_baf_files()
+	// Check both the current analysis and all workspace packages (so implementations in sibling packages are found).
+	var programs []*LoadedProgram
+	var results []*sema.Result
+	programs = append(programs, analysis.loaded)
+	results = append(results, analysis.res)
+
+	checked_dirs := map[str]bool{filepath.dir(doc.path): true}
+	for _, dir := range s.workspace_package_dirs() {
+		if checked_dirs[dir] {
+			continue
+		}
+		checked_dirs[dir] = true
+		entry := pick_dir_entry(dir, all_files)
+		if entry == "" {
+			continue
+		}
+		loaded, ok := load_dir_for_refs(entry, sources)
+		if !ok {
+			continue
+		}
+		res := sema.check(loaded.program, &syntax.Diagnostics{}, "")
+		programs = append(programs, loaded)
+		results = append(results, res)
+	}
+
+	switch target.kind {
+	case .interface_type, .interface_method:
+		iface_name := target.name
+		if target.kind == .interface_method {
+			iface_name = target.owner
+		}
+		for idx, loaded := range programs {
+			res := results[idx]
+			// Find the matching interface type in this loaded program.
+			var iface *sema.Type = nil
+			for _, pkg := range loaded.program.packages {
+				for _, sf := range pkg.files {
+					if sf.path == target.def_file {
+						iface = res.packages[pkg.id].interfaces[iface_name]
+					}
+				}
+			}
+			if iface == nil {
+				continue
+			}
+			for _, pkg := range loaded.program.packages {
+				sp := res.packages[pkg.id]
+				for _, t := range sp.structs {
+					if satisfies_either(res, t, iface) {
+						if target.kind == .interface_method {
+							if fn_decl := t.methods()[target.name]; fn_decl != nil {
+								if sig := res.sigs[fn_decl]; sig != nil {
+									add_loc(loaded, sig.source_file, fn_decl.name_span)
+								}
+							}
+						} else if f, spn, ok := find_type_definition(loaded, t); ok {
+							add_loc(loaded, f, spn)
+						}
+					}
+				}
+				for _, t := range sp.enums {
+					if satisfies_either(res, t, iface) {
+						if target.kind == .interface_method {
+							if fn_decl := t.methods()[target.name]; fn_decl != nil {
+								if sig := res.sigs[fn_decl]; sig != nil {
+									add_loc(loaded, sig.source_file, fn_decl.name_span)
+								}
+							}
+						} else if f, spn, ok := find_type_definition(loaded, t); ok {
+							add_loc(loaded, f, spn)
+						}
+					}
+				}
+			}
+		}
+
+	case .struct_type, .enum_type, .method_decl:
+		type_name := target.name
+		if target.kind == .method_decl {
+			type_name = target.owner
+		}
+		for idx, loaded := range programs {
+			res := results[idx]
+			var concrete *sema.Type = nil
+			for _, pkg := range loaded.program.packages {
+				for _, sf := range pkg.files {
+					if sf.path == target.def_file {
+						if t := res.packages[pkg.id].structs[type_name]; t != nil {
+							concrete = t
+						} else if t := res.packages[pkg.id].enums[type_name]; t != nil {
+							concrete = t
+						}
+					}
+				}
+			}
+			if concrete == nil {
+				continue
+			}
+			for _, pkg := range loaded.program.packages {
+				sp := res.packages[pkg.id]
+				for _, iface := range sp.interfaces {
+					if !satisfies_either(res, concrete, iface) {
+						continue
+					}
+					if target.kind == .method_decl {
+						if _, ok := iface.interface_info.method_map[target.name]; !ok {
+							continue
+						}
+						for _, sf := range pkg.files {
+							for _, d := range sf.ast.decls {
+								switch d {
+								case .interface_decl(id):
+									if id.name == iface.interface_info.name {
+										for _, m := range id.methods {
+											if m.name == target.name {
+												add_loc(loaded, sf.path, m.name_span)
+											}
+										}
+									}
+								default:
+								}
+							}
+						}
+					} else if f, spn, ok := find_type_definition(loaded, iface); ok {
+						add_loc(loaded, f, spn)
+					}
+				}
+			}
+		}
+	default:
+	}
+
+	slices.sort_func(out, (a, b) => {
+		if cmp := strings.compare(a.uri, b.uri); cmp != 0 {
+			return cmp
+		}
+		return a.place.start.line - b.place.start.line
+	})
+	return out
+}
+
+// Reports whether path is inside one of the workspace roots (or the same project as doc).
+fn (s *LanguageServer) is_in_workspace(doc *Document, path str) bool {
+	if path == "" {
+		return false
+	}
+	canon := canonical(path)
+	if filepath.dir(canon) == filepath.dir(doc.path) {
+		return true
+	}
+	for _, root := range s.workspace_roots {
+		if _, inside := path_below(root, canon); inside {
+			return true
+		}
+	}
+	if proj, err := find_project(filepath.dir(doc.path)); err == nil {
+		if _, inside := path_below(canonical(proj.manifest.root), canon); inside {
+			// Exclude cached external dependencies inside `.baf/deps`.
+			if !strings.contains(canon, "/.baf/deps/") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Resolves and validates the symbol to rename at position.
+fn (s *LanguageServer) resolve_rename_target(
+	doc *Document, position json.Value,
+) (*Analysis, sema.SymbolRef, error) {
+	if doc == nil || doc.path == "" {
+		return nil, sema.SymbolRef{}, errors.new("document is not open")
+	}
+	analysis := s.current_analysis(doc)
+	if analysis.loaded == nil || analysis.res == nil {
+		return nil, sema.SymbolRef{}, errors.new("cannot rename while the file has syntax or import errors")
+	}
+	offset := s.encoding.offset(doc.text, read_position(position))
+	refs := refs_at_offset(analysis.res, doc.path, offset)
+	if len(refs) == 0 {
+		return nil, sema.SymbolRef{}, errors.new("no renamable symbol at this position")
+	}
+	target := refs[0]
+	if target.kind == .builtin_type || target.kind == .builtin_func || target.name == "_" {
+		return nil, sema.SymbolRef{}, errors.new("cannot rename a built-in symbol")
+	}
+	if target.kind != .pkg_import && !s.is_in_workspace(doc, target.def_file) {
+		return nil, sema.SymbolRef{}, errors.new("the declaration is outside the open workspace")
+	}
+	return analysis, target, nil
+}
+
+// Answers `textDocument/prepareRename`.
+fn (s *LanguageServer) prepare_rename(doc *Document, position json.Value) (PrepareRenameResult, error) {
+	_, target, err := s.resolve_rename_target(doc, position)
+	if err != nil {
+		return PrepareRenameResult{}, err
+	}
+	return PrepareRenameResult{
+		place: s.encoding.span_range(doc.text, target.span),
+		placeholder: target.name,
+	}, nil
+}
+
+// Checks whether renaming target to new_name conflicts with an existing declaration in the same scope.
+fn check_rename_conflict(analysis *Analysis, doc *Document, target sema.SymbolRef, new_name str) error {
+	if target.kind == .struct_type || target.kind == .interface_type ||
+		target.kind == .enum_type || target.kind == .alias_type {
+		if info, found := find_builtin(new_name); found && info.is_type {
+			return errors.new(fmt.sprintf("'%s' is a builtin type name", new_name))
+		}
+	}
+	if target.kind == .pkg_import {
+		if sf := find_source_file(analysis.loaded, doc.path); sf != nil {
+			if _, exists := sf.imports[new_name]; exists && new_name != target.name {
+				return errors.new(fmt.sprintf("import alias '%s' already exists in this file", new_name))
+			}
+		}
+		return nil
+	}
+	if target.kind == .local_var || target.kind == .param || target.kind == .type_param {
+		return nil
+	}
+	// Package-level or member conflict check in the declaring package.
+	for _, pkg := range analysis.loaded.program.packages {
+		in_pkg := false
+		for _, sf := range pkg.files {
+			if sf.path == target.def_file {
+				in_pkg = true
+			}
+		}
+		if !in_pkg {
+			continue
+		}
+		for _, sf := range pkg.files {
+			for _, d := range sf.ast.decls {
+				switch d {
+				case .func(f):
+					owner := ""
+					if f.receiver != nil {
+						owner = strings.trim_prefix(span_text(sf.source, f.receiver.receiver_type.span), "*")
+					}
+					if target.owner != "" {
+						if owner == target.owner && f.name == new_name &&
+							!(sf.path == target.def_file && f.name_span.start.offset == target.def_span.start.offset) {
+							return errors.new(fmt.sprintf("'%s' already exists on '%s'", new_name, target.owner))
+						}
+					} else if owner == "" && f.name == new_name &&
+						!(sf.path == target.def_file && f.name_span.start.offset == target.def_span.start.offset) {
+						return errors.new(fmt.sprintf("a declaration named '%s' already exists in this package", new_name))
+					}
+				case .struct_decl(st):
+					if target.owner == "" && st.name == new_name &&
+						!(sf.path == target.def_file && st.name_span.start.offset == target.def_span.start.offset) {
+						return errors.new(fmt.sprintf("a declaration named '%s' already exists in this package", new_name))
+					}
+					if target.owner == st.name {
+						for _, fld := range st.fields {
+							if fld.name == new_name &&
+								!(sf.path == target.def_file && fld.name_span.start.offset == target.def_span.start.offset) {
+								return errors.new(fmt.sprintf("field '%s' already exists on '%s'", new_name, st.name))
+							}
+						}
+					}
+				case .interface_decl(iface):
+					if target.owner == "" && iface.name == new_name &&
+						!(sf.path == target.def_file && iface.name_span.start.offset == target.def_span.start.offset) {
+						return errors.new(fmt.sprintf("a declaration named '%s' already exists in this package", new_name))
+					}
+					if target.owner == iface.name {
+						for _, m := range iface.methods {
+							if m.name == new_name &&
+								!(sf.path == target.def_file && m.name_span.start.offset == target.def_span.start.offset) {
+								return errors.new(fmt.sprintf("method '%s' already exists on '%s'", new_name, iface.name))
+							}
+						}
+					}
+				case .enum_decl(en):
+					if target.owner == "" && en.name == new_name &&
+						!(sf.path == target.def_file && en.name_span.start.offset == target.def_span.start.offset) {
+						return errors.new(fmt.sprintf("a declaration named '%s' already exists in this package", new_name))
+					}
+					if target.owner == en.name {
+						for _, v := range en.variants {
+							if v.name == new_name &&
+								!(sf.path == target.def_file && v.name_span.start.offset == target.def_span.start.offset) {
+								return errors.new(fmt.sprintf("variant '%s' already exists on '%s'", new_name, en.name))
+							}
+						}
+					}
+				case .alias(al):
+					if target.owner == "" && al.name == new_name &&
+						!(sf.path == target.def_file && al.name_span.start.offset == target.def_span.start.offset) {
+						return errors.new(fmt.sprintf("a declaration named '%s' already exists in this package", new_name))
+					}
+				case .var_decl(g):
+					if target.owner == "" && g.name == new_name &&
+						!(sf.path == target.def_file && g.name_span.start.offset == target.def_span.start.offset) {
+						return errors.new(fmt.sprintf("a declaration named '%s' already exists in this package", new_name))
+					}
+				case .const_decl(g):
+					if target.owner == "" && g.name == new_name &&
+						!(sf.path == target.def_file && g.name_span.start.offset == target.def_span.start.offset) {
+						return errors.new(fmt.sprintf("a declaration named '%s' already exists in this package", new_name))
+					}
+				case .none:
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Answers `textDocument/rename`.
+fn (s *LanguageServer) rename(doc *Document, params json.Value) (WorkspaceEdit, error) {
+	new_name := params.obj["newName"].s
+	if !syntax.is_identifier(new_name) || new_name == "_" {
+		return WorkspaceEdit{}, errors.new("enter a valid Baf identifier")
+	}
+	analysis, target, err := s.resolve_rename_target(doc, params.obj["position"])
+	if err != nil {
+		return WorkspaceEdit{}, err
+	}
+	changes := map[str][]TextEdit{}
+	if target.name == new_name {
+		return WorkspaceEdit{changes: changes}, nil
+	}
+	try check_rename_conflict(analysis, doc, target, new_name)
+
+	hits := s.collect_references(doc, analysis, target, true, true)
+	sources := s.sources()
+
+	// If renaming an implicit import alias (`import "pkg"`), insert `new_name + " "` before `"pkg"`.
+	if target.kind == .pkg_import {
+		cur_sf := find_source_file(analysis.loaded, doc.path)
+		if imp, ok := find_import_in_file(cur_sf, target, analysis.loaded.program); ok && imp.alias == "" {
+			pos := s.encoding.position_at(doc.text, i64(imp.path_span.start.offset))
+			changes[doc.uri] = append(changes[doc.uri], TextEdit{
+				new_text: new_name + " ",
+				place: LspRange{start: pos, end: pos},
+			})
+		}
+	}
+
+	for _, hit := range hits {
+		text, ok := read_source_text(hit.file, sources)
+		if !ok {
+			continue
+		}
+		uri := uri_of_path(hit.file)
+		if open := s.open_doc_by_path(hit.file); open != nil {
+			uri = open.uri
+		}
+		changes[uri] = append(changes[uri], TextEdit{
+			new_text: new_name,
+			place: s.encoding.span_range(text, hit.span),
+		})
+	}
+	// Validate local/import renames against the compiler to prevent same-scope redeclaration.
+	if target.kind == .local_var || target.kind == .param || target.kind == .pkg_import {
+		if doc_edits := changes[doc.uri]; len(doc_edits) > 0 {
+			preview := apply_text_edits(doc.text, doc_edits, s.encoding)
+			checked, _ := s.analyze(doc, preview)
+			for _, diag := range checked.diagnostics {
+				if diag.file == doc.path && strings.contains(diag.message, "redeclaration of '" + new_name + "'") {
+					return WorkspaceEdit{}, errors.new(fmt.sprintf("'%s' already exists in this scope", new_name))
+				}
+			}
+		}
+	}
+	return WorkspaceEdit{changes: changes}, nil
+}
+
+type ByteEdit struct {
+	start    i64
+	end      i64
+	new_text str
+}
+
+// Applies non-overlapping LSP TextEdits to text.
+fn apply_text_edits(text str, edits []TextEdit, enc Encoding) str {
+	var ops []ByteEdit
+	for _, ed := range edits {
+		ops = append(ops, ByteEdit{
+			start: enc.offset(text, ed.place.start),
+			end: enc.offset(text, ed.place.end),
+			new_text: ed.new_text,
+		})
+	}
+	slices.sort_func(ops, (a, b) => b.start - a.start)
+	for _, op := range ops {
+		text = text[:op.start] + op.new_text + text[op.end:]
+	}
+	return text
+}

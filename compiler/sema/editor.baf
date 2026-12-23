@@ -1,0 +1,569 @@
+// Records resolved symbol declarations and references for `baf lsp`.
+// Everything here is skipped during normal compilation (`editor_file == ""`).
+
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"strings"
+)
+
+fn decl_key(pkg i64, name str) str {
+	return fmt.sprintf("%d:%s", pkg, name)
+}
+
+fn (c *Checker) want_refs() bool {
+	return c.editor_file != "" && (c.editor_file == "*" || c.editor_file == c.diag.file)
+}
+
+// Returns the template name of a struct, enum or interface type.
+fn type_template_name(t *Type) str {
+	if t == nil {
+		return ""
+	}
+	if t.enum_info != nil {
+		if t.enum_info.generic_template != "" {
+			return t.enum_info.generic_template
+		}
+		return t.enum_info.name
+	}
+	if t.struct_info != nil {
+		if t.struct_info.generic_template != "" {
+			return t.struct_info.generic_template
+		}
+		return t.struct_info.name
+	}
+	if t.interface_info != nil {
+		if t.interface_info.generic_template != "" {
+			return t.interface_info.generic_template
+		}
+		return t.interface_info.name
+	}
+	return t.name
+}
+
+// Returns the receiver's base type name for a method declaration, or "".
+fn receiver_owner_name(r *syntax.Receiver) str {
+	if r == nil || r.receiver_type == nil {
+		return ""
+	}
+	te := r.receiver_type
+	switch te.node {
+	case .pointer(p):
+		te = p.elem
+	default:
+	}
+	named := te.as_named()
+	if named == nil {
+		return ""
+	}
+	return named.name
+}
+
+// Populates declaration lookup tables for editor queries.
+fn (c *Checker) index_editor_decls(prog *Program) void {
+	if c.editor_file == "" {
+		return
+	}
+	for _, pkg := range prog.packages {
+		for _, file := range pkg.files {
+			for _, d := range file.ast.decls {
+				switch d {
+				case .struct_decl(decl):
+					c.struct_decls[decl_key(pkg.id, decl.name)] = decl
+				case .interface_decl(decl):
+					c.iface_decls[decl_key(pkg.id, decl.name)] = decl
+				case .enum_decl(decl):
+					c.enum_decls[decl_key(pkg.id, decl.name)] = decl
+				case .alias(decl):
+					c.alias_decls[decl_key(pkg.id, decl.name)] = decl
+				case .var_decl(decl):
+					c.global_decls[decl_key(pkg.id, decl.name)] = decl
+				case .const_decl(decl):
+					c.global_decls[decl_key(pkg.id, decl.name)] = decl
+				default:
+				}
+			}
+		}
+	}
+}
+
+fn (c *Checker) record_ref(ref SymbolRef) void {
+	if !c.want_refs() || ref.span.end.offset <= ref.span.start.offset ||
+		ref.name == "_" || strings.contains(ref.name, " ") {
+		return
+	}
+	ref.file = c.diag.file
+	c.res.refs = append(c.res.refs, ref)
+}
+
+fn (c *Checker) record_var_ref(span syntax.Span, v *Variable, is_decl bool) void {
+	if !c.want_refs() || v == nil {
+		return
+	}
+	if v.is_global {
+		kind := RefKind.global_var
+		if v.is_const {
+			kind = .global_const
+		}
+		decl := c.global_decls[decl_key(v.pkg, v.name)]
+		if decl != nil {
+			d := syntax.Decl.var_decl(decl)
+			if v.is_const {
+				d = .const_decl(decl)
+			}
+			c.record_ref(SymbolRef{
+				span: span, kind: kind, is_decl: is_decl, name: v.name, pkg: v.pkg,
+				def_file: c.decl_file(d), def_span: decl.name_span, ty: v.ty,
+			})
+		}
+		return
+	}
+	kind := RefKind.local_var
+	if v.is_param {
+		kind = .param
+	}
+	c.record_ref(SymbolRef{
+		span: span, kind: kind, is_decl: is_decl, name: v.name, pkg: c.pkg,
+		def_file: v.decl_file, def_span: v.name_span, ty: v.ty,
+	})
+}
+
+fn (c *Checker) record_global_ref(span syntax.Span, g *Global) void {
+	if !c.want_refs() || g == nil {
+		return
+	}
+	kind := RefKind.global_var
+	if g.is_const {
+		kind = .global_const
+	}
+	decl := c.global_decls[decl_key(g.pkg, g.name)]
+	if decl == nil {
+		return
+	}
+	d := syntax.Decl.var_decl(decl)
+	if g.is_const {
+		d = .const_decl(decl)
+	}
+	c.record_ref(SymbolRef{
+		span: span, kind: kind, name: g.name, pkg: g.pkg,
+		def_file: c.decl_file(d), def_span: decl.name_span, ty: g.ty,
+	})
+}
+
+fn (c *Checker) record_import_ref(span syntax.Span, alias str, target_pkg i64) void {
+	if !c.want_refs() || alias == "" {
+		return
+	}
+	c.record_ref(SymbolRef{
+		span: span, kind: .pkg_import, name: alias, pkg: target_pkg,
+	})
+}
+
+fn (c *Checker) record_func_ref(span syntax.Span, func *syntax.FuncDecl, pkg_id i64) void {
+	if !c.want_refs() || func == nil {
+		return
+	}
+	origin := c.func_origins[func]
+	if origin == nil {
+		origin = func
+	}
+	owner := receiver_owner_name(origin.receiver)
+	kind := RefKind.func_decl
+	if owner != "" {
+		kind = .method_decl
+	}
+	var ty *Type = nil
+	sig := c.res.sigs[func]
+	if sig != nil && sig.result != nil {
+		ty = c.types.func_of(sig.params, sig.result, sig.is_variadic)
+		if pkg_id < 0 {
+			pkg_id = sig.pkg
+		}
+	}
+	c.record_ref(SymbolRef{
+		span: span, kind: kind, name: origin.name, pkg: pkg_id, owner: owner,
+		def_file: c.decl_file(.func(origin)), def_span: origin.name_span, ty: ty,
+	})
+}
+
+fn (c *Checker) record_type_decl_ref(span syntax.Span, pkg_id i64, name str, t *Type) void {
+	if !c.want_refs() {
+		return
+	}
+	key := decl_key(pkg_id, name)
+	if sd := c.struct_decls[key]; sd != nil {
+		c.record_ref(SymbolRef{
+			span: span, kind: .struct_type, name: sd.name, pkg: pkg_id,
+			def_file: c.decl_file(.struct_decl(sd)), def_span: sd.name_span, ty: t,
+		})
+		return
+	}
+	if id := c.iface_decls[key]; id != nil {
+		c.record_ref(SymbolRef{
+			span: span, kind: .interface_type, name: id.name, pkg: pkg_id,
+			def_file: c.decl_file(.interface_decl(id)), def_span: id.name_span, ty: t,
+		})
+		return
+	}
+	if ed := c.enum_decls[key]; ed != nil {
+		c.record_ref(SymbolRef{
+			span: span, kind: .enum_type, name: ed.name, pkg: pkg_id,
+			def_file: c.decl_file(.enum_decl(ed)), def_span: ed.name_span, ty: t,
+		})
+		return
+	}
+	if ad := c.alias_decls[key]; ad != nil {
+		c.record_ref(SymbolRef{
+			span: span, kind: .alias_type, name: ad.name, pkg: pkg_id,
+			def_file: c.decl_file(.alias(ad)), def_span: ad.name_span, ty: t,
+		})
+		return
+	}
+}
+
+fn (c *Checker) record_field_ref(span syntax.Span, struct_type *Type, field_name str, field_ty *Type) void {
+	if !c.want_refs() || struct_type == nil || struct_type.struct_info == nil {
+		return
+	}
+	pkg_id := struct_type.struct_info.pkg
+	owner := type_template_name(struct_type)
+	sd := c.struct_decls[decl_key(pkg_id, owner)]
+	if sd == nil {
+		return
+	}
+	for _, f := range sd.fields {
+		if f.name == field_name {
+			c.record_ref(SymbolRef{
+				span: span, kind: .field, name: f.name, pkg: pkg_id, owner: owner,
+				def_file: c.decl_file(.struct_decl(sd)), def_span: f.name_span, ty: field_ty,
+			})
+			return
+		}
+	}
+}
+
+fn (c *Checker) record_iface_method_ref(span syntax.Span, iface_type *Type, method_name str) void {
+	if !c.want_refs() || iface_type == nil || iface_type.interface_info == nil {
+		return
+	}
+	info := iface_type.interface_info
+	pkg_id := info.pkg
+	owner := type_template_name(iface_type)
+	var ty *Type = nil
+	if idx, ok := info.method_map[method_name]; ok {
+		m := info.methods[idx]
+		ty = c.types.func_of(m.params, m.result, m.is_variadic)
+	}
+	id := c.iface_decls[decl_key(pkg_id, owner)]
+	if id == nil {
+		// Builtin `error` interface.
+		c.record_ref(SymbolRef{
+			span: span, kind: .interface_method, name: method_name, pkg: -1, owner: info.name, ty: ty,
+		})
+		return
+	}
+	for _, m := range id.methods {
+		if m.name == method_name {
+			c.record_ref(SymbolRef{
+				span: span, kind: .interface_method, name: m.name, pkg: pkg_id, owner: owner,
+				def_file: c.decl_file(.interface_decl(id)), def_span: m.name_span, ty: ty,
+			})
+			return
+		}
+	}
+}
+
+fn (c *Checker) record_variant_ref(span syntax.Span, enum_type *Type, variant_name str) void {
+	if !c.want_refs() || enum_type == nil || enum_type.enum_info == nil {
+		return
+	}
+	pkg_id := enum_type.enum_info.pkg
+	owner := type_template_name(enum_type)
+	ed := c.enum_decls[decl_key(pkg_id, owner)]
+	if ed == nil {
+		return
+	}
+	for _, v := range ed.variants {
+		if v.name == variant_name {
+			c.record_ref(SymbolRef{
+				span: span, kind: .enum_variant, name: v.name, pkg: pkg_id, owner: owner,
+				def_file: c.decl_file(.enum_decl(ed)), def_span: v.name_span, ty: enum_type,
+			})
+			return
+		}
+	}
+}
+
+fn (c *Checker) record_builtin_type_ref(span syntax.Span, name str, t *Type) void {
+	if !c.want_refs() {
+		return
+	}
+	c.record_ref(SymbolRef{
+		span: span, kind: .builtin_type, name: name, pkg: -1, ty: t,
+	})
+}
+
+fn (c *Checker) record_builtin_func_ref(span syntax.Span, name str) void {
+	if !c.want_refs() {
+		return
+	}
+	c.record_ref(SymbolRef{
+		span: span, kind: .builtin_func, name: name, pkg: -1,
+	})
+}
+
+// Records all top-level declaration sites and imports in files that the editor cares about.
+fn (c *Checker) record_program_decls(prog *Program) void {
+	if c.editor_file == "" {
+		return
+	}
+	for _, pkg := range prog.packages {
+		sema_pkg := c.res.packages[pkg.id]
+		for _, file := range pkg.files {
+			if c.editor_file != "*" && c.editor_file != file.path {
+				continue
+			}
+			saved := c.enter(file.path, pkg.id, file.imports)
+			for _, imp := range file.ast.imports {
+				alias := imp.alias
+				if alias == "" {
+					// Find alias by looking up which import key maps to the resolved path.
+					// If it resolved, file.imports contains the package base name.
+					for k, dep_id := range file.imports {
+						if prog.packages[dep_id].std_path == imp.path ||
+							strings.has_suffix(prog.packages[dep_id].dir, "/" + k) &&
+							(imp.path == k || strings.has_suffix(imp.path, "/" + k)) {
+							alias = k
+							break
+						}
+					}
+				}
+				dep_id, has_dep := file.imports[alias]
+				if !has_dep {
+					dep_id = -1
+				}
+				if imp.alias != "" && imp.alias != "_" {
+					c.record_ref(SymbolRef{
+						span: imp.alias_span, kind: .pkg_import, is_decl: true, name: imp.alias, pkg: dep_id,
+						def_file: file.path, def_span: imp.alias_span,
+					})
+				}
+				c.record_ref(SymbolRef{
+					span: imp.path_span, kind: .pkg_import, is_decl: imp.alias == "", name: alias, pkg: dep_id,
+					def_file: file.path, def_span: imp.path_span,
+				})
+			}
+			for _, d := range file.ast.decls {
+				c.record_top_decl(pkg.id, sema_pkg, file.path, d)
+			}
+			c.leave(saved)
+		}
+	}
+}
+
+fn (c *Checker) record_type_param_decls(file str, pkg_id i64, params []syntax.TypeParam) void {
+	for _, tp := range params {
+		c.record_ref(SymbolRef{
+			span: tp.name_span, kind: .type_param, is_decl: true, name: tp.name, pkg: pkg_id,
+			def_file: file, def_span: tp.name_span,
+		})
+		if tp.constraint != nil {
+			c.record_syntax_type_refs(tp.constraint, params)
+		}
+	}
+}
+
+// Records type references in a TypeExpr for declarations that may never be instantiated.
+fn (c *Checker) record_syntax_type_refs(te *syntax.TypeExpr, tparams []syntax.TypeParam) void {
+	if te == nil {
+		return
+	}
+	switch te.node {
+	case .none:
+	case .pointer(n):
+		c.record_syntax_type_refs(n.elem, tparams)
+	case .slice(n):
+		c.record_syntax_type_refs(n.elem, tparams)
+	case .array(n):
+		c.record_syntax_type_refs(n.elem, tparams)
+	case .map_type(n):
+		c.record_syntax_type_refs(n.key, tparams)
+		c.record_syntax_type_refs(n.val, tparams)
+	case .func(n):
+		for _, p := range n.params {
+			c.record_syntax_type_refs(p, tparams)
+		}
+		c.record_syntax_type_refs(n.result, tparams)
+	case .tuple(n):
+		for _, e := range n.elems {
+			c.record_syntax_type_refs(e, tparams)
+		}
+	case .named(n):
+		for _, arg := range n.args {
+			c.record_syntax_type_refs(arg, tparams)
+		}
+		if n.pkg != "" {
+			dep, ok := c.lookup_import(n.pkg)
+			if ok {
+				c.record_import_ref(n.pkg_span, n.pkg, dep)
+				c.record_type_decl_ref(n.name_span, dep, n.name, nil)
+			}
+			return
+		}
+		for _, tp := range tparams {
+			if tp.name == n.name {
+				c.record_ref(SymbolRef{
+					span: n.name_span, kind: .type_param, name: tp.name, pkg: c.pkg,
+					def_file: c.diag.file, def_span: tp.name_span,
+				})
+				return
+			}
+		}
+		if b := c.types.builtin(n.name); b != nil {
+			c.record_builtin_type_ref(n.name_span, n.name, b)
+			return
+		}
+		c.record_type_decl_ref(n.name_span, c.pkg, n.name, nil)
+	}
+}
+
+fn (c *Checker) record_top_decl(pkg_id i64, sema_pkg *Package, file str, d syntax.Decl) void {
+	switch d {
+	case .none:
+	case .func(decl):
+		owner := receiver_owner_name(decl.receiver)
+		kind := RefKind.func_decl
+		if owner != "" {
+			kind = .method_decl
+		}
+		var ty *Type = nil
+		if sig := c.res.sigs[decl]; sig != nil && sig.result != nil {
+			ty = c.types.func_of(sig.params, sig.result, sig.is_variadic)
+		}
+		c.record_ref(SymbolRef{
+			span: decl.name_span, kind: kind, is_decl: true, name: decl.name, pkg: pkg_id, owner: owner,
+			def_file: file, def_span: decl.name_span, ty: ty,
+		})
+		c.record_type_param_decls(file, pkg_id, decl.type_params)
+		// Also record receiver type & params for generic/extern/intrinsic functions whose bodies aren't checked.
+		if decl.receiver != nil {
+			var tparams []syntax.TypeParam
+			tparams = append(tparams, ...decl.type_params)
+			if sd := c.struct_decls[decl_key(pkg_id, owner)]; sd != nil {
+				tparams = append(tparams, ...sd.type_params)
+			} else if ed := c.enum_decls[decl_key(pkg_id, owner)]; ed != nil {
+				tparams = append(tparams, ...ed.type_params)
+			}
+			c.record_syntax_type_refs(decl.receiver.receiver_type, tparams)
+			if decl.is_extern || decl.is_intrinsic || len(decl.type_params) > 0 || len(tparams) > 0 {
+				c.record_ref(SymbolRef{
+					span: decl.receiver.name_span, kind: .param, is_decl: true, name: decl.receiver.name,
+					pkg: pkg_id, def_file: file, def_span: decl.receiver.name_span,
+				})
+				for _, p := range decl.params {
+					c.record_ref(SymbolRef{
+						span: p.span, kind: .param, is_decl: true, name: p.name, pkg: pkg_id,
+						def_file: file, def_span: p.span,
+					})
+					c.record_syntax_type_refs(p.param_type, tparams)
+				}
+				c.record_syntax_type_refs(decl.result, tparams)
+			}
+		} else if decl.is_extern || decl.is_intrinsic || len(decl.type_params) > 0 {
+			for _, p := range decl.params {
+				c.record_ref(SymbolRef{
+					span: p.span, kind: .param, is_decl: true, name: p.name, pkg: pkg_id,
+					def_file: file, def_span: p.span,
+				})
+				c.record_syntax_type_refs(p.param_type, decl.type_params)
+			}
+			c.record_syntax_type_refs(decl.result, decl.type_params)
+		}
+	case .struct_decl(decl):
+		t := sema_pkg.structs[decl.name]
+		c.record_ref(SymbolRef{
+			span: decl.name_span, kind: .struct_type, is_decl: true, name: decl.name, pkg: pkg_id,
+			def_file: file, def_span: decl.name_span, ty: t,
+		})
+		c.record_type_param_decls(file, pkg_id, decl.type_params)
+		for i, f := range decl.fields {
+			var fty *Type = nil
+			if t != nil && t.struct_info != nil && i < len(t.struct_info.fields) {
+				fty = t.struct_info.fields[i].ty
+			}
+			c.record_ref(SymbolRef{
+				span: f.name_span, kind: .field, is_decl: true, name: f.name, pkg: pkg_id, owner: decl.name,
+				def_file: file, def_span: f.name_span, ty: fty,
+			})
+			if len(decl.type_params) > 0 {
+				c.record_syntax_type_refs(f.field_type, decl.type_params)
+			}
+		}
+	case .interface_decl(decl):
+		t := sema_pkg.interfaces[decl.name]
+		c.record_ref(SymbolRef{
+			span: decl.name_span, kind: .interface_type, is_decl: true, name: decl.name, pkg: pkg_id,
+			def_file: file, def_span: decl.name_span, ty: t,
+		})
+		c.record_type_param_decls(file, pkg_id, decl.type_params)
+		for i, m := range decl.methods {
+			var mty *Type = nil
+			if t != nil && t.interface_info != nil && i < len(t.interface_info.methods) {
+				ms := t.interface_info.methods[i]
+				mty = c.types.func_of(ms.params, ms.result, ms.is_variadic)
+			}
+			c.record_ref(SymbolRef{
+				span: m.name_span, kind: .interface_method, is_decl: true, name: m.name, pkg: pkg_id, owner: decl.name,
+				def_file: file, def_span: m.name_span, ty: mty,
+			})
+			for _, p := range m.params {
+				c.record_ref(SymbolRef{
+					span: p.span, kind: .param, is_decl: true, name: p.name, pkg: pkg_id,
+					def_file: file, def_span: p.span,
+				})
+				if len(decl.type_params) > 0 {
+					c.record_syntax_type_refs(p.param_type, decl.type_params)
+				}
+			}
+			if len(decl.type_params) > 0 {
+				c.record_syntax_type_refs(m.result, decl.type_params)
+			}
+		}
+	case .enum_decl(decl):
+		t := sema_pkg.enums[decl.name]
+		c.record_ref(SymbolRef{
+			span: decl.name_span, kind: .enum_type, is_decl: true, name: decl.name, pkg: pkg_id,
+			def_file: file, def_span: decl.name_span, ty: t,
+		})
+		c.record_type_param_decls(file, pkg_id, decl.type_params)
+		for _, v := range decl.variants {
+			c.record_ref(SymbolRef{
+				span: v.name_span, kind: .enum_variant, is_decl: true, name: v.name, pkg: pkg_id, owner: decl.name,
+				def_file: file, def_span: v.name_span, ty: t,
+			})
+			if len(decl.type_params) > 0 && v.payload != nil {
+				c.record_syntax_type_refs(v.payload, decl.type_params)
+			}
+		}
+	case .alias(decl):
+		t := c.aliases[decl]
+		c.record_ref(SymbolRef{
+			span: decl.name_span, kind: .alias_type, is_decl: true, name: decl.name, pkg: pkg_id,
+			def_file: file, def_span: decl.name_span, ty: t,
+		})
+		c.record_type_param_decls(file, pkg_id, decl.type_params)
+		if len(decl.type_params) > 0 {
+			c.record_syntax_type_refs(decl.target, decl.type_params)
+		}
+	case .var_decl(decl):
+		c.record_ref(SymbolRef{
+			span: decl.name_span, kind: .global_var, is_decl: true, name: decl.name, pkg: pkg_id,
+			def_file: file, def_span: decl.name_span, ty: c.res.global_types[decl],
+		})
+	case .const_decl(decl):
+		c.record_ref(SymbolRef{
+			span: decl.name_span, kind: .global_const, is_decl: true, name: decl.name, pkg: pkg_id,
+			def_file: file, def_span: decl.name_span, ty: c.res.global_types[decl],
+		})
+	}
+}

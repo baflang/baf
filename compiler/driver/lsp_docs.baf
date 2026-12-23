@@ -1,0 +1,385 @@
+// Documentation comments, declaration formatting, and builtin docs for `baf lsp`.
+
+import (
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"fmt"
+	"strings"
+)
+
+type BuiltinInfo struct {
+	name      str
+	signature str
+	doc       str
+	is_func   bool
+	is_type   bool
+	params    []str
+}
+
+// Strips comment delimiters (`//`, `///`, `/* ... */`) into plain markdown text.
+fn comment_text(raw str) str {
+	if strings.has_prefix(raw, "///") {
+		text := raw[3:]
+		if strings.has_prefix(text, " ") || strings.has_prefix(text, "\t") {
+			text = text[1:]
+		}
+		return text
+	}
+	if strings.has_prefix(raw, "//") {
+		text := raw[2:]
+		if strings.has_prefix(text, " ") || strings.has_prefix(text, "\t") {
+			text = text[1:]
+		}
+		return text
+	}
+	if strings.has_prefix(raw, "/*") && strings.has_suffix(raw, "*/") && len(raw) >= 4 {
+		inner := raw[2:len(raw) - 2]
+		if strings.has_prefix(inner, "*") {
+			inner = inner[1:]
+		}
+		lines := strings.split(inner, "\n")
+		for i, line := range lines {
+			trimmed := strings.trim_space(line)
+			if strings.has_prefix(trimmed, "*") {
+				trimmed = trimmed[1:]
+				if strings.has_prefix(trimmed, " ") || strings.has_prefix(trimmed, "\t") {
+					trimmed = trimmed[1:]
+				}
+				lines[i] = trimmed
+			}
+		}
+		return strings.trim_space(strings.join(lines, "\n"))
+	}
+	return raw
+}
+
+// Reports whether source[end:start] contains only spaces/tabs and at most one newline.
+fn adjacent_lines(source str, end i64, start i64) bool {
+	if end > start || end < 0 || start > len(source) {
+		return false
+	}
+	newlines := 0
+	for i := end; i < start; i++ {
+		c := source[i]
+		if c == '\n' {
+			newlines++
+			if newlines > 1 {
+				return false
+			}
+		} else if c != ' ' && c != '\t' && c != '\r' {
+			return false
+		}
+	}
+	return true
+}
+
+// Returns the leading doc comment directly above the declaration starting at offset.
+// Comments starting with `//!` are package docs and are excluded.
+fn leading_doc(source str, comments []syntax.Span, offset i64) str {
+	if offset < 0 || offset > len(source) || len(comments) == 0 {
+		return ""
+	}
+	// Walk backwards from the last comment ending before offset.
+	last := -1
+	for i := len(comments) - 1; i >= 0; i-- {
+		if i64(comments[i].end.offset) <= offset {
+			last = i
+			break
+		}
+	}
+	if last < 0 {
+		return ""
+	}
+	// Make sure the comment is on its own line (nothing before it on its line) and adjacent to offset.
+	if !adjacent_lines(source, i64(comments[last].end.offset), offset) {
+		return ""
+	}
+	line_start := strings.last_index_byte(source[:i64(comments[last].start.offset)], '\n') + 1
+	if strings.trim_space(source[line_start:i64(comments[last].start.offset)]) != "" {
+		return ""
+	}
+	first := last
+	for first > 0 {
+		prev := comments[first - 1]
+		cur := comments[first]
+		if !adjacent_lines(source, i64(prev.end.offset), i64(cur.start.offset)) {
+			break
+		}
+		prev_line_start := strings.last_index_byte(source[:i64(prev.start.offset)], '\n') + 1
+		if strings.trim_space(source[prev_line_start:i64(prev.start.offset)]) != "" {
+			break
+		}
+		first--
+	}
+	var lines []str
+	for i := first; i <= last; i++ {
+		raw := source[i64(comments[i].start.offset):i64(comments[i].end.offset)]
+		if strings.has_prefix(raw, "//!") {
+			continue
+		}
+		lines = append(lines, comment_text(raw))
+	}
+	return strings.trim_space(strings.join(lines, "\n"))
+}
+
+// Returns the trailing same-line comment after end_offset, if any.
+fn trailing_doc(source str, comments []syntax.Span, end_offset i64) str {
+	if end_offset < 0 || end_offset > len(source) {
+		return ""
+	}
+	for _, c := range comments {
+		start := i64(c.start.offset)
+		if start < end_offset {
+			continue
+		}
+		gap := source[end_offset:start]
+		if strings.contains(gap, "\n") {
+			break
+		}
+		trimmed := strings.trim_space(gap)
+		if trimmed != "" && trimmed != ";" && trimmed != "," {
+			break
+		}
+		raw := source[start:i64(c.end.offset)]
+		if strings.has_prefix(raw, "//!") {
+			return ""
+		}
+		return comment_text(raw)
+	}
+	return ""
+}
+
+// Returns the leading `//!` package documentation of a source file.
+fn file_package_doc(source str) str {
+	var lines []str
+	trimmed := strings.trim_space(source)
+	for _, line := range strings.split(trimmed, "\n") {
+		s := strings.trim_space(line)
+		if !strings.has_prefix(s, "//!") {
+			break
+		}
+		rest := s[3:]
+		if strings.has_prefix(rest, " ") {
+			rest = rest[1:]
+		}
+		lines = append(lines, rest)
+	}
+	return strings.trim_space(strings.join(lines, "\n"))
+}
+
+// Returns all unique `//!` package docs across a package's files.
+fn package_docs(pkg *sema.SourcePackage) []str {
+	var docs []str
+	seen := map[str]bool{}
+	for _, file := range pkg.files {
+		doc := file_package_doc(file.source)
+		if doc != "" && !seen[doc] {
+			seen[doc] = true
+			docs = append(docs, doc)
+		}
+	}
+	return docs
+}
+
+// Extracts the header of a function declaration from source (up to the opening `{`).
+fn func_header(source str, decl *syntax.FuncDecl) str {
+	start := i64(decl.span.start.offset)
+	end := i64(decl.span.end.offset)
+	if decl.body != nil {
+		end = i64(decl.body.span.start.offset)
+	}
+	if start < 0 || end > len(source) || end <= start {
+		return "fn " + decl.name
+	}
+	text := strings.trim_space(source[start:end])
+	if decl.is_asm {
+		if brace := strings.index(text, "{"); brace >= 0 {
+			text = strings.trim_space(text[:brace])
+		}
+	}
+	return text
+}
+
+// Returns the source text of a span, safely clamped.
+fn span_text(source str, span syntax.Span) str {
+	start := i64(span.start.offset)
+	end := i64(span.end.offset)
+	if start < 0 || end > len(source) || end <= start {
+		return ""
+	}
+	return strings.trim_space(source[start:end])
+}
+
+fn decl_doc(source str, comments []syntax.Span, attrs []syntax.Attr, span syntax.Span) str {
+	doc := leading_doc(source, comments, i64(span.start.offset))
+	if doc == "" && len(attrs) > 0 {
+		doc = leading_doc(source, comments, i64(attrs[0].span.start.offset))
+	}
+	return doc
+}
+
+// Builds markdown hover text with a baf code block and optional documentation.
+fn format_hover_markdown(code str, doc str) str {
+	value := "```baf\n" + code + "\n```\n"
+	if doc != "" {
+		value += "\n" + doc + "\n"
+	}
+	return value
+}
+
+fn builtin_infos() []BuiltinInfo {
+	items := []BuiltinInfo{
+		BuiltinInfo{
+			name: "len", signature: "len(value) i64",
+			doc: "Returns the length of a string, array, slice, or map.",
+			is_func: true, params: []str{"value"},
+		},
+		BuiltinInfo{
+			name: "cap", signature: "cap(slice) i64",
+			doc: "Returns the capacity of a slice.",
+			is_func: true, params: []str{"slice"},
+		},
+		BuiltinInfo{
+			name: "make", signature: "make(Type, sizes...)",
+			doc: "Creates a slice or map.",
+			is_func: true, params: []str{"Type", "sizes..."},
+		},
+		BuiltinInfo{
+			name: "append", signature: "append(slice, values...)",
+			doc: "Appends values to a slice and returns the resulting slice.",
+			is_func: true, params: []str{"slice", "values..."},
+		},
+		BuiltinInfo{
+			name: "grow", signature: "grow(slice or map, n)",
+			doc: "Makes room for n more elements; returns the slice, or grows a map in place.",
+			is_func: true, params: []str{"slice or map", "n"},
+		},
+		BuiltinInfo{
+			name: "shrink", signature: "shrink(map) bool",
+			doc: "Shrinks a map's table to fit its entries, freeing the room deletions left.",
+			is_func: true, params: []str{"map"},
+		},
+		BuiltinInfo{
+			name: "new", signature: "new(Type) *Type",
+			doc: "Allocates a zero-initialized value and returns a pointer to it.",
+			is_func: true, params: []str{"Type"},
+		},
+		BuiltinInfo{
+			name: "delete", signature: "delete(map, key) void",
+			doc: "Removes a key from a map.",
+			is_func: true, params: []str{"map", "key"},
+		},
+		BuiltinInfo{
+			name: "copy", signature: "copy(dst, src) i64",
+			doc: "Copies elements into a slice and returns the number copied.",
+			is_func: true, params: []str{"dst", "src"},
+		},
+		BuiltinInfo{
+			name: "panic", signature: "panic(value) void",
+			doc: "Terminates the program with a message from an error, string, number, boolean, or nil.",
+			is_func: true, params: []str{"value"},
+		},
+		BuiltinInfo{
+			name: "unbox", signature: "unbox<T>(value) (T, bool)",
+			doc: "Extracts a concrete value of type T from an interface or any value.",
+			is_func: true, params: []str{"value"},
+		},
+		BuiltinInfo{
+			name: "enum_from", signature: "enum_from<T>(value) (T, bool)",
+			doc: "Converts an integer value to an enum variant of T, returning false if invalid.",
+			is_func: true, params: []str{"value"},
+		},
+		BuiltinInfo{
+			name: "fields_of", signature: "fields_of<T>()",
+			doc: "Lists the fields of a struct at compile time.",
+			is_func: true,
+		},
+		BuiltinInfo{
+			name: "variants_of", signature: "variants_of<T>()",
+			doc: "Lists the variants of an enum at compile time.",
+			is_func: true,
+		},
+		BuiltinInfo{
+			name: "attrs_of", signature: "attrs_of<T>()",
+			doc: "Lists the attributes of a type at compile time.",
+			is_func: true,
+		},
+		BuiltinInfo{
+			name: "elem_of", signature: "elem_of<T>",
+			doc: "Gets the element type of a pointer or slice at compile time.",
+			is_type: true,
+		},
+		BuiltinInfo{
+			name: "key_of", signature: "key_of<T>",
+			doc: "Gets the key type of a map at compile time.",
+			is_type: true,
+		},
+		BuiltinInfo{
+			name: "val_of", signature: "val_of<T>",
+			doc: "Gets the value type of a map at compile time.",
+			is_type: true,
+		},
+		BuiltinInfo{
+			name: "is_same", signature: "is_same<T, U>() bool",
+			doc: "Tests whether two types are identical at compile time.",
+			is_func: true,
+		},
+		BuiltinInfo{
+			name: "implements", signature: "implements<T, I>() bool",
+			doc: "Tests whether a type implements an interface at compile time.",
+			is_func: true,
+		},
+		BuiltinInfo{
+			name: "has_attr", signature: "has_attr<T, A>() bool",
+			doc: "Tests whether a type has an attribute at compile time.",
+			is_func: true,
+		},
+		BuiltinInfo{
+			name: "type_attr", signature: "type_attr<T, A>()",
+			doc: "Reads a type attribute at compile time.",
+			is_func: true,
+		},
+	}
+	for _, kind := range []str{"bool", "signed", "unsigned", "int", "float", "string", "struct", "enum", "array", "slice", "map", "ptr", "interface"} {
+		items = append(items, BuiltinInfo{
+			name: "is_" + kind,
+			signature: fmt.sprintf("is_%s<T>() bool", kind),
+			doc: "Tests the kind of a type at compile time.",
+			is_func: true,
+		})
+	}
+	for _, name := range []str{
+		"void", "bool", "str", "any", "comparable", "ordered", "number", "integer", "float", "error",
+		"i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64",
+	} {
+		items = append(items, BuiltinInfo{name: name, signature: name, is_type: true})
+	}
+	return items
+}
+
+fn find_builtin(name str) (BuiltinInfo, bool) {
+	for _, info := range builtin_infos() {
+		if info.name == name {
+			return info, true
+		}
+	}
+	return BuiltinInfo{}, false
+}
+
+fn baf_keywords() []str {
+	return []str{
+		"import", "pub", "extern", "intrinsic", "fn", "type", "struct", "interface", "enum",
+		"map", "range", "var", "const", "if", "else", "for", "return", "break", "continue",
+		"switch", "case", "default", "defer", "attr", "comptime", "true", "false", "nil",
+		"try", "catch", "or",
+	}
+}
+
+fn is_baf_keyword(name str) bool {
+	for _, kw := range baf_keywords() {
+		if kw == name {
+			return true
+		}
+	}
+	return false
+}
