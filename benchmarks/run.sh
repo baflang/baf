@@ -306,132 +306,22 @@ def get_cpu_name() -> str:
     return platform.processor() or platform.machine()
 
 
-MEASURE_HELPER_C = r"""
-#define _DEFAULT_SOURCE
-#include <fcntl.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/resource.h>
-#include <sys/time.h>
-#include <sys/wait.h>
-#include <time.h>
-#include <unistd.h>
-
-int main(int argc, char** argv) {
-    if (argc < 2) {
-        return 2;
-    }
-    int binary = 1;
-    const char* output = "/dev/null";
-    if (strcmp(argv[1], "--output") == 0) {
-        if (argc < 4) {
-            return 2;
-        }
-        output = argv[2];
-        binary = 3;
-    }
-    struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-
-    pid_t pid = fork();
-    if (pid < 0) {
-        perror("fork");
-        return 1;
-    }
-    if (pid == 0) {
-        int fd = open(output, O_WRONLY);
-        if (fd < 0 || dup2(fd, STDOUT_FILENO) < 0) {
-            perror("benchmark stdout");
-            _exit(1);
-        }
-        if (fd != STDOUT_FILENO) {
-            close(fd);
-        }
-        execv(argv[binary], argv + binary);
-        _exit(127);
-    }
-
-    int status = 0;
-    struct rusage ru;
-    if (wait4(pid, &status, 0, &ru) < 0) {
-        perror("wait4");
-        return 1;
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-
-    if (WIFSIGNALED(status)) {
-        return 128 + WTERMSIG(status);
-    }
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-    }
-
-    double elapsed_ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 +
-                        (double)(t1.tv_nsec - t0.tv_nsec) / 1000000.0;
-    printf("%.6f %ld\n", elapsed_ms, ru.ru_maxrss);
-    return 0;
-}
-"""
+def build_measure(baf_compiler: str, bench_root: str, tmpdir: str) -> str:
+    """Builds the launcher that measures programs; see measure/main.baf."""
+    output = os.path.join(tmpdir, "measure")
+    source = os.path.join(bench_root, "measure", "main.baf")
+    res = subprocess.run([baf_compiler, "build", "--optimized", source, "-o", output], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"cannot build {source}:\n{res.stderr}")
+    return output
 
 
-def compile_measure_helper(tmpdir: str) -> str | None:
-    cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-    if not cc:
-        return None
-    src_path = os.path.join(tmpdir, "bench_measure.c")
-    bin_path = os.path.join(tmpdir, "bench_measure")
-    with open(src_path, "w", encoding="utf-8") as f:
-        f.write(MEASURE_HELPER_C)
-    res = subprocess.run(
-        [cc, "-O2", src_path, "-o", bin_path],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    if res.returncode == 0 and os.path.isfile(bin_path):
-        return bin_path
-    return None
-
-
-def run_timed_exec(binary_path: str, measure_bin: str | None = None) -> tuple[float, float]:
-    if measure_bin is not None:
-        res = subprocess.run(
-            [measure_bin, binary_path],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode != 0:
-            raise RuntimeError(
-                f"{binary_path} failed (exit {res.returncode}): {res.stderr.strip()}"
-            )
-        parts = res.stdout.strip().split()
-        elapsed_ms = float(parts[0])
-        rss_kib = float(parts[1])
-        if sys.platform == "darwin":
-            rss_kib /= 1024.0
-        return elapsed_ms, rss_kib
-
-    t0 = time.perf_counter()
-    proc = subprocess.Popen(
-        [binary_path],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
-    _, status, rusage = os.wait4(proc.pid, 0)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    stderr_data = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
-    if proc.stderr:
-        proc.stderr.close()
-
-    if os.WIFSIGNALED(status):
-        raise RuntimeError(f"{binary_path} terminated by signal {os.WTERMSIG(status)}: {stderr_data}")
-    if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
-        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
-        raise RuntimeError(f"{binary_path} exited with code {code}: {stderr_data}")
-
-    rss_kib = float(rusage.ru_maxrss)
-    if sys.platform == "darwin":
-        rss_kib /= 1024.0
-    return elapsed_ms, rss_kib
+def run_timed_exec(binary_path: str, measure_bin: str) -> tuple[float, float]:
+    res = subprocess.run([measure_bin, binary_path], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(f"{binary_path} failed (exit {res.returncode}): {res.stderr.strip()}")
+    elapsed_ms, rss_kib = res.stdout.split()
+    return float(elapsed_ms), float(rss_kib)
 
 
 def verify_outputs(name: str, baf_bin: str, go_bin: str, rust_bin: str) -> None:
@@ -498,7 +388,7 @@ def median_metrics(samples: dict[str, list[dict[str, float]]], metrics: dict[str
     return medians
 
 
-def measure_programs(name: str, binaries: dict[str, str], runs: int, measure_bin: str | None) -> dict[str, float | str]:
+def measure_programs(name: str, binaries: dict[str, str], runs: int, measure_bin: str) -> dict[str, float | str]:
     verify_outputs(name, binaries["baf"], binaries["go"], binaries["rust"])
     samples = {lang: [] for lang in binaries}
     for _ in range(runs):
@@ -514,74 +404,32 @@ def measure_programs(name: str, binaries: dict[str, str], runs: int, measure_bin
     return entry
 
 
-def wait_with_rusage(process: subprocess.Popen[bytes], timeout_s: float) -> tuple[int, float]:
-    deadline = time.monotonic() + timeout_s
-    delay = 0.001
-    while True:
-        pid, status, rusage = os.wait4(process.pid, os.WNOHANG)
-        if pid != 0:
-            if os.WIFSIGNALED(status):
-                process.returncode = -os.WTERMSIG(status)
-            elif os.WIFEXITED(status):
-                process.returncode = os.WEXITSTATUS(status)
-            else:
-                process.returncode = 1
-            rss_kib = float(rusage.ru_maxrss)
-            if sys.platform == "darwin":
-                rss_kib /= 1024.0
-            return status, rss_kib
-        if time.monotonic() >= deadline:
-            os.killpg(process.pid, signal.SIGKILL)
-            os.wait4(process.pid, 0)
-            process.returncode = -signal.SIGKILL
-            raise RuntimeError(f"timed out after {int(timeout_s)} seconds")
-        time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
-        delay = min(delay * 1.5, 0.02)
-
-
 def run_sampled_program(
-    binary: str, args: list[str], measure_bin: str | None, *, env: dict[str, str] | None = None,
+    binary: str, args: list[str], measure_bin: str, *, env: dict[str, str] | None = None,
 ) -> tuple[bytes, float]:
     with tempfile.NamedTemporaryFile() as output, tempfile.TemporaryFile() as stderr_file:
-        if measure_bin:
-            command = [measure_bin, "--output", output.name, binary, *args]
-            with subprocess.Popen(
-                command, stdout=subprocess.PIPE, stderr=stderr_file, start_new_session=True, env=env,
-            ) as process:
-                try:
-                    measurement, _ = process.communicate(timeout=60)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.communicate()
-                    raise RuntimeError("timed out after 60 seconds") from None
-                if process.returncode:
-                    stderr_file.seek(0)
-                    message = stderr_file.read().decode(errors="replace").strip()
-                    raise RuntimeError(f"exited with status {process.returncode}: {message}")
-            rss_kib = float(measurement.split()[1])
-            if sys.platform == "darwin":
-                rss_kib /= 1024.0
-        else:
-            command = [binary, *args]
-            process = subprocess.Popen(command, stdout=output, stderr=stderr_file, start_new_session=True, env=env)
+        command = [measure_bin, "--output", output.name, binary, *args]
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=stderr_file, start_new_session=True, env=env,
+        ) as process:
             try:
-                status, rss_kib = wait_with_rusage(process, 60.0)
-            except BaseException:
-                if process.poll() is None:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-                raise
-            if os.WIFSIGNALED(status) or not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
+                measurement, _ = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.communicate()
+                raise RuntimeError("timed out after 60 seconds") from None
+            if process.returncode:
                 stderr_file.seek(0)
                 message = stderr_file.read().decode(errors="replace").strip()
                 raise RuntimeError(f"exited with status {process.returncode}: {message}")
+        rss_kib = float(measurement.split()[1])
 
         output.seek(0)
         return output.read(), rss_kib
 
 
 def run_runtime_program(
-    binary: str, args: list[str], measure_bin: str | None,
+    binary: str, args: list[str], measure_bin: str,
 ) -> tuple[tuple[int, int, int], dict[str, float]]:
     output, rss_kib = run_sampled_program(binary, args, measure_bin)
     header, _, samples = output.partition(b"\n")
@@ -603,7 +451,7 @@ def run_runtime_program(
 
 
 def measure_runtime_cases(
-    name: str, binaries: dict[str, str], runs: int, measure_bin: str | None,
+    name: str, binaries: dict[str, str], runs: int, measure_bin: str,
 ) -> list[dict[str, float | str]]:
     benchmark = RUNTIME_BENCHMARKS[name]
     has_affinity = hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")
@@ -705,7 +553,7 @@ class GCPauseReport:
 
 
 def measure_gc_pauses(
-    binaries: dict[str, str], heaps_mib: Sequence[int], runs: int, measure_bin: str | None,
+    binaries: dict[str, str], heaps_mib: Sequence[int], runs: int, measure_bin: str,
 ) -> list[GCPauseReport]:
     has_affinity = hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity")
     cpus = tuple(sorted(os.sched_getaffinity(0))[:4]) if has_affinity else ()
@@ -1340,7 +1188,7 @@ def main() -> int:
             render_compile_times(results, style, baf_only=args.baf_only)
             return 0
 
-        measure_bin = None if builds == [HTTP_SERVER] and not gc_selected else compile_measure_helper(tmpdir)
+        measure_bin = build_measure(baf_compiler, bench_root, tmpdir)
 
         if gc_selected:
             print(f"▸ [1/{len(benchmarks)}] {style.bold(GC_PAUSE)} ... ", end="", flush=True)
