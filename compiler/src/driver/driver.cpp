@@ -11,8 +11,10 @@
 #include <lld/Common/CommonLinkerContext.h>
 #include <lld/Common/Driver.h>
 #include <llvm/Support/JSON.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdlib>
 #include <fcntl.h>
@@ -86,6 +88,16 @@ struct TempFileGuard {
         if (!path.empty()) {
             std::error_code ec;
             std::filesystem::remove(path, ec);
+        }
+    }
+};
+
+struct TempDirGuard {
+    std::filesystem::path path;
+    ~TempDirGuard() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
         }
     }
 };
@@ -223,7 +235,7 @@ bool stderr_wants_color() noexcept {
 }
 
 std::expected<void, std::string> compile_program(const Program& prog, const CompileOptions& opts,
-                                                const std::string& object, const std::string& runtime_object,
+                                                const std::string& object, std::string_view runtime_bitcode,
                                                 std::vector<std::string>& libraries) {
     DiagnosticEngine diag;
     TypeChecker tc(diag);
@@ -273,7 +285,7 @@ std::expected<void, std::string> compile_program(const Program& prog, const Comp
             opts.input_path));
     }
 
-    auto obj_res = codegen.emit_object(prog, *sema, opts.input_path, object, runtime_object, opts.test_results_fd);
+    auto obj_res = codegen.emit_object(prog, *sema, opts.input_path, object, runtime_bitcode, opts.test_results_fd);
     if (!obj_res) {
         return std::unexpected(diag.format_all(opts.input_path));
     }
@@ -347,6 +359,51 @@ std::expected<LibraryInputs, std::string> library_inputs(const LinkSettings& lin
     return out;
 }
 
+// The compiled std/runtime that programs link.
+struct RuntimeFiles {
+    std::filesystem::path directory;
+    TempDirGuard temporary; // Holds the files if there is no cache.
+
+    std::string object() const { return (directory / "runtime.o").string(); }
+    std::string bitcode() const { return (directory / "runtime.bc").string(); }
+};
+
+std::expected<void, std::string> compile_runtime(const std::filesystem::path& source, const std::filesystem::path& out) {
+    auto prog = ProgramLoader::load_entry(source.string(), EntryMode::Main);
+    if (!prog) return std::unexpected(prog.error());
+    DiagnosticEngine diag;
+    TypeChecker tc(diag);
+    auto sema = tc.check_program(*prog);
+    if (!sema) return std::unexpected(diag.format_all(source.string()));
+    sema->uses_spawn = true;
+    LLVMCodegen codegen(diag, BuildProfile::Optimized);
+    if (!codegen.emit_runtime(*prog, *sema, (out / "runtime.o").string(), (out / "runtime.bc").string())) {
+        return std::unexpected(diag.format_all(source.string()));
+    }
+    return {};
+}
+
+// Finds the compiled runtime for prog, or compiles it.
+std::expected<void, std::string> prepare_runtime(const Program& prog, RuntimeFiles& files) {
+    files.directory = runtime_cache_entry(prog);
+    std::error_code ec;
+    if (!files.directory.empty() && std::filesystem::exists(files.directory, ec)) return {};
+    const auto runtime = std::ranges::find(prog.packages, "runtime", &LoadedPackage::std_package_path);
+    std::expected<void, std::string> compiled;
+    if (!files.directory.empty()) {
+        store_runtime(files.directory, [&](const std::filesystem::path& out) {
+            compiled = compile_runtime(runtime->dir, out);
+            return compiled.has_value();
+        });
+        if (!compiled || std::filesystem::exists(files.directory, ec)) return compiled;
+    }
+    // The cache is off or cannot be written.
+    auto name = (std::filesystem::temp_directory_path() / "baf_runtime-XXXXXX").string();
+    if (::mkdtemp(name.data()) == nullptr) return std::unexpected("cannot create a temporary directory");
+    files.directory = files.temporary.path = name;
+    return compile_runtime(runtime->dir, files.directory);
+}
+
 // strip leaves debug info out of the linked binary.
 std::expected<void, std::string> compile_loaded(const Program& prog, const CompileOptions& opts, bool strip) {
     if (opts.check_only || opts.emit_ir) {
@@ -355,15 +412,23 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
     }
 
     TempFileGuard obj_guard{make_temp_path("baf_obj", ".o")};
-    TempFileGuard runtime_obj_guard;
-    if (opts.profile == BuildProfile::Debug) {
-        runtime_obj_guard.path = make_temp_path("baf_rt_obj", ".o");
+    RuntimeFiles runtime;
+    std::unique_ptr<llvm::MemoryBuffer> runtime_bitcode;
+    if (prog.has_prebuilt_runtime()) {
+        if (auto prepared = prepare_runtime(prog, runtime); !prepared) return prepared;
     }
     const auto cache_entry = build_cache_entry(prog, opts);
     std::vector<std::string> libraries;
-    const bool cached = restore_cached_objects(cache_entry, obj_guard.path, runtime_obj_guard.path, libraries);
+    const bool cached = restore_cached_objects(cache_entry, obj_guard.path, libraries);
     if (!cached) {
-        auto compiled = compile_program(prog, opts, obj_guard.path, runtime_obj_guard.path, libraries);
+        if (prog.has_prebuilt_runtime() && opts.profile == BuildProfile::Optimized) {
+            auto buffer = llvm::MemoryBuffer::getFile(runtime.bitcode(), false, false);
+            if (!buffer) return std::unexpected(std::format("cannot read '{}'", runtime.bitcode()));
+            runtime_bitcode = std::move(*buffer);
+        }
+        auto compiled = compile_program(prog, opts, obj_guard.path,
+                                        runtime_bitcode ? std::string_view(runtime_bitcode->getBuffer())
+                                                        : std::string_view(), libraries);
         if (!compiled) return compiled;
     }
 
@@ -394,8 +459,9 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
     if (libraries.empty()) link_args.push_back("-static");
     for (const auto& input : inputs.before) link_args.push_back(input.c_str());
     link_args.push_back(obj_guard.path.c_str());
-    if (!runtime_obj_guard.path.empty()) {
-        link_args.push_back(runtime_obj_guard.path.c_str());
+    const std::string runtime_object = runtime.object();
+    if (prog.has_prebuilt_runtime()) {
+        link_args.push_back(runtime_object.c_str());
     }
     // Before the libraries, whose libgcc also has a __morestack.
     link_args.push_back(rt_archive_guard.path.c_str());
@@ -421,7 +487,7 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
         return std::unexpected(std::format("linker failed: {}", msg));
     }
 
-    if (!cached) store_cached_objects(cache_entry, obj_guard.path, runtime_obj_guard.path, libraries);
+    if (!cached) store_cached_objects(cache_entry, obj_guard.path, libraries);
     return {};
 }
 

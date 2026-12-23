@@ -30,14 +30,14 @@ public:
     [[nodiscard]] std::expected<std::string, std::string> emit_ir(
         const Program& prog, const SemaResult& sema, std::string_view module_name);
 
-    // Debug builds write a second object, runtime_obj_path, which must also be linked.
-    [[nodiscard]] std::expected<void, std::string> emit_object(
-        const File& file, const SemaResult& sema, std::string_view module_name,
-        const std::string& obj_path, const std::string& runtime_obj_path);
-
+    // An optimized program can inline functions of runtime_bitcode, from emit_runtime.
     [[nodiscard]] std::expected<void, std::string> emit_object(
         const Program& prog, const SemaResult& sema, std::string_view module_name,
-        const std::string& obj_path, const std::string& runtime_obj_path, int test_results_fd = -1);
+        const std::string& obj_path, std::string_view runtime_bitcode, int test_results_fd = -1);
+
+    // Compiles std/runtime, the root package of prog, for use by all programs.
+    [[nodiscard]] std::expected<void, std::string> emit_runtime(
+        const Program& prog, const SemaResult& sema, const std::string& obj_path, const std::string& bitcode_path);
 
 private:
     DiagnosticEngine& diag_;

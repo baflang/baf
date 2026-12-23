@@ -42,7 +42,17 @@ public:
     std::string dump_ir() const;
     // runtime_path is only written in debug builds.
     void split_preserving_functions(llvm::Module& mod);
-    bool write_objects(const std::string& path, const std::string& runtime_path);
+    bool write_object(const std::string& path);
+    // How the functions and variables of std/runtime that are not generic are compiled.
+    enum class RuntimeCode {
+        Whole,    // With the program, which is the runtime itself or its tests.
+        Separate, // Not at all: the program links them from the prebuilt runtime.
+        Unit,     // Into the prebuilt runtime.
+    };
+    void set_runtime_code(RuntimeCode code) { runtime_code_ = code; }
+    // The prebuilt runtime's small functions as bitcode, for an optimized program to inline.
+    void set_runtime_bitcode(std::string_view bitcode) { runtime_bitcode_ = bitcode; }
+    bool write_runtime_bitcode(const std::string& path);
 
 private:
     struct VarStorage {
@@ -201,6 +211,9 @@ private:
     void finish_debug_info();
 
     bool link_embedded_runtime();
+    bool link_runtime_bitcode();
+    void share_runtime_symbols();
+    bool is_shared_runtime(size_t pkg_id, const FuncDecl& fn) const;
 
     void init_builtin_types();
     void declare_runtime_functions();
@@ -281,9 +294,6 @@ private:
     void match_calling_conventions();
     // Moves large array values through memory instead of SSA registers.
     void lower_large_values();
-    // Moves the functions of std/runtime, with copies of the functions they use, into
-    // runtime_mod_, so that debug builds can optimize them.
-    void split_runtime_module();
     void optimize_module(llvm::Module& mod, llvm::TargetMachine& tm);
     void optimize_gc_storage();
     void report_heap_escape(std::string_view file, SourceSpan span, std::string_view description,
@@ -427,10 +437,10 @@ private:
 
     std::unique_ptr<llvm::LLVMContext> ctx_;
     std::unique_ptr<llvm::Module> mod_;
-    std::unique_ptr<llvm::Module> runtime_mod_;
+    RuntimeCode runtime_code_ = RuntimeCode::Whole;
+    std::string_view runtime_bitcode_;
     llvm::IRBuilder<> builder_;
     std::unique_ptr<llvm::TargetMachine> tm_;
-    std::unique_ptr<llvm::TargetMachine> runtime_tm_;
 
     llvm::PointerType* ptr_ty_ = nullptr;
     llvm::Type* i8_ty_ = nullptr;

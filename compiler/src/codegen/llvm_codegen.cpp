@@ -4,9 +4,11 @@
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/Bitcode/BitcodeReader.h>
+#include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/GlobalAlias.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/PassManager.h>
+#include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/MC/MCSubtargetInfo.h>
@@ -25,6 +27,7 @@
 #include <llvm/TargetParser/SubtargetFeature.h>
 #include <llvm/TargetParser/Triple.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
+#include <llvm/Transforms/IPO/StripDeadPrototypes.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 
 #include <algorithm>
@@ -119,6 +122,11 @@ bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
     if (target_triple.getArch() == llvm::Triple::aarch64) {
         features.AddFeature("outline-atomics", false);
     }
+    if (runtime_code_ == RuntimeCode::Unit) {
+        // Programs leave out the parts of the runtime that they do not use.
+        opt.FunctionSections = true;
+        opt.DataSections = true;
+    }
     llvm::CodeGenOptLevel cg_opt = optimized ? llvm::CodeGenOptLevel::Aggressive
                                              : llvm::CodeGenOptLevel::None;
     tm_.reset(target->createTargetMachine(target_triple, cpu, features.getString(), opt,
@@ -140,6 +148,7 @@ bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
         emit_start_wrapper();
         // The C++ runtime may call these even if no Baf code does.
         for (const PackageView& pkg : packages_) {
+            if (runtime_code_ == RuntimeCode::Separate) break;
             for (const File* f : pkg.files) {
                 for (const auto& decl : f->decls) {
                     if (const auto* fn = std::get_if<FuncDecl>(&decl.node); fn != nullptr && fn->is_exported) {
@@ -181,7 +190,7 @@ bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
         found_more = add_runtime_itabs() || filled_maps;
     } while (found_more);
     finish_runtime_itabs();
-    emit_static_roots();
+    if (runtime_code_ != RuntimeCode::Unit) emit_static_roots();
 
     match_calling_conventions();
     lower_large_values();
@@ -197,20 +206,16 @@ bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
     if (escapes_only) return !diag_.has_errors();
     insert_write_barriers();
     finish_debug_info();
+    if (runtime_code_ == RuntimeCode::Unit) {
+        // Stack traces leave out the functions without debug info.
+        llvm::StripDebugInfo(*mod_);
+    }
 
     std::string verify_err;
     llvm::raw_string_ostream verify_os(verify_err);
     if (llvm::verifyModule(*mod_, &verify_os)) {
         diag_.report_error(SourceLoc{}, std::format("LLVM IR verification failed:\n{}", verify_err));
         return false;
-    }
-
-    if (link_runtime && !optimized) {
-        // The C++ runtime is optimized in debug builds, so its Baf part is too.
-        runtime_tm_.reset(target->createTargetMachine(target_triple, cpu, features.getString(), opt,
-                                                      llvm::Reloc::PIC_, std::nullopt,
-                                                      llvm::CodeGenOptLevel::Aggressive));
-        split_runtime_module();
     }
 
     if (link_runtime) {
@@ -224,6 +229,9 @@ bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
     }
 
     if (link_runtime && profile_ == BuildProfile::Optimized) {
+        if (!runtime_bitcode_.empty() && !link_runtime_bitcode()) {
+            return false;
+        }
         if (!link_embedded_runtime()) {
             return false;
         }
@@ -239,8 +247,9 @@ bool CodegenImpl::compile(bool link_runtime, bool escapes_only) {
 
     if (profile_ == BuildProfile::Optimized) {
         optimize_module(*mod_, *tm_);
-    } else if (runtime_mod_) {
-        optimize_module(*runtime_mod_, *runtime_tm_);
+    }
+    if (runtime_code_ == RuntimeCode::Unit) {
+        share_runtime_symbols();
     }
 
     return !diag_.has_errors();
@@ -263,72 +272,80 @@ void CodegenImpl::optimize_module(llvm::Module& mod, llvm::TargetMachine& tm) {
     mpm.run(mod, mam);
 }
 
-void CodegenImpl::split_runtime_module() {
-    std::vector<llvm::Function*> exported;
-    for (const auto& [decl, fn] : llvm_funcs_) {
-        if (decl->is_extern || fn->isDeclaration() ||
-            sema_.packages[sema_.func_sigs.at(decl).pkg_id].std_package_path != "runtime") {
-            continue;
-        }
-        if (fn->hasLocalLinkage()) {
-            fn->setLinkage(llvm::GlobalValue::ExternalLinkage);
-            fn->setVisibility(llvm::GlobalValue::HiddenVisibility);
-        }
-        exported.push_back(fn);
-    }
-
-    // Collect every function they use, and let both modules share the globals.
-    std::unordered_set<const llvm::Value*> seen(exported.begin(), exported.end());
-    std::vector<llvm::Value*> worklist(exported.begin(), exported.end());
-    const auto visit_operands = [&](const llvm::User& user) {
-        for (llvm::Value* operand : user.operands()) {
-            if (llvm::isa<llvm::Constant>(operand) && seen.insert(operand).second) {
-                worklist.push_back(operand);
-            }
-        }
+// Gives everything in the prebuilt runtime that its small functions may use a
+// name that programs can refer to.
+void CodegenImpl::share_runtime_symbols() {
+    const auto share = [](llvm::GlobalValue& value) {
+        if (value.isDeclaration() || !value.hasLocalLinkage()) return;
+        value.setName(value.getName() + ".rt");
+        value.setLinkage(llvm::GlobalValue::ExternalLinkage);
     };
-    while (!worklist.empty()) {
-        llvm::Value* value = worklist.back();
-        worklist.pop_back();
-        if (auto* fn = llvm::dyn_cast<llvm::Function>(value)) {
-            for (const llvm::BasicBlock& block : *fn) {
-                for (const llvm::Instruction& inst : block) {
-                    visit_operands(inst);
-                }
-            }
-        } else if (auto* global = llvm::dyn_cast<llvm::GlobalVariable>(value)) {
-            if (global->hasLocalLinkage()) {
-                if (!global->hasName()) global->setName("baf_shared");
-                global->setLinkage(llvm::GlobalValue::ExternalLinkage);
-                global->setVisibility(llvm::GlobalValue::HiddenVisibility);
-            }
-        } else {
-            visit_operands(*llvm::cast<llvm::Constant>(value));
-        }
+    for (llvm::Function& fn : *mod_) share(fn);
+    for (llvm::GlobalVariable& global : mod_->globals()) {
+        if (!global.isConstant()) share(global);
     }
+}
 
+// Writes the functions that are worth inlining as bitcode, without debug info,
+// so that their code gets the location of the call.
+bool CodegenImpl::write_runtime_bitcode(const std::string& path) {
+    constexpr unsigned kMaxInlineInstructions = 60;
     llvm::ValueToValueMapTy value_map;
-    runtime_mod_ = llvm::CloneModule(*mod_, value_map, [&](const llvm::GlobalValue* value) {
-        return llvm::isa<llvm::Function>(value) && seen.contains(value);
-    });
-    runtime_mod_->removeModuleInlineAsm(); // It defines _start.
-    // Keep only the compile units whose functions moved, so each unit is emitted once.
-    if (llvm::NamedMDNode* units = runtime_mod_->getNamedMetadata("llvm.dbg.cu")) {
-        llvm::SmallPtrSet<llvm::Metadata*, 8> used;
-        for (llvm::Function& fn : *runtime_mod_) {
-            if (llvm::DISubprogram* sp = fn.getSubprogram()) used.insert(sp->getUnit());
+    const auto mod = llvm::CloneModule(*mod_, value_map);
+    mod->removeModuleInlineAsm();
+    for (llvm::Function& fn : *mod) {
+        if (fn.isDeclaration()) continue;
+        if (fn.hasFnAttribute(llvm::Attribute::NoInline) || fn.hasAvailableExternallyLinkage() || fn.isInterposable() ||
+            fn.getCallingConv() != llvm::CallingConv::C ||
+            (fn.getInstructionCount() > kMaxInlineInstructions && !fn.hasFnAttribute(llvm::Attribute::InlineHint))) {
+            fn.deleteBody();
         }
-        llvm::SmallVector<llvm::MDNode*, 8> keep;
-        for (llvm::MDNode* unit : units->operands()) {
-            if (used.contains(unit)) keep.push_back(unit);
-        }
-        units->clearOperands();
-        for (llvm::MDNode* unit : keep) units->addOperand(unit);
     }
-    for (llvm::Function* fn : exported) {
-        fn->deleteBody();
-        fn->setSection("");
+    for (llvm::GlobalVariable& global : mod->globals()) {
+        if (global.isDeclaration() || global.hasLocalLinkage()) continue;
+        global.setInitializer(nullptr);
+        global.setLinkage(llvm::GlobalValue::ExternalLinkage);
     }
+    llvm::ModuleAnalysisManager mam;
+    llvm::PassBuilder pb;
+    pb.registerModuleAnalyses(mam);
+    llvm::ModulePassManager mpm;
+    mpm.addPass(llvm::GlobalDCEPass());
+    mpm.addPass(llvm::StripDeadPrototypesPass());
+    mpm.run(*mod, mam);
+
+    std::error_code ec;
+    llvm::raw_fd_ostream dest(path, ec, llvm::sys::fs::OF_None);
+    if (ec) {
+        diag_.report_error(SourceLoc{}, std::format("cannot open '{}': {}", path, ec.message()));
+        return false;
+    }
+    llvm::WriteBitcodeToFile(*mod, dest);
+    return true;
+}
+
+// Lets LLVM inline the prebuilt runtime's small functions. The linker resolves
+// the calls that remain.
+bool CodegenImpl::link_runtime_bitcode() {
+    auto parsed = llvm::parseBitcodeFile(llvm::MemoryBufferRef(runtime_bitcode_, "runtime.bc"), *ctx_);
+    if (!parsed) {
+        diag_.report_error(SourceLoc{}, std::format("failed to parse the runtime's bitcode: {}",
+                                                    llvm::toString(parsed.takeError())));
+        return false;
+    }
+    std::vector<std::string> functions;
+    for (const llvm::Function& fn : **parsed) {
+        if (!fn.isDeclaration()) functions.push_back(fn.getName().str());
+    }
+    if (llvm::Linker::linkModules(*mod_, std::move(*parsed), llvm::Linker::Flags::LinkOnlyNeeded)) {
+        diag_.report_error(SourceLoc{}, "failed to link the runtime's bitcode");
+        return false;
+    }
+    for (const std::string& name : functions) {
+        llvm::Function* fn = mod_->getFunction(name);
+        if (fn != nullptr && !fn->isDeclaration()) fn->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
+    }
+    return true;
 }
 
 // Calls are emitted with the C calling convention. Gives each call to a
@@ -552,6 +569,9 @@ bool CodegenImpl::link_embedded_runtime() {
         if (llvm::GlobalVariable* threaded_gv = mod_->getGlobalVariable("baf_rt_threaded")) {
             threaded_gv->setInitializer(llvm::ConstantInt::get(threaded_gv->getValueType(), 0));
             threaded_gv->setConstant(true);
+            if (runtime_code_ == RuntimeCode::Separate) {
+                threaded_gv->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
+            }
         }
     }
 
@@ -620,37 +640,34 @@ void CodegenImpl::split_preserving_functions(llvm::Module& mod) {
     }
 }
 
-bool CodegenImpl::write_objects(const std::string& path, const std::string& runtime_path) {
-    const auto write = [&](llvm::Module& mod, llvm::TargetMachine& tm, const std::string& object_path) {
-        // Stack traces walk the chain of frame pointers. On x86-64, task stacks
-        // are segmented: each function checks for room and continues on a new
-        // segment when its frame does not fit (see the runtime's __morestack).
-        const bool split_stack = mod.getTargetTriple().getArch() == llvm::Triple::x86_64;
-        if (split_stack) split_preserving_functions(mod);
-        for (llvm::Function& fn : mod) {
-            if (fn.isDeclaration()) continue;
-            fn.addFnAttr("frame-pointer", "all");
-            if (split_stack && !fn.isVarArg() && !fn.hasFnAttribute(llvm::Attribute::Naked) &&
-                !fn.hasFnAttribute("baf-no-split-stack")) {
-                fn.addFnAttr("split-stack");
-            }
+bool CodegenImpl::write_object(const std::string& path) {
+    // Stack traces walk the chain of frame pointers. On x86-64, task stacks
+    // are segmented: each function checks for room and continues on a new
+    // segment when its frame does not fit (see the runtime's __morestack).
+    const bool split_stack = mod_->getTargetTriple().getArch() == llvm::Triple::x86_64;
+    if (split_stack) split_preserving_functions(*mod_);
+    for (llvm::Function& fn : *mod_) {
+        if (fn.isDeclaration()) continue;
+        fn.addFnAttr("frame-pointer", "all");
+        if (split_stack && !fn.isVarArg() && !fn.hasFnAttribute(llvm::Attribute::Naked) &&
+            !fn.hasFnAttribute("baf-no-split-stack")) {
+            fn.addFnAttr("split-stack");
         }
-        std::error_code ec;
-        llvm::raw_fd_ostream dest(object_path, ec, llvm::sys::fs::OF_None);
-        if (ec) {
-            diag_.report_error(SourceLoc{}, std::format("cannot open object file '{}': {}", object_path, ec.message()));
-            return false;
-        }
-        llvm::legacy::PassManager pm;
-        if (tm.addPassesToEmitFile(pm, dest, nullptr, llvm::CodeGenFileType::ObjectFile)) {
-            diag_.report_error(SourceLoc{}, "TargetMachine cannot emit object file");
-            return false;
-        }
-        pm.run(mod);
-        dest.flush();
-        return true;
-    };
-    return write(*mod_, *tm_, path) && (!runtime_mod_ || write(*runtime_mod_, *runtime_tm_, runtime_path));
+    }
+    std::error_code ec;
+    llvm::raw_fd_ostream dest(path, ec, llvm::sys::fs::OF_None);
+    if (ec) {
+        diag_.report_error(SourceLoc{}, std::format("cannot open object file '{}': {}", path, ec.message()));
+        return false;
+    }
+    llvm::legacy::PassManager pm;
+    if (tm_->addPassesToEmitFile(pm, dest, nullptr, llvm::CodeGenFileType::ObjectFile)) {
+        diag_.report_error(SourceLoc{}, "TargetMachine cannot emit object file");
+        return false;
+    }
+    pm.run(*mod_);
+    dest.flush();
+    return true;
 }
 
 } // namespace codegen_detail
@@ -675,6 +692,10 @@ std::vector<PackageView> make_views(const Program& prog) {
     return views;
 }
 
+CodegenImpl::RuntimeCode program_runtime_code(const Program& prog) {
+    return prog.has_prebuilt_runtime() ? CodegenImpl::RuntimeCode::Separate : CodegenImpl::RuntimeCode::Whole;
+}
+
 } // namespace
 
 LLVMCodegen::LLVMCodegen(DiagnosticEngine& diag, BuildProfile profile, bool report_escapes,
@@ -684,6 +705,7 @@ LLVMCodegen::LLVMCodegen(DiagnosticEngine& diag, BuildProfile profile, bool repo
 std::expected<void, std::string> LLVMCodegen::report_escapes(
     const Program& prog, const SemaResult& sema, std::string_view module_name) {
     CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name, true, target_cpu_);
+    impl.set_runtime_code(program_runtime_code(prog));
     if (!impl.compile(false, true)) {
         return std::unexpected("escape analysis failed");
     }
@@ -706,6 +728,7 @@ std::expected<std::string, std::string> LLVMCodegen::emit_ir(
     CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name,
                      report_escapes_, target_cpu_);
     impl.set_gc_settings(prog.gc);
+    impl.set_runtime_code(program_runtime_code(prog));
     if (!impl.compile(false)) {
         return std::unexpected("codegen failed");
     }
@@ -713,24 +736,24 @@ std::expected<std::string, std::string> LLVMCodegen::emit_ir(
 }
 
 std::expected<void, std::string> LLVMCodegen::emit_object(
-    const File& file, const SemaResult& sema, std::string_view module_name,
-    const std::string& obj_path, const std::string& runtime_obj_path) {
-    std::vector<PackageView> views{PackageView{0, {&file}}};
-    CodegenImpl impl(std::move(views), EntryMode::Main, sema, profile_, diag_, module_name,
-                     report_escapes_, target_cpu_);
-    if (!impl.compile(true) || !impl.write_objects(obj_path, runtime_obj_path)) {
+    const Program& prog, const SemaResult& sema, std::string_view module_name,
+    const std::string& obj_path, std::string_view runtime_bitcode, int test_results_fd) {
+    CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name,
+                     report_escapes_, target_cpu_, test_results_fd);
+    impl.set_gc_settings(prog.gc);
+    impl.set_runtime_code(program_runtime_code(prog));
+    impl.set_runtime_bitcode(runtime_bitcode);
+    if (!impl.compile(true) || !impl.write_object(obj_path)) {
         return std::unexpected("codegen failed");
     }
     return {};
 }
 
-std::expected<void, std::string> LLVMCodegen::emit_object(
-    const Program& prog, const SemaResult& sema, std::string_view module_name,
-    const std::string& obj_path, const std::string& runtime_obj_path, int test_results_fd) {
-    CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, module_name,
-                     report_escapes_, target_cpu_, test_results_fd);
-    impl.set_gc_settings(prog.gc);
-    if (!impl.compile(true) || !impl.write_objects(obj_path, runtime_obj_path)) {
+std::expected<void, std::string> LLVMCodegen::emit_runtime(
+    const Program& prog, const SemaResult& sema, const std::string& obj_path, const std::string& bitcode_path) {
+    CodegenImpl impl(make_views(prog), prog.entry_mode, sema, profile_, diag_, "runtime", false, target_cpu_);
+    impl.set_runtime_code(CodegenImpl::RuntimeCode::Unit);
+    if (!impl.compile(true) || !impl.write_runtime_bitcode(bitcode_path) || !impl.write_object(obj_path)) {
         return std::unexpected("codegen failed");
     }
     return {};

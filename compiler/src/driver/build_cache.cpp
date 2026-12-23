@@ -13,6 +13,7 @@
 #include <fstream>
 #include <link.h>
 #include <map>
+#include <set>
 #include <sys/stat.h>
 
 namespace fs = std::filesystem;
@@ -64,11 +65,18 @@ bool hash_toolchain(llvm::SHA256& hash) {
     }, &hash) == 0;
 }
 
-bool copy_objects(const fs::path& source, const fs::path& object, const fs::path& runtime_object) {
+// Stages an entry in a private directory on the same filesystem. An atomic
+// rename then publishes it complete, including for concurrent builds.
+template <typename Fill>
+void publish_entry(const fs::path& entry, const Fill& fill) {
     std::error_code ec;
-    if (!fs::copy_file(source / "program.o", object, fs::copy_options::overwrite_existing, ec)) return false;
-    return runtime_object.empty() || fs::copy_file(source / "runtime.o", runtime_object,
-                                                  fs::copy_options::overwrite_existing, ec);
+    fs::create_directories(entry.parent_path(), ec);
+    if (ec || fs::exists(entry, ec)) return;
+    auto staging_name = (entry.parent_path() / "build-XXXXXX").string();
+    if (::mkdtemp(staging_name.data()) == nullptr) return;
+    const fs::path staging(staging_name);
+    if (fill(staging)) fs::rename(staging, entry, ec);
+    fs::remove_all(staging, ec);
 }
 
 constexpr std::string_view kLibrariesFile = "libraries";
@@ -135,37 +143,63 @@ fs::path build_cache_entry(const Program& prog, const CompileOptions& opts) {
 }
 
 bool restore_cached_objects(const fs::path& entry, const std::string& object,
-                            const std::string& runtime_object, std::vector<std::string>& libraries) {
-    if (entry.empty() || !copy_objects(entry, object, runtime_object)) return false;
+                            std::vector<std::string>& libraries) {
+    std::error_code ec;
+    if (entry.empty() || !fs::copy_file(entry / "program.o", object, fs::copy_options::overwrite_existing, ec)) {
+        return false;
+    }
     libraries.clear();
     std::ifstream file(entry / kLibrariesFile);
     for (std::string line; std::getline(file, line);) libraries.push_back(line);
     return true;
 }
 
-void store_cached_objects(const fs::path& entry, const std::string& object,
-                          const std::string& runtime_object, const std::vector<std::string>& libraries) {
+void store_cached_objects(const fs::path& entry, const std::string& object, const std::vector<std::string>& libraries) {
     if (entry.empty()) return;
-    std::error_code ec;
-    fs::create_directories(entry.parent_path(), ec);
-    if (ec || fs::exists(entry, ec)) return;
-
-    // Stage both objects in a private directory on the same filesystem. An
-    // atomic rename publishes the complete entry, including for concurrent builds.
-    auto staging_name = (entry.parent_path() / "build-XXXXXX").string();
-    if (::mkdtemp(staging_name.data()) == nullptr) return;
-    const fs::path staging(staging_name);
-    fs::copy_file(object, staging / "program.o", ec);
-    if (!ec && !runtime_object.empty()) {
-        fs::copy_file(runtime_object, staging / "runtime.o", ec);
-    }
-    if (!ec && !libraries.empty()) {
+    publish_entry(entry, [&](const fs::path& staging) {
+        std::error_code ec;
+        fs::copy_file(object, staging / "program.o", ec);
+        if (ec) return false;
+        if (libraries.empty()) return true;
         std::ofstream file(staging / kLibrariesFile);
         for (const auto& library : libraries) file << library << '\n';
-        if (!file.flush()) ec = std::make_error_code(std::errc::io_error);
+        return static_cast<bool>(file.flush());
+    });
+}
+
+fs::path runtime_cache_entry(const Program& prog) {
+    const auto directory = cache_directory();
+    llvm::SHA256 hash;
+    if (directory.empty() || !hash_toolchain(hash)) return {};
+    // The runtime and everything it imports.
+    std::vector<size_t> pending;
+    std::set<size_t> used;
+    for (const auto& pkg : prog.packages) {
+        if (pkg.std_package_path == "runtime") pending.push_back(pkg.id);
     }
-    if (!ec) fs::rename(staging, entry, ec);
-    fs::remove_all(staging, ec);
+    while (!pending.empty()) {
+        const size_t id = pending.back();
+        pending.pop_back();
+        if (!used.insert(id).second) continue;
+        for (const auto& [file, imports] : prog.packages[id].file_imports) {
+            for (const auto& [alias, import] : imports) pending.push_back(import);
+        }
+    }
+    std::map<std::string, std::string> sources;
+    for (const size_t id : used) {
+        for (const auto& file : prog.packages[id].files) {
+            sources.emplace(file.source_path, std::string(file.source_hash.begin(), file.source_hash.end()));
+        }
+    }
+    for (const auto& [path, source_hash] : sources) {
+        hash_field(hash, path);
+        hash_field(hash, source_hash);
+    }
+    return directory / ("runtime-" + llvm::toHex(hash.final(), true));
+}
+
+void store_runtime(const fs::path& entry, const std::function<bool(const fs::path&)>& build) {
+    publish_entry(entry, build);
 }
 
 } // namespace baf_lang

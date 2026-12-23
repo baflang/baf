@@ -51,6 +51,12 @@ struct Program {
     GcSettings gc;       // likewise
     LinkSettings link;   // likewise
     std::string output_name; // Default executable name: project name, package directory or file stem
+
+    // Reports whether the program links std/runtime compiled on its own,
+    // unless it is the runtime, such as when testing that.
+    [[nodiscard]] bool has_prebuilt_runtime() const {
+        return packages[root_pkg_id].std_package_path != "runtime";
+    }
 };
 
 using SourceOverlays = std::unordered_map<std::string, std::string>;

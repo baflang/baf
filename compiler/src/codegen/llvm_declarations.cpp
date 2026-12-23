@@ -239,6 +239,13 @@ llvm::Constant* CodegenImpl::create_global_string(std::string_view text, const l
     return gv;
 }
 
+// Reports whether fn has one definition that the prebuilt runtime shares with
+// programs. Each program has its own instances of generic functions.
+bool CodegenImpl::is_shared_runtime(size_t pkg_id, const FuncDecl& fn) const {
+    return runtime_code_ != RuntimeCode::Whole && !sema_.mono_mangled_names.contains(&fn) &&
+           sema_.packages[pkg_id].std_package_path == "runtime";
+}
+
 std::string CodegenImpl::mangle_func_name(size_t pkg_id, const FuncDecl& fn) const {
     if (auto mit = sema_.mono_mangled_names.find(&fn); mit != sema_.mono_mangled_names.end()) {
         return mit->second;
@@ -249,8 +256,10 @@ std::string CodegenImpl::mangle_func_name(size_t pkg_id, const FuncDecl& fn) con
     if (fn.receiver.has_value()) {
         const FuncSig& sig = sema_.func_sigs.at(&fn);
         const Type* base = sig.receiver_type->is_pointer() ? sig.receiver_type->elem : sig.receiver_type;
+        if (is_shared_runtime(pkg_id, fn)) return std::format("baf_rt.{}.{}", base->name, fn.name);
         return std::format("baf_m_p{}_{}_{}", pkg_id, base->name, fn.name);
     }
+    if (is_shared_runtime(pkg_id, fn)) return std::format("baf_rt.{}", fn.name);
     return std::format("baf_fn_p{}_{}", pkg_id, fn.name);
 }
 
@@ -339,10 +348,14 @@ void CodegenImpl::declare_globals() {
                     // Names that start with 'baf_' in std/runtime are symbols that generated code uses.
                     const bool runtime = sema_.packages[pkg.id].std_package_path == "runtime";
                     const bool exported = runtime && vd->name.starts_with("baf_");
+                    const bool shared = runtime && runtime_code_ != RuntimeCode::Whole;
+                    if (runtime && runtime_code_ == RuntimeCode::Separate) init = nullptr;
                     auto* gv = new llvm::GlobalVariable(
                         *mod_, lty, false,
-                        exported ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage,
-                        init, exported ? vd->name : std::format("baf_g_p{}_{}", pkg.id, vd->name));
+                        exported || shared ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage,
+                        init, exported ? vd->name
+                              : shared ? std::format("baf_rt.var.{}", vd->name)
+                                       : std::format("baf_g_p{}_{}", pkg.id, vd->name));
                     if (exported) {
                         if (auto* declared = mod_->getGlobalVariable(vd->name); declared != gv) {
                             declared->replaceAllUsesWith(gv);
@@ -530,7 +543,7 @@ llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
         }
     }
     if (lfn == nullptr) {
-        auto linkage = fn->is_extern || fn->is_exported ? llvm::Function::ExternalLinkage
+        auto linkage = fn->is_extern || fn->is_exported || is_shared_runtime(sig.pkg_id, *fn) ? llvm::Function::ExternalLinkage
                                                         : llvm::Function::InternalLinkage;
         lfn = llvm::Function::Create(fty, linkage, name, *mod_);
     }
@@ -547,19 +560,26 @@ llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
             extend(sig.params[i], llvm::AttributeList::FirstArgIndex + static_cast<unsigned>(i));
         }
     }
-    if (fn->is_asm) emit_asm_function(*fn);
-    if (fn->is_exported) {
+    const bool prebuilt = runtime_code_ == RuntimeCode::Separate && is_shared_runtime(sig.pkg_id, *fn);
+    if (runtime_code_ == RuntimeCode::Unit && is_shared_runtime(sig.pkg_id, *fn) && !fn->is_runtime &&
+        !fn->is_extern && !fn->is_intrinsic) {
+        // Its code would depend on whether the program starts tasks.
+        diag_.report_error(fn->span, std::format("function '{}' of std/runtime must be a 'runtime fn' or generic", fn->name));
+    }
+    if (fn->is_asm && !prebuilt) emit_asm_function(*fn);
+    if (fn->is_exported && runtime_code_ == RuntimeCode::Whole) {
         // Lets the linker drop it from programs that do not need it.
         lfn->setSection(".text." + name);
     }
     llvm_funcs_.emplace(fn, lfn);
-    if (!fn->is_extern && !fn->is_intrinsic) {
+    if (!fn->is_extern && !fn->is_intrinsic && !prebuilt) {
         pending_funcs_.emplace_back(sig.pkg_id, fn);
     }
     if (sig.hints.cold) {
         // LLVM may still inline a small cold function, which would put its code back on the hot path.
         lfn->addFnAttr(llvm::Attribute::Cold);
         lfn->addFnAttr(llvm::Attribute::NoInline);
+        lfn->addFnAttr(llvm::Attribute::OptimizeForSize);
     }
     if (sig.hints.no_split_stack) {
         lfn->addFnAttr("baf-no-split-stack");
@@ -571,7 +591,7 @@ llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
         lfn->addFnAttr("target-features", base.empty() ? sig.hints.target_features
                                                        : base + "," + sig.hints.target_features);
     }
-    if (fn->is_exported && !name.starts_with("baf_")) {
+    if (fn->is_exported && !prebuilt && !name.starts_with("baf_")) {
         // The C library's definition wins in a program that links it.
         lfn->setLinkage(llvm::Function::WeakAnyLinkage);
     }
