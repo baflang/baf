@@ -72,12 +72,12 @@ Pushing a Git tag of the form `vMAJOR.MINOR.PATCH` builds and publishes a GitHub
 
 ## Preview the documentation
 
-The site in `docs/` is built with [Baffin](https://baffindev.github.io/baffin/) 0.0.2 or later. `tools/build_docs.py` needs a Baf compiler (`build/baf`, the one in `PATH`, or `BAF`). It uses the Baf parser to read public declarations from `std/`, generates the standard library reference data, and builds the site into `build/site`. Rerun it after changing `std/`; `baffin serve docs` reloads changes to `docs/` on its own. See the [standard library documentation conventions](std/README.md) for how to add package and API descriptions.
+The site in `docs/` is built with [Baffin](https://baffindev.github.io/baffin/) 0.0.1 or later. [tools/build_docs](tools/build_docs/main.baf) uses the Baf parser to read public declarations from `std/`, generates the data of the standard library reference and the homepage examples, and builds the site into `build/site`. Rerun it after changing `std/`, `docs/showcase/` or `install.sh`; `baffin serve docs` reloads other changes to `docs/` on its own. See the [standard library documentation conventions](std/README.md) for how to add package and API descriptions.
 
 [baflang.dev](https://baflang.dev) shows the docs from the latest release, and [baflang.dev/master](https://baflang.dev/master/) shows the docs from `master`. `install.sh` is always served from `master`.
 
 ```sh
-python3 tools/build_docs.py
+./build/baf run tools/build_docs
 baffin serve docs
 ```
 
