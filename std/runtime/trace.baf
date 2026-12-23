@@ -1,0 +1,221 @@
+// Prints the stack trace of a panic. The walk follows the chain of frame
+// pointers, which every Baf function and the runtime keep.
+
+import (
+	"atomic"
+	"hint"
+	"source"
+	"sys"
+	"unsafe"
+)
+
+// The most frames to print from the top of a deep stack, and from its bottom.
+const head_frames i64 = 100
+const tail_frames i64 = 20
+
+type StackWalker struct {
+	// The address of the instruction that faulted, if one did.
+	first_pc u64
+	fp       u64
+}
+
+// Steps from a frame record, which has the caller's frame pointer and a return
+// address, to the next. Returns 0 at the end. The records must go up the
+// stack, by a sane amount.
+runtime fn (w *StackWalker) next_return() u64 {
+	if w.fp == 0 || w.fp & 7 != 0 {
+		return 0
+	}
+	caller := load_word(w.fp)
+	ret := load_word(w.fp + 8)
+	// The frame record of the stack growth code is on the previous segment of
+	// a task's stack, which can be anywhere.
+	if ret != 0 && !grows_stack(ret) && (caller <= w.fp || caller - w.fp > 67108864) {
+		caller = 0 // Report this return address, then stop.
+	}
+	w.fp = caller
+	return ret
+}
+
+// Returns the next code address on the stack, or 0 at its end. A return
+// address is moved back into the call instruction.
+runtime fn (w *StackWalker) next() u64 {
+	if w.first_pc != 0 {
+		pc := w.first_pc
+		w.first_pc = 0
+		return pc
+	}
+	for {
+		ret := w.next_return()
+		if ret == 0 {
+			return 0
+		}
+		if !grows_stack(ret) {
+			return ret - 1
+		}
+	}
+	return 0
+}
+
+// Whether p is the position loc: in its file, and at its line or in its
+// function. A deferred call has the location of its defer statement, though the
+// function runs it on the way out.
+runtime fn (p *Position) matches(loc *source.Location) bool {
+	if p.line != u64(loc.line) && (p.function.size == 0 || p.function.view() != loc.function) {
+		return false
+	}
+	dir := p.dir.view()
+	file := p.file.view()
+	// loc.file is "<import path>/<file>", or just "<file>".
+	n := len(dir)
+	if n == 0 {
+		return loc.file == file
+	}
+	return len(loc.file) == n + 1 + len(file) && loc.file[0:n] == dir && loc.file[n] == '/' &&
+		loc.file[n + 1:len(loc.file)] == file
+}
+
+runtime fn (p *Position) print() void {
+	write_str(sys.stderr, "    at ")
+	if p.dir.size > 0 {
+		write_str(sys.stderr, p.dir.view())
+		write_str(sys.stderr, "/")
+	}
+	if p.file.size > 0 {
+		write_str(sys.stderr, p.file.view())
+	} else {
+		write_str(sys.stderr, "?")
+	}
+	if p.line > 0 { // Code without a line of its own has 0.
+		write_str(sys.stderr, ":")
+		write_uint(sys.stderr, p.line)
+		if p.column > 0 {
+			write_str(sys.stderr, ":")
+			write_uint(sys.stderr, p.column)
+		}
+	}
+	if p.function.size > 0 {
+		write_str(sys.stderr, " in ")
+		write_str(sys.stderr, p.function.view())
+	}
+	write_str(sys.stderr, "\n")
+}
+
+// Whether one of the first frames is at loc.
+runtime fn has_location(w StackWalker, loc *source.Location) bool {
+	var positions [8]Position
+	for i := 0; i < head_frames; i++ {
+		pc := w.next()
+		if pc == 0 {
+			break
+		}
+		n := find_positions(pc - debug.bias, &positions)
+		for j := 0; j < n; j++ {
+			if positions[j].matches(loc) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+@hint.Cold{}
+runtime fn print_stack(w StackWalker, loc *source.Location) void {
+	problem := debug.load()
+	if len(problem) > 0 {
+		// Say so, or a missing trace would read as a stack of one frame.
+		write_str(sys.stderr, "    (no stack trace: ")
+		write_str(sys.stderr, problem)
+		write_str(sys.stderr, ")\n")
+		return
+	}
+	total := 0
+	for counter := w; counter.next() != 0; {
+		total++
+	}
+	// Leave out the frames up to the place that the panic message named: the
+	// function that panicked, or the caller of a tracked one. Also leave out
+	// frames without debug info and those in std/runtime.
+	is_skipping := loc != nil && has_location(w, loc)
+	var positions [8]Position
+	for i := 0; i < total; i++ {
+		pc := w.next()
+		if i >= head_frames && i + tail_frames < total {
+			if i == head_frames && !is_skipping {
+				write_str(sys.stderr, "    ... ")
+				write_int(sys.stderr, total - head_frames - tail_frames)
+				write_str(sys.stderr, " frames elided ...\n")
+			}
+			continue
+		}
+		n := find_positions(pc - debug.bias, &positions)
+		for j := 0; j < n; j++ {
+			p := &positions[j]
+			if is_skipping {
+				is_skipping = !p.matches(loc)
+			} else if p.dir.view() != "runtime" {
+				p.print()
+			}
+		}
+	}
+}
+
+// The input that a fuzz target is running on, which is printed after the trace
+// so that the panic can be reproduced. The length is -1 if there is none.
+var fuzz_input u64
+var fuzz_input_len i64 = -1
+
+extern runtime fn baf_rt_set_fuzz_input(data u64, n i64) void {
+	fuzz_input = data
+	atomic.store(&fuzz_input_len, n, atomic.release)
+}
+
+runtime fn print_fuzz_input() void {
+	n := atomic.load(&fuzz_input_len, atomic.acquire)
+	if n < 0 {
+		return
+	}
+	write_str(sys.stderr, "    fuzz input (")
+	write_int(sys.stderr, n)
+	write_str(sys.stderr, " bytes): ")
+	digits := "0123456789abcdef"
+	var buffer [128]u8
+	used := 0
+	for i := 0; i < n; i++ {
+		b := load_byte(fuzz_input + u64(i))
+		buffer[used] = digits[b >> 4]
+		buffer[used + 1] = digits[b & 15]
+		used += 2
+		if used == len(buffer) {
+			_ = write_all(sys.stderr, unsafe.ptr_of(&buffer[0]), used)
+			used = 0
+		}
+	}
+	_ = write_all(sys.stderr, unsafe.ptr_of(&buffer[0]), used)
+	write_str(sys.stderr, "\n")
+}
+
+var is_tracing i32
+
+runtime fn print_trace(w StackWalker, loc *source.Location) void {
+	// One trace at a time. Another thread that panics waits for the first to exit.
+	if atomic.swap(&is_tracing, 1, atomic.acq_rel) != 0 {
+		for {
+			sleep_thread(1000000000)
+		}
+	}
+	print_stack(w, loc)
+	print_fuzz_input()
+}
+
+// Prints the stack below its caller, without the frames up to loc if there is one.
+@hint.Cold{}
+extern runtime fn baf_rt_traceback(loc *source.Location) void {
+	print_trace(StackWalker{fp: frame_address()}, loc)
+}
+
+// Prints the stack of a fault at pc, in a frame with frame pointer fp.
+@hint.Cold{}
+extern runtime fn baf_rt_trace_fault(pc u64, fp u64) void {
+	print_trace(StackWalker{first_pc: pc, fp: fp}, nil)
+}

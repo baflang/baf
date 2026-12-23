@@ -1,7 +1,6 @@
 set(BAF_RUNTIME_SOURCES
     src/sys.cpp
     src/tasks.cpp
-    src/trace.cpp
 )
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
@@ -50,11 +49,7 @@ foreach(src_rel IN LISTS BAF_RUNTIME_SOURCES)
     get_filename_component(src_name "${src_rel}" NAME_WE)
     set(src_abs "${CMAKE_CURRENT_SOURCE_DIR}/${src_rel}")
     set(obj_out "${BAF_RUNTIME_OBJ_DIR}/${src_name}.o")
-    # Stack traces run only after a panic, so they are built for size.
     set(src_opt -O3)
-    if(src_name STREQUAL "trace")
-        set(src_opt -Os)
-    endif()
     add_custom_command(
         OUTPUT "${obj_out}"
         COMMAND "${BAF_CLANGXX}"

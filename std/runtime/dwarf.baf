@@ -1,0 +1,845 @@
+// Finds the source positions of code addresses in the program's own DWARF:
+// .debug_info has the functions, including inlined ones, and .debug_line the
+// lines. The compiler emits DWARF 4 with one unit per package. Its name is the
+// import path of a file and its compilation directory is the real directory of
+// the package, which is how a line's directory maps back to an import path.
+//
+// Nothing here allocates: it may run on a signal stack after a stack overflow,
+// or with the collector in any state.
+
+import (
+	"hint"
+	"sys"
+	"unsafe"
+)
+
+// Marks an attribute that is absent.
+const no_offset u64 = 0xffffffffffffffff
+
+// Bytes in the mapped program file.
+type Section struct {
+	start u64
+	size  u64
+}
+
+// Returns the bytes as a string. Structs here hold sections instead of strings,
+// since storing a string through a pointer needs a write barrier.
+runtime fn (s Section) view() str {
+	return unsafe.str_from(s.start, i64(s.size))
+}
+
+runtime fn (s *Section) reader(offset u64) Reader {
+	return Reader{at: s.start + smaller(offset, s.size), end: s.start + s.size}
+}
+
+type DebugInfo struct {
+	// The run-time address of the program minus its link-time address.
+	bias   u64
+	info   Section
+	abbrev Section
+	line   Section
+	str    Section
+	ranges Section
+}
+
+var debug DebugInfo
+
+const no_debug_info str = "the program was built without debug info"
+const no_program_file str = "the program file cannot be read"
+const bad_program_file str = "the program file is not a readable ELF file"
+
+// Reads little-endian values. Past the end it returns zeros and stays there.
+type Reader struct {
+	at  u64
+	end u64
+}
+
+runtime fn load_byte(addr u64) u8 {
+	return unsafe.from_addr<u8>(addr).load()
+}
+
+runtime fn (r *Reader) done() bool {
+	return r.at >= r.end
+}
+
+runtime fn (r *Reader) has(n u64) bool {
+	return r.end - r.at >= n
+}
+
+runtime fn (r *Reader) skip(n u64) void {
+	if r.has(n) {
+		r.at += n
+	} else {
+		r.at = r.end
+	}
+}
+
+// Reads n bytes, at most 8, as an integer.
+@hint.NoInline{}
+runtime fn (r *Reader) fixed(n u64) u64 {
+	if !r.has(n) {
+		r.at = r.end
+		return 0
+	}
+	value := u64(0)
+	for i := u64(0); i < n; i++ {
+		value |= u64(load_byte(r.at + i)) << (8 * i)
+	}
+	r.at += n
+	return value
+}
+
+@hint.NoInline{}
+runtime fn (r *Reader) uleb() u64 {
+	value := u64(0)
+	shift := u64(0)
+	for r.at < r.end {
+		b := u64(load_byte(r.at))
+		r.at++
+		if shift < 64 {
+			value |= (b & 0x7f) << shift
+		}
+		shift += 7
+		if b & 0x80 == 0 {
+			break
+		}
+	}
+	return value
+}
+
+// Reads a signed value, as the bits of its two's complement.
+@hint.NoInline{}
+runtime fn (r *Reader) sleb() u64 {
+	value := u64(0)
+	shift := u64(0)
+	last := u64(0)
+	for r.at < r.end {
+		last = u64(load_byte(r.at))
+		r.at++
+		if shift < 64 {
+			value |= (last & 0x7f) << shift
+		}
+		shift += 7
+		if last & 0x80 == 0 {
+			break
+		}
+	}
+	if shift < 64 && last & 0x40 != 0 {
+		value |= all_bits << shift
+	}
+	return value
+}
+
+// Reads a zero-ended string.
+runtime fn (r *Reader) text() Section {
+	start := r.at
+	for r.at < r.end && load_byte(r.at) != 0 {
+		r.at++
+	}
+	if r.at >= r.end {
+		return Section{}
+	}
+	r.at++
+	return Section{start: start, size: r.at - start - 1}
+}
+
+const tag_compile_unit u64 = 0x11
+const tag_inlined_subroutine u64 = 0x1d
+const tag_subprogram u64 = 0x2e
+
+type Unit struct {
+	// Offsets in .debug_info of the unit's header, its end, and its first entry.
+	offset        u64
+	end           u64
+	first_entry   u64
+	abbrev_offset u64
+	version       u64
+	addr_size     u64
+}
+
+runtime fn (unit *Unit) read(offset u64) bool {
+	r := debug.info.reader(offset)
+	length := r.fixed(4)
+	// Larger lengths announce 64-bit DWARF.
+	if length == 0 || length >= 0xfffffff0 || !r.has(length) {
+		return false
+	}
+	unit.offset = offset
+	unit.end = offset + 4 + length
+	unit.version = r.fixed(2)
+	if unit.version < 2 || unit.version > 5 {
+		return false
+	}
+	if unit.version >= 5 {
+		r.skip(1) // the kind of unit
+		unit.addr_size = r.fixed(1)
+		unit.abbrev_offset = r.fixed(4)
+	} else {
+		unit.abbrev_offset = r.fixed(4)
+		unit.addr_size = r.fixed(1)
+	}
+	if unit.addr_size > 8 {
+		return false
+	}
+	unit.first_entry = r.at - debug.info.start
+	return true
+}
+
+// Returns a reader for the rest of the unit after offset.
+runtime fn (unit *Unit) reader(offset u64) Reader {
+	return Reader{at: debug.info.start + offset, end: debug.info.start + unit.end}
+}
+
+const indexed_abbrevs u64 = 1024
+
+// The addresses of the abbreviations with small codes, which are the ones that
+// LLVM assigns, for one table in .debug_abbrev.
+type AbbrevIndex struct {
+	is_filled bool
+	offset    u64
+	entries   [1024]u64
+}
+
+// One for the unit that is searched, and one for references into other units.
+var searched_abbrevs AbbrevIndex
+var referenced_abbrevs AbbrevIndex
+
+// Skips an abbreviation after its code.
+runtime fn (r *Reader) skip_abbrev() void {
+	_ = r.uleb() // tag
+	r.skip(1) // whether it has children
+	for !r.done() {
+		key := r.uleb()
+		form := r.uleb()
+		if form == 0x21 { // implicit_const
+			_ = r.sleb()
+		}
+		if key == 0 && form == 0 {
+			break
+		}
+	}
+}
+
+runtime fn (index *AbbrevIndex) fill(offset u64) void {
+	index.is_filled = true
+	index.offset = offset
+	clear_memory(unsafe.ptr_of(&index.entries).addr(), indexed_abbrevs * 8)
+	r := debug.abbrev.reader(offset)
+	for !r.done() {
+		code := r.uleb()
+		if code == 0 {
+			break
+		}
+		if code < indexed_abbrevs {
+			index.entries[code] = r.at
+		}
+		r.skip_abbrev()
+	}
+}
+
+// Returns the address of an abbreviation after its code, or 0.
+runtime fn (index *AbbrevIndex) find(offset u64, code u64) u64 {
+	if !index.is_filled || index.offset != offset {
+		index.fill(offset)
+	}
+	if code < indexed_abbrevs {
+		return index.entries[code]
+	}
+	r := debug.abbrev.reader(offset)
+	for !r.done() {
+		candidate := r.uleb()
+		if candidate == 0 {
+			break
+		}
+		if candidate == code {
+			return r.at
+		}
+		r.skip_abbrev()
+	}
+	return 0
+}
+
+type AttrValue struct {
+	number u64
+	text   Section
+}
+
+// Reads an attribute of the given form. Returns false if its size is unknown.
+// It also knows the forms of DWARF 5, so that it can skip units of C libraries.
+runtime fn (r *Reader) read_form(form u64, unit *Unit, implicit u64, value *AttrValue) bool {
+	value.number = 0
+	value.text = Section{}
+	switch form {
+	case 0x01: // addr
+		value.number = r.fixed(unit.addr_size)
+	case 0x03: // block2
+		r.skip(r.fixed(2))
+	case 0x04: // block4
+		r.skip(r.fixed(4))
+	case 0x05: // data2
+		value.number = r.fixed(2)
+	case 0x06, 0x17: // data4, sec_offset
+		value.number = r.fixed(4)
+	case 0x07: // data8
+		value.number = r.fixed(8)
+	case 0x08: // string
+		value.text = r.text()
+	case 0x09, 0x18: // block, exprloc
+		r.skip(r.uleb())
+	case 0x0a: // block1
+		r.skip(r.fixed(1))
+	case 0x0b, 0x0c: // data1, flag
+		value.number = r.fixed(1)
+	case 0x0d: // sdata
+		value.number = r.sleb()
+	case 0x0e: // strp
+		at := debug.str.reader(r.fixed(4))
+		value.text = at.text()
+	case 0x0f: // udata
+		value.number = r.uleb()
+	case 0x10: // ref_addr
+		if unit.version <= 2 {
+			value.number = r.fixed(unit.addr_size)
+		} else {
+			value.number = r.fixed(4)
+		}
+	case 0x11: // ref1
+		value.number = unit.offset + r.fixed(1)
+	case 0x12: // ref2
+		value.number = unit.offset + r.fixed(2)
+	case 0x13: // ref4
+		value.number = unit.offset + r.fixed(4)
+	case 0x14: // ref8
+		value.number = unit.offset + r.fixed(8)
+	case 0x15: // ref_udata
+		value.number = unit.offset + r.uleb()
+	case 0x16: // indirect
+		return r.read_form(r.uleb(), unit, implicit, value)
+	case 0x19: // flag_present
+		value.number = 1
+	case 0x21: // implicit_const
+		value.number = implicit
+	// The rest refer to sections that this reader does not use.
+	case 0x1a, 0x1b, 0x22, 0x23: // strx, addrx, loclistx, rnglistx
+		_ = r.uleb()
+	case 0x25, 0x29: // strx1, addrx1
+		r.skip(1)
+	case 0x26, 0x2a: // strx2, addrx2
+		r.skip(2)
+	case 0x27, 0x2b: // strx3, addrx3
+		r.skip(3)
+	case 0x1c, 0x1d, 0x1f, 0x28, 0x2c: // ref_sup4, strp_sup, line_strp, strx4, addrx4
+		r.skip(4)
+	case 0x20, 0x24: // ref_sig8, ref_sup8
+		r.skip(8)
+	case 0x1e: // data16
+		r.skip(16)
+	default:
+		return false
+	}
+	return true
+}
+
+// The attributes of a debugging entry that a trace needs.
+type DebugEntry struct {
+	tag            u64
+	has_children   bool
+	has_low        bool
+	has_high       bool
+	high_is_offset bool
+	name           Section
+	comp_dir       Section
+	stmt_list      u64
+	low_pc         u64
+	high_pc        u64
+	ranges         u64
+	// The entry that has the function's name, if this one does not.
+	origin         u64
+	call_file      u64
+	call_line      u64
+	call_column    u64
+}
+
+// Reads the entry at r. Returns false at the end of a list of siblings, with
+// e.tag 0, or if the data is malformed, with r at its end.
+runtime fn (e *DebugEntry) read(r *Reader, unit *Unit, abbrevs *AbbrevIndex) bool {
+	*e = DebugEntry{stmt_list: no_offset, ranges: no_offset, origin: no_offset}
+	code := r.uleb()
+	if code == 0 {
+		return false
+	}
+	spec := abbrevs.find(unit.abbrev_offset, code)
+	if spec == 0 {
+		r.at = r.end
+		return false
+	}
+	a := Reader{at: spec, end: debug.abbrev.start + debug.abbrev.size}
+	e.tag = a.uleb()
+	e.has_children = a.fixed(1) != 0
+	for {
+		key := a.uleb()
+		form := a.uleb()
+		implicit := u64(0)
+		if form == 0x21 {
+			implicit = a.sleb()
+		}
+		if key == 0 && form == 0 {
+			break
+		}
+		var value AttrValue
+		if !r.read_form(form, unit, implicit, &value) || a.done() {
+			r.at = r.end
+			return false
+		}
+		switch key {
+		case 0x03: // name
+			e.name = value.text
+		case 0x10: // stmt_list
+			e.stmt_list = value.number
+		case 0x11: // low_pc
+			e.low_pc = value.number
+			e.has_low = true
+		case 0x12: // high_pc
+			e.high_pc = value.number
+			e.has_high = true
+			e.high_is_offset = form != 0x01
+		case 0x1b: // comp_dir
+			e.comp_dir = value.text
+		case 0x31, 0x47: // abstract_origin, specification
+			e.origin = value.number
+		case 0x55: // ranges
+			e.ranges = value.number
+		case 0x57: // call_column
+			e.call_column = value.number
+		case 0x58: // call_file
+			e.call_file = value.number
+		case 0x59: // call_line
+			e.call_line = value.number
+		default:
+		}
+	}
+	return true
+}
+
+// Whether the entry's code covers pc, a link-time address.
+runtime fn (e *DebugEntry) covers(unit *Unit, unit_base u64, pc u64) bool {
+	if e.has_low && e.has_high {
+		high := e.high_pc
+		if e.high_is_offset {
+			high += e.low_pc
+		}
+		return e.low_pc != 0 && pc >= e.low_pc && pc < high
+	}
+	if e.ranges >= debug.ranges.size {
+		return false
+	}
+	r := debug.ranges.reader(e.ranges)
+	base_marker := all_bits
+	if unit.addr_size == 4 {
+		base_marker = 0xffffffff
+	}
+	base := unit_base
+	for !r.done() {
+		begin := r.fixed(unit.addr_size)
+		end := r.fixed(unit.addr_size)
+		if begin == 0 && end == 0 {
+			break
+		}
+		if begin == base_marker {
+			base = end
+			continue
+		}
+		// lld writes discarded ranges as 1..1 or 0..size. Neither holds real code.
+		if base + begin != 0 && pc >= base + begin && pc < base + end {
+			return true
+		}
+	}
+	return false
+}
+
+// Finds the unit that holds the entry at offset.
+runtime fn (unit *Unit) find(offset u64) bool {
+	for at := u64(0); at < debug.info.size && unit.read(at); at = unit.end {
+		if offset >= unit.first_entry && offset < unit.end {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns the name of a function's entry, or an empty section.
+runtime fn (e *DebugEntry) function_name() Section {
+	name := e.name
+	origin := e.origin
+	var next DebugEntry
+	var unit Unit
+	for hops := 0; hops < 8 && name.size == 0; hops++ {
+		if origin >= debug.info.size || !unit.find(origin) {
+			break
+		}
+		r := unit.reader(origin)
+		if !next.read(&r, &unit, &referenced_abbrevs) {
+			break
+		}
+		name = next.name
+		origin = next.origin
+	}
+	return name
+}
+
+type LineHeader struct {
+	// Addresses of the line program and of the tables before it.
+	program        u64
+	end            u64
+	dirs           u64
+	files          u64
+	opcode_lengths u64
+	min_inst       u64
+	line_base      u64
+	line_range     u64
+	opcode_base    u64
+}
+
+runtime fn (h *LineHeader) read(offset u64) bool {
+	if offset >= debug.line.size {
+		return false
+	}
+	r := debug.line.reader(offset)
+	length := r.fixed(4)
+	if length >= 0xfffffff0 || !r.has(length) {
+		return false
+	}
+	h.end = r.at + length
+	version := r.fixed(2)
+	if version < 2 || version > 4 {
+		return false
+	}
+	header_length := r.fixed(4)
+	h.program = r.at + header_length
+	h.min_inst = r.fixed(1)
+	if version >= 4 {
+		r.skip(1) // operations per instruction
+	}
+	r.skip(1) // whether rows start as statements
+	h.line_base = u64(i64(i8(r.fixed(1))))
+	h.line_range = r.fixed(1)
+	h.opcode_base = r.fixed(1)
+	h.opcode_lengths = r.at
+	if h.opcode_base > 0 {
+		r.skip(h.opcode_base - 1)
+	}
+	h.dirs = r.at
+	for !r.done() && load_byte(r.at) != 0 {
+		_ = r.text()
+	}
+	r.skip(1)
+	h.files = r.at
+	return h.line_range != 0 && h.program <= h.end && h.files <= h.program
+}
+
+// Returns the directory and name of a file. The directory is empty for the one
+// that the unit was compiled in.
+runtime fn (h *LineHeader) file(index u64) (Section, Section) {
+	r := Reader{at: h.files, end: h.program}
+	for i := u64(1); !r.done() && load_byte(r.at) != 0; i++ {
+		name := r.text()
+		dir := r.uleb()
+		_ = r.uleb() // modification time
+		_ = r.uleb() // size
+		if i != index {
+			continue
+		}
+		dirs := Reader{at: h.dirs, end: h.files}
+		for j := u64(1); !dirs.done() && load_byte(dirs.at) != 0; j++ {
+			s := dirs.text()
+			if j == dir {
+				return s, name
+			}
+		}
+		return Section{}, name
+	}
+	return Section{}, Section{}
+}
+
+type LineRow struct {
+	address u64
+	file    u64
+	line    u64
+	column  u64
+}
+
+// Runs a line program up to the row that covers pc.
+type LineSearch struct {
+	pc           u64
+	row          LineRow
+	previous     LineRow
+	has_previous bool
+}
+
+// Adds a row. Returns true if the one before it, now in s.previous, covers pc.
+runtime fn (s *LineSearch) add_row(ends_sequence bool) bool {
+	previous := &s.previous
+	if s.has_previous && previous.address <= s.pc && s.pc < s.row.address && previous.address != 0 {
+		return true
+	}
+	s.previous = s.row
+	s.has_previous = !ends_sequence
+	return false
+}
+
+runtime fn (s *LineSearch) run(h *LineHeader) bool {
+	s.row = LineRow{file: 1, line: 1}
+	r := Reader{at: h.program, end: h.end}
+	for !r.done() {
+		op := r.fixed(1)
+		if op >= h.opcode_base {
+			adjusted := op - h.opcode_base
+			s.row.address += adjusted / h.line_range * h.min_inst
+			s.row.line += h.line_base + adjusted % h.line_range
+			if s.add_row(false) {
+				return true
+			}
+			continue
+		}
+		switch op {
+		case 0: // extended
+			length := r.uleb()
+			next := r.end
+			if r.has(length) {
+				next = r.at + length
+			}
+			extended := u64(0)
+			if length > 0 {
+				extended = r.fixed(1)
+			}
+			if extended == 1 { // end_sequence
+				if s.add_row(true) {
+					return true
+				}
+				s.row = LineRow{file: 1, line: 1}
+			} else if extended == 2 { // set_address
+				s.row.address = r.fixed(smaller(length - 1, 8))
+			}
+			r.at = next
+		case 1: // copy
+			if s.add_row(false) {
+				return true
+			}
+		case 2: // advance_pc
+			s.row.address += r.uleb() * h.min_inst
+		case 3: // advance_line
+			s.row.line += r.sleb()
+		case 4: // set_file
+			s.row.file = r.uleb()
+		case 5: // set_column
+			s.row.column = r.uleb()
+		case 6, 7, 10, 11: // flags
+		case 8: // const_add_pc
+			s.row.address += (255 - h.opcode_base) / h.line_range * h.min_inst
+		case 9: // fixed_advance_pc
+			s.row.address += r.fixed(2)
+		default:
+			for n := load_byte(h.opcode_lengths + op - 1); n > 0; n-- {
+				_ = r.uleb()
+			}
+		}
+	}
+	return false
+}
+
+// Returns the import path of the package in a directory: "net/http" if a unit
+// with that compilation directory is named "net/http/server.baf".
+runtime fn import_dir(dir Section) (Section, bool) {
+	var unit Unit
+	var e DebugEntry
+	for at := u64(0); at < debug.info.size && unit.read(at); at = unit.end {
+		r := unit.reader(unit.first_entry)
+		if e.read(&r, &unit, &referenced_abbrevs) && e.tag == tag_compile_unit && e.name.size > 0 && e.comp_dir.view() == dir.view() {
+			n := e.name.size
+			for n > 0 && load_byte(e.name.start + n - 1) != '/' {
+				n--
+			}
+			if n > 0 {
+				n--
+			}
+			return Section{start: e.name.start, size: n}, true
+		}
+	}
+	return Section{}, false
+}
+
+// A place in the source.
+type Position struct {
+	// The import path of the package, or its real directory if that is unknown.
+	dir      Section
+	file     Section
+	function Section
+	line     u64
+	column   u64
+}
+
+runtime fn (p *Position) set(h *LineHeader, file u64, line u64, column u64, comp_dir Section) void {
+	p.function = Section{}
+	p.line = line
+	p.column = column
+	dir, name := h.file(file)
+	p.file = name
+	if dir.size == 0 {
+		dir = comp_dir
+	}
+	import_path, found := import_dir(dir)
+	if found {
+		dir = import_path
+	}
+	p.dir = dir
+}
+
+const max_inline_depth i64 = 32
+const max_positions i64 = 8
+
+// Finds the position of the code at pc, a link-time address, and those of the
+// calls that were inlined around it, innermost first. Returns how many.
+@hint.Cold{}
+runtime fn find_positions(pc u64, out *[8]Position) i64 {
+	var unit Unit
+	var cu DebugEntry
+	found := false
+	r := Reader{}
+	for at := u64(0); at < debug.info.size && unit.read(at); at = unit.end {
+		r = unit.reader(unit.first_entry)
+		if cu.read(&r, &unit, &searched_abbrevs) && cu.tag == tag_compile_unit && cu.covers(&unit, cu.low_pc, pc) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return 0
+	}
+
+	// The function and the inlined calls that contain pc, outermost first.
+	var chain [32]DebugEntry
+	chain_len := 0
+	chain_depth := 0
+	depth := 1
+	var e DebugEntry
+	for !r.done() && depth > 0 {
+		if !e.read(&r, &unit, &searched_abbrevs) {
+			if e.tag == 0 {
+				depth--
+			}
+			continue
+		}
+		is_code := e.tag == tag_subprogram || e.tag == tag_inlined_subroutine
+		if is_code && depth > chain_depth && chain_len < max_inline_depth && e.covers(&unit, cu.low_pc, pc) {
+			chain[chain_len] = e
+			chain_len++
+			chain_depth = depth
+		}
+		if e.has_children {
+			depth++
+		}
+	}
+
+	var header LineHeader
+	search := LineSearch{pc: pc}
+	if !header.read(cu.stmt_list) || !search.run(&header) {
+		return 0
+	}
+	row := &search.previous
+	(*out)[0].set(&header, row.file, row.line, row.column, cu.comp_dir)
+	n := 1
+	for i := chain_len - 1; i >= 0; i-- {
+		call := &chain[i]
+		(*out)[n - 1].function = call.function_name()
+		if i == 0 || n == max_positions {
+			break
+		}
+		// The next position out is where this call was made.
+		(*out)[n].set(&header, call.call_file, call.call_line, call.call_column, cu.comp_dir)
+		n++
+	}
+	return n
+}
+
+runtime fn load_at(addr u64, n u64) u64 {
+	r := Reader{at: addr, end: addr + n}
+	return r.fixed(n)
+}
+
+// Finds the debug sections in the ELF file that is mapped at file. Returns
+// what is wrong if there are none, or "".
+runtime fn (d *DebugInfo) find_sections(file u64, size u64) str {
+	program_headers := load_at(file + 32, 8)
+	section_headers := load_at(file + 40, 8)
+	program_header_count := load_at(file + 56, 2)
+	section_header_size := load_at(file + 58, 2)
+	section_count := load_at(file + 60, 2)
+	name_section := load_at(file + 62, 2)
+	is_elf64 := load_at(file, 4) == 0x464c457f && load_byte(file + 4) == 2
+	if !is_elf64 || section_header_size != 64 || section_headers + section_count * 64 > size || name_section >= section_count {
+		return bad_program_file
+	}
+	// The kernel tells where the program headers are.
+	if program_headers_address != 0 && program_headers + program_header_count * 56 <= size {
+		for i := u64(0); i < program_header_count; i++ {
+			header := file + program_headers + i * 56
+			// The first PT_LOAD segment, which has the file's start.
+			if load_at(header, 4) == 1 && load_at(header + 8, 8) == 0 {
+				d.bias = program_headers_address - program_headers - load_at(header + 16, 8)
+				break
+			}
+		}
+	}
+	names_header := file + section_headers + name_section * 64
+	names := Section{start: file + load_at(names_header + 24, 8), size: load_at(names_header + 32, 8)}
+	if names.start + names.size > file + size {
+		return bad_program_file
+	}
+	for i := u64(0); i < section_count; i++ {
+		header := file + section_headers + i * 64
+		section := Section{start: file + load_at(header + 24, 8), size: load_at(header + 32, 8)}
+		is_program_data := load_at(header + 4, 4) == 1
+		if !is_program_data || section.start + section.size > file + size {
+			continue
+		}
+		at := names.reader(load_at(header, 4))
+		name := at.text().view()
+		if name == ".debug_info" {
+			d.info = section
+		} else if name == ".debug_abbrev" {
+			d.abbrev = section
+		} else if name == ".debug_line" {
+			d.line = section
+		} else if name == ".debug_str" {
+			d.str = section
+		} else if name == ".debug_ranges" {
+			d.ranges = section
+		}
+	}
+	if d.info.size == 0 || d.abbrev.size == 0 || d.line.size == 0 {
+		return no_debug_info
+	}
+	return ""
+}
+
+// Maps the program's own file and finds its debug info. Returns what is wrong
+// if it has none, or "".
+runtime fn (d *DebugInfo) load() str {
+	fd := open_to_read("/proc/self/exe\0")
+	if fd < 0 {
+		return no_program_file
+	}
+	seek_end := u64(2)
+	size := sys.syscall3(sys.sys_lseek, u64(fd), 0, seek_end)
+	file := i64(-1)
+	if size > 64 {
+		read_only := u64(1)
+		private := u64(2)
+		file = sys.syscall6(sys.sys_mmap, 0, u64(size), read_only, private, u64(fd), 0)
+	}
+	_ = sys.syscall3(sys.sys_close, u64(fd), 0, 0)
+	if file <= 0 {
+		return no_program_file
+	}
+	return d.find_sections(u64(file), u64(size))
+}

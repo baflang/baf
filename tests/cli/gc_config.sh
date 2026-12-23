@@ -65,3 +65,53 @@ if ! awk -v v="$peak_live" 'BEGIN { exit !(v + 0 >= 8) }'; then
     exit 1
 fi
 echo "PASS BAF_GC_FOOTPRINT peak excludes the exit collection"
+
+# Moves the only references to objects between others while the collector marks.
+cat > "$gc_dir/main.baf" <<'BAF'
+import "fmt"
+
+type Node struct {
+	v i64
+}
+
+type Holder struct {
+	a *Node
+	b *Node
+}
+
+fn main() void {
+	holders := []*Holder{}
+	for i := 0; i < 20000; i++ {
+		holders = append(holders, &Holder{a: &Node{v: i}})
+	}
+	sum := 0
+	last := &Node{}
+	for round := 0; round < 100; round++ {
+		for i := 0; i < len(holders); i++ {
+			j := (i * 7 + round) % len(holders)
+			moved := holders[i].a
+			holders[i].a = holders[j].b
+			holders[j].b = moved
+			if holders[i].a == nil {
+				holders[i].a = &Node{v: round}
+			}
+			sum += holders[i].a.v
+			if i % 8 == 0 {
+				last = &Node{v: i}
+			}
+		}
+	}
+	fmt.printf("%d %d\n", sum, last.v)
+}
+BAF
+(cd "$gc_dir" && "$BAF_BIN" build main.baf -o moving)
+want="$("$gc_dir/moving")"
+got="$(BAF_GC_VERIFY=1 BAF_GC_TRACE=1 "$gc_dir/moving" 2> "$gc_dir/trace")" || {
+    printf 'FAIL BAF_GC_VERIFY:\n%s\n' "$(tail -5 "$gc_dir/trace")"
+    exit 1
+}
+if [[ "$got" != "$want" || "$(grep -c '^gc ' "$gc_dir/trace")" -lt 5 ]]; then
+    printf 'FAIL BAF_GC_VERIFY: want %q and at least 5 cycles, got %q\n%s\n' "$want" "$got" "$(tail -5 "$gc_dir/trace")"
+    exit 1
+fi
+echo "PASS BAF_GC_VERIFY with moving references"

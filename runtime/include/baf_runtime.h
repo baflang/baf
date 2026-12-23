@@ -273,6 +273,7 @@ void baf_rt_panic_str(const char* data, int64_t len, const BafLocation* loc);
 // Prints the stack below a panic, leaving out the frames down to loc, which the
 // panic message already named. loc may be null.
 void baf_rt_traceback(const BafLocation* loc);
+void baf_rt_trace_fault(uint64_t pc, uint64_t fp);
 // Names the input a fuzz target is running on, which a panic prints after its
 // trace; a negative len clears it (std/testing/fuzz.baf).
 void baf_rt_set_fuzz_input(const uint8_t* data, int64_t len);

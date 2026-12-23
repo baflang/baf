@@ -1,6 +1,5 @@
 #include "sys_internal.hpp"
 #include "thread_internal.hpp"
-#include "trace_internal.hpp"
 
 #include <cerrno>
 #include <linux/sched.h>
@@ -1399,11 +1398,11 @@ void trace_fault(void* ucontext) {
 #if defined(__x86_64__)
     // uc_mcontext.gregs follows uc_flags, uc_link and uc_stack; REG_RBP is 10, REG_RIP 16.
     const auto* gregs = reinterpret_cast<const uint64_t*>(uc + 40);
-    baf_trace_detail::print_trace_from(gregs[16], gregs[10]);
+    baf_rt_trace_fault(gregs[16], gregs[10]);
 #elif defined(__aarch64__)
     // uc_mcontext (struct sigcontext) is at 176: fault_address, regs[31], sp, pc.
     const auto* regs = reinterpret_cast<const uint64_t*>(uc + 176 + 8);
-    baf_trace_detail::print_trace_from(regs[32], regs[29]);
+    baf_rt_trace_fault(regs[32], regs[29]);
 #endif
 }
 
@@ -3585,7 +3584,7 @@ extern "C" [[gnu::used]] void* baf_morestack_slow(void* raw_task, uint64_t need,
     const uint64_t size = uint64_t{1} << (cls + kSegMinShift);
     if (cls >= kSegClasses || t->stack_bytes + size > kTaskStackBytes) {
         write_overflow("panic: stack overflow (task stack limit is 64 MiB)\n");
-        baf_trace_detail::print_trace_from(ra, fp);
+        baf_rt_trace_fault(ra, fp);
         baf_sys_exit(1);
     }
     StackSeg* s = alloc_seg(w, cls);
