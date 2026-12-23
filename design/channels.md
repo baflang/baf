@@ -198,9 +198,9 @@ deadline or a cancellation. Everything else is ordinary code in `std/task`.
 In a program that starts no tasks, a wait without a deadline panics, since nothing could end it. In
 other programs, tasks that all wait for each other hang, as with locks.
 
-The same cancellable wait could replace the 1 ms sleep loops in `lock_for_io` in
-[conn.baf](../std/net/tls/conn.baf) and `Server.shutdown` in [http.baf](../std/net/http/http.baf)
-(using one waiter word per waiting task, since `baf_task_signal_wake` wakes a single waiter).
+Channels replaced the 1 ms sleep loops in `lock_for_io` in [conn.baf](../std/net/tls/conn.baf) and
+`Server.shutdown` in [http.baf](../std/net/http/http.baf), as well as the uncancellable
+`sync.WaitGroup` wait in `issue_call` in [manager.baf](../std/net/acme/autocert/manager.baf).
 
 ## Pitfalls for users
 

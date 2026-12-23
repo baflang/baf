@@ -34,7 +34,7 @@ pub type Conn struct {
 	config    Config
 	is_client bool
 
-	handshake_mutex sync.Mutex
+	handshake_mutex io_lock
 	// Set under handshake_mutex with in_mutex and out_mutex held, so any of
 	// them suffices to read it.
 	handshake_done  bool
@@ -50,7 +50,7 @@ pub type Conn struct {
 	transport_closed atomic.Bool
 
 	// in_mutex guards the reading side.
-	in_mutex        sync.Mutex
+	in_mutex        io_lock
 	in              HalfConn
 	records         *RecordReader
 	hs_buf          HandshakeBuffer
@@ -64,7 +64,7 @@ pub type Conn struct {
 	skip_early_data i64
 
 	// out_mutex guards the writing side.
-	out_mutex          sync.Mutex
+	out_mutex          io_lock
 	out                HalfConn
 	out_buf            []u8
 	out_err            error
@@ -80,7 +80,14 @@ pub type Conn struct {
 // transport. Its close must interrupt blocked I/O, as TCPConn's does.
 // A nil config is the same as an empty one. The config is copied.
 pub fn client(conn net.Conn, config *Config) *Conn {
-	c := &Conn{conn: conn, records: new_record_reader(conn), is_client: true}
+	c := &Conn{
+		conn: conn,
+		records: new_record_reader(conn),
+		is_client: true,
+		handshake_mutex: new_io_lock(),
+		in_mutex: new_io_lock(),
+		out_mutex: new_io_lock(),
+	}
 	if config != nil {
 		c.config = *config
 	}
@@ -91,7 +98,14 @@ pub fn client(conn net.Conn, config *Config) *Conn {
 // transport as client does. The config, which must have at least one
 // certificate or `get_certificate`, is copied.
 pub fn server(conn net.Conn, config *Config) *Conn {
-	return &Conn{conn: conn, records: new_record_reader(conn), config: *config}
+	return &Conn{
+		conn: conn,
+		records: new_record_reader(conn),
+		config: *config,
+		handshake_mutex: new_io_lock(),
+		in_mutex: new_io_lock(),
+		out_mutex: new_io_lock(),
+	}
 }
 
 // Listener accepts connections from an underlying listener and returns
@@ -174,14 +188,62 @@ fn host_of(address str) str {
 	return address[:colon]
 }
 
-// Acquires an I/O lock, observing cancellation while another task owns it.
-// sync.Mutex.lock itself cannot be canceled; only the contended path needs
-// to sleep. The locks that guard short, in-memory operations use lock().
-fn lock_for_io(m *sync.Mutex) error {
-	for !m.try_lock() {
-		try task.sleep(time.milliseconds(1))
+// A 1-permit lock backed by a channel so I/O waits observe cancellation and
+// wake immediately on unlock. The locks that guard short, in-memory operations
+// use sync.Mutex.
+type io_lock struct {
+	ch *task.Channel<u8>
+}
+
+fn new_io_lock() io_lock {
+	return io_lock{ch: task.channel<u8>(1)}
+}
+
+fn (l io_lock) lock() void {
+	if !task.canceled() && l.ch.send(0) == nil {
+		return
 	}
-	return nil
+	_ = task.shield(time.Duration{}, _ => l.ch.send(0))
+}
+
+fn (l io_lock) try_lock() bool {
+	if !task.canceled() {
+		ok, err := l.ch.try_send(0)
+		if err == nil {
+			return ok
+		}
+	}
+	acquired := false
+	_ = task.shield(time.Duration{}, _ => {
+		ok, _ := l.ch.try_send(0)
+		acquired = ok
+		return nil
+	})
+	return acquired
+}
+
+fn (l io_lock) unlock() void {
+	if !task.canceled() {
+		_, ok, err := l.ch.try_recv()
+		if err == nil {
+			if !ok {
+				panic("tls: unlock of unlocked io_lock")
+			}
+			return
+		}
+	}
+	_ = task.shield(time.Duration{}, _ => {
+		_, ok, _ := l.ch.try_recv()
+		if !ok {
+			panic("tls: unlock of unlocked io_lock")
+		}
+		return nil
+	})
+}
+
+// Acquires an I/O lock, observing cancellation while another task owns it.
+fn lock_for_io(m *io_lock) error {
+	return m.ch.send(0)
 }
 
 // Runs the handshake if it has not run yet, and returns its error. Later
