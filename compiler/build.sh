@@ -13,14 +13,16 @@
 #
 # Environment:
 #   BAF_SEED           A compiler to use as the seed, with its std next to it as
-#                      in an installation. By default, the seed is the last one
-#                      written in C++, which is built once into build/seed.
+#                      in an installation. By default, the seed is the release
+#                      below, which is downloaded once into build/seed.
 #   BAF_BUILD_VERSION  The version to build. By default, it comes from Git.
 #   LLVM_CONFIG        The llvm-config of the LLVM to link with.
 set -euo pipefail
 
-# The commit that has the seed's source: the last one with the C++ compiler.
-SEED_COMMIT=5b011ddd33fb1aa1e91b6d25b7dd285e40082890
+# The release that is the seed, and the SHA-256 sums of its archives.
+SEED_VERSION=0.0.6
+SEED_SHA256_x86_64=d513078106d4a30dedd3c567f1cec83d9e2482f2ac8fc7b9ee22686176774a34
+SEED_SHA256_aarch64=e4298260d8fc6f00bf1a62c6eca3ea9c93d57217afd1cfc13d0d2fff342f83b1
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="$ROOT/build"
@@ -80,41 +82,43 @@ find_version() {
 VERSION="$(find_version)"
 [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || die "invalid version '$VERSION'"
 
-build_seed() {
-    local dir="$BUILD/seed/$SEED_COMMIT"
-    SEED="$dir/build/compiler/baf"
-    SEED_STD="$dir/std"
-    [[ ! -e "$dir/done" ]] || return 0
-    command -v cmake >/dev/null || die "the first build needs cmake and a C++23 compiler for the seed; or set BAF_SEED"
-    if ! git_here cat-file -e "$SEED_COMMIT^{commit}" 2>/dev/null; then
-        git_here fetch --depth 1 origin "$SEED_COMMIT" || die "cannot fetch the seed's commit $SEED_COMMIT"
-    fi
-    echo "Building the seed from $SEED_COMMIT"
-    rm -rf "$dir"
-    mkdir -p "$dir"
-    git_here archive "$SEED_COMMIT" CMakeLists.txt LICENSE baf.toml compiler std tests/cli | tar -x -C "$dir"
-    local args=(
-        -S "$dir" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release "-DLLVM_DIR=$("$LLVM_CONFIG" --cmakedir)"
-    )
-    if [[ -d "$LIB_DIR/cmake/lld" ]]; then
-        args+=("-DLLD_DIR=$LIB_DIR/cmake/lld")
-    fi
-    if command -v ninja >/dev/null; then
-        args+=(-G Ninja)
-    fi
-    BAF_BUILD_VERSION=0.0.0-seed cmake "${args[@]}"
-    cmake --build "$dir/build" --target baf --parallel
-    touch "$dir/done"
+download_seed() {
+    local arch dir name sum url
+    arch="$(uname -m)"
+    case "$arch" in
+        x86_64) sum="$SEED_SHA256_x86_64" ;;
+        aarch64) sum="$SEED_SHA256_aarch64" ;;
+        *) die "no release for $arch to build with; set BAF_SEED" ;;
+    esac
+    name="baf-$SEED_VERSION-linux-$arch"
+    dir="$BUILD/seed/$name"
+    SEED="$dir/bin/baf"
+    [[ ! -x "$SEED" ]] || return 0
+    url="https://github.com/baflang/baf/releases/download/v$SEED_VERSION/$name.tar.gz"
+    echo "Downloading the seed from $url"
+    rm -rf "$dir" "$dir.new"
+    mkdir -p "$dir.new"
+    if command -v curl >/dev/null; then
+        curl -fsSL "$url" -o "$dir.new/archive"
+    else
+        wget -qO "$dir.new/archive" "$url"
+    fi || die "cannot download the seed; set BAF_SEED to use an installed Baf"
+    echo "$sum  $dir.new/archive" | sha256sum -c - >/dev/null || die "the seed has the wrong SHA-256 sum"
+    tar -xzf "$dir.new/archive" -C "$dir.new"
+    # Keeps baf test out of the seed's standard library, as a project of its own.
+    echo 'name = "seed"' >"$dir.new/$name/baf.toml"
+    mv "$dir.new/$name" "$dir"
+    rm -rf "$dir.new"
 }
 
 if [[ -n "${BAF_SEED:-}" ]]; then
     SEED="$(realpath "$BAF_SEED")"
-    SEED_STD="$(dirname "$SEED")/../share/baf/std"
-    [[ -d "$SEED_STD" ]] || SEED_STD="$(dirname "$SEED")/../std"
-    [[ -d "$SEED_STD" ]] || die "$BAF_SEED has no standard library next to it"
 else
-    build_seed
+    download_seed
 fi
+SEED_STD="$(dirname "$SEED")/../share/baf/std"
+[[ -d "$SEED_STD" ]] || SEED_STD="$(dirname "$SEED")/../std"
+[[ -d "$SEED_STD" ]] || die "$SEED has no standard library next to it"
 
 # Prints names as a TOML list.
 toml_list() {
@@ -179,8 +183,7 @@ find_file() {
 
 cd "$SOURCE"
 echo "Building baf $VERSION"
-# The runtime of the seed crashes in static programs that use the C library.
-write_manifest false
+write_manifest false # links faster
 BAF_STD_DIR="$SEED_STD" "$SEED" build --debug compiler -o "$BUILD/stage1"
 write_manifest "$STATIC"
 BAF_STD_DIR="$ROOT/std" "$BUILD/stage1" build "$PROFILE" "$STRIP" compiler -o "$OUT.new"

@@ -2,8 +2,8 @@ FROM alpine:3.25
 
 # Alpine has static libraries of LLVM, but not of LLD.
 RUN apk add --no-cache \
-    bash build-base clang23 cmake curl curl-dev git libxml2-dev libxml2-static linux-headers \
-    llvm23-dev llvm23-gtest llvm23-static samurai tar tomlplusplus-dev xz zlib-dev zlib-static \
+    bash build-base cmake curl curl-dev git libxml2-dev libxml2-static \
+    llvm23-dev llvm23-gtest llvm23-static samurai tar xz zlib-dev zlib-static \
     zstd-dev zstd-static
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]

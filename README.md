@@ -12,7 +12,7 @@ baf run
 
 ## Build from source
 
-Baf is written in Baf and builds on Linux x86-64 and ARM64. Install the development packages of LLVM 23 and LLD 23, and the C library's. The first build also needs Git, CMake 3.28 or newer, Ninja, a C++23 compiler and the toml++ headers, because it compiles the last Baf compiler that was written in C++, which then compiles this one.
+Baf is written in Baf and builds on Linux x86-64 and ARM64. Install the development packages of LLVM 23 and LLD 23, and the C library's. The first build also downloads a released Baf compiler, which then compiles this one; set `BAF_SEED` to use an installed one instead.
 
 ```sh
 git clone https://github.com/baflang/baf.git

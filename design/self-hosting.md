@@ -28,14 +28,16 @@ keyed by a hash of its sources and the compiler, and shipped next to `std`.
 C function pointer types, `asm fn`, addresses of locals in `runtime fn`,
 vector intrinsics, target-feature and no-split-stack attributes.
 
-**Bootstrap.** An older Baf compiler, the seed, builds Baf. Until a release
-that is written in Baf exists, the seed is the last commit with the C++
-compiler, whose hash is in [build.sh](../compiler/build.sh), so that commit
-must stay in the repository's history. The seed compiles the compiler with the
-standard library of its own commit, and the result compiles it again with the
-current one. So the compiler can only use what the seed's language and standard
-library have, but the standard library can use anything new right away.
-Compiling the compiler with itself once more gives the same bytes.
+**Bootstrap.** An older Baf compiler, the seed, builds Baf. It is a release,
+whose version and checksums are in [build.sh](../compiler/build.sh), which
+downloads it once. The seed compiles the compiler with the standard library of
+its own release, and the result compiles it again with the current one. So the
+compiler can only use what the seed's language and standard library have, but
+the standard library can use anything new right away. To use something newer in
+the compiler, release it first and then make that release the seed. Compiling
+the compiler with itself once more gives the same bytes. Release 0.0.6, the
+first one written in Baf, was built from the last compiler written in C++,
+commit 5b011dd.
 
 **Releases** link LLVM, LLD and musl statically (`build.sh --static`) and
 contain only the native target.
