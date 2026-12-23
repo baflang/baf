@@ -1557,37 +1557,6 @@ void test_demand_driven_codegen() {
     }
 }
 
-void test_gc_frame_sinking() {
-    using namespace baf_lang;
-    std::string_view src =
-        "type Box struct {\n"
-        "    state i32\n"
-        "}\n"
-        "extern fn baf_task_can_spin() bool\n"
-        "extern fn baf_task_sem_acquire(b *Box, lifo bool) void\n"
-        "var g_box Box\n"
-        "fn main() void {\n"
-        "    b := &g_box\n"
-        "    if baf_task_can_spin() {\n"
-        "        return\n"
-        "    }\n"
-        "    baf_task_sem_acquire(b, false)\n"
-        "}\n";
-    auto ir = compile_source_to_ir(src, "gc_sink.baf", BuildProfile::Optimized);
-    EXPECT_TRUE(ir.has_value());
-    if (ir.has_value()) {
-        size_t call_pos = ir->find("call i1 @baf_task_can_spin");
-        size_t slow_pos = ir->find("call void @baf_task_sem_acquire");
-        size_t top_pos = ir->find("store ptr %gc.frame, ptr @baf_gc_top");
-        EXPECT_TRUE(call_pos != std::string::npos);
-        EXPECT_TRUE(slow_pos != std::string::npos);
-        EXPECT_TRUE(top_pos != std::string::npos);
-        // The shadow stack root must only be pushed after the fast-path check fails.
-        EXPECT_TRUE(call_pos < top_pos);
-        EXPECT_TRUE(top_pos < slow_pos);
-    }
-}
-
 // Returns the text of one function from an IR dump, or an empty string. The
 // optimizer may have inlined it into the wrapper for its function value.
 std::string_view ir_function(std::string_view ir, std::string_view name) {
@@ -2427,7 +2396,6 @@ int main() {
     test_builtin_error_and_panic();
     test_try_and_or();
     test_demand_driven_codegen();
-    test_gc_frame_sinking();
     test_array_slice_promotion();
     test_mem_intrinsic_promotion();
     test_runtime_mode_checks();

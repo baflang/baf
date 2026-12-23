@@ -211,6 +211,41 @@ for fn in lock_slow unlock_slow; do
 done
 echo "PASS std/hint IR"
 
+# A function pushes its GC frame only on the path that can collect: here, once
+# the check that cannot has failed.
+cat > "$tmp_dir/frame_sinking.baf" <<'EOF'
+import "unsafe"
+
+type Box struct {
+    state i32
+}
+
+@unsafe.NoEscape{}
+extern fn baf_task_can_spin() bool
+extern fn baf_task_sem_acquire(b *Box, lifo bool) void
+
+var box Box
+
+fn main() void {
+    b := &box
+    if baf_task_can_spin() {
+        return
+    }
+    baf_task_sem_acquire(b, false)
+}
+EOF
+"$BAF_BIN" build "$tmp_dir/frame_sinking.baf" --optimized --emit-ir > "$tmp_dir/frame_sinking.ll"
+ir_line() { grep -nE "$1" "$tmp_dir/frame_sinking.ll" | head -1 | cut -d: -f1; }
+check_line="$(ir_line 'call i1 @baf_task_can_spin')"
+push_line="$(ir_line 'store ptr %gc.frame, ptr @baf_gc_top')"
+slow_line="$(ir_line 'call void @baf_task_sem_acquire')"
+if [[ -z "$check_line" || -z "$push_line" || -z "$slow_line" ]] ||
+   ! (( check_line < push_line && push_line < slow_line )); then
+    echo "FAIL GC frame push at line '$push_line', between '$check_line' and '$slow_line' expected"
+    exit 1
+fi
+echo "PASS GC frame sinking"
+
 # Constant-time masks stay opaque and explicit secret clearing survives dead
 # store elimination. A clear of local storage may still be stack promoted.
 secret_dir="$tmp_dir/secrets"
