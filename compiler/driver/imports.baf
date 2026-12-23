@@ -1,4 +1,4 @@
-// Adds the imports that a file lacks, for editors.
+// Adds the imports that a file lacks and removes those it does not use, for editors.
 
 import (
 	"baf/compiler/sema"
@@ -13,6 +13,7 @@ import (
 )
 
 const add_imports_kind str = "source.addMissingImports"
+const remove_imports_kind str = "source.removeUnusedImports"
 
 // A package that a file can import.
 type Importable struct {
@@ -229,6 +230,100 @@ fn after_file_comment(text str, tokens []syntax.Token, comments []syntax.Span) i
 	return at
 }
 
+// Returns text without the imports that no code uses. An import has no other
+// effect, because the values of package-level variables are constant. This
+// keeps `_ "path"` and imports of packages that it cannot find.
+fn without_unused_imports(text str, project *Project) str {
+	diag := &syntax.Diagnostics{}
+	lexer := syntax.new_lexer(text, diag)
+	tokens := lexer.tokenize()
+	file := syntax.parse(tokens, diag, nil)
+	if diag.has_errors {
+		return text // the code that uses an import could be incomplete
+	}
+	// Counts a variable that hides a package too, which only keeps an import.
+	used := map[str]bool{"_": true}
+	for i := 0; i + 1 < len(tokens); i++ {
+		if tokens[i].kind == .ident && tokens[i + 1].kind == .dot && (i == 0 || tokens[i - 1].kind != .dot) {
+			used[tokens[i].text] = true
+		}
+	}
+	// Goes backwards, so that the offsets of what is left stay right.
+	end_of_list := len(tokens) - 1
+	for at := len(tokens) - 1; at >= 0; at-- {
+		if tokens[at].kind == .r_paren {
+			end_of_list = at
+		}
+		if tokens[at].kind != .kw_import {
+			continue
+		}
+		is_list := tokens[at + 1].kind == .l_paren
+		start := i64(tokens[at].span.start.offset)
+		end := i64(tokens[end_of_list].span.end.offset)
+		if !is_list {
+			last := at + 1
+			for tokens[last].kind != .string_lit {
+				last++
+			}
+			end = i64(tokens[last].span.end.offset)
+		}
+		var unused []syntax.Span
+		total := 0
+		for _, item := range file.imports {
+			if i64(item.span.start.offset) > start && i64(item.span.end.offset) <= end {
+				total++
+				if !used[import_name(item, project)] {
+					unused = append(unused, item.span)
+				}
+			}
+		}
+		if len(unused) == 0 {
+			continue
+		}
+		if len(unused) == total {
+			text = without_lines(text, start, end)
+			continue
+		}
+		for i := len(unused) - 1; i >= 0; i-- {
+			text = without_lines(text, i64(unused[i].start.offset), i64(unused[i].end.offset))
+		}
+	}
+	return text
+}
+
+// Returns the name of an imported package in the file, or "_" if it is not known.
+fn import_name(item syntax.Import, project *Project) str {
+	if item.alias != "" {
+		return item.alias
+	}
+	found := project.resolve_import(item.path, project.manifest) catch {
+		return "_"
+	}
+	return filepath.base(found.dir)
+}
+
+// Returns text without what is from start to end, the comment after it, and
+// its lines. Empty lines after an import that has some before it go too. If
+// there is other code on the lines, this returns text as it is.
+fn without_lines(text str, start i64, end i64) str {
+	first := strings.last_index_byte(text[:start], '\n') + 1
+	rest, _, has_next := strings.cut(text[end:], "\n")
+	after := strings.trim_space(rest)
+	if strings.trim_space(text[first:start]) != "" || after != "" && !strings.has_prefix(after, "//") {
+		return text
+	}
+	next := end + len(rest)
+	if has_next {
+		next++
+	}
+	if first == 0 || strings.has_suffix(text[:first], "\n\n") {
+		for next < len(text) && text[next] == '\n' {
+			next++
+		}
+	}
+	return text[:first] + text[next:]
+}
+
 // Returns the names in doc that refer to nothing and are used like packages,
 // with the names selected from each.
 fn missing_packages(analysis *Analysis, doc *Document, text str) map[str]map[str]bool {
@@ -311,8 +406,17 @@ fn (s *LanguageServer) add_missing_imports(doc *Document) str {
 	return text
 }
 
-// Answers a request for code actions: to add all missing imports, or for the
-// range of an error, to import one of the packages that it could mean.
+// Returns the text of doc without the imports that it does not use.
+fn remove_unused_imports(doc *Document) str {
+	project := find_project(filepath.dir(doc.path)) catch {
+		return doc.text
+	}
+	return without_unused_imports(doc.text, project)
+}
+
+// Answers a request for code actions: to add all missing imports, to remove
+// all unused ones, or for the range of an error, to import one of the packages
+// that it could mean.
 fn (s *LanguageServer) import_actions(doc *Document, params json.Value) []CodeAction {
 	actions := []CodeAction{}
 	if doc == nil || doc.path == "" {
@@ -324,6 +428,12 @@ fn (s *LanguageServer) import_actions(doc *Document, params json.Value) []CodeAc
 			edits := s.encoding.edits(doc.text, s.add_missing_imports(doc))
 			if len(edits) > 0 {
 				actions = append(actions, code_action(doc, add_imports_kind, "Add missing imports", edits))
+			}
+		}
+		if kind.s == remove_imports_kind || kind.s == "source" {
+			edits := s.encoding.edits(doc.text, remove_unused_imports(doc))
+			if len(edits) > 0 {
+				actions = append(actions, code_action(doc, remove_imports_kind, "Remove unused imports", edits))
 			}
 		}
 	}

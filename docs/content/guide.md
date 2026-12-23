@@ -92,7 +92,7 @@ non-`nil` error prints `err.error()` to stderr and exits with status `1`.
 | `baf test [path]` | `--debug` | Run `test_` functions in `*.test.baf` files |
 | `baf bench [path]` | `--optimized` | Run `bench_` functions (host CPU by default) and report ns/op and allocs |
 | `baf check [path]` | — | Typecheck source (supports `--overlay` for editors) |
-| `baf lsp` | — | Run the language server for editors (diagnostics, formatting, types on hover, missing imports) |
+| `baf lsp` | — | Run the language server for editors (diagnostics, formatting, types on hover, adding and removing imports) |
 | `baf version` | — | Print the installed compiler version |
 
 </div>
