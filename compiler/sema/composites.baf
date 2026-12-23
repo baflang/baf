@@ -1,0 +1,350 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// Gives an untyped `{...}` the node that fits hint: a slice literal if a slice
+// is expected and no fields are named, or else a struct literal. Checking an
+// expression again may bring another expected type, so this converts both ways.
+fn shape_untyped_lit(e *syntax.Expr, hint *Type) void {
+	if !e.is_untyped_brace() {
+		return
+	}
+	want_slice := hint != nil && hint.is_slice()
+	switch e.node {
+	case .struct_lit(n):
+		if !want_slice || len(n.fields) > 0 && n.fields[0].name != "" {
+			return
+		}
+		lit := &syntax.SliceLit{}
+		for _, f := range n.fields {
+			lit.elems = append(lit.elems, f.value)
+		}
+		e.node = .slice_lit(lit)
+	case .slice_lit(n):
+		if want_slice {
+			return
+		}
+		lit := &syntax.StructLit{}
+		for _, elem := range n.elems {
+			lit.fields = append(lit.fields, syntax.FieldValue{span: elem.span, value: elem})
+		}
+		e.node = .struct_lit(lit)
+	default:
+	}
+}
+
+// Reports that `{...}` cannot have the type that is expected, if any.
+fn (c *Checker) bad_untyped_lit(lit *syntax.StructLit, span syntax.Span, hint *Type) void {
+	is_positional := len(lit.fields) > 0 && lit.fields[0].name == ""
+	message := ""
+	if hint == nil {
+		if is_positional {
+			message = "cannot infer type of slice literal; write `[]T{...}`"
+		} else if len(lit.fields) == 0 {
+			message = "cannot infer type of literal; write `Name{}` or `[]T{}`"
+		} else {
+			message = "cannot infer type of struct literal; write `Name{...}`"
+		}
+	} else if hint.is_slice() {
+		message = fmt.sprintf("literal of slice type '%s' cannot name fields", hint.name)
+	} else if hint.is_array() {
+		message = fmt.sprintf("cannot infer type of array literal; write `%s{...}`", hint.name)
+	} else if hint.is_map() {
+		message = fmt.sprintf("cannot infer type of map literal; write `%s{...}`", hint.name)
+	} else if hint.is_pointer() && hint.elem.is_user_struct() {
+		message = fmt.sprintf(
+			"cannot infer type of struct literal: expected type '%s' is a pointer; write `&%s{...}`",
+			hint.name, hint.elem.name,
+		)
+	} else if is_positional {
+		message = fmt.sprintf(
+			"cannot infer type of literal: expected type '%s' is not a struct or slice", hint.name,
+		)
+	} else {
+		message = fmt.sprintf(
+			"cannot infer type of struct literal: expected type '%s' is not a struct; write `Name{...}`", hint.name,
+		)
+	}
+	c.error(span, message)
+}
+
+// Returns the struct that a literal names, or nil after an error.
+fn (c *Checker) lit_struct(lit *syntax.StructLit, written str, args []*Type, span syntax.Span) *Type {
+	id := c.pkg
+	is_import := lit.pkg != ""
+	if is_import {
+		dep, ok := c.lookup_import(lit.pkg)
+		if !ok {
+			c.error(span, fmt.sprintf("undefined package '%s'", lit.pkg))
+			return nil
+		}
+		id = dep
+	}
+	pkg := c.res.packages[id]
+	name := lit.name
+	tmpl := pkg.generic_structs[name]
+	if tmpl != nil {
+		if is_import && !tmpl.is_public {
+			c.error(span, fmt.sprintf("cannot access private struct '%s'", written))
+			return nil
+		}
+		if len(args) == 0 {
+			c.error(span, fmt.sprintf("generic struct '%s' requires type arguments", written))
+			return nil
+		}
+		return c.instantiate_struct(id, tmpl, args, span)
+	}
+	alias := pkg.generic_aliases[name]
+	is_generic := alias != nil
+	if alias == nil {
+		alias = pkg.aliases[name]
+	}
+	if alias != nil {
+		if is_import && !alias.is_public {
+			c.error(span, fmt.sprintf("cannot access private type '%s'", written))
+			return nil
+		}
+		if is_generic && len(args) == 0 {
+			c.error(span, fmt.sprintf("generic type alias '%s' requires type arguments", written))
+			return nil
+		}
+		if !is_generic && len(args) > 0 {
+			c.error(span, fmt.sprintf("type '%s' is not generic", written))
+			return nil
+		}
+		var t *Type = nil
+		if is_generic {
+			t = c.instantiate_alias(id, name, args, span)
+		} else {
+			t = c.resolve_alias(id, alias, span)
+		}
+		if t != nil && !t.is_user_struct() {
+			c.error(span, fmt.sprintf("'%s' is not a struct type", written))
+			return nil
+		}
+		return t
+	}
+	t := pkg.structs[name]
+	if t == nil {
+		if is_import {
+			c.error(span, fmt.sprintf("package '%s' has no struct '%s'", lit.pkg, name))
+		} else {
+			c.error(span, fmt.sprintf("unknown struct type '%s' in struct literal", name))
+		}
+		return nil
+	}
+	if is_import && !t.struct_info.is_public {
+		c.error(span, fmt.sprintf("cannot access private struct '%s'", written))
+		return nil
+	}
+	if len(args) > 0 {
+		c.error(span, fmt.sprintf("struct '%s' is not generic", written))
+		return nil
+	}
+	return t
+}
+
+fn (c *Checker) check_struct_lit(lit *syntax.StructLit, span syntax.Span, hint *Type) *Type {
+	args, ok := c.resolve_all(lit.type_args)
+	if !ok {
+		return nil
+	}
+	var t *Type = nil
+	// How the literal names its type in messages: `pkg.Name` as written, or the inferred type.
+	written := lit.name
+	if lit.name == "" {
+		// `{...}` takes its type from the position it is written in. One that is
+		// expected to be a slice only gets here if it names fields.
+		if hint == nil || !hint.is_user_struct() {
+			c.bad_untyped_lit(lit, span, hint)
+			return nil
+		}
+		t = hint
+		written = hint.name
+		if t.struct_info.pkg != c.pkg && !t.struct_info.is_public {
+			c.error(span, fmt.sprintf("cannot access private struct '%s'", hint.name))
+			return nil
+		}
+	} else {
+		if lit.pkg != "" {
+			written = lit.pkg + "." + lit.name
+		}
+		t = c.lit_struct(lit, written, args, span)
+		if t == nil {
+			return nil
+		}
+	}
+	info := t.struct_info
+	if len(lit.fields) == 0 {
+		return t
+	}
+	if lit.fields[0].name == "" {
+		// Struct literals name their fields, so reordering or inserting a field
+		// cannot silently change what a literal means.
+		suggestion := ""
+		for i, f := range info.fields {
+			if i >= len(lit.fields) {
+				break
+			}
+			if i > 0 {
+				suggestion += ", "
+			}
+			suggestion += f.name + ": ..."
+		}
+		prefix := written
+		if lit.name == "" {
+			prefix = ""
+		}
+		c.error(span, fmt.sprintf(
+			"struct literal of '%s' must name its fields: write `%s{%s}`", written, prefix, suggestion,
+		))
+		return t
+	}
+	seen := map[str]bool{}
+	for _, f := range lit.fields {
+		if seen[f.name] {
+			c.error(f.span, fmt.sprintf("duplicate field '%s' in struct literal", f.name))
+			continue
+		}
+		seen[f.name] = true
+		index, found := info.field_map[f.name]
+		if !found {
+			c.error(f.span, fmt.sprintf("unknown field '%s' in struct '%s'", f.name, info.name))
+			continue
+		}
+		field := info.fields[index]
+		if info.pkg != c.pkg && !field.is_public {
+			c.error(f.span, fmt.sprintf(
+				"cannot initialize private field '%s' of struct '%s'", f.name, info.name,
+			))
+		}
+		actual := c.check_expr(f.value, field.ty)
+		if actual != nil && field.ty != nil && !c.is_assignable(field.ty, f.value) {
+			c.error(f.span, fmt.sprintf(
+				"cannot use '%s' as field '%s' of type '%s'", actual.name, f.name, field.ty.name,
+			))
+		}
+	}
+	return t
+}
+
+fn (c *Checker) check_elems(elems []*syntax.Expr, t *Type) void {
+	for _, elem := range elems {
+		actual := c.check_expr(elem, t)
+		if actual != nil && !c.is_assignable(t, elem) {
+			c.error(elem.span, fmt.sprintf("cannot use '%s' as element of type '%s'", actual.name, t.name))
+		}
+	}
+}
+
+fn (c *Checker) check_slice_lit(lit *syntax.SliceLit, span syntax.Span, hint *Type) *Type {
+	// Without an element type, shape_untyped_lit has seen that the expected type is a slice.
+	var elem *Type = nil
+	if lit.elem_type != nil {
+		elem = c.resolve(lit.elem_type)
+	} else if hint != nil {
+		elem = hint.elem
+	}
+	if elem == nil {
+		return nil
+	}
+	if elem.is_void() {
+		c.error(span, "slice element type cannot be 'void'")
+		return nil
+	}
+	c.check_elems(lit.elems, elem)
+	return c.types.slice_of(elem)
+}
+
+fn (c *Checker) check_array_lit(lit *syntax.ArrayLit, span syntax.Span) *Type {
+	t := c.resolve(lit.array_type)
+	if t == nil {
+		return nil
+	}
+	c.check_elems(lit.elems, t.elem)
+	if u64(len(lit.elems)) > t.array_len {
+		c.error(span, fmt.sprintf(
+			"array literal has %d elements, but '%s' holds %d", len(lit.elems), t.name, t.array_len,
+		))
+	}
+	return t
+}
+
+fn (c *Checker) check_slice_conv(n *syntax.SliceConv, span syntax.Span) *Type {
+	elem := c.resolve(n.elem_type)
+	if elem == nil {
+		return nil
+	}
+	if elem.is_void() {
+		c.error(span, "slice element type cannot be 'void'")
+		return nil
+	}
+	target := c.types.slice_of(elem)
+	arg := c.check_expr(n.arg, target)
+	if arg == nil {
+		return nil
+	}
+	if arg != target && !(elem == c.types.u8_t && arg.is_string()) {
+		c.error(span, fmt.sprintf("cannot convert '%s' to '%s'", arg.name, target.name))
+		return nil
+	}
+	return target
+}
+
+fn (c *Checker) check_map_lit(lit *syntax.MapLit, span syntax.Span) *Type {
+	key := c.resolve(lit.key_type)
+	val := c.resolve(lit.val_type)
+	if key == nil || val == nil {
+		return nil
+	}
+	if !key.is_comparable() {
+		c.error(span, fmt.sprintf("invalid map key type '%s'", key.name))
+		return nil
+	}
+	if val.is_void() {
+		c.error(span, "map value type cannot be 'void'")
+		return nil
+	}
+	for _, entry := range lit.entries {
+		k := c.check_expr(entry.key, key)
+		v := c.check_expr(entry.val, val)
+		if k != nil && !c.is_assignable(key, entry.key) {
+			c.error(entry.key.span, fmt.sprintf("cannot use '%s' as map key of type '%s'", k.name, key.name))
+		}
+		if v != nil && !c.is_assignable(val, entry.val) {
+			c.error(entry.val.span, fmt.sprintf("cannot use '%s' as map value of type '%s'", v.name, val.name))
+		}
+	}
+	return c.types.map_of(key, val)
+}
+
+fn (c *Checker) check_make(n *syntax.Make, span syntax.Span) *Type {
+	t := c.resolve(n.made_type)
+	if t == nil {
+		return nil
+	}
+	what := "slice length/capacity"
+	if t.is_slice() {
+		if len(n.args) == 0 || len(n.args) > 2 {
+			c.error(span, "make([]T, ...) expects 1 or 2 length/capacity arguments")
+			return t
+		}
+	} else if t.is_map() {
+		if len(n.args) > 1 {
+			c.error(span, "make(map[K]V, ...) expects at most 1 capacity hint")
+			return t
+		}
+		what = "map capacity hint"
+	} else {
+		c.error(span, fmt.sprintf("cannot make type '%s' (expected slice or map)", t.name))
+		return nil
+	}
+	for _, arg := range n.args {
+		actual := c.check_expr(arg, c.types.i64_t)
+		if actual != nil && !actual.is_plain_integer() {
+			c.error(arg.span, fmt.sprintf("%s must be integer, got '%s'", what, actual.name))
+		}
+	}
+	return t
+}

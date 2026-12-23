@@ -1,0 +1,439 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Where a package-level declaration is.
+type DeclSite struct {
+	file    str
+	imports map[str]i64
+}
+
+// The names of a block, a function or a package.
+type Scope struct {
+	vars   map[str]*Variable
+	consts map[str]*ConstVal // the values of its constants
+}
+
+fn new_scope() *Scope {
+	return &Scope{vars: map[str]*Variable{}, consts: map[str]*ConstVal{}}
+}
+
+// A variable of a `comptime for` over fields or variants.
+type ComptimeItem struct {
+	struct_type *Type
+	index       i64
+	is_variant  bool
+}
+
+// A `switch type` whose cases are being checked.
+type TypeSwitch struct {
+	tag       *Type
+	seen      []*Type
+	seen_nil  bool
+	bind_name str
+	bind_span syntax.Span
+	has_bind  bool
+	bind_used bool
+}
+
+// A range over an iterator function whose body is being checked.
+type IterFrame struct {
+	stmt       *syntax.Stmt
+	scope_base i64
+	captures   []*Variable
+	may_return bool
+	has_defer  bool
+}
+
+// A function or closure whose body is being checked.
+type Frame struct {
+	scope_base   i64 // the index of its first scope
+	result       *Type
+	infer_result bool
+	saw_return   bool
+	loop_depth   i64
+	switch_depth i64
+	closure      *syntax.FuncLit
+	captures     []*Variable
+	iters        []*IterFrame
+}
+
+// What the context of a function literal says about its type.
+type ClosureHint struct {
+	params     []*Type // with nil for those not known
+	has_params bool
+	result     *Type
+	has_result bool
+}
+
+type GenericMethod struct {
+	decl     *syntax.FuncDecl
+	pkg      i64
+	bindings map[str]*Type // of the receiver's type parameters
+}
+
+// An instance of a generic function whose body is to be checked.
+type MonoItem struct {
+	decl     *syntax.FuncDecl
+	pkg      i64
+	imports  map[str]i64
+	bindings map[str]*Type
+	file     str
+}
+
+// An instance of a generic struct or enum whose attributes are not evaluated yet.
+type PendingAttrs struct {
+	struct_decl *syntax.StructDecl // or nil
+	enum_decl   *syntax.EnumDecl // or nil
+	ty          *Type
+	pkg         i64
+	imports     map[str]i64
+	bindings    map[str]*Type
+}
+
+// What an attribute annotates.
+type AttrTarget enum {
+	struct_type
+	field
+	enum_type
+	alias
+	function
+}
+
+type Site struct {
+	span syntax.Span
+	file str
+}
+
+// Field types may be incomplete when a type is first named, so the check
+// for collected references runs after the whole program is declared. It
+// reports message when ty holds more than max_refs of them.
+type UntracedCheck struct {
+	ty       *Type
+	message  str
+	site     Site
+	max_refs u64
+}
+
+type BitCastCheck struct {
+	to   *Type
+	from *Type
+	site Site
+}
+
+type FuncState enum {
+	unchecked
+	checking
+	failed
+	checked
+}
+
+type UnfinishedEnum struct {
+	ty   *Type
+	decl *syntax.EnumDecl
+}
+
+// Checks the types of a program.
+type Checker struct {
+	diag              *syntax.Diagnostics
+	res               *Result
+	types             *Types
+	editor_file       str // whose hovers are recorded, or empty
+	sites             map[syntax.Decl]*DeclSite
+	scopes            []*Scope
+	pkg_scopes        []*Scope
+	frames            []*Frame
+	current_func      *syntax.FuncDecl // the named function being checked
+	type_params       []map[str]*Type
+	comptime_items    []map[str]*ComptimeItem
+	struct_infos      map[*syntax.StructDecl]*StructInfo
+	instances         map[str]*Type // of generic types
+	func_instances    map[*syntax.FuncDecl]map[str]*syntax.FuncDecl
+	aliases           map[*syntax.AliasDecl]*Type
+	resolving_aliases map[*syntax.AliasDecl]bool
+	resolving_mono    map[str]bool
+	alias_attr_cache  map[*syntax.AliasDecl]map[str][]AttrInstance
+	alias_depth       i64
+	// Attributes can name constants and attribute types that are not checked while a
+	// package's declarations are, so those of generic instances wait until they are.
+	pending_attrs     []*PendingAttrs
+	defer_attrs       bool
+	// The attribute functions checked so far, and whether each can be called.
+	attr_funcs        map[*syntax.FuncDecl]bool
+	// The package whose attributes are being collected, which calls functions, or -1.
+	attrs_incomplete  i64
+	attrs_error_func  *syntax.FuncDecl // the last one that can_read_attrs reported
+	func_states       map[*syntax.FuncDecl]FuncState
+	generic_methods   map[*Type]map[str]*GenericMethod
+	worklist          []*MonoItem
+	// Calls whose `...xs` argument was matched against a parameter, rightly or not.
+	spread_checked    map[*syntax.Call]bool
+	untraced_checks   []UntracedCheck
+	bit_cast_checks   []BitCastCheck
+	// Locals of the function being checked that are too large for its stack, or
+	// hold too many references to mirror into its root slots.
+	large_locals      []*Variable
+	unsafe_site       *Site // the caller of the 'unsafe' function being instantiated, or nil
+	mono_counter      i64
+	suppress_use      *syntax.Expr // an identifier that is assigned to, which does not use it
+	type_switch       *TypeSwitch
+	// Bindings of `switch type` cases to check next, with the type each binds.
+	pending_bindings  map[*syntax.Stmt]*Type
+	// The same for the cases of an enum switch that bind a payload.
+	pending_payloads  map[*syntax.Stmt]PayloadBinding
+	pkg               i64 // the current package
+	imports           map[str]i64 // of the current file
+	unfinished_enums  []UnfinishedEnum
+	defer_enums       bool
+	enum_depth        i64
+	// The attribute whose value is being checked, and how many frames were around it.
+	current_attr      *syntax.Attr
+	attr_frame_depth  i64
+}
+
+// Checks a program, and reports errors to diag. The result is complete only if
+// there are none. For the file called editor_file, if any, it lists the types
+// to show in an editor.
+pub fn check(prog *Program, diag *syntax.Diagnostics, editor_file str) *Result {
+	res := new_result()
+	c := &Checker{
+		diag: diag, res: res, types: res.types, editor_file: editor_file,
+		sites: map[syntax.Decl]*DeclSite{},
+		struct_infos: map[*syntax.StructDecl]*StructInfo{},
+		instances: map[str]*Type{},
+		func_instances: map[*syntax.FuncDecl]map[str]*syntax.FuncDecl{},
+		aliases: map[*syntax.AliasDecl]*Type{},
+		resolving_aliases: map[*syntax.AliasDecl]bool{},
+		resolving_mono: map[str]bool{},
+		alias_attr_cache: map[*syntax.AliasDecl]map[str][]AttrInstance{},
+		attr_funcs: map[*syntax.FuncDecl]bool{},
+		attrs_incomplete: -1,
+		func_states: map[*syntax.FuncDecl]FuncState{},
+		generic_methods: map[*Type]map[str]*GenericMethod{},
+		spread_checked: map[*syntax.Call]bool{},
+		pending_bindings: map[*syntax.Stmt]*Type{},
+		pending_payloads: map[*syntax.Stmt]PayloadBinding{},
+	}
+	outer_file := diag.file
+	diag.file = ""
+	for _, pkg := range prog.packages {
+		declared := new_package(pkg.id, pkg.name, pkg.std_path)
+		res.packages = append(res.packages, declared)
+		c.pkg_scopes = append(c.pkg_scopes, &Scope{vars: map[str]*Variable{}, consts: declared.consts})
+	}
+	for _, pkg := range prog.packages {
+		for _, file := range pkg.files {
+			res.source_paths[file.path] = file.source_path
+			if file.source_path == "" {
+				res.source_paths[file.path] = file.path
+			}
+			for _, decl := range file.ast.decls {
+				c.sites[decl] = &DeclSite{file: file.path, imports: file.imports}
+			}
+		}
+		c.pkg = pkg.id
+		c.register_package(pkg)
+		c.check_struct_cycles(pkg)
+		c.check_package(pkg, pkg.id == prog.root, prog.mode)
+	}
+	c.drain_worklist()
+	if !diag.has_errors {
+		c.check_untraced_types()
+	}
+	if !diag.has_errors {
+		c.restrict_spawn_to_reachable(prog)
+	}
+	diag.file = outer_file
+	return res
+}
+
+fn (c *Checker) error(span syntax.Span, message str) void {
+	c.diag.error(span, message)
+}
+
+fn (c *Checker) decl_file(decl syntax.Decl) str {
+	site, ok := c.sites[decl]
+	if !ok {
+		return ""
+	}
+	return site.file
+}
+
+fn (c *Checker) decl_imports(decl syntax.Decl) map[str]i64 {
+	site, ok := c.sites[decl]
+	if !ok {
+		return nil
+	}
+	return site.imports
+}
+
+// The place whose names code is checked with.
+type Context struct {
+	file        str
+	pkg         i64
+	imports     map[str]i64
+	type_params []map[str]*Type
+}
+
+// Switches to code of another place, and returns the current one for leave.
+fn (c *Checker) enter(file str, pkg i64, imports map[str]i64) Context {
+	saved := Context{file: c.diag.file, pkg: c.pkg, imports: c.imports, type_params: c.type_params}
+	c.diag.file = file
+	c.pkg = pkg
+	c.imports = imports
+	return saved
+}
+
+fn (c *Checker) leave(saved Context) void {
+	c.diag.file = saved.file
+	c.pkg = saved.pkg
+	c.imports = saved.imports
+	c.type_params = saved.type_params
+}
+
+fn (c *Checker) push_type_params(bindings map[str]*Type) void {
+	params := make([]map[str]*Type, 0, len(c.type_params) + 1)
+	params = append(params, ...c.type_params)
+	c.type_params = append(params, bindings)
+}
+
+// The local names that code can use.
+type LocalScopes struct {
+	scopes         []*Scope
+	comptime_items []map[str]*ComptimeItem
+}
+
+// Hides every local scope, leaving only the package-level names of one package,
+// and returns them for leave_package_scope.
+fn (c *Checker) enter_package_scope(pkg i64) LocalScopes {
+	saved := LocalScopes{scopes: c.scopes, comptime_items: c.comptime_items}
+	c.scopes = []*Scope{c.pkg_scopes[pkg]}
+	c.comptime_items = nil
+	return saved
+}
+
+fn (c *Checker) leave_package_scope(saved LocalScopes) void {
+	c.scopes = saved.scopes
+	c.comptime_items = saved.comptime_items
+}
+
+fn (c *Checker) push_scope() void {
+	c.scopes = append(c.scopes, new_scope())
+}
+
+fn (c *Checker) pop_scope() void {
+	var unused []*Variable
+	last := len(c.scopes) - 1
+	for _, v := range c.scopes[last].vars {
+		if v.track_unused && !v.used {
+			unused = append(unused, v)
+		}
+	}
+	slices.sort_func(unused, (a, b) => {
+		if a.span.start.offset != b.span.start.offset {
+			return i64(a.span.start.offset) - i64(b.span.start.offset)
+		}
+		return strings.compare(a.name, b.name)
+	})
+	for _, v := range unused {
+		what := "variable"
+		if v.is_const {
+			what = "constant"
+		}
+		c.diag.warning(v.span, fmt.sprintf("unused %s '%s'", what, v.name))
+	}
+	c.scopes = c.scopes[:last]
+}
+
+// Declares v in the innermost scope. Hovering over name_span shows its type.
+fn (c *Checker) declare(v *Variable, name_span syntax.Span) bool {
+	if v.name == "_" {
+		return true
+	}
+	top := c.scopes[len(c.scopes) - 1]
+	_, found := top.vars[v.name]
+	if found {
+		c.error(v.span, fmt.sprintf("redeclaration of '%s'", v.name))
+		return false
+	}
+	v.used = false
+	v.track_unused = v.track_unused && !c.in_generic_instance() && !strings.contains(v.name, " ")
+	top.vars[v.name] = v
+	c.record_hover(name_span, v.ty, v.name)
+	if !v.is_const && !v.is_global && v.ty != nil {
+		if v.ty.layout().size > max_stack_value_bytes ||
+			v.ty.traced_ref_count() > max_mirrored_refs && v.ty.has_traced_array() {
+			c.large_locals = append(c.large_locals, v)
+		}
+	}
+	return true
+}
+
+fn (c *Checker) record_hover(span syntax.Span, t *Type, name str) void {
+	if c.editor_file == "" || c.editor_file != c.diag.file || t == nil || name == "_" ||
+		strings.contains(name, " ") || span.end.offset <= span.start.offset {
+		return
+	}
+	c.res.hovers = append(c.res.hovers, Hover{span: span, name: name, ty: t})
+}
+
+fn (v *Variable) mark_used() void {
+	v.used = true
+	if v.type_switch != nil {
+		v.type_switch.bind_used = true
+	}
+}
+
+// Returns the variable or constant called name, or nil.
+fn (c *Checker) lookup(name str) *Variable {
+	v, _ := c.lookup_scope(name)
+	return v
+}
+
+// Returns the variable called name and the index of its scope, or nil.
+fn (c *Checker) lookup_scope(name str) (*Variable, i64) {
+	for i := len(c.scopes) - 1; i >= 0; i-- {
+		v, ok := c.scopes[i].vars[name]
+		if ok {
+			return v, i
+		}
+	}
+	return nil, 0
+}
+
+// Returns the value of the declaration that name refers to, or nil if that is
+// no constant.
+fn (c *Checker) lookup_const(name str, mark_used bool) *ConstVal {
+	v, scope := c.lookup_scope(name)
+	if v == nil {
+		return nil
+	}
+	value, ok := c.scopes[scope].consts[name]
+	if !ok {
+		return nil
+	}
+	if mark_used {
+		v.mark_used()
+	}
+	return value
+}
+
+fn (c *Checker) lookup_import(alias str) (i64, bool) {
+	id, ok := c.imports[alias]
+	return id, ok
+}
+
+fn (c *Checker) check_entry_main(func *syntax.FuncDecl) void {
+	sig := c.res.sigs[func]
+	if sig.result == nil {
+		return
+	}
+	if len(sig.params) > 0 || !sig.result.is_void() && sig.result != c.types.error_t {
+		c.error(func.span, "fn main must have signature 'fn main() void' or 'fn main() error'")
+		return
+	}
+	c.res.entry_main = func
+}

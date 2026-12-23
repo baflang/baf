@@ -1,0 +1,790 @@
+// The functions that the compiler implements, all declared by the standard library.
+
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"strings"
+)
+
+// Returns which intrinsic a function declared `intrinsic` is, or false if there is none.
+fn classify_intrinsic(pkg *Package, func *syntax.FuncDecl) (CallKind, bool) {
+	if !func.is_intrinsic {
+		return .direct, false
+	}
+	switch pkg.std_path {
+	case "simd":
+		return .simd, true
+	case "fmt":
+		switch func.name {
+		case "printf":
+			return .fmt_printf, true
+		case "sprintf":
+			return .fmt_sprintf, true
+		default:
+		}
+	case "math":
+		switch func.name {
+		case "sqrt_f64":
+			return .sqrt_f64, true
+		case "mul_high":
+			return .mul_high, true
+		case "add_high":
+			return .add_high, true
+		case "leading_zeros":
+			return .leading_zeros, true
+		case "trailing_zeros":
+			return .trailing_zeros, true
+		case "count_ones":
+			return .count_ones, true
+		default:
+		}
+	case "crypto/subtle":
+		switch func.name {
+		case "mask":
+			return .secret_mask, true
+		case "clear":
+			return .clear_secret, true
+		case "clear_value":
+			return .clear_secret_value, true
+		default:
+		}
+	case "sys":
+		switch func.name {
+		case "syscall1":
+			return .syscall1, true
+		case "syscall3":
+			return .syscall3, true
+		case "syscall6":
+			return .syscall6, true
+		case "str_data_addr":
+			return .str_data_addr, true
+		case "slice_data_addr":
+			return .slice_data_addr, true
+		default:
+		}
+	case "task":
+		if func.name == "start_task" {
+			return .task_start, true
+		}
+	case "unsafe":
+		return classify_unsafe(func.name)
+	case "runtime":
+		switch func.name {
+		case "thread_word":
+			return .thread_word, true
+		case "set_thread_word":
+			return .set_thread_word, true
+		case "frame_address":
+			return .frame_address, true
+		case "trap":
+			return .trap, true
+		case "key_bits":
+			return .key_bits, true
+		case "key_hash":
+			return .key_hash, true
+		case "key_eq":
+			return .key_eq, true
+		case "mul_high":
+			return .mul_high, true
+		default:
+		}
+	case "source":
+		switch func.name {
+		case "here":
+			return .source_here, true
+		case "caller":
+			return .source_caller, true
+		default:
+		}
+	case "hint":
+		switch func.name {
+		case "likely":
+			return .likely, true
+		case "unlikely":
+			return .unlikely, true
+		default:
+		}
+	case "atomic":
+		switch func.name {
+		case "load":
+			return .atomic_load, true
+		case "store":
+			return .atomic_store, true
+		case "swap":
+			return .atomic_swap, true
+		case "add":
+			return .atomic_add, true
+		case "compare_and_swap":
+			return .atomic_compare_and_swap, true
+		case "fence":
+			return .atomic_fence, true
+		case "spin_hint":
+			return .atomic_spin_hint, true
+		default:
+		}
+	default:
+	}
+	return .direct, false
+}
+
+fn classify_unsafe(name str) (CallKind, bool) {
+	switch name {
+	case "size_of":
+		return .size_of, true
+	case "align_of":
+		return .align_of, true
+	case "ref_addr":
+		return .ref_addr, true
+	case "slice_addr":
+		return .slice_data_addr, true
+	case "str_from_bytes":
+		return .str_from_bytes, true
+	case "raw_load":
+		return .raw_load, true
+	case "raw_store":
+		return .raw_store, true
+	case "raw_load_unaligned":
+		return .raw_load_unaligned, true
+	case "raw_store_unaligned":
+		return .raw_store_unaligned, true
+	case "ref_from":
+		return .ref_from, true
+	case "str_from":
+		return .str_from, true
+	case "slice_from":
+		return .slice_from, true
+	case "func_addr":
+		return .func_addr, true
+	case "func_from":
+		return .func_from, true
+	case "bit_cast":
+		return .bit_cast, true
+	default:
+		return .direct, false
+	}
+}
+
+// Returns how a direct call of a function is resolved.
+fn direct_call_kind(pkg *Package, func *syntax.FuncDecl) CallKind {
+	kind, _ := classify_intrinsic(pkg, func)
+	return kind
+}
+
+// Reports whether t is known and of the given kind.
+fn has_kind(t *Type, kind Kind) bool {
+	return t != nil && t.kind == kind
+}
+
+// Reports whether the parameters are of the given kinds, and the result too.
+fn (sig *FuncSig) has_kinds(params []Kind, result Kind) bool {
+	if len(sig.params) != len(params) || sig.is_variadic || !has_kind(sig.result, result) {
+		return false
+	}
+	for i, kind := range params {
+		if !has_kind(sig.params[i], kind) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (sig *FuncSig) only_type_arg() *Type {
+	if len(sig.type_args) == 1 {
+		return sig.type_args[0]
+	}
+	return nil
+}
+
+// Checks an instance of a one-type-parameter 'unsafe' intrinsic.
+fn (c *Checker) check_unsafe_intrinsic(sig *FuncSig, kind CallKind) void {
+	span := sig.decl.span
+	params := sig.params
+	result := sig.result
+	n := len(params)
+	if kind == .bit_cast {
+		// Sizes and references are checked at each use, once types are complete.
+		if len(sig.type_args) != 2 || n != 1 || params[0] != sig.type_args[1] || result != sig.type_args[0] {
+			c.error(span, "intrinsic 'unsafe.bit_cast' must have signature 'bit_cast<To, From>(value From) To'")
+		}
+		return
+	}
+	if kind == .str_from {
+		return // Only std/unsafe declares it.
+	}
+	t := sig.only_type_arg()
+	if (kind == .func_addr || kind == .func_from) && t != nil && !t.is_func() {
+		c.error(span, fmt.sprintf("'unsafe.%s' requires a function type, got '%s'", sig.name, t.name))
+		return
+	}
+	ok := false
+	expected := ""
+	switch kind {
+	case .size_of, .align_of:
+		expected = "<T>() i64"
+		ok = n == 0 && has_kind(result, .i64_kind)
+	case .ref_addr:
+		expected = "<T>(ref *T) u64"
+		ok = n == 1 && has_kind(params[0], .pointer) && params[0].elem == t && has_kind(result, .u64_kind)
+	case .ref_from:
+		expected = "<T>(addr u64) *T"
+		ok = n == 1 && has_kind(params[0], .u64_kind) && has_kind(result, .pointer) && result.elem == t
+	case .slice_from:
+		expected = "<T>(addr u64, len i64) []T"
+		ok = n == 2 && has_kind(params[0], .u64_kind) && has_kind(params[1], .i64_kind) &&
+			has_kind(result, .slice) && result.elem == t
+	case .func_addr:
+		expected = "<F>(f F) u64"
+		ok = n == 1 && params[0] == t && has_kind(result, .u64_kind)
+	case .func_from:
+		expected = "<F>(code u64, env u64) F"
+		ok = n == 2 && has_kind(params[0], .u64_kind) && has_kind(params[1], .u64_kind) && result == t
+	case .slice_data_addr:
+		expected = "<T>(s []T) u64"
+		ok = n == 1 && has_kind(params[0], .slice) && params[0].elem == t && has_kind(result, .u64_kind)
+	case .raw_load, .raw_load_unaligned:
+		expected = "<T>(addr u64) T"
+		ok = n == 1 && has_kind(params[0], .u64_kind) && result == t
+	default:
+		expected = "<T>(addr u64, value T) void"
+		ok = n == 2 && has_kind(params[0], .u64_kind) && params[1] == t && has_kind(result, .void_kind)
+	}
+	if t == nil || !ok {
+		c.error(span, fmt.sprintf(
+			"intrinsic 'unsafe.%s' must have signature '%s%s'", sig.name, sig.name, expected,
+		))
+	}
+}
+
+fn (c *Checker) check_atomic_intrinsic(sig *FuncSig, kind CallKind) void {
+	t := sig.only_type_arg()
+	pointers := 1
+	values := 0
+	orders := 1
+	ok := false
+	expected := ""
+	switch kind {
+	case .atomic_load:
+		expected = "<T>(ptr *T, order i64) T"
+		ok = sig.result == t
+	case .atomic_store:
+		expected = "<T>(ptr *T, value T, order i64) void"
+		values = 1
+		ok = has_kind(sig.result, .void_kind)
+	case .atomic_compare_and_swap:
+		expected = "<T>(ptr *T, expected T, desired T, success i64, failure i64) bool"
+		values = 2
+		orders = 2
+		ok = has_kind(sig.result, .bool_kind)
+	case .atomic_fence:
+		expected = "(order i64) void"
+		pointers = 0
+		ok = has_kind(sig.result, .void_kind)
+	case .atomic_spin_hint:
+		expected = "() void"
+		pointers = 0
+		orders = 0
+		ok = has_kind(sig.result, .void_kind)
+	default:
+		expected = "<T>(ptr *T, value T, order i64) T"
+		values = 1
+		ok = sig.result == t
+	}
+	ok = ok && (t != nil) == (pointers == 1) && len(sig.params) == pointers + values + orders
+	if ok {
+		for i, param := range sig.params {
+			if i < pointers {
+				ok = ok && has_kind(param, .pointer) && param.elem == t
+			} else if i < pointers + values {
+				ok = ok && param == t
+			} else {
+				ok = ok && has_kind(param, .i64_kind)
+			}
+		}
+	}
+	if !ok {
+		c.error(sig.decl.span, fmt.sprintf(
+			"intrinsic 'atomic.%s' must have signature '%s%s'", sig.name, sig.name, expected,
+		))
+	}
+}
+
+fn holds_array(t *Type) bool {
+	if t == nil {
+		return false
+	}
+	if t.is_array() {
+		return true
+	}
+	if t.is_struct() {
+		for _, f := range t.struct_info.fields {
+			if holds_array(f.ty) {
+				return true
+			}
+		}
+	}
+	if t.is_tuple() {
+		for _, elem := range t.tuple_elems {
+			if holds_array(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Reports whether C code can take or return a value of type t as a single scalar.
+fn is_c_scalar(t *Type) bool {
+	if t == nil {
+		return true // already reported
+	}
+	if t.is_struct() {
+		info := t.struct_info
+		return !info.is_packed && len(info.fields) == 1 && is_c_scalar(info.fields[0].ty)
+	}
+	return t.is_numeric() || t.is_bool() || t.is_pointer()
+}
+
+// Checks the signature of a function that code outside Baf defines or calls.
+fn (c *Checker) check_foreign_sig(sig *FuncSig) void {
+	func := sig.decl
+	// Code outside Baf receives these, and Baf passes a large array by reference.
+	if func.is_extern || func.is_exported {
+		has_array := holds_array(sig.result)
+		for _, param := range sig.params {
+			has_array = has_array || holds_array(param)
+		}
+		if has_array {
+			c.error(func.span, fmt.sprintf("'extern' function '%s' cannot take or return an array", func.name))
+		}
+	}
+	if func.library != "" {
+		for i, param := range sig.params {
+			if !is_c_scalar(param) {
+				c.error(func.params[i].span, fmt.sprintf(
+					"function '%s' from library '%s' cannot take a '%s'; pass numbers, bools and pointers",
+					func.name, func.library, param.name,
+				))
+			}
+		}
+		if sig.result != nil && !sig.result.is_void() && !is_c_scalar(sig.result) {
+			c.error(func.span, fmt.sprintf(
+				"function '%s' from library '%s' cannot return a '%s'", func.name, func.library, sig.result.name,
+			))
+		}
+	}
+	std_path := c.res.packages[sig.pkg].std_path
+	if func.is_asm && std_path == "" {
+		c.error(func.span, "'asm' functions are reserved for the standard library")
+	}
+	if !func.is_exported {
+		return
+	}
+	// Only this package is compiled into every program without an import.
+	if std_path != "runtime" {
+		c.error(
+			func.span,
+			"'extern' functions with a body are reserved for the standard library's 'runtime' package",
+		)
+		return
+	}
+	switch func.name {
+	case "memcpy", "memmove", "memset", "memcmp":
+	default:
+		if !strings.has_prefix(func.name, "baf_") {
+			c.error(func.span, fmt.sprintf(
+				"exported function '%s' must have a name that starts with 'baf_'", func.name,
+			))
+		}
+	}
+}
+
+// Checks the parameters of a function, and the signature of an intrinsic.
+fn (c *Checker) validate_sig(sig *FuncSig) void {
+	func := sig.decl
+	sig.is_intrinsic = func.is_intrinsic
+	c.check_foreign_sig(sig)
+	for i := range func.params {
+		p := &func.params[i]
+		t := sig.params[i]
+		if p.is_variadic {
+			sig.is_variadic = true
+			if func.is_extern || func.is_exported {
+				c.error(p.span, "'extern' functions cannot have a variadic parameter")
+			}
+		}
+		if t != nil && t.is_void() {
+			c.error(p.span, "parameter cannot have type 'void'")
+		} else if t != nil && t.is_tuple() {
+			c.error(p.span, "parameter cannot have tuple type")
+		}
+	}
+	if func.is_intrinsic {
+		c.check_intrinsic(sig)
+	}
+}
+
+// Checks the signature of an intrinsic, on which code generation relies.
+fn (c *Checker) check_intrinsic(sig *FuncSig) void {
+	func := sig.decl
+	pkg := c.res.packages[sig.pkg]
+	params := sig.params
+	result := sig.result
+	n := len(params)
+	kind, known := classify_intrinsic(pkg, func)
+	if !known {
+		c.error(func.span, fmt.sprintf("unknown compiler intrinsic '%s'", func.name))
+		return
+	}
+	is_generic := len(func.type_params) > 0
+	if kind == .str_from_bytes {
+		if is_generic || !sig.has_kinds([]Kind{.slice}, .str_kind) || !has_kind(params[0].elem, .u8_kind) {
+			c.error(func.span, "intrinsic 'unsafe.str_from_bytes' must have signature 'str_from_bytes(b []u8) str'")
+		}
+		return
+	}
+	if pkg.std_path == "unsafe" {
+		c.check_unsafe_intrinsic(sig, kind)
+		return
+	}
+	if pkg.std_path == "atomic" {
+		c.check_atomic_intrinsic(sig, kind)
+		return
+	}
+	key := sig.only_type_arg()
+	is_key := key != nil && key.is_comparable() && !key.is_string()
+	switch kind {
+	case .key_bits:
+		if !is_key || key.is_payload_enum() || key.is_array() || n != 1 || params[0] != key ||
+			!has_kind(result, .u64_kind) {
+			c.error(
+				func.span,
+				"intrinsic 'runtime.key_bits' must have signature 'key_bits<K comparable>(key K) u64' and a scalar or pointer key",
+			)
+		}
+		return
+	case .key_hash:
+		if !is_key || n != 2 || params[0] != key || !has_kind(params[1], .u64_kind) || !has_kind(result, .u64_kind) {
+			c.error(
+				func.span,
+				"intrinsic 'runtime.key_hash' must have signature 'key_hash<K comparable>(key K, seed u64) u64'",
+			)
+		}
+		return
+	case .key_eq:
+		if !is_key || n != 2 || params[0] != key || params[1] != key || !has_kind(result, .bool_kind) {
+			c.error(
+				func.span, "intrinsic 'runtime.key_eq' must have signature 'key_eq<K comparable>(a K, b K) bool'",
+			)
+		}
+		return
+	case .clear_secret, .clear_secret_value:
+		want := Kind.pointer
+		what := "a pointer"
+		if kind == .clear_secret {
+			want = .slice
+			what = "a slice"
+		}
+		if key == nil || key.is_void() || key.has_traced_refs() || n != 1 || !has_kind(params[0], want) ||
+			params[0].elem != key || !has_kind(result, .void_kind) {
+			c.error(func.span, fmt.sprintf(
+				"intrinsic 'subtle.%s' requires %s of a type without garbage-collected references", func.name, what,
+			))
+		}
+		return
+	default:
+	}
+	if is_generic {
+		c.error(func.span, fmt.sprintf("intrinsic '%s' cannot be generic", func.name))
+		return
+	}
+	expected := c.expected_signature(sig, kind)
+	if expected != "" {
+		name := pkg.name + "." + func.name
+		switch kind {
+		case .mul_high, .add_high:
+			name = func.name
+		default:
+		}
+		c.error(func.span, fmt.sprintf("intrinsic '%s' must have signature '%s'", name, expected))
+	}
+}
+
+// Returns the signature that the intrinsic must have, or "" if it does.
+fn (c *Checker) expected_signature(sig *FuncSig, kind CallKind) str {
+	params := sig.params
+	switch kind {
+	case .fmt_printf, .fmt_sprintf:
+		result := Kind.void_kind
+		expected := "(format str, args ...any) void"
+		if kind == .fmt_sprintf {
+			result = .str_kind
+			expected = "(format str, args ...any) str"
+		}
+		if len(params) != 2 || !has_kind(params[0], .str_kind) || !sig.decl.params[1].is_variadic ||
+			!has_kind(params[1], .slice) || !params[1].elem.is_any() || !has_kind(sig.result, result) {
+			return expected
+		}
+	case .sqrt_f64:
+		if !sig.has_kinds([]Kind{.f64_kind}, .f64_kind) {
+			return "(x f64) f64"
+		}
+	case .likely, .unlikely:
+		if !sig.has_kinds([]Kind{.bool_kind}, .bool_kind) {
+			return "(cond bool) bool"
+		}
+	case .source_here, .source_caller:
+		if !sig.has_kinds(nil, .struct_kind) || sig.result.struct_info.name != "Location" {
+			return "() Location"
+		}
+	case .mul_high, .add_high:
+		if !sig.has_kinds([]Kind{.u64_kind, .u64_kind}, .u64_kind) {
+			return "(a u64, b u64) u64"
+		}
+	case .secret_mask:
+		if !sig.has_kinds([]Kind{.u64_kind}, .u64_kind) {
+			return "(choice u64) u64"
+		}
+	case .syscall1:
+		if !sig.has_kinds([]Kind{.i64_kind, .u64_kind}, .i64_kind) {
+			return "(num i64, a1 u64) i64"
+		}
+	case .syscall3:
+		if !sig.has_kinds([]Kind{.i64_kind, .u64_kind, .u64_kind, .u64_kind}, .i64_kind) {
+			return "(num i64, a1 u64, a2 u64, a3 u64) i64"
+		}
+	case .syscall6:
+		want := []Kind{.i64_kind, .u64_kind, .u64_kind, .u64_kind, .u64_kind, .u64_kind, .u64_kind}
+		if !sig.has_kinds(want, .i64_kind) {
+			return "(num i64, a1 u64, a2 u64, a3 u64, a4 u64, a5 u64, a6 u64) i64"
+		}
+	case .str_data_addr:
+		if !sig.has_kinds([]Kind{.str_kind}, .u64_kind) {
+			return "(s str) u64"
+		}
+	case .slice_data_addr:
+		if !sig.has_kinds([]Kind{.slice}, .u64_kind) || !has_kind(params[0].elem, .u8_kind) {
+			return "(s []u8) u64"
+		}
+	case .task_start:
+		if !sig.has_kinds([]Kind{.u64_kind, .pointer, .func, .func}, .void_kind) || !is_task_func(params) {
+			return "(cancel u64, state *T, f fn() error, runner fn(*T, fn() error) void) void"
+		}
+	default:
+	}
+	return ""
+}
+
+// Checks the function parameters of task.start_task.
+fn is_task_func(params []*Type) bool {
+	func := params[2]
+	runner := params[3]
+	return len(func.func_params) == 0 && has_kind(func.func_result, .interface_kind) &&
+		len(runner.func_params) == 2 && runner.func_params[0] == params[1] && runner.func_params[1] == func &&
+		has_kind(runner.func_result, .void_kind)
+}
+
+// Checks the operand type and memory orderings of a call to an 'atomic' intrinsic.
+// Records each ordering as a compile-time value for code generation.
+fn (c *Checker) check_atomic_call(n *syntax.Call, e *syntax.Expr) void {
+	call := c.res.calls[n]
+	if call == nil {
+		return
+	}
+	kind := call.kind
+	switch kind {
+	case .atomic_load, .atomic_store, .atomic_swap, .atomic_add, .atomic_compare_and_swap, .atomic_fence:
+	default:
+		return
+	}
+	sig := c.res.sigs[call.func]
+	if len(n.args) != len(sig.params) {
+		return // already reported
+	}
+	if len(sig.type_args) > 0 {
+		t := sig.type_args[0]
+		if !t.is_integer() && (!t.is_bool() || kind == .atomic_add) {
+			or_bool := " or bool"
+			if kind == .atomic_add {
+				or_bool = ""
+			}
+			c.error(e.span, fmt.sprintf(
+				"'atomic.%s' requires an integer%s type, got '%s'", sig.name, or_bool, t.name,
+			))
+		}
+	}
+	is_cas := kind == .atomic_compare_and_swap
+	first := len(n.args) - 1
+	if is_cas {
+		first--
+	}
+	for i := range n.args {
+		if i < first {
+			continue
+		}
+		arg := n.args[i]
+		value := c.eval_const(arg, c.types.i64_t, false)
+		if value == nil || value.ty != c.types.i64_t || value.int < order_relaxed || value.int > order_sequentially_consistent {
+			c.error(arg.span, "memory ordering must be a constant such as 'atomic.acquire'")
+			continue
+		}
+		order := value.int
+		is_failure := is_cas && i > first
+		if (kind == .atomic_load || is_failure) && (order == order_release || order == order_acquire_release) ||
+			kind == .atomic_store && (order == order_acquire || order == order_acquire_release) ||
+			kind == .atomic_fence && order == order_relaxed {
+			names := []str{"relaxed", "acquire", "release", "acq_rel", "seq_cst"}
+			on_failure := ""
+			if is_failure {
+				on_failure = " on failure"
+			}
+			c.error(arg.span, fmt.sprintf(
+				"'atomic.%s' cannot use '%s' ordering%s", sig.name, names[order], on_failure,
+			))
+			continue
+		}
+		c.res.comptime_values[arg] = value
+	}
+}
+
+fn is_digit(b u8) bool {
+	return b >= '0' && b <= '9'
+}
+
+// Returns the verbs in a format string, after reporting what is wrong with it.
+fn (c *Checker) format_verbs(format str, span syntax.Span, name str) []u8 {
+	var verbs []u8
+	pos := 0
+	for pos < len(format) {
+		if format[pos] != '%' {
+			pos++
+			continue
+		}
+		pos++
+		if pos >= len(format) {
+			c.error(span, fmt.sprintf("%s format string has trailing '%%'", name))
+			break
+		}
+		if format[pos] == '%' {
+			pos++
+			continue
+		}
+		for pos < len(format) && strings.index_byte("-+ #0", format[pos]) >= 0 {
+			pos++
+		}
+		for pos < len(format) && is_digit(format[pos]) {
+			pos++
+		}
+		if pos < len(format) && format[pos] == '.' {
+			pos++
+			for pos < len(format) && is_digit(format[pos]) {
+				pos++
+			}
+		}
+		if pos >= len(format) {
+			c.error(span, fmt.sprintf("incomplete format specifier in %s", name))
+			break
+		}
+		verb := format[pos]
+		if strings.index_byte("sduxXfgtv", verb) < 0 {
+			c.error(span, fmt.sprintf("unsupported format specifier '%%%s' in %s", format[pos:pos + 1], name))
+		} else {
+			verbs = append(verbs, verb)
+		}
+		pos++
+	}
+	return verbs
+}
+
+fn verb_takes(verb u8, t *Type) bool {
+	switch verb {
+	case 's':
+		return t.is_string()
+	case 'd', 'x', 'X':
+		return t.is_integer()
+	case 'u':
+		return t.is_unsigned()
+	case 'f', 'g':
+		return t.is_float()
+	case 't':
+		return t.is_bool()
+	default:
+		return true
+	}
+}
+
+// Checks a call of fmt.printf or fmt.sprintf.
+fn (c *Checker) check_fmt_call(n *syntax.Call, e *syntax.Expr, kind CallKind) *Type {
+	name := "fmt.printf"
+	result := c.types.void_t
+	if kind == .fmt_sprintf {
+		name = "fmt.sprintf"
+		result = c.types.str_t
+	}
+	if n.is_spread {
+		c.spread_checked[n] = true
+		if len(n.args) != 2 {
+			c.error(e.span, fmt.sprintf(
+				"%s takes a format and one '...' slice of 'any', got %d arguments", name, len(n.args),
+			))
+			return result
+		}
+	} else if len(n.args) == 0 {
+		c.error(e.span, fmt.sprintf("%s requires at least 1 format string argument", name))
+		return result
+	}
+	format := n.args[0]
+	format_type := c.check_expr(format, c.types.str_t)
+	if format_type != nil && !format_type.is_string() {
+		c.error(format.span, fmt.sprintf(
+			"first argument to '%s' must be 'str', got '%s'", name, format_type.name,
+		))
+	}
+	if n.is_spread {
+		// A spread []any, whose values are formatted by their dynamic types.
+		any_slice := c.types.slice_of(c.types.any_t)
+		t := c.check_expr(n.args[1], any_slice)
+		if t != nil && t != any_slice {
+			c.error(n.args[1].span, fmt.sprintf("%s can only spread a '[]any', got '%s'", name, t.name))
+		}
+		return c.resolved(n, ResolvedCall{kind: kind}, result)
+	}
+	var verbs []u8
+	switch format.node {
+	case .string_lit(text):
+		verbs = c.format_verbs(text, format.span, name)
+		if len(n.args) - 1 != len(verbs) {
+			c.error(e.span, fmt.sprintf(
+				"%s format expects %d argument(s), got %d", name, len(verbs), len(n.args) - 1,
+			))
+		}
+	default:
+	}
+	for i, arg := range n.args {
+		if i == 0 {
+			continue
+		}
+		verb := u8('v')
+		if i - 1 < len(verbs) {
+			verb = verbs[i - 1]
+		}
+		var hint *Type = nil
+		if verb == 'u' && arg.is_int_lit() {
+			hint = c.types.u64_t
+		}
+		t := c.check_expr(arg, hint)
+		if t == nil {
+			continue
+		}
+		if !t.is_integer() && !t.is_float() && !t.is_bool() && !t.is_string() {
+			c.error(arg.span, fmt.sprintf(
+				"%s argument %d has unsupported type '%s' (expected number, bool, or str)", name, i + 1, t.name,
+			))
+		} else if !verb_takes(verb, t) {
+			c.error(arg.span, fmt.sprintf(
+				"format specifier '%%%s' in %s is incompatible with argument of type '%s'",
+				str([]u8{verb}), name, t.name,
+			))
+		}
+	}
+	return c.resolved(n, ResolvedCall{kind: kind}, result)
+}

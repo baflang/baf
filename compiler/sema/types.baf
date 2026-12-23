@@ -1,0 +1,722 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+const max_u64 u64 = 18446744073709551615
+
+// Codegen puts a local variable larger than this on the heap, since task stacks are small.
+pub const max_stack_value_bytes u64 = 16384
+
+// A local value keeps a root slot in its frame for each reference it holds, and
+// copies them all there whenever it changes. Above this many, when some are in
+// an array, codegen keeps the variable in a box instead, which needs one slot.
+pub const max_mirrored_refs u64 = 16
+
+// Temporaries are still mirrored word by word, which bounds the references an
+// array value may hold.
+pub const max_array_refs u64 = 4096
+
+pub type Kind enum {
+	void_kind
+	bool_kind
+	i8_kind
+	i16_kind
+	i32_kind
+	i64_kind
+	u8_kind
+	u16_kind
+	u32_kind
+	u64_kind
+	f32_kind
+	f64_kind
+	str_kind
+	nil_kind
+	pointer
+	slice
+	array
+	map_kind
+	struct_kind
+	interface_kind
+	func
+	tuple
+	any_kind
+}
+
+pub type AttrInstance struct {
+	pub ty    *Type
+	pub value *ConstVal
+}
+
+pub type FieldInfo struct {
+	pub name      str
+	pub ty        *Type
+	pub is_public bool
+	pub attrs     []AttrInstance
+}
+
+pub type StructInfo struct {
+	pub pkg              i64
+	pub name             str
+	pub is_public        bool
+	pub is_attr          bool
+	pub is_packed        bool // set by @unsafe.Packed
+	pub is_vector        bool // simd.V128, which codegen keeps in a vector register
+	pub fields           []*FieldInfo
+	pub field_map        map[str]i64
+	pub methods          map[str]*syntax.FuncDecl
+	pub attrs            []AttrInstance
+	pub generic_template str
+	pub generic_args     []*Type
+}
+
+pub type MethodSig struct {
+	pub name        str
+	pub params      []*Type
+	pub result      *Type
+	pub is_variadic bool // the last parameter is `...T`, held as `[]T`
+}
+
+pub type InterfaceInfo struct {
+	pub pkg              i64
+	pub name             str
+	pub is_public        bool
+	pub methods          []*MethodSig
+	pub method_map       map[str]i64
+	pub generic_template str
+	pub generic_args     []*Type
+}
+
+pub type VariantInfo struct {
+	pub name    str
+	pub int     i64 // the value, when the backing type is signed
+	pub uint    u64 // the value, when the backing type is unsigned
+	pub payload *Type // the type of the value it carries, or nil
+}
+
+// An enum without payloads shares the kind, and so the representation, of its
+// backing integer type, but is a distinct type: sema rejects arithmetic and
+// mixing with integers.
+//
+// An enum whose variants carry payloads is a struct: its tag (the backing type),
+// then ptr_slots pointer words and scalar_slots 8-byte scalar words. A payload is
+// stored word by word, its pointer words in the pointer slots and its other words
+// in the scalar slots, both from the start, so every word of the struct holds a
+// pointer whatever the tag, or never does, as the collector's descriptor says.
+pub type EnumInfo struct {
+	pub pkg              i64
+	pub name             str
+	pub is_public        bool
+	pub backing          *Type
+	pub variants         []*VariantInfo
+	pub variant_map      map[str]i64
+	pub methods          map[str]*syntax.FuncDecl
+	pub attrs            []AttrInstance
+	pub has_payloads     bool
+	pub ptr_slots        u64
+	pub scalar_slots     u64
+	pub generic_template str
+	pub generic_args     []*Type
+}
+
+// Every type exists once, so types are the same if their pointers are.
+pub type Type struct {
+	pub id             i64 // unique, and never 0
+	pub kind           Kind
+	pub name           str
+	pub elem           *Type // of a pointer, slice or array
+	pub array_len      u64
+	pub key            *Type // of a map
+	pub val            *Type // of a map
+	pub struct_info    *StructInfo // of a struct, and an enum with payloads
+	pub interface_info *InterfaceInfo
+	pub enum_info      *EnumInfo // of an enum, whose kind is that of its backing type
+	pub func_params    []*Type
+	pub func_result    *Type // void, a single type or a tuple
+	pub func_variadic  bool // the last parameter is `...T`, held as `[]T`
+	pub tuple_elems    []*Type
+	pointer_type       *Type // caches of the types made of this one
+	slice_type         *Type
+	map_types          map[*Type]*Type
+}
+
+pub fn (t *Type) is_void() bool {
+	return t.kind == .void_kind
+}
+
+pub fn (t *Type) is_bool() bool {
+	return t.kind == .bool_kind
+}
+
+pub fn (t *Type) is_string() bool {
+	return t.kind == .str_kind
+}
+
+pub fn (t *Type) is_nil() bool {
+	return t.kind == .nil_kind
+}
+
+pub fn (t *Type) is_pointer() bool {
+	return t.kind == .pointer
+}
+
+pub fn (t *Type) is_slice() bool {
+	return t.kind == .slice
+}
+
+pub fn (t *Type) is_array() bool {
+	return t.kind == .array
+}
+
+pub fn (t *Type) is_map() bool {
+	return t.kind == .map_kind
+}
+
+pub fn (t *Type) is_struct() bool {
+	return t.kind == .struct_kind
+}
+
+pub fn (t *Type) is_interface() bool {
+	return t.kind == .interface_kind
+}
+
+pub fn (t *Type) is_func() bool {
+	return t.kind == .func
+}
+
+pub fn (t *Type) is_tuple() bool {
+	return t.kind == .tuple
+}
+
+pub fn (t *Type) is_any() bool {
+	return t.kind == .any_kind
+}
+
+pub fn (t *Type) is_enum() bool {
+	return t.enum_info != nil
+}
+
+pub fn (t *Type) is_payload_enum() bool {
+	return t.enum_info != nil && t.enum_info.has_payloads
+}
+
+// Reports whether t is a struct the program declares, not an enum with payloads.
+pub fn (t *Type) is_user_struct() bool {
+	return t.kind == .struct_kind && t.enum_info == nil
+}
+
+// Reports whether t is a declared struct or enum, which may have methods.
+pub fn (t *Type) can_have_methods() bool {
+	return t.is_user_struct() || t.is_enum()
+}
+
+// Returns the package that declares a struct or enum.
+pub fn (t *Type) owner_pkg() i64 {
+	if t.is_enum() {
+		return t.enum_info.pkg
+	}
+	return t.struct_info.pkg
+}
+
+pub fn (t *Type) methods() map[str]*syntax.FuncDecl {
+	if t.is_enum() {
+		return t.enum_info.methods
+	}
+	return t.struct_info.methods
+}
+
+pub fn (t *Type) generic_args() []*Type {
+	if t.is_enum() {
+		return t.enum_info.generic_args
+	}
+	return t.struct_info.generic_args
+}
+
+pub fn (t *Type) is_signed() bool {
+	switch t.kind {
+	case .i8_kind, .i16_kind, .i32_kind, .i64_kind:
+		return true
+	default:
+		return false
+	}
+}
+
+pub fn (t *Type) is_unsigned() bool {
+	switch t.kind {
+	case .u8_kind, .u16_kind, .u32_kind, .u64_kind:
+		return true
+	default:
+		return false
+	}
+}
+
+pub fn (t *Type) is_integer() bool {
+	return t.is_signed() || t.is_unsigned()
+}
+
+pub fn (t *Type) is_float() bool {
+	return t.kind == .f32_kind || t.kind == .f64_kind
+}
+
+pub fn (t *Type) is_numeric() bool {
+	return t.is_integer() || t.is_float()
+}
+
+// Reports whether t is an integer that arithmetic applies to: not an enum.
+pub fn (t *Type) is_plain_integer() bool {
+	return t.is_integer() && !t.is_enum()
+}
+
+pub fn (t *Type) is_plain_numeric() bool {
+	return t.is_numeric() && !t.is_enum()
+}
+
+pub fn (t *Type) bit_width() i64 {
+	switch t.kind {
+	case .bool_kind, .i8_kind, .u8_kind:
+		return 8
+	case .i16_kind, .u16_kind:
+		return 16
+	case .i32_kind, .u32_kind, .f32_kind:
+		return 32
+	case .i64_kind, .u64_kind, .f64_kind:
+		return 64
+	default:
+		return 0
+	}
+}
+
+// Reports whether == applies to values of type t, which can then be map keys.
+pub fn (t *Type) is_comparable() bool {
+	if t.is_bool() || t.is_numeric() || t.is_string() || t.is_pointer() {
+		return true
+	}
+	if !t.is_payload_enum() && !t.is_array() {
+		return false
+	}
+	return comparable_inside(t, map[*Type]bool{})
+}
+
+fn comparable_inside(t *Type, visiting map[*Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	if t.is_bool() || t.is_numeric() || t.is_string() || t.is_pointer() {
+		return true
+	}
+	if t.is_array() {
+		return comparable_inside(t.elem, visiting)
+	}
+	if !t.is_payload_enum() {
+		return false
+	}
+	if visiting[t] {
+		return true
+	}
+	visiting[t] = true
+	defer delete(visiting, t)
+	for _, v := range t.enum_info.variants {
+		if v.payload != nil && !comparable_inside(v.payload, visiting) {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_nilable(t *Type) bool {
+	return t != nil && (t.is_pointer() || t.is_slice() || t.is_map() || t.is_interface() || t.is_func() || t.is_any())
+}
+
+// Reports whether t holds references that the collector traces.
+pub fn (t *Type) has_traced_refs() bool {
+	return t.traced_ref_count() != 0
+}
+
+// Reports whether t is, or has a field that is, an array holding traced references.
+pub fn (t *Type) has_traced_array() bool {
+	if t.is_array() {
+		return t.has_traced_refs()
+	}
+	if t.is_struct() {
+		for _, f := range t.struct_info.fields {
+			if f.ty.has_traced_array() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Returns the number of words in a value of type t that the collector traces,
+// saturating at the largest u64.
+pub fn (t *Type) traced_ref_count() u64 {
+	if t.is_array() {
+		if t.array_len == 0 {
+			return 0
+		}
+		per_elem := t.elem.traced_ref_count()
+		if per_elem != 0 && t.array_len > max_u64 / per_elem {
+			return max_u64
+		}
+		return per_elem * t.array_len
+	}
+	if t.is_struct() {
+		total := u64(0)
+		for _, f := range t.struct_info.fields {
+			n := f.ty.traced_ref_count()
+			if n > max_u64 - total {
+				return max_u64
+			}
+			total += n
+		}
+		return total
+	}
+	if t.is_bool() || t.is_numeric() {
+		return 0
+	}
+	return 1
+}
+
+pub type Layout struct {
+	pub size  u64
+	pub align u64
+}
+
+fn larger(a u64, b u64) u64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+fn round_up(n u64, align u64) u64 {
+	return (n + align - 1) / align * align
+}
+
+// Returns the size and alignment of t, which is nil after an error. They match
+// what LLVM computes for the supported targets, which are all 64-bit.
+pub fn (t *Type) layout() Layout {
+	if t == nil {
+		return Layout{align: 1}
+	}
+	switch t.kind {
+	case .bool_kind:
+		return Layout{size: 1, align: 1}
+	case .str_kind, .func, .interface_kind, .any_kind:
+		return Layout{size: 16, align: 8}
+	case .slice:
+		return Layout{size: 24, align: 8}
+	case .array:
+		elem := t.elem.layout()
+		return Layout{size: elem.size * t.array_len, align: elem.align}
+	case .struct_kind:
+		info := t.struct_info
+		if info.is_vector {
+			return Layout{size: 16, align: 16}
+		}
+		out := Layout{align: 1}
+		for _, field := range info.fields {
+			f := field.ty.layout()
+			align := f.align
+			if info.is_packed {
+				align = 1
+			}
+			out.size = round_up(out.size, align) + f.size
+			out.align = larger(out.align, align)
+		}
+		out.size = round_up(out.size, out.align)
+		return out
+	default:
+		if t.is_numeric() {
+			bytes := u64(t.bit_width() / 8)
+			return Layout{size: bytes, align: bytes}
+		}
+		return Layout{size: 8, align: 8} // pointers and maps
+	}
+}
+
+// Reports whether every address is suitably aligned for a value of type t.
+pub fn (t *Type) is_byte_aligned() bool {
+	if t == nil {
+		return true // already diagnosed
+	}
+	if t.is_array() {
+		return t.elem.is_byte_aligned()
+	}
+	if t.is_struct() {
+		if t.struct_info.is_packed {
+			return true
+		}
+		for _, f := range t.struct_info.fields {
+			if !f.ty.is_byte_aligned() {
+				return false
+			}
+		}
+		return true
+	}
+	return t.is_bool() || t.is_integer() && t.bit_width() == 8
+}
+
+// Returns the 8-byte words of a value of type t, which an enum with payloads
+// stores it in: true for each word the collector traces as a pointer.
+pub fn (t *Type) payload_words() []bool {
+	words := make([]bool, i64((t.layout().size + 7) / 8))
+	mark_traced_words(t, 0, words)
+	return words
+}
+
+fn mark_traced_words(t *Type, base u64, words []bool) void {
+	if t.is_pointer() || t.is_map() || t.is_slice() || t.is_string() {
+		words[i64(base / 8)] = true
+	} else if t.is_func() || t.is_interface() || t.is_any() {
+		words[i64(base / 8) + 1] = true
+	} else if t.is_array() {
+		if t.elem.traced_ref_count() == 0 {
+			return
+		}
+		stride := t.elem.layout().size
+		for i := range i64(t.array_len) {
+			mark_traced_words(t.elem, base + u64(i) * stride, words)
+		}
+	} else if t.is_struct() {
+		off := u64(0)
+		for _, f := range t.struct_info.fields {
+			fl := f.ty.layout()
+			if !t.struct_info.is_packed {
+				off = round_up(off, fl.align)
+			}
+			mark_traced_words(f.ty, base + off, words)
+			off += fl.size
+		}
+	}
+}
+
+// Appends the ids of types to a cache key.
+fn add_type_ids(key []u8, types []*Type) []u8 {
+	for _, t := range types {
+		id := u64(0)
+		if t != nil {
+			id = u64(t.id)
+		}
+		for id >= 128 {
+			key = append(key, u8(id & 127) | 128)
+			id >>= 7
+		}
+		key = append(key, u8(id))
+	}
+	return key
+}
+
+fn type_name(t *Type) str {
+	if t == nil {
+		return "<err>"
+	}
+	return t.name
+}
+
+fn type_names(types []*Type) str {
+	var out []u8
+	for i, t := range types {
+		if i > 0 {
+			out = append(out, ...", ")
+		}
+		out = append(out, ...type_name(t))
+	}
+	return str(out)
+}
+
+// Makes the types of a program.
+pub type Types struct {
+	last_id     i64
+	pub void_t  *Type
+	pub bool_t  *Type
+	pub i8_t    *Type
+	pub i16_t   *Type
+	pub i32_t   *Type
+	pub i64_t   *Type
+	pub u8_t    *Type
+	pub u16_t   *Type
+	pub u32_t   *Type
+	pub u64_t   *Type
+	pub f32_t   *Type
+	pub f64_t   *Type
+	pub str_t   *Type
+	pub nil_t   *Type
+	pub any_t   *Type
+	pub error_t *Type
+	pub maps    []*Type // in the order in which the program mentions them
+	builtins    map[str]*Type
+	arrays      map[str]*Type
+	tuples      map[str]*Type
+	funcs       map[str]*Type
+}
+
+fn new_types() *Types {
+	t := &Types{builtins: map[str]*Type{}, arrays: map[str]*Type{}, tuples: map[str]*Type{}, funcs: map[str]*Type{}}
+	t.void_t = t.primitive(.void_kind, "void")
+	t.bool_t = t.primitive(.bool_kind, "bool")
+	t.i8_t = t.primitive(.i8_kind, "i8")
+	t.i16_t = t.primitive(.i16_kind, "i16")
+	t.i32_t = t.primitive(.i32_kind, "i32")
+	t.i64_t = t.primitive(.i64_kind, "i64")
+	t.u8_t = t.primitive(.u8_kind, "u8")
+	t.u16_t = t.primitive(.u16_kind, "u16")
+	t.u32_t = t.primitive(.u32_kind, "u32")
+	t.u64_t = t.primitive(.u64_kind, "u64")
+	t.f32_t = t.primitive(.f32_kind, "f32")
+	t.f64_t = t.primitive(.f64_kind, "f64")
+	t.str_t = t.primitive(.str_kind, "str")
+	t.any_t = t.primitive(.any_kind, "any")
+	t.nil_t = t.add(&Type{kind: .nil_kind, name: "nil"})
+	t.error_t = t.make_interface(-1, "error", true)
+	info := t.error_t.interface_info
+	info.methods = []*MethodSig{&MethodSig{name: "error", result: t.str_t}}
+	info.method_map["error"] = 0
+	t.builtins["error"] = t.error_t
+	return t
+}
+
+fn (r *Types) add(t *Type) *Type {
+	r.last_id++
+	t.id = r.last_id
+	return t
+}
+
+fn (r *Types) primitive(kind Kind, name str) *Type {
+	t := r.add(&Type{kind: kind, name: name})
+	r.builtins[name] = t
+	return t
+}
+
+// Returns the builtin type called name, or nil.
+pub fn (r *Types) builtin(name str) *Type {
+	return r.builtins[name]
+}
+
+pub fn (r *Types) pointer_to(elem *Type) *Type {
+	if elem.pointer_type == nil {
+		elem.pointer_type = r.add(&Type{kind: .pointer, name: "*" + elem.name, elem: elem})
+	}
+	return elem.pointer_type
+}
+
+pub fn (r *Types) slice_of(elem *Type) *Type {
+	if elem.slice_type == nil {
+		elem.slice_type = r.add(&Type{kind: .slice, name: "[]" + elem.name, elem: elem})
+	}
+	return elem.slice_type
+}
+
+pub fn (r *Types) array_of(elem *Type, len u64) *Type {
+	key := fmt.sprintf("%d,%d", elem.id, len)
+	found, ok := r.arrays[key]
+	if ok {
+		return found
+	}
+	t := r.add(&Type{kind: .array, name: fmt.sprintf("[%d]%s", len, elem.name), elem: elem, array_len: len})
+	r.arrays[key] = t
+	return t
+}
+
+pub fn (r *Types) map_of(key *Type, val *Type) *Type {
+	if key.map_types == nil {
+		key.map_types = map[*Type]*Type{}
+	}
+	found, ok := key.map_types[val]
+	if ok {
+		return found
+	}
+	t := r.add(&Type{kind: .map_kind, name: "map[" + key.name + "]" + val.name, key: key, val: val})
+	key.map_types[val] = t
+	r.maps = append(r.maps, t)
+	return t
+}
+
+fn (r *Types) make_struct(pkg i64, name str, is_public bool, is_attr bool) *Type {
+	info := &StructInfo{
+		pkg: pkg, name: name, is_public: is_public, is_attr: is_attr,
+		field_map: map[str]i64{}, methods: map[str]*syntax.FuncDecl{},
+	}
+	return r.add(&Type{kind: .struct_kind, name: name, struct_info: info})
+}
+
+fn (r *Types) make_interface(pkg i64, name str, is_public bool) *Type {
+	info := &InterfaceInfo{pkg: pkg, name: name, is_public: is_public, method_map: map[str]i64{}}
+	return r.add(&Type{kind: .interface_kind, name: name, interface_info: info})
+}
+
+// Makes an enum whose backing type is not known yet.
+fn (r *Types) make_enum(pkg i64, name str, is_public bool) *Type {
+	info := &EnumInfo{
+		pkg: pkg, name: name, is_public: is_public,
+		variant_map: map[str]i64{}, methods: map[str]*syntax.FuncDecl{},
+	}
+	return r.add(&Type{kind: .u8_kind, name: name, enum_info: info})
+}
+
+// Represents an enum with payloads as a struct, whose fields are set later.
+fn (r *Types) make_enum_struct(t *Type) void {
+	info := t.enum_info
+	t.kind = .struct_kind
+	t.struct_info = &StructInfo{
+		pkg: info.pkg, name: info.name, is_public: info.is_public,
+		field_map: map[str]i64{}, methods: map[str]*syntax.FuncDecl{},
+	}
+}
+
+pub fn (r *Types) tuple_of(elems []*Type) *Type {
+	if len(elems) == 0 {
+		return r.void_t
+	}
+	if len(elems) == 1 {
+		return elems[0]
+	}
+	key := str(add_type_ids(nil, elems))
+	found, ok := r.tuples[key]
+	if ok {
+		return found
+	}
+	t := r.add(&Type{kind: .tuple, name: "(" + type_names(elems) + ")", tuple_elems: elems})
+	r.tuples[key] = t
+	return t
+}
+
+// Returns the type of a function. A variadic one holds its last parameter as a
+// slice `[]T`. No result is the same as void.
+pub fn (r *Types) func_of(params []*Type, result *Type, variadic bool) *Type {
+	if result == nil {
+		result = r.void_t
+	}
+	variadic = variadic && len(params) > 0
+	var bytes []u8
+	if variadic {
+		bytes = append(bytes, 1)
+	}
+	key := str(add_type_ids(add_type_ids(bytes, []*Type{result}), params))
+	if !variadic {
+		key = " " + key
+	}
+	found, ok := r.funcs[key]
+	if ok {
+		return found
+	}
+	name := []u8("fn(")
+	for i, p := range params {
+		if i > 0 {
+			name = append(name, ...", ")
+		}
+		if variadic && i + 1 == len(params) && p != nil && p.is_slice() {
+			name = append(name, ..."...")
+			p = p.elem
+		}
+		name = append(name, ...type_name(p))
+	}
+	name = append(name, ')')
+	if !result.is_void() {
+		name = append(name, ' ')
+		name = append(name, ...result.name)
+	}
+	t := r.add(&Type{kind: .func, name: str(name), func_params: params, func_result: result, func_variadic: variadic})
+	r.funcs[key] = t
+	return t
+}

@@ -1,0 +1,370 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"slices"
+)
+
+// Returns the variable to use for something that is declared: v, if it was
+// checked before, or a new one. What refers to v stays valid.
+fn renew(v *Variable, name str, t *Type, span syntax.Span) *Variable {
+	if v == nil {
+		v = &Variable{}
+	}
+	v.name = name
+	v.ty = t
+	v.span = span
+	v.track_unused = true
+	v.type_switch = nil
+	return v
+}
+
+// Returns v if it has storage of its own in a function.
+fn (v *Variable) local() *Variable {
+	if v.is_global || v.is_comptime {
+		return nil
+	}
+	return v
+}
+
+// Records that the current closures and iterator bodies use the variable v
+// from the scope at the index scope, if it is outside of them.
+fn (c *Checker) record_capture(v *Variable, scope i64) void {
+	if scope == 0 || len(c.frames) == 0 || v.local() == nil {
+		return
+	}
+	last := c.frames[len(c.frames) - 1]
+	crosses := scope < last.scope_base
+	for _, iter := range last.iters {
+		crosses = crosses || scope < iter.scope_base
+	}
+	if !crosses {
+		return // local to the current body
+	}
+	owner := 0
+	for i, frame := range c.frames {
+		if scope >= frame.scope_base {
+			owner = i
+		}
+	}
+	v.escapes = true
+	for i, frame := range c.frames {
+		if i < owner {
+			continue
+		}
+		if i > owner && !slices.contains(frame.captures, v) {
+			frame.captures = append(frame.captures, v)
+		}
+		for _, iter := range frame.iters {
+			if scope < iter.scope_base && !slices.contains(iter.captures, v) {
+				iter.captures = append(iter.captures, v)
+			}
+		}
+	}
+}
+
+// Reads the attributes of a function into its signature: those of std/hint and
+// @source.TrackCaller. Functions take no other attributes.
+fn (c *Checker) check_func_hints(func *syntax.FuncDecl) void {
+	if len(func.attrs) == 0 {
+		return
+	}
+	attrs := c.check_attrs(func.attrs, .function, nil)
+	sig := c.res.sigs[func]
+	if sig == nil {
+		return
+	}
+	hints := FuncHints{}
+	for _, spec := range attrs {
+		info := spec.ty.struct_info
+		switch c.res.packages[info.pkg].std_path + "." + info.name {
+		case "source.TrackCaller":
+			if func.is_intrinsic {
+				c.error(func.span, fmt.sprintf(
+					"function '%s' is an intrinsic and cannot use '@source.TrackCaller'", func.name,
+				))
+			} else if func.is_extern || func.is_exported {
+				c.error(func.span, fmt.sprintf(
+					"function '%s' is 'extern' and cannot use '@source.TrackCaller'", func.name,
+				))
+			} else {
+				sig.track_caller = true
+			}
+		case "runtime.NoSplitStack":
+			hints.no_split_stack = true
+		case "runtime.NoBuiltins":
+			hints.no_builtins = true
+		case "unsafe.NoEscape":
+			hints.no_escape = true
+		case "simd.Target":
+			hints.target_features = spec.value.elems[0].text
+		case "hint.Cold":
+			hints.cold = true
+		case "hint.NoInline":
+			hints.no_inline = true
+		case "hint.PreserveMost":
+			hints.preserve_most = true
+		default:
+			c.error(func.span, fmt.sprintf(
+				"attribute '@%s' cannot be applied to a function; functions only take the attributes of std/hint and '@source.TrackCaller'",
+				spec.ty.name,
+			))
+		}
+	}
+	sig.hints = hints
+	// The runtime agrees on its functions' conventions with the compiler.
+	if !hints.cold && !hints.no_inline && !hints.preserve_most || c.res.packages[sig.pkg].std_path == "runtime" {
+		return
+	}
+	reason := ""
+	if func.is_intrinsic {
+		reason = "is an intrinsic and cannot take code generation hints"
+	} else if func.is_extern && !func.is_exported {
+		reason = "is defined outside Baf and cannot take code generation hints"
+	} else if hints.cold && hints.no_inline {
+		reason = "does not need '@hint.NoInline', because '@hint.Cold' already keeps it out of line"
+	} else if hints.preserve_most && func.is_exported {
+		reason = "is called from outside Baf and cannot use '@hint.PreserveMost'"
+	} else if hints.preserve_most && func.receiver != nil {
+		reason = "is a method and cannot use '@hint.PreserveMost'"
+	} else if hints.preserve_most && len(func.type_params) > 0 {
+		reason = "is generic and cannot use '@hint.PreserveMost'"
+	}
+	if reason != "" {
+		c.error(func.span, fmt.sprintf("function '%s' %s", func.name, reason))
+		sig.hints = FuncHints{}
+	}
+}
+
+// source.caller() reads the hidden location argument of a tracked function, which a closure does not have.
+fn (c *Checker) check_source_caller(n *syntax.Call) void {
+	if len(c.frames) > 0 && c.frames[len(c.frames) - 1].closure != nil {
+		c.error(n.callee.span, "'source.caller()' cannot be called in a closure")
+	} else if c.current_func == nil || len(c.frames) != 1 || !c.res.sigs[c.current_func].track_caller {
+		c.error(
+			n.callee.span,
+			"'source.caller()' can only be called in a function annotated with '@source.TrackCaller'",
+		)
+	}
+}
+
+fn (c *Checker) error_count() i64 {
+	count := 0
+	for _, d := range c.diag.all {
+		if !d.is_warning {
+			count++
+		}
+	}
+	return count
+}
+
+// Declares the parameters of a function or closure. old has their variables
+// from an earlier check, if any.
+fn (c *Checker) declare_params(params []syntax.Param, types []*Type, old []*Variable) []*Variable {
+	vars := make([]*Variable, len(params))
+	for i := range params {
+		p := &params[i]
+		if types[i] == nil {
+			continue
+		}
+		var v *Variable = nil
+		if i < len(old) {
+			v = old[i]
+		}
+		v = renew(v, p.name, types[i], p.span)
+		v.track_unused = false
+		vars[i] = v
+		c.declare(v, p.span)
+	}
+	return vars
+}
+
+fn (c *Checker) check_stmts(stmts []*syntax.Stmt) void {
+	for _, s := range stmts {
+		c.check_stmt(s)
+	}
+}
+
+// Checks the body of a function whose signature is known.
+fn (c *Checker) check_function(func *syntax.FuncDecl) void {
+	sig := c.res.sigs[func]
+	sig.source_file = c.diag.file
+	c.func_states[func] = .checking
+	errors := c.error_count()
+	outer := c.current_func
+	c.current_func = func
+	c.frames = append(c.frames, &Frame{scope_base: len(c.scopes), result: sig.result})
+	c.push_scope()
+	if func.receiver != nil && sig.receiver != nil {
+		r := func.receiver
+		v := renew(c.res.receiver_vars[func], r.name, sig.receiver, r.span)
+		v.track_unused = false
+		c.res.receiver_vars[func] = v
+		c.declare(v, r.name_span)
+	}
+	c.res.param_vars[func] = c.declare_params(func.params, sig.params, c.res.param_vars[func])
+	if func.body != nil {
+		c.check_stmts(func.body.stmts)
+		if sig.result != nil && !sig.result.is_void() && !c.block_ends(func.body, false) {
+			c.error(func.span, fmt.sprintf("missing return at end of function '%s'", func.name))
+		}
+	}
+	c.pop_scope()
+	c.frames = c.frames[:len(c.frames) - 1]
+	c.current_func = outer
+	c.func_states[func] = .checked
+	if c.error_count() != errors {
+		c.func_states[func] = .failed
+	}
+	if len(c.frames) == 0 {
+		// Escaped locals are kept on the heap. Runtime-mode functions cannot allocate, so
+		// the runtime-mode check rejects their large locals instead.
+		if !func.is_runtime {
+			for _, v := range c.large_locals {
+				v.escapes = true
+			}
+		}
+		c.large_locals = nil
+	}
+}
+
+// Checks that the current function can return an error, for a `try` at span.
+fn (c *Checker) check_error_propagation(span syntax.Span) bool {
+	frame := c.frames[len(c.frames) - 1]
+	// The error returns through every iterator loop around it.
+	for _, iter := range frame.iters {
+		iter.may_return = true
+	}
+	if frame.infer_result && !frame.saw_return {
+		c.error(span, "cannot use 'try' in closure without an explicit return type")
+		return false
+	}
+	if frame.result == c.types.error_t || c.ends_in_error(frame.result) {
+		return true
+	}
+	c.error(span, "cannot use 'try' inside function whose return type does not end in 'error'")
+	return false
+}
+
+// Reports whether t is several results of which the last is an error.
+fn (c *Checker) ends_in_error(t *Type) bool {
+	return t != nil && t.is_tuple() && len(t.tuple_elems) >= 2 &&
+		t.tuple_elems[len(t.tuple_elems) - 1] == c.types.error_t
+}
+
+// Returns the type of the results in the tuple t without the last one.
+fn (c *Checker) without_last(t *Type) *Type {
+	if len(t.tuple_elems) == 2 {
+		return t.tuple_elems[0]
+	}
+	return c.types.tuple_of(append([]*Type{}, ...t.tuple_elems[:len(t.tuple_elems) - 1]))
+}
+
+fn (c *Checker) check_block(block *syntax.Block) void {
+	c.push_scope()
+	c.check_stmts(block.stmts)
+	c.pop_scope()
+}
+
+// Checks a function literal, whose parameters and result can get their types from hint.
+fn (c *Checker) check_func_lit(lit *syntax.FuncLit, e *syntax.Expr, hint *ClosureHint) *Type {
+	types := make([]*Type, len(lit.params))
+	for i := range lit.params {
+		p := &lit.params[i]
+		var t *Type = nil
+		if p.param_type != nil {
+			t = c.resolve_param(p)
+		} else if hint != nil && i < len(hint.params) && hint.params[i] != nil {
+			t = hint.params[i]
+		} else {
+			c.error(p.span, fmt.sprintf(
+				"cannot infer type for closure parameter '%s' (add an explicit type annotation)", p.name,
+			))
+		}
+		if t != nil && t.is_void() {
+			c.error(p.span, "parameter cannot have type 'void'")
+		} else if t != nil && t.is_tuple() {
+			c.error(p.span, "parameter cannot have tuple type")
+		}
+		types[i] = t
+	}
+	var expected *Type = nil
+	if lit.result != nil {
+		expected = c.resolve(lit.result)
+	} else if hint != nil && hint.has_result {
+		expected = hint.result
+	}
+	if c.current_attr != nil && len(c.frames) == c.attr_frame_depth {
+		if lit.result != nil && expected == nil {
+			return nil
+		}
+		return c.declare_attr_lambda(lit, e, types, expected)
+	}
+	frame := &Frame{scope_base: len(c.scopes), closure: lit, result: expected}
+	if expected == nil {
+		if lit.body_expr != nil {
+			frame.result = c.types.void_t
+		} else {
+			frame.infer_result = true
+		}
+	}
+	c.frames = append(c.frames, frame)
+	c.push_scope()
+	c.res.lit_param_vars[lit] = c.declare_params(lit.params, types, c.res.lit_param_vars[lit])
+	result := c.types.void_t
+	if lit.body_expr != nil {
+		result = c.check_lit_expr(lit, expected)
+	} else if lit.body != nil {
+		c.check_stmts(lit.body.stmts)
+		if frame.result != nil {
+			result = frame.result
+		}
+		if !result.is_void() && !c.block_ends(lit.body, false) {
+			c.error(e.span, "missing return at end of function literal")
+		}
+	}
+	c.pop_scope()
+	is_variadic := len(lit.params) > 0 && lit.params[len(lit.params) - 1].is_variadic
+	t := c.types.func_of(types, result, is_variadic)
+	c.res.closure_types[lit] = t
+	c.record_hover(lit.arrow_span, t, "")
+	c.res.closure_captures[lit] = frame.captures
+	c.frames = c.frames[:len(c.frames) - 1]
+	return t
+}
+
+// Checks the body of `(x) => expr`, and returns the type of its result.
+fn (c *Checker) check_lit_expr(lit *syntax.FuncLit, expected *Type) *Type {
+	body := lit.body_expr
+	void := c.types.void_t
+	hint := expected
+	if expected != nil && expected.is_void() {
+		hint = nil
+	}
+	t := c.check_expr(body, hint)
+	if lit.result != nil {
+		if expected == nil {
+			return void
+		}
+		if expected.is_void() {
+			if t != nil && !t.is_void() {
+				c.error(body.span, "void closure expression body cannot return a value")
+			}
+		} else if t != nil && !c.is_assignable(expected, body) {
+			c.error(body.span, fmt.sprintf(
+				"cannot return '%s' from closure returning '%s'", t.name, expected.name,
+			))
+		}
+		return expected
+	}
+	if t == nil {
+		return void
+	}
+	if hint != nil && c.is_assignable(hint, body) {
+		return hint
+	}
+	if t.is_nil() {
+		c.error(body.span, "cannot infer return type for closure returning 'nil'")
+		return void
+	}
+	return t
+}

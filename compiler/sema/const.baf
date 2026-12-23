@@ -1,0 +1,757 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// Returns a value of type t whose bits are all zero.
+fn zero_const(t *Type) *ConstVal {
+	v := &ConstVal{ty: t}
+	if t != nil && t.is_struct() {
+		for _, f := range t.struct_info.fields {
+			v.elems = append(v.elems, zero_const(f.ty))
+		}
+	} else if t != nil && t.is_array() && t.array_len > 0 {
+		zero := zero_const(t.elem)
+		v.elems = make([]*ConstVal, i64(t.array_len))
+		for i := range v.elems {
+			v.elems[i] = zero
+		}
+	}
+	return v
+}
+
+// Returns raw as a value of the numeric type t.
+fn int_const(t *Type, raw u64) *ConstVal {
+	if t.is_float() {
+		return &ConstVal{ty: t, float: f64(raw)}
+	}
+	if t.is_signed() {
+		return &ConstVal{ty: t, int: i64(raw)}
+	}
+	return &ConstVal{ty: t, uint: raw}
+}
+
+fn (c *Checker) bool_const(value bool) *ConstVal {
+	return &ConstVal{ty: c.types.bool_t, is_true: value}
+}
+
+fn (c *Checker) str_const(value str) *ConstVal {
+	return &ConstVal{ty: c.types.str_t, text: value}
+}
+
+// Converts a numeric constant as a conversion does at runtime. Returns nil if
+// either type is not numeric.
+fn convert_const(v *ConstVal, to *Type) *ConstVal {
+	if v.ty == nil || to == nil || !v.ty.is_numeric() || !to.is_plain_numeric() {
+		return nil
+	}
+	from := v.ty
+	if to.is_float() {
+		if from.is_float() {
+			return &ConstVal{ty: to, float: v.float}
+		}
+		if from.is_signed() {
+			return &ConstVal{ty: to, float: f64(v.int)}
+		}
+		return &ConstVal{ty: to, float: f64(v.uint)}
+	}
+	if to.is_signed() {
+		n := i64(v.uint)
+		if from.is_float() {
+			n = i64(v.float)
+		} else if from.is_signed() {
+			n = v.int
+		}
+		switch to.bit_width() {
+		case 8:
+			n = i64(i8(n))
+		case 16:
+			n = i64(i16(n))
+		case 32:
+			n = i64(i32(n))
+		default:
+		}
+		return &ConstVal{ty: to, int: n}
+	}
+	n := v.uint
+	if from.is_float() {
+		n = u64(v.float)
+	} else if from.is_signed() {
+		n = u64(v.int)
+	}
+	switch to.bit_width() {
+	case 8:
+		n &= 255
+	case 16:
+		n &= 65535
+	case 32:
+		n &= 4294967295
+	default:
+	}
+	return &ConstVal{ty: to, uint: n}
+}
+
+// Returns an integer constant extended to 64 bits.
+fn (v *ConstVal) bits() u64 {
+	if v.ty.is_signed() {
+		return u64(v.int)
+	}
+	return v.uint
+}
+
+// Folds an integer operation with the wrapping and shift behavior it has at
+// runtime. Operands are sign- or zero-extended to 64 bits. Returns an error
+// message if the operation is invalid.
+fn fold_int(op syntax.TokenKind, t *Type, a u64, b u64) (*ConstVal, str) {
+	signed := t.is_signed()
+	sa := i64(a)
+	sb := i64(b)
+	v := u64(0)
+	switch op {
+	case .plus:
+		v = a + b
+	case .minus:
+		v = a - b
+	case .star:
+		v = a * b
+	case .slash:
+		if b == 0 {
+			return nil, "division by zero in constant expression"
+		}
+		if !signed {
+			v = a / b
+		} else if sb == -1 {
+			v = 0 - a
+		} else {
+			v = u64(sa / sb)
+		}
+	case .percent:
+		if b == 0 {
+			return nil, "modulo by zero in constant expression"
+		}
+		if !signed {
+			v = a % b
+		} else if sb != -1 {
+			v = u64(sa % sb)
+		}
+	case .amp:
+		v = a & b
+	case .pipe:
+		v = a | b
+	case .caret:
+		v = a ^ b
+	case .shl, .shr:
+		if signed && sb < 0 {
+			return nil, "negative shift amount in constant expression"
+		}
+		if op == .shl {
+			if b < 64 {
+				v = a << b
+			}
+		} else if signed {
+			if b > 63 {
+				b = 63
+			}
+			v = u64(sa >> i64(b))
+		} else if b < 64 {
+			v = a >> b
+		}
+	default:
+		return nil, "unsupported operator in constant expression"
+	}
+	return convert_const(int_const(t, v), t), ""
+}
+
+// Reports whether two constants are equal. The second result is false if they
+// cannot be compared.
+fn const_equal(a *ConstVal, b *ConstVal) (bool, bool) {
+	t := a.ty
+	if t == nil || t != b.ty {
+		return false, false
+	}
+	if t.is_bool() {
+		return a.is_true == b.is_true, true
+	}
+	if t.is_string() {
+		return a.text == b.text, true
+	}
+	if t.is_float() {
+		return a.float == b.float, true
+	}
+	if t.is_payload_enum() && t.is_comparable() {
+		if len(a.elems) == 0 || len(b.elems) == 0 || a.elems[0].uint != b.elems[0].uint {
+			return false, true
+		}
+		if a.payload == nil && b.payload == nil {
+			return true, true
+		}
+		if a.payload == nil || b.payload == nil {
+			return false, false
+		}
+		return const_equal(a.payload, b.payload)
+	}
+	if t.is_array() && t.is_comparable() {
+		zero := zero_const(t.elem)
+		for i := range i64(t.array_len) {
+			x := zero
+			y := zero
+			if i < len(a.elems) {
+				x = a.elems[i]
+			}
+			if i < len(b.elems) {
+				y = b.elems[i]
+			}
+			eq, ok := const_equal(x, y)
+			if !ok || !eq {
+				return false, ok
+			}
+		}
+		return true, true
+	}
+	if t.is_signed() {
+		return a.int == b.int, true
+	}
+	if t.is_unsigned() {
+		return a.uint == b.uint, true
+	}
+	return false, false
+}
+
+// Like eval_const, but also converts to an interface and from nil in an attribute.
+fn (c *Checker) eval_const_as(e *syntax.Expr, to *Type, report bool) *ConstVal {
+	if c.current_attr == nil || to == nil {
+		return c.eval_const(e, to, report)
+	}
+	if e.is_nil_lit() {
+		return &ConstVal{ty: to}
+	}
+	if !to.is_interface() && !to.is_any() {
+		return c.eval_const(e, to, report)
+	}
+	value := c.eval_const(e, nil, report)
+	if value == nil || value.ty == to {
+		return value
+	}
+	if value.ty.is_interface() || value.ty.is_any() {
+		return nil
+	}
+	if value.ty.is_pointer() {
+		return &ConstVal{ty: to, elems: []*ConstVal{value}}
+	}
+	return &ConstVal{ty: to, object: &StaticObject{init: value, kind: .boxed}}
+}
+
+// Reports that e is no constant if report is set.
+fn (c *Checker) not_const(e *syntax.Expr, report bool, message str) *ConstVal {
+	if report {
+		c.error(e.span, message)
+	}
+	return nil
+}
+
+const not_const_message str = "expression is not a compile-time constant"
+
+// Records and returns the value of e.
+fn (c *Checker) const_result(e *syntax.Expr, v *ConstVal) *ConstVal {
+	c.res.expr_types[e] = v.ty
+	return v
+}
+
+// Returns the value of a constant expression, or nil if it has none, which is
+// an error if report is set. expected, if any, is the type that is wanted.
+fn (c *Checker) eval_const(e *syntax.Expr, expected *Type, report bool) *ConstVal {
+	if e == nil {
+		return nil
+	}
+	if expected != nil && expected.is_any() {
+		return c.not_const(e, report, "'any' values are only available at runtime")
+	}
+	known, is_known := c.res.comptime_values[e]
+	if is_known {
+		return known
+	}
+	enum_type, is_variant := c.check_variant(e, expected, report, false)
+	if is_variant {
+		if enum_type == nil {
+			return nil
+		}
+		return c.res.comptime_values[e]
+	}
+	if e.is_nil_lit() && is_nilable(expected) {
+		return c.const_result(e, zero_const(expected))
+	}
+	func := c.res.func_values[e]
+	if func != nil {
+		return &ConstVal{ty: c.res.expr_types[e], func: func}
+	}
+	switch e.node {
+	case .bool_lit(value):
+		return c.const_result(e, c.bool_const(value))
+	case .int_lit(lit):
+		t := c.types.i64_t
+		if expected != nil && expected.is_plain_numeric() {
+			t = expected
+		} else if lit.is_char {
+			t = c.types.u8_t
+		}
+		return c.const_result(e, int_const(t, lit.value))
+	case .float_lit(value):
+		t := c.types.f64_t
+		if expected != nil && expected.is_float() {
+			t = expected
+		}
+		return c.const_result(e, &ConstVal{ty: t, float: value})
+	case .string_lit(value):
+		return c.const_result(e, c.str_const(value))
+	case .ident(name):
+		value := c.lookup_const(name, true)
+		if value != nil {
+			return c.const_result(e, value)
+		}
+		return c.not_const(e, report, fmt.sprintf("identifier '%s' is not a compile-time constant", name))
+	case .unary(n):
+		return c.eval_const_unary(e, n, expected, report)
+	case .binary(n):
+		return c.eval_const_binary(e, n, expected, report)
+	case .field(n):
+		return c.eval_const_field(e, n, report)
+	case .array_lit(n):
+		t := c.check_array_lit(n, e.span)
+		if t == nil || len(n.elems) > i64(t.array_len) {
+			return nil
+		}
+		c.res.expr_types[e] = t
+		value := zero_const(t)
+		for i, elem := range n.elems {
+			value.elems[i] = c.eval_const_exact(elem, t.elem, report)
+			if value.elems[i] == nil {
+				return nil
+			}
+		}
+		return value
+	default:
+	}
+	// A slice is never a constant, but its literal must not be checked as a struct's.
+	// Other expected types leave a literal that was already checked as it is.
+	if expected != nil && expected.is_slice() {
+		shape_untyped_lit(e, expected)
+	}
+	switch e.node {
+	case .slice_lit(n):
+		if c.current_attr != nil {
+			return c.eval_const_slice(e, n, expected, report)
+		}
+	case .map_lit(n):
+		if c.current_attr != nil {
+			return c.eval_const_map(e, n, expected, report)
+		}
+	case .struct_lit(n):
+		return c.eval_const_struct(e, n, expected, report)
+	case .call(n):
+		value, handled := c.eval_const_call(e, n, report)
+		if handled {
+			return value
+		}
+	default:
+	}
+	return c.not_const(e, report, not_const_message)
+}
+
+// Returns the value of e if that has type t.
+fn (c *Checker) eval_const_exact(e *syntax.Expr, t *Type, report bool) *ConstVal {
+	value := c.eval_const_as(e, t, report)
+	if value == nil || value.ty != t {
+		return nil
+	}
+	return value
+}
+
+fn (c *Checker) eval_const_slice(e *syntax.Expr, n *syntax.SliceLit, expected *Type, report bool) *ConstVal {
+	t := c.check_expr(e, expected)
+	if t == nil {
+		return nil
+	}
+	count := len(n.elems)
+	if count == 0 {
+		return &ConstVal{ty: t, is_true: true}
+	}
+	elems := &ConstVal{ty: c.types.array_of(t.elem, u64(count))}
+	for _, elem := range n.elems {
+		value := c.eval_const_exact(elem, t.elem, report)
+		if value == nil {
+			return nil
+		}
+		elems.elems = append(elems.elems, value)
+	}
+	return &ConstVal{ty: t, int: count, uint: u64(count), object: &StaticObject{init: elems}, path: []u32{0}}
+}
+
+fn (c *Checker) eval_const_map(e *syntax.Expr, n *syntax.MapLit, expected *Type, report bool) *ConstVal {
+	t := c.check_expr(e, expected)
+	if t == nil {
+		return nil
+	}
+	entries := &ConstVal{ty: t}
+	for _, entry := range n.entries {
+		key := c.eval_const_exact(entry.key, t.key, report)
+		if key == nil {
+			return nil
+		}
+		val := c.eval_const_exact(entry.val, t.val, report)
+		if val == nil {
+			return nil
+		}
+		entries.elems = append(entries.elems, key, val)
+	}
+	return &ConstVal{ty: t, object: &StaticObject{init: entries, kind: .map_object}}
+}
+
+fn (c *Checker) eval_const_struct(e *syntax.Expr, n *syntax.StructLit, expected *Type, report bool) *ConstVal {
+	t := c.check_struct_lit(n, e.span, expected)
+	if t == nil || !t.is_struct() {
+		return nil
+	}
+	c.res.expr_types[e] = t
+	info := t.struct_info
+	value := zero_const(t)
+	for i := range n.fields {
+		index := i
+		if n.fields[0].name != "" {
+			found, ok := info.field_map[n.fields[i].name]
+			if !ok {
+				continue
+			}
+			index = found
+		} else if i >= len(info.fields) {
+			break
+		}
+		field := c.eval_const_exact(n.fields[i].value, info.fields[index].ty, report)
+		if field == nil {
+			return nil
+		}
+		value.elems[index] = field
+	}
+	return value
+}
+
+fn (c *Checker) eval_const_unary(e *syntax.Expr, n *syntax.Unary, expected *Type, report bool) *ConstVal {
+	if n.op == .amp && c.current_attr != nil && n.operand.as_struct_lit() != nil {
+		init := c.eval_const(n.operand, nil, report)
+		if init == nil {
+			return nil
+		}
+		return &ConstVal{ty: c.types.pointer_to(init.ty), object: &StaticObject{init: init}}
+	}
+	if n.op == .bang {
+		value := c.eval_const(n.operand, c.types.bool_t, report)
+		if value == nil {
+			return nil
+		}
+		if value.ty == nil || !value.ty.is_bool() {
+			return c.not_const(e, report, "operator '!' requires bool operand")
+		}
+		return c.const_result(e, c.bool_const(!value.is_true))
+	}
+	if n.op != .plus && n.op != .minus {
+		return c.not_const(e, report, not_const_message)
+	}
+	value := c.eval_const(n.operand, expected, report)
+	if value == nil {
+		return nil
+	}
+	if value.ty == nil || !value.ty.is_plain_numeric() {
+		return c.not_const(e, report, "unary arithmetic operator requires numeric constant")
+	}
+	if n.op == .minus {
+		if value.ty.is_float() {
+			value = &ConstVal{ty: value.ty, float: -value.float}
+		} else {
+			value = convert_const(int_const(value.ty, 0 - value.bits()), value.ty)
+		}
+	}
+	return c.const_result(e, value)
+}
+
+fn (c *Checker) eval_const_logical(e *syntax.Expr, n *syntax.Binary, report bool) *ConstVal {
+	message := "logical operator requires 'bool' operands"
+	left := c.eval_const(n.left, c.types.bool_t, report)
+	if left == nil {
+		return nil
+	}
+	if left.ty == nil || !left.ty.is_bool() {
+		return c.not_const(e, report, message)
+	}
+	if left.is_true == (n.op == .or_or) {
+		return c.const_result(e, c.bool_const(left.is_true))
+	}
+	right := c.eval_const(n.right, c.types.bool_t, report)
+	if right == nil {
+		return nil
+	}
+	if right.ty == nil || !right.ty.is_bool() {
+		return c.not_const(e, report, message)
+	}
+	return c.const_result(e, c.bool_const(right.is_true))
+}
+
+fn is_untyped_number(e *syntax.Expr) bool {
+	return e.is_int_lit() || e.is_float_lit()
+}
+
+// Returns less, equal or greater than 0 as a is to b, or false if they are not ordered.
+fn compare_consts(a *ConstVal, b *ConstVal) (i64, bool) {
+	if a.ty.is_float() {
+		if a.float < b.float {
+			return -1, true
+		}
+		if a.float > b.float {
+			return 1, true
+		}
+		return 0, a.float == b.float
+	}
+	less := a.uint < b.uint
+	equal := a.uint == b.uint
+	if a.ty.is_signed() {
+		less = a.int < b.int
+		equal = a.int == b.int
+	}
+	if less {
+		return -1, true
+	}
+	if equal {
+		return 0, true
+	}
+	return 1, true
+}
+
+fn (c *Checker) eval_const_binary(e *syntax.Expr, n *syntax.Binary, expected *Type, report bool) *ConstVal {
+	op := n.op
+	if op == .and_and || op == .or_or {
+		return c.eval_const_logical(e, n, report)
+	}
+	is_comparison := false
+	is_order := false
+	switch op {
+	case .eq, .neq:
+		is_comparison = true
+	case .lt, .le, .gt, .ge:
+		is_comparison = true
+		is_order = true
+	default:
+	}
+	var left *ConstVal = nil
+	var right *ConstVal = nil
+	if is_untyped_number(n.left) {
+		right = c.eval_const(n.right, expected, report)
+		if right == nil {
+			return nil
+		}
+		left = c.eval_const(n.left, right.ty, report)
+		if left == nil {
+			return nil
+		}
+	} else {
+		hint := expected
+		if is_comparison {
+			hint = nil
+		}
+		left = c.eval_const(n.left, hint, report)
+		if left == nil {
+			return nil
+		}
+		right = c.eval_const(n.right, left.ty, report)
+		if right == nil {
+			return nil
+		}
+	}
+	t := left.ty
+	if t != right.ty {
+		return c.not_const(e, report, fmt.sprintf(
+			"mismatched constant types '%s' and '%s'", t.name, right.ty.name,
+		))
+	}
+	if is_order {
+		if !t.is_plain_numeric() {
+			return c.not_const(e, report, "relational operator requires numeric constants")
+		}
+		order, ordered := compare_consts(left, right)
+		result := false
+		switch op {
+		case .lt:
+			result = order < 0
+		case .le:
+			result = order <= 0
+		case .gt:
+			result = order > 0
+		default:
+			result = order >= 0
+		}
+		return c.const_result(e, c.bool_const(result && ordered))
+	}
+	if is_comparison {
+		equal, ok := const_equal(left, right)
+		if !ok {
+			return c.not_const(e, report, fmt.sprintf("cannot compare constants of type '%s'", t.name))
+		}
+		return c.const_result(e, c.bool_const(equal == (op == .eq)))
+	}
+	if op == .plus && t.is_string() {
+		return c.const_result(e, c.str_const(left.text + right.text))
+	}
+	if t.is_float() {
+		value := 0.0
+		switch op {
+		case .plus:
+			value = left.float + right.float
+		case .minus:
+			value = left.float - right.float
+		case .star:
+			value = left.float * right.float
+		case .slash:
+			value = left.float / right.float
+		default:
+			return c.not_const(e, report, not_const_message)
+		}
+		if t.bit_width() == 32 {
+			value = f64(f32(value))
+		}
+		return c.const_result(e, &ConstVal{ty: t, float: value})
+	}
+	if t.is_plain_integer() {
+		value, message := fold_int(op, t, left.bits(), right.bits())
+		if value == nil {
+			return c.not_const(e, report, message)
+		}
+		return c.const_result(e, value)
+	}
+	return c.not_const(e, report, not_const_message)
+}
+
+fn (c *Checker) eval_const_field(e *syntax.Expr, n *syntax.Field, report bool) *ConstVal {
+	t, is_comptime := c.check_comptime_field(n, e)
+	if is_comptime {
+		value := c.res.comptime_values[e]
+		if value != nil {
+			c.res.expr_types[e] = t
+			return value
+		}
+	}
+	base_name := n.base.as_ident()
+	if base_name != "" && c.lookup(base_name) == nil && c.lookup_comptime(base_name) == nil {
+		dep_id, is_import := c.lookup_import(base_name)
+		if is_import {
+			dep := c.res.packages[dep_id]
+			global := dep.globals[n.name]
+			value := dep.consts[n.name]
+			if global != nil && value != nil {
+				if !global.is_public {
+					return c.not_const(e, report, fmt.sprintf(
+						"cannot access private symbol '%s.%s'", base_name, n.name,
+					))
+				}
+				c.res.qualified_globals[n] = global
+				return c.const_result(e, value)
+			}
+		}
+	}
+	base := c.eval_const(n.base, nil, report)
+	if base == nil {
+		return nil
+	}
+	if base.ty == nil || !base.ty.is_user_struct() {
+		return c.not_const(e, report, "field access is not a compile-time constant")
+	}
+	info := base.ty.struct_info
+	index, ok := info.field_map[n.name]
+	if !ok {
+		return c.not_const(e, report, fmt.sprintf("struct '%s' has no field '%s'", info.name, n.name))
+	}
+	if info.pkg != c.pkg && !info.fields[index].is_public {
+		return c.not_const(e, report, fmt.sprintf(
+			"cannot access private field '%s' of struct '%s'", n.name, info.name,
+		))
+	}
+	c.res.fields[n] = &ResolvedField{struct_type: base.ty, index: index}
+	c.res.expr_types[e] = info.fields[index].ty
+	return base.elems[index]
+}
+
+// Returns the type that a type parameter called name is bound to, or nil.
+fn (c *Checker) bound_type(name str) *Type {
+	for i := len(c.type_params) - 1; i >= 0; i-- {
+		t, ok := c.type_params[i][name]
+		if ok {
+			return t
+		}
+	}
+	return nil
+}
+
+// Evaluates a call. The second result is false if it is no constant and that
+// is not reported.
+fn (c *Checker) eval_const_call(e *syntax.Expr, n *syntax.Call, report bool) (*ConstVal, bool) {
+	t, is_comptime := c.check_comptime_call(n, e)
+	if is_comptime {
+		if t == nil {
+			return nil, true
+		}
+		c.res.expr_types[e] = t
+		value := c.res.comptime_values[e]
+		if value != nil {
+			return value, true
+		}
+	}
+	resolved := c.res.calls[n]
+	if resolved != nil {
+		if resolved.kind == .size_of || resolved.kind == .align_of {
+			layout := c.res.sigs[resolved.func].type_args[0].layout()
+			if resolved.kind == .size_of {
+				return int_const(c.types.i64_t, layout.size), true
+			}
+			return int_const(c.types.i64_t, layout.align), true
+		}
+		if c.current_attr != nil && resolved.kind == .enum_construct {
+			payload_type := resolved.ty.enum_info.variants[resolved.index].payload
+			payload := c.eval_const_exact(n.args[0], payload_type, report)
+			if payload == nil {
+				return nil, true
+			}
+			value := variant_const(resolved.ty, resolved.index)
+			value.payload = payload
+			return value, true
+		}
+	}
+	field := n.callee.as_field()
+	if field != nil && field.name == "name" && len(n.args) == 0 && !n.is_spread {
+		base := c.eval_const(field.base, nil, false)
+		if base != nil && base.ty != nil && base.ty.is_enum() && base.ty.enum_info.methods["name"] == nil &&
+			c.generic_method(base.ty, "name") == nil {
+			index := variant_index(base)
+			if index >= 0 {
+				value := c.str_const(base.ty.enum_info.variants[index].name)
+				c.res.calls[n] = &ResolvedCall{kind: .enum_name, ty: base.ty}
+				c.res.comptime_values[e] = value
+				return c.const_result(e, value), true
+			}
+		}
+	}
+	name := n.callee.as_ident()
+	if name != "" {
+		target := c.types.builtin(name)
+		if target == nil || target.is_void() || target.is_interface() || target.is_any() {
+			target = c.bound_type(name)
+		}
+		if target != nil && target.is_plain_numeric() && len(n.args) == 1 {
+			arg := c.eval_const(n.args[0], target, report)
+			if arg == nil {
+				return nil, true
+			}
+			value := convert_const(arg, target)
+			if value != nil {
+				c.res.calls[n] = &ResolvedCall{kind: .conversion, ty: target}
+				return c.const_result(e, value), true
+			}
+		}
+	}
+	return nil, false
+}

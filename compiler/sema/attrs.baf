@@ -1,0 +1,293 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"slices"
+)
+
+// Reports whether a field of an attribute struct can have type t.
+fn is_attr_field_type(t *Type) bool {
+	if t == nil {
+		return false
+	}
+	// The elements of slices and maps and the value of an interface are checked once they are known.
+	if t.is_bool() || t.is_numeric() || t.is_string() || t.is_func() || t.is_slice() || t.is_map() ||
+		t.is_interface() || t.is_any() {
+		return true
+	}
+	if t.is_pointer() {
+		return t.elem.is_user_struct()
+	}
+	if t.is_array() {
+		return is_attr_field_type(t.elem)
+	}
+	if t.is_payload_enum() {
+		for _, v := range t.enum_info.variants {
+			if v.payload != nil && !is_attr_field_type(v.payload) {
+				return false
+			}
+		}
+		return true
+	}
+	if t.is_struct() {
+		for _, f := range t.struct_info.fields {
+			if !is_attr_field_type(f.ty) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// Records the objects that value refers to, and those that they refer to.
+fn (c *Checker) collect_objects(value *ConstVal, seen map[*StaticObject]bool) void {
+	for _, elem := range value.elems {
+		c.collect_objects(elem, seen)
+	}
+	if value.payload != nil {
+		c.collect_objects(value.payload, seen)
+	}
+	if value.object != nil && !seen[value.object] {
+		seen[value.object] = true
+		c.res.static_objects = append(c.res.static_objects, value.object)
+		c.collect_objects(value.object.init, seen)
+	}
+}
+
+// Evaluates attributes. annotated is the type of the target: that of a field,
+// or the declared type. It is nil for a function.
+fn (c *Checker) check_attrs(attrs []syntax.Attr, target AttrTarget, annotated *Type) []AttrInstance {
+	var out []AttrInstance
+	if len(attrs) == 0 {
+		return out
+	}
+	// A generic struct is instantiated wherever it is used, so names local to that place must not apply.
+	scopes := c.enter_package_scope(c.pkg)
+	outer_attr := c.current_attr
+	outer_depth := c.attr_frame_depth
+	seen := map[*Type]bool{}
+	for i := range attrs {
+		spec := &attrs[i]
+		c.current_attr = spec
+		c.attr_frame_depth = len(c.frames)
+		lit := spec.value.as_struct_lit()
+		var t *Type = nil
+		if lit != nil {
+			t = c.check_struct_lit(lit, spec.span, nil)
+		} else {
+			t = c.check_attr_call(spec.value, annotated)
+		}
+		if t == nil {
+			continue
+		}
+		if !t.is_struct() || !t.struct_info.is_attr {
+			c.error(spec.span, fmt.sprintf(
+				"type '%s' is not an 'attr' struct (declare with 'attr type ... struct')", t.name,
+			))
+			continue
+		}
+		owner := c.res.packages[t.struct_info.pkg].std_path
+		if target != .function && (owner == "hint" || owner == "source" && t.struct_info.name == "TrackCaller") {
+			c.error(spec.span, fmt.sprintf("attribute '@%s' only applies to functions", t.name))
+			continue
+		}
+		if (target == .enum_type || target == .alias) && owner == "unsafe" {
+			c.error(spec.span, fmt.sprintf("attribute '@%s' only applies to structs", t.name))
+			continue
+		}
+		if seen[t] {
+			c.error(spec.span, fmt.sprintf("duplicate attribute '@%s'", t.name))
+			continue
+		}
+		seen[t] = true
+		var value *ConstVal = nil
+		if lit != nil {
+			value = c.eval_const(spec.value, t, true)
+		} else {
+			value = c.eval_attr_call(spec.value, annotated)
+		}
+		if value == nil {
+			continue
+		}
+		c.collect_objects(value, map[*StaticObject]bool{})
+		out = append(out, AttrInstance{ty: t, value: value})
+	}
+	c.current_attr = outer_attr
+	c.attr_frame_depth = outer_depth
+	c.leave_package_scope(scopes)
+	return out
+}
+
+// Returns the attributes in nearer, and those in attrs of other types.
+fn add_nearer_attrs(attrs []AttrInstance, nearer []AttrInstance) []AttrInstance {
+	var out []AttrInstance
+	for _, a := range attrs {
+		if find_attr(nearer, a.ty) == nil {
+			out = append(out, a)
+		}
+	}
+	return append(out, ...nearer)
+}
+
+// Returns the value of the attribute of type t, or nil.
+fn find_attr(attrs []AttrInstance, t *Type) *ConstVal {
+	for _, a := range attrs {
+		if a.ty == t {
+			return a.value
+		}
+	}
+	return nil
+}
+
+// Returns the attributes declared on a type; none for types that cannot have any.
+fn (c *Checker) type_attrs(t *Type) []AttrInstance {
+	// While those of a package are collected, a function only gets here for a type that is complete.
+	if c.attrs_incomplete < 0 || len(c.frames) == 0 {
+		c.check_pending_attrs()
+	}
+	if t.is_enum() {
+		return t.enum_info.attrs
+	}
+	if t.is_struct() {
+		return t.struct_info.attrs
+	}
+	return nil
+}
+
+// Returns the attributes that a field gets from the alias te names, if any, and
+// the aliases that one names.
+fn (c *Checker) alias_attrs(te *syntax.TypeExpr) []AttrInstance {
+	named := te.as_named()
+	if named == nil {
+		return nil
+	}
+	id := c.pkg
+	if named.pkg != "" {
+		dep, ok := c.lookup_import(named.pkg)
+		if !ok {
+			return nil
+		}
+		id = dep
+	} else if c.bound_type(named.name) != nil {
+		return nil
+	}
+	pkg := c.res.packages[id]
+	alias := pkg.aliases[named.name]
+	var args []*Type
+	var target *Type = nil
+	if alias != nil {
+		target = c.resolve_alias(id, alias, te.span)
+	} else {
+		alias = pkg.generic_aliases[named.name]
+		if alias == nil {
+			return nil
+		}
+		for _, arg := range named.args {
+			args = append(args, c.resolve(arg))
+		}
+		if slices.contains(args, nil) {
+			return nil
+		}
+		target = c.instantiate_alias(id, named.name, args, te.span)
+	}
+	if target == nil {
+		return nil // after an error, such as a cycle
+	}
+	if c.alias_attr_cache[alias] == nil {
+		c.alias_attr_cache[alias] = map[str][]AttrInstance{}
+	}
+	key := str(add_type_ids(nil, args))
+	cached, found := c.alias_attr_cache[alias][key]
+	if found {
+		return cached
+	}
+	decl := syntax.Decl.alias(alias)
+	saved := c.enter(c.decl_file(decl), id, c.decl_imports(decl))
+	c.push_type_params(bind_params(alias.type_params, args))
+	scopes := c.enter_package_scope(id)
+	attrs := c.alias_attrs(alias.target)
+	attrs = add_nearer_attrs(attrs, c.check_attrs(alias.attrs, .alias, target))
+	c.leave_package_scope(scopes)
+	c.leave(saved)
+	c.alias_attr_cache[alias][key] = attrs
+	return attrs
+}
+
+// Evaluates the attributes of a struct and its fields.
+fn (c *Checker) check_struct_attrs(decl *syntax.StructDecl, t *Type) void {
+	info := t.struct_info
+	info.attrs = c.check_attrs(decl.attrs, .struct_type, t)
+	c.apply_packed_attr(t, decl.span)
+	for i := range decl.fields {
+		f := &decl.fields[i]
+		index, ok := info.field_map[f.name]
+		if !ok {
+			continue
+		}
+		field := info.fields[index]
+		attrs := c.alias_attrs(f.field_type)
+		field.attrs = add_nearer_attrs(attrs, c.check_attrs(f.attrs, .field, field.ty))
+	}
+}
+
+// Evaluates the attributes of the package-level declarations of a file.
+fn (c *Checker) check_declared_attrs(file *syntax.File) void {
+	pkg := c.res.packages[c.pkg]
+	for _, d := range file.decls {
+		switch d {
+		case .struct_decl(decl):
+			// Has no entry for a generic struct, or one whose name was already taken.
+			if c.struct_infos[decl] != nil {
+				c.check_struct_attrs(decl, pkg.structs[decl.name])
+			}
+		case .enum_decl(decl):
+			t := pkg.enums[decl.name]
+			if t != nil {
+				t.enum_info.attrs = c.check_attrs(decl.attrs, .enum_type, t)
+			}
+		case .alias(decl):
+			if pkg.aliases[decl.name] == decl {
+				name := &syntax.NamedType{name: decl.name}
+				c.alias_attrs(&syntax.TypeExpr{span: decl.span, node: .named(name)})
+			}
+		case .func(decl):
+			c.check_func_hints(decl)
+		default:
+		}
+	}
+}
+
+// Evaluates the attributes of a generic instance, or records it until they can be.
+fn (c *Checker) add_instance_attrs(instance *PendingAttrs) void {
+	if c.defer_attrs {
+		c.pending_attrs = append(c.pending_attrs, instance)
+	} else {
+		c.check_instance_attrs(instance)
+	}
+}
+
+fn (c *Checker) check_instance_attrs(instance *PendingAttrs) void {
+	decl := syntax.Decl.enum_decl(instance.enum_decl)
+	if instance.struct_decl != nil {
+		decl = .struct_decl(instance.struct_decl)
+	}
+	saved := c.enter(c.decl_file(decl), instance.pkg, instance.imports)
+	c.push_type_params(instance.bindings)
+	scopes := c.enter_package_scope(instance.pkg)
+	if instance.struct_decl != nil {
+		c.check_struct_attrs(instance.struct_decl, instance.ty)
+	} else {
+		instance.ty.enum_info.attrs = c.check_attrs(instance.enum_decl.attrs, .enum_type, instance.ty)
+	}
+	c.leave_package_scope(scopes)
+	c.leave(saved)
+}
+
+fn (c *Checker) check_pending_attrs() void {
+	for len(c.pending_attrs) > 0 {
+		last := len(c.pending_attrs) - 1
+		instance := c.pending_attrs[last]
+		c.pending_attrs = c.pending_attrs[:last]
+		c.check_instance_attrs(instance)
+	}
+}

@@ -1,0 +1,355 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// Returns the length that an array type gives, or false after an error.
+fn (c *Checker) eval_array_len(length *syntax.Expr) (u64, bool) {
+	// An array of any type this large could not be allocated anyway.
+	max_len := u64(1) << 32
+	value := c.eval_const(length, nil, true)
+	if value == nil {
+		return 0, false
+	}
+	if value.ty == nil || !value.ty.is_plain_integer() {
+		c.error(length.span, fmt.sprintf(
+			"array length must be an integer constant, got '%s'", type_name(value.ty),
+		))
+		return 0, false
+	}
+	n := value.uint
+	if value.ty.is_signed() {
+		if value.int < 0 {
+			c.error(length.span, fmt.sprintf("array length %d is negative", value.int))
+			return 0, false
+		}
+		n = u64(value.int)
+	}
+	if n > max_len {
+		c.error(length.span, fmt.sprintf("array length %d is too large", n))
+		return 0, false
+	}
+	return n, true
+}
+
+// Resolves each type, or returns false after an error.
+fn (c *Checker) resolve_all(exprs []*syntax.TypeExpr) ([]*Type, bool) {
+	out := make([]*Type, 0, len(exprs))
+	for _, te := range exprs {
+		t := c.resolve(te)
+		if t == nil {
+			return nil, false
+		}
+		out = append(out, t)
+	}
+	return out, true
+}
+
+// Returns the type that te means here, or nil after an error.
+fn (c *Checker) resolve(te *syntax.TypeExpr) *Type {
+	if te == nil {
+		return nil
+	}
+	switch te.node {
+	case .none:
+		return nil
+	case .named(n):
+		return c.resolve_named(te, n)
+	case .pointer(n):
+		elem := c.resolve(n.elem)
+		if elem == nil {
+			return nil
+		}
+		if elem.is_void() {
+			c.error(te.span, "pointer to 'void' is not allowed")
+			return nil
+		}
+		if elem.is_tuple() {
+			c.error(te.span, "pointer to tuple type is not allowed")
+			return nil
+		}
+		return c.types.pointer_to(elem)
+	case .slice(n):
+		elem := c.resolve(n.elem)
+		if elem == nil {
+			return nil
+		}
+		if elem.is_void() {
+			c.error(te.span, "slice of 'void' is not allowed")
+			return nil
+		}
+		if elem.is_tuple() {
+			c.error(te.span, "slice of tuple type is not allowed")
+			return nil
+		}
+		return c.types.slice_of(elem)
+	case .array(n):
+		elem := c.resolve(n.elem)
+		length, ok := c.eval_array_len(n.len)
+		if elem == nil || !ok {
+			return nil
+		}
+		if elem.is_void() {
+			c.error(te.span, "array of 'void' is not allowed")
+			return nil
+		}
+		if elem.is_tuple() {
+			c.error(te.span, "array of tuple type is not allowed")
+			return nil
+		}
+		array := c.types.array_of(elem, length)
+		// Field types may be incomplete here, so this is checked once the program is declared.
+		c.untraced_checks = append(c.untraced_checks, UntracedCheck{
+			ty: array,
+			message: fmt.sprintf(
+				"'%s' holds more than %d garbage-collected references; use a slice", array.name, max_array_refs,
+			),
+			site: Site{span: te.span, file: c.diag.file},
+			max_refs: max_array_refs,
+		})
+		return array
+	case .map_type(n):
+		key := c.resolve(n.key)
+		val := c.resolve(n.val)
+		if key == nil || val == nil {
+			return nil
+		}
+		if !key.is_comparable() {
+			c.error(te.span, fmt.sprintf("invalid map key type '%s' (must be comparable)", key.name))
+			return nil
+		}
+		if val.is_void() {
+			c.error(te.span, "map value type cannot be 'void'")
+			return nil
+		}
+		if val.is_tuple() {
+			c.error(te.span, "map value type cannot be tuple type")
+			return nil
+		}
+		return c.types.map_of(key, val)
+	case .func(n):
+		params := make([]*Type, 0, len(n.params))
+		for _, p := range n.params {
+			t := c.resolve(p)
+			if t == nil {
+				return nil
+			}
+			if t.is_void() {
+				c.error(p.span, "function parameter type cannot be 'void'")
+				return nil
+			}
+			if t.is_tuple() {
+				c.error(p.span, "function parameter type cannot be tuple type")
+				return nil
+			}
+			params = append(params, t)
+		}
+		if n.is_variadic && len(params) > 0 {
+			last := len(params) - 1
+			params[last] = c.types.slice_of(params[last])
+		}
+		result := c.resolve_result(n.result)
+		if result == nil {
+			return nil
+		}
+		return c.types.func_of(params, result, n.is_variadic)
+	case .tuple(n):
+		elems := make([]*Type, 0, len(n.elems))
+		for _, el := range n.elems {
+			t := c.resolve(el)
+			if t == nil {
+				return nil
+			}
+			if t.is_void() {
+				c.error(el.span, "return tuple element cannot be 'void'")
+				return nil
+			}
+			if t.is_tuple() {
+				c.error(el.span, "nested tuple return types are not allowed")
+				return nil
+			}
+			elems = append(elems, t)
+		}
+		return c.types.tuple_of(elems)
+	}
+}
+
+// Resolves the result type of a function, which is void if it is left out.
+fn (c *Checker) resolve_result(te *syntax.TypeExpr) *Type {
+	if te == nil {
+		return c.types.void_t
+	}
+	return c.resolve(te)
+}
+
+// Returns the type of a parameter in its function, which is `[]T` for `xs ...T`.
+fn (c *Checker) resolve_param(p *syntax.Param) *Type {
+	t := c.resolve(p.param_type)
+	if t != nil && p.is_variadic {
+		return c.types.slice_of(t)
+	}
+	return t
+}
+
+// Resolves `elem_of<T>`, `key_of<T>` and `val_of<T>`.
+fn (c *Checker) resolve_part(te *syntax.TypeExpr, n *syntax.NamedType) *Type {
+	if len(n.args) != 1 {
+		c.error(te.span, fmt.sprintf("'%s' expects 1 type argument", n.name))
+		return nil
+	}
+	inner := c.resolve(n.args[0])
+	if inner == nil {
+		return nil
+	}
+	if n.name == "elem_of" {
+		if !inner.is_pointer() && !inner.is_slice() {
+			c.error(te.span, fmt.sprintf("elem_of<T> requires pointer or slice, got '%s'", inner.name))
+			return nil
+		}
+		return inner.elem
+	}
+	if !inner.is_map() {
+		c.error(te.span, fmt.sprintf("'%s<T>' requires map type, got '%s'", n.name, inner.name))
+		return nil
+	}
+	if n.name == "key_of" {
+		return inner.key
+	}
+	return inner.val
+}
+
+fn (c *Checker) resolve_named(te *syntax.TypeExpr, n *syntax.NamedType) *Type {
+	span := te.span
+	is_import := n.pkg != ""
+	written := n.name
+	id := c.pkg
+	if is_import {
+		written = n.pkg + "." + n.name
+		dep, ok := c.lookup_import(n.pkg)
+		if !ok {
+			c.error(span, fmt.sprintf("undefined package '%s'", n.pkg))
+			return nil
+		}
+		id = dep
+	} else {
+		if len(n.args) == 0 {
+			for i := len(c.type_params) - 1; i >= 0; i-- {
+				bound, ok := c.type_params[i][n.name]
+				if ok {
+					return bound
+				}
+			}
+		}
+		if n.name == "elem_of" || n.name == "key_of" || n.name == "val_of" {
+			return c.resolve_part(te, n)
+		}
+		builtin := c.types.builtin(n.name)
+		if builtin != nil {
+			if len(n.args) > 0 {
+				c.error(span, fmt.sprintf("builtin type '%s' is not generic", n.name))
+				return nil
+			}
+			return builtin
+		}
+	}
+	pkg := c.res.packages[id]
+
+	named := pkg.declared_type(n.name)
+	alias := pkg.aliases[n.name]
+	if named != nil || alias != nil {
+		is_public := alias != nil && alias.is_public || named != nil && named.is_public_decl()
+		if is_import && !is_public {
+			c.error(span, fmt.sprintf("cannot access private type '%s'", written))
+			return nil
+		}
+		if len(n.args) > 0 {
+			c.error(span, fmt.sprintf("type '%s' is not generic", written))
+			return nil
+		}
+		if named != nil {
+			return named
+		}
+		return c.resolve_alias(id, alias, span)
+	}
+
+	kind, is_public := pkg.generic_kind(n.name)
+	if kind == "" {
+		if is_import {
+			c.error(span, fmt.sprintf("package '%s' has no type '%s'", n.pkg, n.name))
+		} else {
+			c.error(span, fmt.sprintf("unknown type '%s'", n.name))
+		}
+		return nil
+	}
+	if is_import && !is_public {
+		c.error(span, fmt.sprintf("cannot access private type '%s'", written))
+		return nil
+	}
+	if len(n.args) == 0 {
+		c.error(span, fmt.sprintf("generic %s '%s' requires type arguments", kind, written))
+		return nil
+	}
+	args, ok := c.resolve_all(n.args)
+	if !ok {
+		return nil
+	}
+	if kind == "type alias" {
+		return c.instantiate_alias(id, n.name, args, span)
+	}
+	return c.instantiate_type(id, n.name, args, span)
+}
+
+// Returns the struct, interface or enum called name, or nil.
+fn (p *Package) declared_type(name str) *Type {
+	return p.structs[name] or p.interfaces[name] or p.enums[name] or nil
+}
+
+fn (t *Type) is_public_decl() bool {
+	if t.is_enum() {
+		return t.enum_info.is_public
+	}
+	if t.is_interface() {
+		return t.interface_info.is_public
+	}
+	return t.struct_info.is_public
+}
+
+// Returns what kind of generic type name is, or an empty string, and whether
+// other packages can use it.
+fn (p *Package) generic_kind(name str) (str, bool) {
+	st, is_struct := p.generic_structs[name]
+	if is_struct {
+		return "struct", st.is_public
+	}
+	iface, is_interface := p.generic_interfaces[name]
+	if is_interface {
+		return "interface", iface.is_public
+	}
+	en, is_enum := p.generic_enums[name]
+	if is_enum {
+		return "enum", en.is_public
+	}
+	alias, is_alias := p.generic_aliases[name]
+	if is_alias {
+		return "type alias", alias.is_public
+	}
+	return "", false
+}
+
+// Instantiates a generic struct, interface or enum.
+fn (c *Checker) instantiate_type(pkg i64, name str, args []*Type, span syntax.Span) *Type {
+	p := c.res.packages[pkg]
+	st, is_struct := p.generic_structs[name]
+	if is_struct {
+		return c.instantiate_struct(pkg, st, args, span)
+	}
+	iface, is_interface := p.generic_interfaces[name]
+	if is_interface {
+		return c.instantiate_interface(pkg, iface, args, span)
+	}
+	en, is_enum := p.generic_enums[name]
+	if is_enum {
+		return c.instantiate_enum(pkg, en, args, span)
+	}
+	return nil
+}

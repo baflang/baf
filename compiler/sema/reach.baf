@@ -1,0 +1,228 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Visits what a statement does after its compile-time parts are resolved: the
+// cases of a switch, the taken branch of a `comptime if`, and the copies of the
+// body of a `comptime for`.
+pub fn (res *Result) walk_resolved(v syntax.Visitor, s *syntax.Stmt) void {
+	syntax.walk_stmt(v, s)
+	switch s.node {
+	case .switch_stmt(_):
+		for _, clause := range res.switch_cases[s] {
+			syntax.walk_exprs(v, clause.exprs)
+			syntax.walk_stmts(v, clause.body)
+		}
+	case .comptime_if(n):
+		taken, found := res.comptime_if_taken[s]
+		if taken {
+			syntax.walk_block(v, n.then_block)
+		} else if found && n.else_stmt != nil {
+			v.visit_stmt(n.else_stmt)
+		}
+	case .comptime_for(_):
+		for _, block := range res.unrolled_blocks[s] {
+			syntax.walk_block(v, block)
+		}
+	default:
+	}
+}
+
+// Finds whether code that can run starts a task: only then does a program need
+// the task runtime, which costs every function a GC frame and every system
+// call a hand-off. Importing a package that can spawn, such as task, does not
+// by itself make a program pay for it.
+//
+// The walk starts at main, the tests and benchmarks, global initializers,
+// exported functions and std/runtime, which code generation calls implicitly.
+// From a function it follows resolved calls, function values and bound methods.
+// A call through an interface may reach any method of that name. A value
+// converted to an interface may have any of its methods called, including by
+// the runtime, which calls methods such as error() through itabs.
+type Reach struct {
+	res          *Result
+	methods      map[str][]*syntax.FuncDecl // by name
+	seen         map[*syntax.FuncDecl]bool
+	seen_types   map[*Type]bool
+	seen_objects map[*StaticObject]bool
+	seen_names   map[str]bool
+	worklist     []*syntax.FuncDecl
+	// Each library that the program calls, with one function that comes from it.
+	libraries    map[str]*syntax.FuncDecl
+	found        bool
+}
+
+fn (r *Reach) reach(func *syntax.FuncDecl) void {
+	if func != nil && !r.seen[func] {
+		r.seen[func] = true
+		r.worklist = append(r.worklist, func)
+	}
+}
+
+fn (r *Reach) add_method(func *syntax.FuncDecl) void {
+	r.methods[func.name] = append(r.methods[func.name], func)
+}
+
+// Reaches the functions that a constant holds, such as the lambdas of an attribute.
+fn (r *Reach) constant(value *ConstVal) void {
+	if value == nil {
+		return
+	}
+	r.reach(value.func)
+	for _, elem := range value.elems {
+		r.constant(elem)
+	}
+	r.constant(value.payload)
+	if value.ty != nil && (value.ty.is_interface() || value.ty.is_any()) {
+		if value.object != nil {
+			r.methods_of(value.object.init.ty)
+		} else if len(value.elems) > 0 {
+			r.methods_of(value.elems[0].ty)
+		}
+	}
+	if value.object != nil && !r.seen_objects[value.object] {
+		r.seen_objects[value.object] = true
+		r.constant(value.object.init)
+	}
+}
+
+fn (r *Reach) methods_of(t *Type) void {
+	if t != nil && t.is_pointer() {
+		t = t.elem
+	}
+	if t == nil {
+		return
+	}
+	if t.can_have_methods() && !r.seen_types[t] {
+		r.seen_types[t] = true
+		for _, func := range t.methods() {
+			r.reach(func)
+		}
+	}
+	for _, elem := range t.tuple_elems {
+		r.methods_of(elem)
+	}
+}
+
+fn (r *Reach) visit_expr(e *syntax.Expr) void {
+	res := r.res
+	r.reach(res.func_values[e])
+	r.constant(res.comptime_values[e])
+	if res.iface_coercions[e] != nil || res.any_tuple_coercions[e] != nil {
+		r.methods_of(res.expr_types[e])
+	}
+	switch e.node {
+	case .call(n):
+		call := res.calls[n]
+		if call != nil {
+			r.found = r.found || call.kind == .task_start
+			r.reach(call.func)
+			if call.kind == .interface_method {
+				name := call.iface.interface_info.methods[call.index].name
+				if !r.seen_names[name] {
+					r.seen_names[name] = true
+					for _, func := range r.methods[name] {
+						r.reach(func)
+					}
+				}
+			}
+		}
+	case .field(n):
+		method := res.bound_methods[n]
+		if method != nil {
+			r.reach(method.func)
+		}
+	default:
+	}
+	syntax.walk_expr(r, e)
+}
+
+fn (r *Reach) visit_stmt(s *syntax.Stmt) void {
+	r.res.walk_resolved(r, s)
+}
+
+// Sets whether the program starts tasks, and lists the libraries that it calls.
+fn (c *Checker) restrict_spawn_to_reachable(prog *Program) void {
+	res := c.res
+	r := &Reach{
+		res: res, methods: map[str][]*syntax.FuncDecl{}, seen: map[*syntax.FuncDecl]bool{},
+		seen_types: map[*Type]bool{}, seen_objects: map[*StaticObject]bool{}, seen_names: map[str]bool{},
+		libraries: map[str]*syntax.FuncDecl{},
+	}
+	has_library := false
+	for _, pkg := range prog.packages {
+		for _, file := range pkg.files {
+			for _, decl := range file.ast.decls {
+				switch decl {
+				case .func(func):
+					has_library = has_library || func.library != ""
+					if func.receiver != nil && len(func.type_params) == 0 {
+						r.add_method(func)
+					}
+				default:
+				}
+			}
+		}
+	}
+	if !res.uses_spawn && !has_library {
+		return
+	}
+	for _, mono := range res.mono_funcs {
+		if mono.decl.receiver != nil {
+			r.add_method(mono.decl)
+		}
+	}
+	r.reach(res.entry_main)
+	for _, test := range res.test_funcs {
+		r.reach(test.func)
+	}
+	r.reach(res.benchmark_runner)
+	for _, func := range res.benchmark_funcs {
+		r.reach(func)
+	}
+	for _, pkg := range prog.packages {
+		is_runtime := pkg.std_path == "runtime"
+		for _, file := range pkg.files {
+			for _, decl := range file.ast.decls {
+				switch decl {
+				case .var_decl(global):
+					if global.init != nil {
+						r.visit_expr(global.init)
+					}
+				case .func(func):
+					if func.is_exported || is_runtime && len(func.type_params) == 0 {
+						r.reach(func)
+					}
+				default:
+				}
+			}
+		}
+	}
+	for len(r.worklist) > 0 {
+		last := len(r.worklist) - 1
+		func := r.worklist[last]
+		r.worklist = r.worklist[:last]
+		if func.library != "" && r.libraries[func.library] == nil {
+			r.libraries[func.library] = func
+		}
+		syntax.walk_block(r, func.body)
+	}
+	res.uses_spawn = r.found
+	for library := range r.libraries {
+		res.libraries = append(res.libraries, library)
+	}
+	slices.sort_func(res.libraries, (a, b) => strings.compare(a, b))
+	if res.uses_spawn && len(res.libraries) > 0 {
+		func := r.libraries[res.libraries[0]]
+		outer := c.diag.file
+		c.diag.file = res.sigs[func].source_file
+		c.error(func.span, fmt.sprintf(
+			"program starts tasks and calls '%s' from library '%s'; tasks run on threads that C libraries do not support",
+			func.name, func.library,
+		))
+		c.diag.file = outer
+	}
+}

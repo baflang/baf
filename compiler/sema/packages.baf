@@ -1,0 +1,701 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"strings"
+)
+
+// Returns the name and type parameters of a receiver such as `(s *Stack<T>)`,
+// or false if its type is not written with parameters.
+fn generic_receiver(r *syntax.Receiver) (str, []str, bool) {
+	te := r.receiver_type
+	switch te.node {
+	case .pointer(p):
+		te = p.elem
+	default:
+	}
+	named := te.as_named()
+	if named == nil || named.pkg != "" || len(named.args) == 0 {
+		return "", nil, false
+	}
+	var params []str
+	for _, arg := range named.args {
+		param := arg.as_named()
+		if param == nil || param.pkg != "" || len(param.args) > 0 {
+			return named.name, nil, false
+		}
+		params = append(params, param.name)
+	}
+	return named.name, params, true
+}
+
+fn (c *Checker) check_interface_param(p *syntax.Param, t *Type) void {
+	if t != nil && t.is_void() {
+		c.error(p.span, "parameter cannot have type 'void'")
+	}
+}
+
+// Reports whether e can be a constant whose value is known before any type is declared.
+fn (c *Checker) is_early_const(e *syntax.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch e.node {
+	case .int_lit(_):
+		return true
+	case .float_lit(_):
+		return true
+	case .bool_lit(_):
+		return true
+	case .string_lit(_):
+		return true
+	case .ident(_):
+		return true
+	case .field(n):
+		return n.base.as_ident() != ""
+	case .unary(n):
+		return c.is_early_const(n.operand)
+	case .binary(n):
+		return c.is_early_const(n.left) && c.is_early_const(n.right)
+	case .call(n):
+		target := c.types.builtin(n.callee.as_ident())
+		return target != nil && target.is_plain_numeric() && len(n.args) == 1 && c.is_early_const(n.args[0])
+	default:
+		return false
+	}
+}
+
+// Reports whether the names that e uses from its own package are all known.
+fn knows_names(e *syntax.Expr, known map[str]*Variable) bool {
+	switch e.node {
+	case .ident(name):
+		return known[name] != nil
+	case .unary(n):
+		return knows_names(n.operand, known)
+	case .binary(n):
+		return knows_names(n.left, known) && knows_names(n.right, known)
+	case .call(n):
+		return knows_names(n.args[0], known)
+	default:
+		return true
+	}
+}
+
+type EarlyConst struct {
+	decl    *syntax.GlobalDecl
+	imports map[str]i64
+	ty      *Type // or nil
+}
+
+// Evaluates the package's constants that need no declared type, so that
+// array lengths in its declarations can use them.
+fn (c *Checker) declare_early_consts(pkg *SourcePackage) void {
+	var pending []EarlyConst
+	for _, file := range pkg.files {
+		for _, d := range file.ast.decls {
+			switch d {
+			case .const_decl(decl):
+				if !c.is_early_const(decl.init) {
+					continue
+				}
+				var t *Type = nil
+				if decl.var_type != nil {
+					named := decl.var_type.as_named()
+					if named == nil || named.pkg != "" || len(named.args) > 0 {
+						continue
+					}
+					t = c.types.builtin(named.name)
+					if t == nil || !(t.is_numeric() || t.is_bool() || t.is_string()) {
+						continue
+					}
+				}
+				pending = append(pending, EarlyConst{decl: decl, imports: file.imports, ty: t})
+			default:
+			}
+		}
+	}
+	saved := c.imports
+	scopes := c.enter_package_scope(pkg.id)
+	scope := c.scopes[0]
+	// A constant can use one declared after it, so repeat until no more are known.
+	for len(pending) > 0 {
+		var left []EarlyConst
+		for _, item := range pending {
+			c.imports = item.imports
+			if knows_names(item.decl.init, scope.vars) {
+				value := c.eval_const(item.decl.init, item.ty, false)
+				if value != nil && value.ty != nil && (item.ty == nil || value.ty == item.ty) {
+					name := item.decl.name
+					scope.vars[name] = &Variable{name: name, ty: value.ty, is_const: true, is_global: true}
+					scope.consts[name] = value
+					continue
+				}
+			}
+			left = append(left, item)
+		}
+		if len(left) == len(pending) {
+			break
+		}
+		pending = left
+	}
+	c.leave_package_scope(scopes)
+	c.imports = saved
+}
+
+// Registers the package-level names of a package, and resolves their types.
+fn (c *Checker) register_package(source *SourcePackage) void {
+	c.defer_attrs = true
+	pkg := c.res.packages[source.id]
+	names := map[str]bool{}
+	// Returns false, after reporting, when the name is already taken.
+	claim := (name str, span syntax.Span) bool => {
+		if name == "_" {
+			return true
+		}
+		if names[name] {
+			c.error(span, fmt.sprintf("redeclaration of top-level symbol '%s'", name))
+			return false
+		}
+		names[name] = true
+		return true
+	}
+	claim_type := (name str, span syntax.Span) bool => {
+		if !claim(name, span) {
+			return false
+		}
+		if c.types.builtin(name) != nil {
+			c.error(span, fmt.sprintf("cannot shadow builtin type '%s'", name))
+			return false
+		}
+		return true
+	}
+	// The types to resolve. The first declaration of a name wins.
+	new_types := map[syntax.Decl]*Type{}
+	new_aliases := map[*syntax.AliasDecl]bool{}
+	for _, file := range source.files {
+		c.diag.file = file.path
+		for _, d := range file.ast.decls {
+			switch d {
+			case .struct_decl(decl):
+				if !claim_type(decl.name, decl.span) {
+					continue
+				}
+				if len(decl.type_params) > 0 {
+					pkg.generic_structs[decl.name] = decl
+					continue
+				}
+				t := c.types.make_struct(source.id, decl.name, decl.is_public, decl.is_attr)
+				pkg.structs[decl.name] = t
+				new_types[d] = t
+				c.struct_infos[decl] = t.struct_info
+			case .interface_decl(decl):
+				if !claim_type(decl.name, decl.span) {
+					continue
+				}
+				if len(decl.type_params) > 0 {
+					pkg.generic_interfaces[decl.name] = decl
+					continue
+				}
+				t := c.types.make_interface(source.id, decl.name, decl.is_public)
+				pkg.interfaces[decl.name] = t
+				new_types[d] = t
+			case .enum_decl(decl):
+				if !claim_type(decl.name, decl.span) {
+					continue
+				}
+				if len(decl.type_params) > 0 {
+					pkg.generic_enums[decl.name] = decl
+					continue
+				}
+				t := c.types.make_enum(source.id, decl.name, decl.is_public)
+				pkg.enums[decl.name] = t
+				new_types[d] = t
+			case .alias(decl):
+				if !claim_type(decl.name, decl.span) {
+					continue
+				}
+				if len(decl.type_params) > 0 {
+					pkg.generic_aliases[decl.name] = decl
+				} else {
+					pkg.aliases[decl.name] = decl
+					new_aliases[decl] = true
+				}
+			default:
+			}
+		}
+	}
+	// Methods of generic types come before the fields that instantiate those types.
+	for _, file := range source.files {
+		c.diag.file = file.path
+		for _, d := range file.ast.decls {
+			switch d {
+			case .func(decl):
+				if decl.receiver != nil {
+					c.register_generic_method(pkg, decl)
+				}
+			default:
+			}
+		}
+	}
+	c.declare_early_consts(source)
+
+	// Array lengths in declarations can name the package's constants.
+	scopes := c.enter_package_scope(source.id)
+	defer c.leave_package_scope(scopes)
+	c.defer_enums = true
+	for _, file := range source.files {
+		c.enter_file(file)
+		for _, d := range file.ast.decls {
+			switch d {
+			case .enum_decl(decl):
+				if new_types[d] != nil {
+					c.resolve_enum_decl(decl, new_types[d])
+				}
+			default:
+			}
+		}
+	}
+	c.defer_enums = false
+	for _, file := range source.files {
+		c.enter_file(file)
+		for _, d := range file.ast.decls {
+			switch d {
+			case .alias(decl):
+				if new_aliases[decl] {
+					c.resolve_alias(source.id, decl, decl.span)
+				}
+			default:
+			}
+		}
+	}
+	for _, file := range source.files {
+		c.enter_file(file)
+		for _, d := range file.ast.decls {
+			t := new_types[d]
+			if t == nil {
+				continue
+			}
+			switch d {
+			case .struct_decl(decl):
+				c.resolve_fields(decl, t.struct_info)
+			case .interface_decl(decl):
+				c.resolve_interface_methods(decl, t.interface_info)
+			default:
+			}
+		}
+	}
+	c.finalize_payload_enums()
+	for _, file := range source.files {
+		c.enter_file(file)
+		for _, d := range file.ast.decls {
+			switch d {
+			case .var_decl(decl):
+				claim(decl.name, decl.span)
+				pkg.globals[decl.name] = &Global{pkg: source.id, name: decl.name, is_public: decl.is_public}
+			case .const_decl(decl):
+				claim(decl.name, decl.span)
+				pkg.globals[decl.name] = &Global{
+					pkg: source.id, name: decl.name, is_public: decl.is_public, is_const: true,
+				}
+			case .func(decl):
+				if decl.receiver != nil {
+					c.register_method(pkg, decl)
+					continue
+				}
+				claim(decl.name, decl.span)
+				if len(decl.type_params) > 0 {
+					if decl.is_intrinsic {
+						_, known := classify_intrinsic(pkg, decl)
+						if !known {
+							c.error(decl.span, fmt.sprintf("unknown compiler intrinsic '%s'", decl.name))
+						}
+					}
+					if pkg.generic_funcs[decl.name] == nil {
+						pkg.generic_funcs[decl.name] = decl
+					}
+					continue
+				}
+				if pkg.funcs[decl.name] == nil {
+					pkg.funcs[decl.name] = decl
+				}
+				c.resolve_sig(c.make_sig(decl, source.id))
+			default:
+			}
+		}
+	}
+}
+
+fn (c *Checker) enter_file(file *SourceFile) void {
+	c.diag.file = file.path
+	c.imports = file.imports
+}
+
+fn (c *Checker) resolve_fields(decl *syntax.StructDecl, info *StructInfo) void {
+	for i := range decl.fields {
+		f := &decl.fields[i]
+		_, found := info.field_map[f.name]
+		if found {
+			c.error(f.span, fmt.sprintf("duplicate field '%s' in struct '%s'", f.name, decl.name))
+			continue
+		}
+		t := c.resolve(f.field_type)
+		if !c.check_field_type(t, f.span) {
+			continue
+		}
+		info.field_map[f.name] = len(info.fields)
+		info.fields = append(info.fields, &FieldInfo{name: f.name, ty: t, is_public: f.is_public})
+	}
+}
+
+// Registers a method whose receiver is written with type parameters.
+fn (c *Checker) register_generic_method(pkg *Package, decl *syntax.FuncDecl) void {
+	name, params, ok := generic_receiver(decl.receiver)
+	if !ok {
+		return
+	}
+	want := 0
+	st := pkg.generic_structs[name]
+	en := pkg.generic_enums[name]
+	if st != nil {
+		want = len(st.type_params)
+	} else if en != nil {
+		want = len(en.type_params)
+	} else {
+		c.error(decl.receiver.span, fmt.sprintf(
+			"cannot define generic receiver method on unknown or non-generic type '%s'", name,
+		))
+		return
+	}
+	if len(params) != want {
+		c.error(decl.receiver.span, fmt.sprintf(
+			"generic receiver '%s' expects %d type parameter(s), got %d", name, want, len(params),
+		))
+		return
+	}
+	pkg.generic_methods[name] = append(pkg.generic_methods[name], decl)
+}
+
+fn (c *Checker) register_method(pkg *Package, decl *syntax.FuncDecl) void {
+	_, _, is_generic := generic_receiver(decl.receiver)
+	if is_generic {
+		return
+	}
+	receiver := c.resolve(decl.receiver.receiver_type)
+	if receiver == nil {
+		return
+	}
+	base := receiver
+	if receiver.is_pointer() {
+		base = receiver.elem
+	}
+	if !base.can_have_methods() {
+		c.error(decl.receiver.span, "method receiver must be a struct, enum, or pointer to one")
+		return
+	}
+	if base.owner_pkg() != pkg.id {
+		c.error(decl.receiver.span, "cannot define method on type from another package")
+		return
+	}
+	what := "struct"
+	if base.is_enum() {
+		what = "enum"
+		_, taken := base.enum_info.variant_map[decl.name]
+		if taken {
+			c.error(decl.span, fmt.sprintf(
+				"method '%s' conflicts with variant of enum '%s'", decl.name, base.name,
+			))
+			return
+		}
+	} else {
+		_, taken := base.struct_info.field_map[decl.name]
+		if taken {
+			c.error(decl.span, fmt.sprintf(
+				"method '%s' conflicts with field of struct '%s'", decl.name, base.name,
+			))
+			return
+		}
+	}
+	if base.methods()[decl.name] != nil || c.generic_method(base, decl.name) != nil {
+		c.error(decl.span, fmt.sprintf("duplicate method '%s' on %s '%s'", decl.name, what, base.name))
+		return
+	}
+	if len(decl.type_params) > 0 {
+		c.add_generic_method(base, &GenericMethod{decl: decl, pkg: pkg.id, bindings: map[str]*Type{}})
+		return
+	}
+	base.methods()[decl.name] = decl
+	sig := c.make_sig(decl, pkg.id)
+	sig.receiver = receiver
+	c.resolve_sig(sig)
+}
+
+fn (c *Checker) check_struct_cycles(source *SourcePackage) void {
+	pkg := c.res.packages[source.id]
+	states := map[*StructInfo]CycleState{}
+	for _, file := range source.files {
+		c.diag.file = file.path
+		for _, d := range file.ast.decls {
+			switch d {
+			case .struct_decl(decl):
+				t := pkg.structs[decl.name]
+				if t != nil {
+					c.check_value_cycle(t.struct_info, decl.span, states)
+				}
+			default:
+			}
+		}
+	}
+	for _, file := range source.files {
+		c.diag.file = file.path
+		for _, d := range file.ast.decls {
+			switch d {
+			case .struct_decl(decl):
+				info := c.struct_infos[decl]
+				if !decl.is_attr || info == nil {
+					continue
+				}
+				for i, f := range info.fields {
+					if is_attr_field_type(f.ty) {
+						continue
+					}
+					span := decl.span
+					if i < len(decl.fields) {
+						span = decl.fields[i].span
+					}
+					c.error(span, fmt.sprintf(
+						"attribute struct field '%s' cannot have non-constant type '%s'", f.name, type_name(f.ty),
+					))
+				}
+			default:
+			}
+		}
+	}
+}
+
+// Checks that a package-level initializer is a compile-time value and records
+// the value for codegen. Nothing runs before main to evaluate any other kind.
+fn (c *Checker) check_global_init(name str, init *syntax.Expr, t *Type) void {
+	value_type := t
+	if t.is_any() {
+		call := init.as_call()
+		if call != nil {
+			resolved := c.res.calls[call]
+			if resolved != nil && resolved.kind == .conversion && resolved.ty.is_any() {
+				init = call.args[0]
+			}
+		}
+		if init.is_nil_lit() {
+			return
+		}
+		value_type = c.res.expr_types[init]
+		if value_type == nil {
+			return
+		}
+	}
+	value := c.eval_const(init, value_type, false)
+	if value != nil && value.ty == value_type {
+		c.res.comptime_values[init] = value
+	} else {
+		c.error(init.span, fmt.sprintf(
+			"initializer of package-level '%s' must be a compile-time value or nil", name,
+		))
+	}
+}
+
+// Returns the type of a package-level variable or constant, or nil if it has none.
+fn (c *Checker) check_global(decl *syntax.GlobalDecl, is_const bool) *Type {
+	prior := len(c.diag.all)
+	short := "global"
+	what := "global variable"
+	if is_const {
+		short = "const"
+		what = "constant"
+	}
+	declared := c.resolve(decl.var_type)
+	if declared != nil && declared.is_tuple() {
+		c.error(decl.span, what + " cannot have tuple type")
+	}
+	var init *Type = nil
+	if decl.init != nil {
+		init = c.check_expr(decl.init, declared)
+	}
+	if init != nil && init.is_tuple() {
+		c.error(decl.span, fmt.sprintf("cannot initialize %s with multiple values", what))
+	}
+	if declared != nil && init != nil && !c.is_assignable(declared, decl.init) {
+		c.error(decl.span, fmt.sprintf(
+			"cannot initialize %s '%s' of type '%s' with '%s'", short, decl.name, declared.name, init.name,
+		))
+	}
+	t := declared or init
+	if t == nil {
+		return nil
+	}
+	if t.is_nil() {
+		c.error(decl.span, "cannot use untyped 'nil' without an explicit type")
+		return nil
+	}
+	if init != nil && len(c.diag.all) == prior {
+		c.check_global_init(decl.name, decl.init, t)
+	}
+	c.res.packages[c.pkg].globals[decl.name].ty = t
+	v := &Variable{name: decl.name, ty: t, is_const: is_const, is_global: true}
+	c.scopes[len(c.scopes) - 1].vars[decl.name] = v
+	c.pkg_scopes[c.pkg].vars[decl.name] = v
+	return t
+}
+
+fn (c *Checker) check_globals(file *syntax.File) void {
+	for _, d := range file.decls {
+		switch d {
+		case .var_decl(decl):
+			t := c.check_global(decl, false)
+			if t != nil {
+				c.res.global_types[decl] = t
+			}
+		case .const_decl(decl):
+			t := c.check_global(decl, true)
+			if t == nil {
+				continue
+			}
+			c.res.global_types[decl] = t
+			value := c.res.comptime_values[decl.init]
+			if value != nil && !t.is_any() {
+				c.res.packages[c.pkg].consts[decl.name] = value
+				c.scopes[len(c.scopes) - 1].consts[decl.name] = value
+			}
+		default:
+		}
+	}
+}
+
+fn (c *Checker) check_package(source *SourcePackage, is_root bool, mode EntryMode) void {
+	pkg := c.res.packages[source.id]
+	c.push_scope() // for the package-level names
+	// Initializers can use the size of any struct in the package, so packing must be known first.
+	for _, file := range source.files {
+		c.imports = file.imports
+		for _, d := range file.ast.decls {
+			switch d {
+			case .struct_decl(decl):
+				if c.struct_infos[decl] != nil {
+					c.mark_packed_struct(decl, c.struct_infos[decl])
+				}
+			default:
+			}
+		}
+	}
+	for _, file := range source.files {
+		c.enter_file(file)
+		c.check_globals(file.ast)
+	}
+	// Attributes call these, so they are checked ahead of the other functions.
+	c.attrs_incomplete = c.pkg
+	for _, file := range source.files {
+		c.enter_file(file)
+		c.check_attr_funcs(file.ast)
+	}
+	// Attributes can use the values of constants.
+	c.defer_attrs = false
+	c.check_pending_attrs()
+	for _, file := range source.files {
+		c.enter_file(file)
+		c.check_declared_attrs(file.ast)
+	}
+	c.attrs_incomplete = -1
+	for _, file := range source.files {
+		c.enter_file(file)
+		for _, d := range file.ast.decls {
+			switch d {
+			case .func(decl):
+				if !decl.is_extern && !decl.is_intrinsic && c.func_states[decl] == .unchecked &&
+					c.res.sigs[decl] != nil {
+					c.check_function(decl)
+				}
+				c.check_runtime_mode(decl)
+				if !is_root || !file.is_test && !file.is_bench || decl.receiver != nil || decl.is_extern ||
+					decl.is_intrinsic {
+					continue
+				}
+				if mode == .benchmark && strings.has_prefix(decl.name, "bench_") {
+					c.check_benchmark(decl)
+				} else if mode == .test && file.is_test && strings.has_prefix(decl.name, "test_") {
+					c.check_test(decl)
+				}
+			default:
+			}
+		}
+	}
+	c.pop_scope()
+	if is_root && mode == .main {
+		main := pkg.funcs["main"]
+		generic := pkg.generic_funcs["main"]
+		if main != nil {
+			c.diag.file = c.decl_file(.func(main))
+			c.check_entry_main(main)
+		} else if generic != nil {
+			c.diag.file = c.decl_file(.func(generic))
+			c.error(generic.span, "fn main cannot be generic")
+		}
+	}
+}
+
+// Reports whether t is a pointer to the struct called name of the package pkg.
+fn (c *Checker) is_pointer_to(t *Type, pkg str, name str) bool {
+	return t != nil && t.is_pointer() && t.elem.is_struct() && t.elem.struct_info.name == name &&
+		c.res.packages[t.elem.struct_info.pkg].name == pkg
+}
+
+fn (c *Checker) check_test(decl *syntax.FuncDecl) void {
+	if len(decl.type_params) > 0 {
+		c.error(decl.span, "test function cannot be generic")
+		return
+	}
+	sig := c.res.sigs[decl]
+	if sig.result == nil {
+		return
+	}
+	takes_t := len(sig.params) == 1 && c.is_pointer_to(sig.params[0], "testing", "T")
+	if !sig.result.is_void() || len(sig.params) > 0 && !takes_t {
+		c.error(decl.span, fmt.sprintf(
+			"test function '%s' must have signature 'fn %s() void' or 'fn %s(t *testing.T) void'",
+			decl.name, decl.name, decl.name,
+		))
+		return
+	}
+	c.res.test_funcs = append(c.res.test_funcs, TestFunc{pkg: sig.pkg, func: decl, takes_t: takes_t})
+}
+
+fn (c *Checker) check_benchmark(decl *syntax.FuncDecl) void {
+	if len(decl.type_params) > 0 {
+		c.error(decl.span, "benchmark function cannot be generic")
+		return
+	}
+	sig := c.res.sigs[decl]
+	var bench *Package = nil
+	if len(sig.params) == 1 && c.is_pointer_to(sig.params[0], "bench", "B") {
+		bench = c.res.packages[sig.params[0].elem.struct_info.pkg]
+	}
+	if bench == nil || bench.std_path != "bench" || sig.result == nil || !sig.result.is_void() || sig.is_variadic {
+		c.error(decl.span, fmt.sprintf(
+			"benchmark function '%s' must have signature 'fn %s(b *bench.B) void'", decl.name, decl.name,
+		))
+		return
+	}
+	if c.res.benchmark_runner == nil {
+		runner := bench.funcs["run_benchmark"]
+		if runner == nil {
+			c.error(decl.span, "standard bench package is missing its benchmark runner")
+			return
+		}
+		runner_sig := c.res.sigs[runner]
+		callback := c.types.func_of([]*Type{sig.params[0]}, c.types.void_t, false)
+		if runner_sig.is_extern || runner_sig.is_intrinsic || runner_sig.is_variadic ||
+			runner_sig.result != c.types.void_t || len(runner_sig.params) != 2 ||
+			runner_sig.params[0] != c.types.str_t || runner_sig.params[1] != callback {
+			c.error(decl.span, "standard bench package has an invalid benchmark runner")
+			return
+		}
+		c.res.benchmark_runner = runner
+	}
+	c.res.benchmark_funcs = append(c.res.benchmark_funcs, decl)
+}

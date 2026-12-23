@@ -1,0 +1,811 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+fn (c *Checker) frame() *Frame {
+	return c.frames[len(c.frames) - 1]
+}
+
+fn (c *Checker) check_stmt(stmt *syntax.Stmt) void {
+	switch stmt.node {
+	case .none:
+	case .block(n):
+		c.check_block(n)
+	case .var_decl(n):
+		c.check_var(stmt, n)
+	case .const_decl(n):
+		c.check_const(stmt, n)
+	case .short_var(n):
+		c.check_short_var(stmt, n)
+	case .comma_ok(n):
+		c.check_comma_ok(stmt, n)
+	case .multi_assign(n):
+		c.check_multi_assign(stmt, n)
+	case .assign(n):
+		c.check_assign(stmt, n)
+	case .inc_dec(n):
+		t := c.check_target(n.target)
+		if t == nil {
+			return
+		}
+		if !c.is_lvalue(n.target) {
+			c.error(n.target.span, "operand of '++'/'--' must be assignable")
+		} else if !t.is_plain_numeric() {
+			c.error(n.target.span, "operand of '++'/'--' must be numeric")
+		}
+	case .if_stmt(n):
+		c.push_scope()
+		if n.init != nil {
+			c.check_stmt(n.init)
+		}
+		c.check_cond(n.cond, "if statement")
+		c.check_block(n.then_block)
+		if n.else_stmt != nil {
+			c.check_stmt(n.else_stmt)
+		}
+		c.pop_scope()
+	case .for_stmt(n):
+		c.push_scope()
+		if n.init != nil {
+			c.check_stmt(n.init)
+		}
+		if n.cond != nil {
+			c.check_cond(n.cond, "for loop")
+		}
+		if n.post != nil {
+			c.check_stmt(n.post)
+		}
+		c.check_loop_body(n.body)
+		c.pop_scope()
+	case .for_range(n):
+		c.check_range(stmt, n)
+	case .switch_stmt(n):
+		c.check_switch(stmt, n)
+	case .defer_stmt(e):
+		for _, iter := range c.frame().iters {
+			iter.has_defer = true
+		}
+		c.check_deferred(e)
+	case .return_stmt(n):
+		c.check_return(stmt, n)
+	case .break_stmt:
+		if c.frame().loop_depth == 0 && c.frame().switch_depth == 0 {
+			c.error(stmt.span, "'break' outside of loop or switch")
+		}
+	case .continue_stmt:
+		if c.frame().loop_depth == 0 {
+			c.error(stmt.span, "'continue' outside of loop")
+		}
+	case .comptime_if(n):
+		c.check_comptime_if(stmt, n)
+	case .comptime_for(n):
+		c.check_comptime_for(stmt, n)
+	case .expr(e):
+		c.check_expr(e, nil)
+	}
+}
+
+fn (c *Checker) check_cond(cond *syntax.Expr, where str) void {
+	t := c.check_expr(cond, nil)
+	if t != nil && !t.is_bool() {
+		c.error(cond.span, fmt.sprintf("non-boolean condition of type '%s' in %s", t.name, where))
+	}
+}
+
+fn (c *Checker) check_loop_body(body *syntax.Block) void {
+	c.frame().loop_depth++
+	c.check_block(body)
+	c.frame().loop_depth--
+}
+
+// Declares the only variable of a statement.
+fn (c *Checker) declare_stmt_var(
+	stmt *syntax.Stmt, name str, t *Type, is_const bool, name_span syntax.Span,
+) bool {
+	v := renew(c.res.stmt_vars[stmt].first, name, t, stmt.span)
+	v.is_const = is_const
+	c.res.stmt_vars[stmt] = StmtVars{first: v}
+	c.res.stmt_types[stmt] = t
+	return c.declare(v, name_span)
+}
+
+fn (c *Checker) check_var(stmt *syntax.Stmt, n *syntax.LocalVar) void {
+	var declared *Type = nil
+	if n.var_type != nil {
+		declared = c.resolve(n.var_type)
+	}
+	if declared != nil && declared.is_tuple() {
+		c.error(stmt.span, "variable cannot have tuple type")
+		return
+	}
+	actual := c.check_expr(n.init, declared)
+	if actual != nil && actual.is_tuple() {
+		c.error(stmt.span, "cannot assign multiple values to a single variable")
+		return
+	}
+	if declared != nil && declared.is_void() {
+		c.error(stmt.span, "variable cannot have type 'void'")
+		return
+	}
+	if declared != nil && actual != nil && !c.is_assignable(declared, n.init) {
+		c.error(stmt.span, fmt.sprintf(
+			"cannot assign '%s' to variable '%s' of type '%s'", actual.name, n.name, declared.name,
+		))
+	}
+	t := declared
+	if t == nil {
+		t = actual
+	}
+	if t == nil {
+		return
+	}
+	if t.is_nil() {
+		c.error(stmt.span, "cannot infer type from 'nil'")
+		return
+	}
+	c.declare_stmt_var(stmt, n.name, t, false, n.name_span)
+}
+
+fn (c *Checker) check_const(stmt *syntax.Stmt, n *syntax.LocalVar) void {
+	var declared *Type = nil
+	if n.var_type != nil {
+		declared = c.resolve(n.var_type)
+	}
+	if declared != nil && declared.is_tuple() {
+		c.error(stmt.span, "constant cannot have tuple type")
+		return
+	}
+	actual := c.check_expr(n.init, declared)
+	if actual != nil && actual.is_tuple() {
+		c.error(stmt.span, "cannot initialize constant with multiple values")
+		return
+	}
+	if declared != nil && actual != nil && !c.is_assignable(declared, n.init) {
+		c.error(stmt.span, fmt.sprintf(
+			"cannot initialize const '%s' of type '%s' with '%s'", n.name, declared.name, actual.name,
+		))
+	}
+	t := declared
+	if t == nil {
+		t = actual
+	}
+	if t == nil {
+		return
+	}
+	// Evaluated before the declaration, since the initializer can use an outer constant of the same name.
+	var value *ConstVal = nil
+	if n.name != "_" {
+		value = c.eval_const(n.init, t, false)
+	}
+	if c.declare_stmt_var(stmt, n.name, t, true, n.name_span) && value != nil {
+		c.scopes[len(c.scopes) - 1].consts[n.name] = value
+		c.res.comptime_values[n.init] = value
+	}
+}
+
+fn (c *Checker) check_short_var(stmt *syntax.Stmt, n *syntax.ShortVar) void {
+	if n.name == "_" {
+		c.error(stmt.span, "no new variables on left side of ':='")
+		return
+	}
+	t := c.check_expr(n.init, nil)
+	if t == nil {
+		return
+	}
+	if t.is_void() {
+		c.error(stmt.span, "cannot assign void value to variable")
+		return
+	}
+	if t.is_tuple() {
+		c.error(stmt.span, "cannot assign multiple values to a single variable")
+		return
+	}
+	if t.is_nil() {
+		c.error(stmt.span, "cannot infer type from 'nil' in ':='")
+		return
+	}
+	payload, binds_payload := c.pending_payloads[stmt]
+	if binds_payload {
+		// `case .name(v):` binds the payload of the variant it matches.
+		t = payload.enum_type.enum_info.variants[payload.variant].payload
+		delete(c.pending_payloads, stmt)
+		c.res.payload_bindings[stmt] = payload
+	}
+	v := renew(c.res.stmt_vars[stmt].first, n.name, t, stmt.span)
+	bound, is_binding := c.pending_bindings[stmt]
+	if is_binding {
+		if bound != nil {
+			// A `switch type` case that lists one type binds the value as that type.
+			t = bound
+			v.ty = t
+			c.res.type_switch_bindings[stmt] = t
+		}
+		delete(c.pending_bindings, stmt)
+		v.track_unused = false
+		v.type_switch = c.type_switch
+		if c.type_switch != nil {
+			c.type_switch.bind_name = n.name
+			if !c.type_switch.has_bind {
+				c.type_switch.bind_span = stmt.span
+				c.type_switch.has_bind = true
+			}
+		}
+	}
+	c.res.stmt_vars[stmt] = StmtVars{first: v}
+	c.res.stmt_types[stmt] = t
+	c.declare(v, n.name_span)
+}
+
+fn (c *Checker) check_comma_ok(stmt *syntax.Stmt, n *syntax.CommaOk) void {
+	t := c.check_expr(n.map_expr, nil)
+	if t == nil {
+		return
+	}
+	if !t.is_map() {
+		c.error(n.map_expr.span, fmt.sprintf("comma-ok lookup requires map, got '%s'", t.name))
+		return
+	}
+	key := c.check_expr(n.key_expr, t.key)
+	if key != nil && !c.is_assignable(t.key, n.key_expr) {
+		c.error(n.key_expr.span, fmt.sprintf(
+			"cannot use '%s' as map key of type '%s'", key.name, t.key.name,
+		))
+	}
+	c.res.stmt_types[stmt] = t.val
+	if n.is_short_decl {
+		if n.val_name == "_" && n.ok_name == "_" {
+			c.error(stmt.span, "no new variables on left side of ':='")
+			return
+		}
+		vars := c.res.stmt_vars[stmt]
+		if n.val_name != "_" {
+			vars.first = renew(vars.first, n.val_name, t.val, stmt.span)
+			c.declare(vars.first, n.val_span)
+		}
+		if n.ok_name != "_" {
+			vars.second = renew(vars.second, n.ok_name, c.types.bool_t, stmt.span)
+			c.declare(vars.second, n.ok_span)
+		}
+		c.res.stmt_vars[stmt] = vars
+		return
+	}
+	c.res.comma_ok_targets[stmt] = StmtVars{
+		first: c.check_ok_target(stmt, n.val_name, t.val, n.val_span),
+		second: c.check_ok_target(stmt, n.ok_name, c.types.bool_t, n.ok_span),
+	}
+}
+
+// Checks one target of `v, ok = m[k]`, which gets a value of type t.
+fn (c *Checker) check_ok_target(stmt *syntax.Stmt, name str, t *Type, span syntax.Span) *Variable {
+	if name == "_" {
+		return nil
+	}
+	v, scope := c.lookup_scope(name)
+	if v == nil {
+		c.error(stmt.span, fmt.sprintf("undefined identifier '%s'", name))
+		return nil
+	}
+	c.record_capture(v, scope)
+	c.record_hover(span, v.ty, name)
+	if v.is_const || v.ty != t {
+		c.error(stmt.span, fmt.sprintf("cannot assign '%s' to '%s'", t.name, name))
+	}
+	return v.local()
+}
+
+fn (c *Checker) check_assign(stmt *syntax.Stmt, n *syntax.Assign) void {
+	if n.target.as_ident() == "_" {
+		if n.op != .assign {
+			c.error(stmt.span, "cannot use compound assignment with '_'")
+			return
+		}
+		t := c.check_expr(n.value, nil)
+		if t != nil && t.is_void() {
+			c.error(stmt.span, "cannot assign void value to '_'")
+		} else if t != nil && t.is_tuple() {
+			c.error(stmt.span, "cannot assign multiple values to single '_'")
+		}
+		return
+	}
+	left := c.check_target(n.target)
+	right := c.check_expr(n.value, left)
+	if left == nil || right == nil {
+		return
+	}
+	if right.is_tuple() {
+		c.error(stmt.span, "cannot assign multiple values to a single target")
+		return
+	}
+	if !c.is_lvalue(n.target) {
+		c.error(n.target.span, "expression is not assignable")
+		return
+	}
+	if n.op == .assign {
+		if !c.is_assignable(left, n.value) {
+			c.error(stmt.span, fmt.sprintf("cannot assign '%s' to '%s'", right.name, left.name))
+		}
+		return
+	}
+	if n.op != .plus_assign || !left.is_string() {
+		if !left.is_plain_numeric() {
+			c.error(stmt.span, "compound assignment requires numeric type")
+			return
+		}
+		switch n.op {
+		case .percent_assign, .amp_assign, .pipe_assign, .caret_assign, .shl_assign, .shr_assign:
+			if !left.is_plain_integer() {
+				c.error(stmt.span, fmt.sprintf("'%s' requires integer type", n.op.text()))
+				return
+			}
+		default:
+		}
+	}
+	if !c.is_assignable(left, n.value) {
+		c.error(stmt.span, fmt.sprintf(
+			"mismatched types '%s' and '%s' in assignment", left.name, right.name,
+		))
+	}
+}
+
+// Returns the parameter of the push iterator t, a function to call for each
+// item, or nil if t is no iterator.
+fn (c *Checker) yield_type(t *Type) *Type {
+	if t.func_variadic || t.func_result == nil || len(t.func_params) != 1 ||
+		!t.func_result.is_void() && t.func_result != c.types.error_t {
+		return nil
+	}
+	yield := t.func_params[0]
+	if yield == nil || !yield.is_func() || yield.func_variadic || !has_kind(yield.func_result, .bool_kind) ||
+		len(yield.func_params) > 2 {
+		return nil
+	}
+	return yield
+}
+
+fn (c *Checker) check_range(stmt *syntax.Stmt, n *syntax.ForRange) void {
+	t := c.check_expr(n.iterable, nil)
+	if t == nil {
+		return
+	}
+	span := n.iterable.span
+	is_fallible := t.is_func() && t.func_result == c.types.error_t
+	var key *Type = nil
+	var val *Type = nil
+	if n.is_try && !t.is_func() {
+		c.error(span, fmt.sprintf("'try for' requires a push iterator that returns 'error', got '%s'", t.name))
+		return
+	}
+	if t.is_slice() || t.is_array() {
+		key = c.types.i64_t
+		val = t.elem
+	} else if t.is_map() {
+		key = t.key
+		val = t.val
+	} else if t.is_string() {
+		key = c.types.i64_t
+		val = c.types.u8_t
+	} else if t.is_plain_integer() {
+		if n.val_name != "" {
+			c.error(stmt.span, "integer range allows at most 1 iteration variable")
+			return
+		}
+		key = t
+	} else if t.is_func() {
+		yield := c.yield_type(t)
+		if yield == nil {
+			c.error(span, fmt.sprintf("cannot range over function of type '%s'", t.name))
+			return
+		}
+		if n.is_try && !is_fallible {
+			c.error(span, fmt.sprintf(
+				"'try for' requires a push iterator that returns 'error', got '%s'", t.name,
+			))
+			return
+		}
+		if !n.is_try && is_fallible {
+			c.error(span, fmt.sprintf("range over '%s' can fail; use 'try for' to propagate its error", t.name))
+			return
+		}
+		if n.is_try && !c.check_error_propagation(stmt.span) {
+			return
+		}
+		count := 0
+		if n.has_key {
+			count++
+		}
+		if n.val_name != "" {
+			count++
+		}
+		params := yield.func_params
+		if count > len(params) {
+			c.error(stmt.span, fmt.sprintf(
+				"range over '%s' allows at most %d iteration variable(s), got %d", t.name, len(params), count,
+			))
+			return
+		}
+		if len(params) > 0 {
+			key = params[0]
+		}
+		if len(params) > 1 {
+			val = params[1]
+		}
+	} else {
+		c.error(span, fmt.sprintf("cannot range over type '%s'", t.name))
+		return
+	}
+	c.res.stmt_types[stmt] = t
+	c.push_scope()
+	frame := c.frame()
+	iter := &IterFrame{stmt: stmt, scope_base: len(c.scopes) - 1}
+	if t.is_func() {
+		frame.iters = append(frame.iters, iter)
+	}
+	vars := c.res.stmt_vars[stmt]
+	if n.has_key && n.key_name != "_" {
+		vars.first = renew(vars.first, n.key_name, key, stmt.span)
+		c.declare(vars.first, n.key_span)
+	}
+	if n.val_name != "" && n.val_name != "_" {
+		vars.second = renew(vars.second, n.val_name, val, stmt.span)
+		c.declare(vars.second, n.val_span)
+	}
+	c.res.stmt_vars[stmt] = vars
+	c.check_loop_body(n.body)
+	if t.is_func() {
+		frame.iters = frame.iters[:len(frame.iters) - 1]
+		c.res.push_iters[stmt] = &PushIter{
+			iter_type: t, captures: iter.captures, may_return: iter.may_return, has_defer: iter.has_defer,
+		}
+	}
+	c.pop_scope()
+}
+
+// Infers the result of a closure from its first return.
+fn (c *Checker) infer_result(n *syntax.Return) *Type {
+	void := c.types.void_t
+	nil_message := "cannot infer return type for closure returning 'nil'"
+	if len(n.values) == 0 {
+		return void
+	}
+	if len(n.values) == 1 {
+		t := c.check_expr(n.values[0], nil)
+		if t == nil {
+			return void
+		}
+		if t.is_nil() {
+			c.error(n.values[0].span, nil_message)
+			return void
+		}
+		return t
+	}
+	var elems []*Type
+	ok := true
+	for _, value := range n.values {
+		t := c.check_expr(value, nil)
+		if t == nil {
+			ok = false
+			continue
+		}
+		if t.is_nil() {
+			c.error(value.span, nil_message)
+			ok = false
+		} else if t.is_void() || t.is_tuple() {
+			c.error(value.span, fmt.sprintf("invalid closure return element type '%s'", t.name))
+			ok = false
+		}
+		elems = append(elems, t)
+	}
+	if !ok {
+		return void
+	}
+	return c.types.tuple_of(elems)
+}
+
+fn (c *Checker) check_return(stmt *syntax.Stmt, n *syntax.Return) void {
+	frame := c.frame()
+	for _, iter := range frame.iters {
+		iter.may_return = true
+	}
+	if frame.infer_result && !frame.saw_return {
+		frame.saw_return = true
+		frame.result = c.infer_result(n)
+		return
+	}
+	expected := frame.result
+	count := len(n.values)
+	if expected == nil || expected.is_void() {
+		if count > 1 {
+			c.error(stmt.span, "void function cannot return multiple values")
+		} else if count == 1 {
+			t := c.check_expr(n.values[0], nil)
+			if t != nil && !t.is_void() {
+				c.error(stmt.span, fmt.sprintf("cannot return '%s' from function returning 'void'", t.name))
+			}
+		}
+		return
+	}
+	if expected.is_tuple() {
+		c.check_return_values(stmt, n, expected)
+		return
+	}
+	if count == 0 {
+		c.error(stmt.span, fmt.sprintf("expected return value of type '%s'", expected.name))
+	} else if count > 1 {
+		c.error(stmt.span, fmt.sprintf("function returns 1 value of type '%s', got %d", expected.name, count))
+	} else {
+		t := c.check_expr(n.values[0], expected)
+		if t != nil && !c.is_assignable(expected, n.values[0]) {
+			c.error(stmt.span, fmt.sprintf(
+				"cannot return '%s' from function returning '%s'", t.name, expected.name,
+			))
+		}
+	}
+}
+
+// Checks a return from a function with several results.
+fn (c *Checker) check_return_values(stmt *syntax.Stmt, n *syntax.Return, expected *Type) void {
+	want := expected.tuple_elems
+	count := len(n.values)
+	if count == 0 {
+		c.error(stmt.span, fmt.sprintf("expected %d return values of type '%s'", len(want), expected.name))
+		return
+	}
+	if count == 1 && len(want) != 1 {
+		value := n.values[0]
+		t := c.check_expr(value, expected)
+		if t == nil || t == expected {
+			return
+		}
+		ok := t.is_tuple() && len(t.tuple_elems) == len(want)
+		if ok {
+			for i, elem := range t.tuple_elems {
+				if elem == want[i] {
+					continue
+				}
+				if want[i].is_any() {
+					c.coerce_tuple_elem_to_any(value, i)
+				} else {
+					ok = false
+				}
+			}
+		}
+		if !ok {
+			c.error(stmt.span, fmt.sprintf(
+				"cannot return '%s' from function returning '%s'", t.name, expected.name,
+			))
+		}
+		return
+	}
+	if count != len(want) {
+		c.error(stmt.span, fmt.sprintf("expected %d return values, got %d", len(want), count))
+		return
+	}
+	for i, value := range n.values {
+		t := c.check_expr(value, want[i])
+		if t != nil && !c.is_assignable(want[i], value) {
+			c.error(value.span, fmt.sprintf(
+				"cannot return '%s' as return value %d of type '%s'", t.name, i + 1, want[i].name,
+			))
+		}
+	}
+}
+
+// Checks the values of a case. tag is the type of the switch's value, or nil without one.
+fn (c *Checker) check_case_values(clause *syntax.SwitchCase, tag *Type) void {
+	hint := tag
+	if tag == nil {
+		hint = c.types.bool_t
+	}
+	for _, e := range clause.exprs {
+		t := c.check_expr(e, hint)
+		if t == nil {
+			continue
+		}
+		if tag == nil {
+			if !t.is_bool() {
+				c.error(e.span, fmt.sprintf(
+					"case expression in tagless switch must be bool, got '%s'", t.name,
+				))
+			}
+		} else if tag.is_slice() || tag.is_map() || tag.is_func() {
+			if e.is_nil_lit() {
+				c.res.expr_types[e] = tag
+			} else {
+				c.error(e.span, fmt.sprintf("type '%s' can only be compared to nil", tag.name))
+			}
+		} else if !c.is_assignable(tag, e) {
+			c.error(e.span, fmt.sprintf(
+				"case expression of type '%s' is incompatible with switch tag '%s'", t.name, tag.name,
+			))
+		}
+	}
+}
+
+// Checks the clauses of a switch, and appends the cases that they expand to.
+// Returns whether there is a default case.
+fn (c *Checker) check_clauses(
+	stmt *syntax.Stmt, clauses []syntax.SwitchClause, tag *Type, seen_default bool,
+) bool {
+	for _, item := range clauses {
+		switch item {
+		case .none:
+		case .single(clause):
+			if clause.is_default {
+				if seen_default {
+					c.error(clause.span, "multiple default cases in switch statement")
+				}
+				seen_default = true
+			} else if c.type_switch != nil {
+				c.check_type_case(clause)
+			} else if tag != nil && tag.is_enum() {
+				c.check_enum_case(clause, tag)
+			} else {
+				c.check_case_values(clause, tag)
+			}
+			if c.type_switch != nil && clause.binds && len(clause.body) > 0 {
+				first := clause.body[0]
+				_, is_bound := c.pending_bindings[first]
+				if !is_bound {
+					c.pending_bindings[first] = nil
+				}
+			}
+			c.push_scope()
+			c.frame().switch_depth++
+			c.check_stmts(clause.body)
+			c.frame().switch_depth--
+			c.pop_scope()
+			c.res.switch_cases[stmt] = append(c.res.switch_cases[stmt], clause)
+		case .comptime_if(n):
+			taken := false
+			cond := c.eval_const(n.cond, c.types.bool_t, true)
+			if cond != nil {
+				if cond.ty == nil || !cond.ty.is_bool() {
+					c.error(n.cond.span, fmt.sprintf(
+						"comptime if condition must be 'bool', got '%s'", type_name(cond.ty),
+					))
+				} else {
+					taken = cond.is_true
+				}
+			}
+			if taken {
+				seen_default = c.check_clauses(stmt, n.then_clauses, tag, seen_default)
+			} else {
+				seen_default = c.check_clauses(stmt, n.else_clauses, tag, seen_default)
+			}
+		case .comptime_for(n):
+			c.for_each_item(&n.range_over, n.name, () => {
+				var copies []syntax.SwitchClause
+				for _, inner := range n.clauses {
+					copies = append(copies, inner.clone())
+				}
+				seen_default = c.check_clauses(stmt, copies, tag, seen_default)
+			})
+		}
+	}
+	return seen_default
+}
+
+fn (c *Checker) check_switch(stmt *syntax.Stmt, n *syntax.Switch) void {
+	c.push_scope()
+	if n.init != nil {
+		c.check_stmt(n.init)
+	}
+	var tag *Type = nil
+	if n.tag != nil {
+		tag = c.check_expr(n.tag, nil)
+		if n.is_type_switch {
+			if tag != nil && !tag.is_interface() && !tag.is_any() {
+				c.error(n.tag.span, fmt.sprintf(
+					"'switch type' requires an interface or 'any' value, not '%s'", tag.name,
+				))
+				tag = nil
+			}
+		} else if tag != nil && (tag.is_void() || tag.is_tuple() || tag.is_user_struct() ||
+			tag.is_array() && !tag.is_comparable()) {
+			c.error(n.tag.span, fmt.sprintf("cannot switch on value of type '%s'", tag.name))
+		}
+	}
+	if n.is_type_switch && tag == nil {
+		// Check the case bodies against any, so one bad value does not hide their errors.
+		tag = c.types.any_t
+	}
+	c.res.stmt_types[stmt] = tag
+	if tag == nil {
+		c.res.stmt_types[stmt] = c.types.bool_t
+	}
+	outer := c.type_switch
+	c.type_switch = nil
+	state := &TypeSwitch{tag: tag}
+	if n.is_type_switch {
+		c.type_switch = state
+	}
+	c.res.switch_cases[stmt] = nil
+	has_default := c.check_clauses(stmt, n.clauses, tag, false)
+	c.type_switch = outer
+	if state.has_bind && !state.bind_used && !c.in_generic_instance() && state.bind_name != "_" &&
+		!strings.contains(state.bind_name, " ") {
+		c.diag.warning(state.bind_span, fmt.sprintf("unused variable '%s'", state.bind_name))
+	}
+	if !n.is_type_switch && tag != nil && tag.is_enum() {
+		c.check_enum_switch(stmt, n, tag, has_default)
+	}
+	c.pop_scope()
+}
+
+// Checks the types that a case of a `switch type` lists.
+fn (c *Checker) check_type_case(clause *syntax.SwitchCase) void {
+	state := c.type_switch
+	if clause.has_nil {
+		if state.seen_nil {
+			c.error(clause.span, "duplicate case 'nil' in 'switch type'")
+		}
+		state.seen_nil = true
+	}
+	// Generic code may list types that coincide or never match once instantiated.
+	is_generic := c.in_generic_instance()
+	var listed []*Type
+	for _, te := range clause.types {
+		t := c.resolve(te)
+		if t == nil {
+			continue
+		}
+		if t.is_void() || t.is_tuple() || t.is_any() || t.is_nil() {
+			c.error(te.span, fmt.sprintf("'%s' cannot be a 'switch type' case", t.name))
+			continue
+		}
+		listed = append(listed, t)
+		if is_generic {
+			continue
+		}
+		reason, possible := c.dynamic_type_possible(t, state.tag)
+		if !possible {
+			c.error(te.span, fmt.sprintf("case '%s' can never match: %s", t.name, reason))
+			continue
+		}
+		if slices.contains(state.seen, t) {
+			c.error(te.span, fmt.sprintf("duplicate case '%s' in 'switch type'", t.name))
+			continue
+		}
+		if !t.is_interface() {
+			for _, earlier := range state.seen {
+				_, matches := c.satisfies(t, earlier)
+				if matches {
+					c.error(te.span, fmt.sprintf(
+						"case '%s' can never match: the earlier case '%s' matches it", t.name, earlier.name,
+					))
+					break
+				}
+			}
+		}
+		state.seen = append(state.seen, t)
+	}
+	c.res.type_switch_cases[clause] = listed
+	if clause.binds && len(clause.types) == 1 && !clause.has_nil && len(listed) == 1 {
+		c.pending_bindings[clause.body[0]] = listed[0]
+	}
+}
+
+fn (c *Checker) check_deferred(e *syntax.Expr) void {
+	n := e.as_call()
+	if n == nil {
+		c.error(e.span, "defer expression must be a function or method call")
+		return
+	}
+	if c.check_expr(e, nil) == nil {
+		return
+	}
+	call := c.res.calls[n]
+	if call == nil {
+		c.error(e.span, "defer requires a runtime call")
+		return
+	}
+	switch call.kind {
+	case .builtin_len, .builtin_cap, .builtin_append, .builtin_grow, .builtin_shrink, .builtin_copy, .builtin_unbox,
+		.conversion:
+		c.error(e.span, "defer cannot be used on this builtin/conversion call")
+	default:
+	}
+}

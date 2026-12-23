@@ -1,0 +1,397 @@
+import (
+	"encoding/toml"
+	"errors"
+	"fmt"
+	"math"
+	"path/filepath"
+	"slices"
+	"strings"
+	"os"
+)
+
+const manifest_name str = "baf.toml"
+
+pub const goal_unset i64 = -2
+pub const goal_off i64 = -1
+
+// The [gc] table: defaults the compiled program starts with. BAF_GC_GOAL and
+// BAF_MEMORY_LIMIT in its environment override them.
+pub type GcSettings struct {
+	pub goal         i64 // heap growth over the live heap between cycles, in percent
+	pub memory_limit i64 // soft cap on committed heap bytes; 0 for none
+}
+
+// The [link] table: how to link the libraries that `extern "name" fn` functions come from.
+pub type LinkSettings struct {
+	pub is_static bool
+	pub search    []str // directories searched before the system's
+	// The linker inputs for a library: names (for -l) or paths. Others link as -l<library>.
+	pub libraries map[str][]str
+}
+
+// What the baf.toml of a project says. Only the settings of the root project
+// apply, because dependencies are compiled into its binary.
+type Manifest struct {
+	root         str
+	name         str
+	dependencies map[str]str
+	strip        bool // baf build leaves out debug info, and so panic stack traces
+	gc           GcSettings
+	link         LinkSettings
+}
+
+fn is_path_letter(c u8) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+fn is_package_path(path str) bool {
+	if strings.has_prefix(path, "-") {
+		return false
+	}
+	for _, part := range strings.split(path, "/") {
+		if part == "" || part[0] == '.' || part[len(part) - 1] == '.' {
+			return false
+		}
+		for _, c := range part {
+			if !is_path_letter(c) && c != '_' && c != '-' && c != '.' && c != '~' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+fn first_component(path str) str {
+	first, _, _ := strings.cut(path, "/")
+	return first
+}
+
+// Reports whether path names a package of the project called name.
+fn is_within(path str, name str) bool {
+	return path == name || strings.has_prefix(path, name + "/")
+}
+
+fn is_dependency_path(path str) bool {
+	if !strings.contains(path, "/") || !is_package_path(path) {
+		return false
+	}
+	for _, c := range first_component(path) {
+		if !is_path_letter(c) && c != '.' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_git_ref(ref str) bool {
+	if strings.has_suffix(ref, ".") || strings.contains(ref, "..") || strings.contains(ref, "@{") {
+		return false
+	}
+	for _, c := range ref {
+		if c <= ' ' || c == 127 || strings.index_byte("~^:?*[\\", c) >= 0 {
+			return false
+		}
+	}
+	for _, part := range strings.split(ref, "/") {
+		if part == "" || part[0] == '.' || strings.has_suffix(part, ".lock") {
+			return false
+		}
+	}
+	return true
+}
+
+// Parses a byte count, or a string with a binary (KiB..TiB) or decimal (KB..TB) unit.
+fn parse_memory_limit(value toml.Value) (i64, bool) {
+	if value.kind == .integer {
+		return value.integer, value.integer >= 0
+	}
+	if value.kind != .string {
+		return 0, false
+	}
+	if value.s == "off" {
+		return 0, true
+	}
+	digits := 0
+	number := 0
+	max := 9223372036854775807
+	for digits < len(value.s) && value.s[digits] >= '0' && value.s[digits] <= '9' {
+		if number > (max - 9) / 10 {
+			return 0, false
+		}
+		number = number * 10 + i64(value.s[digits] - '0')
+		digits++
+	}
+	units := map[str]i64{
+		"": 1, "B": 1, "KiB": 1024, "MiB": 1048576, "GiB": 1073741824, "TiB": 1099511627776, "KB": 1000,
+		"MB": 1000000, "GB": 1000000000, "TB": 1000000000000,
+	}
+	scale := units[value.s[digits:]]
+	if digits == 0 || scale == 0 || number > max / scale {
+		return 0, false
+	}
+	return number * scale, true
+}
+
+fn parse_goal(value toml.Value) (i64, bool) {
+	if value.kind == .string {
+		return goal_off, value.s == "off"
+	}
+	return value.integer, value.kind == .integer && value.integer >= 0 && value.integer <= 1000000
+}
+
+// Parses "major.minor.patch", which can have a suffix such as "-rc.1" if allow_suffix is set.
+fn parse_version(text str, allow_suffix bool) ([]u64, bool) {
+	var parts []u64
+	for len(parts) < 3 {
+		if len(parts) > 0 {
+			if !strings.has_prefix(text, ".") {
+				return nil, false
+			}
+			text = text[1:]
+		}
+		digits := 0
+		value := u64(0)
+		for digits < len(text) && text[digits] >= '0' && text[digits] <= '9' {
+			digit := u64(text[digits] - '0')
+			if math.mul_high(value, 10) != 0 || value * 10 + digit < digit {
+				return nil, false
+			}
+			value = value * 10 + digit
+			digits++
+		}
+		if digits == 0 || digits > 1 && text[0] == '0' {
+			return nil, false
+		}
+		parts = append(parts, value)
+		text = text[digits:]
+	}
+	if text == "" {
+		return parts, true
+	}
+	if !allow_suffix || text[0] != '-' || len(text) == 1 {
+		return nil, false
+	}
+	for _, c := range text[1:] {
+		if !is_path_letter(c) && c != '.' && c != '-' {
+			return nil, false
+		}
+	}
+	return parts, true
+}
+
+// Checks that the version of the compiler, current, is not older than required.
+// Any version suits a compiler that has none, 0.0.0.
+fn check_version(required str, current str) error {
+	want := parse_version(required, false) or {
+		return errors.new("must be a version such as \"0.2.5\"")
+	}
+	have := parse_version(current, true) or {
+		return nil
+	}
+	if have[0] == 0 && have[1] == 0 && have[2] == 0 {
+		return nil
+	}
+	for i, part := range have {
+		if part > want[i] {
+			return nil
+		}
+		if part < want[i] {
+			return errors.new(fmt.sprintf("requires baf %s or newer (this is baf %s)", required, current))
+		}
+	}
+	return nil
+}
+
+// Reads the settings of a manifest.
+type ManifestReader struct {
+	path   str
+	source str
+	out    *Manifest
+}
+
+// Returns an error about the entry called name whose value is value.
+fn (r *ManifestReader) entry_error(value toml.Value, name str, message str) error {
+	line, column := position(r.source, value.offset)
+	return errors.new(fmt.sprintf("%s:%d:%d: %s %s", r.path, line, column, name, message))
+}
+
+// Returns the line and column of a byte offset.
+fn position(source str, offset i64) (i64, i64) {
+	before := source[:offset]
+	return strings.count_byte(before, '\n') + 1, offset - strings.last_index_byte(before, '\n')
+}
+
+fn sorted_keys<T>(table map[str]T) []str {
+	var keys []str
+	for key := range table {
+		keys = append(keys, key)
+	}
+	slices.sort_func(keys, strings.compare)
+	return keys
+}
+
+// Calls read with each entry of the table called name, if there is one. read
+// returns what is wrong with an entry, or an empty string.
+fn (r *ManifestReader) read_table(config toml.Value, name str, read fn(str, toml.Value) str) error {
+	table, found := config.obj[name]
+	if !found {
+		return nil
+	}
+	if table.kind != .table {
+		return errors.new(fmt.sprintf("%s: expected a [%s] table", r.path, name))
+	}
+	for _, key := range sorted_keys(table.obj) {
+		value := table.obj[key]
+		problem := read(key, value)
+		if problem != "" {
+			label := fmt.sprintf("[%s] '%s'", name, key)
+			if name == "dependencies" {
+				label = fmt.sprintf("dependency '%s'", key)
+			}
+			return r.entry_error(value, label, problem)
+		}
+	}
+	return nil
+}
+
+fn string_list(value toml.Value) ([]str, bool) {
+	var out []str
+	for _, item := range value.arr {
+		if item.kind != .string || item.s == "" {
+			return nil, false
+		}
+		out = append(out, item.s)
+	}
+	return out, value.kind == .array
+}
+
+const unknown_setting str = "is not a known setting"
+
+fn (r *ManifestReader) read_link(key str, value toml.Value) str {
+	link := &r.out.link
+	switch key {
+	case "static":
+		link.is_static = value.b
+		if value.kind != .bool {
+			return "must be true or false"
+		}
+	case "search":
+		dirs := string_list(value) or {
+			return "must be a list of directories"
+		}
+		for _, dir := range dirs {
+			if !filepath.is_abs(dir) {
+				dir = r.out.root + "/" + dir
+			}
+			link.search = append(link.search, dir)
+		}
+	case "libraries":
+		if value.kind != .table {
+			return unknown_setting
+		}
+		for _, name := range sorted_keys(value.obj) {
+			inputs := string_list(value.obj[name]) or {
+				return fmt.sprintf(": '%s' must be a list of library names or paths", name)
+			}
+			link.libraries[name] = inputs
+		}
+	default:
+		return unknown_setting
+	}
+	return ""
+}
+
+fn (r *ManifestReader) read_gc(key str, value toml.Value) str {
+	if key == "goal" {
+		goal := parse_goal(value) or {
+			return "must be a percentage such as 100, or \"off\""
+		}
+		r.out.gc.goal = goal
+	} else if key == "memory_limit" {
+		limit := parse_memory_limit(value) or {
+			return "must be a byte count or a size such as \"512MiB\" or \"2GB\", or \"off\""
+		}
+		r.out.gc.memory_limit = limit
+	} else {
+		return unknown_setting
+	}
+	return ""
+}
+
+// Reads the manifest of the project at root.
+fn read_manifest(root str) (*Manifest, error) {
+	path := filepath.join(root, manifest_name)
+	source, read_err := os.read_file(path)
+	if read_err != nil {
+		return nil, errors.new(fmt.sprintf("cannot open '%s': %s", path, reason(read_err)))
+	}
+	out := &Manifest{
+		root: root, dependencies: map[str]str{}, gc: GcSettings{goal: goal_unset},
+		link: LinkSettings{libraries: map[str][]str{}},
+	}
+	r := &ManifestReader{path: path, source: str(source), out: out}
+	config, parse_err := toml.parse_string(r.source)
+	if parse_err != nil {
+		text := strings.trim_prefix(parse_err.error(), "toml: ")
+		at, message, has_position := strings.cut(text, ": ")
+		if !has_position {
+			return nil, errors.new(fmt.sprintf("%s:1:1: error: %s", path, text))
+		}
+		return nil, errors.new(fmt.sprintf("%s:%s: error: %s", path, at, message))
+	}
+	required, has_version := config.obj["baf"]
+	if has_version {
+		err := errors.new("must be a version such as \"0.2.5\"")
+		if required.kind == .string {
+			err = check_version(required.s, version)
+		}
+		if err != nil {
+			return nil, r.entry_error(required, "'baf'", err.error())
+		}
+	}
+	name := config.obj["name"]
+	if name.kind != .string || !is_package_path(name.s) {
+		return nil, errors.new(fmt.sprintf("%s: expected 'name' to be a valid package path", path))
+	}
+	out.name = name.s
+	try r.read_table(config, "build", (key str, value toml.Value) => {
+		if key != "strip" {
+			return unknown_setting
+		}
+		out.strip = value.b
+		if value.kind != .bool {
+			return "must be true or false"
+		}
+		return ""
+	})
+	try r.read_table(config, "link", (key str, value toml.Value) => r.read_link(key, value))
+	try r.read_table(config, "gc", (key str, value toml.Value) => r.read_gc(key, value))
+	try r.read_table(config, "dependencies", (key str, value toml.Value) => {
+		if !is_dependency_path(key) {
+			return "must use a repository path such as 'example.com/acme/tools'"
+		}
+		if key == out.name {
+			return "has the same name as the project"
+		}
+		if value.kind != .string || !is_git_ref(value.s) {
+			return "must be a Git tag, branch, or full commit hash string"
+		}
+		out.dependencies[key] = value.s
+		return ""
+	})
+	return out, nil
+}
+
+// Checks that dir is in the project, and not in one that is nested in it.
+fn (m *Manifest) check_directory(dir str) error {
+	_, is_inside := path_below(m.root, dir)
+	if !is_inside {
+		return errors.new(fmt.sprintf("directory '%s' is outside project '%s'", dir, m.name))
+	}
+	for parent := dir; parent != m.root; parent = filepath.dir(parent) {
+		if is_file(filepath.join(parent, manifest_name)) {
+			return errors.new(fmt.sprintf("directory is in a nested project at '%s'", parent))
+		}
+	}
+	return nil
+}

@@ -1,0 +1,695 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+fn (ev *Evaluator) declare(v *Variable, value Value) void {
+	if v == nil {
+		return
+	}
+	if v.escapes {
+		ev.memory++
+		ev.frame.locals[v] = ev.new_cell(value)
+		return
+	}
+	cell := &Value{}
+	*cell = value
+	ev.frame.locals[v] = cell
+}
+
+fn (ev *Evaluator) find_local(e *syntax.Expr) *Value {
+	v := ev.res.var_uses[e]
+	if v == nil || ev.frame == nil {
+		return nil
+	}
+	return ev.frame.locals[v]
+}
+
+// Reports whether an element is in range, and fails if not.
+fn (ev *Evaluator) check_bounds(index Value, count i64, span syntax.Span) bool {
+	// Also right for an unsigned index, and for a negative one.
+	if index.bits() < u64(count) {
+		return true
+	}
+	ev.fail(span, fmt.sprintf("index %s is out of range for length %d", show_int(index), count))
+	return false
+}
+
+fn show_int(value Value) str {
+	if value.ty.is_signed() {
+		return fmt.sprintf("%d", i64(value.bits()))
+	}
+	return fmt.sprintf("%d", value.bits())
+}
+
+fn (ev *Evaluator) deref(e *syntax.Expr) *Value {
+	value := ev.eval(e) or {
+		return nil
+	}
+	if value.is_nil() {
+		ev.fail(e.span, "it uses a nil pointer")
+	}
+	return value.at()
+}
+
+// Returns where the value of e is, and whether that is a variable or a part of
+// one, which e names, and not a new value. Returns nil on failure.
+fn (ev *Evaluator) place(e *syntax.Expr) (*Value, bool) {
+	res := ev.res
+	if res.iface_coercions[e] == nil {
+		switch e.node {
+		case .ident(_):
+			local := ev.find_local(e)
+			if local != nil {
+				return local, true
+			}
+		case .field(n):
+			field := res.fields[n]
+			if field != nil && res.comptime_values[e] == nil {
+				base := ev.deref_or_place(n.base, field.auto_deref)
+				if base.at == nil {
+					return nil, false
+				}
+				return &base.at.fields()[field.index], base.is_variable
+			}
+		case .index(n):
+			t := res.expr_types[n.base]
+			if t != nil && (t.is_slice() || t.is_array()) && res.comptime_values[e] == nil {
+				base, is_variable := ev.place(n.base)
+				if base == nil {
+					return nil, false
+				}
+				items := base.fields()
+				if t.is_slice() {
+					items = base.slice()
+				}
+				index := ev.eval(n.index) or {
+					return nil, false
+				}
+				if !ev.check_bounds(index, len(items), e.span) {
+					return nil, false
+				}
+				return &items[index.bits()], is_variable || t.is_slice()
+			}
+		case .unary(n):
+			if n.op == .star && res.comptime_values[e] == nil {
+				return ev.deref(n.operand), true
+			}
+		default:
+		}
+	}
+	value := ev.eval(e) or {
+		return nil, false
+	}
+	temp := &Value{}
+	*temp = value
+	return temp, false
+}
+
+type Place struct {
+	at          *Value
+	is_variable bool
+}
+
+fn (ev *Evaluator) deref_or_place(e *syntax.Expr, is_pointer bool) Place {
+	if is_pointer {
+		return Place{at: ev.deref(e), is_variable: true}
+	}
+	at, is_variable := ev.place(e)
+	return Place{at: at, is_variable: is_variable}
+}
+
+// Returns the value of e, which nothing else refers to. Returns false if the
+// evaluation cannot go on from here: it failed, or ev.pending says where the
+// statement continues.
+fn (ev *Evaluator) eval(e *syntax.Expr) (Value, bool) {
+	value := ev.eval_unconverted(e) or {
+		return Value{}, false
+	}
+	to := ev.res.iface_coercions[e]
+	if to != nil {
+		return ev.adapt(value, to), true
+	}
+	to = ev.res.any_tuple_coercions[e]
+	if to != nil {
+		return ev.make_tuple(to, value.fields()), true
+	}
+	return value, true
+}
+
+fn (ev *Evaluator) eval_unconverted(e *syntax.Expr) (Value, bool) {
+	res := ev.res
+	if !ev.step(e.span, 1) {
+		return Value{}, false
+	}
+	// Locals come first: a constant one is also in comptime_values.
+	if e.as_ident() != "" {
+		local := ev.find_local(e)
+		if local != nil {
+			return ev.load(*local, e.span)
+		}
+	}
+	known := res.comptime_values[e]
+	if known != nil {
+		if known.ty == nil {
+			return ev.fail(e.span, "")
+		}
+		return ev.from_constant(known), true
+	}
+	t := res.expr_types[e]
+	if t == nil {
+		return ev.fail(e.span, "")
+	}
+	func := res.func_values[e]
+	if func != nil {
+		return Value{ty: t, data: .func(FuncValue{decl: func})}, true
+	}
+	access := res.comptime_fields[e]
+	if access != nil {
+		base := ev.deref_or_place(e.as_call().args[0], access.auto_deref)
+		if base.at == nil {
+			return Value{}, false
+		}
+		at := &base.at.fields()[access.index]
+		if access.is_pointer {
+			return Value{ty: t, data: .at(at)}, true
+		}
+		return ev.load(*at, e.span)
+	}
+	switch e.node {
+	case .int_lit(n):
+		if t.is_float() {
+			return make_float(t, f64(n.value)), true
+		}
+		return make_int(t, n.value), true
+	case .float_lit(value):
+		return make_float(t, value), true
+	case .bool_lit(value):
+		return ev.make_bool(value), true
+	case .string_lit(text):
+		return Value{ty: t, data: .text(text)}, true
+	case .nil_lit:
+		return make_zero(t), true
+	case .ident(name):
+		return ev.unsupported(e.span, fmt.sprintf("use package-level variable '%s'", name))
+	case .unary(n):
+		return ev.eval_unary(e, n, t)
+	case .binary(n):
+		return ev.eval_binary(e, n)
+	case .call(n):
+		return ev.eval_call(e, n, t)
+	case .field(n):
+		return ev.eval_field(e, n, t)
+	case .struct_lit(n):
+		return ev.eval_struct_lit(e, n, t)
+	case .slice_lit(n):
+		items := ev.new_array(t.elem, len(n.elems), e.span) or {
+			return Value{}, false
+		}
+		return Value{ty: t, data: .slice(items)}, ev.eval_elems(n.elems, items, t.elem)
+	case .array_lit(n):
+		out := ev.zero(t, e.span) or {
+			return Value{}, false
+		}
+		return out, ev.eval_elems(n.elems, out.fields(), t.elem)
+	case .slice_conv(n):
+		value := ev.eval(n.arg) or {
+			return Value{}, false
+		}
+		if !value.ty.is_string() {
+			return ev.adapt(value, t), true
+		}
+		text := value.text()
+		items := ev.new_array(t.elem, len(text), e.span) or {
+			return Value{}, false
+		}
+		for i, byte := range text {
+			items[i].data = .bits(u64(byte))
+		}
+		return Value{ty: t, data: .slice(items)}, true
+	case .map_lit(n):
+		return ev.eval_map_lit(e, n, t)
+	case .new_object(_):
+		if !ev.allocate(e.span, ev.cells_of(t.elem)) {
+			return Value{}, false
+		}
+		return Value{ty: t, data: .at(ev.new_cell(make_zero(t.elem)))}, true
+	case .make(n):
+		return ev.eval_make(e, n, t)
+	case .index(n):
+		return ev.eval_index(e, n, t)
+	case .slice(n):
+		return ev.eval_slice(e, n, t)
+	case .func_lit(n):
+		return ev.eval_func_lit(n, t), true
+	case .generic_inst(n):
+		field := n.target.as_field()
+		if field == nil || res.bound_methods[field] == nil {
+			return ev.fail(e.span, "")
+		}
+		return ev.bind_method(field, t)
+	case .try_expr(n):
+		return ev.eval_try(n, t)
+	case .catch_expr(n):
+		return ev.eval_catch(e, n, t)
+	case .or_expr(n):
+		return ev.eval_or(e, n, t)
+	case .variant(_):
+		return ev.fail(e.span, "")
+	}
+}
+
+fn (ev *Evaluator) read_place(e *syntax.Expr) (Value, bool) {
+	at, _ := ev.place(e)
+	if at == nil {
+		return Value{}, false
+	}
+	return ev.load(*at, e.span)
+}
+
+fn (ev *Evaluator) eval_field(e *syntax.Expr, n *syntax.Field, t *Type) (Value, bool) {
+	res := ev.res
+	global := res.qualified_globals[n]
+	if global != nil {
+		value := res.packages[global.pkg].consts[global.name]
+		if value != nil {
+			return ev.from_constant(value), true
+		}
+		return ev.unsupported(e.span, fmt.sprintf("use package-level variable '%s'", global.name))
+	}
+	if res.bound_methods[n] != nil {
+		return ev.bind_method(n, t)
+	}
+	if res.fields[n] == nil {
+		return ev.fail(e.span, "")
+	}
+	return ev.read_place(e)
+}
+
+// Returns the receiver, of type t, that a method takes from the expression it is called on.
+fn (ev *Evaluator) eval_receiver(
+	base *syntax.Expr, auto_addr bool, auto_deref bool, t *Type,
+) (Value, bool) {
+	if auto_addr {
+		at, is_variable := ev.place(base)
+		if at == nil {
+			return Value{}, false
+		}
+		if !is_variable {
+			at = ev.new_cell(*at)
+		}
+		return Value{ty: t, data: .at(at)}, true
+	}
+	if auto_deref {
+		at := ev.deref(base)
+		if at == nil {
+			return Value{}, false
+		}
+		return ev.load(*at, base.span)
+	}
+	return ev.eval(base)
+}
+
+fn (ev *Evaluator) bind_method(n *syntax.Field, t *Type) (Value, bool) {
+	method := ev.res.bound_methods[n]
+	receiver_type := ev.res.sigs[method.func].receiver
+	receiver := ev.eval_receiver(n.base, method.auto_addr, method.auto_deref, receiver_type) or {
+		return Value{}, false
+	}
+	closure := &Closure{method: method.func, receiver: receiver}
+	return Value{ty: t, data: .func(FuncValue{closure: closure})}, true
+}
+
+fn (ev *Evaluator) eval_func_lit(lit *syntax.FuncLit, t *Type) Value {
+	ev.memory++
+	closure := &Closure{lit: lit, result: t.func_result}
+	if ev.frame != nil {
+		closure.declared_in = ev.frame.func
+		for _, v := range ev.res.closure_captures[lit] {
+			at := ev.frame.locals[v]
+			if at != nil {
+				closure.captures = append(closure.captures, Captured{v: v, at: at})
+			}
+		}
+	}
+	return Value{ty: t, data: .func(FuncValue{closure: closure})}
+}
+
+fn (ev *Evaluator) eval_unary(e *syntax.Expr, n *syntax.Unary, t *Type) (Value, bool) {
+	if n.op == .star {
+		return ev.read_place(e)
+	}
+	if n.op == .amp {
+		at, is_variable := ev.place(n.operand)
+		if at == nil {
+			return Value{}, false
+		}
+		if !is_variable {
+			if !ev.allocate(e.span, ev.cells_of(at.ty)) {
+				return Value{}, false
+			}
+			at = ev.new_cell(*at)
+		}
+		return Value{ty: t, data: .at(at)}, true
+	}
+	value := ev.eval(n.operand) or {
+		return Value{}, false
+	}
+	if n.op == .bang {
+		return ev.make_bool(value.bits() == 0), true
+	}
+	if n.op != .minus {
+		return value, true
+	}
+	if value.ty.is_float() {
+		return make_float(t, -value.num()), true
+	}
+	return make_int(t, 0 - value.bits()), true
+}
+
+fn (ev *Evaluator) eval_binary(e *syntax.Expr, n *syntax.Binary) (Value, bool) {
+	left := ev.eval(n.left) or {
+		return Value{}, false
+	}
+	if n.op == .and_and || n.op == .or_or {
+		if (left.bits() != 0) == (n.op == .or_or) {
+			return left, true
+		}
+		return ev.eval(n.right)
+	}
+	right := ev.eval(n.right) or {
+		return Value{}, false
+	}
+	if n.op == .eq || n.op == .neq {
+		if !ev.step(e.span, ev.compare_steps(left)) {
+			return Value{}, false
+		}
+		return ev.make_bool(values_equal(left, right) == (n.op == .eq)), true
+	}
+	t := left.ty
+	if n.op != .lt && n.op != .le && n.op != .gt && n.op != .ge {
+		return ev.arithmetic(n.op, left, right, e.span)
+	}
+	is_true := false
+	if t.is_string() {
+		is_true = in_order(n.op, left.text(), right.text())
+	} else if t.is_float() {
+		is_true = in_order(n.op, left.num(), right.num())
+	} else if t.is_signed() {
+		is_true = in_order(n.op, i64(left.bits()), i64(right.bits()))
+	} else {
+		is_true = in_order(n.op, left.bits(), right.bits())
+	}
+	return ev.make_bool(is_true), true
+}
+
+fn in_order<T>(op syntax.TokenKind, a T, b T) bool {
+	switch op {
+	case .lt:
+		return a < b
+	case .le:
+		return a <= b
+	case .gt:
+		return a > b
+	default:
+		return a >= b
+	}
+}
+
+fn (ev *Evaluator) arithmetic(
+	op syntax.TokenKind, left Value, right Value, span syntax.Span,
+) (Value, bool) {
+	t := left.ty
+	if t.is_string() {
+		return ev.make_string(t, left.text() + right.text(), span)
+	}
+	if t.is_float() {
+		switch op {
+		case .plus:
+			return make_float(t, left.num() + right.num()), true
+		case .minus:
+			return make_float(t, left.num() - right.num()), true
+		case .star:
+			return make_float(t, left.num() * right.num()), true
+		default:
+			return make_float(t, left.num() / right.num()), true
+		}
+	}
+	a := left.bits()
+	b := right.bits()
+	switch op {
+	case .plus:
+		return make_int(t, a + b), true
+	case .minus:
+		return make_int(t, a - b), true
+	case .star:
+		return make_int(t, a * b), true
+	case .amp:
+		return make_int(t, a & b), true
+	case .pipe:
+		return make_int(t, a | b), true
+	case .caret:
+		return make_int(t, a ^ b), true
+	default:
+		folded, message := fold_int(op, t, a, b)
+		if folded == nil {
+			return ev.fail(span, message)
+		}
+		return Value{ty: t, data: .bits(folded.bits())}, true
+	}
+}
+
+fn (ev *Evaluator) eval_struct_lit(e *syntax.Expr, n *syntax.StructLit, t *Type) (Value, bool) {
+	out := ev.zero(t, e.span) or {
+		return Value{}, false
+	}
+	info := t.struct_info
+	fields := out.fields()
+	for _, f := range n.fields {
+		index := info.field_map[f.name]
+		value := ev.eval(f.value) or {
+			return Value{}, false
+		}
+		fields[index] = ev.adapt(value, info.fields[index].ty)
+	}
+	return out, true
+}
+
+fn (ev *Evaluator) eval_elems(elems []*syntax.Expr, items []Value, t *Type) bool {
+	for i, elem := range elems {
+		value := ev.eval(elem) or {
+			return false
+		}
+		items[i] = ev.adapt(value, t)
+	}
+	return true
+}
+
+fn (ev *Evaluator) eval_map_lit(e *syntax.Expr, n *syntax.MapLit, t *Type) (Value, bool) {
+	m := ev.new_map(t)
+	for _, entry := range n.entries {
+		key := ev.eval(entry.key) or {
+			return Value{}, false
+		}
+		value := ev.eval(entry.val) or {
+			return Value{}, false
+		}
+		slot := ev.map_slot(m, key, e.span)
+		if slot == nil {
+			return Value{}, false
+		}
+		store(slot, ev.adapt(value, t.val))
+	}
+	return m, true
+}
+
+fn (ev *Evaluator) new_map(t *Type) Value {
+	ev.memory++
+	return Value{ty: t, data: .map_ref(&MapValue{index: map[str]i64{}})}
+}
+
+fn (ev *Evaluator) eval_make(e *syntax.Expr, n *syntax.Make, t *Type) (Value, bool) {
+	var sizes []i64
+	for _, arg := range n.args {
+		size := ev.eval(arg) or {
+			return Value{}, false
+		}
+		sizes = append(sizes, i64(size.bits()))
+	}
+	if t.is_map() {
+		return ev.new_map(t), true
+	}
+	count := sizes[0]
+	capacity := sizes[len(sizes) - 1]
+	if count < 0 || capacity < count {
+		return ev.fail(e.span, fmt.sprintf("invalid slice make(len=%d, cap=%d)", count, capacity))
+	}
+	items := ev.new_array(t.elem, capacity, e.span) or {
+		return Value{}, false
+	}
+	return Value{ty: t, data: .slice(items[:count])}, true
+}
+
+fn (ev *Evaluator) eval_index(e *syntax.Expr, n *syntax.Index, t *Type) (Value, bool) {
+	base_type := ev.res.expr_types[n.base]
+	if base_type.is_map() {
+		value, _, ok := ev.map_get(n.base, n.index, e.span)
+		return value, ok
+	}
+	if !base_type.is_string() {
+		return ev.read_place(e)
+	}
+	base := ev.eval(n.base) or {
+		return Value{}, false
+	}
+	index := ev.eval(n.index) or {
+		return Value{}, false
+	}
+	if !ev.check_bounds(index, len(base.text()), e.span) {
+		return Value{}, false
+	}
+	return make_int(t, u64(base.text()[index.bits()])), true
+}
+
+fn (ev *Evaluator) eval_slice(e *syntax.Expr, n *syntax.Slice, t *Type) (Value, bool) {
+	base_type := ev.res.expr_types[n.base]
+	text := ""
+	var items []Value
+	count := 0
+	if base_type.is_array() {
+		at, is_variable := ev.place(n.base)
+		if at == nil {
+			return Value{}, false
+		}
+		if !is_variable {
+			return ev.fail(e.span, "")
+		}
+		items = at.fields()
+		if items == nil {
+			items = make([]Value, 0)
+		}
+		count = len(items)
+	} else {
+		base := ev.eval(n.base) or {
+			return Value{}, false
+		}
+		text = base.text()
+		items = base.slice()
+		count = len(text) + len(items)
+	}
+	limit := count
+	if base_type.is_slice() {
+		limit = cap(items)
+	}
+	low := ev.eval_bound(n.low, 0) or {
+		return Value{}, false
+	}
+	high := ev.eval_bound(n.high, count) or {
+		return Value{}, false
+	}
+	if low < 0 || low > high || high > limit {
+		return ev.fail(e.span, fmt.sprintf("slice bounds are out of range for length %d", limit))
+	}
+	if base_type.is_string() {
+		return Value{ty: t, data: .text(text[low:high])}, true
+	}
+	return Value{ty: t, data: .slice(items[low:high])}, true
+}
+
+fn (ev *Evaluator) eval_bound(bound *syntax.Expr, absent i64) (i64, bool) {
+	if bound == nil {
+		return absent, true
+	}
+	value, ok := ev.eval(bound)
+	return i64(value.bits()), ok
+}
+
+// Splits off the error that the operand of a `try` or `catch` ends in, and what is before it.
+fn (ev *Evaluator) split_error(value Value, t *Type) (Value, Value) {
+	if !value.ty.is_tuple() {
+		return ev.void_value(), value
+	}
+	fields := value.fields()
+	return drop_last(value, t), fields[len(fields) - 1]
+}
+
+fn (ev *Evaluator) eval_try(n *syntax.Try, t *Type) (Value, bool) {
+	operand := ev.eval(n.operand) or {
+		return Value{}, false
+	}
+	value, err := ev.split_error(operand, t)
+	if !err.is_nil() {
+		return ev.leave(ev.return_error(err))
+	}
+	return value, true
+}
+
+fn (ev *Evaluator) return_error(err Value) Flow {
+	t := ev.frame.result_ty
+	if t.is_tuple() {
+		ev.frame.result = make_zero(t)
+		fields := ev.frame.result.fields()
+		last := len(fields) - 1
+		fields[last] = ev.adapt(err, t.tuple_elems[last])
+	} else {
+		ev.frame.result = ev.adapt(err, t)
+	}
+	return .return_func
+}
+
+fn (ev *Evaluator) eval_catch(e *syntax.Expr, n *syntax.Catch, t *Type) (Value, bool) {
+	operand := ev.eval(n.operand) or {
+		return Value{}, false
+	}
+	value, err := ev.split_error(operand, t)
+	if err.is_nil() {
+		return value, true
+	}
+	ev.declare(ev.res.expr_vars[e], err)
+	flow := ev.exec_stmts(n.handler.stmts)
+	if flow != .next {
+		return ev.leave(flow)
+	}
+	return make_zero(t), true
+}
+
+fn (ev *Evaluator) eval_or(e *syntax.Expr, n *syntax.Or, t *Type) (Value, bool) {
+	info := ev.res.or_exprs[e]
+	value := Value{}
+	is_ok := false
+	has_value := false
+	index := n.operand.as_index()
+	if info.kind == .map_lookup {
+		value, is_ok, has_value = ev.map_get(index.base, index.index, e.span)
+	} else {
+		value, has_value = ev.eval(n.operand)
+	}
+	if !has_value {
+		return Value{}, false
+	}
+	if info.kind == .pointer_or {
+		is_ok = !value.is_nil()
+	} else if info.kind == .bool_or {
+		last := value
+		if value.ty.is_tuple() {
+			fields := value.fields()
+			last = fields[len(fields) - 1]
+			value = drop_last(value, t)
+		}
+		is_ok = last.bits() != 0
+	}
+	if is_ok {
+		return value, true
+	}
+	if n.fallback != nil {
+		fallback := ev.eval(n.fallback) or {
+			return Value{}, false
+		}
+		return ev.adapt(fallback, t), true
+	}
+	flow := ev.exec_stmts(n.fallback_block.stmts)
+	if flow != .next {
+		return ev.leave(flow)
+	}
+	return make_zero(t), true
+}

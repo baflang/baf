@@ -1,0 +1,366 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// Rejects everything in a runtime-mode function that could allocate, need a
+// write barrier, or run code that is not runtime-mode. Code generation relies on
+// this: it gives these functions no GC frame and no safepoint polls.
+type RuntimeMode struct {
+	c    *Checker
+	res  *Result
+	func *syntax.FuncDecl
+	pkg  *Package
+}
+
+fn (c *Checker) check_runtime_mode(func *syntax.FuncDecl) void {
+	if !func.is_runtime || func.is_asm {
+		return
+	}
+	pkg := c.res.packages[c.pkg]
+	if pkg.std_path == "" {
+		c.error(func.span, "'runtime' functions are reserved for the standard library")
+		return
+	}
+	// The checks need complete type information, which generic functions only have once instantiated.
+	sig := c.res.sigs[func]
+	if func.body == nil || sig == nil || c.diag.has_errors {
+		return
+	}
+	m := &RuntimeMode{c: c, res: c.res, func: func, pkg: pkg}
+	if func.receiver != nil {
+		m.check_escape(c.res.receiver_vars[func], func.receiver.span)
+	}
+	for i, v := range c.res.param_vars[func] {
+		m.check_escape(v, func.params[i].span)
+		m.check_local_size(v, func.params[i].span)
+	}
+	syntax.walk_block(m, func.body)
+}
+
+fn (m *RuntimeMode) reject(span syntax.Span, reason str) void {
+	m.c.error(span, fmt.sprintf("runtime-mode function '%s' %s", m.func.name, reason))
+}
+
+fn (m *RuntimeMode) check_escape(v *Variable, span syntax.Span) void {
+	if v != nil && v.escapes { // A captured variable. Taking an address leaves it on the stack.
+		m.reject(span, fmt.sprintf("cannot let variable '%s' escape, which allocates", v.name))
+	}
+}
+
+// Rejects a local so large that code generation puts it on the heap.
+fn (m *RuntimeMode) check_local_size(v *Variable, span syntax.Span) void {
+	if v == nil || v.ty == nil {
+		return
+	}
+	size := v.ty.layout().size
+	if size > max_stack_value_bytes {
+		m.reject(span, fmt.sprintf(
+			"cannot declare '%s' of %d bytes, which is allocated on the heap", v.name, size,
+		))
+	}
+}
+
+fn (m *RuntimeMode) is_map(e *syntax.Expr) bool {
+	t := m.res.expr_types[e]
+	return t != nil && t.is_map()
+}
+
+fn (m *RuntimeMode) check_global(global *Global, span syntax.Span) void {
+	if !global.is_const && global.ty != nil && global.ty.has_traced_refs() {
+		m.reject(span, fmt.sprintf(
+			"cannot use global '%s', which holds garbage-collected references", global.name,
+		))
+	}
+}
+
+// Rejects returning the address of a local, which stays on the stack here.
+fn (m *RuntimeMode) check_returned_address(value *syntax.Expr) void {
+	unary := value.as_unary()
+	if unary == nil || unary.op != .amp || m.is_heap_location(unary.operand) {
+		return
+	}
+	e := unary.operand
+	for {
+		switch e.node {
+		case .ident(name):
+			if m.res.var_uses[e] != nil {
+				m.reject(value.span, fmt.sprintf(
+					"cannot let variable '%s' escape, whose stack frame ends here", name,
+				))
+			}
+			return
+		case .field(n):
+			if m.res.qualified_globals[n] != nil {
+				return
+			}
+			e = n.base
+		case .index(n):
+			e = n.base
+		default:
+			return
+		}
+	}
+}
+
+// Reports whether storing to e needs a write barrier. Storing to a local does
+// not. Globals are checked where they are named.
+fn (m *RuntimeMode) is_heap_location(e *syntax.Expr) bool {
+	for e.as_ident() == "" {
+		switch e.node {
+		case .field(n):
+			if m.res.qualified_globals[n] != nil {
+				return false
+			}
+			resolved := m.res.fields[n]
+			if resolved != nil && resolved.auto_deref {
+				return true
+			}
+			e = n.base
+		case .index(n):
+			base := m.res.expr_types[n.base]
+			if base == nil || !base.is_array() {
+				return true
+			}
+			e = n.base
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+fn (m *RuntimeMode) check_store(target *syntax.Expr) void {
+	t := m.res.expr_types[target]
+	if t != nil && t.has_traced_refs() && m.is_heap_location(target) {
+		m.reject(
+			target.span, "cannot store a garbage-collected reference in the heap, which needs a write barrier",
+		)
+	}
+}
+
+fn (m *RuntimeMode) visit_call(e *syntax.Expr, n *syntax.Call) void {
+	call := m.res.calls[n]
+	if call == nil {
+		return // already reported
+	}
+	syntax.walk_exprs(m, n.args)
+	switch call.kind {
+	case .direct, .method:
+		field := n.callee.as_field()
+		if field != nil && call.kind == .method {
+			m.visit_expr(field.base)
+		}
+		if !call.func.is_runtime {
+			m.reject(e.span, fmt.sprintf("cannot call '%s', which is not runtime-mode", call.func.name))
+		}
+	case .interface_method:
+		m.reject(e.span, "cannot call an interface method, which may not be runtime-mode")
+	case .closure:
+		// Naming the code to call with unsafe.func_from asserts that it suits runtime mode.
+		callee := n.callee.as_call()
+		if callee != nil && m.res.calls[callee] != nil && m.res.calls[callee].kind == .func_from {
+			m.visit_expr(n.callee)
+		} else {
+			m.reject(e.span, "cannot call a function value, which may not be runtime-mode")
+		}
+	case .builtin_append:
+		m.reject(e.span, "cannot use 'append', which allocates")
+	case .builtin_grow:
+		m.reject(e.span, "cannot use 'grow', which allocates")
+	case .builtin_delete, .builtin_shrink:
+		m.reject(e.span, "cannot use maps")
+	case .builtin_len:
+		if m.is_map(n.args[0]) {
+			m.reject(e.span, "cannot use maps")
+		}
+	case .builtin_copy:
+		dst := m.res.expr_types[n.args[0]]
+		if dst != nil && dst.is_slice() && dst.elem.has_traced_refs() {
+			m.reject(e.span, "cannot copy garbage-collected references, which needs a write barrier")
+		}
+	case .builtin_panic:
+		t := m.res.expr_types[n.args[0]]
+		if m.res.iface_coercions[n.args[0]] != nil || t != nil && t.is_interface() {
+			m.reject(e.span, "cannot panic with an error value, whose 'error' method may not be runtime-mode")
+		}
+	case .fmt_printf:
+		m.reject(e.span, "cannot call 'printf', which is not runtime-mode")
+	case .fmt_sprintf:
+		m.reject(e.span, "cannot call 'sprintf', which is not runtime-mode")
+	case .task_start:
+		m.reject(e.span, "cannot call 'start_task', which is not runtime-mode")
+	case .conversion:
+		if call.ty.is_string() {
+			m.reject(e.span, "cannot convert a value to 'str', which allocates")
+		}
+	default:
+		// The other builtins and intrinsics compile to a few instructions or a raw system call.
+	}
+}
+
+fn (m *RuntimeMode) visit_expr(e *syntax.Expr) void {
+	res := m.res
+	span := e.span
+	t := res.expr_types[e]
+	target := res.iface_coercions[e]
+	// Pointers are stored in an interface directly.
+	if target != nil && t != nil && !t.is_pointer() && !t.is_nil() {
+		m.reject(span, fmt.sprintf("cannot convert '%s' to '%s', which allocates", t.name, target.name))
+	}
+	if res.any_tuple_coercions[e] != nil {
+		m.reject(span, "cannot convert a value to 'any', which allocates")
+	}
+	if res.comptime_values[e] != nil {
+		return
+	}
+	if res.comptime_fields[e] != nil {
+		m.visit_expr(e.as_call().args[0])
+		return
+	}
+	switch e.node {
+	case .ident(name):
+		v, is_var := res.var_uses[e]
+		if is_var && v == nil && m.pkg.globals[name] != nil {
+			m.check_global(m.pkg.globals[name], span)
+		}
+		return
+	case .unary(n):
+		if n.op == .amp && n.operand.as_struct_lit() != nil {
+			m.reject(span, "cannot take the address of a struct literal, which allocates")
+		}
+	case .binary(n):
+		syntax.walk_expr(m, e)
+		if n.op == .plus && t != nil && t.is_string() {
+			m.reject(span, "cannot concatenate strings, which allocates")
+		}
+		return
+	case .call(n):
+		m.visit_call(e, n)
+		return
+	case .field(n):
+		global := res.qualified_globals[n]
+		if global != nil {
+			m.check_global(global, span)
+			return
+		}
+		if res.func_values[e] != nil {
+			return
+		}
+		m.visit_expr(n.base)
+		if res.bound_methods[n] != nil {
+			m.reject(span, fmt.sprintf("cannot use method '%s' as a value, which allocates", n.name))
+		}
+		return
+	case .slice_lit(_):
+		m.reject(span, "cannot use a slice literal, which allocates")
+		return
+	case .slice_conv(_):
+		m.reject(span, "cannot convert a value to a slice, which allocates")
+		return
+	case .map_lit(_):
+		m.reject(span, "cannot use maps")
+		return
+	case .new_object(_):
+		m.reject(span, "cannot use 'new', which allocates")
+		return
+	case .make(_):
+		m.reject(span, "cannot use 'make', which allocates")
+		return
+	case .index(n):
+		syntax.walk_expr(m, e)
+		if m.is_map(n.base) {
+			m.reject(span, "cannot use maps")
+		}
+		return
+	case .func_lit(n):
+		if len(res.closure_captures[n]) > 0 {
+			m.reject(span, "cannot capture variables in a closure, which allocates")
+		}
+		return
+	case .generic_inst(_):
+		return
+	case .catch_expr(n):
+		m.visit_expr(n.operand)
+		m.check_escape(res.expr_vars[e], span)
+		syntax.walk_block(m, n.handler)
+		return
+	default:
+	}
+	syntax.walk_expr(m, e)
+}
+
+fn (m *RuntimeMode) visit_stmt(s *syntax.Stmt) void {
+	res := m.res
+	vars := res.stmt_vars[s]
+	switch s.node {
+	case .var_decl(_), .short_var(_):
+		m.check_escape(vars.first, s.span)
+		m.check_local_size(vars.first, s.span)
+	case .const_decl(_):
+		m.check_escape(vars.first, s.span)
+	case .comma_ok(_):
+		m.reject(s.span, "cannot use maps")
+		return
+	case .multi_assign(n):
+		m.visit_multi_assign(n)
+		return
+	case .assign(n):
+		syntax.walk_stmt(m, s)
+		t := res.expr_types[n.target]
+		if n.op == .plus_assign && t != nil && t.is_string() {
+			m.reject(s.span, "cannot concatenate strings, which allocates")
+		}
+		m.check_store(n.target)
+		return
+	case .for_range(n):
+		m.check_escape(vars.first, s.span)
+		m.check_escape(vars.second, s.span)
+		m.visit_expr(n.iterable)
+		t := res.expr_types[n.iterable]
+		if m.is_map(n.iterable) {
+			m.reject(n.iterable.span, "cannot use maps")
+		} else if t != nil && t.is_func() {
+			m.reject(n.iterable.span, "cannot range over a function value")
+		}
+		syntax.walk_block(m, n.body)
+		return
+	case .defer_stmt(_):
+		m.reject(s.span, "cannot use 'defer', which allocates")
+		return
+	case .return_stmt(n):
+		for _, value := range n.values {
+			m.visit_expr(value)
+			m.check_returned_address(value)
+		}
+		return
+	default:
+	}
+	res.walk_resolved(m, s)
+}
+
+fn (m *RuntimeMode) visit_multi_assign(n *syntax.MultiAssign) void {
+	syntax.walk_exprs(m, n.values)
+	tuple := m.c.types.void_t
+	if len(n.values) == 1 && m.res.expr_types[n.values[0]] != nil {
+		tuple = m.res.expr_types[n.values[0]]
+	}
+	for i, target := range n.targets {
+		if target.as_ident() == "_" {
+			continue
+		}
+		m.check_escape(m.res.expr_vars[target], target.span)
+		m.visit_expr(target)
+		m.check_store(target)
+		t := m.res.expr_types[target]
+		if !tuple.is_tuple() || t == nil {
+			continue
+		}
+		value := tuple.tuple_elems[i]
+		if t.is_interface() && value != t && !value.is_pointer() {
+			m.reject(target.span, fmt.sprintf(
+				"cannot convert '%s' to '%s', which allocates", value.name, t.name,
+			))
+		}
+	}
+}

@@ -1,0 +1,155 @@
+import (
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Names types the way the source file being edited refers to them.
+type TypeNamer struct {
+	res     *sema.Result
+	pkg     i64
+	imports map[str]i64
+}
+
+fn (n *TypeNamer) list(types []*sema.Type) str {
+	return strings.join(slices.map(types, t => n.name(t)), ", ")
+}
+
+fn (n *TypeNamer) qualified(pkg i64, name str, template str, args []*sema.Type) str {
+	prefix := ""
+	if pkg != n.pkg && pkg >= 0 && pkg < len(n.res.packages) {
+		alias := ""
+		for candidate, id := range n.imports {
+			if id == pkg && (alias == "" || strings.compare(candidate, alias) < 0) {
+				alias = candidate
+			}
+		}
+		if alias == "" {
+			alias = n.res.packages[pkg].name
+		}
+		prefix = alias + "."
+	}
+	if len(args) == 0 {
+		return prefix + name
+	}
+	return prefix + template + "<" + n.list(args) + ">"
+}
+
+fn (n *TypeNamer) name(t *sema.Type) str {
+	if t == nil {
+		return "<unknown>"
+	}
+	if t.enum_info != nil {
+		info := t.enum_info
+		return n.qualified(info.pkg, info.name, info.generic_template, info.generic_args)
+	}
+	switch t.kind {
+	case .pointer:
+		return "*" + n.name(t.elem)
+	case .slice:
+		return "[]" + n.name(t.elem)
+	case .array:
+		return fmt.sprintf("[%d]%s", t.array_len, n.name(t.elem))
+	case .map_kind:
+		return "map[" + n.name(t.key) + "]" + n.name(t.val)
+	case .struct_kind:
+		info := t.struct_info
+		return n.qualified(info.pkg, info.name, info.generic_template, info.generic_args)
+	case .interface_kind:
+		info := t.interface_info
+		return n.qualified(info.pkg, info.name, info.generic_template, info.generic_args)
+	case .func:
+		params := slices.map(t.func_params, param => n.name(param))
+		last := len(params) - 1
+		if t.func_variadic && last >= 0 && t.func_params[last].kind == .slice {
+			params[last] = "..." + n.name(t.func_params[last].elem)
+		}
+		return "fn(" + strings.join(params, ", ") + ") " + n.name(t.func_result)
+	case .tuple:
+		return "(" + n.list(t.tuple_elems) + ")"
+	default:
+		return t.name
+	}
+}
+
+// Returns the hover information for file as JSON. Generic instances can give
+// the same token several types.
+fn hover_info(res *sema.Result, pkg *sema.SourcePackage, file str) str {
+	namer := &TypeNamer{res: res, pkg: pkg.id}
+	for _, source := range pkg.files {
+		if source.path == file {
+			namer.imports = source.imports
+		}
+	}
+	hovers := slices.clone(res.hovers)
+	slices.sort_func(hovers, (a, b) => {
+		if a.span.start.offset != b.span.start.offset {
+			return i64(a.span.start.offset) - i64(b.span.start.offset)
+		}
+		return i64(a.span.end.offset) - i64(b.span.end.offset)
+	})
+	var items []str
+	for i := 0; i < len(hovers); {
+		start := hovers[i].span.start.offset
+		end := hovers[i].span.end.offset
+		found := map[str]bool{}
+		for i < len(hovers) && hovers[i].span.start.offset == start && hovers[i].span.end.offset == end {
+			signature := namer.name(hovers[i].ty)
+			if hovers[i].name != "" {
+				signature = hovers[i].name + " " + signature
+			}
+			found[signature] = true
+			i++
+		}
+		signatures := slices.map(sorted_keys(found), text => quote_json(text))
+		items = append(items, fmt.sprintf(
+			"{\"end\":%d,\"signatures\":[%s],\"start\":%d}", end, strings.join(signatures, ","), start,
+		))
+	}
+	return "[" + strings.join(items, ",") + "]\n"
+}
+
+fn quote_json(text str) str {
+	out := json.marshal_string(&text) catch {
+		return "\"\""
+	}
+	return out
+}
+
+fn parse_overlays(text []u8) (map[str]str, error) {
+	object := try json.parse(text)
+	if object.kind != .object {
+		return nil, errors.new("expected a JSON object mapping .baf paths to source text")
+	}
+	overlays := map[str]str{}
+	for path, source := range object.obj {
+		if source.kind != .string || path == "" {
+			return nil, errors.new("expected a nonempty file path and a source string")
+		}
+		overlays[path] = source.s
+	}
+	return overlays, nil
+}
+
+// Checks a program with the sources that an editor has open. Returns its
+// diagnostics, or the hover information for its file.
+fn check_editor_file(opts *Options, overlay_json []u8, want_hovers bool) (str, error) {
+	overlays := try parse_overlays(overlay_json)
+	loaded := try load_program(opts.input, .main, overlays, opts.report_escapes && !want_hovers)
+	diag := &syntax.Diagnostics{}
+	if want_hovers {
+		file := canonical(opts.input)
+		res := sema.check(loaded.program, diag, file)
+		return hover_info(res, loaded.program.packages[loaded.program.root], file), nil
+	}
+	_ = sema.check(loaded.program, diag, "")
+	text := diag.format(opts.input, false, false)
+	if diag.has_errors {
+		return "", errors.new(text)
+	}
+	return text, nil
+}

@@ -1,0 +1,397 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"slices"
+)
+
+// Reports whether a field access reads an attribute bound by `comptime for`,
+// not what a pointer in it points to.
+fn (c *Checker) is_comptime_item_field(n *syntax.Field) bool {
+	for {
+		resolved := c.res.fields[n]
+		if resolved != nil && resolved.auto_deref {
+			return false
+		}
+		inner := n.base.as_field()
+		if inner == nil {
+			break
+		}
+		n = inner
+	}
+	name := n.base.as_ident()
+	if name == "" {
+		return false
+	}
+	v := c.lookup(name)
+	return v != nil && v.is_comptime
+}
+
+// Reports whether e can be assigned to.
+fn (c *Checker) is_lvalue(e *syntax.Expr) bool {
+	index := e.as_index()
+	if index != nil {
+		base := c.res.expr_types[index.base]
+		if base == nil {
+			return false
+		}
+		if base.is_array() {
+			return c.is_lvalue(index.base)
+		}
+		return base.is_slice() || base.is_map()
+	}
+	return e.as_ident() == "_" || c.is_addressable(e)
+}
+
+// Reports whether e has an address.
+fn (c *Checker) is_addressable(e *syntax.Expr) bool {
+	switch e.node {
+	case .ident(name):
+		v := c.lookup(name)
+		return name != "_" && v != nil && !v.is_const
+	case .field(n):
+		global := c.res.qualified_globals[n]
+		if global != nil {
+			return !global.is_const
+		}
+		return !c.is_comptime_item_field(n)
+	case .index(n):
+		base := c.res.expr_types[n.base]
+		if base == nil {
+			return false
+		}
+		return base.is_slice() || base.is_array() && c.is_addressable(n.base)
+	case .unary(n):
+		return n.op == .star
+	default:
+		return false
+	}
+}
+
+// Records that the variable e is in, if any, must stay valid after its
+// function returns, as its address is taken.
+fn (c *Checker) note_address_taken(e *syntax.Expr) void {
+	// Code holding a *T assumes natural alignment, which packed fields lack.
+	target := e
+	may_misalign := !c.res.expr_types[target].is_byte_aligned()
+	for {
+		switch e.node {
+		case .ident(_):
+			// Runtime-mode functions keep their locals on the stack, whoever holds an address.
+			on_stack := c.current_func != nil && c.current_func.is_runtime
+			v := c.res.var_uses[e]
+			if !on_stack && v != nil {
+				v.escapes = true
+			}
+			return
+		case .field(n):
+			resolved := c.res.fields[n]
+			if resolved != nil {
+				if may_misalign && resolved.struct_type.struct_info.is_packed {
+					c.error(target.span, fmt.sprintf(
+						"cannot take address of field '%s' in packed struct '%s'", n.name, resolved.struct_type.name,
+					))
+					return
+				}
+				if resolved.auto_deref {
+					return // The base is a pointer, whose own address is not taken.
+				}
+			}
+			e = n.base
+		case .index(n):
+			// An element of an array lives in the array; one of a slice is already on the heap.
+			base := c.res.expr_types[n.base]
+			if base == nil || !base.is_array() {
+				return
+			}
+			e = n.base
+		default:
+			return
+		}
+	}
+}
+
+// Reports whether t implements iface in the current package, or why not.
+fn (c *Checker) satisfies(t *Type, iface *Type) (str, bool) {
+	return c.res.satisfies(t, iface, c.pkg)
+}
+
+fn (c *Checker) in_generic_instance() bool {
+	for _, scope := range c.type_params {
+		if len(scope) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Reports whether an interface or 'any' value of type source can hold a target, or why not.
+fn (c *Checker) dynamic_type_possible(target *Type, source *Type) (str, bool) {
+	// Any type might implement another interface as well, and an instance of
+	// generic code may test types that the source can never hold.
+	if source.is_any() || target.is_interface() || c.in_generic_instance() {
+		return "", true
+	}
+	return c.satisfies(target, source)
+}
+
+// Reports whether t implements the interface iface for code in the package
+// from, or why not. If from is -1, private methods count too.
+pub fn (res *Result) satisfies(t *Type, iface *Type, from i64) (str, bool) {
+	if t == nil || iface == nil || !iface.is_interface() {
+		return "", false
+	}
+	if t == iface {
+		return "", true
+	}
+	wanted := iface.interface_info.methods
+	if t.is_interface() {
+		info := t.interface_info
+		for _, m := range wanted {
+			index, ok := info.method_map[m.name]
+			if !ok {
+				return fmt.sprintf("type '%s' does not implement method '%s' of '%s'", t.name, m.name, iface.name), false
+			}
+			have := info.methods[index]
+			if !slices.equal(have.params, m.params) || have.result != m.result || have.is_variadic != m.is_variadic {
+				return fmt.sprintf(
+					"method '%s' on '%s' has incompatible signature for '%s'", m.name, t.name, iface.name,
+				), false
+			}
+		}
+		return "", true
+	}
+	base := t
+	if t.is_pointer() {
+		base = t.elem
+	}
+	if base == nil || !base.can_have_methods() {
+		return fmt.sprintf("type '%s' does not implement interface '%s'", t.name, iface.name), false
+	}
+	methods := base.methods()
+	for _, m := range wanted {
+		func := methods[m.name]
+		if func == nil {
+			return fmt.sprintf("type '%s' does not implement method '%s' of '%s'", t.name, m.name, iface.name), false
+		}
+		sig := res.sigs[func]
+		if from >= 0 && base.owner_pkg() != from && !sig.is_public {
+			return fmt.sprintf(
+				"method '%s' on '%s' is private and cannot satisfy '%s'", m.name, t.name, iface.name,
+			), false
+		}
+		if !t.is_pointer() && sig.receiver != nil && sig.receiver.is_pointer() {
+			return fmt.sprintf(
+				"method '%s' on '%s' requires pointer receiver to satisfy '%s'", m.name, t.name, iface.name,
+			), false
+		}
+		if !slices.equal(sig.params, m.params) || sig.result != m.result || sig.is_variadic != m.is_variadic {
+			return fmt.sprintf(
+				"method '%s' on '%s' has incompatible signature for '%s'", m.name, t.name, iface.name,
+			), false
+		}
+	}
+	return "", true
+}
+
+// Reports whether the checked expression e can be used where a target is
+// wanted, and records the conversion that this needs.
+fn (c *Checker) is_assignable(target *Type, e *syntax.Expr) bool {
+	if target == nil || e == nil {
+		return false
+	}
+	t := c.res.expr_types[e]
+	if t == nil {
+		return false
+	}
+	if t == target {
+		return true
+	}
+	if literal_fits(e, target) {
+		c.res.expr_types[e] = target
+		return true
+	}
+	ok := false
+	if target.is_any() {
+		ok = !t.is_void() && !t.is_tuple()
+	} else if target.is_interface() && !t.is_nil() {
+		_, implements := c.satisfies(t, target)
+		ok = implements
+	}
+	if ok {
+		c.res.iface_coercions[e] = target
+	}
+	return ok
+}
+
+// Records that one of the results of the call e is converted to any.
+fn (c *Checker) coerce_tuple_elem_to_any(e *syntax.Expr, index i64) void {
+	t := c.res.any_tuple_coercions[e]
+	if t == nil {
+		t = c.res.expr_types[e]
+	}
+	elems := append([]*Type{}, ...t.tuple_elems)
+	elems[index] = c.types.any_t
+	c.res.any_tuple_coercions[e] = c.types.tuple_of(elems)
+}
+
+// Checks an expression that is assigned to, which does not count as using it.
+fn (c *Checker) check_target(e *syntax.Expr) *Type {
+	saved := c.suppress_use
+	if e.as_ident() != "" {
+		c.suppress_use = e
+	}
+	t := c.check_expr(e, nil)
+	c.suppress_use = saved
+	return t
+}
+
+// Checks `a, b := ...` and `a, b = ...`.
+fn (c *Checker) check_multi_assign(stmt *syntax.Stmt, n *syntax.MultiAssign) void {
+	count := len(n.targets)
+	left := make([]*Type, count)
+	scope := c.scopes[len(c.scopes) - 1]
+	for i, target := range n.targets {
+		name := target.as_ident()
+		if n.is_short_decl {
+			v := scope.vars[name]
+			if v != nil {
+				left[i] = v.ty
+			}
+		} else if name != "_" {
+			left[i] = c.check_target(target)
+			if left[i] != nil && !c.is_lvalue(target) {
+				c.error(target.span, "expression is not assignable")
+			}
+		}
+	}
+	right, ok := c.check_multi_values(stmt, n, left)
+	if !ok {
+		return
+	}
+	c.res.multi_stmt_types[stmt] = right
+	if n.is_short_decl {
+		c.declare_targets(stmt, n, right)
+		return
+	}
+	for i, target := range n.targets {
+		if target.as_ident() == "_" {
+			if right[i].is_void() {
+				c.error(stmt.span, "cannot assign void value to '_'")
+			}
+			continue
+		}
+		if left[i] != nil && !c.can_assign_value(n, i, left[i], right[i]) {
+			c.error(target.span, fmt.sprintf("cannot assign '%s' to '%s'", right[i].name, left[i].name))
+		}
+	}
+}
+
+// Reports whether the value for the target at index, of type right, can be
+// assigned to a variable of type left.
+fn (c *Checker) can_assign_value(n *syntax.MultiAssign, index i64, left *Type, right *Type) bool {
+	if len(n.values) == len(n.targets) {
+		return c.is_assignable(left, n.values[index])
+	}
+	if left == right {
+		return true
+	}
+	if left.is_any() {
+		c.coerce_tuple_elem_to_any(n.values[0], index)
+		return true
+	}
+	if !left.is_interface() {
+		return false
+	}
+	_, ok := c.satisfies(right, left)
+	return ok
+}
+
+// Returns the types of the values assigned to targets of the types left.
+fn (c *Checker) check_multi_values(
+	stmt *syntax.Stmt, n *syntax.MultiAssign, left []*Type,
+) ([]*Type, bool) {
+	count := len(n.targets)
+	if len(n.values) == 1 {
+		var hint *Type = nil
+		if count == 1 {
+			hint = left[0]
+		}
+		t := c.check_expr(n.values[0], hint)
+		if t == nil {
+			return nil, false
+		}
+		types := []*Type{t}
+		if t.is_tuple() {
+			types = t.tuple_elems
+		}
+		if len(types) != count {
+			c.error(stmt.span, fmt.sprintf("assignment count mismatch: %d = %d", count, len(types)))
+			return nil, false
+		}
+		return types, true
+	}
+	if len(n.values) != count {
+		c.error(stmt.span, fmt.sprintf("assignment count mismatch: %d = %d", count, len(n.values)))
+		return nil, false
+	}
+	var types []*Type
+	for i, value := range n.values {
+		t := c.check_expr(value, left[i])
+		if t == nil {
+			return nil, false
+		}
+		if t.is_tuple() {
+			c.error(value.span, "multiple-value expression not allowed in multi-value list")
+			return nil, false
+		}
+		types = append(types, t)
+	}
+	return types, true
+}
+
+// Declares the new variables of `a, b := ...`, and assigns to the others.
+fn (c *Checker) declare_targets(stmt *syntax.Stmt, n *syntax.MultiAssign, right []*Type) void {
+	scope := c.scopes[len(c.scopes) - 1]
+	has_new := false
+	for i, target := range n.targets {
+		name := target.as_ident()
+		t := right[i]
+		if t.is_void() {
+			c.error(stmt.span, "cannot assign void value to variable")
+			continue
+		}
+		if t.is_nil() {
+			c.error(stmt.span, "cannot infer type from 'nil' in ':='")
+			continue
+		}
+		if name == "_" {
+			continue
+		}
+		v := scope.vars[name]
+		if v == nil {
+			has_new = true
+			v = renew(c.res.expr_vars[target], name, t, target.span)
+			c.res.expr_vars[target] = v
+			c.declare(v, target.span)
+			c.res.var_uses[target] = v
+			c.res.expr_types[target] = t
+			continue
+		}
+		ok := v.ty == t || c.can_assign_value(n, i, v.ty, t)
+		if v.is_const {
+			c.error(target.span, fmt.sprintf("cannot assign to constant '%s'", name))
+		} else if !ok {
+			c.error(target.span, fmt.sprintf(
+				"cannot assign '%s' to '%s' of type '%s' in ':='", t.name, name, v.ty.name,
+			))
+		} else {
+			c.res.multi_redecl_targets[target] = true
+			c.res.var_uses[target] = v.local()
+			c.res.expr_types[target] = v.ty
+			c.record_hover(target.span, v.ty, name)
+		}
+	}
+	if !has_new && !c.diag.has_errors {
+		c.error(stmt.span, "no new variables on left side of ':='")
+	}
+}

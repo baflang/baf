@@ -1,0 +1,422 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+// Reports whether the compiler acts on attributes of type t, on some before any
+// constant is known, so that only a literal can write them.
+fn (c *Checker) is_compiler_attr(t *Type) bool {
+	owner := c.res.packages[t.struct_info.pkg].std_path
+	return owner == "unsafe" || owner == "hint" || owner == "source" && t.struct_info.name == "TrackCaller"
+}
+
+// Returns the name an attribute function is called by, as in `valid.text`.
+fn attr_callee_name(n *syntax.Call) str {
+	field := n.callee.as_field()
+	if field == nil {
+		return n.callee.as_ident()
+	}
+	return field.base.as_ident() + "." + field.name
+}
+
+// Reports what code cannot do at compile time as far as it shows without running
+// it, so that an attribute function which cannot work is reported where it is
+// declared. What the ordinary functions it calls do is found only by running them.
+type ComptimeCode struct {
+	c       *Checker
+	res     *Result
+	subject str
+}
+
+fn (m *ComptimeCode) reject(span syntax.Span, action str) void {
+	m.c.error(span, fmt.sprintf("%s runs at compile time and cannot %s", m.subject, action))
+}
+
+fn (m *ComptimeCode) visit_expr(e *syntax.Expr) void {
+	res := m.res
+	// A function by name, or a lambda in an argument, which is checked like any other function.
+	if res.func_values[e] != nil || res.comptime_values[e] != nil {
+		return
+	}
+	switch e.node {
+	case .ident(name):
+		// Has no entry in the operand that a constant condition skips, which is not checked.
+		v, is_var := res.var_uses[e]
+		if is_var && v == nil {
+			m.reject(e.span, fmt.sprintf("use package-level variable '%s'", name))
+		}
+	case .field(n):
+		global := res.qualified_globals[n]
+		if global != nil {
+			if !global.is_const {
+				m.reject(e.span, fmt.sprintf("use package-level variable '%s'", global.name))
+			}
+		} else if res.fields[n] != nil || res.bound_methods[n] != nil {
+			m.visit_expr(n.base)
+		}
+	case .call(n):
+		call := res.calls[n]
+		if call != nil {
+			if !is_comptime_call(call) {
+				m.reject(e.span, fmt.sprintf("call '%s'", called_name(n)))
+				return
+			}
+			switch call.kind {
+			case .closure:
+				m.visit_expr(n.callee)
+			case .method, .interface_method, .enum_name:
+				callee := n.callee
+				if callee.as_generic_inst() != nil {
+					callee = callee.as_generic_inst().target
+				}
+				m.visit_expr(callee.as_field().base)
+			default:
+			}
+		}
+		syntax.walk_exprs(m, n.args)
+	default:
+		syntax.walk_expr(m, e)
+	}
+}
+
+fn (m *ComptimeCode) visit_stmt(s *syntax.Stmt) void {
+	switch s.node {
+	case .multi_assign(n):
+		syntax.walk_exprs(m, n.values)
+		syntax.walk_exprs(m, n.targets)
+	case .assign(n):
+		m.visit_expr(n.value)
+		m.visit_expr(n.target)
+	default:
+		m.res.walk_resolved(m, s)
+	}
+}
+
+// Returns where an evaluation failed: the innermost calls, and the outermost one of a deep chain.
+fn (res *Result) describe_frames(frames []ComptimeFrame) str {
+	innermost := 4
+	out := ""
+	for i, frame := range frames {
+		if frame.func == nil {
+			continue
+		}
+		if i >= innermost && i + 1 < len(frames) {
+			if i == innermost {
+				out += ", ..."
+			}
+			continue
+		}
+		file := res.sigs[frame.func].source_file
+		file = file[strings.last_index_byte(file, '/') + 1:]
+		before := ", called "
+		if out == "" {
+			before = " ("
+		}
+		out += fmt.sprintf("%sin '%s' at %s:%d", before, frame.func.name, file, frame.span.start.line)
+	}
+	if out == "" {
+		return out
+	}
+	return out + ")"
+}
+
+// Checks the attribute functions of a file, which its attributes can then call.
+fn (c *Checker) check_attr_funcs(file *syntax.File) void {
+	for _, decl := range file.decls {
+		switch decl {
+		case .func(func):
+			// Generic functions have no signature until they are instantiated.
+			if func.is_attr && c.res.sigs[func] != nil {
+				c.check_attr_func(func)
+			}
+		default:
+		}
+	}
+}
+
+fn (c *Checker) check_attr_func(func *syntax.FuncDecl) void {
+	errors := c.error_count()
+	// Not callable until checked, or if a type in its signature is already in error.
+	c.attr_funcs[func] = false
+	sig := c.res.sigs[func]
+	result := sig.result
+	if result != nil && (!result.is_user_struct() || !result.struct_info.is_attr) {
+		c.error(func.result.span, fmt.sprintf(
+			"'attr' function '%s' must return an 'attr' struct, not '%s'", func.name, result.name,
+		))
+	} else if result != nil && c.is_compiler_attr(result) {
+		c.error(func.result.span, fmt.sprintf(
+			"'attr' function '%s' cannot return '%s', which the compiler reads and must be written as '@%s{...}'",
+			func.name, result.name, result.name,
+		))
+	}
+	c.check_function(func)
+	if c.error_count() != errors {
+		return
+	}
+	code := &ComptimeCode{c: c, res: c.res, subject: fmt.sprintf("'attr' function '%s'", func.name)}
+	syntax.walk_block(code, func.body)
+	c.attr_funcs[func] = c.error_count() == errors && result != nil && !slices.contains(sig.params, nil)
+}
+
+// Runs check for code of a package that is not part of what is being checked now.
+fn (c *Checker) check_apart(
+	pkg i64, file str, imports map[str]i64, bindings map[str]*Type, check fn() void,
+) void {
+	scopes := c.enter_package_scope(pkg)
+	saved := c.enter(file, pkg, imports)
+	c.type_params = []map[str]*Type{bindings}
+	frames := c.frames
+	large_locals := c.large_locals
+	type_switch := c.type_switch
+	suppress_use := c.suppress_use
+	current_attr := c.current_attr
+	c.frames = nil
+	c.large_locals = nil
+	c.type_switch = nil
+	c.suppress_use = nil
+	c.current_attr = nil
+	check()
+	c.current_attr = current_attr
+	c.suppress_use = suppress_use
+	c.type_switch = type_switch
+	c.large_locals = large_locals
+	c.frames = frames
+	c.leave(saved)
+	c.leave_package_scope(scopes)
+}
+
+// Makes sure that a function's body is checked, so that it can run at compile
+// time. If it cannot, returns false and the reason, which is empty after an
+// error that was reported.
+fn (c *Checker) prepare_for_comptime(func *syntax.FuncDecl) (str, bool) {
+	if c.func_states[func] == .unchecked {
+		sig := c.res.sigs[func]
+		var item *MonoItem = nil
+		for _, candidate := range c.worklist {
+			if candidate.decl == func {
+				item = candidate
+				break
+			}
+		}
+		check := () => c.check_function(func)
+		if item != nil {
+			c.check_apart(item.pkg, item.file, item.imports, item.bindings, check)
+		} else {
+			// The function's own attributes may not be known yet, but its body can depend on this one.
+			for _, a := range func.attrs {
+				lit := a.value.as_struct_lit()
+				sig.track_caller = sig.track_caller || lit != nil && lit.name == "TrackCaller"
+			}
+			decl := syntax.Decl.func(func)
+			c.check_apart(sig.pkg, c.decl_file(decl), c.decl_imports(decl), map[str]*Type{}, check)
+		}
+	}
+	switch c.func_states[func] {
+	case .checking:
+		return fmt.sprintf("it calls '%s', whose own code needs this attribute", func.name), false
+	case .failed:
+		return "", false
+	default:
+		return "", true
+	}
+}
+
+// Reports whether the attributes of t are known, after an error if not. name is what reads them.
+fn (c *Checker) can_read_attrs(t *Type, span syntax.Span, name str) bool {
+	if c.attrs_incomplete < 0 || len(c.frames) == 0 || !t.is_struct() && !t.is_enum() {
+		return true
+	}
+	// Those of a generic instance can depend on the package that made it.
+	if t.owner_pkg() != c.attrs_incomplete && len(t.generic_args()) == 0 {
+		return true
+	}
+	what := "it"
+	if c.current_func != nil {
+		// A loop over fields checks its body once for each.
+		if c.attrs_error_func == c.current_func {
+			return false
+		}
+		c.attrs_error_func = c.current_func
+		what = c.current_func.name
+	}
+	c.error(span, fmt.sprintf(
+		"'%s' runs at compile time for an attribute and cannot use '%s', because the attributes of '%s' are not known yet",
+		what, name, t.name,
+	))
+	return false
+}
+
+// Checks an attribute written as a call, and returns the type of its result.
+fn (c *Checker) check_attr_call(e *syntax.Expr, annotated *Type) *Type {
+	n := e.as_call()
+	name := attr_callee_name(n)
+	errors := c.error_count()
+	id := c.pkg
+	func_name := name
+	field := n.callee.as_field()
+	if field != nil {
+		dep, ok := c.lookup_import(field.base.as_ident())
+		if !ok {
+			c.error(field.base.span, fmt.sprintf("undefined package '%s'", field.base.as_ident()))
+			return nil
+		}
+		id = dep
+		func_name = field.name
+	}
+	pkg := c.res.packages[id]
+	if pkg.structs[func_name] != nil {
+		c.error(e.span, fmt.sprintf("'%s' is a type; write '@%s{...}'", name, name))
+		return nil
+	}
+	not_attr := fmt.sprintf("'%s' is not an 'attr' function (declare with 'attr fn')", name)
+	var func *syntax.FuncDecl = nil
+	var t *Type = nil
+	tmpl := pkg.generic_funcs[func_name]
+	if tmpl != nil {
+		if !tmpl.is_attr {
+			c.error(e.span, not_attr)
+			return nil
+		}
+		if !tmpl.is_public && id != c.pkg {
+			c.error(e.span, fmt.sprintf("cannot call private function '%s'", name))
+			return nil
+		}
+		if annotated == nil {
+			c.error(e.span, fmt.sprintf("attribute '@%s' only applies to types and fields", name))
+			return nil
+		}
+		args := []*Type{annotated}
+		if !c.check_constraints(id, .func(tmpl), tmpl.type_params, args, e.span) {
+			return nil
+		}
+		bindings := bind_params(tmpl.type_params, args)
+		func = c.instantiate_func(tmpl, id, c.decl_imports(.func(tmpl)), bindings, args, "", e.span)
+		sig := c.res.sigs[func]
+		unpack_args(n)
+		c.check_args(sig.params, sig.is_variadic, n, e, name, nil)
+		t = c.resolved(n, ResolvedCall{func: func}, sig.result)
+		c.res.expr_types[e] = t
+	} else {
+		t = c.check_expr(e, nil)
+		if c.error_count() != errors {
+			return nil
+		}
+		call := c.res.calls[n]
+		if call == nil || call.kind != .direct || !call.func.is_attr {
+			c.error(e.span, not_attr)
+			return nil
+		}
+		func = call.func
+	}
+	if c.error_count() != errors {
+		return nil
+	}
+	is_callable, is_checked := c.attr_funcs[func]
+	if !is_checked {
+		c.error(e.span, fmt.sprintf(
+			"'@%s' is needed by a package-level initializer, which is evaluated before the package's 'attr' functions",
+			name,
+		))
+		return nil
+	}
+	if !is_callable {
+		return nil // already reported
+	}
+	code := &ComptimeCode{c: c, res: c.res, subject: fmt.sprintf("argument of '@%s'", name)}
+	syntax.walk_exprs(code, n.args)
+	if c.error_count() != errors {
+		return nil
+	}
+	return t
+}
+
+// Turns a function literal in an attribute into a function of its own, which
+// outlives the attribute. Its body is checked later.
+fn (c *Checker) declare_attr_lambda(
+	lit *syntax.FuncLit, e *syntax.Expr, params []*Type, result *Type,
+) *Type {
+	if slices.contains(params, nil) {
+		return nil
+	}
+	if result == nil {
+		c.error(
+			e.span, "cannot infer the return type of a function in an attribute (add an explicit return type)",
+		)
+		return nil
+	}
+	copy := e.clone().as_func_lit()
+	body := copy.body
+	if body == nil {
+		stmt := &syntax.Stmt{span: lit.body_expr.span}
+		if result.is_void() {
+			stmt.node = .expr(copy.body_expr)
+		} else {
+			stmt.node = .return_stmt(&syntax.Return{values: []*syntax.Expr{copy.body_expr}})
+		}
+		body = &syntax.Block{span: stmt.span, stmts: []*syntax.Stmt{stmt}}
+	}
+	name := ""
+	value := c.current_attr.value
+	attr_lit := value.as_struct_lit()
+	if attr_lit == nil {
+		name = attr_callee_name(value.as_call())
+	} else if attr_lit.pkg == "" {
+		name = attr_lit.name
+	} else {
+		name = attr_lit.pkg + "." + attr_lit.name
+	}
+	func := &syntax.FuncDecl{span: e.span, name: "@" + name, params: copy.params, body: body}
+	is_variadic := len(params) > 0 && lit.params[len(params) - 1].is_variadic
+	c.res.sigs[func] = &FuncSig{
+		pkg: c.pkg, decl: func, name: func.name, is_variadic: is_variadic, params: params, result: result,
+	}
+	c.res.mono_names[func] = fmt.sprintf("baf_attr_p%d_%d", c.pkg, c.mono_counter)
+	c.mono_counter++
+	c.res.mono_funcs = append(c.res.mono_funcs, MonoFunc{pkg: c.pkg, decl: func})
+	c.res.func_values[e] = func
+	t := c.types.func_of(params, result, is_variadic)
+	c.record_hover(lit.arrow_span, t, "")
+	bindings := map[str]*Type{}
+	for _, scope := range c.type_params {
+		for param, arg := range scope {
+			bindings[param] = arg
+		}
+	}
+	c.worklist = append(c.worklist, &MonoItem{
+		decl: func, pkg: c.pkg, imports: c.imports, bindings: bindings, file: c.diag.file,
+	})
+	return t
+}
+
+// Runs a checked attribute call. Returns its value, or nil after an error.
+fn (c *Checker) eval_attr_call(e *syntax.Expr, annotated *Type) *ConstVal {
+	result := c.evaluate(e)
+	if result.value != nil {
+		return result.value
+	}
+	n := e.as_call()
+	name := attr_callee_name(n)
+	// A panic in an attribute function is its message to whoever wrote the attribute.
+	if result.panicked && (len(result.frames) == 0 || result.frames[0].func == nil ||
+		result.frames[0].func.is_attr) {
+		target := ""
+		if annotated != nil && len(c.res.sigs[c.res.calls[n].func].type_args) > 0 {
+			target = fmt.sprintf(" on type '%s'", annotated.name)
+		}
+		c.error(e.span, fmt.sprintf("'@%s'%s: %s", name, target, result.message))
+	} else if result.message != "" {
+		panic_note := ""
+		if result.panicked {
+			panic_note = "panic: "
+		}
+		c.error(e.span, fmt.sprintf(
+			"cannot evaluate '@%s': %s%s%s", name, panic_note, result.message, c.res.describe_frames(result.frames),
+		))
+	} else if !c.diag.has_errors {
+		c.error(e.span, fmt.sprintf("cannot evaluate '@%s' at compile time", name))
+	}
+	return nil
+}

@@ -1,0 +1,522 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+fn (ev *Evaluator) exec_stmts(stmts []*syntax.Stmt) Flow {
+	for _, s := range stmts {
+		flow := ev.exec(s)
+		if flow != .next {
+			return flow
+		}
+	}
+	return .next
+}
+
+fn (ev *Evaluator) exec(s *syntax.Stmt) Flow {
+	res := ev.res
+	if !ev.step(s.span, 1) {
+		return .fail
+	}
+	switch s.node {
+	case .none:
+		return .next
+	case .block(b):
+		return ev.exec_stmts(b.stmts)
+	case .break_stmt:
+		return .break_loop
+	case .continue_stmt:
+		return .continue_loop
+	case .expr(e):
+		return ev.exec_expr(e)
+	case .var_decl(n):
+		return ev.exec_declaration(s, n.init)
+	case .const_decl(n):
+		return ev.exec_declaration(s, n.init)
+	case .short_var(n):
+		_, binds_payload := res.payload_bindings[s]
+		if !binds_payload && res.type_switch_bindings[s] == nil {
+			return ev.exec_declaration(s, n.init)
+		}
+		value := ev.eval(n.init) or {
+			return ev.unwind()
+		}
+		// The switch already matched the value against this case.
+		if binds_payload {
+			value = value.fields()[1]
+		} else {
+			value = unbox_value(value, res.stmt_types[s])
+		}
+		ev.declare(res.stmt_vars[s].first, value)
+		return .next
+	case .comma_ok(n):
+		return ev.exec_comma_ok(s, n)
+	case .multi_assign(n):
+		return ev.exec_multi_assign(s, n)
+	case .assign(n):
+		return ev.exec_assign(s, n)
+	case .inc_dec(n):
+		target := ev.assigned_place(n.target, s.span)
+		if target == nil {
+			return ev.unwind()
+		}
+		one := make_int(target.ty, 1)
+		if target.ty.is_float() {
+			one = make_float(target.ty, 1.0)
+		}
+		if n.op == .plus_plus {
+			return ev.assign_to(target, .plus_assign, one, s.span)
+		}
+		return ev.assign_to(target, .minus_assign, one, s.span)
+	case .if_stmt(n):
+		if n.init != nil {
+			flow := ev.exec(n.init)
+			if flow != .next {
+				return flow
+			}
+		}
+		cond := ev.eval(n.cond) or {
+			return ev.unwind()
+		}
+		if cond.bits() != 0 {
+			return ev.exec_stmts(n.then_block.stmts)
+		}
+		if n.else_stmt != nil {
+			return ev.exec(n.else_stmt)
+		}
+		return .next
+	case .for_stmt(n):
+		return ev.exec_for(s, n)
+	case .for_range(n):
+		return ev.exec_range(s, n)
+	case .switch_stmt(n):
+		return ev.exec_switch(s, n)
+	case .defer_stmt(e):
+		n := e.as_call()
+		call := res.calls[n]
+		if call.kind != .direct && call.kind != .method && call.kind != .interface_method &&
+			call.kind != .closure {
+			return ev.fail_stmt(s.span, fmt.sprintf("it cannot defer '%s' at compile time", called_name(n)))
+		}
+		prepared := ev.prepare_call(e, n, call)
+		if prepared == nil {
+			return ev.unwind()
+		}
+		ev.frame.defers = append(ev.frame.defers, *prepared)
+		return .next
+	case .return_stmt(n):
+		return ev.exec_return(n)
+	case .comptime_if(n):
+		if res.comptime_if_taken[s] {
+			return ev.exec_stmts(n.then_block.stmts)
+		}
+		if n.else_stmt != nil {
+			return ev.exec(n.else_stmt)
+		}
+		return .next
+	case .comptime_for(_):
+		for _, block := range res.unrolled_blocks[s] {
+			flow := ev.exec_stmts(block.stmts)
+			if flow != .next {
+				return flow
+			}
+		}
+		return .next
+	}
+}
+
+fn (ev *Evaluator) exec_expr(e *syntax.Expr) Flow {
+	_, ok := ev.eval(e)
+	if !ok {
+		return ev.unwind()
+	}
+	return .next
+}
+
+// Runs the body of a loop once. Returns whether the loop goes on, and if not,
+// what the loop does.
+fn (ev *Evaluator) exec_loop_body(body *syntax.Block) (bool, Flow) {
+	flow := ev.exec_stmts(body.stmts)
+	switch flow {
+	case .next, .continue_loop:
+		return true, .next
+	case .break_loop:
+		return false, .next
+	default:
+		return false, flow
+	}
+}
+
+fn (ev *Evaluator) exec_declaration(s *syntax.Stmt, init *syntax.Expr) Flow {
+	t := ev.res.stmt_types[s]
+	value := Value{}
+	ok := false
+	if init != nil {
+		value, ok = ev.eval(init)
+	} else {
+		value, ok = ev.zero(t, s.span)
+	}
+	if !ok {
+		return ev.unwind()
+	}
+	ev.declare(ev.res.stmt_vars[s].first, ev.adapt(value, t))
+	return .next
+}
+
+// Returns where the variable or map element that target names is, or nil on failure.
+fn (ev *Evaluator) assigned_place(target *syntax.Expr, span syntax.Span) *Value {
+	element := target.as_index()
+	if element != nil && ev.res.expr_types[element.base].is_map() {
+		m := ev.eval(element.base) or {
+			return nil
+		}
+		key := ev.eval(element.index) or {
+			return nil
+		}
+		return ev.map_slot(m, key, span)
+	}
+	at, is_variable := ev.place(target)
+	if at != nil && !is_variable {
+		ev.fail(target.span, "")
+		return nil
+	}
+	return at
+}
+
+// Assigns value, combined with the old value unless op is assign.
+fn (ev *Evaluator) assign_to(to *Value, op syntax.TokenKind, value Value, span syntax.Span) Flow {
+	if op != .assign {
+		updated := ev.arithmetic(binary_op(op), *to, value, span) or {
+			return ev.unwind()
+		}
+		value = updated
+	}
+	store(to, ev.adapt(value, to.ty))
+	return .next
+}
+
+fn binary_op(op syntax.TokenKind) syntax.TokenKind {
+	switch op {
+	case .plus_assign:
+		return .plus
+	case .minus_assign:
+		return .minus
+	case .star_assign:
+		return .star
+	case .slash_assign:
+		return .slash
+	case .percent_assign:
+		return .percent
+	case .amp_assign:
+		return .amp
+	case .pipe_assign:
+		return .pipe
+	case .caret_assign:
+		return .caret
+	case .shl_assign:
+		return .shl
+	default:
+		return .shr
+	}
+}
+
+fn (ev *Evaluator) exec_assign(s *syntax.Stmt, n *syntax.Assign) Flow {
+	if n.target.as_ident() == "_" {
+		return ev.exec_expr(n.value)
+	}
+	element := n.target.as_index()
+	if element != nil && ev.res.expr_types[element.base].is_map() {
+		m := ev.eval(element.base) or {
+			return ev.unwind()
+		}
+		key := ev.eval(element.index) or {
+			return ev.unwind()
+		}
+		value := ev.eval(n.value) or {
+			return ev.unwind()
+		}
+		// The value comes first, because it can change the map.
+		slot := ev.map_slot(m, key, s.span)
+		if slot == nil {
+			return ev.unwind()
+		}
+		return ev.assign_to(slot, n.op, value, s.span)
+	}
+	target := ev.assigned_place(n.target, s.span)
+	if target == nil {
+		return ev.unwind()
+	}
+	value := ev.eval(n.value) or {
+		return ev.unwind()
+	}
+	return ev.assign_to(target, n.op, value, s.span)
+}
+
+fn (ev *Evaluator) exec_comma_ok(s *syntax.Stmt, n *syntax.CommaOk) Flow {
+	value, found, ok := ev.map_get(n.map_expr, n.key_expr, s.span)
+	if !ok {
+		return ev.unwind()
+	}
+	if n.is_short_decl {
+		vars := ev.res.stmt_vars[s]
+		ev.declare(vars.first, value)
+		ev.declare(vars.second, ev.make_bool(found))
+		return .next
+	}
+	vars := ev.res.comma_ok_targets[s]
+	if ev.assign_ok_target(s, n.val_name, vars.first, value) &&
+		ev.assign_ok_target(s, n.ok_name, vars.second, ev.make_bool(found)) {
+		return .next
+	}
+	return .fail
+}
+
+fn (ev *Evaluator) assign_ok_target(s *syntax.Stmt, name str, v *Variable, value Value) bool {
+	if name == "_" {
+		return true
+	}
+	if v == nil || ev.frame.locals[v] == nil {
+		ev.unsupported(s.span, fmt.sprintf("use package-level variable '%s'", name))
+		return false
+	}
+	store(ev.frame.locals[v], value)
+	return true
+}
+
+fn (ev *Evaluator) exec_multi_assign(s *syntax.Stmt, n *syntax.MultiAssign) Flow {
+	res := ev.res
+	var values []Value
+	if len(n.values) == 1 && res.expr_types[n.values[0]].is_tuple() {
+		tuple := ev.eval(n.values[0]) or {
+			return ev.unwind()
+		}
+		values = tuple.fields()
+	} else {
+		all := ev.eval_all(n.values) or {
+			return ev.unwind()
+		}
+		values = all
+	}
+	types := res.multi_stmt_types[s]
+	for i, target := range n.targets {
+		if target.as_ident() == "_" {
+			continue
+		}
+		if n.is_short_decl && !res.multi_redecl_targets[target] {
+			ev.declare(res.expr_vars[target], ev.adapt(values[i], types[i]))
+			continue
+		}
+		to := ev.assigned_place(target, s.span)
+		if to == nil {
+			return ev.unwind()
+		}
+		store(to, ev.adapt(values[i], to.ty))
+	}
+	return .next
+}
+
+fn (ev *Evaluator) exec_return(n *syntax.Return) Flow {
+	t := ev.frame.result_ty
+	if len(n.values) == 1 {
+		value := ev.eval(n.values[0]) or {
+			return ev.unwind()
+		}
+		if value.ty.is_tuple() && t.is_tuple() {
+			ev.frame.result = ev.make_tuple(t, value.fields())
+		} else {
+			ev.frame.result = ev.adapt(value, t)
+		}
+	} else if len(n.values) > 1 {
+		values := ev.eval_all(n.values) or {
+			return ev.unwind()
+		}
+		ev.frame.result = ev.make_tuple(t, values)
+	}
+	return .return_func
+}
+
+fn (ev *Evaluator) exec_for(s *syntax.Stmt, n *syntax.For) Flow {
+	if n.init != nil {
+		flow := ev.exec(n.init)
+		if flow != .next {
+			return flow
+		}
+	}
+	for {
+		if !ev.step(s.span, 1) {
+			return .fail
+		}
+		if n.cond != nil {
+			cond := ev.eval(n.cond) or {
+				return ev.unwind()
+			}
+			if cond.bits() == 0 {
+				break
+			}
+		}
+		goes_on, flow := ev.exec_loop_body(n.body)
+		if !goes_on {
+			return flow
+		}
+		if n.post != nil {
+			flow = ev.exec(n.post)
+			if flow != .next {
+				return flow
+			}
+		}
+	}
+	return .next
+}
+
+// Runs the body of a `for range` with one item. Returns what exec_loop_body does.
+fn (ev *Evaluator) exec_item(
+	s *syntax.Stmt, n *syntax.ForRange, key Value, value Value,
+) (bool, Flow) {
+	if !ev.step(s.span, 1) {
+		return false, .fail
+	}
+	vars := ev.res.stmt_vars[s]
+	ev.declare(vars.first, key)
+	if vars.second != nil {
+		ev.declare(vars.second, value.copy())
+	}
+	return ev.exec_loop_body(n.body)
+}
+
+fn (ev *Evaluator) exec_range(s *syntax.Stmt, n *syntax.ForRange) Flow {
+	iterable := ev.eval(n.iterable) or {
+		return ev.unwind()
+	}
+	t := iterable.ty
+	if t.is_func() {
+		return ev.exec_push_range(s, n, iterable)
+	}
+	if t.is_map() {
+		m := iterable.map_ref()
+		// The body can add and delete entries.
+		for i := 0; m != nil && i < len(m.items); i++ {
+			item := m.items[i]
+			if !item.is_live {
+				continue
+			}
+			goes_on, flow := ev.exec_item(s, n, item.key.copy(), item.val)
+			if !goes_on {
+				return flow
+			}
+		}
+		return .next
+	}
+	index_type := ev.types.i64_t
+	items := iterable.slice()
+	if t.is_array() {
+		items = iterable.fields()
+	}
+	text := iterable.text()
+	count := u64(len(items) + len(text))
+	if t.is_plain_integer() {
+		index_type = t
+		count = iterable.bits()
+		if t.is_signed() && i64(count) < 0 {
+			count = 0
+		}
+	}
+	for i := u64(0); i < count; i++ {
+		value := Value{}
+		if len(items) > 0 {
+			value = items[i]
+		} else if len(text) > 0 {
+			value = make_int(ev.types.u8_t, u64(text[i]))
+		}
+		goes_on, flow := ev.exec_item(s, n, make_int(index_type, i), value)
+		if !goes_on {
+			return flow
+		}
+	}
+	return .next
+}
+
+fn (ev *Evaluator) exec_push_range(s *syntax.Stmt, n *syntax.ForRange, iterator Value) Flow {
+	if iterator.is_nil() {
+		return ev.fail_stmt(n.iterable.span, "it ranges over a nil iterator")
+	}
+	loop := &LoopBody{stmt: s, node: n, frame: ev.frame}
+	yield := Value{ty: iterator.ty.func_params[0], data: .func(FuncValue{closure: &Closure{loop: loop}})}
+	result, ok := ev.invoke(PreparedCall{
+		func: iterator.func(), args: []Value{yield}, span: n.iterable.span,
+	})
+	loop.state = .exited
+	if !ok {
+		return ev.unwind()
+	}
+	if loop.flow != .next {
+		return loop.flow
+	}
+	if n.is_try && !result.is_nil() {
+		return ev.return_error(result)
+	}
+	return .next
+}
+
+fn (ev *Evaluator) exec_switch(s *syntax.Stmt, n *syntax.Switch) Flow {
+	res := ev.res
+	if n.init != nil {
+		flow := ev.exec(n.init)
+		if flow != .next {
+			return flow
+		}
+	}
+	tag := Value{}
+	if n.tag != nil {
+		value := ev.eval(n.tag) or {
+			return ev.unwind()
+		}
+		tag = value
+	}
+	var chosen *syntax.SwitchCase = nil
+	for _, clause := range res.switch_cases[s] {
+		if clause.is_default {
+			if chosen == nil {
+				chosen = clause
+			}
+			continue
+		}
+		matches := false
+		if n.is_type_switch {
+			matches = clause.has_nil && tag.is_nil()
+			for _, t := range res.type_switch_cases[clause] {
+				matches = matches || ev.holds(tag, t)
+			}
+		}
+		for _, e := range clause.exprs {
+			if tag.ty != nil && tag.ty.is_payload_enum() {
+				matches = res.comptime_values[e].elems[0].uint == tag.variant()
+			} else {
+				value := ev.eval(e) or {
+					return ev.unwind()
+				}
+				if !ev.step(e.span, ev.compare_steps(value)) {
+					return .fail
+				}
+				matches = value.bits() != 0
+				if tag.ty != nil {
+					matches = values_equal(tag, value)
+				}
+			}
+			if matches {
+				break
+			}
+		}
+		if matches {
+			chosen = clause
+			break
+		}
+	}
+	if chosen == nil {
+		return .next
+	}
+	flow := ev.exec_stmts(chosen.body)
+	if flow == .break_loop {
+		return .next
+	}
+	return flow
+}

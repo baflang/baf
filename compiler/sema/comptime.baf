@@ -1,0 +1,405 @@
+// `comptime if`, `comptime for`, and the builtins that ask about types.
+
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// Returns the field or variant that a `comptime for` binds to name, or nil.
+fn (c *Checker) lookup_comptime(name str) *ComptimeItem {
+	for i := len(c.comptime_items) - 1; i >= 0; i-- {
+		item, ok := c.comptime_items[i][name]
+		if ok {
+			return item // nil if an attribute has the name
+		}
+	}
+	return nil
+}
+
+// Evaluates a builtin that asks about one type. The second result is false if
+// name is no such builtin.
+fn type_predicate(name str, t *Type) (bool, bool) {
+	switch name {
+	case "is_bool":
+		return t.is_bool(), true
+	case "is_signed":
+		return t.is_signed(), true
+	case "is_unsigned":
+		return t.is_unsigned(), true
+	case "is_int":
+		return t.is_plain_integer(), true
+	case "is_float":
+		return t.is_float(), true
+	case "is_string":
+		return t.is_string(), true
+	case "is_struct":
+		return t.is_user_struct(), true
+	case "is_enum":
+		return t.is_enum(), true
+	case "is_array":
+		return t.is_array(), true
+	case "is_slice":
+		return t.is_slice(), true
+	case "is_map":
+		return t.is_map(), true
+	case "is_ptr":
+		return t.is_pointer(), true
+	case "is_interface":
+		return t.is_interface(), true
+	default:
+		return false, false
+	}
+}
+
+fn (c *Checker) check_comptime_if(stmt *syntax.Stmt, n *syntax.ComptimeIf) void {
+	taken := false
+	cond := c.eval_const(n.cond, c.types.bool_t, true)
+	if cond != nil {
+		if cond.ty == nil || !cond.ty.is_bool() {
+			c.error(n.cond.span, fmt.sprintf("comptime if condition must be 'bool', got '%s'", type_name(cond.ty)))
+		} else {
+			taken = cond.is_true
+		}
+	}
+	c.res.comptime_if_taken[stmt] = taken
+	if taken {
+		c.check_block(n.then_block)
+	} else if n.else_stmt != nil {
+		c.check_stmt(n.else_stmt)
+	}
+}
+
+// Calls body once for each item of over, with name bound to the item.
+fn (c *Checker) for_each_item(over *syntax.ComptimeRange, name str, body fn() void) void {
+	var attrs []AttrInstance
+	switch over.kind {
+	case .field_attrs:
+		item := c.lookup_comptime(over.field)
+		if item == nil || item.is_variant {
+			c.error(over.span, fmt.sprintf(
+				"'%s.attrs()' requires a field bound by 'comptime for ... := range fields_of<T>()'", over.field,
+			))
+			return
+		}
+		if !c.can_read_attrs(item.struct_type, over.span, "attrs") {
+			return
+		}
+		attrs = item.struct_type.struct_info.fields[item.index].attrs
+	case .type_attrs:
+		target := c.resolve(over.target_type)
+		if target == nil || !c.can_read_attrs(target, over.span, "attrs_of") {
+			return
+		}
+		attrs = c.type_attrs(target)
+	case .fields, .variants:
+		target := c.resolve(over.target_type)
+		if target == nil {
+			return
+		}
+		is_variants := over.kind == .variants
+		count := 0
+		if is_variants {
+			if !target.is_enum() {
+				c.error(over.target_type.span, fmt.sprintf(
+					"variants_of<T>() requires an enum type, got '%s'", target.name,
+				))
+				return
+			}
+			count = len(target.enum_info.variants)
+		} else {
+			if !target.is_user_struct() {
+				c.error(over.target_type.span, fmt.sprintf(
+					"fields_of<T>() requires a struct type, got '%s'", target.name,
+				))
+				return
+			}
+			if c.attrs_incomplete < 0 {
+				c.check_pending_attrs()
+			}
+			count = len(target.struct_info.fields)
+		}
+		for i := range count {
+			item := &ComptimeItem{struct_type: target, index: i, is_variant: is_variants}
+			c.comptime_items = append(c.comptime_items, map[str]*ComptimeItem{name: item})
+			body()
+			c.comptime_items = c.comptime_items[:len(c.comptime_items) - 1]
+		}
+		return
+	}
+	for _, spec := range attrs {
+		c.push_scope()
+		if name != "_" {
+			scope := c.scopes[len(c.scopes) - 1]
+			scope.vars[name] = &Variable{name: name, ty: spec.ty, is_const: true, is_global: true, is_comptime: true}
+			scope.consts[name] = spec.value
+		}
+		// Hides a field or variant of the same name in an enclosing loop.
+		c.comptime_items = append(c.comptime_items, map[str]*ComptimeItem{name: nil})
+		body()
+		c.comptime_items = c.comptime_items[:len(c.comptime_items) - 1]
+		c.pop_scope()
+	}
+}
+
+fn (c *Checker) check_comptime_for(stmt *syntax.Stmt, n *syntax.ComptimeFor) void {
+	var blocks []*syntax.Block
+	c.for_each_item(&n.range_over, n.name, () => {
+		block := n.body.clone()
+		c.check_block(block)
+		blocks = append(blocks, block)
+	})
+	c.res.unrolled_blocks[stmt] = blocks
+}
+
+// Records the value of e, and returns its type.
+fn (c *Checker) comptime_value(e *syntax.Expr, value *ConstVal) *Type {
+	c.res.comptime_values[e] = value
+	return value.ty
+}
+
+// Checks a property of a field or variant bound by `comptime for`, such as
+// `f.name`. Returns its type, or nil after an error. The second result is false
+// if n is something else.
+fn (c *Checker) check_comptime_field(n *syntax.Field, e *syntax.Expr) (*Type, bool) {
+	name := n.base.as_ident()
+	if name == "" {
+		return nil, false
+	}
+	item := c.lookup_comptime(name)
+	if item == nil {
+		return nil, false
+	}
+	if item.is_variant {
+		info := item.struct_type.enum_info
+		variant := info.variants[item.index]
+		switch n.name {
+		case "name":
+			return c.comptime_value(e, c.str_const(variant.name)), true
+		case "has_payload":
+			return c.comptime_value(e, c.bool_const(variant.payload != nil)), true
+		case "value":
+			if variant.payload != nil {
+				c.error(e.span, fmt.sprintf(
+					"variant '%s' of enum '%s' carries a payload, so it has no constant value", variant.name, info.name,
+				))
+				return nil, true
+			}
+			return c.comptime_value(e, variant_const(item.struct_type, item.index)), true
+		default:
+			c.error(e.span, fmt.sprintf("compile-time variant '%s' has no property '%s'", name, n.name))
+			return nil, true
+		}
+	}
+	field := item.struct_type.struct_info.fields[item.index]
+	switch n.name {
+	case "name":
+		return c.comptime_value(e, c.str_const(field.name)), true
+	case "is_pub":
+		return c.comptime_value(e, c.bool_const(field.is_public)), true
+	default:
+		c.error(e.span, fmt.sprintf("compile-time field '%s' has no property '%s'", name, n.name))
+		return nil, true
+	}
+}
+
+// Checks a call of a compile-time builtin such as `is_struct<T>()`, or a method
+// of a field bound by `comptime for`. The results are like check_comptime_field's.
+fn (c *Checker) check_comptime_call(n *syntax.Call, e *syntax.Expr) (*Type, bool) {
+	inst := n.callee.as_generic_inst()
+	if inst != nil {
+		name := inst.target.as_ident()
+		if name != "" {
+			return c.check_type_question(n, e, inst, name)
+		}
+		field := inst.target.as_field()
+		if field == nil || field.base.as_ident() == "" {
+			return nil, false
+		}
+		item := c.lookup_comptime(field.base.as_ident())
+		if item == nil {
+			return nil, false
+		}
+		return c.check_field_attr(n, e, inst, field, item), true
+	}
+	field := n.callee.as_field()
+	if field == nil || field.base.as_ident() == "" {
+		return nil, false
+	}
+	item := c.lookup_comptime(field.base.as_ident())
+	if item == nil {
+		return nil, false
+	}
+	return c.check_field_access(n, e, field, item), true
+}
+
+fn (c *Checker) check_type_question(
+	n *syntax.Call, e *syntax.Expr, inst *syntax.GenericInst, name str,
+) (*Type, bool) {
+	takes_two := false
+	switch name {
+	case "is_same", "implements", "has_attr", "type_attr":
+		takes_two = true
+	default:
+		_, known := type_predicate(name, c.types.void_t)
+		if !known {
+			return nil, false
+		}
+	}
+	if len(n.args) > 0 {
+		c.error(e.span, fmt.sprintf("comptime builtin '%s' takes 0 value arguments", name))
+		return nil, true
+	}
+	if !takes_two {
+		if len(inst.type_args) != 1 {
+			c.error(e.span, fmt.sprintf("comptime builtin '%s' expects 1 type argument", name))
+			return nil, true
+		}
+		t := c.resolve(inst.type_args[0])
+		if t == nil {
+			return nil, true
+		}
+		result, _ := type_predicate(name, t)
+		return c.comptime_value(e, c.bool_const(result)), true
+	}
+	if len(inst.type_args) != 2 {
+		c.error(e.span, fmt.sprintf("comptime builtin '%s' expects 2 type arguments", name))
+		return nil, true
+	}
+	first := c.resolve(inst.type_args[0])
+	second := c.resolve(inst.type_args[1])
+	if first == nil || second == nil {
+		return nil, true
+	}
+	if name == "is_same" {
+		return c.comptime_value(e, c.bool_const(first == second)), true
+	}
+	if name == "implements" {
+		if !second.is_interface() {
+			c.error(inst.type_args[1].span, fmt.sprintf(
+				"implements<T, I> requires an interface as second type argument, got '%s'", second.name,
+			))
+			return nil, true
+		}
+		_, ok := c.satisfies(first, second)
+		return c.comptime_value(e, c.bool_const(ok)), true
+	}
+	if !second.is_struct() || !second.struct_info.is_attr {
+		c.error(inst.type_args[1].span, fmt.sprintf(
+			"'%s' requires an 'attr' struct type, got '%s'", name, second.name,
+		))
+		return nil, true
+	}
+	if !c.can_read_attrs(first, e.span, name) {
+		return nil, true
+	}
+	return c.attr_answer(e, c.type_attrs(first), second, name == "has_attr"), true
+}
+
+// Records whether attrs has one of type t, or its value.
+fn (c *Checker) attr_answer(e *syntax.Expr, attrs []AttrInstance, t *Type, asks_has bool) *Type {
+	value := find_attr(attrs, t)
+	if asks_has {
+		return c.comptime_value(e, c.bool_const(value != nil))
+	}
+	if value == nil {
+		value = zero_const(t)
+	}
+	c.res.comptime_values[e] = value
+	return t
+}
+
+// Checks `f.has_attr<A>()` and `f.attr<A>()`.
+fn (c *Checker) check_field_attr(
+	n *syntax.Call, e *syntax.Expr, inst *syntax.GenericInst, field *syntax.Field, item *ComptimeItem,
+) *Type {
+	name := field.name
+	what := "field"
+	if item.is_variant {
+		what = "variant"
+	}
+	if item.is_variant || name != "has_attr" && name != "attr" {
+		c.error(n.callee.span, fmt.sprintf(
+			"compile-time %s '%s' has no generic method '%s'", what, field.base.as_ident(), name,
+		))
+		return nil
+	}
+	if len(n.args) > 0 {
+		c.error(e.span, fmt.sprintf("comptime method '%s' takes 0 value arguments", name))
+		return nil
+	}
+	if len(inst.type_args) != 1 {
+		c.error(e.span, fmt.sprintf("comptime method '%s' expects 1 type argument", name))
+		return nil
+	}
+	t := c.resolve(inst.type_args[0])
+	if t == nil {
+		return nil
+	}
+	if !t.is_struct() || !t.struct_info.is_attr {
+		c.error(inst.type_args[0].span, fmt.sprintf("'%s' requires an 'attr' struct type, got '%s'", name, t.name))
+		return nil
+	}
+	if !c.can_read_attrs(item.struct_type, e.span, name) {
+		return nil
+	}
+	attrs := item.struct_type.struct_info.fields[item.index].attrs
+	return c.attr_answer(e, attrs, t, name == "has_attr")
+}
+
+// Checks `f.get(x)` and `f.ptr(x)`.
+fn (c *Checker) check_field_access(
+	n *syntax.Call, e *syntax.Expr, field *syntax.Field, item *ComptimeItem,
+) *Type {
+	base := field.base.as_ident()
+	what := "field"
+	if item.is_variant {
+		what = "variant"
+	}
+	if item.is_variant || field.name != "get" && field.name != "ptr" {
+		c.error(n.callee.span, fmt.sprintf("compile-time %s '%s' has no method '%s'", what, base, field.name))
+		return nil
+	}
+	if len(n.args) != 1 {
+		c.error(e.span, fmt.sprintf("'%s.%s' expects exactly 1 argument", base, field.name))
+		return nil
+	}
+	is_pointer := field.name == "ptr"
+	info := item.struct_type.struct_info
+	f := info.fields[item.index]
+	if info.pkg != c.pkg && !f.is_public {
+		c.error(e.span, fmt.sprintf("cannot access private field '%s' of struct '%s'", f.name, info.name))
+		return nil
+	}
+	arg := c.check_expr(n.args[0], nil)
+	if arg == nil {
+		return nil
+	}
+	pointer := c.types.pointer_to(item.struct_type)
+	if arg == item.struct_type {
+		if is_pointer {
+			if !c.is_addressable(n.args[0]) {
+				c.error(n.args[0].span, "cannot take address of non-addressable struct value in 'ptr'")
+				return nil
+			}
+			c.note_address_taken(n.args[0])
+		}
+	} else if arg != pointer {
+		c.error(n.args[0].span, fmt.sprintf(
+			"'%s.%s' expects '%s' or '%s', got '%s'", base, field.name, item.struct_type.name, pointer.name, arg.name,
+		))
+		return nil
+	}
+	if is_pointer && info.is_packed && !f.ty.is_byte_aligned() {
+		c.error(e.span, fmt.sprintf(
+			"cannot take address of field '%s' in packed struct '%s'", f.name, info.name,
+		))
+		return nil
+	}
+	c.res.comptime_fields[e] = &ComptimeFieldAccess{
+		struct_type: item.struct_type, index: item.index, is_pointer: is_pointer, auto_deref: arg == pointer,
+	}
+	if is_pointer {
+		return c.types.pointer_to(f.ty)
+	}
+	return f.ty
+}

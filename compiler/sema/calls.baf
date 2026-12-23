@@ -1,0 +1,776 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// Restores the arguments a call was written with, after an earlier check packed them.
+fn unpack_args(n *syntax.Call) void {
+	if !n.is_packed {
+		return
+	}
+	last := len(n.args) - 1
+	pack := n.args[last].as_slice_lit()
+	args := append([]*syntax.Expr{}, ...n.args[:last])
+	if pack != nil {
+		args = append(args, ...pack.elems)
+	}
+	n.args = args
+	n.is_packed = false
+}
+
+fn (c *Checker) check_call(n *syntax.Call, e *syntax.Expr) *Type {
+	unpack_args(n)
+	t := c.check_call_target(n, e)
+	if n.is_spread && !c.spread_checked[n] {
+		c.error(n.args[len(n.args) - 1].span, "'...' can only pass a slice to a variadic parameter")
+	}
+	return t
+}
+
+// Reports whether a call passes as many arguments as the generic function tmpl
+// takes, after an error if not.
+fn (c *Checker) check_generic_arg_count(
+	tmpl *syntax.FuncDecl, n *syntax.Call, e *syntax.Expr, target str,
+) bool {
+	want := len(tmpl.params)
+	if want > 0 && tmpl.params[want - 1].is_variadic && !n.is_spread {
+		if len(n.args) + 1 >= want {
+			return true
+		}
+		c.error(e.span, fmt.sprintf("%s expects at least %d arguments, got %d", target, want - 1, len(n.args)))
+		return false
+	}
+	if len(n.args) == want {
+		return true
+	}
+	c.error(e.span, fmt.sprintf("%s expects %d arguments, got %d", target, want, len(n.args)))
+	return false
+}
+
+// Returns the type of an argument, checking it unless that is done.
+fn (c *Checker) arg_type(n *syntax.Call, index i64, want *Type, checked []bool) *Type {
+	arg := n.args[index]
+	if index < len(checked) && checked[index] {
+		return c.res.expr_types[arg]
+	}
+	return c.check_expr(arg, want)
+}
+
+fn (c *Checker) check_arg(n *syntax.Call, index i64, want *Type, target str, checked []bool) void {
+	arg := n.args[index]
+	t := c.arg_type(n, index, want, checked)
+	if t == nil {
+		return
+	}
+	if t.is_tuple() {
+		c.error(arg.span, "multiple-value expression cannot be used as single argument")
+	} else if want != nil && !c.is_assignable(want, arg) {
+		c.error(arg.span, fmt.sprintf(
+			"argument %d to %s has type '%s', expected '%s'", index + 1, target, t.name, want.name,
+		))
+	}
+}
+
+// Checks a call to a variadic function, whose last parameter is a slice. The
+// arguments for it are packed into one slice literal, unless the call spreads a slice.
+fn (c *Checker) check_variadic_args(
+	params []*Type, n *syntax.Call, e *syntax.Expr, target str, checked []bool,
+) bool {
+	fixed := len(params) - 1
+	slice_type := params[fixed]
+	count := len(n.args)
+	if n.is_spread {
+		c.spread_checked[n] = true
+		if count > len(params) {
+			c.error(n.args[fixed].span, fmt.sprintf(
+				"cannot pass other variadic arguments with '...' in call to %s", target,
+			))
+			return false
+		}
+		if count < len(params) {
+			c.error(e.span, fmt.sprintf("%s expects %d arguments, got %d", target, len(params), count))
+			return false
+		}
+		for i := range count {
+			c.check_arg(n, i, params[i], target, checked)
+		}
+		return true
+	}
+	if count < fixed {
+		c.error(e.span, fmt.sprintf("%s expects at least %d arguments, got %d", target, fixed, count))
+		return false
+	}
+	var elem *Type = nil
+	if slice_type != nil {
+		elem = slice_type.elem
+	}
+	for i := range count {
+		want := elem
+		if i < fixed {
+			want = params[i]
+		}
+		c.check_arg(n, i, want, target, checked)
+	}
+	// Pass nil when there are no variadic arguments.
+	rest := append([]*syntax.Expr{}, ...n.args[fixed:])
+	pack := &syntax.Expr{span: e.span.end.to(e.span.end), node: .nil_lit}
+	if len(rest) > 0 {
+		pack.span = rest[0].span.start.to(rest[len(rest) - 1].span.end)
+		pack.node = .slice_lit(&syntax.SliceLit{elems: rest})
+	}
+	c.res.expr_types[pack] = slice_type
+	n.args = append(append([]*syntax.Expr{}, ...n.args[:fixed]), pack)
+	n.is_packed = true
+	return true
+}
+
+// Checks the arguments of a call. checked tells which of them were checked
+// before, or is nil.
+fn (c *Checker) check_args(
+	params []*Type, variadic bool, n *syntax.Call, e *syntax.Expr, target str, checked []bool,
+) bool {
+	if variadic && len(params) > 0 {
+		return c.check_variadic_args(params, n, e, target, checked)
+	}
+	if n.is_spread {
+		c.spread_checked[n] = true
+		c.error(n.args[len(n.args) - 1].span, fmt.sprintf(
+			"cannot use '...' in call to %s, which is not variadic", target,
+		))
+	}
+	if len(n.args) == 1 && len(params) > 1 {
+		t := c.arg_type(n, 0, nil, checked)
+		if t != nil && t.is_tuple() {
+			return c.check_tuple_arg(params, t, n.args[0], e, target)
+		}
+	}
+	if len(n.args) != len(params) {
+		c.error(e.span, fmt.sprintf("%s expects %d arguments, got %d", target, len(params), len(n.args)))
+		return false
+	}
+	for i := range n.args {
+		c.check_arg(n, i, params[i], target, checked)
+	}
+	return true
+}
+
+// Checks a call that passes the results of another call.
+fn (c *Checker) check_tuple_arg(params []*Type, t *Type, arg *syntax.Expr, e *syntax.Expr, target str) bool {
+	if len(t.tuple_elems) != len(params) {
+		c.error(e.span, fmt.sprintf(
+			"%s expects %d arguments, got %d", target, len(params), len(t.tuple_elems),
+		))
+		return false
+	}
+	for i, param := range params {
+		elem := t.tuple_elems[i]
+		if elem == param {
+			continue
+		}
+		if param.is_any() {
+			c.coerce_tuple_elem_to_any(arg, i)
+			continue
+		}
+		if param.is_interface() {
+			_, ok := c.satisfies(elem, param)
+			if ok {
+				continue
+			}
+		}
+		c.error(arg.span, fmt.sprintf(
+			"argument %d to %s has type '%s', expected '%s'", i + 1, target, elem.name, param.name,
+		))
+	}
+	return true
+}
+
+// Records what a call calls, and returns its type.
+fn (c *Checker) resolved(n *syntax.Call, call ResolvedCall, t *Type) *Type {
+	c.res.calls[n] = &call
+	return t
+}
+
+fn (c *Checker) check_call_target(n *syntax.Call, e *syntax.Expr) *Type {
+	t, is_comptime := c.check_comptime_call(n, e)
+	if is_comptime {
+		return t
+	}
+	inst := n.callee.as_generic_inst()
+	if inst != nil {
+		return c.check_inst_call(n, e, inst)
+	}
+	name := n.callee.as_ident()
+	if name != "" {
+		return c.check_named_call(n, e, name)
+	}
+	field := n.callee.as_field()
+	if field != nil {
+		alias := field.base.as_ident()
+		if alias != "" && c.lookup(alias) == nil {
+			dep, is_import := c.lookup_import(alias)
+			if is_import {
+				return c.check_import_call(n, e, field, alias, dep)
+			}
+		}
+		return c.check_method_call(n, e, field)
+	}
+	// Any other callable expression: closure literal, call returning fn, index into []fn, etc.
+	callee := c.check_expr(n.callee, nil)
+	if callee == nil {
+		return nil
+	}
+	if !callee.is_func() {
+		c.error(n.callee.span, fmt.sprintf("expression of type '%s' is not callable", callee.name))
+		return nil
+	}
+	return c.check_closure_call(n, e, callee, "function")
+}
+
+// Checks a call of a function value of type callee.
+fn (c *Checker) check_closure_call(n *syntax.Call, e *syntax.Expr, callee *Type, target str) *Type {
+	c.check_args(callee.func_params, callee.func_variadic, n, e, target, nil)
+	return c.resolved(n, ResolvedCall{kind: .closure}, callee.func_result)
+}
+
+// Checks a call of `name<T...>(...)`.
+fn (c *Checker) check_inst_call(n *syntax.Call, e *syntax.Expr, inst *syntax.GenericInst) *Type {
+	name := inst.target.as_ident()
+	if name == "unbox" {
+		return c.check_unbox(n, e, inst)
+	}
+	if name == "enum_from" {
+		return c.check_enum_from(n, e, inst)
+	}
+	enum_type, is_enum := c.resolve_enum_inst(inst)
+	if is_enum {
+		if enum_type == nil {
+			return nil
+		}
+		return c.check_enum_conversion(n, e, enum_type)
+	}
+	target := c.check_generic_inst(inst, n.callee, true)
+	if target == nil || target.func == nil {
+		return nil
+	}
+	sig := c.res.sigs[target.func]
+	c.check_args(sig.params, sig.is_variadic, n, e, target.func.name, nil)
+	call := *target
+	if call.kind != .method {
+		call.kind = direct_call_kind(c.res.packages[sig.pkg], target.func)
+	}
+	return c.resolved(n, call, sig.result)
+}
+
+fn (c *Checker) check_unbox(n *syntax.Call, e *syntax.Expr, inst *syntax.GenericInst) *Type {
+	if len(inst.type_args) != 1 || len(n.args) != 1 {
+		c.error(e.span, "'unbox<T>' expects one type and one value argument")
+		return nil
+	}
+	target := c.resolve(inst.type_args[0])
+	source := c.check_expr(n.args[0], nil)
+	if target == nil || source == nil {
+		return nil
+	}
+	if target.is_void() || target.is_tuple() || target.is_any() {
+		c.error(inst.type_args[0].span, "'unbox<T>' requires a storable type other than 'any'")
+		return nil
+	}
+	if !source.is_any() && !source.is_interface() {
+		c.error(n.args[0].span, fmt.sprintf(
+			"'unbox<T>' requires an interface or 'any' value, not '%s'", source.name,
+		))
+		return nil
+	}
+	reason, possible := c.dynamic_type_possible(target, source)
+	if !possible {
+		c.error(inst.type_args[0].span, fmt.sprintf("'unbox<%s>' can never succeed: %s", target.name, reason))
+		return nil
+	}
+	result := c.types.tuple_of([]*Type{target, c.types.bool_t})
+	return c.resolved(n, ResolvedCall{kind: .builtin_unbox, ty: target}, result)
+}
+
+fn (c *Checker) check_enum_from(n *syntax.Call, e *syntax.Expr, inst *syntax.GenericInst) *Type {
+	if len(inst.type_args) != 1 || len(n.args) != 1 || n.is_spread {
+		c.error(e.span, "'enum_from<T>' expects one type and one integer argument")
+		return nil
+	}
+	target := c.resolve(inst.type_args[0])
+	if target == nil {
+		return nil
+	}
+	if !target.is_enum() {
+		c.error(inst.type_args[0].span, fmt.sprintf("'enum_from<T>' requires an enum type, got '%s'", target.name))
+		return nil
+	}
+	if target.is_payload_enum() {
+		c.error(inst.type_args[0].span, fmt.sprintf(
+			"'enum_from<T>' cannot convert to enum '%s', whose variants carry payloads", target.name,
+		))
+		return nil
+	}
+	source := c.check_expr(n.args[0], target.enum_info.backing)
+	if source == nil {
+		return nil
+	}
+	if !source.is_plain_integer() {
+		c.error(n.args[0].span, fmt.sprintf(
+			"'enum_from<%s>' requires an integer argument, got '%s'", target.name, source.name,
+		))
+		return nil
+	}
+	result := c.types.tuple_of([]*Type{target, c.types.bool_t})
+	return c.resolved(n, ResolvedCall{kind: .enum_from, ty: target}, result)
+}
+
+// Checks a call of a builtin function. The second result is false if name is none.
+fn (c *Checker) check_builtin_call(n *syntax.Call, e *syntax.Expr, name str) (*Type, bool) {
+	switch name {
+	case "len", "cap":
+		if len(n.args) != 1 {
+			c.error(e.span, fmt.sprintf("builtin '%s' expects exactly 1 argument", name))
+			return nil, true
+		}
+		t := c.check_expr(n.args[0], nil)
+		if t == nil {
+			return nil, true
+		}
+		if name == "cap" {
+			if !t.is_slice() {
+				c.error(n.args[0].span, fmt.sprintf("'cap' requires slice, got '%s'", t.name))
+				return nil, true
+			}
+			return c.resolved(n, ResolvedCall{kind: .builtin_cap}, c.types.i64_t), true
+		}
+		if !t.is_string() && !t.is_slice() && !t.is_map() && !t.is_array() {
+			c.error(n.args[0].span, fmt.sprintf("'len' requires str, slice, array, or map, got '%s'", t.name))
+			return nil, true
+		}
+		return c.resolved(n, ResolvedCall{kind: .builtin_len}, c.types.i64_t), true
+	case "append":
+		return c.check_append(n, e), true
+	case "grow", "shrink":
+		// A function or variable of the same name hides these.
+		pkg := c.res.packages[c.pkg]
+		if c.lookup(name) != nil || pkg.funcs[name] != nil || pkg.generic_funcs[name] != nil {
+			return nil, false
+		}
+		if name == "grow" {
+			return c.check_grow(n, e), true
+		}
+		if len(n.args) != 1 {
+			c.error(e.span, "builtin 'shrink' expects exactly 1 argument (map)")
+			return nil, true
+		}
+		t := c.check_expr(n.args[0], nil)
+		if t == nil {
+			return nil, true
+		}
+		if !t.is_map() {
+			c.error(n.args[0].span, fmt.sprintf("'shrink' requires a map, got '%s'", t.name))
+			return nil, true
+		}
+		return c.resolved(n, ResolvedCall{kind: .builtin_shrink}, c.types.bool_t), true
+	case "delete":
+		if len(n.args) != 2 {
+			c.error(e.span, "builtin 'delete' expects 2 arguments (map, key)")
+			return nil, true
+		}
+		t := c.check_expr(n.args[0], nil)
+		if t == nil {
+			return nil, true
+		}
+		if !t.is_map() {
+			c.error(n.args[0].span, fmt.sprintf("first argument to 'delete' must be a map, got '%s'", t.name))
+			return nil, true
+		}
+		key := c.check_expr(n.args[1], t.key)
+		if key != nil && !c.is_assignable(t.key, n.args[1]) {
+			c.error(n.args[1].span, fmt.sprintf("cannot use '%s' as map key of type '%s'", key.name, t.key.name))
+		}
+		return c.resolved(n, ResolvedCall{kind: .builtin_delete}, c.types.void_t), true
+	case "copy":
+		if len(n.args) != 2 {
+			c.error(e.span, "builtin 'copy' expects 2 arguments (dst, src)")
+			return nil, true
+		}
+		dst := c.check_expr(n.args[0], nil)
+		if dst == nil {
+			return nil, true
+		}
+		if !dst.is_slice() {
+			c.error(n.args[0].span, fmt.sprintf("first argument to 'copy' must be a slice, got '%s'", dst.name))
+			return nil, true
+		}
+		src := c.check_expr(n.args[1], dst)
+		if src == nil {
+			return nil, true
+		}
+		if src != dst && !(dst.elem == c.types.u8_t && src.is_string()) {
+			c.error(n.args[1].span, fmt.sprintf("cannot copy '%s' into '%s'", src.name, dst.name))
+			return nil, true
+		}
+		return c.resolved(n, ResolvedCall{kind: .builtin_copy}, c.types.i64_t), true
+	case "panic":
+		if len(n.args) != 1 {
+			c.error(e.span, "builtin 'panic' expects exactly 1 argument")
+			return nil, true
+		}
+		t := c.check_expr(n.args[0], nil)
+		if t == nil {
+			return nil, true
+		}
+		error_type := c.types.error_t
+		if !t.is_string() && !t.is_nil() && !t.is_bool() && !t.is_numeric() && t != error_type {
+			_, ok := c.satisfies(t, error_type)
+			if !ok {
+				c.error(n.args[0].span, fmt.sprintf(
+					"panic argument of type '%s' must be str, error, numeric, bool, or nil", t.name,
+				))
+				return nil, true
+			}
+			c.res.iface_coercions[n.args[0]] = error_type
+		}
+		return c.resolved(n, ResolvedCall{kind: .builtin_panic}, c.types.void_t), true
+	default:
+		return nil, false
+	}
+}
+
+fn (c *Checker) check_append(n *syntax.Call, e *syntax.Expr) *Type {
+	if len(n.args) < 2 {
+		c.error(e.span, "builtin 'append' expects slice and at least 1 element")
+		return nil
+	}
+	t := c.check_expr(n.args[0], nil)
+	if t == nil {
+		return nil
+	}
+	if !t.is_slice() {
+		c.error(n.args[0].span, fmt.sprintf("first argument to 'append' must be a slice, got '%s'", t.name))
+		return nil
+	}
+	if n.is_spread {
+		c.spread_checked[n] = true
+		if len(n.args) > 2 {
+			c.error(n.args[2].span, "cannot pass other elements with '...' in call to 'append'")
+			return nil
+		}
+		// Like copy, append takes the bytes of a str into a []u8.
+		src := c.check_expr(n.args[1], t)
+		if src != nil && src != t && !(t.elem == c.types.u8_t && src.is_string()) {
+			c.error(n.args[1].span, fmt.sprintf("cannot append '%s' to '%s'", src.name, t.name))
+		}
+		return c.resolved(n, ResolvedCall{kind: .builtin_append}, t)
+	}
+	for _, arg := range n.args[1:] {
+		elem := c.check_expr(arg, t.elem)
+		if elem != nil && !c.is_assignable(t.elem, arg) {
+			c.error(arg.span, fmt.sprintf("cannot append '%s' to '%s'", elem.name, t.name))
+		}
+	}
+	return c.resolved(n, ResolvedCall{kind: .builtin_append}, t)
+}
+
+fn (c *Checker) check_grow(n *syntax.Call, e *syntax.Expr) *Type {
+	if len(n.args) != 2 {
+		c.error(e.span, "builtin 'grow' expects 2 arguments (slice or map, count)")
+		return nil
+	}
+	t := c.check_expr(n.args[0], nil)
+	count := c.check_expr(n.args[1], c.types.i64_t)
+	if t == nil || count == nil {
+		return nil
+	}
+	if !t.is_slice() && !t.is_map() {
+		c.error(n.args[0].span, fmt.sprintf("'grow' requires slice or map, got '%s'", t.name))
+		return nil
+	}
+	if !count.is_plain_integer() {
+		c.error(n.args[1].span, fmt.sprintf("'grow' count must be integer, got '%s'", count.name))
+		return nil
+	}
+	if t.is_slice() {
+		return c.resolved(n, ResolvedCall{kind: .builtin_grow}, t)
+	}
+	return c.resolved(n, ResolvedCall{kind: .builtin_grow}, c.types.void_t)
+}
+
+// Checks a conversion such as `i64(x)`, whose type is written as name.
+fn (c *Checker) check_conversion(n *syntax.Call, e *syntax.Expr, target *Type, name str) *Type {
+	if len(n.args) != 1 {
+		c.error(e.span, fmt.sprintf("type conversion '%s' expects 1 argument", name))
+		return nil
+	}
+	source := c.check_expr(n.args[0], target)
+	if source == nil {
+		return nil
+	}
+	ok := target.is_any() && c.is_assignable(target, n.args[0]) || source == target ||
+		source.is_numeric() && target.is_plain_numeric() ||
+		target.is_string() && source.is_slice() && source.elem == c.types.u8_t
+	if !ok {
+		c.error(e.span, fmt.sprintf("cannot convert '%s' to '%s'", source.name, target.name))
+		return nil
+	}
+	return c.resolved(n, ResolvedCall{kind: .conversion, ty: target}, target)
+}
+
+fn (c *Checker) check_named_call(n *syntax.Call, e *syntax.Expr, name str) *Type {
+	builtin, is_builtin := c.check_builtin_call(n, e, name)
+	if is_builtin {
+		return builtin
+	}
+	pkg := c.res.packages[c.pkg]
+	is_var := c.lookup(name) != nil
+	if !is_var {
+		if pkg.enums[name] != nil {
+			return c.check_enum_conversion(n, e, pkg.enums[name])
+		}
+		alias := pkg.aliases[name]
+		if alias != nil {
+			target := c.resolve_alias(c.pkg, alias, n.callee.span)
+			if target == nil {
+				return nil
+			}
+			if target.is_enum() {
+				return c.check_enum_conversion(n, e, target)
+			}
+			if !target.is_void() && !target.is_interface() {
+				return c.check_conversion(n, e, target, name)
+			}
+		}
+	}
+	target := c.types.builtin(name)
+	if target != nil && (target.is_void() || target.is_interface()) {
+		target = nil
+	}
+	if target == nil && !is_var {
+		target = c.bound_type(name)
+	}
+	if target != nil && !target.is_void() && !target.is_interface() {
+		return c.check_conversion(n, e, target, name)
+	}
+	if is_var {
+		callee := c.check_expr(n.callee, nil)
+		if callee == nil {
+			return nil
+		}
+		if !callee.is_func() {
+			c.error(n.callee.span, fmt.sprintf("cannot call non-function of type '%s'", callee.name))
+			return nil
+		}
+		return c.check_closure_call(n, e, callee, name)
+	}
+	func := pkg.funcs[name]
+	if func != nil {
+		return c.check_func_call(n, e, pkg, func, name, name)
+	}
+	tmpl := pkg.generic_funcs[name]
+	if tmpl == nil {
+		c.error(n.callee.span, fmt.sprintf("undefined function '%s'", name))
+		return nil
+	}
+	return c.check_generic_call(n, e, pkg, tmpl, name, name)
+}
+
+// Checks a call of a function of pkg, written as `written`.
+fn (c *Checker) check_func_call(
+	n *syntax.Call, e *syntax.Expr, pkg *Package, func *syntax.FuncDecl, name str, written str,
+) *Type {
+	sig := c.res.sigs[func]
+	kind := CallKind.direct
+	if sig.is_intrinsic {
+		found, known := classify_intrinsic(pkg, func)
+		if !known {
+			c.error(n.callee.span, fmt.sprintf("unknown compiler intrinsic '%s'", written))
+			return sig.result
+		}
+		kind = found
+		if kind == .fmt_printf || kind == .fmt_sprintf {
+			return c.check_fmt_call(n, e, kind)
+		}
+		if kind == .task_start {
+			c.res.uses_spawn = true
+		}
+		if kind == .source_caller {
+			c.check_source_caller(n)
+		}
+	}
+	c.check_args(sig.params, sig.is_variadic, n, e, name, nil)
+	return c.resolved(n, ResolvedCall{kind: kind, func: func}, sig.result)
+}
+
+// Checks a call of a generic function of pkg whose type arguments are inferred.
+fn (c *Checker) check_generic_call(
+	n *syntax.Call, e *syntax.Expr, pkg *Package, tmpl *syntax.FuncDecl, name str, written str,
+) *Type {
+	if !c.check_generic_arg_count(tmpl, n, e, fmt.sprintf("function '%s'", written)) {
+		return nil
+	}
+	imports := c.decl_imports(.func(tmpl))
+	inferred := c.infer_call(tmpl, pkg.id, imports, n, map[str]*Type{}, e.span)
+	if inferred == nil {
+		return nil
+	}
+	if !c.check_constraints(pkg.id, .func(tmpl), tmpl.type_params, inferred.args, e.span) {
+		return nil
+	}
+	func := c.instantiate_func(tmpl, pkg.id, imports, inferred.bindings, inferred.args, "", e.span)
+	sig := c.res.sigs[func]
+	c.check_args(sig.params, sig.is_variadic, n, e, name, inferred.checked)
+	return c.resolved(n, ResolvedCall{kind: direct_call_kind(pkg, func), func: func}, sig.result)
+}
+
+// Checks a call of `alias.name(...)`, where alias is an import.
+fn (c *Checker) check_import_call(
+	n *syntax.Call, e *syntax.Expr, field *syntax.Field, alias str, id i64,
+) *Type {
+	name := field.name
+	written := alias + "." + name
+	dep := c.res.packages[id]
+	if dep.globals[name] != nil {
+		callee := c.check_expr(n.callee, nil)
+		if callee == nil {
+			return nil
+		}
+		if !callee.is_func() {
+			c.error(n.callee.span, fmt.sprintf("cannot call non-function '%s' of type '%s'", written, callee.name))
+			return nil
+		}
+		return c.check_closure_call(n, e, callee, name)
+	}
+	func := dep.funcs[name]
+	tmpl := dep.generic_funcs[name]
+	if func == nil && tmpl == nil {
+		c.error(n.callee.span, fmt.sprintf("package '%s' has no function '%s'", alias, name))
+		return nil
+	}
+	if func != nil {
+		if !func.is_public {
+			c.error(n.callee.span, fmt.sprintf("cannot call private function '%s'", written))
+			return c.res.sigs[func].result
+		}
+		return c.check_func_call(n, e, dep, func, name, written)
+	}
+	if !tmpl.is_public {
+		c.error(n.callee.span, fmt.sprintf("cannot call private function '%s'", written))
+		return nil
+	}
+	return c.check_generic_call(n, e, dep, tmpl, name, written)
+}
+
+// Checks a call of a method, or of a field that holds a function.
+fn (c *Checker) check_method_call(n *syntax.Call, e *syntax.Expr, field *syntax.Field) *Type {
+	name := field.name
+	receiver := c.check_expr(field.base, nil)
+	if receiver == nil {
+		return nil
+	}
+	if receiver.is_interface() {
+		info := receiver.interface_info
+		index, ok := info.method_map[name]
+		if !ok {
+			c.error(n.callee.span, fmt.sprintf("interface '%s' has no method '%s'", info.name, name))
+			return nil
+		}
+		sig := info.methods[index]
+		c.check_args(sig.params, sig.is_variadic, n, e, name, nil)
+		return c.resolved(n, ResolvedCall{kind: .interface_method, iface: receiver, index: index}, sig.result)
+	}
+	base := receiver
+	if receiver.is_pointer() {
+		base = receiver.elem
+	}
+	if base == nil || !base.can_have_methods() {
+		c.error(field.base.span, fmt.sprintf("type '%s' has no methods or fields", receiver.name))
+		return nil
+	}
+	is_foreign := base.owner_pkg() != c.pkg
+	what := "struct"
+	if base.is_enum() {
+		what = "enum"
+	} else {
+		info := base.struct_info
+		index, is_field := info.field_map[name]
+		if is_field {
+			f := info.fields[index]
+			if is_foreign && !f.is_public {
+				c.error(n.callee.span, fmt.sprintf(
+					"cannot access private field '%s' of struct '%s'", name, base.name,
+				))
+			}
+			c.res.fields[field] = &ResolvedField{
+				struct_type: base, index: index, auto_deref: receiver.is_pointer(),
+			}
+			c.res.expr_types[n.callee] = f.ty
+			if !f.ty.is_func() {
+				c.error(n.callee.span, fmt.sprintf(
+					"cannot call field '%s' of non-function type '%s'", name, f.ty.name,
+				))
+				return nil
+			}
+			return c.check_closure_call(n, e, f.ty, name)
+		}
+	}
+	func := base.methods()[name]
+	var checked []bool
+	if func == nil {
+		generic := c.generic_method(base, name)
+		if generic == nil {
+			if base.is_enum() && name == "name" {
+				if len(n.args) > 0 || n.is_spread {
+					c.error(e.span, "built-in enum method 'name' takes 0 arguments")
+					return nil
+				}
+				call := ResolvedCall{kind: .enum_name, auto_deref: receiver.is_pointer(), ty: base}
+				return c.resolved(n, call, c.types.str_t)
+			}
+			c.error(n.callee.span, fmt.sprintf("%s '%s' has no method '%s'", what, base.name, name))
+			return nil
+		}
+		tmpl := generic.decl
+		if is_foreign && !tmpl.is_public {
+			c.error(n.callee.span, fmt.sprintf(
+				"cannot call private generic method '%s' on %s '%s'", name, what, base.name,
+			))
+		}
+		if !c.check_generic_arg_count(tmpl, n, e, fmt.sprintf("method '%s'", name)) {
+			return nil
+		}
+		imports := c.decl_imports(.func(tmpl))
+		inferred := c.infer_call(tmpl, generic.pkg, imports, n, generic.bindings, e.span)
+		if inferred == nil {
+			return nil
+		}
+		if !c.check_constraints(generic.pkg, .func(tmpl), tmpl.type_params, inferred.args, e.span) {
+			return nil
+		}
+		checked = inferred.checked
+		cache_args := method_cache_args(base, inferred.args)
+		func = c.instantiate_func(tmpl, generic.pkg, imports, inferred.bindings, cache_args, base.name, e.span)
+	}
+	sig := c.res.sigs[func]
+	// An unresolvable receiver, such as a struct whose name was redeclared, was already reported.
+	if sig == nil || sig.receiver == nil {
+		return nil
+	}
+	if base.methods()[name] != nil && is_foreign && !sig.is_public {
+		c.error(n.callee.span, fmt.sprintf("cannot call private method '%s' on %s '%s'", name, what, base.name))
+	}
+	call := ResolvedCall{kind: .method, func: func}
+	if sig.receiver.is_pointer() && !receiver.is_pointer() {
+		if !c.is_addressable(field.base) {
+			c.error(field.base.span, fmt.sprintf(
+				"cannot call pointer method '%s' on non-addressable value", name,
+			))
+			return sig.result
+		}
+		call.auto_addr = true
+		c.note_address_taken(field.base)
+	} else {
+		call.auto_deref = !sig.receiver.is_pointer() && receiver.is_pointer()
+	}
+	c.check_args(sig.params, sig.is_variadic, n, e, name, checked)
+	return c.resolved(n, call, sig.result)
+}

@@ -1,0 +1,709 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// Returns the type of e, or nil after an error. hint, if any, is the type that
+// is wanted, which decides that of a literal.
+fn (c *Checker) check_expr(e *syntax.Expr, hint *Type) *Type {
+	if e == nil {
+		return nil
+	}
+	shape_untyped_lit(e, hint)
+	t := c.check_node(e, hint)
+	c.res.expr_types[e] = t
+	return t
+}
+
+fn (c *Checker) check_node(e *syntax.Expr, hint *Type) *Type {
+	r := c.types
+	switch e.node {
+	case .int_lit(n):
+		if hint != nil && hint.is_plain_numeric() {
+			return hint
+		}
+		if n.is_char {
+			return r.u8_t
+		}
+		return r.i64_t
+	case .float_lit(_):
+		if hint != nil && hint.is_float() {
+			return hint
+		}
+		return r.f64_t
+	case .bool_lit(_):
+		return r.bool_t
+	case .string_lit(_):
+		return r.str_t
+	case .nil_lit:
+		if hint != nil && is_nilable(hint) {
+			return hint
+		}
+		return r.nil_t
+	case .ident(name):
+		return c.check_ident(e, name)
+	case .unary(n):
+		return c.check_unary(e, n, hint)
+	case .binary(n):
+		return c.check_binary(e, n, hint)
+	case .call(n):
+		enum_type, is_construct := c.check_enum_construct(n, e, hint)
+		if is_construct {
+			return enum_type
+		}
+		t := c.check_call(n, e)
+		c.check_atomic_call(n, e)
+		return t
+	case .field(n):
+		return c.check_field(n, e)
+	case .struct_lit(n):
+		return c.check_struct_lit(n, e.span, hint)
+	case .slice_lit(n):
+		return c.check_slice_lit(n, e.span, hint)
+	case .array_lit(n):
+		return c.check_array_lit(n, e.span)
+	case .slice_conv(n):
+		return c.check_slice_conv(n, e.span)
+	case .map_lit(n):
+		return c.check_map_lit(n, e.span)
+	case .new_object(n):
+		t := c.resolve(n.object_type)
+		if t == nil {
+			return nil
+		}
+		if t.is_void() {
+			c.error(e.span, "cannot allocate 'void' with new()")
+			return nil
+		}
+		return r.pointer_to(t)
+	case .make(n):
+		return c.check_make(n, e.span)
+	case .index(n):
+		return c.check_index(n, e.span)
+	case .slice(n):
+		return c.check_slice(n, e.span)
+	case .func_lit(n):
+		if hint != nil && hint.is_func() {
+			return c.check_func_lit(n, e, &ClosureHint{
+				params: hint.func_params, has_params: true, result: hint.func_result, has_result: true,
+			})
+		}
+		return c.check_func_lit(n, e, nil)
+	case .variant(_):
+		t, _ := c.check_variant(e, hint, true, false)
+		return t
+	case .generic_inst(n):
+		if c.check_generic_inst(n, e, false) == nil {
+			return nil
+		}
+		return c.res.expr_types[e]
+	case .try_expr(n):
+		return c.check_try(e, n)
+	case .catch_expr(n):
+		return c.check_catch(e, n)
+	case .or_expr(n):
+		return c.check_or(e, n)
+	}
+}
+
+// Returns the type of a function used as a value.
+fn (c *Checker) func_value(e *syntax.Expr, func *syntax.FuncDecl) *Type {
+	sig := c.res.sigs[func]
+	c.res.func_values[e] = func
+	return c.types.func_of(sig.params, sig.result, sig.is_variadic)
+}
+
+fn (c *Checker) check_ident(e *syntax.Expr, name str) *Type {
+	if name == "_" {
+		c.error(e.span, "cannot use '_' as a value")
+		return nil
+	}
+	v, scope := c.lookup_scope(name)
+	if v != nil {
+		c.record_capture(v, scope)
+		c.res.var_uses[e] = v.local()
+		if v.local() != nil {
+			c.record_hover(e.span, v.ty, name)
+		}
+		if e != c.suppress_use {
+			v.mark_used()
+		}
+		value := c.lookup_const(name, false)
+		if value != nil {
+			c.res.comptime_values[e] = value
+		}
+		return v.ty
+	}
+	pkg := c.res.packages[c.pkg]
+	func := pkg.funcs[name]
+	if func != nil {
+		if c.res.sigs[func].is_intrinsic {
+			c.error(e.span, fmt.sprintf("cannot use compiler intrinsic '%s' as a value", name))
+			return nil
+		}
+		return c.func_value(e, func)
+	}
+	if pkg.generic_funcs[name] != nil {
+		c.error(e.span, fmt.sprintf(
+			"generic function '%s' requires explicit type arguments when used as a value", name,
+		))
+	} else {
+		c.error(e.span, fmt.sprintf("undefined identifier '%s'", name))
+	}
+	return nil
+}
+
+fn (c *Checker) check_unary(e *syntax.Expr, n *syntax.Unary, hint *Type) *Type {
+	if n.op == .amp {
+		return c.check_address(e, n, hint)
+	}
+	if n.op == .star {
+		t := c.check_expr(n.operand, nil)
+		if t == nil {
+			return nil
+		}
+		if !t.is_pointer() {
+			c.error(e.span, fmt.sprintf("cannot dereference non-pointer type '%s'", t.name))
+			return nil
+		}
+		return t.elem
+	}
+	if n.op == .bang {
+		t := c.check_expr(n.operand, nil)
+		if t == nil {
+			return nil
+		}
+		if !t.is_bool() {
+			c.error(e.span, fmt.sprintf("operator '!' requires bool, got '%s'", t.name))
+			return nil
+		}
+		return t
+	}
+	t := c.check_expr(n.operand, hint)
+	if t == nil {
+		return nil
+	}
+	if !t.is_plain_numeric() {
+		c.error(e.span, fmt.sprintf("unary arithmetic operator requires numeric type, got '%s'", t.name))
+		return nil
+	}
+	return t
+}
+
+fn (c *Checker) check_address(e *syntax.Expr, n *syntax.Unary, hint *Type) *Type {
+	lit := n.operand.as_struct_lit()
+	if lit != nil && lit.name == "" {
+		name := "Name"
+		if hint != nil && hint.is_pointer() && hint.elem.is_user_struct() {
+			name = hint.elem.name
+		}
+		c.error(e.span, fmt.sprintf("cannot infer type of struct literal behind '&'; write `&%s{...}`", name))
+		return nil
+	}
+	t := c.check_expr(n.operand, nil)
+	if t == nil {
+		return nil
+	}
+	if t.is_tuple() {
+		c.error(e.span, "cannot take address of multiple-value expression")
+		return nil
+	}
+	// `&Name{...}` allocates a new struct initialized from the literal.
+	if n.operand.as_struct_lit() == nil {
+		if !c.is_addressable(n.operand) {
+			c.error(e.span, "cannot take address of non-addressable expression")
+			return nil
+		}
+		c.note_address_taken(n.operand)
+	}
+	return c.types.pointer_to(t)
+}
+
+// Reports whether the literal e can also have type t.
+fn literal_fits(e *syntax.Expr, t *Type) bool {
+	return e.is_int_lit() && t.is_plain_numeric() || e.is_float_lit() && t.is_float() ||
+		e.is_nil_lit() && is_nilable(t)
+}
+
+fn (c *Checker) check_binary(e *syntax.Expr, n *syntax.Binary, hint *Type) *Type {
+	var left *Type = nil
+	var right *Type = nil
+	if n.left.as_variant() != "" {
+		// `.variant == x` takes its enum type from the other operand.
+		right = c.check_expr(n.right, nil)
+		left = c.check_expr(n.left, right)
+	} else {
+		// A numeric result context can type the literals in an arithmetic
+		// expression. Below, a typed operand still comes first.
+		if n.left.is_nil_lit() {
+			hint = nil
+		}
+		left = c.check_expr(n.left, hint)
+		right = c.check_expr(n.right, left)
+	}
+	if left == nil || right == nil {
+		return nil
+	}
+	if left.is_tuple() || right.is_tuple() {
+		c.error(e.span, "multiple-value expression cannot be used in binary operator")
+		return nil
+	}
+	if left != right {
+		if literal_fits(n.left, right) {
+			c.res.expr_types[n.left] = right
+			left = right
+		} else if literal_fits(n.right, left) {
+			c.res.expr_types[n.right] = left
+			right = left
+		}
+	}
+	switch n.op {
+	case .and_and, .or_or:
+		if left.is_bool() && right.is_bool() {
+			return c.types.bool_t
+		}
+		c.error(e.span, "logical operator requires 'bool' operands")
+	case .eq, .neq:
+		if c.check_equality(e, n, left, right) {
+			return c.types.bool_t
+		}
+	case .lt, .le, .gt, .ge:
+		if left == right && (left.is_plain_numeric() || left.is_string()) {
+			return c.types.bool_t
+		}
+		c.error(e.span, fmt.sprintf(
+			"relational comparison requires matching numeric or string types, got '%s' and '%s'",
+			left.name, right.name,
+		))
+	case .plus, .minus, .star, .slash:
+		if left == right && (left.is_plain_numeric() || n.op == .plus && left.is_string()) {
+			return left
+		}
+		c.error(e.span, fmt.sprintf(
+			"arithmetic operator requires matching numeric types, got '%s' and '%s'", left.name, right.name,
+		))
+	case .percent, .amp, .pipe, .caret, .shl, .shr:
+		if left == right && left.is_plain_integer() {
+			return left
+		}
+		c.error(e.span, fmt.sprintf(
+			"integer/bitwise operator requires matching integer types, got '%s' and '%s'", left.name, right.name,
+		))
+	default:
+		c.error(e.span, "unsupported binary operator")
+	}
+	return nil
+}
+
+// Reports whether two operands can be compared for equality, after an error if not.
+fn (c *Checker) check_equality(e *syntax.Expr, n *syntax.Binary, left *Type, right *Type) bool {
+	message := ""
+	if left != right {
+		message = fmt.sprintf("cannot compare '%s' and '%s'", left.name, right.name)
+	} else if left.is_slice() || left.is_map() || left.is_func() {
+		if !n.left.is_nil_lit() && !n.right.is_nil_lit() {
+			message = fmt.sprintf("type '%s' can only be compared to nil", left.name)
+		}
+	} else if left.is_payload_enum() && !left.is_comparable() {
+		message = fmt.sprintf(
+			"enum '%s' has non-comparable payloads, so its values cannot be compared; use a switch", left.name,
+		)
+	} else if left.is_array() && !left.is_comparable() {
+		message = fmt.sprintf(
+			"array '%s' has non-comparable element type '%s', so its values cannot be compared",
+			left.name, type_name(left.elem),
+		)
+	} else if left.is_user_struct() || left.is_void() {
+		message = fmt.sprintf("operator cannot be applied to type '%s'", left.name)
+	}
+	if message != "" {
+		c.error(e.span, message)
+	}
+	return message == ""
+}
+
+fn (c *Checker) check_try(e *syntax.Expr, n *syntax.Try) *Type {
+	if len(c.frames) == 0 {
+		c.error(e.span, "cannot use 'try' outside of a function")
+		return nil
+	}
+	t := c.check_expr(n.operand, nil)
+	if t == nil {
+		return nil
+	}
+	if t != c.types.error_t && !c.ends_in_error(t) {
+		c.error(e.span, fmt.sprintf(
+			"operator 'try' requires 'error' or tuple ending in 'error', got '%s'", t.name,
+		))
+		return nil
+	}
+	if !c.check_error_propagation(e.span) {
+		return nil
+	}
+	if t == c.types.error_t {
+		return c.types.void_t
+	}
+	return c.without_last(t)
+}
+
+fn (c *Checker) check_catch(e *syntax.Expr, n *syntax.Catch) *Type {
+	t := c.check_expr(n.operand, nil)
+	if t == nil {
+		return nil
+	}
+	result := c.types.void_t
+	if c.ends_in_error(t) {
+		result = c.without_last(t)
+	} else if t != c.types.error_t {
+		c.error(n.operand.span, fmt.sprintf(
+			"operator 'catch' requires 'error' or tuple ending in 'error', got '%s'", t.name,
+		))
+		return nil
+	}
+	c.res.catch_types[e] = t
+	c.push_scope()
+	if n.binding != "" && n.binding != "_" {
+		v := renew(c.res.expr_vars[e], n.binding, c.types.error_t, e.span)
+		c.res.expr_vars[e] = v
+		c.declare(v, n.binding_span)
+	}
+	c.check_stmts(n.handler.stmts)
+	c.pop_scope()
+	if !result.is_void() && !c.block_ends(n.handler, true) {
+		c.error(n.handler.span, "'catch' block must terminate with return, break, continue, or panic")
+		return nil
+	}
+	return result
+}
+
+fn (c *Checker) check_or(e *syntax.Expr, n *syntax.Or) *Type {
+	t := c.check_expr(n.operand, nil)
+	if t == nil {
+		return nil
+	}
+	info := &OrInfo{operand: t}
+	result := t
+	index := n.operand.as_index()
+	base := c.types.void_t
+	if index != nil && c.res.expr_types[index.base] != nil {
+		base = c.res.expr_types[index.base]
+	}
+	if base.is_map() {
+		info.kind = .map_lookup
+	} else if t.is_pointer() {
+		info.kind = .pointer_or
+	} else if t.is_bool() {
+		info.kind = .bool_or
+		result = c.types.void_t
+	} else if t.is_tuple() && len(t.tuple_elems) >= 2 && t.tuple_elems[len(t.tuple_elems) - 1].is_bool() {
+		info.kind = .bool_or
+		result = c.without_last(t)
+	} else if t == c.types.error_t || c.ends_in_error(t) {
+		c.error(n.operand.span, fmt.sprintf(
+			"operator 'or' cannot be used on '%s'; use 'catch' or 'try'", t.name,
+		))
+		return nil
+	} else {
+		c.error(n.operand.span, fmt.sprintf(
+			"operator 'or' requires 'bool', a tuple ending in 'bool', a pointer, or a map lookup, got '%s'", t.name,
+		))
+		return nil
+	}
+	c.res.or_exprs[e] = info
+	if n.fallback_block != nil {
+		c.check_block(n.fallback_block)
+		if !result.is_void() && !c.block_ends(n.fallback_block, true) {
+			c.error(n.fallback_block.span, "'or' block must terminate with return, break, continue, or panic")
+			return nil
+		}
+		return result
+	}
+	hint := result
+	if result.is_void() {
+		hint = nil
+	}
+	fallback := c.check_expr(n.fallback, hint)
+	if fallback == nil {
+		return nil
+	}
+	if c.is_panic(n.fallback) {
+		return result
+	}
+	if result.is_void() {
+		c.error(n.fallback.span, "'or' on void-yielding expression requires a block or panic")
+		return nil
+	}
+	if result.is_tuple() && fallback != result || !result.is_tuple() && !c.is_assignable(result, n.fallback) {
+		c.error(n.fallback.span, fmt.sprintf(
+			"cannot use '%s' as 'or' fallback for '%s'", fallback.name, result.name,
+		))
+		return nil
+	}
+	return result
+}
+
+// Checks `alias.name`, where alias is an import.
+fn (c *Checker) check_import_field(n *syntax.Field, e *syntax.Expr, alias str, id i64) *Type {
+	dep := c.res.packages[id]
+	name := n.name
+	global := dep.globals[name]
+	if global != nil {
+		if !global.is_public {
+			c.error(e.span, fmt.sprintf("cannot access private symbol '%s.%s'", alias, name))
+			return nil
+		}
+		c.res.qualified_globals[n] = global
+		return global.ty
+	}
+	func := dep.funcs[name]
+	if func != nil {
+		sig := c.res.sigs[func]
+		if !sig.is_public {
+			c.error(e.span, fmt.sprintf("cannot access private function '%s.%s'", alias, name))
+			return nil
+		}
+		if sig.is_intrinsic {
+			c.error(e.span, fmt.sprintf("cannot use compiler intrinsic '%s.%s' as a value", alias, name))
+			return nil
+		}
+		return c.func_value(e, func)
+	}
+	if dep.generic_funcs[name] != nil {
+		c.error(e.span, fmt.sprintf(
+			"generic function '%s.%s' requires explicit type arguments when used as a value", alias, name,
+		))
+	} else {
+		c.error(e.span, fmt.sprintf("package '%s' has no symbol '%s'", alias, name))
+	}
+	return nil
+}
+
+fn (c *Checker) check_field(n *syntax.Field, e *syntax.Expr) *Type {
+	property, is_comptime := c.check_comptime_field(n, e)
+	if is_comptime {
+		return property
+	}
+	enum_type, is_variant := c.check_variant(e, nil, true, false)
+	if is_variant {
+		return enum_type
+	}
+	name := n.name
+	alias := n.base.as_ident()
+	if alias != "" && c.lookup(alias) == nil {
+		dep, is_import := c.lookup_import(alias)
+		if is_import {
+			return c.check_import_field(n, e, alias, dep)
+		}
+	}
+	base := c.check_expr(n.base, nil)
+	if base == nil {
+		return nil
+	}
+	t := base
+	if base.is_pointer() {
+		t = base.elem
+	}
+	if t == nil || !t.can_have_methods() {
+		c.error(e.span, fmt.sprintf("cannot access field '%s' on non-struct type '%s'", name, base.name))
+		return nil
+	}
+	is_foreign := t.owner_pkg() != c.pkg
+	if t.is_user_struct() {
+		info := t.struct_info
+		index, ok := info.field_map[name]
+		if ok {
+			if is_foreign && !info.fields[index].is_public {
+				c.error(e.span, fmt.sprintf("cannot access private field '%s' of struct '%s'", name, t.name))
+			}
+			c.res.fields[n] = &ResolvedField{struct_type: t, index: index, auto_deref: base.is_pointer()}
+			value := c.res.comptime_values[n.base]
+			if value != nil && index < len(value.elems) {
+				c.res.comptime_values[e] = value.elems[index]
+			}
+			return info.fields[index].ty
+		}
+	}
+	func := t.methods()[name]
+	if func != nil {
+		return c.check_bound_method(n, e, func, base, t)
+	}
+	if c.generic_method(t, name) != nil {
+		c.error(e.span, fmt.sprintf(
+			"generic method '%s' requires explicit type arguments when used as a value", name,
+		))
+	} else if t.is_enum() && name == "name" {
+		c.error(e.span, "built-in enum method 'name' must be called as 'name()'")
+	} else if t.is_enum() {
+		c.error(e.span, fmt.sprintf("enum '%s' has no method '%s'", t.name, name))
+	} else {
+		c.error(e.span, fmt.sprintf("struct '%s' has no field or method '%s'", t.name, name))
+	}
+	return nil
+}
+
+// Checks `value.method` used as a value. base is the type of value, and t that of what has the method.
+fn (c *Checker) check_bound_method(
+	n *syntax.Field, e *syntax.Expr, func *syntax.FuncDecl, base *Type, t *Type,
+) *Type {
+	sig := c.res.sigs[func]
+	if sig.receiver == nil {
+		return nil // an unresolvable receiver, already reported
+	}
+	if t.owner_pkg() != c.pkg && !sig.is_public {
+		what := "struct"
+		if t.is_enum() {
+			what = "enum"
+		}
+		c.error(e.span, fmt.sprintf("cannot access private method '%s' of %s '%s'", n.name, what, t.name))
+	}
+	method := &BoundMethod{func: func}
+	if sig.receiver.is_pointer() && !base.is_pointer() {
+		if !c.is_addressable(n.base) {
+			c.error(n.base.span, fmt.sprintf(
+				"cannot bind pointer method '%s' on non-addressable value", n.name,
+			))
+			return nil
+		}
+		method.auto_addr = true
+		c.note_address_taken(n.base)
+	} else {
+		method.auto_deref = !sig.receiver.is_pointer() && base.is_pointer()
+	}
+	c.res.bound_methods[n] = method
+	return c.types.func_of(sig.params, sig.result, sig.is_variadic)
+}
+
+// Reports whether an index or bound may be a constant, which is checked against an array's length.
+fn may_be_const_index(e *syntax.Expr) bool {
+	switch e.node {
+	case .int_lit(_), .ident(_):
+		return true
+	case .unary(n):
+		return (n.op == .minus || n.op == .plus) && may_be_const_index(n.operand)
+	case .binary(n):
+		return may_be_const_index(n.left) && may_be_const_index(n.right)
+	default:
+		return false
+	}
+}
+
+const max_i64 i64 = 9223372036854775807
+
+// Returns the value of a constant index or bound, or false if it is not constant.
+fn (c *Checker) const_index(e *syntax.Expr) (i64, bool) {
+	if !may_be_const_index(e) {
+		return 0, false
+	}
+	checked := c.res.expr_types[e]
+	value := c.eval_const(e, checked, false)
+	if checked != nil {
+		c.res.expr_types[e] = checked
+	}
+	if value == nil || value.ty == nil || !value.ty.is_plain_integer() {
+		return 0, false
+	}
+	if value.ty.is_signed() {
+		return value.int, true
+	}
+	if value.uint > u64(max_i64) {
+		return max_i64, true
+	}
+	return i64(value.uint), true
+}
+
+fn (c *Checker) check_index(n *syntax.Index, span syntax.Span) *Type {
+	base := c.check_expr(n.base, nil)
+	if base == nil {
+		return nil
+	}
+	if base.is_map() {
+		key := c.check_expr(n.index, base.key)
+		if key != nil && !c.is_assignable(base.key, n.index) {
+			c.error(n.index.span, fmt.sprintf(
+				"cannot use '%s' as map key of type '%s'", key.name, base.key.name,
+			))
+		}
+		return base.val
+	}
+	what := "str"
+	elem := c.types.u8_t
+	if base.is_array() {
+		what = "array"
+		elem = base.elem
+	} else if base.is_slice() {
+		what = "slice"
+		elem = base.elem
+	} else if !base.is_string() {
+		c.error(span, fmt.sprintf("cannot index into type '%s'", base.name))
+		return nil
+	}
+	t := c.check_expr(n.index, c.types.i64_t)
+	if t != nil && !t.is_plain_integer() {
+		c.error(n.index.span, fmt.sprintf("%s index must be integer, got '%s'", what, t.name))
+	} else if base.is_array() {
+		index, is_const := c.const_index(n.index)
+		if is_const && (index < 0 || u64(index) >= base.array_len) {
+			c.error(n.index.span, fmt.sprintf("index %d is out of range for '%s'", index, base.name))
+		}
+	}
+	return elem
+}
+
+fn (c *Checker) check_slice_bound(bound *syntax.Expr, what str) void {
+	if bound == nil {
+		return
+	}
+	t := c.check_expr(bound, c.types.i64_t)
+	if t != nil && !t.is_plain_integer() {
+		c.error(bound.span, fmt.sprintf("slice %s bound must be integer", what))
+	}
+}
+
+// Returns the value of a constant bound, or false if it is not constant.
+// absent is the value of one that is not given.
+fn (c *Checker) const_bound(bound *syntax.Expr, absent i64) (i64, bool) {
+	if bound == nil {
+		return absent, true
+	}
+	return c.const_index(bound)
+}
+
+fn (c *Checker) check_slice(n *syntax.Slice, span syntax.Span) *Type {
+	base := c.check_expr(n.base, nil)
+	if base == nil {
+		return nil
+	}
+	if !base.is_slice() && !base.is_string() && !base.is_array() {
+		c.error(span, fmt.sprintf("cannot slice type '%s'", base.name))
+		return nil
+	}
+	if base.is_array() {
+		if !c.is_addressable(n.base) {
+			c.error(span, fmt.sprintf(
+				"cannot slice a '%s' value that is not addressable; store it in a variable first", base.name,
+			))
+			return nil
+		}
+		c.note_address_taken(n.base)
+	}
+	c.check_slice_bound(n.low, "low")
+	c.check_slice_bound(n.high, "high")
+	if !base.is_array() {
+		return base
+	}
+	t := c.types.slice_of(base.elem)
+	low, low_known := c.const_bound(n.low, 0)
+	high, high_known := c.const_bound(n.high, i64(base.array_len))
+	if low_known && (low < 0 || u64(low) > base.array_len) {
+		c.error(n.low.span, fmt.sprintf("slice bound %d is out of range for '%s'", low, base.name))
+		return t
+	}
+	if high_known && (high < 0 || u64(high) > base.array_len) {
+		c.error(n.high.span, fmt.sprintf("slice bound %d is out of range for '%s'", high, base.name))
+		return t
+	}
+	if low_known && high_known && low > high {
+		c.error(span, fmt.sprintf("invalid slice bounds %d:%d", low, high))
+	}
+	return t
+}

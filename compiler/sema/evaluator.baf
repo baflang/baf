@@ -1,0 +1,1076 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"math"
+	"slices"
+	"unsafe"
+)
+
+// Limits on what one attribute may do at compile time. Memory is counted in values.
+const max_steps u64 = 20000000
+const max_depth i64 = 1000
+const max_cells u64 = 4194304
+const max_nesting i64 = 1000
+
+// A function value: a declared function, or a closure.
+type FuncValue struct {
+	decl    *syntax.FuncDecl
+	closure *Closure
+}
+
+type Data enum {
+	bits(u64) // an integer, sign- or zero-extended; a bool; or the bits of a float as an f64
+	text(str)
+	// The fields of a struct, the elements of an array or tuple, or the tag of an
+	// enum with payloads followed by the payload of its variant, if that has one.
+	fields([]Value)
+	slice([]Value)
+	at(*Value) // what a pointer points to, or the value in an interface, which never changes
+	map_ref(*MapValue)
+	func(FuncValue)
+}
+
+// A value as the program holds it. Pointers, slices and maps share what they
+// refer to. A struct or array has storage of its own, so using a value a second
+// time takes a copy.
+type Value struct {
+	ty   *Type
+	data Data
+}
+
+type MapItem struct {
+	key     Value
+	val     Value
+	is_live bool
+}
+
+// Iterates in the order of insertion.
+type MapValue struct {
+	items []*MapItem
+	index map[str]i64 // by encoded key
+}
+
+// What a statement does to the ones after it.
+type Flow enum {
+	next
+	break_loop
+	continue_loop
+	return_func
+	fail
+}
+
+type LoopState enum {
+	ready
+	running
+	stopped
+	exited
+}
+
+// The body of a loop over a push iterator, which calls it with each item.
+type LoopBody struct {
+	stmt  *syntax.Stmt
+	node  *syntax.ForRange
+	frame *CallFrame
+	state LoopState
+	flow  Flow
+}
+
+type Captured struct {
+	v  *Variable
+	at *Value
+}
+
+// A function value that is not just a declared function.
+type Closure struct {
+	lit         *syntax.FuncLit
+	declared_in *syntax.FuncDecl
+	result      *Type
+	captures    []Captured
+	method      *syntax.FuncDecl // for a method bound to receiver
+	receiver    Value
+	loop        *LoopBody
+}
+
+// A call whose arguments are evaluated. The receiver of a method comes first.
+type PreparedCall struct {
+	func FuncValue
+	args []Value
+	span syntax.Span
+}
+
+type CallFrame struct {
+	func      *syntax.FuncDecl
+	result_ty *Type
+	caller    *CallFrame
+	call_span syntax.Span // in caller
+	locals    map[*Variable]*Value
+	defers    []PreparedCall
+	result    Value
+}
+
+pub type ComptimeFrame struct {
+	pub func *syntax.FuncDecl
+	pub span syntax.Span // where in func it was
+}
+
+type ComptimeResult struct {
+	value    *ConstVal
+	// Why there is no value. Empty if an error reported earlier explains it.
+	message  str
+	panicked bool
+	// The calls that were active, innermost first. Empty for an error outside every function.
+	frames   []ComptimeFrame
+}
+
+// Values that lie next to each other in memory that the evaluation allocated.
+type MemoryBlock struct {
+	begin u64
+	end   u64
+	cell  *Value // that it is a part of, or
+	array []Value // the array that it is a part of
+	path  []u32 // from there to the value that holds the block
+}
+
+type KnownBytes struct {
+	address u64
+	bytes   str
+}
+
+// Runs checked code as a program would. The run has memory of its own, so
+// nothing it does is seen by another run or by the program.
+type Evaluator struct {
+	c              *Checker
+	res            *Result
+	types          *Types
+	cells          []*Value // that the evaluated code allocated
+	arrays         [][]Value
+	type_cells     map[*Type]u64
+	objects        map[*StaticObject]*Value
+	map_objects    map[*StaticObject]*MapValue
+	static_objects map[u64]*StaticObject // by address; nil while it is being converted
+	blocks         []MemoryBlock // sorted
+	has_inner      bool // blocks has the parts of structs
+	nesting        i64
+	known_bytes    []KnownBytes // sorted
+	next_address   u64
+	frame          *CallFrame
+	pending        Flow
+	steps          u64
+	memory         u64
+	depth          i64
+	failed         bool
+	out            ComptimeResult
+}
+
+// Runs the checked expression e.
+fn (c *Checker) evaluate(e *syntax.Expr) ComptimeResult {
+	ev := &Evaluator{
+		c: c, res: c.res, types: c.types, type_cells: map[*Type]u64{}, objects: map[*StaticObject]*Value{},
+		map_objects: map[*StaticObject]*MapValue{}, static_objects: map[u64]*StaticObject{}, next_address: 65536,
+	}
+	value, ok := ev.eval(e)
+	if ok {
+		ev.out.value = ev.to_constant(value, e.span)
+	}
+	return ev.out
+}
+
+fn is_boxed(t *Type) bool {
+	return t.is_interface() || t.is_any()
+}
+
+fn (v Value) bits() u64 {
+	switch v.data {
+	case .bits(bits):
+		return bits
+	default:
+		return 0
+	}
+}
+
+fn (v Value) num() f64 {
+	return math.f64_from_bits(v.bits())
+}
+
+fn (v Value) text() str {
+	switch v.data {
+	case .text(text):
+		return text
+	default:
+		return ""
+	}
+}
+
+fn (v Value) fields() []Value {
+	switch v.data {
+	case .fields(fields):
+		return fields
+	default:
+		return nil
+	}
+}
+
+fn (v Value) slice() []Value {
+	switch v.data {
+	case .slice(items):
+		return items
+	default:
+		return nil
+	}
+}
+
+fn (v Value) at() *Value {
+	switch v.data {
+	case .at(at):
+		return at
+	default:
+		return nil
+	}
+}
+
+fn (v Value) map_ref() *MapValue {
+	switch v.data {
+	case .map_ref(m):
+		return m
+	default:
+		return nil
+	}
+}
+
+fn (v Value) func() FuncValue {
+	switch v.data {
+	case .func(func):
+		return func
+	default:
+		return FuncValue{}
+	}
+}
+
+// Returns v with storage of its own.
+fn (v Value) copy() Value {
+	switch v.data {
+	case .fields(fields):
+		return Value{ty: v.ty, data: .fields(copy_values(fields))}
+	default:
+		return v
+	}
+}
+
+fn copy_values(values []Value) []Value {
+	out := make([]Value, len(values))
+	for i, v := range values {
+		out[i] = v.copy()
+	}
+	return out
+}
+
+fn (v Value) is_nil() bool {
+	switch v.data {
+	case .slice(items):
+		return items == nil
+	case .at(at):
+		return at == nil
+	case .map_ref(m):
+		return m == nil
+	case .func(func):
+		return func.decl == nil && func.closure == nil
+	default:
+		return false
+	}
+}
+
+fn (v Value) is_zero() bool {
+	switch v.data {
+	case .bits(bits):
+		return bits == 0
+	case .text(text):
+		return text == ""
+	case .fields(fields):
+		for _, field := range fields {
+			if !field.is_zero() {
+				return false
+			}
+		}
+		return true
+	default:
+		return v.is_nil()
+	}
+}
+
+// Returns the index of the variant of an enum with payloads.
+fn (v Value) variant() u64 {
+	return v.fields()[0].bits()
+}
+
+// Assigns in place, so that pointers into a struct or an array stay valid.
+fn store(to *Value, from Value) void {
+	old := to.fields()
+	new_fields := from.fields()
+	if len(old) == 0 || len(old) != len(new_fields) {
+		*to = from
+		return
+	}
+	for i := range len(old) {
+		store(&old[i], new_fields[i])
+	}
+}
+
+// Wraps an integer to the width of t, as a Value stores it.
+fn wrap_int(t *Type, bits u64) u64 {
+	if t.is_signed() {
+		switch t.bit_width() {
+		case 8:
+			return u64(i64(i8(bits)))
+		case 16:
+			return u64(i64(i16(bits)))
+		case 32:
+			return u64(i64(i32(bits)))
+		default:
+			return bits
+		}
+	}
+	switch t.bit_width() {
+	case 8:
+		return bits & 255
+	case 16:
+		return bits & 65535
+	case 32:
+		return bits & 4294967295
+	default:
+		return bits
+	}
+}
+
+fn make_int(t *Type, bits u64) Value {
+	return Value{ty: t, data: .bits(wrap_int(t, bits))}
+}
+
+fn make_float(t *Type, value f64) Value {
+	if t.bit_width() == 32 {
+		value = f64(f32(value))
+	}
+	return Value{ty: t, data: .bits(math.f64_bits(value))}
+}
+
+fn (ev *Evaluator) make_bool(value bool) Value {
+	bits := u64(0)
+	if value {
+		bits = 1
+	}
+	return Value{ty: ev.types.bool_t, data: .bits(bits)}
+}
+
+fn (ev *Evaluator) void_value() Value {
+	return Value{ty: ev.types.void_t}
+}
+
+// Stops the evaluation, which had to do with span in the current function.
+fn (ev *Evaluator) fail(span syntax.Span, message str) (Value, bool) {
+	if !ev.failed {
+		ev.failed = true
+		ev.out.message = message
+		for frame := ev.frame; frame != nil; frame = frame.caller {
+			ev.out.frames = append(ev.out.frames, ComptimeFrame{func: frame.func, span: span})
+			span = frame.call_span
+		}
+	}
+	return Value{}, false
+}
+
+fn (ev *Evaluator) fail_stmt(span syntax.Span, message str) Flow {
+	ev.fail(span, message)
+	return .fail
+}
+
+fn (ev *Evaluator) unsupported(span syntax.Span, action str) (Value, bool) {
+	return ev.fail(span, fmt.sprintf("it cannot %s at compile time", action))
+}
+
+// Returns what a statement does when an expression in it has no value.
+fn (ev *Evaluator) unwind() Flow {
+	if ev.failed {
+		return .fail
+	}
+	flow := ev.pending
+	ev.pending = .next
+	return flow
+}
+
+// Ends an expression with a statement in it that goes elsewhere.
+fn (ev *Evaluator) leave(flow Flow) (Value, bool) {
+	if flow != .fail {
+		ev.pending = flow
+	}
+	return Value{}, false
+}
+
+fn (ev *Evaluator) step(span syntax.Span, count u64) bool {
+	if ev.failed {
+		return false
+	}
+	ev.steps += count
+	if ev.steps > max_steps {
+		ev.fail(span, "it takes too many steps")
+		return false
+	}
+	return true
+}
+
+// Accounts for allocating count values.
+fn (ev *Evaluator) allocate(span syntax.Span, count u64) bool {
+	if count <= max_cells && ev.memory + count <= max_cells {
+		ev.memory += count
+		return ev.step(span, count / 8)
+	}
+	ev.fail(span, "it uses too much memory")
+	return false
+}
+
+// Returns how many values one of type t holds, counting itself.
+fn (ev *Evaluator) cells_of(t *Type) u64 {
+	if !t.is_struct() && !t.is_array() && !t.is_tuple() {
+		return 1
+	}
+	known := ev.type_cells[t]
+	if known != 0 {
+		return known
+	}
+	count := u64(1)
+	if t.is_payload_enum() {
+		count = 2
+		for _, variant := range t.enum_info.variants {
+			if variant.payload != nil {
+				count = larger(count, 2 + ev.cells_of(variant.payload))
+			}
+		}
+	} else if t.is_array() {
+		elem := ev.cells_of(t.elem)
+		if t.array_len > max_cells / elem {
+			count = max_cells + 1
+		} else {
+			count += t.array_len * elem
+		}
+	} else if t.is_tuple() {
+		for _, elem := range t.tuple_elems {
+			count += ev.cells_of(elem)
+		}
+	} else {
+		for _, field := range t.struct_info.fields {
+			count += ev.cells_of(field.ty)
+		}
+	}
+	if count > max_cells {
+		count = max_cells + 1
+	}
+	ev.type_cells[t] = count
+	return count
+}
+
+fn make_enum(t *Type, variant u64, payload Value) Value {
+	info := t.enum_info
+	fields := []Value{make_int(info.backing, info.variants[variant].uint)}
+	payload_type := info.variants[variant].payload
+	if payload_type != nil {
+		if payload.ty == nil {
+			payload = make_zero(payload_type)
+		}
+		fields = append(fields, payload)
+	}
+	return Value{ty: t, data: .fields(fields)}
+}
+
+fn make_zero(t *Type) Value {
+	out := Value{ty: t}
+	if t.is_payload_enum() {
+		return make_enum(t, 0, Value{})
+	}
+	if t.is_string() {
+		out.data = .text("")
+	} else if t.is_slice() {
+		out.data = .slice(nil)
+	} else if t.is_map() {
+		out.data = .map_ref(nil)
+	} else if t.is_func() {
+		out.data = .func(FuncValue{})
+	} else if t.is_pointer() || t.is_nil() || is_boxed(t) {
+		out.data = .at(nil)
+	} else if t.is_array() {
+		out.data = .fields(zero_values(t.elem, i64(t.array_len)))
+	} else if t.is_struct() || t.is_tuple() {
+		var fields []Value
+		if t.is_struct() {
+			for _, field := range t.struct_info.fields {
+				fields = append(fields, make_zero(field.ty))
+			}
+		}
+		for _, elem := range t.tuple_elems {
+			fields = append(fields, make_zero(elem))
+		}
+		out.data = .fields(fields)
+	}
+	return out
+}
+
+fn zero_values(t *Type, count i64) []Value {
+	out := make([]Value, count)
+	for i := range count {
+		out[i] = make_zero(t)
+	}
+	return out
+}
+
+fn (ev *Evaluator) zero(t *Type, span syntax.Span) (Value, bool) {
+	count := ev.cells_of(t)
+	if count > max_cells {
+		return ev.fail(span, "it uses too much memory")
+	}
+	if !ev.step(span, count / 8) {
+		return Value{}, false
+	}
+	return make_zero(t), true
+}
+
+// Reads a variable, which takes longer for a large one.
+fn (ev *Evaluator) load(value Value, span syntax.Span) (Value, bool) {
+	if !ev.step(span, ev.cells_of(value.ty) / 8) {
+		return Value{}, false
+	}
+	return value.copy(), true
+}
+
+fn (ev *Evaluator) new_cell(value Value) *Value {
+	cell := &Value{}
+	*cell = value
+	ev.cells = append(ev.cells, cell)
+	return cell
+}
+
+fn (ev *Evaluator) make_string(t *Type, text str, span syntax.Span) (Value, bool) {
+	if !ev.allocate(span, 1 + u64(len(text)) / 48) {
+		return Value{}, false
+	}
+	return Value{ty: t, data: .text(text)}, true
+}
+
+// Returns the storage of a slice.
+fn (ev *Evaluator) new_array(elem *Type, count i64, span syntax.Span) ([]Value, bool) {
+	if count == 0 {
+		return make([]Value, 0), true
+	}
+	each := ev.cells_of(elem)
+	total := max_cells + 1
+	if u64(count) <= max_cells / each {
+		total = u64(count) * each
+	}
+	if !ev.allocate(span, total) {
+		return nil, false
+	}
+	items := zero_values(elem, count)
+	ev.arrays = append(ev.arrays, items)
+	return items, true
+}
+
+// Converts a value to the type of the place it goes to: to an interface, or from an untyped nil.
+fn (ev *Evaluator) adapt(value Value, to *Type) Value {
+	if to == nil || value.ty == to {
+		return value
+	}
+	if value.ty.is_nil() {
+		return make_zero(to)
+	}
+	if is_boxed(to) {
+		if is_boxed(value.ty) {
+			return Value{ty: to, data: value.data}
+		}
+		ev.memory++
+		return Value{ty: to, data: .at(ev.new_cell(value))}
+	}
+	return value
+}
+
+fn (ev *Evaluator) make_tuple(t *Type, fields []Value) Value {
+	for i := range len(fields) {
+		fields[i] = ev.adapt(fields[i], t.tuple_elems[i])
+	}
+	return Value{ty: t, data: .fields(fields)}
+}
+
+// Returns the result of a function that returns values and then a bool or an error, without that.
+fn drop_last(tuple Value, t *Type) Value {
+	fields := tuple.fields()
+	if len(fields) == 2 {
+		return fields[0]
+	}
+	return Value{ty: t, data: .fields(fields[:len(fields) - 1])}
+}
+
+// Converts a constant of the program.
+fn (ev *Evaluator) from_constant(value *ConstVal) Value {
+	t := value.ty
+	if t.is_payload_enum() {
+		payload := Value{}
+		if value.payload != nil {
+			payload = ev.from_constant(value.payload)
+		}
+		return make_enum(t, value.elems[0].uint, payload)
+	}
+	if t.is_float() {
+		return Value{ty: t, data: .bits(math.f64_bits(value.float))}
+	}
+	if t.is_bool() || t.is_integer() {
+		return Value{ty: t, data: .bits(value.bits())}
+	}
+	if t.is_string() {
+		return Value{ty: t, data: .text(value.text)}
+	}
+	out := make_zero(t)
+	fields := out.fields()
+	if fields != nil {
+		for i, elem := range value.elems {
+			fields[i] = ev.from_constant(elem)
+		}
+	} else if t.is_slice() {
+		if value.object != nil {
+			last := len(value.path) - 1
+			items := ev.resolve(value.object, value.path[:last]).fields()
+			start := i64(value.path[last])
+			out.data = .slice(items[start:start + value.int])
+		} else if value.is_true {
+			out.data = .slice(make([]Value, 0))
+		}
+	} else if t.is_map() {
+		if value.object != nil {
+			out.data = .map_ref(ev.resolve_map(value.object))
+		}
+	} else if is_boxed(t) && len(value.elems) > 0 {
+		out.data = .at(ev.new_cell(ev.from_constant(value.elems[0])))
+	} else if value.object != nil {
+		out.data = .at(ev.resolve(value.object, value.path))
+	} else if value.func != nil {
+		out.data = .func(FuncValue{decl: value.func})
+	}
+	return out
+}
+
+// Returns what a constant refers to.
+fn (ev *Evaluator) resolve(object *StaticObject, path []u32) *Value {
+	at := ev.objects[object]
+	if at == nil {
+		at = ev.new_cell(ev.from_constant(object.init))
+		ev.objects[object] = at
+	}
+	for _, index := range path {
+		at = &at.fields()[index]
+	}
+	return at
+}
+
+fn (ev *Evaluator) resolve_map(object *StaticObject) *MapValue {
+	known := ev.map_objects[object]
+	if known != nil {
+		return known
+	}
+	m := &MapValue{index: map[str]i64{}}
+	ev.map_objects[object] = m
+	elems := object.init.elems
+	for i := 0; i < len(elems); i += 2 {
+		key := ev.from_constant(elems[i])
+		val := ev.from_constant(elems[i + 1])
+		encoded := str(encode_key(nil, key))
+		at, found := m.index[encoded]
+		if found {
+			m.items[at].val = val
+		} else {
+			m.index[encoded] = len(m.items)
+			m.items = append(m.items, &MapItem{key: key, val: val, is_live: true})
+		}
+	}
+	return m
+}
+
+fn address(at *Value) u64 {
+	return unsafe.ref_addr(at)
+}
+
+// Returns the address of the elements of a slice that has room for some.
+fn slice_address(items []Value) u64 {
+	return address(&items[:cap(items)][0])
+}
+
+fn (ev *Evaluator) add_block(items []Value, cell *Value, array []Value, path []u32) void {
+	begin := slice_address(items)
+	ev.blocks = append(ev.blocks, MemoryBlock{
+		begin: begin, end: begin + u64(len(items) * unsafe.size_of<Value>()), cell: cell, array: array, path: path,
+	})
+}
+
+// Adds the fields and elements inside value, which is at path in a cell or array.
+fn (ev *Evaluator) add_inner_blocks(value Value, cell *Value, array []Value, path []u32) void {
+	fields := value.fields()
+	// Nothing points into the payload of an enum.
+	if len(fields) == 0 || value.ty.is_payload_enum() {
+		return
+	}
+	ev.add_block(fields, cell, array, path)
+	for i, field := range fields {
+		if len(field.fields()) > 0 {
+			ev.add_inner_blocks(field, cell, array, append(append([]u32{}, ...path), u32(i)))
+		}
+	}
+}
+
+fn (ev *Evaluator) sort_blocks() void {
+	slices.sort_func(ev.blocks, (a, b) => {
+		if a.begin < b.begin {
+			return -1
+		}
+		if a.begin > b.begin {
+			return 1
+		}
+		return 0
+	})
+}
+
+fn (ev *Evaluator) find_block(at u64) *MemoryBlock {
+	low := 0
+	high := len(ev.blocks)
+	for low < high {
+		middle := (low + high) / 2
+		if ev.blocks[middle].begin <= at {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	if low == 0 || at >= ev.blocks[low - 1].end {
+		return nil
+	}
+	return &ev.blocks[low - 1]
+}
+
+// Sets the object and path of out to those of the value at an address.
+fn (ev *Evaluator) locate(at u64, kind ObjectKind, out *ConstVal, span syntax.Span) bool {
+	if len(ev.blocks) == 0 {
+		size := u64(unsafe.size_of<Value>())
+		for _, cell := range ev.cells {
+			begin := address(cell)
+			ev.blocks = append(ev.blocks, MemoryBlock{begin: begin, end: begin + size, cell: cell})
+		}
+		for _, array := range ev.arrays {
+			ev.add_block(array, nil, array, nil)
+		}
+		ev.sort_blocks()
+	}
+	block := ev.find_block(at)
+	if block == nil && !ev.has_inner {
+		// Few pointers refer to a part of a struct, so those parts are added once one does.
+		ev.has_inner = true
+		for _, cell := range ev.cells {
+			ev.add_inner_blocks(*cell, cell, nil, nil)
+		}
+		for _, array := range ev.arrays {
+			for i, elem := range array {
+				ev.add_inner_blocks(elem, nil, array, []u32{u32(i)})
+			}
+		}
+		ev.sort_blocks()
+		block = ev.find_block(at)
+	}
+	if block == nil {
+		ev.fail(span, "")
+		return false
+	}
+	cell := block.cell
+	array := block.array
+	out.path = append([]u32{}, ...block.path)
+	if cell == nil || block.begin != address(cell) {
+		out.path = append(out.path, u32((at - block.begin) / u64(unsafe.size_of<Value>())))
+	}
+	if cell != nil {
+		return ev.add_object(address(cell), kind, out, span, () => ev.to_constant(*cell, span))
+	}
+	return ev.add_object(address(&array[0]), kind, out, span, () => {
+		init := &ConstVal{ty: ev.types.array_of(array[0].ty, u64(len(array)))}
+		if !ev.add_elements(array, init, span) {
+			return nil
+		}
+		return init
+	})
+}
+
+// Sets the object of out to the one for what is at root, which convert returns the first time.
+fn (ev *Evaluator) add_object(
+	root u64, kind ObjectKind, out *ConstVal, span syntax.Span, convert fn() *ConstVal,
+) bool {
+	known, found := ev.static_objects[root]
+	if found {
+		if known == nil {
+			ev.fail(span, "attributes cannot store an object that points to itself")
+		}
+		out.object = known
+		return known != nil
+	}
+	ev.static_objects[root] = nil
+	// Later passes over the constant recurse as well.
+	ev.nesting++
+	if ev.nesting > max_nesting {
+		ev.fail(span, "attributes cannot store objects that nest this deeply")
+		return false
+	}
+	init := convert()
+	if init == nil {
+		return false
+	}
+	ev.nesting--
+	out.object = &StaticObject{init: init, kind: kind}
+	ev.static_objects[root] = out.object
+	return true
+}
+
+// Adds the elements of an array up to the last one that is not zero.
+fn (ev *Evaluator) add_elements(elements []Value, out *ConstVal, span syntax.Span) bool {
+	count := len(elements)
+	for count > 0 && elements[count - 1].is_zero() {
+		count--
+	}
+	return ev.add_constants(elements[:count], out, span)
+}
+
+fn (ev *Evaluator) add_constants(values []Value, out *ConstVal, span syntax.Span) bool {
+	for _, value := range values {
+		converted := ev.to_constant(value, span)
+		if converted == nil {
+			return false
+		}
+		out.elems = append(out.elems, converted)
+	}
+	return true
+}
+
+// Converts the result to a constant that code generation can store. Returns nil if it cannot.
+fn (ev *Evaluator) to_constant(value Value, span syntax.Span) *ConstVal {
+	t := value.ty
+	out := &ConstVal{ty: t}
+	ok := true
+	if t.is_payload_enum() {
+		if t.enum_info.variants[value.variant()].payload != nil {
+			out.payload = ev.to_constant(value.fields()[1], span)
+			ok = out.payload != nil
+		}
+		out.elems = []*ConstVal{int_const(t.enum_info.backing, value.variant())}
+		for i, slot := range t.struct_info.fields {
+			if i > 0 {
+				ok = ok && ev.add_constants([]Value{make_zero(slot.ty)}, out, span)
+			}
+		}
+	} else if t.is_bool() {
+		out.is_true = value.bits() != 0
+	} else if t.is_integer() {
+		return int_const(t, value.bits())
+	} else if t.is_float() {
+		out.float = value.num()
+	} else if t.is_string() {
+		out.text = value.text()
+	} else if t.is_slice() {
+		items := value.slice()
+		out.int = len(items)
+		out.uint = u64(cap(items))
+		out.is_true = items != nil && cap(items) == 0
+		if cap(items) > 0 {
+			ok = ev.locate(slice_address(items), .variable, out, span)
+		}
+	} else if t.is_map() {
+		m := value.map_ref()
+		if m != nil {
+			ok = ev.add_object(unsafe.ref_addr(m), .map_object, out, span, () => {
+				init := &ConstVal{ty: t}
+				for _, item := range m.items {
+					if item.is_live && !ev.add_constants([]Value{item.key, item.val}, init, span) {
+						return nil
+					}
+				}
+				return init
+			})
+		}
+	} else if is_boxed(t) {
+		at := value.at()
+		if at != nil {
+			if at.ty.is_pointer() {
+				ok = ev.add_constants([]Value{*at}, out, span)
+			} else {
+				ok = ev.locate(address(at), .boxed, out, span)
+			}
+		}
+	} else if t.is_func() {
+		func := value.func()
+		if func.closure != nil {
+			ev.fail(span, "attributes cannot store a closure that was made at compile time")
+			ok = false
+		}
+		out.func = func.decl
+	} else if t.is_pointer() {
+		ok = value.is_nil() || ev.locate(address(value.at()), .variable, out, span)
+	} else if t.is_array() {
+		ok = ev.add_elements(value.fields(), out, span)
+	} else {
+		ok = ev.add_constants(value.fields(), out, span)
+	}
+	if !ok {
+		return nil
+	}
+	return out
+}
+
+fn values_equal(a Value, b Value) bool {
+	t := a.ty
+	// These are only compared with nil, which can have their type.
+	if t.is_slice() || t.is_map() || t.is_func() || is_boxed(t) || t.is_nil() || b.ty.is_nil() {
+		return a.is_nil() && b.is_nil()
+	}
+	if t.is_float() {
+		return a.num() == b.num()
+	}
+	if t.is_string() {
+		return a.text() == b.text()
+	}
+	if t.is_pointer() {
+		return a.at() == b.at()
+	}
+	if t.is_struct() || t.is_array() || t.is_tuple() {
+		left := a.fields()
+		right := b.fields()
+		if len(left) != len(right) {
+			return false
+		}
+		for i := range len(left) {
+			if !values_equal(left[i], right[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	return a.bits() == b.bits()
+}
+
+// Returns how many steps it takes to compare a value like this one.
+fn (ev *Evaluator) compare_steps(value Value) u64 {
+	if value.ty.is_string() {
+		return u64(len(value.text())) / 64
+	}
+	return ev.cells_of(value.ty) / 8
+}
+
+fn add_bits(out []u8, bits u64) []u8 {
+	for i := range u64(8) {
+		out = append(out, u8((bits >> (8 * i)) & 255))
+	}
+	return out
+}
+
+// Appends bytes that are equal for equal keys.
+fn encode_key(out []u8, key Value) []u8 {
+	switch key.data {
+	case .text(text):
+		return append(add_bits(out, u64(len(text))), ...text)
+	case .at(at):
+		return add_bits(out, address(at))
+	case .fields(fields):
+		for _, field := range fields {
+			out = encode_key(out, field)
+		}
+		return out
+	default:
+		// Maps compare floats by their bits, so a NaN is found and zeros of either sign differ.
+		return add_bits(out, key.bits())
+	}
+}
+
+fn (ev *Evaluator) map_key(key Value, map_type *Type, span syntax.Span) (str, bool) {
+	converted := ev.adapt(key, map_type.key)
+	if !ev.step(span, 1 + ev.compare_steps(converted)) {
+		return "", false
+	}
+	return str(encode_key(nil, converted)), true
+}
+
+// Returns where the value of m[key] is, added as zero if it is not there.
+fn (ev *Evaluator) map_slot(m Value, key Value, span syntax.Span) *Value {
+	to := m.map_ref()
+	if to == nil {
+		ev.fail(span, "assignment to entry in nil map")
+		return nil
+	}
+	encoded := ev.map_key(key, m.ty, span) or {
+		return nil
+	}
+	at, found := to.index[encoded]
+	if !found {
+		if !ev.allocate(span, ev.cells_of(m.ty.key) + ev.cells_of(m.ty.val) + 2) {
+			return nil
+		}
+		at = len(to.items)
+		to.index[encoded] = at
+		to.items = append(to.items, &MapItem{
+			key: ev.adapt(key, m.ty.key), val: make_zero(m.ty.val), is_live: true,
+		})
+	}
+	return &to.items[at].val
+}
+
+// Evaluates base[index] of a map. Returns the value, whether it is there, and whether this worked.
+fn (ev *Evaluator) map_get(base *syntax.Expr, index *syntax.Expr, span syntax.Span) (Value, bool, bool) {
+	m := ev.eval(base) or {
+		return Value{}, false, false
+	}
+	key := ev.eval(index) or {
+		return Value{}, false, false
+	}
+	encoded := ev.map_key(key, m.ty, span) or {
+		return Value{}, false, false
+	}
+	from := m.map_ref()
+	if from != nil {
+		at, found := from.index[encoded]
+		if found {
+			value, ok := ev.load(from.items[at].val, span)
+			return value, true, ok
+		}
+	}
+	value, ok := ev.zero(m.ty.val, span)
+	return value, false, ok
+}
+
+// Returns an address for bytes, which evaluated code can only read them through.
+fn (ev *Evaluator) address_of(bytes str) u64 {
+	out := ev.next_address
+	ev.next_address += (u64(len(bytes)) | 65535) + 1
+	ev.known_bytes = append(ev.known_bytes, KnownBytes{address: out, bytes: bytes})
+	return out
+}
+
+// Returns the count bytes at an address, or false if it did not come from address_of.
+fn (ev *Evaluator) bytes_at(at u64, count i64) (str, bool) {
+	if count <= 0 {
+		return "", true
+	}
+	low := 0
+	high := len(ev.known_bytes)
+	for low < high {
+		middle := (low + high) / 2
+		if ev.known_bytes[middle].address <= at {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	if low == 0 {
+		return "", false
+	}
+	known := ev.known_bytes[low - 1]
+	offset := at - known.address
+	size := u64(len(known.bytes))
+	if offset > size || u64(count) > size - offset {
+		return "", false
+	}
+	return known.bytes[offset:offset + u64(count)], true
+}

@@ -1,0 +1,662 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+const max_alias_depth i64 = 64
+
+// Returns s as part of a symbol's name.
+fn mangle_part(s str) str {
+	out := make([]u8, 0, len(s))
+	for i := range len(s) {
+		ch := s[i]
+		if ch >= 'a' && ch <= 'z' || ch >= 'A' && ch <= 'Z' || ch >= '0' && ch <= '9' || ch == '_' {
+			out = append(out, ch)
+		} else if ch == '*' {
+			out = append(out, ..."ptr_")
+		} else if ch == '<' || ch == '>' || ch == '(' || ch == ')' || ch == ',' || ch == ' ' || ch == '.' {
+			if len(out) == 0 || out[len(out) - 1] != '_' {
+				out = append(out, '_')
+			}
+		} else {
+			out = append(out, '_')
+		}
+	}
+	for len(out) > 0 && out[len(out) - 1] == '_' {
+		out = out[:len(out) - 1]
+	}
+	if len(out) == 0 {
+		return "t"
+	}
+	return str(out)
+}
+
+// Returns the key of an instance of a generic type.
+fn instance_key(pkg i64, name str, args []*Type) str {
+	return str(add_type_ids([]u8(fmt.sprintf("%d,%s,", pkg, name)), args))
+}
+
+// Binds the names of type parameters to arguments.
+fn bind_params(params []syntax.TypeParam, args []*Type) map[str]*Type {
+	bindings := map[str]*Type{}
+	for i := range params {
+		if i < len(args) && args[i] != nil {
+			bindings[params[i].name] = args[i]
+		}
+	}
+	return bindings
+}
+
+// Checks args against the constraints of the generic declaration decl. Those are resolved, and
+// the methods they need looked up, in pkg, the package that declares it.
+fn (c *Checker) check_constraints(
+	pkg i64, decl syntax.Decl, params []syntax.TypeParam, args []*Type, span syntax.Span,
+) bool {
+	site, known := c.sites[decl]
+	var imports map[str]i64
+	if known {
+		imports = site.imports
+	} else if pkg == c.pkg {
+		imports = c.imports
+	}
+	saved := c.enter(c.diag.file, pkg, imports)
+	defer c.leave(saved)
+	c.push_type_params(bind_params(params, args))
+	for i := range params {
+		if i >= len(args) {
+			break
+		}
+		arg := args[i]
+		if arg == nil {
+			return false
+		}
+		name := params[i].name
+		if arg.is_tuple() || arg.is_nil() {
+			c.error(span, fmt.sprintf("invalid type argument '%s' for type parameter '%s'", arg.name, name))
+			return false
+		}
+		constraint := params[i].constraint
+		if constraint == nil {
+			continue
+		}
+		named := constraint.as_named()
+		if named != nil && named.pkg == "" && len(named.args) == 0 {
+			if named.name == "comparable" {
+				if !arg.is_comparable() {
+					c.error(span, fmt.sprintf(
+						"type '%s' does not satisfy 'comparable' constraint for '%s'", arg.name, name,
+					))
+					return false
+				}
+				continue
+			}
+			if named.name == "any" {
+				continue
+			}
+		}
+		use_file := c.diag.file
+		if known {
+			c.diag.file = site.file
+		}
+		wanted := c.resolve(constraint)
+		if wanted != nil && !wanted.is_any() && !wanted.is_interface() {
+			c.error(constraint.span, fmt.sprintf("invalid type constraint '%s'", wanted.name))
+			wanted = nil
+		}
+		c.diag.file = use_file
+		if wanted == nil {
+			return false
+		}
+		if wanted.is_any() {
+			continue
+		}
+		reason, ok := c.satisfies(arg, wanted)
+		if !ok {
+			if reason == "" {
+				reason = fmt.sprintf("type '%s' does not implement interface '%s'", arg.name, wanted.name)
+			}
+			c.error(span, reason)
+			return false
+		}
+	}
+	return true
+}
+
+fn (c *Checker) check_arg_count(
+	kind str, name str, params []syntax.TypeParam, args []*Type, span syntax.Span,
+) bool {
+	if len(args) == len(params) {
+		return true
+	}
+	c.error(span, fmt.sprintf(
+		"generic %s '%s' expects %d type argument(s), got %d", kind, name, len(params), len(args),
+	))
+	return false
+}
+
+fn (c *Checker) check_field_type(t *Type, span syntax.Span) bool {
+	if t == nil {
+		return false
+	}
+	if t.is_void() {
+		c.error(span, "struct field cannot have type 'void'")
+		return false
+	}
+	if t.is_tuple() {
+		c.error(span, "struct field cannot have tuple type")
+		return false
+	}
+	return true
+}
+
+// Resolves the methods of an interface into info.
+fn (c *Checker) resolve_interface_methods(decl *syntax.InterfaceDecl, info *InterfaceInfo) void {
+	for i := range decl.methods {
+		m := &decl.methods[i]
+		_, found := info.method_map[m.name]
+		if found {
+			c.error(m.span, fmt.sprintf("duplicate method '%s' in interface '%s'", m.name, decl.name))
+			continue
+		}
+		sig := &MethodSig{name: m.name}
+		for j := range m.params {
+			p := &m.params[j]
+			t := c.resolve_param(p)
+			c.check_interface_param(p, t)
+			sig.params = append(sig.params, t)
+			sig.is_variadic = sig.is_variadic || p.is_variadic
+		}
+		sig.result = c.resolve_result(m.result)
+		info.method_map[m.name] = len(info.methods)
+		info.methods = append(info.methods, sig)
+	}
+}
+
+fn (c *Checker) instantiate_struct(pkg i64, tmpl *syntax.StructDecl, args []*Type, span syntax.Span) *Type {
+	name := tmpl.name
+	decl := syntax.Decl.struct_decl(tmpl)
+	if !c.check_arg_count("struct", name, tmpl.type_params, args, span) ||
+		!c.check_constraints(pkg, decl, tmpl.type_params, args, span) {
+		return nil
+	}
+	key := instance_key(pkg, name, args)
+	cached, found := c.instances[key]
+	if found {
+		return cached
+	}
+	is_unsafe_ptr := c.res.packages[pkg].std_path == "unsafe" && name == "Ptr"
+	site := Site{span: span, file: c.diag.file}
+	if c.unsafe_site != nil {
+		site = *c.unsafe_site
+	}
+	if is_unsafe_ptr && args[0].is_void() {
+		c.error_at(site, "'unsafe.Ptr' cannot point to 'void'")
+		return nil
+	}
+	t := c.types.make_struct(pkg, name + "<" + type_names(args) + ">", tmpl.is_public, tmpl.is_attr)
+	info := t.struct_info
+	info.generic_template = name
+	info.generic_args = args
+	c.instances[key] = t
+	c.res.mono_structs = append(c.res.mono_structs, MonoType{pkg: pkg, ty: t})
+	if is_unsafe_ptr {
+		c.untraced_checks = append(c.untraced_checks, UntracedCheck{
+			ty: args[0],
+			message: fmt.sprintf(
+				"'unsafe.Ptr' cannot point to '%s', which contains garbage-collected references", args[0].name,
+			),
+			site: site,
+		})
+	}
+	c.instantiate_fields(pkg, tmpl, t, args)
+	c.check_value_cycle(info, span, map[*StructInfo]CycleState{})
+	c.instantiate_methods(pkg, t, name, args, span)
+	return t
+}
+
+fn (c *Checker) error_at(site Site, message str) void {
+	outer := c.diag.file
+	c.diag.file = site.file
+	c.error(site.span, message)
+	c.diag.file = outer
+}
+
+fn (c *Checker) instantiate_fields(pkg i64, tmpl *syntax.StructDecl, t *Type, args []*Type) void {
+	decl := syntax.Decl.struct_decl(tmpl)
+	imports := c.decl_imports(decl)
+	saved := c.enter(c.decl_file(decl), pkg, imports)
+	defer c.leave(saved)
+	bindings := bind_params(tmpl.type_params, args)
+	c.push_type_params(bindings)
+	// Array lengths name constants of the template's package, not of the place it is used.
+	scopes := c.enter_package_scope(pkg)
+	defer c.leave_package_scope(scopes)
+	info := t.struct_info
+	for i := range tmpl.fields {
+		f := &tmpl.fields[i]
+		_, found := info.field_map[f.name]
+		if found {
+			c.error(f.span, fmt.sprintf("duplicate field '%s' in struct '%s'", f.name, tmpl.name))
+			continue
+		}
+		ft := c.resolve(f.field_type)
+		if !c.check_field_type(ft, f.span) {
+			continue
+		}
+		if tmpl.is_attr && !is_attr_field_type(ft) {
+			c.error(f.span, fmt.sprintf(
+				"attribute struct field '%s' cannot have non-constant type '%s'", f.name, ft.name,
+			))
+			continue
+		}
+		info.field_map[f.name] = len(info.fields)
+		info.fields = append(info.fields, &FieldInfo{name: f.name, ty: ft, is_public: f.is_public})
+	}
+	c.mark_packed_struct(tmpl, info)
+	c.add_instance_attrs(&PendingAttrs{struct_decl: tmpl, ty: t, pkg: pkg, imports: imports, bindings: bindings})
+}
+
+type CycleState enum {
+	unvisited
+	visiting
+	done
+}
+
+// Reports a struct that holds itself in place.
+fn (c *Checker) check_value_cycle(info *StructInfo, span syntax.Span, states map[*StructInfo]CycleState) bool {
+	state := states[info]
+	if state == .visiting {
+		c.error(span, fmt.sprintf("invalid recursive struct '%s'", info.name))
+		return false
+	}
+	if state == .done {
+		return true
+	}
+	states[info] = .visiting
+	for _, f := range info.fields {
+		t := f.ty
+		for t != nil && t.is_array() {
+			t = t.elem
+		}
+		if t != nil && t.is_struct() && !c.check_value_cycle(t.struct_info, span, states) {
+			f.ty = c.types.pointer_to(t) // so that what walks the fields ends
+			return false
+		}
+	}
+	states[info] = .done
+	return true
+}
+
+// Instantiates the methods declared on a generic struct or enum for t, an
+// instance of it, or registers those that are generic themselves.
+fn (c *Checker) instantiate_methods(pkg i64, t *Type, name str, args []*Type, span syntax.Span) void {
+	what := "struct"
+	member := "field"
+	if t.is_enum() {
+		what = "enum"
+		member = "variant"
+	}
+	for _, m := range c.res.packages[pkg].generic_methods[name] {
+		taken := false
+		if t.is_enum() {
+			_, taken = t.enum_info.variant_map[m.name]
+		} else {
+			_, taken = t.struct_info.field_map[m.name]
+		}
+		if taken {
+			c.error(m.span, fmt.sprintf("method '%s' conflicts with %s of %s '%s'", m.name, member, what, name))
+			continue
+		}
+		if t.methods()[m.name] != nil || c.generic_method(t, m.name) != nil {
+			c.error(m.span, fmt.sprintf("duplicate method '%s' on %s '%s'", m.name, what, name))
+			continue
+		}
+		bindings := map[str]*Type{}
+		_, params, _ := generic_receiver(m.receiver)
+		for i, param := range params {
+			if i < len(args) {
+				bindings[param] = args[i]
+			}
+		}
+		if len(m.type_params) == 0 {
+			imports := c.decl_imports(.func(m))
+			t.methods()[m.name] = c.instantiate_func(m, pkg, imports, bindings, args, t.name, span)
+		} else {
+			c.add_generic_method(t, &GenericMethod{decl: m, pkg: pkg, bindings: bindings})
+		}
+	}
+}
+
+fn (c *Checker) generic_method(t *Type, name str) *GenericMethod {
+	return c.generic_methods[t][name]
+}
+
+fn (c *Checker) add_generic_method(t *Type, m *GenericMethod) void {
+	if c.generic_methods[t] == nil {
+		c.generic_methods[t] = map[str]*GenericMethod{}
+	}
+	c.generic_methods[t][m.decl.name] = m
+}
+
+fn (c *Checker) instantiate_interface(
+	pkg i64, tmpl *syntax.InterfaceDecl, args []*Type, span syntax.Span,
+) *Type {
+	name := tmpl.name
+	decl := syntax.Decl.interface_decl(tmpl)
+	if !c.check_arg_count("interface", name, tmpl.type_params, args, span) ||
+		!c.check_constraints(pkg, decl, tmpl.type_params, args, span) {
+		return nil
+	}
+	key := instance_key(pkg, name, args)
+	cached, found := c.instances[key]
+	if found {
+		return cached
+	}
+	t := c.types.make_interface(pkg, name + "<" + type_names(args) + ">", tmpl.is_public)
+	t.interface_info.generic_template = name
+	t.interface_info.generic_args = args
+	c.instances[key] = t
+	saved := c.enter(c.decl_file(decl), pkg, c.decl_imports(decl))
+	c.push_type_params(bind_params(tmpl.type_params, args))
+	c.resolve_interface_methods(tmpl, t.interface_info)
+	c.leave(saved)
+	return t
+}
+
+// Returns the type that an alias names, or nil after an error.
+fn (c *Checker) resolve_alias(pkg i64, alias *syntax.AliasDecl, span syntax.Span) *Type {
+	cached, found := c.aliases[alias]
+	if found {
+		return cached
+	}
+	if c.resolving_aliases[alias] {
+		c.error(span, fmt.sprintf("cyclic type alias '%s'", alias.name))
+		return nil
+	}
+	if c.alias_depth >= max_alias_depth {
+		c.error(span, fmt.sprintf("type alias expansion depth exceeded for '%s'", alias.name))
+		return nil
+	}
+	c.resolving_aliases[alias] = true
+	resolved := c.resolve_alias_target(pkg, alias, nil)
+	delete(c.resolving_aliases, alias)
+	c.aliases[alias] = resolved
+	return resolved
+}
+
+fn (c *Checker) resolve_alias_target(pkg i64, alias *syntax.AliasDecl, bindings map[str]*Type) *Type {
+	decl := syntax.Decl.alias(alias)
+	saved := c.enter(c.decl_file(decl), pkg, c.decl_imports(decl))
+	if bindings != nil {
+		c.push_type_params(bindings)
+	}
+	scopes := c.enter_package_scope(pkg)
+	c.alias_depth++
+	resolved := c.resolve(alias.target)
+	c.alias_depth--
+	c.leave_package_scope(scopes)
+	c.leave(saved)
+	return resolved
+}
+
+fn (c *Checker) instantiate_alias(pkg i64, name str, args []*Type, span syntax.Span) *Type {
+	tmpl := c.res.packages[pkg].generic_aliases[name]
+	if tmpl == nil {
+		return nil
+	}
+	if !c.check_arg_count("type alias", name, tmpl.type_params, args, span) ||
+		!c.check_constraints(pkg, .alias(tmpl), tmpl.type_params, args, span) {
+		return nil
+	}
+	key := instance_key(pkg, name, args)
+	cached, found := c.instances[key]
+	if found {
+		return cached
+	}
+	if c.resolving_mono[key] {
+		c.error(span, fmt.sprintf("cyclic type alias '%s'", name))
+		return nil
+	}
+	if c.alias_depth >= max_alias_depth {
+		c.error(span, fmt.sprintf("type alias expansion depth exceeded for '%s'", name))
+		return nil
+	}
+	c.resolving_mono[key] = true
+	resolved := c.resolve_alias_target(pkg, tmpl, bind_params(tmpl.type_params, args))
+	delete(c.resolving_mono, key)
+	c.instances[key] = resolved
+	return resolved
+}
+
+// Returns the instance of the generic function tmpl for cache_args, which are
+// those that bindings give its type parameters and its receiver's. owner is the
+// name of the receiver's type, or empty for a function.
+fn (c *Checker) instantiate_func(
+	tmpl *syntax.FuncDecl, pkg i64, imports map[str]i64, bindings map[str]*Type, cache_args []*Type,
+	owner str, span syntax.Span,
+) *syntax.FuncDecl {
+	instances := c.func_instances[tmpl]
+	if instances == nil {
+		instances = map[str]*syntax.FuncDecl{}
+		c.func_instances[tmpl] = instances
+	}
+	key := str(add_type_ids(nil, cache_args))
+	cached, found := instances[key]
+	if found {
+		return cached
+	}
+	func := tmpl.clone()
+	c.res.mono_funcs = append(c.res.mono_funcs, MonoFunc{pkg: pkg, decl: func})
+	instances[key] = func
+	name := mangle_part(tmpl.name)
+	if owner != "" {
+		name = mangle_part(owner) + "_" + name
+	}
+	c.res.mono_names[func] = fmt.sprintf("baf_mono_p%d_%s_%d", pkg, name, c.mono_counter)
+	c.mono_counter++
+	outer_site := c.unsafe_site
+	if c.pkg != pkg && c.res.packages[pkg].std_path == "unsafe" {
+		c.unsafe_site = &Site{span: span, file: c.diag.file}
+		if tmpl.is_intrinsic {
+			has_void := false
+			for _, arg := range cache_args {
+				has_void = has_void || arg.is_void()
+			}
+			if has_void {
+				c.error(span, fmt.sprintf("type argument of 'unsafe.%s' cannot be 'void'", tmpl.name))
+			} else if tmpl.name == "bit_cast" && len(cache_args) == 2 {
+				c.bit_cast_checks = append(c.bit_cast_checks, BitCastCheck{
+					to: cache_args[0], from: cache_args[1], site: *c.unsafe_site,
+				})
+			}
+		}
+	}
+	file := c.decl_file(.func(tmpl))
+	saved := c.enter(file, pkg, imports)
+	c.push_type_params(bindings)
+	sig := c.make_sig(func, pkg)
+	sig.type_args = cache_args
+	if func.receiver != nil {
+		sig.receiver = c.resolve(func.receiver.receiver_type)
+	}
+	c.resolve_sig(sig)
+	c.check_func_hints(func)
+	c.leave(saved)
+	c.unsafe_site = outer_site
+	if tmpl.is_attr {
+		// Checked now, because an attribute may be about to call it.
+		c.check_apart(pkg, file, imports, bindings, () => c.check_attr_func(func))
+		return func
+	}
+	c.worklist = append(c.worklist, &MonoItem{
+		decl: func, pkg: pkg, imports: imports, bindings: bindings, file: file,
+	})
+	return func
+}
+
+fn (c *Checker) make_sig(func *syntax.FuncDecl, pkg i64) *FuncSig {
+	return &FuncSig{
+		pkg: pkg, decl: func, name: func.name, is_public: func.is_public, is_extern: func.is_extern,
+		source_file: c.diag.file,
+	}
+}
+
+// Resolves the parameters and result of sig, and records it.
+fn (c *Checker) resolve_sig(sig *FuncSig) void {
+	func := sig.decl
+	for i := range func.params {
+		sig.params = append(sig.params, c.resolve_param(&func.params[i]))
+	}
+	sig.result = c.resolve_result(func.result)
+	c.validate_sig(sig)
+	c.res.sigs[func] = sig
+}
+
+// Instances of a generic method differ by the receiver's type arguments as well
+// as the method's own.
+fn method_cache_args(receiver *Type, method_args []*Type) []*Type {
+	out := append([]*Type{}, ...receiver.generic_args())
+	return append(out, ...method_args)
+}
+
+fn (c *Checker) apply_packed_attr(t *Type, span syntax.Span) void {
+	for _, spec := range t.struct_info.attrs {
+		info := spec.ty.struct_info
+		if c.res.packages[info.pkg].std_path != "unsafe" || info.name != "Packed" {
+			continue
+		}
+		t.struct_info.is_packed = true
+		c.untraced_checks = append(c.untraced_checks, UntracedCheck{
+			ty: t,
+			message: fmt.sprintf(
+				"'@unsafe.Packed' struct '%s' cannot contain garbage-collected references", t.name,
+			),
+			site: Site{span: span, file: c.diag.file},
+		})
+	}
+}
+
+// Sets the packing of a struct ahead of the full attribute check, which needs
+// the values of package constants.
+fn (c *Checker) mark_packed_struct(decl *syntax.StructDecl, info *StructInfo) void {
+	info.is_vector = decl.name == "V128" && c.res.packages[info.pkg].std_path == "simd"
+	for _, spec := range decl.attrs {
+		lit := spec.value.as_struct_lit()
+		if lit == nil || lit.name != "Packed" {
+			continue
+		}
+		pkg := c.pkg
+		if lit.pkg != "" {
+			dep, ok := c.lookup_import(lit.pkg)
+			if !ok {
+				continue
+			}
+			pkg = dep
+		}
+		if c.res.packages[pkg].std_path == "unsafe" {
+			info.is_packed = true
+		}
+	}
+}
+
+fn (c *Checker) check_untraced_types() void {
+	// A type written once is resolved again for every instance of a generic.
+	reported := map[str]bool{}
+	for _, check := range c.untraced_checks {
+		if check.ty.traced_ref_count() <= check.max_refs {
+			continue
+		}
+		key := fmt.sprintf("%s:%d:%s", check.site.file, check.site.span.start.offset, check.message)
+		if !reported[key] {
+			reported[key] = true
+			c.error_at(check.site, check.message)
+		}
+	}
+	c.untraced_checks = nil
+	for _, check := range c.bit_cast_checks {
+		for _, t := range []*Type{check.to, check.from} {
+			if t.has_traced_refs() {
+				c.error_at(check.site, fmt.sprintf(
+					"'unsafe.bit_cast' cannot convert '%s', which contains garbage-collected references", t.name,
+				))
+			}
+		}
+		to_size := check.to.layout().size
+		from_size := check.from.layout().size
+		if to_size != from_size {
+			c.error_at(check.site, fmt.sprintf(
+				"'unsafe.bit_cast' needs types of the same size, but '%s' has %d bytes and '%s' has %d",
+				check.from.name, from_size, check.to.name, to_size,
+			))
+		}
+	}
+	c.bit_cast_checks = nil
+}
+
+// Instantiates the functions that implement a map type.
+fn (c *Checker) instantiate_map_funcs(t *Type) void {
+	var runtime *Package = nil
+	for _, pkg := range c.res.packages {
+		if pkg.std_path == "runtime" {
+			runtime = pkg
+		}
+	}
+	// The editor does not load this package.
+	if runtime == nil || c.diag.has_errors {
+		return
+	}
+	func := (name str) *syntax.FuncDecl => {
+		tmpl := runtime.generic_funcs[name]
+		if tmpl == nil || len(tmpl.type_params) != 2 {
+			c.error(syntax.Span{}, fmt.sprintf("std/runtime does not define '%s<K, V>'", name))
+			return nil
+		}
+		args := []*Type{t.key, t.val}
+		imports := c.decl_imports(.func(tmpl))
+		return c.instantiate_func(tmpl, runtime.id, imports, bind_params(tmpl.type_params, args), args, "", tmpl.span)
+	}
+	c.res.map_funcs[t] = &MapFuncs{
+		make_map: func("map_make"),
+		length: func("map_len"),
+		find: func("map_find"),
+		slot: func("map_slot"),
+		set: func("map_set"),
+		remove: func("map_remove"),
+		next: func("map_next"),
+		entry: func("map_entry"),
+		grow_map: func("map_grow"),
+		shrink: func("map_shrink"),
+		init: func("map_init"),
+	}
+}
+
+// Checks the bodies of the instances of generic functions, which can add more.
+fn (c *Checker) drain_worklist() void {
+	next := 0
+	next_map := 0
+	for {
+		if next == len(c.worklist) {
+			if next_map == len(c.types.maps) {
+				break
+			}
+			c.instantiate_map_funcs(c.types.maps[next_map])
+			next_map++
+			continue
+		}
+		item := c.worklist[next]
+		next++
+		if item.decl.is_extern || item.decl.is_intrinsic {
+			continue
+		}
+		scopes := c.enter_package_scope(item.pkg)
+		saved := c.enter(item.file, item.pkg, item.imports)
+		c.push_type_params(item.bindings)
+		if c.func_states[item.decl] == .unchecked {
+			c.check_function(item.decl)
+		}
+		c.check_runtime_mode(item.decl)
+		c.leave(saved)
+		c.leave_package_scope(scopes)
+	}
+	c.worklist = nil
+}

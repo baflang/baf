@@ -1,0 +1,843 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// The value of a variant, which can be that of any integer type, or one more.
+type Wide struct {
+	negative  bool // then magnitude is not 0
+	magnitude u64
+	overflows bool // the value is 1 << 64
+}
+
+fn wide_int(v i64) Wide {
+	if v < 0 {
+		return Wide{negative: true, magnitude: 0 - u64(v)}
+	}
+	return Wide{magnitude: u64(v)}
+}
+
+fn (w Wide) next() Wide {
+	if w.negative {
+		return Wide{negative: w.magnitude > 1, magnitude: w.magnitude - 1}
+	}
+	if w.magnitude == max_u64 {
+		return Wide{overflows: true}
+	}
+	return Wide{magnitude: w.magnitude + 1}
+}
+
+fn (w Wide) text() str {
+	if w.negative {
+		return fmt.sprintf("-%d", w.magnitude)
+	}
+	if w.overflows {
+		return "18446744073709551616"
+	}
+	return fmt.sprintf("%d", w.magnitude)
+}
+
+fn (w Wide) fits(t *Type) bool {
+	if w.overflows {
+		return false
+	}
+	if t.is_signed() {
+		limit := u64(1) << u64(t.bit_width() - 1)
+		if w.negative {
+			return w.magnitude <= limit
+		}
+		return w.magnitude < limit
+	}
+	return !w.negative && (t.bit_width() == 64 || w.magnitude < u64(1) << u64(t.bit_width()))
+}
+
+// Returns the value that e gives a variant, or false after an error.
+fn (c *Checker) eval_variant_value(e *syntax.Expr, backing *Type) (Wide, bool) {
+	value := c.eval_const(e, backing, true)
+	if value == nil {
+		return Wide{}, false
+	}
+	if value.ty == nil || !value.ty.is_plain_integer() {
+		c.error(e.span, fmt.sprintf(
+			"enum variant value must be an integer constant, got '%s'", type_name(value.ty),
+		))
+		return Wide{}, false
+	}
+	// A literal typed by the backing type wraps, so check the value as written.
+	switch e.node {
+	case .int_lit(lit):
+		return Wide{magnitude: lit.value}, true
+	case .unary(n):
+		switch n.operand.node {
+		case .int_lit(lit):
+			if n.op == .minus {
+				return Wide{negative: lit.value != 0, magnitude: lit.value}, true
+			}
+		default:
+		}
+	default:
+	}
+	if value.ty.is_signed() {
+		return wide_int(value.int), true
+	}
+	return Wide{magnitude: value.uint}, true
+}
+
+// Resolves the backing type and variant values. The package's constants must be declared.
+fn (c *Checker) resolve_enum_decl(decl *syntax.EnumDecl, t *Type) void {
+	info := t.enum_info
+	for _, v := range decl.variants {
+		if v.payload != nil {
+			c.resolve_payload_enum(decl, t)
+			return
+		}
+	}
+	var backing *Type = nil
+	if decl.backing != nil {
+		backing = c.resolve(decl.backing)
+		if backing == nil {
+			return
+		}
+		if !backing.is_plain_integer() {
+			c.error(decl.backing.span, fmt.sprintf(
+				"enum '%s' must be backed by an integer type, not '%s'", decl.name, backing.name,
+			))
+			return
+		}
+	}
+	if len(decl.variants) == 0 {
+		c.error(decl.span, fmt.sprintf("enum '%s' has no variants", decl.name))
+		return
+	}
+	var values []Wide
+	names := map[str]bool{}
+	seen := map[str]str{} // the variant of each value
+	next := Wide{}
+	ok := true
+	any_negative := false
+	for _, v := range decl.variants {
+		value := next
+		if v.value != nil {
+			given, valid := c.eval_variant_value(v.value, backing)
+			if !valid {
+				ok = false
+				continue
+			}
+			value = given
+		}
+		if backing != nil && !value.fits(backing) {
+			c.error(v.span, fmt.sprintf(
+				"value %s of variant '%s' does not fit '%s'", value.text(), v.name, backing.name,
+			))
+			ok = false
+		} else if !value.fits(c.types.i64_t) && !value.fits(c.types.u64_t) {
+			c.error(v.span, fmt.sprintf(
+				"value %s of variant '%s' does not fit any integer type", value.text(), v.name,
+			))
+			ok = false
+		}
+		if names[v.name] {
+			c.error(v.span, fmt.sprintf("duplicate variant '%s' in enum '%s'", v.name, decl.name))
+			ok = false
+		}
+		names[v.name] = true
+		other, taken := seen[value.text()]
+		if taken {
+			c.error(v.span, fmt.sprintf(
+				"variants '%s' and '%s' of enum '%s' have the same value %s", other, v.name, decl.name, value.text(),
+			))
+			ok = false
+		} else {
+			seen[value.text()] = v.name
+		}
+		any_negative = any_negative || value.negative
+		values = append(values, value)
+		next = value.next()
+	}
+	if !ok {
+		return
+	}
+	_, has_zero := seen["0"]
+	if !has_zero {
+		c.error(decl.span, fmt.sprintf("enum '%s' needs a variant with the value 0, its zero value", decl.name))
+		return
+	}
+	if backing == nil {
+		r := c.types
+		candidates := []*Type{r.u8_t, r.u16_t, r.u32_t, r.u64_t}
+		if any_negative {
+			candidates = []*Type{r.i8_t, r.i16_t, r.i32_t, r.i64_t}
+		}
+		for _, candidate := range candidates {
+			fits := true
+			for _, value := range values {
+				fits = fits && value.fits(candidate)
+			}
+			if fits {
+				backing = candidate
+				break
+			}
+		}
+		if backing == nil {
+			c.error(decl.span, fmt.sprintf("the values of enum '%s' do not fit one integer type", decl.name))
+			return
+		}
+	}
+	t.kind = backing.kind
+	info.backing = backing
+	for i, value := range values {
+		variant := &VariantInfo{name: decl.variants[i].name}
+		if !backing.is_signed() {
+			variant.uint = value.magnitude
+		} else if value.negative {
+			variant.int = i64(0 - value.magnitude)
+		} else {
+			variant.int = i64(value.magnitude)
+		}
+		info.variant_map[variant.name] = i
+		info.variants = append(info.variants, variant)
+	}
+}
+
+// Returns the value of a variant without its payload, if it has one.
+fn variant_const(t *Type, index i64) *ConstVal {
+	info := t.enum_info
+	variant := info.variants[index]
+	if !info.has_payloads {
+		return &ConstVal{ty: t, int: variant.int, uint: variant.uint}
+	}
+	// The tag, then zero for every slot.
+	value := &ConstVal{ty: t, elems: []*ConstVal{&ConstVal{ty: info.backing, uint: variant.uint}}}
+	for i, f := range t.struct_info.fields {
+		if i > 0 {
+			value.elems = append(value.elems, zero_const(f.ty))
+		}
+	}
+	return value
+}
+
+// Returns which variant an enum value is, or -1.
+fn variant_index(value *ConstVal) i64 {
+	if value.ty == nil || !value.ty.is_enum() {
+		return -1
+	}
+	variants := value.ty.enum_info.variants
+	if value.ty.is_payload_enum() {
+		if len(value.elems) == 0 || value.elems[0].uint >= u64(len(variants)) {
+			return -1
+		}
+		return i64(value.elems[0].uint)
+	}
+	for i, v := range variants {
+		if value.ty.is_signed() && v.int == value.int || !value.ty.is_signed() && v.uint == value.uint {
+			return i
+		}
+	}
+	return -1
+}
+
+fn (c *Checker) resolve_payload_enum(decl *syntax.EnumDecl, t *Type) void {
+	ok := true
+	if decl.backing != nil {
+		c.error(decl.backing.span, fmt.sprintf(
+			"enum '%s' has payloads, so it cannot name a backing type", decl.name,
+		))
+		ok = false
+	}
+	names := map[str]bool{}
+	var variants []*VariantInfo
+	for i, v := range decl.variants {
+		if v.value != nil {
+			c.error(v.value.span, fmt.sprintf(
+				"enum '%s' has payloads, so its variants cannot have values", decl.name,
+			))
+			ok = false
+		}
+		if names[v.name] {
+			c.error(v.span, fmt.sprintf("duplicate variant '%s' in enum '%s'", v.name, decl.name))
+			ok = false
+		}
+		names[v.name] = true
+		variant := &VariantInfo{name: v.name, uint: u64(i)}
+		if v.payload != nil {
+			variant.payload = c.resolve(v.payload)
+			if variant.payload == nil {
+				ok = false
+			} else if variant.payload.is_void() || variant.payload.is_tuple() || variant.payload.is_nil() {
+				c.error(v.payload.span, fmt.sprintf("a variant cannot carry '%s'", variant.payload.name))
+				ok = false
+			}
+		}
+		variants = append(variants, variant)
+	}
+	if !ok {
+		return
+	}
+	info := t.enum_info
+	info.backing = c.types.u8_t
+	if len(variants) > 65536 {
+		info.backing = c.types.u32_t
+	} else if len(variants) > 256 {
+		info.backing = c.types.u16_t
+	}
+	info.has_payloads = true
+	info.variants = variants
+	for i, v := range variants {
+		info.variant_map[v.name] = i
+	}
+	c.types.make_enum_struct(t)
+	c.unfinished_enums = append(c.unfinished_enums, UnfinishedEnum{ty: t, decl: decl})
+}
+
+// Appends the enums with payloads that a value of type t holds in place, not behind a reference.
+fn enums_in_place(t *Type, out []*Type, seen map[*Type]bool) []*Type {
+	if t == nil || seen[t] {
+		return out
+	}
+	seen[t] = true
+	if t.is_array() {
+		return enums_in_place(t.elem, out, seen)
+	}
+	if t.is_payload_enum() {
+		return append(out, t)
+	}
+	if t.is_struct() {
+		for _, f := range t.struct_info.fields {
+			out = enums_in_place(f.ty, out, seen)
+		}
+	}
+	return out
+}
+
+// Sets the slots of the enums with payloads, once the types of their payloads are complete.
+fn (c *Checker) finalize_payload_enums() void {
+	decls := map[*Type]*syntax.EnumDecl{}
+	for _, e := range c.unfinished_enums {
+		decls[e.ty] = e.decl
+	}
+	states := map[*Type]CycleState{}
+	for _, e := range c.unfinished_enums {
+		c.finalize_payload_enum(e.ty, decls, states)
+	}
+	c.unfinished_enums = nil
+}
+
+fn (c *Checker) finalize_payload_enum(
+	t *Type, decls map[*Type]*syntax.EnumDecl, states map[*Type]CycleState,
+) bool {
+	state := states[t]
+	if state == .done {
+		return true
+	}
+	if state == .visiting {
+		c.error(decls[t].span, fmt.sprintf(
+			"invalid recursive enum '%s': a variant holds it in place; use a pointer, slice or map", t.name,
+		))
+		return false
+	}
+	states[t] = .visiting
+	info := t.enum_info
+	for _, v := range info.variants {
+		for _, held := range enums_in_place(v.payload, nil, map[*Type]bool{}) {
+			// Others were finished with their own package.
+			if decls[held] != nil && !c.finalize_payload_enum(held, decls, states) {
+				return false
+			}
+		}
+	}
+	for _, v := range info.variants {
+		if v.payload == nil {
+			continue
+		}
+		pointers := u64(0)
+		scalars := u64(0)
+		for _, is_pointer := range v.payload.payload_words() {
+			if is_pointer {
+				pointers++
+			} else {
+				scalars++
+			}
+		}
+		info.ptr_slots = larger(info.ptr_slots, pointers)
+		info.scalar_slots = larger(info.scalar_slots, scalars)
+	}
+	layout := t.struct_info
+	add := (name str, field *Type) void => {
+		layout.field_map[name] = len(layout.fields)
+		layout.fields = append(layout.fields, &FieldInfo{name: name, ty: field})
+	}
+	add("tag", info.backing)
+	for i := range i64(info.ptr_slots) {
+		add(fmt.sprintf("p%d", i), c.types.pointer_to(c.types.u8_t))
+	}
+	for i := range i64(info.scalar_slots) {
+		add(fmt.sprintf("s%d", i), c.types.u64_t)
+	}
+	states[t] = .done
+	return true
+}
+
+// Checks `Enum.name(x)`, `pkg.Enum.name(x)` or `.name(x)` (typed by hint).
+// Returns its type, or nil after an error. The second result is false if n is
+// something else.
+fn (c *Checker) check_enum_construct(n *syntax.Call, e *syntax.Expr, hint *Type) (*Type, bool) {
+	callee := n.callee
+	if callee.as_variant() == "" {
+		field := callee.as_field()
+		if field == nil {
+			return nil, false
+		}
+		inst := field.base.as_generic_inst()
+		if inst != nil {
+			t, is_enum := c.resolve_enum_inst(inst)
+			if !is_enum {
+				return nil, false
+			}
+			if t == nil {
+				return nil, true
+			}
+		} else if c.lookup_enum(field.base) == nil {
+			return nil, false
+		}
+	}
+	if len(n.args) != 1 {
+		for _, arg := range n.args {
+			c.check_expr(arg, nil)
+		}
+	}
+	t, _ := c.check_variant(callee, hint, true, true)
+	if t == nil {
+		return nil, true
+	}
+	info := t.enum_info
+	index := variant_index(c.res.comptime_values[callee])
+	variant := info.variants[index]
+	if variant.payload == nil {
+		c.error(e.span, fmt.sprintf(
+			"variant '%s' of enum '%s' has no payload; write `%s.%s`", variant.name, info.name, info.name, variant.name,
+		))
+		return nil, true
+	}
+	if len(n.args) != 1 || n.is_spread {
+		c.error(e.span, fmt.sprintf(
+			"variant '%s' of enum '%s' takes 1 payload, got %d", variant.name, info.name, len(n.args),
+		))
+		return nil, true
+	}
+	arg := n.args[0]
+	arg_type := c.check_expr(arg, variant.payload)
+	if arg_type == nil {
+		return nil, true
+	}
+	if !c.is_assignable(variant.payload, arg) {
+		c.error(arg.span, fmt.sprintf(
+			"cannot use '%s' as the payload of '%s.%s', which is '%s'",
+			arg_type.name, info.name, variant.name, variant.payload.name,
+		))
+		return nil, true
+	}
+	c.res.calls[n] = &ResolvedCall{kind: .enum_construct, ty: t, index: index}
+	return t, true
+}
+
+fn (c *Checker) instantiate_enum(pkg i64, tmpl *syntax.EnumDecl, args []*Type, span syntax.Span) *Type {
+	name := tmpl.name
+	decl := syntax.Decl.enum_decl(tmpl)
+	if !c.check_arg_count("enum", name, tmpl.type_params, args, span) ||
+		!c.check_constraints(pkg, decl, tmpl.type_params, args, span) {
+		return nil
+	}
+	key := instance_key(pkg, name, args)
+	cached, found := c.instances[key]
+	if found {
+		return cached
+	}
+	t := c.types.make_enum(pkg, name + "<" + type_names(args) + ">", tmpl.is_public)
+	t.enum_info.generic_template = name
+	t.enum_info.generic_args = args
+	c.instances[key] = t
+	c.enum_depth++
+	imports := c.decl_imports(decl)
+	saved := c.enter(c.decl_file(decl), pkg, imports)
+	bindings := bind_params(tmpl.type_params, args)
+	c.push_type_params(bindings)
+	scopes := c.enter_package_scope(pkg)
+	c.resolve_enum_decl(tmpl, t)
+	if len(tmpl.attrs) > 0 {
+		c.add_instance_attrs(&PendingAttrs{enum_decl: tmpl, ty: t, pkg: pkg, imports: imports, bindings: bindings})
+	}
+	c.leave_package_scope(scopes)
+	c.leave(saved)
+	if t.is_payload_enum() {
+		c.res.mono_enums = append(c.res.mono_enums, MonoType{pkg: pkg, ty: t})
+	}
+	c.enum_depth--
+	if c.enum_depth == 0 && !c.defer_enums && len(c.unfinished_enums) > 0 {
+		c.finalize_payload_enums()
+	}
+	c.instantiate_methods(pkg, t, name, args, span)
+	return t
+}
+
+// Returns the enum that inst names, or nil after an error. The second result is
+// false if inst does not name a generic enum or an alias of one.
+fn (c *Checker) resolve_enum_inst(inst *syntax.GenericInst) (*Type, bool) {
+	id := c.pkg
+	name := inst.target.as_ident()
+	written := name
+	is_import := false
+	if name != "" {
+		if c.lookup(name) != nil || c.lookup_comptime(name) != nil {
+			return nil, false
+		}
+	} else {
+		field := inst.target.as_field()
+		if field == nil {
+			return nil, false
+		}
+		alias := field.base.as_ident()
+		if alias == "" || c.lookup(alias) != nil || c.lookup_comptime(alias) != nil {
+			return nil, false
+		}
+		dep, ok := c.lookup_import(alias)
+		if !ok {
+			return nil, false
+		}
+		id = dep
+		name = field.name
+		written = alias + "." + name
+		is_import = true
+	}
+	pkg := c.res.packages[id]
+	decl := pkg.generic_enums[name]
+	if decl != nil {
+		if is_import && !decl.is_public {
+			c.error(inst.target.span, fmt.sprintf("cannot access private enum '%s'", written))
+			return nil, true
+		}
+		args, ok := c.resolve_all(inst.type_args)
+		if !ok {
+			return nil, true
+		}
+		return c.instantiate_enum(id, decl, args, inst.target.span), true
+	}
+	alias := pkg.generic_aliases[name]
+	if alias == nil || is_import && !alias.is_public {
+		return nil, false
+	}
+	args, ok := c.resolve_all(inst.type_args)
+	if !ok {
+		return nil, false
+	}
+	t := c.instantiate_alias(id, name, args, inst.target.span)
+	if t != nil && t.is_enum() {
+		return t, true
+	}
+	return nil, false
+}
+
+// Returns the enum that the resolved alias names, or nil.
+fn (c *Checker) alias_enum(alias *syntax.AliasDecl) *Type {
+	t := c.aliases[alias]
+	if t != nil && t.is_enum() {
+		return t
+	}
+	return nil
+}
+
+// Returns the enum that `Name`, `pkg.Name`, `Name<T...>`, or `pkg.Name<T...>` names, or nil.
+fn (c *Checker) lookup_enum(e *syntax.Expr) *Type {
+	inst := e.as_generic_inst()
+	if inst != nil {
+		t, _ := c.resolve_enum_inst(inst)
+		return t
+	}
+	name := e.as_ident()
+	if name != "" {
+		if c.lookup(name) != nil || c.lookup_comptime(name) != nil {
+			return nil
+		}
+		pkg := c.res.packages[c.pkg]
+		if pkg.enums[name] != nil {
+			return pkg.enums[name]
+		}
+		return c.alias_enum(pkg.aliases[name])
+	}
+	field := e.as_field()
+	if field == nil {
+		return nil
+	}
+	alias := field.base.as_ident()
+	if alias == "" || c.lookup(alias) != nil {
+		return nil
+	}
+	id, ok := c.lookup_import(alias)
+	if !ok {
+		return nil
+	}
+	dep := c.res.packages[id]
+	if dep.enums[field.name] != nil {
+		return dep.enums[field.name]
+	}
+	decl := dep.aliases[field.name]
+	if decl == nil || !decl.is_public {
+		return nil
+	}
+	return c.alias_enum(decl)
+}
+
+// Checks `Enum.variant`, `pkg.Enum.variant` or `.variant` (typed by hint). Returns
+// its type, or nil after an error, which is reported if report is set. The
+// second result is false if e is something else. In a pattern, a payload
+// variant may be named without its payload.
+fn (c *Checker) check_variant(e *syntax.Expr, hint *Type, report bool, pattern bool) (*Type, bool) {
+	var t *Type = nil
+	name := e.as_variant()
+	if name != "" {
+		if hint == nil || !hint.is_enum() {
+			if report && hint != nil {
+				c.error(e.span, fmt.sprintf(
+					"cannot use '.%s' where '%s' is expected; '.name' names a variant of an enum", name, hint.name,
+				))
+			} else if report {
+				c.error(e.span, fmt.sprintf("cannot infer the enum type of '.%s'; write `Enum.%s`", name, name))
+			}
+			return c.bad_variant(e)
+		}
+		t = hint
+	} else {
+		field := e.as_field()
+		if field == nil {
+			return nil, false
+		}
+		inst := field.base.as_generic_inst()
+		if inst != nil {
+			found, is_enum := c.resolve_enum_inst(inst)
+			if !is_enum {
+				return nil, false
+			}
+			if found == nil {
+				return c.bad_variant(e)
+			}
+			t = found
+		} else {
+			t = c.lookup_enum(field.base)
+			if t == nil {
+				return nil, false
+			}
+		}
+		name = field.name
+		if t.enum_info.pkg != c.pkg && !t.enum_info.is_public {
+			if report {
+				c.error(e.span, fmt.sprintf("cannot access private enum '%s'", t.enum_info.name))
+			}
+			return c.bad_variant(e)
+		}
+	}
+	info := t.enum_info
+	index, ok := info.variant_map[name]
+	if !ok {
+		// An enum whose declaration had errors has no variants; that was reported.
+		if report && len(info.variants) > 0 {
+			c.error(e.span, fmt.sprintf("enum '%s' has no variant '%s'", info.name, name))
+		}
+		return c.bad_variant(e)
+	}
+	payload := info.variants[index].payload
+	if payload != nil && !pattern {
+		if report {
+			c.error(e.span, fmt.sprintf(
+				"variant '%s' of enum '%s' carries a '%s'; write `%s.%s(value)`",
+				name, info.name, payload.name, info.name, name,
+			))
+		}
+		return c.bad_variant(e)
+	}
+	c.res.comptime_values[e] = variant_const(t, index)
+	c.res.expr_types[e] = t
+	return t, true
+}
+
+fn (c *Checker) bad_variant(e *syntax.Expr) (*Type, bool) {
+	c.res.expr_types[e] = nil
+	return nil, true
+}
+
+// Checks that a switch on an enum has a case for each variant.
+fn (c *Checker) check_enum_switch(stmt *syntax.Stmt, n *syntax.Switch, tag *Type, has_default bool) void {
+	info := tag.enum_info
+	covered := make([]bool, len(info.variants))
+	for _, clause := range c.res.switch_cases[stmt] {
+		for _, e := range clause.exprs {
+			if c.res.expr_types[e] != tag {
+				continue // already reported
+			}
+			value := c.res.comptime_values[e]
+			if value == nil {
+				c.error(e.span, fmt.sprintf("a case in a switch on enum '%s' must be a variant", info.name))
+				continue
+			}
+			index := variant_index(value)
+			if index < 0 {
+				continue
+			}
+			if covered[index] {
+				c.error(e.span, fmt.sprintf(
+					"duplicate case '.%s' in switch on enum '%s'", info.variants[index].name, info.name,
+				))
+				continue
+			}
+			covered[index] = true
+		}
+	}
+	if has_default {
+		return
+	}
+	missing := ""
+	count := 0
+	for i := range covered {
+		if covered[i] {
+			continue
+		}
+		if count > 0 {
+			missing += ", "
+		}
+		count++
+		missing += "." + info.variants[i].name
+	}
+	if count == 0 {
+		c.res.exhaustive_switches[stmt] = true
+	} else if count == 1 {
+		c.error(n.tag.span, fmt.sprintf(
+			"switch on enum '%s' does not handle variant %s; add a case or a 'default' case", info.name, missing,
+		))
+	} else {
+		c.error(n.tag.span, fmt.sprintf(
+			"switch on enum '%s' does not handle variants %s; add cases or a 'default' case", info.name, missing,
+		))
+	}
+}
+
+// Checks `Enum(x)`, where x must be a constant equal to one of the variants.
+fn (c *Checker) check_enum_conversion(n *syntax.Call, e *syntax.Expr, t *Type) *Type {
+	info := t.enum_info
+	if info.has_payloads {
+		c.error(e.span, fmt.sprintf(
+			"cannot convert to enum '%s', whose variants carry payloads; write `%s.name(...)`", info.name, info.name,
+		))
+		return nil
+	}
+	if len(n.args) != 1 {
+		c.error(e.span, fmt.sprintf("type conversion '%s' expects 1 argument", info.name))
+		return nil
+	}
+	arg := n.args[0]
+	arg_type := c.check_expr(arg, t)
+	if arg_type == nil {
+		return nil
+	}
+	conversion := &ResolvedCall{kind: .conversion, ty: t}
+	if arg_type == t {
+		value := c.res.comptime_values[arg]
+		if value != nil {
+			c.res.comptime_values[e] = value
+		}
+		c.res.calls[n] = conversion
+		return t
+	}
+	if !arg_type.is_plain_integer() {
+		c.error(e.span, fmt.sprintf("cannot convert '%s' to '%s'", arg_type.name, info.name))
+		return nil
+	}
+	value := c.eval_const(arg, nil, false)
+	if value == nil {
+		c.error(e.span, fmt.sprintf(
+			"conversion to enum '%s' needs a constant, as it is checked when compiling", info.name,
+		))
+		return nil
+	}
+	// Compare as written, not as wrapped to the backing type.
+	written := Wide{magnitude: value.uint}
+	if value.ty.is_signed() {
+		written = wide_int(value.int)
+	}
+	for i, v := range info.variants {
+		variant := Wide{magnitude: v.uint}
+		if t.is_signed() {
+			variant = wide_int(v.int)
+		}
+		if variant.negative == written.negative && variant.magnitude == written.magnitude {
+			c.res.comptime_values[e] = variant_const(t, i)
+			c.res.calls[n] = conversion
+			return t
+		}
+	}
+	c.error(e.span, fmt.sprintf("%s is not a variant of enum '%s'", written.text(), info.name))
+	return nil
+}
+
+// Checks that each expression of a case in a switch on an enum names one of its variants.
+fn (c *Checker) check_enum_case(clause *syntax.SwitchCase, tag *Type) void {
+	info := tag.enum_info
+	for _, e := range clause.exprs {
+		t, is_variant := c.check_variant(e, tag, true, true)
+		if is_variant {
+			if t != nil && t != tag {
+				c.error(e.span, fmt.sprintf("case of enum '%s' in a switch on enum '%s'", t.name, info.name))
+				c.res.expr_types[e] = nil
+			}
+			continue
+		}
+		call := e.as_call()
+		if call != nil && call.callee.as_variant() != "" {
+			if len(clause.exprs) > 1 {
+				c.error(e.span, "a case that binds a payload must list only that variant")
+			} else {
+				name := call.callee.as_variant()
+				c.error(e.span, fmt.sprintf("a case matches a variant: write `.%s` or `.%s(name)`", name, name))
+			}
+			continue
+		}
+		field := e.as_field()
+		if field != nil {
+			property, is_comptime := c.check_comptime_field(field, e)
+			if is_comptime {
+				c.res.expr_types[e] = property
+				if property != nil && property != tag {
+					c.error(e.span, fmt.sprintf(
+						"case expression of type '%s' is incompatible with switch tag '%s'", property.name, info.name,
+					))
+					c.res.expr_types[e] = nil
+				}
+				continue
+			}
+		}
+		if info.has_payloads {
+			c.error(e.span, fmt.sprintf("a case in a switch on enum '%s' must name a variant", info.name))
+			continue
+		}
+		// An enum without payloads also takes constants of its type, such as `Kind(4)`.
+		et := c.check_expr(e, tag)
+		if et != nil && !c.is_assignable(tag, e) {
+			c.error(e.span, fmt.sprintf(
+				"case expression of type '%s' is incompatible with switch tag '%s'", et.name, tag.name,
+			))
+		}
+	}
+	if !clause.binds || len(clause.exprs) != 1 || len(clause.body) == 0 {
+		return
+	}
+	e := clause.exprs[0]
+	value := c.res.comptime_values[e]
+	if value == nil || c.res.expr_types[e] != tag {
+		return
+	}
+	index := variant_index(value)
+	if info.variants[index].payload == nil {
+		c.error(e.span, fmt.sprintf(
+			"variant '%s' of enum '%s' has no payload to bind", info.variants[index].name, info.name,
+		))
+		return
+	}
+	c.pending_payloads[clause.body[0]] = PayloadBinding{enum_type: tag, variant: index}
+}

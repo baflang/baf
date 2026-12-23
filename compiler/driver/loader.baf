@@ -1,0 +1,370 @@
+import (
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"baf/compiler/target"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"io/fs"
+)
+
+// A program and what the project says about building it.
+type LoadedProgram struct {
+	program     *sema.Program
+	manifest    *Manifest // of the root project
+	output_name str // for its executable, unless another is given
+}
+
+type Loader struct {
+	project  *Project
+	target   target.Target
+	overlays map[str]str // sources to use in place of files
+	packages []*sema.SourcePackage // each after those it imports
+	loaded   map[str]i64 // the ID of a package by its directory, for those without test files
+	visiting map[str]bool
+}
+
+fn is_test_file(name str) bool {
+	return strings.has_suffix(name, ".test.baf") && len(name) > 9
+}
+
+fn is_bench_file(name str) bool {
+	return strings.has_suffix(name, ".bench.baf") && len(name) > 10
+}
+
+fn includes_file(name str, mode sema.EntryMode) bool {
+	switch mode {
+	case .main:
+		return !is_test_file(name) && !is_bench_file(name)
+	case .test:
+		return !is_bench_file(name)
+	case .benchmark:
+		return true
+	}
+}
+
+fn (l *Loader) parse_file(path str) (*sema.SourceFile, error) {
+	text, is_overlay := l.overlays[path]
+	if !is_overlay {
+		data := os.read_file(path) catch {
+			return nil, errors.new(fmt.sprintf("cannot open file '%s'", path))
+		}
+		text = str(data)
+	}
+	diag := &syntax.Diagnostics{}
+	tokens := syntax.new_lexer(text, diag).tokenize()
+	if diag.has_errors {
+		return nil, errors.new(diag.format(path, false, false))
+	}
+	ast := syntax.parse(tokens, diag, nil)
+	if diag.has_errors {
+		return nil, errors.new(diag.format(path, false, false))
+	}
+	return &sema.SourceFile{
+		path: path, ast: ast, is_test: is_test_file(path), is_bench: is_bench_file(path),
+		hash: sha256.sum256([]u8(text)), imports: map[str]i64{},
+	}, nil
+}
+
+// Returns the path that locations in a package show for its directory, so that
+// they do not depend on where it is checked out.
+fn import_path(dir str, std_path str, manifest *Manifest) str {
+	if std_path != "" || manifest == nil {
+		return std_path
+	}
+	// A file outside the project, run by its path, shows only its name.
+	path, is_inside := path_below(canonical(manifest.root), dir)
+	if !is_inside {
+		return ""
+	}
+	return filepath.join(manifest.name, path)
+}
+
+// Loads the packages that pkg imports, and then adds pkg.
+fn (l *Loader) finish_package(pkg *sema.SourcePackage, manifest *Manifest) (i64, error) {
+	pkg.name = filepath.base(pkg.dir)
+	pkg.std_path = l.project.standard_path(pkg.dir)
+	shown := import_path(pkg.dir, pkg.std_path, manifest)
+	for _, file := range pkg.files {
+		file.source_path = filepath.join(shown, filepath.base(file.path))
+	}
+	for _, file := range pkg.files {
+		for _, item := range file.ast.imports {
+			at := item.span.start
+			place := fmt.sprintf("%s:%d:%d: error: ", file.path, at.line, at.col)
+			dependency, err := l.project.resolve_import(item.path, manifest)
+			if err != nil {
+				return 0, errors.new(place + err.error())
+			}
+			id := try l.load_directory(dependency.dir, item.path, .main, dependency.manifest, "")
+			alias := item.alias
+			if alias == "" {
+				alias = l.packages[id].name
+				if !syntax.is_identifier(alias) {
+					return 0, errors.new(place + fmt.sprintf(
+						"import '%s' needs an explicit alias because '%s' is not an identifier", item.path, alias,
+					))
+				}
+			}
+			if _, exists := file.imports[alias]; exists {
+				return 0, errors.new(place + fmt.sprintf("duplicate import alias '%s'", alias))
+			}
+			file.imports[alias] = id
+		}
+	}
+	pkg.id = len(l.packages)
+	l.packages = append(l.packages, pkg)
+	return pkg.id, nil
+}
+
+// Returns the paths of the source files of the package in dir.
+fn (l *Loader) list_files(dir str, mode sema.EntryMode) ([]str, error) {
+	entries, err := os.read_dir(dir)
+	if err != nil {
+		return nil, errors.new(fmt.sprintf("cannot read directory '%s': %s", dir, reason(err)))
+	}
+	var paths []str
+	for _, entry := range entries {
+		if filepath.ext(entry.name) == ".baf" && includes_file(entry.name, mode) &&
+			l.target.matches(entry.name) && is_file_entry(dir, entry) {
+			path := filepath.join(dir, entry.name)
+			if entry.is_symlink {
+				path = canonical(path)
+			}
+			paths = append(paths, path)
+		}
+	}
+	for path := range l.overlays {
+		name := filepath.base(path)
+		if filepath.dir(path) == dir && filepath.ext(name) == ".baf" && includes_file(name, mode) &&
+			l.target.matches(name) {
+			paths = append(paths, path)
+		}
+	}
+	slices.sort_func(paths, strings.compare)
+	var unique []str
+	for i, path := range paths {
+		if i == 0 || path != paths[i - 1] {
+			unique = append(unique, path)
+		}
+	}
+	return unique, nil
+}
+
+fn has_main(file *syntax.File) bool {
+	for _, decl := range file.decls {
+		switch decl {
+		case .func(func):
+			if func.name == "main" && func.receiver == nil {
+				return true
+			}
+		default:
+		}
+	}
+	return false
+}
+
+// Loads the package in dir, and returns its ID. label names it in errors. An
+// editor that checks editor_file can have several standalone programs in one directory.
+fn (l *Loader) load_directory(
+	dir str, label str, mode sema.EntryMode, manifest *Manifest, editor_file str,
+) (i64, error) {
+	dir = canonical(dir)
+	if mode == .main {
+		if known, found := l.loaded[dir]; found {
+			return known, nil
+		}
+	}
+	if l.visiting[dir] {
+		return 0, errors.new(fmt.sprintf("error: circular import involving '%s'", label))
+	}
+	l.visiting[dir] = true
+	paths := try l.list_files(dir, mode)
+	if len(paths) == 0 {
+		return 0, errors.new(fmt.sprintf(
+			"no .baf files found in '%s' for target '%s'", dir, l.target.triple,
+		))
+	}
+	pkg := &sema.SourcePackage{dir: dir}
+	if editor_file != "" {
+		pkg.files = append(pkg.files, try l.parse_file(editor_file))
+	}
+	var sibling_error error = nil
+	mains := 0
+	for _, path := range paths {
+		if path == editor_file {
+			continue
+		}
+		file, err := l.parse_file(path)
+		if err == nil {
+			pkg.files = append(pkg.files, file)
+		} else if editor_file == "" {
+			return 0, err
+		} else if sibling_error == nil {
+			sibling_error = err
+		}
+	}
+	for _, file := range pkg.files {
+		if has_main(file.ast) {
+			mains++
+		}
+	}
+	if editor_file != "" && mains > 1 {
+		pkg.files = pkg.files[:1]
+	} else if sibling_error != nil {
+		return 0, sibling_error
+	}
+	slices.sort_func(pkg.files, (a, b) => strings.compare(a.path, b.path))
+	id := try l.finish_package(pkg, manifest)
+	delete(l.visiting, dir)
+	if mode == .main {
+		l.loaded[dir] = id
+	}
+	return id, nil
+}
+
+// Loads a file as a package of its own. For tests and benchmarks, the ordinary
+// files next to it belong to the package too.
+fn (l *Loader) load_file(path str, mode sema.EntryMode, manifest *Manifest) (i64, error) {
+	pkg := &sema.SourcePackage{dir: filepath.dir(path)}
+	pkg.files = append(pkg.files, try l.parse_file(path))
+	if mode != .main {
+		for _, sibling := range try l.list_files(pkg.dir, .main) {
+			if sibling == path {
+				continue
+			}
+			file := try l.parse_file(sibling)
+			// It is an ordinary file, even if it is a link to one whose name has a suffix.
+			file.is_test = false
+			file.is_bench = false
+			pkg.files = append(pkg.files, file)
+		}
+	}
+	return l.finish_package(pkg, manifest)
+}
+
+// Returns the name of the executable of the package or file at path: the last
+// element of the project's name for a project root, the directory's name for any
+// other package, and the file's name without its extension.
+fn default_output_name(path str, manifest *Manifest) str {
+	name := ""
+	if !is_dir(path) {
+		name = stem(path)
+	} else if manifest != nil && canonical(manifest.root) == path {
+		name = filepath.base(manifest.name)
+	} else {
+		name = filepath.base(path)
+	}
+	if name == "" || name == "." || name == ".." || name == "/" {
+		return "a.out"
+	}
+	return name
+}
+
+// Loads the program at entry: a directory, a file or an import path. overlays,
+// if not nil, has the sources that an editor has open, of which entry is one.
+// Without the runtime, the program can only be checked.
+fn load_program(
+	entry str, mode sema.EntryMode, overlays map[str]str, with_runtime bool,
+) (*LoadedProgram, error) {
+	project := try load_project()
+	l := &Loader{
+		project: project, target: target.current(), overlays: map[str]str{}, loaded: map[str]i64{},
+		visiting: map[str]bool{},
+	}
+	for path, text := range overlays {
+		l.overlays[canonical(path)] = text
+	}
+	path := canonical(entry)
+	manifest := project.manifest
+	_, is_overlay := l.overlays[path]
+	if !is_overlay && !os.exists(path) {
+		resolved, err := project.resolve_import(entry, manifest)
+		if err != nil {
+			return nil, errors.new(fmt.sprintf("path '%s' does not exist: %s", entry, err.error()))
+		}
+		path = resolved.dir
+		manifest = resolved.manifest
+	} else if project.standard_path(path) != "" {
+		manifest = nil
+	} else if is_dir(path) {
+		try manifest.check_directory(path)
+	}
+	is_package := is_dir(path)
+	if filepath.ext(entry) == ".baf" && !is_package && !l.target.matches(filepath.base(entry)) {
+		return nil, errors.new(fmt.sprintf("'%s' does not match target '%s'", entry, l.target.triple))
+	}
+	root := 0
+	if is_package {
+		root = try l.load_directory(path, entry, mode, manifest, "")
+	} else if overlays != nil {
+		if mode == .main && is_test_file(path) {
+			mode = .test
+		} else if mode == .main && is_bench_file(path) {
+			mode = .benchmark
+		}
+		root = try l.load_directory(filepath.dir(path), entry, mode, manifest, path)
+	} else {
+		root = try l.load_file(path, mode, manifest)
+	}
+	if with_runtime {
+		// Code that the compiler generates calls functions of this package.
+		runtime, err := project.resolve_import("runtime", nil)
+		if err != nil {
+			return nil, errors.new(fmt.sprintf("standard library: %s", err.error()))
+		}
+		if l.packages[root].dir != runtime.dir {
+			_ = try l.load_directory(runtime.dir, "runtime", .main, nil, "")
+		}
+	}
+	return &LoadedProgram{
+		program: &sema.Program{packages: l.packages, root: root, mode: mode}, manifest: project.manifest,
+		output_name: default_output_name(path, manifest),
+	}, nil
+}
+
+// Returns the directories in the tree at directory that have tests, or benchmarks.
+fn discover_packages(directory str, mode sema.EntryMode) ([]str, error) {
+	project := try load_project()
+	info, err := os.stat(directory)
+	if err != nil {
+		return nil, errors.new(fmt.sprintf("cannot resolve directory '%s': %s", directory, reason(err)))
+	}
+	_ = info
+	root := canonical(directory)
+	if project.standard_path(root) == "" {
+		try project.manifest.check_directory(root)
+	}
+	machine := target.current()
+	found := map[str]bool{}
+	// A trailing slash makes walk_dir follow a link to a directory.
+	err = filepath.walk_dir(directory + "/", (path str, entry os.DirEntry, err error) error => {
+		if err != nil {
+			if errors.is(err, os.err_not_exist()) {
+				return nil
+			}
+			return errors.new(fmt.sprintf("cannot inspect '%s': %s", path, reason(err)))
+		}
+		if entry.is_dir {
+			if len(path) > len(directory) + 1 &&
+				(entry.name[0] == '.' || is_file(filepath.join(path, manifest_name))) {
+				return fs.skip_dir()
+			}
+			return nil
+		}
+		is_suite := is_test_file(entry.name) || mode == .benchmark && is_bench_file(entry.name)
+		dir := filepath.dir(path)
+		if is_suite && machine.matches(entry.name) && is_file_entry(dir, entry) {
+			found[dir] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return sorted_keys(found), nil
+}

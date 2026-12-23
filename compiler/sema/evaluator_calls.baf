@@ -1,0 +1,889 @@
+import (
+	"baf/compiler/syntax"
+	"fmt"
+	"math"
+	"strings"
+	"unsafe"
+)
+
+extern fn baf_rt_rare_pair(addr u64, len i64) i64
+
+// Reports whether call_extern provides a function of the runtime.
+fn is_provided_extern(name str) bool {
+	switch name {
+	case "baf_rt_count_trailing_zeros", "baf_rt_index_byte", "baf_rt_last_index_byte", "baf_rt_count_byte",
+		"baf_rt_rare_pair", "baf_rt_index_pair", "baf_rt_compare_strings":
+		return true
+	default:
+		return false
+	}
+}
+
+// Reports whether evaluate can run a call, apart from what the called function does.
+fn is_comptime_call(call *ResolvedCall) bool {
+	switch call.kind {
+	case .direct:
+		return !call.func.is_intrinsic && (!call.func.is_extern || is_provided_extern(call.func.name))
+	case .method, .interface_method, .closure, .conversion, .enum_construct, .enum_from, .enum_name,
+		.builtin_len, .builtin_cap, .builtin_append, .builtin_grow, .builtin_delete, .builtin_copy,
+		.builtin_unbox, .builtin_panic, .fmt_sprintf, .sqrt_f64, .str_data_addr, .slice_data_addr,
+		.str_from_bytes, .size_of, .align_of, .bit_cast, .raw_load, .raw_load_unaligned, .atomic_load,
+		.atomic_store, .atomic_swap, .atomic_add, .atomic_compare_and_swap, .atomic_fence,
+		.atomic_spin_hint, .mul_high, .add_high, .leading_zeros, .trailing_zeros, .count_ones, .likely,
+		.unlikely:
+		return true
+	default:
+		return false
+	}
+}
+
+// Returns the name a call is written with, for messages.
+fn called_name(n *syntax.Call) str {
+	callee := n.callee
+	if callee.as_generic_inst() != nil {
+		callee = callee.as_generic_inst().target
+	}
+	if callee.as_field() != nil {
+		return callee.as_field().name
+	}
+	if callee.as_ident() != "" {
+		return callee.as_ident()
+	}
+	return "a function"
+}
+
+// Runs a function of the runtime, which works on the memory that address_of gave addresses for.
+fn (ev *Evaluator) call_extern(func *syntax.FuncDecl, args []Value, span syntax.Span) (Value, bool) {
+	name := func.name
+	t := ev.res.sigs[func].result
+	unknown := fmt.sprintf("call '%s'", name)
+	if !is_provided_extern(name) {
+		return ev.unsupported(span, unknown)
+	}
+	if name == "baf_rt_count_trailing_zeros" {
+		return make_int(t, math.trailing_zeros(args[0].bits())), true
+	}
+	if name == "baf_rt_compare_strings" {
+		return make_int(t, u64(strings.compare(args[0].text(), args[1].text()))), true
+	}
+	text := ev.bytes_at(args[0].bits(), i64(args[1].bits())) or {
+		return ev.unsupported(span, unknown)
+	}
+	if !ev.step(span, u64(len(text)) / 8) {
+		return Value{}, false
+	}
+	at := unsafe.str_ptr(text).addr()
+	result := 0
+	switch name {
+	case "baf_rt_rare_pair":
+		result = baf_rt_rare_pair(at, len(text))
+	case "baf_rt_index_pair":
+		needle := ev.bytes_at(args[2].bits(), i64(args[3].bits())) or {
+			return ev.unsupported(span, unknown)
+		}
+		result = strings.index(text, needle)
+	case "baf_rt_index_byte":
+		result = strings.index_byte(text, u8(args[2].bits()))
+	case "baf_rt_last_index_byte":
+		result = strings.last_index_byte(text, u8(args[2].bits()))
+	default:
+		result = strings.count_byte(text, u8(args[2].bits()))
+	}
+	return make_int(t, u64(result)), true
+}
+
+fn (ev *Evaluator) eval_call(e *syntax.Expr, n *syntax.Call, t *Type) (Value, bool) {
+	call := ev.res.calls[n]
+	if call == nil {
+		return ev.fail(e.span, "")
+	}
+	switch call.kind {
+	case .direct, .method, .interface_method, .closure:
+		prepared := ev.prepare_call(e, n, call)
+		if prepared == nil {
+			return Value{}, false
+		}
+		return ev.invoke(*prepared)
+	case .fmt_sprintf:
+		return ev.eval_sprintf(e, n, t)
+	case .builtin_panic:
+		return ev.eval_panic(e, n)
+	default:
+		if !is_comptime_call(call) {
+			return ev.unsupported(e.span, fmt.sprintf("call '%s'", called_name(n)))
+		}
+		return ev.eval_builtin(e, n, call, t)
+	}
+}
+
+// Evaluates what a call needs, in the order a program does. Returns nil on failure.
+fn (ev *Evaluator) prepare_call(e *syntax.Expr, n *syntax.Call, call *ResolvedCall) *PreparedCall {
+	res := ev.res
+	out := &PreparedCall{span: e.span, func: FuncValue{decl: call.func}}
+	var params []*Type
+	if call.kind == .closure {
+		callee := ev.eval(n.callee) or {
+			return nil
+		}
+		if callee.is_nil() {
+			ev.fail(e.span, "it calls a nil function")
+			return nil
+		}
+		out.func = callee.func()
+		params = callee.ty.func_params
+	} else if call.kind == .direct {
+		params = res.sigs[call.func].params
+	} else {
+		callee := n.callee
+		if callee.as_generic_inst() != nil {
+			callee = callee.as_generic_inst().target
+		}
+		base := callee.as_field().base
+		receiver_type := res.expr_types[base]
+		if call.kind == .method {
+			receiver_type = res.sigs[call.func].receiver
+		}
+		receiver := ev.eval_receiver(base, call.auto_addr, call.auto_deref, receiver_type) or {
+			return nil
+		}
+		if call.kind == .method {
+			params = res.sigs[call.func].params
+			out.args = append(out.args, receiver)
+		} else {
+			method := call.iface.interface_info.methods[call.index]
+			if !ev.bind_dynamic(receiver, method.name, e.span, out) {
+				return nil
+			}
+			params = method.params
+		}
+	}
+	var args []Value
+	if len(n.args) == 1 && len(params) > 1 && res.expr_types[n.args[0]].is_tuple() {
+		tuple := ev.eval(n.args[0]) or {
+			return nil
+		}
+		args = tuple.fields()
+	} else {
+		for _, arg := range n.args {
+			value := ev.eval(arg) or {
+				return nil
+			}
+			args = append(args, value)
+			if len(args) <= len(params) {
+				args[len(args) - 1] = ev.adapt(value, params[len(args) - 1])
+			}
+		}
+	}
+	for i, arg := range args {
+		if i < len(params) {
+			arg = ev.adapt(arg, params[i])
+		}
+		out.args = append(out.args, arg)
+	}
+	return out
+}
+
+// Sets the function and receiver of a call to a method of the value in an interface.
+fn (ev *Evaluator) bind_dynamic(boxed Value, method str, span syntax.Span, out *PreparedCall) bool {
+	if boxed.is_nil() {
+		ev.fail(span, fmt.sprintf("it calls method '%s' of a nil interface", method))
+		return false
+	}
+	value := boxed.at().copy()
+	base := value.ty
+	if base.is_pointer() {
+		base = base.elem
+	}
+	out.func = FuncValue{decl: base.methods()[method]}
+	if value.ty.is_pointer() && !ev.res.sigs[out.func.decl].receiver.is_pointer() {
+		if value.is_nil() {
+			ev.fail(span, "it uses a nil pointer")
+			return false
+		}
+		value = value.at().copy()
+	}
+	out.args = append(out.args, value)
+	return true
+}
+
+fn (ev *Evaluator) invoke(call PreparedCall) (Value, bool) {
+	res := ev.res
+	closure := call.func.closure
+	func := call.func.decl
+	args := call.args
+	if closure != nil && closure.loop != nil {
+		return ev.run_loop_body(closure.loop, call)
+	}
+	if closure != nil && closure.method != nil {
+		func = closure.method
+		args = append([]Value{closure.receiver.copy()}, ...args)
+	}
+	frame := &CallFrame{caller: ev.frame, call_span: call.span, locals: map[*Variable]*Value{}}
+	var vars []*Variable
+	var body *syntax.Block = nil
+	if func != nil {
+		if func.is_extern {
+			return ev.call_extern(func, args, call.span)
+		}
+		if func.is_intrinsic {
+			return ev.unsupported(call.span, fmt.sprintf("call '%s'", func.name))
+		}
+		problem, is_ready := ev.c.prepare_for_comptime(func)
+		if !is_ready {
+			return ev.fail(call.span, problem)
+		}
+		frame.func = func
+		frame.result_ty = res.sigs[func].result
+		if func.receiver != nil {
+			vars = append(vars, res.receiver_vars[func])
+		}
+		vars = append(vars, ...res.param_vars[func])
+		body = func.body
+	} else {
+		frame.func = closure.declared_in
+		frame.result_ty = closure.result
+		for _, captured := range closure.captures {
+			frame.locals[captured.v] = captured.at
+		}
+		vars = res.lit_param_vars[closure.lit]
+		body = closure.lit.body
+	}
+	if len(args) != len(vars) {
+		return ev.fail(call.span, "")
+	}
+	if ev.depth == max_depth {
+		return ev.fail(call.span, "its calls nest too deeply")
+	}
+	ev.depth++
+	ev.frame = frame
+	for i, v := range vars {
+		ev.declare(v, args[i])
+	}
+	flow := Flow.return_func
+	if body != nil {
+		flow = ev.exec_stmts(body.stmts)
+	} else if func == nil {
+		value, ok := ev.eval(closure.lit.body_expr)
+		if ok {
+			frame.result = ev.adapt(value, frame.result_ty)
+		} else {
+			flow = ev.unwind()
+		}
+	}
+	for flow != .fail && len(frame.defers) > 0 {
+		last := len(frame.defers) - 1
+		deferred := frame.defers[last]
+		frame.defers = frame.defers[:last]
+		_, ok := ev.invoke(deferred)
+		if !ok {
+			flow = .fail
+		}
+	}
+	ev.frame = frame.caller
+	ev.depth--
+	if flow == .fail {
+		return Value{}, false
+	}
+	if frame.result_ty == nil || frame.result_ty.is_void() {
+		return ev.void_value(), true
+	}
+	return frame.result, true
+}
+
+fn (ev *Evaluator) run_loop_body(loop *LoopBody, call PreparedCall) (Value, bool) {
+	switch loop.state {
+	case .running:
+		return ev.fail(call.span, "an iterator calls its loop body from itself")
+	case .stopped:
+		return ev.fail(call.span, "an iterator goes on after its loop ended")
+	case .exited:
+		return ev.fail(call.span, "an iterator is used after its loop")
+	case .ready:
+	}
+	loop.state = .running
+	caller := ev.frame
+	ev.frame = loop.frame
+	vars := ev.res.stmt_vars[loop.stmt]
+	if len(call.args) > 0 {
+		ev.declare(vars.first, call.args[0])
+	}
+	if len(call.args) > 1 {
+		ev.declare(vars.second, call.args[1])
+	}
+	flow := ev.exec_stmts(loop.node.body.stmts)
+	ev.frame = caller
+	switch flow {
+	case .fail:
+		return Value{}, false
+	case .next, .continue_loop:
+		loop.state = .ready
+		return ev.make_bool(true), true
+	case .break_loop:
+		loop.state = .stopped
+	case .return_func:
+		loop.state = .stopped
+		loop.flow = flow
+	}
+	return ev.make_bool(false), true
+}
+
+// Returns the bits of variant's value, as a Value of the enum t stores them.
+fn variant_bits(t *Type, variant *VariantInfo) u64 {
+	if t.is_signed() {
+		return u64(variant.int)
+	}
+	return variant.uint
+}
+
+fn (ev *Evaluator) eval_enum_name(n *syntax.Call, call *ResolvedCall, t *Type) (Value, bool) {
+	value := ev.eval_receiver(n.callee.as_field().base, false, call.auto_deref, nil) or {
+		return Value{}, false
+	}
+	variants := call.ty.enum_info.variants
+	if value.ty.is_payload_enum() {
+		return Value{ty: t, data: .text(variants[value.variant()].name)}, true
+	}
+	for _, variant := range variants {
+		if variant_bits(value.ty, variant) == value.bits() {
+			return Value{ty: t, data: .text(variant.name)}, true
+		}
+	}
+	return make_zero(t), true
+}
+
+fn (ev *Evaluator) eval_builtin(
+	e *syntax.Expr, n *syntax.Call, call *ResolvedCall, t *Type,
+) (Value, bool) {
+	if call.kind == .enum_name {
+		return ev.eval_enum_name(n, call, t)
+	}
+	if call.kind == .builtin_len {
+		at, _ := ev.place(n.args[0])
+		if at == nil {
+			return Value{}, false
+		}
+		count := len(at.text()) + len(at.slice()) + len(at.fields())
+		if at.map_ref() != nil {
+			count = len(at.map_ref().index)
+		}
+		return make_int(t, u64(count)), true
+	}
+	args := ev.eval_all(n.args) or {
+		return Value{}, false
+	}
+	void := ev.void_value()
+	first := Value{}
+	bits := u64(0)
+	second := u64(0)
+	if len(args) > 0 {
+		first = args[0]
+		bits = first.bits()
+	}
+	if len(args) > 1 {
+		second = args[1].bits()
+	}
+	target := call.ty
+	switch call.kind {
+	case .builtin_cap:
+		return make_int(t, u64(cap(first.slice()))), true
+	case .builtin_append:
+		return ev.append_values(e.span, n.is_spread, args, t)
+	case .builtin_grow:
+		return ev.eval_grow(e.span, first, i64(second), t)
+	case .builtin_delete:
+		key := ev.map_key(args[1], first.ty, e.span) or {
+			return Value{}, false
+		}
+		m := first.map_ref()
+		if m != nil {
+			at, found := m.index[key]
+			if found {
+				m.items[at].is_live = false
+				delete(m.index, key)
+			}
+		}
+		return void, true
+	case .builtin_copy:
+		to := first.slice()
+		from := ev.elements(args[1], len(to), e.span) or {
+			return Value{}, false
+		}
+		for i, value := range from {
+			store(&to[i], value)
+		}
+		return make_int(t, u64(len(from))), true
+	case .builtin_unbox:
+		matches := ev.holds(first, target)
+		value := make_zero(target)
+		if matches {
+			value = unbox_value(first, target)
+		}
+		return Value{ty: t, data: .fields([]Value{value, ev.make_bool(matches)})}, true
+	case .conversion:
+		return ev.convert(first, target, e.span)
+	case .enum_construct:
+		payload := target.enum_info.variants[call.index].payload
+		return make_enum(target, u64(call.index), ev.adapt(first, payload)), true
+	case .enum_from:
+		for _, variant := range target.enum_info.variants {
+			value := variant_bits(target, variant)
+			// The same bits are another number if only one of the two is signed.
+			is_same := target.is_signed() == first.ty.is_signed() || i64(bits) >= 0
+			if value == bits && is_same {
+				found := Value{ty: target, data: .bits(value)}
+				return Value{ty: t, data: .fields([]Value{found, ev.make_bool(true)})}, true
+			}
+		}
+		return Value{ty: t, data: .fields([]Value{make_zero(target), ev.make_bool(false)})}, true
+	case .sqrt_f64:
+		return make_float(t, math.sqrt(first.num())), true
+	case .str_data_addr:
+		return make_int(t, ev.address_of(first.text())), true
+	case .slice_data_addr:
+		bytes := ev.to_string(first, e.span) or {
+			return Value{}, false
+		}
+		return make_int(t, ev.address_of(bytes.text())), true
+	case .raw_load, .raw_load_unaligned:
+		bytes := ""
+		known := false
+		if t.is_plain_integer() {
+			bytes, known = ev.bytes_at(bits, t.bit_width() / 8)
+		}
+		if !known {
+			return ev.unsupported(e.span, "read this address")
+		}
+		loaded := u64(0) // every target is little-endian
+		for i, byte := range bytes {
+			loaded |= u64(byte) << (8 * u64(i))
+		}
+		return make_int(t, loaded), true
+	case .str_from_bytes:
+		return ev.to_string(first, e.span)
+	case .size_of:
+		return make_int(t, ev.res.sigs[call.func].type_args[0].layout().size), true
+	case .align_of:
+		return make_int(t, ev.res.sigs[call.func].type_args[0].layout().align), true
+	case .likely, .unlikely:
+		return first, true
+	case .atomic_load, .atomic_store, .atomic_swap, .atomic_add, .atomic_compare_and_swap:
+		return ev.eval_atomic(e, call.kind, args)
+	case .atomic_fence, .atomic_spin_hint:
+		return void, true
+	case .mul_high:
+		return make_int(t, math.mul_high(bits, second)), true
+	case .add_high:
+		return make_int(t, math.add_high(bits, second)), true
+	case .leading_zeros:
+		return make_int(t, math.leading_zeros(bits)), true
+	case .trailing_zeros:
+		return make_int(t, math.trailing_zeros(bits)), true
+	case .count_ones:
+		return make_int(t, math.count_ones(bits)), true
+	case .bit_cast:
+		return ev.bit_cast(first, t, e.span)
+	default:
+		return ev.fail(e.span, "")
+	}
+}
+
+fn (ev *Evaluator) eval_all(exprs []*syntax.Expr) ([]Value, bool) {
+	var out []Value
+	for _, e := range exprs {
+		value := ev.eval(e) or {
+			return nil, false
+		}
+		out = append(out, value)
+	}
+	return out, true
+}
+
+// Nothing else runs at the same time, so atomic accesses are ordinary ones.
+fn (ev *Evaluator) eval_atomic(e *syntax.Expr, kind CallKind, args []Value) (Value, bool) {
+	at := args[0].at()
+	if at == nil {
+		return ev.fail(e.span, "it uses a nil pointer")
+	}
+	old := at.copy()
+	switch kind {
+	case .atomic_store:
+		*at = ev.adapt(args[1], old.ty)
+		return ev.void_value(), true
+	case .atomic_swap:
+		*at = ev.adapt(args[1], old.ty)
+	case .atomic_add:
+		*at = make_int(old.ty, old.bits() + args[1].bits())
+		return *at, true
+	case .atomic_compare_and_swap:
+		swaps := values_equal(old, args[1])
+		if swaps {
+			*at = ev.adapt(args[2], old.ty)
+		}
+		return ev.make_bool(swaps), true
+	default:
+	}
+	return old, true
+}
+
+// Returns the first limit elements of a slice, or bytes of a string.
+fn (ev *Evaluator) elements(from Value, limit i64, span syntax.Span) ([]Value, bool) {
+	if from.ty.is_string() {
+		text := from.text()
+		if limit < len(text) {
+			text = text[:limit]
+		}
+		if !ev.step(span, u64(len(text)) / 8) {
+			return nil, false
+		}
+		out := make([]Value, len(text))
+		for i, byte := range text {
+			out[i] = make_int(ev.types.u8_t, u64(byte))
+		}
+		return out, true
+	}
+	items := from.slice()
+	if limit < len(items) {
+		items = items[:limit]
+	}
+	if len(items) > 0 && !ev.step(span, u64(len(items)) * ev.cells_of(from.ty.elem) / 8) {
+		return nil, false
+	}
+	return copy_values(items), true
+}
+
+fn (ev *Evaluator) resize(items []Value, capacity i64, elem *Type, span syntax.Span) ([]Value, bool) {
+	out := ev.new_array(elem, capacity, span) or {
+		return nil, false
+	}
+	for i, value := range items {
+		out[i] = value.copy()
+	}
+	return out[:len(items)], true
+}
+
+fn (ev *Evaluator) eval_grow(span syntax.Span, value Value, count i64, t *Type) (Value, bool) {
+	if count < 0 {
+		return ev.fail(span, fmt.sprintf("invalid grow count %d", count))
+	}
+	if value.ty.is_map() {
+		if value.is_nil() {
+			return ev.fail(span, "grow of nil map")
+		}
+		return ev.void_value(), true
+	}
+	items := value.slice()
+	if count <= cap(items) - len(items) {
+		return value, true
+	}
+	if count > i64(max_cells) {
+		return ev.fail(span, "it uses too much memory")
+	}
+	grown, ok := ev.resize(items, len(items) + count, t.elem, span)
+	return Value{ty: t, data: .slice(grown)}, ok
+}
+
+fn (ev *Evaluator) append_values(
+	span syntax.Span, is_spread bool, args []Value, t *Type,
+) (Value, bool) {
+	added := args[1:]
+	if is_spread {
+		all := ev.elements(args[1], max_i64, span) or {
+			return Value{}, false
+		}
+		added = all
+	}
+	items := args[0].slice()
+	// Grows as the runtime does, so that cap() is the same.
+	needed := len(items)
+	if is_spread {
+		needed += len(added)
+	}
+	for _, value := range added {
+		if !is_spread {
+			needed++
+		}
+		if needed > cap(items) {
+			capacity := 4
+			if cap(items) > 0 {
+				capacity = cap(items) * 2
+			}
+			if capacity < needed {
+				capacity = needed
+			}
+			grown := ev.resize(items, capacity, t.elem, span) or {
+				return Value{}, false
+			}
+			items = grown
+		}
+		items = items[:len(items) + 1]
+		store(&items[len(items) - 1], ev.adapt(value, t.elem))
+	}
+	return Value{ty: t, data: .slice(items)}, true
+}
+
+fn (ev *Evaluator) to_string(bytes Value, span syntax.Span) (Value, bool) {
+	if bytes.ty.is_slice() && !bytes.ty.elem.is_integer() {
+		return ev.unsupported(span, "take the address of these elements")
+	}
+	items := bytes.slice()
+	if !ev.step(span, u64(len(items)) / 8) {
+		return Value{}, false
+	}
+	text := make([]u8, len(items))
+	for i, item := range items {
+		text[i] = u8(item.bits() & 255)
+	}
+	return ev.make_string(ev.types.str_t, str(text), span)
+}
+
+fn (ev *Evaluator) convert(value Value, to *Type, span syntax.Span) (Value, bool) {
+	from := value.ty
+	if from == to {
+		return value, true
+	}
+	if is_boxed(to) {
+		return ev.adapt(value, to), true
+	}
+	if to.is_string() && from.is_slice() {
+		return ev.to_string(value, span)
+	}
+	if from.is_float() && to.is_integer() {
+		return ev.float_to_int(value.num(), to, span)
+	}
+	if from.is_float() && to.is_float() {
+		return make_float(to, value.num()), true
+	}
+	if from.is_integer() && to.is_float() {
+		bits := value.bits()
+		number := f64(bits)
+		if to.bit_width() == 32 {
+			// Rounds once.
+			number = f64(f32(bits))
+			if from.is_signed() {
+				number = f64(f32(i64(bits)))
+			}
+		} else if from.is_signed() {
+			number = f64(i64(bits))
+		}
+		return make_float(to, number), true
+	}
+	if from.is_integer() && to.is_integer() {
+		return make_int(to, value.bits()), true
+	}
+	value.ty = to
+	return value, true
+}
+
+fn (ev *Evaluator) float_to_int(number f64, to *Type, span syntax.Span) (Value, bool) {
+	width := to.bit_width()
+	low := 0.0
+	high := 1.0
+	if to.is_signed() {
+		width--
+	}
+	for range width {
+		high *= 2.0
+	}
+	if to.is_signed() {
+		low = -high
+	}
+	truncated := math.trunc(number)
+	if !(truncated < high && truncated >= low) {
+		return ev.fail(span, fmt.sprintf("a number is out of range for '%s'", to.name))
+	}
+	if truncated < 0.0 {
+		return make_int(to, u64(i64(truncated))), true
+	}
+	return make_int(to, u64(truncated)), true
+}
+
+fn (ev *Evaluator) bit_cast(value Value, to *Type, span syntax.Span) (Value, bool) {
+	from := value.ty
+	if !from.is_numeric() || !to.is_numeric() {
+		return ev.unsupported(span, fmt.sprintf("cast the bits of '%s' to '%s'", from.name, to.name))
+	}
+	is_wide := from.bit_width() == 64
+	bits := value.bits()
+	if from.is_float() && !is_wide {
+		bits = u64(math.f32_bits(f32(value.num())))
+	}
+	if to.is_integer() {
+		return make_int(to, bits), true
+	}
+	if !is_wide {
+		bits = math.f64_bits(f64(math.f32_from_bits(u32(bits & 4294967295))))
+	}
+	return Value{ty: to, data: .bits(bits)}, true
+}
+
+// Reports whether the value in an interface or any is of type target, or implements it.
+fn (ev *Evaluator) holds(boxed Value, target *Type) bool {
+	if boxed.is_nil() {
+		return false
+	}
+	dynamic := boxed.at().ty
+	if !target.is_interface() {
+		return dynamic == target
+	}
+	from := -1
+	if ev.frame != nil && ev.frame.func != nil {
+		from = ev.res.sigs[ev.frame.func].pkg
+	}
+	_, ok := ev.res.satisfies(dynamic, target, from)
+	return ok
+}
+
+fn unbox_value(boxed Value, target *Type) Value {
+	if is_boxed(target) {
+		return Value{ty: target, data: boxed.data}
+	}
+	return boxed.at().copy()
+}
+
+fn (ev *Evaluator) eval_panic(e *syntax.Expr, n *syntax.Call) (Value, bool) {
+	value := ev.eval(n.args[0]) or {
+		return Value{}, false
+	}
+	message := ""
+	if value.ty.is_string() {
+		message = value.text()
+	} else if value.is_nil() {
+		message = "nil"
+	} else if value.ty.is_interface() {
+		call := PreparedCall{span: e.span}
+		if !ev.bind_dynamic(value, "error", e.span, &call) {
+			return Value{}, false
+		}
+		result := ev.invoke(call) or {
+			return Value{}, false
+		}
+		message = result.text()
+	} else {
+		text := ev.format_value(value, 'v', "%v", e.span) or {
+			return Value{}, false
+		}
+		message = text
+	}
+	ev.out.panicked = true
+	return ev.fail(e.span, message)
+}
+
+// Formats value as the runtime does for a directive, which ends in verb.
+fn (ev *Evaluator) format_value(value Value, verb u8, directive str, span syntax.Span) (str, bool) {
+	t := value.ty
+	if t.is_float() {
+		ev.unsupported(span, "format a float")
+		return "", false
+	}
+	if verb == 's' && t.is_string() {
+		return fmt.sprintf(directive, value.text()), true
+	}
+	if verb == 'v' || verb == 's' {
+		if t.is_string() {
+			return value.text(), true
+		}
+		if t.is_bool() {
+			return fmt.sprintf("%t", value.bits() != 0), true
+		}
+		if t.is_integer() {
+			return show_int(value), true
+		}
+		if value.is_nil() && !t.is_pointer() {
+			return "<nil>", true
+		}
+		return fmt.sprintf("<%s>", t.name), true
+	}
+	if verb == 't' {
+		if !t.is_bool() {
+			ev.unsupported(span, fmt.sprintf("format a value of type '%s' with '%%t'", t.name))
+			return "", false
+		}
+		return fmt.sprintf(directive, value.bits() != 0), true
+	}
+	if !t.is_integer() || verb == 'f' || verb == 'g' {
+		ev.unsupported(span, fmt.sprintf("format a value of type '%s' with '%%%s'", t.name, str([]u8{verb})))
+		return "", false
+	}
+	if verb == 'd' && t.is_signed() {
+		return fmt.sprintf(directive, i64(value.bits())), true
+	}
+	return fmt.sprintf(directive, value.bits()), true
+}
+
+// Returns the number at the start of text and what is after it.
+fn cut_number(text str) (u64, str) {
+	value := u64(0)
+	for len(text) > 0 && text[0] >= '0' && text[0] <= '9' {
+		if value < 1000000 {
+			value = value * 10 + u64(text[0] - '0')
+		}
+		text = text[1:]
+	}
+	return value, text
+}
+
+fn (ev *Evaluator) eval_sprintf(e *syntax.Expr, n *syntax.Call, t *Type) (Value, bool) {
+	args := ev.eval_all(n.args) or {
+		return Value{}, false
+	}
+	format := args[0].text()
+	args = args[1:]
+	if n.is_spread {
+		all := ev.elements(args[0], max_i64, e.span) or {
+			return Value{}, false
+		}
+		args = all
+	}
+	out := strings.Builder{}
+	for len(format) > 0 {
+		start := strings.index_byte(format, '%')
+		if start < 0 {
+			start = len(format)
+		}
+		_, _ = out.write_string(format[:start])
+		format = format[start:]
+		if len(format) == 0 {
+			break
+		}
+		if len(format) == 1 || format[1] == '%' {
+			_ = out.write_byte('%')
+			format = strings.trim_prefix(format[1:], "%")
+			continue
+		}
+		rest := format[1:]
+		for len(rest) > 0 && strings.index_byte("-+ #0", rest[0]) >= 0 {
+			rest = rest[1:]
+		}
+		width, after_width := cut_number(rest)
+		rest = after_width
+		if len(rest) > 0 && rest[0] == '.' {
+			precision, after_precision := cut_number(rest[1:])
+			width = larger(width, precision)
+			rest = after_precision
+		}
+		size := len(format) - len(rest)
+		if len(rest) == 0 || strings.index_byte("sduxXfgtv", rest[0]) < 0 || size > 33 || len(args) == 0 {
+			if len(rest) > 0 {
+				size++
+			}
+			_, _ = out.write_string(format[:size])
+			format = format[size:]
+			continue
+		}
+		if !ev.step(e.span, width / 8) {
+			return Value{}, false
+		}
+		arg := args[0]
+		args = args[1:]
+		// Shown as nil if it holds nothing.
+		if is_boxed(arg.ty) && !arg.is_nil() {
+			arg = *arg.at()
+		}
+		text := ev.format_value(arg, rest[0], format[:size + 1], e.span) or {
+			return Value{}, false
+		}
+		_, _ = out.write_string(text)
+		format = format[size + 1:]
+	}
+	return ev.make_string(t, out.string(), e.span)
+}

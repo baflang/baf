@@ -1,0 +1,610 @@
+// The inference of type arguments in calls of generic functions.
+
+import (
+	"baf/compiler/syntax"
+	"fmt"
+)
+
+// What the names in a type expression mean: those of a template's parameters,
+// or of the target of an alias that they name.
+type PatternEnv struct {
+	pkg     i64
+	imports map[str]i64
+	args    map[str]PatternArg // of the alias
+	is_root bool
+}
+
+type PatternArg struct {
+	pattern *syntax.TypeExpr
+	env     *PatternEnv
+}
+
+// The inference of the type arguments of one call.
+type Inference struct {
+	c        *Checker
+	params   map[str]bool // the names of the type parameters
+	bindings map[str]*Type
+}
+
+// The result of infer_call.
+type Inferred struct {
+	bindings map[str]*Type
+	args     []*Type
+	checked  []bool // which arguments are fully checked
+}
+
+fn copy_bindings(from map[str]*Type) map[str]*Type {
+	to := map[str]*Type{}
+	for name, t := range from {
+		to[name] = t
+	}
+	return to
+}
+
+// If n names an alias, returns its target and what the names there mean.
+fn (c *Checker) alias_target(n *syntax.NamedType, env *PatternEnv) (*syntax.TypeExpr, *PatternEnv) {
+	id := env.pkg
+	if n.pkg != "" {
+		dep, ok := env.imports[n.pkg]
+		if !ok {
+			return nil, nil
+		}
+		id = dep
+	}
+	pkg := c.res.packages[id]
+	alias := pkg.aliases[n.name]
+	if len(n.args) > 0 {
+		alias = pkg.generic_aliases[n.name]
+	}
+	if alias == nil || n.pkg != "" && !alias.is_public || len(alias.type_params) != len(n.args) {
+		return nil, nil
+	}
+	target := &PatternEnv{pkg: id, imports: c.decl_imports(.alias(alias)), args: map[str]PatternArg{}}
+	for i, param := range alias.type_params {
+		target.args[param.name] = PatternArg{pattern: n.args[i], env: env}
+	}
+	return alias.target, target
+}
+
+// Binds the type parameters in pattern to what they are in actual. Returns
+// false if one is already bound to another type.
+fn (inf *Inference) unify(pattern *syntax.TypeExpr, actual *Type, env *PatternEnv, depth i64) bool {
+	if pattern == nil || actual == nil || actual.is_nil() || depth >= max_alias_depth {
+		return true
+	}
+	next := depth + 1
+	switch pattern.node {
+	case .named(n):
+		if n.pkg == "" && len(n.args) == 0 {
+			arg, ok := env.args[n.name]
+			if ok {
+				return inf.unify(arg.pattern, actual, arg.env, next)
+			}
+			if env.is_root && inf.params[n.name] {
+				bound, is_bound := inf.bindings[n.name]
+				if is_bound {
+					return bound == actual
+				}
+				inf.bindings[n.name] = actual
+				return true
+			}
+		}
+		target, target_env := inf.c.alias_target(n, env)
+		if target != nil {
+			return inf.unify(target, actual, target_env, next)
+		}
+		if len(n.args) == 0 {
+			return true
+		}
+		name := ""
+		var args []*Type
+		if actual.is_struct() {
+			name = actual.struct_info.generic_template
+			args = actual.struct_info.generic_args
+		} else if actual.is_interface() {
+			name = actual.interface_info.generic_template
+			args = actual.interface_info.generic_args
+		}
+		if name != n.name || len(args) != len(n.args) {
+			return true
+		}
+		for i, arg := range n.args {
+			if !inf.unify(arg, args[i], env, next) {
+				return false
+			}
+		}
+		return true
+	case .pointer(n):
+		return !actual.is_pointer() || inf.unify(n.elem, actual.elem, env, next)
+	case .slice(n):
+		return !actual.is_slice() || inf.unify(n.elem, actual.elem, env, next)
+	case .array(n):
+		return !actual.is_array() || inf.unify(n.elem, actual.elem, env, next)
+	case .map_type(n):
+		return !actual.is_map() ||
+			inf.unify(n.key, actual.key, env, next) && inf.unify(n.val, actual.val, env, next)
+	case .func(n):
+		if !actual.is_func() || len(actual.func_params) != len(n.params) || actual.func_variadic != n.is_variadic {
+			return true
+		}
+		for i, p := range n.params {
+			param := actual.func_params[i]
+			if n.is_variadic && i + 1 == len(n.params) {
+				param = param.elem // the pattern names the element type
+			}
+			if !inf.unify(p, param, env, next) {
+				return false
+			}
+		}
+		return n.result == nil || inf.unify(n.result, actual.func_result, env, next)
+	case .tuple(n):
+		if !actual.is_tuple() || len(actual.tuple_elems) != len(n.elems) {
+			return true
+		}
+		for i, elem := range n.elems {
+			if !inf.unify(elem, actual.tuple_elems[i], env, next) {
+				return false
+			}
+		}
+		return true
+	case .none:
+		return true
+	}
+}
+
+fn (inf *Inference) any_unbound(patterns []*syntax.TypeExpr, env *PatternEnv, depth i64) bool {
+	for _, pattern := range patterns {
+		if inf.is_unbound(pattern, env, depth) {
+			return true
+		}
+	}
+	return false
+}
+
+// Reports whether pattern has a type parameter that is not bound yet.
+fn (inf *Inference) is_unbound(pattern *syntax.TypeExpr, env *PatternEnv, depth i64) bool {
+	if pattern == nil || depth >= max_alias_depth {
+		return false
+	}
+	next := depth + 1
+	switch pattern.node {
+	case .named(n):
+		if n.pkg == "" && len(n.args) == 0 {
+			arg, ok := env.args[n.name]
+			if ok {
+				return inf.is_unbound(arg.pattern, arg.env, next)
+			}
+			_, is_bound := inf.bindings[n.name]
+			return env.is_root && inf.params[n.name] && !is_bound
+		}
+		return inf.any_unbound(n.args, env, next)
+	case .pointer(n):
+		return inf.is_unbound(n.elem, env, next)
+	case .slice(n):
+		return inf.is_unbound(n.elem, env, next)
+	case .array(n):
+		return inf.is_unbound(n.elem, env, next)
+	case .map_type(n):
+		return inf.is_unbound(n.key, env, next) || inf.is_unbound(n.val, env, next)
+	case .func(n):
+		return inf.any_unbound(n.params, env, next) || inf.is_unbound(n.result, env, next)
+	case .tuple(n):
+		return inf.any_unbound(n.elems, env, next)
+	case .none:
+		return false
+	}
+}
+
+fn (inf *Inference) resolve_all(patterns []*syntax.TypeExpr, env *PatternEnv, depth i64) ([]*Type, bool) {
+	var types []*Type
+	for _, pattern := range patterns {
+		t := inf.resolve(pattern, env, depth)
+		if t == nil {
+			return nil, false
+		}
+		types = append(types, t)
+	}
+	return types, true
+}
+
+// Returns the type that pattern stands for, or nil if that is not known.
+fn (inf *Inference) resolve(pattern *syntax.TypeExpr, env *PatternEnv, depth i64) *Type {
+	if pattern == nil || depth >= max_alias_depth {
+		return nil
+	}
+	c := inf.c
+	next := depth + 1
+	switch pattern.node {
+	case .named(n):
+		if n.pkg == "" && len(n.args) == 0 {
+			arg, ok := env.args[n.name]
+			if ok {
+				return inf.resolve(arg.pattern, arg.env, next)
+			}
+			if env.is_root && inf.params[n.name] {
+				return inf.bindings[n.name]
+			}
+		}
+		target, target_env := c.alias_target(n, env)
+		if target != nil {
+			return inf.resolve(target, target_env, next)
+		}
+		if !env.is_root && len(n.args) > 0 {
+			if inf.is_unbound(pattern, env, 0) {
+				return nil
+			}
+			args, ok := inf.resolve_all(n.args, env, next)
+			if !ok {
+				return nil
+			}
+			id := env.pkg
+			if n.pkg != "" {
+				dep, is_import := env.imports[n.pkg]
+				if !is_import {
+					return nil
+				}
+				id = dep
+			}
+			pkg := c.res.packages[id]
+			if pkg.generic_structs[n.name] == nil && pkg.generic_interfaces[n.name] == nil &&
+				pkg.generic_enums[n.name] == nil {
+				return nil
+			}
+			saved := c.enter(c.diag.file, env.pkg, env.imports)
+			t := c.instantiate_type(id, n.name, args, pattern.span)
+			c.leave(saved)
+			return t
+		}
+	case .func(n):
+		params, ok := inf.resolve_all(n.params, env, next)
+		if !ok {
+			return nil
+		}
+		if n.is_variadic && len(params) > 0 {
+			params[len(params) - 1] = c.types.slice_of(params[len(params) - 1])
+		}
+		result := c.types.void_t
+		if n.result != nil {
+			result = inf.resolve(n.result, env, next)
+			if result == nil {
+				return nil
+			}
+		}
+		return c.types.func_of(params, result, n.is_variadic)
+	case .pointer(n):
+		elem := inf.resolve(n.elem, env, next)
+		if elem == nil {
+			return nil
+		}
+		return c.types.pointer_to(elem)
+	case .slice(n):
+		elem := inf.resolve(n.elem, env, next)
+		if elem == nil {
+			return nil
+		}
+		return c.types.slice_of(elem)
+	case .map_type(n):
+		key := inf.resolve(n.key, env, next)
+		val := inf.resolve(n.val, env, next)
+		if key == nil || val == nil {
+			return nil
+		}
+		return c.types.map_of(key, val)
+	case .tuple(n):
+		elems, ok := inf.resolve_all(n.elems, env, next)
+		if !ok {
+			return nil
+		}
+		return c.types.tuple_of(elems)
+	default:
+	}
+	if inf.is_unbound(pattern, env, 0) {
+		return nil
+	}
+	saved := c.enter(c.diag.file, env.pkg, env.imports)
+	if env.is_root {
+		c.push_type_params(copy_bindings(inf.bindings))
+	}
+	t := c.resolve(pattern)
+	c.leave(saved)
+	return t
+}
+
+// Returns what is known of the type of a closure passed for pattern, or nil.
+fn (inf *Inference) closure_hint(pattern *syntax.TypeExpr, env *PatternEnv) *ClosureHint {
+	// Unwrap aliases such as iter.Seq<T> to find a function type.
+	for _ := range max_alias_depth {
+		n := pattern.as_named()
+		if n == nil {
+			break
+		}
+		arg, ok := env.args[n.name]
+		if ok && n.pkg == "" && len(n.args) == 0 {
+			pattern = arg.pattern
+			env = arg.env
+			continue
+		}
+		target, target_env := inf.c.alias_target(n, env)
+		if target == nil {
+			break
+		}
+		pattern = target
+		env = target_env
+	}
+	switch pattern.node {
+	case .func(n):
+		hint := &ClosureHint{has_params: true}
+		for i, p := range n.params {
+			var param *Type = nil
+			if !inf.is_unbound(p, env, 0) {
+				param = inf.resolve(p, env, 0)
+				if n.is_variadic && i + 1 == len(n.params) && param != nil {
+					param = inf.c.types.slice_of(param)
+				}
+			}
+			hint.params = append(hint.params, param)
+		}
+		if n.result == nil {
+			hint.has_result = true
+			hint.result = inf.c.types.void_t
+		} else if !inf.is_unbound(n.result, env, 0) {
+			hint.has_result = true
+			hint.result = inf.resolve(n.result, env, 0)
+		}
+		return hint
+	default:
+		return nil
+	}
+}
+
+// Reports whether each parameter of a closure has a type or gets one from hint.
+fn knows_params(lit *syntax.FuncLit, hint *ClosureHint) bool {
+	for i := range lit.params {
+		if lit.params[i].param_type == nil && (hint == nil || i >= len(hint.params) || hint.params[i] == nil) {
+			return false
+		}
+	}
+	return true
+}
+
+// Checks the arguments of a call of the generic function tmpl, and infers its
+// type arguments from them. Returns nil after an error.
+fn (c *Checker) infer_call(
+	tmpl *syntax.FuncDecl, pkg i64, imports map[str]i64, n *syntax.Call, initial map[str]*Type, span syntax.Span,
+) *Inferred {
+	inf := &Inference{c: c, params: map[str]bool{}, bindings: copy_bindings(initial)}
+	for _, param := range tmpl.type_params {
+		inf.params[param.name] = true
+	}
+	env := &PatternEnv{pkg: pkg, imports: imports, is_root: true}
+	checked := make([]bool, len(n.args))
+	count := len(tmpl.params)
+	is_variadic := count > 0 && tmpl.params[count - 1].is_variadic
+	// Each argument binds to a parameter's type pattern. The arguments past the
+	// fixed parameters of a variadic template bind to its element type, and a
+	// spread `...xs` argument binds its element type to it.
+	pattern_of := (i i64) *syntax.TypeExpr => {
+		if i < count {
+			return tmpl.params[i].param_type
+		}
+		if is_variadic && !n.is_spread {
+			return tmpl.params[count - 1].param_type
+		}
+		return nil
+	}
+	unify := (i i64, t *Type) bool => {
+		if inf.unify(pattern_of(i), t, env, 0) {
+			return true
+		}
+		c.error(span, "conflicting inferred type arguments in generic call")
+		return false
+	}
+	// First check all arguments that are no closures.
+	for i, arg := range n.args {
+		pattern := pattern_of(i)
+		// An untyped `{...}` does not bind type parameters: it is checked against
+		// the instantiated parameter type once the other arguments have fixed it.
+		if pattern == nil || arg.as_func_lit() != nil || arg.is_untyped_brace() {
+			continue
+		}
+		// An earlier argument may fix the type of a numeric literal here.
+		spreads := n.is_spread && i + 1 == len(n.args)
+		var hint *Type = nil
+		named := pattern.as_named()
+		if !spreads && named != nil && named.pkg == "" && len(named.args) == 0 {
+			bound := inf.bindings[named.name]
+			if bound != nil && bound.is_plain_numeric() {
+				hint = bound
+			}
+		}
+		t := c.check_expr(arg, hint)
+		if t == nil {
+			return nil
+		}
+		if spreads && is_variadic && t.is_slice() {
+			t = t.elem
+		}
+		if !unify(i, t) {
+			return nil
+		}
+	}
+	// Then check the closures whose parameter types are known, which can bind
+	// what others need. The last round checks the rest, to report what is missing.
+	is_last := false
+	for {
+		progress := false
+		for i, arg := range n.args {
+			lit := arg.as_func_lit()
+			if lit == nil || checked[i] || pattern_of(i) == nil {
+				continue
+			}
+			hint := inf.closure_hint(pattern_of(i), env)
+			if !is_last && !knows_params(lit, hint) {
+				continue
+			}
+			t := c.check_func_lit(lit, arg, hint)
+			c.res.expr_types[arg] = t
+			checked[i] = true
+			progress = true
+			if t == nil || is_last && c.diag.has_errors || !unify(i, t) {
+				return nil
+			}
+		}
+		if is_last {
+			break
+		}
+		is_last = !progress
+	}
+	var args []*Type
+	for _, param := range tmpl.type_params {
+		bound := inf.bindings[param.name]
+		if bound == nil {
+			c.error(span, fmt.sprintf("cannot infer type argument '%s' (specify '<...>' explicitly)", param.name))
+			return nil
+		}
+		args = append(args, bound)
+	}
+	return &Inferred{bindings: inf.bindings, args: args, checked: checked}
+}
+
+// Instantiates the generic function tmpl of the package pkg, called name, for `name<args...>`.
+fn (c *Checker) inst_func(
+	e *syntax.Expr, tmpl *syntax.FuncDecl, pkg i64, name str, args []*Type, for_call bool,
+) *ResolvedCall {
+	if len(args) != len(tmpl.type_params) {
+		c.error(e.span, fmt.sprintf(
+			"generic function '%s' expects %d type argument(s), got %d", name, len(tmpl.type_params), len(args),
+		))
+		return nil
+	}
+	if !c.check_constraints(pkg, .func(tmpl), tmpl.type_params, args, e.span) {
+		return nil
+	}
+	bindings := bind_params(tmpl.type_params, args)
+	func := c.instantiate_func(tmpl, pkg, c.decl_imports(.func(tmpl)), bindings, args, "", e.span)
+	sig := c.res.sigs[func]
+	if !for_call {
+		if sig.is_intrinsic {
+			c.error(e.span, fmt.sprintf("cannot use compiler intrinsic '%s' as a value", name))
+			return nil
+		}
+		c.res.func_values[e] = func
+	}
+	c.res.expr_types[e] = c.types.func_of(sig.params, sig.result, sig.is_variadic)
+	return &ResolvedCall{func: func}
+}
+
+// Instantiates `name<T...>`, `pkg.name<T...>` or `value.method<T...>`, which is
+// called if for_call is set, or used as a value. Returns the function, or nil
+// after an error.
+fn (c *Checker) check_generic_inst(inst *syntax.GenericInst, e *syntax.Expr, for_call bool) *ResolvedCall {
+	args, ok := c.resolve_all(inst.type_args)
+	if !ok {
+		return nil
+	}
+	target := inst.target
+	name := target.as_ident()
+	if name != "" {
+		tmpl := c.res.packages[c.pkg].generic_funcs[name]
+		if tmpl == nil {
+			c.error(target.span, fmt.sprintf("'%s' is not a generic function", name))
+			return nil
+		}
+		return c.inst_func(e, tmpl, c.pkg, name, args, for_call)
+	}
+	field := target.as_field()
+	if field == nil {
+		c.error(e.span, "expression cannot be instantiated with generic type arguments")
+		return nil
+	}
+	name = field.name
+	alias := field.base.as_ident()
+	if alias != "" && c.lookup(alias) == nil {
+		dep, is_import := c.lookup_import(alias)
+		if is_import {
+			tmpl := c.res.packages[dep].generic_funcs[name]
+			if tmpl == nil {
+				c.error(target.span, fmt.sprintf("package '%s' has no generic function '%s'", alias, name))
+				return nil
+			}
+			if !tmpl.is_public {
+				c.error(target.span, fmt.sprintf("cannot access private generic function '%s.%s'", alias, name))
+				return nil
+			}
+			return c.inst_func(e, tmpl, dep, alias + "." + name, args, for_call)
+		}
+	}
+	return c.inst_method(e, target, field, args, for_call)
+}
+
+fn (c *Checker) inst_method(
+	e *syntax.Expr, target *syntax.Expr, field *syntax.Field, args []*Type, for_call bool,
+) *ResolvedCall {
+	name := field.name
+	receiver := c.check_expr(field.base, nil)
+	if receiver == nil {
+		return nil
+	}
+	base := receiver
+	if receiver.is_pointer() {
+		base = receiver.elem
+	}
+	if base == nil || !base.can_have_methods() {
+		c.error(field.base.span, fmt.sprintf("type '%s' has no methods", receiver.name))
+		return nil
+	}
+	what := "struct"
+	if base.is_enum() {
+		what = "enum"
+	}
+	method := c.generic_method(base, name)
+	if method == nil {
+		c.error(target.span, fmt.sprintf("%s '%s' has no generic method '%s'", what, base.name, name))
+		return nil
+	}
+	tmpl := method.decl
+	if base.owner_pkg() != c.pkg && !tmpl.is_public {
+		c.error(target.span, fmt.sprintf(
+			"cannot access private generic method '%s' on %s '%s'", name, what, base.name,
+		))
+	}
+	if len(args) != len(tmpl.type_params) {
+		c.error(e.span, fmt.sprintf(
+			"generic method '%s' expects %d type argument(s), got %d", name, len(tmpl.type_params), len(args),
+		))
+		return nil
+	}
+	if !c.check_constraints(method.pkg, .func(tmpl), tmpl.type_params, args, e.span) {
+		return nil
+	}
+	bindings := copy_bindings(method.bindings)
+	for i, param := range tmpl.type_params {
+		bindings[param.name] = args[i]
+	}
+	imports := c.decl_imports(.func(tmpl))
+	cache_args := method_cache_args(base, args)
+	func := c.instantiate_func(tmpl, method.pkg, imports, bindings, cache_args, base.name, e.span)
+	sig := c.res.sigs[func]
+	// An unresolvable receiver, such as a struct whose name was redeclared, was already reported.
+	if sig.receiver == nil {
+		return nil
+	}
+	call := &ResolvedCall{kind: .method, func: func}
+	if sig.receiver.is_pointer() && !receiver.is_pointer() {
+		if !c.is_addressable(field.base) {
+			c.error(field.base.span, fmt.sprintf(
+				"cannot call pointer method '%s' on non-addressable value", name,
+			))
+			return nil
+		}
+		call.auto_addr = true
+		c.note_address_taken(field.base)
+	} else {
+		call.auto_deref = !sig.receiver.is_pointer() && receiver.is_pointer()
+	}
+	if !for_call {
+		c.res.bound_methods[field] = &BoundMethod{func: func, auto_addr: call.auto_addr, auto_deref: call.auto_deref}
+	}
+	c.res.expr_types[e] = c.types.func_of(sig.params, sig.result, sig.is_variadic)
+	return call
+}

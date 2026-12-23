@@ -1,0 +1,162 @@
+// Whether control reaches the end of a statement.
+
+import "baf/compiler/syntax"
+
+fn (c *Checker) any_expr_breaks(exprs []*syntax.Expr) bool {
+	for _, e := range exprs {
+		if c.expr_breaks(e) {
+			return true
+		}
+	}
+	return false
+}
+
+// Reports whether e has a `break` in a block of a `catch` or `or`, which leaves
+// the statement around it.
+fn (c *Checker) expr_breaks(e *syntax.Expr) bool {
+	if e == nil {
+		return false
+	}
+	switch e.node {
+	case .unary(n):
+		return c.expr_breaks(n.operand)
+	case .binary(n):
+		return c.expr_breaks(n.left) || c.expr_breaks(n.right)
+	case .call(n):
+		return c.expr_breaks(n.callee) || c.any_expr_breaks(n.args)
+	case .field(n):
+		return c.expr_breaks(n.base)
+	case .index(n):
+		return c.expr_breaks(n.base) || c.expr_breaks(n.index)
+	case .try_expr(n):
+		return c.expr_breaks(n.operand)
+	case .catch_expr(n):
+		return c.expr_breaks(n.operand) || c.any_breaks(n.handler)
+	case .or_expr(n):
+		return c.expr_breaks(n.operand) || c.expr_breaks(n.fallback) || c.any_breaks(n.fallback_block)
+	default:
+		return false
+	}
+}
+
+fn (c *Checker) any_breaks(block *syntax.Block) bool {
+	if block == nil {
+		return false
+	}
+	for _, s := range block.stmts {
+		if c.breaks(s) {
+			return true
+		}
+	}
+	return false
+}
+
+// Reports whether stmt has a `break` that leaves the statement around it.
+fn (c *Checker) breaks(stmt *syntax.Stmt) bool {
+	if stmt == nil {
+		return false
+	}
+	switch stmt.node {
+	case .break_stmt:
+		return true
+	case .short_var(n):
+		return c.expr_breaks(n.init)
+	case .var_decl(n):
+		return c.expr_breaks(n.init)
+	case .assign(n):
+		return c.expr_breaks(n.target) || c.expr_breaks(n.value)
+	case .multi_assign(n):
+		return c.any_expr_breaks(n.values)
+	case .return_stmt(n):
+		return c.any_expr_breaks(n.values)
+	case .expr(e):
+		return c.expr_breaks(e)
+	case .block(b):
+		return c.any_breaks(b)
+	case .if_stmt(n):
+		return c.breaks(n.init) || c.expr_breaks(n.cond) || c.any_breaks(n.then_block) || c.breaks(n.else_stmt)
+	case .comptime_if(n):
+		if c.res.comptime_if_taken[stmt] {
+			return c.any_breaks(n.then_block)
+		}
+		return c.breaks(n.else_stmt)
+	case .comptime_for(_):
+		for _, block := range c.res.unrolled_blocks[stmt] {
+			if c.any_breaks(block) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+// Reports whether control never reaches the end of block. See ends.
+fn (c *Checker) block_ends(block *syntax.Block, allow_break bool) bool {
+	for _, s := range block.stmts {
+		if c.ends(s, allow_break) {
+			return true
+		}
+	}
+	return false
+}
+
+// Reports whether control never reaches the end of stmt, because it returns or
+// panics, or if allow_break is set, breaks or continues.
+fn (c *Checker) ends(stmt *syntax.Stmt, allow_break bool) bool {
+	if stmt == nil {
+		return false
+	}
+	switch stmt.node {
+	case .return_stmt(_):
+		return true
+	case .break_stmt, .continue_stmt:
+		return allow_break
+	case .block(b):
+		return c.block_ends(b, allow_break)
+	case .if_stmt(n):
+		return n.else_stmt != nil && c.block_ends(n.then_block, allow_break) && c.ends(n.else_stmt, allow_break)
+	case .comptime_if(n):
+		if c.res.comptime_if_taken[stmt] {
+			return c.block_ends(n.then_block, allow_break)
+		}
+		return c.ends(n.else_stmt, allow_break)
+	case .comptime_for(_):
+		for _, block := range c.res.unrolled_blocks[stmt] {
+			if c.block_ends(block, allow_break) {
+				return true
+			}
+		}
+		return false
+	case .switch_stmt(_):
+		covers_all := c.res.exhaustive_switches[stmt]
+		for _, clause := range c.res.switch_cases[stmt] {
+			covers_all = covers_all || clause.is_default
+			ends := false
+			for _, s := range clause.body {
+				if c.breaks(s) {
+					return false
+				}
+				ends = ends || c.ends(s, allow_break)
+			}
+			if !ends {
+				return false
+			}
+		}
+		return covers_all
+	case .expr(e):
+		return c.is_panic(e)
+	default:
+		return false
+	}
+}
+
+// Reports whether e is a call of the builtin panic.
+fn (c *Checker) is_panic(e *syntax.Expr) bool {
+	if e == nil || e.as_call() == nil {
+		return false
+	}
+	call := c.res.calls[e.as_call()]
+	return call != nil && call.kind == .builtin_panic
+}
