@@ -1,104 +1,6 @@
-// The stacks of tasks on AArch64, where LLVM has no split-stack prologues.
-//
-// Each stack reserves 64 MiB of address space but starts with only its top
-// 64 KiB accessible. When a task touches the page below that, the fault handler
-// opens more and the task goes on. Compiled code probes each page of a large
-// frame, so running past the end hits the lowest page, which reports a stack
-// overflow. A finished task gives the pages that it grew back to the kernel,
-// so a cached stack holds no more than a shallow task touches.
+// How functions on AArch64 continue on the next segment of a stack.
 
-import (
-	"sys"
-	"unsafe"
-)
-
-const task_mapping u64 = 67112960 // max_task_stack and a guard page
-const initial_stack u64 = 65536
-const stack_growth u64 = 1048576
-const madvise_dont_need u64 = 4
-
-type Segment struct {
-	unused u64
-}
-
-type TaskStack struct {
-	base u64
-	// The lowest accessible address.
-	low  u64
-}
-
-type StackCache struct {
-	unused u64
-}
-
-runtime fn (t *Task) make_stack(w *Worker) bool {
-	// The kernel only provides pages that are touched, so this costs address space.
-	base := map_with(task_mapping, map_private_anonymous | map_no_reserve)
-	if base == 0 {
-		return false
-	}
-	if sys.syscall3(sys_mprotect, base, task_mapping - initial_stack, 0) != 0 {
-		unmap_pages(base, task_mapping)
-		return false
-	}
-	t.stack = TaskStack{base: base, low: base + task_mapping - initial_stack}
-	return true
-}
-
-runtime fn (t *Task) reset_stack() void {}
-
-runtime fn stack_segment() u64 {
-	return 0
-}
-
-runtime fn set_stack_segment(segment u64, limit u64) void {}
-
-runtime fn (t *Task) stack_top() u64 {
-	return t.stack.base + task_mapping
-}
-
-runtime fn (t *Task) trim_stack(w *Worker) void {}
-
-runtime fn (t *Task) free_stack(w *Worker) void {
-	unmap_pages(t.stack.base, task_mapping)
-}
-
-// Runs at the end of a task, on its stack. All live frames are in the part
-// that stays accessible.
-runtime fn (t *Task) close_stack() void {
-	low := t.stack.low
-	initial_low := t.stack.base + task_mapping - initial_stack
-	if low >= initial_low {
-		return
-	}
-	_ = sys.syscall3(sys_madvise, low, initial_low - low, madvise_dont_need)
-	if sys.syscall3(sys_mprotect, low, initial_low - low, 0) == 0 {
-		t.stack.low = initial_low
-	}
-}
-
-// Handles a fault at addr. Returns false if it is not below the stack.
-runtime fn (t *Task) grow_stack(addr u64, context u64) bool {
-	end := t.stack.base + page_size
-	if addr < t.stack.base || addr >= t.stack.low {
-		return false
-	}
-	if addr < end {
-		pc, fp := fault_position(context)
-		report_overflow("stack overflow (task stack limit is 64 MiB)", pc, fp)
-	}
-	low := addr & (0 - page_size)
-	if low - end > stack_growth {
-		low -= stack_growth
-	} else {
-		low = end
-	}
-	if sys.syscall3(sys_mprotect, low, t.stack.low - low, prot_read_write) != 0 {
-		report_no_stack_memory()
-	}
-	t.stack.low = low
-	return true
-}
+import "unsafe"
 
 // Returns the program counter and the frame pointer of a signal's ucontext.
 runtime fn fault_position(context u64) (u64, u64) {
@@ -107,7 +9,133 @@ runtime fn fault_position(context u64) (u64, u64) {
 	return load_word(registers + 32 * 8), load_word(registers + 29 * 8)
 }
 
-// Whether pc is in code that adds a segment to a task's stack.
+// Called by the check at the start of a function when its frame does not fit
+// above the stack limit (see compiler/codegen/stack_checks.baf). x17 has the
+// address of two 32-bit words, the size of the frame and that of its stack
+// arguments, which the function's body follows. x30 is still the return address
+// of the function.
+//
+// On the current segment, this leaves a frame record whose return address is
+// the function's caller, so that walks along the frame pointers pass through.
+// It copies the stack arguments to the top of the next segment and calls the
+// body there. When the body returns, it switches back and returns to the caller.
+//
+// Only x16 and x17 are free at the start. The callers of functions with
+// @hint.preserve_most also keep values in x9 to x15.
+//
+// The offsets are those of Task.segment (8), Task.stack_guard (16),
+// Worker.current (8), Worker.scheduler_sp (24), Worker.stack_guard (112), and
+// in Segment those of previous (0), next (8), limit (16), top (24) and
+// old_sp (32).
+asm fn __morestack() void {
+	"stp x29, x30, [sp, #-96]!" // the frame record
+	"mov x29, sp"
+	"stp x9, x10, [x29, #16]"
+	"stp x11, x12, [x29, #32]"
+	"stp x13, x14, [x29, #48]"
+	"stp x15, x17, [x29, #64]"
+	"mrs x16, tpidr_el0"
+	"ldr x9, [x16, #8]" // the task
+	"ldr x10, [x9, #8]" // its segment
+	"ldr x11, [x10, #8]" // the next one
+	"ldp w12, w13, [x17]"
+	"add x14, x12, x13"
+	"add x14, x14, #32" // the bytes needed above its limit
+	"cbz x11, 2f"
+	"ldr x15, [x11, #24]"
+	"ldr x10, [x11, #16]"
+	"sub x15, x15, x10"
+	"cmp x15, x14"
+	"b.hs 3f"
+	// Get another segment, on the scheduler's stack, which is idle while a task runs.
+	"2:"
+	"str xzr, [x16, #112]"
+	"ldr x10, [x16, #24]"
+	"sub x10, x10, #256"
+	"and x10, x10, #-16"
+	"mov sp, x10"
+	"stp x0, x1, [sp, #-208]!"
+	"stp x2, x3, [sp, #16]"
+	"stp x4, x5, [sp, #32]"
+	"stp x6, x7, [sp, #48]"
+	"str x8, [sp, #64]"
+	"stp q0, q1, [sp, #80]"
+	"stp q2, q3, [sp, #112]"
+	"stp q4, q5, [sp, #144]"
+	"stp q6, q7, [sp, #176]"
+	"mov x0, x9"
+	"mov x1, x14"
+	"mov x2, x29"
+	"mov x3, x17"
+	"bl baf_morestack_slow"
+	"mov x11, x0"
+	"ldp q0, q1, [sp, #80]"
+	"ldp q2, q3, [sp, #112]"
+	"ldp q4, q5, [sp, #144]"
+	"ldp q6, q7, [sp, #176]"
+	"ldr x8, [sp, #64]"
+	"ldp x6, x7, [sp, #48]"
+	"ldp x4, x5, [sp, #32]"
+	"ldp x2, x3, [sp, #16]"
+	"ldp x0, x1, [sp]"
+	"mov sp, x29"
+	"mrs x16, tpidr_el0"
+	"ldr x9, [x16, #8]"
+	"ldr x17, [x29, #72]"
+	"ldr w13, [x17, #4]"
+	// Switch to the segment at x11.
+	"3:"
+	"str x29, [x11, #32]"
+	"str x11, [x9, #8]"
+	"ldr x10, [x11, #16]"
+	"str x10, [x9, #16]"
+	"str x10, [x16, #112]"
+	"ldr x10, [x11, #24]"
+	"sub x10, x10, x13"
+	"and x10, x10, #-16" // where the stack arguments go
+	"mov sp, x10"
+	"add x12, x29, #96"
+	"4:"
+	"cbz x13, 5f"
+	"sub x13, x13, #8"
+	"ldr x14, [x12, x13]"
+	"str x14, [x10, x13]"
+	"b 4b"
+	"5:"
+	"add x16, x17, #8" // the body
+	"ldp x9, x10, [x29, #16]"
+	"ldp x11, x12, [x29, #32]"
+	"ldp x13, x14, [x29, #48]"
+	"ldr x15, [x29, #64]"
+	"blr x16"
+	// The results may be in x0 to x7 and v0 to v7, and the task may have moved to
+	// another worker meanwhile.
+	"stp x9, x10, [x29, #80]"
+	"mrs x16, tpidr_el0"
+	"ldr x9, [x16, #8]"
+	"ldr x10, [x9, #8]"
+	"ldr x10, [x10]"
+	"str x10, [x9, #8]"
+	"ldr x17, [x10, #16]"
+	"str x17, [x9, #16]"
+	"str x17, [x16, #112]"
+	"mov sp, x29"
+	"ldp x9, x10, [sp, #80]"
+	"ldp x29, x30, [sp], #96"
+	"ret"
+	".globl baf_morestack_end"
+	"baf_morestack_end:"
+}
+
+extern runtime fn baf_morestack_end() void
+
+// Tells the checks of functions on this worker where __morestack is.
+runtime fn (w *Worker) init_stack_checks() void {
+	w.morestack = unsafe.func_addr(__morestack)
+}
+
+// Whether pc is in __morestack, whose frame record can be anywhere relative to
+// the next one.
 runtime fn grows_stack(pc u64) bool {
-	return false
+	return pc >= unsafe.func_addr(__morestack) && pc < unsafe.func_addr(baf_morestack_end)
 }

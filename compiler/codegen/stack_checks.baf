@@ -1,0 +1,280 @@
+// The checks for stack space on AArch64, for which LLVM has no split-stack
+// prologue. Each function starts with instructions that compare the stack
+// pointer, less the function's frame, with the limit in the thread's header,
+// and go to the runtime's __morestack if the frame does not fit.
+//
+// LLVM emits them as prologue data. It decides on the size of a frame only when
+// it generates the function's code, and reports it as a warning. So the object
+// file is written with a placeholder, which is then replaced.
+
+import (
+	"baf/compiler/llvm"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+const check_words i64 = 11
+const check_size i64 = 44
+
+// The offsets of Worker.stack_guard and Worker.morestack in the runtime are 112 and 104.
+const check_code [check_words]u32 = [check_words]u32{
+	0xd53bd050, // mrs x16, tpidr_el0
+	0xf9403a10, // ldr x16, [x16, #112]
+	0, // sub x17, sp, the size of the frame
+	0xeb10023f, // cmp x17, x16
+	0x540000e2, // b.hs to the function's body
+	0xd53bd050, // mrs x16, tpidr_el0
+	0xf9403610, // ldr x16, [x16, #104]
+	0x10000051, // adr x17, the next word but one
+	0xd61f0200, // br x16
+	0, // the size of the frame
+	0, // the size of the arguments on the stack
+}
+
+const skip_check u32 = 0x1400000b // b to the function's body
+
+// A function that calls nothing may use this much of a segment's reserve.
+const max_unchecked_frame i64 = 256
+
+// Counts the registers that a value takes: general ones, floating-point ones,
+// and vectors that take 16 bytes on the stack.
+type RegisterCount struct {
+	general i64
+	float   i64
+	vector  i64
+}
+
+fn (r *RegisterCount) add(ty *llvm.Type) void {
+	if ty.is_struct() {
+		for i := range ty.field_count() {
+			r.add(ty.field(i))
+		}
+	} else if ty.is_array() {
+		for i := 0; i < i64(ty.array_len()); i++ {
+			r.add(ty.elem())
+		}
+	} else if ty.is_vector() {
+		r.vector++
+	} else if ty.is_float() {
+		r.float++
+	} else if ty.is_integer() {
+		r.general += (ty.int_width() + 63) / 64
+	} else {
+		r.general++
+	}
+}
+
+// Returns the most bytes that the arguments of a function take on the stack. It
+// may be a little more than they do, since the frame record of the caller follows.
+fn stack_argument_bytes(func *llvm.Value) i64 {
+	r := RegisterCount{}
+	for _, ty := range func.value_type().params() {
+		r.add(ty)
+	}
+	bytes := 0
+	if r.general > 8 {
+		bytes += (r.general - 8) * 8
+	}
+	if r.float + r.vector > 8 {
+		size := 8
+		if r.vector > 0 {
+			size = 16
+		}
+		bytes += (r.float + r.vector - 8) * size
+	}
+	return bytes
+}
+
+// Writes the object file, with a check at the start of each function.
+fn (g *Generator) write_checked_object(path str) error {
+	count := 0
+	for _, func := range g.mod.defined_functions() {
+		if func.has_attr(g.attrs.naked) || func.has_string_attr("baf-no-split-stack") {
+			continue
+		}
+		words := make([]*llvm.Value, check_words)
+		for i, word := range check_code {
+			words[i] = g.i32_ty.uint(u64(word))
+		}
+		words[check_words - 1] = g.i32_ty.int(stack_argument_bytes(func))
+		func.set_prologue(g.i32_ty.const_array(words))
+		g.set_string_attr(func, "warn-stack-size", "0")
+		count++
+	}
+	g.ctx.watch_messages(count + 16)
+	failure := g.machine.write_object(g.mod, path)
+	messages, is_complete := g.ctx.take_messages()
+	if failure != nil {
+		return failure
+	}
+	if !is_complete {
+		return errors.new("LLVM reported too many messages")
+	}
+	frames := map[str]i64{}
+	for _, message := range messages {
+		name, size, ok := parse_frame_size(message)
+		if !ok {
+			return errors.new(message)
+		}
+		frames[name] = size
+	}
+	object := ObjectFile{data: try os.read_file(path)}
+	try object.set_frame_sizes(frames, count)
+	return os.write_file(path, object.data, 0x180)
+}
+
+// Parses "... stack frame size (32) exceeds limit (0) in function 'name'".
+fn parse_frame_size(message str) (str, i64, bool) {
+	_, rest, found := strings.cut(message, "stack frame size (")
+	digits, tail, has_size := strings.cut(rest, ") exceeds limit (0) in function '")
+	if !found || !has_size || !strings.has_suffix(tail, "'") {
+		return "", 0, false
+	}
+	size := strconv.atoi(digits) catch {
+		return "", 0, false
+	}
+	return tail[:len(tail) - 1], size, true
+}
+
+// An ELF object file for a 64-bit little-endian processor.
+type ObjectFile struct {
+	data []u8
+}
+
+fn (o *ObjectFile) u16_at(at i64) i64 {
+	return i64(binary.little_endian().u16(o.data[at:]))
+}
+
+fn (o *ObjectFile) u32_at(at i64) u32 {
+	return binary.little_endian().u32(o.data[at:])
+}
+
+fn (o *ObjectFile) put_u32(at i64, value u32) void {
+	binary.little_endian().put_u32(o.data[at:], value)
+}
+
+fn (o *ObjectFile) i64_at(at i64) i64 {
+	return i64(binary.little_endian().u64(o.data[at:]))
+}
+
+// Returns the offset in the file of the header of section i.
+fn (o *ObjectFile) section(i i64) i64 {
+	return o.i64_at(40) + i * 64
+}
+
+fn (o *ObjectFile) name_at(at i64) str {
+	end := at
+	for o.data[end] != 0 {
+		end++
+	}
+	return str(o.data[at:end])
+}
+
+fn (o *ObjectFile) has_check(at i64, size i64) bool {
+	if size < check_size {
+		return false
+	}
+	for _, i := range []i64{0, 1, 3, 4, 5, 6, 7, 8} {
+		if o.u32_at(at + i * 4) != check_code[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Calls use with the name, the offset in the file and the size of each function that has a check.
+fn (o *ObjectFile) each_check(use fn(str, i64, i64) void) error {
+	section_count := o.u16_at(60)
+	if section_count == 0 {
+		section_count = o.i64_at(o.section(0) + 32) // There are too many for the header.
+	}
+	for i := 0; i < section_count; i++ {
+		table := o.section(i)
+		if o.u32_at(table + 4) != 2 { // SHT_SYMTAB
+			continue
+		}
+		symbols := o.i64_at(table + 24)
+		names := o.i64_at(o.section(i64(o.u32_at(table + 40))) + 24)
+		for at := symbols; at < symbols + o.i64_at(table + 32); at += 24 {
+			index := o.u16_at(at + 6)
+			if o.data[at + 4] & 15 != 2 || index == 0 { // STT_FUNC, SHN_UNDEF
+				continue
+			}
+			if index >= 0xff00 {
+				return errors.new("the object file has too many sections")
+			}
+			start := o.i64_at(o.section(index) + 24) + o.i64_at(at + 8)
+			size := o.i64_at(at + 16)
+			if o.has_check(start, size) {
+				use(o.name_at(names + i64(o.u32_at(at))), start, size)
+			}
+		}
+	}
+	return nil
+}
+
+// Reports whether the code between two offsets has a call.
+fn (o *ObjectFile) has_call(at i64, end i64) bool {
+	for ; at < end; at += 4 {
+		word := o.u32_at(at)
+		if word & 0xfc000000 == 0x94000000 || word & 0xfffffc1f == 0xd63f0000 { // bl, blr
+			return true
+		}
+	}
+	return false
+}
+
+// Fills in the frame sizes of all functions with checks. Those that LLVM did
+// not report have no frame.
+fn (o *ObjectFile) set_frame_sizes(frames map[str]i64, count i64) error {
+	checks := 0
+	reported := 0
+	err := o.each_check((name, at, size) => {
+		frame, has_frame := frames[name]
+		if has_frame {
+			reported++
+		}
+		checks++
+		if frame <= max_unchecked_frame && !o.has_call(at + check_size, at + size) {
+			o.put_u32(at, skip_check)
+		}
+		o.put_u32(at + 8, subtract_frame(frame))
+		o.put_u32(at + 36, u32(frame))
+	})
+	if err != nil {
+		return err
+	}
+	if checks != count || reported != len(frames) {
+		return errors.new(fmt.sprintf(
+			"found %d of %d stack checks and %d of %d frame sizes", checks, count, reported, len(frames),
+		))
+	}
+	return nil
+}
+
+// Returns the instruction that sets x17 to the stack pointer less the size of a
+// frame, which is rounded up if it does not fit the instruction.
+fn subtract_frame(size i64) u32 {
+	if size < 4096 {
+		return 0xd10003f1 | u32(size) << 10 // sub x17, sp, #size
+	}
+	pages := (size + 4095) / 4096
+	if pages < 4096 {
+		return 0xd14003f1 | u32(pages) << 10 // sub x17, sp, #pages, lsl #12
+	}
+	return 0xd2800011 // mov x17, #0, which is below the limit of any task
+}
+
+// Returns a copy of an object file in which no function checks for stack
+// space, for programs whose thread pointer belongs to the C library.
+pub fn without_stack_checks(object []u8) ([]u8, error) {
+	o := ObjectFile{data: append([]u8{}, ...object)}
+	err := o.each_check((_, at, _) => {
+		o.put_u32(at, skip_check)
+	})
+	return o.data, err
+}
