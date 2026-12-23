@@ -1,0 +1,141 @@
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"sys"
+	"unsafe"
+)
+
+const poll_in i16 = 1
+
+type PollFile struct {
+	fd      i32
+	events  i16
+	revents i16
+}
+
+// A package whose tests another process of the compiler builds and runs.
+type PackageRun struct {
+	path    str
+	process *exec.Process
+	pidfd   i64
+	stdout  *os.File
+	stderr  *os.File // stdout if both go to the same place, to keep their order
+	is_done bool
+	status  i64
+}
+
+// Tests each package in a process of its own, a few at a time, and prints their
+// output in the order of the packages. The compiler cannot use tasks, since
+// LLVM's threads would not know them.
+fn test_in_parallel(packages []str, opts *Options) (SuiteResult, error) {
+	build_shared_runtime(packages[0], opts)
+	stdout, stdout_err := os.readlink("/proc/self/fd/1")
+	stderr, stderr_err := os.readlink("/proc/self/fd/2")
+	is_merged := stdout_err == nil && stderr_err == nil && stdout == stderr
+	result := SuiteResult{}
+	runs := []*PackageRun{}
+	active := []*PackageRun{}
+	printed := 0
+	for printed < len(packages) {
+		for len(runs) < len(packages) && len(active) < opts.jobs {
+			run := try start_package(packages[len(runs)], opts, is_merged)
+			runs = append(runs, run)
+			active = append(active, run)
+		}
+		active = try wait_for_package(active)
+		for printed < len(runs) && runs[printed].is_done {
+			run := runs[printed]
+			printed++
+			try run.print_output()
+			if run.status != 0 {
+				result.failed_packages++
+				if result.status == 0 {
+					result.status = run.status
+				}
+			}
+		}
+	}
+	return result, nil
+}
+
+// Builds the runtime that all programs share, so that not every process does it.
+fn build_shared_runtime(path str, opts *Options) void {
+	loaded := load_program(path, opts.mode, nil, true) catch {
+		return
+	}
+	runtime := open_cache().prepare_runtime(loaded.program) catch {
+		return
+	}
+	runtime.dispose()
+}
+
+fn start_package(path str, opts *Options, is_merged bool) (*PackageRun, error) {
+	profile := "--debug"
+	if opts.profile == .optimized {
+		profile = "--optimized"
+	}
+	run := &PackageRun{path: path, stdout: try memory_file("baf-test-stdout")}
+	run.stderr = run.stdout
+	if !is_merged {
+		run.stderr = try memory_file("baf-test-stderr")
+	}
+	args := []str{
+		"baf", "test", "--no-recursive", profile, "--cpu", opts.cpu,
+		"--results-fd", fmt.sprintf("%d", opts.results_fd), path,
+	}
+	run.process = try exec.start_process(
+		"/proc/self/exe", args, exec.ProcessOptions{stdout: run.stdout, stderr: run.stderr},
+	)
+	run.pidfd = sys.syscall3(sys.sys_pidfd_open, u64(run.process.pid), 0, 0)
+	return run, nil
+}
+
+// Waits until one of the packages is done. Returns the others.
+fn wait_for_package(active []*PackageRun) ([]*PackageRun, error) {
+	files := []PollFile{}
+	for _, run := range active {
+		files = append(files, PollFile{fd: i32(run.pidfd), events: poll_in})
+	}
+	// Without a pidfd, which kernels before 5.3 lack, wait for the oldest package.
+	files[0].revents = poll_in
+	if active[0].pidfd >= 0 {
+		files[0].revents = 0
+		_ = sys.syscall6(sys.sys_ppoll, unsafe.ptr_of(&files[0]).addr(), u64(len(files)), 0, 0, 8, 0)
+	}
+	running := []*PackageRun{}
+	for i, run := range active {
+		if files[i].revents == 0 {
+			running = append(running, run)
+			continue
+		}
+		state := try run.process.wait()
+		if run.pidfd >= 0 {
+			_ = sys.syscall1(sys.sys_close, u64(run.pidfd))
+		}
+		run.is_done = true
+		run.status = state.exit_code()
+		if !state.exited() {
+			run.status = 128 + state.signal()
+			_, _ = run.stdout.write_string("✗ " + run.path + "\n")
+			_, _ = run.stderr.write_string(fmt.sprintf("the compiler was ended by signal %d\n", state.signal()))
+		}
+	}
+	return running, nil
+}
+
+fn (run *PackageRun) print_output() error {
+	try print_file(run.stdout, os.stdout())
+	if run.stderr != run.stdout {
+		try print_file(run.stderr, os.stderr())
+	}
+	return nil
+}
+
+fn print_file(file *os.File, output *os.File) error {
+	defer file.close()
+	_ = try file.seek(0, os.seek_start)
+	_, _ = output.write(try io.read_all(file))
+	return nil
+}

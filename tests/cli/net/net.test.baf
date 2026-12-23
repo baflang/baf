@@ -1,0 +1,85 @@
+//! Networking that needs more than a test of std: programs without tasks,
+//! and errors of ServeMux.
+
+import (
+	"baf/tests/harness"
+	"os"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Runs in namespaces of its own with 127.0.0.1:53 for a fake server and a private resolv.conf.
+const run_dns str = "ip link set lo up && mount --bind resolv.conf /etc/resolv.conf && mount --bind hosts /etc/hosts || exit 1\n./server > ready &\nserver=$!\nfor i in $(seq 50); do\n\tgrep -q ready ready 2>/dev/null && break\n\tsleep 0.1\ndone\n./client\nkill $server\n"
+
+fn can_use_namespaces(dir *harness.Dir) bool {
+	for _, program := range []str{"unshare", "ip"} {
+		_, err := exec.look_path(program)
+		if err != nil {
+			return false
+		}
+	}
+	return dir.run("unshare", "-rmn", "true").status == 0
+}
+
+// The DNS stub resolver in a program that never spawns a task, where its
+// sockets block in the kernel and ppoll bounds its waits.
+fn test_dns_without_tasks(t *testing.T) void {
+	dir := harness.empty_dir()
+	defer dir.remove()
+	if !can_use_namespaces(dir) {
+		_, _ = os.stderr().write_string("skipped test_dns_without_tasks: no unprivileged namespaces\n")
+		return
+	}
+	for _, name := range []str{"server", "client"} {
+		harness.checkout().build(t, dir.join(name), "tests/e2e/dns_stub/" + name + ".baf")
+	}
+	dir.write("resolv.conf", "nameserver 127.0.0.1\nsearch search.test\noptions timeout:1 attempts:1\n")
+	dir.write("hosts", "127.0.0.1 localhost\n")
+	result := dir.run("unshare", "-rmn", "sh", "-c", run_dns)
+	want := []str{
+		"host.test: 192.0.2.1 2001:db8::1",
+		"HOST.test.: 192.0.2.1 2001:db8::1",
+		"big.test: 50 addresses, last 10.0.0.49",
+		"www: 192.0.2.5",
+		"missing.test: not found",
+		"quiet.test: timeout, waited 1-3 s",
+		"dial_udp udp6: net: dial host.test:53: network is unreachable (errno 101)",
+		"dial tcp4: net: dial 192.0.2.1:1: network is unreachable (errno 101)",
+	}
+	harness.equal(t, "lookups", harness.trim_newlines(result.text()), strings.join(want, "\n"))
+}
+
+// Deadlines and the HTTP client's timeouts in a program that never spawns a
+// task, against a server that accepts connections and stays silent.
+fn test_timeouts_without_tasks(t *testing.T) void {
+	dir := harness.project("net")
+	defer dir.remove()
+	dir.build(t, "server", "silent_server.baf")
+	dir.build(t, "client", "silent_client.baf")
+	output := os.create(dir.join("address")) catch err {
+		panic(err)
+	}
+	server := exec.start_process(dir.join("server"), []str{"server"}, exec.ProcessOptions{stdout: output}) catch err {
+		panic(err)
+	}
+	for i := 0; i < 500 && dir.read("address") == ""; i++ {
+		time.sleep(time.milliseconds(10))
+	}
+	result := dir.run("timeout", "20", dir.join("client"), harness.trim_newlines(dir.read("address")))
+	t.assert(server.kill() == nil, "cannot stop the server")
+	_, _ = server.wait()
+	want := "total: timed out\nheader: timed out\nhandshake: timed out\nsleep: timed out"
+	harness.check(t, result.printed(want), "timeouts", result)
+}
+
+// The methods of ServeMux and a nil handler return errors instead of panicking.
+fn test_http_errors(t *testing.T) void {
+	dir := harness.project("net")
+	defer dir.remove()
+	for _, name := range []str{"mux_err_invalid", "mux_err_dup", "http_nil_handler"} {
+		result := dir.cli("run", name + ".baf")
+		harness.check(t, result.failed_with("http:") && !result.failed_with("panic:"), name, result)
+	}
+}

@@ -1,0 +1,246 @@
+//! What `baf build` produces: profiles, IR, escape reports, stripped and
+//! static executables, and code that must or must not be there.
+
+import (
+	"baf/tests/harness"
+	"os"
+	"os/exec"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+fn matches(text str, pattern str) bool {
+	re := regexp.compile(pattern) catch err {
+		panic(err)
+	}
+	return re.matches(text)
+}
+
+// Returns the first line of text that a pattern matches, or -1.
+fn find_line(text str, pattern str) i64 {
+	for i, line := range strings.split(text, "\n") {
+		if matches(line, pattern) {
+			return i
+		}
+	}
+	return -1
+}
+
+fn emit_ir(t *testing.T, dir *harness.Dir, path str, profile str) str {
+	result := dir.cli("build", path, profile, "--emit-ir")
+	harness.check(t, result.status == 0, "build --emit-ir " + path, result)
+	return result.stdout
+}
+
+// Returns the attributes in some IR of the function that a pattern names.
+fn function_attributes(ir str, name str) str {
+	lines := strings.split(ir, "\n")
+	line := find_line(ir, "^define [^@]*@" + name + "\\([^{]*#[0-9]+")
+	if line < 0 {
+		return ""
+	}
+	_, rest, _ := strings.cut(lines[line], " #")
+	group, _, _ := strings.cut(rest, " ")
+	for _, attributes := range lines {
+		if strings.has_prefix(attributes, "attributes #" + group + " = ") {
+			return attributes
+		}
+	}
+	return ""
+}
+
+fn test_profiles(t *testing.T) void {
+	dir := harness.empty_dir()
+	defer dir.remove()
+	checkout := harness.checkout()
+	ir := emit_ir(t, checkout, "tests/e2e/fibonacci.baf", "--debug")
+	t.assert(matches(ir, "baf_fn_p[0-9]+_fib_rec"), "--emit-ir should show the debug build")
+
+	program := "tests/e2e/gc_optimization.baf"
+	optimized := checkout.cli("build", program, "--report-escapes", "-o", dir.join("optimized"))
+	debug := checkout.cli("build", program, "--debug", "--report-escapes", "-o", dir.join("debug"))
+	for _, profile := range []str{"optimized", "debug"} {
+		result := dir.run("./" + profile)
+		want := harness.trim_newlines(checkout.read("tests/e2e/gc_optimization." + profile + ".out"))
+		harness.check(t, result.printed(want), "baf build defaults to --optimized", result)
+	}
+	// Escapes are reported after stack promotion, with a source location.
+	has_line := (result harness.Result, line str, text str) => {
+		return matches(result.stderr, "gc_optimization\\.baf:" + line + ":[^\n]*" + regexp.quote_meta(text))
+	}
+	is_right := has_line(optimized, "70", "new(i64) escapes to heap") &&
+		has_line(optimized, "126", "variable 'current' escapes to heap") && !has_line(optimized, "58", "") &&
+		!has_line(optimized, "61", "")
+	harness.check(t, is_right, "escapes of the optimized build", optimized)
+	is_right = has_line(debug, "58", "new(i64) escapes to heap (debug build)") &&
+		has_line(debug, "61", "variable 'x' escapes to heap (debug build)")
+	harness.check(t, is_right, "escapes of the debug build", debug)
+}
+
+fn test_report_escapes(t *testing.T) void {
+	dir := harness.project("codegen")
+	defer dir.remove()
+	with_report := dir.cli("build", dir.join("escape-report"), "--emit-ir", "--report-escapes")
+	plain := dir.cli("build", dir.join("escape-report"), "--emit-ir")
+	pattern := regexp.quote_meta(dir.join("escape-report/lib/lib.baf")) + ":1:[^\n]*variable 'value' escapes to heap"
+	harness.check(t, matches(with_report.stderr, pattern), "an escape in an imported generic function", with_report)
+	harness.check(t, plain.status == 0 && plain.stderr == "", "no report without the flag", plain)
+	t.assert(with_report.stdout == plain.stdout, "--report-escapes changed the IR")
+}
+
+// --strip, or strip in the [build] table of the root baf.toml, leaves out debug
+// info, and a panic says why there is no trace. --no-strip and baf run keep it.
+fn test_strip(t *testing.T) void {
+	dir := harness.empty_dir()
+	defer dir.remove()
+	dir.write("main.baf", harness.checkout().read("tests/e2e/panic_trace.baf"))
+	manifest := "name = \"strip_demo\"\n"
+	check := (what str, is_stripped bool, args ...str) void => {
+		dir.build(t, "program", ...append([]str{"main.baf"}, ...args))
+		has_debug_info := harness.has_section([]u8(dir.read("program")), ".debug_info")
+		t.assert(has_debug_info != is_stripped, what + ": wrong debug info")
+		if is_stripped {
+			want := "panic: index out of range [-1] with length 0\n    at strip_demo/main.baf:14:9 in Stack.top\n    (no stack trace: the program was built without debug info)\n"
+			harness.equal(t, what, dir.run("./program", "method").stderr, want)
+		}
+	}
+	dir.write("baf.toml", manifest)
+	check("baf build", false)
+	check("baf build --strip", true, "--strip")
+	dir.write("baf.toml", manifest + "\n[build]\nstrip = true\n")
+	check("[build] strip", true)
+	check("--no-strip", false, "--no-strip")
+	result := dir.cli("run", "main.baf", "--", "method")
+	harness.check(t, strings.contains(result.stderr, "in main"), "baf run never strips", result)
+	dir.write("baf.toml", manifest + "\n[build]\nstrip = \"yes\"\n")
+	result = dir.cli("build", "main.baf", "-o", "bad")
+	harness.check(t, result.failed_with("[build] 'strip' must be true or false"), "strip must be a boolean", result)
+}
+
+fn test_static_executable(t *testing.T) void {
+	dir := harness.empty_dir()
+	defer dir.remove()
+	harness.checkout().build(t, dir.join("program"), "tests/e2e/printf.baf")
+	program, err := os.read_file(dir.join("program"))
+	t.assert(err == nil && harness.is_static(program), "a program should need no dynamic linker")
+	// Only calling a C library makes it dynamic.
+	harness.checkout().build(t, dir.join("program"), "tests/e2e/link_c.baf")
+	program, err = os.read_file(dir.join("program"))
+	t.assert(err == nil && !harness.is_static(program), "a program that calls the C library should be dynamic")
+}
+
+// Returns the disassembly of a program, or an empty string without objdump.
+fn disassemble(t *testing.T, dir *harness.Dir, program str) str {
+	_, missing := exec.look_path("objdump")
+	if missing != nil {
+		return ""
+	}
+	result := dir.run("objdump", "-d", program)
+	t.assert(result.status == 0, "objdump failed")
+	return result.stdout
+}
+
+// Only a spawn that can run starts the task runtime: importing task, or os,
+// which imports it, does not.
+fn test_task_runtime(t *testing.T) void {
+	dir := harness.project("codegen")
+	defer dir.remove()
+	for _, name := range []str{"import_task", "spawn_task"} {
+		dir.build(t, name, name + ".baf")
+		result := dir.run("./" + name)
+		harness.check(t, result.status == 0, name, result)
+		code := disassemble(t, dir, name)
+		if code == "" {
+			continue
+		}
+		// x86-64 calls with call, aarch64 with bl.
+		starts := find_line(code, "(call|bl)[ \t].*<baf_task_init>") >= 0
+		t.assert(starts == (name == "spawn_task"), name + " and the task runtime")
+	}
+}
+
+// std/hint reaches the IR, and the slow paths of std/sync stay out of line.
+fn test_hints(t *testing.T) void {
+	ir := emit_ir(t, harness.checkout(), "tests/e2e/hints.baf", "--debug")
+	patterns := []str{
+		"define internal preserve_mostcc i64 @baf_fn_p[0-9]+_bump\\(",
+		"call preserve_mostcc i64 @baf_fn_p[0-9]+_bump\\(",
+		"@llvm\\.expect\\.i1\\(i1 %[^,]+, i1 false\\)",
+		"@llvm\\.expect\\.i1\\(i1 %[^,]+, i1 true\\)",
+	}
+	for _, pattern := range patterns {
+		t.assert(find_line(ir, pattern) >= 0, "the IR of hints.baf lacks " + pattern)
+	}
+	functions := map[str]str{
+		"baf_fn_p[0-9]+_grow": "cold noinline", "baf_mono_p[0-9]+_pick_[0-9]+": "cold noinline",
+		"baf_fn_p[0-9]+_twice": "noinline",
+	}
+	for name, want := range functions {
+		t.assert(strings.contains(function_attributes(ir, name), "{ " + want + " "), name + " should be " + want)
+	}
+	dir := harness.project("codegen")
+	defer dir.remove()
+	ir = emit_ir(t, dir, "hint_sync.baf", "--optimized")
+	for _, name := range []str{"lock_slow", "unlock_slow"} {
+		attributes := function_attributes(ir, "baf_m_p[0-9]+_Mutex_" + name)
+		t.assert(strings.contains(attributes, "cold noinline"), "sync.Mutex." + name + " should be cold and out of line")
+	}
+}
+
+// A function pushes its GC frame only on the path that can collect: here, once
+// the check that cannot has failed.
+fn test_frame_sinking(t *testing.T) void {
+	dir := harness.project("codegen")
+	defer dir.remove()
+	ir := emit_ir(t, dir, "frame_sinking.baf", "--optimized")
+	check := find_line(ir, "call i1 @baf_task_can_spin")
+	push := find_line(ir, "store ptr %gc.frame, ptr @baf_gc_top")
+	slow := find_line(ir, "call void @baf_task_sem_acquire")
+	t.assert(0 <= check && check < push && push < slow, "the frame should be pushed between the calls")
+}
+
+// Constant-time masks stay opaque and explicit secret clearing survives dead
+// store elimination. A clear of local storage may still be stack promoted.
+fn test_secrets(t *testing.T) void {
+	dir := harness.project("codegen")
+	defer dir.remove()
+	for _, profile := range harness.profiles() {
+		ir := emit_ir(t, dir, "secrets.baf", profile)
+		t.assert(find_line(ir, "call void @llvm\\.memset.*i1 true") >= 0, "lost a secret clear " + profile)
+		t.assert(find_line(ir, "asm \"\", \"=r,0\"") >= 0, "lost an opaque mask " + profile)
+	}
+	result := dir.cli("build", "secrets.baf", "-O", "--report-escapes", "-o", "wipe")
+	harness.check(t, !strings.contains(result.stderr, "variable 'secret' escapes"), "stack promotion", result)
+	result = dir.run("./wipe", "a")
+	harness.check(t, result.printed("97 0"), "secrets.baf", result)
+}
+
+// baf build defaults to a generic CPU, --cpu overrides it, and invalid names fail.
+fn test_cpu(t *testing.T) void {
+	dir := harness.project("codegen")
+	defer dir.remove()
+	dir.build(t, "default", "cpu.baf")
+	names := []str{"generic", "native"}
+	if is_x86_64 {
+		names = append(names, "x86-64-v3")
+	}
+	for _, name := range names {
+		dir.build(t, name, "cpu.baf", "--cpu", name)
+		result := dir.run("./" + name)
+		harness.check(t, result.printed("496"), "--cpu " + name, result)
+	}
+	t.assert(dir.read("default") == dir.read("generic"), "the default CPU should be generic")
+	if is_x86_64 {
+		if code := disassemble(t, dir, "generic"); code != "" {
+			t.assert(!strings.contains(code, "%ymm"), "generic code should not use AVX")
+			t.assert(strings.contains(disassemble(t, dir, "x86-64-v3"), "%ymm"), "code for x86-64-v3 should use AVX")
+		}
+	}
+	result := dir.cli("build", "cpu.baf", "--cpu", "nonexistent-cpu", "-o", "bad")
+	harness.check(t, result.failed_with("unknown target CPU 'nonexistent-cpu'"), "an unknown CPU", result)
+	result = dir.cli("build", "cpu.baf", "--cpu")
+	harness.check(t, result.status != 0, "--cpu without a name", result)
+	result = dir.cli("build", "cpu.baf", "--cpu", "")
+	harness.check(t, result.status != 0, "--cpu with an empty name", result)
+}

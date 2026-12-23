@@ -1,0 +1,130 @@
+//! Git dependencies. Git's insteadOf setting routes the HTTPS URLs that
+//! import paths stand for to repositories in the test's directory.
+
+import (
+	"baf/tests/harness"
+	"os"
+	"source"
+	"strings"
+	"testing"
+)
+
+const tools str = "example.test/text_tools"
+const url_scheme str = "https://"
+
+type Repositories struct {
+	t      *testing.T
+	dir    *harness.Dir
+	config str // the path of Git's configuration
+}
+
+fn (r *Repositories) git(args ...str) str {
+	result := r.dir.run("git", ...args)
+	harness.check(r.t, result.status == 0, "git " + strings.join(args, " "), result)
+	return result.output()
+}
+
+fn (r *Repositories) commit(repository str) void {
+	_ = r.git("-C", repository, "add", ".")
+	_ = r.git("-C", repository, "commit", "-qm", "change")
+}
+
+fn (r *Repositories) create(repository str) void {
+	_ = r.git("-C", repository, "init", "-q", "--template=")
+	r.commit(repository)
+}
+
+fn (r *Repositories) serve(repository str, path str) void {
+	key := "url.file://" + r.dir.join(repository) + ".insteadOf"
+	_ = r.git("config", "--file", r.config, "--add", key, url_scheme + path)
+}
+
+// Sets the only dependency of dep-app, as TOML.
+fn (r *Repositories) depend(path str, version str) void {
+	r.dir.write("dep-app/baf.toml", "name = \"dep_app\"\n[dependencies]\n\"" + path + "\" = " + version + "\n")
+}
+
+fn (r *Repositories) app(args ...str) harness.Result {
+	return r.dir.sub("dep-app").cli(...args)
+}
+
+@source.TrackCaller{}
+fn (r *Repositories) expect_output(revision str, want str) void {
+	r.depend(tools, "\"" + revision + "\"")
+	result := r.app("run", "dep_app")
+	harness.check(r.t, result.printed(want), "revision " + revision + " should print " + want, result)
+}
+
+fn test_git_dependencies(t *testing.T) void {
+	dir := harness.project("packages")
+	defer dir.remove()
+	dir = dir.with(
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + dir.join("gitconfig"), "GIT_CONFIG_COUNT=0",
+		"GIT_AUTHOR_NAME=Baf", "GIT_AUTHOR_EMAIL=baf@example.test", "GIT_COMMITTER_NAME=Baf",
+		"GIT_COMMITTER_EMAIL=baf@example.test",
+	)
+	r := &Repositories{t: t, dir: dir, config: dir.join("gitconfig")}
+	_ = r.git("config", "--file", r.config, "protocol.file.allow", "always")
+	r.serve("text-helper", "example.test/text-helper")
+	r.serve("text-tools", tools)
+	r.create("text-helper")
+	_ = r.git("-C", "text-helper", "tag", "v1.0.0")
+	r.create("text-tools")
+	_ = r.git("-C", "text-tools", "tag", "-am", "first release", "1.0.0")
+	dir.write("text-tools/detail/detail.baf", "pub fn value() i64 { return 30 }\n")
+	r.commit("text-tools")
+	untagged := r.git("-C", "text-tools", "rev-parse", "HEAD")
+	dir.write("text-tools/detail/detail.baf", "pub fn value() i64 { return 100 }\n")
+	r.commit("text-tools")
+	_ = r.git("-C", "text-tools", "branch", "release/next")
+	_ = r.git("-C", "text-tools", "branch", "1.0.0")
+
+	// A tag, a package below the root, and a dependency of the dependency.
+	r.expect_output("1.0.0", "42")
+	result := r.app("resolve-import", tools + "/detail")
+	is_below := strings.has_prefix(result.output(), dir.join("dep-app/.baf/deps/")) &&
+		strings.has_suffix(result.output(), "/text_tools/detail")
+	harness.check(t, result.status == 0 && is_below, "resolve-import of a dependency", result)
+	for _, path := range []str{"example.test/text-tools", "example.test/text-helper"} {
+		result = r.app("resolve-import", path)
+		harness.check(t, result.status != 0, path + " is not a declared dependency", result)
+	}
+	r.expect_output("release/next", "121")
+	r.expect_output("refs/heads/1.0.0", "121")
+	r.expect_output(untagged, "51")
+
+	r.depend(tools, "\"missing\"")
+	result = r.app("check", "dep_app")
+	message := "no Git tag or branch 'missing' found at " + url_scheme + tools
+	harness.check(t, result.failed_with(message), "a missing revision", result)
+
+	r.serve("text-tools", "example.test/text-tools")
+	r.depend("example.test/text-tools", "\"1.0.0\"")
+	result = r.app("resolve-import", "example.test/text-tools")
+	message = "dependency 'example.test/text-tools' has name '" + tools + "'"
+	harness.check(t, result.failed_with(message), "a dependency with another name", result)
+
+	r.depend(tools, "{ url = \"" + url_scheme + tools + "\", version = \"1.0.0\" }")
+	result = r.app("check", "dep_app")
+	message = "must be a Git tag, branch, or full commit hash string"
+	harness.check(t, result.failed_with(message), "a table as the version", result)
+
+	current, next := harness.versions()
+	if current != "0.0.0" {
+		_ = r.git("-C", "text-tools", "checkout", "-q", "-b", "needs-newer")
+		manifest := dir.read("text-tools/baf.toml")
+		dir.write("text-tools/baf.toml", "baf = \"" + next + "\"\n" + manifest)
+		r.commit("text-tools")
+		r.depend(tools, "\"needs-newer\"")
+		result = r.app("check", "dep_app")
+		is_reported := result.failed_with("dependency '" + tools + "' at revision 'needs-newer':") &&
+			result.failed_with("requires baf " + next + " or newer")
+		harness.check(t, is_reported, "a dependency that needs a newer baf", result)
+	}
+
+	// What was fetched once needs no network.
+	for _, repository := range []str{"text-tools", "text-helper"} {
+		t.assert(os.rename(dir.join(repository), dir.join(repository + ".offline")) == nil, "rename failed")
+	}
+	r.expect_output("release/next", "121")
+}

@@ -1,0 +1,678 @@
+import (
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"strings"
+	"testing"
+)
+
+// Compiles a program of one file, whose package is the one at std_path of the
+// standard library if that is not empty. Returns the IR, or the errors and false.
+fn compile(source str, std_path str, is_optimized bool) (str, bool) {
+	diag := &syntax.Diagnostics{}
+	failed := () (str, bool) => {
+		return diag.format("test.baf", false, false), false
+	}
+	file := syntax.parse(syntax.new_lexer(source, diag).tokenize(), diag, nil)
+	if diag.has_errors {
+		return failed()
+	}
+	prog := &sema.Program{packages: []*sema.SourcePackage{&sema.SourcePackage{
+		std_path: std_path, name: "main",
+		files: []*sema.SourceFile{
+			&sema.SourceFile{path: "test.baf", ast: file, imports: map[str]i64{}},
+		},
+	}}}
+	res := sema.check(prog, diag, "")
+	if diag.has_errors {
+		return failed()
+	}
+	runtime_code := RuntimeCode.separate
+	if std_path == "runtime" {
+		runtime_code = .whole
+	}
+	g := new_generator(prog, res, Options{
+		module: "test.baf", is_optimized: is_optimized, runtime_code: runtime_code,
+	}, diag)
+	defer g.dispose()
+	if !g.generate(false, is_optimized) {
+		return failed()
+	}
+	return g.ir(), true
+}
+
+fn must_compile(t *testing.T, source str, is_optimized bool) str {
+	ir, ok := compile(source, "", is_optimized)
+	t.assert(ok, ir)
+	if !ok {
+		return ""
+	}
+	return ir
+}
+
+// Returns the text of one function of a module, or an empty string. The
+// optimizer may have inlined it into the wrapper for its function value.
+fn function_text(ir str, name str) str {
+	marker := "@" + name + "("
+	if !strings.contains(ir, marker) {
+		marker = "@__baf_fnwrap_" + name + "_"
+	}
+	for _, part := range strings.split(ir, "\ndefine ")[1:] {
+		header, _, _ := strings.cut(part, "\n")
+		if strings.contains(header, marker) {
+			text, _, _ := strings.cut(part, "\n}")
+			return text
+		}
+	}
+	return ""
+}
+
+fn test_language_features(t *testing.T) void {
+	_ = must_compile(
+		t, "type Box<T> struct {\n" +
+		"    val T\n" +
+		"}\n" +
+		"fn (b *Box<T>) get() T {\n" +
+		"    return b.val\n" +
+		"}\n" +
+		"fn (b *Box<T>) transform<U>(f fn(T) U) Box<U> {\n" +
+		"    return Box<U>{val: f(b.val)}\n" +
+		"}\n" +
+		"fn swap<A, B>(a A, b B) (B, A) {\n" +
+		"    return b, a\n" +
+		"}\n" +
+		"fn forward_swap() (str, i64) {\n" +
+		"    return swap<i64, str>(7, \"hi\")\n" +
+		"}\n" +
+		"fn classify(n i64) i64 {\n" +
+		"    switch n {\n" +
+		"    case 0, 1:\n" +
+		"        return 10\n" +
+		"    default:\n" +
+		"        return 20\n" +
+		"    }\n" +
+		"}\n" +
+		"fn make_adder(base i64) fn(i64) i64 {\n" +
+		"    acc := base\n" +
+		"    return x => {\n" +
+		"        acc += x\n" +
+		"        return acc\n" +
+		"    }\n" +
+		"}\n" +
+		"fn noop() void {}\n" +
+		"fn main() void {\n" +
+		"    var nested Box<Box<i64>>\n" +
+		"    _ = nested\n" +
+		"    b := Box<i64>{val: 5}\n" +
+		"    defer noop()\n" +
+		"    s, n := forward_swap()\n" +
+		"    _ = s\n" +
+		"    _ = n\n" +
+		"    x, y := i64(1), i64(2)\n" +
+		"    x, y = y, x\n" +
+		"    f := make_adder(x)\n" +
+		"    _ = f(y)\n" +
+		"    m := b.get\n" +
+		"    _ = m()\n" +
+		"    mapped := b.transform<str>(v => \"ok\")\n" +
+		"    _ = mapped\n" +
+		"    _ = classify(1)\n" +
+		"    var nil_fn fn(i64) i64 = nil\n" +
+		"    _ = (nil_fn == nil)\n" +
+		"}\n",
+		false,
+	)
+}
+
+fn test_closures(t *testing.T) void {
+	_ = must_compile(
+		t, "fn op<K, V>(key K, values fn(K) V, f fn(V) void) void {\n" +
+		"    v := values(key)\n" +
+		"    f(v)\n" +
+		"}\n" +
+		"fn map_slice<T, U>(items []T, f fn(T) U) []U {\n" +
+		"    out := make([]U, 0, len(items))\n" +
+		"    for _, it := range items {\n" +
+		"        out = append(out, f(it))\n" +
+		"    }\n" +
+		"    return out\n" +
+		"}\n" +
+		"fn pipe<A, B, C>(x A, f fn(A) B, g fn(B) C) C {\n" +
+		"    return g(f(x))\n" +
+		"}\n" +
+		"fn consume(u u64) void {}\n" +
+		"fn apply(a, b u64, f fn(a, b u64) u64) u64 { return f(a, b) }\n" +
+		"fn main() void {\n" +
+		"    values := (key str) => u64(len(key))\n" +
+		"    op(\"foo\", values, v => consume(v))\n" +
+		"    op(\"foo\", values, (v) => consume(v))\n" +
+		"    op(\"foo\", values, (v u64) => { consume(v) })\n" +
+		"    nums := []i64{1, 2, 3}\n" +
+		"    doubled := map_slice(nums, x => x * 2)\n" +
+		"    _ = doubled\n" +
+		"    chained := pipe(10, x => x + 1, y => y * 2)\n" +
+		"    _ = chained\n" +
+		"    curry := (a i64) => (b i64) => a + b\n" +
+		"    _ = curry(1)(2)\n" +
+		"    zero := () => 42\n" +
+		"    _ = zero()\n" +
+		"    var result u64 = apply(2, 4, (a, b) => a + b)\n" +
+		"    result = apply(2, 4, (a, b) => 2 + 4)\n" +
+		"    result = apply(2, 4, (a, b) => { return (2 + 4) * a })\n" +
+		"    result, typed := 2 + 4, u64(3) + 1\n" +
+		"    _ = result + typed\n" +
+		"    nested_block := () => { return (x i64) => x }\n" +
+		"    _ = nested_block()(1)\n" +
+		"    blk := (x i64) => {\n" +
+		"        if x > 0 {\n" +
+		"            return x\n" +
+		"        }\n" +
+		"        return 0\n" +
+		"    }\n" +
+		"    _ = blk(5)\n" +
+		"}\n",
+		false,
+	)
+}
+
+fn test_errors_and_panics(t *testing.T) void {
+	ir := must_compile(
+		t, "type MyErr struct { msg str }\n" +
+		"pub fn (e *MyErr) error() str { return e.msg }\n" +
+		"fn error(code i64) i64 { return code + 1 }\n" +
+		"fn fail_if(bad bool) error {\n" +
+		"    if bad {\n" +
+		"        e := new(MyErr)\n" +
+		"        e.msg = \"bad\"\n" +
+		"        return e\n" +
+		"    }\n" +
+		"    return nil\n" +
+		"}\n" +
+		"fn must_pos(x i64) i64 {\n" +
+		"    switch {\n" +
+		"    case x > 0:\n" +
+		"        return x\n" +
+		"    default:\n" +
+		"        panic(\"non-positive\")\n" +
+		"    }\n" +
+		"}\n" +
+		"fn main() void {\n" +
+		"    var e error = fail_if(false)\n" +
+		"    _ = (e == nil)\n" +
+		"    _ = error(41)\n" +
+		"    _ = must_pos(1)\n" +
+		"    if false {\n" +
+		"        panic(42)\n" +
+		"        panic(true)\n" +
+		"        panic(nil)\n" +
+		"        panic(e)\n" +
+		"    }\n" +
+		"}\n",
+		false,
+	)
+	t.assert(strings.contains(ir, "baf_rt_panic_str"), "panic with text")
+	t.assert(strings.contains(ir, "baf_rt_panic_arg"), "panic with a value")
+}
+
+fn test_error_operators(t *testing.T) void {
+	_ = must_compile(
+		t, "type MyErr struct { msg str }\n" +
+		"pub fn (e *MyErr) error() str { return e.msg }\n" +
+		"fn new_err(s str) error { e := new(MyErr); e.msg = s; return e }\n" +
+		"fn get_num(x i64) (i64, error) {\n" +
+		"    if x < 0 { return 0, new_err(\"neg\") }\n" +
+		"    return x * 2, nil\n" +
+		"}\n" +
+		"fn get_pair(x i64) (i64, bool, error) {\n" +
+		"    if x == 0 { return 0, false, new_err(\"zero\") }\n" +
+		"    return x, x > 10, nil\n" +
+		"}\n" +
+		"fn check_only(ok bool) error {\n" +
+		"    if !ok { return new_err(\"fail\") }\n" +
+		"    return nil\n" +
+		"}\n" +
+		"fn lookup(k str) (i64, bool) {\n" +
+		"    if k == \"a\" { return 7, true }\n" +
+		"    return 0, false\n" +
+		"}\n" +
+		"fn maybe_ptr(ok bool) *MyErr {\n" +
+		"    if !ok { return nil }\n" +
+		"    return new(MyErr)\n" +
+		"}\n" +
+		"fn sum_two(a i64, b i64) (i64, error) {\n" +
+		"    return try get_num(a) + try get_num(b), nil\n" +
+		"}\n" +
+		"fn forward_void(flag bool) error {\n" +
+		"    defer get_num(1)\n" +
+		"    try check_only(flag)\n" +
+		"    n, big := try get_pair(5)\n" +
+		"    _ = n\n" +
+		"    _ = big\n" +
+		"    return nil\n" +
+		"}\n" +
+		"fn pair_gen<T>(v T, ok bool) (T, bool) { return v, ok }\n" +
+		"fn id_or<T>(v T, ok bool, fb T) T {\n" +
+		"    return pair_gen<T>(v, ok) or fb\n" +
+		"}\n" +
+		"fn main() void {\n" +
+		"    fallback := false\n" +
+		"    if !fallback {\n" +
+		"        _ = lookup(\"missing\") or 0\n" +
+		"    }\n" +
+		"    _ = lookup(\"a\") or 99\n" +
+		"    _ = lookup(\"a\") or panic(\"boom\")\n" +
+		"    _ = maybe_ptr(true) or new(MyErr)\n" +
+		"    _ = maybe_ptr(false) or nil\n" +
+		"    _ = maybe_ptr(true) or { return }\n" +
+		"    _ = maybe_ptr(true) or panic(\"nil ptr\")\n" +
+		"    check_only(true) catch {}\n" +
+		"    check_only(false) catch e { _ = e.error() }\n" +
+		"    check_only(false) catch _ {}\n" +
+		"    for i := i64(0); i < 3; i++ {\n" +
+		"        _ = get_num(i - 1) catch { continue }\n" +
+		"        _ = get_num(i) catch custom {\n" +
+		"            _ = custom.error()\n" +
+		"            break\n" +
+		"        }\n" +
+		"    }\n" +
+		"    _ = sum_two(1, 2) catch { return }\n" +
+		"    _ = forward_void(true)\n" +
+		"    _ = id_or<i64>(5, true, 0)\n" +
+		"    fn_val := (x i64) (i64, bool) => { return x, x > 0 }\n" +
+		"    _ = fn_val(1) or 0\n" +
+		"}\n",
+		false,
+	)
+}
+
+fn test_void(t *testing.T) void {
+	_ = must_compile(
+		t, "fn step() void {}\n" +
+		"fn cleanup() void {}\n" +
+		"fn ret_void_call() void {\n" +
+		"    return step()\n" +
+		"}\n" +
+		"fn ret_void_with_defer() void {\n" +
+		"    defer cleanup()\n" +
+		"    return step()\n" +
+		"}\n" +
+		"fn ret_void_panic(cond bool) void {\n" +
+		"    if cond {\n" +
+		"        return panic(\"boom\")\n" +
+		"    }\n" +
+		"    return step()\n" +
+		"}\n" +
+		"fn wrap<T>(f fn() T) T {\n" +
+		"    return f()\n" +
+		"}\n" +
+		"fn comptime_wrap<T>(f fn() T) T {\n" +
+		"    comptime if is_same<T, void>() {\n" +
+		"        f()\n" +
+		"        return\n" +
+		"    } else {\n" +
+		"        return f()\n" +
+		"    }\n" +
+		"}\n" +
+		"type Runner<T> interface {\n" +
+		"    run() T\n" +
+		"}\n" +
+		"type VoidJob struct {}\n" +
+		"fn (v VoidJob) run() void { return step() }\n" +
+		"fn take_void_cb(cb fn() void) void { return cb() }\n" +
+		"fn main() void {\n" +
+		"    ret_void_call()\n" +
+		"    ret_void_with_defer()\n" +
+		"    ret_void_panic(false)\n" +
+		"    a := () => step()\n" +
+		"    b := () => { return step() }\n" +
+		"    c := () void => step()\n" +
+		"    d := () void => { return step() }\n" +
+		"    a(); b(); c(); d()\n" +
+		"    take_void_cb(() => step())\n" +
+		"    take_void_cb(() => { return step() })\n" +
+		"    wrap(step)\n" +
+		"    wrap<void>(step)\n" +
+		"    wrap(() => step())\n" +
+		"    wrap(() => { return step() })\n" +
+		"    comptime_wrap<void>(step)\n" +
+		"    _ = comptime_wrap<i64>(() => 42)\n" +
+		"    var r Runner<void> = VoidJob{}\n" +
+		"    r.run()\n" +
+		"}\n",
+		false,
+	)
+}
+
+fn test_safety_checks(t *testing.T) void {
+	ir := must_compile(
+		t, "type Pair struct { x i64 }\n" +
+		"fn (p Pair) get_x() i64 { return p.x }\n" +
+		"fn deref_read(p *Pair) i64 {\n" +
+		"    a := (*p).x\n" +
+		"    b := p.x\n" +
+		"    c := p.get_x()\n" +
+		"    return a + b + c\n" +
+		"}\n" +
+		"fn deref_write(p *i64, q *Pair) void {\n" +
+		"    *p = 7\n" +
+		"    q.x = *p\n" +
+		"}\n" +
+		"fn div_mod(a i64, b i64, c u64, d u64) i64 {\n" +
+		"    a /= b\n" +
+		"    a %= b\n" +
+		"    return (a / b) + (a % b) + i64(c / d) + i64(c % d)\n" +
+		"}\n" +
+		"fn shifts(a i64, b i64, c u64, d u64) i64 {\n" +
+		"    return (a << b) + (a >> b) + i64(c << d) + i64(c >> d)\n" +
+		"}\n" +
+		"fn main() void {\n" +
+		"    var p Pair\n" +
+		"    var n i64 = 1\n" +
+		"    deref_write(&n, &p)\n" +
+		"    _ = deref_read(&p)\n" +
+		"    _ = div_mod(10, 2, u64(10), u64(2))\n" +
+		"    _ = shifts(10, 2, u64(10), u64(2))\n" +
+		"}\n",
+		false,
+	)
+	for _, name := range []str{
+		"baf_rt_nil_ptr_panic", "baf_rt_div_zero_panic", "baf_rt_neg_shift_panic", "shift.in_range",
+		"div.overflow",
+	} {
+		t.assert(strings.contains(ir, name), name)
+	}
+}
+
+// Only code that the program can reach is compiled.
+fn test_unreachable_code(t *testing.T) void {
+	ir := must_compile(
+		t, "type Greeter interface {\n" +
+		"    greet() i64\n" +
+		"}\n" +
+		"type Box struct {\n" +
+		"    v i64\n" +
+		"}\n" +
+		"pub fn (b Box) greet() i64 { return b.v }\n" +
+		"pub fn (b Box) unused_method() i64 { return b.v + 1 }\n" +
+		"pub fn (b Box) bound_target() i64 { return b.v + 2 }\n" +
+		"fn unused_fn() i64 { return 999 }\n" +
+		"fn direct_fn() i64 { return 1 }\n" +
+		"fn fn_val_target() i64 { return 2 }\n" +
+		"fn defer_target() void {}\n" +
+		"fn global_init_target() i64 { return 3 }\n" +
+		"var g_cb fn() i64 = global_init_target\n" +
+		"fn main() void {\n" +
+		"    _ = direct_fn()\n" +
+		"    f := fn_val_target\n" +
+		"    _ = f()\n" +
+		"    b := Box{v: 4}\n" +
+		"    var g Greeter = b\n" +
+		"    _ = g.greet()\n" +
+		"    bm := b.bound_target\n" +
+		"    _ = bm()\n" +
+		"    defer defer_target()\n" +
+		"    _ = g_cb()\n" +
+		"}\n",
+		false,
+	)
+	for _, name := range []str{"unused_fn", "unused_method"} {
+		t.assert(!strings.contains(ir, name), name)
+	}
+	for _, name := range []str{
+		"baf_fn_p0_main", "baf_fn_p0_direct_fn", "baf_fn_p0_fn_val_target", "baf_m_p0_Box_greet",
+		"baf_m_p0_Box_bound_target", "baf_fn_p0_defer_target", "baf_fn_p0_global_init_target",
+		"baf_rt_init",
+	} {
+		t.assert(strings.contains(ir, name), name)
+	}
+
+	// Without an entry point, everything is.
+	ir = must_compile(t, "pub fn lib_helper(x i64) i64 { return x + 1 }\n", false)
+	t.assert(strings.contains(ir, "baf_fn_p0_lib_helper"), "library")
+}
+
+// An array stays on the stack if no slice of it outlives its scope.
+fn test_sliced_arrays(t *testing.T) void {
+	ir := must_compile(
+		t, "type Holder struct {\n" +
+		"    s []u8\n" +
+		"}\n" +
+		"fn sum(s []u8) i64 {\n" +
+		"    t := i64(0)\n" +
+		"    for _, b := range s {\n" +
+		"        t += i64(b)\n" +
+		"    }\n" +
+		"    return t\n" +
+		"}\n" +
+		"fn reassigned(n i64) i64 {\n" +
+		"    var a [32]u8\n" +
+		"    a[1] = 3\n" +
+		"    s := a[:]\n" +
+		"    s = s[:n]\n" +
+		"    return sum(s)\n" +
+		"}\n" +
+		"fn either(flag bool, n i64) i64 {\n" +
+		"    var a [16]u8\n" +
+		"    var b [16]u8\n" +
+		"    s := a[:]\n" +
+		"    if flag {\n" +
+		"        s = b[:]\n" +
+		"    }\n" +
+		"    if n > 16 {\n" +
+		"        s = make([]u8, n)\n" +
+		"    }\n" +
+		"    return sum(s)\n" +
+		"}\n" +
+		"fn per_iteration() i64 {\n" +
+		"    t := i64(0)\n" +
+		"    for i := 0; i < 3; i++ {\n" +
+		"        var a [8]u8\n" +
+		"        a[0] = u8(i)\n" +
+		"        t += sum(a[:])\n" +
+		"    }\n" +
+		"    return t\n" +
+		"}\n" +
+		"fn carried() i64 {\n" +
+		"    var previous []u8\n" +
+		"    t := i64(0)\n" +
+		"    for i := 0; i < 3; i++ {\n" +
+		"        var a [8]u8\n" +
+		"        a[0] = u8(i)\n" +
+		"        if previous != nil {\n" +
+		"            t += i64(previous[0])\n" +
+		"        }\n" +
+		"        previous = a[:]\n" +
+		"    }\n" +
+		"    return t\n" +
+		"}\n" +
+		"fn returned() []u8 {\n" +
+		"    var a [8]u8\n" +
+		"    return a[:]\n" +
+		"}\n" +
+		"fn stored(h *Holder) void {\n" +
+		"    var a [8]u8\n" +
+		"    h.s = a[:]\n" +
+		"}\n" +
+		"extern fn keep_n(f fn(i64) i64) void\n" +
+		"extern fn keep_flag(f fn(bool, i64) i64) void\n" +
+		"extern fn keep_0(f fn() i64) void\n" +
+		"extern fn keep_slice(f fn() []u8) void\n" +
+		"extern fn keep_holder(f fn(*Holder) void) void\n" +
+		"fn main() void {\n" +
+		"    keep_n(reassigned)\n" +
+		"    keep_flag(either)\n" +
+		"    keep_0(per_iteration)\n" +
+		"    keep_0(carried)\n" +
+		"    keep_slice(returned)\n" +
+		"    keep_holder(stored)\n" +
+		"}\n",
+		true,
+	)
+	for _, name := range []str{"baf_fn_p0_reassigned", "baf_fn_p0_per_iteration"} {
+		text := function_text(ir, name)
+		t.assert(text != "" && !strings.contains(text, "baf_gc_alloc"), name + text)
+	}
+	// Only the make is left.
+	either := function_text(ir, "baf_fn_p0_either")
+	t.assert(either != "" && !strings.contains(either, "tdesc_[16]u8"), either)
+	for _, name := range []str{"baf_fn_p0_carried", "baf_fn_p0_returned", "baf_fn_p0_stored"} {
+		t.assert(strings.contains(function_text(ir, name), "tdesc_[8]u8"), name)
+	}
+}
+
+// Zeroing a large local, copying it whole and copy() do not keep it on the heap.
+fn test_copied_locals(t *testing.T) void {
+	ir := must_compile(
+		t, "type State struct {\n" +
+		"    buf [64]u8\n" +
+		"    n i64\n" +
+		"}\n" +
+		"fn (s *State) put(data []u8) void {\n" +
+		"    s.n = copy(s.buf[:], data)\n" +
+		"}\n" +
+		"fn (s *State) reset() void {\n" +
+		"    *s = State{n: 1}\n" +
+		"}\n" +
+		"fn filled(data []u8) i64 {\n" +
+		"    var s State\n" +
+		"    s.reset()\n" +
+		"    s.put(data)\n" +
+		"    snapshot := s\n" +
+		"    snapshot.put(data[:1])\n" +
+		"    return s.n + i64(snapshot.buf[0])\n" +
+		"}\n" +
+		"fn copied_out(dst []u8) i64 {\n" +
+		"    var b [16]u8\n" +
+		"    b[0] = 1\n" +
+		"    return copy(dst, b[:])\n" +
+		"}\n" +
+		"extern fn keep(f fn([]u8) i64) void\n" +
+		"fn main() void {\n" +
+		"    keep(filled)\n" +
+		"    keep(copied_out)\n" +
+		"}\n",
+		true,
+	)
+	for _, name := range []str{"baf_fn_p0_filled", "baf_fn_p0_copied_out"} {
+		text := function_text(ir, name)
+		t.assert(text != "" && !strings.contains(text, "baf_gc_alloc"), name + text)
+	}
+}
+
+fn test_runtime_functions(t *testing.T) void {
+	// Declaring the task intrinsic and calling it makes this a program that uses tasks.
+	source := "type State struct {}\n" +
+		"type Node struct {\n" +
+		"    value i64\n" +
+		"    next *Node\n" +
+		"}\n" +
+		"intrinsic fn start_task(cancel u64, state *State, f fn() error, runner fn(*State, fn() error) void) void\n" +
+		"extern runtime fn baf_task_can_spin() bool\n" +
+		"fn run(s *State, f fn() error) void { _ = f() }\n" +
+		"fn spawn(s *State, f fn() error) void { start_task(0, s, f, run) }\n" +
+		"runtime fn find(n *Node, names []str, want str) i64 {\n" +
+		"    for n != nil {\n" +
+		"        for i := 0; i < len(names); i++ {\n" +
+		"            if names[i] == want && baf_task_can_spin() {\n" +
+		"                return n.value\n" +
+		"            }\n" +
+		"        }\n" +
+		"        for _, name := range names {\n" +
+		"            n.value += len(name)\n" +
+		"        }\n" +
+		"        n = n.next\n" +
+		"    }\n" +
+		"    return 0\n" +
+		"}\n" +
+		"fn caller(n *Node, names []str, want str) i64 { return find(n, names, want) }\n" +
+		"fn polls(names []str) i64 {\n" +
+		"    total := 0\n" +
+		"    for _, name := range names {\n" +
+		"        total += len(name)\n" +
+		"    }\n" +
+		"    return total\n" +
+		"}\n" +
+		"extern fn keep_lookup(f fn(*Node, []str, str) i64) void\n" +
+		"extern fn keep_polls(f fn([]str) i64) void\n" +
+		"fn main() void {\n" +
+		"    spawn(nil, () error => nil)\n" +
+		"    keep_lookup(find)\n" +
+		"    keep_lookup(caller)\n" +
+		"    keep_polls(polls)\n" +
+		"}\n"
+	// The optimizer inlines the poll, which leaves a load of the flag.
+	has_poll := (text str) => strings.contains(text, "baf_task_safepoint") ||
+		strings.contains(text, "stop_requested")
+	for _, is_optimized := range []bool{false, true} {
+		ir, ok := compile(source, "task", is_optimized)
+		t.assert(ok, ir)
+		t.assert(has_poll(function_text(ir, "baf_fn_p0_polls")), "ordinary functions poll")
+		for _, name := range []str{"baf_fn_p0_find", "baf_fn_p0_caller"} {
+			text := function_text(ir, name)
+			t.assert(text != "" && !has_poll(text), name + text)
+			for _, call := range []str{
+				"gc.frame", "baf_gc_top_slot", "baf_gc_write_barrier", "baf_gc_alloc",
+			} {
+				t.assert(!strings.contains(text, call), call)
+			}
+		}
+	}
+
+	// A system call in runtime-mode code must not tell the scheduler that it may block.
+	ir, ok := compile(
+		"intrinsic fn syscall1(num i64, a1 u64) i64\n" +
+		"runtime fn quiet() i64 { return syscall1(39, 0) }\n" +
+		"fn main() void { _ = quiet() }\n",
+		"sys", false,
+	)
+	t.assert(ok, ir)
+	text := function_text(ir, "baf_fn_p0_quiet")
+	t.assert(text != "" && !strings.contains(text, "baf_task_block"), text)
+}
+
+type ExportCase struct {
+	source   str
+	std_path str
+	want     str
+}
+
+fn test_exported_functions(t *testing.T) void {
+	for _, is_optimized := range []bool{false, true} {
+		ir, ok := compile(
+			"extern runtime fn baf_rt_memcmp(a *u8, b *u8, n i64) i32 { return i32(n) }\n" +
+			"extern fn baf_rt_join(a str, b str) str { return a + b }\n" +
+			"fn main() void { _ = \"a\" == \"b\" }\n",
+			"runtime", is_optimized,
+		)
+		t.assert(ok, ir)
+		// They have their own names, even when no Baf code calls them.
+		for _, name := range []str{"baf_rt_memcmp", "baf_rt_join"} {
+			text := function_text(ir, name)
+			t.assert(text != "" && !strings.has_prefix(text, "internal"), name + text)
+		}
+	}
+	for _, test := range []ExportCase{
+		{
+			source: "extern fn baf_f() void {}\nfn main() void {}\n", std_path: "",
+			want: "are reserved for the standard library's 'runtime' package",
+		},
+		{
+			source: "extern fn baf_f() void {}\nfn main() void {}\n", std_path: "sync",
+			want: "are reserved for the standard library's 'runtime' package",
+		},
+		{
+			source: "extern fn f() void {}\nfn main() void {}\n", std_path: "runtime",
+			want: "must have a name that starts with 'baf_'",
+		},
+		{
+			source: "extern runtime fn baf_f() *i64 { return new(i64) }\nfn main() void {}\n", std_path: "runtime",
+			want: "cannot use 'new'",
+		},
+		{
+			source: "extern fn baf_rt_memcmp(a i64) i32 { return 0 }\nfn main() void {}\n", std_path: "runtime",
+			want: "does not match its other declarations",
+		},
+	} {
+		errors, ok := compile(test.source, test.std_path, false)
+		t.assert(!ok && strings.contains(errors, test.want), errors)
+	}
+}

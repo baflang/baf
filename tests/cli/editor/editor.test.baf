@@ -1,0 +1,127 @@
+//! `baf check` for editors: unsaved files, escape hints and types to show on hover.
+
+import (
+	"baf/tests/harness"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"source"
+	"strings"
+	"testing"
+)
+
+const main_file str = "editor/main.baf"
+
+// Checks a file, some text for which an editor has not saved yet.
+fn check_unsaved(dir *harness.Dir, file str, text str, args ...str) harness.Result {
+	overlay := map[str]str{dir.join(file): text}
+	input := json.marshal_string(&overlay) catch err {
+		panic(err)
+	}
+	return dir.cli_with_input(input, ...append([]str{"check", dir.join(main_file), "--overlay"}, ...args))
+}
+
+fn test_overlay(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	result := check_unsaved(dir, "editor/dep/value.baf", "pub fn value() i64 { return true }\n")
+	is_located := strings.has_prefix(result.text(), dir.join("editor/dep/value.baf") + ":1:")
+	harness.check(t, is_located && result.failed_with("error:"), "an error in an unsaved file", result)
+	result = dir.cli_with_input("{}", "check", main_file, "--overlay")
+	harness.check(t, result.status == 0, "a package", result)
+	result = harness.checkout().cli_with_input("{}", "check", "tests/e2e/arithmetic.baf", "--overlay")
+	harness.check(t, result.status == 0, "a file by itself", result)
+}
+
+// Escape hints use the text in the editor and optimized stack promotion.
+fn test_escape_hints(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	result := check_unsaved(dir, main_file, dir.read("hover/escape.baf"), "--report-escapes")
+	path := dir.join(main_file)
+	has_hint := false
+	for _, line := range strings.split(result.text(), "\n") {
+		has_hint = has_hint || strings.has_prefix(line, path + ":2:") &&
+			strings.contains(line, "hint: variable 'value' escapes to heap")
+	}
+	harness.check(t, has_hint && !strings.contains(result.text(), path + ":6:"), "escape hints", result)
+}
+
+type Hover struct {
+	pub start      i64
+	pub end        i64
+	pub signatures []str
+}
+
+fn read_hovers(t *testing.T, dir *harness.Dir, source str) ([]Hover, harness.Result) {
+	result := check_unsaved(dir, main_file, source, "--hover-info")
+	hovers, err := json.decode<[]Hover>([]u8(result.stdout))
+	harness.check(t, err == nil, "hovers should be JSON", result)
+	return hovers, result
+}
+
+@source.TrackCaller{}
+fn expect_hover(t *testing.T, hovers []Hover, result harness.Result, start i64, end i64, signatures str) void {
+	for _, hover := range hovers {
+		if hover.start == start && hover.end == end && strings.join(hover.signatures, "|") == signatures {
+			return
+		}
+	}
+	harness.check(t, false, fmt.sprintf("no hover '%s' for bytes %d to %d", signatures, start, end), result)
+}
+
+// The parameters and the arrow of a lambda have the types that the call gives
+// them, even if another expression has an error.
+fn test_hover_lambda(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	source := dir.read("hover/callback.baf")
+	hovers, result := read_hovers(t, dir, source)
+	expected := [][]str{
+		[]str{"apply((", "a", "a u64"},
+		[]str{"apply((a, ", "b", "b u64"},
+		[]str{"apply((a, b) ", "=>", "fn(u64, u64) u64"},
+		[]str{"=> ", "a", "a u64"},
+		[]str{"=> a + ", "b", "b u64"},
+	}
+	for _, want := range expected {
+		start := strings.index(source, want[0]) + len(want[0])
+		expect_hover(t, hovers, result, start, start + len(want[1]), want[2])
+	}
+}
+
+// Every occurrence of a variable has its resolved type, also in a file without
+// lambdas. Imported names use the alias in the file.
+fn test_hover_variables(t *testing.T) void {
+	dir := harness.project("editor")
+	defer dir.remove()
+	expected := map[str]map[str]str{
+		"imports": map[str]str{"l": "l *logging.Logger", "m": "m *web.ServeMux"},
+		"closures": map[str]str{
+			"w": "w web.ResponseWriter", "r": "r *web.ServerRequest", "verb": "verb str",
+			"forward": "forward fn() void",
+		},
+		"locals": map[str]str{
+			"value": "value u64", "amount": "amount i64", "a": "a i64", "b": "b str", "found": "found u64",
+			"ok": "ok bool", "key": "key str", "item": "item u64",
+		},
+		"generics": map[str]str{
+			"x": "x i64|x str", "y": "y i64|y str", "option": "option Option<i64>",
+			"callback": "callback fn(...str) void", "payload": "payload i64",
+		},
+	}
+	for file, names := range expected {
+		source := dir.read("hover/" + file + ".baf")
+		hovers, result := read_hovers(t, dir, source)
+		for name, signatures := range names {
+			word := regexp.compile("\\b" + name + "\\b") catch err {
+				panic(err)
+			}
+			places := word.find_all(source, -1)
+			t.assert(len(places) > 0, name + " is not in " + file)
+			for _, place := range places {
+				expect_hover(t, hovers, result, place.start, place.end, signatures)
+			}
+		}
+	}
+}

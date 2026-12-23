@@ -1,0 +1,155 @@
+//! `baf test` and `baf bench`: discovery, failing tests, the signatures of
+//! benchmarks and allocation counts.
+
+import (
+	"baf/tests/harness"
+	"os"
+	"regexp"
+	"strings"
+	"testing"
+)
+
+fn contains_all(text str, parts ...str) bool {
+	for _, part := range parts {
+		if !strings.contains(text, part) {
+			return false
+		}
+	}
+	return true
+}
+
+// Returns the project in testdata, with files that no command should read.
+fn suite_project(t *testing.T) *harness.Dir {
+	dir := harness.project("test_bench")
+	ignored := []str{
+		"nested/ignored.test.baf", ".baf/deps/ignored.test.baf", "other-target/ignored.darwin.test.baf",
+		"other-target/ignored.darwin.bench.baf",
+	}
+	for _, path := range ignored {
+		dir.write("suite/" + path, "invalid source\n")
+	}
+	t.assert(os.symlink("group/child", dir.join("suite/linked-child")) == nil, "symlink failed")
+	return dir
+}
+
+fn test_packages(t *testing.T) void {
+	dir := harness.checkout()
+	for _, profile := range harness.profiles() {
+		result := dir.cli("test", "tests/e2e/calc_pkg", profile)
+		harness.check(t, result.printed("2 passed, 0 failed"), "calc_pkg " + profile, result)
+	}
+	result := dir.cli("bench", "std/encoding/json")
+	lines := strings.split(result.output(), "\n")
+	harness.check(t, result.status == 0 && len(lines) == 6, "bench std/encoding/json", result)
+	for _, name := range []str{"ser_skinny", "ser_wide", "ser_nested", "deser_skinny", "deser_wide", "deser_nested"} {
+		pattern := "^" + name + " +[0-9]+\\.[0-9]+ ns/op +[0-9]+\\.[0-9]+ B/op +[0-9]+\\.[0-9]+ allocs/op$"
+		re, err := regexp.compile(pattern)
+		is_found := false
+		for _, line := range lines {
+			is_found = is_found || err == nil && re.matches(line)
+		}
+		harness.check(t, is_found, "no result for " + name, result)
+	}
+}
+
+fn test_discovery(t *testing.T) void {
+	dir := suite_project(t)
+	defer dir.remove()
+	suite := dir.sub("suite")
+
+	// The working directory and all below it.
+	result := suite.cli("test")
+	harness.check(t, result.printed("3 passed, 0 failed"), "baf test", result)
+	result = suite.cli("test", "--jobs", "1")
+	harness.check(t, result.printed("3 passed, 0 failed"), "baf test --jobs 1", result)
+	result = suite.cli("bench")
+	is_complete := contains_all(result.stdout, "root_suite ", "child_suite ", "dedicated ", "only ") &&
+		!strings.contains(result.stdout, "linked-child") && !strings.contains(result.stdout, "tests-only") &&
+		!strings.contains(result.stdout, "No benchmarks found")
+	harness.check(t, result.status == 0 && is_complete, "baf bench", result)
+
+	// A directory.
+	result = dir.cli("test", "suite/group")
+	harness.check(t, result.printed("1 passed, 0 failed"), "test a directory", result)
+	result = dir.cli("bench", "suite/group")
+	is_complete = strings.contains(result.stdout, "child_suite ") && !strings.contains(result.stdout, "root_suite ")
+	harness.check(t, result.status == 0 && is_complete, "bench a directory", result)
+
+	// A file.
+	result = dir.cli("test", "suite/suite.test.baf")
+	harness.check(t, result.printed("1 passed, 0 failed"), "test a file", result)
+	result = dir.cli("bench", "suite/dedicated.bench.baf")
+	is_complete = strings.has_prefix(result.stdout, "dedicated ") && !strings.contains(result.stdout, "root_suite ")
+	harness.check(t, result.status == 0 && is_complete, "bench a file", result)
+	result = dir.cli_with_input("{}", "check", "suite/dedicated.bench.baf", "--overlay", "--report-escapes")
+	harness.check(t, result.status == 0, "check a benchmark file", result)
+
+	// One package.
+	result = dir.cli("test", "suite", "--no-recursive")
+	harness.check(t, result.printed("1 passed, 0 failed"), "test --no-recursive", result)
+	result = dir.cli("bench", "suite", "--no-recursive")
+	is_complete = contains_all(result.stdout, "root_suite ", "dedicated ") &&
+		!strings.contains(result.stdout, "child_suite ") && !strings.contains(result.stdout, "only ")
+	harness.check(t, result.status == 0 && is_complete, "bench --no-recursive", result)
+}
+
+fn test_failures(t *testing.T) void {
+	dir := suite_project(t)
+	defer dir.remove()
+	// Tests do not read benchmark files.
+	dir.write("suite/broken.bench.baf", "invalid source\n")
+	result := dir.cli("check", "suite")
+	harness.check(t, result.status == 0, "check should not read benchmark files", result)
+	result = dir.cli("test", "suite", "--no-recursive")
+	harness.check(t, result.printed("1 passed, 0 failed"), "test should not read benchmark files", result)
+
+	// Packages that fail do not keep the others from running, one at a time or in parallel.
+	dir.write("suite/broken.test.baf", "invalid source\n")
+	dir.write("suite/aborted/aborted.test.baf", "fn test_aborted() void { panic(\"test aborted\") }\n")
+	want := "✗ suite\n✗ suite/aborted\n2 passed, 0 failed, 2 packages failed"
+	for _, jobs := range []str{"1", "4"} {
+		result = dir.cli("test", "suite", "--jobs", jobs)
+		has_errors := contains_all(result.stderr, "broken.test.baf", "panic: test aborted")
+		harness.check(t, result.status != 0 && result.output() == want && has_errors, "failing packages", result)
+	}
+
+	// The suffix is .test.baf, and a failing test makes the command fail.
+	result = dir.cli("test", "fail_pkg")
+	harness.check(t, result.printed("0 passed, 0 failed"), "_test.baf is not a test file", result)
+	t.assert(os.rename(dir.join("fail_pkg/fail_test.baf"), dir.join("fail_pkg/fail.test.baf")) == nil, "rename failed")
+	dir.write("fail_pkg/child/pass.test.baf", "fn test_pass() void {}\n")
+	result = dir.cli("test", "fail_pkg")
+	is_reported := result.status != 0 && result.output() == "✗ fail\n1 passed, 1 failed" &&
+		strings.contains(result.stderr, "math is broken")
+	harness.check(t, is_reported, "a failing test", result)
+}
+
+fn test_jobs_argument(t *testing.T) void {
+	dir := harness.project("test_bench")
+	defer dir.remove()
+	for _, jobs := range []str{"0", "-1", "many"} {
+		result := dir.cli("test", "suite", "--jobs", jobs)
+		harness.check(t, result.failed_with("invalid number of jobs '" + jobs + "'"), "--jobs " + jobs, result)
+	}
+	result := dir.cli("test", "suite", "--jobs")
+	harness.check(t, result.failed_with("missing argument after '--jobs'"), "--jobs", result)
+}
+
+fn test_benchmarks(t *testing.T) void {
+	dir := harness.project("test_bench")
+	defer dir.remove()
+	result := dir.cli("bench", "bench_pkg/invalid_bench.baf", "--debug")
+	harness.check(t, !strings.contains(result.stdout, "ns/op"), "an ordinary file has no benchmarks", result)
+	dir.write("empty_pkg/invalid_bench.baf", "fn bench_invalid() void {}\n")
+	result = dir.cli("bench", "empty_pkg", "--debug")
+	harness.check(t, result.printed("No benchmarks found"), "an ordinary file has no benchmarks", result)
+	dir.write("empty_pkg/invalid.test.baf", dir.read("empty_pkg/invalid_bench.baf"))
+	result = dir.cli("bench", "empty_pkg/invalid.test.baf", "--debug")
+	message := "benchmark function 'bench_invalid' must have signature 'fn bench_invalid(b *bench.B) void'"
+	harness.check(t, result.failed_with(message), "a benchmark without a context", result)
+
+	result = dir.cli("bench", "bench_pkg/allocs.bench.baf")
+	has_totals := strings.has_prefix(result.stdout, "allocs ") &&
+		contains_all(result.stdout, " ns/op ", " 16.00 B/op ", " 1.00 allocs/op")
+	harness.check(t, result.status == 0 && has_totals, "allocations after a reset and a collection", result)
+}

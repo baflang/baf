@@ -1,0 +1,384 @@
+//! Runs the compiler under test, and the programs that it builds, for the
+//! tests in tests/.
+//!
+//! `baf test` names itself in the environment variable BAF, so the compiler
+//! under test is the one that runs the tests.
+
+import (
+	"atomic"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"source"
+	"strconv"
+	"strings"
+	"sys"
+	"task"
+	"testing"
+)
+
+const all_permissions u32 = 0x1ff
+
+// The requests TIOCSPTLCK and TIOCGPTN of ioctl.
+const set_terminal_lock u64 = 0x40045431
+const get_terminal_number u64 = 0x80045430
+
+// What a finished command did.
+pub type Result struct {
+	// The exit status, or 128 and the number of the signal that ended it.
+	pub status i64
+	pub stdout str
+	pub stderr str
+}
+
+// Returns standard output without its final newlines, as a shell's $(...) does.
+pub fn (r Result) output() str {
+	return trim_newlines(r.stdout)
+}
+
+// Returns all output, that to standard error last.
+pub fn (r Result) text() str {
+	return r.stdout + r.stderr
+}
+
+// Reports whether the command succeeded and printed exactly want, apart from final newlines.
+pub fn (r Result) printed(want str) bool {
+	return r.status == 0 && r.output() == want
+}
+
+// Reports whether the command failed and its output contains text.
+pub fn (r Result) failed_with(text str) bool {
+	return r.status != 0 && strings.contains(r.text(), text)
+}
+
+// Describes the result for the message of a failed test.
+pub fn (r Result) string() str {
+	return fmt.sprintf("exit status %d\n--- stdout ---\n%s\n--- stderr ---\n%s", r.status, shorten(r.stdout), shorten(r.stderr))
+}
+
+// Leaves out the middle of a long output.
+fn shorten(text str) str {
+	const limit = 4000
+	if len(text) <= 2 * limit {
+		return text
+	}
+	return text[:limit] + "\n[...]\n" + text[len(text) - limit:]
+}
+
+pub fn trim_newlines(text str) str {
+	for strings.has_suffix(text, "\n") {
+		text = text[:len(text) - 1]
+	}
+	return text
+}
+
+// Fails the test unless ok. what says what was expected, and result what happened instead.
+@source.TrackCaller{}
+pub fn check(t *testing.T, ok bool, what str, result Result) void {
+	if !ok {
+		t.error(what + ": " + result.string())
+	}
+}
+
+// Fails the test unless got is want.
+@source.TrackCaller{}
+pub fn equal(t *testing.T, what str, got str, want str) void {
+	if got != want {
+		t.error(fmt.sprintf("%s:\n--- want ---\n%s\n--- got ---\n%s", what, want, got))
+	}
+}
+
+// Returns the path of the compiler under test.
+pub fn compiler() str {
+	path := os.getenv("BAF")
+	if path == "" {
+		panic("BAF is not set; run this test with baf test")
+	}
+	return path
+}
+
+// Returns the root of Baf's source checkout, which contains the working directory.
+pub fn root() str {
+	dir := must<str>(os.getwd())
+	for dir != "/" {
+		if os.exists(filepath.join(dir, "tests/harness/harness.baf")) {
+			return dir
+		}
+		dir = filepath.dir(dir)
+	}
+	panic("these tests run in Baf's source checkout")
+	return ""
+}
+
+fn must<T>(value T, err error) T {
+	if err != nil {
+		panic(err)
+	}
+	return value
+}
+
+// A directory to run commands in, and their environment.
+pub type Dir struct {
+	pub path str
+	pub env  []str
+}
+
+fn new_dir(path str) *Dir {
+	dir := &Dir{path: path, env: os.environ()}
+	return dir.with("BAF_STD_DIR=" + root() + "/std")
+}
+
+// Returns the source checkout, whose baf.toml names the project "baf".
+pub fn checkout() *Dir {
+	return new_dir(root())
+}
+
+// Returns a new empty directory, which is outside of any project. The test
+// removes it.
+pub fn empty_dir() *Dir {
+	return new_dir(must<str>(os.mkdir_temp("", "baf_test_*")))
+}
+
+// Returns a new directory with a copy of the fixtures of a test: the
+// directory testdata next to it, which is a project named "baf_e2e". The test
+// removes it.
+pub fn project(test str) *Dir {
+	dir := empty_dir()
+	copy_tree(filepath.join(root(), "tests/cli", test, "testdata"), dir.path)
+	return dir
+}
+
+// Copies a directory and all that is in it. to can exist.
+pub fn copy_tree(from str, to str) void {
+	err := filepath.walk_dir(from, (path str, entry os.DirEntry, err error) error => {
+		if err != nil {
+			return err
+		}
+		target := to + path[len(from):]
+		if entry.is_dir {
+			return os.mkdir_all(target, all_permissions)
+		}
+		info := try os.stat(path)
+		return os.write_file(target, try os.read_file(path), info.mode & all_permissions)
+	})
+	if err != nil {
+		panic(err)
+	}
+}
+
+// Returns the same directory with other environment variables, as "NAME=value".
+pub fn (d *Dir) with(entries ...str) *Dir {
+	env := d.env
+	for _, entry := range entries {
+		name, _, _ := strings.cut(entry, "=")
+		env = append(without(env, name), entry)
+	}
+	return &Dir{path: d.path, env: env}
+}
+
+// Returns the same directory with an environment that lacks a variable.
+pub fn (d *Dir) without(name str) *Dir {
+	return &Dir{path: d.path, env: without(d.env, name)}
+}
+
+fn without(env []str, name str) []str {
+	return slices.filter(env, entry => !strings.has_prefix(entry, name + "="))
+}
+
+// Returns a directory below this one.
+pub fn (d *Dir) sub(path str) *Dir {
+	return &Dir{path: d.join(path), env: d.env}
+}
+
+// Returns a path in the directory. An absolute path stays the same.
+pub fn (d *Dir) join(path str) str {
+	if filepath.is_abs(path) {
+		return path
+	}
+	return filepath.join(d.path, path)
+}
+
+pub fn (d *Dir) exists(path str) bool {
+	return os.exists(d.join(path))
+}
+
+pub fn (d *Dir) read(path str) str {
+	return str(must<[]u8>(os.read_file(d.join(path))))
+}
+
+// Writes a file, and creates the directories above it if needed.
+pub fn (d *Dir) write(path str, text str) void {
+	path = d.join(path)
+	err := os.mkdir_all(filepath.dir(path), all_permissions)
+	if err == nil {
+		err = os.write_file(path, []u8(text), 0x1b6)
+	}
+	if err != nil {
+		panic(err)
+	}
+}
+
+pub fn (d *Dir) mkdir(path str) void {
+	if err := os.mkdir_all(d.join(path), all_permissions); err != nil {
+		panic(err)
+	}
+}
+
+// Removes the directory with all that is in it.
+pub fn (d *Dir) remove() void {
+	_ = os.remove_all(d.path)
+}
+
+// Runs the compiler.
+pub fn (d *Dir) cli(args ...str) Result {
+	return d.start(compiler(), args, "")
+}
+
+// Runs the compiler with some standard input.
+pub fn (d *Dir) cli_with_input(input str, args ...str) Result {
+	return d.start(compiler(), args, input)
+}
+
+// Runs the compiler with a terminal as its standard output and error.
+pub fn (d *Dir) cli_on_terminal(args ...str) Result {
+	terminal := must<*os.File>(os.open_file("/dev/ptmx", os.o_rdwr, 0))
+	defer terminal.close()
+	number := make([]u8, 4)
+	unlocked := sys.syscall3(sys.sys_ioctl, u64(terminal.fd()), set_terminal_lock, sys.slice_data_addr(number))
+	named := sys.syscall3(sys.sys_ioctl, u64(terminal.fd()), get_terminal_number, sys.slice_data_addr(number))
+	if unlocked < 0 || named < 0 {
+		panic("cannot set up a terminal")
+	}
+	name := fmt.sprintf("/dev/pts/%d", binary.little_endian().u32(number))
+	output := must<*os.File>(os.open_file(name, os.o_rdwr, 0))
+	options := exec.ProcessOptions{dir: d.path, env: d.env, stdout: output, stderr: output}
+	command := append([]str{compiler()}, ...args)
+	process := must<*exec.Process>(exec.start_process(compiler(), command, options))
+	_ = output.close()
+	// Reading fails once the process, the only other user of the terminal, is gone.
+	text := []u8{}
+	buffer := make([]u8, 4096)
+	for {
+		count, err := terminal.read(buffer)
+		text = append(text, ...buffer[:count])
+		if err != nil || count == 0 {
+			break
+		}
+	}
+	state := must<*exec.ProcessState>(process.wait())
+	return Result{status: state.exit_code(), stdout: str(text)}
+}
+
+// Runs a program: a path that is relative to the directory if it has a slash,
+// or else a name to look for in PATH.
+pub fn (d *Dir) run(program str, args ...str) Result {
+	if strings.contains(program, "/") {
+		program = d.join(program)
+	}
+	return d.start(program, args, "")
+}
+
+fn (d *Dir) start(program str, args []str, input str) Result {
+	var stdout strings.Builder
+	var stderr strings.Builder
+	command := exec.command(program, args)
+	command.dir = d.path
+	command.env = d.env
+	command.stdout = &stdout
+	command.stderr = &stderr
+	if input != "" {
+		command.stdin = strings.new_reader(input)
+	}
+	err := command.run()
+	result := Result{stdout: stdout.string(), stderr: stderr.string()}
+	if exit, ok := errors.as<*exec.ExitError>(err); ok {
+		result.status = exit.state.exit_code()
+		if !exit.state.exited() {
+			result.status = 128 + exit.state.signal()
+		}
+	} else if err != nil {
+		panic(program + ": " + err.error())
+	}
+	return result
+}
+
+// Builds a program, which must work, to a path in the directory.
+@source.TrackCaller{}
+pub fn (d *Dir) build(t *testing.T, output str, args ...str) void {
+	command := append([]str{"build", "-o", d.join(output)}, ...args)
+	built := d.start(compiler(), command, "")
+	check(t, built.status == 0, "cannot build " + strings.join(args, " "), built)
+}
+
+// Reports whether an ELF executable needs no dynamic linker: it has no program
+// header of type PT_INTERP or PT_DYNAMIC.
+pub fn is_static(file []u8) bool {
+	start := binary.little_endian().u64(file[32:])
+	for i := range i64(file[56]) {
+		kind := binary.little_endian().u32(file[i64(start) + i * 56:])
+		if kind == 2 || kind == 3 {
+			return false
+		}
+	}
+	return true
+}
+
+// Reports whether an ELF executable has a section with the given name.
+pub fn has_section(file []u8, name str) bool {
+	headers := i64(binary.little_endian().u64(file[40:]))
+	section := (i i64) []u8 => file[headers + i * 64:]
+	names := i64(binary.little_endian().u64(section(i64(file[62]))[24:]))
+	for i := range i64(file[60]) {
+		start := names + i64(binary.little_endian().u32(section(i)))
+		if strings.has_prefix(str(file[start:]), name + "\0") {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns the version of the compiler under test and the one after it.
+pub fn versions() (str, str) {
+	words := strings.split(checkout().cli("version").stdout, " ")
+	version, _, _ := strings.cut(words[1], "-")
+	parts := strings.split(version, ".")
+	patch := must<i64>(strconv.atoi(parts[2]))
+	return version, fmt.sprintf("%s.%s.%d", parts[0], parts[1], patch + 1)
+}
+
+// The two build profiles, as flags of the compiler.
+pub fn profiles() []str {
+	return []str{"--debug", "--optimized"}
+}
+
+// Calls work for each index below n, as many at a time as there are CPUs, and
+// fails the test for each problem that it returns, in order.
+@source.TrackCaller{}
+pub fn each(t *testing.T, n i64, work fn(i64) []str) void {
+	problems := make([][]str, n)
+	var taken i64
+	take := () => atomic.add(&taken, 1, atomic.relaxed) - 1
+	err := task.scope((s task.Scope) error => {
+		for range os.cpu_count() {
+			s.spawn(() error => {
+				for i := take(); i < n; i = take() {
+					problems[i] = work(i)
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
+	for _, found := range problems {
+		for _, problem := range found {
+			t.error(problem)
+		}
+	}
+}

@@ -1,0 +1,187 @@
+//! Panic messages and stack traces, stack overflow, the exit status of a
+//! failing main, and the runtime's safety checks.
+
+import (
+	"baf/tests/harness"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+type Panic struct {
+	kind    str // the argument that makes the program panic
+	message str
+	frames  str // separated by commas
+}
+
+// Compares what a program of tests/e2e prints when it panics, except for the
+// frames of the standard library's task runner.
+fn check_panic(t *testing.T, program str, profile str, want Panic) void {
+	file := "tests/e2e/" + program + ".baf"
+	result := harness.checkout().cli("run", file, profile, "--", want.kind)
+	lines := []str{}
+	for _, line := range strings.split(harness.trim_newlines(result.stderr), "\n") {
+		if !strings.has_prefix(line, "    at task/") {
+			lines = append(lines, line)
+		}
+	}
+	text := "panic: " + want.message
+	for _, frame := range strings.split(want.frames, ",") {
+		text += "\n    at baf/" + file + ":" + frame
+	}
+	harness.equal(t, program + " " + want.kind + " " + profile, strings.join(lines, "\n"), text)
+	harness.check(t, result.status != 0, program + " " + want.kind + " should fail", result)
+}
+
+// Each panic names the line it happened on, or the caller of a tracked function.
+fn test_panic_locations(t *testing.T) void {
+	panics := []Panic{
+		{kind: "index", message: "index out of range [3] with length 3", frames: "37:7 in main"},
+		{kind: "slice", message: "slice bounds out of range [2:1] with capacity/length 3", frames: "39:7 in main"},
+		{kind: "nil", message: "nil pointer dereference", frames: "41:7 in main"},
+		{kind: "div", message: "integer divide by zero", frames: "43:7 in main"},
+		{kind: "shift", message: "negative shift amount", frames: "45:7 in main"},
+		{kind: "iface", message: "call on nil interface", frames: "47:7 in main"},
+		{kind: "str", message: "boom", frames: "49:3 in main"},
+		{kind: "int", message: "42", frames: "51:3 in main"},
+		{kind: "error", message: "bad thing", frames: "53:3 in main"},
+		{kind: "tracked", message: "check failed", frames: "55:3 in main"},
+		{kind: "deferred", message: "late", frames: "57:9 in main"},
+	}
+	for _, profile := range harness.profiles() {
+		for _, want := range panics {
+			check_panic(t, "panic_location", profile, want)
+		}
+	}
+}
+
+// Each panic prints the frames below the one it names.
+fn test_stack_traces(t *testing.T) void {
+	out_of_range := "index out of range [-1] with length 0"
+	traces := []Panic{
+		{
+			kind: "method", message: out_of_range,
+			frames: "14:9 in Stack.top,20:10 in depth,22:10 in depth,22:10 in depth,36:10 in run,55:6 in main",
+		},
+		{
+			kind: "closure", message: out_of_range,
+			frames: "14:9 in Stack.top,20:10 in depth,22:10 in depth,39:27 in run.func2,38:31 in run.func1,39:10 in run,55:6 in main",
+		},
+		{kind: "tracked", message: "must failed", frames: "41:3 in run,55:6 in main"},
+		{kind: "task", message: out_of_range, frames: "14:9 in Stack.top,20:10 in depth,45:9 in run.func1"},
+	}
+	for _, profile := range harness.profiles() {
+		for _, want := range traces {
+			check_panic(t, "panic_trace", profile, want)
+		}
+	}
+}
+
+fn test_stack_overflow(t *testing.T) void {
+	dir := harness.checkout()
+	for _, profile := range harness.profiles() {
+		result := dir.cli("run", "tests/e2e/task_stack_growth.baf", profile, "--", "overflow")
+		frames := 0
+		for _, line := range strings.split(result.stderr, "\n") {
+			if strings.has_prefix(line, "    at baf/tests/e2e/task_stack_growth.baf:") && strings.has_suffix(line, " in forever") {
+				frames++
+			}
+		}
+		is_reported := strings.has_prefix(result.stderr, "panic: stack overflow (task stack limit is 64 MiB)\n") &&
+			strings.contains(result.stderr, "\n    ... ") && strings.contains(result.stderr, " frames elided ...\n") &&
+			strings.contains(result.stderr, "in main.func1") && frames >= 100
+		harness.check(t, is_reported && result.status != 0, "stack overflow of a task " + profile, result)
+
+		result = dir.cli("run", "tests/e2e/main_stack_overflow.baf", profile)
+		_, trace, _ := strings.cut(result.stderr, "main_stack_overflow.baf")
+		is_reported = strings.has_prefix(result.stderr, "panic: stack overflow in main (limit set by ulimit -s)\n") &&
+			strings.contains(trace, " in forever")
+		harness.check(t, is_reported && result.status != 0, "stack overflow of main " + profile, result)
+	}
+}
+
+fn test_main_error(t *testing.T) void {
+	dir := harness.project("panics")
+	defer dir.remove()
+	source := harness.root() + "/tests/e2e/main_error.baf"
+	dir.build(t, "main_error", source, "--optimized")
+	for _, is_built := range []bool{false, true} {
+		start := (d *harness.Dir) harness.Result => {
+			if is_built {
+				return d.run("./main_error")
+			}
+			return d.cli("run", source, "--debug")
+		}
+		result := start(dir.with("BAF_TEST_MAIN_ERROR=0"))
+		harness.check(t, result.printed("deferred") && result.stderr == "", "main returns nil", result)
+		result = start(dir.with("BAF_TEST_MAIN_ERROR=1"))
+		is_reported := result.status == 1 && result.output() == "deferred\ntask finished" && result.stderr == "startup failed\n"
+		harness.check(t, is_reported, "main returns an error", result)
+	}
+}
+
+fn test_misuse_of_sync(t *testing.T) void {
+	dir := harness.project("panics")
+	defer dir.remove()
+	cases := [][]str{
+		[]str{"var m sync.Mutex; m.unlock()", "sync: unlock of unlocked mutex"},
+		[]str{"var rw sync.RWMutex; rw.unlock()", "sync: unlock of unlocked rwmutex"},
+		[]str{"var rw sync.RWMutex; rw.rlock(); rw.unlock()", "sync: unlock of unlocked rwmutex"},
+		[]str{"var rw sync.RWMutex; rw.runlock()", "sync: runlock of unlocked rwmutex"},
+		[]str{"var wg sync.WaitGroup; wg.done()", "sync: negative WaitGroup counter"},
+	}
+	for _, c := range cases {
+		dir.write("bad_sync.baf", "import \"sync\"\nfn main() void { " + c[0] + " }\n")
+		result := dir.cli("run", "bad_sync.baf")
+		harness.check(t, result.failed_with("panic: " + c[1]), c[0], result)
+	}
+}
+
+// Runs programs in testdata, each of which must panic with a message.
+fn check_programs(t *testing.T, message str, names ...str) void {
+	dir := harness.project("panics")
+	defer dir.remove()
+	for _, name := range names {
+		for _, profile := range harness.profiles() {
+			result := dir.cli("run", name + ".baf", profile)
+			harness.check(t, result.failed_with("panic: " + message), name + " " + profile, result)
+		}
+	}
+}
+
+fn test_panic_values(t *testing.T) void {
+	check_programs(t, "kaboom", "panic_str")
+	check_programs(t, "bad input", "panic_err")
+	check_programs(t, "nil", "panic_nil")
+	check_programs(t, "42", "panic_num")
+}
+
+fn test_safety_checks(t *testing.T) void {
+	check_programs(
+		t, "nil pointer dereference", "nil_deref_read", "nil_deref_write", "nil_deref_field", "nil_deref_field_write",
+		"nil_deref_method",
+	)
+	check_programs(t, "integer divide by zero", "div_zero_signed", "mod_zero_unsigned", "div_assign_zero")
+	check_programs(t, "negative shift amount", "neg_shift_l", "neg_shift_r")
+	check_programs(t, "runtime error: comparing uncomparable type []i64", "any_uncomparable")
+}
+
+// Operations that are undefined in LLVM have the results that the language defines.
+fn test_guarded_operations(t *testing.T) void {
+	dir := harness.project("panics")
+	defer dir.remove()
+	for _, profile := range harness.profiles() {
+		result := dir.cli("run", "guarded_ub_ops.baf", profile)
+		want := fmt.sprintf("%d\n0\n0\n0\n-1\n0\n0\n0", i64(-9223372036854775807) - 1)
+		harness.check(t, result.printed(want), "guarded operations " + profile, result)
+	}
+}
+
+fn test_iterator_protocol(t *testing.T) void {
+	check_programs(t, "range over nil function", "iter_nil")
+	check_programs(
+		t, "range function continued iteration after function for loop body returned false", "iter_after_false",
+	)
+	check_programs(t, "range function continued iteration after loop exited", "iter_after_exit")
+	check_programs(t, "range function called yield while loop body was running", "iter_reentrant")
+}

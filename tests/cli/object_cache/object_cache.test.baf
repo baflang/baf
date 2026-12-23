@@ -1,0 +1,86 @@
+//! The cache of compiled objects and its invalidation.
+
+import (
+	"baf/tests/harness"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+fn count_files(root str, name str) i64 {
+	count := 0
+	_ = filepath.walk_dir(root, (path str, entry os.DirEntry, err error) error => {
+		if err == nil && entry.name == name {
+			count++
+		}
+		return err
+	})
+	return count
+}
+
+fn test_object_cache(t *testing.T) void {
+	dir := harness.project("object_cache")
+	defer dir.remove()
+	cache := dir.join("build-cache")
+	dir = dir.with("BAF_CACHE_DIR=" + cache)
+	program := "cache-app/main.baf"
+	expect_files := (name str, want i64) void => {
+		got := count_files(cache, name)
+		t.assert(got == want, fmt.sprintf("the cache has %d files %s, want %d", got, name, want))
+	}
+	expect_output := (d *harness.Dir, want str) void => {
+		for _, profile := range harness.profiles() {
+			result := d.cli("run", program, profile)
+			harness.check(t, result.printed(want), "baf run " + profile + " should print " + want, result)
+		}
+	}
+	// Repeated builds reuse objects, and both profiles share the runtime.
+	for _, profile := range harness.profiles() {
+		dir.build(t, "cold", program, profile)
+		dir.build(t, "warm", program, profile)
+		t.assert(dir.read("cold") == dir.read("warm"), "a cached build differs " + profile)
+		result := dir.run("./warm")
+		harness.check(t, result.printed("1"), "a cached program " + profile, result)
+	}
+	expect_files("program.o", 2)
+	expect_files("runtime.o", 1)
+
+	// A file that keeps its size and modification time still invalidates the cache.
+	dir.write("reference", "")
+	touch := dir.run("touch", "-r", "cache-app/lib/value.baf", "reference")
+	dir.write("cache-app/lib/value.baf", "pub fn value() i64 { return 2 }\n")
+	touch = dir.run("touch", "-r", "reference", "cache-app/lib/value.baf")
+	harness.check(t, touch.status == 0, "touch", touch)
+	expect_output(dir, "2")
+	expect_files("program.o", 4)
+
+	// A new file must invalidate a formerly valid package.
+	dir.write("cache-app/lib/duplicate.baf", "pub fn value() i64 { return 3 }\n")
+	result := dir.cli("build", program, "--debug", "-o", "invalid")
+	harness.check(t, result.status != 0, "a duplicate function should fail", result)
+	t.assert(os.remove(dir.join("cache-app/lib/duplicate.baf")) == nil, "remove failed")
+	expect_output(dir, "2")
+
+	// A cached test program must still report fresh results on every run.
+	dir.write("cache-app/cache.test.baf", "fn test_value() void {}\n")
+	for range 2 {
+		result = dir.cli("test", "cache-app")
+		harness.check(t, result.printed("1 passed, 0 failed"), "baf test", result)
+	}
+
+	// Failure to create the cache is harmless.
+	dir.write("unavailable", "")
+	expect_output(dir.with("BAF_CACHE_DIR=" + dir.join("unavailable")), "2")
+
+	// Each --cpu has entries of its own.
+	dir.build(t, "generic", program, "-O", "--cpu", "generic")
+	dir.build(t, "cold", program, "-O", "--cpu", "native")
+	dir.build(t, "warm", program, "-O", "--cpu", "native")
+	t.assert(dir.read("cold") == dir.read("warm"), "a cached build for --cpu native differs")
+	for _, name := range []str{"generic", "warm"} {
+		result = dir.run("./" + name)
+		harness.check(t, result.printed("2"), "the program for a CPU", result)
+	}
+	expect_files("program.o", 6)
+}
