@@ -254,14 +254,19 @@
         if (pos === 0) scrollToPosition(slides.length, "instant");
         else if (pos === slides.length + 1) scrollToPosition(1, "instant");
       };
-      const fitHeight = () => { track.style.height = `${slides[current].offsetHeight}px`; };
+      const fitHeight = () => {
+        // Reserve room for the tallest example, so the page does not move.
+        const chrome = showcase.offsetHeight - track.offsetHeight;
+        const tallest = Math.max(...slides.map((slide) => slide.offsetHeight));
+        showcase.parentElement.style.minHeight = `${chrome + tallest}px`;
+        track.style.height = `${slides[current].offsetHeight}px`;
+      };
       const select = (index) => {
         current = index;
         fitHeight();
         title.textContent = slides[index].dataset.title;
         slides.forEach((slide, i) => slide.toggleAttribute("data-current", i === index));
       };
-      // Resizing while scrolled past would move the text being read.
       const inUse = () => document.hidden || reducedMotion.matches ||
         showcase.getBoundingClientRect().bottom < 0 ||
         (canHover && showcase.matches(":hover")) || showcase.querySelector(":focus-visible");
