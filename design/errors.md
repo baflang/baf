@@ -245,7 +245,7 @@ well as the host.
 - **Context in `try`.** If `catch err { return ..., errors.wrap(err, "...") }` becomes common
   after the migration, measure how often and consider a short form for it. The current syntax
   handles it, so wait for data.
-- **Error locations.** `wrap` could be `@source.TrackCaller{}` and record where it was called, so
+- **Error locations.** `wrap` could be `@source.track_caller()` and record where it was called, so
   tools could print a trace of error locations. Tracking passes a hidden argument to every call,
   and the measured cost was about 4% of `.text` for panics. Decide once `wrap` is used widely
   enough to measure.

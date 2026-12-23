@@ -21,20 +21,20 @@ pub type Location struct {
     pub column   i32  // 1-based, in bytes
 }
 
-pub attr type TrackCaller struct {}
+pub attr fn track_caller() TrackCaller
 
 pub intrinsic fn here() Location    // this call's own location
 pub intrinsic fn caller() Location  // the location of the call to this function
 ```
 
 `source.caller()` is only valid directly inside a function annotated with
-`@source.TrackCaller{}`. It is rejected in closures and in untracked
+`@source.track_caller()`. It is rejected in closures and in untracked
 functions. These are compile errors, not runtime surprises.
 
 ### Why a new package
 
 `std/runtime` is compiled into every program and cannot be imported, and
-`std/hint` attributes promise not to change behavior. `TrackCaller` changes
+`std/hint` attributes promise not to change behavior. `track_caller` changes
 both observable output and the calling convention. So it gets a small
 user-facing package with no dependencies, which `std/runtime` imports for the
 `Location` layout.

@@ -317,24 +317,29 @@ case nil:
 
 ## Attributes & `comptime` {#comptime}
 
-Define metadata structs with `attr type`, attach them to structs, enums or fields with `@Attr{...}`,
-and inspect them at compile time using `comptime if` and `comptime for f := range fields_of<T>()`.
+Define metadata structs with `attr type` and functions that make them with `attr fn`, attach them to structs,
+enums or fields with `@name(...)`, and inspect them at compile time using `comptime if` and
+`comptime for f := range fields_of<T>()`. A struct literal, `@Attr{...}`, works too where the type is visible.
 This powers zero-reflection-overhead serialization in `encoding/json`.
 
 ```baf title="comptime_attrs.baf"
 import "encoding/json"
 
-pub attr type Range struct {
-    pub min i64
-    pub max i64
+attr type Range struct {
+    min i64
+    max i64
+}
+
+pub attr fn between(min i64, max i64) Range {
+    return Range{min: min, max: max}
 }
 
 pub type Account struct {
-    @Range{min: 1, max: 9999}
-    @json.Field{name: "account_id"}
+    @between(1, 9999)
+    @json.rename("account_id")
     pub id i64
 
-    @json.Field{omit_empty: true}
+    @json.omit_empty()
     pub nick str
 }
 
