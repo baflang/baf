@@ -93,7 +93,10 @@ void TypeChecker::note_address_taken(const Expr* expr, SemaResult& res) {
                               !sema_detail::is_byte_aligned(target_type->second);
     while (expr != nullptr) {
         if (std::holds_alternative<IdentExpr>(expr->node)) {
-            if (auto it = res.expr_var_decls.find(expr); it != res.expr_var_decls.end() && it->second != nullptr) {
+            // Runtime-mode functions keep their locals on the stack, whoever holds an address.
+            const bool on_stack = current_func_ != nullptr && current_func_->is_runtime;
+            if (auto it = res.expr_var_decls.find(expr);
+                !on_stack && it != res.expr_var_decls.end() && it->second != nullptr) {
                 res.escaped_vars.insert(it->second);
             }
             return;

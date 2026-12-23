@@ -422,6 +422,7 @@ std::expected<Program, std::string> ProgramLoader::load_entry(
     prog.entry_mode = entry_mode;
     prog.build = project->manifest().build;
     prog.gc = project->manifest().gc;
+    prog.link = project->manifest().link;
     prog.output_name = default_output_name(p, manifest);
     return prog;
 }

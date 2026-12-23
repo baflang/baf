@@ -1,5 +1,7 @@
 #include "codegen/llvm_codegen_internal.hpp"
 
+#include <llvm/Target/TargetMachine.h>
+
 #include <format>
 
 namespace baf_lang::codegen_detail {
@@ -160,6 +162,7 @@ void CodegenImpl::declare_struct_types() {
             for (const auto& f : info->fields) {
                 field_tys.push_back(to_llvm_type(f.type));
             }
+            if (info->is_vector) field_tys = {llvm::FixedVectorType::get(i8_ty_, 16)};
             struct_llvm_types_.at(ty)->setBody(field_tys, info->is_packed);
         }
     }
@@ -333,9 +336,26 @@ void CodegenImpl::declare_globals() {
                         lty = llvm::ArrayType::get(i8_ty_, 1);
                         init = llvm::Constant::getNullValue(lty);
                     }
+                    // Names that start with 'baf_' in std/runtime are symbols that generated code uses.
+                    const bool runtime = sema_.packages[pkg.id].std_package_path == "runtime";
+                    const bool exported = runtime && vd->name.starts_with("baf_");
                     auto* gv = new llvm::GlobalVariable(
-                        *mod_, lty, false, llvm::GlobalValue::InternalLinkage,
-                        init, std::format("baf_g_p{}_{}", pkg.id, vd->name));
+                        *mod_, lty, false,
+                        exported ? llvm::GlobalValue::ExternalLinkage : llvm::GlobalValue::InternalLinkage,
+                        init, exported ? vd->name : std::format("baf_g_p{}_{}", pkg.id, vd->name));
+                    if (exported) {
+                        if (auto* declared = mod_->getGlobalVariable(vd->name); declared != gv) {
+                            declared->replaceAllUsesWith(gv);
+                            gv->takeName(declared);
+                            // declare_runtime_functions keeps pointers to these.
+                            if (gc_top_global_ == declared) gc_top_global_ = gv;
+                            if (gc_fast_global_ == declared) gc_fast_global_ = gv;
+                            declared->eraseFromParent();
+                        }
+                    }
+                    if (runtime && mod_->getDataLayout().getTypeAllocSize(lty) >= 64) {
+                        gv->setAlignment(llvm::Align(64)); // Keep hot tables off shared cache lines.
+                    }
                     pkg_globals.emplace(vd->name, VarStorage{ty, gv, false, false, 0, 0});
                 } else if (const auto* cd = std::get_if<ConstDecl>(&decl.node)) {
                     const Type* ty = sema_.global_const_types.at(cd);
@@ -465,6 +485,18 @@ llvm::Function* CodegenImpl::get_or_create_fn_wrapper(const FuncDecl* fn, llvm::
     return wrap;
 }
 
+void CodegenImpl::emit_asm_function(const FuncDecl& fn) {
+    const bool arm64 = mod_->getTargetTriple().getArch() == llvm::Triple::aarch64;
+    std::string text = std::format(".section .text.{0},\"ax\",{1}progbits\n.p2align 4\n.globl {0}\n.type {0}, {1}function\n{0}:\n",
+                                   fn.name, arm64 ? '%' : '@');
+    for (const std::string& line : fn.asm_lines) {
+        text += line;
+        text += '\n';
+    }
+    text += std::format(".size {0}, .-{0}\n.text\n", fn.name);
+    mod_->appendModuleInlineAsm(llvm::StringRef(text));
+}
+
 llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
     if (auto it = llvm_funcs_.find(fn); it != llvm_funcs_.end()) {
         return it->second;
@@ -502,6 +534,20 @@ llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
                                                         : llvm::Function::InternalLinkage;
         lfn = llvm::Function::Create(fty, linkage, name, *mod_);
     }
+    if (!fn->library.empty()) {
+        // C callers extend a narrow integer to 32 bits.
+        const auto extend = [&](const Type* ty, unsigned index) {
+            if (ty != nullptr && (ty->is_bool() || (ty->is_integer() && ty->bit_width() < 32))) {
+                lfn->addAttributeAtIndex(index, llvm::Attribute::get(*ctx_, ty->is_signed() ? llvm::Attribute::SExt
+                                                                                            : llvm::Attribute::ZExt));
+            }
+        };
+        extend(sig.return_type, llvm::AttributeList::ReturnIndex);
+        for (size_t i = 0; i < sig.params.size(); ++i) {
+            extend(sig.params[i], llvm::AttributeList::FirstArgIndex + static_cast<unsigned>(i));
+        }
+    }
+    if (fn->is_asm) emit_asm_function(*fn);
     if (fn->is_exported) {
         // Lets the linker drop it from programs that do not need it.
         lfn->setSection(".text." + name);
@@ -514,6 +560,22 @@ llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
         // LLVM may still inline a small cold function, which would put its code back on the hot path.
         lfn->addFnAttr(llvm::Attribute::Cold);
         lfn->addFnAttr(llvm::Attribute::NoInline);
+    }
+    if (sig.hints.no_split_stack) {
+        lfn->addFnAttr("baf-no-split-stack");
+        // Inlined, its body would get the caller's check.
+        lfn->addFnAttr(llvm::Attribute::NoInline);
+    }
+    if (!sig.hints.target_features.empty()) {
+        const std::string base = tm_->getTargetFeatureString().str();
+        lfn->addFnAttr("target-features", base.empty() ? sig.hints.target_features
+                                                       : base + "," + sig.hints.target_features);
+    }
+    if (fn->is_exported && !name.starts_with("baf_")) {
+        // The C library's definition wins in a program that links it. LLVM must
+        // not turn the function's own loop into a call of the function.
+        lfn->setLinkage(llvm::Function::WeakAnyLinkage);
+        lfn->addFnAttr("no-builtins");
     }
     if (sig.hints.no_inline) {
         lfn->addFnAttr(llvm::Attribute::NoInline);

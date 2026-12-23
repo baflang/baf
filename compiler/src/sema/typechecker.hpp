@@ -24,6 +24,8 @@ struct FuncHints {
     bool cold = false;
     bool no_inline = false;
     bool preserve_most = false;
+    bool no_split_stack = false; // from @runtime.NoSplitStack
+    std::string target_features;  // from @simd.Target, such as "+aes,+ssse3"
 };
 
 struct FuncSig {
@@ -86,6 +88,17 @@ struct ResolvedCall {
         IntrinsicRawLoadUnaligned,
         IntrinsicRawStoreUnaligned,
         IntrinsicBitCast,
+        IntrinsicRefFrom,
+        IntrinsicFuncAddr,
+        IntrinsicFuncFrom,
+        IntrinsicThreadWord,
+        IntrinsicSetThreadWord,
+        IntrinsicFrameAddress,
+        IntrinsicTrap,
+        IntrinsicLeadingZeros,
+        IntrinsicTrailingZeros,
+        IntrinsicCountOnes,
+        IntrinsicSimd, // which operation is the function's name
         IntrinsicKeyBits,
         IntrinsicKeyHash,
         IntrinsicKeyEq,
@@ -283,13 +296,16 @@ struct SemaResult {
     const FuncDecl* benchmark_runner = nullptr;
     std::vector<const FuncDecl*> benchmark_funcs;
     bool uses_spawn = false;
+    // The libraries that reachable `extern "library" fn` functions come from. Such a program
+    // starts through the C library and links dynamically unless [link] static is set.
+    std::vector<std::string> libraries;
     // The path that source locations show for each loaded file, keyed by its full path.
     std::unordered_map<std::string, std::string> source_paths;
 };
 
 // Clears res.uses_spawn unless code reachable from the program's entry points
-// starts a task. file_is_runtime marks the files of std/runtime.
-void restrict_spawn_to_reachable(SemaResult& res, const std::vector<const File*>& files,
+// starts a task, and sets res.libraries. file_is_runtime marks the files of std/runtime.
+void restrict_spawn_to_reachable(SemaResult& res, DiagnosticEngine& diag, const std::vector<const File*>& files,
                                  const std::vector<bool>& file_is_runtime);
 
 // Passed as from_pkg_id when private methods count wherever the check is made.

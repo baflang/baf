@@ -108,6 +108,7 @@ struct StructInfo {
     bool is_public = false;
     bool is_attr = false;
     bool is_packed = false; // set by @unsafe.Packed
+    bool is_vector = false; // simd.V128, which codegen keeps in a vector register
     std::vector<StructFieldInfo> fields;
     std::unordered_map<std::string, size_t> field_map;
     std::unordered_map<std::string, const FuncDecl*> methods;

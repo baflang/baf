@@ -1626,6 +1626,9 @@ private:
         case CallKind::IntrinsicMulHigh:
             return make_int(type, static_cast<uint64_t>((static_cast<unsigned __int128>(args[0].bits()) * args[1].bits()) >> 64));
         case CallKind::IntrinsicAddHigh: return make_int(type, args[0].bits() + args[1].bits() < args[0].bits() ? 1 : 0);
+        case CallKind::IntrinsicLeadingZeros: return make_int(type, static_cast<uint64_t>(std::countl_zero(args[0].bits())));
+        case CallKind::IntrinsicTrailingZeros: return make_int(type, static_cast<uint64_t>(std::countr_zero(args[0].bits())));
+        case CallKind::IntrinsicCountOnes: return make_int(type, static_cast<uint64_t>(std::popcount(args[0].bits())));
         case CallKind::IntrinsicBitCast: return bit_cast(args[0], type, expr.span);
         default: return fail(expr.span, "");
         }
@@ -2314,6 +2317,9 @@ bool is_comptime_call(const ResolvedCall& call) {
     case CallKind::IntrinsicAtomicSpinHint:
     case CallKind::IntrinsicMulHigh:
     case CallKind::IntrinsicAddHigh:
+    case CallKind::IntrinsicLeadingZeros:
+    case CallKind::IntrinsicTrailingZeros:
+    case CallKind::IntrinsicCountOnes:
     case CallKind::IntrinsicLikely:
     case CallKind::IntrinsicUnlikely:
         return true;

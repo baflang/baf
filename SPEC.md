@@ -155,7 +155,9 @@ join(", ", ...names)   // parts is names
 ```
 - Bound method values (`u.rename`, `rect.area`) produce first-class `fn(...)` values that capture the receiver.
 - `extern fn` declares an external C-ABI symbol provided by the runtime or a linked object. `intrinsic fn` declares a function implemented by the compiler and is reserved for the standard library.
-- `runtime fn` declares a function that is safe to call inside the allocator, collector, and scheduler. It never allocates, emits a write barrier, or pauses for garbage collection, and it can only call other `runtime` functions. The compiler rejects operations that break these rules, including implicit allocations such as escaping variables, closures, and interface conversions. Panics are allowed. On `extern runtime fn`, the modifier is a promise about the external implementation. `runtime` is reserved for the standard library, and it is a keyword only directly before `fn`.
+- `extern "name" fn` declares a function of the library `name`, such as `"c"` for the C library or `"LLVM"`. It takes and returns only numbers, `bool`, pointers, and structs that wrap one of these. The collector ignores pointers to memory it did not allocate, so a pointer to an empty struct type (`type LLVMContext struct {}`) makes a type-safe handle. A program that can reach a call of such a function is linked with the library and the C library, dynamically unless `[link]` says otherwise (§12). It cannot start tasks, whose threads the C library does not know; the compiler rejects the combination. All other programs stay free of the C library.
+- `asm fn name(params) R { "line" ... }` defines a function with the C calling convention whose body is assembly, one string literal per line. It counts as a `runtime` function. `asm` is reserved for the standard library and is a keyword only directly before `fn`.
+- `runtime fn` declares a function that is safe to call inside the allocator, collector, and scheduler. It never allocates, emits a write barrier, or pauses for garbage collection, and it can only call other `runtime` functions. The compiler rejects operations that break these rules, including implicit allocations such as captured variables, closures, and interface conversions. A local whose address is taken stays in the stack frame, so its address must not outlive the call; the compiler rejects returning it. Panics are allowed. On `extern runtime fn`, the modifier is a promise about the external implementation. `runtime` is reserved for the standard library, and it is a keyword only directly before `fn`.
 - The standard library's `runtime` package is part of every program without an import. There, an `extern fn` with a body defines the C-ABI symbol that it names.
 
 ### 4.2 Closures
@@ -411,7 +413,7 @@ pub type Account struct {
 
 - **Slices, maps, enum payloads and interface values in attributes:** `@OneOf{values: {"red", "green"}}`, `@Codes{by_name: map[str]i64{"red": 1}}` and `@Rule{limit: .max(3)}` hold constants like any other field. The array of a slice and a map are such objects too: they exist once per annotation, and can be changed at run time.
 
-- Functions take only the attributes of `std/hint` and `@source.TrackCaller{}`. The `std/hint` attributes guide code generation without changing behavior: `@hint.Cold{}` (rarely called; never inlined and placed apart from hot code), `@hint.NoInline{}`, and `@hint.PreserveMost{}` (the function saves almost all registers, so callers keep values in registers across the call; not allowed on methods, generic or `extern` functions). `@hint.Cold{}` and `@hint.NoInline{}` cannot be combined. The `std/hint` attributes apply only to functions. The intrinsics `hint.likely(cond)` and `hint.unlikely(cond)` return `cond` and mark which way a branch usually goes.
+- Functions take only the attributes of `std/hint`, `@source.TrackCaller{}`, and `@simd.Target{features: ...}`, which lets a function use the vector operations of `std/simd` that need processor features beyond the baseline. The `std/hint` attributes guide code generation without changing behavior: `@hint.Cold{}` (rarely called; never inlined and placed apart from hot code), `@hint.NoInline{}`, and `@hint.PreserveMost{}` (the function saves almost all registers, so callers keep values in registers across the call; not allowed on methods, generic or `extern` functions). `@hint.Cold{}` and `@hint.NoInline{}` cannot be combined. The `std/hint` attributes apply only to functions. The intrinsics `hint.likely(cond)` and `hint.unlikely(cond)` return `cond` and mark which way a branch usually goes.
 - `@source.TrackCaller{}` makes each call to a function pass the call's location as a hidden argument. Inside such a function, `source.caller()` returns that location as a `source.Location` (`file`, `function`, `line`, `column`), and `panic` reports it. Elsewhere, `source.caller()` is an error, including inside closures. `source.here()` returns the location of its own call in any function. A tracked function that calls another tracked function passes on the location it received. A tracked function used as a function value or a bound method value reports where the value was made, and a tracked method called through an interface reports its own declaration. Checks the compiler inserts, such as bounds checks, report their own position. Intrinsic and `extern` functions cannot be tracked.
 
 ### 8.2 `comptime` Constructs & Builtins
@@ -489,6 +491,8 @@ Importing the standard `unsafe` package gives a program access to memory that th
 - `unsafe.Ptr<T>` holds an address that the collector does not trace. It supports typed `load` and `store`, unaligned access, arithmetic, `cast<U>()`, and conversion to and from `u64`. `T` cannot contain garbage-collected references.
 - A `Ptr` into a heap object does not keep that object alive. Heap objects do not move, so the address stays valid while a normal reference to the object remains in scope.
 - `unsafe.size_of<T>()` and `unsafe.align_of<T>()` return the size and alignment of `T` in bytes as `i64`.
+- `p.ref()` and `unsafe.ref_from<T>(addr)` turn an address into a `*T`, which gives access to fields. The collector ignores it unless it points at an object of its own.
+- `unsafe.func_addr(f)` returns the machine address of a named function, and `unsafe.func_from<F>(code, env)` makes a function value from a code address and the word it receives as its first argument.
 - `@unsafe.Packed{}` on a struct removes padding and reduces the struct's alignment to one byte. A packed struct cannot contain garbage-collected references. The address of a packed field cannot be taken if its type requires a larger alignment.
 
 ---
@@ -532,6 +536,17 @@ strip = true # leave debug info out of the binary (default false)
 ```
 
 `strip = true` removes the DWARF sections, which gdb and panic stack traces need. Code and run-time behavior do not change: a panic still prints its message and location, followed by `(no stack trace: the program was built without debug info)`. `baf build --strip` and `--no-strip` override the setting for one build. `baf run`, `baf test` and `baf bench` never strip.
+
+- Optional `[link]` settings say how to link the libraries of `extern "name" fn` declarations (§4.1). By default each links as `-lname` from the system's library directories. As with `[build]`, only the root project's table counts.
+
+  ```toml
+  [link]
+  static = false                  # link the C library and all others statically
+  search = ["third_party/lib"]    # directories searched first, relative to baf.toml
+
+  [link.libraries]
+  LLVM = ["LLVM-23", "/opt/x/libfoo.a"]   # linker inputs for "LLVM": names or paths
+  ```
 
 - Optional `[gc]` settings are compiled into the program as the collector's starting values. As with `[build]`, only the root project's table counts.
 

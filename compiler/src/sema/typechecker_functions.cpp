@@ -73,6 +73,10 @@ void TypeChecker::check_func_hints(const FuncDecl& fn, SemaResult& res) {
             } else {
                 sig->second.track_caller = true;
             }
+        } else if (owner == "runtime" && info.name == "NoSplitStack") {
+            hints.no_split_stack = true;
+        } else if (owner == "simd" && info.name == "Target") {
+            hints.target_features = attr.value.struct_fields.at(0).str_val;
         } else if (owner != "hint") {
             diag_.report_error(fn.span, std::format("attribute '@{}' cannot be applied to a function; "
                                                     "functions only take the attributes of std/hint "

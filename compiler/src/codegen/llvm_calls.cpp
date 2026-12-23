@@ -81,6 +81,116 @@ llvm::AtomicOrdering to_llvm_ordering(const ConstVal& order) {
 
 } // namespace
 
+// Returns the address of the word at a constant byte offset from the thread pointer.
+llvm::Value* CodegenImpl::thread_word_ptr(llvm::Value* offset) {
+    if (mod_->getTargetTriple().getArch() == llvm::Triple::aarch64) {
+        llvm::Value* base = builder_.CreateIntrinsic(llvm::Intrinsic::thread_pointer, {ptr_ty_}, {});
+        return builder_.CreateGEP(i8_ty_, base, offset);
+    }
+    constexpr unsigned fs_address_space = 257;
+    return builder_.CreateIntToPtr(offset, llvm::PointerType::get(*ctx_, fs_address_space));
+}
+
+// Emits an operation of std/simd. A V128 is a struct that wraps a vector of
+// bytes; operations on wider lanes see the same bits as another vector type.
+llvm::Value* CodegenImpl::emit_simd(std::string_view name, llvm::ArrayRef<llvm::Value*> args, SourceSpan span) {
+    namespace Intr = llvm::Intrinsic;
+    auto* v8 = llvm::FixedVectorType::get(i8_ty_, 16);
+    auto* v32 = llvm::FixedVectorType::get(i32_ty_, 4);
+    auto* v64 = llvm::FixedVectorType::get(i64_ty_, 2);
+    const auto vec = [&](size_t i, llvm::Type* type) -> llvm::Value* {
+        return builder_.CreateBitCast(builder_.CreateExtractValue(args[i], 0), type);
+    };
+    const auto wrap = [&](llvm::Value* value) -> llvm::Value* {
+        auto* type = llvm::cast<llvm::StructType>(v128_type());
+        return builder_.CreateInsertValue(llvm::PoisonValue::get(type), builder_.CreateBitCast(value, v8), 0);
+    };
+    const auto constant = [&](size_t i) -> uint64_t {
+        if (const auto* value = llvm::dyn_cast<llvm::ConstantInt>(args[i])) return value->getZExtValue();
+        diag_.report_error(span, std::format("argument {} of 'simd.{}' must be a constant", i + 1, name));
+        return 0;
+    };
+    const auto pointer = [&](size_t i) { return builder_.CreateIntToPtr(args[i], ptr_ty_); };
+    const auto call = [&](Intr::ID id, llvm::ArrayRef<llvm::Value*> values) {
+        return wrap(builder_.CreateCall(Intr::getOrInsertDeclaration(mod_.get(), id), values));
+    };
+    // Bytes of `low` then `high`, starting at byte `from`.
+    const auto window = [&](llvm::Value* low, llvm::Value* high, uint64_t from) {
+        llvm::SmallVector<int, 16> mask;
+        for (int i = 0; i < 16; ++i) mask.push_back(static_cast<int>(from) + i);
+        return wrap(builder_.CreateShuffleVector(low, high, mask));
+    };
+    llvm::Value* zero = llvm::Constant::getNullValue(v8);
+
+    if (name == "load") return wrap(builder_.CreateAlignedLoad(v8, pointer(0), llvm::Align(1)));
+    if (name == "store") {
+        builder_.CreateAlignedStore(vec(1, v8), pointer(0), llvm::Align(1));
+        return llvm::UndefValue::get(void_ty_);
+    }
+    if (name == "splat8") return wrap(builder_.CreateVectorSplat(16, args[0]));
+    if (name == "from_u64") {
+        llvm::Value* out = builder_.CreateInsertElement(llvm::PoisonValue::get(v64), args[0], uint64_t{0});
+        return wrap(builder_.CreateInsertElement(out, args[1], uint64_t{1}));
+    }
+    if (name == "low64") return builder_.CreateExtractElement(vec(0, v64), uint64_t{0});
+    if (name == "high64") return builder_.CreateExtractElement(vec(0, v64), uint64_t{1});
+    if (name == "bit_xor") return wrap(builder_.CreateXor(vec(0, v8), vec(1, v8)));
+    if (name == "bit_and") return wrap(builder_.CreateAnd(vec(0, v8), vec(1, v8)));
+    if (name == "bit_or") return wrap(builder_.CreateOr(vec(0, v8), vec(1, v8)));
+    if (name == "add32") return wrap(builder_.CreateAdd(vec(0, v32), vec(1, v32)));
+    if (name == "eq8") return wrap(builder_.CreateSExt(builder_.CreateICmpEQ(vec(0, v8), vec(1, v8)), v8));
+    if (name == "less8") return wrap(builder_.CreateSExt(builder_.CreateICmpULT(vec(0, v8), vec(1, v8)), v8));
+    if (name == "mask8") {
+        llvm::Value* bits = builder_.CreateBitCast(builder_.CreateICmpSLT(vec(0, v8), zero), i16_ty_);
+        return builder_.CreateZExt(bits, i32_ty_);
+    }
+    if (name == "shift_left64") return wrap(builder_.CreateShl(vec(0, v64), constant(1)));
+    if (name == "shift_right64") return wrap(builder_.CreateLShr(vec(0, v64), constant(1)));
+    if (name == "shift_right_signed32") return wrap(builder_.CreateAShr(vec(0, v32), constant(1)));
+    if (name == "bytes_up") return window(zero, vec(0, v8), 16 - constant(1));
+    if (name == "bytes_down") return window(vec(0, v8), zero, constant(1));
+    if (name == "window8") return window(vec(0, v8), vec(1, v8), constant(2));
+    if (name == "shuffle32") {
+        const uint64_t order = constant(1);
+        const int mask[] = {static_cast<int>(order & 3), static_cast<int>(order >> 2 & 3),
+                            static_cast<int>(order >> 4 & 3), static_cast<int>(order >> 6 & 3)};
+        return wrap(builder_.CreateShuffleVector(vec(0, v32), mask));
+    }
+    const auto byte = [&](size_t i) { return builder_.getInt8(static_cast<uint8_t>(constant(i))); };
+    if (mod_->getTargetTriple().getArch() == llvm::Triple::aarch64) {
+        if (name == "shuffle8") {
+            return wrap(builder_.CreateIntrinsic(Intr::aarch64_neon_tbl1, {v8}, {vec(0, v8), vec(1, v8)}));
+        }
+        if (name == "sha256_h") return call(Intr::aarch64_crypto_sha256h, {vec(0, v32), vec(1, v32), vec(2, v32)});
+        if (name == "sha256_h2") return call(Intr::aarch64_crypto_sha256h2, {vec(0, v32), vec(1, v32), vec(2, v32)});
+        if (name == "sha256_su0") return call(Intr::aarch64_crypto_sha256su0, {vec(0, v32), vec(1, v32)});
+        if (name == "sha256_su1") {
+            return call(Intr::aarch64_crypto_sha256su1, {vec(0, v32), vec(1, v32), vec(2, v32)});
+        }
+    } else {
+        if (name == "shuffle8") return call(Intr::x86_ssse3_pshuf_b_128, {vec(0, v8), vec(1, v8)});
+        if (name == "aes_enc") return call(Intr::x86_aesni_aesenc, {vec(0, v64), vec(1, v64)});
+        if (name == "aes_enc_last") return call(Intr::x86_aesni_aesenclast, {vec(0, v64), vec(1, v64)});
+        if (name == "aes_dec") return call(Intr::x86_aesni_aesdec, {vec(0, v64), vec(1, v64)});
+        if (name == "aes_dec_last") return call(Intr::x86_aesni_aesdeclast, {vec(0, v64), vec(1, v64)});
+        if (name == "aes_inverse_mix") return call(Intr::x86_aesni_aesimc, {vec(0, v64)});
+        if (name == "aes_key_assist") return call(Intr::x86_aesni_aeskeygenassist, {vec(0, v64), byte(1)});
+        if (name == "clmul") return call(Intr::x86_pclmulqdq, {vec(0, v64), vec(1, v64), byte(2)});
+        if (name == "sha256_rounds2") return call(Intr::x86_sha256rnds2, {vec(0, v32), vec(1, v32), vec(2, v32)});
+        if (name == "sha256_msg1") return call(Intr::x86_sha256msg1, {vec(0, v32), vec(1, v32)});
+        if (name == "sha256_msg2") return call(Intr::x86_sha256msg2, {vec(0, v32), vec(1, v32)});
+    }
+    diag_.report_error(span, std::format("'simd.{}' is not available on this architecture", name));
+    return llvm::Constant::getNullValue(v128_type());
+}
+
+llvm::Type* CodegenImpl::v128_type() const {
+    for (const auto& [type, st] : struct_llvm_types_) {
+        if (type->is_struct() && type->struct_info->is_vector) return st;
+    }
+    throw std::logic_error("simd.V128 is not declared");
+}
+
 // Emits an atomic operation. args holds the call's arguments before the memory orderings.
 llvm::Value* CodegenImpl::emit_atomic(FuncCtx& fctx, const ResolvedCall& rc, const CallExpr& call,
                                       llvm::ArrayRef<llvm::Value*> args) {
@@ -582,7 +692,55 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         return emit_atomic(fctx, rc, call, args);
     }
 
+    if (rc.kind == ResolvedCall::Kind::IntrinsicSimd) {
+        llvm::SmallVector<llvm::Value*, 3> args;
+        for (size_t i = 0; i < call.args.size(); ++i) {
+            args.push_back(argument(i));
+        }
+        return emit_simd(rc.func->name, args, call_expr->span);
+    }
+
     switch (rc.kind) {
+    case ResolvedCall::Kind::IntrinsicRefFrom: {
+        llvm::Value* ref = builder_.CreateIntToPtr(argument(0), ptr_ty_, "ref.from");
+        record_temp_root(fctx, call_expr, sema_.expr_types.at(call_expr), ref);
+        return ref;
+    }
+    case ResolvedCall::Kind::IntrinsicFuncAddr: {
+        const auto fn = sema_.func_values.find(call.args[0].get());
+        if (fn == sema_.func_values.end()) {
+            diag_.report_error(call_expr->span, "'unsafe.func_addr' requires the name of a function");
+            return llvm::Constant::getNullValue(i64_ty_);
+        }
+        return builder_.CreatePtrToInt(get_llvm_func(fn->second), i64_ty_, "func.addr");
+    }
+    case ResolvedCall::Kind::IntrinsicFuncFrom: {
+        llvm::Value* fn = llvm::UndefValue::get(baf_closure_ty_);
+        fn = builder_.CreateInsertValue(fn, builder_.CreateIntToPtr(argument(0), ptr_ty_), 0);
+        fn = builder_.CreateInsertValue(fn, builder_.CreateIntToPtr(argument(1), ptr_ty_), 1, "func.from");
+        record_temp_root(fctx, call_expr, sema_.expr_types.at(call_expr), fn);
+        return fn;
+    }
+    case ResolvedCall::Kind::IntrinsicThreadWord:
+        return builder_.CreateAlignedLoad(i64_ty_, thread_word_ptr(argument(0)), llvm::Align(8), true, "thread.word");
+    case ResolvedCall::Kind::IntrinsicSetThreadWord:
+        builder_.CreateAlignedStore(argument(1), thread_word_ptr(argument(0)), llvm::Align(8), true);
+        return llvm::UndefValue::get(void_ty_);
+    case ResolvedCall::Kind::IntrinsicFrameAddress:
+        return builder_.CreatePtrToInt(
+            builder_.CreateIntrinsic(llvm::Intrinsic::frameaddress, {ptr_ty_}, {builder_.getInt32(0)}), i64_ty_,
+            "frame.address");
+    case ResolvedCall::Kind::IntrinsicTrap:
+        builder_.CreateIntrinsic(void_ty_, llvm::Intrinsic::trap, {});
+        builder_.CreateUnreachable();
+        builder_.SetInsertPoint(llvm::BasicBlock::Create(*ctx_, "trap.dead", fctx.fn));
+        return llvm::UndefValue::get(void_ty_);
+    case ResolvedCall::Kind::IntrinsicLeadingZeros:
+        return builder_.CreateBinaryIntrinsic(llvm::Intrinsic::ctlz, argument(0), builder_.getFalse());
+    case ResolvedCall::Kind::IntrinsicTrailingZeros:
+        return builder_.CreateBinaryIntrinsic(llvm::Intrinsic::cttz, argument(0), builder_.getFalse());
+    case ResolvedCall::Kind::IntrinsicCountOnes:
+        return builder_.CreateUnaryIntrinsic(llvm::Intrinsic::ctpop, argument(0));
     case ResolvedCall::Kind::IntrinsicAtomicSpinHint:
         if (mod_->getTargetTriple().getArch() == llvm::Triple::aarch64) {
             constexpr uint32_t yield_hint = 1;

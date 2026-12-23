@@ -38,6 +38,10 @@ void check_unsafe_intrinsic(DiagnosticEngine& diag, const FuncDecl& fn, const Fu
     }
     const Type* t = sig.type_args.size() == 1 ? sig.type_args[0] : nullptr;
     const Type* ret = sig.return_type;
+    if ((kind == Kind::IntrinsicFuncAddr || kind == Kind::IntrinsicFuncFrom) && t != nullptr && !t->is_func()) {
+        diag.report_error(fn.span, std::format("'unsafe.{}' requires a function type, got '{}'", fn.name, t->name));
+        return;
+    }
     const auto param = [&](size_t i) { return sig.params[i]; };
     const auto is_kind = [](const Type* ty, TypeKind k) { return ty != nullptr && ty->kind == k; };
     const size_t n = sig.params.size();
@@ -53,6 +57,18 @@ void check_unsafe_intrinsic(DiagnosticEngine& diag, const FuncDecl& fn, const Fu
         expected = "<T>(ref *T) u64";
         ok = n == 1 && is_kind(param(0), TypeKind::Pointer) && param(0)->elem == t &&
              is_kind(ret, TypeKind::U64);
+        break;
+    case Kind::IntrinsicRefFrom:
+        expected = "<T>(addr u64) *T";
+        ok = n == 1 && is_kind(param(0), TypeKind::U64) && is_kind(ret, TypeKind::Pointer) && ret->elem == t;
+        break;
+    case Kind::IntrinsicFuncAddr:
+        expected = "<F>(f F) u64";
+        ok = n == 1 && param(0) == t && is_kind(ret, TypeKind::U64);
+        break;
+    case Kind::IntrinsicFuncFrom:
+        expected = "<F>(code u64, env u64) F";
+        ok = n == 2 && is_kind(param(0), TypeKind::U64) && is_kind(param(1), TypeKind::U64) && ret == t;
         break;
     case Kind::IntrinsicSliceDataAddr:
         expected = "<T>(s []T) u64";
@@ -141,6 +157,9 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "sqrt_f64") return ResolvedCall::Kind::IntrinsicSqrtF64;
         if (fn.name == "mul_high") return ResolvedCall::Kind::IntrinsicMulHigh;
         if (fn.name == "add_high") return ResolvedCall::Kind::IntrinsicAddHigh;
+        if (fn.name == "leading_zeros") return ResolvedCall::Kind::IntrinsicLeadingZeros;
+        if (fn.name == "trailing_zeros") return ResolvedCall::Kind::IntrinsicTrailingZeros;
+        if (fn.name == "count_ones") return ResolvedCall::Kind::IntrinsicCountOnes;
     }
     if (pkg.std_package_path == "crypto/subtle") {
         if (fn.name == "mask") return ResolvedCall::Kind::IntrinsicSecretMask;
@@ -167,14 +186,22 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "raw_store") return ResolvedCall::Kind::IntrinsicRawStore;
         if (fn.name == "raw_load_unaligned") return ResolvedCall::Kind::IntrinsicRawLoadUnaligned;
         if (fn.name == "raw_store_unaligned") return ResolvedCall::Kind::IntrinsicRawStoreUnaligned;
+        if (fn.name == "ref_from") return ResolvedCall::Kind::IntrinsicRefFrom;
+        if (fn.name == "func_addr") return ResolvedCall::Kind::IntrinsicFuncAddr;
+        if (fn.name == "func_from") return ResolvedCall::Kind::IntrinsicFuncFrom;
         if (fn.name == "bit_cast") return ResolvedCall::Kind::IntrinsicBitCast;
     }
     if (pkg.std_package_path == "runtime") {
+        if (fn.name == "thread_word") return ResolvedCall::Kind::IntrinsicThreadWord;
+        if (fn.name == "set_thread_word") return ResolvedCall::Kind::IntrinsicSetThreadWord;
+        if (fn.name == "frame_address") return ResolvedCall::Kind::IntrinsicFrameAddress;
+        if (fn.name == "trap") return ResolvedCall::Kind::IntrinsicTrap;
         if (fn.name == "key_bits") return ResolvedCall::Kind::IntrinsicKeyBits;
         if (fn.name == "key_hash") return ResolvedCall::Kind::IntrinsicKeyHash;
         if (fn.name == "key_eq") return ResolvedCall::Kind::IntrinsicKeyEq;
         if (fn.name == "mul_high") return ResolvedCall::Kind::IntrinsicMulHigh;
     }
+    if (pkg.std_package_path == "simd") return ResolvedCall::Kind::IntrinsicSimd;
     if (pkg.std_package_path == "source") {
         if (fn.name == "here") return ResolvedCall::Kind::IntrinsicSourceHere;
         if (fn.name == "caller") return ResolvedCall::Kind::IntrinsicSourceCaller;
@@ -226,6 +253,7 @@ TypeLayout layout_of(const Type* ty) noexcept {
     }
     case TypeKind::Struct: {
         const StructInfo& info = *ty->struct_info;
+        if (info.is_vector) return {16, 16};
         TypeLayout out;
         const auto round_up = [](uint64_t size, uint64_t align) { return (size + align - 1) / align * align; };
         for (const auto& field : info.fields) {
@@ -268,6 +296,16 @@ bool contains_array(const Type* ty) {
     return false;
 }
 
+// Reports whether C code can take or return a value of this type as a single scalar.
+bool is_c_scalar(const Type* ty) {
+    if (ty == nullptr) return true; // already diagnosed
+    if (ty->is_struct()) {
+        const auto& fields = ty->struct_info->fields;
+        return !ty->struct_info->is_packed && fields.size() == 1 && is_c_scalar(fields[0].type);
+    }
+    return ty->is_numeric() || ty->is_bool() || ty->is_pointer();
+}
+
 } // namespace
 
 void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSema& pkg_sema,
@@ -278,11 +316,28 @@ void validate_func_params_and_intrinsic(DiagnosticEngine& diag, const PackageSem
         (std::ranges::any_of(sig.params, contains_array) || contains_array(sig.return_type))) {
         diag.report_error(fn.span, std::format("'extern' function '{}' cannot take or return an array", fn.name));
     }
+    if (!fn.library.empty()) {
+        for (size_t i = 0; i < fn.params.size(); ++i) {
+            if (!is_c_scalar(sig.params[i])) {
+                diag.report_error(fn.params[i].span,
+                                  std::format("function '{}' from library '{}' cannot take a '{}'; pass numbers, bools and pointers",
+                                              fn.name, fn.library, sig.params[i]->name));
+            }
+        }
+        if (sig.return_type != nullptr && !sig.return_type->is_void() && !is_c_scalar(sig.return_type)) {
+            diag.report_error(fn.span, std::format("function '{}' from library '{}' cannot return a '{}'",
+                                                   fn.name, fn.library, sig.return_type->name));
+        }
+    }
+    if (fn.is_asm && pkg_sema.std_package_path.empty()) {
+        diag.report_error(fn.span, "'asm' functions are reserved for the standard library");
+    }
     if (fn.is_exported) {
         // Only this package is compiled into every program without an import.
         if (pkg_sema.std_package_path != "runtime") {
             diag.report_error(fn.span, "'extern' functions with a body are reserved for the standard library's 'runtime' package");
-        } else if (!fn.name.starts_with("baf_")) {
+        } else if (!fn.name.starts_with("baf_") && fn.name != "memcpy" && fn.name != "memmove" &&
+                   fn.name != "memset" && fn.name != "memcmp") {
             diag.report_error(fn.span, std::format("exported function '{}' must have a name that starts with 'baf_'", fn.name));
         }
     }

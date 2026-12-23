@@ -580,6 +580,7 @@ void TypeChecker::mark_packed_structs(const File& file, SemaResult& res) {
 }
 
 void TypeChecker::mark_packed_struct(const StructDecl& decl, StructInfo& info, const SemaResult& res) {
+    info.is_vector = decl.name == "V128" && res.packages[info.owner_pkg_id].std_package_path == "simd";
     for (const AttrSpec& spec : decl.attrs) {
         const auto* lit = std::get_if<StructLitExpr>(&spec.value->node);
         if (lit == nullptr || lit->type_name != "Packed") continue;

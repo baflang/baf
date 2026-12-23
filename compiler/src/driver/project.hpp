@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace baf_lang {
 
@@ -24,6 +25,14 @@ struct GcSettings {
     int64_t memory_limit = 0;          // Soft cap on committed heap bytes; 0 for none.
 };
 
+// The [link] table: how to link the libraries that `extern "name" fn` functions come from.
+struct LinkSettings {
+    bool is_static = false;
+    std::vector<std::string> search; // directories searched before the system's
+    // The linker inputs for a library: names (for -l) or paths. Others link as -l<library>.
+    std::map<std::string, std::vector<std::string>> libraries;
+};
+
 struct ProjectManifest {
     std::filesystem::path root;
     std::string name;
@@ -31,6 +40,7 @@ struct ProjectManifest {
     BuildSettings build;
     GcSettings gc;
     std::string baf_version;
+    LinkSettings link;
 
     [[nodiscard]] std::expected<void, std::string> check_project_directory(
         const std::filesystem::path& dir) const;

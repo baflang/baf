@@ -245,6 +245,45 @@ std::expected<ProjectManifest, std::string> read_manifest(const fs::path& root) 
             manifest.build.strip = *strip;
         }
     }
+    if (const auto* link = config.get("link")) {
+        const auto* table = link->as_table();
+        if (!table) return std::unexpected(std::format("{}: expected a [link] table", path));
+        const auto strings = [](const toml::node& node) -> std::optional<std::vector<std::string>> {
+            const auto* array = node.as_array();
+            if (!array) return std::nullopt;
+            std::vector<std::string> out;
+            for (const auto& item : *array) {
+                const auto text = item.value_exact<std::string>();
+                if (!text || text->empty()) return std::nullopt;
+                out.push_back(*text);
+            }
+            return out;
+        };
+        for (const auto& [key, value] : *table) {
+            const auto location = std::format("{}:{}:{}: [link] '{}'", path,
+                static_cast<unsigned>(key.source().begin.line), static_cast<unsigned>(key.source().begin.column),
+                key.str());
+            if (key.str() == "static") {
+                if (!value.is_boolean()) return std::unexpected(std::format("{} must be true or false", location));
+                manifest.link.is_static = *value.value<bool>();
+            } else if (key.str() == "search") {
+                auto dirs = strings(value);
+                if (!dirs) return std::unexpected(std::format("{} must be a list of directories", location));
+                for (const auto& dir : *dirs) manifest.link.search.push_back((root / dir).string());
+            } else if (key.str() == "libraries" && value.is_table()) {
+                for (const auto& [name, inputs] : *value.as_table()) {
+                    auto list = strings(inputs);
+                    if (!list) {
+                        return std::unexpected(std::format("{}: '{}' must be a list of library names or paths",
+                                                           location, name.str()));
+                    }
+                    manifest.link.libraries.emplace(name.str(), std::move(*list));
+                }
+            } else {
+                return std::unexpected(std::format("{} is not a known setting", location));
+            }
+        }
+    }
     if (const auto* gc = config.get("gc")) {
         const auto* table = gc->as_table();
         if (!table) return std::unexpected(std::format("{}: expected a [gc] table", path));

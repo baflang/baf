@@ -131,12 +131,27 @@ std::optional<Decl> Parser::parse_top_decl() {
     bool is_public = match(TokenKind::KwPub);
     bool is_attr = match(TokenKind::KwAttr);
     bool is_extern = match(TokenKind::KwExtern);
+    std::optional<Token> library;
+    if (is_extern && check(TokenKind::StringLit)) {
+        library = advance();
+        if (library->str_val.empty()) {
+            diag_.report_error(library->span, "expected a library name such as \"c\" after 'extern'");
+        }
+    }
     bool is_intrinsic = match(TokenKind::KwIntrinsic);
     // Only a modifier here, so that 'runtime' stays available as a name.
     const bool is_runtime = check(TokenKind::Ident) && peek().lexeme == "runtime" &&
                             peek(1).kind == TokenKind::KwFn;
     if (is_runtime) {
         advance();
+    }
+    const bool is_asm = check(TokenKind::Ident) && peek().lexeme == "asm" && peek(1).kind == TokenKind::KwFn;
+    if (is_asm) {
+        advance();
+        if (is_extern || is_intrinsic || is_runtime || is_attr) {
+            diag_.report_error(prev().span, "'asm' cannot be combined with another function modifier");
+            return std::nullopt;
+        }
     }
 
     if (is_extern && is_intrinsic) {
@@ -162,9 +177,16 @@ std::optional<Decl> Parser::parse_top_decl() {
     }
 
     if (match(TokenKind::KwFn)) {
-        auto fn = parse_func_decl(is_public, is_extern, is_intrinsic, start);
+        auto fn = is_asm ? parse_asm_func_decl(is_public, start)
+                         : parse_func_decl(is_public, is_extern, is_intrinsic, start);
         if (!fn) return std::nullopt;
-        fn->is_runtime = is_runtime;
+        if (library) {
+            if (fn->is_exported) {
+                diag_.report_error(library->span, "'extern' function with a body cannot name a library");
+            }
+            fn->library = library->str_val;
+        }
+        fn->is_runtime = is_runtime || is_asm;
         fn->is_attr = is_attr;
         if (is_attr && fn->receiver) {
             diag_.report_error(fn->receiver->span, "'attr' function cannot be a method");
@@ -296,6 +318,41 @@ std::vector<Param> Parser::parse_param_list() {
 
     expect(TokenKind::RParen, "expected ')' after parameter list");
     return params;
+}
+
+// An assembly function has an ordinary signature and a body of string literals, one for each line.
+std::optional<FuncDecl> Parser::parse_asm_func_decl(bool is_public, SourceLoc start) {
+    FuncDecl fn;
+    fn.is_public = is_public;
+    fn.is_asm = true;
+    fn.is_extern = true; // The module's assembly defines its symbol.
+    if (!check(TokenKind::Ident)) {
+        diag_.report_error(peek().span, "expected function name after 'asm fn'");
+        return std::nullopt;
+    }
+    fn.name = advance().lexeme;
+    fn.params = parse_param_list();
+    if (check(TokenKind::LBrace)) {
+        diag_.report_error(peek().span, "expected return type (use 'void' for no return value)");
+        return std::nullopt;
+    }
+    fn.return_type = parse_return_types();
+    if (!fn.return_type) return std::nullopt;
+    if (!expect(TokenKind::LBrace, "expected '{' for function body")) return std::nullopt;
+    consume_semicolons();
+    while (!check(TokenKind::RBrace)) {
+        if (!check(TokenKind::StringLit)) {
+            diag_.report_error(peek().span, "expected a string literal with a line of assembly");
+            return std::nullopt;
+        }
+        fn.asm_lines.push_back(advance().str_val);
+        if (!expect(TokenKind::Semicolon, "expected newline or ';' after a line of assembly")) return std::nullopt;
+        consume_semicolons();
+    }
+    advance();
+    expect_semicolon_or_rbrace();
+    fn.span = SourceSpan{start, prev().span.end};
+    return fn;
 }
 
 std::optional<FuncDecl> Parser::parse_func_decl(bool is_public, bool is_extern, bool is_intrinsic, SourceLoc start) {

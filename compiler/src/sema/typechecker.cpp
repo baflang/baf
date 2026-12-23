@@ -539,7 +539,8 @@ std::expected<SemaResult, std::string> TypeChecker::check(const File& file, std:
     if (diag_.has_errors()) {
         return std::unexpected("typecheck failed");
     }
-    restrict_spawn_to_reachable(res, {&file}, {false});
+    restrict_spawn_to_reachable(res, diag_, {&file}, {false});
+    if (diag_.has_errors()) return std::unexpected("typecheck failed");
     return res;
 }
 
@@ -629,7 +630,7 @@ SemaResult TypeChecker::analyze_program(const Program& prog) {
                 file_is_runtime.push_back(pkg.std_package_path == "runtime");
             }
         }
-        restrict_spawn_to_reachable(res, files, file_is_runtime);
+        restrict_spawn_to_reachable(res, diag_, files, file_is_runtime);
     }
     return res;
 }

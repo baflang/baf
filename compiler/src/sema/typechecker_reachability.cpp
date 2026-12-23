@@ -1,5 +1,8 @@
 #include "sema/typechecker_internal.hpp"
 
+#include <algorithm>
+#include <format>
+#include <map>
 #include <type_traits>
 #include <unordered_set>
 #include <variant>
@@ -61,9 +64,12 @@ public:
             }
         }
 
-        while (!worklist_.empty() && !found_) {
+        while (!worklist_.empty()) {
             const FuncDecl* fn = worklist_.back();
             worklist_.pop_back();
+            if (!fn->library.empty()) {
+                libraries_.emplace(fn->library, fn);
+            }
             if (fn->body) {
                 block(fn->body.get());
             }
@@ -72,6 +78,8 @@ public:
     }
 
     std::vector<bool> file_is_runtime_;
+    // Each library that the program calls, with one function that comes from it.
+    std::map<std::string, const FuncDecl*> libraries_;
 
 private:
     void reach(const FuncDecl* fn) {
@@ -367,14 +375,27 @@ private:
 
 } // namespace
 
-void restrict_spawn_to_reachable(SemaResult& res, const std::vector<const File*>& files,
+void restrict_spawn_to_reachable(SemaResult& res, DiagnosticEngine& diag, const std::vector<const File*>& files,
                                  const std::vector<bool>& file_is_runtime) {
-    if (!res.uses_spawn) {
+    const auto has_library = [](const Decl& decl) {
+        const auto* fn = std::get_if<FuncDecl>(&decl.node);
+        return fn != nullptr && !fn->library.empty();
+    };
+    if (!res.uses_spawn &&
+        std::ranges::none_of(files, [&](const File* file) { return std::ranges::any_of(file->decls, has_library); })) {
         return;
     }
     SpawnReachability walk(res);
     walk.file_is_runtime_ = file_is_runtime;
     res.uses_spawn = walk.run(files);
+    for (const auto& [library, fn] : walk.libraries_) {
+        res.libraries.push_back(library);
+        if (res.uses_spawn && library == walk.libraries_.begin()->first) {
+            DiagnosticEngine::FileScope scope(diag, res.func_sigs.at(fn).source_file);
+            diag.report_error(fn->span, std::format("program starts tasks and calls '{}' from library '{}'; tasks run "
+                                                    "on threads that C libraries do not support", fn->name, library));
+        }
+    }
 }
 
 } // namespace baf_lang

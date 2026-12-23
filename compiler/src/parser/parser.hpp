@@ -66,6 +66,7 @@ private:
     std::vector<AttrSpec> parse_attrs();
     // Parses the arguments of a call to callee, after its '('.
     std::unique_ptr<Expr> parse_call_args(std::unique_ptr<Expr> callee);
+    std::optional<FuncDecl> parse_asm_func_decl(bool is_public, SourceLoc start);
     std::optional<FuncDecl> parse_func_decl(bool is_public, bool is_extern, bool is_intrinsic, SourceLoc start);
     std::optional<Decl> parse_type_decl(bool is_public, bool is_attr, std::vector<AttrSpec> attrs, SourceLoc start);
     std::optional<StructDecl> parse_struct_decl(bool is_public, bool is_attr, std::string name,

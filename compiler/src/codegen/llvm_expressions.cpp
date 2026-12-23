@@ -87,6 +87,8 @@ void CodegenImpl::emit_slice_bounds_check(FuncCtx& fctx, llvm::Value* low, llvm:
 }
 
 void CodegenImpl::emit_nil_ptr_check(FuncCtx& fctx, llvm::Value* ptr) {
+    // The runtime trusts its own pointers. A nil one faults, which also ends the program with a trace.
+    if (fctx.is_runtime() && sema_.packages[fctx.pkg_id].std_package_path == "runtime") return;
     llvm::Value* is_nil = builder_.CreateICmpEQ(
         ptr, llvm::ConstantPointerNull::get(ptr_ty_), "ptr.is_nil");
     auto* panic_bb = llvm::BasicBlock::Create(*ctx_, "ptr.panic", fctx.fn);

@@ -209,7 +209,22 @@ void CodegenImpl::emit_start_wrapper() {
     builder_.CreateCall(rt_shutdown_, {});
     builder_.CreateCall(rt_exit_, {exit_code});
     builder_.CreateUnreachable();
-    emit_start_asm();
+    if (sema_.libraries.empty()) {
+        emit_start_asm();
+    } else {
+        emit_c_main();
+    }
+}
+
+// The C library's startup code calls main, with an argv that still points into
+// the initial stack: the argument count is in the word before it.
+void CodegenImpl::emit_c_main() {
+    auto* type = llvm::FunctionType::get(i32_ty_, {i32_ty_, ptr_ty_}, false);
+    auto* fn = llvm::Function::Create(type, llvm::Function::ExternalLinkage, "main", *mod_);
+    builder_.SetInsertPoint(llvm::BasicBlock::Create(*ctx_, "entry", fn));
+    llvm::Value* init_sp = builder_.CreateConstGEP1_64(i64_ty_, fn->getArg(1), static_cast<uint64_t>(-1), "init.sp");
+    builder_.CreateCall(mod_->getFunction("__baf_entry"), {init_sp});
+    builder_.CreateUnreachable();
 }
 
 llvm::Value* CodegenImpl::emit_main(llvm::Function* entry_fn) {

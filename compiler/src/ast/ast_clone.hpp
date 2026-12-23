@@ -361,6 +361,9 @@ inline std::unique_ptr<FuncDecl> clone_func_decl(const FuncDecl& fn) {
     out->is_exported = fn.is_exported;
     out->is_runtime = fn.is_runtime;
     out->is_attr = fn.is_attr;
+    out->is_asm = fn.is_asm;
+    out->library = fn.library;
+    out->asm_lines = fn.asm_lines;
     if (fn.receiver.has_value()) {
         out->receiver = Receiver{fn.receiver->span, fn.receiver->name, clone_type_expr(fn.receiver->type.get()),
                                  fn.receiver->name_span};

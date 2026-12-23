@@ -482,13 +482,16 @@ struct FuncDecl {
     bool is_intrinsic = false;
     bool is_exported = false; // an extern function with a body, which defines the symbol
     bool is_runtime = false; // never allocates or pauses for the collector
+    bool is_asm = false; // `asm fn`: also extern and runtime, and defined by asm_lines
     bool is_attr = false; // `attr fn`: runs at compile time where `@name(...)` calls it
     std::optional<Receiver> receiver;
     std::string name;
     std::vector<TypeParam> type_params;
     std::vector<Param> params;
     std::unique_ptr<TypeExpr> return_type; // nullable => void
-    std::unique_ptr<BlockStmt> body;       // nullable when extern or intrinsic
+    std::unique_ptr<BlockStmt> body;       // nullable when extern, intrinsic or asm
+    std::string library;                   // of `extern "library" fn`, which another linked library defines
+    std::vector<std::string> asm_lines;
     std::vector<AttrSpec> attrs;
 };
 

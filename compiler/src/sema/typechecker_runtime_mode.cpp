@@ -39,7 +39,7 @@ private:
     }
 
     void check_escape(const void* decl, std::string_view name, SourceSpan span) {
-        if (res_.escaped_vars.contains(decl)) {
+        if (res_.escaped_vars.contains(decl)) { // A captured variable. Taking an address leaves it on the stack.
             reject(span, std::format("cannot let variable '{}' escape, which allocates", name));
         }
     }
@@ -58,6 +58,35 @@ private:
         if (!global.is_const && global.type != nullptr && contains_traced_refs(global.type)) {
             reject(span, std::format("cannot use global '{}', which holds garbage-collected references", global.name));
         }
+    }
+
+    // Locals stay on the stack here even when their address is taken.
+    void check_returned_address(const Expr& value) {
+        const auto* unary = std::get_if<UnaryExpr>(&value.node);
+        if (unary == nullptr || unary->op != TokenKind::Amp || is_heap_location(*unary->operand)) return;
+        const Expr* expr = unary->operand.get();
+        while (!std::holds_alternative<IdentExpr>(expr->node)) {
+            if (const auto* field = std::get_if<FieldExpr>(&expr->node)) {
+                if (res_.qualified_globals.contains(field)) return;
+                expr = field->base.get();
+            } else if (const auto* index = std::get_if<IndexExpr>(&expr->node)) {
+                expr = index->base.get();
+            } else {
+                return;
+            }
+        }
+        const auto decl = res_.expr_var_decls.find(expr);
+        if (decl != res_.expr_var_decls.end() && decl->second != nullptr) {
+            reject(value.span, std::format("cannot let variable '{}' escape, whose stack frame ends here",
+                                           std::get<IdentExpr>(expr->node).name));
+        }
+    }
+
+    // Naming the code to call with unsafe.func_from asserts that it suits runtime mode.
+    bool is_func_from(const Expr& callee) const {
+        const auto* call = std::get_if<CallExpr>(&callee.node);
+        const auto it = call != nullptr ? res_.calls.find(call) : res_.calls.end();
+        return it != res_.calls.end() && it->second.kind == ResolvedCall::Kind::IntrinsicFuncFrom;
     }
 
     // A store to a local needs no write barrier. Globals are checked where they are named.
@@ -129,6 +158,10 @@ private:
             reject(expr.span, "cannot call an interface method, which may not be runtime-mode");
             break;
         case Kind::ClosureCall:
+            if (is_func_from(*call.callee)) {
+                visit(*call.callee);
+                break;
+            }
             reject(expr.span, "cannot call a function value, which may not be runtime-mode");
             break;
         case Kind::BuiltinAppend:
@@ -320,7 +353,10 @@ private:
             } else if constexpr (std::is_same_v<T, DeferStmt>) {
                 reject(stmt.span, "cannot use 'defer', which allocates");
             } else if constexpr (std::is_same_v<T, ReturnStmt>) {
-                for (const auto& value : node.values) visit(*value);
+                for (const auto& value : node.values) {
+                    visit(*value);
+                    check_returned_address(*value);
+                }
             } else if constexpr (std::is_same_v<T, ComptimeIfStmt>) {
                 const auto taken = res_.comptime_if_taken.find(&stmt);
                 if (taken == res_.comptime_if_taken.end()) return;
@@ -371,7 +407,7 @@ private:
 } // namespace
 
 void TypeChecker::check_runtime_mode(const FuncDecl& fn, const SemaResult& res) {
-    if (!fn.is_runtime) return;
+    if (!fn.is_runtime || fn.is_asm) return;
     const PackageSema& pkg = res.packages[current_pkg_id_];
     if (pkg.std_package_path.empty()) {
         diag_.report_error(fn.span, "'runtime' functions are reserved for the standard library");

@@ -223,7 +223,8 @@ bool stderr_wants_color() noexcept {
 }
 
 std::expected<void, std::string> compile_program(const Program& prog, const CompileOptions& opts,
-                                                const std::string& object, const std::string& runtime_object) {
+                                                const std::string& object, const std::string& runtime_object,
+                                                std::vector<std::string>& libraries) {
     DiagnosticEngine diag;
     TypeChecker tc(diag);
     auto sema = tc.check_program(prog);
@@ -276,6 +277,7 @@ std::expected<void, std::string> compile_program(const Program& prog, const Comp
     if (!obj_res) {
         return std::unexpected(diag.format_all(opts.input_path));
     }
+    libraries = sema->libraries;
     emit_warnings();
     return {};
 }
@@ -284,9 +286,73 @@ std::expected<void, std::string> compile_program(const Program& prog, const Comp
 
 namespace {
 
+// The linker inputs around the program's own objects.
+struct LibraryInputs {
+    std::vector<std::string> before;
+    std::vector<std::string> after;
+};
+
+// A program that calls libraries starts through the C library's startup files.
+std::expected<LibraryInputs, std::string> library_inputs(const LinkSettings& link, const std::vector<std::string>& libraries) {
+    std::vector<std::string> search = link.search;
+    const std::string arch =
+#if defined(__aarch64__)
+        "aarch64";
+    constexpr std::string_view loaders[] = {"/lib/ld-linux-aarch64.so.1", "/lib/ld-musl-aarch64.so.1"};
+#else
+        "x86_64";
+    constexpr std::string_view loaders[] = {"/lib64/ld-linux-x86-64.so.2", "/lib/ld-musl-x86_64.so.1"};
+#endif
+    for (const auto& dir : {"/usr/lib/" + arch + "-linux-gnu", "/lib/" + arch + "-linux-gnu", std::string("/usr/lib64"),
+                            std::string("/usr/local/lib"), std::string("/usr/lib"), std::string("/lib")}) {
+        search.push_back(dir);
+    }
+    const auto find = [&](std::string_view name) -> std::expected<std::string, std::string> {
+        for (const auto& dir : search) {
+            const auto path = std::filesystem::path(dir) / name;
+            if (std::error_code ec; std::filesystem::exists(path, ec)) return path.string();
+        }
+        return std::unexpected(std::format("cannot find '{}', which the C library provides; programs that call libraries "
+                                           "need the C library's development files", name));
+    };
+    LibraryInputs out;
+    if (link.is_static) {
+        out.before.push_back("-static");
+    } else {
+        const auto* loader = std::ranges::find_if(loaders, [](std::string_view path) {
+            std::error_code ec;
+            return std::filesystem::exists(path, ec);
+        });
+        if (loader == std::end(loaders)) return std::unexpected("cannot find the dynamic loader of the C library");
+        out.before.push_back("--dynamic-linker=" + std::string(*loader));
+    }
+    for (const auto* name : {"crt1.o", "crti.o"}) {
+        auto file = find(name);
+        if (!file) return std::unexpected(file.error());
+        out.before.push_back(*file);
+    }
+    for (const auto& dir : search) out.after.push_back("-L" + dir);
+    out.after.push_back("--start-group");
+    for (const auto& library : libraries) {
+        const auto it = link.libraries.find(library);
+        for (const auto& input : it != link.libraries.end() ? it->second : std::vector<std::string>{library}) {
+            out.after.push_back(input.contains('/') ? input : "-l" + input);
+        }
+    }
+    out.after.push_back("-lc");
+    out.after.push_back("--end-group");
+    auto end = find("crtn.o");
+    if (!end) return std::unexpected(end.error());
+    out.after.push_back(*end);
+    return out;
+}
+
 // strip leaves debug info out of the linked binary.
 std::expected<void, std::string> compile_loaded(const Program& prog, const CompileOptions& opts, bool strip) {
-    if (opts.check_only || opts.emit_ir) return compile_program(prog, opts, {}, {});
+    if (opts.check_only || opts.emit_ir) {
+        std::vector<std::string> ignored;
+        return compile_program(prog, opts, {}, {}, ignored);
+    }
 
     TempFileGuard obj_guard{make_temp_path("baf_obj", ".o")};
     TempFileGuard runtime_obj_guard;
@@ -294,9 +360,10 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
         runtime_obj_guard.path = make_temp_path("baf_rt_obj", ".o");
     }
     const auto cache_entry = build_cache_entry(prog, opts);
-    const bool cached = restore_cached_objects(cache_entry, obj_guard.path, runtime_obj_guard.path);
+    std::vector<std::string> libraries;
+    const bool cached = restore_cached_objects(cache_entry, obj_guard.path, runtime_obj_guard.path, libraries);
     if (!cached) {
-        auto compiled = compile_program(prog, opts, obj_guard.path, runtime_obj_guard.path);
+        auto compiled = compile_program(prog, opts, obj_guard.path, runtime_obj_guard.path, libraries);
         if (!compiled) return compiled;
     }
 
@@ -317,20 +384,22 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
         }
     }
 
-    std::vector<const char*> link_args = {
-        "ld.lld",
-        "-static",
-        "--gc-sections",
-        "-e",
-        "_start",
-        obj_guard.path.c_str(),
-        rt_archive_guard.path.c_str(),
-        "-o",
-        out_bin.c_str(),
-    };
+    LibraryInputs inputs;
+    if (!libraries.empty()) {
+        auto found = library_inputs(prog.link, libraries);
+        if (!found) return std::unexpected(found.error());
+        inputs = std::move(*found);
+    }
+    std::vector<const char*> link_args = {"ld.lld", "--gc-sections", "-e", "_start", "-o", out_bin.c_str()};
+    if (libraries.empty()) link_args.push_back("-static");
+    for (const auto& input : inputs.before) link_args.push_back(input.c_str());
+    link_args.push_back(obj_guard.path.c_str());
     if (!runtime_obj_guard.path.empty()) {
         link_args.push_back(runtime_obj_guard.path.c_str());
     }
+    // Before the libraries, whose libgcc also has a __morestack.
+    link_args.push_back(rt_archive_guard.path.c_str());
+    for (const auto& input : inputs.after) link_args.push_back(input.c_str());
     if (strip) {
         link_args.push_back("--strip-debug");
     }
@@ -352,7 +421,7 @@ std::expected<void, std::string> compile_loaded(const Program& prog, const Compi
         return std::unexpected(std::format("linker failed: {}", msg));
     }
 
-    if (!cached) store_cached_objects(cache_entry, obj_guard.path, runtime_obj_guard.path);
+    if (!cached) store_cached_objects(cache_entry, obj_guard.path, runtime_obj_guard.path, libraries);
     return {};
 }
 

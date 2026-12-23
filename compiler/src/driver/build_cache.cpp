@@ -10,6 +10,7 @@
 
 #include <cstdlib>
 #include <format>
+#include <fstream>
 #include <link.h>
 #include <map>
 #include <sys/stat.h>
@@ -69,6 +70,8 @@ bool copy_objects(const fs::path& source, const fs::path& object, const fs::path
     return runtime_object.empty() || fs::copy_file(source / "runtime.o", runtime_object,
                                                   fs::copy_options::overwrite_existing, ec);
 }
+
+constexpr std::string_view kLibrariesFile = "libraries";
 
 } // namespace
 
@@ -132,12 +135,16 @@ fs::path build_cache_entry(const Program& prog, const CompileOptions& opts) {
 }
 
 bool restore_cached_objects(const fs::path& entry, const std::string& object,
-                            const std::string& runtime_object) {
-    return !entry.empty() && copy_objects(entry, object, runtime_object);
+                            const std::string& runtime_object, std::vector<std::string>& libraries) {
+    if (entry.empty() || !copy_objects(entry, object, runtime_object)) return false;
+    libraries.clear();
+    std::ifstream file(entry / kLibrariesFile);
+    for (std::string line; std::getline(file, line);) libraries.push_back(line);
+    return true;
 }
 
 void store_cached_objects(const fs::path& entry, const std::string& object,
-                          const std::string& runtime_object) {
+                          const std::string& runtime_object, const std::vector<std::string>& libraries) {
     if (entry.empty()) return;
     std::error_code ec;
     fs::create_directories(entry.parent_path(), ec);
@@ -151,6 +158,11 @@ void store_cached_objects(const fs::path& entry, const std::string& object,
     fs::copy_file(object, staging / "program.o", ec);
     if (!ec && !runtime_object.empty()) {
         fs::copy_file(runtime_object, staging / "runtime.o", ec);
+    }
+    if (!ec && !libraries.empty()) {
+        std::ofstream file(staging / kLibrariesFile);
+        for (const auto& library : libraries) file << library << '\n';
+        if (!file.flush()) ec = std::make_error_code(std::errc::io_error);
     }
     if (!ec) fs::rename(staging, entry, ec);
     fs::remove_all(staging, ec);
