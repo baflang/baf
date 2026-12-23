@@ -53,6 +53,9 @@ baf fmt --check std
 baf fmt --stdin < tests/e2e/fibonacci.baf
 ```
 
+In this repository, use `./tools/check_format.sh` instead, which CI runs. It
+checks every file but the cases in `tests/errors`, and formats them with `--fix`.
+
 The formatter uses tabs for indentation, aligns struct fields within sections,
 adds trailing commas to multiline lists, and ensures each file ends with a
 newline. The VS Code extension formats Baf files on save by default.

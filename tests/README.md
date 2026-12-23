@@ -227,7 +227,8 @@ annotated and every annotation matched, so a case cannot pass by failing for
 some other reason.
 
 Cases are not formatted with `baf fmt`: many do not parse, and moving a
-line would move its annotation. Packages that cases import live in
+line would move its annotation. `tools/check_format.sh`, which CI runs, leaves
+them out. Packages that cases import live in
 `tests/errors/lib/` and are imported as `"errors_test/lib/<name>"`. Run some
 cases with `BAF_TEST_CASES=try_or/ ./build/baf test tests/compile_errors`, which
 selects those whose paths contain the text.
