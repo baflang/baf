@@ -469,6 +469,10 @@ const Type* TypeChecker::check_func_lit(const FuncLitExpr& lit, const Expr* expr
     const Type* explicit_ret = lit.return_type ? resolve_type_expr(lit.return_type.get(), res) : nullptr;
     const Type* expected_ret = lit.return_type ? explicit_ret
                                                : ((hint && hint->has_return_hint) ? hint->return_type : nullptr);
+    if (attr_spec_ != nullptr && func_frames_.size() == attr_frame_depth_) {
+        if (lit.return_type && explicit_ret == nullptr) return nullptr;
+        return declare_attr_lambda(lit, expr, std::move(param_types), expected_ret, res);
+    }
 
     FuncScopeFrame frame;
     frame.scope_base = scopes_.size();

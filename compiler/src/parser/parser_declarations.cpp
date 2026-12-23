@@ -77,6 +77,15 @@ std::vector<AttrSpec> Parser::parse_attrs() {
             type_name = std::move(first);
         }
         const SourceLoc name_end = prev().span.end;
+        std::vector<std::unique_ptr<TypeExpr>> type_args;
+        if (check(TokenKind::Lt)) {
+            const SourceSpan args_span = peek().span;
+            type_args = parse_type_arg_list();
+            if (type_args.empty()) return attrs;
+            if (check(TokenKind::LParen)) {
+                diag_.report_error(args_span, "an attribute function takes its type argument from what it annotates");
+            }
+        }
         if (match(TokenKind::LParen)) {
             std::unique_ptr<Expr> callee;
             if (pkg_alias.empty()) {
@@ -100,7 +109,7 @@ std::vector<AttrSpec> Parser::parse_attrs() {
         }
         bool saved_allow = allow_struct_lit_;
         allow_struct_lit_ = true;
-        auto lit = parse_struct_lit(std::move(pkg_alias), std::move(type_name), {}, start);
+        auto lit = parse_struct_lit(std::move(pkg_alias), std::move(type_name), std::move(type_args), start);
         allow_struct_lit_ = saved_allow;
         if (!lit) return attrs;
         SourceSpan span{start, lit->span.end};
@@ -379,9 +388,6 @@ std::optional<Decl> Parser::parse_type_decl(bool is_public, bool is_attr,
     }
 
     if (match(TokenKind::KwStruct)) {
-        if (is_attr && !type_params.empty()) {
-            diag_.report_error(start, "'attr' struct cannot be generic");
-        }
         auto st = parse_struct_decl(is_public, is_attr, std::move(name), std::move(type_params),
                                     std::move(attrs), start);
         if (!st) return std::nullopt;

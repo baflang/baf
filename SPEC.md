@@ -308,7 +308,7 @@ pub type Account struct {
 }
 ```
 
-- Attribute struct fields must be compile-time-constant-storable types (`bool`, numeric types, `str`, or nested structs of those types) and cannot be generic.
+- The fields of an attribute struct can have the types `bool`, `str`, function types, numeric types, pointers to structs, and structs of these. The struct can be generic: `@Check<str>{...}`.
 - `@Attr{...}` or `@pkg.Attr{...}` annotations attach compile-time struct values to `struct`, `enum` and type alias declarations (generic ones included) and to `struct` fields, but not to individual enum variants. Duplicate attributes of the same type on the same target are rejected.
 - Attributes on a type alias are added to each struct field declared directly with that alias, since the alias itself names the same type as its target:
 
@@ -354,9 +354,48 @@ pub type Account struct {
   - Arguments follow the rules of an ordinary call, so variants, `{...}` literals, variadic and spread arguments work. They can use constants but not package-level variables.
   - The function may take one type parameter. `@name(...)` sets it to the annotated type: the type of the field, the declared struct or enum, or the target of the alias. Its constraint is checked too. An ordinary call gives it explicitly, `text<str>(.req)`.
   - `panic(message)` with a `str` rejects the use: the message is reported as a compile-time error at the annotation.
-  - The body can use numbers, `bool`, `str`, enums, structs and slices, local variables, assignment, `if`, `for`, `range` over slices, strings and integers, `switch`, `comptime if`, `len`, indexing, slicing, numeric conversions, `unsafe.size_of`, `unsafe.align_of`, `panic`, and calls to other `attr` functions. Anything else, such as pointers, maps, arrays, closures, assignment to slice elements, `append`, `has_attr` or a call to a function that is not `attr`, is an error where the function is declared, or for a generic one, when it is instantiated.
+  - The body can use numbers, `bool`, `str`, enums, structs and slices, local variables, assignment, `if`, `for`, `range` over slices, strings and integers, `switch`, `comptime if`, `len`, indexing, slicing, numeric conversions, `unsafe.size_of`, `unsafe.align_of`, `panic`, and calls to other `attr` functions. Anything else, such as reading through a pointer, calling a function value, maps, arrays, closures, assignment to slice elements, `append`, `has_attr` or a call to a function that is not `attr`, is an error where the function is declared, or for a generic one, when it is instantiated.
   - Out-of-range indexes, division by zero, and calls that run or nest for too long are errors at the annotation.
+  - It can return a function that it was given, and make objects with `&T{...}`, as described below.
   - An `attr` function cannot be a method, `extern`, `intrinsic` or `runtime`, and cannot return an attribute the compiler acts on, such as `unsafe.Packed` or those of `std/hint`. At run time it can be called like any other function.
+- **Functions in attributes:** a value of an attribute can hold a function, given by name or as a lambda. The lambda is stored at compile time and runs at run time, so its body is ordinary code without the limits of an `attr` function. It can use package-level names, and the type parameters of a generic type it is written on, but there are no local variables for it to capture. Parameter types and the return type come from the parameter or field it is given to.
+
+  ```baf
+  pub attr type Custom<T> struct { pub check fn(T) error }
+
+  pub attr fn custom<T>(check fn(T) error) Custom<T> {
+      return Custom<T>{check: check}
+  }
+
+  @custom(u => {
+      if u.name == u.email { return errors.new("name and email are the same") }
+      return nil
+  })
+  pub type User struct {
+      pub name str
+      @custom(email => check_email(email))
+      pub email str
+  }
+  ```
+
+- **Objects in attributes:** `&T{...}` in an attribute, or in an `attr` function, makes a variable that lives as long as the program and starts with that value. Each annotation has its own, and so does each instance of a generic type; the fields that get an attribute from the same alias share one. At run time it is an ordinary mutable variable, so an attribute can keep what it computes on first use. Tasks share it, so guard it with `sync.Once` or a lock.
+
+  ```baf
+  type Compiled struct {
+      once sync.Once
+      re   *regexp.Regexp
+  }
+
+  pub attr type Pattern struct {
+      pub text str
+      compiled *Compiled
+  }
+
+  pub attr fn pattern(text str) Pattern {
+      return Pattern{text: text, compiled: &Compiled{}}
+  }
+  ```
+
 - Functions take only the attributes of `std/hint` and `@source.TrackCaller{}`. The `std/hint` attributes guide code generation without changing behavior: `@hint.Cold{}` (rarely called; never inlined and placed apart from hot code), `@hint.NoInline{}`, and `@hint.PreserveMost{}` (the function saves almost all registers, so callers keep values in registers across the call; not allowed on methods, generic or `extern` functions). `@hint.Cold{}` and `@hint.NoInline{}` cannot be combined. The `std/hint` attributes apply only to functions. The intrinsics `hint.likely(cond)` and `hint.unlikely(cond)` return `cond` and mark which way a branch usually goes.
 - `@source.TrackCaller{}` makes each call to a function pass the call's location as a hidden argument. Inside such a function, `source.caller()` returns that location as a `source.Location` (`file`, `function`, `line`, `column`), and `panic` reports it. Elsewhere, `source.caller()` is an error, including inside closures. `source.here()` returns the location of its own call in any function. A tracked function that calls another tracked function passes on the location it received. A tracked function used as a function value or a bound method value reports where the value was made, and a tracked method called through an interface reports its own declaration. Checks the compiler inserts, such as bounds checks, report their own position. Intrinsic and `extern` functions cannot be tracked.
 

@@ -1,3 +1,4 @@
+#include "ast/ast_clone.hpp"
 #include "sema/typechecker_internal.hpp"
 
 #include <algorithm>
@@ -49,6 +50,8 @@ public:
             reject(expr.span, "convert a value to an interface or 'any'");
             return;
         }
+        // A function by name, or a lambda in an argument.
+        if (res_.func_values.contains(&expr)) return;
         std::visit([&](const auto& node) {
             using T = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<T, IntLitExpr> || std::is_same_v<T, FloatLitExpr> ||
@@ -60,17 +63,15 @@ public:
                     reject(expr.span, "use 'nil' except as a slice");
                 }
             } else if constexpr (std::is_same_v<T, IdentExpr>) {
-                if (res_.func_values.contains(&expr)) {
-                    reject(expr.span, "use a function as a value");
-                    return;
-                }
                 const auto decl = res_.expr_var_decls.find(&expr);
                 const bool is_local = decl != res_.expr_var_decls.end() && decl->second != nullptr;
                 if (!is_local && !res_.comptime_expr_values.contains(&expr)) {
                     reject(expr.span, std::format("use package-level variable '{}'", node.name));
                 }
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-                if (node.op == TokenKind::Amp || node.op == TokenKind::Star) {
+                const bool makes_object =
+                    node.op == TokenKind::Amp && std::holds_alternative<StructLitExpr>(node.operand->node);
+                if (!makes_object && (node.op == TokenKind::Amp || node.op == TokenKind::Star)) {
                     reject(expr.span, "use pointers");
                     return;
                 }
@@ -92,8 +93,8 @@ public:
                     }
                     return;
                 }
-                if (res_.func_values.contains(&expr) || res_.bound_methods.contains(&node)) {
-                    reject(expr.span, "use a function as a value");
+                if (res_.bound_methods.contains(&node)) {
+                    reject(expr.span, "use a method as a value");
                     return;
                 }
                 if (const auto field = res_.fields.find(&node); field != res_.fields.end() && field->second.auto_deref) {
@@ -438,6 +439,8 @@ private:
             for (size_t i = 1; i < type->struct_info->fields.size(); ++i) {
                 value.struct_fields.push_back(zero(type->struct_info->fields[i].type));
             }
+        } else if (type->is_slice() && !value.struct_fields.empty()) {
+            return fail(span, "attributes cannot store the elements of a slice");
         } else if (type->is_user_struct()) {
             for (ConstVal& field : value.struct_fields) {
                 auto converted = to_constant(std::move(field), span);
@@ -471,6 +474,7 @@ private:
         if (type->is_bool()) return a.bool_val == b.bool_val;
         if (type->is_string()) return a.str_val == b.str_val;
         if (type->is_float()) return a.f64_val == b.f64_val;
+        if (type->is_pointer()) return a.object == b.object;
         if (type->is_struct()) return std::ranges::equal(a.struct_fields, b.struct_fields, equal);
         return int_bits(a) == int_bits(b);
     }
@@ -541,6 +545,12 @@ private:
         }
         const Type* type = type_of(expr);
         if (type == nullptr) return fail(expr.span, "");
+        if (const auto func = res_.func_values.find(&expr); func != res_.func_values.end()) {
+            ConstVal out;
+            out.type = type;
+            out.func = func->second;
+            return out;
+        }
         return std::visit([&](const auto& node) -> Value {
             using T = std::decay_t<decltype(node)>;
             if constexpr (std::is_same_v<T, IntLitExpr>) {
@@ -558,7 +568,7 @@ private:
             } else if constexpr (std::is_same_v<T, NilExpr>) {
                 return zero(type);
             } else if constexpr (std::is_same_v<T, UnaryExpr>) {
-                return eval_unary(expr, node);
+                return eval_unary(expr, node, type);
             } else if constexpr (std::is_same_v<T, BinaryExpr>) {
                 return eval_binary(expr, node, type);
             } else if constexpr (std::is_same_v<T, CallExpr>) {
@@ -615,9 +625,17 @@ private:
         }, expr.node);
     }
 
-    Value eval_unary(const Expr& expr, const UnaryExpr& node) {
+    Value eval_unary(const Expr& expr, const UnaryExpr& node, const Type* type) {
         auto value = eval(*node.operand);
         if (!value || node.op == TokenKind::Plus) return value;
+        if (node.op == TokenKind::Amp) {
+            auto init = to_constant(std::move(*value), expr.span);
+            if (!init) return std::nullopt;
+            ConstVal out;
+            out.type = type;
+            out.object = std::make_shared<StaticObject>(StaticObject{std::move(*init)});
+            return out;
+        }
         if (node.op == TokenKind::Bang) {
             value->bool_val = !value->bool_val;
             return value;
@@ -1040,7 +1058,9 @@ void TypeChecker::check_attr_func_instance(const FuncDecl& fn, const FuncDecl& t
     auto outer_large_locals = std::exchange(large_locals_, {});
     TypeSwitchState* const outer_switch = std::exchange(type_switch_, nullptr);
     const Expr* const outer_suppress = std::exchange(suppress_use_ident_, nullptr);
+    const AttrSpec* const outer_spec = std::exchange(attr_spec_, nullptr);
     check_attr_func(fn, res);
+    attr_spec_ = outer_spec;
     suppress_use_ident_ = outer_suppress;
     type_switch_ = outer_switch;
     large_locals_ = std::move(outer_large_locals);
@@ -1123,6 +1143,68 @@ const Type* TypeChecker::check_attr_call(const Expr& expr, const Type* annotated
     AttrCodeChecker args(diag_, std::format("argument of '@{}'", name), false, res);
     for (const auto& arg : call.args) args.visit(*arg);
     return error_count() == errors ? type : nullptr;
+}
+
+const Type* TypeChecker::declare_attr_lambda(const FuncLitExpr& lit, const Expr* expr,
+                                             std::vector<const Type*> params, const Type* return_type,
+                                             SemaResult& res) {
+    if (std::ranges::contains(params, nullptr)) return nullptr;
+    if (return_type == nullptr) {
+        diag_.report_error(expr->span, "cannot infer the return type of a function in an attribute "
+                                       "(add an explicit return type)");
+        return nullptr;
+    }
+    std::string name = "@";
+    if (const auto* call = std::get_if<CallExpr>(&attr_spec_->value->node)) {
+        name += callee_name(*call);
+    } else {
+        const auto& attr = std::get<StructLitExpr>(attr_spec_->value->node);
+        name += attr.pkg_alias.empty() ? attr.type_name : attr.pkg_alias + "." + attr.type_name;
+    }
+
+    auto fn = std::make_unique<FuncDecl>();
+    fn->span = expr->span;
+    fn->name = std::move(name);
+    for (const Param& p : lit.params) fn->params.push_back(clone_param(p));
+    if (lit.body) {
+        fn->body = clone_block(lit.body.get());
+    } else {
+        fn->body = std::make_unique<BlockStmt>();
+        fn->body->span = lit.body_expr->span;
+        auto stmt = std::make_unique<Stmt>();
+        stmt->span = lit.body_expr->span;
+        if (return_type->is_void()) {
+            stmt->node = ExprStmt{clone_expr(lit.body_expr.get())};
+        } else {
+            ReturnStmt ret;
+            ret.values.push_back(clone_expr(lit.body_expr.get()));
+            stmt->node = std::move(ret);
+        }
+        fn->body->stmts.push_back(std::move(stmt));
+    }
+
+    const FuncDecl* decl = fn.get();
+    FuncSig sig;
+    sig.pkg_id = current_pkg_id_;
+    sig.decl = decl;
+    sig.name = decl->name;
+    sig.is_variadic = !lit.params.empty() && lit.params.back().is_variadic;
+    sig.params = std::move(params);
+    sig.return_type = return_type;
+    const Type* type = res.types.func_of(sig.params, return_type, sig.is_variadic);
+    res.mono_mangled_names.emplace(decl, std::format("baf_attr_p{}_{}", current_pkg_id_, mono_counter_++));
+    res.func_sigs.emplace(decl, std::move(sig));
+    res.mono_funcs.push_back(MonoFuncEntry{current_pkg_id_, std::move(fn)});
+    res.func_values[expr] = decl;
+    record_editor_hover(res, lit.arrow_span, type);
+
+    std::unordered_map<std::string, const Type*> bindings;
+    for (const auto& scope : type_param_scopes_) {
+        for (const auto& [param, arg] : scope) bindings.insert_or_assign(param, arg);
+    }
+    mono_worklist_.push_back(MonoWorkItem{decl, current_pkg_id_, current_file_imports_, std::move(bindings),
+                                          diag_.file()});
+    return type;
 }
 
 std::optional<ConstVal> TypeChecker::eval_attr_call(const Expr& expr, const Type* annotated, SemaResult& res) {

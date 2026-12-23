@@ -17,9 +17,10 @@ using sema_detail::make_int_const;
 
 bool TypeChecker::is_valid_attr_field_type(const Type* ty) const noexcept {
     if (ty == nullptr) return false;
-    if (ty->is_bool() || ty->is_numeric() || ty->is_string()) {
+    if (ty->is_bool() || ty->is_numeric() || ty->is_string() || ty->is_func()) {
         return true;
     }
+    if (ty->is_pointer()) return ty->elem->is_user_struct();
     if (ty->is_struct()) {
         for (const auto& f : ty->struct_info->fields) {
             if (!is_valid_attr_field_type(f.type)) {
@@ -255,6 +256,15 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
         return std::nullopt;
     }
     if (const auto* un = std::get_if<UnaryExpr>(&e->node)) {
+        if (un->op == TokenKind::Amp && attr_spec_ != nullptr &&
+            std::holds_alternative<StructLitExpr>(un->operand->node)) {
+            auto init = eval_const_expr(un->operand.get(), nullptr, res, report_error);
+            if (!init) return std::nullopt;
+            ConstVal cv;
+            cv.type = res.types.ptr_to(init->type);
+            cv.object = std::make_shared<StaticObject>(StaticObject{std::move(*init)});
+            return cv;
+        }
         if (un->op == TokenKind::Bang) {
             auto op = eval_const_expr(un->operand.get(), res.types.bool_t(), res, report_error);
             if (!op) return std::nullopt;
@@ -635,6 +645,19 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
     return std::nullopt;
 }
 
+namespace {
+
+// Adds the objects that value points to, and those that they point to.
+void collect_static_objects(const ConstVal& value, std::vector<std::shared_ptr<const StaticObject>>& out) {
+    for (const ConstVal& field : value.struct_fields) collect_static_objects(field, out);
+    if (value.object != nullptr && !std::ranges::contains(out, value.object)) {
+        out.push_back(value.object);
+        collect_static_objects(value.object->init, out);
+    }
+}
+
+} // namespace
+
 void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out,
                               SemaResult& res, AttrTarget target, const Type* annotated) {
     out.clear();
@@ -642,7 +665,18 @@ void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<At
     // A generic struct is instantiated wherever it is used, so names local to that place must not apply
     PackageScopeGuard scope_guard(*this, current_pkg_id_, res);
     std::unordered_set<const Type*> seen;
+    struct SpecGuard {
+        TypeChecker& tc;
+        const AttrSpec* spec = tc.attr_spec_;
+        size_t depth = tc.attr_frame_depth_;
+        ~SpecGuard() {
+            tc.attr_spec_ = spec;
+            tc.attr_frame_depth_ = depth;
+        }
+    } spec_guard{*this};
     for (const auto& spec : specs) {
+        attr_spec_ = &spec;
+        attr_frame_depth_ = func_frames_.size();
         const auto* slit = std::get_if<StructLitExpr>(&spec.value->node);
         const Type* attr_ty = slit != nullptr ? check_struct_lit(*slit, spec.span, res)
                                               : check_attr_call(*spec.value, annotated, res);
@@ -674,6 +708,9 @@ void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<At
         if (!cv) {
             continue;
         }
+        std::vector<std::shared_ptr<const StaticObject>> objects;
+        collect_static_objects(*cv, objects);
+        std::ranges::move(objects, std::back_inserter(res.static_objects));
         out.push_back(AttrInstance{attr_ty, std::move(*cv)});
     }
 }

@@ -432,6 +432,79 @@ pub type User struct {
 }
 ```
 
+An attribute can also hold a function. The lambda below is stored at compile time and runs when `validate` calls it,
+so it is ordinary code that can use maps, `append` and any package. `&T{...}` gives each annotation a variable of its
+own, which can keep something worth computing once, such as a compiled regular expression:
+
+```baf title="checks.baf"
+import (
+    "errors"
+    re "regexp"
+    "strings"
+    "sync"
+)
+
+pub attr type Custom<T> struct {
+    pub check fn(T) error
+}
+
+pub attr fn custom<T>(check fn(T) error) Custom<T> {
+    return Custom<T>{check: check}
+}
+
+type Compiled struct {
+    once sync.Once
+    re   *re.Regexp
+}
+
+pub attr type Regexp struct {
+    pub pattern str
+    compiled    *Compiled
+}
+
+pub attr fn regexp(pattern str) Regexp {
+    return Regexp{pattern: pattern, compiled: &Compiled{}}
+}
+
+pub fn (r Regexp) check(s str) error {
+    c := r.compiled
+    c.once.do(() => {
+        c.re = re.compile(r.pattern) catch err { panic(err.error()) }
+    })
+    if !c.re.matches(s) {
+        return errors.new("must match " + r.pattern)
+    }
+    return nil
+}
+
+pub fn validate<T>(v *T) error {
+    comptime for f := range fields_of<T>() {
+        comptime for a := range f.attrs() {
+            try a.check(f.get(v))
+        }
+    }
+    comptime for a := range attrs_of<T>() {
+        try a.check(*v)
+    }
+    return nil
+}
+
+@custom(u => {
+    if u.name == u.email { return errors.new("name and email are the same") }
+    return nil
+})
+pub type User struct {
+    @regexp("^[a-z]+$")
+    pub name str
+
+    @custom(email => {
+        if !strings.contains(email, "@") { return errors.new("not an email address") }
+        return nil
+    })
+    pub email str
+}
+```
+
 ## Structured Concurrency (`task`) {#concurrency}
 
 Tasks run on Baf's M:N scheduler inside lexical scopes. A scope never exits until all child tasks spawned

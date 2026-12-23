@@ -582,6 +582,9 @@ llvm::Constant* CodegenImpl::emit_const_val(const ConstVal& cv) {
         elems.resize(ty->array_len, llvm::Constant::getNullValue(array_llvm->getElementType()));
         return llvm::ConstantArray::get(array_llvm, elems);
     }
+    if (cv.object != nullptr) {
+        return static_object(*cv.object);
+    }
     if (cv.func != nullptr) {
         return llvm::ConstantStruct::get(
             baf_closure_ty_, {get_or_create_fn_wrapper(cv.func), llvm::ConstantPointerNull::get(ptr_ty_)});

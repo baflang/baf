@@ -53,6 +53,8 @@ enum class TypeKind {
 
 struct Type;
 
+struct StaticObject;
+
 struct ConstVal {
     const Type* type = nullptr;
     bool bool_val = false;
@@ -63,6 +65,13 @@ struct ConstVal {
     // The fields of a struct, or the leading elements of an array, whose other elements are zero.
     std::vector<ConstVal> struct_fields;
     const FuncDecl* func = nullptr; // null for a nil function value
+    std::shared_ptr<const StaticObject> object; // what a pointer points to; null for nil
+};
+
+// A variable that `&T{...}` in an attribute makes. It exists once per annotation, for the whole
+// run of the program, and starts out as init.
+struct StaticObject {
+    ConstVal init;
 };
 
 struct AttrInstance {

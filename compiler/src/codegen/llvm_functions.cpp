@@ -142,18 +142,24 @@ void CodegenImpl::emit_runtime_init(llvm::Value* init_sp) {
     builder_.CreateCall(gc_configure_, {llvm::ConstantInt::get(i64_ty_, gc_settings_.goal_percent),
                                         llvm::ConstantInt::get(i64_ty_, gc_settings_.memory_limit)});
     std::vector<llvm::Constant*> roots;
+    const auto add_roots = [&](const Type* type, llvm::GlobalVariable* global) {
+        std::vector<uint64_t> offsets;
+        collect_ptr_offsets(type, 0, offsets);
+        for (uint64_t offset : offsets) {
+            roots.push_back(llvm::ConstantExpr::getGetElementPtr(
+                i8_ty_, global, llvm::ConstantInt::get(i64_ty_, offset)));
+        }
+    };
+    for (const auto& object : sema_.static_objects) {
+        add_roots(object->init.type, static_object(*object));
+    }
     for (const auto& [pkg, globals] : globals_) {
         for (const auto& [name, storage] : globals) {
             auto* global = llvm::cast<llvm::GlobalVariable>(storage.ptr);
             if (global->isConstant()) {
                 continue;
             }
-            std::vector<uint64_t> offsets;
-            collect_ptr_offsets(storage.type, 0, offsets);
-            for (uint64_t offset : offsets) {
-                roots.push_back(llvm::ConstantExpr::getGetElementPtr(
-                    i8_ty_, global, llvm::ConstantInt::get(i64_ty_, offset)));
-            }
+            add_roots(storage.type, global);
         }
     }
     if (!sema_.uses_spawn && roots.empty()) return;

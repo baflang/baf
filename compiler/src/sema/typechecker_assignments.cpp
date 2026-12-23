@@ -10,9 +10,18 @@ using sema_detail::is_nilable_type;
 using sema_detail::is_untyped_float_lit;
 using sema_detail::is_untyped_int_lit;
 
-bool TypeChecker::is_comptime_item_field(const FieldExpr& field) const noexcept {
+bool TypeChecker::is_comptime_item_field(const FieldExpr& field, const SemaResult& res) const noexcept {
+    // What a pointer in the item points to is not part of it.
+    const auto through_pointer = [&](const FieldExpr& access) {
+        const auto it = res.fields.find(&access);
+        return it != res.fields.end() && it->second.auto_deref;
+    };
+    if (through_pointer(field)) return false;
     const Expr* base = field.base.get();
-    while (const auto* inner = std::get_if<FieldExpr>(&base->node)) base = inner->base.get();
+    while (const auto* inner = std::get_if<FieldExpr>(&base->node)) {
+        if (through_pointer(*inner)) return false;
+        base = inner->base.get();
+    }
     const auto* id = std::get_if<IdentExpr>(&base->node);
     if (id == nullptr) return false;
     const auto entry = lookup_var(id->name);
@@ -32,7 +41,7 @@ bool TypeChecker::is_lvalue(const Expr* expr, const SemaResult& res) const noexc
         if (auto qit = res.qualified_globals.find(fe); qit != res.qualified_globals.end()) {
             return !qit->second.is_const;
         }
-        return !is_comptime_item_field(*fe);
+        return !is_comptime_item_field(*fe, res);
     }
     if (const auto* idx = std::get_if<IndexExpr>(&expr->node)) {
         auto bit = res.expr_types.find(idx->base.get());
@@ -61,7 +70,7 @@ bool TypeChecker::is_addressable(const Expr* expr, const SemaResult& res) const 
         if (auto qit = res.qualified_globals.find(fe); qit != res.qualified_globals.end()) {
             return !qit->second.is_const;
         }
-        return !is_comptime_item_field(*fe);
+        return !is_comptime_item_field(*fe, res);
     }
     if (const auto* idx = std::get_if<IndexExpr>(&expr->node)) {
         auto bit = res.expr_types.find(idx->base.get());

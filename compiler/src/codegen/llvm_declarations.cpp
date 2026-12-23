@@ -251,6 +251,19 @@ std::string CodegenImpl::mangle_func_name(size_t pkg_id, const FuncDecl& fn) con
     return std::format("baf_fn_p{}_{}", pkg_id, fn.name);
 }
 
+llvm::GlobalVariable* CodegenImpl::static_object(const StaticObject& object) {
+    if (auto it = static_objects_.find(&object); it != static_objects_.end()) return it->second;
+    llvm::Constant* init = emit_const_val(object.init);
+    if (mod_->getDataLayout().getTypeAllocSize(init->getType()).isZero()) {
+        // Distinct objects need distinct addresses, as in declare_globals.
+        init = llvm::Constant::getNullValue(llvm::ArrayType::get(i8_ty_, 1));
+    }
+    auto* gv = new llvm::GlobalVariable(*mod_, init->getType(), false, llvm::GlobalValue::InternalLinkage, init,
+                                        "baf_attr_object");
+    static_objects_.emplace(&object, gv);
+    return gv;
+}
+
 void CodegenImpl::declare_globals() {
     for (const PackageView& pkg : packages_) {
         auto& pkg_globals = globals_[pkg.id];

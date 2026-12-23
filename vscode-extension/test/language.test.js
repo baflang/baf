@@ -373,6 +373,8 @@ test("fields and types after an attribute function call resolve", async (t) => {
 type User struct {
     @pkg.text(.req)
     @pkg.Note{text: "x"}
+    @pkg.Check<pkg.Pair<str, []pkg.List<str>>>{run: x => { return true }}
+    @pkg.custom(x => { return nil })
     name str
 }
 fn main(u User) void {

@@ -256,6 +256,8 @@ struct SemaResult {
     std::unordered_map<const FuncDecl*, std::string> mono_mangled_names;
     std::unordered_map<const Type*, MapFuncs> map_funcs;
     std::unordered_map<const Expr*, ConstVal> comptime_expr_values;
+    // The objects that attributes point to.
+    std::vector<std::shared_ptr<const StaticObject>> static_objects;
     std::unordered_map<const Expr*, ComptimeFieldAccess> comptime_field_access;
     std::unordered_map<const Stmt*, bool> comptime_if_taken;
     std::unordered_map<const Stmt*, std::vector<std::unique_ptr<BlockStmt>>> comptime_unrolled_blocks;
@@ -563,6 +565,10 @@ private:
     const Type* check_attr_call(const Expr& expr, const Type* annotated, SemaResult& res);
     std::optional<ConstVal> eval_attr_call(const Expr& expr, const Type* annotated, SemaResult& res);
     size_t error_count() const noexcept;
+    // Makes a function of a lambda written in an attribute. Its body is ordinary code that runs at
+    // run time, so it is checked with the other functions, once every attribute is known.
+    const Type* declare_attr_lambda(const FuncLitExpr& lit, const Expr* expr, std::vector<const Type*> params,
+                                    const Type* return_type, SemaResult& res);
     // Evaluates the attributes of a struct and its fields.
     void check_struct_attrs(const StructDecl& decl, const Type* type, SemaResult& res);
     // Evaluates the attributes of the package-level declarations of a file.
@@ -582,6 +588,10 @@ private:
                                                         SemaResult& res);
     std::optional<const Type*> try_check_comptime_call(const CallExpr& call, const Expr* call_expr,
                                                        SemaResult& res);
+
+    // The attribute whose value is being checked, and how many function frames were around it.
+    const AttrSpec* attr_spec_ = nullptr;
+    size_t attr_frame_depth_ = 0;
 
     const Type* check_expr(const Expr* expr, SemaResult& res, const Type* hint = nullptr);
     const Type* check_func_lit(const FuncLitExpr& lit, const Expr* expr, SemaResult& res,
@@ -636,7 +646,7 @@ private:
     bool is_lvalue(const Expr* expr, const SemaResult& res) const noexcept;
     // Whether field is in an attribute bound by `comptime for`. An attribute only holds
     // values in place, so its fields have no storage either.
-    bool is_comptime_item_field(const FieldExpr& field) const noexcept;
+    bool is_comptime_item_field(const FieldExpr& field, const SemaResult& res) const noexcept;
     bool is_addressable(const Expr* expr, const SemaResult& res) const noexcept;
     bool definitely_returns(const Stmt* stmt, const SemaResult& res) const noexcept;
     bool definitely_diverges(const Stmt* stmt, const SemaResult& res) const noexcept;

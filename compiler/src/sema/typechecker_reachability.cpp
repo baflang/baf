@@ -80,6 +80,17 @@ private:
         }
     }
 
+    // A constant can hold functions, such as the lambdas of an attribute.
+    void constant(const ConstVal& value) {
+        reach(value.func);
+        for (const ConstVal& field : value.struct_fields) {
+            constant(field);
+        }
+        if (value.object != nullptr && seen_objects_.insert(value.object.get()).second) {
+            constant(value.object->init);
+        }
+    }
+
     void methods_of(const Type* ty) {
         if (ty == nullptr) {
             return;
@@ -122,6 +133,9 @@ private:
         }
         if (auto it = res_.func_values.find(e); it != res_.func_values.end()) {
             reach(it->second);
+        }
+        if (auto it = res_.comptime_expr_values.find(e); it != res_.comptime_expr_values.end()) {
+            constant(it->second);
         }
         if (res_.iface_coercions.contains(e) || res_.any_tuple_coercions.contains(e)) {
             coerced(e);
@@ -335,6 +349,7 @@ private:
     std::unordered_map<std::string, std::vector<const FuncDecl*>> methods_by_name_;
     std::unordered_set<const FuncDecl*> seen_;
     std::unordered_set<const Type*> seen_types_;
+    std::unordered_set<const StaticObject*> seen_objects_;
     std::unordered_set<std::string> seen_names_;
     std::vector<const FuncDecl*> worklist_;
     bool found_ = false;

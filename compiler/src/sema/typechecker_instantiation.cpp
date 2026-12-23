@@ -198,6 +198,11 @@ const Type* TypeChecker::instantiate_generic_struct(size_t pkg_id, const std::st
                 diag_.report_error(f.span, "struct field cannot have tuple type");
                 continue;
             }
+            if (tmpl->is_attr && !is_valid_attr_field_type(fty)) {
+                diag_.report_error(f.span, std::format("attribute struct field '{}' cannot have non-constant type '{}'",
+                                                       f.name, fty->name));
+                continue;
+            }
             size_t idx = info->fields.size();
             info->field_map.emplace(f.name, idx);
             info->fields.push_back(StructFieldInfo{f.name, fty, f.is_public, idx, {}});

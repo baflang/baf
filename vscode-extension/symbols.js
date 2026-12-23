@@ -259,7 +259,17 @@ function indexSource(source) {
 
   function afterAttributes(i) {
     while (value(i) === "@") {
-      const body = i + (value(i + 2) === "." ? 4 : 2);
+      let body = i + (value(i + 2) === "." ? 4 : 2);
+      if (value(body) === "<") {
+        // Type arguments, as in `@Custom<[]str>{...}`.
+        let depth = 0;
+        do {
+          if (value(body) === "<") depth++;
+          else if (value(body) === ">") depth--;
+          else if (value(body) === ">>") depth -= 2;
+          body++;
+        } while (depth > 0 && body < tokens.length);
+      }
       if (!["{", "("].includes(value(body)) || tokens[body].pair === undefined) break;
       i = tokens[body].pair + 1;
       while (value(i) === ";") i++;

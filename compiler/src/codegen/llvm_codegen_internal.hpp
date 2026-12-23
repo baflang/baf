@@ -227,6 +227,8 @@ private:
     void append_location_arg(const FuncDecl* fn, std::vector<llvm::Value*>& args, llvm::Value* loc);
     llvm::Function* get_llvm_func(const FuncDecl* fn);
 
+    // The variable for an object that an attribute points to.
+    llvm::GlobalVariable* static_object(const StaticObject& object);
     void collect_ptr_offsets(const Type* ty, uint64_t base_offset, std::vector<uint64_t>& out);
     size_t count_gc_ptrs_in_type(const Type* ty);
     llvm::Constant* create_type_desc_from_offsets(std::string_view label, uint64_t size,
@@ -526,6 +528,7 @@ private:
     std::unordered_map<llvm::Function*, GcFrame> gc_frames_;
     std::vector<StackCandidate> stack_candidates_;
     std::unordered_map<size_t, std::unordered_map<std::string, VarStorage>> globals_;
+    std::unordered_map<const StaticObject*, llvm::GlobalVariable*> static_objects_;
 
     std::map<std::string, DebugUnit> debug_units_; // by package directory
     std::unordered_map<std::string, llvm::DIFile*> debug_files_;
