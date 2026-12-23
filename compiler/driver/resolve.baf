@@ -1,0 +1,187 @@
+//! Chooses one version of each dependency.
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// A semantic version, as the name of a Git tag has it: with or without a "v".
+type Version struct {
+	parts  []u64 // major, minor and patch
+	suffix str // of a prerelease, without the "-"
+}
+
+fn parse_tag_version(revision str) (Version, bool) {
+	text := strings.trim_prefix(strings.trim_prefix(revision, "refs/tags/"), "v")
+	parts := parse_version(text, true) or {
+		return Version{}, false
+	}
+	_, suffix, _ := strings.cut(text, "-")
+	return Version{parts: parts, suffix: suffix}, true
+}
+
+fn is_number(text str) bool {
+	for _, c := range text {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return text != ""
+}
+
+// Compares versions in the order of semver.org. Returns a negative number if v is older.
+fn (v Version) compare(other Version) i64 {
+	for i, part := range v.parts {
+		if part != other.parts[i] {
+			if part < other.parts[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	if v.suffix == other.suffix {
+		return 0
+	}
+	if v.suffix == "" {
+		return 1
+	}
+	if other.suffix == "" {
+		return -1
+	}
+	a := strings.split(v.suffix, ".")
+	b := strings.split(other.suffix, ".")
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if a[i] == b[i] {
+			continue
+		}
+		if is_number(a[i]) != is_number(b[i]) {
+			if is_number(a[i]) {
+				return -1
+			}
+			return 1
+		}
+		if is_number(a[i]) && len(a[i]) != len(b[i]) {
+			return len(a[i]) - len(b[i])
+		}
+		return strings.compare(a[i], b[i])
+	}
+	return len(a) - len(b)
+}
+
+// A commit of a dependency that a manifest asks for.
+type Request struct {
+	name      str
+	revision  str
+	commit    str
+	requester str // the name of the project whose manifest it is
+	manifest  *Manifest
+}
+
+type Resolver struct {
+	project  *Project
+	requests map[str][]*Request // by name, each with another commit
+	answered map[str]bool // names with revisions
+}
+
+// Chooses the version of each dependency. That in the project's own baf.toml
+// always counts. Otherwise it is the newest that any version of a dependency
+// asks for, so that the result does not depend on their order. What baf.lock
+// has for a revision stays.
+fn (p *Project) resolve_dependencies() (map[str]LockedPackage, error) {
+	r := &Resolver{project: p, requests: map[str][]*Request{}, answered: map[str]bool{}}
+	for _, name := range sorted_keys(p.manifest.dependencies) {
+		try r.visit(name, p.manifest.dependencies[name], p.manifest)
+	}
+	chosen := map[str]LockedPackage{}
+	for _, name := range sorted_keys(p.manifest.dependencies) {
+		try r.choose(name, chosen)
+	}
+	return chosen, nil
+}
+
+// Records what a manifest asks for, and what that asks for in turn.
+fn (r *Resolver) visit(name str, revision str, from *Manifest) error {
+	root := r.project.manifest
+	if name == root.name {
+		return nil
+	}
+	if _, is_direct := root.dependencies[name]; is_direct && from != root {
+		return nil
+	}
+	key := name + "\n" + revision
+	if r.answered[key] {
+		return nil
+	}
+	r.answered[key] = true
+	request := &Request{name: name, revision: revision, requester: from.name}
+	locked := r.project.locked[name]
+	ref := locked.commit
+	request.commit = locked.commit
+	if !locked.matches(revision) {
+		commit, found_ref, err := r.project.find_commit(name, revision)
+		if err != nil {
+			return dependency_error(name, revision, err)
+		}
+		request.commit = commit
+		ref = found_ref
+	}
+	for _, other := range r.requests[name] {
+		if other.commit == request.commit {
+			// Prefer the name that can be compared.
+			_, was_version := parse_tag_version(other.revision)
+			_, is_version := parse_tag_version(revision)
+			if is_version && !was_version {
+				other.revision = revision
+				other.requester = from.name
+			}
+			return nil
+		}
+	}
+	manifest, err := r.project.load_checkout(name, request.commit, ref)
+	if err != nil {
+		return dependency_error(name, revision, err)
+	}
+	request.manifest = manifest
+	r.requests[name] = append(r.requests[name], request)
+	for _, next := range sorted_keys(manifest.dependencies) {
+		try r.visit(next, manifest.dependencies[next], manifest)
+	}
+	return nil
+}
+
+// Returns the newest of the commits that manifests ask for.
+fn (r *Resolver) newest(name str) (*Request, error) {
+	best := r.requests[name][0]
+	for _, other := range r.requests[name][1:] {
+		a, has_a := parse_tag_version(best.revision)
+		b, has_b := parse_tag_version(other.revision)
+		if !has_a || !has_b || a.parts[0] != b.parts[0] || a.compare(b) == 0 {
+			return nil, errors.new(fmt.sprintf(
+				"'%s' needs dependency '%s' at revision '%s', but '%s' needs '%s'; choose one in [dependencies] of baf.toml",
+				best.requester, name, best.revision, other.requester, other.revision,
+			))
+		}
+		if a.compare(b) < 0 {
+			best = other
+		}
+	}
+	return best, nil
+}
+
+// Adds the chosen version of a dependency, and of those that it needs.
+fn (r *Resolver) choose(name str, chosen map[str]LockedPackage) error {
+	root := r.project.manifest
+	if _, is_done := chosen[name]; is_done || name == root.name {
+		return nil
+	}
+	best := try r.newest(name)
+	_, is_direct := root.dependencies[name]
+	chosen[name] = LockedPackage{
+		name: name, revision: best.revision, commit: best.commit, is_direct: is_direct,
+	}
+	for _, next := range sorted_keys(best.manifest.dependencies) {
+		try r.choose(next, chosen)
+	}
+	return nil
+}

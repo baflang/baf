@@ -527,7 +527,10 @@ name = "myapp"
 "example.com/acme/http_tools" = "1.0.0"
 ```
 
-Baf prepends `https://` to fetch Git dependencies on demand into `.baf/deps/` at the root project. Each dependency must contain `baf.toml` at its root with matching `name`. If a tag and branch share a name, the tag takes precedence; use `refs/heads/...` or `refs/tags/...` to disambiguate.
+Baf prepends `https://` to fetch Git dependencies into `.baf/deps/` at the root project. Each dependency must contain `baf.toml` at its root with matching `name`. If a tag and branch share a name, the tag takes precedence; use `refs/heads/...` or `refs/tags/...` to disambiguate.
+
+- `baf.lock`, next to the root project's `baf.toml`, records the commit of every dependency, including indirect ones. Commit it to version control. `baf build`, `run`, `test`, `bench` and `check` write it when it does not match `[dependencies]`, and keep the commits it already has, so a branch or tag that moves changes nothing until `baf get`. With `--locked` they fail instead of writing it. Editors (`baf lsp`, `baf check --overlay`, `baf resolve-import`) never write it. The `baf.lock` of a dependency is ignored.
+- A program has one version of each dependency. The root project's `baf.toml` decides if it lists the dependency. Otherwise it is the newest semantic version (a tag such as `1.2.0` or `v1.2.0`) that any of the dependencies asks for, provided they agree on the major version. Different major versions, or revisions that are not versions and name different commits, are an error; list the dependency in the root `baf.toml` to choose one.
 
 - Optional `[build]` settings apply to `baf build`. Only the root project's `baf.toml` counts. Dependencies are compiled into the root project's binary, so their `[build]` tables are ignored.
 
@@ -568,6 +571,10 @@ A goal of 100 lets the heap reach about twice its live size before a collection 
 - **`optimized`** (`--optimized` / `-O`): Targets the host CPU (`OptimizationLevel::O3`, `CodeGenOptLevel::Aggressive`). Default for `baf build` and `baf bench`.
 - **Commands:**
   - `baf new <name>`
+  - `baf get [--locked]`
+  - `baf get -u`
+  - `baf get <repository>[@<revision>]...`
+  - `baf tidy`
   - `baf build [path] [-o <out>] [--debug | --optimized | -O] [--strip | --no-strip] [--emit-ir] [--report-escapes]`
   - `baf run [path] [--debug | --optimized | -O] [-- <args>...]`
   - `baf test [path] [--debug | --optimized | -O] [--no-recursive] [--jobs <n>]`
@@ -577,7 +584,16 @@ A goal of 100 lets the heap reach about twice its live size before a collection 
   - `baf resolve-import <import-path>`
   - `baf version`
 
-`baf new <name>` creates a directory named `<name>` in the working directory with `baf.toml` containing the project name and `main.baf` containing a runnable hello-world program. It requires a valid single-component package name and fails if the destination already exists. The names `fmt`, `baf.toml` and `main.baf` are reserved for the starter's import and files.
+`baf new <name>` creates a directory named `<name>` in the working directory with `baf.toml` containing the project name, `main.baf` containing a runnable hello-world program, and a `.gitignore` for `.baf/` and the executable. It requires a valid single-component package name and fails if the destination already exists. The names `fmt`, `baf.toml` and `main.baf` are reserved for the starter's import and files.
+
+`baf get` changes `[dependencies]` in `baf.toml`, keeping its comments and format, and `baf.lock` (§12):
+
+- `baf get` fetches all dependencies at their locked commits. `--locked` fails if `baf.lock` does not match `baf.toml`.
+- `baf get <repository>@<revision>` adds a dependency or moves it to a tag, branch or commit.
+- `baf get <repository>` moves a dependency to its newest version tag, which can have another major version, or to the newest commit if it is at a branch. A new dependency without version tags gets the default branch. Prereleases count only without a release.
+- `baf get -u` does that for every dependency in `baf.toml`, except those at a commit hash.
+
+`baf tidy` removes the dependencies that no file of the project imports, counting tests, benchmarks and files for other targets. It keeps those that another dependency needs, since they choose its version. It does not add dependencies.
 
 For `baf build`, `baf run`, and `baf check`, pass a directory to compile the package or a `.baf` file to compile it standalone. Without a path, they use the package in the working directory (`.`).
 

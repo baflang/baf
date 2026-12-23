@@ -86,7 +86,9 @@ non-`nil` error prints `err.error()` to stderr and exits with status `1`.
 
 | Command | Default Profile | Description |
 | --- | --- | --- |
-| `baf new <name>` | — | Create a project directory with `baf.toml` and `main.baf`; fails if the directory already exists |
+| `baf new <name>` | — | Create a project directory with `baf.toml`, `main.baf` and `.gitignore`; fails if the directory already exists |
+| `baf get [<repository>[@<revision>]...]` | — | Fetch the dependencies, or add or upgrade the ones named; `-u` upgrades all in `baf.toml` |
+| `baf tidy` | — | Remove the dependencies that nothing needs |
 | `baf run [path] [-- <args>...]` | `--debug` | Compile to a temporary static binary and run it, forwarding arguments after `--` |
 | `baf build [path] [-o <out>]` | `--optimized` | Compile static ELF executable (generic CPU by default; supports `--cpu`, `--emit-ir`, and `--report-escapes`) |
 | `baf test [path]` | `--debug` | Run `test_` functions in `*.test.baf` files |
@@ -118,6 +120,10 @@ name = "myapp"
 [dependencies]
 "example.com/acme/http-tools" = "1.0.0"
 ```
+
+`baf get example.com/acme/http-tools` adds a dependency at its newest version, or upgrades it.
+Baf records the exact commits in `baf.lock`. Commit that file, so that every build uses the
+same code even if a branch or tag moves. In CI, `baf build --locked` fails if it is out of date.
 
 ```baf title="imports & visibility"
 import (

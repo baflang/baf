@@ -30,7 +30,6 @@ Remaining work for Baf across language features, networking, tooling, and librar
 
 ## 3. Tooling
 
-- [ ] **Lockfile and dependencies.** `baf.lock` (commits and checksums) and diamond resolution ([project.baf](compiler/driver/project.baf)).
 - [ ] **Package-level incremental builds.** Reuse unchanged package objects ([cache.baf](compiler/driver/cache.baf)).
 - [ ] **Compiler-backed LSP.** `baf lsp` ([lsp.baf](compiler/driver/lsp.baf)) has diagnostics, formatting, hover types, and adding and removing imports. Definition, references and rename need the positions of names in the syntax tree; completion needs a parser that keeps what it read of incomplete code. Then remove the JS source index of [vscode-extension](vscode-extension/README.md).
 

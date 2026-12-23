@@ -1,11 +1,7 @@
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -21,6 +17,7 @@ type Project struct {
 	manifest *Manifest
 	std_dir  str
 	fetched  map[str]*Manifest // of dependencies, by directory
+	locked   map[str]LockedPackage // what baf.lock has, by name, or nil if it has not been read
 }
 
 fn find_std_dir(project *Manifest) str {
@@ -125,20 +122,11 @@ fn (p *Project) resolve_import(path str, from *Manifest) (ResolvedPackage, error
 	}
 	var owner *Manifest = nil
 	if from != nil {
-		prefix := ""
-		if is_within(path, from.name) {
+		name := from.dependency_of(path)
+		if name != "" {
+			owner = try p.load_dependency(name, from)
+		} else if is_within(path, from.name) {
 			owner = from
-			prefix = from.name
-		}
-		revision := ""
-		for name, wanted := range from.dependencies {
-			if len(name) > len(prefix) && is_within(path, name) {
-				prefix = name
-				revision = wanted
-			}
-		}
-		if revision != "" {
-			owner = try p.load_dependency(prefix, revision)
 		}
 	}
 	if owner != nil {
@@ -164,198 +152,6 @@ fn (p *Project) resolve_import(path str, from *Manifest) (ResolvedPackage, error
 	return ResolvedPackage{}, errors.new(fmt.sprintf("package '%s' not found", path))
 }
 
-// Returns where the project's cache has a dependency, if it has been fetched.
-fn (p *Project) dependency_checkout(name str, revision str) str {
-	cache := canonical(filepath.join(p.manifest.root, ".baf/deps"))
-	key := append([]u8(name), 0)
-	hash := sha256.sum256(append(key, ...revision))
-	return filepath.join(cache, hex.encode_to_string(hash[:]), filepath.base(name))
-}
-
-// Returns the manifest of a dependency, which is fetched unless it is in the project's cache.
-fn (p *Project) load_dependency(name str, revision str) (*Manifest, error) {
-	checkout := p.dependency_checkout(name, revision)
-	known := p.fetched[checkout]
-	if known != nil {
-		return known, nil
-	}
-	info, err := os.stat(checkout)
-	if err != nil && !errors.is(err, os.err_not_exist()) {
-		return nil, errors.new(fmt.sprintf("cannot inspect '%s': %s", checkout, reason(err)))
-	}
-	var manifest *Manifest = nil
-	if err == nil && info.is_dir {
-		manifest, err = read_dependency_manifest(checkout, name)
-	} else {
-		manifest, err = fetch_dependency(checkout, name, revision)
-	}
-	if err != nil {
-		return nil, errors.new(fmt.sprintf("dependency '%s' at revision '%s': %s", name, revision, err.error()))
-	}
-	p.fetched[checkout] = manifest
-	return manifest, nil
-}
-
-fn read_dependency_manifest(root str, name str) (*Manifest, error) {
-	path := filepath.join(root, manifest_name)
-	info, err := os.lstat(path)
-	if err != nil || info.mode & os.mode_type_mask != os.mode_regular {
-		return nil, errors.new(fmt.sprintf(
-			"dependency '%s' needs a regular baf.toml at the repository root", name,
-		))
-	}
-	manifest := try read_manifest(root)
-	if manifest.name != name {
-		return nil, errors.new(fmt.sprintf("dependency '%s' has name '%s' in %s", name, manifest.name, path))
-	}
-	return manifest, nil
-}
-
-// Checks that the symbolic links of a dependency do not lead out of it.
-fn check_dependency_links(root str) error {
-	bad_link := ""
-	err := filepath.walk_dir(root, (path str, entry os.DirEntry, err error) error => {
-		if err != nil {
-			return err
-		}
-		if path == root + "/.git" {
-			if entry.is_dir {
-				return fs.skip_dir()
-			}
-			return nil
-		}
-		if entry.is_symlink {
-			target := try os.readlink(path)
-			_, is_inside := path_below(root, canonical(path))
-			if filepath.is_abs(target) || !is_inside {
-				bad_link = path[len(root) + 1:]
-				return fs.skip_all()
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return errors.new(fmt.sprintf("cannot inspect dependency checkout: %s", reason(err)))
-	}
-	if bad_link != "" {
-		return errors.new(fmt.sprintf(
-			"symlink '%s' must use a relative path within the checkout", bad_link,
-		))
-	}
-	return nil
-}
-
-// Runs git on a repository. Its standard output goes to output, if that is not nil.
-fn run_git(git str, repository str, args []str, output *os.File) error {
-	all := []str{
-		"git", "--git-dir", repository + "/.git", "--work-tree", repository, "-C", repository, "-c",
-		"core.hooksPath=/dev/null", "-c", "credential.interactive=false", "-c", "protocol.allow=never", "-c",
-		"protocol.https.allow=always",
-	}
-	process := try exec.start_process(git, append(all, ...args), exec.ProcessOptions{
-		stdout: output, stderr: os.stderr(),
-	})
-	state := try process.wait()
-	if !state.success() {
-		return errors.new(fmt.sprintf("git %s failed: %s", args[0], state.string()))
-	}
-	return nil
-}
-
-fn is_object_id(text str) bool {
-	if len(text) != 40 && len(text) != 64 {
-		return false
-	}
-	_, err := hex.decode_string(text)
-	return err == nil
-}
-
-// Finds the tag or branch that revision names. Returns its full name and its object ID.
-fn find_revision(git str, staging str, repository str, url str, revision str) (str, str, error) {
-	tag := revision
-	branch := revision
-	if !strings.has_prefix(revision, "refs/tags/") && !strings.has_prefix(revision, "refs/heads/") {
-		tag = "refs/tags/" + revision
-		branch = "refs/heads/" + revision
-	}
-	path := filepath.join(staging, "refs")
-	output := try os.create(path)
-	err := run_git(git, repository, []str{"ls-remote", "--refs", "--", url, tag, branch}, output)
-	_ = output.close()
-	try err
-	listed := try os.read_file(path)
-	try os.remove(path)
-	ref := ""
-	object := ""
-	for _, line := range strings.split(str(listed), "\n") {
-		id, name, _ := strings.cut(line, "\t")
-		if name == tag || name == branch && ref == "" {
-			ref = name
-			object = id
-		}
-	}
-	if ref == "" {
-		return "", "", errors.new(fmt.sprintf("no Git tag or branch '%s' found at %s", revision, url))
-	}
-	return ref, object, nil
-}
-
-// Checks out a dependency in the directory staging, and returns its manifest.
-fn clone_dependency(git str, staging str, repository str, name str, revision str) (*Manifest, error) {
-	url := "https://" + name
-	ref := strings.to_lower(revision)
-	object := ref
-	if !is_object_id(revision) {
-		ref, object = try find_revision(git, staging, repository, url, revision)
-	}
-	format := "--object-format=sha1"
-	if len(object) == 64 {
-		format = "--object-format=sha256"
-	}
-	try run_git(git, repository, []str{"init", "--quiet", "--template=", format}, nil)
-	try run_git(git, repository, []str{
-		"fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", url, ref,
-	}, nil)
-	try run_git(git, repository, []str{
-		"checkout", "--quiet", "--detach", "--no-recurse-submodules", "FETCH_HEAD",
-	}, nil)
-	manifest := try read_dependency_manifest(repository, name)
-	try check_dependency_links(repository)
-	return manifest, nil
-}
-
-fn fetch_dependency(checkout str, name str, revision str) (*Manifest, error) {
-	git := exec.look_path("git") catch {
-		return nil, errors.new("Git is required to fetch dependencies")
-	}
-	entry := filepath.dir(checkout)
-	cache := filepath.dir(entry)
-	make_err := os.mkdir_all(cache, 511)
-	if make_err != nil {
-		return nil, errors.new(fmt.sprintf("cannot create '%s': %s", cache, reason(make_err)))
-	}
-	staging, staging_err := os.mkdir_temp(cache, "fetch-*")
-	if staging_err != nil {
-		return nil, errors.new(fmt.sprintf(
-			"cannot create temporary directory in '%s': %s", cache, reason(staging_err),
-		))
-	}
-	defer os.remove_all(staging)
-	repository := filepath.join(staging, filepath.base(checkout))
-	try os.mkdir(repository, 511)
-	manifest := try clone_dependency(git, staging, repository, name, revision)
-	// Publish the verified checkout in one rename, so readers never see a partial checkout.
-	rename_err := os.rename(staging, entry)
-	if rename_err != nil {
-		if is_dir(checkout) {
-			return read_dependency_manifest(checkout, name)
-		}
-		return nil, errors.new(fmt.sprintf("cannot cache checkout '%s': %s", checkout, reason(rename_err)))
-	}
-	manifest.root = checkout
-	return manifest, nil
-}
-
 // Creates a file, which must not exist.
 fn write_new_file(path str, contents str) error {
 	file := os.open_file(path, os.o_wronly | os.o_create | os.o_excl, 438) catch {
@@ -371,6 +167,9 @@ fn write_new_file(path str, contents str) error {
 }
 
 const starter str = "import \"fmt\"\n\nfn main() void {\n\tfmt.println(\"Hello, world!\")\n}\n"
+
+// The .gitignore of a new project. baf.lock is not in it, since it must be committed.
+const ignored str = "# Fetched dependencies\n/.baf/\n\n# The program that baf build writes, but not a package of that name\n/%s\n!/%s/\n"
 
 // Creates the directory of a new project with a program in it.
 pub fn create_project(name str) error {
@@ -393,6 +192,9 @@ pub fn create_project(name str) error {
 	err = write_new_file(filepath.join(name, manifest_name), fmt.sprintf("name = \"%s\"\n", name))
 	if err == nil {
 		err = write_new_file(filepath.join(name, "main.baf"), starter)
+	}
+	if err == nil {
+		err = write_new_file(filepath.join(name, ".gitignore"), fmt.sprintf(ignored, name, name))
 	}
 	if err != nil {
 		_ = os.remove_all(name)

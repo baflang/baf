@@ -117,7 +117,7 @@ The runtime multiplexes tasks onto worker threads with an M:N scheduler, a Linux
 
 ## 12. Packages, `baf.toml` & Dependencies {#packages}
 
-The nearest ancestor `baf.toml` sets the project root and import prefix (`name`). The last path element of `name` also names the executable `baf build` produces for the root package (§13). An optional top-level `baf` string (e.g. `baf = "0.0.1"`) sets the minimum compiler version for the project or dependency; `0.0.0` builds skip the comparison while still validating the format. Optional `[dependencies]` map Git repository paths to tags, branches, or commit hashes, fetched on demand into `.baf/deps/`. Relative imports are disallowed.
+The nearest ancestor `baf.toml` sets the project root and import prefix (`name`). The last path element of `name` also names the executable `baf build` produces for the root package (§13). An optional top-level `baf` string (e.g. `baf = "0.0.1"`) sets the minimum compiler version for the project or dependency; `0.0.0` builds skip the comparison while still validating the format. Optional `[dependencies]` map Git repository paths to tags, branches, or commit hashes, fetched into `.baf/deps/` at the commits in `baf.lock`, which belongs in version control. The root project's `baf.toml` decides the version of a dependency; otherwise it is the newest that any dependency asks for within one major version. Relative imports are disallowed.
 
 Optional `[build]` and `[gc]` tables apply to the program being built. Only the root project's `baf.toml` counts: dependencies are compiled into its binary, so their tables are ignored.
 
@@ -135,7 +135,8 @@ Optional `[build]` and `[gc]` tables apply to the program being built. Only the 
 
 ## 13. Tooling, Build Profiles & Testing {#tooling}
 
-- `baf new <name>` creates a project directory with `baf.toml` and a runnable `main.baf`. It accepts a single package name and fails if the destination already exists. The names `fmt`, `baf.toml` and `main.baf` are reserved for the starter's import and files.
+- `baf get` fetches, adds and upgrades dependencies, and `baf tidy` removes those that nothing needs. `--locked` makes `get`, `build`, `run`, `test`, `bench` and `check` fail if `baf.lock` does not match `baf.toml`.
+- `baf new <name>` creates a project directory with `baf.toml`, a runnable `main.baf` and a `.gitignore`. It accepts a single package name and fails if the destination already exists. The names `fmt`, `baf.toml` and `main.baf` are reserved for the starter's import and files.
 - `--debug`: generic CPU, `-O0` (default for `baf run`, `baf test`).
 - `--optimized` / `-O`: LLVM `-O3` aggressive (default for `baf build` with a generic CPU and `baf bench` with the host CPU).
 - `--cpu <cpu>`: select the target CPU for `baf build`, `baf run`, `baf test`, or `baf bench` (`generic`, `native`, or an LLVM CPU name such as `x86-64-v2` or `x86-64-v3`).

@@ -1,0 +1,327 @@
+//! `baf get` and `baf tidy`.
+
+import (
+	"baf/compiler/syntax"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const get_usage str = "usage: baf get [--locked]\n       baf get -u\n       baf get <repository>[@<revision>]..."
+
+// The dependencies of a project while a command changes them.
+type DependencyEdit struct {
+	project *Project
+	source  str // of baf.toml
+	text    str // what it should become
+	before  map[str]LockedPackage
+}
+
+fn start_edit(project *Project) (*DependencyEdit, error) {
+	path := filepath.join(project.manifest.root, manifest_name)
+	source, err := os.read_file(path)
+	if err != nil {
+		return nil, errors.new(fmt.sprintf("cannot open '%s': %s", path, reason(err)))
+	}
+	try project.read_lock()
+	return &DependencyEdit{
+		project: project, source: str(source), text: str(source), before: project.locked,
+	}, nil
+}
+
+// Sets the revision of a dependency, or removes it if that is empty.
+fn (e *DependencyEdit) set(name str, revision str) error {
+	manifest, text := try e.project.manifest.with_dependency(e.text, name, revision)
+	e.project.manifest = manifest
+	e.text = text
+	return nil
+}
+
+// Makes find_commit look for the commit of a dependency again.
+fn (e *DependencyEdit) unlock(name str) void {
+	left := map[str]LockedPackage{}
+	for other, item := range e.project.locked {
+		if other != name {
+			left[other] = item
+		}
+	}
+	e.project.locked = left
+}
+
+// Writes baf.toml and baf.lock, and prints what changed. Nothing changes if the dependencies cannot be resolved.
+fn (e *DependencyEdit) finish() error {
+	packages := try e.project.resolve_dependencies()
+	if e.text != e.source {
+		path := filepath.join(e.project.manifest.root, manifest_name)
+		err := os.write_file(path, []u8(e.text), 0x1b6)
+		if err != nil {
+			return errors.new(fmt.sprintf("cannot write '%s': %s", path, reason(err)))
+		}
+	}
+	try e.project.save_lock(packages)
+	print_changes(e.before, packages)
+	return nil
+}
+
+fn (l LockedPackage) string() str {
+	if is_object_id(l.revision) {
+		return l.commit[:12]
+	}
+	return fmt.sprintf("%s (%s)", l.revision, l.commit[:12])
+}
+
+fn print_changes(before map[str]LockedPackage, after map[str]LockedPackage) void {
+	all := map[str]bool{}
+	for name := range before {
+		all[name] = true
+	}
+	for name := range after {
+		all[name] = true
+	}
+	changes := 0
+	for _, name := range sorted_keys(all) {
+		old, was_there := before[name]
+		new, is_there := after[name]
+		if was_there && is_there && old.revision == new.revision && old.commit == new.commit {
+			continue
+		}
+		changes++
+		if !was_there {
+			fmt.println(fmt.sprintf("Added %s %s", name, new.string()))
+		} else if !is_there {
+			fmt.println(fmt.sprintf("Removed %s %s", name, old.string()))
+		} else {
+			fmt.println(fmt.sprintf("Changed %s %s to %s", name, old.string(), new.string()))
+		}
+	}
+	if changes == 0 {
+		fmt.println("Dependencies are up to date")
+	}
+}
+
+// Returns the newest version tag of a dependency's repository, or its default
+// branch if there is none. Prereleases count only without a release.
+fn (p *Project) newest_revision(name str) (str, error) {
+	references, err := p.list_references(name, []str{"HEAD", "refs/tags/*"})
+	if err != nil {
+		return "", errors.new(fmt.sprintf("dependency '%s': %s", name, err.error()))
+	}
+	best := ""
+	newest := Version{}
+	for _, reference := range sorted_keys(references) {
+		if !strings.has_prefix(reference, "refs/tags/") {
+			continue
+		}
+		version := parse_tag_version(reference) or {
+			continue
+		}
+		is_better := best == "" || newest.suffix != "" && version.suffix == ""
+		if best != "" && (newest.suffix == "") == (version.suffix == "") {
+			is_better = version.compare(newest) > 0
+		}
+		if is_better {
+			best = strings.trim_prefix(reference, "refs/tags/")
+			newest = version
+		}
+	}
+	if best != "" {
+		return best, nil
+	}
+	branch := references["symbolic HEAD"]
+	if branch == "" {
+		return "", errors.new(fmt.sprintf(
+			"dependency '%s' has no version tag or default branch; name a revision, as in %s@main", name, name,
+		))
+	}
+	return strings.trim_prefix(branch, "refs/heads/"), nil
+}
+
+// Moves a dependency to its newest version. One at a branch stays there, and gets its newest commit.
+fn (e *DependencyEdit) upgrade(name str) error {
+	revision, is_known := e.project.manifest.dependencies[name]
+	current, is_version := parse_tag_version(revision)
+	if is_known && !is_version && !is_object_id(revision) {
+		e.unlock(name)
+		return nil
+	}
+	newest := try e.project.newest_revision(name)
+	if is_version {
+		version, has_version := parse_tag_version(newest)
+		if !has_version || version.compare(current) <= 0 {
+			return nil
+		}
+		if strings.has_prefix(revision, "refs/tags/") {
+			newest = "refs/tags/" + newest
+		}
+	}
+	e.unlock(name)
+	return e.set(name, newest)
+}
+
+// Moves all dependencies in baf.toml to their newest version, except those at a
+// commit, and those that they need at a branch to its newest commit.
+fn (e *DependencyEdit) upgrade_all() error {
+	for _, name := range sorted_keys(e.project.locked) {
+		locked := e.project.locked[name]
+		_, is_version := parse_tag_version(locked.revision)
+		if !locked.is_direct && !is_version {
+			e.unlock(name)
+		}
+	}
+	for _, name := range sorted_keys(e.project.manifest.dependencies) {
+		if !is_object_id(e.project.manifest.dependencies[name]) {
+			try e.upgrade(name)
+		}
+	}
+	return nil
+}
+
+// Fetches every locked package that is not in the cache. Returns false if
+// baf.lock lacks one that another needs.
+fn (p *Project) fetch_locked() (bool, error) {
+	is_complete := true
+	for _, name := range sorted_keys(p.locked) {
+		item := p.locked[name]
+		manifest, err := p.load_checkout(name, item.commit, item.commit)
+		if err != nil {
+			return false, dependency_error(name, item.revision, err)
+		}
+		for needed := range manifest.dependencies {
+			_, found := p.locked[needed]
+			is_complete = is_complete && (found || needed == p.manifest.name)
+		}
+	}
+	return is_complete, nil
+}
+
+fn get_command(args []str) error {
+	is_locked := false
+	is_upgrade := false
+	var wanted []str
+	for _, arg := range args {
+		if arg == "--locked" {
+			is_locked = true
+		} else if arg == "-u" {
+			is_upgrade = true
+		} else if strings.has_prefix(arg, "-") {
+			return errors.new(fmt.sprintf("unknown flag '%s'\n%s", arg, get_usage))
+		} else {
+			wanted = append(wanted, arg)
+		}
+	}
+	if is_locked && (is_upgrade || len(wanted) > 0) || is_upgrade && len(wanted) > 0 {
+		return errors.new(get_usage)
+	}
+	project := try load_project()
+	if is_locked {
+		try project.prepare_lock(.locked)
+		if !try project.fetch_locked() {
+			return errors.new("baf.lock lacks a package that a dependency needs; run 'baf get' and commit baf.lock")
+		}
+		return nil
+	}
+	edit := try start_edit(project)
+	if is_upgrade {
+		try edit.upgrade_all()
+	} else if len(wanted) == 0 && project.is_lock_current() && try project.fetch_locked() {
+		print_changes(project.locked, project.locked)
+		return nil
+	}
+	for _, item := range wanted {
+		name, revision, has_revision := strings.cut(item, "@")
+		if !is_dependency_path(name) {
+			return errors.new(fmt.sprintf(
+				"invalid dependency '%s'; use a repository path such as 'example.com/acme/tools'", name,
+			))
+		}
+		if name == project.manifest.name {
+			return errors.new(fmt.sprintf("dependency '%s' has the same name as the project", name))
+		}
+		if !has_revision {
+			try edit.upgrade(name)
+			continue
+		}
+		if !is_git_ref(revision) {
+			return errors.new(fmt.sprintf(
+				"invalid revision '%s'; use a Git tag, branch, or full commit hash", revision,
+			))
+		}
+		edit.unlock(name)
+		try edit.set(name, revision)
+	}
+	return edit.finish()
+}
+
+// Returns the dependencies in baf.toml that the project's files import. This
+// has the files for all targets, and tests and benchmarks.
+fn (p *Project) imported_dependencies() (map[str]bool, error) {
+	used := map[str]bool{}
+	root := canonical(p.manifest.root)
+	err := filepath.walk_dir(root, (path str, entry os.DirEntry, err error) error => {
+		if err != nil {
+			return errors.new(fmt.sprintf("cannot inspect '%s': %s", path, reason(err)))
+		}
+		if entry.is_dir {
+			if path != root && (entry.name[0] == '.' || is_file(filepath.join(path, manifest_name))) {
+				return fs.skip_dir()
+			}
+			return nil
+		}
+		if filepath.ext(path) != ".baf" || !is_file_entry(filepath.dir(path), entry) {
+			return nil
+		}
+		text := try os.read_file(path)
+		diag := &syntax.Diagnostics{file: path}
+		file := syntax.parse(syntax.new_lexer(str(text), diag).tokenize(), diag, nil)
+		if diag.has_errors {
+			return &SourceError{diag: diag}
+		}
+		for _, item := range file.imports {
+			name := p.manifest.dependency_of(item.path)
+			if name != "" {
+				used[name] = true
+			}
+		}
+		return nil
+	})
+	return used, err
+}
+
+// Adds what a locked package needs, directly or not, to used.
+fn (p *Project) add_locked(name str, used map[str]bool) error {
+	item := p.locked[name]
+	manifest, err := p.load_checkout(name, item.commit, item.commit)
+	if err != nil {
+		return dependency_error(name, item.revision, err)
+	}
+	for _, needed := range sorted_keys(manifest.dependencies) {
+		if !used[needed] && needed != p.manifest.name {
+			used[needed] = true
+			try p.add_locked(needed, used)
+		}
+	}
+	return nil
+}
+
+// Removes the dependencies that nothing needs. One that no file imports stays
+// if another dependency needs it, since it then chooses the version.
+fn tidy_command() error {
+	project := try load_project()
+	edit := try start_edit(project)
+	imported := try project.imported_dependencies()
+	project.locked = try project.resolve_dependencies()
+	used := map[str]bool{}
+	for _, name := range sorted_keys(imported) {
+		used[name] = true
+		try project.add_locked(name, used)
+	}
+	for _, name := range sorted_keys(project.manifest.dependencies) {
+		if !used[name] {
+			try edit.set(name, "")
+		}
+	}
+	return edit.finish()
+}

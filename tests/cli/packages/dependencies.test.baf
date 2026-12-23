@@ -55,9 +55,9 @@ fn (r *Repositories) expect_output(revision str, want str) void {
 	harness.check(r.t, result.printed(want), "revision " + revision + " should print " + want, result)
 }
 
-fn test_git_dependencies(t *testing.T) void {
+// Returns repositories in a new directory, which the caller removes.
+fn new_repositories(t *testing.T) *Repositories {
 	dir := harness.project("packages")
-	defer dir.remove()
 	dir = dir.with(
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=" + dir.join("gitconfig"), "GIT_CONFIG_COUNT=0",
 		"GIT_AUTHOR_NAME=Baf", "GIT_AUTHOR_EMAIL=baf@example.test", "GIT_COMMITTER_NAME=Baf",
@@ -65,6 +65,13 @@ fn test_git_dependencies(t *testing.T) void {
 	)
 	r := &Repositories{t: t, dir: dir, config: dir.join("gitconfig")}
 	_ = r.git("config", "--file", r.config, "protocol.file.allow", "always")
+	return r
+}
+
+fn test_git_dependencies(t *testing.T) void {
+	r := new_repositories(t)
+	dir := r.dir
+	defer dir.remove()
 	r.serve("text-helper", "example.test/text-helper")
 	r.serve("text-tools", tools)
 	r.create("text-helper")
@@ -78,6 +85,12 @@ fn test_git_dependencies(t *testing.T) void {
 	r.commit("text-tools")
 	_ = r.git("-C", "text-tools", "branch", "release/next")
 	_ = r.git("-C", "text-tools", "branch", "1.0.0")
+
+	// Only commands that build write baf.lock, not those for editors.
+	r.depend(tools, "\"1.0.0\"")
+	unlocked := r.app("resolve-import", tools)
+	harness.check(t, unlocked.failed_with("run 'baf get'"), "resolve-import without baf.lock", unlocked)
+	t.assert(!dir.exists("dep-app/baf.lock"), "resolve-import wrote baf.lock")
 
 	// A tag, a package below the root, and a dependency of the dependency.
 	r.expect_output("1.0.0", "42")
@@ -100,7 +113,7 @@ fn test_git_dependencies(t *testing.T) void {
 
 	r.serve("text-tools", "example.test/text-tools")
 	r.depend("example.test/text-tools", "\"1.0.0\"")
-	result = r.app("resolve-import", "example.test/text-tools")
+	result = r.app("check", "dep_app")
 	message = "dependency 'example.test/text-tools' has name '" + tools + "'"
 	harness.check(t, result.failed_with(message), "a dependency with another name", result)
 
@@ -123,8 +136,251 @@ fn test_git_dependencies(t *testing.T) void {
 	}
 
 	// What was fetched once needs no network.
+	r.expect_output("release/next", "121")
 	for _, repository := range []str{"text-tools", "text-helper"} {
 		t.assert(os.rename(dir.join(repository), dir.join(repository + ".offline")) == nil, "rename failed")
 	}
 	r.expect_output("release/next", "121")
+}
+
+const lib str = "example.test/lib"
+const left str = "example.test/left"
+const right str = "example.test/right"
+
+// Commits a library whose value is a number, and which needs other packages, given as TOML.
+fn (r *Repositories) release(path str, value str, needs str, tag str) str {
+	repository := strings.trim_prefix(path, "example.test/")
+	is_new := !r.dir.exists(repository)
+	r.dir.write(repository + "/baf.toml", "name = \"" + path + "\"\n[dependencies]\n" + needs)
+	source := "pub fn value() i64 { return " + value + " }\n"
+	if needs != "" {
+		source = "import \"" + lib + "\"\n" + source
+	}
+	r.dir.write(repository + "/" + repository + ".baf", source)
+	if is_new {
+		r.serve(repository, path)
+		_ = r.git("-C", repository, "init", "-q", "-b", "main", "--template=")
+	}
+	r.commit(repository)
+	if tag != "" {
+		_ = r.git("-C", repository, "tag", "-am", tag, tag)
+	}
+	return strings.trim_space(r.git("-C", repository, "rev-parse", "HEAD"))
+}
+
+// Replaces the program of dep-app with one that prints the values of libraries.
+fn (r *Repositories) use(paths ...str) void {
+	imports := "import \"fmt\"\n"
+	body := ""
+	for _, path := range paths {
+		imports += "import \"" + path + "\"\n"
+		body += "\tfmt.println(fmt.sprintf(\"%d\", " + strings.trim_prefix(path, "example.test/") + ".value()))\n"
+	}
+	r.dir.write("dep-app/main.baf", imports + "fn main() void {\n" + body + "}\n")
+}
+
+fn (r *Repositories) manifest(dependencies str) void {
+	r.dir.write("dep-app/baf.toml", "name = \"dep_app\"\n\n[dependencies]\n" + dependencies)
+}
+
+@source.track_caller()
+fn (r *Repositories) succeeds(args ...str) harness.Result {
+	result := r.app(...args)
+	harness.check(r.t, result.status == 0, "baf " + strings.join(args, " "), result)
+	return result
+}
+
+@source.track_caller()
+fn (r *Repositories) prints(want str) void {
+	result := r.app("run")
+	harness.check(r.t, result.printed(want), "should print " + want, result)
+}
+
+fn test_lockfile(t *testing.T) void {
+	r := new_repositories(t)
+	defer r.dir.remove()
+	first := r.release(lib, "1", "", "")
+	r.use(lib)
+	r.manifest("\"" + lib + "\" = \"main\"\n")
+	result := r.app("check", "--locked")
+	harness.check(t, result.failed_with("does not match baf.toml"), "--locked without baf.lock", result)
+	t.assert(!r.dir.exists("dep-app/baf.lock"), "--locked wrote baf.lock")
+	r.prints("1")
+	lock := r.dir.read("dep-app/baf.lock")
+	harness.equal(
+		t, "baf.lock", lock,
+		"# Written by baf. Commit this file.\nversion = 1\n\n[[package]]\nname = \"" + lib +
+		"\"\nrevision = \"main\"\ncommit = \"" + first + "\"\ndirect = true\n",
+	)
+
+	// A branch that moves changes nothing, with or without the cache, until baf get.
+	second := r.release(lib, "2", "", "")
+	r.prints("1")
+	t.assert(os.remove_all(r.dir.join("dep-app/.baf")) == nil, "remove_all failed")
+	_ = r.succeeds("get", "--locked")
+	r.prints("1")
+	_ = r.succeeds("run", "--locked")
+	harness.equal(t, "baf.lock", r.dir.read("dep-app/baf.lock"), lock)
+	result = r.succeeds("get")
+	t.assert(result.printed("Dependencies are up to date"), "baf get moved a branch")
+	result = r.succeeds("get", lib)
+	want := "Changed " + lib + " main (" + first[:12] + ") to main (" + second[:12] + ")"
+	harness.check(t, result.printed(want), "baf get of a branch", result)
+	r.prints("2")
+
+	// So does a tag that moves.
+	_ = r.git("-C", "lib", "tag", "v1.0.0")
+	r.manifest("\"" + lib + "\" = \"v1.0.0\"\n")
+	result = r.app("run", "--locked")
+	harness.check(t, result.failed_with("does not match baf.toml"), "--locked after a change", result)
+	r.prints("2")
+	_ = r.release(lib, "3", "", "")
+	_ = r.git("-C", "lib", "tag", "-f", "v1.0.0")
+	t.assert(os.remove_all(r.dir.join("dep-app/.baf")) == nil, "remove_all failed")
+	r.prints("2")
+
+	lock = r.dir.read("dep-app/baf.lock")
+	r.dir.write("dep-app/baf.lock", "<<<<<<< HEAD\n" + lock)
+	result = r.app("check")
+	harness.check(t, result.failed_with("after a merge conflict"), "a merge conflict", result)
+	r.dir.write("dep-app/baf.lock", "version = 2\n")
+	result = r.app("check")
+	harness.check(t, result.failed_with("expected version = 1"), "another version", result)
+	r.dir.write("dep-app/baf.lock", lock)
+
+	// Without dependencies, there is no lockfile.
+	r.use()
+	r.dir.write("dep-app/main.baf", "fn main() void {}\n")
+	r.manifest("")
+	_ = r.succeeds("check")
+	t.assert(!r.dir.exists("dep-app/baf.lock"), "baf.lock without dependencies")
+	_ = r.succeeds("check", "--locked")
+}
+
+fn test_version_selection(t *testing.T) void {
+	r := new_repositories(t)
+	defer r.dir.remove()
+	_ = r.release(lib, "90", "", "v1.9.0")
+	_ = r.release(lib, "100", "", "v1.10.0")
+	_ = r.release(lib, "200", "", "v2.0.0")
+	needs := "\"" + lib + "\" = "
+	_ = r.release(left, "lib.value()", needs + "\"v1.9.0\"\n", "v1.0.0")
+	_ = r.release(right, "lib.value()", needs + "\"v1.10.0\"\n", "v1.0.0")
+	_ = r.release(right, "lib.value()", needs + "\"v2.0.0\"\n", "v2.0.0")
+	_ = r.release(right, "lib.value()", needs + "\"main\"\n", "v3.0.0")
+	r.use(left, right)
+	both := "\"" + left + "\" = \"v1.0.0\"\n\"" + right + "\" = "
+
+	// Both get the newer version, which is not the one that sorts last.
+	r.manifest(both + "\"v1.0.0\"\n")
+	r.prints("100\n100")
+	t.assert(strings.contains(r.dir.read("dep-app/baf.lock"), "revision = \"v1.10.0\""), "locked version")
+
+	for _, version := range []str{"v2.0.0", "v3.0.0"} {
+		r.manifest(both + "\"" + version + "\"\n")
+		result := r.app("run")
+		is_reported := result.failed_with("'" + left + "' needs dependency '" + lib + "' at revision 'v1.9.0'") &&
+			result.failed_with("'" + right + "' needs")
+		harness.check(t, is_reported, "a conflict with " + version, result)
+	}
+
+	// The project's own baf.toml decides, also for a package that it does not import.
+	r.manifest(both + "\"v2.0.0\"\n" + needs + "\"v1.9.0\"\n")
+	r.prints("90\n90")
+	result := r.succeeds("tidy")
+	harness.check(t, result.printed("Dependencies are up to date"), "baf tidy keeps a needed version", result)
+	r.prints("90\n90")
+}
+
+fn test_get(t *testing.T) void {
+	r := new_repositories(t)
+	defer r.dir.remove()
+	first := r.release(lib, "1", "", "")
+	header := "# About.\nname = \"dep_app\"\n"
+	r.dir.write("dep-app/baf.toml", header)
+	r.use(lib)
+
+	// Without tags, the default branch.
+	_ = r.succeeds("get", lib)
+	entry := "\n[dependencies]\n\"" + lib + "\" = "
+	harness.equal(t, "a new table", r.dir.read("dep-app/baf.toml"), header + entry + "\"main\"\n")
+	r.prints("1")
+	_ = r.succeeds("get", lib + "@" + first)
+	harness.equal(t, "a commit", r.dir.read("dep-app/baf.toml"), header + entry + "\"" + first + "\"\n")
+
+	_ = r.release(lib, "9", "", "v1.9.0")
+	_ = r.release(lib, "10", "", "v1.10.0")
+	_ = r.release(lib, "20", "", "v2.0.0-rc.1")
+	_ = r.release(left, "7", "", "0.1.0")
+	result := r.succeeds("get", "-u")
+	harness.check(t, result.printed("Dependencies are up to date"), "-u keeps a commit", result)
+	footer := " # why\n\n[build]\nstrip = false\n"
+	r.dir.write("dep-app/baf.toml", header + entry + "'v1.9.0'" + footer)
+	_ = r.succeeds("get", left)
+	harness.equal(
+		t, "a new entry", r.dir.read("dep-app/baf.toml"),
+		header + entry + "'v1.9.0' # why\n\"" + left + "\" = \"0.1.0\"\n\n[build]\nstrip = false\n",
+	)
+	r.prints("9")
+	_ = r.succeeds("get", "-u")
+	r.prints("10")
+	_ = r.succeeds("get", lib + "@v2.0.0-rc.1")
+	r.prints("20")
+	_ = r.succeeds("get", lib)
+	r.prints("20")
+
+	// What fails changes nothing.
+	manifest := r.dir.read("dep-app/baf.toml")
+	lock := r.dir.read("dep-app/baf.lock")
+	for _, args := range [][]str{
+		[]str{lib + "@missing"}, []str{"example.test/none"}, []str{"lib"}, []str{lib + "@"}, []str{"-u", lib},
+		[]str{"--locked", lib}, []str{"--other"}, []str{lib + "@v1.9.0", lib + "@missing"},
+	} {
+		result = r.app(...append([]str{"get"}, ...args))
+		harness.check(t, result.status == 1 && result.text() != "", "baf get " + strings.join(args, " "), result)
+	}
+	harness.equal(t, "baf.toml", r.dir.read("dep-app/baf.toml"), manifest)
+	harness.equal(t, "baf.lock", r.dir.read("dep-app/baf.lock"), lock)
+	inline := "name = \"dep_app\"\ndependencies = { \"" + lib + "\" = \"v1.9.0\" }\n"
+	r.dir.write("dep-app/baf.toml", inline)
+	result = r.app("get", left)
+	harness.check(t, result.failed_with("edit it by hand"), "an inline table", result)
+	harness.equal(t, "baf.toml", r.dir.read("dep-app/baf.toml"), inline)
+}
+
+fn test_tidy(t *testing.T) void {
+	r := new_repositories(t)
+	defer r.dir.remove()
+	needs := "\"" + lib + "\" = \"v1.0.0\"\n"
+	_ = r.release(lib, "1", "", "v1.0.0")
+	_ = r.release(left, "lib.value()", needs, "v1.0.0")
+	_ = r.release(right, "3", "", "v1.0.0")
+	header := "name = \"dep_app\"\n\n[dependencies]\n"
+	of_left := "\"" + left + "\" = \"v1.0.0\" # left\n"
+	of_right := "\"" + right + "\" = \"v1.0.0\"\n"
+	r.dir.write("dep-app/baf.toml", header + of_left + of_right)
+
+	// Imports in tests and in files for other targets count.
+	r.use(left)
+	r.dir.write("dep-app/sub/other.darwin.test.baf", "import \"" + right + "\"\n")
+	_ = r.succeeds("tidy")
+	harness.equal(t, "all are used", r.dir.read("dep-app/baf.toml"), header + of_left + of_right)
+
+	// Without the source of every import, nothing is removed.
+	r.dir.write("dep-app/sub/other.darwin.test.baf", "import\n")
+	result := r.app("tidy")
+	harness.check(t, result.status == 1, "baf tidy with a syntax error", result)
+	harness.equal(t, "a syntax error", r.dir.read("dep-app/baf.toml"), header + of_left + of_right)
+
+	r.dir.write("dep-app/sub/other.darwin.test.baf", "")
+	result = r.succeeds("tidy")
+	harness.check(t, result.text() != "" && strings.contains(result.text(), "Removed " + right), "baf tidy", result)
+	harness.equal(t, "one is unused", r.dir.read("dep-app/baf.toml"), header + of_left)
+	lock := r.dir.read("dep-app/baf.lock")
+	t.assert(!strings.contains(lock, right) && strings.contains(lock, lib), "baf.lock after baf tidy")
+
+	r.dir.write("dep-app/main.baf", "fn main() void {}\n")
+	_ = r.succeeds("tidy")
+	harness.equal(t, "none are used", r.dir.read("dep-app/baf.toml"), header)
+	t.assert(!r.dir.exists("dep-app/baf.lock"), "baf.lock without dependencies")
 }

@@ -1,0 +1,271 @@
+//! Gets dependencies from Git repositories, and keeps them in the project's cache.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+fn (p *Project) dependency_cache() str {
+	return canonical(filepath.join(p.manifest.root, ".baf/deps"))
+}
+
+// Returns where the project's cache has a commit of a dependency, if it has been fetched.
+fn (p *Project) dependency_checkout(name str, commit str) str {
+	cache := p.dependency_cache()
+	key := append([]u8(name), 0)
+	hash := sha256.sum256(append(key, ...commit))
+	return filepath.join(cache, hex.encode_to_string(hash[:]), filepath.base(name))
+}
+
+// Returns the manifest of a dependency of from, at the commit in baf.lock. It
+// is fetched unless it is in the project's cache.
+fn (p *Project) load_dependency(name str, from *Manifest) (*Manifest, error) {
+	if name == p.manifest.name {
+		return p.manifest, nil // of which there is only one version
+	}
+	try p.read_lock()
+	revision := from.dependencies[name]
+	locked, found := p.locked[name]
+	if !found || from == p.manifest && !locked.matches(revision) {
+		return nil, errors.new(fmt.sprintf(
+			"baf.lock does not have dependency '%s' at revision '%s'; run 'baf get'", name, revision,
+		))
+	}
+	manifest, err := p.load_checkout(name, locked.commit, locked.commit)
+	if err != nil {
+		return nil, dependency_error(name, locked.revision, err)
+	}
+	return manifest, nil
+}
+
+fn dependency_error(name str, revision str, err error) error {
+	return errors.new(fmt.sprintf("dependency '%s' at revision '%s': %s", name, revision, err.error()))
+}
+
+// Returns the manifest of a dependency at a commit. If that is not in the
+// project's cache, it is fetched as ref: a full name, or the commit itself.
+fn (p *Project) load_checkout(name str, commit str, ref str) (*Manifest, error) {
+	checkout := p.dependency_checkout(name, commit)
+	known := p.fetched[checkout]
+	if known != nil {
+		return known, nil
+	}
+	info, err := os.stat(checkout)
+	if err != nil && !errors.is(err, os.err_not_exist()) {
+		return nil, errors.new(fmt.sprintf("cannot inspect '%s': %s", checkout, reason(err)))
+	}
+	var manifest *Manifest = nil
+	if err == nil && info.is_dir {
+		manifest = try read_dependency_manifest(checkout, name)
+	} else {
+		manifest = try p.fetch_checkout(checkout, name, commit, ref)
+	}
+	p.fetched[checkout] = manifest
+	return manifest, nil
+}
+
+fn read_dependency_manifest(root str, name str) (*Manifest, error) {
+	path := filepath.join(root, manifest_name)
+	info, err := os.lstat(path)
+	if err != nil || info.mode & os.mode_type_mask != os.mode_regular {
+		return nil, errors.new(fmt.sprintf(
+			"dependency '%s' needs a regular baf.toml at the repository root", name,
+		))
+	}
+	manifest := try read_manifest(root)
+	if manifest.name != name {
+		return nil, errors.new(fmt.sprintf("dependency '%s' has name '%s' in %s", name, manifest.name, path))
+	}
+	return manifest, nil
+}
+
+// Checks that the symbolic links of a dependency do not lead out of it.
+fn check_dependency_links(root str) error {
+	bad_link := ""
+	err := filepath.walk_dir(root, (path str, entry os.DirEntry, err error) error => {
+		if err != nil {
+			return err
+		}
+		if path == root + "/.git" {
+			if entry.is_dir {
+				return fs.skip_dir()
+			}
+			return nil
+		}
+		if entry.is_symlink {
+			target := try os.readlink(path)
+			_, is_inside := path_below(root, canonical(path))
+			if filepath.is_abs(target) || !is_inside {
+				bad_link = path[len(root) + 1:]
+				return fs.skip_all()
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return errors.new(fmt.sprintf("cannot inspect dependency checkout: %s", reason(err)))
+	}
+	if bad_link != "" {
+		return errors.new(fmt.sprintf(
+			"symlink '%s' must use a relative path within the checkout", bad_link,
+		))
+	}
+	return nil
+}
+
+// Runs git on a repository. Its standard output goes to output, if that is not nil.
+fn run_git(git str, repository str, args []str, output *os.File) error {
+	all := []str{
+		"git", "--git-dir", repository + "/.git", "--work-tree", repository, "-C", repository, "-c",
+		"core.hooksPath=/dev/null", "-c", "credential.interactive=false", "-c", "protocol.allow=never", "-c",
+		"protocol.https.allow=always",
+	}
+	process := try exec.start_process(git, append(all, ...args), exec.ProcessOptions{
+		stdout: output, stderr: os.stderr(),
+	})
+	state := try process.wait()
+	if !state.success() {
+		return errors.new(fmt.sprintf("git %s failed: %s", args[0], state.string()))
+	}
+	return nil
+}
+
+fn is_object_id(text str) bool {
+	if len(text) != 40 && len(text) != 64 {
+		return false
+	}
+	_, err := hex.decode_string(text)
+	return err == nil
+}
+
+// Runs git like run_git, and returns its output, for which it needs a file in staging.
+fn git_output(git str, staging str, repository str, args []str) (str, error) {
+	path := filepath.join(staging, "output")
+	output := try os.create(path)
+	err := run_git(git, repository, args, output)
+	_ = output.close()
+	try err
+	text := try os.read_file(path)
+	try os.remove(path)
+	return str(text), nil
+}
+
+fn find_git() (str, error) {
+	git := exec.look_path("git") catch {
+		return "", errors.new("Git is required to fetch dependencies")
+	}
+	return git, nil
+}
+
+// Creates a temporary directory in the project's cache. The caller removes it.
+fn (p *Project) staging_directory() (str, error) {
+	cache := p.dependency_cache()
+	err := os.mkdir_all(cache, 511)
+	if err != nil {
+		return "", errors.new(fmt.sprintf("cannot create '%s': %s", cache, reason(err)))
+	}
+	staging, staging_err := os.mkdir_temp(cache, "fetch-*")
+	if staging_err != nil {
+		return "", errors.new(fmt.sprintf(
+			"cannot create temporary directory in '%s': %s", cache, reason(staging_err),
+		))
+	}
+	return staging, nil
+}
+
+// Lists the references of a dependency's repository that match patterns.
+// Returns what git ls-remote says about each, by name.
+fn (p *Project) list_references(name str, patterns []str) (map[str]str, error) {
+	git := try find_git()
+	staging := try p.staging_directory()
+	defer os.remove_all(staging)
+	args := []str{"ls-remote", "--symref", "--", "https://" + name}
+	listed := try git_output(git, staging, staging, append(args, ...patterns))
+	references := map[str]str{}
+	for _, line := range strings.split(listed, "\n") {
+		value, reference, _ := strings.cut(line, "\t")
+		target := strings.trim_prefix(value, "ref: ")
+		if target != value {
+			references["symbolic " + reference] = target
+		} else if reference != "" {
+			references[reference] = value
+		}
+	}
+	return references, nil
+}
+
+// Finds the commit that a tag, a branch or a hash stands for. Returns it with the full name to fetch it as.
+fn (p *Project) find_commit(name str, revision str) (str, str, error) {
+	if is_object_id(revision) {
+		commit := strings.to_lower(revision)
+		return commit, commit, nil
+	}
+	tag := revision
+	branch := revision
+	if !strings.has_prefix(revision, "refs/tags/") && !strings.has_prefix(revision, "refs/heads/") {
+		tag = "refs/tags/" + revision
+		branch = "refs/heads/" + revision
+	}
+	// An annotated tag is an object of its own; the name with ^{} is what it points to.
+	peeled := tag + "^{}"
+	references := try p.list_references(name, []str{tag, peeled, branch})
+	if references[peeled] != "" {
+		return references[peeled], tag, nil
+	}
+	for _, reference := range []str{tag, branch} {
+		if references[reference] != "" {
+			return references[reference], reference, nil
+		}
+	}
+	return "", "", errors.new(fmt.sprintf("no Git tag or branch '%s' found at https://%s", revision, name))
+}
+
+// Checks out a commit of a dependency in the directory repository, and returns its manifest.
+fn clone_dependency(
+	git str, staging str, repository str, name str, commit str, ref str,
+) (*Manifest, error) {
+	format := "--object-format=sha1"
+	if len(commit) == 64 {
+		format = "--object-format=sha256"
+	}
+	try run_git(git, repository, []str{"init", "--quiet", "--template=", format}, nil)
+	try run_git(git, repository, []str{
+		"fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", "https://" + name, ref,
+	}, nil)
+	try run_git(git, repository, []str{
+		"checkout", "--quiet", "--detach", "--no-recurse-submodules", "FETCH_HEAD",
+	}, nil)
+	head := strings.trim_space(try git_output(git, staging, repository, []str{"rev-parse", "HEAD"}))
+	if head != commit {
+		return nil, errors.new(fmt.sprintf("expected commit %s, but fetched %s", commit, head))
+	}
+	manifest := try read_dependency_manifest(repository, name)
+	try check_dependency_links(repository)
+	return manifest, nil
+}
+
+fn (p *Project) fetch_checkout(checkout str, name str, commit str, ref str) (*Manifest, error) {
+	git := try find_git()
+	staging := try p.staging_directory()
+	defer os.remove_all(staging)
+	repository := filepath.join(staging, filepath.base(checkout))
+	try os.mkdir(repository, 511)
+	manifest := try clone_dependency(git, staging, repository, name, commit, ref)
+	// Publish the verified checkout in one rename, so readers never see a partial checkout.
+	err := os.rename(staging, filepath.dir(checkout))
+	if err != nil {
+		if is_dir(checkout) {
+			return read_dependency_manifest(checkout, name)
+		}
+		return nil, errors.new(fmt.sprintf("cannot cache checkout '%s': %s", checkout, reason(err)))
+	}
+	manifest.root = checkout
+	return manifest, nil
+}

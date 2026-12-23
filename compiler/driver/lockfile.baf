@@ -1,0 +1,169 @@
+//! The file baf.lock, which says what commit each dependency is at.
+
+import (
+	"encoding/toml"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const lockfile_name str = "baf.lock"
+const lockfile_version i64 = 1
+
+// What a command can do if baf.lock does not match baf.toml.
+type LockMode enum {
+	read_only // use what still matches; for editors, which must not change files
+	update
+	locked // fail
+}
+
+type LockedPackage struct {
+	name      str
+	revision  str // the tag, branch or commit in the manifest that decided
+	commit    str
+	is_direct bool // whether the root project's manifest has it
+}
+
+// Reports whether a package is locked for a revision that a manifest asks for.
+fn (l LockedPackage) matches(revision str) bool {
+	return l.revision == revision && (!is_object_id(revision) || l.commit == strings.to_lower(revision))
+}
+
+fn quote_toml(text str) str {
+	quoted := []u8{'"'}
+	for _, c := range []u8(text) {
+		if c == '"' || c == '\\' {
+			quoted = append(quoted, '\\')
+		}
+		quoted = append(quoted, c)
+	}
+	return str(append(quoted, '"'))
+}
+
+fn format_lockfile(packages map[str]LockedPackage) str {
+	text := fmt.sprintf("# Written by baf. Commit this file.\nversion = %d\n", lockfile_version)
+	for _, name := range sorted_keys(packages) {
+		item := packages[name]
+		text += fmt.sprintf(
+			"\n[[package]]\nname = %s\nrevision = %s\ncommit = %s\n", quote_toml(name), quote_toml(item.revision),
+			quote_toml(item.commit),
+		)
+		if item.is_direct {
+			text += "direct = true\n"
+		}
+	}
+	return text
+}
+
+fn parse_lockfile(path str, source str) (map[str]LockedPackage, error) {
+	config, err := toml.parse_string(source)
+	if err != nil {
+		return nil, errors.new(fmt.sprintf(
+			"%s: %s; after a merge conflict, delete the file and run 'baf get'", path, err.error(),
+		))
+	}
+	format := config.obj["version"]
+	if format.kind != .integer || format.integer != lockfile_version {
+		return nil, errors.new(fmt.sprintf(
+			"%s: expected version = %d; a newer baf may have written the file", path, lockfile_version,
+		))
+	}
+	packages := map[str]LockedPackage{}
+	for _, item := range config.obj["package"].arr {
+		locked := LockedPackage{
+			name: item.obj["name"].s, revision: item.obj["revision"].s, commit: item.obj["commit"].s,
+			is_direct: item.obj["direct"].b,
+		}
+		_, is_repeated := packages[locked.name]
+		if !is_dependency_path(locked.name) || !is_git_ref(locked.revision) || !is_object_id(locked.commit) ||
+			is_repeated {
+			line, column := position(source, item.obj["name"].offset)
+			return nil, errors.new(fmt.sprintf(
+				"%s:%d:%d: invalid or repeated package '%s'", path, line, column, locked.name,
+			))
+		}
+		locked.commit = strings.to_lower(locked.commit)
+		packages[locked.name] = locked
+	}
+	return packages, nil
+}
+
+fn (p *Project) lockfile() str {
+	return filepath.join(p.manifest.root, lockfile_name)
+}
+
+// Reads baf.lock, unless that is done already. Without the file, nothing is locked.
+fn (p *Project) read_lock() error {
+	if p.locked != nil {
+		return nil
+	}
+	path := p.lockfile()
+	source, err := os.read_file(path)
+	if err != nil {
+		if !errors.is(err, os.err_not_exist()) {
+			return errors.new(fmt.sprintf("cannot open '%s': %s", path, reason(err)))
+		}
+		p.locked = map[str]LockedPackage{}
+		return nil
+	}
+	p.locked = try parse_lockfile(path, str(source))
+	return nil
+}
+
+// Replaces what is locked, and writes baf.lock if that changes it. A project
+// without dependencies has no such file.
+fn (p *Project) save_lock(packages map[str]LockedPackage) error {
+	p.locked = packages
+	path := p.lockfile()
+	if len(packages) == 0 {
+		err := os.remove(path)
+		if err != nil && !errors.is(err, os.err_not_exist()) {
+			return errors.new(fmt.sprintf("cannot remove '%s': %s", path, reason(err)))
+		}
+		return nil
+	}
+	text := format_lockfile(packages)
+	old, read_err := os.read_file(path)
+	if read_err == nil && str(old) == text {
+		return nil
+	}
+	err := os.write_file_atomic(path, []u8(text), 0x1a4)
+	if err != nil {
+		return errors.new(fmt.sprintf("cannot write '%s': %s", path, reason(err)))
+	}
+	return nil
+}
+
+// Reports whether the locked packages are for the dependencies in baf.toml.
+fn (p *Project) is_lock_current() bool {
+	direct := 0
+	for _, item := range p.locked {
+		if item.is_direct {
+			direct++
+		}
+	}
+	for name, revision := range p.manifest.dependencies {
+		locked, found := p.locked[name]
+		if !found || !locked.is_direct || !locked.matches(revision) {
+			return false
+		}
+	}
+	return direct == len(p.manifest.dependencies) && (direct > 0 || len(p.locked) == 0)
+}
+
+// Makes baf.lock match baf.toml, or checks that it does.
+fn (p *Project) prepare_lock(mode LockMode) error {
+	if mode == .read_only {
+		return nil
+	}
+	try p.read_lock()
+	if p.is_lock_current() {
+		return nil
+	}
+	if mode == .locked {
+		return errors.new("baf.lock does not match baf.toml; run 'baf get' and commit baf.lock")
+	}
+	return p.save_lock(try p.resolve_dependencies())
+}
