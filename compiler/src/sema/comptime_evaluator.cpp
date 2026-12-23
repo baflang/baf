@@ -237,7 +237,7 @@ void format_int(std::string& out, uint64_t magnitude, bool negative, char verb, 
 
 class Evaluator {
 public:
-    Evaluator(const SemaResult& res, const PrepareFunc& prepare) : res_(res), prepare_(prepare) {}
+    Evaluator(SemaResult& res, const PrepareFunc& prepare) : res_(res), prepare_(prepare) {}
 
     ComptimeResult run(const Expr& expr) {
         stack_base_ = stack_position();
@@ -436,7 +436,10 @@ private:
     // Converts a constant of the program.
     Value from_constant(const ConstVal& value) {
         const Type* type = value.type;
-        if (type->is_payload_enum()) return make_enum(type, value.struct_fields[0].u64_val, std::nullopt);
+        if (type->is_payload_enum()) {
+            return make_enum(type, value.struct_fields[0].u64_val,
+                             value.payload != nullptr ? Result(from_constant(*value.payload)) : std::nullopt);
+        }
         if (type->is_bool()) return make_bool(type, value.bool_val);
         if (type->is_signed()) return {type, static_cast<uint64_t>(value.i64_val)};
         if (type->is_unsigned()) return {type, value.u64_val};
@@ -445,18 +448,137 @@ private:
         Value out = make_zero(type);
         if (auto* fields = std::get_if<Fields>(&out.data)) {
             for (size_t i = 0; i < value.struct_fields.size(); ++i) (*fields)[i] = from_constant(value.struct_fields[i]);
-        } else if (value.object != nullptr) {
-            auto [it, is_new] = objects_.try_emplace(value.object.get(), nullptr);
-            if (is_new) {
-                Value* const cell = new_cell(from_constant(value.object->init));
-                objects_[value.object.get()] = cell;
-                return {type, cell};
+        } else if (type->is_slice()) {
+            if (value.object != nullptr) {
+                out.data = Slice{resolve(value), value.i64_val, static_cast<int64_t>(value.u64_val)};
+            } else if (value.bool_val) {
+                out.data = Slice{&empty_, 0, 0};
             }
-            out.data = it->second;
+        } else if (is_boxed(type) && !value.struct_fields.empty()) {
+            out.data = new_cell(from_constant(value.struct_fields[0]));
+        } else if (value.object != nullptr) {
+            out.data = resolve(value);
         } else if (value.func != nullptr) {
             out.data = Func{value.func, nullptr};
         }
         return out;
+    }
+
+    // What a constant pointer or slice refers to.
+    Value* resolve(const ConstVal& value) {
+        const auto known = objects_.find(value.object.get());
+        Value* at = known != objects_.end() ? known->second : new_cell(from_constant(value.object->init));
+        if (known == objects_.end()) objects_.emplace(value.object.get(), at);
+        for (const uint32_t index : value.path) at = &at->fields()[index];
+        return at;
+    }
+
+    // ---- Constants
+
+    // Values that lie next to each other in memory that the evaluation allocated.
+    struct Block {
+        const Value* end = nullptr;
+        const void* root = nullptr;    // the cell in heap_ or the array in arrays_ that it is a part of
+        const Fields* array = nullptr; // root if that is an array
+        std::vector<uint32_t> path;    // from root to the value that holds the block
+    };
+
+    // Adds the fields and elements inside value, which is at path in block.
+    void add_inner_blocks(const Value& value, const Block& block, std::vector<uint32_t>& path) {
+        const auto* fields = std::get_if<Fields>(&value.data);
+        // Nothing points into the payload of an enum.
+        if (fields == nullptr || fields->empty() || value.type->is_payload_enum()) return;
+        blocks_[fields->data()] = Block{fields->data() + fields->size(), block.root, block.array, path};
+        for (const Value& field : *fields) {
+            path.push_back(static_cast<uint32_t>(&field - fields->data()));
+            add_inner_blocks(field, block, path);
+            path.pop_back();
+        }
+    }
+
+    const Value* find_block(const Value* at) const {
+        auto it = blocks_.upper_bound(at);
+        if (it == blocks_.begin()) return nullptr;
+        --it;
+        return std::less<>{}(at, it->second.end) ? it->first : nullptr;
+    }
+
+    // Sets the object and path of out to those of the value at `at`.
+    bool locate(const Value* at, bool is_box, ConstVal& out, SourceSpan span) {
+        if (blocks_.empty()) {
+            for (const Value& cell : heap_) blocks_[&cell] = Block{&cell + 1, &cell, nullptr, {}};
+            for (const Fields& array : arrays_) {
+                blocks_[array.data()] = Block{array.data() + array.size(), &array, &array, {}};
+            }
+        }
+        const Value* begin = find_block(at);
+        if (begin == nullptr) {
+            // Few pointers refer to a part of a struct, so those parts are added once one does.
+            std::vector<uint32_t> path;
+            for (const Value& cell : heap_) add_inner_blocks(cell, Block{nullptr, &cell, nullptr, {}}, path);
+            for (const Fields& array : arrays_) {
+                for (size_t i = 0; i < array.size(); ++i) {
+                    path.assign(1, static_cast<uint32_t>(i));
+                    add_inner_blocks(array[i], Block{nullptr, &array, &array, {}}, path);
+                }
+                path.clear();
+            }
+            begin = find_block(at);
+        }
+        if (begin == nullptr) {
+            fail(span, "");
+            return false;
+        }
+        const Block& block = blocks_.at(begin);
+        out.path = block.path;
+        if (begin != block.root) out.path.push_back(static_cast<uint32_t>(at - begin));
+
+        const auto [it, is_new] = static_objects_.try_emplace(block.root, nullptr);
+        if (!is_new) {
+            if (it->second == nullptr) fail(span, "attributes cannot store an object that points to itself");
+            out.object = it->second;
+            return out.object != nullptr;
+        }
+        // Later passes over the constant recurse as well.
+        constexpr size_t kMaxNesting = 1000;
+        if (++nesting_ > kMaxNesting || stack_is_full()) {
+            fail(span, "attributes cannot store objects that nest this deeply");
+            return false;
+        }
+        std::optional<ConstVal> init;
+        if (block.array != nullptr) {
+            init = ConstVal{};
+            init->type = res_.types.array_of(block.array->front().type, block.array->size());
+            if (!add_elements(*block.array, *init, span)) return false;
+        } else {
+            init = to_constant(*static_cast<const Value*>(block.root), span);
+            if (!init) return false;
+        }
+        --nesting_;
+        out.object = std::make_shared<StaticObject>(StaticObject{std::move(*init), is_box});
+        static_objects_[block.root] = out.object;
+        return true;
+    }
+
+    static bool is_zero(const Value& value) {
+        if (const auto* fields = std::get_if<Fields>(&value.data)) return std::ranges::all_of(*fields, is_zero);
+        if (const auto* bits = std::get_if<uint64_t>(&value.data)) return *bits == 0;
+        if (const auto* num = std::get_if<double>(&value.data)) return std::bit_cast<uint64_t>(*num) == 0;
+        if (const auto* text = std::get_if<std::string_view>(&value.data)) return text->empty();
+        return is_nil(value);
+    }
+
+    // Adds the elements of an array up to the last one that is not zero.
+    bool add_elements(const Fields& elements, ConstVal& out, SourceSpan span) {
+        size_t count = elements.size();
+        while (count > 0 && is_zero(elements[count - 1])) --count;
+        out.struct_fields.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto converted = to_constant(elements[i], span);
+            if (!converted) return false;
+            out.struct_fields.push_back(std::move(*converted));
+        }
+        return true;
     }
 
     // Converts the result to a constant that code generation can store.
@@ -469,11 +591,10 @@ private:
         ConstVal out;
         out.type = type;
         if (type->is_payload_enum()) {
-            const EnumVariantInfo& variant = type->enum_info->variants[variant_of(value)];
-            if (variant.payload != nullptr) {
-                fail(span, std::format("the attribute holds '{}.{}', and attributes cannot store the payload of an "
-                                       "enum", type->name, variant.name));
-                return std::nullopt;
+            if (type->enum_info->variants[variant_of(value)].payload != nullptr) {
+                auto payload = to_constant(value.fields()[1], span);
+                if (!payload) return std::nullopt;
+                out.payload = std::make_shared<ConstVal>(std::move(*payload));
             }
             const auto& slots = type->struct_info->fields;
             out.struct_fields.push_back(make_int_const(type->enum_info->backing, value.fields()[0].bits()));
@@ -491,31 +612,31 @@ private:
         } else if (type->is_string()) {
             out.str_val = value.str();
         } else if (type->is_slice()) {
-            if (value.slice().len != 0) return cannot_store("the elements of a slice");
+            const Slice slice = value.slice();
+            out.i64_val = slice.len;
+            out.u64_val = static_cast<uint64_t>(slice.cap);
+            out.bool_val = slice.data == &empty_;
+            if (slice.data != nullptr && !out.bool_val && !locate(slice.data, false, out, span)) return std::nullopt;
         } else if (type->is_map()) {
             if (!is_nil(value)) return cannot_store("a map");
         } else if (is_boxed(type)) {
-            if (!is_nil(value)) return cannot_store("the value of an interface");
+            if (is_nil(value)) return out;
+            if (value.ptr()->type->is_pointer()) {
+                auto pointer = to_constant(*value.ptr(), span);
+                if (!pointer) return std::nullopt;
+                out.struct_fields.push_back(std::move(*pointer));
+            } else if (!locate(value.ptr(), true, out, span)) {
+                return std::nullopt;
+            }
         } else if (type->is_func()) {
             const Func func = std::get<Func>(value.data);
             if (func.closure != nullptr) return cannot_store("a closure that was made at compile time");
             out.func = func.decl;
         } else if (type->is_pointer()) {
-            if (is_nil(value)) return out;
-            auto [it, is_new] = static_objects_.try_emplace(value.ptr(), nullptr);
-            if (is_new) {
-                if (std::ranges::find(heap_, value.ptr(), [](const Value& cell) { return &cell; }) == heap_.end()) {
-                    return cannot_store("a pointer to a part of another object");
-                }
-                auto init = to_constant(*value.ptr(), span);
-                if (!init) return std::nullopt;
-                out.object = std::make_shared<StaticObject>(StaticObject{std::move(*init)});
-                static_objects_[value.ptr()] = out.object;
-                return out;
-            }
-            if (it->second == nullptr) return cannot_store("an object that points to itself");
-            out.object = it->second;
-        } else if (type->is_struct() || type->is_array()) {
+            if (!is_nil(value) && !locate(value.ptr(), false, out, span)) return std::nullopt;
+        } else if (type->is_array()) {
+            if (!add_elements(value.fields(), out, span)) return std::nullopt;
+        } else if (type->is_struct()) {
             for (const Value& field : value.fields()) {
                 auto converted = to_constant(field, span);
                 if (!converted) return std::nullopt;
@@ -2075,7 +2196,7 @@ private:
         return Flow::Next;
     }
 
-    const SemaResult& res_;
+    SemaResult& res_; // gains array types
     const PrepareFunc& prepare_;
 
     // What the evaluated code allocates. Deques, so that nothing in them moves.
@@ -2089,7 +2210,9 @@ private:
 
     std::unordered_map<const Type*, uint64_t> cells_;
     std::unordered_map<const StaticObject*, Value*> objects_;                               // by from_constant
-    std::unordered_map<const Value*, std::shared_ptr<const StaticObject>> static_objects_; // by to_constant
+    std::unordered_map<const void*, std::shared_ptr<const StaticObject>> static_objects_; // by the root of a block
+    std::map<const Value*, Block> blocks_; // by the first value
+    size_t nesting_ = 0;
     std::map<uint64_t, std::string_view> addresses_;
     uint64_t next_address_ = 1 << 16;
 
@@ -2107,7 +2230,7 @@ private:
 
 } // namespace
 
-ComptimeResult evaluate_at_comptime(const Expr& expr, const SemaResult& res, const PrepareFunc& prepare) {
+ComptimeResult evaluate_at_comptime(const Expr& expr, SemaResult& res, const PrepareFunc& prepare) {
     return std::make_unique<Evaluator>(res, prepare)->run(expr);
 }
 

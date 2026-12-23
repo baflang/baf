@@ -258,10 +258,28 @@ llvm::GlobalVariable* CodegenImpl::static_object(const StaticObject& object) {
         // Distinct objects need distinct addresses, as in declare_globals.
         init = llvm::Constant::getNullValue(llvm::ArrayType::get(i8_ty_, 1));
     }
-    auto* gv = new llvm::GlobalVariable(*mod_, init->getType(), false, llvm::GlobalValue::InternalLinkage, init,
-                                        "baf_attr_object");
+    auto* gv = new llvm::GlobalVariable(*mod_, init->getType(), object.is_boxed, llvm::GlobalValue::InternalLinkage,
+                                        init, "baf_attr_object");
     static_objects_.emplace(&object, gv);
     return gv;
+}
+
+llvm::Constant* CodegenImpl::static_address(const ConstVal& value) {
+    llvm::Constant* base = static_object(*value.object);
+    const llvm::DataLayout& layout = mod_->getDataLayout();
+    const Type* type = value.object->init.type;
+    uint64_t offset = 0;
+    for (const uint32_t index : value.path) {
+        if (type->is_array()) {
+            type = type->elem;
+            offset += index * layout.getTypeAllocSize(to_llvm_type(type)).getFixedValue();
+        } else {
+            offset += layout.getStructLayout(struct_llvm_types_.at(type))->getElementOffset(index);
+            type = type->struct_info->fields[index].type;
+        }
+    }
+    if (offset == 0) return base;
+    return llvm::ConstantExpr::getGetElementPtr(i8_ty_, base, llvm::ConstantInt::get(i64_ty_, offset));
 }
 
 void CodegenImpl::declare_globals() {

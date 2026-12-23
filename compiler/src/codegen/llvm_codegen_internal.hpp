@@ -229,6 +229,10 @@ private:
 
     // The variable for an object that an attribute points to.
     llvm::GlobalVariable* static_object(const StaticObject& object);
+    // The address that a constant pointer or slice refers to.
+    llvm::Constant* static_address(const ConstVal& value);
+    // Moves a constant payload to the slots of an enum value, as emit_enum_construct does.
+    void set_payload_slots(const ConstVal& payload, const EnumInfo& info, std::vector<llvm::Constant*>& slots);
     void collect_ptr_offsets(const Type* ty, uint64_t base_offset, std::vector<uint64_t>& out);
     size_t count_gc_ptrs_in_type(const Type* ty);
     llvm::Constant* create_type_desc_from_offsets(std::string_view label, uint64_t size,

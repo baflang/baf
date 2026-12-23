@@ -554,6 +554,8 @@ private:
     ConstVal make_zero_const_val(const Type* ty) const;
     std::optional<ConstVal> eval_const_expr(const Expr* e, const Type* expected_ty, SemaResult& res,
                                             bool report_error = true);
+    // Like eval_const_expr, but also converts to an interface and from nil in an attribute.
+    std::optional<ConstVal> eval_const_as(const Expr* e, const Type* to, SemaResult& res, bool report_error);
     // annotated is the type of the target: that of a field, or the declared type. Null for a function.
     void check_attrs(const std::vector<AttrSpec>& specs, std::vector<AttrInstance>& out, SemaResult& res,
                      AttrTarget target, const Type* annotated);

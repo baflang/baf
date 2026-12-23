@@ -29,7 +29,7 @@ using PrepareFunc = std::function<std::optional<std::string>(const FuncDecl&)>;
 
 // Runs the checked expression expr as a program would, and returns its value. The run has memory of
 // its own, so nothing it does is seen by another run or by the program.
-ComptimeResult evaluate_at_comptime(const Expr& expr, const SemaResult& res, const PrepareFunc& prepare);
+ComptimeResult evaluate_at_comptime(const Expr& expr, SemaResult& res, const PrepareFunc& prepare);
 
 // Whether evaluate_at_comptime can run this call, apart from what the called function does.
 bool is_comptime_call(const ResolvedCall& call);

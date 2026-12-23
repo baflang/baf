@@ -567,6 +567,9 @@ llvm::Constant* CodegenImpl::emit_const_val(const ConstVal& cv) {
         for (const auto& fc : cv.struct_fields) {
             elems.push_back(emit_const_val(fc));
         }
+        if (cv.payload != nullptr) {
+            set_payload_slots(*cv.payload, *ty->enum_info, elems);
+        }
         return llvm::ConstantStruct::get(st_llvm, elems);
     }
     if (ty->is_array()) {
@@ -582,8 +585,22 @@ llvm::Constant* CodegenImpl::emit_const_val(const ConstVal& cv) {
         elems.resize(ty->array_len, llvm::Constant::getNullValue(array_llvm->getElementType()));
         return llvm::ConstantArray::get(array_llvm, elems);
     }
+    if (ty->is_slice() && (cv.object != nullptr || cv.bool_val)) {
+        // An empty slice that is not nil needs an address too.
+        llvm::Constant* data = cv.object != nullptr ? static_address(cv) : create_global_string("", ".empty");
+        return llvm::ConstantStruct::get(
+            baf_slice_ty_, {data, llvm::ConstantInt::get(i64_ty_, static_cast<uint64_t>(cv.i64_val)),
+                            llvm::ConstantInt::get(i64_ty_, cv.u64_val)});
+    }
+    if ((ty->is_interface() || ty->is_any()) && (cv.object != nullptr || !cv.struct_fields.empty())) {
+        const Type* held = cv.object != nullptr ? cv.object->init.type : cv.struct_fields[0].type;
+        note_boxed_type(held);
+        return llvm::ConstantStruct::get(
+            baf_iface_ty_, {ty->is_any() ? get_or_create_type_desc(held) : get_or_create_itable(held, ty),
+                            cv.object != nullptr ? static_address(cv) : emit_const_val(cv.struct_fields[0])});
+    }
     if (cv.object != nullptr) {
-        return static_object(*cv.object);
+        return static_address(cv);
     }
     if (cv.func != nullptr) {
         return llvm::ConstantStruct::get(

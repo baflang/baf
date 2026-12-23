@@ -94,7 +94,7 @@ Executables start in root package `fn main() void` or `fn main() error`.
 
 ## 8. Attributes & `comptime` {#comptime}
 
-- `attr type Name struct { ... }` declares compile-time attribute structs (fields must be `bool`, numeric, `str`, or nested attr structs).
+- `attr type Name struct { ... }` declares compile-time attribute structs (fields can be `bool`, numeric, `str`, enums, arrays, slices, interfaces, functions, pointers to structs, and structs of these).
 - Attach attributes with `@Attr{...}` or `@pkg.Attr{...}` on structs, enums, type aliases and struct fields. An alias passes its attributes to the struct fields declared directly with it; a field's own attribute of the same type wins.
 - `attr fn name(...) A { ... }` declares a function that makes an attribute at compile time, attached with `@name(...)`. Its optional type parameter is the annotated type, and `panic("reason")` in it is a compile-time error at the annotation. It runs during the build and can call ordinary functions, but not do I/O, start tasks or use package-level variables.
 - An attribute can hold functions, such as `@custom(email => ...)`, whose bodies are ordinary code that runs at run time, and pointers made with `&T{...}`, which give each annotation a variable that lasts for the whole program.

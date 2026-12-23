@@ -433,19 +433,18 @@ pub type User struct {
 ```
 
 An attribute can also hold a function. The lambda below is stored at compile time and runs when `validate` calls it,
-so it is ordinary code that can use maps, `append` and any package. `&T{...}` gives each annotation a variable of its
-own, which can keep something worth computing once, such as a compiled regular expression.
+so it is ordinary code that can use maps, `append` and any package.
 
-An `attr fn` can call ordinary functions, which then run during the build. Here `regexp` compiles the pattern only to
-check it, so `@regexp("[a-z")` does not build: `'@regexp': regexp: unclosed character class at byte 4`. Code that does
-I/O, starts tasks or uses package-level variables cannot run there.
+An `attr fn` can call ordinary functions, which then run during the build. Here `regexp` compiles the pattern, and the
+program contains the compiled result, so nothing is left to do at run time. A bad pattern such as `@regexp("[a-z")`
+does not build: `'@regexp': regexp: unclosed character class at byte 4`. Code that does I/O, starts tasks or uses
+package-level variables cannot run there, and the result cannot hold a map, which rules out patterns with named groups:
 
 ```baf title="checks.baf"
 import (
     "errors"
     re "regexp"
     "strings"
-    "sync"
 )
 
 pub attr type Custom<T> struct {
@@ -456,27 +455,18 @@ pub attr fn custom<T>(check fn(T) error) Custom<T> {
     return Custom<T>{check: check}
 }
 
-type Compiled struct {
-    once sync.Once
-    re   *re.Regexp
-}
-
 pub attr type Regexp struct {
     pub pattern str
-    compiled    *Compiled
+    compiled    *re.Regexp
 }
 
 pub attr fn regexp(pattern str) Regexp {
-    _ = re.compile(pattern) catch err { panic(err.error()) }
-    return Regexp{pattern: pattern, compiled: &Compiled{}}
+    compiled := re.compile(pattern) catch err { panic(err.error()) }
+    return Regexp{pattern: pattern, compiled: compiled}
 }
 
 pub fn (r Regexp) check(s str) error {
-    c := r.compiled
-    c.once.do(() => {
-        c.re = re.compile(r.pattern) catch err { panic(err.error()) }
-    })
-    if !c.re.matches(s) {
+    if !r.compiled.matches(s) {
         return errors.new("must match " + r.pattern)
     }
     return nil

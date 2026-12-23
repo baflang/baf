@@ -151,7 +151,8 @@ void CodegenImpl::emit_runtime_init(llvm::Value* init_sp) {
         }
     };
     for (const auto& object : sema_.static_objects) {
-        add_roots(object->init.type, static_object(*object));
+        // What a boxed value refers to is never freed, since it was made at compile time too.
+        if (!object->is_boxed) add_roots(object->init.type, static_object(*object));
     }
     for (const auto& [pkg, globals] : globals_) {
         for (const auto& [name, storage] : globals) {

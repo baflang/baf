@@ -58,6 +58,54 @@ llvm::Value* CodegenImpl::emit_enum_construct(const CallExpr& call, const Expr* 
     return value;
 }
 
+void CodegenImpl::set_payload_slots(const ConstVal& payload, const EnumInfo& info,
+                                    std::vector<llvm::Constant*>& slots) {
+    const std::vector<bool> words = sema_detail::payload_words(payload.type);
+    const llvm::DataLayout& layout = mod_->getDataLayout();
+    // What each word holds: an address, or the bits of smaller values.
+    std::vector<llvm::Constant*> addresses(words.size(), nullptr);
+    std::vector<uint64_t> bits(words.size(), 0);
+    const auto split = [&](auto& self, llvm::Constant* value, uint64_t offset) -> void {
+        llvm::Type* type = value->getType();
+        if (value->isNullValue()) return;
+        if (type->isPointerTy()) {
+            addresses.at(offset / 8) = value;
+        } else if (type->isStructTy() || type->isArrayTy()) {
+            const unsigned count = type->isStructTy() ? type->getStructNumElements()
+                                                      : static_cast<unsigned>(type->getArrayNumElements());
+            for (unsigned i = 0; i < count; ++i) {
+                const uint64_t at =
+                    type->isStructTy()
+                        ? layout.getStructLayout(llvm::cast<llvm::StructType>(type))->getElementOffset(i).getFixedValue()
+                        : i * layout.getTypeAllocSize(type->getArrayElementType()).getFixedValue();
+                self(self, value->getAggregateElement(i), offset + at);
+            }
+        } else {
+            const auto* number = llvm::dyn_cast<llvm::ConstantFP>(value);
+            const llvm::APInt raw =
+                number != nullptr ? number->getValueAPF().bitcastToAPInt() : llvm::cast<llvm::ConstantInt>(value)->getValue();
+            // By bytes, since a packed struct can put a value across two words.
+            const uint64_t size = (raw.getBitWidth() + 7) / 8;
+            for (uint64_t i = 0; i < size; ++i) {
+                bits.at((offset + i) / 8) |= (raw.getZExtValue() >> (8 * i) & 0xff) << ((offset + i) % 8 * 8);
+            }
+        }
+    };
+    split(split, emit_const_val(payload), 0);
+    size_t ptr_slot = 1;
+    size_t scalar_slot = 1 + info.ptr_slots;
+    for (size_t w = 0; w < words.size(); ++w) {
+        llvm::Constant* address = addresses[w];
+        if (words[w]) {
+            slots.at(ptr_slot++) = address != nullptr ? address : llvm::ConstantPointerNull::get(ptr_ty_);
+        } else {
+            // The word of a function or a method table is an address too.
+            slots.at(scalar_slot++) = address != nullptr ? llvm::ConstantExpr::getPtrToInt(address, i64_ty_)
+                                                         : llvm::ConstantInt::get(i64_ty_, bits[w]);
+        }
+    }
+}
+
 llvm::Value* CodegenImpl::emit_enum_payload(llvm::Value* value, const Type* enum_ty, size_t index, FuncCtx& fctx) {
     return emit_enum_payload_fn(value, enum_ty, index, fctx.fn);
 }

@@ -65,13 +65,21 @@ struct ConstVal {
     // The fields of a struct, or the leading elements of an array, whose other elements are zero.
     std::vector<ConstVal> struct_fields;
     const FuncDecl* func = nullptr; // null for a nil function value
-    std::shared_ptr<const StaticObject> object; // what a pointer points to; null for nil
+    // What a pointer points into, or the array of a slice; null for nil. A slice has its length in
+    // i64_val and its capacity in u64_val, and one that is empty but not nil sets bool_val. An
+    // interface or any holds its value here if that is no pointer, and otherwise in struct_fields.
+    std::shared_ptr<const StaticObject> object;
+    // The field or element at each level that leads from object to what a pointer points to, or to
+    // the first element of a slice. Empty for object itself.
+    std::vector<uint32_t> path;
+    std::shared_ptr<const ConstVal> payload; // of an enum value, whose slots in struct_fields stay zero
 };
 
-// A variable that `&T{...}` in an attribute makes. It exists once per annotation, for the whole
-// run of the program, and starts out as init.
+// A variable that an attribute makes, such as with `&T{...}`. It exists once per annotation, for
+// the whole run of the program, and starts out as init.
 struct StaticObject {
     ConstVal init;
+    bool is_boxed = false; // the value of an interface, which never changes
 };
 
 struct AttrInstance {

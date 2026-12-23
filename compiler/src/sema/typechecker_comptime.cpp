@@ -20,7 +20,15 @@ bool TypeChecker::is_valid_attr_field_type(const Type* ty) const noexcept {
     if (ty->is_bool() || ty->is_numeric() || ty->is_string() || ty->is_func()) {
         return true;
     }
+    // The elements of a slice and the value of an interface are checked once they are known.
+    if (ty->is_slice() || ty->is_interface() || ty->is_any()) return true;
     if (ty->is_pointer()) return ty->elem->is_user_struct();
+    if (ty->is_array()) return is_valid_attr_field_type(ty->elem);
+    if (ty->is_payload_enum()) {
+        return std::ranges::all_of(ty->enum_info->variants, [&](const EnumVariantInfo& variant) {
+            return variant.payload == nullptr || is_valid_attr_field_type(variant.payload);
+        });
+    }
     if (ty->is_struct()) {
         for (const auto& f : ty->struct_info->fields) {
             if (!is_valid_attr_field_type(f.type)) {
@@ -188,6 +196,24 @@ std::optional<ConstVal> sema_detail::fold_int_binary(TokenKind op, const Type* t
     ConstVal wrapped;
     convert_const_numeric(make_int_const(ty, v), ty, wrapped);
     return wrapped;
+}
+
+std::optional<ConstVal> TypeChecker::eval_const_as(const Expr* e, const Type* to, SemaResult& res,
+                                                   bool report_error) {
+    if (attr_spec_ == nullptr || to == nullptr) return eval_const_expr(e, to, res, report_error);
+    ConstVal out;
+    out.type = to;
+    if (std::holds_alternative<NilExpr>(e->node)) return out;
+    if (!to->is_interface() && !to->is_any()) return eval_const_expr(e, to, res, report_error);
+    auto value = eval_const_expr(e, nullptr, res, report_error);
+    if (!value || value->type == to) return value;
+    if (value->type->is_interface() || value->type->is_any()) return std::nullopt;
+    if (value->type->is_pointer()) {
+        out.struct_fields.push_back(std::move(*value));
+    } else {
+        out.object = std::make_shared<StaticObject>(StaticObject{std::move(*value), true});
+    }
+    return out;
 }
 
 std::optional<ConstVal> TypeChecker::eval_const_expr(
@@ -387,7 +413,10 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
                 if (ct->is_float()) return a.f64_val == b.f64_val;
                 if (ct->is_payload_enum() && ct->is_comparable()) {
                     if (a.struct_fields.empty() || b.struct_fields.empty()) return false;
-                    return a.struct_fields[0].u64_val == b.struct_fields[0].u64_val;
+                    if (a.struct_fields[0].u64_val != b.struct_fields[0].u64_val) return false;
+                    if (a.payload == nullptr && b.payload == nullptr) return true;
+                    if (a.payload == nullptr || b.payload == nullptr) return std::nullopt;
+                    return self(self, *a.payload, *b.payload);
                 }
                 if (ct->is_array() && ct->is_comparable()) {
                     for (uint64_t i = 0; i < ct->array_len; ++i) {
@@ -543,7 +572,7 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
         res.expr_types[e] = array_ty;
         ConstVal cv = make_zero_const_val(array_ty);
         for (size_t i = 0; i < alit->elems.size(); ++i) {
-            auto ecv = eval_const_expr(alit->elems[i].get(), array_ty->elem, res, report_error);
+            auto ecv = eval_const_as(alit->elems[i].get(), array_ty->elem, res, report_error);
             if (!ecv || ecv->type != array_ty->elem) return std::nullopt;
             cv.struct_fields[i] = std::move(*ecv);
         }
@@ -552,6 +581,26 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
     // A slice is never a constant, but its literal must not be checked as a struct's.
     // Other expected types leave a literal that was already checked as it is.
     if (expected_ty != nullptr && expected_ty->is_slice()) shape_untyped_lit(e, expected_ty);
+    if (const auto* lit = std::get_if<SliceLitExpr>(&e->node); lit != nullptr && attr_spec_ != nullptr) {
+        const Type* type = check_expr(e, res, expected_ty);
+        if (type == nullptr) return std::nullopt;
+        ConstVal cv;
+        cv.type = type;
+        cv.i64_val = static_cast<int64_t>(lit->elems.size());
+        cv.u64_val = lit->elems.size();
+        cv.bool_val = lit->elems.empty();
+        if (cv.bool_val) return cv;
+        ConstVal elems;
+        elems.type = res.types.array_of(type->elem, lit->elems.size());
+        for (const auto& elem : lit->elems) {
+            auto value = eval_const_as(elem.get(), type->elem, res, report_error);
+            if (!value || value->type != type->elem) return std::nullopt;
+            elems.struct_fields.push_back(std::move(*value));
+        }
+        cv.object = std::make_shared<StaticObject>(StaticObject{std::move(elems)});
+        cv.path = {0};
+        return cv;
+    }
     if (const auto* slit = std::get_if<StructLitExpr>(&e->node)) {
         const Type* st_ty = check_struct_lit(*slit, e->span, res, expected_ty);
         if (!st_ty || !st_ty->is_struct()) return std::nullopt;
@@ -562,7 +611,7 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
             bool is_named = slit->fields[0].name.has_value();
             if (!is_named) {
                 for (size_t i = 0; i < slit->fields.size() && i < sinfo->fields.size(); ++i) {
-                    auto fcv = eval_const_expr(slit->fields[i].value.get(), sinfo->fields[i].type, res, report_error);
+                    auto fcv = eval_const_as(slit->fields[i].value.get(), sinfo->fields[i].type, res, report_error);
                     if (!fcv || fcv->type != sinfo->fields[i].type) return std::nullopt;
                     cv.struct_fields[i] = std::move(*fcv);
                 }
@@ -571,7 +620,7 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
                     auto fit = sinfo->field_map.find(*f.name);
                     if (fit == sinfo->field_map.end()) continue;
                     size_t idx = fit->second;
-                    auto fcv = eval_const_expr(f.value.get(), sinfo->fields[idx].type, res, report_error);
+                    auto fcv = eval_const_as(f.value.get(), sinfo->fields[idx].type, res, report_error);
                     if (!fcv || fcv->type != sinfo->fields[idx].type) return std::nullopt;
                     cv.struct_fields[idx] = std::move(*fcv);
                 }
@@ -593,6 +642,17 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
                 const auto layout = sema_detail::layout_of(res.func_sigs.at(rc->second.func).type_args[0]);
                 return make_int_const(res.types.i64_t(), is_size ? layout.size : layout.align);
             }
+        }
+        if (auto rc = res.calls.find(call);
+            attr_spec_ != nullptr && rc != res.calls.end() && rc->second.kind == ResolvedCall::Kind::EnumConstruct) {
+            const Type* type = rc->second.conversion_target;
+            const size_t variant = rc->second.iface_method_index;
+            const Type* payload_type = type->enum_info->variants[variant].payload;
+            auto payload = eval_const_as(call->args[0].get(), payload_type, res, report_error);
+            if (!payload || payload->type != payload_type) return std::nullopt;
+            ConstVal cv = enum_variant_const(type, variant);
+            cv.payload = std::make_shared<ConstVal>(std::move(*payload));
+            return cv;
         }
         if (const auto* fe = std::get_if<FieldExpr>(&call->callee->node);
             fe != nullptr && fe->field == "name" && call->args.empty() && !call->spread) {
@@ -648,12 +708,14 @@ std::optional<ConstVal> TypeChecker::eval_const_expr(
 
 namespace {
 
-// Adds the objects that value points to, and those that they point to.
-void collect_static_objects(const ConstVal& value, std::vector<std::shared_ptr<const StaticObject>>& out) {
-    for (const ConstVal& field : value.struct_fields) collect_static_objects(field, out);
-    if (value.object != nullptr && !std::ranges::contains(out, value.object)) {
+// Adds the objects that value refers to, and those that they refer to.
+void collect_static_objects(const ConstVal& value, std::unordered_set<const StaticObject*>& seen,
+                            std::vector<std::shared_ptr<const StaticObject>>& out) {
+    for (const ConstVal& field : value.struct_fields) collect_static_objects(field, seen, out);
+    if (value.payload != nullptr) collect_static_objects(*value.payload, seen, out);
+    if (value.object != nullptr && seen.insert(value.object.get()).second) {
         out.push_back(value.object);
-        collect_static_objects(value.object->init, out);
+        collect_static_objects(value.object->init, seen, out);
     }
 }
 
@@ -709,9 +771,8 @@ void TypeChecker::check_attrs(const std::vector<AttrSpec>& specs, std::vector<At
         if (!cv) {
             continue;
         }
-        std::vector<std::shared_ptr<const StaticObject>> objects;
-        collect_static_objects(*cv, objects);
-        std::ranges::move(objects, std::back_inserter(res.static_objects));
+        std::unordered_set<const StaticObject*> objects;
+        collect_static_objects(*cv, objects, res.static_objects);
         out.push_back(AttrInstance{attr_ty, std::move(*cv)});
     }
 }

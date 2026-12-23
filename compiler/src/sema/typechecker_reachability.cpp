@@ -86,6 +86,16 @@ private:
         for (const ConstVal& field : value.struct_fields) {
             constant(field);
         }
+        if (value.payload != nullptr) {
+            constant(*value.payload);
+        }
+        if (value.type != nullptr && (value.type->is_interface() || value.type->is_any())) {
+            if (value.object != nullptr) {
+                methods_of(value.object->init.type);
+            } else if (!value.struct_fields.empty()) {
+                methods_of(value.struct_fields[0].type);
+            }
+        }
         if (value.object != nullptr && seen_objects_.insert(value.object.get()).second) {
             constant(value.object->init);
         }
