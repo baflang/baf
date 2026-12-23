@@ -553,7 +553,6 @@ bool CodegenImpl::link_embedded_runtime() {
         if (llvm::GlobalVariable* threaded_gv = mod_->getGlobalVariable("baf_rt_threaded")) {
             threaded_gv->setInitializer(llvm::ConstantInt::get(threaded_gv->getValueType(), 0));
             threaded_gv->setConstant(true);
-            threaded_gv->setLinkage(llvm::GlobalValue::AvailableExternallyLinkage);
         }
     }
 

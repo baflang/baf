@@ -6,10 +6,6 @@
 #include <sys/syscall.h>
 #include <time.h>
 
-extern "C" {
-bool baf_rt_threaded = false;
-}
-
 namespace baf_thread_detail {
 
 alignas(64) int32_t stop_requested_flag = 0;

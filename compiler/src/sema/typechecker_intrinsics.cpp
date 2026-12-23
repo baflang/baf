@@ -36,6 +36,7 @@ void check_unsafe_intrinsic(DiagnosticEngine& diag, const FuncDecl& fn, const Fu
         }
         return;
     }
+    if (kind == Kind::IntrinsicStrFrom) return; // Only std/unsafe declares it.
     const Type* t = sig.type_args.size() == 1 ? sig.type_args[0] : nullptr;
     const Type* ret = sig.return_type;
     if ((kind == Kind::IntrinsicFuncAddr || kind == Kind::IntrinsicFuncFrom) && t != nullptr && !t->is_func()) {
@@ -61,6 +62,11 @@ void check_unsafe_intrinsic(DiagnosticEngine& diag, const FuncDecl& fn, const Fu
     case Kind::IntrinsicRefFrom:
         expected = "<T>(addr u64) *T";
         ok = n == 1 && is_kind(param(0), TypeKind::U64) && is_kind(ret, TypeKind::Pointer) && ret->elem == t;
+        break;
+    case Kind::IntrinsicSliceFrom:
+        expected = "<T>(addr u64, len i64) []T";
+        ok = n == 2 && is_kind(param(0), TypeKind::U64) && is_kind(param(1), TypeKind::I64) &&
+             is_kind(ret, TypeKind::Slice) && ret->elem == t;
         break;
     case Kind::IntrinsicFuncAddr:
         expected = "<F>(f F) u64";
@@ -187,6 +193,8 @@ std::optional<ResolvedCall::Kind> classify_intrinsic(const PackageSema& pkg, con
         if (fn.name == "raw_load_unaligned") return ResolvedCall::Kind::IntrinsicRawLoadUnaligned;
         if (fn.name == "raw_store_unaligned") return ResolvedCall::Kind::IntrinsicRawStoreUnaligned;
         if (fn.name == "ref_from") return ResolvedCall::Kind::IntrinsicRefFrom;
+        if (fn.name == "str_from") return ResolvedCall::Kind::IntrinsicStrFrom;
+        if (fn.name == "slice_from") return ResolvedCall::Kind::IntrinsicSliceFrom;
         if (fn.name == "func_addr") return ResolvedCall::Kind::IntrinsicFuncAddr;
         if (fn.name == "func_from") return ResolvedCall::Kind::IntrinsicFuncFrom;
         if (fn.name == "bit_cast") return ResolvedCall::Kind::IntrinsicBitCast;

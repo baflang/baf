@@ -1,0 +1,495 @@
+// The functions behind fmt.printf and fmt.sprintf, and panics with a value.
+
+import (
+	"source"
+	"sys"
+	"unsafe"
+)
+
+const arg_i64 i64 = 0
+const arg_u64 i64 = 1
+const arg_f64 i64 = 2
+const arg_bool i64 = 3
+const arg_str i64 = 4
+// A value that cannot be formatted, shown as the name of its type at data.
+const arg_name i64 = 5
+
+// An argument, as the compiler passes it.
+type FormatArg struct {
+	kind  i64
+	// The integer, its bits if unsigned, a bool, or the length of a string.
+	value i64
+	float f64
+	// The bytes of a string, or a name ending in a zero byte.
+	data  unsafe.Ptr<u8>
+}
+
+// The layout of an `any`.
+type RawAny struct {
+	desc unsafe.Ptr<TypeDesc>
+	data unsafe.Ptr<u8>
+}
+
+// The arguments: either those at args, or the boxed values at boxes.
+type FormatArgs struct {
+	args  unsafe.Ptr<FormatArg>
+	boxes unsafe.Ptr<RawAny>
+	// The descriptors of bool, i8, i16, i32, i64, u8, u16, u32, u64, f32, f64 and str.
+	descs unsafe.Ptr<u64>
+	count i64
+}
+
+runtime fn (a *FormatArgs) at(index i64) FormatArg {
+	if a.boxes.is_null() {
+		return a.args.add(index).load()
+	}
+	box := a.boxes.add(index).load()
+	if box.desc.is_null() {
+		return FormatArg{kind: arg_name, data: unsafe.str_ptr("nil\0")}
+	}
+	kind := 0
+	for kind < 12 && a.descs.add(kind).load() != box.desc.addr() {
+		kind++
+	}
+	p := box.data
+	switch kind {
+	case 0:
+		return FormatArg{kind: arg_bool, value: i64(p.load())}
+	case 1:
+		return FormatArg{kind: arg_i64, value: i64(p.cast<i8>().load())}
+	case 2:
+		return FormatArg{kind: arg_i64, value: i64(p.cast<i16>().load())}
+	case 3:
+		return FormatArg{kind: arg_i64, value: i64(p.cast<i32>().load())}
+	case 4:
+		return FormatArg{kind: arg_i64, value: p.cast<i64>().load()}
+	case 5:
+		return FormatArg{kind: arg_u64, value: i64(p.load())}
+	case 6:
+		return FormatArg{kind: arg_u64, value: i64(p.cast<u16>().load())}
+	case 7:
+		return FormatArg{kind: arg_u64, value: i64(p.cast<u32>().load())}
+	case 8:
+		return FormatArg{kind: arg_u64, value: p.cast<i64>().load()}
+	case 9:
+		return FormatArg{kind: arg_f64, float: f64(p.cast<f32>().load())}
+	case 10:
+		return FormatArg{kind: arg_f64, float: p.cast<f64>().load()}
+	case 11:
+		s := p.cast<RawString>().load()
+		return FormatArg{kind: arg_str, value: s.len, data: s.data}
+	}
+	return FormatArg{kind: arg_name, data: box.desc.ref().name}
+}
+
+// Where the formatted text goes: into a buffer, and if to_stdout, from there to
+// stdout each time it is full. Otherwise what does not fit is only counted.
+type Output struct {
+	buffer    unsafe.Ptr<u8>
+	capacity  i64
+	// The bytes in the buffer, and those that did not fit.
+	size      i64
+	to_stdout bool
+}
+
+runtime fn (o *Output) flush() void {
+	_ = write_all(sys.stdout, o.buffer, o.size)
+	o.size = 0
+}
+
+// Makes room for n bytes and reports whether they fit.
+runtime fn (o *Output) reserve(n i64) bool {
+	if n <= o.capacity - o.size {
+		return true
+	}
+	if o.to_stdout {
+		o.flush()
+		return n <= o.capacity
+	}
+	if n > 9223372036854775807 - o.size {
+		fail("formatted string is too large", nil)
+	}
+	return false
+}
+
+runtime fn (o *Output) write(data unsafe.Ptr<u8>, n i64) void {
+	if n <= 0 {
+		return
+	}
+	if o.reserve(n) {
+		copy_forward(o.buffer.add(o.size), data, n)
+	} else if o.to_stdout {
+		_ = write_all(sys.stdout, data, n)
+		return
+	}
+	o.size += n
+}
+
+runtime fn (o *Output) write_str(s str) void {
+	o.write(unsafe.str_ptr(s), len(s))
+}
+
+runtime fn (o *Output) repeat(c u8, n i64) void {
+	for o.to_stdout && n > 64 {
+		o.repeat(c, 64)
+		n -= 64
+	}
+	if n > 0 {
+		if o.reserve(n) {
+			fill(o.buffer.add(o.size), c, n)
+		}
+		o.size += n
+	}
+}
+
+// The part of a directive between '%' and the verb.
+type FormatSpec struct {
+	left  bool
+	plus  bool
+	space bool
+	alt   bool
+	zero  bool
+	width i64
+	// Negative if the directive has none.
+	prec  i64
+}
+
+// Writes a number: prefix, then zeros and body, padded to the width.
+runtime fn (o *Output) write_number(prefix str, zeros i64, body unsafe.Ptr<u8>, n i64, spec *FormatSpec) void {
+	pad := spec.width - len(prefix) - zeros - n
+	if pad > 0 && !spec.left && !spec.zero {
+		o.repeat(' ', pad)
+	}
+	o.write_str(prefix)
+	if pad > 0 && !spec.left && spec.zero {
+		o.repeat('0', pad)
+	}
+	o.repeat('0', zeros)
+	o.write(body, n)
+	if pad > 0 && spec.left {
+		o.repeat(' ', pad)
+	}
+}
+
+runtime fn sign_of(negative bool, spec *FormatSpec) str {
+	if negative {
+		return "-"
+	}
+	if spec.plus {
+		return "+"
+	}
+	if spec.space {
+		return " "
+	}
+	return ""
+}
+
+runtime fn (o *Output) write_integer(value u64, sign str, spec FormatSpec) void {
+	var digits [20]u8
+	pos := 20
+	for value > 0 {
+		pos--
+		digits[pos] = '0' + u8(value % 10)
+		value /= 10
+	}
+	if pos == 20 && spec.prec != 0 {
+		pos--
+		digits[pos] = '0'
+	}
+	zeros := 0
+	if spec.prec >= 0 {
+		spec.zero = false
+		zeros = spec.prec - (20 - pos)
+	}
+	o.write_number(sign, zeros_or_none(zeros), unsafe.ptr_of(&digits[0]).add(pos), 20 - pos, &spec)
+}
+
+runtime fn zeros_or_none(n i64) i64 {
+	if n < 0 {
+		return 0
+	}
+	return n
+}
+
+runtime fn (o *Output) write_signed(value i64, spec *FormatSpec) void {
+	magnitude := u64(value)
+	if value < 0 {
+		magnitude = 0 - magnitude
+	}
+	o.write_integer(magnitude, sign_of(value < 0, spec), *spec)
+}
+
+runtime fn (o *Output) write_hex(value u64, upper bool, spec FormatSpec) void {
+	prefix := ""
+	alphabet := "0123456789abcdef"
+	if upper {
+		alphabet = "0123456789ABCDEF"
+	}
+	if spec.alt && value != 0 {
+		prefix = "0x"
+		if upper {
+			prefix = "0X"
+		}
+	}
+	var digits [16]u8
+	pos := 16
+	for value > 0 {
+		pos--
+		digits[pos] = alphabet[value & 15]
+		value = value >> 4
+	}
+	if pos == 16 && spec.prec != 0 {
+		pos--
+		digits[pos] = '0'
+	}
+	zeros := 0
+	if spec.prec >= 0 {
+		spec.zero = false
+		zeros = spec.prec - (16 - pos)
+	}
+	o.write_number(prefix, zeros_or_none(zeros), unsafe.ptr_of(&digits[0]).add(pos), 16 - pos, &spec)
+}
+
+runtime fn (o *Output) write_float(value f64, verb u8, spec FormatSpec) void {
+	bits := unsafe.bit_cast<u64, f64>(value)
+	if (bits >> 52) & 0x7ff == 0x7ff {
+		spec.zero = false
+	}
+	var digits Digits
+	digits.format(value, verb, spec.prec, false, spec.alt)
+	o.write_number(sign_of(bits >> 63 != 0, &spec), 0, unsafe.ptr_of(&digits.bytes[0]), digits.len, &spec)
+}
+
+runtime fn (o *Output) write_padded(data unsafe.Ptr<u8>, n i64, spec *FormatSpec) void {
+	if n < 0 {
+		n = 0
+	}
+	if spec.prec >= 0 && spec.prec < n {
+		n = spec.prec
+	}
+	if !spec.left {
+		o.repeat(' ', spec.width - n)
+	}
+	o.write(data, n)
+	if spec.left {
+		o.repeat(' ', spec.width - n)
+	}
+}
+
+runtime fn bool_name(value i64) str {
+	if value != 0 {
+		return "true"
+	}
+	return "false"
+}
+
+// Writes an argument in the default format for its type.
+runtime fn (o *Output) write_value(arg *FormatArg) void {
+	plain := FormatSpec{width: -1, prec: -1}
+	switch arg.kind {
+	case arg_i64:
+		o.write_signed(arg.value, &plain)
+	case arg_u64:
+		o.write_integer(u64(arg.value), "", plain)
+	case arg_f64:
+		o.write_float(arg.float, 'g', plain)
+	case arg_bool:
+		o.write_str(bool_name(arg.value))
+	case arg_str:
+		o.write(arg.data, arg.value)
+	case arg_name:
+		o.write_str("<")
+		o.write(arg.data, zero_ended_len(arg.data))
+		o.write_str(">")
+	}
+}
+
+runtime fn (o *Output) write_arg(arg *FormatArg, verb u8, spec *FormatSpec) void {
+	switch verb {
+	case 's':
+		if arg.kind == arg_str {
+			o.write_padded(arg.data, arg.value, spec)
+		} else {
+			o.write_value(arg)
+		}
+	case 't':
+		name := bool_name(arg.value)
+		o.write_padded(unsafe.str_ptr(name), len(name), spec)
+	case 'd':
+		if arg.kind == arg_u64 {
+			o.write_integer(u64(arg.value), sign_of(false, spec), *spec)
+		} else {
+			o.write_signed(arg.value, spec)
+		}
+	case 'u':
+		o.write_integer(u64(arg.value), sign_of(false, spec), *spec)
+	case 'x', 'X':
+		o.write_hex(u64(arg.value), verb == 'X', *spec)
+	case 'f', 'g':
+		o.write_float(arg.float, verb, *spec)
+	default:
+		o.write_value(arg)
+	}
+}
+
+runtime fn is_verb(c u8) bool {
+	return c == 's' || c == 'd' || c == 'u' || c == 'x' || c == 'X' || c == 'f' || c == 'g' || c == 't' || c == 'v'
+}
+
+runtime fn is_digit(c u8) bool {
+	return c >= '0' && c <= '9'
+}
+
+// Formats the n bytes at format, each of whose directives takes an argument.
+// Unknown directives and those without an argument are written as they are.
+runtime fn (o *Output) format(format unsafe.Ptr<u8>, n i64, args *FormatArgs) void {
+	used := 0
+	pos := 0
+	for pos < n {
+		start := pos
+		for pos < n && format.add(pos).load() != '%' {
+			pos++
+		}
+		o.write(format.add(start), pos - start)
+		if pos >= n {
+			return
+		}
+		start = pos
+		pos++
+		if pos >= n || format.add(pos).load() == '%' {
+			o.write_str("%")
+			pos++
+			continue
+		}
+
+		spec := FormatSpec{width: -1, prec: -1}
+		for ; pos < n; pos++ {
+			c := format.add(pos).load()
+			if c == '-' {
+				spec.left = true
+			} else if c == '+' {
+				spec.plus = true
+			} else if c == ' ' {
+				spec.space = true
+			} else if c == '#' {
+				spec.alt = true
+			} else if c == '0' {
+				spec.zero = true
+			} else {
+				break
+			}
+		}
+		if pos < n && is_digit(format.add(pos).load()) {
+			spec.width = 0
+		}
+		for ; pos < n && is_digit(format.add(pos).load()); pos++ {
+			if spec.width < 1000000 {
+				spec.width = spec.width * 10 + i64(format.add(pos).load() - '0')
+			}
+		}
+		if pos < n && format.add(pos).load() == '.' {
+			pos++
+			spec.prec = 0
+			for ; pos < n && is_digit(format.add(pos).load()); pos++ {
+				if spec.prec < 1000000 {
+					spec.prec = spec.prec * 10 + i64(format.add(pos).load() - '0')
+				}
+			}
+		}
+
+		modifiers := pos - start - 1
+		pos++
+		if pos > n || !is_verb(format.add(pos - 1).load()) || modifiers > 32 || used >= args.count {
+			if pos > n {
+				pos = n
+			}
+			o.write(format.add(start), pos - start)
+			continue
+		}
+		arg := args.at(used)
+		used++
+		o.write_arg(&arg, format.add(pos - 1).load(), &spec)
+	}
+}
+
+runtime fn print_formatted(format unsafe.Ptr<u8>, n i64, args *FormatArgs) void {
+	if n <= 0 {
+		return
+	}
+	var buffer [512]u8
+	out := Output{buffer: unsafe.ptr_of(&buffer[0]), capacity: 512, to_stdout: true}
+	threaded := lock_stdout()
+	out.format(format, n, args)
+	out.flush()
+	unlock_stdout(threaded)
+}
+
+// The caller roots the format and the arguments, across the allocation.
+runtime fn string_formatted(format unsafe.Ptr<u8>, n i64, args *FormatArgs) str {
+	var buffer [512]u8
+	out := Output{buffer: unsafe.ptr_of(&buffer[0]), capacity: 512}
+	out.format(format, n, args)
+	size := out.size
+	if size == 0 {
+		return ""
+	}
+	desc := TypeDesc{size: 1}
+	data := unsafe.ptr_of(baf_gc_alloc_array_uninit(&desc, size))
+	if size <= 512 {
+		copy_forward(data, out.buffer, size)
+	} else {
+		out = Output{buffer: data, capacity: size}
+		out.format(format, n, args)
+	}
+	return unsafe.str_from(data.addr(), size)
+}
+
+extern runtime fn baf_rt_printf(format *u8, n i64, args *FormatArg, count i64) void {
+	list := FormatArgs{args: unsafe.ptr_of(args), count: count}
+	print_formatted(unsafe.ptr_of(format), n, &list)
+}
+
+extern runtime fn baf_rt_sprintf(format *u8, n i64, args *FormatArg, count i64) str {
+	list := FormatArgs{args: unsafe.ptr_of(args), count: count}
+	return string_formatted(unsafe.ptr_of(format), n, &list)
+}
+
+runtime fn boxed_args(values *RawSlice, descs *u64) FormatArgs {
+	return FormatArgs{boxes: values.data.cast<RawAny>(), descs: unsafe.ptr_of(descs), count: values.len}
+}
+
+// Like baf_rt_printf, with the values of an []any as arguments.
+extern runtime fn baf_rt_printf_any(format *u8, n i64, values *RawSlice, descs *u64) void {
+	list := boxed_args(values, descs)
+	print_formatted(unsafe.ptr_of(format), n, &list)
+}
+
+extern runtime fn baf_rt_sprintf_any(format *u8, n i64, values *RawSlice, descs *u64) str {
+	list := boxed_args(values, descs)
+	return string_formatted(unsafe.ptr_of(format), n, &list)
+}
+
+extern runtime fn baf_rt_panic_str(data *u8, n i64, loc *source.Location) void {
+	write_str(sys.stderr, "panic: ")
+	_ = write_all(sys.stderr, unsafe.ptr_of(data), n)
+	finish(loc)
+}
+
+extern runtime fn baf_rt_panic_arg(arg *FormatArg, loc *source.Location) void {
+	write_str(sys.stderr, "panic: ")
+	switch arg.kind {
+	case arg_i64:
+		write_int(sys.stderr, arg.value)
+	case arg_u64:
+		write_uint(sys.stderr, u64(arg.value))
+	case arg_f64:
+		var text [64]u8
+		p := unsafe.ptr_of(&text[0])
+		_ = write_all(sys.stderr, p, baf_rt_format_f64(arg.float, 'g', -1, p.addr(), 64))
+	case arg_bool:
+		write_str(sys.stderr, bool_name(arg.value))
+	case arg_str:
+		_ = write_all(sys.stderr, arg.data, arg.value)
+	}
+	finish(loc)
+}

@@ -706,6 +706,17 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         record_temp_root(fctx, call_expr, sema_.expr_types.at(call_expr), ref);
         return ref;
     }
+    case ResolvedCall::Kind::IntrinsicStrFrom:
+    case ResolvedCall::Kind::IntrinsicSliceFrom: {
+        const bool is_str = rc.kind == ResolvedCall::Kind::IntrinsicStrFrom;
+        llvm::Value* length = argument(1);
+        llvm::Value* value = llvm::UndefValue::get(is_str ? baf_string_ty_ : baf_slice_ty_);
+        value = builder_.CreateInsertValue(value, builder_.CreateIntToPtr(argument(0), ptr_ty_), 0);
+        value = builder_.CreateInsertValue(value, length, 1);
+        if (!is_str) value = builder_.CreateInsertValue(value, length, 2);
+        record_temp_root(fctx, call_expr, sema_.expr_types.at(call_expr), value);
+        return value;
+    }
     case ResolvedCall::Kind::IntrinsicFuncAddr: {
         const auto fn = sema_.func_values.find(call.args[0].get());
         if (fn == sema_.func_values.end()) {

@@ -13,8 +13,6 @@ set(BAF_RUNTIME_SOURCES
     src/time.cpp
     src/os.cpp
     src/signal.cpp
-    src/io.cpp
-    src/format_float.cpp
     src/crypto_aes.cpp
     src/crypto_sha256.cpp
     src/trace.cpp

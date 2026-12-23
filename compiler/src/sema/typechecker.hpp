@@ -90,6 +90,8 @@ struct ResolvedCall {
         IntrinsicRawStoreUnaligned,
         IntrinsicBitCast,
         IntrinsicRefFrom,
+        IntrinsicStrFrom,
+        IntrinsicSliceFrom,
         IntrinsicFuncAddr,
         IntrinsicFuncFrom,
         IntrinsicThreadWord,
