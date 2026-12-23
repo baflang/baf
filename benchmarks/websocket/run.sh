@@ -3,14 +3,11 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-BAF_BIN="${BAF_BIN:-$REPO_ROOT/build/compiler/baf}"
+BAF_BIN="${BAF_BIN:-$REPO_ROOT/build/baf}"
 BUILD_DIR="$REPO_ROOT/build/ws-bench"
 mkdir -p "$BUILD_DIR"
 
 export BAF_STD_DIR="${BAF_STD_DIR:-$REPO_ROOT/std}"
-if [[ -z "${BAF_RUNTIME_LIB:-}" && -f "$REPO_ROOT/build/runtime/libbaf_runtime.a" ]]; then
-    export BAF_RUNTIME_LIB="$REPO_ROOT/build/runtime/libbaf_runtime.a"
-fi
 
 echo "Building Baf server, Go coder/websocket server, and load generator..."
 "$BAF_BIN" build --optimized "$SCRIPT_DIR/main.baf" -o "$BUILD_DIR/ws_baf"

@@ -21,7 +21,7 @@ walking the stack at run time.
 
 ## What the compiler emits
 
-[llvm_debug_info.cpp](../compiler/src/codegen/llvm_debug_info.cpp)
+[debug_info.baf](../compiler/codegen/debug_info.baf)
 
 - **One compile unit per package directory.** Its name is the import path of
   the package's first file (`net/http/server.baf`) and its compilation

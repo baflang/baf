@@ -3,7 +3,7 @@
 computed with Python's integers, from a fixed seed.
 
     python3 tools/gen_bigmod_vectors.py > std/crypto/bigmod/vectors.test.baf
-    build/compiler/baf fmt std/crypto/bigmod/vectors.test.baf
+    build/baf fmt std/crypto/bigmod/vectors.test.baf
 """
 import random
 

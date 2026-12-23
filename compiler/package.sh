@@ -1,48 +1,20 @@
 #!/usr/bin/env bash
+# Builds the archive of a release in OUT_DIR (default: build). See build.sh
+# for more settings; its options, such as --static, can be given here.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROOT="$(dirname "$SCRIPT_DIR")"
+OUT_DIR="${OUT_DIR:-$ROOT/build}"
 
-BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build}"
-OUT_DIR="${OUT_DIR:-$BUILD_DIR}"
-BUILD_TYPE="${BUILD_TYPE:-Release}"
-BAF_STATIC_LLVM="${BAF_STATIC_LLVM:-OFF}"
-BAF_STATIC_EXE="${BAF_STATIC_EXE:-OFF}"
+STAGING="$(mktemp -d)"
+trap 'rm -rf "$STAGING"' EXIT
+INSTALL_DIR="$STAGING/bin" "$SCRIPT_DIR/install.sh" --strip "$@"
 
-for cmd in cmake cpack; do
-    if ! command -v "$cmd" >/dev/null 2>&1; then
-        echo "Error: '$cmd' is required but was not found in PATH." >&2
-        exit 1
-    fi
-done
-
-CMAKE_ARGS=(-S "$REPO_ROOT" -B "$BUILD_DIR" "-DCMAKE_BUILD_TYPE=${BUILD_TYPE}" "-DBAF_STATIC_LLVM=${BAF_STATIC_LLVM}" "-DBAF_STATIC_EXE=${BAF_STATIC_EXE}")
-if [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]] && command -v ninja >/dev/null 2>&1; then
-    CMAKE_ARGS+=(-G Ninja)
-fi
-if [[ -n "${LLVM_DIR:-}" ]]; then
-    CMAKE_ARGS+=("-DLLVM_DIR=${LLVM_DIR}")
-fi
-if [[ -n "${LLD_DIR:-}" ]]; then
-    CMAKE_ARGS+=("-DLLD_DIR=${LLD_DIR}")
-fi
-
-echo "Configuring CMake in ${BUILD_DIR} (${BUILD_TYPE}, BAF_STATIC_LLVM=${BAF_STATIC_LLVM}, BAF_STATIC_EXE=${BAF_STATIC_EXE})..."
-cmake "${CMAKE_ARGS[@]}"
-
-echo "Building baf..."
-cmake --build "$BUILD_DIR" --target baf --parallel
-
+version="$("$STAGING/bin/baf" version | cut -d ' ' -f 2)"
+name="baf-$version-linux-$(uname -m)"
+mkdir "$STAGING/$name"
+mv "$STAGING/bin" "$STAGING/share" "$STAGING/$name"
 mkdir -p "$OUT_DIR"
-echo "Packaging tarball with CPack..."
-cpack --config "$BUILD_DIR/CPackConfig.cmake" -B "$OUT_DIR"
-
-TARBALL="$(ls -t "$OUT_DIR"/baf-*.tar.gz | head -n 1)"
-if [[ -z "$TARBALL" || ! -f "$TARBALL" ]]; then
-    echo "Error: expected packaged .tar.gz in '$OUT_DIR'." >&2
-    exit 1
-fi
-
-echo "Created package: $TARBALL"
-tar -tzf "$TARBALL"
+tar -czf "$OUT_DIR/$name.tar.gz" --owner=0 --group=0 -C "$STAGING" "$name"
+echo "Created package: $OUT_DIR/$name.tar.gz"

@@ -8,7 +8,7 @@ Download these files from testvectors_v1 in https://github.com/C2SP/wycheproof:
 then:
 
     python3 tools/gen_wycheproof_mlkem.py <download dir> > std/crypto/mlkem/wycheproof.test.baf
-    build/compiler/baf fmt std/crypto/mlkem/wycheproof.test.baf
+    build/baf fmt std/crypto/mlkem/wycheproof.test.baf
 
 The files hold about 2.7 MB of hex, mostly random cases that the accumulated
 test in mlkem.test.baf already covers. This keeps every case with a flag or a

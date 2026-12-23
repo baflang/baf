@@ -4,7 +4,6 @@ import argparse
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -24,19 +23,11 @@ TARGET_SUFFIX = re.compile(r".+\.(?P<target>(?:linux|darwin|windows)(?:_(?:x86_6
 
 
 def compile_extractor(executable):
-    frontend = ROOT / "compiler" / "src"
-    subprocess.run(
-        [
-            *shlex.split(os.environ.get("CXX", "c++")),
-            "-std=c++23",
-            "-I", frontend,
-            ROOT / "tools" / "stdlib_exports.cpp",
-            frontend / "lexer" / "lexer.cpp",
-            *sorted((frontend / "parser").glob("*.cpp")),
-            "-o", executable,
-        ],
-        check=True,
-    )
+    local = ROOT / "build" / "baf"
+    baf = os.environ.get("BAF") or (local if local.exists() else shutil.which("baf"))
+    if not baf:
+        raise SystemExit("baf is not in PATH; install it, run compiler/build.sh or set BAF")
+    subprocess.run([baf, "build", "tools/stdlib_exports", "-o", executable], cwd=ROOT, check=True)
 
 
 def comment_lines(lines, marker):

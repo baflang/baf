@@ -7,7 +7,7 @@
 //	go run tools/gen_x509_ed25519_chains.go > std/crypto/x509/chains.test.baf
 //	go run tools/gen_x509_ed25519_chains.go tls > std/net/tls/chain.test.baf
 //	go run tools/gen_x509_ed25519_chains.go httptest > std/net/http/httptest/certificate.baf
-//	build/compiler/baf fmt std/crypto/x509/chains.test.baf std/net/tls/chain.test.baf std/net/http/httptest/certificate.baf
+//	build/baf fmt std/crypto/x509/chains.test.baf std/net/tls/chain.test.baf std/net/http/httptest/certificate.baf
 //
 // Keys come from fixed seeds, and Ed25519 and RFC 6979 ECDSA signatures
 // are deterministic. The RSA-PSS certificate signatures use random salts.

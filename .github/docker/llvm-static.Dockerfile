@@ -1,7 +1,7 @@
 FROM alpine:3.25
 
 RUN apk add --no-cache \
-    bash build-base cmake samurai clang23 python3 tomlplusplus-dev linux-headers curl tar xz
+    bash build-base git cmake samurai clang23 python3 tomlplusplus-dev linux-headers curl tar xz
 
 SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 

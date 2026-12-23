@@ -3,7 +3,7 @@
 // several lengths, and Go's verdicts on mutations of them.
 //
 //	go run tools/gen_mldsa_vectors.go > std/crypto/mldsa/go_vectors.test.baf
-//	build/compiler/baf fmt std/crypto/mldsa/go_vectors.test.baf
+//	build/baf fmt std/crypto/mldsa/go_vectors.test.baf
 //
 // The output is deterministic: inputs come from a fixed SHAKE stream. Each
 // mutation XORs one byte of the signature; the Baf test applies the same

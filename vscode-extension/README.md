@@ -25,7 +25,7 @@ Language support for the [Baf programming language](https://baflang.dev) (`.baf`
 
 ## Settings
 
-- `baf.compilerPath`: Path to the `baf` executable (defaults to `baf`; auto-detects `build/compiler/baf` inside the workspace when left as `baf`).
+- `baf.compilerPath`: Path to the `baf` executable (defaults to `baf`; auto-detects `build/baf` inside the workspace when left as `baf`).
 - `baf.stdDir`: Path to `std/` (`BAF_STD_DIR`; auto-detected from workspace if empty).
 - `baf.runtimeLib`: Path to `libbaf_runtime.a` (`BAF_RUNTIME_LIB`; auto-detected from workspace if empty).
 - `baf.checkOnSave`: Run `baf check` automatically when opening or saving `.baf` files (default `true`).
@@ -43,7 +43,7 @@ Package hover, completion, definition navigation, and rename use the compiler's 
 
 Run the extension's language feature tests with `npm test` in `vscode-extension/`.
 
-Rebuild Baf with `cmake --build build --target baf` if the checkout is already configured. The extension picks up `build/compiler/baf` when this repository is the workspace root. For other workspaces, install the updated compiler with `./compiler/install.sh` or set `baf.compilerPath` to the updated binary.
+Build Baf with `./compiler/build.sh`. The extension picks up `build/baf` when this repository is the workspace root. For other workspaces, install the updated compiler with `./compiler/install.sh` or set `baf.compilerPath` to the updated binary.
 
 To install into a different VS Code-compatible CLI (such as `codium` or `cursor`), override `CODE_BIN`:
 

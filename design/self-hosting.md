@@ -1,7 +1,7 @@
 # Self-hosting
 
 Baf's compiler and runtime are written in Baf. This document records the
-design and, until the port is finished, its progress.
+design.
 
 ## Goals
 
@@ -28,18 +28,21 @@ keyed by a hash of its sources and the compiler, and shipped next to `std`.
 C function pointer types, `asm fn`, addresses of locals in `runtime fn`,
 vector intrinsics, target-feature and no-split-stack attributes.
 
-**Bootstrap.** Baf is built by an earlier Baf. Until a self-hosted release
-exists, the seed is built from the last C++ commit in the history.
+**Bootstrap.** An older Baf compiler, the seed, builds Baf. Until a release
+that is written in Baf exists, the seed is the last commit with the C++
+compiler, whose hash is in [build.sh](../compiler/build.sh), so that commit
+must stay in the repository's history. The seed compiles the compiler with the
+standard library of its own commit, and the result compiles it again with the
+current one. So the compiler can only use what the seed's language and standard
+library have, but the standard library can use anything new right away.
+Compiling the compiler with itself once more gives the same bytes.
 
-## Order of work
+**Releases** link LLVM, LLD and musl statically (`build.sh --static`) and
+contain only the native target.
 
-1. [x] C++ compiler: add the features above (this commit becomes the seed)
-2. [x] Port `runtime/` to `std/runtime`, comparing benchmarks
-3. [ ] Port `compiler/` to Baf, comparing `--emit-ir` with the C++ compiler
-4. [ ] Self-compile to a fixed point (stage 2 == stage 3)
-5. [ ] Port unit, error, program and CLI tests to `baf test`
-6. [ ] Delete C++ and CMake; bootstrap script, CI, release, docs
-7. [ ] Measure compile time, binary size, speed and memory against the baseline
+**Tests** that need the compiler run it as another process, since a program
+that links LLVM cannot start tasks. `baf test` runs packages in parallel by
+starting itself for each.
 
 ## Testing for another architecture
 

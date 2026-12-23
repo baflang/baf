@@ -157,7 +157,7 @@ def run_client_suite(binary, cases, exclude_cases, compression, strict, port):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baf", type=Path, default=ROOT / "build/compiler/baf")
+    parser.add_argument("--baf", type=Path, default=ROOT / "build/baf")
     parser.add_argument("--mode", choices=["both", "server", "client"], default="both")
     parser.add_argument("--compression", choices=["context_takeover", "no_context_takeover", "none"], default="context_takeover")
     parser.add_argument("--cases", nargs="*", default=["*"])

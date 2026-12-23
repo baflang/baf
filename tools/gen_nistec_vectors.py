@@ -4,7 +4,7 @@ P-384 computed with Python's integers in affine coordinates, from a fixed
 seed.
 
     python3 tools/gen_nistec_vectors.py > std/crypto/nistec/vectors.test.baf
-    build/compiler/baf fmt std/crypto/nistec/vectors.test.baf
+    build/baf fmt std/crypto/nistec/vectors.test.baf
 """
 import random
 

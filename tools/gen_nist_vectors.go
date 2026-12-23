@@ -4,7 +4,7 @@
 //	go run tools/gen_nist_vectors.go ecdsa > std/crypto/ecdsa/go_vectors.test.baf
 //	go run tools/gen_nist_vectors.go ecdh > std/crypto/ecdh/nist_vectors.test.baf
 //	go run tools/gen_nist_vectors.go ecdsa-sign > std/crypto/ecdsa/sign_vectors.test.baf
-//	build/compiler/baf fmt std/crypto/ecdsa/go_vectors.test.baf std/crypto/ecdh/nist_vectors.test.baf std/crypto/ecdsa/sign_vectors.test.baf
+//	build/baf fmt std/crypto/ecdsa/go_vectors.test.baf std/crypto/ecdh/nist_vectors.test.baf std/crypto/ecdsa/sign_vectors.test.baf
 //
 // Keys come from a fixed SHAKE stream and signatures are deterministic
 // (RFC 6979), so the output does not change between runs. Every ECDSA case

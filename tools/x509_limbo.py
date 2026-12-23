@@ -148,7 +148,7 @@ def expected_outcomes(cases, baseline):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("patterns", nargs="*", default=["*"], help="testcase ID globs (default: all)")
-    parser.add_argument("--baf", type=Path, default=ROOT / "build/compiler/baf")
+    parser.add_argument("--baf", type=Path, default=ROOT / "build/baf")
     parser.add_argument("--vectors", type=Path, default=DEFAULT_VECTORS, help="local copy of the pinned corpus")
     parser.add_argument("--report", type=Path, default=DEFAULT_REPORT, help="JSON results file")
     parser.add_argument("--debug", action="store_true", help="run in the debug build profile")

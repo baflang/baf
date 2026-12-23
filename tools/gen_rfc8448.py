@@ -8,7 +8,7 @@ check, as hex string constants named after the step that produces them.
 
     curl -sSfO https://www.rfc-editor.org/rfc/rfc8448.txt
     python3 tools/gen_rfc8448.py rfc8448.txt > std/net/tls/rfc8448.test.baf
-    build/compiler/baf fmt std/net/tls/rfc8448.test.baf
+    build/baf fmt std/net/tls/rfc8448.test.baf
 """
 import re, sys
 

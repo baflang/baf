@@ -15,7 +15,7 @@ host with permission to use hardware instruction counters, the following
 command requires the counter and runs the cryptographic tests:
 
 ```sh
-BAF_CONSTANT_TIME=required ./build/compiler/baf test -O std/crypto
+BAF_CONSTANT_TIME=required ./build/baf test -O std/crypto
 ```
 
 The [instruction counter](../std/crypto/internal/insncount) uses the calling

@@ -1,40 +1,43 @@
 # Tests
 
-`ctest` runs every suite. Each has a label, so `ctest -L <label>` runs one,
-and CI runs them in parallel (`.github/workflows/test.yml`).
+`baf test` in the repository root runs every test, as many packages at a time
+as there are CPUs. CI runs the same (`.github/workflows/test.yml`).
 
 ```sh
-cmake --build build
-ctest --test-dir build --output-on-failure --parallel "$(nproc)"
+./compiler/build.sh
+./build/baf test
 ```
 
-| Label      | Where               | What it covers                                                          |
-|------------|---------------------|-------------------------------------------------------------------------|
-| `unit`     | `compiler/tests/`   | C++ tests of the lexer, parser, type checker, IR emission and runtime   |
-| `std`      | `std/**/*.test.baf` | the standard library, with `baf test std` in debug and optimized builds |
-| `errors`   | `tests/errors/`     | programs that must fail to compile, and the errors they report          |
-| `programs` | `tests/e2e/*.out`   | programs in both build profiles, compared with their expected output    |
-| `cli`      | `tests/cli/*.sh`    | panics on stderr, exit statuses, and the `baf` command                  |
+| Package                   | What it covers                                                            |
+|---------------------------|---------------------------------------------------------------------------|
+| `compiler/...`            | the lexer, parser, type checker, code generation and manifests            |
+| `std/...`                 | the standard library and the runtime                                      |
+| `tests/std_profiles`      | the standard library again, in the profile that `baf test` was not run in |
+| `tests/compile_errors`    | programs that must fail to compile, and the errors they report            |
+| `tests/programs`          | programs in both build profiles, compared with their expected output      |
+| `tests/cli/...`           | panics on stderr, exit statuses, and the `baf` command                    |
+
+Name a directory to run only the tests in it, such as `./build/baf test
+tests/cli`. Tests that run the compiler use the one that built them, whose path
+is in the environment variable `BAF`; `BAF_PROFILE` is `debug` or `optimized`.
+`tests/harness` has their common functions.
 
 ## Standard library tests
 
 A `*.test.baf` file next to a package's source holds its tests, and
 `baf test std` finds them all; there is no list to update. Run one package
-with `./build/compiler/baf test std/strings`.
+with `./build/baf test std/strings`.
 
 ### Constant-time cryptography
 
-The optimized standard-library suite sets `BAF_CONSTANT_TIME=1` (configurable
-via `-DBAF_CONSTANT_TIME=0|1|required` at CMake configure time). Hosted CI
-uses `1` because cloud VMs often lack hardware performance counters, and
-`insncount` prints a one-time notice to stderr whenever it skips checks so
-skips are never silent. On a PMU-capable release or developer host, require
-the checks with:
+`tests/std_profiles` sets `BAF_CONSTANT_TIME=1` for the optimized standard
+library, unless the variable is set already. That runs the checks where it can:
+cloud VMs often lack hardware performance counters, and `insncount` prints a
+one-time notice to stderr whenever it skips checks, so skips are never silent.
+On a release or developer host that has the counters, require the checks with:
 
 ```sh
-cmake -S . -B build -DBAF_CONSTANT_TIME=required
-# or directly:
-BAF_CONSTANT_TIME=required ./build/compiler/baf test -O std/crypto
+BAF_CONSTANT_TIME=required ./build/baf test -O std/crypto
 ```
 
 Invalid values of `BAF_CONSTANT_TIME` fail immediately. The allocation-heavy checks isolate runs in child-process heap snapshots and
@@ -54,7 +57,7 @@ targets: `std/net/tls/fuzz.test.baf`, `std/crypto/x509/fuzz.test.baf` and
 change the seed:
 
 ```sh
-BAF_FUZZ_ITERATIONS=200000 BAF_FUZZ_SEED=7 ./build/compiler/baf test -O std/net/tls
+BAF_FUZZ_ITERATIONS=200000 BAF_FUZZ_SEED=7 ./build/baf test -O std/net/tls
 ```
 
 ### X.509 conformance
@@ -200,8 +203,8 @@ canceled handshakes and concurrent closures, and compares the process's
 open file descriptor count before and after.
 
 ```sh
-./build/compiler/baf test std/net/tls --debug
-./build/compiler/baf test std/net/tls -O
+./build/baf test std/net/tls --debug
+./build/baf test std/net/tls -O
 ```
 
 To check the same code under constant concurrent collection and full mark
@@ -226,7 +229,8 @@ some other reason.
 Cases are not formatted with `baf fmt`: many do not parse, and moving a
 line would move its annotation. Packages that cases import live in
 `tests/errors/lib/` and are imported as `"errors_test/lib/<name>"`. Run some
-cases with `tests/run_errors.sh build/compiler/baf tests/errors/try_or/*.baf`.
+cases with `BAF_TEST_CASES=try_or/ ./build/baf test tests/compile_errors`, which
+selects those whose paths contain the text.
 
 ## Programs
 
@@ -241,15 +245,15 @@ in the program (a package's `main.baf`) changes how it runs:
 - `// e2e: cpus <n>` skips the program on a machine with fewer CPUs.
 
 To add one, write the program and its `.out` file; there is no list to
-update. Run some with `tests/run_programs.sh build/compiler/baf tests/e2e/maps.baf`.
+update. Run some with `BAF_TEST_CASES=maps ./build/baf test tests/programs`.
 
-## Command scripts
+## Command tests
 
-`tests/cli/` holds one script per topic for what a golden file cannot check:
+`tests/cli/` holds one package per topic for what a golden file cannot check:
 panic messages and stack traces on stderr, stack overflow, exit statuses, and
 the `baf` command itself.
 
-| Script         | Covers                                                                              |
+| Package        | Covers                                                                              |
 |----------------|-------------------------------------------------------------------------------------|
 | `panics`       | panic messages and traces, stack overflow, a failing `main`, safety checks          |
 | `test_bench`   | `baf test` and `baf bench`: discovery, failures, signatures, allocations            |
@@ -260,17 +264,17 @@ the `baf` command itself.
 | `gc_config`    | `[gc]` in `baf.toml`, its environment overrides, the footprint report               |
 | `net`          | the DNS stub resolver without tasks, `ServeMux` errors                              |
 | `editor`       | unsaved-buffer overlays, escape hints, hover                                        |
+| `new`          | `baf new`                                                                           |
 | `run_args`     | arguments and environment of built programs and `baf run`                           |
 | `showcase`     | the homepage examples in `docs/showcase`                                            |
+| `warnings`     | warnings about unused variables                                                     |
 
-Run one with `tests/cli/editor.sh` (it takes the compiler's path as an
-optional argument). Each starts in the repository root with a fresh
-`$tmp_dir`; `enter_project` in `tests/cli/lib.sh` makes that directory a
-project named `baf_e2e` and moves into it. A new script is picked up the next
-time CMake configures.
+The programs that a package compiles are in its `testdata` directory, a project
+named `baf_e2e`. `harness.project` copies it to a temporary directory for a
+test, and `harness.checkout` is the repository itself.
 
-## Everything against one binary
+## Another architecture
 
-`tests/run_all.sh [BAF_BIN]` runs every suite but the C++ unit tests, one
-after another, against any `baf` binary. The release workflow uses it to test
-the packaged compiler on each architecture.
+`BAF_TARGET=aarch64-unknown-linux-gnu ./build/baf test std` builds the tests
+for AArch64 and runs them through qemu's user-mode emulation, if the kernel has
+it registered.

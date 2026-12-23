@@ -10,7 +10,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BAF_BIN="$(realpath "${1:-$SCRIPT_DIR/../build/compiler/baf}")"
+BAF_BIN="$(realpath "${1:-$SCRIPT_DIR/../build/baf}")"
 shift || true
 
 work="$(mktemp -d)"

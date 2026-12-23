@@ -58,7 +58,7 @@ benchmarks/run.sh --only gc_pause --gc-pause-mib 2048
 Repeat `--gc-pause-mib` to compare several target heap sizes. Go is required for this report. Run either program directly for additional heap shapes, forced collections, or mutations. The arguments are the heap shape, a target size in MiB, an optional collection count (default 5), and an optional mode (default `auto`). Use the same CPU affinity and mode for comparisons. The Baf program also reports timing for individual GC phases.
 
 ```sh
-BAF_STD_DIR=$PWD/std build/compiler/baf build --optimized benchmarks/gc_pause/main.baf -o build/gc_pause
+BAF_STD_DIR=$PWD/std build/baf build --optimized benchmarks/gc_pause/main.baf -o build/gc_pause
 build/gc_pause graph 16 3
 build/gc_pause graph 2048 5
 build/gc_pause bytes 2048 5
@@ -107,7 +107,7 @@ count, and sample count across all three.
 
 ```sh
 benchmarks/run.sh --only sort
-BAF_STD_DIR=$PWD/std build/compiler/baf bench std/slices
+BAF_STD_DIR=$PWD/std build/baf bench std/slices
 ```
 
 The comparison times in-place comparator sorts on one logical CPU. Baf uses

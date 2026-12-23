@@ -569,7 +569,7 @@ A goal of 100 lets the heap reach about twice its live size before a collection 
   - `baf new <name>`
   - `baf build [path] [-o <out>] [--debug | --optimized | -O] [--strip | --no-strip] [--emit-ir] [--report-escapes]`
   - `baf run [path] [--debug | --optimized | -O] [-- <args>...]`
-  - `baf test [path] [--debug | --optimized | -O] [--no-recursive]`
+  - `baf test [path] [--debug | --optimized | -O] [--no-recursive] [--jobs <n>]`
   - `baf bench [path] [--debug | --optimized | -O] [--no-recursive]`
   - `baf check [path] [--overlay [--hover-info]] [--report-escapes]`
   - `baf resolve-import <import-path>`
@@ -603,11 +603,12 @@ Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally fol
 
 ### 13.2 Tests & Benchmarks
 
-`baf test` and `baf bench` search the working directory by default. A directory argument sets the starting directory. Baf runs each package with matching suite files in that directory tree, skipping hidden subdirectories, directory symlinks, and nested projects. An explicit `.baf` file selects that file's suite, and an import path selects its package. The command exits with a nonzero status if any selected package fails to compile or run.
+`baf test` and `baf bench` search the working directory by default. A directory argument sets the starting directory. Baf runs each package with matching suite files in that directory tree, skipping hidden subdirectories, directory symlinks, and nested projects. An explicit `.baf` file selects that file's suite, and an import path selects its package. The command exits with a nonzero status if any selected package fails to compile or run. `baf test` runs as many packages at a time as there are CPUs, or `--jobs` of them, and prints their output in order.
 
 Pass `--no-recursive` to run the suite in a single package directory without searching its subdirectories.
 
 - `baf test` runs non-generic `test_` functions in `*.test.baf` that return `void`. A test can take a test context or declare no parameters.
+- Tests run with the path of the compiler in the environment variable `BAF` and the build profile, `debug` or `optimized`, in `BAF_PROFILE`.
 - `baf bench` runs non-generic `bench_` functions in `*.bench.baf` that take a benchmark context and return `void`. It also supports existing benchmarks in `*.test.baf`. Results report elapsed nanoseconds, bytes allocated, and allocations per operation using cumulative Baf heap accounting.
 - By convention, a suite file is named after the file that holds the code it tests or benchmarks and sits beside it in the same package: tests of `parse_float.baf` go in `parse_float.test.baf`, and its benchmarks in `parse_float.bench.baf`.
 

@@ -175,8 +175,8 @@ A `catch` form of the loop is left for later; see below.
 ## Compiler changes
 
 - **Parser and AST.** The statement parser accepts `try` before `for`, and `ForRangeStmt` gains an
-  `is_try` flag, which `ast_clone.hpp` copies.
-- **Sema** (`typechecker_statements.cpp`). Accept `error` as an iterator's return type, enforce the
+  `is_try` flag, which `clone.baf` copies.
+- **Sema** (`sema/statements.baf`). Accept `error` as an iterator's return type, enforce the
   rules under Syntax, and share the enclosing-return-type check with `TryExpr`. Like `TryExpr`, a
   `try for` sets `may_return` on every push-iterator loop *around* it, since its error returns
   through them. Its own `may_return` still depends only on its body.

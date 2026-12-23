@@ -30,7 +30,7 @@ TSIG_ALG="hmac-sha256."
 OUT_DIR=""
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
-BAF_BIN="${BAF_BIN:-$REPO_DIR/build/compiler/baf}"
+BAF_BIN="${BAF_BIN:-$REPO_DIR/build/baf}"
 
 usage() {
     sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'

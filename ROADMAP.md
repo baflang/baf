@@ -30,8 +30,8 @@ Remaining work for Baf across language features, networking, tooling, and librar
 
 ## 3. Tooling
 
-- [ ] **Lockfile and dependencies.** `baf.lock` (commits and checksums) and diamond resolution ([project.cpp](compiler/src/driver/project.cpp)).
-- [ ] **Package-level incremental builds.** Reuse unchanged package objects ([build_cache.cpp](compiler/src/driver/build_cache.cpp)).
+- [ ] **Lockfile and dependencies.** `baf.lock` (commits and checksums) and diamond resolution ([project.baf](compiler/driver/project.baf)).
+- [ ] **Package-level incremental builds.** Reuse unchanged package objects ([cache.baf](compiler/driver/cache.baf)).
 - [ ] **Compiler-backed LSP.** Replace the JS source index in [vscode-extension](vscode-extension/README.md).
 
 ## 4. Later

@@ -1,73 +1,29 @@
 #!/usr/bin/env bash
+# Builds the compiler from this checkout, and installs it with the standard
+# library into PREFIX (default: ~/.local), or into INSTALL_DIR and the
+# directory share/baf next to it. See build.sh for more settings; its options
+# can be given here.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+ROOT="$(dirname "$SCRIPT_DIR")"
+BIN_DIR="${INSTALL_DIR:-${PREFIX:-$HOME/.local}/bin}"
 
-PREFIX="${PREFIX:-$HOME/.local}"
-INSTALL_DIR="${INSTALL_DIR:-}"
-BUILD_DIR="${BUILD_DIR:-$REPO_ROOT/build}"
-BUILD_TYPE="${BUILD_TYPE:-}"
-BAF_STATIC_LLVM="${BAF_STATIC_LLVM:-}"
+"$SCRIPT_DIR/build.sh" "$@" -o "$ROOT/build/baf"
 
-if ! command -v cmake >/dev/null 2>&1; then
-    echo "Error: 'cmake' is required but was not found in PATH." >&2
-    exit 1
-fi
-
-EXTRA_CMAKE_ARGS=()
-if [[ -n "$BAF_STATIC_LLVM" ]]; then
-    EXTRA_CMAKE_ARGS+=("-DBAF_STATIC_LLVM=${BAF_STATIC_LLVM}")
-fi
-if [[ -n "${LLVM_DIR:-}" ]]; then
-    EXTRA_CMAKE_ARGS+=("-DLLVM_DIR=${LLVM_DIR}")
-fi
-if [[ -n "${LLD_DIR:-}" ]]; then
-    EXTRA_CMAKE_ARGS+=("-DLLD_DIR=${LLD_DIR}")
-fi
-
-if [[ ! -f "$BUILD_DIR/CMakeCache.txt" ]]; then
-    CMAKE_ARGS=(-S "$REPO_ROOT" -B "$BUILD_DIR" "-DCMAKE_BUILD_TYPE=${BUILD_TYPE:-Release}" "${EXTRA_CMAKE_ARGS[@]}")
-    if command -v ninja >/dev/null 2>&1; then
-        CMAKE_ARGS+=(-G Ninja)
-    fi
-    echo "Configuring CMake in ${BUILD_DIR} (${BUILD_TYPE:-Release})..."
-    cmake "${CMAKE_ARGS[@]}"
-elif [[ -n "$BUILD_TYPE" || ${#EXTRA_CMAKE_ARGS[@]} -gt 0 ]]; then
-    CMAKE_ARGS=(-S "$REPO_ROOT" -B "$BUILD_DIR")
-    if [[ -n "$BUILD_TYPE" ]]; then
-        CMAKE_ARGS+=("-DCMAKE_BUILD_TYPE=${BUILD_TYPE}")
-    fi
-    CMAKE_ARGS+=("${EXTRA_CMAKE_ARGS[@]}")
-    echo "Reconfiguring CMake in ${BUILD_DIR}..."
-    cmake "${CMAKE_ARGS[@]}"
-fi
-
-echo "Building baf..."
-cmake --build "$BUILD_DIR" --target baf --parallel
-
-BAF_BIN="$BUILD_DIR/compiler/baf"
-if [[ ! -x "$BAF_BIN" ]]; then
-    echo "Error: expected built compiler binary at '$BAF_BIN', but it was not found or is not executable." >&2
-    exit 1
-fi
-
-if [[ -n "$INSTALL_DIR" ]]; then
-    BIN_DIR="$INSTALL_DIR"
-    STD_DEST="$(cd "$BIN_DIR/.." && pwd)/share/baf/std"
-    mkdir -p "$BIN_DIR" "$STD_DEST"
-    install -m 755 "$BAF_BIN" "$BIN_DIR/baf"
-    install -m 644 "$REPO_ROOT/LICENSE" "$SCRIPT_DIR/TOMLPLUSPLUS-LICENSE.txt" "$(dirname "$STD_DEST")"
-    rm -rf "$STD_DEST"
-    cp -R "$REPO_ROOT/std" "$STD_DEST"
-else
-    BIN_DIR="$PREFIX/bin"
-    STD_DEST="$PREFIX/share/baf/std"
-    BAF_PRUNE_STDLIB=1 cmake --install "$BUILD_DIR" --prefix "$PREFIX"
-fi
+mkdir -p "$BIN_DIR"
+BIN_DIR="$(cd "$BIN_DIR" && pwd)"
+SHARE_DIR="$(dirname "$BIN_DIR")/share/baf"
+mkdir -p "$SHARE_DIR"
+install -m 755 "$ROOT/build/baf" "$BIN_DIR/baf.new"
+mv -f "$BIN_DIR/baf.new" "$BIN_DIR/baf"
+install -m 644 "$ROOT/LICENSE" "$SHARE_DIR"
+rm -rf "$SHARE_DIR/std" "$SHARE_DIR"/runtime-* "$SHARE_DIR/TOMLPLUSPLUS-LICENSE.txt"
+cp -R "$ROOT/std" "$SHARE_DIR/std"
+BAF_STD_DIR="$SHARE_DIR/std" "$BIN_DIR/baf" install-runtime "$SHARE_DIR"
 
 echo "Installed baf to $BIN_DIR/baf ($("$BIN_DIR/baf" version))"
-echo "Installed std/ to $STD_DEST"
+echo "Installed std/ to $SHARE_DIR/std"
 
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;

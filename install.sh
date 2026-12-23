@@ -163,13 +163,9 @@ mkdir -p "$BIN_DIR" "$SHARE_DIR"
 chmod 755 "${EXTRACT_DIR}/bin/baf"
 mv -f "${EXTRACT_DIR}/bin/baf" "${BIN_DIR}/baf"
 
-if [ -f "${EXTRACT_DIR}/share/baf/TOMLPLUSPLUS-LICENSE.txt" ]; then
-    chmod 644 "${EXTRACT_DIR}/share/baf/TOMLPLUSPLUS-LICENSE.txt"
-    mv -f "${EXTRACT_DIR}/share/baf/TOMLPLUSPLUS-LICENSE.txt" "${SHARE_DIR}/TOMLPLUSPLUS-LICENSE.txt"
-fi
-
-rm -rf "$STD_DIR"
-cp -R "${EXTRACT_DIR}/share/baf/std" "$STD_DIR"
+# The compiled runtime belongs to this std.
+rm -rf "$STD_DIR" "$SHARE_DIR"/runtime-*
+cp -R "${EXTRACT_DIR}"/share/baf/* "$SHARE_DIR"
 
 printf 'Installed %s to %s/baf\n' "$("${BIN_DIR}/baf" version)" "$BIN_DIR"
 printf 'Installed stdlib to %s\n' "$STD_DIR"

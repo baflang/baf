@@ -5,7 +5,7 @@
 // https://github.com/C2SP/wycheproof, then:
 //
 //	go run tools/gen_wycheproof_ed25519.go ed25519_test.json > std/crypto/ed25519/wycheproof.test.baf
-//	build/compiler/baf fmt std/crypto/ed25519/wycheproof.test.baf
+//	build/baf fmt std/crypto/ed25519/wycheproof.test.baf
 //
 // Valid and invalid cases keep Wycheproof's verdict. "Acceptable" cases,
 // small-order and mixed-order public keys that a verifier may accept or

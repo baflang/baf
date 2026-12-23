@@ -142,7 +142,7 @@ Optional `[build]` and `[gc]` tables apply to the program being built. Only the 
 - `baf test` runs `test_` functions in `*.test.baf` files. `baf bench` runs `bench_` functions in `*.bench.baf` files and supports existing benchmarks in `*.test.baf`.
 - `baf build`, `baf run` and `baf check` take a package directory or a single `.baf` file, defaulting to `.`.
 - `baf build -o <out>` sets the executable's path. Without `-o` it goes in the working directory, named after the last element of `name` in `baf.toml` for the project root (`example.com/you/tool` → `tool`), the directory for other packages (`cmd/server` → `server`), or the file stem for a single file (`hello.baf` → `hello`), falling back to `a.out`. `baf.toml` has no output-path setting.
-- `baf test` and `baf bench` search the working directory or the given directory recursively, skipping hidden subdirectories, directory symlinks, and nested projects. An explicit suite file selects a single file's suite.
+- `baf test` and `baf bench` search the working directory or the given directory recursively, skipping hidden subdirectories, directory symlinks, and nested projects. An explicit suite file selects a single file's suite. `baf test` runs as many packages at a time as there are CPUs, or `--jobs` of them.
 
 ## 14. Future / Planned Features {#planned}
 

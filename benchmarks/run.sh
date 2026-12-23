@@ -6,9 +6,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 if [[ -n "${BAF_BIN:-}" ]]; then
     RESOLVED_BAF="$(realpath "$(command -v "$BAF_BIN")")"
-elif [[ -x "$REPO_ROOT/build/compiler/baf" ]]; then
-    RESOLVED_BAF="$REPO_ROOT/build/compiler/baf"
-    export BAF_RUNTIME_LIB="${BAF_RUNTIME_LIB:-$REPO_ROOT/build/runtime/libbaf_runtime.a}"
+elif [[ -x "$REPO_ROOT/build/baf" ]]; then
+    RESOLVED_BAF="$REPO_ROOT/build/baf"
 elif command -v baf >/dev/null 2>&1; then
     RESOLVED_BAF="$(command -v baf)"
 else

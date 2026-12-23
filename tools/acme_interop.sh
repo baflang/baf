@@ -8,7 +8,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(dirname "$SCRIPT_DIR")"
-BAF_BIN="$(realpath "${1:-$REPO_DIR/build/compiler/baf}")"
+BAF_BIN="$(realpath "${1:-$REPO_DIR/build/baf}")"
 if [[ ! -x "$BAF_BIN" ]]; then
     BAF_BIN="$(command -v baf)"
 fi

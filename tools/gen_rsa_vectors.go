@@ -3,7 +3,7 @@
 // signatures.
 //
 //	go run tools/gen_rsa_vectors.go > std/crypto/rsa/go_vectors.test.baf
-//	build/compiler/baf fmt std/crypto/rsa/go_vectors.test.baf
+//	build/baf fmt std/crypto/rsa/go_vectors.test.baf
 //
 // Keys are built from primes found in a fixed SHAKE stream. PSS salts are
 // random, so those signatures change between runs; each run's are valid.

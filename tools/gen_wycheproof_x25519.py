@@ -4,7 +4,7 @@
 Download testvectors_v1/x25519_test.json from https://github.com/C2SP/wycheproof, then:
 
     python3 tools/gen_wycheproof_x25519.py x25519_test.json > std/crypto/ecdh/wycheproof.test.baf
-    build/compiler/baf fmt std/crypto/ecdh/wycheproof.test.baf
+    build/baf fmt std/crypto/ecdh/wycheproof.test.baf
 """
 import json, sys
 d = json.load(open(sys.argv[1]))

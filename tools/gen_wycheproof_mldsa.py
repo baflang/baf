@@ -9,7 +9,7 @@ https://github.com/C2SP/wycheproof/tree/main/testvectors_v1:
 then run, without executing anything from that directory:
 
     python3 -I tools/gen_wycheproof_mldsa.py <download dir> > std/crypto/mldsa/wycheproof.test.baf
-    build/compiler/baf fmt std/crypto/mldsa/wycheproof.test.baf
+    build/baf fmt std/crypto/mldsa/wycheproof.test.baf
 
 The signing files are kept whole: the expected signatures are stored as
 SHA-256 hashes. The verification files hold about 2.2 MB of signatures

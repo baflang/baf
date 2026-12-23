@@ -6,7 +6,7 @@ Start a source file with `//!` comments to describe its package. Put consecutive
 
 For files ending in `.<os>.baf` or `.<os>_<arch>.baf`, the reference labels package and declaration comments with that target. Each declaration uses the comments in its own file. Put package notes that apply to all targets in a shared source file.
 
-Use `python3 tools/build_docs.py` from the repository root to preview changes. The build requires Python 3, [Baffin](https://baffindev.github.io/baffin/) 0.0.2 or later, and a C++23 compiler and standard library. Set `CXX` to select a different compiler. Then run `baffin serve docs` to serve the site with live reload.
+Use `python3 tools/build_docs.py` from the repository root to preview changes. The build requires Python 3, [Baffin](https://baffindev.github.io/baffin/) 0.0.2 or later, and a Baf compiler. Set `BAF` to select a different one than `build/baf` or the one in `PATH`. Then run `baffin serve docs` to serve the site with live reload.
 
 ## ACME and automatic certificates
 

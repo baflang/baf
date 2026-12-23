@@ -2,7 +2,7 @@
 // Go's crypto/ed25519 and Go's verdicts on adversarial inputs.
 //
 //	go run tools/gen_ed25519_vectors.go > std/crypto/ed25519/go_vectors.test.baf
-//	build/compiler/baf fmt std/crypto/ed25519/go_vectors.test.baf
+//	build/baf fmt std/crypto/ed25519/go_vectors.test.baf
 //
 // The output is deterministic: inputs come from a fixed SHAKE stream.
 package main
