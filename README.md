@@ -1,4 +1,4 @@
-# Baf
+# <img src="docs/static/assets/logo.svg" alt="" width="32" height="32" align="absmiddle"> Baf
 
 Baf is a statically typed, compiled, garbage-collected language. See the [Quick Start](https://baflang.dev/#quick-start) for the prebuilt installer.
 
