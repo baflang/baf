@@ -1,295 +1,49 @@
-// AES and AES-GCM with the AES-NI and PCLMULQDQ instructions. Only call these
-// if cpu.has_aes_gcm() is true. Buffers are given by their addresses.
+// The steps of AES that the AES-NI instructions of x86-64 do. A round ends by
+// adding its key.
 
-import (
-	"crypto/subtle"
-	"simd"
-	"unsafe"
-)
+import "simd"
 
 const hw_features str = "+aes,+pclmul,+ssse3,+sse4.1"
 
-runtime fn copy_small(dst u64, src u64, n i64) void {
-	to := unsafe.from_addr<u8>(dst)
-	from := unsafe.from_addr<u8>(src)
-	for i := 0; i < n; i++ {
-		to.add(i).store(from.add(i).load())
-	}
-}
-
-// Returns a vector for shuffle8 that reverses the bytes.
-runtime fn reversal() simd.V128 {
-	return simd.from_u64(0x08090a0b0c0d0e0f, 0x0001020304050607)
-}
-
-// Expands the key (FIPS 197, section 5.2), whose words are little-endian here.
+// Prepares a block for the first round, given the first round key. Each round
+// then gets the key of the step before it and its own.
 @simd.target(hw_features)
-runtime fn hw_expand_key(key u64, key_len i64, keys u64) void {
-	w := unsafe.from_addr<u32>(keys)
-	nk := key_len / 4
-	copy_small(keys, key, key_len)
-	rcon := u32(1)
-	for i := nk; i < 4 * (nk + 7); i++ {
-		word := w.add(i - 1).load()
-		if i % nk == 0 {
-			// The upper half has the word after SubWord, and after RotWord too.
-			word = u32(simd.high64(simd.aes_key_assist(simd.from_u64(0, u64(word) << 32), 0)) >> 32) ^ rcon
-			rcon = (rcon << 1) ^ ((rcon >> 7) * 0x11b)
-		} else if nk == 8 && i % nk == 4 {
-			word = u32(simd.high64(simd.aes_key_assist(simd.from_u64(0, u64(word) << 32), 0)))
-		}
-		w.add(i).store(w.add(i - nk).load() ^ word)
-	}
+runtime fn before_rounds(block simd.V128, key simd.V128) simd.V128 {
+	return simd.bit_xor(block, key)
 }
 
-// Computes the round keys of the equivalent inverse cipher (FIPS 197, section 5.3.5).
+// Runs one encryption round.
 @simd.target(hw_features)
-runtime fn hw_invert_keys(keys u64, rounds i64, inverse u64) void {
-	last := u64(rounds) * 16
-	simd.store(inverse, simd.load(keys + last))
-	for at := u64(16); at < last; at += 16 {
-		simd.store(inverse + at, simd.aes_inverse_mix(simd.load(keys + last - at)))
-	}
-	simd.store(inverse + last, simd.load(keys))
+runtime fn encrypt_round(state simd.V128, previous simd.V128, key simd.V128) simd.V128 {
+	return simd.aes_enc(state, key)
 }
 
+// Runs the last encryption round, which has no MixColumns, and adds its key.
 @simd.target(hw_features)
-runtime fn encrypt_block(keys u64, rounds i64, block simd.V128) simd.V128 {
-	last := keys + u64(rounds) * 16
-	block = simd.bit_xor(block, simd.load(keys))
-	for k := keys + 16; k < last; k += 16 {
-		block = simd.aes_enc(block, simd.load(k))
-	}
-	return simd.aes_enc_last(block, simd.load(last))
+runtime fn last_encrypt_round(state simd.V128, previous simd.V128, key simd.V128) simd.V128 {
+	return simd.aes_enc_last(state, key)
 }
 
+// Runs one decryption round of the equivalent inverse cipher.
 @simd.target(hw_features)
-runtime fn hw_encrypt(keys u64, rounds i64, dst u64, src u64) void {
-	simd.store(dst, encrypt_block(keys, rounds, simd.load(src)))
+runtime fn decrypt_round(state simd.V128, previous simd.V128, key simd.V128) simd.V128 {
+	return simd.aes_dec(state, key)
 }
 
+// Runs the last decryption round, which has no InvMixColumns, and adds its key.
 @simd.target(hw_features)
-runtime fn hw_decrypt(inverse u64, rounds i64, dst u64, src u64) void {
-	last := inverse + u64(rounds) * 16
-	block := simd.bit_xor(simd.load(src), simd.load(inverse))
-	for k := inverse + 16; k < last; k += 16 {
-		block = simd.aes_dec(block, simd.load(k))
-	}
-	simd.store(dst, simd.aes_dec_last(block, simd.load(last)))
+runtime fn last_decrypt_round(state simd.V128, previous simd.V128, key simd.V128) simd.V128 {
+	return simd.aes_dec_last(state, key)
 }
 
-// GHASH (NIST SP 800-38D, section 6.4) works on blocks with their bytes
-// reversed. The product of two of them has 256 bits.
-
-type Product struct {
-	low  simd.V128
-	high simd.V128
-}
-
+// Applies InvMixColumns, which turns an encryption round key into a decryption one.
 @simd.target(hw_features)
-runtime fn (p *Product) add(a simd.V128, b simd.V128) void {
-	middle := simd.bit_xor(simd.clmul(a, b, 0x01), simd.clmul(a, b, 0x10))
-	p.low = simd.bit_xor(p.low, simd.bit_xor(simd.clmul(a, b, 0x00), simd.bytes_up(middle, 8)))
-	p.high = simd.bit_xor(p.high, simd.bit_xor(simd.clmul(a, b, 0x11), simd.bytes_down(middle, 8)))
+runtime fn inverse_mix(key simd.V128) simd.V128 {
+	return simd.aes_inverse_mix(key)
 }
 
-// Reduces the product modulo x^128 + x^127 + x^126 + x^121 + 1.
-runtime fn (p *Product) reduce() simd.V128 {
-	t0 := simd.low64(p.low)
-	t1 := simd.high64(p.low)
-	t2 := simd.low64(p.high)
-	t3 := simd.high64(p.high)
-	t1 ^= (t0 << 63) ^ (t0 << 62) ^ (t0 << 57)
-	t2 ^= t0 ^ (t0 >> 1) ^ (t0 >> 2) ^ (t0 >> 7)
-	t2 ^= (t1 << 63) ^ (t1 << 62) ^ (t1 << 57)
-	t3 ^= t1 ^ (t1 >> 1) ^ (t1 >> 2) ^ (t1 >> 7)
-	return simd.from_u64(t2, t3)
-}
-
+// Applies SubBytes to the four bytes of word.
 @simd.target(hw_features)
-runtime fn ghash_multiply(a simd.V128, b simd.V128) simd.V128 {
-	var p Product
-	p.add(a, b)
-	return p.reduce()
-}
-
-// Stores H, H^2, H^3 and H^4 at powers, each shifted left by one bit modulo
-// the polynomial, which makes the reduction above exact.
-@simd.target(hw_features)
-runtime fn hw_gcm_init(keys u64, rounds i64, powers u64) void {
-	raw := simd.shuffle8(encrypt_block(keys, rounds, simd.splat8(0)), reversal())
-	low := simd.low64(raw)
-	high := simd.high64(raw)
-	carry := 0 - (high >> 63)
-	h := simd.from_u64((low << 1) ^ (carry & 1), ((high << 1) | (low >> 63)) ^ (carry & 0xc200000000000000))
-	power := h
-	simd.store(powers, power)
-	for at := u64(16); at < 64; at += 16 {
-		power = ghash_multiply(power, h)
-		simd.store(powers + at, power)
-	}
-}
-
-// Adds four blocks, already reversed, to the hash.
-@simd.target(hw_features)
-runtime fn hash_four(hash simd.V128, powers u64, b0 simd.V128, b1 simd.V128, b2 simd.V128, b3 simd.V128) simd.V128 {
-	var p Product
-	p.add(simd.bit_xor(hash, b0), simd.load(powers + 48))
-	p.add(b1, simd.load(powers + 32))
-	p.add(b2, simd.load(powers + 16))
-	p.add(b3, simd.load(powers))
-	return p.reduce()
-}
-
-// Adds n bytes to the hash, padded with zeros to whole blocks.
-@simd.target(hw_features)
-runtime fn hash_bytes(hash simd.V128, powers u64, data u64, n i64) simd.V128 {
-	order := reversal()
-	for n >= 64 {
-		hash = hash_four(
-			hash, powers,
-			simd.shuffle8(simd.load(data), order),
-			simd.shuffle8(simd.load(data + 16), order),
-			simd.shuffle8(simd.load(data + 32), order),
-			simd.shuffle8(simd.load(data + 48), order),
-		)
-		data += 64
-		n -= 64
-	}
-	for n > 0 {
-		block := simd.splat8(0)
-		if n >= 16 {
-			block = simd.load(data)
-		} else {
-			var padded [16]u8
-			at := unsafe.ptr_of(&padded[0]).addr()
-			copy_small(at, data, n)
-			block = simd.load(at)
-		}
-		hash = ghash_multiply(simd.bit_xor(hash, simd.shuffle8(block, order)), simd.load(powers))
-		data += 16
-		n -= 16
-	}
-	return hash
-}
-
-// The first counter block, with its bytes reversed. The counter is its lowest 32 bits.
-@simd.target(hw_features)
-runtime fn first_counter(nonce u64) simd.V128 {
-	var block [16]u8
-	at := unsafe.ptr_of(&block[0]).addr()
-	copy_small(at, nonce, 12)
-	block[15] = 1
-	return simd.shuffle8(simd.load(at), reversal())
-}
-
-// Adds the lengths to the hash and returns the tag.
-@simd.target(hw_features)
-runtime fn finish_tag(gcm *AESGCM, hash simd.V128, powers u64, keys u64, counter simd.V128, aad_len i64, n i64) simd.V128 {
-	lengths := simd.from_u64(u64(n) * 8, u64(aad_len) * 8)
-	hash = ghash_multiply(simd.bit_xor(hash, lengths), simd.load(powers))
-	mask := encrypt_block(keys, gcm.rounds, simd.shuffle8(counter, reversal()))
-	return simd.bit_xor(simd.shuffle8(hash, reversal()), mask)
-}
-
-// Encrypts or decrypts n bytes, starting with the block after counter. If
-// sealing, also adds the output to hash. Returns the hash.
-@simd.target(hw_features)
-runtime fn run_counter(keys u64, rounds i64, powers u64, counter simd.V128, hash simd.V128, src u64, n i64, dst u64, sealing bool) simd.V128 {
-	order := reversal()
-	one := simd.from_u64(1, 0)
-	last := keys + u64(rounds) * 16
-	for n >= 64 {
-		key := simd.load(keys)
-		c0 := simd.add32(counter, one)
-		c1 := simd.add32(c0, one)
-		c2 := simd.add32(c1, one)
-		counter = simd.add32(c2, one)
-		b0 := simd.bit_xor(simd.shuffle8(c0, order), key)
-		b1 := simd.bit_xor(simd.shuffle8(c1, order), key)
-		b2 := simd.bit_xor(simd.shuffle8(c2, order), key)
-		b3 := simd.bit_xor(simd.shuffle8(counter, order), key)
-		for k := keys + 16; k < last; k += 16 {
-			key = simd.load(k)
-			b0 = simd.aes_enc(b0, key)
-			b1 = simd.aes_enc(b1, key)
-			b2 = simd.aes_enc(b2, key)
-			b3 = simd.aes_enc(b3, key)
-		}
-		key = simd.load(last)
-		b0 = simd.bit_xor(simd.aes_enc_last(b0, key), simd.load(src))
-		b1 = simd.bit_xor(simd.aes_enc_last(b1, key), simd.load(src + 16))
-		b2 = simd.bit_xor(simd.aes_enc_last(b2, key), simd.load(src + 32))
-		b3 = simd.bit_xor(simd.aes_enc_last(b3, key), simd.load(src + 48))
-		simd.store(dst, b0)
-		simd.store(dst + 16, b1)
-		simd.store(dst + 32, b2)
-		simd.store(dst + 48, b3)
-		if sealing {
-			hash = hash_four(
-				hash, powers,
-				simd.shuffle8(b0, order), simd.shuffle8(b1, order),
-				simd.shuffle8(b2, order), simd.shuffle8(b3, order),
-			)
-		}
-		src += 64
-		dst += 64
-		n -= 64
-	}
-	for n > 0 {
-		counter = simd.add32(counter, one)
-		stream := encrypt_block(keys, rounds, simd.shuffle8(counter, order))
-		block := simd.splat8(0)
-		if n >= 16 {
-			block = simd.bit_xor(stream, simd.load(src))
-			simd.store(dst, block)
-		} else {
-			// Only the first n bytes of the block are output, and the hash pads them with zeros.
-			var bytes [16]u8
-			at := unsafe.ptr_of(&bytes[0]).addr()
-			copy_small(at, src, n)
-			simd.store(at, simd.bit_xor(stream, simd.load(at)))
-			for i := n; i < 16; i++ {
-				bytes[i] = 0
-			}
-			copy_small(dst, at, n)
-			block = simd.load(at)
-			subtle.clear_value(&bytes)
-		}
-		if sealing {
-			hash = ghash_multiply(simd.bit_xor(hash, simd.shuffle8(block, order)), simd.load(powers))
-		}
-		src += 16
-		dst += 16
-		n -= 16
-	}
-	return hash
-}
-
-@simd.target(hw_features)
-runtime fn hw_gcm_seal(gcm *AESGCM, nonce u64, aad u64, aad_len i64, src u64, n i64, dst u64, tag u64) void {
-	keys := unsafe.ptr_of(&gcm.enc_keys[0]).addr()
-	powers := unsafe.ptr_of(&gcm.h_powers[0]).addr()
-	counter := first_counter(nonce)
-	// This reads all of the additional data before the first write, so it may overlap dst.
-	hash := hash_bytes(simd.splat8(0), powers, aad, aad_len)
-	hash = run_counter(keys, gcm.rounds, powers, counter, hash, src, n, dst, true)
-	simd.store(tag, finish_tag(gcm, hash, powers, keys, counter, aad_len, n))
-}
-
-// Reports whether the tag is right. If it is not, nothing is written.
-@simd.target(hw_features)
-runtime fn hw_gcm_open(gcm *AESGCM, nonce u64, aad u64, aad_len i64, src u64, n i64, tag u64, dst u64) bool {
-	keys := unsafe.ptr_of(&gcm.enc_keys[0]).addr()
-	powers := unsafe.ptr_of(&gcm.h_powers[0]).addr()
-	counter := first_counter(nonce)
-	hash := hash_bytes(simd.splat8(0), powers, aad, aad_len)
-	hash = hash_bytes(hash, powers, src, n)
-	expected := finish_tag(gcm, hash, powers, keys, counter, aad_len, n)
-	difference := simd.bit_xor(expected, simd.load(tag))
-	if simd.low64(difference) | simd.high64(difference) != 0 {
-		return false
-	}
-	_ = run_counter(keys, gcm.rounds, powers, counter, hash, src, n, dst, false)
-	return true
+runtime fn hw_sub_word(word u32) u32 {
+	return u32(simd.high64(simd.aes_key_assist(simd.from_u64(0, u64(word) << 32), 0)))
 }
