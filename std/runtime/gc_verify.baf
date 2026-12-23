@@ -1,0 +1,187 @@
+// The check behind BAF_GC_VERIFY=1. At the close of each cycle, it traces the
+// heap from scratch and panics if it reaches an object that was not marked.
+
+import (
+	"hint"
+	"sys"
+	"unsafe"
+)
+
+type Verifier struct {
+	// Objects to trace.
+	stack         unsafe.Ptr<MarkItem>
+	capacity      i64
+	count         i64
+	// For each span, a bit per slot that was reached.
+	seen          u64
+	// The type of the object that is being traced, or null for roots.
+	holder        unsafe.Ptr<TypeDesc>
+	holder_is_new bool
+}
+
+const bitmap_bytes u64 = 256
+
+runtime fn write_type_name(desc unsafe.Ptr<TypeDesc>) void {
+	if desc.is_null() || desc.ref().name.is_null() {
+		write_str(sys.stderr, "?")
+	} else {
+		name := desc.ref().name
+		_ = write_all(sys.stderr, name, zero_ended_len(name))
+	}
+}
+
+@hint.Cold{}
+runtime fn (v *Verifier) report(what str, desc unsafe.Ptr<TypeDesc>) void {
+	write_str(sys.stderr, "GC verify: unmarked ")
+	write_str(sys.stderr, what)
+	write_str(sys.stderr, " of type ")
+	write_type_name(desc)
+	write_str(sys.stderr, " referenced from ")
+	if v.holder.is_null() {
+		write_str(sys.stderr, "a root")
+	} else {
+		if v.holder_is_new {
+			write_str(sys.stderr, "new object ")
+		} else {
+			write_str(sys.stderr, "old object ")
+		}
+		write_type_name(v.holder)
+	}
+	write_str(sys.stderr, "\n")
+	heap_panic("GC missed a reachable object")
+}
+
+runtime fn (v *Verifier) push(item MarkItem) void {
+	if v.count == v.capacity {
+		capacity := v.capacity * 2
+		if capacity == 0 {
+			capacity = 4096
+		}
+		size := unsafe.size_of<MarkItem>()
+		stack := unsafe.from_addr<MarkItem>(map_pages(u64(capacity * size)))
+		copy_items(stack, v.stack, v.count)
+		unmap_pages(v.stack.addr(), u64(v.capacity * size))
+		v.stack = stack
+		v.capacity = capacity
+	}
+	v.stack.add(v.count).store(item)
+	v.count++
+}
+
+runtime fn (v *Verifier) visit_large(o *LargeObject, word u64) void {
+	if word < o.payload() || word - o.payload() >= larger(o.payload_bytes, 1) || o.verify_epoch == alloc_epoch {
+		return
+	}
+	o.verify_epoch = alloc_epoch
+	if o.birth_epoch != alloc_epoch && o.marked == 0 {
+		v.report("large object", o.desc)
+	}
+	if type_has_refs(o.desc) {
+		v.push(MarkItem{owner: o.address(), is_large: true})
+	}
+}
+
+// Like mark_word, but written to stand on its own.
+runtime fn verify_word(word u64, v *Verifier) void {
+	entry := find_page(word)
+	if entry == 0 {
+		return
+	}
+	if entry & large_tag != 0 {
+		v.visit_large(unsafe.from_addr<LargeObject>(entry - large_tag).ref(), word)
+		return
+	}
+	s := unsafe.from_addr<Span>(entry).ref()
+	if word < s.data_start {
+		return
+	}
+	slot := s.slot_of(word)
+	if slot >= u64(s.cursor) || !has_bit(&s.alloc_bits, slot) {
+		return
+	}
+	seen := unsafe.from_addr<[bitmap_words]u64>(v.seen + u64(s.verify_index) * bitmap_bytes).ref()
+	if has_bit(seen, slot) {
+		return
+	}
+	offset := word - s.slot_address(slot)
+	desc := s.desc
+	if s.is_array && s.has_refs {
+		if offset < array_header_size {
+			return
+		}
+		header := unsafe.from_addr<ArrayHeader>(s.slot_address(slot)).ref()
+		desc = header.desc
+		if offset - array_header_size >= larger(desc.ref().size * header.count, 1) {
+			return
+		}
+	} else if !s.is_array && offset >= larger(u64(s.payload_bytes), 1) {
+		return
+	}
+	_ = set_bits(bit_word(seen, slot), u64(1) << (slot & 63))
+	if s.birth_epoch != alloc_epoch && !has_bit(&s.mark_bits, slot) {
+		if s.is_array {
+			v.report("array", desc)
+		}
+		v.report("object", desc)
+	}
+	if s.has_refs {
+		v.push(MarkItem{owner: entry, slot: u32(slot)})
+	}
+}
+
+runtime fn (v *Verifier) trace(item MarkItem) void {
+	desc := null<TypeDesc>()
+	payload := u64(0)
+	count := u64(1)
+	if item.is_large {
+		o := unsafe.from_addr<LargeObject>(item.owner).ref()
+		desc = o.desc
+		payload = o.payload()
+		count = o.count
+		v.holder_is_new = o.birth_epoch == alloc_epoch
+	} else {
+		s := unsafe.from_addr<Span>(item.owner).ref()
+		desc = s.desc
+		payload = s.slot_address(u64(item.slot))
+		v.holder_is_new = s.birth_epoch == alloc_epoch
+		if s.is_array {
+			header := unsafe.from_addr<ArrayHeader>(payload).ref()
+			desc = header.desc
+			count = header.count
+			payload += array_header_size
+		}
+	}
+	v.holder = desc
+	if !type_has_refs(desc) {
+		return
+	}
+	for ; count > 0; count-- {
+		for i := 0; i < i64(desc.ref().ptr_count); i++ {
+			verify_word(load_slot(payload + desc.ref().ptr_offsets.add(i).load()), v)
+		}
+		payload += desc.ref().size
+	}
+}
+
+// Runs in the closing pause, before sweeping.
+@hint.Cold{}
+runtime fn verify_marks() void {
+	n := u32(0)
+	for span := all_spans; !span.is_null(); span = span.ref().all_next {
+		span.ref().verify_index = n
+		n++
+	}
+	seen_bytes := larger(u64(n), 1) * bitmap_bytes
+	verifier := Verifier{seen: map_pages(seen_bytes)}
+	v := &verifier
+	context := unsafe.ptr_of(v).addr()
+	visit := unsafe.func_addr(verify_word)
+	walk_frames(baf_gc_top, visit, context)
+	mark_all_roots(visit, context)
+	for v.count > 0 {
+		v.count--
+		v.trace(v.stack.add(v.count).load())
+	}
+	unmap_pages(v.seen, seen_bytes)
+	unmap_pages(v.stack.addr(), u64(v.capacity * unsafe.size_of<MarkItem>()))
+}

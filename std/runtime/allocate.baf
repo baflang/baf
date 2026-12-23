@@ -1,0 +1,578 @@
+// Allocation. A worker takes slots from the spans in its cache without a lock.
+// Everything else goes through the heap: sweeping, new spans, and collection.
+
+import (
+	"atomic"
+	"hint"
+	"unsafe"
+)
+
+// In a program without tasks, compiled code allocates objects of the type at
+// desc by itself: it takes the slot at next until that reaches end.
+type FastAllocation struct {
+	desc u64
+	next u64
+	end  u64
+}
+
+var baf_gc_fast FastAllocation
+// The span of those slots, and its cursor before them.
+var fast_span unsafe.Ptr<Span>
+var fast_start u64
+var fast_slot_size u64
+var fast_payload_bytes u64
+
+// Returns how many slots compiled code has taken.
+runtime fn fast_allocations() u64 {
+	if fast_span.is_null() {
+		return 0
+	}
+	return fast_span.ref().slot_of(baf_gc_fast.next) - fast_start
+}
+
+// Lets compiled code take slots of s that were never used, at most limit.
+runtime fn arm_fast_allocation(s *Span, limit u64) void {
+	n := smaller(u64(s.capacity - s.cursor), limit)
+	if n == 0 {
+		return
+	}
+	fast_span = unsafe.ptr_of(s)
+	fast_start = u64(s.cursor)
+	fast_slot_size = u64(s.slot_size)
+	fast_payload_bytes = u64(s.payload_bytes)
+	first := s.slot_address(fast_start)
+	baf_gc_fast = FastAllocation{desc: s.desc.addr(), next: first, end: first + n * fast_slot_size}
+}
+
+// Stops compiled code from allocating by itself, and records what it did.
+runtime fn disarm_fast_allocation() void {
+	if fast_span.is_null() {
+		return
+	}
+	n := fast_allocations()
+	s := fast_span.ref()
+	s.note_range(fast_start, n)
+	s.cursor += u16(n)
+	live_objects += n
+	allocated_bytes += n * fast_payload_bytes
+	if !s.has_free() {
+		s.unlink_partial()
+	}
+	fast_span = null<Span>()
+	baf_gc_fast = FastAllocation{}
+}
+
+runtime fn return_span(span unsafe.Ptr<Span>) void {
+	if !span.is_null() && span.ref().has_free() {
+		span.ref().link_partial()
+	}
+}
+
+// Adds what a worker allocated to the heap's totals.
+runtime fn count_pending(cache *ThreadCache) void {
+	if !cache.new_large_head.is_null() {
+		for o := cache.new_large_head; !o.is_null(); o = o.ref().next {
+			large_count++
+			large_mapped_bytes += o.ref().mapped_bytes
+		}
+		cache.new_large_tail.ref().next = large_objects
+		large_objects = cache.new_large_head
+		cache.new_large_head = null<LargeObject>()
+		cache.new_large_tail = null<LargeObject>()
+	}
+	live_objects += cache.pending_objects
+	allocated_bytes += cache.pending_bytes
+	atomic.store(&cache.pending_objects, 0, atomic.relaxed)
+	atomic.store(&cache.pending_bytes, 0, atomic.relaxed)
+}
+
+// Counts an allocation that the heap's totals do not include.
+runtime fn (cache *ThreadCache) add_pending(n u64) void {
+	atomic.store(&cache.pending_objects, cache.pending_objects + 1, atomic.relaxed)
+	atomic.store(&cache.pending_bytes, cache.pending_bytes + n, atomic.relaxed)
+}
+
+// Whether the worker may allocate another n bytes without the lock.
+runtime fn (cache *ThreadCache) has_budget(n u64) bool {
+	return hint.likely(!stop_requested() && cache.pending_bytes + n < cache.budget)
+}
+
+// Returns a worker's spans to the heap. Runs in a pause.
+runtime fn empty_cache(cache *ThreadCache) void {
+	count_pending(cache)
+	if is_marking() {
+		cache.shaded.flush()
+	}
+	cache.shaded.count = 0
+	cache.budget = 0
+	for i := 0; i < cached_types; i++ {
+		return_span(cache.spans[i])
+		cache.forget_type(i)
+	}
+	cache.next_evicted = 0
+	for i := 0; i < class_count; i++ {
+		return_span(cache.plain_array_spans[i])
+		cache.plain_array_spans[i] = null<Span>()
+		return_span(cache.ref_array_spans[i])
+		cache.ref_array_spans[i] = null<Span>()
+	}
+}
+
+runtime fn evict_if_marked(span *unsafe.Ptr<Span>) bool {
+	if span.is_null() || !span.ref().alloc_marked {
+		return false
+	}
+	return_span(*span)
+	*span = null<Span>()
+	return true
+}
+
+// Returns the alloc_marked spans in a cache to the heap. The closing pause does
+// this, so that tasks reach those spans again only through the slow path,
+// which sweeps a span before handing it out.
+runtime fn evict_marked_spans(cache *ThreadCache) void {
+	for i := 0; i < cached_types; i++ {
+		if evict_if_marked(&cache.spans[i]) {
+			cache.descs[i] = 0
+		}
+	}
+	for i := 0; i < class_count; i++ {
+		_ = evict_if_marked(&cache.plain_array_spans[i])
+		_ = evict_if_marked(&cache.ref_array_spans[i])
+	}
+}
+
+// Returns everything in the cache of a worker that ends.
+extern runtime fn baf_gc_free_cache(cache *ThreadCache) void {
+	empty_cache(cache)
+	for i := 1; i <= max_thread_cached_pages; i++ {
+		for !cache.large[i].is_null() {
+			o := cache.large[i].ref()
+			cache.large[i] = o.next
+			if large_cache_bytes + o.mapped_bytes <= large_cache_cap {
+				o.next = large_cache[i]
+				large_cache[i] = unsafe.ptr_of(o)
+				large_cache_bytes += o.mapped_bytes
+			} else {
+				unmap_pages(o.address(), o.mapped_bytes)
+			}
+		}
+	}
+	atomic.store(&cache.large_bytes, 0, atomic.relaxed)
+}
+
+runtime fn refill_budget() u64 {
+	if is_marking() {
+		return marking_budget // Return often enough to assist.
+	}
+	return smaller(less(gc_threshold, allocated_bytes) / 2, max_refill_budget)
+}
+
+runtime fn (cache *ThreadCache) forget_type(i i64) void {
+	cache.descs[i] = 0
+	cache.spans[i] = null<Span>()
+}
+
+// Returns the place of a type's span in the cache, or -1.
+runtime fn (cache *ThreadCache) find_type(desc u64) i64 {
+	for i := 0; i < cached_types; i++ {
+		if cache.descs[i] == desc {
+			return i
+		}
+	}
+	return -1
+}
+
+runtime fn (cache *ThreadCache) keep_type(desc u64, s *Span) void {
+	i := cache.find_type(desc)
+	if i < 0 {
+		i = cache.find_type(0)
+	}
+	if i < 0 {
+		i = cache.next_evicted
+		cache.next_evicted = (i + 1) % cached_types
+	}
+	if cache.spans[i].addr() != s.address() {
+		return_span(cache.spans[i])
+	}
+	cache.descs[i] = desc
+	cache.spans[i] = unsafe.ptr_of(s)
+}
+
+runtime fn (cache *ThreadCache) array_span(class i64, has_refs bool) *unsafe.Ptr<Span> {
+	if has_refs {
+		return &cache.ref_array_spans[class]
+	}
+	return &cache.plain_array_spans[class]
+}
+
+// The slow path of every allocation of a slot starts here, and holds the heap
+// lock after it. Returns the worker's cache, or nil in a program without tasks.
+runtime fn enter_heap(n u64) *ThreadCache {
+	lock_heap()
+	var cache *ThreadCache = nil
+	if baf_rt_threaded {
+		// The worker may have changed while this task waited for the lock.
+		cache = current_cache()
+		count_pending(cache)
+	}
+	disarm_fast_allocation()
+	sweep_locked(sweep_batch)
+	advance_cycle(n)
+	return cache
+}
+
+// Returns a span of the bucket with a free slot.
+runtime fn (b *Bucket) take_span() *Span {
+	if is_marking() {
+		// Every older span was swept before the cycle opened. Objects allocated
+		// in one now are marked, so that this cycle's sweep keeps them.
+		if !b.partial_head.is_null() {
+			s := b.partial_head.ref()
+			if s.birth_epoch != alloc_epoch {
+				s.alloc_marked = true
+			}
+			return s
+		}
+	} else if !has_pending_sweep() {
+		if !b.partial_head.is_null() {
+			return b.partial_head.ref()
+		}
+	} else {
+		objects := live_objects
+		n := allocated_bytes
+		s := b.sweep_for_span(i64(sweep_batch))
+		count_reclaimed(objects, n)
+		if s != nil {
+			return s
+		}
+	}
+	return new_span(b)
+}
+
+// Takes a free slot for an object of n bytes and clears it.
+runtime fn (s *Span) take_slot(n u64) u64 {
+	addr := s.free_list
+	if addr != 0 {
+		s.free_list = load_word(addr)
+		s.note_allocated(s.slot_of(addr))
+		clear_slot(addr, n)
+		return addr
+	}
+	slot := u64(s.cursor)
+	s.cursor++
+	s.note_allocated(slot)
+	return s.slot_address(slot)
+}
+
+// Takes a free slot for an array and returns the address of its elements.
+runtime fn (s *Span) take_array(desc unsafe.Ptr<TypeDesc>, count u64, n u64, clear bool) u64 {
+	if s.has_refs {
+		addr := s.take_slot(array_header_size + n)
+		unsafe.from_addr<ArrayHeader>(addr).store(ArrayHeader{desc: desc, count: count})
+		return addr + array_header_size
+	}
+	reused := s.free_list != 0
+	addr := s.take_slot(0)
+	if clear {
+		clear_slot(addr, n)
+	} else if reused {
+		store_word(addr, 0) // The link to the next free slot.
+	}
+	return addr
+}
+
+runtime fn (o *LargeObject) init(desc unsafe.Ptr<TypeDesc>, count u64, n u64) void {
+	o.desc = desc
+	o.count = count
+	o.payload_bytes = n
+	o.marked = 0
+	o.birth_epoch = alloc_epoch
+	o.publish()
+}
+
+runtime fn (cache *ThreadCache) add_large(o *LargeObject) void {
+	o.next = cache.new_large_head
+	cache.new_large_head = unsafe.ptr_of(o)
+	if cache.new_large_tail.is_null() {
+		cache.new_large_tail = unsafe.ptr_of(o)
+	}
+	cache.add_pending(o.payload_bytes)
+}
+
+// Takes a free mapping, and moves a few more to the worker's cache.
+runtime fn take_cached_large(cache *ThreadCache, pages i64) *LargeObject {
+	if pages > max_cached_pages || large_cache[pages].is_null() {
+		return nil
+	}
+	o := large_cache[pages].ref()
+	large_cache[pages] = o.next
+	large_cache_bytes -= o.mapped_bytes
+	if cache != nil && pages <= max_thread_cached_pages {
+		kept := cache.large_bytes
+		for i := 0; i < 8 && !large_cache[pages].is_null(); i++ {
+			extra := large_cache[pages]
+			n := extra.ref().mapped_bytes
+			if kept + n > 2097152 {
+				break
+			}
+			large_cache[pages] = extra.ref().next
+			large_cache_bytes -= n
+			extra.ref().next = cache.large[pages]
+			cache.large[pages] = extra
+			kept += n
+		}
+		atomic.store(&cache.large_bytes, kept, atomic.relaxed)
+	}
+	return o
+}
+
+// Allocates an object of n bytes with a mapping of its own.
+runtime fn alloc_large(desc unsafe.Ptr<TypeDesc>, count u64, n u64, clear bool) u64 {
+	mapped := round_up(large_header_size + n, page_size)
+	pages := i64(mapped >> page_shift)
+	clear = clear || type_has_refs(desc)
+	if baf_rt_threaded && pages <= max_thread_cached_pages {
+		cache := current_cache()
+		if cache.has_budget(n) && !cache.large[pages].is_null() {
+			o := cache.large[pages].ref()
+			cache.large[pages] = o.next
+			atomic.store(&cache.large_bytes, cache.large_bytes - mapped, atomic.relaxed)
+			if clear {
+				clear_memory(o.payload(), n)
+			}
+			o.init(desc, count, n)
+			cache.add_large(o)
+			return o.payload()
+		}
+	}
+
+	assist_marking()
+	cache := enter_heap(n)
+	o := take_cached_large(cache, pages)
+	if cache != nil {
+		cache.budget = refill_budget()
+	}
+	unlock_heap()
+
+	// Unmap at least as much as this maps.
+	_ = unmap_retired(larger(mapped, unmap_batch))
+	if o != nil {
+		if clear {
+			clear_memory(o.payload(), n)
+		}
+	} else {
+		addr := map_pages(mapped)
+		if addr == 0 && unmap_retired(all_bits) {
+			addr = map_pages(mapped)
+		}
+		if addr == 0 {
+			heap_panic("out of memory allocating large GC object")
+		}
+		o = unsafe.ref_from<LargeObject>(addr)
+		o.mapped_bytes = mapped
+	}
+	o.init(desc, count, n)
+	if cache != nil {
+		cache.add_large(o)
+	} else {
+		large_count++
+		large_mapped_bytes += mapped
+		o.next = large_objects
+		large_objects = unsafe.ptr_of(o)
+		live_objects++
+		allocated_bytes += n
+	}
+	return o.payload()
+}
+
+runtime fn alloc_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64 {
+	if count < 0 {
+		write_str(2, "panic: negative array allocation count ")
+		write_int(2, count)
+		finish(nil)
+	}
+	n := u64(count)
+	if desc.is_null() {
+		n = 0
+	} else {
+		n *= desc.ref().size
+	}
+	has_refs := type_has_refs(desc)
+	need := larger(n, 1)
+	if has_refs {
+		need += array_header_size
+	}
+	if need > max_small_bytes {
+		return alloc_large(desc, u64(count), n, clear)
+	}
+	class := class_of(need)
+	if baf_rt_threaded {
+		cache := current_cache()
+		if cache.has_budget(0) {
+			span := cache.array_span(class, has_refs)
+			if !span.is_null() {
+				s := span.ref()
+				if s.has_free() {
+					addr := s.take_array(desc, u64(count), n, clear)
+					cache.add_pending(u64(s.slot_size))
+					if !s.has_free() {
+						*span = null<Span>()
+					}
+					return addr
+				}
+				*span = null<Span>()
+			}
+		}
+	}
+
+	_ = unmap_retired(unmap_batch)
+	assist_marking()
+	cache := enter_heap(need)
+	var s *Span = nil
+	if cache != nil {
+		span := cache.array_span(class, has_refs)
+		if !span.is_null() && span.ref().has_free() {
+			s = span.ref()
+		}
+		*span = null<Span>()
+	}
+	if s == nil {
+		s = array_bucket(class, has_refs).take_span()
+	}
+	addr := s.take_array(desc, u64(count), n, clear)
+	live_objects++
+	allocated_bytes += u64(s.slot_size)
+	if cache != nil {
+		s.unlink_partial()
+		if s.has_free() {
+			*cache.array_span(class, has_refs) = unsafe.ptr_of(s)
+		}
+		cache.budget = refill_budget()
+	} else if !s.has_free() {
+		s.unlink_partial()
+	}
+	unlock_heap()
+	return addr
+}
+
+// Returns a cleared object of the type at desc.
+extern runtime fn baf_gc_alloc(desc *TypeDesc) *u8 {
+	if !baf_rt_threaded {
+		if desc != nil && unsafe.ptr_of(desc).addr() == baf_gc_fast.desc && baf_gc_fast.next < baf_gc_fast.end {
+			addr := baf_gc_fast.next
+			baf_gc_fast.next = addr + fast_slot_size
+			return unsafe.ref_from<u8>(addr)
+		}
+		return baf_gc_alloc_slow(desc)
+	}
+	if desc != nil && desc.size <= max_small_bytes {
+		cache := current_cache()
+		if cache.has_budget(0) {
+			i := cache.find_type(unsafe.ptr_of(desc).addr())
+			if i >= 0 {
+				s := unsafe.ptr_of(&cache.spans[0]).add(i).load().ref()
+				addr := s.take_slot(desc.size)
+				cache.add_pending(u64(s.payload_bytes))
+				if !s.has_free() {
+					cache.forget_type(i)
+				}
+				return unsafe.ref_from<u8>(addr)
+			}
+		}
+	}
+	return baf_gc_alloc_slow(desc)
+}
+
+@hint.NoInline{}
+extern runtime fn baf_gc_alloc_slow(desc *TypeDesc) *u8 {
+	type_desc := unsafe.ptr_of(desc)
+	key := type_desc.addr()
+	n := u64(0)
+	if desc != nil {
+		n = desc.size
+	}
+	if n > max_small_bytes {
+		return unsafe.ref_from<u8>(alloc_large(type_desc, 1, n, true))
+	}
+
+	_ = unmap_retired(unmap_batch)
+	assist_marking()
+	cache := enter_heap(larger(n, 1))
+	var s *Span = nil
+	if cache != nil && key != 0 {
+		i := cache.find_type(key)
+		if i >= 0 {
+			s = cache.spans[i].ref()
+			cache.forget_type(i)
+		}
+	}
+	if s == nil {
+		s = type_bucket(type_desc).take_span()
+	}
+	addr := s.take_slot(n)
+	live_objects++
+	allocated_bytes += n
+	if cache != nil {
+		s.unlink_partial()
+		if s.has_free() {
+			if key != 0 {
+				cache.keep_type(key, s)
+			} else {
+				s.link_partial()
+			}
+		}
+		cache.budget = refill_budget()
+	} else if !s.has_free() {
+		s.unlink_partial()
+	} else if is_marking() {
+		arm_fast_allocation(s, all_bits)
+	} else if allocated_bytes + larger(n, 1) < gc_threshold {
+		arm_fast_allocation(s, (gc_threshold - allocated_bytes - 1) / larger(n, 1))
+	}
+	unlock_heap()
+	return unsafe.ref_from<u8>(addr)
+}
+
+// Returns an array of count cleared elements.
+extern runtime fn baf_gc_alloc_array(desc *TypeDesc, count i64) *u8 {
+	return unsafe.ref_from<u8>(alloc_array(unsafe.ptr_of(desc), count, true))
+}
+
+// Leaves the elements as they are, unless they hold references.
+extern runtime fn baf_gc_alloc_array_uninit(desc *TypeDesc, count i64) *u8 {
+	return unsafe.ref_from<u8>(alloc_array(unsafe.ptr_of(desc), count, false))
+}
+
+// Returns how many bytes an allocation of n bytes takes, including any array
+// header, or n if that is too large for a slot.
+extern runtime fn baf_gc_slot_bytes(n i64) i64 {
+	if n > i64(max_small_bytes) {
+		return n
+	}
+	if n < 1 {
+		n = 1
+	}
+	return i64(class_sizes[class_of(u64(n))])
+}
+
+// Returns where the address of the newest root frame of the running task is.
+extern runtime fn baf_gc_top_slot() *u64 {
+	if baf_rt_threaded {
+		header := thread_header()
+		if header != nil && header.task != 0 {
+			return unsafe.ref_from<u64>(header.task)
+		}
+	}
+	return &baf_gc_top
+}
+
+extern runtime fn baf_gc_push_frame(frame *RootFrame) void {
+	top := baf_gc_top_slot()
+	frame.prev = *top
+	*top = unsafe.ptr_of(frame).addr()
+}
+
+extern runtime fn baf_gc_pop_frame(frame *RootFrame) void {
+	*baf_gc_top_slot() = frame.prev
+}

@@ -1,0 +1,118 @@
+// The collector's own threads, which mark while the program runs. They end with it.
+
+import (
+	"atomic"
+	"unsafe"
+)
+
+const max_markers i64 = 64
+const marker_stack_size u64 = 65536
+const marker_slice i64 = 1000000
+
+type Marker struct {
+	// First, since the thread pointer refers to it.
+	header     ThreadHeader
+	stack      u64
+	index      i64
+	// The last phase it took part in.
+	last_epoch u64
+	tid        i32
+}
+
+var markers [max_markers]Marker
+var marker_count i64
+// Changes when there is work.
+var marker_signal Flag
+var waiting_markers Flag
+
+runtime fn wake_waiting_marker() void {
+	atomic.fence(atomic.seq_cst)
+	if atomic.load(&waiting_markers.value, atomic.relaxed) > 0 {
+		signal_markers(1)
+	}
+}
+
+runtime fn signal_markers(count i32) void {
+	_ = atomic.add(&marker_signal.value, 1, atomic.seq_cst)
+	futex_wake(&marker_signal.value, count)
+}
+
+var known_cpu_count i64
+
+// Returns how many markers may run: a quarter of the CPUs, plus any that tasks leave idle.
+runtime fn marker_limit() i64 {
+	cpus := atomic.load(&known_cpu_count, atomic.relaxed)
+	if cpus == 0 {
+		cpus = cpu_count()
+		if cpus > max_markers {
+			cpus = max_markers
+		}
+		atomic.store(&known_cpu_count, cpus, atomic.relaxed)
+	}
+	share := cpus / 4
+	if share == 0 {
+		share = 1
+	}
+	idle := cpus - running_workers()
+	if idle > share {
+		return idle
+	}
+	return share
+}
+
+runtime fn (m *Marker) run() void {
+	for {
+		signal := atomic.load(&marker_signal.value, atomic.seq_cst)
+		if atomic.load(&baf_gc_marking.value, atomic.acquire) != 0 && m.index >= marker_limit() {
+			sleep_thread(marker_slice)
+			continue
+		}
+		if drain_mark_queue(false, baf_time_monotonic_ns() + marker_slice, all_bits) != 0 {
+			if m.last_epoch != alloc_epoch {
+				m.last_epoch = alloc_epoch
+				_ = atomic.add(&mark_helpers, 1, atomic.relaxed)
+			}
+			continue
+		}
+		_ = atomic.add(&hungry_markers.value, 1, atomic.relaxed)
+		for i := 0; i < 256 && atomic.load(&queue_head, atomic.relaxed) == 0; i++ {
+			atomic.spin_hint()
+		}
+		// Announce the wait before the last look, so that no push is missed.
+		_ = atomic.add(&waiting_markers.value, 1, atomic.seq_cst)
+		if atomic.load(&queue_head, atomic.seq_cst) == 0 {
+			futex_wait(&marker_signal.value, signal)
+		}
+		_ = atomic.add(&waiting_markers.value, -1, atomic.seq_cst)
+		_ = atomic.add(&hungry_markers.value, -1, atomic.relaxed)
+	}
+}
+
+runtime fn run_current_marker() void {
+	unsafe.from_addr<Marker>(thread_word(0)).ref().run()
+}
+
+runtime fn start_markers(count i64) void {
+	for marker_count < count {
+		m := &markers[marker_count]
+		m.header.self = unsafe.ptr_of(m).addr()
+		m.index = marker_count
+		m.stack = map_stack(marker_stack_size + page_size, map_private_anonymous)
+		if m.stack == 0 {
+			return // Tasks still mark by assisting.
+		}
+		if start_thread(
+			m.stack + page_size + marker_stack_size, &m.tid, m.header.self,
+			unsafe.func_addr(run_current_marker),
+		) < 0 {
+			unmap_pages(m.stack, marker_stack_size + page_size)
+			return
+		}
+		marker_count++
+	}
+}
+
+runtime fn wake_markers() void {
+	start_markers(marker_limit())
+	signal_markers(wake_all)
+}

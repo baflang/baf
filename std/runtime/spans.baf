@@ -1,0 +1,262 @@
+// Spans: where they come from, and which bucket each belongs to.
+
+import "unsafe"
+
+// Spans are carved from aligned chunks, so that one mapping serves many. The
+// kernel backs pages on first touch, so unused spans cost no memory, and each
+// span can still be unmapped on its own.
+const spans_per_chunk u64 = 64
+var chunk_next u64
+var chunk_end u64
+
+// Empty spans, linked by all_next.
+var empty_spans unsafe.Ptr<Span>
+var empty_span_count u64
+
+runtime fn new_span_memory() u64 {
+	if chunk_next == chunk_end {
+		chunk := span_size * spans_per_chunk
+		base := map_pages(chunk + span_size)
+		if base == 0 {
+			heap_panic("out of memory allocating GC span")
+		}
+		aligned := round_up(base, span_size)
+		unmap_pages(base, aligned - base)
+		unmap_pages(aligned + chunk, base + span_size - aligned)
+		chunk_next = aligned
+		chunk_end = aligned + chunk
+	}
+	span := chunk_next
+	chunk_next += span_size
+	return span
+}
+
+// Returns the address of a span with a cleared header, and cleared slots if clear is set.
+runtime fn take_empty_span(clear bool) u64 {
+	if empty_spans.is_null() {
+		return new_span_memory()
+	}
+	span := empty_spans.addr()
+	empty_spans = empty_spans.ref().all_next
+	empty_span_count--
+	n := span_data_offset
+	if clear {
+		n = span_size
+	}
+	clear_memory(span, n)
+	return span
+}
+
+runtime fn empty_span_bytes() u64 {
+	return empty_span_count * span_size
+}
+
+// Hands back empty spans until at most keep bytes remain.
+runtime fn trim_empty_spans(keep u64) void {
+	for !empty_spans.is_null() && empty_span_bytes() > keep {
+		next := empty_spans.ref().all_next
+		retire_mapping(empty_spans.addr(), span_size)
+		empty_spans = next
+		empty_span_count--
+	}
+}
+
+// A hash table from type descriptors to their buckets.
+type BucketEntry struct {
+	desc   u64
+	bucket unsafe.Ptr<Bucket>
+}
+
+const bucket_entry_size u64 = 16
+
+var type_buckets unsafe.Ptr<BucketEntry>
+var type_bucket_capacity u64
+var type_bucket_count u64
+var last_bucket_desc u64
+var last_bucket unsafe.Ptr<Bucket>
+
+var plain_array_buckets [class_count]Bucket
+var ref_array_buckets [class_count]Bucket
+var array_buckets_ready bool
+
+// Returns the entry of a type, or the empty one where it belongs.
+runtime fn find_bucket(desc u64) unsafe.Ptr<BucketEntry> {
+	hash := (desc >> 3) * 11400714819323198485
+	mask := type_bucket_capacity - 1
+	i := (hash ^ (hash >> 33)) & mask
+	for {
+		entry := type_buckets.add(i64(i))
+		if entry.ref().bucket.is_null() || entry.ref().desc == desc {
+			return entry
+		}
+		i = (i + 1) & mask
+	}
+	return type_buckets
+}
+
+runtime fn resize_type_buckets(capacity u64) void {
+	old := type_buckets
+	old_capacity := type_bucket_capacity
+	base := map_pages(capacity * bucket_entry_size)
+	if base == 0 {
+		heap_panic("out of memory in GC type bucket table")
+	}
+	type_buckets = unsafe.from_addr<BucketEntry>(base)
+	type_bucket_capacity = capacity
+	for i := 0; i < i64(old_capacity); i++ {
+		entry := old.add(i).load()
+		if !entry.bucket.is_null() {
+			find_bucket(entry.desc).store(entry)
+		}
+	}
+	unmap_pages(old.addr(), old_capacity * bucket_entry_size)
+}
+
+runtime fn type_bucket(desc unsafe.Ptr<TypeDesc>) *Bucket {
+	if !last_bucket.is_null() && desc.addr() == last_bucket_desc {
+		return last_bucket.ref()
+	}
+	if type_bucket_capacity == 0 {
+		resize_type_buckets(64)
+	} else if (type_bucket_count + 1) * 10 >= type_bucket_capacity * 7 {
+		resize_type_buckets(type_bucket_capacity * 2)
+	}
+	entry := find_bucket(desc.addr())
+	if entry.ref().bucket.is_null() {
+		block := unsafe.from_addr<Bucket>(alloc_block(u64(unsafe.size_of<Bucket>())))
+		if block.is_null() {
+			heap_panic("out of memory allocating GC span bucket")
+		}
+		class := i64(0)
+		if !desc.is_null() {
+			class = class_of(desc.ref().size)
+		}
+		block.store(Bucket{
+			desc: desc,
+			slot_size: class_sizes[class],
+			class: u8(class),
+			has_refs: type_has_refs(desc),
+		})
+		entry.store(BucketEntry{desc: desc.addr(), bucket: block})
+		type_bucket_count++
+	}
+	last_bucket_desc = desc.addr()
+	last_bucket = entry.ref().bucket
+	return last_bucket.ref()
+}
+
+runtime fn array_bucket(class i64, has_refs bool) *Bucket {
+	if !array_buckets_ready {
+		for i := 0; i < class_count; i++ {
+			plain_array_buckets[i] = Bucket{slot_size: class_sizes[i], class: u8(i), is_array: true}
+			ref_array_buckets[i] = Bucket{slot_size: class_sizes[i], class: u8(i), is_array: true, has_refs: true}
+		}
+		array_buckets_ready = true
+	}
+	if has_refs {
+		return &ref_array_buckets[class]
+	}
+	return &plain_array_buckets[class]
+}
+
+runtime fn (s *Span) link_partial() void {
+	if s.in_partial {
+		return
+	}
+	self := unsafe.ptr_of(s)
+	b := s.bucket.ref()
+	s.partial_prev = null<Span>()
+	s.partial_next = b.partial_head
+	if !b.partial_head.is_null() {
+		b.partial_head.ref().partial_prev = self
+	}
+	b.partial_head = self
+	s.in_partial = true
+}
+
+runtime fn (s *Span) unlink_partial() void {
+	if !s.in_partial {
+		return
+	}
+	if s.partial_prev.is_null() {
+		s.bucket.ref().partial_head = s.partial_next
+	} else {
+		s.partial_prev.ref().partial_next = s.partial_next
+	}
+	if !s.partial_next.is_null() {
+		s.partial_next.ref().partial_prev = s.partial_prev
+	}
+	s.partial_prev = null<Span>()
+	s.partial_next = null<Span>()
+	s.in_partial = false
+}
+
+runtime fn new_span(b *Bucket) *Span {
+	// Plain arrays are cleared as they are allocated, if at all.
+	self := unsafe.from_addr<Span>(take_empty_span(!b.is_array || b.has_refs))
+	s := self.ref()
+	s.bucket = unsafe.ptr_of(b)
+	s.desc = b.desc
+	s.data_start = self.addr() + span_data_offset
+	s.slot_size = b.slot_size
+	size := u64(b.slot_size)
+	s.slot_reciprocal = u32(((u64(1) << 32) + size - 1) / size)
+	s.class = b.class
+	s.capacity = u16((span_size - span_data_offset) / size)
+	s.is_array = b.is_array
+	s.has_refs = b.has_refs
+	s.sweep_epoch = sweep_epoch
+	s.birth_epoch = alloc_epoch
+	s.single_ref = -1
+	if !b.desc.is_null() {
+		desc := b.desc.ref()
+		s.payload_bytes = u32(desc.size)
+		if b.has_refs {
+			first := desc.ptr_offsets.load()
+			if desc.ptr_count == 1 {
+				s.single_ref = i32(first)
+			} else if desc.ptr_count == 2 {
+				s.is_pair = first == 0 && desc.ptr_offsets.add(1).load() == 8
+			}
+		}
+	}
+
+	s.all_next = all_spans
+	if !all_spans.is_null() {
+		all_spans.ref().all_prev = self
+	}
+	all_spans = self
+	publish_pages(self.addr(), span_size, self.addr())
+	span_count++
+	s.link_partial()
+	return s
+}
+
+runtime fn (s *Span) release() void {
+	s.unlink_partial()
+	if s.all_prev.is_null() {
+		all_spans = s.all_next
+	} else {
+		s.all_prev.ref().all_next = s.all_next
+	}
+	if !s.all_next.is_null() {
+		s.all_next.ref().all_prev = s.all_prev
+	}
+	publish_pages(s.address(), span_size, 0)
+	span_count--
+	if empty_span_bytes() < span_cache_cap {
+		s.all_next = empty_spans
+		empty_spans = unsafe.ptr_of(s)
+		empty_span_count++
+	} else {
+		retire_mapping(s.address(), span_size)
+	}
+}
+
+runtime fn span_table_bytes() u64 {
+	n := type_bucket_count * u64(unsafe.size_of<Bucket>())
+	if type_bucket_capacity > 0 {
+		n += round_up(type_bucket_capacity * bucket_entry_size, page_size)
+	}
+	return n
+}

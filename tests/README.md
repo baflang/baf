@@ -205,8 +205,7 @@ open file descriptor count before and after.
 ```
 
 To check the same code under constant concurrent collection and full mark
-verification, build the compiler with CMake's `-DBAF_GC_VERIFY=ON` and
-run the TLS package tests with that compiler.
+verification, run any of these with `BAF_GC_VERIFY=1` in the environment.
 
 ## Compile errors
 

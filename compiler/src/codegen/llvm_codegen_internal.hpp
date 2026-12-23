@@ -210,7 +210,6 @@ private:
     // Finalizes the compile units and repairs locations that later passes left out or moved.
     void finish_debug_info();
 
-    bool link_embedded_runtime();
     bool link_runtime_bitcode();
     void share_runtime_symbols();
     bool is_shared_runtime(size_t pkg_id, const FuncDecl& fn) const;

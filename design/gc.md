@@ -16,13 +16,13 @@ Concurrent marking removed that cost from the pause. With four CPUs and a 2 GiB 
 
 ## Heap metadata and reclamation
 
-- A two-level page directory maps every 4 KiB heap page to its span or large object. Markers and barriers read it without locks. An entry is published before any object on the page becomes reachable, and it is cleared during sweeping, which never overlaps marking. [Page directory](../runtime/src/gc_spans.cpp)
+- A two-level page directory maps every 4 KiB heap page to its span or large object. Markers and barriers read it without locks. An entry is published before any object on the page becomes reachable, and it is cleared during sweeping, which never overlaps marking. [Page directory](../std/runtime/heap.baf)
 - Use a sweep generation per span and separate allocation and mark state. An allocator may claim a span after its previous sweep has completed. Sweep partial spans lazily at refill and run a bounded background sweeper to replenish free spans. Reclaim wholly dead spans without touching individual payloads. Move dead large mappings onto a retirement queue and unmap them outside the heap lock after readers release them. Keep queued memory in the footprint until it is decommitted or released.
-- Allocate small spans from larger address reservations so the runtime can batch page operations. Prefer filling existing partial spans and return empty page runs to the OS. Track committed page use, reusable space, and stranded space within partially occupied spans. [Span allocator](../runtime/src/gc_spans.cpp) · [Sweeping](../runtime/src/gc_sweep.cpp)
+- Allocate small spans from larger address reservations so the runtime can batch page operations. Prefer filling existing partial spans and return empty page runs to the OS. Track committed page use, reusable space, and stranded space within partially occupied spans. [Span allocator](../std/runtime/spans.baf) · [Sweeping](../std/runtime/sweep.baf)
 
 ## Marking while tasks run
 
-The collector keeps everything that was reachable when the cycle opened, plus everything allocated since. This is snapshot-at-the-beginning marking. Roots are scanned once, so stacks need no barrier and no second scan. [Marking](../runtime/src/gc_mark.cpp) · [Cycle control](../runtime/src/gc.cpp)
+The collector keeps everything that was reachable when the cycle opened, plus everything allocated since. This is snapshot-at-the-beginning marking. Roots are scanned once, so stacks need no barrier and no second scan. [Marking](../std/runtime/mark.baf) · [Cycle control](../std/runtime/collect.baf)
 
 1. **Opening pause.** Flush allocation caches, start a new allocation epoch, enable the barrier, and queue every object referenced by globals, runtime-held roots, and the frames of tasks running on workers. A heap that marks within 20 µs finishes here, unless the previous cycle had to run concurrently.
 2. **Parked task frames.** A task's frames change only while it runs, so the frames of every other task are scanned after the pause and still match the snapshot. Markers claim them in batches when the mark queue runs dry. A worker that resumes a task scans it first if no marker has yet. The cycle cannot close until every task is scanned. The opening pause therefore stays short however many tasks are parked. [Scheduler](../runtime/src/tasks.cpp)
@@ -32,7 +32,7 @@ The collector keeps everything that was reachable when the cycle opened, plus ev
 6. **Work distribution.** Dedicated threads mark on a share of the CPUs and on idle ones, including in programs that never spawn a task. Large arrays, including map tables, are split into ranges. Threads donate part of their local stack when others run out.
 7. **Closing pause.** Flush the barrier buffers and drain what they hold, for at most 50 µs. If work remains, tasks resume and marking continues.
 
-Configure with `-DBAF_GC_VERIFY=ON` to collect constantly and compare every cycle with a full trace in the closing pause. The build panics and names the type if a reachable object was left unmarked. Native code that overwrites managed references must call `baf_gc_shade_words` first. Set `BAF_GC_TRACE=1` in the environment to print one line per completed cycle to stderr. The line gives the opening pause, the time to stop tasks, the root scan and its root words, and the total pause.
+Set `BAF_GC_VERIFY=1` in the environment of a program to collect constantly and compare every cycle with a full trace in the closing pause. The program panics and names the type if a reachable object was left unmarked. Native code that overwrites managed references must call `baf_gc_shade_words` first. Set `BAF_GC_TRACE=1` in the environment to print one line per completed cycle to stderr. The line gives the opening pause, the time to stop tasks, the root scan and its root words, and the total pause.
 
 ## Pace for both scan work and memory
 

@@ -1,0 +1,220 @@
+// Sweeping: turns objects that the last cycle left unmarked into free storage.
+// Allocation and idle workers do it bit by bit after the cycle.
+
+import (
+	"atomic"
+	"math"
+	"unsafe"
+)
+
+// The next span and large object to sweep.
+var span_sweep_cursor unsafe.Ptr<Span>
+var large_sweep_cursor unsafe.Ptr<LargeObject>
+// Whether any are left. Read without the lock.
+var sweep_pending bool
+
+runtime fn has_pending_sweep() bool {
+	return atomic.load(&sweep_pending, atomic.relaxed)
+}
+
+runtime fn uncount(objects u64, n u64) void {
+	live_objects = less(live_objects, objects)
+	allocated_bytes = less(allocated_bytes, n)
+}
+
+// Returns whether the span remains in use.
+runtime fn (s *Span) sweep() bool {
+	if s.birth_epoch == alloc_epoch {
+		return true // Born during marking, and possibly in use by a worker's cache.
+	}
+	s.alloc_marked = false
+	words := (i64(s.cursor) + 63) >> 6
+	object_bytes := u64(s.payload_bytes)
+	if s.is_array {
+		object_bytes = u64(s.slot_size)
+	}
+	alloc_bits := unsafe.ptr_of(&s.alloc_bits).cast<u64>()
+	mark_bits := unsafe.ptr_of(&s.mark_bits).cast<u64>()
+	marked := u64(0)
+	for w := 0; w < words; w++ {
+		marked |= mark_bits.add(w).load()
+	}
+	if marked == 0 {
+		uncount(u64(s.live_count), u64(s.live_count) * object_bytes)
+		s.release()
+		return false
+	}
+
+	freed := u64(0)
+	for w := 0; w < words; w++ {
+		marks := mark_bits.add(w).load()
+		dead := alloc_bits.add(w).load() & (marks ^ all_bits)
+		alloc_bits.add(w).store(marks)
+		mark_bits.add(w).store(0)
+		for dead != 0 {
+			slot := u64(w << 6) + math.trailing_zeros(dead)
+			dead &= dead - 1
+			addr := s.slot_address(slot)
+			store_word(addr, s.free_list)
+			s.free_list = addr
+			freed++
+		}
+	}
+	uncount(freed, freed * object_bytes)
+	s.live_count -= u16(freed)
+	if freed > 0 {
+		s.link_partial()
+	}
+	return true
+}
+
+// Sweeps a span if this cycle has not. Returns whether it remains in use.
+runtime fn (s *Span) sweep_once() bool {
+	if s.address() == span_sweep_cursor.addr() {
+		span_sweep_cursor = s.all_next
+	}
+	if s.sweep_epoch == sweep_epoch {
+		return true
+	}
+	s.sweep_epoch = sweep_epoch
+	return s.sweep()
+}
+
+// Returns whether the object remains in use.
+runtime fn (o *LargeObject) sweep() bool {
+	if o.marked != 0 || o.birth_epoch == alloc_epoch {
+		o.marked = 0
+		return true
+	}
+	large_count--
+	large_mapped_bytes -= o.mapped_bytes
+	publish_pages(o.address(), o.mapped_bytes, 0)
+	uncount(1, o.payload_bytes)
+	pages := i64(o.mapped_bytes >> page_shift)
+	if pages <= max_cached_pages &&
+		large_cache_bytes + thread_large_cache_bytes + o.mapped_bytes <= large_cache_cap {
+		o.next = large_cache[pages]
+		large_cache[pages] = unsafe.ptr_of(o)
+		large_cache_bytes += o.mapped_bytes
+	} else {
+		retire_mapping(o.address(), o.mapped_bytes)
+	}
+	return false
+}
+
+// Runs in the closing pause.
+runtime fn start_sweep() void {
+	sweep_epoch++
+	span_sweep_cursor = all_spans
+	large_sweep_cursor = large_objects
+	large_objects = null<LargeObject>()
+	atomic.store(&sweep_pending, !span_sweep_cursor.is_null() || !large_sweep_cursor.is_null(), atomic.relaxed)
+}
+
+// Sweeps up to limit spans and large objects.
+runtime fn sweep_some(limit u64) void {
+	for !large_sweep_cursor.is_null() && limit > 0 {
+		o := large_sweep_cursor
+		large_sweep_cursor = o.ref().next
+		if o.ref().sweep() {
+			o.ref().next = large_objects
+			large_objects = o
+		}
+		limit--
+	}
+	for !span_sweep_cursor.is_null() && limit > 0 {
+		_ = span_sweep_cursor.ref().sweep_once()
+		limit--
+	}
+	if span_sweep_cursor.is_null() && large_sweep_cursor.is_null() {
+		atomic.store(&sweep_pending, false, atomic.relaxed)
+	}
+}
+
+// Sweeps up to limit spans of a bucket, until one has free slots. Returns nil if none has.
+runtime fn (b *Bucket) sweep_for_span(limit i64) *Span {
+	for i := 0; i < limit && !b.partial_head.is_null(); i++ {
+		s := b.partial_head.ref()
+		if s.sweep_once() {
+			return s
+		}
+	}
+	return nil
+}
+
+// Unmapping takes long, so it happens outside of the heap lock and of pauses:
+// freed mappings wait here for the next thread that can do it.
+type RetiredMapping struct {
+	next u64
+	size u64
+}
+
+const unmap_batch u64 = 1048576
+
+var retired_mutex Mutex
+var retired_head u64
+var retired_ready bool
+var retired_total u64
+
+runtime fn retire_mapping(addr u64, n u64) void {
+	retired_mutex.lock()
+	unsafe.from_addr<RetiredMapping>(addr).store(RetiredMapping{next: retired_head, size: n})
+	retired_head = addr
+	_ = atomic.add(&retired_total, n, atomic.relaxed)
+	atomic.store(&retired_ready, true, atomic.relaxed)
+	retired_mutex.unlock()
+}
+
+runtime fn has_retired_mappings() bool {
+	return atomic.load(&retired_ready, atomic.relaxed)
+}
+
+runtime fn retired_bytes() u64 {
+	return atomic.load(&retired_total, atomic.relaxed)
+}
+
+// Unmaps retired mappings until at least goal bytes are gone. Returns whether there were any.
+runtime fn unmap_retired(goal u64) bool {
+	if !has_retired_mappings() {
+		return false
+	}
+	retired_mutex.lock()
+	first := retired_head
+	last := u64(0)
+	n := u64(0)
+	for retired_head != 0 && n < goal {
+		last = retired_head
+		mapping := unsafe.from_addr<RetiredMapping>(last).ref()
+		n += mapping.size
+		retired_head = mapping.next
+	}
+	if last != 0 {
+		store_word(last, 0)
+	}
+	atomic.store(&retired_ready, retired_head != 0, atomic.relaxed)
+	retired_mutex.unlock()
+	if last == 0 {
+		return false
+	}
+
+	// Nothing else refers to these mappings now.
+	set_reclaiming(true)
+	for first != 0 {
+		mapping := unsafe.from_addr<RetiredMapping>(first).load()
+		unmap_pages(first, mapping.size)
+		first = mapping.next
+	}
+	_ = atomic.add(&retired_total, 0 - n, atomic.relaxed)
+	set_reclaiming(false)
+	return true
+}
+
+// For idle workers: whether there is anything that baf_gc_reclaim could do.
+extern runtime fn baf_gc_can_reclaim() bool {
+	return has_retired_mappings() || has_pending_sweep()
+}
+
+// Unmaps or sweeps a little. Returns false if there was nothing to do.
+extern runtime fn baf_gc_reclaim() bool {
+	return unmap_retired(unmap_batch) || assist_sweep()
+}

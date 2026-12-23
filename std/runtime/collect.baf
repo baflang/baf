@@ -1,0 +1,486 @@
+// The collection cycle, and when it runs.
+
+import (
+	"atomic"
+	"unsafe"
+)
+
+const min_heap_goal u64 = 4194304
+// With BAF_GC_VERIFY=1, the heap is collected all the time.
+const verified_heap_goal u64 = 65536
+const min_runway u64 = 1048576
+const max_refill_budget u64 = 1048576
+const marking_budget u64 = 131072
+const sweep_batch u64 = 64
+const catch_up_sweep_batch u64 = 1024
+// Heaps with up to this many spans and large objects are swept in the closing pause.
+const small_heap u64 = 128
+// A heap that marks within this time never leaves the opening pause.
+const opening_mark_ns i64 = 20000
+const closing_mark_ns i64 = 50000
+const assist_ns i64 = 500000
+const forced_slice_ns i64 = 1000000
+const forced_yield_ns i64 = 10000
+
+// What one cycle did. std/gc and tests read it.
+type CycleStats struct {
+	collection       u64
+	pause_ns         u64
+	stop_ns          u64
+	prepare_ns       u64
+	roots_ns         u64
+	mark_ns          u64
+	sweep_ns         u64
+	large_sweep_ns   u64
+	mark_workers     u64
+	retired_bytes    u64
+	lazy_sweep_spans u64
+	lazy_sweep_large u64
+}
+
+var cycle CycleStats
+var last_cycle CycleStats
+var open_pause_ns u64
+var mark_started i64
+var collections u64
+
+// Pacing. A cycle opens at the threshold, so that marking finishes near the goal.
+var heap_goal u64 = min_heap_goal
+var gc_threshold u64 = min_heap_goal
+var heap_floor u64 = min_heap_goal
+// The part of the room below the goal to leave for marking, in thousandths.
+var runway_permille u64 = 300
+var opened_at_bytes u64
+// Allocated while the last cycle marked, and kept without being traced.
+var newborn_bytes u64
+var assist_runway u64 = min_runway
+var expected_work u64
+var last_work u64
+// Whether the last cycle finished within the opening pause.
+var marked_in_pause bool = true
+var swept_bytes u64
+var reclaimed_objects u64
+var reclaimed_bytes u64
+
+// Settings. The heap may grow by goal_percent of what the last cycle traced
+// before the next one completes, or without bound if it is goal_off. A memory
+// limit caps the goal so that committed memory stays under it, as long as the
+// live heap leaves room.
+const goal_off i64 = -1
+const default_goal_percent i64 = 100
+var goal_percent i64 = default_goal_percent
+// 0 for none.
+var memory_limit u64
+// Committed bytes beyond those counted as allocated, when the last cycle closed.
+var overhead_bytes u64
+
+runtime fn cache_cap(headroom u64, most u64) u64 {
+	// Without a goal or a limit, the headroom is unbounded.
+	if headroom > most {
+		return most
+	}
+	return smaller(larger(headroom * 3, 1048576), most)
+}
+
+runtime fn set_heap_goal(live u64) void {
+	goal := all_bits
+	if goal_percent != goal_off {
+		// Grow by the goal percent of what was proven reachable. Newborn storage
+		// may be mostly garbage, so count it only as far as needed to leave room
+		// to allocate.
+		percent := u64(goal_percent)
+		traced := less(live, newborn_bytes)
+		goal = larger(traced + traced / 100 * percent, live + live / 200 * percent)
+		goal = larger(goal, larger(heap_floor / 100 * percent, smaller(min_runway, heap_floor)))
+	}
+	if memory_limit != 0 {
+		// Past the limit, keep enough room that collection does not run continuously.
+		runway := larger(live / 16, min_runway)
+		goal = smaller(goal, larger(less(memory_limit, overhead_bytes), live + runway))
+	}
+	heap_goal = goal
+	headroom := less(goal, live)
+	gc_threshold = goal - headroom / 1000 * runway_permille
+	// Cache freed storage for reuse in proportion to the room the goal leaves,
+	// so that caches shrink with a small heap or a tight memory limit. Reuse
+	// spares page faults: at 1x headroom, gc_alloc ran 47% slower.
+	large_cache_cap = cache_cap(headroom, max_large_cache_bytes)
+	span_cache_cap = cache_cap(headroom, max_span_cache_bytes)
+	// The cache may have filled under a larger goal. Hand back the excess.
+	trim_empty_spans(span_cache_cap)
+}
+
+runtime fn committed_bytes() u64 {
+	return span_count * span_size + empty_span_bytes() + large_mapped_bytes + large_cache_bytes +
+		thread_large_cache_bytes + retired_bytes()
+}
+
+// Hands back cached mappings. Workers keep those in their own caches.
+runtime fn trim_heap_caches() void {
+	trim_empty_spans(0)
+	for i := 0; i <= max_cached_pages; i++ {
+		for !large_cache[i].is_null() {
+			o := large_cache[i].ref()
+			large_cache[i] = o.next
+			retire_mapping(o.address(), o.mapped_bytes)
+		}
+	}
+	large_cache_bytes = 0
+}
+
+runtime fn add_large_cache_bytes(cache *ThreadCache) void {
+	thread_large_cache_bytes += atomic.load(&cache.large_bytes, atomic.relaxed)
+}
+
+runtime fn update_thread_large_cache_bytes() void {
+	thread_large_cache_bytes = 0
+	each_cache(unsafe.func_addr(add_large_cache_bytes))
+}
+
+// Counts what a sweep reclaimed since the heap had these totals.
+runtime fn count_reclaimed(objects_before u64, bytes_before u64) void {
+	reclaimed := bytes_before - allocated_bytes
+	reclaimed_objects += objects_before - live_objects
+	reclaimed_bytes += reclaimed
+	swept_bytes -= reclaimed
+	if !has_pending_sweep() {
+		set_heap_goal(swept_bytes)
+	}
+}
+
+runtime fn sweep_locked(limit u64) void {
+	if has_pending_sweep() {
+		objects := live_objects
+		n := allocated_bytes
+		update_thread_large_cache_bytes()
+		sweep_some(limit)
+		count_reclaimed(objects, n)
+	}
+}
+
+// Sweeps some of what the last cycle left. Returns false if that is nothing.
+runtime fn assist_sweep() bool {
+	if !has_pending_sweep() {
+		return false
+	}
+	lock_heap()
+	sweep_locked(sweep_batch)
+	unlock_heap()
+	return true
+}
+
+runtime fn begin_pause() i64 {
+	started := baf_time_monotonic_ns()
+	stop_world()
+	cycle.stop_ns += u64(baf_time_monotonic_ns() - started)
+	return started
+}
+
+runtime fn end_pause(started i64) void {
+	resume_world()
+	cycle.pause_ns += u64(baf_time_monotonic_ns() - started)
+}
+
+// Runs in a pause once nothing is left to mark.
+runtime fn close_cycle() void {
+	started := baf_time_monotonic_ns()
+	cycle.mark_ns = u64(started - mark_started)
+	cycle.mark_workers = larger(atomic.load(&mark_helpers, atomic.relaxed), 1)
+	close_mark_phase()
+
+	each_cache(unsafe.func_addr(count_pending))
+	each_cache(unsafe.func_addr(evict_marked_spans))
+	disarm_fast_allocation()
+	update_thread_large_cache_bytes()
+	if gc_verify {
+		verify_marks()
+	}
+
+	last_work = atomic.load(&work_done.value, atomic.relaxed)
+	allocated := less(allocated_bytes, opened_at_bytes)
+	// Leave a quarter more room than this cycle used, and smooth over cycles.
+	wanted := smaller(allocated, all_bits / 1250) * 1250 / larger(less(heap_goal, swept_bytes), 1)
+	runway_permille = (runway_permille + smaller(larger(wanted, 50), 700)) / 2
+
+	record_cycle_footprint()
+	committed := committed_bytes()
+	overhead_bytes = less(committed, allocated_bytes)
+	if memory_limit != 0 && committed > memory_limit {
+		trim_heap_caches()
+	}
+
+	objects := live_objects
+	n := allocated_bytes
+	start_sweep()
+	if span_count <= small_heap && large_count <= small_heap {
+		sweep_some(all_bits)
+	} else {
+		cycle.lazy_sweep_spans = span_count
+		cycle.lazy_sweep_large = large_count
+	}
+	reclaimed_objects += objects - live_objects
+	reclaimed_bytes += n - allocated_bytes
+	swept_bytes = allocated_bytes
+	newborn_bytes = allocated
+	set_heap_goal(allocated_bytes)
+	collections++
+	cycle.collection = collections
+	cycle.retired_bytes = retired_bytes()
+	cycle.sweep_ns = u64(baf_time_monotonic_ns() - started)
+}
+
+runtime fn publish_cycle() void {
+	last_cycle = cycle
+	if gc_trace {
+		trace_cycle()
+	}
+}
+
+runtime fn open_cycle() void {
+	cycle = CycleStats{}
+	started := begin_pause()
+	stopped := baf_time_monotonic_ns()
+	disarm_fast_allocation()
+	each_cache(unsafe.func_addr(empty_cache))
+	opened_at_bytes = allocated_bytes
+	assist_runway = larger(less(heap_goal, opened_at_bytes), larger(opened_at_bytes / 16, min_runway))
+	// The heap holds both live objects and garbage. Expect a little more work
+	// than last time, and at least half of everything allocated.
+	expected_work = larger(last_work + last_work / 4, live_objects / 2)
+	flushed := baf_time_monotonic_ns()
+	cycle.prepare_ns = u64(flushed - stopped)
+
+	open_mark_phase()
+	scan_roots()
+	mark_started = baf_time_monotonic_ns()
+	cycle.roots_ns = u64(mark_started - flushed)
+	closed := false
+	if !gc_verify {
+		if marked_in_pause {
+			_ = drain_mark_queue(false, mark_started + opening_mark_ns, all_bits)
+		}
+		if mark_queue_idle() {
+			close_cycle()
+			marked_in_pause = true
+			closed = true
+		}
+	}
+	end_pause(started)
+	open_pause_ns = cycle.pause_ns
+	if closed {
+		publish_cycle()
+	} else {
+		wake_markers()
+	}
+}
+
+runtime fn flush_cache_shaded(cache *ThreadCache) void {
+	cache.shaded.flush()
+}
+
+// Collects the last shaded objects. If they lead to more work than the pause
+// allows, marking goes on. Each attempt shrinks what the snapshot has left.
+runtime fn try_close_cycle() void {
+	started := begin_pause()
+	each_cache(unsafe.func_addr(flush_cache_shaded))
+	main_shaded.flush()
+	_ = drain_mark_queue(false, baf_time_monotonic_ns() + closing_mark_ns, all_bits)
+	closed := mark_queue_idle()
+	if closed {
+		close_cycle()
+		marked_in_pause = cycle.mark_ns <= u64(opening_mark_ns)
+	}
+	end_pause(started)
+	if closed {
+		publish_cycle()
+	} else {
+		wake_markers()
+	}
+}
+
+runtime fn is_marking() bool {
+	return atomic.load(&baf_gc_marking.value, atomic.relaxed) != 0
+}
+
+// Opens or closes a cycle if it is time to, before n more bytes are allocated.
+runtime fn advance_cycle(n u64) void {
+	if is_marking() {
+		if mark_queue_idle() {
+			try_close_cycle()
+		}
+		return
+	}
+	if allocated_bytes + n < gc_threshold {
+		return
+	}
+	// Finish the last sweep in steps before opening another cycle.
+	sweep_locked(catch_up_sweep_batch)
+	if !has_pending_sweep() && allocated_bytes + n >= gc_threshold {
+		open_cycle()
+	}
+}
+
+// Traces in proportion to what has been allocated since the cycle opened, so
+// that allocation cannot outrun marking. Runs without the heap lock.
+runtime fn assist_marking() void {
+	if !is_marking() {
+		return
+	}
+	grown := less(atomic.load(&allocated_bytes, atomic.relaxed), opened_at_bytes)
+	progress := f64(grown) / f64(assist_runway)
+	// Past the goal, every allocation that gets here pays for a full assist.
+	work := all_bits
+	if progress <= 1.0 {
+		work = less(u64(progress * f64(expected_work)), atomic.load(&work_done.value, atomic.relaxed))
+	}
+	if work > 0 {
+		_ = drain_mark_queue(true, baf_time_monotonic_ns() + assist_ns, work)
+	}
+}
+
+// Takes a step of a forced collection. Returns whether target collections are done.
+runtime fn advance_to(target *u64) bool {
+	lock_heap()
+	if *target == 0 {
+		*target = collections + 1
+		if is_marking() {
+			*target = *target + 1
+		}
+	}
+	if is_marking() {
+		if mark_queue_idle() {
+			try_close_cycle()
+		}
+	} else if collections < *target {
+		sweep_locked(all_bits)
+		open_cycle()
+	}
+	done := !is_marking() && collections >= *target
+	if done {
+		sweep_locked(all_bits)
+	}
+	unlock_heap()
+	return done
+}
+
+// Finishes any open cycle, then runs a whole one, so that everything
+// unreachable at the call is found. Other tasks keep running.
+extern runtime fn baf_gc_collect() void {
+	target := u64(0)
+	for !advance_to(&target) {
+		_ = drain_mark_queue(true, baf_time_monotonic_ns() + forced_slice_ns, all_bits)
+		// Let other tasks and the markers run between slices. The deadline has to
+		// be in the future, or this task resumes before the timers are polled.
+		if baf_rt_threaded {
+			baf_task_sleep_ns(forced_yield_ns)
+		}
+		yield_thread()
+	}
+	_ = unmap_retired(all_bits)
+}
+
+// What the heap's totals would be if every worker's allocations were counted now.
+runtime fn exact_totals() (u64, u64) {
+	lock_heap()
+	sweep_locked(all_bits)
+	disarm_fast_allocation()
+	objects, n := pending_allocations()
+	objects += live_objects
+	n += allocated_bytes
+	unlock_heap()
+	return objects, n
+}
+
+extern runtime fn baf_gc_live_objects() i64 {
+	objects, _ := exact_totals()
+	return i64(objects)
+}
+
+extern runtime fn baf_gc_bytes_allocated() i64 {
+	_, n := exact_totals()
+	return i64(n)
+}
+
+// Stores how many objects and bytes the program has allocated so far.
+extern runtime fn baf_gc_allocation_totals(objects_out *u64, bytes_out *u64) void {
+	lock_heap()
+	stop_world()
+	objects, n := pending_allocations()
+	fast := fast_allocations()
+	*objects_out = live_objects + reclaimed_objects + objects + fast
+	*bytes_out = allocated_bytes + reclaimed_bytes + n + fast * fast_payload_bytes
+	resume_world()
+	unlock_heap()
+}
+
+extern runtime fn baf_gc_collections() i64 {
+	lock_heap()
+	n := collections
+	unlock_heap()
+	return i64(n)
+}
+
+extern runtime fn baf_gc_last_cycle(out *CycleStats) void {
+	lock_heap()
+	*out = last_cycle
+	unlock_heap()
+}
+
+// Makes the next cycle open once n bytes are allocated.
+extern runtime fn baf_gc_set_threshold(n i64) void {
+	lock_heap()
+	sweep_locked(all_bits)
+	stop_world()
+	disarm_fast_allocation()
+	each_cache(unsafe.func_addr(empty_cache))
+	gc_threshold = 1
+	if n > 0 {
+		gc_threshold = u64(n)
+	}
+	resume_world()
+	unlock_heap()
+}
+
+runtime fn apply_settings(percent i64, limit u64) void {
+	goal_percent = percent
+	memory_limit = limit
+	if !is_marking() && !has_pending_sweep() {
+		set_heap_goal(swept_bytes)
+	}
+}
+
+extern runtime fn baf_gc_set_goal_percent(percent i64) i64 {
+	lock_heap()
+	previous := goal_percent
+	if percent < 0 {
+		percent = goal_off
+	}
+	apply_settings(percent, memory_limit)
+	unlock_heap()
+	return previous
+}
+
+extern runtime fn baf_gc_set_memory_limit(n i64) i64 {
+	lock_heap()
+	previous := i64(memory_limit)
+	if n < 0 {
+		n = 0
+	}
+	apply_settings(goal_percent, u64(n))
+	unlock_heap()
+	return previous
+}
+
+extern runtime fn baf_install_overflow_handler() void
+
+extern runtime fn baf_rt_init() void {
+	init_size_classes()
+	baf_install_overflow_handler()
+}
+
+// Runs once main has returned. The kernel frees the memory when the program exits.
+extern runtime fn baf_rt_shutdown() void {
+	if gc_footprint {
+		report_exit_footprint()
+	}
+}

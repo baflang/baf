@@ -304,6 +304,27 @@ void futex_wake(int32_t* word, int32_t count) {
     __builtin_trap();
 }
 
+[[noreturn]] void panic_errno(const char* msg, int64_t val, bool has_val) {
+    int64_t len = 0;
+    while (msg[len] != '\0') {
+        ++len;
+    }
+    (void)baf_sys_write(2, msg, len);
+    if (has_val) {
+        char digits[24];
+        int pos = sizeof(digits);
+        do {
+            digits[--pos] = static_cast<char>('0' + val % 10);
+            val /= 10;
+        } while (val > 0);
+        (void)baf_sys_write(2, digits + pos, sizeof(digits) - pos);
+    }
+    (void)baf_sys_write(2, "\n", 1);
+    baf_rt_traceback(nullptr);
+    baf_sys_exit(1);
+    __builtin_trap();
+}
+
 } // namespace baf_thread_detail
 
 extern "C" {

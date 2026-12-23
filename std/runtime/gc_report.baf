@@ -1,0 +1,270 @@
+// Reports of what the collector does: a line per cycle, and where the heap's
+// committed memory goes.
+
+import (
+	"hint"
+	"sys"
+	"unsafe"
+)
+
+// std/gc documents these. Every byte of span_bytes and large_mapped_bytes is
+// in exactly one of the categories under it. In a snapshot from the close of a
+// cycle, before sweeping, an object counts as live if it was marked or
+// allocated during the cycle, and as garbage otherwise. In any other snapshot
+// there are no marks to read, and every allocated object counts as live.
+type Footprint struct {
+	collection             u64
+	at_close               u64
+	heap_goal_bytes        u64
+	span_count             u64
+	span_bytes             u64
+	small_live_bytes       u64
+	small_garbage_bytes    u64
+	small_rounding_bytes   u64
+	small_free_bytes       u64
+	span_overhead_bytes    u64
+	large_count            u64
+	large_mapped_bytes     u64
+	large_live_bytes       u64
+	large_garbage_bytes    u64
+	large_rounding_bytes   u64
+	empty_span_cache_bytes u64
+	large_cache_bytes      u64
+	retired_bytes          u64
+	metadata_bytes         u64
+}
+
+// The largest footprint at the close of a cycle.
+var peak_footprint Footprint
+// The collection at exit runs after main has returned, when nothing the
+// program built is reachable, so it is not a candidate for the peak.
+var footprint_done bool
+
+runtime fn (f *Footprint) committed() u64 {
+	return f.span_bytes + f.large_mapped_bytes + f.empty_span_cache_bytes + f.large_cache_bytes + f.retired_bytes +
+		f.metadata_bytes
+}
+
+runtime fn (f *Footprint) add_span(s *Span, at_close bool) void {
+	slot_size := u64(s.slot_size)
+	f.span_count++
+	f.span_bytes += span_size
+	f.span_overhead_bytes += span_size - u64(s.capacity) * slot_size
+	marks_matter := at_close && s.birth_epoch != alloc_epoch
+	for slot := u64(0); slot < u64(s.capacity); slot++ {
+		if slot >= u64(s.cursor) || !has_bit(&s.alloc_bits, slot) {
+			f.small_free_bytes += slot_size
+			continue
+		}
+		if marks_matter && !has_bit(&s.mark_bits, slot) {
+			f.small_garbage_bytes += slot_size
+			continue
+		}
+		payload := u64(s.payload_bytes)
+		if s.is_array {
+			// A plain array records no length, so its whole slot counts.
+			payload = slot_size
+			if s.has_refs {
+				header := unsafe.from_addr<ArrayHeader>(s.slot_address(slot)).ref()
+				payload = header.count * header.desc.ref().size
+			}
+		}
+		payload = smaller(payload, slot_size)
+		f.small_live_bytes += payload
+		f.small_rounding_bytes += slot_size - payload
+	}
+}
+
+runtime fn take_footprint(f *Footprint, at_close bool) void {
+	*f = Footprint{}
+	if at_close {
+		f.at_close = 1
+	}
+	for span := all_spans; !span.is_null(); span = span.ref().all_next {
+		f.add_span(span.ref(), at_close)
+	}
+	for object := large_objects; !object.is_null(); object = object.ref().next {
+		o := object.ref()
+		f.large_count++
+		f.large_mapped_bytes += o.mapped_bytes
+		if at_close && o.marked == 0 && o.birth_epoch != alloc_epoch {
+			f.large_garbage_bytes += o.mapped_bytes
+			continue
+		}
+		f.large_live_bytes += o.payload_bytes
+		f.large_rounding_bytes += o.mapped_bytes - o.payload_bytes
+	}
+	f.empty_span_cache_bytes = empty_span_bytes()
+	f.large_cache_bytes = large_cache_bytes + thread_large_cache_bytes
+	f.retired_bytes = retired_bytes()
+	// One directory word per heap page. Count the pages those words are on.
+	pages := (f.span_bytes + f.large_mapped_bytes + f.empty_span_cache_bytes + f.large_cache_bytes) >> page_shift
+	f.metadata_bytes = span_table_bytes() + round_up(larger(pages * 8, 1), page_size)
+}
+
+runtime fn record_cycle_footprint() void {
+	if !gc_footprint || footprint_done {
+		return
+	}
+	var f Footprint
+	take_footprint(&f, true)
+	f.collection = collections + 1
+	f.heap_goal_bytes = heap_goal
+	if f.committed() > peak_footprint.committed() {
+		peak_footprint = f
+	}
+}
+
+extern runtime fn baf_gc_footprint(f *Footprint) void {
+	lock_heap()
+	sweep_locked(all_bits)
+	stop_world()
+	disarm_fast_allocation()
+	each_cache(unsafe.func_addr(count_pending))
+	update_thread_large_cache_bytes()
+	take_footprint(f, false)
+	f.collection = collections
+	f.heap_goal_bytes = heap_goal
+	resume_world()
+	unlock_heap()
+}
+
+runtime fn (o *Output) write_count(v u64) void {
+	o.write_integer(v, "", FormatSpec{prec: -1})
+}
+
+// Writes n in MiB with two decimals, in a field 14 wide.
+runtime fn (o *Output) write_mib(n u64) void {
+	hundredths := (n * 100 + 524288) >> 20
+	o.write_integer(hundredths / 100, "", FormatSpec{width: 11, prec: -1})
+	o.write_str(".")
+	o.write_integer(hundredths % 100, "", FormatSpec{width: 2, zero: true, prec: -1})
+}
+
+// Writes s in a field 34 wide.
+runtime fn (o *Output) write_label(s str) void {
+	o.write_str(s)
+	o.repeat(' ', 34 - len(s))
+}
+
+runtime fn (o *Output) write_row(label str, peak u64, exit u64) void {
+	o.write_label(label)
+	o.write_mib(peak)
+	o.write_mib(exit)
+	o.write_str("\n")
+}
+
+runtime fn (o *Output) flush_to_stderr() void {
+	_ = write_all(sys.stderr, o.buffer, o.size)
+}
+
+// Returns the number of kB in the line of /proc/self/status that starts with key.
+runtime fn status_bytes(text str, key str) u64 {
+	for i := 0; i + len(key) <= len(text); i++ {
+		if text[i:i + len(key)] == key {
+			i += len(key)
+			for i < len(text) && (text[i] == ' ' || text[i] == '\t') {
+				i++
+			}
+			kib, _ := parse_digits(text[i:len(text)])
+			return kib * 1024
+		}
+	}
+	return 0
+}
+
+runtime fn read_own_status(buffer *[8192]u8) str {
+	at := unsafe.ptr_of(buffer).cast<u8>()
+	current_directory := 0 - u64(100)
+	path := unsafe.str_ptr("/proc/self/status\0")
+	fd := sys.syscall6(sys.sys_openat, current_directory, path.addr(), 0x80000, 0, 0, 0)
+	if fd < 0 {
+		return ""
+	}
+	n := 0
+	for {
+		r := sys.syscall3(sys.sys_read, u64(fd), at.addr() + u64(n), u64(8192 - n))
+		if r <= 0 {
+			break
+		}
+		n += r
+	}
+	_ = sys.syscall3(sys.sys_close, u64(fd), 0, 0)
+	return unsafe.str_from(at.addr(), n)
+}
+
+@hint.Cold{}
+runtime fn report_exit_footprint() void {
+	// Collect first so that what remains allocated is live.
+	footprint_done = true
+	baf_gc_collect()
+	var exit Footprint
+	baf_gc_footprint(&exit)
+	peak := &peak_footprint
+
+	var buffer [4096]u8
+	out := Output{buffer: unsafe.ptr_of(&buffer[0]), capacity: 4096}
+	o := &out
+	o.write_str("\n")
+	o.write_label("baf gc footprint (MiB)")
+	o.write_str("  peak cycle ")
+	if peak.collection == 0 {
+		o.write_str("-")
+	} else {
+		o.write_count(peak.collection)
+	}
+	o.write_str("  exit, after GC\n")
+	o.write_row("  small live payload", peak.small_live_bytes, exit.small_live_bytes)
+	o.write_row("  small size-class rounding", peak.small_rounding_bytes, exit.small_rounding_bytes)
+	o.write_row("  small garbage (unmarked)", peak.small_garbage_bytes, exit.small_garbage_bytes)
+	o.write_row("  small free slots in spans", peak.small_free_bytes, exit.small_free_bytes)
+	o.write_row("  span headers and tails", peak.span_overhead_bytes, exit.span_overhead_bytes)
+	o.write_row("  large live payload", peak.large_live_bytes, exit.large_live_bytes)
+	o.write_row("  large header and page rounding", peak.large_rounding_bytes, exit.large_rounding_bytes)
+	o.write_row("  large garbage (unmarked)", peak.large_garbage_bytes, exit.large_garbage_bytes)
+	o.write_row("  empty span cache", peak.empty_span_cache_bytes, exit.empty_span_cache_bytes)
+	o.write_row("  large mapping cache", peak.large_cache_bytes, exit.large_cache_bytes)
+	o.write_row("  retired, not yet unmapped", peak.retired_bytes, exit.retired_bytes)
+	o.write_row("  metadata", peak.metadata_bytes, exit.metadata_bytes)
+	o.write_row("  = committed heap", peak.committed(), exit.committed())
+	o.write_row(
+		"    live payload", peak.small_live_bytes + peak.large_live_bytes,
+		exit.small_live_bytes + exit.large_live_bytes,
+	)
+	o.write_row("    heap goal", peak.heap_goal_bytes, exit.heap_goal_bytes)
+	o.write_label("  spans / large objects")
+	o.write_count(peak.span_count)
+	o.write_str(" / ")
+	o.write_count(peak.large_count)
+	o.write_str("   ")
+	o.write_count(exit.span_count)
+	o.write_str(" / ")
+	o.write_count(exit.large_count)
+	o.write_str("\n")
+	var text [8192]u8
+	status := read_own_status(&text)
+	o.write_row("process rss (peak, now)", status_bytes(status, "VmHWM:"), status_bytes(status, "VmRSS:"))
+	o.flush_to_stderr()
+}
+
+runtime fn (o *Output) write_field(name str, v u64) void {
+	o.write_str(name)
+	o.write_count(v)
+}
+
+@hint.Cold{}
+runtime fn trace_cycle() void {
+	var buffer [512]u8
+	out := Output{buffer: unsafe.ptr_of(&buffer[0]), capacity: 512}
+	o := &out
+	o.write_field("gc ", cycle.collection)
+	o.write_field(" open_pause_us=", open_pause_ns / 1000)
+	o.write_field(" stop_us=", cycle.stop_ns / 1000)
+	o.write_field(" prepare_us=", cycle.prepare_ns / 1000)
+	o.write_field(" roots_us=", cycle.roots_ns / 1000)
+	o.write_field(" root_words=", last_root_words)
+	o.write_field(" pause_us=", cycle.pause_ns / 1000)
+	o.write_field(" heap_kib=", opened_at_bytes / 1024)
+	o.write_str("\n")
+	o.flush_to_stderr()
+}

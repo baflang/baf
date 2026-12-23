@@ -1,0 +1,246 @@
+// Where the rest of the runtime calls the task scheduler. A program that never
+// starts tasks does not link the scheduler, so these go through addresses that
+// it stores when it starts.
+
+import (
+	"atomic"
+	"hint"
+	"unsafe"
+)
+
+// Each is the address of a function.
+type SchedulerHooks struct {
+	lock_heap          u64
+	unlock_heap        u64
+	each_cache         u64
+	sum_pending        u64
+	stop_world         u64
+	resume_world       u64
+	running_workers    u64
+	mark_all_roots     u64
+	shutdown           u64
+	park_for_pause     u64
+	set_reclaiming     u64
+	futex_wait         u64
+	futex_wake         u64
+	sleep              u64
+	can_spin           u64
+	sem_acquire        u64
+	sem_release        u64
+	block_begin        u64
+	block_end          u64
+	mark_open_roots    u64
+	scan_parked_tasks  u64
+	task_scans_pending u64
+}
+
+// Set before baf_rt_threaded.
+var baf_task_hooks SchedulerHooks
+// Nonzero while a collection waits for the tasks to pause.
+var baf_stop_requested Flag
+
+runtime fn call_hook(hook u64) void {
+	unsafe.func_from<fn() void>(hook, 0)()
+}
+
+runtime fn stop_requested() bool {
+	return atomic.load(&baf_stop_requested.value, atomic.relaxed) != 0
+}
+
+runtime fn current_cache() *ThreadCache {
+	return unsafe.ref_from<ThreadCache>(thread_word(16))
+}
+
+// Gives this thread the heap to itself. If a pause was requested, it waits first.
+runtime fn lock_heap() void {
+	if baf_rt_threaded {
+		call_hook(baf_task_hooks.lock_heap)
+	}
+}
+
+runtime fn unlock_heap() void {
+	if baf_rt_threaded {
+		call_hook(baf_task_hooks.unlock_heap)
+	}
+}
+
+// Calls the function at visit with each worker's *ThreadCache.
+runtime fn each_cache(visit u64) void {
+	if baf_rt_threaded {
+		call_hook_with(baf_task_hooks.each_cache, visit)
+	}
+}
+
+runtime fn call_hook_with(hook u64, argument u64) void {
+	unsafe.func_from<fn() void>(hook, argument)()
+}
+
+// Returns the objects and bytes that workers allocated and the heap's totals do not count yet.
+runtime fn pending_allocations() (u64, u64) {
+	objects := u64(0)
+	n := u64(0)
+	if baf_rt_threaded {
+		unsafe.func_from<fn(*u64) void>(baf_task_hooks.sum_pending, unsafe.ptr_of(&objects).addr())(&n)
+	}
+	return objects, n
+}
+
+runtime fn stop_world() void {
+	if baf_rt_threaded {
+		call_hook(baf_task_hooks.stop_world)
+	}
+}
+
+runtime fn resume_world() void {
+	if baf_rt_threaded {
+		call_hook(baf_task_hooks.resume_world)
+	}
+}
+
+// Returns the number of workers that run tasks or look for some, as opposed to
+// those that are idle or in a system call.
+runtime fn running_workers() i64 {
+	if baf_rt_threaded {
+		return i64(unsafe.func_from<fn() u32>(baf_task_hooks.running_workers, 0)())
+	}
+	return 1
+}
+
+// Tells the scheduler that this thread unmaps memory, so that others do not join in.
+runtime fn set_reclaiming(reclaiming bool) void {
+	if baf_rt_threaded {
+		call_hook_with(baf_task_hooks.set_reclaiming, bool_word(reclaiming))
+	}
+}
+
+runtime fn bool_word(b bool) u64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// Call around system calls that can block, so that other tasks can go on.
+runtime fn block_begin() void {
+	if baf_rt_threaded {
+		call_hook(baf_task_hooks.block_begin)
+	}
+}
+
+runtime fn block_end() void {
+	if baf_rt_threaded {
+		call_hook(baf_task_hooks.block_end)
+	}
+}
+
+// The addresses of the global variables that hold references, in programs without tasks.
+var global_roots unsafe.Ptr<unsafe.Ptr<u64>>
+var global_root_count i64
+
+extern runtime fn baf_gc_register_globals(roots *u8, count i64) void {
+	global_roots = unsafe.ptr_of(roots).cast<unsafe.Ptr<u64>>()
+	global_root_count = count
+}
+
+runtime fn call_root_walker(hook u64, visit u64, context u64) void {
+	if hook != 0 {
+		unsafe.func_from<fn(u64) void>(hook, visit)(context)
+		return
+	}
+	for i := 0; i < global_root_count; i++ {
+		unsafe.func_from<fn(u64) void>(visit, global_roots.add(i).load().load())(context)
+	}
+}
+
+// Calls visit with every root outside of the main thread's frames, and with context.
+runtime fn mark_all_roots(visit u64, context u64) void {
+	call_root_walker(baf_task_hooks.mark_all_roots, visit, context)
+}
+
+// The same for the globals and the tasks that run on workers. Every other task
+// is scanned before it runs again, by scan_parked_tasks or the worker that resumes it.
+runtime fn mark_open_roots(visit u64, context u64) void {
+	call_root_walker(baf_task_hooks.mark_open_roots, visit, context)
+}
+
+// Scans up to limit tasks that the opening pause left. Returns the number of
+// roots, or 0 if there was no task left to claim.
+runtime fn scan_parked_tasks(limit u64) u64 {
+	if baf_task_hooks.scan_parked_tasks == 0 {
+		return 0
+	}
+	return unsafe.func_from<fn() u64>(baf_task_hooks.scan_parked_tasks, limit)()
+}
+
+runtime fn task_scans_pending() bool {
+	return baf_task_hooks.task_scans_pending != 0 &&
+		unsafe.func_from<fn() bool>(baf_task_hooks.task_scans_pending, 0)()
+}
+
+extern runtime fn baf_rt_is_threaded() bool {
+	return baf_rt_threaded
+}
+
+// Compiled loops call this so that a pause need not wait for them.
+extern runtime fn baf_task_safepoint() void {
+	if hint.unlikely(atomic.load(&baf_stop_requested.value, atomic.acquire) != 0) {
+		call_hook(baf_task_hooks.park_for_pause)
+	}
+}
+
+extern runtime fn baf_task_futex_wait(word *i32, expected i32) void {
+	if baf_rt_threaded {
+		unsafe.func_from<fn(i32) void>(baf_task_hooks.futex_wait, unsafe.ptr_of(word).addr())(expected)
+	} else {
+		futex_wait(word, expected)
+	}
+}
+
+extern runtime fn baf_task_futex_wake(word *i32, count i32) void {
+	if baf_rt_threaded {
+		unsafe.func_from<fn(i32) void>(baf_task_hooks.futex_wake, unsafe.ptr_of(word).addr())(count)
+	} else {
+		futex_wake(word, count)
+	}
+}
+
+extern runtime fn baf_task_sleep_ns(ns i64) void {
+	if ns <= 0 {
+		return
+	}
+	if baf_rt_threaded {
+		call_hook_with(baf_task_hooks.sleep, u64(ns))
+	} else {
+		sleep_thread(ns)
+	}
+}
+
+extern runtime fn baf_task_can_spin() bool {
+	return baf_rt_threaded && unsafe.func_from<fn() bool>(baf_task_hooks.can_spin, 0)()
+}
+
+// Waits until the count at sema is positive and takes one from it. A lifo
+// waiter is the first to be released.
+extern runtime fn baf_task_sem_acquire(sema *u32, lifo bool) void {
+	if baf_rt_threaded {
+		unsafe.func_from<fn(u64) void>(baf_task_hooks.sem_acquire, unsafe.ptr_of(sema).addr())(bool_word(lifo))
+		return
+	}
+	for {
+		count := atomic.load(sema, atomic.acquire)
+		if count == 0 {
+			futex_wait(unsafe.ptr_of(sema).cast<i32>().ref(), 0)
+		} else if atomic.compare_and_swap(sema, count, count - 1, atomic.acquire, atomic.relaxed) {
+			break
+		}
+	}
+}
+
+extern runtime fn baf_task_sem_release(sema *u32) void {
+	if baf_rt_threaded {
+		call_hook_with(baf_task_hooks.sem_release, unsafe.ptr_of(sema).addr())
+		return
+	}
+	_ = atomic.add(sema, 1, atomic.release)
+	futex_wake(unsafe.ptr_of(sema).cast<i32>().ref(), 1)
+}

@@ -1,4 +1,3 @@
-#include "gc_internal.hpp"
 #include "sys_internal.hpp"
 #include "thread_internal.hpp"
 #include "trace_internal.hpp"
@@ -196,7 +195,7 @@ struct Task {
 struct Worker {
     Worker* self; // Offset 0 for %fs:0 / tpidr_el0.
     Task* current;
-    baf_gc_detail::ThreadGcCache* gc_cache;
+    ThreadGcCache* gc_cache;
     Worker* next;
     Worker* idle_next;
     bool in_idle_list;
@@ -224,7 +223,7 @@ struct Worker {
     bool is_main_worker;
     alignas(64) int32_t state;
     alignas(64) int64_t live_delta;
-    baf_gc_detail::ThreadGcCache gc_cache_storage;
+    ThreadGcCache gc_cache_storage;
 };
 
 static_assert(__builtin_offsetof(Task, roots) == __builtin_offsetof(TaskHeader, roots),
@@ -494,9 +493,9 @@ inline void notify_world() {
 }
 
 void park_gc_loop() {
-    while (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
+    while (__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0) {
         const int32_t gen = __atomic_load_n(&world_changed, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) == 0) {
+        if (__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) == 0) {
             break;
         }
         futex_wait(&world_changed, gen);
@@ -509,7 +508,7 @@ void park_worker_for_gc(Worker* w) {
         notify_world();
         park_gc_loop();
         __atomic_store_n(&w->state, kWorkerRunning, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) == 0) {
+        if (__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) == 0) {
             return;
         }
     }
@@ -517,14 +516,14 @@ void park_worker_for_gc(Worker* w) {
 
 inline void enter_worker_blocked(Worker* w) {
     __atomic_store_n(&w->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0, 0)) {
+    if (__builtin_expect(__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
         notify_world();
     }
 }
 
 inline void leave_worker_blocked(Worker* w) {
     __atomic_store_n(&w->state, kWorkerRunning, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0, 0)) {
+    if (__builtin_expect(__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
         park_worker_for_gc(w);
     }
 }
@@ -601,7 +600,7 @@ void spawn_os_worker_locked(bool is_spare) {
     w->is_main_worker = false;
     w->state = kWorkerBlocked;
     w->live_delta = 0;
-    w->gc_cache_storage = baf_gc_detail::ThreadGcCache{};
+    w->gc_cache_storage = ThreadGcCache{};
 
     const int64_t rc = clone_thread(kCloneFlags, static_cast<uint8_t*>(stack) + kWorkerMappingBytes,
                                     &w->tid, w, worker_thread_entry);
@@ -1055,7 +1054,7 @@ __attribute__((noinline)) void scan_task_before_use(Task* t, uint64_t epoch) {
     // Counted before the claim, so the cycle cannot close in between.
     __atomic_add_fetch(&task_scans_inflight, 1, __ATOMIC_SEQ_CST);
     if (claim_task_scan(t, epoch)) {
-        (void)baf_gc_detail::shade_roots(walk_one_task, t);
+        (void)baf_gc_shade_roots(walk_one_task, t);
         __atomic_store_n(&t->scan_epoch, epoch, __ATOMIC_RELEASE);
     }
     __atomic_sub_fetch(&task_scans_inflight, 1, __ATOMIC_SEQ_CST);
@@ -1381,7 +1380,7 @@ void install_main_sig_stack() {
     }
     void* mem = map_stack(kSigMappingBytes, kGuardBytes);
     if (mem == nullptr) {
-        baf_gc_detail::panic_gc("panic: out of memory allocating signal stack", 0, false);
+        panic_errno("panic: out of memory allocating signal stack", 0, false);
     }
     KernelStack ss{};
     ss.sp = static_cast<uint8_t*>(mem) + kGuardBytes;
@@ -1389,7 +1388,7 @@ void install_main_sig_stack() {
     ss.size = kSigStackBytes;
     const int64_t rc = syscall(SYS_sigaltstack, reinterpret_cast<uint64_t>(&ss), 0);
     if (rc != 0) {
-        baf_gc_detail::panic_gc("panic: could not set signal stack, Linux errno ", -rc, true);
+        panic_errno("panic: could not set signal stack, Linux errno ", -rc, true);
     }
     main_sig_stack = mem;
 }
@@ -1463,7 +1462,7 @@ BAF_NO_SPLIT_STACK void overflow_handler(int sig, void* info, void* ucontext) {
 void install_sig_stack(Worker* w) {
     void* mem = map_stack(kSigMappingBytes, kGuardBytes);
     if (mem == nullptr) {
-        baf_gc_detail::panic_gc("panic: out of memory allocating signal stack", 0, false);
+        panic_errno("panic: out of memory allocating signal stack", 0, false);
     }
     KernelStack ss{};
     ss.sp = static_cast<uint8_t*>(mem) + kGuardBytes;
@@ -1471,7 +1470,7 @@ void install_sig_stack(Worker* w) {
     ss.size = kSigStackBytes;
     const int64_t rc = syscall(SYS_sigaltstack, reinterpret_cast<uint64_t>(&ss), 0);
     if (rc != 0) {
-        baf_gc_detail::panic_gc("panic: could not set signal stack, Linux errno ", -rc, true);
+        panic_errno("panic: could not set signal stack, Linux errno ", -rc, true);
     }
     w->sig_stack = mem;
 }
@@ -1543,7 +1542,7 @@ void worker_thread_entry() {
     Worker* w = current_worker();
     install_sig_stack(w);
     __atomic_store_n(&w->state, kWorkerRunning, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
+    if (__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0) {
         park_worker_for_gc(w);
     }
     worker_sched_loop(w);
@@ -1553,7 +1552,7 @@ void worker_thread_entry() {
     notify_world();
     {
         Lock lock(world_mutex);
-        baf_gc_detail::flush_thread_cache(&w->gc_cache_storage);
+        baf_gc_free_cache(&w->gc_cache_storage);
     }
     exit_thread();
 }
@@ -1604,7 +1603,7 @@ void timer_push_locked(Task* t) {
         const uint32_t new_cap = (timer_cap == 0) ? 256 : (timer_cap * 2);
         auto* next_heap = static_cast<Task**>(baf_sys_mmap(new_cap * sizeof(Task*)));
         if (next_heap == nullptr) {
-            baf_gc_detail::panic_gc("panic: out of memory growing timer heap", 0, false);
+            panic_errno("panic: out of memory growing timer heap", 0, false);
         }
         if (timer_heap != nullptr) {
             baf_rt_memcpy(next_heap, timer_heap, timer_len * sizeof(Task*));
@@ -2061,7 +2060,7 @@ Task* poll_net_and_timers_raw(Worker* w, bool blocking) {
                             static_cast<uint64_t>(-1), 0, 0);
             }
             if (n == -EINTR) {
-                if (__atomic_load_n(&stop_requested_flag, __ATOMIC_ACQUIRE) != 0) {
+                if (__atomic_load_n(&baf_stop_requested, __ATOMIC_ACQUIRE) != 0) {
                     leave_worker_blocked(w);
                     if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE)) {
                         return nullptr;
@@ -2090,7 +2089,7 @@ Task* poll_net_and_timers_raw(Worker* w, bool blocking) {
 
 Task* worker_go_idle(Worker* w) {
     for (;;) {
-        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_ACQUIRE) != 0) {
+        if (__atomic_load_n(&baf_stop_requested, __ATOMIC_ACQUIRE) != 0) {
             park_worker_for_gc(w);
         }
         if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE)) {
@@ -2116,7 +2115,7 @@ Task* worker_go_idle(Worker* w) {
             __atomic_store_n(&poller_worker, w, __ATOMIC_SEQ_CST);
             // Dekker re-check after publishing poller_active/poller_worker.
             if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
-                __atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0 ||
+                __atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0 ||
                 (w->is_main_worker && __atomic_load_n(&main_ready, __ATOMIC_ACQUIRE) != nullptr) ||
                 __atomic_load_n(&global_q_len, __ATOMIC_ACQUIRE) > 0 ||
                 any_stealable_work(w)) {
@@ -2139,7 +2138,7 @@ Task* worker_go_idle(Worker* w) {
         {
             Lock lock(idle_mutex);
             if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
-                __atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0 ||
+                __atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0 ||
                 (w->is_main_worker && __atomic_load_n(&main_ready, __ATOMIC_ACQUIRE) != nullptr) ||
                 __atomic_load_n(&global_q_len, __ATOMIC_ACQUIRE) > 0) {
                 return nullptr;
@@ -2217,21 +2216,21 @@ inline void hand_off_poller() {
 // Reclaim one batch so the caller can look for tasks again. Unmapping can wait
 // milliseconds on the kernel, so only one worker does this at a time.
 bool reclaim_while_idle() {
-    if (!baf_gc_detail::has_retired_mappings() && !baf_gc_detail::has_pending_sweep()) {
+    if (!baf_gc_can_reclaim()) {
         return false;
     }
     if (__atomic_exchange_n(&idle_reclaimer_active, 1, __ATOMIC_ACQUIRE) != 0) {
         return false;
     }
     hand_off_poller();
-    const bool reclaimed = baf_gc_detail::release_retired_mappings() || baf_gc_detail::assist_sweep();
+    const bool reclaimed = baf_gc_reclaim();
     __atomic_store_n(&idle_reclaimer_active, 0, __ATOMIC_RELEASE);
     return reclaimed;
 }
 
 Task* find_runnable_task(Worker* w) {
     for (;;) {
-        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_ACQUIRE) != 0) {
+        if (__atomic_load_n(&baf_stop_requested, __ATOMIC_ACQUIRE) != 0) {
             park_worker_for_gc(w);
         }
         if (__atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE)) {
@@ -2356,7 +2355,7 @@ Task* find_runnable_task(Worker* w) {
                     for (int p = 0; p < spin_pauses; ++p) {
                         cpu_pause_sched();
                     }
-                    if (__atomic_load_n(&stop_requested_flag, __ATOMIC_ACQUIRE) != 0 ||
+                    if (__atomic_load_n(&baf_stop_requested, __ATOMIC_ACQUIRE) != 0 ||
                         __atomic_load_n(&shutting_down, __ATOMIC_ACQUIRE) ||
                         (w->is_main_worker && __atomic_load_n(&main_ready, __ATOMIC_ACQUIRE) != nullptr) ||
                         (poll_sources && __atomic_load_n(&poller_active, __ATOMIC_RELAXED) == 0)) {
@@ -2547,20 +2546,20 @@ void heap_access_enter_impl() {
     Worker* self = current_worker();
     for (;;) {
         __atomic_store_n(&self->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
+        if (__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0) {
             notify_world();
             park_gc_loop();
             continue;
         }
         world_mutex.lock();
-        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
+        if (__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0) {
             world_mutex.unlock();
             notify_world();
             park_gc_loop();
             continue;
         }
         __atomic_store_n(&self->state, kWorkerRunning, __ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0) {
+        if (__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0) {
             world_mutex.unlock();
             continue;
         }
@@ -2572,7 +2571,7 @@ void heap_access_exit_impl() {
     world_mutex.unlock();
 }
 
-void for_each_gc_cache_impl(void (*fn)(baf_gc_detail::ThreadGcCache*)) {
+void for_each_gc_cache_impl(void (*fn)(ThreadGcCache*)) {
     for (Worker* w = __atomic_load_n(&all_workers, __ATOMIC_ACQUIRE); w != nullptr; w = w->next) {
         fn(&w->gc_cache_storage);
     }
@@ -2591,7 +2590,7 @@ void sum_gc_pending_impl(uint64_t* objs_out, uint64_t* bytes_out) {
 
 void stop_world_impl() {
     Worker* self = current_worker();
-    __atomic_store_n(&stop_requested_flag, 1, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&baf_stop_requested, 1, __ATOMIC_SEQ_CST);
     for (;;) {
         const int32_t gen = __atomic_load_n(&world_changed, __ATOMIC_SEQ_CST);
         auto has_running = [self]() {
@@ -2618,7 +2617,7 @@ void stop_world_impl() {
 }
 
 void resume_world_impl() {
-    __atomic_store_n(&stop_requested_flag, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&baf_stop_requested, 0, __ATOMIC_SEQ_CST);
     notify_world();
 }
 
@@ -2838,7 +2837,7 @@ uint64_t scan_parked_tasks_impl(uint64_t max_tasks) {
     }
     uint64_t words = 0;
     if (batch.count != 0) {
-        words = baf_gc_detail::shade_roots(walk_parked_batch, &batch);
+        words = baf_gc_shade_roots(walk_parked_batch, &batch);
         for (uint64_t i = 0; i < batch.count; ++i) {
             __atomic_store_n(&batch.tasks[i]->scan_epoch, epoch, __ATOMIC_RELEASE);
         }
@@ -2893,8 +2892,8 @@ void shutdown_task_resources_impl() {
     }
 
     baf_rt_threaded = false;
-    baf_thread_detail::hooks = TaskHooks{};
-    __atomic_store_n(&stop_requested_flag, 0, __ATOMIC_RELAXED);
+    baf_task_hooks = TaskHooks{};
+    __atomic_store_n(&baf_stop_requested, 0, __ATOMIC_RELAXED);
 
     if (epfd >= 0) {
         (void)syscall(SYS_close, static_cast<uint64_t>(epfd));
@@ -2980,7 +2979,7 @@ PollDesc* netpoll_open(int64_t fd, bool want_write) {
             constexpr uint64_t kSlabBytes = 64 * 1024;
             uint8_t* raw = static_cast<uint8_t*>(baf_sys_mmap(kSlabBytes));
             if (raw == nullptr) {
-                baf_gc_detail::panic_gc("panic: out of memory allocating netpoller slab", 0, false);
+                panic_errno("panic: out of memory allocating netpoller slab", 0, false);
             }
             auto* slab = reinterpret_cast<PollSlab*>(raw);
             slab->next = g_poll_slabs;
@@ -3168,16 +3167,16 @@ void netpoll_free(PollDesc* pd) {
     g_poll_free = pd;
 }
 
-// Installs the stack overflow handler for the main thread. Every program
-// calls this from baf_rt_init, whether or not it spawns tasks.
-void install_main_overflow_handler() {
-    install_main_sig_stack();
-    install_overflow_handler();
-}
-
 } // namespace baf_thread_detail
 
 extern "C" {
+
+// Installs the stack overflow handler for the main thread. Every program
+// calls this from baf_rt_init, whether or not it spawns tasks.
+void baf_install_overflow_handler() {
+    install_main_sig_stack();
+    install_overflow_handler();
+}
 
 void baf_task_init(void* const* const* roots, uint64_t count) {
     main_task = Task{};
@@ -3189,7 +3188,7 @@ void baf_task_init(void* const* const* roots, uint64_t count) {
     main_worker.gc_cache = &main_worker.gc_cache_storage;
     main_worker.sched_stack = map_stack(kWorkerMappingBytes, kGuardBytes);
     if (main_worker.sched_stack == nullptr) {
-        baf_gc_detail::panic_gc("panic: out of memory allocating scheduler stack", 0, false);
+        panic_errno("panic: out of memory allocating scheduler stack", 0, false);
     }
     main_worker.sched_sp = init_context(
         static_cast<uint8_t*>(main_worker.sched_stack) + kWorkerMappingBytes,
@@ -3214,11 +3213,11 @@ void baf_task_init(void* const* const* roots, uint64_t count) {
 
     epfd = syscall(SYS_epoll_create1, EPOLL_CLOEXEC);
     if (epfd < 0) {
-        baf_gc_detail::panic_gc("panic: could not create epoll instance, Linux errno ", -epfd, true);
+        panic_errno("panic: could not create epoll instance, Linux errno ", -epfd, true);
     }
     wake_efd = syscall(SYS_eventfd2, 0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (wake_efd < 0) {
-        baf_gc_detail::panic_gc("panic: could not create eventfd, Linux errno ", -wake_efd, true);
+        panic_errno("panic: could not create eventfd, Linux errno ", -wake_efd, true);
     }
     struct epoll_event ev{};
     ev.events = EPOLLIN | EPOLLET;
@@ -3226,19 +3225,19 @@ void baf_task_init(void* const* const* roots, uint64_t count) {
     const int64_t ctl_rc = syscall(SYS_epoll_ctl, static_cast<uint64_t>(epfd), EPOLL_CTL_ADD,
                                    static_cast<uint64_t>(wake_efd), reinterpret_cast<uint64_t>(&ev));
     if (ctl_rc < 0) {
-        baf_gc_detail::panic_gc("panic: could not register eventfd with epoll, Linux errno ", -ctl_rc, true);
+        panic_errno("panic: could not register eventfd with epoll, Linux errno ", -ctl_rc, true);
     }
 
     global_roots = roots;
     global_root_count = count;
     if (!set_thread_pointer(&main_worker)) {
-        baf_gc_detail::panic_gc("panic: could not initialize native tasks", 0, false);
+        panic_errno("panic: could not initialize native tasks", 0, false);
     }
     // baf_rt_init already gave the main thread its alternate stack and
     // installed the overflow handler; the main worker owns no signal stack.
     main_worker.sig_stack = nullptr;
     __atomic_store_n(&tasks_started, true, __ATOMIC_RELEASE);
-    baf_thread_detail::hooks = TaskHooks{
+    baf_task_hooks = TaskHooks{
         heap_access_enter_impl,
         heap_access_exit_impl,
         for_each_gc_cache_impl,
@@ -3302,7 +3301,7 @@ void baf_task_spawn_scoped(BafTaskFn fn, void* env, uint64_t cancel_handle) {
     unpin_main(w);
     Task* t = alloc_task_and_stack(w);
     if (t == nullptr) {
-        baf_gc_detail::panic_gc("panic: out of memory creating task", 0, false);
+        panic_errno("panic: out of memory creating task", 0, false);
     }
     t->fn = fn;
     t->env = env;
@@ -3322,7 +3321,7 @@ void baf_task_spawn_child(BafTaskChildFn runner, void* state, void* fn_ptr, void
     unpin_main(w);
     Task* t = alloc_task_and_stack(w);
     if (t == nullptr) {
-        baf_gc_detail::panic_gc("panic: out of memory creating task", 0, false);
+        panic_errno("panic: out of memory creating task", 0, false);
     }
     t->child_runner = runner;
     t->scope_state = state;
@@ -3358,7 +3357,7 @@ uint64_t baf_task_cancel_enter(int64_t deadline_ns, bool has_deadline, bool shie
 
     auto* node = static_cast<CancelNode*>(baf_os_alloc(sizeof(CancelNode)));
     if (node == nullptr) {
-        baf_gc_detail::panic_gc("panic: out of memory allocating cancel scope", 0, false);
+        panic_errno("panic: out of memory allocating cancel scope", 0, false);
     }
     *node = CancelNode{};
     node->shielded = shielded;
@@ -3503,7 +3502,7 @@ void baf_task_block_begin(void) {
         wake_one_worker(true);
     }
     __atomic_store_n(&self->state, kWorkerBlocked, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0, 0)) {
+    if (__builtin_expect(__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
         notify_world();
     }
 }
@@ -3512,7 +3511,7 @@ void baf_task_block_end(void) {
     Worker* self = current_worker();
     __atomic_add_fetch(&active_nonblocked_workers, 1, __ATOMIC_RELAXED);
     __atomic_store_n(&self->state, kWorkerRunning, __ATOMIC_SEQ_CST);
-    if (__builtin_expect(__atomic_load_n(&stop_requested_flag, __ATOMIC_SEQ_CST) != 0, 0)) {
+    if (__builtin_expect(__atomic_load_n(&baf_stop_requested, __ATOMIC_SEQ_CST) != 0, 0)) {
         park_worker_for_gc(self);
     }
 }

@@ -1,0 +1,534 @@
+// Snapshot-at-the-beginning marking.
+//
+// A cycle opens with a short pause that records every root. From then until the
+// closing pause, a write barrier shades the references that tasks overwrite, so
+// everything reachable at the opening pause gets marked no matter how the graph
+// changes. Storage allocated meanwhile is live by its birth epoch. Roots are
+// never scanned again.
+
+import (
+	"atomic"
+	"hint"
+	"unsafe"
+)
+
+// The newest root frame of the main thread, in programs without tasks.
+var baf_gc_top u64
+
+// Atomic loads, since tasks may store to the slot meanwhile.
+runtime fn load_slot(addr u64) u64 {
+	return atomic.load(unsafe.ref_from<u64>(addr), atomic.relaxed)
+}
+
+// Finds the object that holds the address word and marks it. Accepts any word:
+// addresses outside of the heap and stale values are ignored. Returns the
+// object if it was not marked before and has references to trace. last_span
+// saves a lookup when neighbors follow each other.
+runtime fn mark_word(word u64, last_span *u64) MarkItem {
+	if word == 0 {
+		return MarkItem{}
+	}
+	span_addr := *last_span
+	if word & (0 - span_size) != span_addr {
+		entry := find_page(word)
+		if entry == 0 {
+			return MarkItem{}
+		}
+		if entry & large_tag != 0 {
+			return mark_large(entry - large_tag, word)
+		}
+		if unsafe.from_addr<Span>(entry).ref().birth_epoch == alloc_epoch {
+			return MarkItem{}
+		}
+		span_addr = entry
+		*last_span = entry
+	}
+	s := unsafe.from_addr<Span>(span_addr).ref()
+	if word < s.data_start {
+		return MarkItem{}
+	}
+	slot := s.slot_of(word)
+	if slot >= u64(s.cursor) || !has_bit(&s.alloc_bits, slot) {
+		return MarkItem{}
+	}
+	item := MarkItem{owner: span_addr, slot: u32(slot)}
+	if !s.is_array {
+		size := u64(s.payload_bytes)
+		if size == 0 {
+			size = 1
+		}
+		if word - s.slot_address(slot) >= size || !s.claim(slot) || !s.has_refs {
+			return MarkItem{}
+		}
+		return item
+	}
+	if !s.has_refs {
+		// Without a header, any address in the slot counts as in the array. One
+		// just past the end of the slot before also lands here, and keeps this
+		// array alive for no reason. Nothing can read through it.
+		_ = s.claim(slot)
+		return MarkItem{}
+	}
+	start := s.slot_address(slot)
+	offset := word - start
+	if offset < array_header_size {
+		return MarkItem{}
+	}
+	header := unsafe.from_addr<ArrayHeader>(start).ref()
+	size := u64(0)
+	if !header.desc.is_null() {
+		size = header.desc.ref().size * header.count
+	}
+	if offset >= array_header_size + larger(size, 1) || !s.claim(slot) || size == 0 {
+		return MarkItem{}
+	}
+	return item
+}
+
+runtime fn mark_large(object u64, word u64) MarkItem {
+	o := unsafe.from_addr<LargeObject>(object).ref()
+	if o.birth_epoch == alloc_epoch || word < o.payload() || word - o.payload() >= larger(o.payload_bytes, 1) ||
+		atomic.load(&o.marked, atomic.relaxed) != 0 ||
+		atomic.swap(&o.marked, 1, atomic.relaxed) != 0 ||
+		!type_has_refs(o.desc) {
+		return MarkItem{}
+	}
+	return MarkItem{owner: object, is_large: true}
+}
+
+// Marks a slot. Returns false if it was marked already.
+runtime fn (s *Span) claim(slot u64) bool {
+	bit := u64(1) << (slot & 63)
+	return set_bits(bit_word(&s.mark_bits, slot), bit) & bit == 0
+}
+
+// Work that threads share, in chunks: either items, or the elements from begin
+// to end of the large object in the first item, of which a thread takes step at
+// a time.
+type MarkChunk struct {
+	next  unsafe.Ptr<MarkChunk>
+	begin u64
+	end   u64
+	// 0 for items.
+	step  u64
+	count i64
+	items [mark_chunk_items]MarkItem
+}
+
+const mark_slab_size u64 = 65536
+
+var queue_mutex Mutex
+var queue_head u64
+var free_chunks unsafe.Ptr<MarkChunk>
+// Mappings that chunks come from. The first word of each is the address of the next.
+var mark_slabs u64
+// Threads that trace work they took from the queue. Marking is complete once
+// the queue is empty and this is 0.
+var queue_holders i64
+
+// A counter in a cache line of its own.
+type Counter struct {
+	value u64
+	pad   [7]u64
+}
+
+var work_done Counter
+// Markers that found the queue empty.
+var hungry_markers Flag
+// Threads that took part in this phase.
+var mark_helpers u64
+
+runtime fn take_free_chunk() *MarkChunk {
+	if free_chunks.is_null() {
+		slab := map_pages(mark_slab_size)
+		if slab == 0 {
+			heap_panic("out of memory allocating GC mark chunks")
+		}
+		store_word(slab, mark_slabs)
+		mark_slabs = slab
+		size := round_up(u64(unsafe.size_of<MarkChunk>()), 16)
+		for at := u64(16); at + size <= mark_slab_size; at += size {
+			chunk := unsafe.from_addr<MarkChunk>(slab + at)
+			chunk.ref().next = free_chunks
+			free_chunks = chunk
+		}
+	}
+	chunk := free_chunks.ref()
+	free_chunks = chunk.next
+	chunk.step = 0
+	chunk.count = 0
+	return chunk
+}
+
+runtime fn (chunk *MarkChunk) push() void {
+	chunk.next = unsafe.from_addr<MarkChunk>(queue_head)
+	atomic.store(&queue_head, unsafe.ptr_of(chunk).addr(), atomic.relaxed)
+}
+
+runtime fn copy_items(dst unsafe.Ptr<MarkItem>, src unsafe.Ptr<MarkItem>, n i64) void {
+	for i := 0; i < n; i++ {
+		dst.add(i).store(src.add(i).load())
+	}
+}
+
+runtime fn push_items(items unsafe.Ptr<MarkItem>, count i64) void {
+	if count == 0 {
+		return
+	}
+	queue_mutex.lock()
+	for count > 0 {
+		chunk := take_free_chunk()
+		n := count
+		if n > mark_chunk_items {
+			n = mark_chunk_items
+		}
+		copy_items(unsafe.ptr_of(&chunk.items[0]), items, n)
+		chunk.count = n
+		chunk.push()
+		items = items.add(n)
+		count -= n
+	}
+	queue_mutex.unlock()
+	wake_waiting_marker()
+}
+
+runtime fn (b *ShadeBuffer) flush() void {
+	push_items(unsafe.ptr_of(&b.items[0]), b.count)
+	b.count = 0
+}
+
+runtime fn (b *ShadeBuffer) push(item MarkItem) void {
+	unsafe.ptr_of(&b.items[0]).add(b.count).store(item)
+	b.count++
+}
+
+const tracer_items i64 = 256
+// Bounds how long one step can hold off a pause.
+const range_slots u64 = 1024
+const items_per_poll i64 = 64
+// Parked tasks that a tracer claims at once when its queue runs dry.
+const parked_task_batch u64 = 64
+
+type Tracer struct {
+	// Whether a task runs this, which has to stop when a pause is requested.
+	in_task   bool
+	// Whether this thread counts as a queue holder.
+	holding   bool
+	count     i64
+	work      u64
+	last_span u64
+	items     [tracer_items]MarkItem
+}
+
+runtime fn (t *Tracer) should_stop(deadline i64) bool {
+	if t.in_task && stop_requested() {
+		return true
+	}
+	return deadline != 0 && baf_time_monotonic_ns() >= deadline
+}
+
+runtime fn (t *Tracer) push(item MarkItem) void {
+	if t.count == tracer_items {
+		t.donate()
+	}
+	unsafe.ptr_of(&t.items[0]).add(t.count).store(item)
+	t.count++
+}
+
+// Gives away the oldest half, which tends to root the largest subgraphs.
+runtime fn (t *Tracer) donate() void {
+	n := t.count / 2
+	items := unsafe.ptr_of(&t.items[0])
+	push_items(items, n)
+	copy_items(items, items.add(n), t.count - n)
+	t.count -= n
+}
+
+runtime fn (t *Tracer) publish_work() u64 {
+	work := t.work
+	t.work = 0
+	_ = atomic.add(&work_done.value, work, atomic.relaxed)
+	return work
+}
+
+runtime fn (t *Tracer) release_queue() void {
+	if t.holding {
+		queue_holders--
+		t.holding = false
+	}
+}
+
+// Takes a chunk from the queue, and traces it if it is part of an array.
+// Returns false if the queue is empty.
+runtime fn (t *Tracer) take_chunk() bool {
+	queue_mutex.lock()
+	if queue_head == 0 {
+		t.release_queue()
+		queue_mutex.unlock()
+		return false
+	}
+	if !t.holding {
+		queue_holders++
+		t.holding = true
+		// A new phase may have opened since the last chunk. No span has this address.
+		t.last_span = 1
+	}
+	head := unsafe.from_addr<MarkChunk>(queue_head)
+	chunk := head.ref()
+	step := chunk.step
+	begin := chunk.begin
+	end := chunk.end
+	object := chunk.items[0].owner
+	exhausted := true
+	if step == 0 {
+		t.count = chunk.count
+		copy_items(unsafe.ptr_of(&t.items[0]), unsafe.ptr_of(&chunk.items[0]), chunk.count)
+	} else if end - begin > step {
+		// Leave the rest for anyone.
+		end = begin + step
+		chunk.begin = end
+		exhausted = false
+	}
+	if exhausted {
+		atomic.store(&queue_head, chunk.next.addr(), atomic.relaxed)
+		chunk.next = free_chunks
+		free_chunks = head
+	}
+	queue_mutex.unlock()
+	if step != 0 {
+		o := unsafe.from_addr<LargeObject>(object).ref()
+		t.trace_elements(o.desc.ref(), o.payload(), begin, end)
+	}
+	return true
+}
+
+runtime fn (t *Tracer) mark(word u64) void {
+	item := mark_word(word, &t.last_span)
+	if item.owner != 0 {
+		t.push(item)
+	}
+}
+
+runtime fn (t *Tracer) trace_elements(desc *TypeDesc, payload u64, begin u64, end u64) void {
+	t.work += (end - begin) * desc.ptr_count / 8
+	offsets := desc.ptr_offsets
+	refs := i64(desc.ptr_count)
+	for element := payload + begin * desc.size; begin < end; begin++ {
+		for i := 0; i < refs; i++ {
+			t.mark(load_slot(element + offsets.add(i).load()))
+		}
+		element += desc.size
+	}
+}
+
+runtime fn (t *Tracer) trace_large(item MarkItem) void {
+	o := unsafe.from_addr<LargeObject>(item.owner).ref()
+	desc := o.desc.ref()
+	step := larger(range_slots / desc.ptr_count, 1)
+	if o.count <= step {
+		t.trace_elements(desc, o.payload(), 0, o.count)
+		return
+	}
+	queue_mutex.lock()
+	chunk := take_free_chunk()
+	chunk.items[0] = item
+	chunk.begin = 0
+	chunk.end = o.count
+	chunk.step = step
+	chunk.push()
+	queue_mutex.unlock()
+	wake_waiting_marker()
+}
+
+runtime fn (t *Tracer) trace(item MarkItem) void {
+	t.work++
+	if item.is_large {
+		t.trace_large(item)
+		return
+	}
+	s := unsafe.from_addr<Span>(item.owner).ref()
+	addr := s.slot_address(u64(item.slot))
+	if s.single_ref >= 0 {
+		t.mark(load_slot(addr + u64(s.single_ref)))
+	} else if s.is_pair {
+		t.mark(load_slot(addr))
+		t.mark(load_slot(addr + 8))
+	} else if s.is_array {
+		header := unsafe.from_addr<ArrayHeader>(addr).ref()
+		t.trace_elements(header.desc.ref(), addr + array_header_size, 0, header.count)
+	} else {
+		t.trace_elements(s.desc.ref(), addr, 0, 1)
+	}
+}
+
+// Traces until the deadline, unless it is 0, until max_work is done, or until
+// the queue runs dry. Returns the work done, about one unit for each object.
+runtime fn drain_mark_queue(in_task bool, deadline i64, max_work u64) u64 {
+	var tracer Tracer
+	t := &tracer
+	t.in_task = in_task
+	total := u64(0)
+	for {
+		if t.count == 0 && !t.take_chunk() {
+			words := scan_parked_tasks(parked_task_batch)
+			if words == 0 {
+				break
+			}
+			t.work += words
+			total += t.publish_work()
+			if total >= max_work || t.should_stop(deadline) {
+				break
+			}
+			continue
+		}
+		for i := 0; i < items_per_poll && t.count > 0; i++ {
+			t.count--
+			t.trace(unsafe.ptr_of(&t.items[0]).add(t.count).load())
+		}
+		if t.work < u64(items_per_poll) {
+			continue
+		}
+		total += t.publish_work()
+		if t.count > 1 && atomic.load(&hungry_markers.value, atomic.relaxed) > 0 {
+			t.donate()
+		}
+		if total >= max_work || t.should_stop(deadline) {
+			break
+		}
+	}
+	total += t.publish_work()
+	push_items(unsafe.ptr_of(&t.items[0]), t.count)
+	if t.holding {
+		queue_mutex.lock()
+		t.release_queue()
+		queue_mutex.unlock()
+	}
+	return total
+}
+
+// Reports whether no work is queued or in progress. Shade buffers may still hold some.
+runtime fn mark_queue_idle() bool {
+	// Before the queue: a task scan queues what it finds before it counts as done.
+	if task_scans_pending() {
+		return false
+	}
+	queue_mutex.lock()
+	idle := queue_head == 0 && queue_holders == 0
+	queue_mutex.unlock()
+	return idle
+}
+
+runtime fn open_mark_phase() void {
+	alloc_epoch++
+	atomic.store(&work_done.value, 0, atomic.relaxed)
+	atomic.store(&mark_helpers, 0, atomic.relaxed)
+	atomic.store(&baf_gc_marking.value, 1, atomic.seq_cst)
+}
+
+runtime fn close_mark_phase() void {
+	atomic.store(&baf_gc_marking.value, 0, atomic.seq_cst)
+}
+
+type RootScan struct {
+	last_span u64
+	words     u64
+	found     ShadeBuffer
+}
+
+// Marks what a root refers to. Functions that walk roots call it through its address.
+runtime fn visit_root(word u64, scan *RootScan) void {
+	scan.words++
+	item := mark_word(word, &scan.last_span)
+	if item.owner != 0 {
+		scan.found.push(item)
+		// Small batches spread the roots across markers.
+		if scan.found.count == 16 {
+			scan.found.flush()
+		}
+	}
+}
+
+// Calls visit with each root of the frames from top on, and with context.
+runtime fn walk_frames(top u64, visit u64, context u64) void {
+	for frame := top; frame != 0; {
+		f := unsafe.from_addr<RootFrame>(frame).ref()
+		roots := unsafe.ptr_of(&f.roots[0])
+		for i := 0; i < i64(f.count); i++ {
+			unsafe.func_from<fn(u64) void>(visit, roots.add(i).load())(context)
+		}
+		frame = f.prev
+	}
+}
+
+var last_root_words u64
+
+// Marks from the roots in the opening pause. Those of tasks that are not
+// running come later: whoever comes first scans them, a marker or the worker
+// that resumes the task.
+runtime fn scan_roots() void {
+	scan := RootScan{last_span: 1}
+	context := unsafe.ptr_of(&scan).addr()
+	visit := unsafe.func_addr(visit_root)
+	walk_frames(baf_gc_top, visit, context)
+	mark_open_roots(visit, context)
+	scan.found.flush()
+	last_root_words = scan.words
+}
+
+// Calls walk with visit_root, its context, and arg, and queues what that
+// finds. Returns the number of roots.
+extern runtime fn baf_gc_shade_roots(walk u64, arg u64) u64 {
+	scan := RootScan{last_span: 1}
+	unsafe.func_from<fn(u64, u64) void>(walk, unsafe.func_addr(visit_root))(unsafe.ptr_of(&scan).addr(), arg)
+	scan.found.flush()
+	return scan.words
+}
+
+// The shade buffer of programs without tasks.
+var main_shaded ShadeBuffer
+
+// Shades each word of memory outside of the heap that is about to be overwritten.
+// Reading the words without their types only risks keeping an object for one
+// extra cycle.
+extern runtime fn baf_gc_shade_words(src *u8, n i64) void {
+	buffer := &main_shaded
+	if baf_rt_threaded {
+		buffer = &current_cache().shaded
+	}
+	last_span := u64(1)
+	at := unsafe.ptr_of(src).addr()
+	for end := at + u64(n); at + 8 <= end; at += 8 {
+		item := mark_word(load_slot(at), &last_span)
+		if item.owner != 0 {
+			if buffer.count == mark_chunk_items {
+				buffer.flush()
+			}
+			buffer.push(item)
+		}
+	}
+}
+
+// Shades what n bytes at dst refer to, before they are overwritten while
+// marking. It must not have a check for stack space, which would change a
+// register that callers of a PreserveMost function keep live. Its frame is
+// small, and the functions it calls check for room themselves.
+@NoSplitStack{}
+@hint.PreserveMost{}
+extern runtime fn baf_gc_write_barrier(dst *u8, n i64) void {
+	entry := find_page(unsafe.ptr_of(dst).addr())
+	if entry == 0 {
+		return // Storage on a stack or of a global, which the root snapshot covers.
+	}
+	if entry & large_tag != 0 {
+		o := unsafe.from_addr<LargeObject>(entry - large_tag).ref()
+		if o.birth_epoch == alloc_epoch || !type_has_refs(o.desc) {
+			return
+		}
+	} else {
+		s := unsafe.from_addr<Span>(entry).ref()
+		if s.birth_epoch == alloc_epoch || !s.has_refs {
+			return
+		}
+	}
+	baf_gc_shade_words(dst, n)
+}

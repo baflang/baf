@@ -327,7 +327,7 @@ void CodegenImpl::setup_gc_frame_and_defers(FuncCtx& fctx, bool has_env_root) {
     if (fctx.root_count > 0) {
         fctx.roots_arr_ty = llvm::ArrayType::get(ptr_ty_, fctx.root_count);
         auto* frame_ty = llvm::StructType::get(*ctx_, {ptr_ty_, i64_ty_, fctx.roots_arr_ty});
-        fctx.gc_frame = builder_.CreateAlloca(frame_ty, nullptr, "gc.frame");
+        fctx.gc_frame = create_entry_alloca(fctx, frame_ty, "gc.frame");
 
         llvm::Value* prev_ptr = builder_.CreateStructGEP(frame_ty, fctx.gc_frame, 0);
         fctx.gc_top_slot = sema_.uses_spawn ? builder_.CreateCall(gc_top_slot_, {}, "gc.top.slot")

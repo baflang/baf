@@ -6,6 +6,7 @@
 
 extern "C" bool baf_rt_threaded;
 
+
 // Leaves a function without a split-stack prologue (see WorkerHeader). Only
 // the clang build of the runtime that programs link has those prologues.
 #if defined(__clang__)
@@ -14,9 +15,23 @@ extern "C" bool baf_rt_threaded;
 #define BAF_NO_SPLIT_STACK
 #endif
 
-namespace baf_gc_detail {
-struct ThreadGcCache;
+// Mirrors ThreadCache in std/runtime/heap.baf.
+struct ThreadGcCache {
+    uint64_t spans[8 + 8 + 1 + 30 + 30 + 33 + 3];
+    uint64_t pending_objs;
+    uint64_t pending_bytes;
+    uint64_t budget_bytes;
+    uint64_t shaded[1 + 2 * 128];
+};
+
+extern "C" {
+void baf_gc_free_cache(ThreadGcCache* cache);
+uint64_t baf_gc_shade_roots(void (*walk)(BafGcMarkCb mark, void* ctx, void* arg), void* arg);
+bool baf_gc_can_reclaim();
+bool baf_gc_reclaim();
 }
+
+extern "C" void baf_install_overflow_handler();
 
 namespace baf_thread_detail {
 
@@ -35,7 +50,6 @@ inline void cpu_relax() {
 void* map_stack(uint64_t size, uint64_t guard_size, bool lazy = false);
 bool set_thread_pointer(void* ptr);
 // Installs the stack overflow handler and the main thread's alternate signal stack.
-void install_main_overflow_handler();
 int64_t clone_thread(uint64_t flags, void* stack, int32_t* tid, void* tls, void (*entry)());
 void ctx_switch(void** from_sp, void* to_sp);
 void* init_context(void* stack_top, void (*entry)());
@@ -52,8 +66,6 @@ void netpoll_close(PollDesc* pd, int64_t fd);
 void netpoll_free(PollDesc* pd);
 
 int32_t task_check_cancel();
-
-void task_sleep_ns(int64_t ns);
 
 class Mutex {
 public:
@@ -115,18 +127,6 @@ private:
     int32_t* state_;
 };
 
-// Serializes heap access. If a collector is waiting, the caller parks first.
-class HeapAccess {
-public:
-    HeapAccess();
-    ~HeapAccess();
-    HeapAccess(const HeapAccess&) = delete;
-    HeapAccess& operator=(const HeapAccess&) = delete;
-
-private:
-    bool active_;
-};
-
 struct __attribute__((visibility("hidden"))) TaskHeader {
     BafGcFrame* roots;
 };
@@ -141,7 +141,7 @@ constexpr uint64_t kStackGuardOffset = 112;
 struct __attribute__((visibility("hidden"))) WorkerHeader {
     WorkerHeader* self;
     TaskHeader* current;
-    baf_gc_detail::ThreadGcCache* gc_cache;
+    ThreadGcCache* gc_cache;
     uint64_t reserved[11];
     uintptr_t stack_guard;
 };
@@ -160,7 +160,7 @@ static_assert(__builtin_offsetof(WorkerHeader, stack_guard) == kStackGuardOffset
 struct __attribute__((visibility("hidden"))) TaskHooks {
     void (*heap_access_enter)();
     void (*heap_access_exit)();
-    void (*for_each_gc_cache)(void (*fn)(baf_gc_detail::ThreadGcCache*));
+    void (*for_each_gc_cache)(void (*fn)(ThreadGcCache*));
     void (*sum_gc_pending)(uint64_t* objs_out, uint64_t* bytes_out);
     void (*stop_world)();
     void (*resume_world)();
@@ -182,8 +182,10 @@ struct __attribute__((visibility("hidden"))) TaskHooks {
     bool (*task_scans_pending)();
 };
 
-extern int32_t stop_requested_flag;
-extern TaskHooks hooks;
+extern "C" int32_t baf_stop_requested;
+extern "C" TaskHooks baf_task_hooks;
+
+[[noreturn]] void panic_errno(const char* msg, int64_t val, bool has_val);
 
 inline WorkerHeader* current_worker_header() {
     WorkerHeader* worker;
@@ -196,31 +198,11 @@ inline WorkerHeader* current_worker_header() {
 }
 
 inline bool stop_requested() {
-    return __atomic_load_n(&stop_requested_flag, __ATOMIC_RELAXED) != 0;
+    return __atomic_load_n(&baf_stop_requested, __ATOMIC_RELAXED) != 0;
 }
 
-inline baf_gc_detail::ThreadGcCache* current_gc_cache() {
+inline ThreadGcCache* current_gc_cache() {
     return current_worker_header()->gc_cache;
-}
-
-void for_each_thread_gc_cache(void (*fn)(baf_gc_detail::ThreadGcCache*));
-void sum_thread_gc_pending(uint64_t* objs_out, uint64_t* bytes_out);
-
-void stop_world();
-void resume_world();
-// Workers executing tasks or scheduling, as opposed to idle or in a system call.
-uint32_t running_workers();
-
-inline void task_block_begin() {
-    if (baf_rt_threaded && hooks.task_block_begin != nullptr) {
-        hooks.task_block_begin();
-    }
-}
-
-inline void task_block_end() {
-    if (baf_rt_threaded && hooks.task_block_end != nullptr) {
-        hooks.task_block_end();
-    }
 }
 
 } // namespace baf_thread_detail

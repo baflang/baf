@@ -1,0 +1,376 @@
+// The layout of the garbage-collected heap.
+//
+// Small objects sit in slots of 16 KiB spans. All slots of a span have the size
+// of its class, and either hold objects of one type or arrays. Larger objects
+// have a mapping of their own. A page directory maps every page of the heap to
+// its span or large object, so any word can be tested for being a reference.
+
+import (
+	"atomic"
+	"unsafe"
+)
+
+const span_size u64 = 16384
+// The size of Span, which precedes the first slot.
+const span_data_offset u64 = 624
+// 32 words hold a bit for each 8-byte slot of a span.
+const bitmap_words i64 = 32
+
+const class_count i64 = 30
+const max_small_bytes u64 = 4096
+
+// Sizes of slots: 16 bytes apart up to 128, then about a quarter apart. Past
+// 1024, each is the largest multiple of 16 that fits a whole number of slots in
+// a span. All are multiples of 8, the strictest alignment of any type.
+//
+// The compiler inlines allocation in programs without tasks, so
+// runtime/include/baf_size_classes.hpp has the same sizes.
+var class_sizes [class_count]u32 = [class_count]u32{
+	8, 16, 24, 32, 48, 64, 80, 96, 112, 128,
+	160, 192, 224, 256, 320, 384, 448, 512, 640, 768,
+	896, 1024, 1312, 1568, 1968, 2240, 2624, 3152, 3936, 4096,
+}
+
+// The class of each size, in units of 8 bytes, rounded up.
+var class_by_words [513]u8
+
+runtime fn init_size_classes() void {
+	class := 0
+	for words := 0; words < 513; words++ {
+		if i64(class_sizes[class]) < words * 8 {
+			class++
+		}
+		class_by_words[words] = u8(class)
+	}
+}
+
+// Returns the class of slots for size bytes, at most max_small_bytes.
+runtime fn class_of(size u64) i64 {
+	return i64(unsafe.ptr_of(&class_by_words[0]).add(i64((size + 7) >> 3)).load())
+}
+
+// The start of a span. The slots follow.
+type Span struct {
+	all_prev        unsafe.Ptr<Span>
+	all_next        unsafe.Ptr<Span>
+	partial_prev    unsafe.Ptr<Span>
+	partial_next    unsafe.Ptr<Span>
+	bucket          unsafe.Ptr<Bucket>
+	desc            unsafe.Ptr<TypeDesc>
+	// The address of the first free slot below the cursor. Each holds the next.
+	free_list       u64
+	data_start      u64
+	payload_bytes   u32
+	slot_size       u32
+	// 2^32 / slot_size, rounded up.
+	slot_reciprocal u32
+	capacity        u16
+	live_count      u16
+	// Slots from here on have never been used.
+	cursor          u16
+	class           u8
+	is_array        bool
+	has_refs        bool
+	in_partial      bool
+	// Taken for allocation while marking, before this cycle swept it: objects
+	// allocated here are marked as they are allocated. Sweeping clears it.
+	alloc_marked    bool
+	// The first two words of each slot are its only references.
+	is_pair         bool
+	// The offset of the only reference in each slot, or -1.
+	single_ref      i32
+	// The place of this span's bits in the verifier.
+	verify_index    u32
+	sweep_epoch     u64
+	birth_epoch     u64
+	alloc_bits      [bitmap_words]u64
+	mark_bits       [bitmap_words]u64
+}
+
+// Spans for objects of one type, or for arrays of one size class.
+type Bucket struct {
+	desc         unsafe.Ptr<TypeDesc>
+	// Spans that may have free slots.
+	partial_head unsafe.Ptr<Span>
+	slot_size    u32
+	class        u8
+	has_refs     bool
+	is_array     bool
+}
+
+// The start of a small array whose elements hold references, which tells the
+// marker what to trace. Other arrays have none: nothing reads their elements,
+// and their span knows their slot.
+type ArrayHeader struct {
+	desc  unsafe.Ptr<TypeDesc>
+	count u64
+}
+
+const array_header_size u64 = 16
+
+// The start of a large object's mapping. The payload follows.
+type LargeObject struct {
+	next          unsafe.Ptr<LargeObject>
+	desc          unsafe.Ptr<TypeDesc>
+	count         u64
+	payload_bytes u64
+	mapped_bytes  u64
+	marked        u64
+	birth_epoch   u64
+	// The last epoch in which the verifier saw it.
+	verify_epoch  u64
+}
+
+const large_header_size u64 = 64
+
+// A marked object with references that the collector has yet to trace.
+type MarkItem struct {
+	// The address of the span or large object, or 0 for no item.
+	owner    u64
+	slot     u32
+	is_large bool
+}
+
+const mark_chunk_items i64 = 128
+
+// Objects a task marked while overwriting references to them.
+type ShadeBuffer struct {
+	count i64
+	items [mark_chunk_items]MarkItem
+}
+
+const cached_types i64 = 8
+const max_cached_pages i64 = 64
+const max_thread_cached_pages i64 = 32
+
+// What a worker allocates from without a lock.
+type ThreadCache struct {
+	descs             [cached_types]u64
+	spans             [cached_types]unsafe.Ptr<Span>
+	next_evicted      i64
+	plain_array_spans [class_count]unsafe.Ptr<Span>
+	ref_array_spans   [class_count]unsafe.Ptr<Span>
+	// Free large mappings by their number of pages.
+	large             [33]unsafe.Ptr<LargeObject>
+	large_bytes       u64
+	// New large objects that are not in large_objects yet.
+	new_large_head    unsafe.Ptr<LargeObject>
+	new_large_tail    unsafe.Ptr<LargeObject>
+	// Allocations that the heap's totals do not count yet.
+	pending_objects   u64
+	pending_bytes     u64
+	// The next allocation takes the slow path once pending_bytes reaches this.
+	budget            u64
+	shaded            ShadeBuffer
+}
+
+// The state of the heap. HeapLock guards all of it, except as noted.
+var all_spans unsafe.Ptr<Span>
+var span_count u64
+var large_objects unsafe.Ptr<LargeObject>
+var large_count u64
+var large_mapped_bytes u64
+// Free large mappings by their number of pages.
+var large_cache [65]unsafe.Ptr<LargeObject>
+var large_cache_bytes u64
+var thread_large_cache_bytes u64
+var live_objects u64
+var allocated_bytes u64
+var sweep_epoch u64
+
+// Advances when a mark phase opens. During that phase and the sweep after it,
+// storage born in the current epoch is live: the collector neither traces nor
+// reclaims it. Only a pause changes this.
+var alloc_epoch u64
+
+const max_large_cache_bytes u64 = 16777216
+const max_span_cache_bytes u64 = 134217728
+// The most bytes to keep in each cache of free mappings. The heap goal sets them.
+var large_cache_cap u64 = max_large_cache_bytes
+var span_cache_cap u64 = max_span_cache_bytes
+
+runtime fn null<T>() unsafe.Ptr<T> {
+	return unsafe.from_addr<T>(0)
+}
+
+runtime fn type_has_refs(desc unsafe.Ptr<TypeDesc>) bool {
+	return !desc.is_null() && desc.ref().ptr_count > 0 && !desc.ref().ptr_offsets.is_null()
+}
+
+// Returns the slot that holds addr, which is not before the span's first slot.
+runtime fn (s *Span) slot_of(addr u64) u64 {
+	return ((addr - s.data_start) * u64(s.slot_reciprocal)) >> 32
+}
+
+runtime fn (s *Span) slot_address(slot u64) u64 {
+	return s.data_start + slot * u64(s.slot_size)
+}
+
+runtime fn (s *Span) has_free() bool {
+	return s.free_list != 0 || s.cursor < s.capacity
+}
+
+runtime fn (s *Span) address() u64 {
+	return unsafe.ptr_of(s).addr()
+}
+
+runtime fn bit_word(bits *[bitmap_words]u64, slot u64) *u64 {
+	return unsafe.ptr_of(bits).cast<u64>().add(i64(slot >> 6)).ref()
+}
+
+runtime fn has_bit(bits *[bitmap_words]u64, slot u64) bool {
+	return (*bit_word(bits, slot) >> (slot & 63)) & 1 != 0
+}
+
+// Records an object in a free slot and counts it. In an alloc_marked span the
+// object is marked too, which keeps it through this cycle's sweep without being
+// traced: what it will refer to was either reachable when the cycle opened or
+// is new. Markers set bits in the same words.
+runtime fn (s *Span) note_allocated(slot u64) void {
+	bit := u64(1) << (slot & 63)
+	if s.alloc_marked {
+		_ = set_bits(bit_word(&s.mark_bits, slot), bit)
+	}
+	word := bit_word(&s.alloc_bits, slot)
+	*word = *word | bit
+	s.live_count++
+}
+
+// The same for n objects in slots from slot on.
+runtime fn (s *Span) note_range(slot u64, n u64) void {
+	s.live_count += u16(n)
+	for n > 0 {
+		first := slot & 63
+		taken := smaller(64 - first, n)
+		bits := (all_bits >> (64 - taken)) << first
+		if s.alloc_marked {
+			_ = set_bits(bit_word(&s.mark_bits, slot), bits)
+		}
+		word := bit_word(&s.alloc_bits, slot)
+		*word = *word | bits
+		slot += taken
+		n -= taken
+	}
+}
+
+// Sets bits in a word that other threads change too, and returns the word before.
+runtime fn set_bits(word *u64, bits u64) u64 {
+	for {
+		old := atomic.load(word, atomic.relaxed)
+		if old & bits == bits || atomic.compare_and_swap(word, old, old | bits, atomic.relaxed, atomic.relaxed) {
+			return old
+		}
+	}
+	return 0
+}
+
+runtime fn clear_slot(addr u64, n u64) void {
+	if n <= 16 {
+		if n > 0 {
+			store_word(addr, 0)
+		}
+		if n > 8 {
+			store_word(addr + 8, 0)
+		}
+		return
+	}
+	clear_memory(addr, n)
+}
+
+// The page directory: a root table of leaves, each for 1 GiB of addresses.
+// Entries are published before an object can be referenced, and removed only by
+// the sweeper, which never overlaps a mark phase, so readers need no lock.
+const page_shift u64 = 12
+const address_bits u64 = 48
+const leaf_bits u64 = 18
+const leaf_mask u64 = 262143
+const leaf_bytes u64 = 2097152
+const root_entries i64 = 262144
+
+// Marks the entry of a large object.
+const large_tag u64 = 1
+
+var page_root [root_entries]u64
+
+runtime fn root_entry(page u64) *u64 {
+	return unsafe.ptr_of(&page_root[0]).add(i64(page >> leaf_bits)).ref()
+}
+
+// Returns the address of the span or large object at addr, the latter with
+// large_tag, or 0 if addr is outside of the heap.
+runtime fn find_page(addr u64) u64 {
+	if addr >> address_bits != 0 {
+		return 0
+	}
+	page := addr >> page_shift
+	leaf := atomic.load(root_entry(page), atomic.acquire)
+	if leaf == 0 {
+		return 0
+	}
+	return atomic.load(unsafe.from_addr<u64>(leaf).add(i64(page & leaf_mask)).ref(), atomic.acquire)
+}
+
+runtime fn publish_pages(start u64, n u64, entry u64) void {
+	page := start >> page_shift
+	end := page + (n >> page_shift)
+	for page < end {
+		root := root_entry(page)
+		leaf := atomic.load(root, atomic.acquire)
+		if leaf == 0 {
+			leaf = map_pages(leaf_bytes)
+			if leaf == 0 {
+				heap_panic("out of memory in GC page directory")
+			}
+			if !atomic.compare_and_swap(root, 0, leaf, atomic.acq_rel, atomic.acquire) {
+				unmap_pages(leaf, leaf_bytes)
+				leaf = atomic.load(root, atomic.acquire)
+			}
+		}
+		for {
+			atomic.store(unsafe.from_addr<u64>(leaf).add(i64(page & leaf_mask)).ref(), entry, atomic.release)
+			page++
+			if page == end || page & leaf_mask == 0 {
+				break
+			}
+		}
+	}
+}
+
+runtime fn (o *LargeObject) address() u64 {
+	return unsafe.ptr_of(o).addr()
+}
+
+runtime fn (o *LargeObject) payload() u64 {
+	return o.address() + large_header_size
+}
+
+runtime fn (o *LargeObject) publish() void {
+	publish_pages(o.address(), o.mapped_bytes, o.address() | large_tag)
+}
+
+// Ends the program with a message about the heap.
+runtime fn heap_panic(message str) void {
+	fail(message, nil)
+}
+
+// Returns a - b, or 0 if b is larger.
+runtime fn less(a u64, b u64) u64 {
+	if a > b {
+		return a - b
+	}
+	return 0
+}
+
+runtime fn larger(a u64, b u64) u64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+runtime fn smaller(a u64, b u64) u64 {
+	if a < b {
+		return a
+	}
+	return b
+}
