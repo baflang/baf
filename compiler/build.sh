@@ -130,45 +130,57 @@ mkdir -p "$SOURCE" "$(dirname "$OUT")"
 cp -R "$ROOT/compiler" "$SOURCE/compiler"
 sed -i "s/^const version str = .*/const version str = \"$VERSION\"/" "$SOURCE/compiler/driver/version.baf"
 
-libraries=(LLVM)
-lld_libraries=()
-search=("$LIB_DIR")
-if [[ "$STATIC" == true ]]; then
-    libraries=()
-    for library in "$LIB_DIR"/libLLVM*.a; do
-        library="$(basename "$library" .a)"
-        libraries+=("${library#lib}")
-    done
-    for library in $("$LLVM_CONFIG" --link-static --system-libs); do
-        libraries+=("${library#-l}")
-    done
-fi
-if [[ "$STATIC" == true || ! -e "$LIB_DIR/liblldELF.so" && ! -e /usr/lib/liblldELF.so ]]; then
-    # C++ in static libraries needs the libraries of the C++ compiler.
-    find_file() {
-        "${CXX:-c++}" "-print-file-name=$1"
-    }
-    search+=("$(dirname "$(find_file libstdc++.a)")" "$(dirname "$(find_file libgcc.a)")")
-    lld_libraries=(stdc++ gcc_eh gcc m)
-    if [[ "$STATIC" == true ]]; then
-        lld_libraries+=("$(find_file crtbeginT.o)" "$(find_file crtend.o)")
+# Writes the manifest for a compiler that is linked statically or not.
+write_manifest() {
+    local static="$1" library libraries=(LLVM) lld_libraries=() search=("$LIB_DIR") system
+    system="$("$LLVM_CONFIG" --link-static --system-libs)"
+    if [[ "$static" == true ]]; then
+        libraries=()
+        for library in "$LIB_DIR"/libLLVM*.a; do
+            library="$(basename "$library" .a)"
+            libraries+=("${library#lib}")
+        done
+        for library in $system; do
+            libraries+=("${library#-l}")
+        done
     fi
-fi
-cat >"$SOURCE/baf.toml" <<EOF
+    if [[ "$static" == true || ! -e "$LIB_DIR/liblldELF.so" && ! -e /usr/lib/liblldELF.so ]]; then
+        # C++ in static libraries needs the libraries of the C++ compiler.
+        search+=("$(dirname "$(find_file libstdc++.a)")" "$(dirname "$(find_file libgcc.a)")")
+        lld_libraries=(stdc++ gcc_eh gcc m)
+        # LLD compresses debug info with these if LLVM has them.
+        for library in $system; do
+            case "$library" in
+                -lz | -lzstd) lld_libraries+=("${library#-l}") ;;
+            esac
+        done
+        if [[ "$static" == true ]]; then
+            lld_libraries+=("$(find_file crtbeginT.o)" "$(find_file crtend.o)")
+        fi
+    fi
+    cat >"$SOURCE/baf.toml" <<EOF
 name = "baf"
 
 [link]
-static = $STATIC
+static = $static
 search = $(toml_list "${search[@]}")
 
 [link.libraries]
 LLVM = $(toml_list "${libraries[@]}")
 lldELF = $(toml_list lldELF "${lld_libraries[@]}")
 EOF
+}
+
+find_file() {
+    "${CXX:-c++}" "-print-file-name=$1"
+}
 
 cd "$SOURCE"
 echo "Building baf $VERSION"
+# The runtime of the seed crashes in static programs that use the C library.
+write_manifest false
 BAF_STD_DIR="$SEED_STD" "$SEED" build --debug compiler -o "$BUILD/stage1"
+write_manifest "$STATIC"
 BAF_STD_DIR="$ROOT/std" "$BUILD/stage1" build "$PROFILE" "$STRIP" compiler -o "$OUT.new"
 mv -f "$OUT.new" "$OUT"
 echo "Built $OUT"
