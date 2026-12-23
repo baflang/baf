@@ -295,7 +295,7 @@ An error can carry another error, its cause, through a public `unwrap() error` m
 ## 8. Compile-Time Metaprogramming & Attributes
 
 ### 8.1 Attributes (`attr`)
-User-defined attributes are declared as `attr type Name struct { ... }`. A library normally keeps that type private and offers `attr fn` functions (below) that make it, as the standard library does with `@json.rename("id")`:
+User-defined attributes are declared as `attr type Name struct { ... }`. A library normally offers `attr fn` functions (below) that make it, as the standard library does with `@json.rename("id")`. It makes the type public if other packages have a use for reading it, as with `f.attr<json.Field>()`, and otherwise keeps it private:
 
 ```baf
 pub attr type Field struct {
