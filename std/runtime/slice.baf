@@ -1,0 +1,245 @@
+// Slice and string operations. The compiler calls these with the addresses of
+// values on the caller's stack.
+
+import (
+	"atomic"
+	"hint"
+	"sys"
+	"unsafe"
+)
+
+// The layout of a slice.
+type RawSlice struct {
+	data unsafe.Ptr<u8>
+	len  i64
+	cap  i64
+}
+
+// The layout of a string.
+type RawString struct {
+	data unsafe.Ptr<u8>
+	len  i64
+}
+
+// Describes a type to the garbage collector. The compiler emits these.
+type TypeDesc struct {
+	// The name, ending in a zero byte.
+	name        unsafe.Ptr<u8>
+	size        u64
+	ptr_count   u64
+	ptr_offsets unsafe.Ptr<u64>
+	// The address of a function that compares two boxed values, or 0.
+	eq_fn       u64
+	// See iface.baf.
+	itabs       unsafe.Ptr<u64>
+}
+
+// A list of roots on the stack of the function that owns it. The compiler
+// emits frames with any number of roots.
+type RootFrame struct {
+	prev  u64
+	count u64
+	roots [2]u64
+}
+
+// A flag in a cache line of its own.
+type Flag struct {
+	value i32
+	pad   [15]i32
+}
+
+// Nonzero while a mark phase runs. Overwriting a reference in the heap then
+// needs a write barrier.
+var baf_gc_marking Flag
+// What the data of an empty slice that is not nil points to.
+var baf_empty_slice_sentinel u8
+
+extern runtime fn baf_gc_alloc_array(desc *TypeDesc, count i64) *u8
+extern runtime fn baf_gc_alloc_array_uninit(desc *TypeDesc, count i64) *u8
+extern runtime fn baf_gc_push_frame(frame *RootFrame) void
+extern runtime fn baf_gc_pop_frame(frame *RootFrame) void
+@hint.PreserveMost{}
+extern runtime fn baf_gc_write_barrier(dst *u8, bytes i64) void
+
+// Call before overwriting bytes that hold references.
+runtime fn before_overwrite(dst unsafe.Ptr<u8>, bytes i64) void {
+	if hint.unlikely(atomic.load(&baf_gc_marking.value, atomic.relaxed) != 0) && bytes != 0 {
+		baf_gc_write_barrier(dst.ref(), bytes)
+	}
+}
+
+runtime fn is_allocated(data unsafe.Ptr<u8>) bool {
+	return !data.is_null() && data.addr() != unsafe.ptr_of(&baf_empty_slice_sentinel).addr()
+}
+
+runtime fn exit_with_trace() void {
+	write_str(sys.stderr, "\n")
+	baf_rt_traceback(nil)
+	baf_sys_exit(1)
+}
+
+// Allocates an array for at least len(s) + n elements and copies s to it. other
+// is another reference to keep alive.
+runtime fn grow_array(s RawSlice, desc *TypeDesc, n i64, other u64) RawSlice {
+	frame := RootFrame{count: 2, roots: [2]u64{s.data.addr(), other}}
+	baf_gc_push_frame(&frame)
+	capacity := 4
+	if s.cap > 0 {
+		capacity = s.cap * 2
+	}
+	if capacity < s.len + n {
+		capacity = s.len + n
+	}
+	data := unsafe.ptr_of(baf_gc_alloc_array(desc, capacity))
+	if s.len > 0 && is_allocated(s.data) {
+		copy_forward(data, s.data, s.len * i64(desc.size))
+	}
+	baf_gc_pop_frame(&frame)
+	return RawSlice{data: data, len: s.len, cap: capacity}
+}
+
+extern runtime fn baf_slice_make_into(desc *TypeDesc, length i64, capacity i64, out *RawSlice) void {
+	if length < 0 || capacity < length {
+		write_str(sys.stderr, "panic: invalid slice make(len=")
+		write_int(sys.stderr, length)
+		write_str(sys.stderr, ", cap=")
+		write_int(sys.stderr, capacity)
+		write_str(sys.stderr, ")")
+		exit_with_trace()
+	}
+	data := unsafe.ptr_of(&baf_empty_slice_sentinel)
+	if capacity != 0 {
+		data = unsafe.ptr_of(baf_gc_alloc_array(desc, capacity))
+	}
+	out.data = data
+	out.len = length
+	out.cap = capacity
+}
+
+// Stores s with the element at elem appended in out.
+extern runtime fn baf_slice_append_into(s *RawSlice, desc *TypeDesc, elem *u8, out *RawSlice) void {
+	result := *s
+	size := i64(desc.size)
+	if result.len < result.cap && is_allocated(result.data) {
+		if desc.ptr_count != 0 {
+			before_overwrite(result.data.add(result.len * size), size)
+		}
+	} else {
+		result = grow_array(result, desc, 1, 0)
+	}
+	if size > 0 {
+		copy_forward(result.data.add(result.len * size), unsafe.ptr_of(elem), size)
+	}
+	result.len++
+	*out = result
+}
+
+// Stores s with the n elements at src appended in out. src may point into s.
+extern runtime fn baf_slice_append_slice_into(s *RawSlice, desc *TypeDesc, src *u8, n i64, out *RawSlice) void {
+	result := *s
+	if n > 0 {
+		size := i64(desc.size)
+		from := unsafe.ptr_of(src)
+		if n <= result.cap - result.len && is_allocated(result.data) {
+			if desc.ptr_count != 0 {
+				before_overwrite(result.data.add(result.len * size), n * size)
+			}
+			copy_any(result.data.add(result.len * size), from, n * size)
+		} else {
+			result = grow_array(result, desc, n, from.addr())
+			copy_forward(result.data.add(result.len * size), from, n * size)
+		}
+		result.len += n
+	}
+	*out = result
+}
+
+// Stores s with room for at least n more elements in out, allocating exactly
+// len + n if it has too little.
+extern runtime fn baf_slice_grow_into(s *RawSlice, desc *TypeDesc, n i64, out *RawSlice) void {
+	result := *s
+	if n < 0 || n > 9223372036854775807 - result.len {
+		write_str(sys.stderr, "panic: invalid grow count ")
+		write_int(sys.stderr, n)
+		exit_with_trace()
+	}
+	if n > result.cap - result.len {
+		frame := RootFrame{count: 1, roots: [2]u64{result.data.addr(), 0}}
+		baf_gc_push_frame(&frame)
+		data := unsafe.ptr_of(baf_gc_alloc_array(desc, result.len + n))
+		if result.len > 0 && is_allocated(result.data) {
+			copy_forward(data, result.data, result.len * i64(desc.size))
+		}
+		baf_gc_pop_frame(&frame)
+		result.data = data
+		result.cap = result.len + n
+	}
+	*out = result
+}
+
+// Returns a new copy of the n bytes at src.
+runtime fn copy_bytes(src unsafe.Ptr<u8>, desc *TypeDesc, n i64) unsafe.Ptr<u8> {
+	frame := RootFrame{count: 1, roots: [2]u64{src.addr(), 0}}
+	baf_gc_push_frame(&frame)
+	data := unsafe.ptr_of(baf_gc_alloc_array_uninit(desc, n))
+	copy_forward(data, src, n)
+	baf_gc_pop_frame(&frame)
+	return data
+}
+
+extern runtime fn baf_str_from_bytes_into(bytes *RawSlice, desc *TypeDesc, out *RawString) void {
+	n := bytes.len
+	if n <= 0 || bytes.data.is_null() {
+		out.data = unsafe.str_ptr("")
+		out.len = 0
+		return
+	}
+	out.data = copy_bytes(bytes.data, desc, n)
+	out.len = n
+}
+
+extern runtime fn baf_bytes_from_str_into(s *RawString, desc *TypeDesc, out *RawSlice) void {
+	n := s.len
+	if n <= 0 || s.data.is_null() {
+		*out = RawSlice{data: unsafe.ptr_of(&baf_empty_slice_sentinel), len: 0, cap: 0}
+		return
+	}
+	*out = RawSlice{data: copy_bytes(s.data, desc, n), len: n, cap: n}
+}
+
+extern runtime fn baf_str_concat_into(a *RawString, b *RawString, desc *TypeDesc, out *RawString) void {
+	left := *a
+	right := *b
+	if right.len <= 0 {
+		if left.len <= 0 {
+			left = RawString{data: unsafe.str_ptr(""), len: 0}
+		}
+		*out = left
+		return
+	}
+	if left.len <= 0 {
+		*out = right
+		return
+	}
+	frame := RootFrame{count: 2, roots: [2]u64{left.data.addr(), right.data.addr()}}
+	baf_gc_push_frame(&frame)
+	data := unsafe.ptr_of(baf_gc_alloc_array_uninit(desc, left.len + right.len))
+	copy_forward(data, left.data, left.len)
+	copy_forward(data.add(left.len), right.data, right.len)
+	baf_gc_pop_frame(&frame)
+	*out = RawString{data: data, len: left.len + right.len}
+}
+
+// Copies as many elements from src to dst as both have, and returns the number.
+extern runtime fn baf_slice_copy(dst *RawSlice, src *u8, src_len i64, elem_size u64) i64 {
+	n := dst.len
+	if src_len < n {
+		n = src_len
+	}
+	if n <= 0 || src == nil || dst.data.is_null() {
+		return 0
+	}
+	before_overwrite(dst.data, n * i64(elem_size))
+	copy_any(dst.data, unsafe.ptr_of(src), n * i64(elem_size))
+	return n
+}

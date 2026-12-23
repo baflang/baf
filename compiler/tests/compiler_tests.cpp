@@ -1,5 +1,4 @@
 #include "diag/diagnostic.hpp"
-#include "baf_runtime.h"
 #include "driver/driver.hpp"
 #include "driver/project.hpp"
 #include "format/formatter.hpp"
@@ -15,16 +14,6 @@
 #include <string>
 #include <string_view>
 #include <vector>
-
-// These tests link the C++ runtime without std/runtime, which defines this in programs.
-extern "C" int32_t baf_rt_memcmp(const void* a, const void* b, uint64_t n) {
-    const auto* x = static_cast<const uint8_t*>(a);
-    const auto* y = static_cast<const uint8_t*>(b);
-    for (uint64_t i = 0; i < n; ++i) {
-        if (x[i] != y[i]) return x[i] < y[i] ? -1 : 1;
-    }
-    return 0;
-}
 
 namespace {
 
@@ -614,159 +603,6 @@ void test_typechecker_valid_and_errors() {
         EXPECT_TRUE(!sema.has_value());
         EXPECT_TRUE(diag.has_errors());
     }
-}
-
-void test_runtime_gc_direct() {
-    baf_rt_init();
-
-    struct Node {
-        int64_t val;
-        Node* next;
-    };
-    const uint64_t ptr_offsets[] = {offsetof(Node, next)};
-    const BafTypeDesc node_desc{"Node", sizeof(Node), 1, ptr_offsets, nullptr};
-
-    struct Frame1 {
-        BafGcFrame* prev;
-        uint64_t root_count;
-        void* roots[2];
-    };
-    int stack_dummy = 123;
-    Frame1 frame{nullptr, 2, {nullptr, &stack_dummy}};
-    baf_gc_push_frame(reinterpret_cast<BafGcFrame*>(&frame));
-
-    // Allocate a kept 5-node list
-    Node* head = nullptr;
-    for (int i = 0; i < 5; ++i) {
-        auto* n = static_cast<Node*>(baf_gc_alloc(&node_desc));
-        n->val = i;
-        n->next = head;
-        head = n;
-        frame.roots[0] = head;
-    }
-
-    // Allocate unreachable cyclic pair
-    auto* c1 = static_cast<Node*>(baf_gc_alloc(&node_desc));
-    auto* c2 = static_cast<Node*>(baf_gc_alloc(&node_desc));
-    c1->next = c2;
-    c2->next = c1;
-
-    uint64_t total_allocs = 0;
-    uint64_t total_bytes = 0;
-    baf_gc_allocation_totals(&total_allocs, &total_bytes);
-    EXPECT_EQ(total_allocs, uint64_t{7});
-    EXPECT_EQ(total_bytes, 7 * sizeof(Node));
-    EXPECT_EQ(baf_gc_live_objects(), int64_t{7});
-    baf_gc_collect();
-    EXPECT_EQ(baf_gc_live_objects(), int64_t{5});
-    EXPECT_EQ(baf_gc_collections(), int64_t{1});
-
-    // Verify threshold auto-collection
-    baf_gc_set_threshold(1);
-    for (int i = 0; i < 10; ++i) {
-        (void)baf_gc_alloc(&node_desc);
-    }
-    EXPECT_TRUE(baf_gc_collections() > 1);
-    frame.roots[0] = nullptr;
-    baf_gc_collect();
-    EXPECT_EQ(baf_gc_live_objects(), int64_t{0});
-    baf_gc_allocation_totals(&total_allocs, &total_bytes);
-    EXPECT_EQ(total_allocs, uint64_t{17});
-    EXPECT_EQ(total_bytes, 17 * sizeof(Node));
-
-    baf_gc_pop_frame(reinterpret_cast<BafGcFrame*>(&frame));
-    baf_rt_shutdown();
-}
-
-void test_runtime_slice_gc() {
-    baf_rt_init();
-
-    struct Box {
-        int64_t v;
-    };
-    const BafTypeDesc box_desc{"Box", sizeof(Box), 0, nullptr, nullptr};
-    const uint64_t ptr_offsets[] = {0};
-    const BafTypeDesc ptr_desc{"*Box", sizeof(void*), 1, ptr_offsets, nullptr};
-
-    struct Frame1 {
-        BafGcFrame* prev;
-        uint64_t root_count;
-        void* roots[2];
-    };
-    Frame1 frame{nullptr, 2, {nullptr, nullptr}};
-    baf_gc_push_frame(reinterpret_cast<BafGcFrame*>(&frame));
-
-    // Test slice interior pointer keeping backing array and elements alive
-    BafSlice s;
-    baf_slice_make_into(&ptr_desc, 0, 0, &s);
-    for (int i = 0; i < 6; ++i) {
-        auto* b = static_cast<Box*>(baf_gc_alloc(&box_desc));
-        b->v = i * 10;
-        frame.roots[0] = s.data;
-        frame.roots[1] = b;
-        baf_slice_append_into(&s, &ptr_desc, &b, &s);
-    }
-    // Create sub-slice starting at index 2 (interior pointer!)
-    void* sub_ptr = static_cast<uint8_t*>(s.data) + 2 * sizeof(void*);
-    frame.roots[0] = sub_ptr;
-    frame.roots[1] = nullptr;
-    baf_gc_collect();
-    // 1 backing array + 6 Box elements = 7 live objects!
-    EXPECT_EQ(baf_gc_live_objects(), int64_t{7});
-
-    frame.roots[0] = nullptr;
-    baf_gc_collect();
-    EXPECT_EQ(baf_gc_live_objects(), int64_t{0});
-
-    baf_gc_pop_frame(reinterpret_cast<BafGcFrame*>(&frame));
-    baf_rt_shutdown();
-}
-
-void test_runtime_memmove() {
-    // Every size class and both directions of overlap.
-    for (int64_t n = 0; n <= 150; ++n) {
-        for (int64_t shift = -40; shift <= 40; ++shift) {
-            uint8_t buffer[256];
-            for (size_t i = 0; i < sizeof(buffer); ++i) {
-                buffer[i] = static_cast<uint8_t>(i);
-            }
-            constexpr int64_t from = 50;
-            baf_rt_memmove(buffer + from + shift, buffer + from, static_cast<uint64_t>(n));
-            bool ok = true;
-            for (int64_t i = 0; i < static_cast<int64_t>(sizeof(buffer)); ++i) {
-                const int64_t offset = i - (from + shift);
-                const int64_t expected = offset >= 0 && offset < n ? from + offset : i;
-                ok = ok && buffer[i] == static_cast<uint8_t>(expected);
-            }
-            EXPECT_TRUE(ok);
-        }
-    }
-}
-
-void test_runtime_gc_large_allocations() {
-    baf_rt_init();
-
-    const BafTypeDesc byte_desc{"u8", 1, 0, nullptr, nullptr};
-    constexpr int64_t size = 128 * 1024;
-    auto* retained = static_cast<uint8_t*>(baf_gc_alloc_array(&byte_desc, size));
-    retained[size - 1] = 42;
-    struct {
-        BafGcFrame* prev;
-        uint64_t root_count;
-        void* roots[1];
-    } frame{nullptr, 1, {retained + size - 1}};
-    baf_gc_push_frame(reinterpret_cast<BafGcFrame*>(&frame));
-
-    for (int i = 0; i < 64; ++i) {
-        (void)baf_gc_alloc_array(&byte_desc, size);
-    }
-    EXPECT_TRUE(baf_gc_collections() > 0);
-    EXPECT_EQ(retained[size - 1], uint8_t{42});
-    baf_gc_collect();
-    EXPECT_EQ(baf_gc_live_objects(), int64_t{1});
-
-    baf_gc_pop_frame(reinterpret_cast<BafGcFrame*>(&frame));
-    baf_rt_shutdown();
 }
 
 void test_ir_emission() {
@@ -2587,10 +2423,6 @@ int main() {
     test_payload_enums();
     test_new_language_features();
     test_arrow_closures();
-    test_runtime_gc_direct();
-    test_runtime_slice_gc();
-    test_runtime_memmove();
-    test_runtime_gc_large_allocations();
     test_ir_emission();
     test_builtin_error_and_panic();
     test_try_and_or();

@@ -8,7 +8,6 @@
 
 extern "C" {
 bool baf_rt_threaded = false;
-uint8_t baf_empty_slice_sentinel = 0;
 }
 
 namespace baf_thread_detail {

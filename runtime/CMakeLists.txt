@@ -1,7 +1,5 @@
 set(BAF_RUNTIME_SOURCES
     src/sys.cpp
-    src/mem.cpp
-    src/mem_stubs.cpp
     src/alloc.cpp
     src/thread_state.cpp
     src/inline_fastpaths.cpp
@@ -17,9 +15,6 @@ set(BAF_RUNTIME_SOURCES
     src/signal.cpp
     src/io.cpp
     src/format_float.cpp
-    src/html.cpp
-    src/json.cpp
-    src/slice.cpp
     src/crypto_aes.cpp
     src/crypto_sha256.cpp
     src/trace.cpp
@@ -71,10 +66,6 @@ find_program(BAF_LLVM_AR NAMES llvm-ar HINTS "${LLVM_TOOLS_BINARY_DIR}" REQUIRED
 
 set(BAF_RUNTIME_INLINE_SOURCES
     src/inline_fastpaths.cpp
-    src/html.cpp
-    src/json.cpp
-    src/mem.cpp
-    src/slice.cpp
 )
 
 set(BAF_RUNTIME_BC_DIR "${CMAKE_CURRENT_BINARY_DIR}/bc")

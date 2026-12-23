@@ -1,0 +1,381 @@
+// Memory operations and byte searches, which work on 16 bytes at a time.
+
+import (
+	"math"
+	"simd"
+	"unsafe"
+)
+
+runtime fn load_u16(p unsafe.Ptr<u8>, offset i64) u16 {
+	return p.add(offset).cast<u16>().load_unaligned()
+}
+
+runtime fn store_u16(p unsafe.Ptr<u8>, offset i64, value u16) void {
+	p.add(offset).cast<u16>().store_unaligned(value)
+}
+
+runtime fn store_u32(p unsafe.Ptr<u8>, offset i64, value u64) void {
+	p.add(offset).cast<u32>().store_unaligned(u32(value))
+}
+
+runtime fn store_u64(p unsafe.Ptr<u8>, offset i64, value u64) void {
+	p.add(offset).cast<u64>().store_unaligned(value)
+}
+
+// Copies n bytes from s to d. Every size class reads the end of the source before
+// writing over it, so the ranges may overlap if d is below s.
+@NoBuiltins{}
+runtime fn copy_forward(d unsafe.Ptr<u8>, s unsafe.Ptr<u8>, n i64) void {
+	if n <= 0 {
+		return
+	}
+	if n == 1 {
+		d.store(s.load())
+		return
+	}
+	if n <= 3 {
+		first := load_u16(s, 0)
+		last := s.add(n - 1).load()
+		store_u16(d, 0, first)
+		d.add(n - 1).store(last)
+		return
+	}
+	if n <= 7 {
+		first := load_u32(s, 0)
+		last := load_u32(s, n - 4)
+		store_u32(d, 0, first)
+		store_u32(d, n - 4, last)
+		return
+	}
+	if n <= 15 {
+		first := load_u64(s, 0)
+		last := load_u64(s, n - 8)
+		store_u64(d, 0, first)
+		store_u64(d, n - 8, last)
+		return
+	}
+	to := d.addr()
+	from := s.addr()
+	size := u64(n)
+	if n <= 32 {
+		first := simd.load(from)
+		last := simd.load(from + size - 16)
+		simd.store(to, first)
+		simd.store(to + size - 16, last)
+		return
+	}
+	// The loop can overwrite the end of an overlapping source.
+	tail0 := simd.load(from + size - 32)
+	tail1 := simd.load(from + size - 16)
+	i := u64(0)
+	for i + 32 <= size {
+		block0 := simd.load(from + i)
+		block1 := simd.load(from + i + 16)
+		simd.store(to + i, block0)
+		simd.store(to + i + 16, block1)
+		i += 32
+	}
+	simd.store(to + size - 32, tail0)
+	simd.store(to + size - 16, tail1)
+}
+
+// Copies n bytes from s to d, which may overlap.
+@NoBuiltins{}
+runtime fn copy_any(d unsafe.Ptr<u8>, s unsafe.Ptr<u8>, n i64) void {
+	if n <= 0 || d.addr() == s.addr() {
+		return
+	}
+	// Wraps around to a large distance when d is below s.
+	distance := d.addr() - s.addr()
+	if distance >= u64(n) {
+		copy_forward(d, s, n)
+		return
+	}
+	i := n
+	if distance >= 16 {
+		for i >= 16 {
+			i -= 16
+			simd.store(d.addr() + u64(i), simd.load(s.addr() + u64(i)))
+		}
+	} else if distance >= 8 {
+		for i >= 8 {
+			i -= 8
+			store_u64(d, i, load_u64(s, i))
+		}
+	}
+	for i > 0 {
+		i--
+		d.add(i).store(s.add(i).load())
+	}
+}
+
+@NoBuiltins{}
+runtime fn fill(d unsafe.Ptr<u8>, value u8, n i64) void {
+	if n <= 0 {
+		return
+	}
+	if n == 1 {
+		d.store(value)
+		return
+	}
+	pattern := u64(value) * 0x0101010101010101
+	if n <= 3 {
+		store_u16(d, 0, u16(pattern))
+		d.add(n - 1).store(value)
+		return
+	}
+	if n <= 7 {
+		store_u32(d, 0, pattern)
+		store_u32(d, n - 4, pattern)
+		return
+	}
+	if n <= 15 {
+		store_u64(d, 0, pattern)
+		store_u64(d, n - 8, pattern)
+		return
+	}
+	block := simd.splat8(value)
+	to := d.addr()
+	size := u64(n)
+	if n <= 32 {
+		simd.store(to, block)
+		simd.store(to + size - 16, block)
+		return
+	}
+	i := u64(0)
+	for i + 32 <= size {
+		simd.store(to + i, block)
+		simd.store(to + i + 16, block)
+		i += 32
+	}
+	simd.store(to + size - 32, block)
+	simd.store(to + size - 16, block)
+}
+
+@NoBuiltins{}
+extern runtime fn baf_rt_memcpy(dst *u8, src *u8, n u64) *u8 {
+	copy_forward(unsafe.ptr_of(dst), unsafe.ptr_of(src), i64(n))
+	return dst
+}
+
+@NoBuiltins{}
+extern runtime fn baf_rt_memmove(dst *u8, src *u8, n u64) *u8 {
+	copy_any(unsafe.ptr_of(dst), unsafe.ptr_of(src), i64(n))
+	return dst
+}
+
+@NoBuiltins{}
+extern runtime fn baf_rt_memset(dst *u8, value i32, n u64) *u8 {
+	fill(unsafe.ptr_of(dst), u8(value), i64(n))
+	return dst
+}
+
+// LLVM calls these four for copies that it does not expand in place.
+
+@NoBuiltins{}
+extern runtime fn memcpy(dst *u8, src *u8, n u64) *u8 {
+	copy_forward(unsafe.ptr_of(dst), unsafe.ptr_of(src), i64(n))
+	return dst
+}
+
+@NoBuiltins{}
+extern runtime fn memmove(dst *u8, src *u8, n u64) *u8 {
+	copy_any(unsafe.ptr_of(dst), unsafe.ptr_of(src), i64(n))
+	return dst
+}
+
+@NoBuiltins{}
+extern runtime fn memset(dst *u8, value i32, n u64) *u8 {
+	fill(unsafe.ptr_of(dst), u8(value), i64(n))
+	return dst
+}
+
+@NoBuiltins{}
+extern runtime fn memcmp(a *u8, b *u8, n u64) i32 {
+	return compare_bytes(unsafe.ptr_of(a), unsafe.ptr_of(b), i64(n))
+}
+
+extern runtime fn baf_rt_count_trailing_zeros(bits u64) i64 {
+	return i64(math.trailing_zeros(bits))
+}
+
+// Returns the first offset of needle in the len bytes at addr, or -1.
+extern runtime fn baf_rt_index_byte(addr u64, len i64, needle u8) i64 {
+	if addr == 0 || len <= 0 {
+		return -1
+	}
+	i := 0
+	pattern := simd.splat8(needle)
+	for len - i >= 16 {
+		mask := simd.mask8(simd.eq8(simd.load(addr + u64(i)), pattern))
+		if mask != 0 {
+			return i + i64(math.trailing_zeros(u64(mask)))
+		}
+		i += 16
+	}
+	data := unsafe.from_addr<u8>(addr)
+	for i < len {
+		if data.add(i).load() == needle {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
+// Returns the last offset of needle in the len bytes at addr, or -1.
+extern runtime fn baf_rt_last_index_byte(addr u64, len i64, needle u8) i64 {
+	if addr == 0 || len <= 0 {
+		return -1
+	}
+	i := len
+	pattern := simd.splat8(needle)
+	for i >= 16 {
+		mask := simd.mask8(simd.eq8(simd.load(addr + u64(i - 16)), pattern))
+		if mask != 0 {
+			return i - 16 + (63 - i64(math.leading_zeros(u64(mask))))
+		}
+		i -= 16
+	}
+	data := unsafe.from_addr<u8>(addr)
+	for i > 0 {
+		i--
+		if data.add(i).load() == needle {
+			return i
+		}
+	}
+	return -1
+}
+
+// Counts the needles in the len bytes at addr. Each lane counts its own matches,
+// and the lanes are summed before any of them can overflow.
+extern runtime fn baf_rt_count_byte(addr u64, len i64, needle u8) i64 {
+	if addr == 0 || len <= 0 {
+		return 0
+	}
+	pattern := simd.splat8(needle)
+	count := 0
+	i := 0
+	for len - i >= 16 {
+		blocks := (len - i) / 16
+		if blocks > 255 {
+			blocks = 255
+		}
+		lanes := simd.splat8(0)
+		for b := 0; b < blocks; b++ {
+			// A matching lane compares as all ones, that is minus one.
+			lanes = simd.sub8(lanes, simd.eq8(simd.load(addr + u64(i)), pattern))
+			i += 16
+		}
+		count += i64(simd.sum8(lanes))
+	}
+	data := unsafe.from_addr<u8>(addr)
+	for i < len {
+		if data.add(i).load() == needle {
+			count++
+		}
+		i++
+	}
+	return count
+}
+
+// Picks the two bytes of a needle to scan for: the rarest by byte_rank and the
+// rarest at another offset, preferring a different value. Returns the first
+// offset in the low 32 bits and the second in the high 32 bits.
+extern runtime fn baf_rt_rare_pair(addr u64, len i64) i64 {
+	if len < 2 {
+		return 0
+	}
+	needle := unsafe.from_addr<u8>(addr)
+	first := 0
+	for i := 1; i < len; i++ {
+		if byte_rank[needle.add(i).load()] < byte_rank[needle.add(first).load()] {
+			first = i
+		}
+	}
+	first_byte := needle.add(first).load()
+	second := 0
+	if first == 0 {
+		second = 1
+	}
+	for i := 0; i < len; i++ {
+		if i == first {
+			continue
+		}
+		b := needle.add(i).load()
+		second_byte := needle.add(second).load()
+		distinct := b != first_byte
+		second_distinct := second_byte != first_byte
+		if (distinct && !second_distinct) ||
+			(distinct == second_distinct && byte_rank[b] < byte_rank[second_byte]) {
+			second = i
+		}
+	}
+	return first | (second << 32)
+}
+
+// Returns the first offset of the needle that a bit of mask, for the offsets
+// from start, stands for, or -1.
+runtime fn check_candidates(haystack u64, needle u64, needle_len i64, start i64, mask u64) i64 {
+	for mask != 0 {
+		at := start + i64(math.trailing_zeros(mask))
+		if equal_bytes(unsafe.from_addr<u8>(haystack + u64(at)), unsafe.from_addr<u8>(needle), needle_len) {
+			return at
+		}
+		mask &= mask - 1
+	}
+	return -1
+}
+
+// Returns the first offset of needle in haystack, or -1. Candidates are the
+// offsets where both bytes of pair, from baf_rt_rare_pair, are in place.
+extern runtime fn baf_rt_index_pair(haystack u64, haystack_len i64, needle u64, needle_len i64, pair i64) i64 {
+	if needle_len == 0 {
+		return 0
+	}
+	if needle_len > haystack_len || haystack == 0 {
+		return -1
+	}
+	first := pair & 0xffffffff
+	second := pair >> 32
+	first_byte := unsafe.from_addr<u8>(needle).add(first).load()
+	second_byte := unsafe.from_addr<u8>(needle).add(second).load()
+	last := haystack_len - needle_len
+	i := 0
+	if last >= 15 {
+		first_pattern := simd.splat8(first_byte)
+		second_pattern := simd.splat8(second_byte)
+		first_at := haystack + u64(first)
+		second_at := haystack + u64(second)
+		for i <= last - 15 {
+			mask := simd.mask8(simd.bit_and(
+				simd.eq8(simd.load(first_at + u64(i)), first_pattern),
+				simd.eq8(simd.load(second_at + u64(i)), second_pattern)))
+			if mask != 0 {
+				at := check_candidates(haystack, needle, needle_len, i, u64(mask))
+				if at >= 0 {
+					return at
+				}
+			}
+			i += 16
+		}
+		if i > last {
+			return -1
+		}
+		// The final block overlaps offsets that were already tried.
+		start := last - 15
+		mask := simd.mask8(simd.bit_and(
+			simd.eq8(simd.load(first_at + u64(start)), first_pattern),
+			simd.eq8(simd.load(second_at + u64(start)), second_pattern)))
+		return check_candidates(haystack, needle, needle_len, start, (u64(mask) >> u64(i - start)) << u64(i - start))
+	}
+	for i <= last {
+		at := unsafe.from_addr<u8>(haystack + u64(i))
+		if at.add(first).load() == first_byte && at.add(second).load() == second_byte &&
+			equal_bytes(at, unsafe.from_addr<u8>(needle), needle_len) {
+			return i
+		}
+		i++
+	}
+	return -1
+}

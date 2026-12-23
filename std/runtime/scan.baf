@@ -1,0 +1,227 @@
+// Scans for bytes that JSON and HTML have to escape. Each returns the offset of
+// the first such byte among the len bytes at addr, or len.
+//
+// The input can end at the end of a mapping, so only blocks that lie within it
+// are loaded, and the remaining bytes are checked one by one.
+
+import (
+	"math"
+	"simd"
+	"unsafe"
+)
+
+runtime fn either(a simd.V128, b simd.V128) simd.V128 {
+	return simd.bit_or(a, b)
+}
+
+runtime fn is(block simd.V128, byte u8) simd.V128 {
+	return simd.eq8(block, simd.splat8(byte))
+}
+
+runtime fn below(block simd.V128, byte u8) simd.V128 {
+	return simd.less8(block, simd.splat8(byte))
+}
+
+// Returns the offset of the first set byte of special, or -1.
+runtime fn first_set(special simd.V128) i64 {
+	mask := simd.mask8(special)
+	if mask == 0 {
+		return -1
+	}
+	return i64(math.trailing_zeros(u64(mask)))
+}
+
+extern runtime fn baf_json_scan_string(addr u64, len i64) i64 {
+	i := 0
+	for len - i >= 16 {
+		b := simd.load(addr + u64(i))
+		at := first_set(either(below(b, 32), either(is(b, '"'), is(b, '\\'))))
+		if at >= 0 {
+			return i + at
+		}
+		i += 16
+	}
+	data := unsafe.from_addr<u8>(addr)
+	for i < len {
+		c := data.add(i).load()
+		if c == '"' || c == '\\' || c < 32 {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// Finds what text nodes escape: '<', '>', '&'.
+extern runtime fn baf_html_scan_text(addr u64, len i64) i64 {
+	i := 0
+	for len - i >= 16 {
+		b := simd.load(addr + u64(i))
+		at := first_set(either(is(b, '&'), either(is(b, '<'), is(b, '>'))))
+		if at >= 0 {
+			return i + at
+		}
+		i += 16
+	}
+	data := unsafe.from_addr<u8>(addr)
+	for i < len {
+		c := data.add(i).load()
+		if c == '<' || c == '>' || c == '&' {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// Finds what quoted attributes and RCDATA escape: '<', '>', '&', '"', '\'', and NUL.
+extern runtime fn baf_html_scan_attr(addr u64, len i64) i64 {
+	i := 0
+	for len - i >= 16 {
+		b := simd.load(addr + u64(i))
+		at := first_set(either(
+			either(is(b, '&'), either(is(b, '<'), is(b, '>'))),
+			either(is(b, 0), either(is(b, '"'), is(b, '\'')))))
+		if at >= 0 {
+			return i + at
+		}
+		i += 16
+	}
+	data := unsafe.from_addr<u8>(addr)
+	for i < len {
+		c := data.add(i).load()
+		if c == '<' || c == '>' || c == '&' || c == '"' || c == '\'' || c == 0 {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// Reports whether JavaScript string literals escape c: controls, '"', '\'', '\\',
+// '<', '>', '/', '=', '&', '+', '`', and 0xe2, which starts U+2028 and U+2029.
+runtime fn is_js_special(c u8) bool {
+	return c < 32 || c == '"' || c == '\'' || c == '\\' || c == '<' || c == '>' || c == '/' ||
+		c == '&' || c == '=' || c == '+' || c == '`' || c == 0xe2 || c == 0x7f
+}
+
+extern runtime fn baf_html_scan_js_str(addr u64, len i64) i64 {
+	i := 0
+	for len - i >= 16 {
+		b := simd.load(addr + u64(i))
+		quotes := either(either(is(b, '"'), is(b, '\'')), either(is(b, '`'), is(b, '\\')))
+		signs := either(either(is(b, '<'), is(b, '>')), either(is(b, '&'), is(b, '=')))
+		others := either(either(is(b, '/'), is(b, '+')), either(is(b, 0xe2), is(b, 0x7f)))
+		at := first_set(either(either(below(b, 32), quotes), either(signs, others)))
+		if at >= 0 {
+			return i + at
+		}
+		i += 16
+	}
+	data := unsafe.from_addr<u8>(addr)
+	for i < len && !is_js_special(data.add(i).load()) {
+		i++
+	}
+	return i
+}
+
+// The bytes that RFC 3986 calls unreserved, 64 to a word.
+const url_unreserved [4]u64 = [4]u64{0x03ff600000000000, 0x47fffffe87fffffe, 0, 0}
+
+// Finds the first byte that is not an RFC 3986 unreserved character.
+extern runtime fn baf_html_scan_url_query(addr u64, len i64) i64 {
+	data := unsafe.from_addr<u8>(addr)
+	i := 0
+	for i < len {
+		c := data.add(i).load()
+		if (url_unreserved[c >> 6] >> u64(c & 63)) & 1 == 0 {
+			break
+		}
+		i++
+	}
+	return i
+}
+
+// Reports whether a normalized URL in an attribute escapes c.
+runtime fn is_url_special(c u8) bool {
+	return c <= ' ' || c == '"' || c == '\'' || c == '<' || c == '>' || c == '`' || c == '\\' ||
+		c == '&' || c == 0x7f
+}
+
+extern runtime fn baf_html_scan_url_norm(addr u64, len i64) i64 {
+	i := 0
+	for len - i >= 16 {
+		b := simd.load(addr + u64(i))
+		quotes := either(either(is(b, '"'), is(b, '\'')), either(is(b, '`'), is(b, '\\')))
+		signs := either(either(is(b, '<'), is(b, '>')), either(is(b, '&'), is(b, 0x7f)))
+		at := first_set(either(below(b, ' ' + 1), either(quotes, signs)))
+		if at >= 0 {
+			return i + at
+		}
+		i += 16
+	}
+	data := unsafe.from_addr<u8>(addr)
+	for i < len && !is_url_special(data.add(i).load()) {
+		i++
+	}
+	return i
+}
+
+// Copies s to dst and returns its length.
+runtime fn put(dst unsafe.Ptr<u8>, s str) i64 {
+	from := unsafe.str_ptr(s)
+	for i := 0; i < len(s); i++ {
+		dst.add(i).store(from.add(i).load())
+	}
+	return len(s)
+}
+
+// Escapes len bytes at src for a text node. dst must have room for five times
+// as many. Returns how many it wrote.
+extern runtime fn baf_html_escape_text_into(dst u64, src u64, len i64) i64 {
+	to := unsafe.from_addr<u8>(dst)
+	from := unsafe.from_addr<u8>(src)
+	out := 0
+	for i := 0; i < len; i++ {
+		c := from.add(i).load()
+		if c == '<' {
+			out += put(to.add(out), "&lt;")
+		} else if c == '>' {
+			out += put(to.add(out), "&gt;")
+		} else if c == '&' {
+			out += put(to.add(out), "&amp;")
+		} else {
+			to.add(out).store(c)
+			out++
+		}
+	}
+	return out
+}
+
+// Like baf_html_escape_text_into, for a quoted attribute.
+extern runtime fn baf_html_escape_attr_into(dst u64, src u64, len i64) i64 {
+	to := unsafe.from_addr<u8>(dst)
+	from := unsafe.from_addr<u8>(src)
+	out := 0
+	for i := 0; i < len; i++ {
+		c := from.add(i).load()
+		if c == '<' {
+			out += put(to.add(out), "&lt;")
+		} else if c == '>' {
+			out += put(to.add(out), "&gt;")
+		} else if c == '&' {
+			out += put(to.add(out), "&amp;")
+		} else if c == '"' {
+			out += put(to.add(out), "&#34;")
+		} else if c == '\'' {
+			out += put(to.add(out), "&#39;")
+		} else if c == 0 {
+			// HTML5 replaces NUL with U+FFFD.
+			out += put(to.add(out), "�")
+		} else {
+			to.add(out).store(c)
+			out++
+		}
+	}
+	return out
+}

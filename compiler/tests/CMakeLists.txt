@@ -4,7 +4,6 @@ add_executable(compiler_tests
 
 target_link_libraries(compiler_tests PRIVATE
     baf_compiler
-    baf_runtime
 )
 
 target_compile_options(compiler_tests PRIVATE -Wall -Wextra)

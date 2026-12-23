@@ -333,8 +333,7 @@ private:
     void emit_c_main();
     void emit_asm_function(const FuncDecl& fn);
     llvm::Value* thread_word_ptr(llvm::Value* offset);
-    llvm::Value* emit_simd(std::string_view name, llvm::ArrayRef<llvm::Value*> args, SourceSpan span);
-    llvm::Type* v128_type() const;
+    llvm::Value* emit_simd(const FuncDecl& func, llvm::ArrayRef<llvm::Value*> args, SourceSpan span);
     void emit_start_wrapper();
     llvm::Value* emit_main(llvm::Function* entry_fn);
     llvm::Value* emit_tests();

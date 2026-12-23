@@ -75,6 +75,8 @@ void TypeChecker::check_func_hints(const FuncDecl& fn, SemaResult& res) {
             }
         } else if (owner == "runtime" && info.name == "NoSplitStack") {
             hints.no_split_stack = true;
+        } else if (owner == "runtime" && info.name == "NoBuiltins") {
+            hints.no_builtins = true;
         } else if (owner == "simd" && info.name == "Target") {
             hints.target_features = attr.value.struct_fields.at(0).str_val;
         } else if (owner != "hint") {
@@ -95,6 +97,8 @@ void TypeChecker::check_func_hints(const FuncDecl& fn, SemaResult& res) {
         hints = {};
     };
     if (!hints.cold && !hints.no_inline && !hints.preserve_most) return;
+    // The runtime agrees on its functions' conventions with the compiler.
+    if (res.packages[sig->second.pkg_id].std_package_path == "runtime") return;
     if (fn.is_intrinsic) {
         reject("is an intrinsic and cannot take code generation hints");
     } else if (fn.is_extern && !fn.is_exported) {

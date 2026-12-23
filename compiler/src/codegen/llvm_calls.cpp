@@ -93,7 +93,9 @@ llvm::Value* CodegenImpl::thread_word_ptr(llvm::Value* offset) {
 
 // Emits an operation of std/simd. A V128 is a struct that wraps a vector of
 // bytes; operations on wider lanes see the same bits as another vector type.
-llvm::Value* CodegenImpl::emit_simd(std::string_view name, llvm::ArrayRef<llvm::Value*> args, SourceSpan span) {
+llvm::Value* CodegenImpl::emit_simd(const FuncDecl& func, llvm::ArrayRef<llvm::Value*> args, SourceSpan span) {
+    const std::string_view name = func.name;
+    llvm::Type* result = to_llvm_type(sema_.func_sigs.at(&func).return_type);
     namespace Intr = llvm::Intrinsic;
     auto* v8 = llvm::FixedVectorType::get(i8_ty_, 16);
     auto* v32 = llvm::FixedVectorType::get(i32_ty_, 4);
@@ -102,7 +104,7 @@ llvm::Value* CodegenImpl::emit_simd(std::string_view name, llvm::ArrayRef<llvm::
         return builder_.CreateBitCast(builder_.CreateExtractValue(args[i], 0), type);
     };
     const auto wrap = [&](llvm::Value* value) -> llvm::Value* {
-        auto* type = llvm::cast<llvm::StructType>(v128_type());
+        auto* type = llvm::cast<llvm::StructType>(result);
         return builder_.CreateInsertValue(llvm::PoisonValue::get(type), builder_.CreateBitCast(value, v8), 0);
     };
     const auto constant = [&](size_t i) -> uint64_t {
@@ -138,6 +140,11 @@ llvm::Value* CodegenImpl::emit_simd(std::string_view name, llvm::ArrayRef<llvm::
     if (name == "bit_and") return wrap(builder_.CreateAnd(vec(0, v8), vec(1, v8)));
     if (name == "bit_or") return wrap(builder_.CreateOr(vec(0, v8), vec(1, v8)));
     if (name == "add32") return wrap(builder_.CreateAdd(vec(0, v32), vec(1, v32)));
+    if (name == "sub8") return wrap(builder_.CreateSub(vec(0, v8), vec(1, v8)));
+    if (name == "sum8") {
+        auto* wide = llvm::FixedVectorType::get(i64_ty_, 16);
+        return builder_.CreateAddReduce(builder_.CreateZExt(vec(0, v8), wide));
+    }
     if (name == "eq8") return wrap(builder_.CreateSExt(builder_.CreateICmpEQ(vec(0, v8), vec(1, v8)), v8));
     if (name == "less8") return wrap(builder_.CreateSExt(builder_.CreateICmpULT(vec(0, v8), vec(1, v8)), v8));
     if (name == "mask8") {
@@ -181,14 +188,7 @@ llvm::Value* CodegenImpl::emit_simd(std::string_view name, llvm::ArrayRef<llvm::
         if (name == "sha256_msg2") return call(Intr::x86_sha256msg2, {vec(0, v32), vec(1, v32)});
     }
     diag_.report_error(span, std::format("'simd.{}' is not available on this architecture", name));
-    return llvm::Constant::getNullValue(v128_type());
-}
-
-llvm::Type* CodegenImpl::v128_type() const {
-    for (const auto& [type, st] : struct_llvm_types_) {
-        if (type->is_struct() && type->struct_info->is_vector) return st;
-    }
-    throw std::logic_error("simd.V128 is not declared");
+    return llvm::Constant::getNullValue(result);
 }
 
 // Emits an atomic operation. args holds the call's arguments before the memory orderings.
@@ -697,7 +697,7 @@ llvm::Value* CodegenImpl::emit_call(const CallExpr& call, const Expr* call_expr,
         for (size_t i = 0; i < call.args.size(); ++i) {
             args.push_back(argument(i));
         }
-        return emit_simd(rc.func->name, args, call_expr->span);
+        return emit_simd(*rc.func, args, call_expr->span);
     }
 
     switch (rc.kind) {

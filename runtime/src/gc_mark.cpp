@@ -6,10 +6,6 @@
 #include <sys/syscall.h>
 #include <time.h>
 
-extern "C" {
-alignas(64) int32_t baf_gc_marking = 0;
-}
-
 namespace baf_gc_detail {
 
 uint64_t g_alloc_epoch = 0;

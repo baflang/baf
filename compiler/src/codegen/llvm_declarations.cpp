@@ -572,9 +572,10 @@ llvm::Function* CodegenImpl::get_llvm_func(const FuncDecl* fn) {
                                                        : base + "," + sig.hints.target_features);
     }
     if (fn->is_exported && !name.starts_with("baf_")) {
-        // The C library's definition wins in a program that links it. LLVM must
-        // not turn the function's own loop into a call of the function.
+        // The C library's definition wins in a program that links it.
         lfn->setLinkage(llvm::Function::WeakAnyLinkage);
+    }
+    if (sig.hints.no_builtins) {
         lfn->addFnAttr("no-builtins");
     }
     if (sig.hints.no_inline) {
