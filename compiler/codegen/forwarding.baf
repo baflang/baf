@@ -1,0 +1,232 @@
+import (
+	"baf/compiler/llvm"
+	"slices"
+)
+
+// On x86-64, a function returns up to three words in registers. LLVM returns a
+// larger result through a pointer that the caller passes before the arguments.
+// It gives each call a slot for the result, even that of `return f()`, which
+// then copies the slot to where its own result goes. The copy is slow beyond
+// its size: it loads two words at once that f has just stored one by one, and
+// the CPU has to wait for these stores to finish.
+//
+// This pass runs after the optimizer. It gives a function that returns the
+// result of a call an explicit pointer to its own result, and passes that on.
+// Other functions stay as they are, and so do the callers, as the pointer is
+// the one that LLVM passes in any case.
+
+const max_register_results i64 = 3
+
+// Counts the registers that a value needs, without those for floats and vectors.
+fn count_words(ty *llvm.Type) i64 {
+	if ty.is_integer() || ty.is_pointer() {
+		return 1
+	}
+	if ty.is_array() {
+		return i64(ty.array_len()) * count_words(ty.elem())
+	}
+	words := 0
+	if ty.is_struct() {
+		for i := range ty.field_count() {
+			words += count_words(ty.field(i))
+		}
+	}
+	return words
+}
+
+fn uses_common_convention(conv u32) bool {
+	return conv == llvm.conv_c || conv == llvm.conv_fast
+}
+
+// A value that becomes the result of a function on the way to a return or to a
+// phi that only chooses the result.
+type ResultEdge struct {
+	value *llvm.Value
+	from  *llvm.Block
+	to    *llvm.Block // the block of the phi, or nil for a return in from
+}
+
+type Forwarding struct {
+	g       *Generator
+	func    *llvm.Value
+	returns []*llvm.Value
+	phis    []*llvm.Value
+	calls   []*llvm.Value // those that can store the function's result themselves
+	stores  []ResultEdge
+	can_do  bool
+}
+
+// Every path to a return passes edges, each of which stores the result, unless
+// a call just before it has done so. The last one decides, so it does no harm
+// if others stored something on the way.
+fn (f *Forwarding) add_edge(edge ResultEdge) void {
+	value := edge.value
+	successors := edge.from.successors()
+	if len(successors) <= 1 && value.has_one_use() && value.inst_block() == edge.from {
+		if value.is_op(.phi) {
+			f.add_phi(value)
+			return
+		}
+		if value.is_op(.call) && uses_common_convention(value.call_conv()) && value.tail_call() != .must_tail {
+			f.calls = append(f.calls, value)
+			return
+		}
+	}
+	if len(successors) > 1 {
+		// The store needs a block of its own on this edge.
+		last := edge.from.terminator()
+		f.can_do = f.can_do && (last.is_op(.cond_br) || last.is_op(.switch_op))
+	}
+	f.stores = append(f.stores, edge)
+}
+
+fn (f *Forwarding) add_phi(phi *llvm.Value) void {
+	f.phis = append(f.phis, phi)
+	seen := map[*llvm.Block]bool{}
+	for i := range phi.incoming_count() {
+		if seen[phi.incoming_block(i)] {
+			continue
+		}
+		seen[phi.incoming_block(i)] = true
+		f.add_edge(ResultEdge{value: phi.incoming_value(i), from: phi.incoming_block(i), to: phi.inst_block()})
+	}
+}
+
+// Puts a block on the way from one block to another. If several cases of a
+// switch go there, they share the block.
+fn (f *Forwarding) split(from *llvm.Block, to *llvm.Block) *llvm.Block {
+	b := f.g.b
+	block := f.g.ctx.add_block(from.parent(), "")
+	block.move_after(from)
+	b.before(from.terminator())
+	loc := b.location()
+	b.at_end(block)
+	b.set_location(loc)
+	b.br(to)
+	from.replace_successor(to, block)
+	for phi := to.first(); phi.is_op(.phi); {
+		next := phi.next_inst()
+		if !slices.contains(f.phis, phi) {
+			f.merge_incoming(phi, from, block)
+		}
+		phi = next
+	}
+	return block
+}
+
+// Makes a phi take what it took from a block, once or more, from another one.
+fn (f *Forwarding) merge_incoming(phi *llvm.Value, from *llvm.Block, by *llvm.Block) void {
+	b := f.g.b
+	b.before(phi)
+	merged := b.phi(phi.ty(), "")
+	merged.take_name(phi)
+	is_added := false
+	for i := range phi.incoming_count() {
+		if phi.incoming_block(i) != from {
+			merged.add_incoming(phi.incoming_value(i), phi.incoming_block(i))
+		} else if !is_added {
+			merged.add_incoming(phi.incoming_value(i), by)
+			is_added = true
+		}
+	}
+	phi.replace_uses(merged)
+	for i, edge := range f.stores {
+		if edge.value == phi {
+			f.stores[i].value = merged
+		}
+	}
+	phi.erase()
+}
+
+fn (f *Forwarding) store(edge ResultEdge, result *llvm.Value) void {
+	if edge.value.is_undef() {
+		return
+	}
+	block := edge.from
+	if len(block.successors()) > 1 {
+		block = f.split(block, edge.to)
+	}
+	b := f.g.b
+	b.before(block.terminator())
+	b.store(edge.value, result).set_align(f.g.data.align(edge.value.ty()))
+}
+
+// Makes a call store its result at an address.
+fn (f *Forwarding) redirect(call *llvm.Value, result *llvm.Value) void {
+	g := f.g
+	ty := call.call_type()
+	args := []*llvm.Value{result}
+	for i := range call.arg_count() {
+		args = append(args, call.operand(i))
+	}
+	g.b.before(call)
+	params := append([]*llvm.Type{g.ptr_ty}, ...ty.params())
+	callee := call.called()
+	out := g.b.call_ptr(llvm.function_type(g.void_ty, params), callee, args, "")
+	out.set_call_conv(call.call_conv())
+	call.copy_call_attrs_to(out)
+	call.copy_metadata_to(out)
+	out.set_tail_call(call.tail_call())
+	// The optimizer did not count the result as memory that the call writes.
+	out.remove_call_attr(g.attrs.memory)
+	if callee.is_function() {
+		callee.remove_attr(g.attrs.memory)
+	}
+	call.erase()
+}
+
+fn (f *Forwarding) rewrite() void {
+	g := f.g
+	old := f.func
+	params := append([]*llvm.Type{g.ptr_ty}, ...old.value_type().params())
+	func := g.mod.replace_function(old, llvm.function_type(g.void_ty, params))
+	func.remove_attr(g.attrs.memory)
+	result := func.param(0)
+	result.set_name("result")
+	for i := range old.param_count() {
+		param := func.param(i + 1)
+		param.set_name(old.param(i).name())
+		old.param(i).replace_uses(param)
+	}
+	for i := range f.stores {
+		f.store(f.stores[i], result)
+	}
+	for _, ret := range f.returns {
+		g.b.before(ret)
+		g.b.ret_void()
+		ret.erase()
+	}
+	// Each phi comes after the one that uses it.
+	for _, phi := range f.phis {
+		phi.erase()
+	}
+	for _, call := range f.calls {
+		f.redirect(call, result)
+	}
+	old.replace_uses(func)
+	old.delete_function()
+}
+
+fn (g *Generator) forward_results() void {
+	if g.arch != .x86_64 {
+		return
+	}
+	for _, func := range g.mod.defined_functions() {
+		if count_words(func.value_type().result()) <= max_register_results ||
+			!uses_common_convention(func.calling_conv()) || func.has_attr(g.attrs.naked) ||
+			func.linkage() == i32(llvm.Linkage.available_externally) {
+			continue
+		}
+		f := &Forwarding{g: g, func: func, can_do: true}
+		for _, block := range func.blocks() {
+			last := block.terminator()
+			if last.is_op(.ret) {
+				f.returns = append(f.returns, last)
+				f.add_edge(ResultEdge{value: last.operand(0), from: block})
+			}
+		}
+		if f.can_do && len(f.calls) > 0 {
+			f.rewrite()
+		}
+	}
+}
