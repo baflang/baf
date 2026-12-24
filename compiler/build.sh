@@ -20,9 +20,9 @@
 set -euo pipefail
 
 # The release that is the seed, and the SHA-256 sums of its archives.
-SEED_VERSION=0.0.9
-SEED_SHA256_x86_64=5db5b994245b4ea0f6be6aa4cc7cada231deeed8b6c8a233aef63dea690250d6
-SEED_SHA256_aarch64=eb5ea96cdec6b38110224f8bcda949b5921aee292247b1246ca468a177b8d21f
+SEED_VERSION=0.0.18
+SEED_SHA256_x86_64=3e35cb1733b39c7acbe205b21fdd44f777a9787438c74d6070c0349cbff3982b
+SEED_SHA256_aarch64=75781e8403f282d1f4e7f5938e511145b9afe19311bf640d31e89bf63626f5c5
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="$ROOT/build"
