@@ -291,6 +291,10 @@ fn handle_inline() void {
     }
     _ = val
 
+    // With a value, 'catch' drops the error and uses the value instead
+    retries := strconv.atoi("many") catch 3
+    _ = retries
+
     // 'or' handles maps, pointers, bools, and (T, bool) tuples
     cfg := map[str]i64{"port": 8080}
     port := cfg["port"] or 3000

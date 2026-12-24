@@ -91,6 +91,7 @@ Executables start in root package `fn main() void` or `fn main() error`.
 - `try expr` unwraps `error` or `(T..., error)`, propagating non-`nil` errors from an error-returning function.
 - `try for v := range seq { ... }` ranges over a push iterator that returns `error` (`iter.TrySeq<V>`, `iter.TrySeq2<K, V>`) and propagates its error. An error the body returns takes precedence.
 - `expr catch [err] { ... }` handles non-`nil` errors inline (must diverge if unwrapped type is non-`void`).
+- `expr catch fallback` drops a non-`nil` error and has the value of `fallback` instead: `strconv.atoi(s) catch 8080`. A struct literal needs parentheses, `catch (Point{x: 1})`.
 - `expr or fallback` / `expr or { ... }` handles map lookups `m[k]`, nil pointers `*T`, `bool`, and `(T..., bool)` tuples.
 
 ## 8. Attributes & `comptime` {#comptime}

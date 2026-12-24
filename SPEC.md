@@ -294,6 +294,7 @@ type error interface {
 - **`try expr`:** Evaluates `expr` (which must have type `error` or a tuple ending in `error`). If the error is non-`nil`, `try` immediately returns from the enclosing function, propagating the error (and zero values for any leading return values). Otherwise it unwraps the non-error value(s) (or `void` if `expr` has type `error`). The enclosing function's return type must end in `error`.
 - **`try for ... range seq { ... }`:** Ranges over a push iterator that returns `error` and propagates that error. See [§5](#5-control-flow).
 - **`expr catch [err] { ... }`:** Handles an `error` or tuple ending in `error`. If the error is non-`nil`, binds it to `err` (if provided) and executes the handler block. If the success type is non-`void`, the `catch` block must diverge (`return`, `break`, `continue`, or `panic`).
+- **`expr catch fallback`:** Has the value of `fallback` if the error is non-`nil`, such as `strconv.atoi(s) catch 8080`, and drops the error. `fallback` is only evaluated in that case. It must be assignable to the success type, or a call of `panic`; an `expr` of type `error` alone has no value to replace, so it takes a block or `panic`. Fallbacks may be chained: `f() catch g() catch 0`. A name directly before `{` is that of the error, so a struct literal needs parentheses: `f() catch (Point{x: 1})`.
 - **`expr or fallback` / `expr or { ... }`:** Handles fallible non-`error` expressions:
   - Map lookup `m[k] or fallback`
   - Pointer `p or fallback` (triggers when `p == nil`)

@@ -940,13 +940,18 @@ fn (g *Generator) catch_expr(e *syntax.Expr, n *syntax.Catch, ty *sema.Type, f *
 	temps := f.active_temps
 
 	g.b.at_end(fail_block)
-	f.open_scope()
-	if len(n.binding) > 0 && n.binding != "_" {
-		g.declare_var(f, g.res.expr_vars[e], n.binding, g.res.types.builtin("error"), err, e.span)
+	var fallback Fallback
+	if n.fallback != nil {
+		fallback = g.fallback_value(n.fallback, f, temps, merge)
+	} else {
+		f.open_scope()
+		if len(n.binding) > 0 && n.binding != "_" {
+			g.declare_var(f, g.res.expr_vars[e], n.binding, g.res.types.builtin("error"), err, e.span)
+		}
+		g.stmts(n.handler.stmts, f)
+		g.end_fallback(f, temps, merge)
+		f.close_scope()
 	}
-	g.stmts(n.handler.stmts, f)
-	g.end_fallback(f, temps, merge)
-	f.close_scope()
 
 	g.b.at_end(ok_block)
 	var out *llvm.Value = nil
@@ -958,7 +963,40 @@ fn (g *Generator) catch_expr(e *syntax.Expr, n *syntax.Catch, ty *sema.Type, f *
 	if ty.is_void() {
 		return g.void_ty.undef()
 	}
-	return g.rooted(f, e, ty, out)
+	return g.rooted(f, e, ty, g.merge_fallback(ty, out, ok_block, fallback, "catch.phi"))
+}
+
+// The value after a `catch` or an `or`, and the block that it is known at the
+// end of. The block is nil if there is no value, or it does not return.
+type Fallback struct {
+	value *llvm.Value
+	end   *llvm.Block
+}
+
+// Evaluates the value after a `catch` or an `or`, and goes on to merge.
+fn (g *Generator) fallback_value(e *syntax.Expr, f *Func, temps []i64, merge *llvm.Block) Fallback {
+	fallback := Fallback{value: g.expr(e, f)}
+	if !g.b.is_done() {
+		fallback.end = g.b.block()
+		g.clear_temps_since(f, len(temps))
+		g.b.br(merge)
+	}
+	f.active_temps = temps
+	return fallback
+}
+
+// Returns the result of a `catch` or an `or`: value if control came from
+// ok_block, and otherwise the fallback.
+fn (g *Generator) merge_fallback(
+	ty *sema.Type, value *llvm.Value, ok_block *llvm.Block, fallback Fallback, name str,
+) *llvm.Value {
+	if fallback.end == nil {
+		return value
+	}
+	phi := g.b.phi(g.llvm_type(ty), name)
+	phi.add_incoming(value, ok_block)
+	phi.add_incoming(fallback.value, fallback.end)
+	return phi
 }
 
 // Ends the block of a catch or an or, which can also leave the function or a loop.
@@ -1002,22 +1040,15 @@ fn (g *Generator) or_expr(e *syntax.Expr, n *syntax.Or, ty *sema.Type, f *Func) 
 	temps := f.active_temps
 
 	g.b.at_end(fail_block)
-	var fallback *llvm.Value = nil
-	var fallback_end *llvm.Block = nil
+	var fallback Fallback
 	if n.fallback_block != nil {
 		f.open_scope()
 		g.stmts(n.fallback_block.stmts, f)
 		g.end_fallback(f, temps, merge)
 		f.close_scope()
 	} else {
-		fallback = g.expr(n.fallback, f)
-		if !g.b.is_done() {
-			fallback_end = g.b.block()
-			g.clear_temps_since(f, len(temps))
-			g.b.br(merge)
-		}
+		fallback = g.fallback_value(n.fallback, f, temps, merge)
 	}
-	f.active_temps = temps
 
 	g.b.at_end(ok_block)
 	out := value
@@ -1029,11 +1060,5 @@ fn (g *Generator) or_expr(e *syntax.Expr, n *syntax.Or, ty *sema.Type, f *Func) 
 	if ty.is_void() {
 		return g.void_ty.undef()
 	}
-	if fallback_end != nil {
-		phi := g.b.phi(g.llvm_type(ty), "or.phi")
-		phi.add_incoming(out, ok_block)
-		phi.add_incoming(fallback, fallback_end)
-		out = phi
-	}
-	return g.rooted(f, e, ty, out)
+	return g.rooted(f, e, ty, g.merge_fallback(ty, out, ok_block, fallback, "or.phi"))
 }
