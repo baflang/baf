@@ -618,6 +618,45 @@ stack, misuse of a `sync` type, and missing randomness end the process even insi
 `http.Server` contains the panics of handlers: it closes the connection and calls `on_panic`, which by default
 prints the panic and its trace.
 
+## Strings, Slices & Iterators {#collections}
+
+`strings` and `bytes` have the same functions for searching, trimming, splitting and replacing.
+`slices` sorts, searches and edits slices of any type:
+
+```baf title="collections.baf"
+import (
+    "cmp"
+    "fmt"
+    "iter"
+    "slices"
+    "strings"
+)
+
+type User struct { name str; age i64 }
+
+fn main() void {
+    words := strings.fields(strings.replace("the cat, the dog", ",", ""))
+    slices.sort(words)
+    words = slices.compact(words)               // cat, dog, the
+    at, found := slices.binary_search(words, "dog")
+    fmt.printf("%d %t\n", at, found)            // 1 true
+    fmt.printf("%d\n", slices.max([]i64{3, 9, 4}) or 0)
+
+    users := []User{{name: "Ann", age: 30}, {name: "Bob", age: 25}}
+    slices.sort_func(users, (a, b) => cmp.compare(a.age, b.age))
+
+    log := "ok\nerror: disk\n\nerror: net\n"
+    errors := iter.filter(strings.lines(log), line => strings.has_prefix(line, "error: "))
+    for i, line := range iter.enumerate(iter.take(errors, 10)) {
+        fmt.printf("%d %s\n", i, line)
+    }
+}
+```
+
+- `slices.sort` takes any `ordered` type. `sort_func` takes a comparison, which `cmp.compare` helps to write, and `sort_stable_func` keeps equal elements in their order.
+- `insert`, `delete` and `compact` work in place and return the new slice, as `append` does.
+- An iterator is a function, so `iter.map`, `filter`, `take`, `skip`, `chain` and `zip` do nothing until a loop, or a function like `iter.collect`, runs through them. They stop as soon as the loop does. `slices.values` makes an iterator from a slice.
+
 ## Dates, Times & Time Zones {#time}
 
 A `time.Time` is an instant. A `time.Date` is a day of the calendar, and a `time.DateTime` is what the calendar and
