@@ -1,0 +1,80 @@
+//! Moves objects that do not outlive their function from the heap to its stack.
+
+import "baf/compiler/llvm"
+
+// The bytes that a function's objects may take on the stack.
+const max_stack_bytes i64 = 8192
+
+fn (g *Generator) promote(candidate *StackCandidate) void {
+	allocation := candidate.allocation
+	storage := g.func_alloca(allocation.inst_func(), candidate.ty, "local.object")
+	g.b.before(allocation)
+	g.b.store(candidate.ty.zero(), storage)
+	allocation.replace_uses(storage)
+	allocation.erase()
+}
+
+// Replaces the call of an allocation that stays on the heap with the inline code for it.
+fn (g *Generator) allocate_inline(candidate *StackCandidate) void {
+	allocation := candidate.allocation
+	block := allocation.inst_block()
+	desc := allocation.operand(0)
+	var rest []*llvm.Value
+	for inst := allocation.next_inst(); inst != nil; inst = inst.next_inst() {
+		rest = append(rest, inst)
+	}
+	g.b.at_end(block)
+	g.b.set_location(nil)
+	for _, inst := range rest {
+		inst.detach()
+	}
+	f := new_func(allocation.inst_func())
+	ptr := g.gc_alloc_size(f, i64(g.data.size(candidate.ty)), desc, allocation.name())
+	for _, inst := range rest {
+		g.b.insert(inst)
+	}
+	if last := g.b.block(); last != block {
+		last.replace_successor_phi_uses(block)
+	}
+	allocation.replace_uses(ptr)
+	allocation.erase()
+}
+
+// Decides for each allocation whether it can be on the stack.
+fn (g *Generator) place_allocations() void {
+	borrowing := map[*llvm.Value]bool{}
+	for _, func := range g.mod.functions() {
+		if func.has_string_attr("baf-no-escape") {
+			borrowing[func] = true
+		}
+	}
+	// These runtime functions consume their arguments within the call and
+	// neither return nor retain a reference to them.
+	for _, func := range []*llvm.Value{g.rt.printf, g.rt.memcmp, g.rt.str_switch_short, g.rt.str_switch_long} {
+		borrowing[func] = true
+	}
+	uses := g.new_reference_uses(borrowing)
+	var on_stack []*StackCandidate
+	var on_heap []*StackCandidate
+	stack_bytes := map[*llvm.Value]i64{}
+	for _, candidate := range g.stack_candidates {
+		func := candidate.allocation.inst_func()
+		size := i64(g.data.size(candidate.ty))
+		reason := "stack lifetime could not be proven"
+		if stack_bytes[func] + size > max_stack_bytes {
+			reason = "function stack allocation budget exceeded"
+		} else if uses.can_be_on_stack(candidate.allocation) {
+			stack_bytes[func] = stack_bytes[func] + size
+			on_stack = append(on_stack, candidate)
+			continue
+		}
+		on_heap = append(on_heap, candidate)
+		g.report_escape_in(candidate.file, candidate.span, candidate.description, reason)
+	}
+	for _, candidate := range on_stack {
+		g.promote(candidate)
+	}
+	for _, candidate := range on_heap {
+		g.allocate_inline(candidate)
+	}
+}

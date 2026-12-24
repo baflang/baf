@@ -30,7 +30,7 @@ walking the stack at run time.
 - **DWARF 4**, so the runtime's reader needs only plain string and address
   forms.
 - **Debug builds** describe functions, parameters, local variables (in their
-  allocas, GC frame slots or heap boxes), closure captures, lexical blocks, and
+  allocas or heap boxes), closure captures, lexical blocks, and
   types: integers, floats, `bool`, `str` and slices as `{data, len[, cap]}`,
   pointers, fixed arrays, structs with their fields, maps as opaque pointers,
   and interfaces and function values as `{type, data}` and `{fn, env}`.

@@ -11,10 +11,10 @@ var world_mutex Mutex
 // Changes whenever a worker blocks during a pause, and when the pause ends.
 var world_changed i32
 
-// A task's frames change only while it runs, so the opening pause scans just
+// A task's stack changes only while it runs, so the opening pause scans just
 // the running tasks and leaves the rest. Markers go through them from
 // scan_cursor, and a worker scans a task that is still left before it resumes
-// it. Either way the scan sees the frames as they were when the cycle opened,
+// it. Either way the scan sees the stack as it was when the cycle opened,
 // which is what snapshot marking needs. New tasks join the list at its head,
 // behind the cursor, already marked as scanned.
 const scan_busy u64 = 1
@@ -45,6 +45,15 @@ runtime fn wait_for_resume() void {
 
 @hint.no_inline()
 runtime fn (w *Worker) wait_out_pause() void {
+	w.stay_stopped(false)
+}
+
+// Waits until no pause is requested. is_saved says whether w.saved is from
+// before the thread stopped. If so, a pause may be reading it.
+runtime fn (w *Worker) stay_stopped(is_saved bool) void {
+	if !is_saved {
+		save_stack(&w.saved, w.segment())
+	}
 	for {
 		atomic.store(&w.state, worker_blocked, atomic.seq_cst)
 		announce_change()
@@ -66,7 +75,9 @@ runtime fn (w *Worker) pause_if_requested() void {
 	}
 }
 
-// Call before the worker's thread sleeps, so that pauses do not wait for it.
+// Call before the worker's thread sleeps, so that pauses do not wait for it. If
+// a task runs, w.saved must be set, and the frame that set it must stay until
+// after leave_blocked.
 runtime fn (w *Worker) enter_blocked() void {
 	atomic.store(&w.state, worker_blocked, atomic.seq_cst)
 	if hint.unlikely(pause_requested()) {
@@ -77,15 +88,7 @@ runtime fn (w *Worker) enter_blocked() void {
 runtime fn (w *Worker) leave_blocked() void {
 	atomic.store(&w.state, worker_running, atomic.seq_cst)
 	if hint.unlikely(pause_requested()) {
-		w.wait_out_pause()
-	}
-}
-
-runtime fn set_worker_reclaiming(reclaiming u64) void {
-	if reclaiming != 0 {
-		current_worker().enter_blocked()
-	} else {
-		current_worker().leave_blocked()
+		w.stay_stopped(true)
 	}
 }
 
@@ -93,6 +96,7 @@ runtime fn set_worker_reclaiming(reclaiming u64) void {
 // may pause the others.
 runtime fn lock_world() void {
 	w := current_worker()
+	save_stack(&w.saved, w.segment())
 	for {
 		atomic.store(&w.state, worker_blocked, atomic.seq_cst)
 		if pause_requested() {
@@ -174,11 +178,10 @@ runtime fn visit_root_at(visit u64, value u64, context u64) void {
 	}
 }
 
-runtime fn (t *Task) visit_roots(visit u64, context u64) void {
+runtime fn (t *Task) visit_fields(visit u64, context u64) void {
 	visit_root_at(visit, t.env, context)
 	visit_root_at(visit, t.scope, context)
 	visit_root_at(visit, t.locals, context)
-	walk_frames(t.roots, visit, context)
 }
 
 runtime fn visit_globals(visit u64, context u64) void {
@@ -187,10 +190,11 @@ runtime fn visit_globals(visit u64, context u64) void {
 	}
 }
 
+// Visits every root outside of stacks.
 runtime fn visit_all_roots(visit u64, context u64) void {
 	visit_globals(visit, context)
 	for t := all_tasks; !t.is_null(); t = t.ref().all_next {
-		t.ref().visit_roots(visit, context)
+		t.ref().visit_fields(visit, context)
 	}
 }
 
@@ -199,12 +203,16 @@ runtime fn visit_open_roots(visit u64, context u64) void {
 	visit_globals(visit, context)
 	epoch := task_scan_epoch + 2
 	atomic.store(&task_scan_epoch, epoch, atomic.relaxed)
-	// Tasks on workers, even in a system call, may change their frames once
+	// Tasks on workers, even in a system call, may change their stacks once
 	// the pause ends.
+	self := current_worker()
+	save_stack(&self.saved, self.segment())
 	for i := 0; i < worker_count; i++ {
-		t := worker_at(i).current
+		w := worker_at(i)
+		t := w.current
 		if !t.is_null() && t.ref().scan_epoch != epoch {
-			t.ref().visit_roots(visit, context)
+			t.ref().visit_fields(visit, context)
+			w.saved.visit(visit, context)
 			t.ref().scan_epoch = epoch
 		}
 	}
@@ -214,7 +222,11 @@ runtime fn visit_open_roots(visit u64, context u64) void {
 }
 
 runtime fn visit_task_roots(visit u64, context u64, task u64) void {
-	task_at(task).visit_roots(visit, context)
+	t := task_at(task)
+	t.visit_fields(visit, context)
+	if t.sp != 0 {
+		visit_stack(t.segment, t.sp, visit, context)
+	}
 }
 
 // Call before the task runs, is reused, or is freed. Outside of a mark phase,
@@ -246,51 +258,54 @@ runtime fn (t *Task) scan_before_use(epoch u64) void {
 	_ = atomic.add(&running_task_scans, -1, atomic.seq_cst)
 }
 
-type TaskBatch struct {
-	tasks [64]u64
-	count i64
-}
+const scan_batch u64 = 64
 
-runtime fn visit_batch_roots(visit u64, context u64, batch u64) void {
-	b := unsafe.ref_from<TaskBatch>(batch)
-	for i := 0; i < b.count; i++ {
-		task_at(b.tasks[i]).visit_roots(visit, context)
-	}
-}
-
-// Scans up to limit tasks that the opening pause left. Returns the number of
-// roots and tasks, or 0 if there was no task left to claim.
-runtime fn scan_some_tasks(limit u64) u64 {
-	if atomic.load(&scan_cursor, atomic.acquire) == 0 {
-		return 0
-	}
-	var batch TaskBatch
-	n := i64(smaller(limit, 64))
-	epoch := atomic.load(&task_scan_epoch, atomic.relaxed)
-	_ = atomic.add(&running_task_scans, 1, atomic.seq_cst)
+// Claims the next task that the opening pause left, or returns nil. This takes
+// one at a time, since a worker that wants to run a claimed task has to wait.
+runtime fn claim_parked_task(epoch u64) *Task {
+	var claimed *Task = nil
 	tasks_mutex.lock()
 	next := scan_cursor
-	for next != 0 && batch.count < n {
+	for next != 0 && claimed == nil {
 		t := task_at(next)
 		seen := atomic.load(&t.scan_epoch, atomic.acquire)
 		if seen != epoch && seen != epoch | scan_busy &&
 			atomic.compare_and_swap(&t.scan_epoch, seen, epoch | scan_busy, atomic.acq_rel, atomic.relaxed) {
-			batch.tasks[batch.count] = next
-			batch.count++
+			claimed = t
 		}
 		next = t.all_next.addr()
 	}
 	atomic.store(&scan_cursor, next, atomic.release)
 	tasks_mutex.unlock()
-	words := u64(0)
-	if batch.count > 0 {
-		words = baf_gc_shade_roots(unsafe.func_addr(visit_batch_roots), unsafe.ptr_of(&batch).addr())
-		for i := 0; i < batch.count; i++ {
-			atomic.store(&task_at(batch.tasks[i]).scan_epoch, epoch, atomic.release)
+	return claimed
+}
+
+// What this finds may not be in the mark queue yet when a task counts as
+// scanned. It is marked, and the cycle cannot close before it is in the queue.
+runtime fn visit_parked_tasks(visit u64, context u64, count *u64) void {
+	epoch := atomic.load(&task_scan_epoch, atomic.relaxed)
+	for *count < scan_batch {
+		t := claim_parked_task(epoch)
+		if t == nil {
+			return
 		}
+		visit_task_roots(visit, context, t.address())
+		atomic.store(&t.scan_epoch, epoch, atomic.release)
+		*count += 1
 	}
+}
+
+// Scans some of the tasks that the opening pause left. Returns the number of
+// their roots and of tasks, or 0 if there was no task left to claim.
+runtime fn scan_some_tasks() u64 {
+	if atomic.load(&scan_cursor, atomic.acquire) == 0 {
+		return 0
+	}
+	count := u64(0)
+	_ = atomic.add(&running_task_scans, 1, atomic.seq_cst)
+	words := baf_gc_shade_roots(unsafe.func_addr(visit_parked_tasks), unsafe.ptr_of(&count).addr())
 	_ = atomic.add(&running_task_scans, -1, atomic.seq_cst)
-	return words + u64(batch.count)
+	return words + count
 }
 
 runtime fn has_unscanned_tasks() bool {

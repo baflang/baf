@@ -16,11 +16,9 @@ fn (g *Generator) error_return(err *llvm.Value, f *Func) void {
 		g.b.store(g.const_bool(true), f.iter_ret_flag)
 		g.leave_yield(f, 1, false)
 	} else if f.has_defers {
-		g.store_var(f, f.result_storage, result)
-		g.clear_temps_since(f, 0)
+		g.store_var(f.result_storage, result)
 		g.b.br(f.defer_exit)
 	} else {
-		g.pop_frame(f)
 		g.b.ret(result)
 	}
 }
@@ -28,7 +26,6 @@ fn (g *Generator) error_return(err *llvm.Value, f *Func) void {
 // Returns from the function made of a loop's body: whether to go on, after setting the loop's state.
 fn (g *Generator) leave_yield(f *Func, state i64, goes_on bool) void {
 	g.b.store(g.i32_ty.int(state), f.iter_state)
-	g.pop_frame(f)
 	g.b.ret(g.const_bool(goes_on))
 }
 
@@ -45,6 +42,20 @@ fn (v *RangeVar) is_used() bool {
 	return len(v.name) > 0 && v.name != "_"
 }
 
+// Returns the types of the variables of a range over a value of type ty.
+fn (g *Generator) range_types(ty *sema.Type) (*sema.Type, *sema.Type) {
+	if ty.is_map() {
+		return ty.key, ty.val
+	}
+	if ty.is_slice() || ty.is_array() {
+		return g.res.types.builtin("i64"), ty.elem
+	}
+	if ty.is_plain_integer() {
+		return ty, g.res.types.builtin("u8")
+	}
+	return g.res.types.builtin("i64"), g.res.types.builtin("u8")
+}
+
 fn (g *Generator) range_vars(s *syntax.Stmt, n *syntax.ForRange, key *sema.Type, val *sema.Type) []*RangeVar {
 	vars := g.res.stmt_vars[s]
 	key_var := &RangeVar{v: vars.first, ty: key, name: n.key_name, span: s.span}
@@ -56,7 +67,7 @@ fn (g *Generator) range_vars(s *syntax.Stmt, n *syntax.ForRange, key *sema.Type,
 
 // Makes room for a variable, except for its box: each iteration has one of its own.
 fn (g *Generator) alloc_range_var(f *Func, v *RangeVar, number i64) void {
-	v.vs = g.alloc_storage(f, v.v, v.name, v.ty, true)
+	v.vs = g.alloc_storage(f, v.v, v.name, v.ty)
 	g.declare_debug_variable(f, v.name, v.vs, v.span, number)
 	f.declare(v.v, v.vs)
 }
@@ -91,14 +102,9 @@ fn (g *Generator) for_range(s *syntax.Stmt, n *syntax.ForRange, f *Func) void {
 	}
 	var data *llvm.Value = nil
 	if ty.is_array() && vars[1].is_used() {
-		// The iterable's temporary roots keep the copy's references alive.
 		data = g.entry_alloca(f, g.llvm_type(ty), "range.array")
 		g.b.store(iterable, data)
 	}
-	temps := f.active_temps
-	f.active_temps = nil
-
-	f.open_scope()
 	for _, v := range vars {
 		if v.is_used() {
 			g.alloc_range_var(f, v, 0)
@@ -121,10 +127,6 @@ fn (g *Generator) for_range(s *syntax.Stmt, n *syntax.ForRange, f *Func) void {
 		g.range_elems(n, f, data, size, vars, cond, body, post, end)
 	}
 	g.b.at_end(end)
-	g.clear_scope_roots(f, f.top_scope())
-	f.close_scope()
-	f.active_temps = append(f.active_temps, ...temps)
-	g.clear_temp_roots(f)
 }
 
 fn (g *Generator) range_int(
@@ -186,7 +188,7 @@ fn (g *Generator) range_elems(
 	if val.vs != nil {
 		g.renew_box(f, val)
 		elem := g.llvm_type(val.ty)
-		g.store_var(f, val.vs, b.load(elem, b.gep(elem, data, []*llvm.Value{cur}, ""), ""))
+		g.store_var(val.vs, b.load(elem, b.gep(elem, data, []*llvm.Value{cur}, ""), ""))
 	}
 	g.range_body(n, f, end, post)
 
@@ -222,7 +224,7 @@ fn (g *Generator) range_map(
 	for i, v := range vars {
 		ptr := b.field_ptr(entry_ty, entry, i, "")
 		if v.vs != nil {
-			g.store_var(f, v.vs, b.load(g.llvm_type(v.ty), ptr, ""))
+			g.store_var(v.vs, b.load(g.llvm_type(v.ty), ptr, ""))
 		}
 	}
 	g.range_body(n, f, end, post)
@@ -297,8 +299,6 @@ fn (l *IterLoop) generate() void {
 	b.set_location(outer_loc)
 
 	b.at_end(ok_block)
-	temps := f.active_temps
-	f.active_temps = nil
 	env := l.make_env()
 	yield_func := g.mod.add_function(
 		fmt.sprintf("__baf_iter_yield_%d", l.id),
@@ -313,7 +313,6 @@ fn (l *IterLoop) generate() void {
 	call_ty := llvm.function_type(result, []*llvm.Type{g.ptr_ty, g.closure_ty})
 	err := b.call_ptr(call_ty, code, []*llvm.Value{iter_env, g.closure_value(yield_func, env)}, "")
 	b.store(g.i32_ty.int(iter_exited), l.state)
-	f.active_temps = append(f.active_temps, ...temps)
 	if l.n.is_try {
 		l.check_error(err)
 	}
@@ -363,10 +362,6 @@ fn (l *IterLoop) make_env() *llvm.Value {
 	env := g.gc_alloc_size(f, size, desc, "iter.env")
 	l.state = l.field(env, 0, "iter.state")
 	b.store(g.i32_ty.int(iter_ready), l.state)
-
-	slot := f.var_root_count + f.push_iter_slots[l.s]
-	b.store(env, g.root_slot(f, slot))
-	f.active_temps = append(f.active_temps, slot)
 
 	for i, v := range l.info.captures {
 		box := b.load(g.ptr_ty, f.storage[v].ptr, "cap.box")
@@ -424,20 +419,6 @@ fn (l *IterLoop) body(func *llvm.Value) void {
 	f.shown_name = outer.shown_name
 	f.span = l.s.span
 	f.end = l.s.span.end
-	for _, v := range vars {
-		if v.is_used() {
-			f.var_root_count += var_roots(v.v, v.ty)
-		}
-	}
-	g.prescan_block(l.n.body, f)
-	// Defers belong to the function that the loop is in.
-	f.has_defers = false
-	needs_frame := len(captures) > 0 || l.ret_box > 0 || l.info.has_defer || f.var_root_count > 0 ||
-		f.temp_root_count > 0 || g.block_may_gc(l.n.body)
-	if needs_frame {
-		f.var_root_count++ // the environment
-		f.root_count = f.var_root_count + f.temp_root_count
-	}
 
 	entry := g.ctx.add_block(func, "entry")
 	ready := g.ctx.add_block(func, "iter.ready")
@@ -454,9 +435,7 @@ fn (l *IterLoop) body(func *llvm.Value) void {
 		name := fmt.sprintf("%s.iter%d", outer.shown_name, outer.closure_count)
 		g.begin_debug_function(f, g.file, name, l.s.span.start, nil)
 	}
-	g.setup_frame(f, needs_frame)
-	env := func.param(0)
-	env.set_name("env")
+	env := g.env_param(f)
 	f.iter_state = l.field(env, 0, "iter.state")
 	state := b.load(g.i32_ty, f.iter_state, "iter.state_val")
 	cases := b.switch_on(state, reentered, 3)
@@ -482,7 +461,6 @@ fn (l *IterLoop) body(func *llvm.Value) void {
 	if l.caller_loc > 0 {
 		f.caller_loc = l.load_field(env, l.caller_loc, "caller.loc")
 	}
-	f.open_scope()
 	for i, v := range captures {
 		slot := l.field(env, 1 + i, "cap." + v.name)
 		g.declare_debug_capture(f, v.name, v.ty, 1 + i, l.s.span)
@@ -494,7 +472,7 @@ fn (l *IterLoop) body(func *llvm.Value) void {
 			value.set_name(v.name)
 			g.alloc_range_var(f, v, 1 + i)
 			g.renew_box(f, v)
-			g.store_var(f, v.vs, value)
+			g.store_var(v.vs, value)
 		}
 	}
 	g.range_body(l.n, f, leave, go_on)
@@ -557,7 +535,6 @@ fn (l *IterLoop) finish() void {
 		b.br(end)
 	}
 	b.at_end(end)
-	g.clear_temp_roots(f)
 }
 
 fn (l *IterLoop) return_result() void {
@@ -574,13 +551,11 @@ fn (l *IterLoop) return_result() void {
 	}
 	if f.has_defers {
 		if value != nil {
-			g.store_var(f, f.result_storage, value)
+			g.store_var(f.result_storage, value)
 		}
-		g.clear_temps_since(f, 0)
 		b.br(f.defer_exit)
 		return
 	}
-	g.pop_frame(f)
 	if value != nil {
 		b.ret(value)
 	} else {

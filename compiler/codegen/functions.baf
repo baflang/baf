@@ -6,14 +6,6 @@ import (
 	"strings"
 )
 
-// Reserves the slots that deferred calls need, and fixes the size of the frame.
-fn (f *Func) finish_scan() void {
-	if f.has_defers {
-		f.var_root_count += 1 + ref_count(f.result)
-	}
-	f.root_count = f.var_root_count + f.temp_root_count
-}
-
 // Stores a parameter in a variable.
 fn (g *Generator) param_var(
 	f *Func, v *sema.Variable, name str, ty *sema.Type, span syntax.Span, value *llvm.Value, number i64,
@@ -43,11 +35,10 @@ fn (g *Generator) end_function(f *Func) void {
 	if !g.b.is_done() {
 		if f.has_defers {
 			if !f.result.is_void() {
-				g.store_var(f, f.result_storage, g.llvm_type(f.result).zero())
+				g.store_var(f.result_storage, g.llvm_type(f.result).zero())
 			}
 			g.b.br(f.defer_exit)
 		} else {
-			g.pop_frame(f)
 			g.return_zero(f)
 		}
 	}
@@ -71,21 +62,10 @@ fn (g *Generator) function(pkg i64, func *syntax.FuncDecl) void {
 	f.shown_name = g.shown_name(func)
 	f.span = func.span
 	f.end = func.span.end
-	if g.may_gc_funcs[func] {
-		if sig.receiver != nil {
-			f.var_root_count += var_roots(receiver_var, sig.receiver)
-		}
-		for i, ty := range sig.params {
-			f.var_root_count += var_roots(var_at(params, i), ty)
-		}
-		g.prescan_block(func.body, f)
-		f.finish_scan()
-	}
 
 	g.b.at_end(g.ctx.add_block(value, "entry"))
 	g.begin_debug_function(f, sig.source_file, f.shown_name, func.span.start, sig)
-	g.setup_frame(f, false)
-	f.open_scope()
+	g.setup_defers(f, func.body)
 	arg := 0
 	if sig.receiver != nil {
 		receiver := func.receiver
@@ -244,12 +224,6 @@ fn (g *Generator) c_main(entry *llvm.Value) void {
 fn (g *Generator) call_main(entry *llvm.Value) *llvm.Value {
 	main_func := g.res.entry_main
 	returns_error := g.res.sigs[main_func].result == g.res.types.builtin("error")
-	f := new_func(entry)
-	if returns_error {
-		f.root_count = 1
-	}
-	g.setup_frame(f, false)
-
 	result := g.b.call(g.func(main_func), g.add_location(main_func, nil, nil), "")
 	exit_code := g.const_i64(0)
 	if returns_error {
@@ -261,28 +235,24 @@ fn (g *Generator) call_main(entry *llvm.Value) *llvm.Value {
 
 		g.b.at_end(report)
 		data := g.b.extract(result, 1, "main.error.data")
-		slot := g.root_slot(f, 0)
-		g.b.store(data, slot)
 		message := g.error_message(itab, data)
 		text := g.b.extract(message, 0, "main.message.data")
 		size := g.b.extract(message, 1, "main.message.len")
 		if g.res.uses_spawn {
 			// Another task can collect while this task is blocked writing to stderr.
-			g.b.store(text, slot)
-			g.b.call(g.rt.task_block_begin, nil, "")
+			g.block_begin()
 		}
 		newline := g.global_string("\n", "__baf_main_error_newline")
 		g.b.call(g.rt.sys_write, []*llvm.Value{g.const_i64(2), text, size}, "")
 		g.b.call(g.rt.sys_write, []*llvm.Value{g.const_i64(2), newline, g.const_i64(1)}, "")
 		if g.res.uses_spawn {
-			g.b.call(g.rt.task_block_end, nil, "")
+			g.block_end()
 		}
 		g.b.br(finish)
 
 		g.b.at_end(finish)
 		exit_code = g.b.zext(failed, g.i64_ty, "main.exit_code")
 	}
-	g.pop_frame(f)
 	g.drain_tasks()
 	return exit_code
 }
@@ -297,16 +267,6 @@ fn (g *Generator) drain_tasks() void {
 fn (g *Generator) call_tests() *llvm.Value {
 	g.b.call(g.rt.test_begin, []*llvm.Value{g.const_i64(g.opts.test_results_fd)}, "")
 
-	// A frame with one slot keeps a test's testing.T alive.
-	slots := llvm.array_type(g.ptr_ty, 1)
-	frame_type := g.ctx.struct_type([]*llvm.Type{g.ptr_ty, g.i64_ty, slots})
-	frame := g.b.alloca(frame_type, "test.gc.frame")
-	g.b.store(g.nil_ptr, g.b.field_ptr(frame_type, frame, 0, ""))
-	g.b.store(g.const_i64(1), g.b.field_ptr(frame_type, frame, 1, ""))
-	g.b.store(slots.zero(), g.b.field_ptr(frame_type, frame, 2, ""))
-	g.b.call(g.rt.gc_push_frame, []*llvm.Value{frame}, "")
-	slot := g.b.field_ptr(frame_type, frame, 2, "")
-
 	for _, test := range g.res.test_funcs {
 		func := test.func
 		label := strings.trim_prefix(func.name, "test_")
@@ -315,11 +275,9 @@ fn (g *Generator) call_tests() *llvm.Value {
 		if test.takes_t {
 			begin := []*llvm.Value{g.const_str(name, len(label))}
 			t := g.b.call(g.func(g.res.begin_test), begin, "testing.T")
-			g.b.store(t, slot)
 			panicked := g.run_test(func, t)
 			g.drain_tasks()
 			failed = g.b.call(g.func(g.res.finish_test), []*llvm.Value{t, panicked}, "test.failed")
-			g.b.store(g.nil_ptr, slot)
 		} else {
 			failed = g.run_test(func, nil)
 			g.drain_tasks()
@@ -327,7 +285,6 @@ fn (g *Generator) call_tests() *llvm.Value {
 		g.b.call(g.rt.test_end, []*llvm.Value{name, failed}, "")
 	}
 
-	g.b.call(g.rt.gc_pop_frame, []*llvm.Value{frame}, "")
 	return g.b.sext(g.b.call(g.rt.test_summary, nil, ""), g.i64_ty, "")
 }
 
@@ -405,7 +362,7 @@ fn (g *Generator) bound_method(
 	sig := g.res.sigs[method.func]
 	var receiver *llvm.Value = nil
 	if method.auto_addr {
-		receiver, _ = g.lvalue(n.base, f)
+		receiver = g.lvalue(n.base, f)
 	} else {
 		receiver = g.expr(n.base, f)
 		if method.auto_deref {
@@ -422,7 +379,7 @@ fn (g *Generator) bound_method(
 	g.report_escape(e.span, "bound method receiver", "stored in method value")
 	env := g.gc_alloc_size(f, g.size_of(sig.receiver), desc, "bm.env")
 	g.b.store(receiver, env)
-	return g.rooted(f, e, g.res.expr_types[e], g.closure_value(thunk, env))
+	return g.closure_value(thunk, env)
 }
 
 // Allocates an environment with the addresses of captured variables, which are all on the heap.
@@ -438,6 +395,17 @@ fn (g *Generator) capture_env(
 	for i, v := range captures {
 		box := g.b.load(g.ptr_ty, f.storage[v].ptr, "cap.box")
 		g.b.store(box, g.b.field_ptr(env_type, env, i, ""))
+	}
+	return env
+}
+
+// Returns the parameter of a closure that is its environment.
+fn (g *Generator) env_param(f *Func) *llvm.Value {
+	env := f.value.param(0)
+	env.set_name("env")
+	if f.di_scope != nil && !g.opts.is_optimized {
+		f.env_slot = g.entry_alloca(f, g.ptr_ty, "env.slot")
+		g.b.store(env, f.env_slot)
 	}
 	return env
 }
@@ -478,7 +446,7 @@ fn (g *Generator) func_lit(e *syntax.Expr, n *syntax.FuncLit, f *Func) *llvm.Val
 	}
 	g.report_escape(e.span, "closure environment", "captures local variables")
 	env := g.capture_env(f, captures, fmt.sprintf("ClosEnv_%d", id), "clos.env")
-	return g.rooted(f, e, ty, g.closure_value(code, env))
+	return g.closure_value(code, env)
 }
 
 fn (g *Generator) closure_body(e *syntax.Expr, n *syntax.FuncLit, outer *Func, code *llvm.Value) void {
@@ -492,36 +460,14 @@ fn (g *Generator) closure_body(e *syntax.Expr, n *syntax.FuncLit, outer *Func, c
 	f.span = e.span
 	f.end = e.span.end
 
-	needs_frame := len(captures) > 0 || n.body != nil && g.block_may_gc(n.body) || g.may_gc(n.body_expr)
-	for _, v := range params {
-		needs_frame = needs_frame || escapes(v)
-	}
-	if needs_frame {
-		if len(captures) > 0 {
-			f.var_root_count++ // the environment
-		}
-		for i, param := range ty.func_params {
-			f.var_root_count += var_roots(var_at(params, i), param)
-		}
-		if n.body != nil {
-			g.prescan_block(n.body, f)
-		} else {
-			g.count_roots(n.body_expr, f, true)
-		}
-		f.finish_scan()
-	}
-
 	g.b.at_end(g.ctx.add_block(code, "entry"))
 	if outer.di_scope != nil {
 		outer.closure_count++
 		name := fmt.sprintf("%s.func%d", outer.shown_name, outer.closure_count)
 		g.begin_debug_function(f, g.file, name, e.span.start, nil)
 	}
-	g.setup_frame(f, len(captures) > 0)
-	f.open_scope()
-	env := code.param(0)
-	env.set_name("env")
-	g.declare_captures(f, captures, env, e.span)
+	g.setup_defers(f, n.body)
+	g.declare_captures(f, captures, g.env_param(f), e.span)
 	for i, p := range n.params {
 		g.param_var(f, var_at(params, i), p.name, ty.func_params[i], p.span, code.param(i + 1), i + 1)
 	}
@@ -531,7 +477,6 @@ fn (g *Generator) closure_body(e *syntax.Expr, n *syntax.FuncLit, outer *Func, c
 	} else {
 		value := g.expr(n.body_expr, f)
 		if !g.b.is_done() {
-			g.pop_frame(f)
 			g.return_call(ty.func_result, value)
 		}
 	}

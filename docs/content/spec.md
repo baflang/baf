@@ -43,7 +43,7 @@ Canonical specification matching <code>SPEC.md</code> in the repository root.
 | **Interfaces** | Implicit structural satisfaction (non-generic methods participate) |
 | **Metaprogramming** | `attr type` structs, `@Attr` annotations, `comptime if`, `comptime for` |
 | **Concurrency** | Structured task scopes on an M:N scheduler with an epoll netpoller and timer heap |
-| **GC & Linking** | Precise shadow-stack mark-and-sweep GC; freestanding static ELF via `ld.lld` |
+| **GC & Linking** | Concurrent mark-and-sweep GC; freestanding static ELF via `ld.lld` |
 
 </div>
 
@@ -111,7 +111,7 @@ Executables start in root package `fn main() void` or `fn main() error`.
 
 ## 10. Memory Management & GC {#gc}
 
-Precise shadow-stack mark-and-sweep GC with exact `BafTypeDesc` pointer maps computed from LLVM `DataLayout`, interior-pointer tracking, stack-allocated `BafGcFrame` root chains, and parallel collection at task safepoints.
+Concurrent, non-moving mark-and-sweep GC with exact `BafTypeDesc` pointer maps of heap objects computed from LLVM `DataLayout`, interior-pointer tracking, conservative scanning of stacks and registers, and pauses at task safepoints.
 
 ## 11. Task Scheduling {#tasks}
 

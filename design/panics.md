@@ -63,17 +63,17 @@ range for `crypto/rand`, are ordinary panics.
 [panic.baf](../std/runtime/panic.baf),
 [defers.baf](../compiler/codegen/defers.baf)
 
-There are no unwind tables. A function with deferred calls keeps the head of
-their list in a slot of its GC root frame, and the slot's number plus one is in the
-upper half of the frame's `count`. The collector uses the lower half.
+There are no unwind tables. A function with deferred calls has a `DeferFrame` on
+its stack, with the head of their list and the address of the frame that was the
+newest one before. Each task has the address of its newest frame.
 
-1. `baf_task_contain` saves the stack pointer, the newest root frame, the stack
+1. `baf_task_contain` saves the stack pointer, the newest `DeferFrame`, the stack
    segment and its limit, and the cancel scope in a `Boundary` on the stack.
    `call_in_boundary` saves the callee-saved registers and calls the function.
 2. A panic writes its report to a static buffer. If the task has a
    boundary and the panic is not fatal, the report is copied out of the buffer, which
    other tasks can then use.
-3. `unwind` walks the root frames down to the boundary's. It takes each deferred
+3. `unwind` walks these frames down to the boundary's. It takes each deferred
    call off its list and runs it, on top of the stack that panicked. Such a
    call can block, allocate, contain panics of its own, or panic.
 4. `resume_boundary` restores the registers, and the call returns 1.

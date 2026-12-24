@@ -1,0 +1,252 @@
+import (
+	"baf/compiler/llvm"
+)
+
+// Keeps the collector able to find the objects that optimized code uses.
+//
+// The collector looks for addresses inside of objects on the stack and in
+// registers. The code for `a[i]` in a loop could keep just one address that
+// moves through the array and starts below it, or drop `a` where an address
+// just past its end can still lead back to it. If a collection comes then, and
+// nothing else refers to the array, it frees what the loop is about to read.
+//
+// LLVM makes such changes while it generates code, which is after the passes
+// that work on its IR. So this adds uses of the original pointers after those
+// passes: the pointers then stay in a register or on the stack for as long as
+// an address made from them can be used after a collection. A use is no code
+// by itself.
+type BaseGuard struct {
+	g        *Generator
+	func     *llvm.Value
+	flow     *Flow
+	// The blocks in which a collection can come.
+	collects map[*llvm.Block]bool
+	// The loops that each block is in and that can collect, the outer ones last.
+	loops    map[*llvm.Block][]*Loop
+	use      *llvm.Value
+}
+
+// Bounds the time to look for a collection between two instructions.
+const max_searched_blocks i64 = 64
+
+type Loop struct {
+	header  *llvm.Block
+	blocks  map[*llvm.Block]bool
+	latches []*llvm.Block // which jump back to the header
+	// The pointers from before the loop that it keeps.
+	kept    map[*llvm.Value]bool
+}
+
+// Call last, since any pass after it could drop the uses or add addresses.
+fn (g *Generator) guard_base_pointers() void {
+	if g.is_unit() {
+		return // The runtime's own functions keep the objects they work on in sight.
+	}
+	use := g.mod.intrinsic_func("llvm.fake.use", nil)
+	for _, func := range g.mod.defined_functions() {
+		if func.linkage() == i32(llvm.Linkage.available_externally) {
+			continue
+		}
+		collects := collecting_blocks(func)
+		if len(collects) == 0 {
+			continue
+		}
+		guard := &BaseGuard{
+			g: g, func: func, flow: new_flow(func), collects: collects, loops: map[*llvm.Block][]*Loop{}, use: use,
+		}
+		guard.find_loops()
+		for _, block := range func.blocks() {
+			for _, inst := range block.instructions() {
+				guard.visit(inst)
+			}
+		}
+	}
+}
+
+// Reports whether the instruction can lead to a collection.
+fn is_collecting_call(inst *llvm.Value) bool {
+	if !inst.is_op(.call) {
+		return false
+	}
+	called := inst.called()
+	if called.is_function() {
+		return called.intrinsic_kind() == 0
+	}
+	return !called.is_kind(.inline_asm)
+}
+
+fn collecting_blocks(func *llvm.Value) map[*llvm.Block]bool {
+	found := map[*llvm.Block]bool{}
+	for block := func.entry(); block != nil; block = block.next() {
+		if block_collects(block) {
+			found[block] = true
+		}
+	}
+	return found
+}
+
+// Reports whether a collection can come in the block. One in a call that ends
+// in a panic does not count, since nothing here runs after it.
+fn block_collects(block *llvm.Block) bool {
+	if block.terminator().is_op(.unreachable) {
+		return false
+	}
+	for inst := block.first(); inst != nil; inst = inst.next_inst() {
+		if is_collecting_call(inst) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (guard *BaseGuard) find_loops() void {
+	order := reverse_postorder(guard.func)
+	numbers := map[*llvm.Block]i64{}
+	for i, block := range order {
+		numbers[block] = i
+	}
+	loops := map[*llvm.Block]*Loop{}
+	for i, block := range order {
+		for _, next := range block.successors() {
+			if numbers[next] <= i && guard.flow.block_dominates(next, block) {
+				loop := loops[next]
+				if loop == nil {
+					loop = &Loop{header: next, blocks: map[*llvm.Block]bool{next: true}, kept: map[*llvm.Value]bool{}}
+					loops[next] = loop
+				}
+				loop.latches = append(loop.latches, block)
+			}
+		}
+	}
+	// Loops with a later header are inside of those with an earlier one, or next to them.
+	for i := len(order) - 1; i >= 0; i-- {
+		loop := loops[order[i]]
+		if loop == nil {
+			continue
+		}
+		loop.find_blocks()
+		does_collect := false
+		for block, _ := range loop.blocks {
+			does_collect = does_collect || guard.collects[block]
+		}
+		if does_collect {
+			for block, _ := range loop.blocks {
+				guard.loops[block] = append(guard.loops[block], loop)
+			}
+		}
+	}
+}
+
+// Adds the blocks from which the loop's latches can be reached without its header.
+fn (loop *Loop) find_blocks() void {
+	stack := append([]*llvm.Block{}, ...loop.latches)
+	for len(stack) > 0 {
+		block := stack[len(stack) - 1]
+		stack = stack[:len(stack) - 1]
+		if !loop.blocks[block] {
+			loop.blocks[block] = true
+			stack = append(stack, ...block.predecessors())
+		}
+	}
+}
+
+fn (guard *BaseGuard) visit(inst *llvm.Value) void {
+	if inst.is_op(.gep) {
+		if base, _ := object_base(inst); base != nil {
+			guard.keep_in_loop(base, inst.inst_block())
+		}
+		return
+	}
+	var ptr *llvm.Value = nil
+	if inst.is_op(.load) || inst.is_op(.atomic_rmw) || inst.is_op(.cmp_xchg) {
+		ptr = inst.operand(0)
+	} else if inst.is_op(.store) {
+		ptr = inst.operand(1)
+	} else {
+		return
+	}
+	base, first := object_base(ptr)
+	if base == nil || guard.keep_in_loop(base, inst.inst_block()) || !guard.may_collect_between(first, inst) {
+		return
+	}
+	guard.g.b.before(inst.next_inst())
+	guard.g.b.call(guard.use, []*llvm.Value{base}, "")
+}
+
+// Follows an address back to the pointer it was made from, which refers to an
+// object. Returns that and the first of the instructions that made the address
+// from it, or nil if the address is at a constant distance or not in the heap.
+fn object_base(ptr *llvm.Value) (*llvm.Value, *llvm.Value) {
+	var first *llvm.Value = nil
+	for ptr.is_op(.gep) {
+		if first != nil || !has_constant_indices(ptr) {
+			first = ptr
+		}
+		ptr = ptr.operand(0)
+	}
+	if first == nil || !ptr.is_instruction() && !ptr.is_argument() || ptr.is_op(.alloca) {
+		return nil, nil
+	}
+	return ptr, first
+}
+
+// If the block is in a loop that can collect, and base is from before the loop,
+// keeps base until the end of the outermost such loop. Reports whether it did.
+fn (guard *BaseGuard) keep_in_loop(base *llvm.Value, block *llvm.Block) bool {
+	loops := guard.loops[block]
+	for i := len(loops) - 1; i >= 0; i-- {
+		loop := loops[i]
+		if base.is_instruction() && loop.blocks[base.inst_block()] {
+			continue
+		}
+		if !loop.kept[base] {
+			loop.kept[base] = true
+			for _, latch := range loop.latches {
+				guard.g.b.before(latch.terminator())
+				guard.g.b.call(guard.use, []*llvm.Value{base}, "")
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// Reports whether a collection can come after the instruction x and before y,
+// which x dominates.
+fn (guard *BaseGuard) may_collect_between(x *llvm.Value, y *llvm.Value) bool {
+	from := x.inst_block()
+	to := y.inst_block()
+	if from == to {
+		return collects_until(x, y)
+	}
+	if collects_until(x, nil) || collects_until(to.first(), y) {
+		return true
+	}
+	// Every way back from y leads to the block of x.
+	seen := map[*llvm.Block]bool{from: true}
+	stack := to.predecessors()
+	for len(stack) > 0 {
+		block := stack[len(stack) - 1]
+		stack = stack[:len(stack) - 1]
+		if seen[block] {
+			continue
+		}
+		seen[block] = true
+		if guard.collects[block] || len(seen) > max_searched_blocks {
+			return true
+		}
+		stack = append(stack, ...block.predecessors())
+	}
+	return false
+}
+
+// Reports whether an instruction from first on and before last, or up to the
+// end of the block, can lead to a collection.
+fn collects_until(first *llvm.Value, last *llvm.Value) bool {
+	for inst := first; inst != nil && inst != last; inst = inst.next_inst() {
+		if is_collecting_call(inst) {
+			return true
+		}
+	}
+	return false
+}

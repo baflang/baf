@@ -2,12 +2,10 @@
 // the call return instead of ending the process.
 //
 // This does without unwind tables. Every function with deferred calls keeps
-// their list in a slot of its root frame, whose number is in the upper half of
-// RootFrame.count. A panic walks the root frames of the task up to those that
-// existed when the boundary was made and runs the deferred calls it finds, on
-// top of the stack of the code that panicked. Then it restores the registers
-// and the stack pointer that the boundary saved. Functions pay nothing for
-// this unless something panics.
+// their list in a DeferFrame. A panic walks these frames of the task up to those
+// that existed when the boundary was made and runs the deferred calls, on top of
+// the stack of the code that panicked. Then it restores the registers and the
+// stack pointer that the boundary saved. Other functions pay nothing for this.
 
 import (
 	"atomic"
@@ -16,22 +14,43 @@ import (
 
 // A running call of baf_task_contain or baf_rt_test_run, on the stack of the task.
 type Boundary struct {
-	outer       unsafe.Ptr<Boundary>
-	// What to restore: the stack pointer, the newest root frame, the segment
+	outer        unsafe.Ptr<Boundary>
+	// What to restore: the stack pointer, the newest DeferFrame, the segment
 	// of the stack and its limit, and the innermost cancel scope.
-	sp          u64
-	roots       u64
-	segment     u64
-	stack_guard u64
-	cancel_node u64
+	sp           u64
+	defer_frames u64
+	segment      u64
+	stack_guard  u64
+	cancel_node  u64
 	// Whether it runs a test: the panic is reported on standard error at once.
-	is_test     bool
+	is_test      bool
 	// Whether a test ended itself with baf_rt_test_stop.
-	is_stopped  bool
+	is_stopped   bool
 	// The address and size of the report, which is not in the collected heap.
-	text        u64
-	text_len    i64
-	message_len i64
+	text         u64
+	text_len     i64
+	message_len  i64
+}
+
+// The compiler's BafDeferFrame, on the stack of a function with deferred calls.
+type DeferFrame struct {
+	outer u64
+	// The address of the DeferNode of the call to run first, or 0.
+	calls u64
+}
+
+// The address of the newest DeferFrame of a program without tasks. Others have it in each task.
+var baf_defer_top u64
+
+// Returns where the address of the newest DeferFrame of the running task is.
+extern runtime fn baf_defer_top_slot() *u64 {
+	if baf_rt_threaded {
+		header := thread_header()
+		if header != nil && header.task != 0 {
+			return &unsafe.ref_from<TaskHeader>(header.task).defer_frames
+		}
+	}
+	return &baf_defer_top
 }
 
 // The compiler's BafDeferNode. The thunk is the address of code that takes env.
@@ -101,25 +120,16 @@ runtime fn free_report(text u64, n i64) void {
 // the call that made b. A deferred call that panics gets here again, and goes
 // on with the calls that are left: each is taken off its list before it runs.
 runtime fn (b *Boundary) unwind() void {
-	top := baf_gc_top_slot()
-	// Keeps the node alive while its call runs.
-	own := RootFrame{count: 1}
-	baf_gc_push_frame(&own)
-	for frame := own.prev; frame != b.roots; {
-		f := unsafe.from_addr<RootFrame>(frame).ref()
-		slot := i64(f.count >> 32)
-		if slot != 0 {
-			head := unsafe.ptr_of(&f.roots[0]).add(slot - 1)
-			for head.load() != 0 {
-				own.roots[0] = head.load()
-				node := unsafe.from_addr<DeferNode>(own.roots[0]).ref()
-				head.store(node.next)
-				unsafe.func_from<fn() void>(node.thunk, node.env)()
-			}
+	top := baf_defer_top_slot()
+	for *top != b.defer_frames {
+		frame := unsafe.from_addr<DeferFrame>(*top).ref()
+		for frame.calls != 0 {
+			node := unsafe.from_addr<DeferNode>(frame.calls).ref()
+			frame.calls = node.next
+			unsafe.func_from<fn() void>(node.thunk, node.env)()
 		}
-		frame = f.prev
+		*top = frame.outer
 	}
-	*top = b.roots
 	leave_cancel_scopes(b.cancel_node)
 	set_stack_segment(b.segment, b.stack_guard)
 	resume_boundary(b.sp, b.stack_guard)
@@ -129,7 +139,7 @@ runtime fn (b *Boundary) unwind() void {
 runtime fn (b *Boundary) run(code u64, env u64) bool {
 	slot := boundary_slot()
 	b.outer = unsafe.from_addr<Boundary>(*slot)
-	b.roots = *baf_gc_top_slot()
+	b.defer_frames = *baf_defer_top_slot()
 	b.segment = stack_segment()
 	b.stack_guard = stack_guard()
 	b.cancel_node = current_cancel_node()

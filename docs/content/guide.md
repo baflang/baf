@@ -754,8 +754,9 @@ somebody else made, check it with `filepath.is_local`.
 ## Memory Management & GC {#gc}
 
 Heap allocations (`new(T)`, slices, maps, boxed values, and escaped `&local` bindings)
-are managed by a precise shadow-stack mark-and-sweep GC. Every frame holding heap pointers maintains a stack-allocated
-`BafGcFrame`, and type descriptors carry exact pointer offsets derived from LLVM's target `DataLayout`.
+are managed by a concurrent mark-and-sweep GC. Type descriptors carry the exact offsets of the references in heap
+objects, derived from LLVM's target `DataLayout`. On stacks and in registers, any word that is an address in a heap
+object keeps that object, so one that a function no longer uses can live a little longer than it has to.
 
 ## Testing & Benchmarking {#testing}
 
