@@ -1,0 +1,526 @@
+import (
+	"math"
+	"sync"
+	"unsafe"
+)
+
+// Writes bitstreams, first bit lowest. Decoders read them from the end, so what
+// they need first is written last.
+//
+// The bits are stored a word at a time: up to 7 bytes after the stream are
+// overwritten.
+type BitSink struct {
+	out   unsafe.Ptr<u8>
+	at    i64
+	bits  u64
+	count u64
+}
+
+// Adds up to 57 bits since the last flush, or the bits left by it.
+runtime fn (b *BitSink) put(value u64, count u64) void {
+	b.bits = b.bits | (value << (b.count & 63))
+	b.count += count
+}
+
+// Stores whole bytes, which leaves up to 7 bits.
+runtime fn (b *BitSink) flush() void {
+	b.out.add(b.at).cast<u64>().store_unaligned(b.bits)
+	b.at += i64(b.count >> 3)
+	b.bits = b.bits >> (b.count & 56)
+	b.count = b.count & 7
+}
+
+// Ends the stream with a 1 bit, and fills up the last byte.
+runtime fn (b *BitSink) finish() void {
+	b.flush()
+	b.put(1, 1)
+	b.out.add(b.at).store(u8(b.bits))
+	b.at++
+	b.bits = 0
+	b.count = 0
+}
+
+// Costs are in units of 1/256 bit.
+const cost_unit i64 = 256
+const cost_impossible i64 = 1 << 50
+
+// What encoders share, which the first one to need it builds.
+type Shared struct {
+	once          sync.Once
+	// Logarithms of 1 to 512.
+	log2          [513]u32
+	literal_codes [64]u8
+	match_codes   [128]u8
+	predefined    [3]EncodeTable
+}
+
+var shared_tables Shared
+
+fn shared() *Shared {
+	s := &shared_tables
+	s.once.do(() => {
+		for i := i64(1); i < len(s.log2); i++ {
+			s.log2[i] = u32(math.log2(f64(i)) * f64(cost_unit) + 0.5)
+		}
+		for code, first := range literal_length_base {
+			end := i64(first) + (i64(1) << i64(literal_length_bits[code]))
+			for n := i64(first); n < end && n < len(s.literal_codes); n++ {
+				s.literal_codes[n] = u8(code)
+			}
+		}
+		for code, first := range match_length_base {
+			end := i64(first) - 3 + (i64(1) << i64(match_length_bits[code]))
+			for n := i64(first) - 3; n < end && n < len(s.match_codes); n++ {
+				s.match_codes[n] = u8(code)
+			}
+		}
+		for kind := range i64(3) {
+			counts := default_counts[kind]
+			s.predefined[kind].build(counts[:default_symbols(kind)], default_log[kind])
+		}
+	})
+	return s
+}
+
+// A table to encode symbols with finite state entropy, for up to 53 symbols and
+// 512 states.
+type EncodeTable struct {
+	log     i64
+	symbols i64
+	counts  [53]i16
+	// The state after a symbol is states[(state >> bits) + first[symbol]],
+	// where the lowest bits of the state are written, as many as
+	// (state + widths[symbol]) >> 16.
+	states  [512]u16
+	widths  [53]u32
+	first   [53]i64
+}
+
+fn (t *EncodeTable) build(counts []i16, log i64) void {
+	t.log = log
+	t.symbols = len(counts)
+	size := i64(1) << log
+	var next [53]i64
+	total := i64(0)
+	for s, count := range counts {
+		t.counts[s] = count
+		next[s] = total
+		n := i64(count)
+		if count < 0 {
+			n = 1
+		}
+		if n == 0 {
+			continue
+		}
+		bits := log
+		if n > 1 {
+			bits = log - high_bit(u64(n - 1))
+		}
+		t.widths[s] = u32((bits << 16) - (n << bits))
+		t.first[s] = total - n
+		total += n
+	}
+	var symbols [512]u8
+	spread_symbols(counts, log, symbols[:size])
+	for state, s := range symbols[:size] {
+		t.states[next[s]] = u16(size + state)
+		next[s]++
+	}
+}
+
+// Makes a table for a symbol that is the only one. It takes no bits.
+fn (t *EncodeTable) build_single(symbol i64) void {
+	t.log = 0
+	t.symbols = 0
+	t.states[0] = 0
+	t.widths[symbol] = 0
+	t.first[symbol] = 0
+}
+
+// Returns the state for the symbol that is decoded last.
+runtime fn (t *EncodeTable) start(symbol i64) u64 {
+	width := u64(t.widths[symbol])
+	bits := (width + 32768) >> 16
+	value := (bits << 16) - width
+	return u64(t.states[i64(value >> (bits & 63)) + t.first[symbol]])
+}
+
+// Encodes a symbol before the ones so far. Returns the new state.
+runtime fn (t *EncodeTable) encode(b *BitSink, state u64, symbol i64) u64 {
+	bits := (state + u64(t.widths[symbol])) >> 16
+	b.put(state & ((u64(1) << (bits & 63)) - 1), bits)
+	return u64(t.states[i64(state >> (bits & 63)) + t.first[symbol]])
+}
+
+runtime fn (t *EncodeTable) finish(b *BitSink, state u64) void {
+	b.put(state & ((u64(1) << u64(t.log)) - 1), u64(t.log))
+}
+
+// Returns what symbols cost that occur as often as uses says.
+fn (t *EncodeTable) cost(uses []u32) i64 {
+	return table_cost(t.counts[:t.symbols], t.log, uses)
+}
+
+fn table_cost(counts []i16, log i64, uses []u32) i64 {
+	s := shared()
+	total := i64(0)
+	for symbol, n := range uses {
+		if n == 0 {
+			continue
+		}
+		if symbol >= len(counts) || counts[symbol] == 0 {
+			return cost_impossible
+		}
+		count := i64(counts[symbol])
+		if count < 0 {
+			count = 1
+		}
+		total += i64(n) * (log * cost_unit - i64(s.log2[count]))
+	}
+	return total
+}
+
+// Chooses the log of the size of a table for total symbols, whose highest is
+// last.
+fn table_log(total i64, last i64, max_log i64) i64 {
+	log := high_bit(u64(total)) - 2
+	if log > max_log {
+		log = max_log
+	}
+	least := high_bit(u64(last + 1)) + 2
+	if log < least {
+		log = least
+	}
+	if log < 5 {
+		log = 5
+	}
+	return log
+}
+
+// Scales the number of uses of each symbol so that the sum is 1 << log. There
+// must be at least two symbols, and fewer than 1 << log.
+fn normalize(uses []u32, total i64, log i64, counts []i16) void {
+	size := i64(1) << log
+	sum := i64(0)
+	for s, n := range uses {
+		count := (2 * i64(n) * size + total) / (2 * total)
+		if n > 0 && count == 0 {
+			count = 1
+		}
+		counts[s] = i16(count)
+		sum += count
+	}
+	// Correct the sum where it costs least, or gains most.
+	for sum != size {
+		best := i64(-1)
+		best_change := f64(0)
+		for s, n := range uses {
+			count := i64(counts[s])
+			if n == 0 || sum > size && count == 1 {
+				continue
+			}
+			change := f64(n) / (f64(count) + 0.5)
+			if sum > size {
+				change = -f64(n) / (f64(count) - 0.5)
+			}
+			if best < 0 || change > best_change {
+				best = s
+				best_change = change
+			}
+		}
+		if sum > size {
+			counts[best]--
+			sum--
+		} else {
+			counts[best]++
+			sum++
+		}
+	}
+}
+
+// Writes the description of a table to out, which has room for 128 bytes. This
+// is what read_counts reads. Returns the number of bytes.
+fn write_counts(out []u8, counts []i16, log i64) i64 {
+	sink := BitSink{out: unsafe.slice_ptr(out)}
+	sink.put(u64(log - 5), 4)
+	remaining := i64(1) << log
+	for s := 0; remaining > 0; s++ {
+		width := high_bit(u64(remaining + 1)) + 1
+		cut := (i64(1) << width) - 1 - (remaining + 1)
+		half := i64(1) << (width - 1)
+		count := i64(counts[s])
+		value := count + 1
+		if value < cut {
+			sink.put(u64(value), u64(width - 1))
+		} else if value < half {
+			sink.put(u64(value), u64(width))
+		} else {
+			sink.put(u64(value + cut), u64(width))
+		}
+		if count < 0 {
+			count = 1
+		}
+		remaining -= count
+		if count == 0 {
+			zeros := i64(0)
+			for counts[s + 1] == 0 {
+				zeros++
+				s++
+			}
+			for zeros >= 3 {
+				sink.put(3, 2)
+				sink.flush()
+				zeros -= 3
+			}
+			sink.put(u64(zeros), 2)
+		}
+		sink.flush()
+	}
+	size := sink.at
+	if sink.count > 0 {
+		size++
+	}
+	return size
+}
+
+// Codes for literals. An entry has the code in its upper bits and the length in
+// the lowest 4, or is 0 for a byte without a code.
+type LiteralCodes struct {
+	entries     [256]u32
+	// The description of the codes, as in the stream.
+	header      [320]u8
+	header_size i64
+}
+
+// Makes the codes for bytes that occur as often as uses says. At least two do.
+// Returns false if the format cannot describe the codes.
+fn (c *LiteralCodes) build(uses []u32) bool {
+	// Sort by the number of uses.
+	var order [256]u64
+	n := i64(0)
+	last := i64(0)
+	for value, count := range uses {
+		if count > 0 {
+			order[n] = (u64(count) << 8) | u64(value)
+			n++
+			last = value
+		}
+	}
+	for gap := n / 2; gap > 0; gap = gap / 2 {
+		for i := gap; i < n; i++ {
+			x := order[i]
+			at := i
+			for at >= gap && order[at - gap] > x {
+				order[at] = order[at - gap]
+				at -= gap
+			}
+			order[at] = x
+		}
+	}
+
+	// Join the two nodes with the fewest uses until there is one. Inner
+	// nodes come out in the order of their uses, so both lists are sorted.
+	var sums [256]u64
+	var parents [512]i16
+	leaf := i64(0)
+	inner := i64(0)
+	for node := i64(0); node < n - 1; node++ {
+		for range 2 {
+			if leaf < n && (inner == node || order[leaf] >> 8 <= sums[inner]) {
+				sums[node] += order[leaf] >> 8
+				parents[leaf] = i16(node)
+				leaf++
+			} else {
+				sums[node] += sums[inner]
+				parents[256 + inner] = i16(node)
+				inner++
+			}
+		}
+	}
+	var depths [256]i64
+	for node := n - 3; node >= 0; node-- {
+		depths[node] = depths[parents[256 + node]] + 1
+	}
+	var lengths [12]i64
+	for i := range n {
+		depth := depths[parents[i]] + 1
+		if depth > max_code_bits {
+			depth = max_code_bits
+		}
+		lengths[depth]++
+	}
+	// Codes that were cut to the limit take too much of the code space. Make
+	// others longer until it fits.
+	space := i64(0)
+	for length := i64(1); length <= max_code_bits; length++ {
+		space += lengths[length] << (max_code_bits - length)
+	}
+	for space > i64(1) << max_code_bits {
+		lengths[max_code_bits]--
+		length := max_code_bits - 1
+		for lengths[length] == 0 {
+			length--
+		}
+		lengths[length]--
+		lengths[length + 1] += 2
+		space--
+	}
+	log := max_code_bits
+	for lengths[log] == 0 {
+		log--
+	}
+
+	// The least used bytes have the longest codes, and these come first.
+	var weights [256]u8
+	at := i64(0)
+	for length := log; length > 0; length-- {
+		for range lengths[length] {
+			weights[order[at] & 255] = u8(log + 1 - length)
+			at++
+		}
+	}
+	code := i64(0)
+	c.entries = [256]u32{}
+	for weight := i64(1); weight <= log; weight++ {
+		for value := range last + 1 {
+			if i64(weights[value]) == weight {
+				c.entries[value] = (u32(code >> (weight - 1)) << 4) | u32(log + 1 - weight)
+				code += i64(1) << (weight - 1)
+			}
+		}
+	}
+	return c.write_weights(weights[:last])
+}
+
+fn (c *LiteralCodes) write_weights(weights []u8) bool {
+	n := len(weights)
+	size := write_packed_weights(c.header[1:], weights)
+	if size > 0 && size < 128 && (n > 128 || size < (n + 1) / 2) {
+		c.header[0] = u8(size)
+		c.header_size = 1 + size
+		return true
+	}
+	if n > 128 {
+		return false
+	}
+	c.header[0] = u8(127 + n)
+	for i := 0; i < n; i += 2 {
+		pair := weights[i] << 4
+		if i + 1 < n {
+			pair = pair | weights[i + 1]
+		}
+		c.header[1 + i / 2] = pair
+	}
+	c.header_size = 1 + (n + 1) / 2
+	return true
+}
+
+// Compresses weights as read_weights reads them. Returns the size, or 0 if it is
+// not possible.
+fn write_packed_weights(out []u8, weights []u8) i64 {
+	n := len(weights)
+	var uses [12]u32
+	last := i64(0)
+	for _, weight := range weights {
+		uses[weight]++
+		if i64(weight) > last {
+			last = i64(weight)
+		}
+	}
+	// This includes a single weight for all, which has no table.
+	if n < 3 || uses[weights[0]] == u32(n) {
+		return 0
+	}
+	var counts [13]i16
+	log := table_log(n, last, 6)
+	normalize(uses[:last + 1], n, log, counts[:last + 1])
+	size := write_counts(out, counts[:], log)
+	var table EncodeTable
+	table.build(counts[:last + 1], log)
+	sink := BitSink{out: unsafe.slice_ptr(out), at: size}
+	var states [2]u64
+	states[(n - 1) & 1] = table.start(i64(weights[n - 1]))
+	states[n & 1] = table.start(i64(weights[n - 2]))
+	for i := n - 3; i >= 0; i-- {
+		states[i & 1] = table.encode(&sink, states[i & 1], i64(weights[i]))
+		sink.flush()
+	}
+	table.finish(&sink, states[1])
+	table.finish(&sink, states[0])
+	sink.finish()
+	return sink.at
+}
+
+// Returns the size of the codes for bytes that occur as often as uses says.
+fn (c *LiteralCodes) cost(uses []u32) i64 {
+	bits := i64(0)
+	for value, count := range uses {
+		if count > 0 {
+			if c.entries[value] == 0 {
+				return cost_impossible
+			}
+			bits += i64(count) * i64(c.entries[value] & 15)
+		}
+	}
+	return bits / 8
+}
+
+// Writes the codes of the literals as one stream, of which the last bytes are
+// the first.
+runtime fn (c *LiteralCodes) encode(b *BitSink, literals []u8) void {
+	entries := unsafe.ptr_of(&c.entries[0])
+	from := unsafe.slice_ptr(literals)
+	left := len(literals)
+	for left & 3 != 0 {
+		left--
+		entry := u64(entries.add(i64(from.add(left).load())).load())
+		b.put(entry >> 4, entry & 15)
+	}
+	b.flush()
+	for left > 0 {
+		left -= 4
+		four := from.add(left).cast<u32>().load_unaligned()
+		entry := u64(entries.add(i64(four >> 24)).load())
+		b.put(entry >> 4, entry & 15)
+		entry = u64(entries.add(i64((four >> 16) & 255)).load())
+		b.put(entry >> 4, entry & 15)
+		entry = u64(entries.add(i64((four >> 8) & 255)).load())
+		b.put(entry >> 4, entry & 15)
+		entry = u64(entries.add(i64(four & 255)).load())
+		b.put(entry >> 4, entry & 15)
+		b.flush()
+	}
+	b.finish()
+}
+
+// Counts the bytes in data. Several counters for each avoid waiting for the last
+// update when a byte repeats.
+runtime fn count_bytes(data []u8, counters *[1024]u32, uses *[256]u32) void {
+	first := unsafe.ptr_of(counters).cast<u32>()
+	for i := i64(0); i < 1024; i++ {
+		first.add(i).store(0)
+	}
+	from := unsafe.slice_ptr(data)
+	at := i64(0)
+	for ; at + 4 <= len(data); at += 4 {
+		four := i64(from.add(at).cast<u32>().load_unaligned())
+		a := first.add(four & 255)
+		a.store(a.load() + 1)
+		b := first.add(256 + ((four >> 8) & 255))
+		b.store(b.load() + 1)
+		c := first.add(512 + ((four >> 16) & 255))
+		c.store(c.load() + 1)
+		d := first.add(768 + (four >> 24))
+		d.store(d.load() + 1)
+	}
+	for ; at < len(data); at++ {
+		a := first.add(i64(from.add(at).load()))
+		a.store(a.load() + 1)
+	}
+	out := unsafe.ptr_of(uses).cast<u32>()
+	for i := i64(0); i < 256; i++ {
+		out.add(i).store(
+			first.add(i).load() + first.add(256 + i).load() + first.add(512 + i).load() + first.add(768 + i).load(),
+		)
+	}
+}

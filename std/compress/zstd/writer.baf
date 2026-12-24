@@ -1,0 +1,292 @@
+import (
+	"errors"
+	"io"
+)
+
+// Favor compression speed.
+pub const best_speed i64 = 1
+// Balance speed and compression ratio.
+pub const default_compression i64 = 3
+// Favor compression ratio.
+pub const best_compression i64 = 9
+
+// More data than this is compressed as a stream, so that positions fit into 32
+// bits.
+const max_at_once i64 = 1 << 30
+
+fn check_level(level i64) error {
+	if level < best_speed || level > best_compression {
+		return errors.new("zstd: compression level out of range")
+	}
+	return nil
+}
+
+// A streaming encoder, which makes one frame with a checksum. It keeps the
+// window of its level in memory, at most twice, but no more than the data itself.
+//
+// Decoders need a window of 512 KiB for level 1, 1 MiB for level 2, 4 MiB for
+// level 9, and 2 MiB for the others.
+pub type Writer struct {
+	output     io.Writer
+	encoder    *Encoder
+	hash       XXH64
+	// The window, and data[start:end], which is not compressed yet.
+	data       []u8
+	start      i64
+	end        i64
+	out        []u8
+	has_header bool
+	is_closed  bool
+	err        error
+}
+
+// Returns an encoder with `default_compression`.
+pub fn new_writer(output io.Writer) *Writer {
+	w := new(Writer)
+	w.init(output, default_compression)
+	return w
+}
+
+// Returns an encoder with a level from `best_speed` to `best_compression`, 1 to 9.
+pub fn new_writer_level(output io.Writer, level i64) (*Writer, error) {
+	try check_level(level)
+	w := new(Writer)
+	w.init(output, level)
+	return w, nil
+}
+
+fn (w *Writer) init(output io.Writer, level i64) void {
+	w.output = output
+	w.encoder = new_encoder(level_params[level - 1], -1)
+	w.hash.reset()
+}
+
+// Discards the current stream and reuses the encoder and its buffers for a new
+// one with the same level.
+pub fn (w *Writer) reset(output io.Writer) void {
+	w.output = output
+	w.encoder.finder.restart(w.end)
+	w.encoder.start()
+	w.hash.reset()
+	w.start = 0
+	w.end = 0
+	w.has_header = false
+	w.is_closed = false
+	w.err = nil
+}
+
+fn (w *Writer) window() i64 {
+	return i64(1) << w.encoder.finder.params.window_log
+}
+
+// Accepts data to compress. It is written in blocks of 128 KiB. A write error is
+// retained until reset.
+pub fn (w *Writer) write(data []u8) (i64, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	if w.is_closed {
+		return 0, closed()
+	}
+	written := i64(0)
+	for written < len(data) {
+		// Only compress a full block once there is more, since the last one
+		// has to say that it is.
+		if w.end - w.start == max_block {
+			w.err = w.write_block(false)
+			if w.err != nil {
+				return written, w.err
+			}
+		}
+		room := w.start + max_block - w.end
+		if room > len(data) - written {
+			room = len(data) - written
+		}
+		w.reserve(room)
+		n := copy(w.data[w.end:w.end + room], data[written:])
+		w.end += n
+		written += n
+	}
+	return written, nil
+}
+
+// Makes room for size more bytes after end.
+fn (w *Writer) reserve(size i64) void {
+	if w.end + size <= len(w.data) {
+		return
+	}
+	window := w.window()
+	full := 2 * window + slack
+	if len(w.data) < full {
+		capacity := 2 * len(w.data)
+		if capacity < 4096 {
+			capacity = 4096
+		}
+		for capacity < w.end + size + slack {
+			capacity = 2 * capacity
+		}
+		if capacity > full {
+			capacity = full
+		}
+		if w.end + size <= capacity {
+			data := make([]u8, capacity)
+			_ = copy(data, w.data[:w.end])
+			w.data = data
+			w.encoder.finder.data = data
+			return
+		}
+	}
+	// Drop what is not in the window of the block.
+	gone := w.start - window
+	_ = copy(w.data, w.data[gone:w.end])
+	w.start -= gone
+	w.end -= gone
+	w.encoder.finder.advance(gone)
+}
+
+fn (w *Writer) write_block(last bool) error {
+	size := w.end - w.start
+	if len(w.out) < 32 + block_room(size) {
+		w.out = make([]u8, 32 + block_room(size))
+	}
+	at := i64(0)
+	if !w.has_header {
+		content := i64(-1)
+		window := w.window()
+		if last {
+			// This is all there is.
+			content = size
+			window = 0
+		}
+		at = write_frame_header(w.out, window, content)
+		w.has_header = true
+	}
+	w.hash.write(w.data[w.start:w.end])
+	at += w.encoder.block(w.out[at:], w.start, w.end, last)
+	if last {
+		write_le(w.out[at:], w.hash.sum(), 4)
+		at += 4
+	}
+	w.start = w.end
+	_, err := w.output.write(w.out[:at])
+	return err
+}
+
+// Writes what has been accepted so far so that a decoder can return all of it.
+// Doing so often costs compression.
+pub fn (w *Writer) flush() error {
+	if w.err != nil {
+		return w.err
+	}
+	if w.is_closed {
+		return closed()
+	}
+	if w.end > w.start {
+		w.err = w.write_block(false)
+	}
+	return w.err
+}
+
+// Finishes the frame without closing the underlying output. Without any data,
+// that is an empty frame. Repeated calls return the same result.
+pub fn (w *Writer) close() error {
+	if w.err != nil || w.is_closed {
+		return w.err
+	}
+	w.is_closed = true
+	w.err = w.write_block(true)
+	return w.err
+}
+
+// Writes the header of a frame with a checksum. The size of the content is -1
+// if it is not known. With a window of 0, it is that of the content. Returns the
+// size of the header, up to 14 bytes.
+fn write_frame_header(out []u8, window i64, content i64) i64 {
+	write_le(out, u64(magic), 4)
+	descriptor := i64(4)
+	at := i64(5)
+	if window == 0 {
+		descriptor = descriptor | 0x20
+	} else {
+		out[at] = u8((high_bit(u64(window)) - 10) << 3)
+		at++
+	}
+	switch {
+	case content < 0:
+	case content < 256 && window == 0:
+		out[at] = u8(content)
+		at++
+	case content >= 256 && content < 65536 + 256:
+		descriptor = descriptor | 0x40
+		write_le(out[at:], u64(content - 256), 2)
+		at += 2
+	case content < 1 << 32:
+		descriptor = descriptor | 0x80
+		write_le(out[at:], u64(content), 4)
+		at += 4
+	default:
+		descriptor = descriptor | 0xc0
+		write_le(out[at:], u64(content), 8)
+		at += 8
+	}
+	out[4] = u8(descriptor)
+	return at
+}
+
+type SliceWriter struct {
+	data []u8
+}
+
+fn (s *SliceWriter) write(data []u8) (i64, error) {
+	s.data = append(s.data, ...data)
+	return len(data), nil
+}
+
+// Compresses data into one frame that states its size, with a level from
+// `best_speed` to `best_compression`, 1 to 9.
+pub fn compress(data []u8, level i64) ([]u8, error) {
+	try check_level(level)
+	if len(data) > max_at_once {
+		s := &SliceWriter{}
+		w := try new_writer_level(s, level)
+		_ = try w.write(data)
+		try w.close()
+		return s.data, nil
+	}
+	params := level_params[level - 1]
+	e := new_encoder(params, len(data))
+	e.finder.data = data
+	window := i64(1) << params.window_log
+	if len(data) <= window {
+		window = 0
+	}
+	// Room for the first block, and then for half of the rest.
+	first := len(data)
+	if first > max_block {
+		first = max_block + (len(data) - max_block) / 2
+	}
+	out := make([]u8, 32 + block_room(first))
+	at := write_frame_header(out, window, len(data))
+	start := i64(0)
+	for {
+		end := start + max_block
+		if end > len(data) {
+			end = len(data)
+		}
+		if at + block_room(end - start) + 4 > len(out) {
+			more := make([]u8, len(out) + len(out) / 2 + block_room(end - start))
+			_ = copy(more, out[:at])
+			out = more
+		}
+		at += e.block(out[at:], start, end, end == len(data))
+		if end == len(data) {
+			break
+		}
+		start = end
+	}
+	var hash XXH64
+	hash.reset()
+	hash.write(data)
+	write_le(out[at:], hash.sum(), 4)
+	return out[:at + 4], nil
+}

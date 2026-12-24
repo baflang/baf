@@ -1,0 +1,490 @@
+import (
+	"sync"
+	"unsafe"
+)
+
+// Copies and loads may go this far beyond the data they are for, so buffers for
+// decoded data have that much more room.
+const slack i64 = 32
+
+// The state of a decoder that carries over from block to block.
+type Decoder struct {
+	// The window and the block after it, in a ring. The current run of data
+	// starts at 0 and ends at pos. What came before it is still there from
+	// pos on, up to wrapped, or wrapped is 0 if nothing did.
+	history     []u8
+	pos         i64
+	// Where the data of the latest block starts.
+	block_start i64
+	wrapped     i64
+	window      i64
+	repeats     [3]i64
+	huffman     HuffmanTable
+	has_huffman bool
+	// The table for each kind of code in the latest block, its own or a
+	// predefined one.
+	current     [3]*SequenceTable
+	tables      [3]SequenceTable
+	literals    []u8
+}
+
+// Prepares for a new frame. Keeps the buffers.
+fn (d *Decoder) start(window i64) void {
+	d.window = window
+	d.pos = 0
+	d.wrapped = 0
+	d.block_start = 0
+	d.repeats = [3]i64{1, 4, 8}
+	d.has_huffman = false
+	d.current = [3]*SequenceTable{}
+}
+
+// Returns the largest block of the frame.
+runtime fn (d *Decoder) block_limit() i64 {
+	if d.window < max_block {
+		return d.window
+	}
+	return max_block
+}
+
+// Makes room for a block of up to size bytes after pos.
+fn (d *Decoder) reserve(size i64) void {
+	d.make_room(size)
+	d.block_start = d.pos
+}
+
+fn (d *Decoder) make_room(size i64) void {
+	if d.pos + size + slack <= len(d.history) {
+		return
+	}
+	// A block may overwrite what is more than a window before it. With two
+	// blocks more than a window, what is at pos after wrapping around is.
+	full := d.window + 2 * (d.block_limit() + slack)
+	if d.pos + size + slack > full {
+		d.wrapped = d.pos
+		d.pos = 0
+		return
+	}
+	// Frames state their window before there is any data, so the buffer
+	// grows with the data instead of trusting them.
+	capacity := 2 * len(d.history)
+	if capacity < d.pos + size + slack {
+		capacity = d.pos + size + slack
+	}
+	if capacity < 65536 {
+		capacity = 65536
+	}
+	if capacity > full {
+		capacity = full
+	}
+	history := make([]u8, capacity)
+	_ = copy(history, d.history[:d.pos])
+	d.history = history
+}
+
+// Adds a block of data that is not compressed.
+fn (d *Decoder) raw_block(data []u8) void {
+	d.reserve(len(data))
+	d.pos += copy(d.history[d.pos:], data)
+}
+
+// Adds a block of one repeated byte.
+fn (d *Decoder) rle_block(value u8, size i64) void {
+	d.reserve(size)
+	block := d.history[d.pos:d.pos + size]
+	for i := range block {
+		block[i] = value
+	}
+	d.pos += size
+}
+
+// Decodes a compressed block, which must have padding bytes before and after it
+// in its buffer. Returns false if it is not valid.
+fn (d *Decoder) compressed_block(data []u8) bool {
+	literals, used, ok := d.read_literals(data)
+	if !ok {
+		return false
+	}
+	data = data[used:]
+	if len(data) == 0 {
+		return false
+	}
+	count := i64(data[0])
+	size := i64(1)
+	if count == 255 {
+		if len(data) < 3 {
+			return false
+		}
+		count = i64(read_le(data[1:], 2)) + 0x7f00
+		size = 3
+	} else if count >= 128 {
+		if len(data) < 2 {
+			return false
+		}
+		count = ((count - 128) << 8) + i64(data[1])
+		size = 2
+	}
+	data = data[size:]
+	d.reserve(d.block_limit())
+	if count == 0 {
+		if len(data) != 0 {
+			return false
+		}
+		d.pos += copy(d.history[d.pos:], literals)
+		return true
+	}
+
+	if len(data) == 0 || data[0] & 3 != 0 {
+		return false
+	}
+	modes := i64(data[0])
+	data = data[1:]
+	for kind := range i64(3) {
+		used, ok := d.read_table(kind, (modes >> (6 - 2 * kind)) & 3, data)
+		if !ok {
+			return false
+		}
+		data = data[used:]
+	}
+	var bits BackBits
+	return bits.init(data) && d.run_sequences(&bits, count, literals)
+}
+
+// Reads the literals section at the start of data. Returns the literals, which
+// have slack bytes after them, and the size of the section.
+fn (d *Decoder) read_literals(data []u8) ([]u8, i64, bool) {
+	if len(data) == 0 {
+		return nil, 0, false
+	}
+	kind := i64(data[0] & 3)
+	format := i64((data[0] >> 2) & 3)
+	header := i64(1)
+	size := i64(0)
+	compressed := i64(0)
+	if kind == literals_raw || kind == literals_rle {
+		if format == 1 {
+			header = 2
+		} else if format == 3 {
+			header = 3
+		}
+		if len(data) < header {
+			return nil, 0, false
+		}
+		size = i64(read_le(data, header))
+		if format & 1 == 0 {
+			size = size >> 3
+		} else {
+			size = size >> 4
+		}
+	} else {
+		width := i64(10)
+		header = 3
+		if format == 2 {
+			width = 14
+			header = 4
+		} else if format == 3 {
+			width = 18
+			header = 5
+		}
+		if len(data) < header {
+			return nil, 0, false
+		}
+		sizes := i64(read_le(data, header)) >> 4
+		size = sizes & ((i64(1) << width) - 1)
+		compressed = sizes >> width
+	}
+	if size > d.block_limit() {
+		return nil, 0, false
+	}
+	if len(d.literals) < size + slack {
+		capacity := 2 * size + slack
+		if capacity > max_block + slack {
+			capacity = max_block + slack
+		}
+		d.literals = make([]u8, capacity)
+	}
+	literals := d.literals[:size]
+	switch kind {
+	case literals_raw:
+		if len(data) - header < size {
+			return nil, 0, false
+		}
+		_ = copy(literals, data[header:])
+		return literals, header + size, true
+	case literals_rle:
+		if len(data) - header < 1 {
+			return nil, 0, false
+		}
+		for i := range literals {
+			literals[i] = data[header]
+		}
+		return literals, header + 1, true
+	}
+	if len(data) - header < compressed {
+		return nil, 0, false
+	}
+	streams := data[header:header + compressed]
+	if kind == literals_compressed {
+		used := d.huffman.read(streams)
+		if used == 0 {
+			d.has_huffman = false
+			return nil, 0, false
+		}
+		d.has_huffman = true
+		streams = streams[used:]
+	}
+	if !d.has_huffman {
+		return nil, 0, false
+	}
+	ok := false
+	if format == 0 {
+		ok = d.huffman.decode_one(literals, streams)
+	} else {
+		ok = d.huffman.decode_four(literals, streams)
+	}
+	return literals, header + compressed, ok
+}
+
+// The predefined tables, which the first decoder to need them builds.
+type Predefined struct {
+	once   sync.Once
+	tables [3]SequenceTable
+}
+
+var predefined Predefined
+
+fn predefined_tables() *Predefined {
+	predefined.once.do(() => {
+		for kind := range i64(3) {
+			counts := default_counts[kind]
+			predefined.tables[kind].build(kind, counts[:default_symbols(kind)], default_log[kind])
+		}
+	})
+	return &predefined
+}
+
+// Returns the number of codes with a predefined probability.
+fn default_symbols(kind i64) i64 {
+	if kind == kind_offset {
+		return 29
+	}
+	return code_count[kind]
+}
+
+// Prepares the table for one kind of code, as the header of the sequences says.
+// Returns the number of bytes read from data.
+fn (d *Decoder) read_table(kind i64, mode i64, data []u8) (i64, bool) {
+	if mode == mode_repeat {
+		return 0, d.current[kind] != nil
+	}
+	if mode == mode_predefined {
+		d.current[kind] = &predefined_tables().tables[kind]
+		return 0, true
+	}
+	used := i64(1)
+	d.current[kind] = &d.tables[kind]
+	switch mode {
+	case mode_rle:
+		if len(data) == 0 || i64(data[0]) >= code_count[kind] {
+			return 0, false
+		}
+		d.tables[kind].build_single(kind, i64(data[0]))
+	default:
+		var counts [53]i16
+		log, symbols, size := read_counts(data, counts[:code_count[kind]], max_table_log[kind])
+		if log == 0 {
+			return 0, false
+		}
+		d.tables[kind].build(kind, counts[:symbols], log)
+		used = size
+	}
+	return used, true
+}
+
+runtime fn copy16(dst unsafe.Ptr<u8>, src unsafe.Ptr<u8>) void {
+	low := src.cast<u64>().load_unaligned()
+	high := src.add(8).cast<u64>().load_unaligned()
+	dst.cast<u64>().store_unaligned(low)
+	dst.add(8).cast<u64>().store_unaligned(high)
+}
+
+// Copies size bytes from data that does not overlap with dst, and up to 15 more.
+runtime fn copy_ahead(dst unsafe.Ptr<u8>, src unsafe.Ptr<u8>, size i64) void {
+	copy16(dst, src)
+	for i := i64(16); i < size; i += 16 {
+		copy16(dst.add(i), src.add(i))
+	}
+}
+
+// Copies size bytes from distance bytes before dst, which repeats these bytes if
+// there are fewer, and up to 15 more.
+runtime fn copy_match(dst unsafe.Ptr<u8>, distance i64, size i64) void {
+	src := dst.add(-distance)
+	if distance >= 16 {
+		copy_ahead(dst, src, size)
+		return
+	}
+	if distance < 8 {
+		// After the first 8 bytes, the data also repeats at a multiple of
+		// the distance that is at least 8.
+		for i := 0; i < 8; i++ {
+			dst.add(i).store(src.add(i).load())
+		}
+		if size <= 8 {
+			return
+		}
+		dst = dst.add(8)
+		size -= 8
+		src = dst.add(-((7 + distance) / distance * distance))
+	}
+	for i := i64(0); i < size; i += 8 {
+		dst.add(i).cast<u64>().store_unaligned(src.add(i).cast<u64>().load_unaligned())
+	}
+}
+
+// Decodes count sequences and carries them out. Everything it reads and writes
+// is within the buffers with their slack: lengths and distances are checked, and
+// the input has padding.
+runtime fn (d *Decoder) run_sequences(b *BackBits, count i64, literals []u8) bool {
+	history := unsafe.slice_ptr(d.history)
+	start := d.pos
+	at := start
+	limit := start + d.block_limit()
+	input := unsafe.slice_ptr(literals)
+	input_left := len(literals)
+	window := d.window
+	wrapped := d.wrapped
+
+	literal_table := unsafe.ptr_of(&d.current[0].entries[0])
+	offset_table := unsafe.ptr_of(&d.current[1].entries[0])
+	match_table := unsafe.ptr_of(&d.current[2].entries[0])
+	repeat0, repeat1, repeat2 := d.repeats[0], d.repeats[1], d.repeats[2]
+
+	base := b.base
+	left := b.left
+	logs := d.current[0].log + d.current[1].log + d.current[2].log
+	if left < logs {
+		return false
+	}
+	word := load_back(base, left)
+	literal_state := i64(top_bits(word, u64(d.current[0].log)))
+	word = word << u64(d.current[0].log)
+	offset_state := i64(top_bits(word, u64(d.current[1].log)))
+	word = word << u64(d.current[1].log)
+	match_state := i64(top_bits(word, u64(d.current[2].log)))
+	left -= logs
+
+	for i := i64(0); i < count; i++ {
+		if left < 0 {
+			return false
+		}
+		literal_entry := literal_table.add(literal_state).load()
+		offset_entry := offset_table.add(offset_state).load()
+		match_entry := match_table.add(match_state).load()
+		literal_bits := (literal_entry >> 32) & 63
+		offset_bits := (offset_entry >> 32) & 63
+		match_bits := (match_entry >> 32) & 63
+
+		// The offset has up to 31 bits, the lengths up to 32 together, and
+		// the states up to 26. A word has at least 56.
+		word = load_back(base, left)
+		offset := i64((offset_entry & 0xffffffff) + top_bits(word, offset_bits))
+		word = word << offset_bits
+		left -= i64(offset_bits)
+		extra := literal_bits + match_bits
+		if offset_bits + extra > 30 {
+			if left < 0 {
+				return false
+			}
+			word = load_back(base, left)
+		}
+		match_length := i64((match_entry & 0xffffffff) + top_bits(word, match_bits))
+		word = word << match_bits
+		literal_length := i64((literal_entry & 0xffffffff) + top_bits(word, literal_bits))
+		word = word << literal_bits
+		left -= i64(extra)
+
+		if i + 1 < count {
+			if offset_bits + extra > 30 {
+				if left < 0 {
+					return false
+				}
+				word = load_back(base, left)
+			}
+			bits := (literal_entry >> 40) & 63
+			literal_state = i64((literal_entry >> 48) + top_bits(word, bits))
+			word = word << bits
+			left -= i64(bits)
+			bits = (match_entry >> 40) & 63
+			match_state = i64((match_entry >> 48) + top_bits(word, bits))
+			word = word << bits
+			left -= i64(bits)
+			bits = (offset_entry >> 40) & 63
+			offset_state = i64((offset_entry >> 48) + top_bits(word, bits))
+			left -= i64(bits)
+		}
+
+		// Values up to 3 stand for one of the last three offsets.
+		if offset > 3 {
+			offset -= 3
+			repeat2 = repeat1
+			repeat1 = repeat0
+			repeat0 = offset
+		} else {
+			if literal_length == 0 {
+				offset++
+			}
+			if offset == 1 {
+				offset = repeat0
+			} else {
+				if offset == 2 {
+					offset = repeat1
+				} else {
+					if offset == 3 {
+						offset = repeat2
+					} else {
+						offset = repeat0 - 1
+					}
+					repeat2 = repeat1
+				}
+				repeat1 = repeat0
+				repeat0 = offset
+			}
+		}
+
+		if literal_length > input_left || literal_length + match_length > limit - at || offset <= 0 || offset > window {
+			return false
+		}
+		copy_ahead(history.add(at), input, literal_length)
+		at += literal_length
+		input = input.add(literal_length)
+		input_left -= literal_length
+		if offset <= at {
+			copy_match(history.add(at), offset, match_length)
+			at += match_length
+			continue
+		}
+		// The match starts before the buffer wrapped around.
+		source := wrapped - (offset - at)
+		if source < 0 {
+			return false
+		}
+		for source < wrapped && match_length > 0 {
+			history.add(at).store(history.add(source).load())
+			at++
+			source++
+			match_length--
+		}
+		if match_length > 0 {
+			copy_match(history.add(at), offset, match_length)
+			at += match_length
+		}
+	}
+	if left != 0 || input_left > limit - at {
+		return false
+	}
+	copy_ahead(history.add(at), input, input_left)
+	d.pos = at + input_left
+	d.repeats = [3]i64{repeat0, repeat1, repeat2}
+	return true
+}

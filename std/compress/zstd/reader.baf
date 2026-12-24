@@ -1,0 +1,320 @@
+import (
+	"errors"
+	"io"
+)
+
+// The largest window that a Reader accepts unless told otherwise, 128 MiB. The
+// `zstd` tool has the same limit.
+pub const default_max_window i64 = 134217728
+
+// The largest window that data with the HTTP content coding `zstd` may have, 8 MiB
+// (RFC 9659).
+pub const http_max_window i64 = 8388608
+
+// A streaming decoder. It needs memory for the window of the frame, which is
+// how far back the encoder refers, but no more than the data itself.
+pub type Reader struct {
+	input        io.Reader
+	max_window   i64
+	multiple     bool
+	decoder      Decoder
+	// The compressed block between padding.
+	block        []u8
+	// Decoded data that has not been read is history[unread:pos].
+	unread       i64
+	in_frame     bool
+	last_block   bool
+	has_checksum bool
+	hash         XXH64
+	// What is left of the size that the frame states, or -1.
+	remaining    i64
+	is_closed    bool
+	err          error
+}
+
+// Returns a decoder that accepts windows of up to `default_max_window`. Input is
+// read as needed, so an invalid header is reported by the first read.
+pub fn new_reader(input io.Reader) *Reader {
+	return new_reader_window(input, default_max_window)
+}
+
+// Returns a decoder that fails with `err_window()` if a frame needs a window of
+// more than max_window bytes. That limits the memory that data from others can
+// make it use. Use `http_max_window` for the body of an HTTP message.
+pub fn new_reader_window(input io.Reader, max_window i64) *Reader {
+	r := new(Reader)
+	r.max_window = max_window
+	r.reset(input)
+	return r
+}
+
+// Reuses the decoder and its buffers for a new stream, with the same limit for
+// the window. Restores decoding of several frames.
+pub fn (r *Reader) reset(input io.Reader) void {
+	r.input = input
+	r.multiple = true
+	r.unread = 0
+	r.decoder.pos = 0
+	r.in_frame = false
+	r.is_closed = false
+	r.err = nil
+}
+
+// Controls whether read continues with the frames that follow the first, which
+// is the default. With multistream(false), read returns `io.eof()` after one
+// frame, and the input has not been read beyond it.
+pub fn (r *Reader) multistream(enabled bool) void {
+	r.multiple = enabled
+}
+
+// Reads decompressed data. Checksums are verified at the end of a frame, so data
+// can only be trusted once read has returned `io.eof()`. Truncated data gives
+// `io.unexpected_eof()`. After an error, reset is required to use the decoder
+// again.
+pub fn (r *Reader) read(dst []u8) (i64, error) {
+	if r.is_closed {
+		return 0, closed()
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	for r.unread == r.decoder.pos {
+		if r.err != nil {
+			return 0, r.err
+		}
+		r.err = r.advance()
+	}
+	n := copy(dst, r.decoder.history[r.unread:r.decoder.pos])
+	r.unread += n
+	return n, nil
+}
+
+// Stops reading without closing the underlying input. Call reset to reuse the
+// buffers.
+pub fn (r *Reader) close() error {
+	r.is_closed = true
+	r.input = nil
+	if r.err != nil && r.err != io.eof() {
+		return r.err
+	}
+	return nil
+}
+
+// Fills buf from the input, which must not end before.
+fn (r *Reader) fill(buf []u8) error {
+	_, err := io.read_full(r.input, buf)
+	if err == io.eof() {
+		return io.unexpected_eof()
+	}
+	return err
+}
+
+// Decodes the next block, or the start or end of a frame.
+fn (r *Reader) advance() error {
+	err := r.decode()
+	if err != nil {
+		r.unread = r.decoder.pos
+	}
+	return err
+}
+
+fn (r *Reader) decode() error {
+	if !r.in_frame {
+		return r.start_frame()
+	}
+	if r.last_block {
+		return r.end_frame()
+	}
+	// Only ask for the next header when its block is needed, so that what the
+	// writer has flushed can be read before there is more.
+	var bytes [3]u8
+	try r.fill(bytes[:])
+	header := i64(read_le(bytes[:], 3))
+	r.last_block = header & 1 != 0
+	kind := (header >> 1) & 3
+	size := header >> 3
+	stored := size
+	if kind == block_rle {
+		stored = 1
+	}
+	if size > r.decoder.block_limit() || kind > block_compressed {
+		return err_corrupt()
+	}
+	if len(r.block) < stored + 2 * padding {
+		capacity := 2 * stored + 2 * padding
+		if capacity > max_block + 2 * padding {
+			capacity = max_block + 2 * padding
+		}
+		r.block = make([]u8, capacity)
+	}
+	data := r.block[padding:padding + stored]
+	try r.fill(data)
+
+	d := &r.decoder
+	switch kind {
+	case block_raw:
+		d.raw_block(data)
+	case block_rle:
+		d.rle_block(data[0], size)
+	default:
+		if !d.compressed_block(data) {
+			return err_corrupt()
+		}
+	}
+	r.unread = d.block_start
+	output := d.history[r.unread:d.pos]
+	if r.has_checksum {
+		r.hash.write(output)
+	}
+	if r.remaining >= 0 {
+		r.remaining -= len(output)
+		if r.remaining < 0 {
+			return err_corrupt()
+		}
+	}
+	return nil
+}
+
+fn (r *Reader) end_frame() error {
+	r.in_frame = false
+	if r.has_checksum {
+		var sum [4]u8
+		try r.fill(sum[:])
+		if read_le(sum[:], 4) != r.hash.sum() & 0xffffffff {
+			return err_checksum()
+		}
+	}
+	if r.remaining > 0 {
+		return err_corrupt()
+	}
+	if !r.multiple {
+		return io.eof()
+	}
+	return nil
+}
+
+fn (r *Reader) start_frame() error {
+	var buf [16]u8
+	n, err := io.read_full(r.input, buf[:4])
+	if err != nil {
+		if err == io.eof() && n > 0 {
+			return io.unexpected_eof()
+		}
+		// No more frames, or none at all.
+		return err
+	}
+	number := u32(read_le(buf[:], 4))
+	if number & 0xfffffff0 == skippable_magic {
+		try r.fill(buf[:4])
+		return r.skip(i64(read_le(buf[:], 4)))
+	}
+	if number != magic {
+		return err_corrupt()
+	}
+	try r.fill(buf[:1])
+	descriptor := i64(buf[0])
+	single_segment := descriptor & 0x20 != 0
+	if descriptor & 8 != 0 {
+		return err_corrupt()
+	}
+	r.has_checksum = descriptor & 4 != 0
+
+	window := i64(0)
+	if !single_segment {
+		try r.fill(buf[:1])
+		window = i64(1) << (10 + i64(buf[0] >> 3))
+		window += window / 8 * i64(buf[0] & 7)
+	}
+	dictionary_size := i64(1) << (descriptor & 3) >> 1
+	try r.fill(buf[:dictionary_size])
+	if read_le(buf[:], dictionary_size) != 0 {
+		return errors.new("zstd: frame needs a dictionary")
+	}
+	size_flag := descriptor >> 6
+	size_size := i64(1) << size_flag
+	if size_flag == 0 && !single_segment {
+		size_size = 0
+	}
+	try r.fill(buf[:size_size])
+	r.remaining = -1
+	if size_size > 0 {
+		r.remaining = i64(read_le(buf[:], size_size))
+		if size_size == 2 {
+			r.remaining += 256
+		}
+		if r.remaining < 0 {
+			return err_window()
+		}
+	}
+	if single_segment {
+		window = r.remaining
+	}
+	if window > r.max_window {
+		return err_window()
+	}
+	r.decoder.start(window)
+	r.unread = 0
+	r.hash.reset()
+	r.in_frame = true
+	r.last_block = false
+	return nil
+}
+
+fn (r *Reader) skip(size i64) error {
+	var buf [512]u8
+	for size > 0 {
+		n := size
+		if n > len(buf) {
+			n = len(buf)
+		}
+		try r.fill(buf[:n])
+		size -= n
+	}
+	return nil
+}
+
+type SliceReader struct {
+	data []u8
+}
+
+fn (s *SliceReader) read(dst []u8) (i64, error) {
+	if len(s.data) == 0 {
+		return 0, io.eof()
+	}
+	n := copy(dst, s.data)
+	s.data = s.data[n:]
+	return n, nil
+}
+
+// Returns the decompressed contents of all frames in data. Fails with
+// `err_too_large()` once there are more than max_size bytes, since a small input
+// can hold a very large output.
+pub fn decompress(data []u8, max_size i64) ([]u8, error) {
+	r := new_reader(&SliceReader{data: data})
+	out := []u8{}
+	for {
+		for r.unread == r.decoder.pos {
+			err := r.advance()
+			if err == io.eof() {
+				return out, nil
+			}
+			if err != nil {
+				return nil, err
+			}
+			if r.remaining > max_size - len(out) {
+				return nil, err_too_large()
+			}
+		}
+		block := r.decoder.history[r.unread:r.decoder.pos]
+		if len(block) > max_size - len(out) {
+			return nil, err_too_large()
+		}
+		// Only trust the stated size as far as the input could reach.
+		if len(out) == 0 && r.remaining > 0 && r.remaining < 64 * len(data) {
+			out = grow(out, len(block) + r.remaining)
+		}
+		out = append(out, ...block)
+		r.unread = r.decoder.pos
+	}
+	return out, nil
+}

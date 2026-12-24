@@ -1,0 +1,478 @@
+import (
+	"unsafe"
+)
+
+// Turns blocks of data into compressed ones. What a block can refer to in the
+// ones before it is only updated once it is known that the block is stored
+// compressed.
+type Encoder struct {
+	shared      *Shared
+	finder      Finder
+	repeats     [3]i64
+	// The codes for literals that the decoder has, if any.
+	codes       *LiteralCodes
+	has_codes   bool
+	next_codes  *LiteralCodes
+	// The tables for sequences that the decoder has. Only those that a block
+	// described are here, others are nil.
+	tables      [3]*EncodeTable
+	next_tables [3]*EncodeTable
+	counters    [1024]u32
+	// The codes of the sequences of a block, one byte for each kind, and the
+	// values of the offsets.
+	packed      []u32
+	offsets     []u32
+}
+
+fn new_encoder(params Params, size i64) *Encoder {
+	e := new(Encoder)
+	e.shared = shared()
+	e.finder.init(params, size)
+	e.codes = new(LiteralCodes)
+	e.next_codes = new(LiteralCodes)
+	for kind := range 3 {
+		e.next_tables[kind] = new(EncodeTable)
+	}
+	e.packed = make([]u32, len(e.finder.sequences))
+	e.offsets = make([]u32, len(e.finder.sequences))
+	e.start()
+	return e
+}
+
+// Prepares for a new frame.
+fn (e *Encoder) start() void {
+	e.repeats = [3]i64{1, 4, 8}
+	e.has_codes = false
+	for kind := range 3 {
+		if e.tables[kind] != nil {
+			e.next_tables[kind] = e.tables[kind]
+			e.tables[kind] = nil
+		}
+	}
+}
+
+// Room that a block of size bytes needs in the output.
+fn block_room(size i64) i64 {
+	return size + 256
+}
+
+// Writes the block with the finder's data[start:end] to out, which has at least
+// block_room bytes. Returns the size.
+fn (e *Encoder) block(out []u8, start i64, end i64, last bool) i64 {
+	data := e.finder.data[start:end]
+	kind := block_raw
+	size := i64(0)
+	stated := len(data)
+	if len(data) > 3 && all_same(data) {
+		kind = block_rle
+		out[3] = data[0]
+		size = 1
+	} else {
+		if len(data) >= 16 {
+			size = e.compress(out[3:], start, end)
+		}
+		if size > 0 {
+			kind = block_compressed
+			stated = size
+		} else {
+			size = copy(out[3:], data)
+		}
+	}
+	header := (stated << 3) | (kind << 1)
+	if last {
+		header = header | 1
+	}
+	write_le(out, u64(header), 3)
+	return 3 + size
+}
+
+fn all_same(data []u8) bool {
+	return same_bytes(unsafe.slice_ptr(data), unsafe.slice_ptr(data).add(1), len(data) - 1) == len(data) - 1
+}
+
+// Writes the lowest size bytes of value.
+fn write_le(out []u8, value u64, size i64) void {
+	for i := range size {
+		out[i] = u8(value >> u64(8 * i))
+	}
+}
+
+// Writes the contents of a compressed block. Returns the size, or 0 if storing
+// the data as it is does not take much more.
+fn (e *Encoder) compress(out []u8, start i64, end i64) i64 {
+	size := end - start
+	limit := size - (size >> 6) - 2
+	f := &e.finder
+	f.run(start, end, e.repeats[0], e.repeats[1])
+
+	used, new_codes := e.write_literals(out, f.literals[:f.used])
+	if used + 4 > limit {
+		return 0
+	}
+	count := f.count
+	if count < 128 {
+		out[used] = u8(count)
+		used++
+	} else if count < 0x7f00 {
+		out[used] = u8((count >> 8) + 128)
+		out[used + 1] = u8(count)
+		used += 2
+	} else {
+		out[used] = 255
+		write_le(out[used + 1:], u64(count - 0x7f00), 2)
+		used += 3
+	}
+	if count > 0 {
+		repeats := e.pack()
+		total := e.write_sequences(out[used:], limit - used)
+		if total == 0 {
+			return 0
+		}
+		used += total
+		e.repeats = repeats
+	}
+	if new_codes {
+		e.codes, e.next_codes = e.next_codes, e.codes
+		e.has_codes = true
+	}
+	return used
+}
+
+// Writes the section of the literals. Returns its size, and whether it has new
+// codes.
+fn (e *Encoder) write_literals(out []u8, literals []u8) (i64, bool) {
+	size := len(literals)
+	// The most that the codes may take.
+	limit := size - (size >> 6) - 2
+	if size < 8 || !e.has_codes && size < 64 {
+		return raw_literals(out, literals), false
+	}
+	var uses [256]u32
+	count_bytes(literals, &e.counters, &uses)
+	most := i64(0)
+	for _, n := range uses {
+		if i64(n) > most {
+			most = i64(n)
+		}
+	}
+	if most == size {
+		header := literals_header(out, literals_rle, size)
+		out[header] = literals[0]
+		return header + 1, false
+	}
+	if most <= (size >> 7) + 4 {
+		return raw_literals(out, literals), false
+	}
+
+	kind := literals_repeat
+	codes := e.codes
+	best := cost_impossible
+	if e.has_codes {
+		best = codes.cost(uses[:])
+	}
+	if e.next_codes.build(uses[:]) {
+		cost := e.next_codes.cost(uses[:]) + e.next_codes.header_size
+		if cost < best {
+			best = cost
+			kind = literals_compressed
+			codes = e.next_codes
+		}
+	}
+	if best + 10 >= limit {
+		return raw_literals(out, literals), false
+	}
+
+	// The sizes have 10, 14 or 18 bits each.
+	header := i64(3)
+	format := i64(1)
+	width := i64(10)
+	if size >= 16384 {
+		header = 5
+		format = 3
+		width = 18
+	} else if size >= 1024 {
+		header = 4
+		format = 2
+		width = 14
+	}
+	at := header
+	if kind == literals_compressed {
+		at += copy(out[at:], codes.header[:codes.header_size])
+	}
+	sink := BitSink{out: unsafe.slice_ptr(out)}
+	if size < 256 {
+		format = 0
+		sink.at = at
+		codes.encode(&sink, literals)
+	} else {
+		quarter := (size + 3) / 4
+		sizes := at
+		sink.at = at + 6
+		for i := range 4 {
+			from := sink.at
+			part := literals[i * quarter:]
+			if i < 3 {
+				part = part[:quarter]
+			}
+			codes.encode(&sink, part)
+			if i < 3 {
+				write_le(out[sizes + 2 * i:], u64(sink.at - from), 2)
+			}
+		}
+	}
+	at = sink.at
+	stated := kind | (format << 2) | (size << 4) | ((at - header) << (4 + width))
+	write_le(out, u64(stated), header)
+	return at, kind == literals_compressed
+}
+
+fn raw_literals(out []u8, literals []u8) i64 {
+	header := literals_header(out, literals_raw, len(literals))
+	return header + copy(out[header:], literals)
+}
+
+// Writes the header of literals that are not compressed or all the same.
+fn literals_header(out []u8, kind i64, size i64) i64 {
+	if size < 32 {
+		out[0] = u8(kind | (size << 3))
+		return 1
+	}
+	if size < 4096 {
+		write_le(out, u64(kind | 4 | (size << 4)), 2)
+		return 2
+	}
+	write_le(out, u64(kind | 12 | (size << 4)), 3)
+	return 3
+}
+
+// Finds the codes for all sequences. Returns the last three distances after them.
+fn (e *Encoder) pack() [3]i64 {
+	var repeats [3]i64
+	e.pack_all(&repeats)
+	return repeats
+}
+
+runtime fn (e *Encoder) pack_all(repeats *[3]i64) void {
+	from := unsafe.slice_ptr(e.finder.sequences).cast<u32>()
+	packed := unsafe.slice_ptr(e.packed)
+	offsets := unsafe.slice_ptr(e.offsets)
+	literal_codes := unsafe.ptr_of(&e.shared.literal_codes[0])
+	match_codes := unsafe.ptr_of(&e.shared.match_codes[0])
+	repeat0, repeat1, repeat2 := e.repeats[0], e.repeats[1], e.repeats[2]
+	for i := i64(0); i < e.finder.count; i++ {
+		literals := i64(from.add(3 * i).load())
+		length := i64(from.add(3 * i + 1).load()) - 3
+		distance := i64(from.add(3 * i + 2).load())
+		// Codes 1 to 3 stand for the last three distances. Without literals,
+		// the last one cannot be repeated: codes 1 and 2 are the two before,
+		// and 3 is one less than the last.
+		offset := distance + 3
+		if literals > 0 && distance == repeat0 {
+			offset = 1
+		} else {
+			skipped := i64(0)
+			if literals == 0 {
+				skipped = 1
+			}
+			if distance == repeat1 {
+				offset = 2 - skipped
+			} else {
+				if distance == repeat2 {
+					offset = 3 - skipped
+				} else if literals == 0 && distance == repeat0 - 1 {
+					offset = 3
+				}
+				repeat2 = repeat1
+			}
+			repeat1 = repeat0
+			repeat0 = distance
+		}
+		literal_code := u32(0)
+		if literals < 64 {
+			literal_code = u32(literal_codes.add(literals).load())
+		} else {
+			literal_code = u32(high_bit(u64(literals)) + 19)
+		}
+		match_code := u32(0)
+		if length < 128 {
+			match_code = u32(match_codes.add(length).load())
+		} else {
+			match_code = u32(high_bit(u64(length)) + 36)
+		}
+		packed.add(i).store(literal_code | (u32(high_bit(u64(offset))) << 8) | (match_code << 16))
+		offsets.add(i).store(u32(offset))
+	}
+	unsafe.ptr_of(repeats).cast<i64>().store(repeat0)
+	unsafe.ptr_of(repeats).cast<i64>().add(1).store(repeat1)
+	unsafe.ptr_of(repeats).cast<i64>().add(2).store(repeat2)
+}
+
+// Writes the tables and the codes of the sequences, unless they take more than
+// limit bytes. Returns their size.
+fn (e *Encoder) write_sequences(out []u8, limit i64) i64 {
+	count := e.finder.count
+	if limit < 16 {
+		return 0
+	}
+	var uses [3][53]u32
+	for _, codes := range e.packed[:count] {
+		uses[0][codes & 255]++
+		uses[1][(codes >> 8) & 255]++
+		uses[2][codes >> 16]++
+	}
+	total := i64(0)
+	for code, n := range uses[0] {
+		if n > 0 {
+			total += i64(n) * i64(literal_length_bits[code])
+		}
+	}
+	for code, n := range uses[1] {
+		total += i64(n) * code
+	}
+	for code, n := range uses[2] {
+		total += i64(n) * i64(match_length_bits[code])
+	}
+	total = total * cost_unit
+
+	var tables [3]*EncodeTable
+	var modes [3]i64
+	at := i64(1)
+	for kind := range i64(3) {
+		codes := uses[kind][:code_count[kind]]
+		last := i64(0)
+		different := i64(0)
+		for code, n := range codes {
+			if n > 0 {
+				last = code
+				different++
+			}
+		}
+		codes = codes[:last + 1]
+		if different == 1 {
+			table := &e.shared.predefined[kind]
+			if table.cost(codes) <= 8 * cost_unit {
+				modes[kind] = mode_predefined
+				total += table.cost(codes)
+			} else {
+				modes[kind] = mode_rle
+				table = e.next_tables[kind]
+				table.build_single(last)
+				out[at] = u8(last)
+				at++
+			}
+			tables[kind] = table
+			continue
+		}
+		table := &e.shared.predefined[kind]
+		mode := mode_predefined
+		best := table.cost(codes)
+		if e.tables[kind] != nil {
+			cost := e.tables[kind].cost(codes)
+			if cost < best {
+				best = cost
+				table = e.tables[kind]
+				mode = mode_repeat
+			}
+		}
+		var counts [53]i16
+		var header [128]u8
+		log := table_log(count, last, max_table_log[kind])
+		normalize(codes, count, log, counts[:len(codes)])
+		header_size := write_counts(header[:], counts[:], log)
+		cost := table_cost(counts[:len(codes)], log, codes) + 8 * header_size * cost_unit
+		if cost < best {
+			best = cost
+			table = e.next_tables[kind]
+			mode = mode_compressed
+			table.build(counts[:len(codes)], log)
+			if at + header_size + 16 > limit {
+				return 0
+			}
+			at += copy(out[at:], header[:header_size])
+		}
+		total += best
+		tables[kind] = table
+		modes[kind] = mode
+	}
+	// The cost leaves out little, and there is some room after the limit.
+	if at + total / (8 * cost_unit) + 8 > limit {
+		return 0
+	}
+	out[0] = u8((modes[0] << 6) | (modes[1] << 4) | (modes[2] << 2))
+	sink := BitSink{out: unsafe.slice_ptr(out), at: at}
+	if !e.encode_sequences(&sink, tables[0], tables[1], tables[2], len(out)) {
+		return 0
+	}
+	if sink.at > limit {
+		return 0
+	}
+
+	for kind := range 3 {
+		switch modes[kind] {
+		case mode_repeat:
+		case mode_compressed:
+			spare := e.tables[kind]
+			if spare == nil {
+				spare = new(EncodeTable)
+			}
+			e.tables[kind] = e.next_tables[kind]
+			e.next_tables[kind] = spare
+		default:
+			if e.tables[kind] != nil {
+				e.next_tables[kind] = e.tables[kind]
+				e.tables[kind] = nil
+			}
+		}
+	}
+	return sink.at
+}
+
+// Encodes the sequences from last to first. Returns false if they do not fit
+// into size bytes.
+runtime fn (e *Encoder) encode_sequences(
+	b *BitSink, literal_table *EncodeTable, offset_table *EncodeTable, match_table *EncodeTable, size i64,
+) bool {
+	from := unsafe.slice_ptr(e.finder.sequences).cast<u32>()
+	packed := unsafe.slice_ptr(e.packed)
+	offsets := unsafe.slice_ptr(e.offsets)
+	last := e.finder.count - 1
+	literal_state := u64(0)
+	offset_state := u64(0)
+	match_state := u64(0)
+	for i := last; i >= 0; i-- {
+		codes := i64(packed.add(i).load())
+		literal_code := codes & 255
+		offset_code := (codes >> 8) & 255
+		match_code := codes >> 16
+		if i == last {
+			literal_state = literal_table.start(literal_code)
+			offset_state = offset_table.start(offset_code)
+			match_state = match_table.start(match_code)
+		} else {
+			offset_state = offset_table.encode(b, offset_state, offset_code)
+			match_state = match_table.encode(b, match_state, match_code)
+			literal_state = literal_table.encode(b, literal_state, literal_code)
+			b.flush()
+		}
+		// The lengths less their bases are the lower bits, except that match
+		// lengths start at 3.
+		bits := u64(literal_length_bits[literal_code])
+		literals := u64(from.add(3 * i).load())
+		b.put(literals - u64(literal_length_base[literal_code]), bits)
+		bits = u64(match_length_bits[match_code])
+		length := u64(from.add(3 * i + 1).load())
+		b.put(length - u64(match_length_base[match_code]), bits)
+		b.flush()
+		offset := u64(offsets.add(i).load())
+		b.put(offset ^ (u64(1) << (u64(offset_code) & 63)), u64(offset_code))
+		b.flush()
+		if b.at + 40 > size {
+			return false
+		}
+	}
+	match_table.finish(b, match_state)
+	offset_table.finish(b, offset_state)
+	literal_table.finish(b, literal_state)
+	b.finish()
+	return true
+}

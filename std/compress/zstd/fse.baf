@@ -1,0 +1,201 @@
+import (
+	"unsafe"
+)
+
+// Reads bits from the end of a bitstream towards its start. Its last byte ends
+// with a 1 bit above the first bits to read.
+//
+// The buffers that hold bitstreams have padding bytes before and after, so a load
+// around any position within the stream stays inside of the buffer. Reading more
+// bits than there are yields bits that mean nothing and a negative position,
+// which callers check once they are done.
+type BackBits struct {
+	// The first byte of the stream.
+	base unsafe.Ptr<u8>
+	// Number of bits that are left.
+	left i64
+}
+
+const padding i64 = 8
+
+// Returns false if the stream is empty or has no 1 bit at its end.
+fn (b *BackBits) init(data []u8) bool {
+	if len(data) == 0 || data[len(data) - 1] == 0 {
+		return false
+	}
+	b.base = unsafe.slice_ptr(data)
+	b.left = (len(data) - 1) * 8 + high_bit(u64(data[len(data) - 1]))
+	return true
+}
+
+// Returns the bits below position left, of which at least 56 are valid, in the
+// upper bits of the result. left must not be less than 0.
+runtime fn load_back(base unsafe.Ptr<u8>, left i64) u64 {
+	return base.add((left >> 3) - 7).cast<u64>().load_unaligned() << u64(8 - (left & 7))
+}
+
+// Returns the upper n bits of a word, 0 to 63.
+runtime fn top_bits(word u64, n u64) u64 {
+	return (word >> 1) >> ((63 - n) & 63)
+}
+
+// Reads up to 56 bits. Fails, returning 0, if fewer are left.
+fn (b *BackBits) read(n i64) u64 {
+	if b.left < n {
+		b.left = -1
+		return 0
+	}
+	value := top_bits(load_back(b.base, b.left), u64(n))
+	b.left -= n
+	return value
+}
+
+// Reads a table description from data (RFC 8878, section 4.1.1) into counts,
+// which has room for all symbols. Returns the log of the table size, the number
+// of symbols and the number of bytes read, or a log of 0 if it is not valid.
+fn read_counts(data []u8, counts []i16, max_log i64) (i64, i64, i64) {
+	bits := FrontBits{data: data}
+	log := i64(bits.read(4)) + 5
+	if log > max_log {
+		return 0, 0, 0
+	}
+	remaining := i64(1) << log
+	symbol := 0
+	for remaining > 0 && symbol < len(counts) {
+		// Small values, which are below cut, take one bit less.
+		width := high_bit(u64(remaining + 1)) + 1
+		cut := (i64(1) << width) - 1 - (remaining + 1)
+		half := i64(1) << (width - 1)
+		value := i64(bits.read(width - 1))
+		if value >= cut {
+			value += i64(bits.read(1)) * half
+			if value >= half {
+				value -= cut
+			}
+		}
+		count := value - 1
+		counts[symbol] = i16(count)
+		symbol++
+		if count < 0 {
+			remaining--
+		} else {
+			remaining -= count
+		}
+		if count == 0 {
+			for {
+				zeros := i64(bits.read(2))
+				if symbol + zeros > len(counts) {
+					return 0, 0, 0
+				}
+				for range zeros {
+					counts[symbol] = 0
+					symbol++
+				}
+				if zeros != 3 {
+					break
+				}
+			}
+		}
+	}
+	size := (bits.pos + 7) / 8
+	if remaining != 0 || size > len(data) {
+		return 0, 0, 0
+	}
+	return log, symbol, size
+}
+
+// Reads bits from the start of data. Reading past the end gives zeros.
+type FrontBits struct {
+	data []u8
+	pos  i64
+}
+
+fn (b *FrontBits) read(n i64) u64 {
+	value := u64(0)
+	for i := range n {
+		at := b.pos >> 3
+		if at < len(b.data) {
+			value = value | (u64((b.data[at] >> u8(b.pos & 7)) & 1) << u64(i))
+		}
+		b.pos++
+	}
+	return value
+}
+
+// Assigns a symbol to each state of a table with 1 << log states.
+fn spread_symbols(counts []i16, log i64, symbols []u8) void {
+	size := i64(1) << log
+	end := size
+	for s, count := range counts {
+		if count == -1 {
+			end--
+			symbols[end] = u8(s)
+		}
+	}
+	step := (size >> 1) + (size >> 3) + 3
+	at := i64(0)
+	for s, count := range counts {
+		for i := i64(0); i < i64(count); i++ {
+			symbols[at] = u8(s)
+			at = (at + step) & (size - 1)
+			for at >= end {
+				at = (at + step) & (size - 1)
+			}
+		}
+	}
+}
+
+// Calls set for each state with its symbol, the number of bits to read for the
+// next state, and what to add to these.
+fn build_states(counts []i16, log i64, set fn(i64, i64, i64, i64) void) void {
+	size := i64(1) << log
+	var symbols [512]u8
+	spread_symbols(counts, log, symbols[:size])
+	var next [256]i64
+	for s, count := range counts {
+		next[s] = i64(count)
+		if count == -1 {
+			next[s] = 1
+		}
+	}
+	for state := range size {
+		symbol := i64(symbols[state])
+		x := next[symbol]
+		next[symbol]++
+		bits := log - high_bit(u64(x))
+		set(state, symbol, bits, (x << bits) - size)
+	}
+}
+
+// A decoding table for one kind of code in sequences. An entry has, from its
+// lowest bit, the first value that the code stands for in 32 bits, the number of
+// bits to add to it in 8 bits, the number of bits to read for the next state in
+// 8 bits, and what to add to these in 16 bits.
+type SequenceTable struct {
+	log     i64
+	entries [512]u64
+}
+
+fn sequence_entry(kind i64, code i64) u64 {
+	switch kind {
+	case kind_literal_length:
+		return u64(literal_length_base[code]) | (u64(literal_length_bits[code]) << 32)
+	case kind_match_length:
+		return u64(match_length_base[code]) | (u64(match_length_bits[code]) << 32)
+	default:
+		return (u64(1) << u64(code)) | (u64(code) << 32)
+	}
+}
+
+fn (t *SequenceTable) build(kind i64, counts []i16, log i64) void {
+	t.log = log
+	build_states(counts, log, (state, code, bits, base) => {
+		t.entries[state] = sequence_entry(kind, code) | (u64(bits) << 40) | (u64(base) << 48)
+	})
+}
+
+// Makes a table with one state, for a code that is the same in all sequences.
+fn (t *SequenceTable) build_single(kind i64, code i64) void {
+	t.log = 0
+	t.entries[0] = sequence_entry(kind, code)
+}

@@ -1,0 +1,232 @@
+import (
+	"math"
+	"unsafe"
+)
+
+const max_code_bits i64 = 11
+
+// Decodes literals. The upper bits of the input select an entry, which has the
+// length of the code in its lower byte and the symbol in the upper one.
+type HuffmanTable struct {
+	log     i64
+	entries [2048]u16
+}
+
+// Reads the description of a table (RFC 8878, section 4.2.1) at the start of
+// data. Returns the number of bytes read, or 0 if it is not valid.
+fn (t *HuffmanTable) read(data []u8) i64 {
+	if len(data) == 0 {
+		return 0
+	}
+	var weights [256]u8
+	header := i64(data[0])
+	size := header
+	count := i64(0)
+	if header >= 128 {
+		count = header - 127
+		size = (count + 1) / 2
+		if 1 + size > len(data) {
+			return 0
+		}
+		for i := range count {
+			pair := data[1 + i / 2]
+			if i % 2 == 0 {
+				weights[i] = pair >> 4
+			} else {
+				weights[i] = pair & 15
+			}
+		}
+	} else {
+		if 1 + size > len(data) {
+			return 0
+		}
+		count = read_weights(data[1:1 + size], weights[:255])
+	}
+	if count == 0 || !t.build(weights[:], count) {
+		return 0
+	}
+	return 1 + size
+}
+
+// Reads weights that are compressed with two interleaved states. Returns their
+// number, or 0 if they are not valid.
+fn read_weights(data []u8, weights []u8) i64 {
+	var counts [16]i16
+	log, symbols, used := read_counts(data, counts[:], 6)
+	if log == 0 {
+		return 0
+	}
+	var table [64]u32
+	build_states(counts[:symbols], log, (state, symbol, bits, base) => {
+		table[state] = u32(symbol) | (u32(bits) << 8) | (u32(base) << 16)
+	})
+	var stream BackBits
+	if !stream.init(data[used:]) {
+		return 0
+	}
+	var states [2]i64
+	states[0] = i64(stream.read(log))
+	states[1] = i64(stream.read(log))
+	if stream.left < 0 {
+		return 0
+	}
+	n := i64(0)
+	for turn := i64(0); n < len(weights); turn ^= 1 {
+		entry := table[states[turn]]
+		weights[n] = u8(entry)
+		n++
+		states[turn] = i64(entry >> 16) + i64(stream.read(i64((entry >> 8) & 255)))
+		if stream.left < 0 {
+			// The other state has the last symbol.
+			if n == len(weights) {
+				return 0
+			}
+			weights[n] = u8(table[states[turn ^ 1]])
+			return n + 1
+		}
+	}
+	return 0
+}
+
+// Builds the table from the weights of the first count symbols. The weight of
+// the one after them follows from the rest.
+fn (t *HuffmanTable) build(weights []u8, count i64) bool {
+	total := i64(0)
+	for _, w := range weights[:count] {
+		if i64(w) > max_code_bits {
+			return false
+		}
+		total += (i64(1) << i64(w)) >> 1
+	}
+	if total == 0 {
+		return false
+	}
+	log := high_bit(u64(total)) + 1
+	missing := (i64(1) << log) - total
+	if log > max_code_bits || missing & (missing - 1) != 0 {
+		return false
+	}
+	weights[count] = u8(high_bit(u64(missing)) + 1)
+	t.log = log
+	at := i64(0)
+	for weight := i64(1); weight <= log; weight++ {
+		cells := i64(1) << (weight - 1)
+		for s := range count + 1 {
+			if i64(weights[s]) != weight {
+				continue
+			}
+			entry := (u16(s) << 8) | u16(log + 1 - weight)
+			for range cells {
+				t.entries[at] = entry
+				at++
+			}
+		}
+	}
+	return at == i64(1) << log
+}
+
+// Decodes one stream that fills dst.
+fn (t *HuffmanTable) decode_one(dst []u8, data []u8) bool {
+	var b BackBits
+	if !b.init(data) {
+		return false
+	}
+	return t.finish_stream(dst, 0, &b)
+}
+
+// Decodes the rest of a stream into dst from position at. The stream has to end
+// where dst does.
+runtime fn (t *HuffmanTable) finish_stream(dst []u8, at i64, b *BackBits) bool {
+	table := unsafe.ptr_of(&t.entries[0])
+	shift := u64(64 - t.log)
+	base := b.base
+	left := b.left
+	for at < len(dst) && left >= 0 {
+		word := load_back(base, left)
+		for i := 0; i < 5 && at < len(dst); i++ {
+			entry := u64(table.add(i64(word >> (shift & 63))).load())
+			dst[at] = u8(entry >> 8)
+			at++
+			word = word << (entry & 63)
+			left -= i64(entry & 63)
+		}
+	}
+	return at == len(dst) && left == 0
+}
+
+// Decodes the four streams that data has after their sizes. Each fills a
+// quarter of dst, rounded up, and the last one the rest.
+fn (t *HuffmanTable) decode_four(dst []u8, data []u8) bool {
+	quarter := (len(dst) + 3) / 4
+	if len(data) < 10 || len(dst) < 3 * quarter {
+		return false
+	}
+	var streams [4]BackBits
+	start := i64(6)
+	for i := range 4 {
+		size := len(data) - start
+		if i < 3 {
+			size = i64(read_le(data[2 * i:], 2))
+		}
+		if size > len(data) - start || !streams[i].init(data[start:start + size]) {
+			return false
+		}
+		start += size
+	}
+	last := len(dst) - 3 * quarter
+	done := t.decode_together(unsafe.slice_ptr(dst), quarter, last, &streams[0], &streams[1], &streams[2], &streams[3])
+	for i := range 4 {
+		end := (i + 1) * quarter
+		if i == 3 {
+			end = len(dst)
+		}
+		if !t.finish_stream(dst[i * quarter:end], done, &streams[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// Decodes from all streams at the same time, five symbols from each per step,
+// until the shortest is nearly done. Returns the number of symbols decoded from
+// each.
+//
+// The codes have up to 11 bits, so five fit into a word. The lowest bit is free
+// and set, so that the number of zeros below it is that of the bits used.
+runtime fn (t *HuffmanTable) decode_together(
+	dst unsafe.Ptr<u8>, quarter i64, last i64, a *BackBits, b *BackBits, c *BackBits, d *BackBits,
+) i64 {
+	table := unsafe.ptr_of(&t.entries[0])
+	shift := u64(64 - t.log) & 63
+	base0, base1, base2, base3 := a.base, b.base, c.base, d.base
+	left0, left1, left2, left3 := a.left, b.left, c.left, d.left
+	at := i64(0)
+	for at + 5 <= last && (left0 | left1 | left2 | left3) >= 0 {
+		word0 := load_back(base0, left0) | 1
+		word1 := load_back(base1, left1) | 1
+		word2 := load_back(base2, left2) | 1
+		word3 := load_back(base3, left3) | 1
+		for i := 0; i < 5; i++ {
+			out := dst.add(at + i)
+			entry0 := u64(table.add(i64(word0 >> shift)).load())
+			entry1 := u64(table.add(i64(word1 >> shift)).load())
+			entry2 := u64(table.add(i64(word2 >> shift)).load())
+			entry3 := u64(table.add(i64(word3 >> shift)).load())
+			out.store(u8(entry0 >> 8))
+			out.add(quarter).store(u8(entry1 >> 8))
+			out.add(2 * quarter).store(u8(entry2 >> 8))
+			out.add(3 * quarter).store(u8(entry3 >> 8))
+			word0 = word0 << (entry0 & 63)
+			word1 = word1 << (entry1 & 63)
+			word2 = word2 << (entry2 & 63)
+			word3 = word3 << (entry3 & 63)
+		}
+		left0 -= i64(math.trailing_zeros(word0))
+		left1 -= i64(math.trailing_zeros(word1))
+		left2 -= i64(math.trailing_zeros(word2))
+		left3 -= i64(math.trailing_zeros(word3))
+		at += 5
+	}
+	a.left, b.left, c.left, d.left = left0, left1, left2, left3
+	return at
+}

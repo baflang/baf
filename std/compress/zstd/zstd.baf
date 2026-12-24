@@ -1,0 +1,152 @@
+//! Streaming Zstandard compression and decompression (RFC 8878).
+//!
+//! Zstandard compresses better than gzip and several times faster, and it
+//! decompresses faster still, which makes it the first choice where both sides
+//! support it. Browsers do, as the HTTP content coding `zstd`.
+//!
+//! Use `compress` and `decompress` for data in memory, and `Writer` and `Reader` for
+//! streams. Writers must be closed to finish the stream. Neither readers nor
+//! writers close their underlying I/O.
+//!
+//! ```baf
+//! import (
+//!     "compress/zstd"
+//!     "fmt"
+//! )
+//!
+//! fn main() error {
+//!     packed := try zstd.compress([]u8("hello hello hello"), zstd.default_compression)
+//!     data := try zstd.decompress(packed, 1000)
+//!     fmt.println(str(data))
+//!     return nil
+//! }
+//! ```
+//!
+//! Frames that need a dictionary are not supported.
+
+import (
+	"errors"
+	"math"
+)
+
+const magic u32 = 0xfd2fb528
+// The upper 28 bits of the numbers that start skippable frames.
+const skippable_magic u32 = 0x184d2a50
+
+// The most data in a block, uncompressed.
+const max_block i64 = 131072
+
+const block_raw i64 = 0
+const block_rle i64 = 1
+const block_compressed i64 = 2
+
+const literals_raw i64 = 0
+const literals_rle i64 = 1
+const literals_compressed i64 = 2
+const literals_repeat i64 = 3
+
+const mode_predefined i64 = 0
+const mode_rle i64 = 1
+const mode_compressed i64 = 2
+const mode_repeat i64 = 3
+
+// Codes for the lengths of literals and matches: the first length that a code
+// stands for, and the number of bits that are added to it.
+const literal_length_base [36]u32 = [36]u32{
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64, 128, 256, 512, 1024,
+	2048, 4096, 8192, 16384, 32768, 65536,
+}
+const literal_length_bits [36]u8 = [36]u8{
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+}
+const match_length_base [53]u32 = [53]u32{
+	3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33,
+	34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027, 2051, 4099, 8195, 16387, 32771, 65539,
+}
+const match_length_bits [53]u8 = [53]u8{
+	0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3,
+	3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+}
+
+// The three kinds of codes that make up a sequence, and the limits of each.
+const kind_literal_length i64 = 0
+const kind_offset i64 = 1
+const kind_match_length i64 = 2
+
+// Number of codes, and the most that the log of a table's size can be.
+const code_count [3]i64 = [3]i64{36, 32, 53}
+const max_table_log [3]i64 = [3]i64{9, 8, 9}
+
+// The predefined distributions of the codes and their table logs. A count of -1
+// is a probability of less than one.
+const default_log [3]i64 = [3]i64{6, 5, 6}
+const default_counts [3][53]i16 = [3][53]i16{
+	[53]i16{
+		4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1, -1, -1, -1, -1,
+	},
+	[53]i16{
+		1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+	},
+	[53]i16{
+		1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+		1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1,
+	},
+}
+
+type CorruptError struct {}
+
+pub fn (e *CorruptError) error() str {
+	return "zstd: corrupt data"
+}
+
+type ChecksumError struct {}
+
+pub fn (e *ChecksumError) error() str {
+	return "zstd: invalid checksum"
+}
+
+type WindowError struct {}
+
+pub fn (e *WindowError) error() str {
+	return "zstd: window is larger than the limit"
+}
+
+type SizeError struct {}
+
+pub fn (e *SizeError) error() str {
+	return "zstd: decompressed data is larger than the limit"
+}
+
+var corrupt_error CorruptError
+var checksum_error ChecksumError
+var window_error WindowError
+var size_error SizeError
+
+// Returns the error for data that is not a valid Zstandard stream.
+pub fn err_corrupt() error {
+	return &corrupt_error
+}
+
+// Returns the error for data whose checksum does not match.
+pub fn err_checksum() error {
+	return &checksum_error
+}
+
+// Returns the error for a frame whose window is larger than the reader allows.
+pub fn err_window() error {
+	return &window_error
+}
+
+// Returns the error of `decompress` for data beyond its limit.
+pub fn err_too_large() error {
+	return &size_error
+}
+
+fn closed() error {
+	return errors.new("zstd: stream is closed")
+}
+
+// Returns the position of the highest bit that is set in x, which is not 0.
+runtime fn high_bit(x u64) i64 {
+	return 63 - i64(math.leading_zeros(x))
+}
