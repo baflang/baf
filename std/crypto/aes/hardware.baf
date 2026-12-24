@@ -117,7 +117,7 @@ runtime fn ghash_multiply(a simd.V128, b simd.V128) simd.V128 {
 	return p.reduce()
 }
 
-// Stores H, H^2, H^3 and H^4 at powers, each shifted left by one bit modulo
+// Stores H, H^2, and so on to H^8 at powers, each shifted left by one bit modulo
 // the polynomial, which makes the reduction above exact.
 @simd.target(hw_features)
 runtime fn hw_gcm_init(keys u64, rounds i64, powers u64) void {
@@ -128,7 +128,7 @@ runtime fn hw_gcm_init(keys u64, rounds i64, powers u64) void {
 	h := simd.from_u64((low << 1) ^ (carry & 1), ((high << 1) | (low >> 63)) ^ (carry & 0xc200000000000000))
 	power := h
 	simd.store(powers, power)
-	for at := u64(16); at < 64; at += 16 {
+	for at := u64(16); at < 128; at += 16 {
 		power = ghash_multiply(power, h)
 		simd.store(powers + at, power)
 	}
@@ -145,11 +145,44 @@ runtime fn hash_four(hash simd.V128, powers u64, b0 simd.V128, b1 simd.V128, b2 
 	return p.reduce()
 }
 
+// Adds eight blocks, already reversed, to the hash.
+@simd.target(hw_features)
+runtime fn hash_eight(
+	hash simd.V128, powers u64, b0 simd.V128, b1 simd.V128, b2 simd.V128, b3 simd.V128,
+	b4 simd.V128, b5 simd.V128, b6 simd.V128, b7 simd.V128,
+) simd.V128 {
+	var p Product
+	p.add(simd.bit_xor(hash, b0), simd.load(powers + 112))
+	p.add(b1, simd.load(powers + 96))
+	p.add(b2, simd.load(powers + 80))
+	p.add(b3, simd.load(powers + 64))
+	p.add(b4, simd.load(powers + 48))
+	p.add(b5, simd.load(powers + 32))
+	p.add(b6, simd.load(powers + 16))
+	p.add(b7, simd.load(powers))
+	return p.reduce()
+}
+
 // Adds n bytes to the hash, padded with zeros to whole blocks.
 @simd.target(hw_features)
 runtime fn hash_bytes(hash simd.V128, powers u64, data u64, n i64) simd.V128 {
 	order := reversal()
-	for n >= 64 {
+	for n >= 128 {
+		hash = hash_eight(
+			hash, powers,
+			simd.shuffle8(simd.load(data), order),
+			simd.shuffle8(simd.load(data + 16), order),
+			simd.shuffle8(simd.load(data + 32), order),
+			simd.shuffle8(simd.load(data + 48), order),
+			simd.shuffle8(simd.load(data + 64), order),
+			simd.shuffle8(simd.load(data + 80), order),
+			simd.shuffle8(simd.load(data + 96), order),
+			simd.shuffle8(simd.load(data + 112), order),
+		)
+		data += 128
+		n -= 128
+	}
+	if n >= 64 {
 		hash = hash_four(
 			hash, powers,
 			simd.shuffle8(simd.load(data), order),
@@ -203,7 +236,67 @@ runtime fn run_counter(keys u64, rounds i64, powers u64, counter simd.V128, hash
 	order := reversal()
 	one := simd.from_u64(1, 0)
 	last := keys + u64(rounds) * 16
-	for n >= 64 {
+	for n >= 128 {
+		key := simd.load(keys)
+		c0 := simd.add32(counter, one)
+		c1 := simd.add32(c0, one)
+		c2 := simd.add32(c1, one)
+		c3 := simd.add32(c2, one)
+		c4 := simd.add32(c3, one)
+		c5 := simd.add32(c4, one)
+		c6 := simd.add32(c5, one)
+		counter = simd.add32(c6, one)
+		b0 := before_rounds(simd.shuffle8(c0, order), key)
+		b1 := before_rounds(simd.shuffle8(c1, order), key)
+		b2 := before_rounds(simd.shuffle8(c2, order), key)
+		b3 := before_rounds(simd.shuffle8(c3, order), key)
+		b4 := before_rounds(simd.shuffle8(c4, order), key)
+		b5 := before_rounds(simd.shuffle8(c5, order), key)
+		b6 := before_rounds(simd.shuffle8(c6, order), key)
+		b7 := before_rounds(simd.shuffle8(counter, order), key)
+		for k := keys + 16; k < last; k += 16 {
+			next := simd.load(k)
+			b0 = encrypt_round(b0, key, next)
+			b1 = encrypt_round(b1, key, next)
+			b2 = encrypt_round(b2, key, next)
+			b3 = encrypt_round(b3, key, next)
+			b4 = encrypt_round(b4, key, next)
+			b5 = encrypt_round(b5, key, next)
+			b6 = encrypt_round(b6, key, next)
+			b7 = encrypt_round(b7, key, next)
+			key = next
+		}
+		final := simd.load(last)
+		b0 = simd.bit_xor(last_encrypt_round(b0, key, final), simd.load(src))
+		b1 = simd.bit_xor(last_encrypt_round(b1, key, final), simd.load(src + 16))
+		b2 = simd.bit_xor(last_encrypt_round(b2, key, final), simd.load(src + 32))
+		b3 = simd.bit_xor(last_encrypt_round(b3, key, final), simd.load(src + 48))
+		b4 = simd.bit_xor(last_encrypt_round(b4, key, final), simd.load(src + 64))
+		b5 = simd.bit_xor(last_encrypt_round(b5, key, final), simd.load(src + 80))
+		b6 = simd.bit_xor(last_encrypt_round(b6, key, final), simd.load(src + 96))
+		b7 = simd.bit_xor(last_encrypt_round(b7, key, final), simd.load(src + 112))
+		simd.store(dst, b0)
+		simd.store(dst + 16, b1)
+		simd.store(dst + 32, b2)
+		simd.store(dst + 48, b3)
+		simd.store(dst + 64, b4)
+		simd.store(dst + 80, b5)
+		simd.store(dst + 96, b6)
+		simd.store(dst + 112, b7)
+		if sealing {
+			hash = hash_eight(
+				hash, powers,
+				simd.shuffle8(b0, order), simd.shuffle8(b1, order),
+				simd.shuffle8(b2, order), simd.shuffle8(b3, order),
+				simd.shuffle8(b4, order), simd.shuffle8(b5, order),
+				simd.shuffle8(b6, order), simd.shuffle8(b7, order),
+			)
+		}
+		src += 128
+		dst += 128
+		n -= 128
+	}
+	if n >= 64 {
 		key := simd.load(keys)
 		c0 := simd.add32(counter, one)
 		c1 := simd.add32(c0, one)
