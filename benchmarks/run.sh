@@ -61,6 +61,11 @@ RUNTIME_BENCHMARKS = {
     "gc_alloc": RuntimeBenchmark({"": ()}, scale_cpus=True),
     "hashmap_churn": RuntimeBenchmark({"reuse": ("reuse", "8192"), "rotate": ("rotate", "8192")}),
     "json": RuntimeBenchmark({"": ("20000",)}, sample_unit="round trip"),
+    # The last argument is where the fixtures are.
+    "compression": RuntimeBenchmark({
+        f"{name} {mode}": (name, mode, passes, os.path.join(sys.argv[1], "compression"))
+        for name in ("deflate", "gzip", "zlib", "zstd") for mode, passes in (("compress", "64"), ("decompress", "256"))
+    }, sample_unit="256 KiB"),
     "regexp": RuntimeBenchmark({"logs": ("logs", "2048"), "scan": ("scan", "256")}, sample_unit="batch"),
     "sort": RuntimeBenchmark({
         "random 1K": ("random", "1024", "512"),
@@ -73,6 +78,7 @@ RUNTIME_BENCHMARKS = {
     }, sample_unit="sort"),
 }
 RUST_FEATURES = {
+    "compression": "compression",
     "http_server": "http-server",
     "json": "json",
     "regexp": "regexp",
@@ -434,7 +440,8 @@ def run_runtime_program(
     output, rss_kib = run_sampled_program(binary, args, measure_bin)
     header, _, samples = output.partition(b"\n")
     try:
-        checksum, work, elapsed_ns = map(int, header.split())
+        # The compression program adds the size of the compressed data.
+        checksum, work, elapsed_ns, *packed_size = map(int, header.split())
         samples_ns = list(map(int, samples.splitlines()))
         if work < 1 or elapsed_ns < 1 or not samples_ns:
             raise ValueError("missing or invalid measurement")
@@ -447,6 +454,8 @@ def run_runtime_program(
         "rss": rss_kib,
         **{f"latency_{metric}": value / 1e6 for metric, value in summarize_latencies(samples_ns).items()},
     }
+    if packed_size and "compress" in args:
+        values["packed_size"] = float(packed_size[0])
     return (checksum, work, len(samples_ns)), values
 
 
@@ -491,7 +500,7 @@ def measure_runtime_cases(
                     "name": f"{name} ({case_desc})",
                     "sample_unit": benchmark.sample_unit,
                     **median_metrics(samples, {
-                        key: key for key in ("rss", "latency_median", "latency_tail")
+                        key: key for key in ("rss", "latency_median", "latency_tail", "packed_size")
                     }),
                 })
     finally:
@@ -857,7 +866,7 @@ def measure_http_idle(
 def discover_benchmarks(bench_root: str) -> list[str]:
     preferred = [
         "matmul", "hashmap", "hashmap_churn", "binary_trees", "task_runtime",
-        "gc_alloc", GC_PAUSE, "json", "regexp", "sort", HTTP_BENCHMARK, HTTP_IDLE,
+        "gc_alloc", GC_PAUSE, "json", "compression", "regexp", "sort", HTTP_BENCHMARK, HTTP_IDLE,
     ]
     found = []
     for entry in sorted(os.listdir(bench_root)):
@@ -1296,6 +1305,7 @@ def main() -> int:
             Comparison(language_columns("http_median", " median"), format_latency),
             Comparison(language_columns("http_p999", " p99.9"), format_latency),
         ]),
+        ("Compressed Size", [Comparison(language_columns("packed_size"), format_bytes)]),
         ("Peak Memory RSS", [Comparison(language_columns("rss"), format_kb)]),
         (f"Idle-Connection HTTP Latency at {HTTP_IDLE_RATE:,} requests/s (from scheduled send)", [
             Comparison(language_columns("idle_median", " median"), format_latency),

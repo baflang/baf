@@ -1,0 +1,153 @@
+import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
+	"compress/zstd"
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"time"
+)
+
+// What the encoders of all formats have in common.
+type Encoder interface {
+	write(data []u8) (i64, error)
+	close() error
+	reset(output io.Writer) void
+}
+
+const deflate_level i64 = 6
+const zstd_level i64 = 3
+
+fn new_encoder(format str) (Encoder, error) {
+	switch format {
+	case "deflate":
+		return try flate.new_writer(nil, deflate_level), nil
+	case "gzip":
+		return try gzip.new_writer_level(nil, deflate_level), nil
+	case "zlib":
+		return try zlib.new_writer_level(nil, deflate_level), nil
+	}
+	return try zstd.new_writer_level(nil, zstd_level), nil
+}
+
+// Decodes a stream, with the same decoder as the last time.
+type Decoder struct {
+	format       str
+	flate_reader *flate.Reader
+	gzip_reader  *gzip.Reader
+	zlib_reader  *zlib.Reader
+	zstd_reader  *zstd.Reader
+}
+
+fn (d *Decoder) start(input io.Reader) (io.Reader, error) {
+	switch d.format {
+	case "deflate":
+		if d.flate_reader == nil {
+			d.flate_reader = flate.new_reader(input)
+		} else {
+			d.flate_reader.reset(input)
+		}
+		return d.flate_reader, nil
+	case "gzip":
+		if d.gzip_reader == nil {
+			d.gzip_reader = try gzip.new_reader(input)
+		} else {
+			try d.gzip_reader.reset(input)
+		}
+		return d.gzip_reader, nil
+	case "zlib":
+		if d.zlib_reader == nil {
+			d.zlib_reader = try zlib.new_reader(input)
+		} else {
+			try d.zlib_reader.reset(input)
+		}
+		return d.zlib_reader, nil
+	}
+	if d.zstd_reader == nil {
+		d.zstd_reader = zstd.new_reader(input)
+	} else {
+		d.zstd_reader.reset(input)
+	}
+	return d.zstd_reader, nil
+}
+
+// Decodes data into out, which has room for one byte more than the payload.
+fn (d *Decoder) decode(data []u8, out []u8) (i64, error) {
+	r := try d.start(bytes.new_buffer(data))
+	total := i64(0)
+	for {
+		n, err := r.read(out[total:])
+		total += n
+		if err == io.eof() {
+			return total, nil
+		}
+		try err
+	}
+	return 0, nil
+}
+
+fn checksum(data []u8) u64 {
+	hash := (u64(0xcbf29ce4) << 32) | u64(0x84222325)
+	for _, b := range data {
+		hash = (hash ^ u64(b)) * 1099511628211
+	}
+	return hash & 0x7fffffffffffffff
+}
+
+fn main() error {
+	args := os.args()
+	if len(args) != 5 {
+		panic("usage: compression deflate|gzip|zlib|zstd compress|decompress passes fixtures")
+	}
+	format := args[1]
+	passes := try strconv.atoi(args[3])
+	fixture := try os.read_file(args[4] + "/payload." + format)
+	decoder := &Decoder{format: format}
+	out := make([]u8, 1 << 20)
+	payload := make([]u8, try decoder.decode(fixture, out))
+	_ = copy(payload, out)
+
+	samples := make([]i64, passes)
+	size := len(fixture)
+	var elapsed i64
+	if args[2] == "compress" {
+		encoder := try new_encoder(format)
+		packed := bytes.new_buffer(make([]u8, 0, 1 << 20))
+		started := time.monotonic_now()
+		for i := range samples {
+			sample_started := time.monotonic_now()
+			packed.reset()
+			encoder.reset(packed)
+			_ = try encoder.write(payload)
+			try encoder.close()
+			samples[i] = time.monotonic_now() - sample_started
+		}
+		elapsed = time.monotonic_now() - started
+		size = packed.len()
+		fixture = packed.bytes()
+	} else {
+		started := time.monotonic_now()
+		for i := range samples {
+			sample_started := time.monotonic_now()
+			n := try decoder.decode(fixture, out)
+			samples[i] = time.monotonic_now() - sample_started
+			if n != len(payload) {
+				panic("decompressed data has the wrong size")
+			}
+		}
+		elapsed = time.monotonic_now() - started
+	}
+
+	n := try decoder.decode(fixture, out)
+	if !bytes.equal(out[:n], payload) {
+		panic("round trip did not return the payload")
+	}
+	fmt.printf("%d %d %d %d\n", i64(checksum(payload)), passes * len(payload), elapsed, size)
+	for _, sample := range samples {
+		fmt.printf("%d\n", sample)
+	}
+	return nil
+}

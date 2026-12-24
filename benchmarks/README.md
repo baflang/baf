@@ -81,6 +81,24 @@ The runner pins all three languages to one logical CPU on Linux and reports runt
 - **`hashmap_churn`** keeps an integer map at 40,000 entries after a prefill outside the timed window. Each of 8,192 batches deletes, inserts, and looks up 128 keys. The `reuse` case reinserts each deleted key, and `rotate` inserts a fresh key on every replacement.
 - **`json`** performs 20,000 round trips on one payload containing nested records with 1, 8, and 64 fields. Each round trip encodes the payload, then decodes those bytes for the next iteration. The payload includes escaped strings, booleans, `f32` and `f64`, every signed and unsigned integer width from 8 to 64 bits, nested objects, and arrays of objects, integers, and strings. Each implementation checks the final payload against the original JSON fixture outside the timed window. Baf uses `encoding/json`, Go uses `encoding/json/v2`, and Rust uses `serde_json`.
 
+## Compression
+
+```sh
+benchmarks/run.sh --only compression
+```
+
+`compression` compresses and decompresses one 256 KiB payload, half source code and half JSON log lines, in each sample. The cases are deflate, gzip, zlib, and zstd, with compression and decompression measured separately on one logical CPU. Deflate, gzip, and zlib use level 6 and zstd uses level 3, with checksums. An additional table reports the compressed size, since encoders trade size for speed.
+
+All programs decompress the same files, which were made with zlib and libzstd and are in [compression/](compression) with the script that wrote them. Each program checks that its own output decompresses to the payload, outside the timed samples. Encoders and decoders are reused between samples, except those of `flate2`.
+
+Baf uses its `compress` packages. Go uses its standard library, and [klauspost/compress](https://github.com/klauspost/compress) for zstd. Rust uses `flate2` with its default backend, and the system's libzstd, the C reference implementation, for zstd. The Rust program therefore needs the libzstd development files, such as `libzstd-dev` on Debian and Ubuntu.
+
+The package benchmarks cover more sizes and levels:
+
+```sh
+BAF_STD_DIR=$PWD/std build/baf bench std/compress
+```
+
 ## Regular expressions
 
 ```sh
