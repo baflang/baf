@@ -190,10 +190,14 @@ runtime fn visit_globals(visit u64, context u64) void {
 	}
 }
 
-// Visits every root outside of stacks.
+// For BAF_GC_VERIFY, in the closing pause: visits every root outside of stacks,
+// and panics if the cycle did not scan the stack of each task.
 runtime fn visit_all_roots(visit u64, context u64) void {
 	visit_globals(visit, context)
 	for t := all_tasks; !t.is_null(); t = t.ref().all_next {
+		if t.ref().scan_epoch != task_scan_epoch {
+			heap_panic("GC closed a cycle before it had scanned every task")
+		}
 		t.ref().visit_fields(visit, context)
 	}
 }
@@ -262,9 +266,12 @@ const scan_batch u64 = 64
 
 // Claims the next task that the opening pause left, or returns nil. This takes
 // one at a time, since a worker that wants to run a claimed task has to wait.
-runtime fn claim_parked_task(epoch u64) *Task {
+runtime fn claim_parked_task() *Task {
 	var claimed *Task = nil
 	tasks_mutex.lock()
+	// Read with the lock: before it, the epoch could be that of a cycle that has
+	// closed, whose tasks all count as scanned.
+	epoch := atomic.load(&task_scan_epoch, atomic.relaxed)
 	next := scan_cursor
 	for next != 0 && claimed == nil {
 		t := task_at(next)
@@ -283,12 +290,13 @@ runtime fn claim_parked_task(epoch u64) *Task {
 // What this finds may not be in the mark queue yet when a task counts as
 // scanned. It is marked, and the cycle cannot close before it is in the queue.
 runtime fn visit_parked_tasks(visit u64, context u64, count *u64) void {
-	epoch := atomic.load(&task_scan_epoch, atomic.relaxed)
 	for *count < scan_batch {
-		t := claim_parked_task(epoch)
+		t := claim_parked_task()
 		if t == nil {
 			return
 		}
+		// The cycle stays open until this scan is over, and so does its epoch.
+		epoch := atomic.load(&task_scan_epoch, atomic.relaxed)
 		visit_task_roots(visit, context, t.address())
 		atomic.store(&t.scan_epoch, epoch, atomic.release)
 		*count += 1
@@ -308,6 +316,13 @@ runtime fn scan_some_tasks() u64 {
 	return words + count
 }
 
+// Reports whether the cycle has to stay open for tasks. Scans count themselves
+// before they move the cursor, so the cursor has to be read first: the other way
+// around, a scan that takes the last tasks between the two reads goes unseen,
+// and the cycle would close and free what only those tasks refer to.
 runtime fn has_unscanned_tasks() bool {
-	return atomic.load(&running_task_scans, atomic.seq_cst) != 0 || atomic.load(&scan_cursor, atomic.seq_cst) != 0
+	if atomic.load(&scan_cursor, atomic.seq_cst) != 0 {
+		return true
+	}
+	return atomic.load(&running_task_scans, atomic.seq_cst) != 0
 }
