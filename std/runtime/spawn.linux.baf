@@ -1,0 +1,123 @@
+// The part of baf_os_spawn that makes the process, on Linux.
+
+import (
+	"sys"
+	"unsafe"
+)
+
+const signal_child u64 = 17
+const fcntl_set_flags u64 = 2
+const errno_io i64 = 5
+const errno_exec_format i64 = 8
+
+// Runs the program in the child process, which has a copy of the parent's
+// memory but only one of its threads. Another one may have held a lock, so this
+// takes none. Returns a negated errno if it cannot.
+runtime fn run_child(path u64, args u64, env u64, dir u64, files *[3]i64) i64 {
+	if dir != 0 {
+		r := sys.syscall1(sys.sys_chdir, dir)
+		if r < 0 {
+			return r
+		}
+	}
+	// First move the files out of the way of descriptors 0 to 2.
+	for i := 0; i < 3; i++ {
+		fd := (*files)[i]
+		if fd < 0 {
+			flags := open_close_on_exec
+			if i > 0 {
+				flags |= open_write_only
+			}
+			fd = sys.syscall6(sys.sys_openat, u64(at_working_directory), sys.str_data_addr("/dev/null\0"), flags, 0, 0, 0)
+			if fd < 0 {
+				return fd
+			}
+		}
+		(*files)[i] = fd
+	}
+	for i := 0; i < 3; i++ {
+		fd := (*files)[i]
+		if fd < 3 && fd != i {
+			fd = dup_above_stdio(fd)
+			if fd < 0 {
+				return fd
+			}
+			(*files)[i] = fd
+		}
+	}
+	for i := 0; i < 3; i++ {
+		fd := (*files)[i]
+		r := i64(0)
+		if fd == i {
+			r = sys.syscall3(sys.sys_fcntl, u64(fd), fcntl_set_flags, 0)
+		} else {
+			r = sys.syscall3(sys_dup3, u64(fd), u64(i), 0)
+		}
+		if r < 0 {
+			return r
+		}
+	}
+	r := sys.syscall3(sys_execve, path, args, env)
+	if r < 0 {
+		return r
+	}
+	return -errno_exec_format
+}
+
+// Starts the program at path in a new process. The paths and the strings in the
+// lists end with a zero byte, and dir is 0 for this process's own directory. A
+// file below 0 stands for /dev/null.
+runtime fn start_child(path u64, args u64, env u64, dir u64, files *[3]i64, pid *i64) i64 {
+	// The child reports an error through a pipe, which running the program closes.
+	var pipe [2]i32
+	r := sys.syscall3(sys.sys_pipe2, unsafe.ptr_of(&pipe[0]).addr(), open_close_on_exec, 0)
+	if r < 0 {
+		return r
+	}
+	report_from := i64(pipe[0])
+	report_to := i64(pipe[1])
+	if report_to < 3 {
+		moved := dup_above_stdio(report_to)
+		close_fd(report_to)
+		if moved < 0 {
+			close_fd(report_from)
+			return moved
+		}
+		report_to = moved
+	}
+
+	child := sys.syscall6(sys_clone, signal_child, 0, 0, 0, 0, 0)
+	if child == 0 {
+		close_fd(report_from)
+		failure := run_child(path, args, env, dir, files)
+		_ = write_all(report_to, unsafe.ptr_of(&failure).cast<u8>(), 8)
+		for {
+			_ = sys.syscall1(sys_exit, 127)
+		}
+	}
+	close_fd(report_to)
+	if child < 0 {
+		close_fd(report_from)
+		return child
+	}
+
+	failure := i64(0)
+	n := i64(0)
+	for {
+		// The child writes all 8 bytes at once or none.
+		n = sys.syscall3(sys.sys_read, u64(report_from), unsafe.ptr_of(&failure).addr(), 8)
+		if n != -errno_interrupted {
+			break
+		}
+	}
+	close_fd(report_from)
+	if n > 0 {
+		for sys.syscall6(sys.sys_wait4, u64(child), 0, 0, 0, 0, 0) == -errno_interrupted {}
+		if n != 8 || failure >= 0 {
+			return -errno_io
+		}
+		return failure
+	}
+	*pid = child
+	return 0
+}

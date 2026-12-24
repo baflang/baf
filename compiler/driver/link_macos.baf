@@ -1,0 +1,123 @@
+// Linking for macOS, whose executables always load the system's library and start
+// through the dynamic loader. They have the Mach-O format.
+
+import (
+	"baf/compiler/codegen"
+	"baf/compiler/target"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+// The functions that the standard library calls. With this list in place of
+// Apple's, programs that call no other libraries link without Apple's tools.
+const system_functions str = "___error ___getdirentries64 ___ulock_wait ___ulock_wake __exit _accept _bind " +
+	"_chdir _clock_gettime _close _connect _fchmod _fcntl _flock _fork _fstat _fstatat _fsync _getcwd " +
+	"_getentropy _getpeername _getpid _getrlimit _getrusage _getsockname _getsockopt _ioctl _kevent " +
+	"_kill _kqueue _linkat _listen _lseek _mkdirat _mkstemp _mmap _mprotect _munmap _nanosleep _openat " +
+	"_pipe _poll _posix_spawn _posix_spawn_file_actions_addchdir_np _posix_spawn_file_actions_adddup2 " +
+	"_posix_spawn_file_actions_destroy _posix_spawn_file_actions_init _pread _proc_pid_rusage " +
+	"_pthread_attr_init _pthread_attr_setdetachstate _pthread_attr_setstacksize _pthread_create _pthread_threadid_np _read " +
+	"_readlinkat _recvfrom _renameat _sched_yield _sendto _setsockopt _shutdown _sigaction _sigaltstack " +
+	"_socket _socketpair _symlinkat _sysctlbyname _unlink _unlinkat _wait4 _write dyld_stub_binder"
+
+// Returns the description of the system's library that the linker reads.
+fn system_library() str {
+	return "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos ]\n" +
+		"install-name: '/usr/lib/libSystem.B.dylib'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ " +
+		strings.join(strings.split(system_functions, " "), ", ") + " ]\n...\n"
+}
+
+// Returns the directory with the descriptions of all of the system's libraries.
+fn find_sdk() (str, error) {
+	dirs := []str{
+		os.getenv("SDKROOT"),
+		"/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
+		"/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+	}
+	for _, dir := range dirs {
+		if dir != "" && is_dir(filepath.join(dir, "usr/lib")) {
+			return dir, nil
+		}
+	}
+	return "", errors.new(
+		"cannot find the macOS SDK; programs that call libraries need Apple's command line tools (xcode-select --install)",
+	)
+}
+
+fn (job *LinkJob) run_macos() error {
+	args := []str{
+		"ld64.lld", "-arch", "arm64", "-platform_version", "macos", "11.0", "11.0", "-dead_strip", "-S",
+		"-o", job.output,
+	}
+	dir := try os.mkdir_temp("", "baf_link_*")
+	defer os.remove_all(dir)
+	object := try codegen.open_macho(try os.read_file(job.object))
+	object.keep_together()
+	path := filepath.join(dir, "program.o")
+	try os.write_file(path, object.data, 0x180)
+	args = append(args, path)
+	if !job.strip {
+		// Panics read these for stack traces. The linker would leave them out.
+		for _, section := range try object.debug_sections() {
+			path = filepath.join(dir, section.name)
+			try os.write_file(path, section.data, 0x180)
+			args = append(args, "-sectcreate", codegen.macho_debug_segment, section.name, path)
+		}
+	}
+	if job.runtime != "" {
+		runtime := job.runtime
+		if len(job.libraries) > 0 {
+			runtime = filepath.join(dir, "runtime.o")
+			unchecked := try codegen.without_stack_checks(try os.read_file(job.runtime))
+			try os.write_file(runtime, unchecked, 0x180)
+		}
+		args = append(args, runtime)
+	}
+	if len(job.libraries) == 0 {
+		path = filepath.join(dir, "libSystem.tbd")
+		try os.write_file(path, []u8(system_library()), 0x180)
+		args = append(args, path)
+	} else {
+		args = append(args, ...(try job.macos_libraries()))
+	}
+	if target.host().system == .macos {
+		return run_linker(args)
+	}
+	program := exec.look_path("ld64.lld") catch {
+		return errors.new("linking for macOS on another system needs ld64.lld")
+	}
+	messages := try memory_file("linker messages")
+	defer messages.close()
+	process := try exec.start_process(program, args, exec.ProcessOptions{stdout: messages, stderr: messages})
+	state := try process.wait()
+	if state.success() {
+		return nil
+	}
+	_ = try messages.seek(0, os.seek_start)
+	return errors.new("linker failed: " + str(try io.read_all(messages)))
+}
+
+fn (job *LinkJob) macos_libraries() ([]str, error) {
+	args := []str{"-syslibroot", try find_sdk()}
+	for _, dir := range job.settings.search {
+		args = append(args, "-L" + dir)
+	}
+	args = append(args, "-L/opt/homebrew/lib", "-L/usr/local/lib")
+	for _, library := range job.libraries {
+		inputs, ok := job.settings.libraries[library]
+		if !ok {
+			inputs = []str{library}
+		}
+		for _, input := range inputs {
+			if !strings.contains(input, "/") {
+				input = "-l" + input
+			}
+			args = append(args, input)
+		}
+	}
+	return append(args, "-lSystem"), nil
+}

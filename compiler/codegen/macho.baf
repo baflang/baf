@@ -1,0 +1,162 @@
+// Changes to Mach-O object files, those of macOS, before they are linked.
+
+import (
+	"encoding/binary"
+	"errors"
+	"strings"
+)
+
+// The segment of the executable that has the debug info that stack traces read.
+// It is not the usual __DWARF, since its addresses are those of the program's
+// object file. The section __main has the address of the function main there,
+// which tells the runtime how far the linker and the loader moved the code.
+pub const macho_debug_segment str = "__BAF"
+
+const macho_magic u32 = 0xfeedfacf
+const command_segment u32 = 0x19
+const command_symbols u32 = 2
+const subsections_via_symbols u32 = 0x2000
+const relocation_unsigned u32 = 0
+const relocation_subtractor u32 = 1
+
+pub type MachObject struct {
+	pub data []u8
+}
+
+pub type DebugSection struct {
+	pub name str
+	pub data []u8
+}
+
+type MachSection struct {
+	name             str
+	segment          str
+	addr             i64
+	size             i64
+	offset           i64
+	relocations      i64
+	relocation_count i64
+}
+
+pub fn open_macho(data []u8) (*MachObject, error) {
+	o := &MachObject{data: data}
+	if len(data) < 32 || o.word(0) != macho_magic {
+		return nil, errors.new("the object file is not one for macOS")
+	}
+	return o, nil
+}
+
+fn (o *MachObject) word(at i64) u32 {
+	return binary.little_endian().u32(o.data[at:])
+}
+
+fn (o *MachObject) long(at i64) i64 {
+	return i64(binary.little_endian().u64(o.data[at:]))
+}
+
+fn (o *MachObject) text(at i64, most i64) str {
+	end := at
+	for end < at + most && o.data[end] != 0 {
+		end++
+	}
+	return str(o.data[at:end])
+}
+
+// Makes the linker keep all functions and their order, so that everything in
+// the debug info moves by the same distance. The compiler has already left out
+// what the program does not use.
+pub fn (o *MachObject) keep_together() void {
+	binary.little_endian().put_u32(o.data[24:], o.word(24) & (0xffffffff ^ subsections_via_symbols))
+}
+
+// Calls use with the offset of each load command of a kind.
+fn (o *MachObject) each_command(kind u32, use fn(i64) void) void {
+	at := 32
+	for range i64(o.word(16)) {
+		if o.word(at) == kind {
+			use(at)
+		}
+		at += i64(o.word(at + 4))
+	}
+}
+
+fn (o *MachObject) sections() []MachSection {
+	var out []MachSection
+	o.each_command(command_segment, at => {
+		for i := range i64(o.word(at + 64)) {
+			header := at + 72 + i * 80
+			out = append(out, MachSection{
+				name: o.text(header, 16), segment: o.text(header + 16, 16), addr: o.long(header + 32),
+				size: o.long(header + 40), offset: i64(o.word(header + 48)), relocations: i64(o.word(header + 56)),
+				relocation_count: i64(o.word(header + 60)),
+			})
+		}
+	})
+	return out
+}
+
+// Returns the address of each symbol, and the index of main, or -1.
+fn (o *MachObject) symbols() ([]i64, i64) {
+	var addrs []i64
+	main_index := i64(-1)
+	o.each_command(command_symbols, at => {
+		names := i64(o.word(at + 16))
+		for i := range i64(o.word(at + 12)) {
+			entry := i64(o.word(at + 8)) + i * 16
+			addrs = append(addrs, o.long(entry + 8))
+			if o.data[entry + 5] != 0 && o.text(names + i64(o.word(entry)), 8) == "_main" {
+				main_index = i
+			}
+		}
+	})
+	return addrs, main_index
+}
+
+// Returns the debug info, with the addresses that the code has in this file.
+pub fn (o *MachObject) debug_sections() ([]DebugSection, error) {
+	symbols, main_index := o.symbols()
+	var out []DebugSection
+	if main_index < 0 {
+		return out, nil
+	}
+	for _, section := range o.sections() {
+		if section.segment != "__DWARF" || !strings.has_prefix(section.name, "__debug_") || section.size == 0 {
+			continue
+		}
+		data := append([]u8{}, ...o.data[section.offset:section.offset + section.size])
+		subtract := i64(0)
+		for i := range section.relocation_count {
+			entry := section.relocations + i * 8
+			at := i64(o.word(entry))
+			info := o.word(entry + 4)
+			index := i64(info & 0xffffff)
+			size := info >> 25 & 3
+			is_symbol := info >> 27 & 1 != 0
+			kind := info >> 28
+			if kind == relocation_subtractor && is_symbol {
+				subtract = symbols[index]
+				continue
+			}
+			if kind != relocation_unsigned || size < 2 {
+				return nil, errors.new("the debug info has a relocation of an unknown kind")
+			}
+			value := i64(0) - subtract
+			subtract = 0
+			if is_symbol {
+				value += symbols[index]
+			}
+			// What is there is added. Without a symbol it is already the address.
+			if size == 3 {
+				value += i64(binary.little_endian().u64(data[at:]))
+				binary.little_endian().put_u64(data[at:], u64(value))
+			} else {
+				value += i64(binary.little_endian().u32(data[at:]))
+				binary.little_endian().put_u32(data[at:], u32(value))
+			}
+		}
+		out = append(out, DebugSection{name: section.name, data: data})
+	}
+	main_addr := make([]u8, 8)
+	binary.little_endian().put_u64(main_addr, u64(symbols[main_index]))
+	return append(out, DebugSection{name: "__main", data: main_addr}), nil
+}

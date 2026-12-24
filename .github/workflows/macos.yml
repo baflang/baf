@@ -1,0 +1,112 @@
+name: macOS
+
+# Builds and tests the port to macOS on Apple silicon, on its own branch only.
+on:
+  push:
+    branches: ["macos-arm64"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # There is no release for macOS to build with, so Linux compiles the first compiler.
+  bootstrap:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Cache the seed compiler
+        uses: actions/cache@v4
+        with:
+          path: build/seed
+          key: seed-${{ hashFiles('compiler/build.sh') }}
+
+      - name: Compile the compiler for macOS
+        run: |
+          mkdir -p "$PWD/build"
+          docker run --rm \
+            --volume "$PWD:/work:ro" \
+            --volume "$PWD/build:/work/build" \
+            --workdir /work \
+            alpine:3.25 \
+            sh -eu -c '
+              apk add --no-cache bash build-base curl git lld23-dev llvm23-dev tar
+              ./compiler/build.sh --debug
+              ./compiler/bootstrap_macos.sh compile build/bootstrap
+              chmod -R a+rX build/bootstrap
+            '
+
+      - name: Upload the compiled compiler
+        uses: actions/upload-artifact@v4
+        with:
+          name: bootstrap
+          path: build/bootstrap
+          retention-days: 3
+
+  test:
+    needs: bootstrap
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the compiled compiler
+        uses: actions/download-artifact@v4
+        with:
+          name: bootstrap
+          path: build/bootstrap
+
+      - name: Install LLVM and LLD
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          sysctl -n machdep.cpu.brand_string hw.logicalcpu
+          sw_vers
+          brew update --quiet
+          brew install --quiet llvm lld
+          ls "$(brew --prefix llvm)/lib/"libLLVM* "$(brew --prefix lld)/lib"
+
+      - name: Link the first compiler
+        run: |
+          ./compiler/bootstrap_macos.sh link build/bootstrap
+          ./build/bootstrap/bin/baf version
+
+      - name: Run a program
+        timeout-minutes: 2
+        run: |
+          mkdir -p "$RUNNER_TEMP/hello" && cd "$RUNNER_TEMP/hello"
+          echo 'name = "hello"' > baf.toml
+          printf 'import "fmt"\nfn main() void {\n\tfmt.println("hello from macOS")\n}\n' > main.baf
+          baf="$GITHUB_WORKSPACE/build/bootstrap/bin/baf"
+          "$baf" build --debug main.baf -o hello
+          ./hello
+          "$baf" run -O main.baf
+
+      - name: Build the compiler
+        timeout-minutes: 10
+        run: BAF_SEED="$PWD/build/bootstrap/bin/baf" ./compiler/build.sh
+
+      - name: Test
+        timeout-minutes: 25
+        run: ./build/baf test
+
+      - name: Show crash reports
+        if: failure()
+        run: |
+          sleep 5
+          for report in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -4); do
+            echo "== $report"
+            head -c 6000 "$report"
+          done

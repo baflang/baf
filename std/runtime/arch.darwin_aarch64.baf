@@ -1,0 +1,218 @@
+// The parts of the runtime that depend on AArch64 and macOS.
+
+import "unsafe"
+
+// System calls that std/sys does not have (see syscall.darwin_aarch64.baf).
+const sys_clock_gettime i64 = 113
+const sys_clone i64 = 220
+const sys_dup3 i64 = 24
+const sys_epoll_create1 i64 = 20
+const sys_epoll_ctl i64 = 21
+const sys_epoll_pwait i64 = 22
+const sys_epoll_pwait2 i64 = 441
+const sys_eventfd2 i64 = 19
+const sys_execve i64 = 221
+const sys_exit i64 = 93
+const sys_mprotect i64 = 226
+const sys_nanosleep i64 = 101
+const sys_prlimit64 i64 = 261
+const sys_rt_sigaction i64 = 134
+const sys_sched_getaffinity i64 = 123
+const sys_sched_yield i64 = 124
+const sys_sigaltstack i64 = 132
+const sys_socketpair i64 = 199
+
+// The kernel's struct epoll_event.
+const epoll_event_size i64 = 16
+const epoll_data_offset i64 = 8
+
+// Compiled functions compare the stack pointer to the word at this offset from
+// the thread pointer when they start, and continue on a new stack segment if
+// they would go below it.
+const stack_guard_offset i64 = 112
+
+runtime fn stack_guard() u64 {
+	if !baf_rt_threaded {
+		return 0 // The thread may be one that a C library started.
+	}
+	return thread_word(stack_guard_offset)
+}
+
+// Sets the stack limit of the running thread. No check fails if it is 0.
+runtime fn set_stack_guard(limit u64) void {
+	if baf_rt_threaded {
+		set_thread_word(stack_guard_offset, limit)
+	}
+}
+
+// The thread pointer is not in the processor's register for it, which macOS does
+// not keep, but in a word of the thread's keys that Apple's threads library
+// leaves unused (see Generator.thread_word in the compiler).
+asm fn write_thread_pointer(addr u64) void {
+	"mrs x16, tpidrro_el0"
+	"and x16, x16, #-8"
+	"str x0, [x16, #48]"
+	"ret"
+}
+
+// Makes the thread pointer refer to the block at addr, whose first word must be addr.
+runtime fn set_thread_pointer(addr u64) bool {
+	write_thread_pointer(addr)
+	return true
+}
+
+// Prepares the first thread before anything checks its stack limit.
+@NoSplitStack{}
+extern runtime fn baf_os_set_first_thread() void {
+	write_thread_pointer(unsafe.ptr_of(&baf_boot_tls).addr())
+}
+
+// What a new thread finds at the top of its stack.
+type ThreadStart struct {
+	thread_pointer u64
+	entry          u64
+}
+
+// The entry of threads, on the small stack that the system's library gives them.
+asm fn enter_thread(start *ThreadStart) void {
+	"ldp x9, x10, [x0]"
+	"mrs x16, tpidrro_el0"
+	"and x16, x16, #-8"
+	"str x9, [x16, #48]"
+	"mov sp, x0"
+	"mov x29, xzr"
+	"blr x10"
+	"brk #0"
+}
+
+extern runtime fn pthread_attr_init() void
+extern runtime fn pthread_attr_setdetachstate() void
+extern runtime fn pthread_attr_setstacksize() void
+extern runtime fn pthread_create() void
+
+// Starts a thread that calls entry on the given stack. Returns a negated errno on failure.
+runtime fn clone_thread(_ u64, stack u64, tid *i32, thread_pointer u64, entry u64) i64 {
+	start := unsafe.from_addr<ThreadStart>((stack & (0 - u64(16))) - 16)
+	start.store(ThreadStart{thread_pointer: thread_pointer, entry: entry})
+	var attributes [8]u64
+	var thread u64
+	at := unsafe.ptr_of(&attributes[0]).addr()
+	detached := u64(2)
+	smallest_stack := u64(16384)
+	_, _ = call_system(unsafe.func_addr(pthread_attr_init), at, 0, 0, 0, 0, 0, 0)
+	_, _ = call_system(unsafe.func_addr(pthread_attr_setdetachstate), at, detached, 0, 0, 0, 0, 0)
+	_, _ = call_system(unsafe.func_addr(pthread_attr_setstacksize), at, smallest_stack, 0, 0, 0, 0, 0)
+	failure, _ := call_system(
+		unsafe.func_addr(pthread_create), unsafe.ptr_of(&thread).addr(), at, unsafe.func_addr(enter_thread),
+		start.addr(), 0, 0, 0,
+	)
+	if i32(failure) != 0 {
+		return -linux_errno(failure)
+	}
+	*tid = 1
+	return 0
+}
+
+// Saves the registers that calls preserve on the stack, stores the stack
+// pointer in from, and continues with the context whose stack pointer is to.
+asm fn switch_context(from *u64, to u64) void {
+	"sub sp, sp, #160"
+	"stp x19, x20, [sp, #0]"
+	"stp x21, x22, [sp, #16]"
+	"stp x23, x24, [sp, #32]"
+	"stp x25, x26, [sp, #48]"
+	"stp x27, x28, [sp, #64]"
+	"stp x29, x30, [sp, #80]"
+	"stp d8,  d9,  [sp, #96]"
+	"stp d10, d11, [sp, #112]"
+	"stp d12, d13, [sp, #128]"
+	"stp d14, d15, [sp, #144]"
+	"mov x2, sp"
+	"str x2, [x0]"
+	"mov sp, x1"
+	"ldp x19, x20, [sp, #0]"
+	"ldp x21, x22, [sp, #16]"
+	"ldp x23, x24, [sp, #32]"
+	"ldp x25, x26, [sp, #48]"
+	"ldp x27, x28, [sp, #64]"
+	"ldp x29, x30, [sp, #80]"
+	"ldp d8,  d9,  [sp, #96]"
+	"ldp d10, d11, [sp, #112]"
+	"ldp d12, d13, [sp, #128]"
+	"ldp d14, d15, [sp, #144]"
+	"add sp, sp, #160"
+	"ret"
+}
+
+// Calls code(env), with the registers that calls preserve on the stack and the
+// stack pointer in sp. Returns 0 after the call, or 1 if resume_boundary ended it.
+asm fn call_in_boundary(sp *u64, code u64, env u64) i64 {
+	"sub sp, sp, #160"
+	"stp x19, x20, [sp, #0]"
+	"stp x21, x22, [sp, #16]"
+	"stp x23, x24, [sp, #32]"
+	"stp x25, x26, [sp, #48]"
+	"stp x27, x28, [sp, #64]"
+	"stp x29, x30, [sp, #80]"
+	"stp d8, d9, [sp, #96]"
+	"stp d10, d11, [sp, #112]"
+	"stp d12, d13, [sp, #128]"
+	"stp d14, d15, [sp, #144]"
+	"mov x3, sp"
+	"str x3, [x0]"
+	"mov x0, x2"
+	"blr x1"
+	"mov x0, #0"
+	"ldp x19, x20, [sp, #0]"
+	"ldp x21, x22, [sp, #16]"
+	"ldp x23, x24, [sp, #32]"
+	"ldp x25, x26, [sp, #48]"
+	"ldp x27, x28, [sp, #64]"
+	"ldp x29, x30, [sp, #80]"
+	"ldp d8, d9, [sp, #96]"
+	"ldp d10, d11, [sp, #112]"
+	"ldp d12, d13, [sp, #128]"
+	"ldp d14, d15, [sp, #144]"
+	"add sp, sp, #160"
+	"ret"
+}
+
+// Returns from the call of call_in_boundary that stored sp. The stack limit
+// changes with the stack pointer, so that no check compares one to the other's.
+// It is 0 on the main thread's own stack, where it never changes.
+asm fn resume_boundary(sp u64, limit u64) void {
+	"cbz x1, 1f"
+	"mrs x2, tpidrro_el0"
+	"and x2, x2, #-8"
+	"ldr x2, [x2, #48]"
+	"str x1, [x2, #112]"
+	"1:"
+	"mov sp, x0"
+	"mov x0, #1"
+	"ldp x19, x20, [sp, #0]"
+	"ldp x21, x22, [sp, #16]"
+	"ldp x23, x24, [sp, #32]"
+	"ldp x25, x26, [sp, #48]"
+	"ldp x27, x28, [sp, #64]"
+	"ldp x29, x30, [sp, #80]"
+	"ldp d8, d9, [sp, #96]"
+	"ldp d10, d11, [sp, #112]"
+	"ldp d12, d13, [sp, #128]"
+	"ldp d14, d15, [sp, #144]"
+	"add sp, sp, #160"
+	"ret"
+}
+
+// Prepares a stack for the first switch_context to it, which then enters
+// entry. Returns the stack pointer to switch to.
+runtime fn new_context(stack_top u64, entry u64) u64 {
+	top := (stack_top & (0 - u64(16))) - 160
+	clear_memory(top, 160)
+	store_word(top + 88, entry) // x30, the return address
+	return top
+}
+
+// The system's library returns from signal handlers itself.
+asm fn signal_restorer() void {
+	"brk #0"
+}

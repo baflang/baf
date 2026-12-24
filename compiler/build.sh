@@ -17,6 +17,8 @@
 #                      below, which is downloaded once into build/seed.
 #   BAF_BUILD_VERSION  The version to build. By default, it comes from Git.
 #   LLVM_CONFIG        The llvm-config of the LLVM to link with.
+#   LLD_LIB_DIR        On macOS, the directory of LLD's libraries. By default,
+#                      that of LLVM or of Homebrew's lld.
 set -euo pipefail
 
 # The release that is the seed, and the SHA-256 sums of its archives.
@@ -53,6 +55,11 @@ while [[ $# -gt 0 ]]; do
     shift
 done
 
+SYSTEM="$(uname -s)"
+if [[ "$SYSTEM" == Darwin && -z "${LLVM_CONFIG:-}" ]] && command -v brew >/dev/null; then
+    LLVM_CONFIG="$(brew --prefix llvm)/bin/llvm-config"
+    [[ -x "$LLVM_CONFIG" ]] || die "Homebrew's LLVM is not installed; run: brew install llvm lld"
+fi
 LLVM_CONFIG="${LLVM_CONFIG:-$(command -v llvm-config-23 || command -v llvm23-config || command -v llvm-config || true)}"
 [[ -n "$LLVM_CONFIG" ]] || die "llvm-config is not in PATH; install the LLVM 23 development files or set LLVM_CONFIG"
 LLVM_VERSION="$("$LLVM_CONFIG" --version)"
@@ -84,6 +91,7 @@ VERSION="$(find_version)"
 
 download_seed() {
     local arch dir name sum url
+    [[ "$SYSTEM" != Darwin ]] || die "no release for macOS to build with; set BAF_SEED (see compiler/bootstrap_macos.sh)"
     arch="$(uname -m)"
     case "$arch" in
         x86_64) sum="$SEED_SHA256_x86_64" ;;
@@ -132,10 +140,37 @@ SOURCE="$BUILD/source"
 rm -rf "$SOURCE"
 mkdir -p "$SOURCE" "$(dirname "$OUT")"
 cp -R "$ROOT/compiler" "$SOURCE/compiler"
-sed -i "s/^const version str = .*/const version str = \"$VERSION\"/" "$SOURCE/compiler/driver/version.baf"
+# The sed of macOS needs a suffix for the original.
+sed -i.old "s/^const version str = .*/const version str = \"$VERSION\"/" "$SOURCE/compiler/driver/version.baf"
+rm "$SOURCE/compiler/driver/version.baf.old"
+
+# Writes the manifest for a compiler that is linked with the dynamic LLVM of macOS.
+write_macos_manifest() {
+    local lld="${LLD_LIB_DIR:-$LIB_DIR}"
+    [[ "$1" != true ]] || die "--static is not supported on macOS"
+    if [[ ! -e "$lld/liblldMachO.dylib" && ! -e "$lld/liblldMachO.a" ]] && command -v brew >/dev/null; then
+        lld="$(brew --prefix lld)/lib"
+    fi
+    [[ -e "$lld/liblldMachO.dylib" || -e "$lld/liblldMachO.a" ]] ||
+        die "cannot find liblldMachO; run brew install lld, or set LLD_LIB_DIR"
+    cat >"$SOURCE/baf.toml" <<EOF
+name = "baf"
+
+[link]
+search = $(toml_list "$LIB_DIR" "$lld")
+
+[link.libraries]
+LLVM = ["LLVM"]
+lldMachO = ["lldMachO", "c++"]
+EOF
+}
 
 # Writes the manifest for a compiler that is linked statically or not.
 write_manifest() {
+    if [[ "$SYSTEM" == Darwin ]]; then
+        write_macos_manifest "$1"
+        return
+    fi
     local static="$1" library libraries=(LLVM) lld_libraries=() search=("$LIB_DIR") system=""
     # Fails without static libraries.
     system="$("$LLVM_CONFIG" --link-static --system-libs 2>/dev/null)" || [[ "$static" != true ]] ||
