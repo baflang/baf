@@ -51,10 +51,10 @@ jobs:
           path: build/bootstrap
           retention-days: 3
 
-  build:
+  test:
     needs: bootstrap
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 50
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -67,8 +67,7 @@ jobs:
           name: bootstrap
           path: build/bootstrap
 
-      - &install
-        name: Install LLVM and LLD
+      - name: Install LLVM and LLD
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
@@ -98,54 +97,35 @@ jobs:
         timeout-minutes: 10
         run: BAF_SEED="$PWD/build/bootstrap/bin/baf" ./compiler/build.sh
 
-      - name: Upload the compiler
-        uses: actions/upload-artifact@v4
-        with:
-          name: baf
-          path: build/baf
-          retention-days: 3
+      - name: Test
+        timeout-minutes: 30
+        run: |
+          status=0
+          # One package at a time with a limit, so that one that hangs shows its name.
+          find std -name '*.test.baf' | xargs -n 1 dirname | sort -u | xargs -P 3 -I {} perl -e '
+            my $dir = shift; my $pid = fork();
+            if (!$pid) { setpgrp(0, 0); open STDOUT, ">", "/tmp/out.$$"; open STDERR, ">&STDOUT"; exec "./build/baf", "test", "--no-recursive", $dir; }
+            my $late = 0;
+            $SIG{ALRM} = sub { $late = 1; system("sample \$(pgrep -g $pid | tail -1) 1 -file /tmp/sample.$pid >/dev/null 2>&1"); kill "KILL", -$pid; };
+            alarm 180; 1 while waitpid($pid, 0) != $pid; my $failed = $?;
+            open F, "<", "/tmp/out.$pid"; local $/; my $text = <F>;
+            print "== $dir: " . ($late ? "HANGS" : $failed ? "FAILS" : "ok") . "\n" . ($failed ? $text : "") . ($late ? `head -60 /tmp/sample.$pid` : "");
+            exit($failed ? 1 : 0)' {} || status=1
+          for tests in compiler tests; do ./build/baf test "$tests" || status=1; done
+          exit "$status"
 
-      - &crashes
-        name: Show crash reports
+      - name: Show crash reports
         if: failure()
         run: |
           sleep 5
-          for report in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -4); do
-            echo "== $report"
-            head -c 6000 "$report"
-          done
-
-  test:
-    needs: build
-    name: test ${{ matrix.tests }}
-    runs-on: macos-15
-    timeout-minutes: 25
-    strategy:
-      fail-fast: false
-      matrix:
-        tests: [compiler std tests/compile_errors, tests/std_profiles, tests/programs tests/cli]
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Download the compiler
-        uses: actions/download-artifact@v4
-        with:
-          name: baf
-          path: build
-
-      - *install
-
-      - name: Test
-        timeout-minutes: 15
-        run: |
-          chmod +x build/baf
-          status=0
-          for tests in ${{ matrix.tests }}; do
-            ./build/baf test "$tests" || status=1
-          done
-          exit "$status"
-
-      - *crashes
+          python3 - <<'EOF'
+          import glob, json, os
+          paths = glob.glob(os.path.expanduser("~/Library/Logs/DiagnosticReports/*.ips"))
+          for path in sorted(paths, key=os.path.getmtime)[-12:]:
+              report = json.loads(open(path).read().split("\n", 1)[1])
+              print("==", report["procName"], report["exception"], report.get("vmRegionInfo", "")[:200])
+              thread = report["threads"][report.get("faultingThread", 0)]
+              for frame in thread["frames"][:16]:
+                  image = report["usedImages"][frame["imageIndex"]].get("name", "?")
+                  print("   ", image, frame.get("symbol", hex(frame["imageOffset"])), frame.get("symbolLocation", ""))
+          EOF
