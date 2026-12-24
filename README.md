@@ -21,6 +21,14 @@ cd baf
 ./build/baf version
 ```
 
+On macOS on Apple silicon, install Apple's command line tools and Homebrew's `llvm` and `lld`. There is no macOS release to build with yet, so make the first compiler on Linux and link it on the Mac:
+
+```sh
+./compiler/bootstrap_macos.sh compile build/bootstrap      # on Linux, after build.sh
+./compiler/bootstrap_macos.sh link build/bootstrap         # on the Mac, with that directory
+BAF_SEED=build/bootstrap/bin/baf ./compiler/build.sh       # on the Mac
+```
+
 If `llvm-config` is not in `PATH`, set `LLVM_CONFIG` to its path. `./compiler/build.sh --debug` builds a debug compiler. See [compiler/build.sh](compiler/build.sh) for more settings and [design/self-hosting.md](design/self-hosting.md) for how the bootstrap works.
 
 From the repository root, use the built compiler to typecheck an example, run the JSON package tests, run every test, and benchmark slice sorting.
