@@ -1,0 +1,247 @@
+//! Universally unique identifiers (RFC 9562).
+//!
+//! `new_v7` makes identifiers that sort by the time they were made, which
+//! keeps the inserts into a database index together, but shows that time to
+//! anyone who sees one. `new_v4` makes identifiers that are only random. The
+//! random bits of both come from the operating system.
+//!
+//! An identifier is unguessable enough to avoid collisions, not a secret: use
+//! `crypto/rand` directly for session tokens and passwords.
+//!
+//! ```baf
+//! import (
+//!     "fmt"
+//!     "uuid"
+//! )
+//!
+//! fn main() error {
+//!     id := uuid.new_v7()
+//!     fmt.println(id.string())
+//!     same := try uuid.parse(id.string())
+//!     names := map[[16]u8]str{id.bytes: "first"}
+//!     fmt.println(names[same.bytes] or "unknown")
+//!     return nil
+//! }
+//! ```
+
+import (
+	"atomic"
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"time"
+)
+
+// A 128-bit identifier. The zero value is the nil UUID, whose bits are all
+// zero. Use `bytes` as the key of a map.
+pub type UUID struct {
+	// The identifier in network byte order.
+	pub bytes [16]u8
+}
+
+// The greatest UUID, whose bits are all one.
+pub const max UUID = UUID{bytes: [16]u8{
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+}}
+
+// Length of the canonical text form.
+const text_len i64 = 36
+
+type ParseError struct {}
+
+pub fn (e *ParseError) error() str {
+	return "uuid: invalid UUID"
+}
+
+var parse_error ParseError
+
+// Returns the error for text that is not a UUID.
+pub fn err_invalid() error {
+	return &parse_error
+}
+
+fn (u *UUID) set_version(version u8) void {
+	u.bytes[6] = (u.bytes[6] & 0x0f) | (version << 4)
+	u.bytes[8] = (u.bytes[8] & 0x3f) | 0x80
+}
+
+// Returns a version 4 UUID, which has 122 random bits.
+pub fn new_v4() UUID {
+	var u UUID
+	rand.fill(u.bytes[:])
+	u.set_version(4)
+	return u
+}
+
+// The time of the latest version 7 UUID: milliseconds since the Unix epoch in
+// the upper 48 bits, then 12 bits of fraction.
+var latest atomic.U64
+
+// Returns a time as in latest that is later than those of all earlier calls.
+fn next_tick(now time.Time) u64 {
+	ms := now.unix_milli()
+	if ms < 0 {
+		ms = 0
+	}
+	// Nanoseconds within the millisecond, scaled to 4096ths.
+	fraction := (now.unix_nano() % 1000000 + 1000000) % 1000000
+	tick := (u64(ms) << 12) | (u64(fraction) * 4096 / 1000000)
+	for {
+		last := latest.load()
+		if tick <= last {
+			tick = last + 1
+		}
+		if latest.compare_and_swap(last, tick) {
+			return tick
+		}
+	}
+	return 0
+}
+
+fn v7_from(tick u64) UUID {
+	var u UUID
+	rand.fill(u.bytes[8:])
+	ms := tick >> 12
+	for i := 0; i < 6; i++ {
+		u.bytes[i] = u8(ms >> u64(40 - 8 * i))
+	}
+	u.bytes[6] = u8((tick >> 8) & 15)
+	u.bytes[7] = u8(tick)
+	u.set_version(7)
+	return u
+}
+
+// Returns a version 7 UUID, which has the current time in its upper 60 bits,
+// to a quarter of a microsecond, and 62 random bits.
+//
+// Each one sorts after those that the process made before it, in all tasks and
+// even if the system clock is set back.
+pub fn new_v7() UUID {
+	return v7_from(next_tick(time.now()))
+}
+
+fn hex_digit(c u8) i64 {
+	if c >= '0' && c <= '9' {
+		return i64(c - '0')
+	}
+	if c >= 'a' && c <= 'f' {
+		return i64(c - 'a') + 10
+	}
+	if c >= 'A' && c <= 'F' {
+		return i64(c - 'A') + 10
+	}
+	return -1
+}
+
+fn is_dash_position(i i64) bool {
+	return i == 8 || i == 13 || i == 18 || i == 23
+}
+
+// Parses the canonical form of 32 hexadecimal digits in groups of 8, 4, 4, 4
+// and 12, such as `f81d4fae-7dec-11d0-a765-00a0c91e6bf6`. Upper and lower
+// case digits are accepted, and any version. Other forms, such as those with
+// braces, are not.
+pub fn parse(text str) (UUID, error) {
+	return parse_bytes([]u8(text))
+}
+
+fn parse_bytes(text []u8) (UUID, error) {
+	var u UUID
+	if len(text) != text_len {
+		return u, err_invalid()
+	}
+	at := 0
+	for i := 0; i < text_len; {
+		if is_dash_position(i) {
+			if text[i] != '-' {
+				return UUID{}, err_invalid()
+			}
+			i++
+			continue
+		}
+		high, low := hex_digit(text[i]), hex_digit(text[i + 1])
+		if high < 0 || low < 0 {
+			return UUID{}, err_invalid()
+		}
+		u.bytes[at] = u8(high * 16 + low)
+		at++
+		i += 2
+	}
+	return u, nil
+}
+
+// Appends the canonical text form in lower case to dst.
+pub fn (u UUID) append_to(dst []u8) []u8 {
+	digits := "0123456789abcdef"
+	for i, b := range u.bytes {
+		if i == 4 || i == 6 || i == 8 || i == 10 {
+			dst = append(dst, '-')
+		}
+		dst = append(dst, digits[i64(b >> 4)], digits[i64(b & 15)])
+	}
+	return dst
+}
+
+// Returns the canonical text form in lower case, such as
+// `f81d4fae-7dec-11d0-a765-00a0c91e6bf6`.
+pub fn (u UUID) string() str {
+	var buf [text_len]u8
+	return str(u.append_to(buf[:0]))
+}
+
+// Reports whether u is the nil UUID, the zero value.
+pub fn (u UUID) is_nil() bool {
+	return u.bytes == [16]u8{}
+}
+
+// Reports whether u and other are the same.
+pub fn (u UUID) equal(other UUID) bool {
+	return u.bytes == other.bytes
+}
+
+// Returns -1, 0 or 1 if u sorts before, the same as, or after other. The
+// order is that of the bytes and of the text form.
+pub fn (u UUID) compare(other UUID) i64 {
+	return bytes.compare(u.bytes[:], other.bytes[:])
+}
+
+// Returns the version, which says how the UUID was made. It is only
+// meaningful for UUIDs of the variant in RFC 9562, which all versions have.
+pub fn (u UUID) version() i64 {
+	return i64(u.bytes[6] >> 4)
+}
+
+// Returns the time in a version 7 UUID, in milliseconds. Reports false for
+// other versions.
+pub fn (u UUID) time() (time.Time, bool) {
+	if u.version() != 7 || u.bytes[8] >> 6 != 2 {
+		return time.Time{}, false
+	}
+	ms := i64(0)
+	for i := 0; i < 6; i++ {
+		ms = (ms << 8) | i64(u.bytes[i])
+	}
+	return time.unix_milli(ms), true
+}
+
+// Encodes u as a JSON string.
+pub fn (u UUID) marshal_json() ([]u8, error) {
+	out := make([]u8, 0, text_len + 2)
+	out = append(out, '"')
+	out = u.append_to(out)
+	return append(out, '"'), nil
+}
+
+// Decodes a JSON string that holds the canonical form. As for other types,
+// `null` leaves u as it is.
+pub fn (u *UUID) unmarshal_json(data []u8) error {
+	if str(data) == "null" {
+		return nil
+	}
+	if len(data) != text_len + 2 || data[0] != '"' || data[len(data) - 1] != '"' {
+		return errors.new("uuid: expected a JSON string with a UUID")
+	}
+	*u = try parse_bytes(data[1:len(data) - 1])
+	return nil
+}
