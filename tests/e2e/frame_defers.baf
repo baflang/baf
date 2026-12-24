@@ -1,0 +1,207 @@
+// Deferred calls and loop variables that an optimized build keeps off the heap.
+
+import (
+	"errors"
+	"fmt"
+	"task"
+)
+
+extern fn baf_gc_collect() void
+
+type Item struct {
+	name str
+	n    i64
+	next *Item
+}
+
+type Log struct {
+	lines []str
+}
+
+fn (l *Log) add(line str) void {
+	l.lines = append(l.lines, line)
+}
+
+fn (l *Log) add_item(item *Item, parts []str) void {
+	l.lines = append(l.lines, fmt.sprintf("%s %d %s", item.name, item.n, parts[len(parts) - 1]))
+}
+
+fn (l *Log) print(title str) void {
+	fmt.printf("%s:", title)
+	for _, line := range l.lines {
+		fmt.printf(" [%s]", line)
+	}
+	fmt.println("")
+	l.lines = nil
+}
+
+// Reuses freed memory, so that an object that was freed too early shows.
+fn churn() void {
+	baf_gc_collect()
+	for i := range 200 {
+		junk := &Item{name: fmt.sprintf("junk %d", i), n: -i}
+		junk.next = &Item{name: "junk", n: junk.n}
+	}
+	baf_gc_collect()
+}
+
+fn new_item(name str, n i64) *Item {
+	return &Item{name: name + fmt.sprintf("-%d", n), n: n}
+}
+
+// Only the deferred calls refer to what they are given.
+fn keeps_arguments(log *Log, n i64) *Item {
+	defer log.add_item(new_item("first", n), []str{"x", fmt.sprintf("y%d", n)})
+	if n > 1 {
+		defer log.add_item(new_item("second", n), []str{fmt.sprintf("z%d", n)})
+	}
+	switch n {
+	case 2, 3:
+		defer log.add(fmt.sprintf("switch %d", n))
+	default:
+		churn()
+	}
+	churn()
+	return new_item("result", n)
+}
+
+fn in_loops(log *Log, n i64) void {
+	defer log.add("last")
+	for i := range n {
+		defer log.add_item(new_item("range", i), []str{"r"})
+		for j := 0; j < 2; j++ {
+			switch j {
+			case 1:
+				defer log.add(fmt.sprintf("inner %d %d", i, j))
+			default:
+			}
+		}
+	}
+	churn()
+}
+
+fn count(n i64) fn(fn(i64) bool) void {
+	return yield => {
+		for i := range n {
+			if !yield(i) {
+				return
+			}
+		}
+	}
+}
+
+fn in_iterator(log *Log, n i64) i64 {
+	defer log.add(fmt.sprintf("outer %d", n))
+	for i := range count(n) {
+		defer log.add(fmt.sprintf("yield %d", i))
+		churn()
+		if i == 2 {
+			return i
+		}
+	}
+	return -1
+}
+
+type Wide struct {
+	words [80]i64
+	item  *Item
+}
+
+fn (l *Log) add_wide(w Wide) void {
+	l.add(fmt.sprintf("%d %s", w.words[79], w.item.name))
+}
+
+// Too large for the frame.
+fn with_wide(log *Log) void {
+	w := Wide{item: new_item("wide", 1)}
+	w.words[79] = 79
+	defer log.add_wide(w)
+	w = Wide{}
+	churn()
+}
+
+fn recurse(log *Log, n i64) i64 {
+	if n == 0 {
+		churn()
+		return 0
+	}
+	defer log.add(fmt.sprintf("level %d", n))
+	return n + recurse(log, n - 1)
+}
+
+fn panics(log *Log, n i64) void {
+	defer log.add_item(new_item("panic", n), []str{"a"})
+	defer churn()
+	if n == 0 {
+		defer panic("in a deferred call")
+		panic("at the bottom")
+	}
+	defer log.add(fmt.sprintf("panic %d", n))
+	panics(log, n - 1)
+}
+
+fn (item *Item) length() i64 {
+	return len(item.name) + item.n
+}
+
+fn (item *Item) itself() *Item {
+	return item
+}
+
+fn loop_variables(items []Item) void {
+	total := 0
+	for _, item := range items {
+		total += item.length()
+	}
+	var kept []*Item
+	var functions []fn() i64
+	var previous *Item = nil
+	for i, item := range items {
+		if previous != nil {
+			total += previous.n * 100
+		}
+		previous = item.itself()
+		kept = append(kept, &item)
+		functions = append(functions, () => i * 10 + item.n)
+		churn()
+	}
+	names := map[str]Item{"a": items[0], "b": items[1]}
+	for key, item := range names {
+		total += item.length() + len(key)
+		item.name = "changed"
+	}
+	for i := range 4 {
+		p := &i
+		*p += 10
+		total += *p
+	}
+	fmt.printf("%d %s %s", total, items[0].name, names["a"].name)
+	for i, f := range functions {
+		fmt.printf(" %s=%d", kept[i].name, f())
+	}
+	fmt.println("")
+}
+
+fn main() void {
+	log := &Log{}
+	for i := range 4 {
+		fmt.printf("%s ", keeps_arguments(log, i).name)
+		log.print("arguments")
+	}
+	in_loops(log, 3)
+	log.print("loops")
+	fmt.printf("%d ", in_iterator(log, 5))
+	fmt.printf("%d ", in_iterator(log, 2))
+	log.print("iterator")
+	with_wide(log)
+	log.print("wide")
+	fmt.printf("%d ", recurse(log, 5))
+	log.print("recursion")
+	err := task.contain(() error => {
+		panics(log, 3)
+		return errors.new("not reached")
+	})
+	fmt.println(err.error())
+	log.print("panic")
+	loop_variables([]Item{Item{name: "one", n: 1}, Item{name: "two", n: 2}, Item{name: "three", n: 3}})
+}

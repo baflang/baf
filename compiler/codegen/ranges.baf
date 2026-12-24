@@ -37,6 +37,7 @@ type RangeVar struct {
 	v    *sema.Variable
 	ty   *sema.Type
 	name str
+	span syntax.Span // of the loop
 	vs   *Storage // nil if the loop does not name the variable
 }
 
@@ -46,25 +47,24 @@ fn (v *RangeVar) is_used() bool {
 
 fn (g *Generator) range_vars(s *syntax.Stmt, n *syntax.ForRange, key *sema.Type, val *sema.Type) []*RangeVar {
 	vars := g.res.stmt_vars[s]
-	key_var := &RangeVar{v: vars.first, ty: key, name: n.key_name}
+	key_var := &RangeVar{v: vars.first, ty: key, name: n.key_name, span: s.span}
 	if !n.has_key {
 		key_var.name = ""
 	}
-	return []*RangeVar{key_var, &RangeVar{v: vars.second, ty: val, name: n.val_name}}
+	return []*RangeVar{key_var, &RangeVar{v: vars.second, ty: val, name: n.val_name, span: s.span}}
 }
 
-fn (g *Generator) alloc_range_var(f *Func, v *RangeVar, span syntax.Span, number i64) void {
-	v.vs = g.alloc_var(f, v.v, v.name, v.ty, span, number)
-	if v.vs.is_box && g.opts.report_escapes {
-		g.report_escape(span, "variable '" + v.name + "'", "per-iteration box")
-	}
+// Makes room for a variable, except for its box: each iteration has one of its own.
+fn (g *Generator) alloc_range_var(f *Func, v *RangeVar, number i64) void {
+	v.vs = g.alloc_storage(f, v.v, v.name, v.ty, true)
+	g.declare_debug_variable(f, v.name, v.vs, v.span, number)
 	f.declare(v.v, v.vs)
 }
 
-// Gives a variable that a closure captures a new box for this iteration.
-fn (g *Generator) renew_box(v *RangeVar, name str) void {
-	if v.vs != nil && v.vs.is_box {
-		g.b.store(g.b.call(g.rt.gc_alloc, []*llvm.Value{g.type_desc(v.ty)}, name), v.vs.ptr)
+// Gives a variable whose address is taken a new box for this iteration.
+fn (g *Generator) renew_box(f *Func, v *RangeVar) void {
+	if v.vs != nil {
+		g.new_box(f, v.vs, v.span)
 	}
 }
 
@@ -101,7 +101,7 @@ fn (g *Generator) for_range(s *syntax.Stmt, n *syntax.ForRange, f *Func) void {
 	f.open_scope()
 	for _, v := range vars {
 		if v.is_used() {
-			g.alloc_range_var(f, v, s.span, 0)
+			g.alloc_range_var(f, v, 0)
 		}
 	}
 	cond := g.ctx.add_block(f.value, "range.cond")
@@ -148,7 +148,7 @@ fn (g *Generator) range_int(
 	b.at_end(body)
 	cur := b.load(ty, index, "")
 	if v.vs != nil {
-		g.renew_box(v, "rk.box")
+		g.renew_box(f, v)
 		b.store(cur, g.address(v.vs))
 	}
 	g.range_body(n, f, end, post)
@@ -179,12 +179,12 @@ fn (g *Generator) range_elems(
 	b.at_end(body)
 	key := vars[0]
 	if key.vs != nil {
-		g.renew_box(key, "rk.box")
+		g.renew_box(f, key)
 		b.store(cur, g.address(key.vs))
 	}
 	val := vars[1]
 	if val.vs != nil {
-		g.renew_box(val, "rv.box")
+		g.renew_box(f, val)
 		elem := g.llvm_type(val.ty)
 		g.store_var(f, val.vs, b.load(elem, b.gep(elem, data, []*llvm.Value{cur}, ""), ""))
 	}
@@ -214,7 +214,7 @@ fn (g *Generator) range_map(
 	b.at_end(body)
 	b.store(b.add(slot, g.const_i64(1), ""), index)
 	for _, v := range vars {
-		g.renew_box(v, "range.box")
+		g.renew_box(f, v)
 	}
 	// The allocations can pause this task, so find the entry after them.
 	entry := g.map_call(funcs.entry, []*llvm.Value{m, slot}, "range.entry")
@@ -492,7 +492,8 @@ fn (l *IterLoop) body(func *llvm.Value) void {
 		if v.is_used() {
 			value := func.param(1 + i)
 			value.set_name(v.name)
-			g.alloc_range_var(f, v, l.s.span, 1 + i)
+			g.alloc_range_var(f, v, 1 + i)
+			g.renew_box(f, v)
 			g.store_var(f, v.vs, value)
 		}
 	}

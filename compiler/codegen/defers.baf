@@ -57,6 +57,28 @@ fn (g *Generator) delayed_call(e *syntax.Expr, f *Func) void {
 	}
 }
 
+// Reports whether a defer at this point runs at most once in each call of an optimized function, so
+// that the function's frame has room for what it leaves behind. The body of a loop over an iterator
+// function is a function of its own, but its defers belong to the one that the loop is in.
+fn (f *Func) runs_once() bool {
+	if f.frame == nil || f.iter_defer_head != nil {
+		return false
+	}
+	for _, target := range f.loops {
+		if target.continue_block != nil {
+			return false // unlike in a switch
+		}
+	}
+	return true
+}
+
+// Makes room in the shadow frame, which starts out as zeros and whose words the collector scans.
+fn (g *Generator) frame_object(f *Func, ty *llvm.Type, name str) *llvm.Value {
+	object := g.entry_alloca(f, ty, name)
+	f.frame.root_objects = append(f.frame.root_objects, object)
+	return object
+}
+
 fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
 	rc := g.res.calls[call]
 	base, receiver_type := g.call_receiver(call, rc)
@@ -88,6 +110,7 @@ fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
 
 	id := g.delayed_counter
 	g.delayed_counter++
+	in_frame := f.runs_once()
 	env := g.nil_ptr
 	var env_type *llvm.Type = nil
 	if len(types) > 0 || keeps_location {
@@ -107,9 +130,17 @@ fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
 			}
 		}
 		size := i64(g.data.size(env_type))
-		desc := g.layout_desc(fmt.sprintf("deferEnv_%d", id), size, offsets)
-		g.report_escape(e.span, "deferred call environment", "retained until defer runs")
-		env = g.gc_alloc_size(f, size, desc, "call.env")
+		if in_frame && size <= max_frame_object && g.data.align(env_type) <= 8 {
+			env = g.frame_object(f, env_type, "call.env")
+		} else {
+			desc := g.layout_desc(fmt.sprintf("deferEnv_%d", id), size, offsets)
+			reason := "retained until defer runs"
+			if !g.opts.is_optimized {
+				reason = "debug build"
+			}
+			g.report_escape(e.span, "deferred call environment", reason)
+			env = g.gc_alloc_size(f, size, desc, "call.env")
+		}
 		g.b.store(env, f.call_env_root)
 
 		// Store each value before evaluating the next, which may collect.
@@ -160,7 +191,12 @@ fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
 		}
 	})
 
-	node := g.gc_alloc_size(f, i64(g.data.size(g.defer_node_ty)), g.defer_node_type_desc(), "defer.node")
+	var node *llvm.Value = nil
+	if in_frame {
+		node = g.frame_object(f, g.defer_node_ty, "defer.node")
+	} else {
+		node = g.gc_alloc_size(f, i64(g.data.size(g.defer_node_ty)), g.defer_node_type_desc(), "defer.node")
+	}
 	head := f.defer_head
 	if f.iter_defer_head != nil {
 		head = f.iter_defer_head
