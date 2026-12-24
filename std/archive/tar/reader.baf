@@ -1,0 +1,615 @@
+import (
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Part of a sparse file that the archive has. The rest is zeros.
+type Segment struct {
+	start i64
+	size  i64
+}
+
+// Reads the entries of an archive in order.
+pub type Reader struct {
+	input    io.Reader
+	block    [512]u8
+	skip_buf []u8
+	// How much of the current entry is left in the archive, and what fills
+	// up the last block.
+	stored   i64
+	padding  i64
+	// Position in the contents of the current entry, and its size.
+	at       i64
+	size     i64
+	// What of a sparse file is left, or nil for others.
+	segments []Segment
+	sparse   bool
+	// Pax records that apply to all entries from here on.
+	global   map[str]str
+	err      error
+}
+
+// Returns a reader for the archive in input, which it reads in small pieces, so
+// unbuffered inputs such as files are best wrapped by a `bufio.Reader`.
+pub fn new_reader(input io.Reader) *Reader {
+	return &Reader{input: input, global: make(map[str]str)}
+}
+
+// Moves on to the next entry, whose contents `read` then returns. What is left
+// of the current one is skipped. Returns `io.eof()` at the end of the archive.
+pub fn (r *Reader) next() (Entry, error) {
+	if r.err != nil {
+		return Entry{}, r.err
+	}
+	entry, err := r.read_entry()
+	if err != nil {
+		r.err = err
+		r.size = 0
+		r.at = 0
+		return Entry{}, err
+	}
+	return entry, nil
+}
+
+// Reads the contents of the current entry, up to `io.eof()`. Only files have
+// any.
+pub fn (r *Reader) read(buf []u8) (i64, error) {
+	if r.err != nil && r.err != io.eof() {
+		return 0, r.err
+	}
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	left := r.size - r.at
+	if left == 0 {
+		return 0, io.eof()
+	}
+	if len(buf) > left {
+		buf = buf[:left]
+	}
+	if r.sparse {
+		for len(r.segments) > 0 && r.at == r.segments[0].start + r.segments[0].size {
+			r.segments = r.segments[1:]
+		}
+		if len(r.segments) == 0 || r.at < r.segments[0].start {
+			if len(r.segments) > 0 && len(buf) > r.segments[0].start - r.at {
+				buf = buf[:r.segments[0].start - r.at]
+			}
+			for i := range buf {
+				buf[i] = 0
+			}
+			r.at += len(buf)
+			return len(buf), nil
+		}
+		segment := r.segments[0]
+		if len(buf) > segment.start + segment.size - r.at {
+			buf = buf[:segment.start + segment.size - r.at]
+		}
+	}
+	n, err := r.input.read(buf)
+	r.at += n
+	r.stored -= n
+	if err == io.eof() {
+		err = nil
+		if n == 0 {
+			err = io.unexpected_eof()
+		}
+	}
+	if err != nil {
+		r.err = err
+	}
+	return n, err
+}
+
+// Fills buf from the archive, which must not end before.
+fn (r *Reader) fill(buf []u8) error {
+	_, err := io.read_full(r.input, buf)
+	if err == io.eof() {
+		return io.unexpected_eof()
+	}
+	return err
+}
+
+fn (r *Reader) skip(size i64) error {
+	if size > 0 && r.skip_buf == nil {
+		r.skip_buf = make([]u8, 32768)
+	}
+	for size > 0 {
+		n := size
+		if n > len(r.skip_buf) {
+			n = len(r.skip_buf)
+		}
+		try r.fill(r.skip_buf[:n])
+		size -= n
+	}
+	return nil
+}
+
+// Reads the next block. Returns false at the end of the archive, which is a
+// block of zeros or the end of the input.
+fn (r *Reader) read_block() (bool, error) {
+	_, err := io.read_full(r.input, r.block[:])
+	if err == io.eof() {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, b := range r.block {
+		if b != 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Reads the contents of a header that describes the entry after it.
+fn (r *Reader) read_long(size i64) ([]u8, error) {
+	if size < 0 || size > max_header {
+		return nil, errors.new("tar: extended header is too large")
+	}
+	data := make([]u8, size)
+	try r.fill(data)
+	try r.skip(padding_of(size))
+	return data, nil
+}
+
+fn (r *Reader) read_entry() (Entry, error) {
+	try r.skip(r.stored + r.padding)
+	r.stored = 0
+	r.padding = 0
+	r.segments = nil
+	r.sparse = false
+
+	var long_name str
+	var long_link str
+	var own map[str]str
+	described := false
+	for {
+		found := try r.read_block()
+		if !found {
+			if described {
+				return Entry{}, err_header()
+			}
+			return Entry{}, io.eof()
+		}
+		header := r.block[:]
+		sum, ok := parse_number(header[148:156])
+		unsigned, signed := header_sums(header)
+		if !ok || sum != unsigned && sum != signed {
+			return Entry{}, err_header()
+		}
+		size, size_ok := parse_number(header[124:136])
+		if !size_ok || size < 0 {
+			return Entry{}, err_header()
+		}
+		switch header[156] {
+		case 'x':
+			// If there are several, the last one counts.
+			own = make(map[str]str)
+			try parse_records(try r.read_long(size), own)
+			described = true
+		case 'g':
+			try parse_records(try r.read_long(size), r.global)
+		case 'L':
+			long_name = text(try r.read_long(size))
+			described = true
+		case 'K':
+			long_link = text(try r.read_long(size))
+			described = true
+		case 'V':
+			// The label of a tape.
+			try r.skip(size + padding_of(size))
+		default:
+			records := map[str]str{}
+			for key, value := range r.global {
+				records[key] = value
+			}
+			for key, value := range own {
+				records[key] = value
+			}
+			return r.finish_entry(size, long_name, long_link, records)
+		}
+	}
+	return Entry{}, nil
+}
+
+// Puts together the entry whose header is in block.
+fn (r *Reader) finish_entry(size i64, long_name str, long_link str, records map[str]str) (Entry, error) {
+	header := r.block[:]
+	entry := Entry{
+		name: text(header[:100]),
+		size: size,
+		link: text(header[157:257]),
+	}
+	mode, mode_ok := parse_number(header[100:108])
+	uid, uid_ok := parse_number(header[108:116])
+	gid, gid_ok := parse_number(header[116:124])
+	seconds, time_ok := parse_number(header[136:148])
+	if !mode_ok || !uid_ok || !gid_ok || !time_ok {
+		return Entry{}, err_header()
+	}
+	entry.mode = u32(mode & 0xfff)
+	entry.uid = uid
+	entry.gid = gid
+	entry.mod_time = time.unix(seconds, 0)
+
+	flag := header[156]
+	switch flag {
+	case '1':
+		entry.kind = .link
+	case '2':
+		entry.kind = .symlink
+	case '3':
+		entry.kind = .char_device
+	case '4':
+		entry.kind = .block_device
+	case '5', 'D':
+		// A directory in an incremental backup has a list of files, which is
+		// skipped.
+		entry.kind = .directory
+	case '6':
+		entry.kind = .fifo
+	default:
+		// Other kinds are read as files, as POSIX says.
+		entry.kind = .file
+	}
+
+	magic := str(header[257:263])
+	if magic == "ustar\0" || magic == "ustar " {
+		entry.user = text(header[265:297])
+		entry.group = text(header[297:329])
+		if entry.kind == .char_device || entry.kind == .block_device {
+			major, major_ok := parse_number(header[329:337])
+			minor, minor_ok := parse_number(header[337:345])
+			if !major_ok || !minor_ok {
+				return Entry{}, err_header()
+			}
+			entry.device_major = major
+			entry.device_minor = minor
+		}
+	}
+	if magic == "ustar\0" {
+		end := i64(500)
+		if str(header[508:512]) == "tar\0" {
+			// The format of the program star has times there.
+			end = 476
+		}
+		prefix := text(header[345:end])
+		if prefix != "" {
+			entry.name = prefix + "/" + entry.name
+		}
+	}
+	if long_name != "" {
+		entry.name = long_name
+	}
+	if long_link != "" {
+		entry.link = long_link
+	}
+
+	stored := size
+	if flag == 'S' {
+		real_size, ok := parse_number(header[483:495])
+		if !ok {
+			return Entry{}, err_header()
+		}
+		entry.size = real_size
+		try r.read_old_sparse_map()
+	}
+	for key, value := range records {
+		if value == "" {
+			// This takes back what a global header said.
+			continue
+		}
+		valid := true
+		switch key {
+		case pax_path:
+			entry.name = value
+		case pax_link:
+			entry.link = value
+		case pax_user:
+			entry.user = value
+		case pax_group:
+			entry.group = value
+		case pax_uid:
+			entry.uid, valid = parse_decimal(value)
+		case pax_gid:
+			entry.gid, valid = parse_decimal(value)
+		case pax_size:
+			stored, valid = parse_decimal(value)
+			valid = valid && stored >= 0
+			if flag != 'S' {
+				entry.size = stored
+			}
+		case pax_mod_time:
+			entry.mod_time, valid = parse_time(value)
+		default:
+			if !strings.has_prefix(key, pax_sparse) {
+				if entry.attributes == nil {
+					entry.attributes = make(map[str]str)
+				}
+				entry.attributes[key] = value
+			}
+		}
+		if !valid {
+			return Entry{}, err_header()
+		}
+	}
+	if strings.has_suffix(entry.name, "/") && entry.kind == .file {
+		// Before there was a kind for directories.
+		entry.kind = .directory
+	}
+	if entry.kind != .file {
+		entry.size = 0
+		if flag != 'D' {
+			stored = 0
+		}
+	}
+	r.stored = stored
+	r.padding = padding_of(stored)
+	if entry.kind == .file {
+		try r.read_sparse_records(&entry, records)
+	} else if entry.kind == .directory {
+		for len(entry.name) > 1 && strings.has_suffix(entry.name, "/") {
+			entry.name = entry.name[:len(entry.name) - 1]
+		}
+	}
+	if entry.name == "" {
+		return Entry{}, err_header()
+	}
+	for _, value := range []str{entry.name, entry.link, entry.user, entry.group} {
+		if strings.index_byte(value, 0) >= 0 {
+			return Entry{}, err_header()
+		}
+	}
+	if r.sparse {
+		try r.check_segments(entry.size)
+	}
+	r.at = 0
+	r.size = entry.size
+	return entry, nil
+}
+
+// Reads the segments of the old GNU format: four in the header, and 21 in each
+// block after it.
+fn (r *Reader) read_old_sparse_map() error {
+	r.sparse = true
+	entries := r.block[386:482]
+	more := r.block[482] != 0
+	for {
+		for i := 0; i < len(entries); i += 24 {
+			if entries[i] == 0 {
+				break
+			}
+			start, start_ok := parse_number(entries[i:i + 12])
+			size, size_ok := parse_number(entries[i + 12:i + 24])
+			if !start_ok || !size_ok {
+				return err_header()
+			}
+			r.segments = append(r.segments, Segment{start: start, size: size})
+		}
+		if !more {
+			return nil
+		}
+		try r.fill(r.block[:])
+		entries = r.block[:504]
+		more = r.block[504] != 0
+	}
+	return nil
+}
+
+// Reads the segments of the formats that have them in pax records, or in front
+// of the contents, and the name and size of the file, which are there too.
+fn (r *Reader) read_sparse_records(entry *Entry, records map[str]str) error {
+	name := records["GNU.sparse.name"]
+	if name != "" {
+		entry.name = name
+	}
+	size := records["GNU.sparse.realsize"]
+	if size == "" {
+		size = records["GNU.sparse.size"]
+	}
+	if size == "" {
+		return nil
+	}
+	real_size, ok := parse_decimal(size)
+	if !ok {
+		return err_header()
+	}
+	entry.size = real_size
+	r.sparse = true
+	if records["GNU.sparse.major"] == "1" {
+		return r.read_stored_sparse_map()
+	}
+	numbers := records["GNU.sparse.map"]
+	if numbers == "" {
+		return nil
+	}
+	parts := strings.split(numbers, ",")
+	if len(parts) % 2 != 0 {
+		return err_header()
+	}
+	for i := 0; i < len(parts); i += 2 {
+		start, start_ok := parse_decimal(parts[i])
+		size, size_ok := parse_decimal(parts[i + 1])
+		if !start_ok || !size_ok {
+			return err_header()
+		}
+		r.segments = append(r.segments, Segment{start: start, size: size})
+	}
+	return nil
+}
+
+// Reads the segments in front of the contents: how many there are, and the start
+// and size of each, on lines of their own.
+fn (r *Reader) read_stored_sparse_map() error {
+	at := block_size
+	next := () (i64, error) => {
+		value := i64(0)
+		for digits := 0; digits < 20; digits++ {
+			if at == block_size {
+				if r.stored < block_size {
+					return 0, err_header()
+				}
+				try r.fill(r.block[:])
+				r.stored -= block_size
+				at = 0
+			}
+			b := r.block[at]
+			at++
+			if b == '\n' && digits > 0 {
+				return value, nil
+			}
+			if b < '0' || b > '9' || value > (1 << 59) {
+				break
+			}
+			value = value * 10 + i64(b - '0')
+		}
+		return 0, err_header()
+	}
+	count := try next()
+	for range count {
+		start := try next()
+		size := try next()
+		r.segments = append(r.segments, Segment{start: start, size: size})
+	}
+	return nil
+}
+
+// Checks that the segments are in order, within the file, and what the archive
+// has.
+fn (r *Reader) check_segments(size i64) error {
+	if size < 0 {
+		return err_header()
+	}
+	end := i64(0)
+	total := i64(0)
+	segments := []Segment{}
+	for _, segment := range r.segments {
+		if segment.start < end || segment.size < 0 || segment.size > size || segment.start > size - segment.size {
+			return err_header()
+		}
+		end = segment.start + segment.size
+		total += segment.size
+		if segment.size > 0 {
+			segments = append(segments, segment)
+		}
+	}
+	if total != r.stored {
+		return err_header()
+	}
+	r.segments = segments
+	return nil
+}
+
+// Returns a field up to its first NUL.
+fn text(field []u8) str {
+	for i, b := range field {
+		if b == 0 {
+			return str(field[:i])
+		}
+	}
+	return str(field)
+}
+
+// Parses a number in octal digits, or in binary if the highest bit is set.
+fn parse_number(field []u8) (i64, bool) {
+	if field[0] & 0x80 != 0 {
+		// Two's complement, without the bit that marks it.
+		value := i64(field[0] & 0x7f)
+		if field[0] & 0x40 != 0 {
+			value -= 128
+		}
+		for _, b := range field[1:] {
+			if value >= 1 << 55 || value < -(1 << 55) {
+				return 0, false
+			}
+			value = value * 256 + i64(b)
+		}
+		return value, true
+	}
+	digits := strings.trim(text(field), " ")
+	value := i64(0)
+	for i := range len(digits) {
+		if digits[i] < '0' || digits[i] > '7' {
+			return 0, false
+		}
+		value = value * 8 + i64(digits[i] - '0')
+	}
+	return value, true
+}
+
+fn parse_decimal(digits str) (i64, bool) {
+	value, err := strconv.atoi(digits)
+	return value, err == nil && digits[0] != '+'
+}
+
+// Parses seconds since 1970 with an optional fraction.
+fn parse_time(value str) (time.Time, bool) {
+	whole := value
+	nanoseconds := i64(0)
+	dot := strings.index_byte(value, '.')
+	if dot >= 0 {
+		whole = value[:dot]
+		scale := i64(100000000)
+		for i := dot + 1; i < len(value); i++ {
+			if value[i] < '0' || value[i] > '9' {
+				return time.Time{}, false
+			}
+			nanoseconds += i64(value[i] - '0') * scale
+			scale = scale / 10
+		}
+	}
+	seconds, ok := parse_decimal(whole)
+	if !ok {
+		return time.Time{}, false
+	}
+	if value[0] == '-' {
+		nanoseconds = -nanoseconds
+	}
+	return time.unix(seconds, nanoseconds), true
+}
+
+// Parses pax records, each of which is its length, a space, a key, an equals
+// sign, a value and a newline.
+fn parse_records(data []u8, records map[str]str) error {
+	// The oldest sparse format repeats two records for each segment.
+	sparse_map := ""
+	for len(data) > 0 {
+		size := i64(0)
+		at := i64(0)
+		for at < len(data) && at < 10 && data[at] >= '0' && data[at] <= '9' {
+			size = size * 10 + i64(data[at] - '0')
+			at++
+		}
+		if at == 0 || size > len(data) || size < at + 3 || data[at] != ' ' || data[size - 1] != '\n' {
+			return err_header()
+		}
+		record := str(data[at + 1:size - 1])
+		data = data[size:]
+		equals := strings.index_byte(record, '=')
+		if equals <= 0 {
+			return err_header()
+		}
+		key := record[:equals]
+		if strings.index_byte(key, 0) >= 0 {
+			return err_header()
+		}
+		value := record[equals + 1:]
+		if key == "GNU.sparse.offset" || key == "GNU.sparse.numbytes" {
+			if sparse_map != "" {
+				sparse_map += ","
+			}
+			sparse_map += value
+			continue
+		}
+		records[key] = value
+	}
+	if sparse_map != "" {
+		records["GNU.sparse.map"] = sparse_map
+	}
+	return nil
+}

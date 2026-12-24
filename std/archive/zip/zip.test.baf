@@ -1,0 +1,456 @@
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"io"
+	"io/fs"
+	"os"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+// Fixtures made by Info-ZIP's zip 3.0, also from a pipe with ZIP64, and Python.
+const infozip str = "504b03040a0000000000abb16e579ed842b0070000000700000009001c0068656c6c6f2e747874555409000301f153651a832c6b75780b000104e803000004e803000048656c6c6f210a504b03040a0000000000abb16e5700000000000000000000000002001c00642f555409000301f153651a832c6b75780b000104e803000004e8030000504b0304140000000800abb16e576e60117e14000000080200000a001c00642f6c6f6e672e747874555409000301f153651a832c6b75780b000104e803000004e80300004bcecf2d284a2d2e56c84dd551481ee58c540e00504b03040a0000000000abb16e57bbce6012090000000900000003001c0073796d555409000301f153651a832c6b75780b000104e803000004e803000068656c6c6f2e747874504b01021e030a0000000000abb16e579ed842b00700000007000000090018000000000001000000a0810000000068656c6c6f2e747874555405000301f1536575780b000104e803000004e8030000504b01021e030a0000000000abb16e57000000000000000000000000020018000000000000001000ed414a000000642f555405000301f1536575780b000104e803000004e8030000504b01021e03140000000800abb16e576e60117e14000000080200000a0018000000000001000000ed8186000000642f6c6f6e672e747874555405000301f1536575780b000104e803000004e8030000504b01021e030a0000000000abb16e57bbce60120900000009000000030018000000000000000000ffa1de00000073796d555405000301f1536575780b000104e803000004e8030000504b050600000000040004003001000024010000080061626f7574206974"
+const infozip_stream str = "504b03042d00000000007313985d9ed842b0ffffffffffffffff010014002d010010000700000000000000070000000000000048656c6c6f210a504b01021e032d00000000007313985d9ed842b007000000ffffffff01000c0000000000010000008011000000002d010008000700000000000000504b06062c000000000000001e032d000000000000000000010000000000000001000000000000003b000000000000003a00000000000000504b060700000000750000000000000001000000504b050600000000010001003b000000ffffffff0000"
+const python str = "504b03043f0000005d00aab16e576e60117e1d00000008020000050000007a2e74787428b52ffd0058a5000068636f6d7072657373206d652c200100f8a0ce2f504b0304140000000000aab16e5700edf69b0300000003000000070000006494732e747874646f73504b01023f033f0000005d00aab16e576e60117e1d000000080200000500000000000000000000008001000000007a2e747874504b01021400140000000000aab16e5700edf69b03000000030000000700000000000000000001000000400000006494732e747874504b0506000000000200020068000000680000000000"
+
+fn unhex(s str) []u8 {
+	data, err := hex.decode_string(s)
+	if err != nil {
+		panic("invalid zip test fixture")
+	}
+	return data
+}
+
+// An entry with its contents.
+type Item struct {
+	entry Entry
+	data  []u8
+}
+
+fn contents(e *Entry) ([]u8, error) {
+	r := try e.open()
+	defer r.close()
+	return io.read_all(r)
+}
+
+fn check_items(t *testing.T, archive []u8, expected []Item) void {
+	r, err := new_reader_bytes(archive)
+	t.assert(err == nil && len(r.entries) == len(expected), "open the archive")
+	if err != nil || len(r.entries) != len(expected) {
+		return
+	}
+	for i, got := range r.entries {
+		want := expected[i].entry
+		t.assert(got.name == want.name && got.kind == want.kind && got.comment == want.comment, "name of " + want.name)
+		t.assert(got.mode == want.mode && got.mod_time.equal(want.mod_time), "metadata of " + want.name)
+		t.assert(got.method == want.method && got.size == len(expected[i].data), "size of " + want.name)
+		data, err := contents(got)
+		t.assert(err == nil && bytes.equal(data, expected[i].data), "contents of " + want.name)
+	}
+}
+
+fn test_reference_archives(t *testing.T) void {
+	text := []u8(strings.repeat("compress me, ", 40))
+	at := time.unix(1700000001, 0)
+	items := []Item{
+		Item{entry: Entry{name: "hello.txt", method: .store, mode: 0x1a0, mod_time: at}, data: []u8("Hello!\n")},
+		Item{entry: Entry{name: "d", kind: .directory, method: .store, mode: 0x1ed, mod_time: at}},
+		Item{entry: Entry{name: "d/long.txt", mode: 0x1ed, mod_time: at}, data: text},
+		Item{entry: Entry{name: "sym", kind: .symlink, method: .store, mode: 0x1ff, mod_time: at}, data: []u8("hello.txt")},
+	}
+	check_items(t, unhex(infozip), items)
+	r, err := new_reader_bytes(unhex(infozip))
+	t.assert(err == nil && r.comment == "about it" && r.close() == nil, "comment")
+
+	// Something in front of the archive, such as a program that extracts it.
+	check_items(t, append([]u8("#!/bin/sh\n"), ...unhex(infozip)), items)
+
+	r, err = new_reader_bytes(unhex(infozip_stream))
+	t.assert(err == nil && len(r.entries) == 1 && r.entries[0].size == 7, "ZIP64")
+	data, err := contents(r.entries[0])
+	t.assert(err == nil && str(data) == "Hello!\n", "contents")
+
+	at = time.unix(1700000000, 0)
+	check_items(t, unhex(python), []Item{
+		Item{entry: Entry{name: "z.txt", method: .zstd, mode: 0x180, mod_time: at}, data: text},
+		Item{entry: Entry{name: "dös.txt", method: .store, mode: 0x124, mod_time: at}, data: []u8("dos")},
+	})
+}
+
+fn test_code_page(t *testing.T) void {
+	raw := make([]u8, 128)
+	for i := range 128 {
+		raw[i] = u8(128 + i)
+	}
+	t.assert(decode_name(raw, false) == code_page_437, "all characters")
+	t.assert(decode_name([]u8("名前"), false) == "名前", "UTF-8 without the flag")
+	t.assert(decode_name([]u8{'a', 0x81}, false) == "aü", "mixed")
+}
+
+fn write_items(items []Item, stream bool) ([]u8, error) {
+	out := bytes.new_buffer(nil)
+	w := new_writer(out)
+	for _, item := range items {
+		if !stream {
+			try w.add_bytes(item.entry, item.data)
+			continue
+		}
+		try w.add(item.entry)
+		half := len(item.data) / 2
+		_ = try w.write(item.data[:half])
+		_ = try w.write(item.data[half:])
+	}
+	try w.close()
+	return out.bytes(), nil
+}
+
+fn test_round_trip(t *testing.T) void {
+	text := []u8(strings.repeat("text that repeats; ", 5000))
+	items := []Item{
+		Item{entry: Entry{name: "deflate", mode: 0x9ed, mod_time: time.unix(1700000001, 0)}, data: text},
+		Item{entry: Entry{name: "store", method: .store, mode: 1}, data: text},
+		Item{entry: Entry{name: "zstd", method: .zstd, mode: 1, comment: "größe"}, data: text},
+		Item{entry: Entry{name: "dir", kind: .directory, method: .store, mode: 0x1c0}},
+		Item{entry: Entry{name: "dir/ü/名前", mode: 1, mod_time: time.unix(-5, 0)}, data: text[:1000]},
+		Item{entry: Entry{name: "link", kind: .symlink, method: .store, mode: 0x1ff}, data: []u8("dir/ü")},
+		// Only the time of MS-DOS, which has a resolution of two seconds.
+		Item{entry: Entry{name: "later", mode: 1, mod_time: time.unix(4000000000, 0)}, data: text},
+		Item{entry: Entry{name: strings.repeat("n", 60000), mode: 1, comment: strings.repeat("c", 5000)}, data: text},
+	}
+	for _, stream := range []bool{false, true} {
+		archive, err := write_items(items, stream)
+		t.assert(err == nil, "write")
+		check_items(t, archive, items)
+	}
+
+	// Defaults, and what compression does not make smaller.
+	archive, err := write_items([]Item{
+		Item{entry: Entry{name: "f"}, data: []u8("short")},
+		Item{entry: Entry{name: "z", method: .zstd}},
+		Item{entry: Entry{name: "d", kind: .directory}},
+		Item{entry: Entry{name: "l", kind: .symlink}, data: []u8("f")},
+	}, false)
+	t.assert(err == nil, "write")
+	epoch := time.unix(0, 0)
+	check_items(t, archive, []Item{
+		Item{entry: Entry{name: "f", method: .store, mode: 0x1a4, mod_time: epoch}, data: []u8("short")},
+		Item{entry: Entry{name: "z", method: .store, mode: 0x1a4, mod_time: epoch}},
+		Item{entry: Entry{name: "d", kind: .directory, method: .store, mode: 0x1ed, mod_time: epoch}},
+		Item{entry: Entry{name: "l", kind: .symlink, method: .store, mode: 0x1ff, mod_time: epoch}, data: []u8("f")},
+	})
+
+	sizes := []i64{}
+	for _, level := range []i64{1, 9} {
+		out := bytes.new_buffer(nil)
+		w, err := new_writer_level(out, level)
+		t.assert(err == nil && w.add_bytes(Entry{name: "a"}, unhex(infozip + python)) == nil && w.close() == nil, "level")
+		sizes = append(sizes, out.len())
+	}
+	t.assert(sizes[0] >= sizes[1], "levels")
+	for _, level := range []i64{0, 10} {
+		_, err := new_writer_level(bytes.new_buffer(nil), level)
+		t.assert(err != nil, "invalid level")
+	}
+}
+
+// More entries than the fields without ZIP64 have room for.
+fn test_many_entries(t *testing.T) void {
+	out := bytes.new_buffer(nil)
+	w := new_writer(out)
+	for i := range 65536 {
+		name := str([]u8{'0' + u8(i >> 12), '0' + u8((i >> 6) & 63), '0' + u8(i & 63)})
+		if w.add_bytes(Entry{name: name}, nil) != nil {
+			t.assert(false, "add")
+			return
+		}
+	}
+	t.assert(w.close() == nil, "close")
+	r, err := new_reader_bytes(out.bytes())
+	t.assert(err == nil && len(r.entries) == 65536, "all entries")
+	entries, err := fs.read_dir(r, ".")
+	t.assert(err == nil && len(entries) == 65536, "directory")
+}
+
+fn test_invalid_entries(t *testing.T) void {
+	out := bytes.new_buffer(nil)
+	w := new_writer(out)
+	for _, entry := range []Entry{
+		Entry{}, Entry{name: "a\0"}, Entry{name: str([]u8{'a', 0xff})}, Entry{name: "a/"}, Entry{name: "a", kind: .other},
+		Entry{name: "a", method: .other}, Entry{name: "a", mode: 0x81a4}, Entry{name: strings.repeat("a", 65536)},
+		Entry{name: "a", comment: strings.repeat("a", 65536)}, Entry{name: "a", comment: str([]u8{0xff})},
+	} {
+		t.assert(w.add(entry) != nil && w.add_bytes(entry, nil) != nil && out.len() == 0, "invalid entry")
+	}
+	n, err := w.write([]u8("a"))
+	t.assert(n == 0 && err != nil, "contents without an entry")
+	t.assert(w.add_bytes(Entry{name: "d", kind: .directory}, []u8("a")) != nil, "contents of a directory")
+	t.assert(w.add(Entry{name: "d", kind: .directory}) == nil, "directory")
+	n, err = w.write([]u8("a"))
+	t.assert(n == 0 && err != nil, "contents of a directory")
+	t.assert(w.add_bytes(Entry{name: "f"}, []u8("ok")) == nil && w.close() == nil && w.close() == nil, "still usable")
+	n, err = w.write([]u8("a"))
+	t.assert(err != nil && w.add(Entry{name: "g"}) != nil, "closed")
+	r, err := new_reader_bytes(out.bytes())
+	t.assert(err == nil && len(r.entries) == 2, "read back")
+
+	w = new_writer(&FailingWriter{})
+	t.assert(w.add(Entry{name: "a"}) == io.short_write() && w.close() == io.short_write(), "error of the output")
+	_, err = (&Entry{name: "a"}).open()
+	t.assert(err != nil, "entry without an archive")
+}
+
+type FailingWriter struct {}
+
+fn (f *FailingWriter) write(_ []u8) (i64, error) {
+	return 0, io.short_write()
+}
+
+fn test_damaged_contents(t *testing.T) void {
+	order := binary.little_endian()
+	archive := unhex(infozip)
+	index := strings.index(str(archive), "PK" + str([]u8{1, 2}))
+	fail := (at i64, value u8, expected error, message str) => {
+		data := append([]u8{}, ...archive)
+		data[at] = value
+		r, err := new_reader_bytes(data)
+		t.assert(err == nil, message)
+		if err != nil {
+			return
+		}
+		_, err = contents(r.entries[0])
+		t.assert(err != nil && (expected == nil || err == expected), message)
+		// The others are not affected.
+		data, err = contents(r.entries[2])
+		t.assert(err == nil && len(data) == 520, "other entries")
+	}
+	fail(index + 8, 1, nil, "encrypted")
+	fail(index + 10, 12, nil, "unsupported method")
+	fail(index + 16, 0, err_checksum(), "checksum")
+	fail(index + 24, 6, err_format(), "size of a stored file")
+	fail(index + 21, 1, err_format(), "data of other entries")
+	fail(index + 42, 1, err_format(), "position")
+	fail(28, 100, err_format(), "data after the entry")
+
+	// Contents that are longer or shorter than the index says.
+	second := index + 46 + 9 + 24 + 46 + 2 + 24
+	t.assert(order.u32(archive[second:]) == directory_signature && order.u32(archive[second + 24:]) == 520, "position")
+	for _, size := range []u32{519, 521, 0} {
+		data := append([]u8{}, ...archive)
+		order.put_u32(data[second + 24:], size)
+		r, err := new_reader_bytes(data)
+		t.assert(err == nil, "open")
+		got, err := contents(r.entries[2])
+		t.assert(err != nil && len(got) <= i64(size), "wrong size")
+	}
+
+	// Two entries with the same data.
+	data := append([]u8{}, ...archive)
+	order.put_u32(data[second + 42:], 0)
+	r, err := new_reader_bytes(data)
+	t.assert(err == nil, "open")
+	_, first := contents(r.entries[0])
+	_, other := contents(r.entries[2])
+	t.assert(first != nil || other != nil, "shared data")
+}
+
+fn test_damaged_archives(t *testing.T) void {
+	for _, fixture := range []str{infozip_stream, python} {
+		archive := unhex(fixture)
+		for size := range len(archive) {
+			_, err := new_reader_bytes(archive[:size])
+			t.assert(err == err_format(), "truncated")
+		}
+	}
+	_, err := new_reader_bytes([]u8(strings.repeat("no archive ", 10000)))
+	t.assert(err == err_format(), "no archive")
+
+	archive := unhex(python)
+	end := len(archive) - end_size
+	archive[end + 4] = 1
+	_, err = new_reader_bytes(archive)
+	t.assert(err != nil && strings.contains(err.error(), "several parts"), "several parts")
+	archive[end + 4] = 0
+	archive[end + 10] = 3
+	_, err = new_reader_bytes(archive)
+	t.assert(err == err_format(), "number of entries")
+}
+
+fn test_reading_in_parts(t *testing.T) void {
+	r, err := new_reader_bytes(unhex(infozip))
+	t.assert(err == nil, "open")
+	e := r.entries[2]
+	f, err := e.open()
+	t.assert(err == nil, "open")
+	buf := make([]u8, 7)
+	total := 0
+	for total < e.size {
+		n, err := f.read(buf)
+		t.assert(err == nil && n > 0, "read")
+		if err != nil || n == 0 {
+			return
+		}
+		total += n
+	}
+	n, err := f.read(buf)
+	t.assert(n == 0 && err == io.eof(), "end")
+	t.assert(f.close() == nil, "close")
+	n, err = f.read(buf)
+	t.assert(n == 0 && err != nil && err != io.eof(), "closed")
+
+	// Even who does not read on after the last byte notices wrong contents.
+	e.checksum++
+	f, err = e.open()
+	t.assert(err == nil, "open")
+	n, err = f.read(make([]u8, 520))
+	for err == nil && n > 0 && n < 520 {
+		more := 0
+		more, err = f.read(make([]u8, 520 - n))
+		n += more
+	}
+	t.assert(n == 520 && err == err_checksum(), "checksum with the last byte")
+}
+
+fn test_filesystem(t *testing.T) void {
+	archive, err := write_items([]Item{
+		Item{entry: Entry{name: "b/deep/file.txt", mod_time: time.unix(1700000000, 0)}, data: []u8("deep")},
+		Item{entry: Entry{name: "a.txt"}, data: []u8("old")},
+		Item{entry: Entry{name: "a.txt", mode: 0x180}, data: []u8("new!")},
+		Item{entry: Entry{name: "b", kind: .directory, mode: 0x1c0}},
+		// Not only a file.
+		Item{entry: Entry{name: "c"}, data: []u8("file")},
+		Item{entry: Entry{name: "c/d"}, data: []u8("d")},
+		Item{entry: Entry{name: "link", kind: .symlink}, data: []u8("a.txt")},
+		// Not in the filesystem.
+		Item{entry: Entry{name: "../up"}},
+		Item{entry: Entry{name: "/etc/passwd"}},
+		Item{entry: Entry{name: "x//y"}},
+		Item{entry: Entry{name: strings.repeat("p/", 2048) + "p"}},
+	}, false)
+	t.assert(err == nil, "write")
+	r, err := new_reader_bytes(archive)
+	t.assert(err == nil && len(r.entries) == 11, "open")
+
+	seen := ""
+	err = fs.walk_dir(r, ".", (path, d, err) => {
+		try err
+		seen += path
+		if d.is_dir {
+			seen += "/"
+		}
+		seen += " "
+		return nil
+	})
+	t.assert(err == nil && seen == "./ a.txt b/ b/deep/ b/deep/file.txt c/ c/d link ", "walk")
+
+	data, err := fs.read_file(r, "a.txt")
+	t.assert(err == nil && str(data) == "new!", "the last of several files")
+	info, err := fs.stat(r, "a.txt")
+	t.assert(err == nil && info.name == "a.txt" && info.size == 4 && info.mode == 0x8180 && !info.is_dir, "file")
+	info, err = fs.stat(r, "b")
+	t.assert(err == nil && info.is_dir && info.mode == 0x41c0, "directory")
+	info, err = fs.stat(r, "b/deep")
+	t.assert(err == nil && info.is_dir && info.name == "deep", "directory without an entry")
+	info, err = fs.stat(r, "link")
+	t.assert(err == nil && info.is_symlink && info.mode & os.mode_type_mask == os.mode_symlink, "link")
+
+	for _, path := range []str{"none", "b/none", "a.txt/x", "../up", "/etc/passwd", ""} {
+		_, err := fs.open(r, path)
+		t.assert(err != nil, "open " + path)
+		_, err = fs.stat(r, path)
+		t.assert(err != nil, "stat " + path)
+	}
+	_, err = r.read_dir("a.txt")
+	t.assert(err != nil, "not a directory")
+	f, err := fs.open(r, "b")
+	t.assert(err == nil, "open a directory")
+	n, err := f.read(make([]u8, 1))
+	t.assert(n == 0 && err != nil && f.close() == nil && f.close() != nil, "a directory has no contents")
+
+	// Everything can be added to another archive, except links.
+	files, err := fs.new_mem_fs(map[str]fs.MemEntry{
+		"dir/large": fs.MemEntry{data: make([]u8, small_file + 1)},
+		"small": fs.MemEntry{data: []u8("small")},
+	})
+	t.assert(err == nil, "files")
+	out := bytes.new_buffer(nil)
+	w := new_writer(out)
+	t.assert(w.add_fs(files) == nil && w.close() == nil, "add")
+	r, err = new_reader_bytes(out.bytes())
+	t.assert(err == nil && len(r.entries) == 3, "open")
+	data, err = fs.read_file(r, "dir/large")
+	t.assert(err == nil && len(data) == small_file + 1 && out.len() < 10000, "large file")
+	data, err = fs.read_file(r, "small")
+	t.assert(err == nil && str(data) == "small", "small file")
+}
+
+fn test_files_and_tasks(t *testing.T) void {
+	path := t.temp_dir() + "/test.zip"
+	t.assert(os.write_file(path, unhex(infozip), 0x1a4) == nil, "write")
+	r, err := open(path)
+	t.assert(err == nil, "open")
+	if err != nil {
+		return
+	}
+	results := make([]bool, 8)
+	err = task.scope(s => {
+		for i := range 8 {
+			s.spawn(() => {
+				for range 20 {
+					data, err := fs.read_file(r, "d/long.txt")
+					try err
+					if len(data) != 520 {
+						return err_format()
+					}
+				}
+				results[i] = true
+				return nil
+			})
+		}
+		return nil
+	})
+	t.assert(err == nil, "tasks")
+	for _, ok := range results {
+		t.assert(ok, "several tasks")
+	}
+	t.assert(r.close() == nil, "close")
+	_, err = fs.read_file(r, "hello.txt")
+	t.assert(err != nil, "closed")
+	_, err = open(path + "x")
+	t.assert(err != nil, "missing")
+
+	info, err := os.lstat(path)
+	entry := entry_of("x", info)
+	t.assert(err == nil && entry.kind == .file && entry.mode == 0x1a4 && entry.mod_time.equal(info.mod_time), "entry_of")
+	info, err = os.lstat("/dev/null")
+	t.assert(err == nil && entry_of("x", info).kind == .other, "device")
+}
+
+fn test_fuzz_reader(t *testing.T) void {
+	t.fuzz([][]u8{unhex(infozip), unhex(infozip_stream), unhex(python)}, data => {
+		r, err := new_reader_bytes(data)
+		if err != nil {
+			return
+		}
+		for _, e := range r.entries {
+			f, err := e.open()
+			if err != nil {
+				continue
+			}
+			buf := make([]u8, 4096)
+			total := 0
+			for total < 1 << 20 {
+				n, err := f.read(buf)
+				total += n
+				if err != nil {
+					t.assert(err != io.eof() || total == e.size, "size")
+					break
+				}
+			}
+			t.assert(total <= e.size, "no more than the size")
+		}
+		t.assert(fs.walk_dir(r, ".", (_, _, err) => err) == nil, "walk")
+	})
+}

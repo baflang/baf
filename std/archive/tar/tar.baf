@@ -1,0 +1,194 @@
+//! Reading and writing tar archives.
+//!
+//! A tar archive is a stream of files one after another, without compression or
+//! an index. Combine it with `compress/zstd` or `compress/gzip` for `.tar.zst` and
+//! `.tar.gz` files. To read single files of an archive, `archive/zip` is better.
+//!
+//! `Reader` accepts what common tools write: the POSIX formats ustar and pax,
+//! the GNU format with its long names and sparse files, and older ones. `Writer`
+//! writes ustar, and pax where an entry needs it.
+//!
+//! ```baf
+//! import (
+//!     "archive/tar"
+//!     "bytes"
+//!     "fmt"
+//!     "io"
+//! )
+//!
+//! fn main() error {
+//!     archive := bytes.new_buffer(nil)
+//!     w := tar.new_writer(archive)
+//!     try w.add_bytes(tar.Entry{name: "hello.txt"}, []u8("Hello!"))
+//!     try w.close()
+//!
+//!     r := tar.new_reader(archive)
+//!     for {
+//!         entry, err := r.next()
+//!         if err == io.eof() {
+//!             return nil
+//!         }
+//!         try err
+//!         fmt.printf("%s: %s\n", entry.name, str(try io.read_all(r)))
+//!     }
+//!     return nil
+//! }
+//! ```
+//!
+//! # Extracting archives from others
+//!
+//! Names and link targets are what the archive says, and it can say `/etc/passwd`
+//! or `../../.ssh/authorized_keys`. Before writing an entry below a directory,
+//! check its name with `filepath.is_local`. An archive can also have a symbolic link
+//! that leads out of the directory, followed by a file below it, so do not
+//! create links unless the archive is trusted.
+
+import (
+	"errors"
+	"os"
+	"time"
+)
+
+const block_size i64 = 512
+
+// The most that the extended header of an entry may take. Unlike contents,
+// it is held in memory.
+const max_header i64 = 1048576
+
+// What an entry is.
+pub type Kind enum {
+	file
+	directory
+	symlink
+	// Another name for a file that is earlier in the archive.
+	link
+	char_device
+	block_device
+	fifo
+}
+
+// A file or something else in an archive.
+pub type Entry struct {
+	// Path with slashes. Directories have no slash at the end.
+	pub name         str
+	pub kind         Kind
+	// Number of bytes of a file. A sparse file may be much larger than the
+	// archive, since that leaves out zeros.
+	pub size         i64
+	// Permission bits, with the ones for set-user-ID, set-group-ID and sticky. When
+	// writing, 0 stands for 0644, or 0755 for directories and 0777 for symbolic
+	// links.
+	pub mode         u32
+	// Archives that `Writer` makes have whole seconds.
+	pub mod_time     time.Time
+	// What a link refers to: for a symbolic link its target, and for `link`
+	// the name of the other entry.
+	pub link         str
+	// Owner of the file, as numbers and as names.
+	pub uid          i64
+	pub gid          i64
+	pub user         str
+	pub group        str
+	// Numbers of a device.
+	pub device_major i64
+	pub device_minor i64
+	// Other pax records, such as `SCHILY.xattr.user.comment` for an extended
+	// attribute, or nil.
+	pub attributes   map[str]str
+}
+
+// Returns an entry for a file with metadata from `os.lstat`. The target of a
+// symbolic link has to be added.
+pub fn entry_of(name str, info os.FileInfo) Entry {
+	kind := Kind.file
+	switch info.mode & os.mode_type_mask {
+	case os.mode_dir:
+		kind = .directory
+	case os.mode_symlink:
+		kind = .symlink
+	case os.mode_char_device:
+		kind = .char_device
+	case os.mode_block_device:
+		kind = .block_device
+	case os.mode_fifo:
+		kind = .fifo
+	}
+	entry := Entry{
+		name: name,
+		kind: kind,
+		mode: info.mode & os.mode_perm_mask,
+		mod_time: info.mod_time,
+		uid: i64(info.uid),
+		gid: i64(info.gid),
+	}
+	switch kind {
+	case .file:
+		entry.size = info.size
+	case .char_device, .block_device:
+		entry.device_major = i64(((info.rdev >> 8) & 0xfff) | ((info.rdev >> 32) & 0xfffff000))
+		entry.device_minor = i64((info.rdev & 0xff) | ((info.rdev >> 12) & 0xffffff00))
+	default:
+	}
+	return entry
+}
+
+type HeaderError struct {}
+
+pub fn (e *HeaderError) error() str {
+	return "tar: invalid header"
+}
+
+var header_error HeaderError
+
+// Returns the error for data that is not a tar archive, or a damaged one.
+pub fn err_header() error {
+	return &header_error
+}
+
+fn closed() error {
+	return errors.new("tar: archive is closed")
+}
+
+// Names of the pax records for the fields of an entry.
+const pax_path str = "path"
+const pax_link str = "linkpath"
+const pax_size str = "size"
+const pax_uid str = "uid"
+const pax_gid str = "gid"
+const pax_user str = "uname"
+const pax_group str = "gname"
+const pax_mod_time str = "mtime"
+const pax_sparse str = "GNU.sparse."
+
+// Reports whether a pax record is for a field rather than one of the
+// attributes.
+fn is_field(key str) bool {
+	switch key {
+	case pax_path, pax_link, pax_size, pax_uid, pax_gid, pax_user, pax_group, pax_mod_time:
+		return true
+	}
+	return false
+}
+
+// Returns the sum of the bytes of a header, with spaces for the sum itself.
+// Some old programs added them as signed numbers, which is the second result.
+fn header_sums(block []u8) (i64, i64) {
+	unsigned := i64(0)
+	signed := i64(0)
+	for i, b := range block[:block_size] {
+		if i >= 148 && i < 156 {
+			b = ' '
+		}
+		unsigned += i64(b)
+		signed += i64(b)
+		if b >= 128 {
+			signed -= 256
+		}
+	}
+	return unsigned, signed
+}
+
+// Returns how many bytes follow size bytes up to a whole block.
+fn padding_of(size i64) i64 {
+	return (block_size - size % block_size) % block_size
+}

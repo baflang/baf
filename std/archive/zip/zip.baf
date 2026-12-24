@@ -1,0 +1,185 @@
+//! Reading and writing ZIP archives.
+//!
+//! An archive has an index, so `Reader` can open any file in it without reading
+//! the others. It is also an `fs.FS`, which is how to serve or walk an archive like a
+//! directory. `Writer` writes a new archive to a stream.
+//!
+//! ```baf
+//! import (
+//!     "archive/zip"
+//!     "bytes"
+//!     "fmt"
+//!     "io/fs"
+//! )
+//!
+//! fn main() error {
+//!     out := bytes.new_buffer(nil)
+//!     w := zip.new_writer(out)
+//!     try w.add_bytes(zip.Entry{name: "docs/hello.txt"}, []u8("Hello!"))
+//!     try w.close()
+//!
+//!     r := try zip.new_reader_bytes(out.bytes())
+//!     for _, entry := range r.entries {
+//!         fmt.printf("%s has %d bytes\n", entry.name, entry.size)
+//!     }
+//!     fmt.println(str(try fs.read_file(r, "docs/hello.txt")))
+//!     return nil
+//! }
+//! ```
+//!
+//! Files that are stored as they are or compressed with DEFLATE or Zstandard can
+//! be read. Few other programs can read Zstandard, so writing it is a choice for
+//! each entry. ZIP64 is supported, for archives and files of any size. Encryption
+//! and archives in several parts are not.
+//!
+//! # Archives from others
+//!
+//! Names in `entries` are what the archive says, such as `../../.bashrc`. Before
+//! writing an entry below a directory, check its name with `filepath.is_local`, and
+//! do not create symbolic links. As a filesystem, an archive only has what has
+//! a valid path.
+//!
+//! A small archive can hold very large files. Reading an entry never returns
+//! more than its `size`, so check that before reading all of it into memory.
+
+import (
+	"errors"
+	"os"
+	"time"
+)
+
+// What an entry is.
+pub type Kind enum {
+	file
+	directory
+	// The contents are the target.
+	symlink
+	// Devices and the like, without contents.
+	other
+}
+
+// How an entry is compressed.
+pub type Method enum {
+	deflate
+	// Not at all.
+	store
+	zstd
+	// Something else, which cannot be opened.
+	other
+}
+
+// A file or something else in an archive.
+pub type Entry struct {
+	// Path with slashes. Directories have no slash at the end.
+	pub name            str
+	pub kind            Kind
+	pub method          Method
+	// Permission bits. When writing, 0 stands for 0644, or 0755 for
+	// directories and 0777 for symbolic links.
+	pub mode            u32
+	// Last modification, in whole seconds if `Writer` made the archive. Some
+	// programs only store the local time without saying of which zone. This
+	// is then taken as UTC.
+	pub mod_time        time.Time
+	pub comment         str
+	// Number of bytes of the contents. `Writer` finds out this and what follows
+	// by itself.
+	pub size            i64
+	pub compressed_size i64
+	// CRC-32 of the contents.
+	pub checksum        u32
+
+	archive   *Reader
+	// The name as it is stored, and where the entry starts.
+	raw_name  str
+	offset    i64
+	// Where the next one starts.
+	end       i64
+	encrypted bool
+}
+
+// Returns an entry for a file with metadata from `os.lstat`.
+pub fn entry_of(name str, info os.FileInfo) Entry {
+	return Entry{
+		name: name,
+		kind: kind_of(info.mode),
+		mode: info.mode & os.mode_perm_mask,
+		mod_time: info.mod_time,
+	}
+}
+
+fn kind_of(mode u32) Kind {
+	switch mode & os.mode_type_mask {
+	case 0, os.mode_regular:
+		return .file
+	case os.mode_dir:
+		return .directory
+	case os.mode_symlink:
+		return .symlink
+	}
+	return .other
+}
+
+type FormatError struct {}
+
+pub fn (e *FormatError) error() str {
+	return "zip: not a valid archive"
+}
+
+type ChecksumError struct {}
+
+pub fn (e *ChecksumError) error() str {
+	return "zip: invalid checksum"
+}
+
+var format_error FormatError
+var checksum_error ChecksumError
+
+// Returns the error for data that is not a ZIP archive, or a damaged one.
+pub fn err_format() error {
+	return &format_error
+}
+
+// Returns the error for contents that do not match their checksum.
+pub fn err_checksum() error {
+	return &checksum_error
+}
+
+fn closed() error {
+	return errors.new("zip: already closed")
+}
+
+const file_signature u32 = 0x04034b50
+const descriptor_signature u32 = 0x08074b50
+const directory_signature u32 = 0x02014b50
+const end_signature u32 = 0x06054b50
+const end64_signature u32 = 0x06064b50
+const locator_signature u32 = 0x07064b50
+
+const file_header_size i64 = 30
+const directory_header_size i64 = 46
+const end_size i64 = 22
+const end64_size i64 = 56
+const locator_size i64 = 20
+
+// Numbers that stand for ones in a ZIP64 field.
+const max16 i64 = 0xffff
+const max32 i64 = 0xffffffff
+
+const flag_encrypted u16 = 1
+const flag_descriptor u16 = 8
+const flag_utf8 u16 = 0x800
+
+const method_store u16 = 0
+const method_deflate u16 = 8
+const method_zstd u16 = 93
+
+const extra_zip64 u16 = 1
+const extra_ntfs u16 = 0x000a
+const extra_timestamp u16 = 0x5455
+const extra_unix u16 = 0x5855
+
+// The upper byte of the version that made an entry says what its attributes
+// mean.
+const system_unix u16 = 3
+const system_macos u16 = 19

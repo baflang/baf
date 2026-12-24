@@ -1,0 +1,494 @@
+import (
+	"cmp"
+	"compress/flate"
+	"compress/zstd"
+	"encoding/binary"
+	"encoding/utf8"
+	"errors"
+	"hash/crc32"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// An open archive. Several tasks can use it at the same time.
+pub type Reader struct {
+	// Everything in the archive, in the order of its index.
+	pub entries []*Entry
+	// The comment of the whole archive.
+	pub comment str
+	input       io.ReaderAt
+	file        *os.File
+	// What the archive starts after, such as a program that extracts it.
+	base        i64
+	// The index starts here, after all entries.
+	end         i64
+	nodes_once  sync.Once
+	nodes       map[str]*Node
+}
+
+type Bytes struct {
+	data []u8
+}
+
+fn (b *Bytes) read_at(buf []u8, offset i64) (i64, error) {
+	if offset < 0 || offset > len(b.data) {
+		return 0, io.eof()
+	}
+	n := copy(buf, b.data[offset:])
+	if n < len(buf) {
+		return n, io.eof()
+	}
+	return n, nil
+}
+
+// Opens the archive at a path. It has to be closed.
+pub fn open(path str) (*Reader, error) {
+	file := try os.open(path)
+	info, err := file.stat()
+	if err != nil {
+		_ = file.close()
+		return nil, err
+	}
+	r, err := new_reader(file, info.size)
+	if err != nil {
+		_ = file.close()
+		return nil, err
+	}
+	r.file = file
+	return r, nil
+}
+
+// Opens an archive in memory, which must not change while it is used.
+pub fn new_reader_bytes(data []u8) (*Reader, error) {
+	return new_reader(&Bytes{data: data}, len(data))
+}
+
+// Opens an archive of size bytes. This reads the index, and later reads get
+// what is needed from input.
+pub fn new_reader(input io.ReaderAt, size i64) (*Reader, error) {
+	r := &Reader{input: input}
+	try r.read_directory(size)
+	return r, nil
+}
+
+// Closes the file if `open` opened the archive. Entries cannot be read after that.
+pub fn (r *Reader) close() error {
+	if r.file == nil {
+		return nil
+	}
+	return r.file.close()
+}
+
+fn (r *Reader) read_exactly(offset i64, size i64) ([]u8, error) {
+	buf := make([]u8, size)
+	n, err := r.input.read_at(buf, offset)
+	if n < size {
+		if err == nil || err == io.eof() {
+			return nil, err_format()
+		}
+		return nil, err
+	}
+	return buf, nil
+}
+
+fn (r *Reader) read_directory(size i64) error {
+	order := binary.little_endian()
+	// The end of an archive is a record of 22 bytes and a comment.
+	tail_size := end_size + max16
+	if tail_size > size {
+		tail_size = size
+	}
+	tail := try r.read_exactly(size - tail_size, tail_size)
+	at := len(tail) - end_size
+	for at >= 0 {
+		if order.u32(tail[at:]) == end_signature && i64(order.u16(tail[at + 20:])) <= len(tail) - at - end_size {
+			break
+		}
+		at--
+	}
+	if at < 0 {
+		return err_format()
+	}
+	record := tail[at:]
+	r.comment = decode_name(record[end_size:end_size + i64(order.u16(record[20:]))], false)
+	disk := i64(order.u16(record[4:]))
+	directory_disk := i64(order.u16(record[6:]))
+	count := i64(order.u16(record[10:]))
+	directory_size := i64(order.u32(record[12:]))
+	directory_offset := i64(order.u32(record[16:]))
+	end := size - len(tail) + at
+	is_zip64 := false
+
+	if end >= locator_size + end64_size {
+		locator := try r.read_exactly(end - locator_size, locator_size)
+		if order.u32(locator) == locator_signature {
+			// If something is in front of the archive, the stated offset is
+			// wrong, but the record is usually just before the locator.
+			record_at := i64(order.u64(locator[8:]))
+			record64 := []u8{}
+			if record_at >= 0 && record_at <= end - locator_size - end64_size {
+				record64 = try r.read_exactly(record_at, end64_size)
+			}
+			if len(record64) == 0 || order.u32(record64) != end64_signature {
+				record_at = end - locator_size - end64_size
+				record64 = try r.read_exactly(record_at, end64_size)
+			}
+			if order.u32(record64) != end64_signature {
+				return err_format()
+			}
+			is_zip64 = true
+			disk = i64(order.u32(record64[16:]))
+			directory_disk = i64(order.u32(record64[20:]))
+			count = i64(order.u64(record64[32:]))
+			directory_size = i64(order.u64(record64[40:]))
+			directory_offset = i64(order.u64(record64[48:]))
+			end = record_at
+		}
+	}
+	if directory_offset == max32 && !is_zip64 && directory_size <= end {
+		// Some programs refer to a ZIP64 record without writing it.
+		directory_offset = end - directory_size
+	}
+	if disk != 0 || directory_disk != 0 {
+		return errors.new("zip: archives in several parts are not supported")
+	}
+	if directory_size < 0 || directory_offset < 0 || directory_size > end || directory_offset > end - directory_size {
+		return err_format()
+	}
+	r.end = end - directory_size
+	r.base = r.end - directory_offset
+	directory := try r.read_exactly(r.end, directory_size)
+	if r.base > 0 && (len(directory) < 4 || order.u32(directory) != directory_signature) {
+		// Something is between the index and its end instead.
+		r.base = 0
+		r.end = directory_offset
+		directory = try r.read_exactly(r.end, directory_size)
+	}
+
+	for len(directory) >= 4 && order.u32(directory) == directory_signature {
+		entry, used := try r.parse_entry(directory)
+		r.entries = append(r.entries, entry)
+		directory = directory[used:]
+	}
+	found := len(r.entries)
+	if found != count && (is_zip64 || found & max16 != count) {
+		return err_format()
+	}
+	r.set_ends()
+	return nil
+}
+
+// Parses an entry at the start of data. Returns the size of its record.
+fn (r *Reader) parse_entry(data []u8) (*Entry, i64, error) {
+	order := binary.little_endian()
+	if len(data) < directory_header_size {
+		return nil, 0, err_format()
+	}
+	system := order.u16(data[4:]) >> 8
+	flags := order.u16(data[8:])
+	name_size := i64(order.u16(data[28:]))
+	extra_size := i64(order.u16(data[30:]))
+	comment_size := i64(order.u16(data[32:]))
+	attributes := order.u32(data[38:])
+	used := directory_header_size + name_size + extra_size + comment_size
+	if used > len(data) {
+		return nil, 0, err_format()
+	}
+	raw_name := data[directory_header_size:directory_header_size + name_size]
+	extra := data[directory_header_size + name_size:used - comment_size]
+
+	e := &Entry{
+		archive: r,
+		raw_name: str(raw_name),
+		name: decode_name(raw_name, flags & flag_utf8 != 0),
+		comment: decode_name(data[used - comment_size:used], flags & flag_utf8 != 0),
+		checksum: order.u32(data[16:]),
+		compressed_size: i64(order.u32(data[20:])),
+		size: i64(order.u32(data[24:])),
+		offset: i64(order.u32(data[42:])),
+		encrypted: flags & flag_encrypted != 0,
+		mod_time: from_dos_time(order.u16(data[14:]), order.u16(data[12:])),
+	}
+	switch order.u16(data[10:]) {
+	case method_store:
+		e.method = .store
+	case method_deflate:
+		e.method = .deflate
+	case method_zstd:
+		e.method = .zstd
+	default:
+		e.method = .other
+	}
+	if !parse_extra(e, extra) || e.size < 0 || e.compressed_size < 0 || e.offset < 0 || e.offset > r.end - r.base {
+		return nil, 0, err_format()
+	}
+
+	mode := attributes >> 16
+	is_directory := strings.has_suffix(e.name, "/")
+	if (system == system_unix || system == system_macos) && mode != 0 {
+		e.mode = mode & os.mode_perm_mask
+		e.kind = kind_of(mode)
+	} else {
+		// The attributes of MS-DOS: bit 0 is read-only, and bit 4 is a
+		// directory.
+		is_directory = is_directory || attributes & 16 != 0
+		e.mode = 0x1a4 // 0644
+		if is_directory {
+			e.mode = 0x1ed // 0755
+		}
+		if attributes & 1 != 0 {
+			e.mode = e.mode & 0x16d // 0555
+		}
+	}
+	if is_directory {
+		e.kind = .directory
+		for len(e.name) > 1 && strings.has_suffix(e.name, "/") {
+			e.name = e.name[:len(e.name) - 1]
+		}
+	}
+	if e.name == "" || strings.index_byte(e.name, 0) >= 0 {
+		return nil, 0, err_format()
+	}
+	return e, used, nil
+}
+
+// Finds out where each entry has to end. Archives whose entries share data can
+// expand to far more than would be possible otherwise, so `Entry.open` refuses those.
+fn (r *Reader) set_ends() void {
+	entries := slices.clone(r.entries)
+	slices.sort_func(entries, (a *Entry, b *Entry) => cmp.compare(a.offset, b.offset))
+	end := r.end - r.base
+	for i := len(entries) - 1; i >= 0; i-- {
+		entries[i].end = end
+		end = entries[i].offset
+	}
+}
+
+// Reads the extra fields that matter. Returns false if they are not valid.
+fn parse_extra(e *Entry, extra []u8) bool {
+	order := binary.little_endian()
+	// Only a size can be this by chance.
+	needs_compressed_size := e.compressed_size == max32
+	needs_offset := e.offset == max32
+	// Of several times, use the most precise.
+	time_rank := 0
+	for len(extra) >= 4 {
+		id := order.u16(extra)
+		size := i64(order.u16(extra[2:]))
+		if size > len(extra) - 4 {
+			// Some programs pad with something else.
+			break
+		}
+		field := extra[4:4 + size]
+		extra = extra[4 + size:]
+		switch id {
+		case extra_zip64:
+			for _, number := range []*i64{&e.size, &e.compressed_size, &e.offset} {
+				if *number != max32 {
+					continue
+				}
+				if len(field) < 8 {
+					return false
+				}
+				*number = i64(order.u64(field))
+				field = field[8:]
+			}
+			needs_compressed_size = false
+			needs_offset = false
+		case extra_ntfs:
+			// In units of 100 ns since 1601.
+			if size >= 16 && order.u16(field[4:]) == 1 {
+				ticks := i64(order.u64(field[8:]) >> 1)
+				seconds := ticks / 5000000
+				e.mod_time = time.unix(seconds - 11644473600, i64(order.u64(field[8:]) % 10000000) * 100)
+				time_rank = 3
+			}
+		case extra_timestamp:
+			if size >= 5 && field[0] & 1 != 0 && time_rank < 2 {
+				e.mod_time = time.unix(i64(i32(order.u32(field[1:]))), 0)
+				time_rank = 2
+			}
+		case extra_unix:
+			if size >= 8 && time_rank < 1 {
+				e.mod_time = time.unix(i64(i32(order.u32(field[4:]))), 0)
+				time_rank = 1
+			}
+		}
+	}
+	return !needs_compressed_size && !needs_offset
+}
+
+// Returns the time for a date and time of MS-DOS, or 1970 if there is none.
+fn from_dos_time(date u16, clock u16) time.Time {
+	day := time.Date{year: 1980 + i64(date >> 9), month: i64((date >> 5) & 15), day: i64(date & 31)}
+	if !day.is_valid() {
+		return time.unix(0, 0)
+	}
+	seconds := i64(clock >> 11) * 3600 + i64((clock >> 5) & 63) * 60 + i64(clock & 31) * 2
+	return time.unix(day.days_since(time.Date{year: 1970, month: 1, day: 1}) * 86400 + seconds, 0)
+}
+
+// The characters of code page 437 from 128 on. The last one is a no-break space.
+const code_page_437 str = "ÇüéâäàåçêëèïîìÄÅÉæÆôöòûùÿÖÜ¢£¥₧ƒáíóúñÑªº¿⌐¬½¼¡«»░▒▓│┤╡╢╖╕╣║╗╝╜╛┐└┴┬├─┼╞╟╚╔╩╦╠═╬╧╨╤╥╙╘╒╓╫╪┘┌█▄▌▐▀αßΓπΣσµτΦΘΩδ∞φε∩≡±≥≤⌠⌡÷≈°∙·√ⁿ²■ "
+
+// Returns text as UTF-8. The format says that it is in code page 437 unless a
+// flag is set, but many programs write UTF-8 without the flag.
+fn decode_name(raw []u8, is_utf8 bool) str {
+	if is_utf8 || utf8.valid(raw) {
+		return str(raw)
+	}
+	characters := []i64{}
+	rest := code_page_437
+	for len(rest) > 0 {
+		character, width := utf8.decode_string(rest)
+		characters = append(characters, character)
+		rest = rest[width:]
+	}
+	out := []u8{}
+	for _, b := range raw {
+		character := i64(b)
+		if b >= 128 {
+			character = characters[b - 128]
+		}
+		out = utf8.append_encode(out, character)
+	}
+	return str(out)
+}
+
+// The part of an archive with the data of an entry.
+type Section struct {
+	input  io.ReaderAt
+	offset i64
+	left   i64
+}
+
+fn (s *Section) read(buf []u8) (i64, error) {
+	if s.left == 0 {
+		return 0, io.eof()
+	}
+	if len(buf) > s.left {
+		buf = buf[:s.left]
+	}
+	n, err := s.input.read_at(buf, s.offset)
+	s.offset += n
+	s.left -= n
+	if err == io.eof() {
+		// The archive became shorter.
+		err = nil
+		if n < len(buf) {
+			err = io.unexpected_eof()
+		}
+	}
+	return n, err
+}
+
+// Reads the contents of an entry and checks them.
+type EntryReader struct {
+	source   io.Reader
+	left     i64
+	crc      u32
+	expected u32
+	// What further reads return, once something has.
+	err      error
+}
+
+// Returns a reader of the contents, which has to be closed. Several entries can
+// be open at the same time. The last read returns `err_checksum()` if the
+// contents do not match their checksum, so data is only known to be intact
+// after everything has been read.
+pub fn (e *Entry) open() (io.ReadCloser, error) {
+	r := e.archive
+	if r == nil {
+		return nil, errors.new("zip: entry is not from an archive")
+	}
+	if e.encrypted {
+		return nil, errors.new("zip: " + e.name + " is encrypted")
+	}
+	if e.method == .other {
+		return nil, errors.new("zip: " + e.name + " is compressed with an unsupported method")
+	}
+	// The extra fields here can differ from those in the index.
+	order := binary.little_endian()
+	header := try r.read_exactly(r.base + e.offset, file_header_size)
+	if order.u32(header) != file_signature {
+		return nil, err_format()
+	}
+	start := e.offset + file_header_size + i64(order.u16(header[26:])) + i64(order.u16(header[28:]))
+	if e.compressed_size > e.end - start || (e.method == .store && e.compressed_size != e.size) {
+		return nil, err_format()
+	}
+	var source io.Reader = &Section{input: r.input, offset: r.base + start, left: e.compressed_size}
+	switch e.method {
+	case .deflate:
+		source = flate.new_reader(source)
+	case .zstd:
+		source = zstd.new_reader(source)
+	default:
+	}
+	return &EntryReader{source: source, left: e.size, expected: e.checksum}, nil
+}
+
+pub fn (r *EntryReader) read(buf []u8) (i64, error) {
+	if r.err != nil {
+		return 0, r.err
+	}
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	n := 0
+	var err error
+	if r.left > 0 {
+		if len(buf) > r.left {
+			buf = buf[:r.left]
+		}
+		n, err = r.source.read(buf)
+		r.crc = crc32.update(r.crc, crc32.ieee_table(), buf[:n])
+		r.left -= n
+	}
+	if err == nil && r.left == 0 {
+		err = r.check_end()
+	} else if err == io.eof() {
+		err = io.unexpected_eof()
+		if r.left == 0 {
+			err = r.check()
+		}
+	}
+	r.err = err
+	if n > 0 && err == io.eof() {
+		return n, nil
+	}
+	return n, err
+}
+
+// Checks that nothing follows the last byte.
+fn (r *EntryReader) check_end() error {
+	buf := make([]u8, 1)
+	for {
+		n, err := r.source.read(buf)
+		if n > 0 {
+			return err_format()
+		}
+		if err == io.eof() {
+			return r.check()
+		}
+		try err
+	}
+	return nil
+}
+
+fn (r *EntryReader) check() error {
+	if r.crc != r.expected {
+		return err_checksum()
+	}
+	return io.eof()
+}
+
+pub fn (r *EntryReader) close() error {
+	r.err = closed()
+	r.source = nil
+	return nil
+}

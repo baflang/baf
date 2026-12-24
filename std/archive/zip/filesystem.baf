@@ -1,0 +1,183 @@
+import (
+	"io"
+	"io/fs"
+	"os"
+	"slices"
+	"strings"
+)
+
+// Longer paths are not part of the filesystem. All systems have such a limit,
+// and here it bounds the work for directories in directories.
+const max_path i64 = 4096
+
+const err_noent i64 = 2
+const err_badf i64 = 9
+const err_notdir i64 = 20
+const err_isdir i64 = 21
+const err_invalid i64 = 22
+
+type Node struct {
+	info     os.FileInfo
+	// The entry, if it has contents.
+	entry    *Entry
+	children []os.DirEntry
+}
+
+type File struct {
+	node   *Node
+	path   str
+	reader io.ReadCloser
+}
+
+fn path_error(op str, path str, code i64) error {
+	return &os.PathError{op: op, path: path, code: code}
+}
+
+fn parent_path(path str) str {
+	i := strings.last_index_byte(path, '/')
+	if i < 0 {
+		return "."
+	}
+	return path[:i]
+}
+
+fn new_directory(path str) *Node {
+	node := new(Node)
+	node.info.name = path[strings.last_index_byte(path, '/') + 1:]
+	node.info.mode = os.mode_dir | 0x1ed // 0755
+	node.info.is_dir = true
+	return node
+}
+
+fn new_node(e *Entry) *Node {
+	node := new_directory(e.name)
+	node.info.mod_time = e.mod_time
+	node.info.mode = os.mode_dir | e.mode
+	if e.kind != .directory {
+		node.entry = e
+		node.info.is_dir = false
+		node.info.is_symlink = e.kind == .symlink
+		node.info.size = e.size
+		switch e.kind {
+		case .file:
+			node.info.mode = os.mode_regular | e.mode
+		case .symlink:
+			node.info.mode = os.mode_symlink | e.mode
+		default:
+			node.info.mode = os.mode_fifo | e.mode
+		}
+	}
+	return node
+}
+
+fn (r *Reader) build_nodes() void {
+	nodes := map[str]*Node{".": new_directory(".")}
+	for _, e := range r.entries {
+		if len(e.name) > max_path || !fs.valid_path(e.name) || e.name == "." {
+			continue
+		}
+		node, exists := nodes[e.name]
+		// Of entries with the same name, the last one counts, like when
+		// extracting an archive. What has something in it is a directory.
+		if !exists || !node.info.is_dir || e.kind == .directory {
+			nodes[e.name] = new_node(e)
+		}
+		for path := parent_path(e.name); path != "."; path = parent_path(path) {
+			node, exists := nodes[path]
+			if exists && node.info.is_dir {
+				break
+			}
+			nodes[path] = new_directory(path)
+		}
+	}
+	for path, node := range nodes {
+		if path != "." {
+			parent := nodes[parent_path(path)]
+			parent.children = append(parent.children, os.DirEntry{
+				name: node.info.name, is_dir: node.info.is_dir, is_symlink: node.info.is_symlink,
+				kind: node.info.mode & os.mode_type_mask,
+			})
+		}
+	}
+	for _, node := range nodes {
+		slices.sort_func(node.children, (a os.DirEntry, b os.DirEntry) => strings.compare(a.name, b.name))
+	}
+	r.nodes = nodes
+}
+
+fn (r *Reader) lookup(op str, path str) (*Node, error) {
+	if !fs.valid_path(path) {
+		return nil, path_error(op, path, err_invalid)
+	}
+	r.nodes_once.do(() => r.build_nodes())
+	node, exists := r.nodes[path]
+	if exists {
+		return node, nil
+	}
+	for path != "." {
+		path = parent_path(path)
+		node, exists = r.nodes[path]
+		if exists {
+			if !node.info.is_dir {
+				return nil, path_error(op, path, err_notdir)
+			}
+			break
+		}
+	}
+	return nil, path_error(op, path, err_noent)
+}
+
+// Opens a file or directory by its path, as described for `fs.FS`. Symbolic links
+// are not followed: their contents are the target.
+pub fn (r *Reader) open(path str) (fs.File, error) {
+	node := try r.lookup("open", path)
+	file := &File{node: node, path: path}
+	if node.entry != nil {
+		file.reader = try node.entry.open()
+	}
+	return file, nil
+}
+
+// Returns the metadata of a file or directory. Directories that are only in the
+// names of other entries have a zero modification time.
+pub fn (r *Reader) stat(path str) (os.FileInfo, error) {
+	node := try r.lookup("stat", path)
+	return node.info, nil
+}
+
+// Returns what is in a directory, sorted by name.
+pub fn (r *Reader) read_dir(path str) ([]os.DirEntry, error) {
+	node := try r.lookup("readdir", path)
+	if !node.info.is_dir {
+		return nil, path_error("readdir", path, err_notdir)
+	}
+	return slices.clone(node.children), nil
+}
+
+pub fn (f *File) read(buf []u8) (i64, error) {
+	if f.node == nil {
+		return 0, path_error("read", f.path, err_badf)
+	}
+	if f.reader == nil {
+		return 0, path_error("read", f.path, err_isdir)
+	}
+	return f.reader.read(buf)
+}
+
+pub fn (f *File) stat() (os.FileInfo, error) {
+	if f.node == nil {
+		return os.FileInfo{}, path_error("stat", f.path, err_badf)
+	}
+	return f.node.info, nil
+}
+
+pub fn (f *File) close() error {
+	if f.node == nil {
+		return path_error("close", f.path, err_badf)
+	}
+	f.node = nil
+	if f.reader == nil {
+		return nil
+	}
+	return f.reader.close()
+}

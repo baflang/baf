@@ -1,0 +1,494 @@
+import (
+	"bytes"
+	"compress/flate"
+	"compress/zstd"
+	"encoding/binary"
+	"encoding/utf8"
+	"errors"
+	"hash/crc32"
+	"io"
+	"io/fs"
+	"os"
+	"strings"
+	"time"
+)
+
+// Files up to this size are compressed in memory by add_fs, so that they can be
+// stored if that is smaller.
+const small_file i64 = 1048576
+
+// Passes data on and counts it.
+type Counter struct {
+	output io.Writer
+	count  i64
+}
+
+fn (c *Counter) write(data []u8) (i64, error) {
+	n, err := c.output.write(data)
+	c.count += n
+	return n, err
+}
+
+// What the encoders have in common.
+type Encoder interface {
+	write(data []u8) (i64, error)
+	close() error
+	reset(output io.Writer) void
+}
+
+// Writes an archive, one entry after another.
+pub type Writer struct {
+	output     *Counter
+	level      i64
+	deflate    Encoder
+	zstd       Encoder
+	// The entry that is being written, if is_open.
+	entry      Entry
+	is_open    bool
+	encoder    Encoder
+	data_start i64
+	// The index so far.
+	directory  []u8
+	count      i64
+	done       bool
+	err        error
+}
+
+// Returns a writer of an archive to output, which must be closed to complete it.
+pub fn new_writer(output io.Writer) *Writer {
+	return &Writer{output: &Counter{output: output}}
+}
+
+// Returns a writer that compresses with a level from 1, the fastest, to 9, the
+// smallest.
+pub fn new_writer_level(output io.Writer, level i64) (*Writer, error) {
+	if level < 1 || level > 9 {
+		return nil, errors.new("zip: invalid compression level")
+	}
+	w := new_writer(output)
+	w.level = level
+	return w, nil
+}
+
+// Starts the next entry, whose contents have to be written after this. For
+// symbolic links, those are the target. An error from the output is retained, but
+// not one because of the entry.
+pub fn (w *Writer) add(entry Entry) error {
+	try w.finish_entry()
+	try prepare(&entry)
+	has_contents := entry.kind != .directory
+	entry.size = 0
+	entry.compressed_size = 0
+	entry.checksum = 0
+	entry.offset = w.output.count
+	try w.send(encode_header(&entry, has_contents))
+	w.data_start = w.output.count
+	w.entry = entry
+	w.is_open = true
+	w.encoder = nil
+	if entry.method != .store {
+		w.encoder = try w.encoder_for(entry.method)
+		w.encoder.reset(w.output)
+	}
+	return nil
+}
+
+// Adds an entry with data as its contents. If compression does not make it
+// smaller, it is stored as it is.
+pub fn (w *Writer) add_bytes(entry Entry, data []u8) error {
+	try w.finish_entry()
+	try prepare(&entry)
+	if entry.kind == .directory && len(data) > 0 {
+		return directory_contents()
+	}
+	packed := data
+	if entry.method != .store {
+		out := bytes.new_buffer(nil)
+		encoder := try w.encoder_for(entry.method)
+		encoder.reset(out)
+		_ = try encoder.write(data)
+		try encoder.close()
+		packed = out.bytes()
+		if len(packed) >= len(data) {
+			entry.method = .store
+			packed = data
+		}
+	}
+	entry.size = len(data)
+	entry.compressed_size = len(packed)
+	entry.checksum = crc32.checksum_ieee(data)
+	entry.offset = w.output.count
+	try w.send(encode_header(&entry, false))
+	try w.send(packed)
+	w.add_record(&entry, false)
+	return nil
+}
+
+// Adds all files and directories in filesystem, sorted by name. Symbolic links
+// to files are stored as the files.
+pub fn (w *Writer) add_fs(filesystem fs.FS) error {
+	return fs.walk_dir(filesystem, ".", (path, _, err) => {
+		try err
+		if path == "." {
+			return nil
+		}
+		info := try fs.stat(filesystem, path)
+		entry := entry_of(path, info)
+		if entry.kind == .directory {
+			return w.add(entry)
+		}
+		if entry.kind != .file {
+			return errors.new("zip: cannot add special file " + path)
+		}
+		if info.size <= small_file {
+			return w.add_bytes(entry, try fs.read_file(filesystem, path))
+		}
+		file := try fs.open(filesystem, path)
+		defer file.close()
+		try w.add(entry)
+		_ = try io.copy(w, file)
+		return w.finish_entry()
+	})
+}
+
+// Writes contents of the current entry.
+pub fn (w *Writer) write(data []u8) (i64, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	if w.done {
+		return 0, closed()
+	}
+	if len(data) == 0 {
+		return 0, nil
+	}
+	if !w.is_open {
+		return 0, errors.new("zip: contents without an entry")
+	}
+	if w.entry.kind == .directory {
+		return 0, directory_contents()
+	}
+	n := 0
+	var err error
+	if w.encoder != nil {
+		n, err = w.encoder.write(data)
+	} else {
+		n, err = w.output.write(data)
+	}
+	w.entry.size += n
+	w.entry.checksum = crc32.update(w.entry.checksum, crc32.ieee_table(), data[:n])
+	w.err = err
+	return n, err
+}
+
+// Completes the archive without closing the underlying output. Repeated calls
+// return the same result.
+pub fn (w *Writer) close() error {
+	if w.done {
+		return w.err
+	}
+	err := w.finish_entry()
+	if err == nil {
+		err = w.send(append(w.directory, ...w.encode_end()))
+	}
+	w.err = err
+	w.done = true
+	w.directory = nil
+	return err
+}
+
+fn directory_contents() error {
+	return errors.new("zip: directories have no contents")
+}
+
+fn (w *Writer) encoder_for(method Method) (Encoder, error) {
+	if method == .zstd {
+		if w.zstd == nil {
+			level := w.level
+			if level == 0 {
+				level = zstd.default_compression
+			}
+			w.zstd = try zstd.new_writer_level(nil, level)
+		}
+		return w.zstd, nil
+	}
+	if w.deflate == nil {
+		level := w.level
+		if level == 0 {
+			level = flate.default_compression
+		}
+		w.deflate = try flate.new_writer(nil, level)
+	}
+	return w.deflate, nil
+}
+
+fn (w *Writer) send(data []u8) error {
+	_, err := w.output.write(data)
+	w.err = err
+	return err
+}
+
+fn (w *Writer) finish_entry() error {
+	if w.err != nil {
+		return w.err
+	}
+	if w.done {
+		return closed()
+	}
+	if !w.is_open {
+		return nil
+	}
+	w.is_open = false
+	if w.encoder != nil {
+		w.err = w.encoder.close()
+		try w.err
+	}
+	has_descriptor := w.entry.kind != .directory
+	w.entry.compressed_size = w.output.count - w.data_start
+	if has_descriptor {
+		order := binary.little_endian()
+		descriptor := order.append_u32([]u8{}, descriptor_signature)
+		descriptor = order.append_u32(descriptor, w.entry.checksum)
+		if w.entry.size >= max32 || w.entry.compressed_size >= max32 {
+			descriptor = order.append_u64(descriptor, u64(w.entry.compressed_size))
+			descriptor = order.append_u64(descriptor, u64(w.entry.size))
+		} else {
+			descriptor = order.append_u32(descriptor, u32(w.entry.compressed_size))
+			descriptor = order.append_u32(descriptor, u32(w.entry.size))
+		}
+		try w.send(descriptor)
+	}
+	w.add_record(&w.entry, has_descriptor)
+	return nil
+}
+
+fn invalid(entry *Entry, reason str) error {
+	return errors.new("zip: cannot write " + entry.name + ": " + reason)
+}
+
+// Checks an entry and completes its metadata.
+fn prepare(entry *Entry) error {
+	name := entry.name
+	if name == "" || strings.index_byte(name, 0) >= 0 || !utf8.valid_string(name) {
+		return invalid(entry, "invalid name")
+	}
+	default_mode := u32(0x1a4) // 0644
+	switch entry.kind {
+	case .file:
+		if strings.has_suffix(name, "/") {
+			return invalid(entry, "file with the name of a directory")
+		}
+	case .directory:
+		default_mode = 0x1ed // 0755
+		entry.method = .store
+		if !strings.has_suffix(name, "/") {
+			name += "/"
+		}
+	case .symlink:
+		default_mode = 0x1ff // 0777
+		// Not all programs can read compressed links.
+		entry.method = .store
+	case .other:
+		return invalid(entry, "neither a file, a directory nor a symbolic link")
+	}
+	if entry.method == .other {
+		return invalid(entry, "unsupported compression method")
+	}
+	if entry.mode == 0 {
+		entry.mode = default_mode
+	}
+	if entry.mode > os.mode_perm_mask {
+		return invalid(entry, "mode is more than permission bits")
+	}
+	if !utf8.valid_string(entry.comment) {
+		return invalid(entry, "invalid comment")
+	}
+	// Together with the fixed part of its record, this has to stay below 64 KiB.
+	if len(name) + len(entry.comment) > 65000 {
+		return invalid(entry, "name and comment are too long")
+	}
+	entry.raw_name = name
+	return nil
+}
+
+fn is_ascii(s str) bool {
+	for i := range len(s) {
+		if s[i] >= 128 {
+			return false
+		}
+	}
+	return true
+}
+
+// Appends what the headers at an entry and in the index have in common, from the
+// version up to the CRC-32.
+fn append_common(out []u8, entry *Entry, is_zip64 bool, has_descriptor bool) []u8 {
+	order := binary.little_endian()
+	version := u16(20)
+	method := method_deflate
+	if is_zip64 {
+		version = 45
+	}
+	switch entry.method {
+	case .store:
+		method = method_store
+	case .zstd:
+		method = method_zstd
+		version = 63
+	default:
+	}
+	flags := u16(0)
+	if has_descriptor {
+		flags = flag_descriptor
+	}
+	if !is_ascii(entry.raw_name) || !is_ascii(entry.comment) {
+		flags = flags | flag_utf8
+	}
+	date, clock := to_dos_time(entry.mod_time)
+	out = order.append_u16(out, version)
+	out = order.append_u16(out, flags)
+	out = order.append_u16(out, method)
+	out = order.append_u16(out, clock)
+	return order.append_u16(out, date)
+}
+
+// Appends the field with the exact time. One that needs more than 32 bits only
+// has the time of MS-DOS.
+fn append_timestamp(out []u8, t time.Time) []u8 {
+	order := binary.little_endian()
+	seconds := t.unix()
+	if seconds < -2147483648 || seconds > 2147483647 {
+		return out
+	}
+	out = order.append_u16(out, extra_timestamp)
+	out = order.append_u16(out, 5)
+	out = append(out, 1)
+	return order.append_u32(out, u32(seconds & max32))
+}
+
+// Returns the date and time for MS-DOS, which has years from 1980 to 2107.
+fn to_dos_time(t time.Time) (u16, u16) {
+	at := t.utc()
+	if at.date.year < 1980 {
+		return 33, 0
+	}
+	if at.date.year > 2107 {
+		return 0xff9f, 0xbf7d
+	}
+	date := u16(at.date.year - 1980) << 9 | u16(at.date.month) << 5 | u16(at.date.day)
+	return date, u16(at.hour) << 11 | u16(at.minute) << 5 | u16(at.second / 2)
+}
+
+// Returns a number for a field of 32 bits, if it does not need ZIP64.
+fn small(value i64) u32 {
+	if value >= max32 {
+		return u32(max32)
+	}
+	return u32(value)
+}
+
+// Returns the header in front of the contents.
+fn encode_header(entry *Entry, has_descriptor bool) []u8 {
+	order := binary.little_endian()
+	is_zip64 := entry.size >= max32 || entry.compressed_size >= max32
+	extra := []u8{}
+	size := small(entry.size)
+	compressed_size := small(entry.compressed_size)
+	if is_zip64 {
+		// Here, both have to be in the field.
+		size = u32(max32)
+		compressed_size = u32(max32)
+		extra = order.append_u16(extra, extra_zip64)
+		extra = order.append_u16(extra, 16)
+		extra = order.append_u64(extra, u64(entry.size))
+		extra = order.append_u64(extra, u64(entry.compressed_size))
+	}
+	extra = append_timestamp(extra, entry.mod_time)
+	out := order.append_u32([]u8{}, file_signature)
+	out = append_common(out, entry, is_zip64, has_descriptor)
+	out = order.append_u32(out, entry.checksum)
+	out = order.append_u32(out, compressed_size)
+	out = order.append_u32(out, size)
+	out = order.append_u16(out, u16(len(entry.raw_name)))
+	out = order.append_u16(out, u16(len(extra)))
+	out = append(out, ...entry.raw_name)
+	return append(out, ...extra)
+}
+
+// Adds an entry to the index.
+fn (w *Writer) add_record(entry *Entry, has_descriptor bool) void {
+	order := binary.little_endian()
+	extra := []u8{}
+	for _, number := range []i64{entry.size, entry.compressed_size, entry.offset} {
+		if number >= max32 {
+			extra = order.append_u64(extra, u64(number))
+		}
+	}
+	is_zip64 := len(extra) > 0
+	if is_zip64 {
+		head := order.append_u16([]u8{}, extra_zip64)
+		extra = append(order.append_u16(head, u16(len(extra))), ...extra)
+	}
+	extra = append_timestamp(extra, entry.mod_time)
+	kind := os.mode_regular
+	attributes := u32(0)
+	switch entry.kind {
+	case .directory:
+		kind = os.mode_dir
+		attributes = 16
+	case .symlink:
+		kind = os.mode_symlink
+	default:
+	}
+	out := order.append_u32(w.directory, directory_signature)
+	out = order.append_u16(out, system_unix << 8 | 63)
+	out = append_common(out, entry, is_zip64, has_descriptor)
+	out = order.append_u32(out, entry.checksum)
+	out = order.append_u32(out, small(entry.compressed_size))
+	out = order.append_u32(out, small(entry.size))
+	out = order.append_u16(out, u16(len(entry.raw_name)))
+	out = order.append_u16(out, u16(len(extra)))
+	out = order.append_u16(out, u16(len(entry.comment)))
+	// The part it is in, and attributes that nothing uses.
+	out = order.append_u32(out, 0)
+	out = order.append_u32(out, (kind | entry.mode) << 16 | attributes)
+	out = order.append_u32(out, small(entry.offset))
+	out = append(out, ...entry.raw_name)
+	out = append(out, ...extra)
+	w.directory = append(out, ...entry.comment)
+	w.count++
+}
+
+// Returns what follows the index.
+fn (w *Writer) encode_end() []u8 {
+	order := binary.little_endian()
+	offset := w.output.count
+	size := len(w.directory)
+	out := []u8{}
+	count := w.count
+	if count >= max16 || size >= max32 || offset >= max32 {
+		out = order.append_u32(out, end64_signature)
+		out = order.append_u64(out, u64(end64_size - 12))
+		out = order.append_u16(out, system_unix << 8 | 63)
+		out = order.append_u16(out, 45)
+		out = order.append_u64(out, 0)
+		out = order.append_u64(out, u64(count))
+		out = order.append_u64(out, u64(count))
+		out = order.append_u64(out, u64(size))
+		out = order.append_u64(out, u64(offset))
+		out = order.append_u32(out, locator_signature)
+		out = order.append_u32(out, 0)
+		out = order.append_u64(out, u64(offset + size))
+		out = order.append_u32(out, 1)
+	}
+	if count > max16 {
+		count = max16
+	}
+	out = order.append_u32(out, end_signature)
+	out = order.append_u32(out, 0)
+	out = order.append_u16(out, u16(count))
+	out = order.append_u16(out, u16(count))
+	out = order.append_u32(out, small(size))
+	out = order.append_u32(out, small(offset))
+	return order.append_u16(out, 0)
+}

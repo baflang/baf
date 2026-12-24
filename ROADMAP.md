@@ -35,5 +35,5 @@ Remaining work for Baf across language features, networking, tooling, and librar
 
 ## 4. Later
 
-- [ ] **Stdlib:** `archive/tar`, `archive/zip`, `container/deque`, `container/heap`, `database/sql`, `encoding/xml`, `math/big`, `mime`.
+- [ ] **Stdlib:** `container/deque`, `container/heap`, `database/sql`, `encoding/xml`, `math/big`, `mime`.
 - [ ] **Platforms:** macOS and Windows after Linux CLI and server support is solid.

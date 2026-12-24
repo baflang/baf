@@ -689,6 +689,63 @@ fn main() error {
 Layouts use the directives of `strftime`; [`DateTime.format`](../stdlib/#time) lists them. A minimal container image
 may lack the database: install its `tzdata` package.
 
+## Compression & Archives {#archives}
+
+`compress/zstd` has the best trade between speed and size. `compress/gzip`, `compress/zlib` and `compress/flate` are for
+what needs these formats. All of them work on streams, so an archive can be written or read without holding it in memory:
+
+```baf title="archives.baf"
+import (
+    "archive/tar"
+    "archive/zip"
+    "bufio"
+    "compress/zstd"
+    "fmt"
+    "io"
+    "io/fs"
+    "os"
+)
+
+fn backup(dir str, path str) error {
+    file := try os.create(path)
+    defer file.close()
+    packed := zstd.new_writer(file)
+    archive := tar.new_writer(packed)
+    try archive.add_fs(fs.dir_fs(dir))
+    try archive.close()
+    return packed.close()
+}
+
+fn list(path str) error {
+    file := try os.open(path)
+    defer file.close()
+    archive := tar.new_reader(zstd.new_reader(bufio.new_reader(file)))
+    for {
+        entry, err := archive.next()
+        if err == io.eof() {
+            return nil
+        }
+        try err
+        fmt.printf("%s has %d bytes\n", entry.name, entry.size)
+    }
+    return nil
+}
+
+fn main() error {
+    try backup("docs", "docs.tar.zst")
+    try list("docs.tar.zst")
+
+    // A ZIP archive has an index, and can be used like a directory.
+    site := try zip.open("site.zip")
+    defer site.close()
+    fmt.println(str(try fs.read_file(site, "index.html")))
+    return nil
+}
+```
+
+Names in an archive can be anything, such as `../../.bashrc`. Before writing an entry to a path from an archive that
+somebody else made, check it with `filepath.is_local`.
+
 ## Memory Management & GC {#gc}
 
 Heap allocations (`new(T)`, slices, maps, boxed values, and escaped `&local` bindings)

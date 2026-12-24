@@ -1,0 +1,331 @@
+import (
+	"errors"
+	"io"
+	"io/fs"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Writes an archive, one entry after another.
+pub type Writer struct {
+	output  io.Writer
+	// How much of the current entry is still to be written, and what fills
+	// up the last block.
+	left    i64
+	padding i64
+	done    bool
+	err     error
+}
+
+// Returns a writer of an archive to output, which must be closed to complete it.
+pub fn new_writer(output io.Writer) *Writer {
+	return &Writer{output: output}
+}
+
+// Starts the next entry. For a file, entry.size bytes have to be written after
+// this. An error from the output is retained, but not one because of the entry.
+pub fn (w *Writer) add(entry Entry) error {
+	try w.finish_entry()
+	header := try encode_entry(entry)
+	try w.send(header)
+	if entry.kind == .file {
+		w.left = entry.size
+		w.padding = padding_of(entry.size)
+	}
+	return nil
+}
+
+// Adds a file with data as its contents, whatever entry.size says.
+pub fn (w *Writer) add_bytes(entry Entry, data []u8) error {
+	entry.size = len(data)
+	try w.add(entry)
+	_ = try w.write(data)
+	return w.finish_entry()
+}
+
+// Adds all files and directories in filesystem, sorted by name. Symbolic links
+// to files are stored as the files.
+pub fn (w *Writer) add_fs(filesystem fs.FS) error {
+	return fs.walk_dir(filesystem, ".", (path, _, err) => {
+		try err
+		if path == "." {
+			return nil
+		}
+		info := try fs.stat(filesystem, path)
+		entry := entry_of(path, info)
+		// Who owns the files here says nothing elsewhere.
+		entry.uid = 0
+		entry.gid = 0
+		if entry.kind == .directory {
+			return w.add(entry)
+		}
+		if entry.kind != .file {
+			return errors.new("tar: cannot add special file " + path)
+		}
+		file := try fs.open(filesystem, path)
+		defer file.close()
+		try w.add(entry)
+		_ = try io.copy(w, file)
+		return w.finish_entry()
+	})
+}
+
+// Writes contents of the current entry. Fails if that is more than its size.
+pub fn (w *Writer) write(data []u8) (i64, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	if w.done {
+		return 0, closed()
+	}
+	if len(data) > w.left {
+		return 0, errors.new("tar: contents are longer than the size of the entry")
+	}
+	if len(data) == 0 {
+		return 0, nil
+	}
+	n, err := w.output.write(data)
+	w.left -= n
+	w.err = err
+	return n, err
+}
+
+// Completes the archive without closing the underlying output. Fails if the
+// last entry is not complete. Repeated calls return the same result.
+pub fn (w *Writer) close() error {
+	if w.done {
+		return w.err
+	}
+	err := w.finish_entry()
+	if err == nil {
+		err = w.send(make([]u8, 2 * block_size))
+	}
+	w.err = err
+	w.done = true
+	return err
+}
+
+fn (w *Writer) send(data []u8) error {
+	_, err := w.output.write(data)
+	w.err = err
+	return err
+}
+
+fn (w *Writer) finish_entry() error {
+	if w.err != nil {
+		return w.err
+	}
+	if w.done {
+		return closed()
+	}
+	if w.left > 0 {
+		return errors.new("tar: contents are shorter than the size of the entry")
+	}
+	if w.padding > 0 {
+		padding := make([]u8, w.padding)
+		w.padding = 0
+		return w.send(padding)
+	}
+	return nil
+}
+
+fn invalid(entry Entry, reason str) error {
+	return errors.new("tar: cannot write " + entry.name + ": " + reason)
+}
+
+// Returns the header of an entry, with a pax header before it for what the
+// fields have no room for.
+fn encode_entry(entry Entry) ([]u8, error) {
+	name := entry.name
+	if name == "" || strings.index_byte(name, 0) >= 0 || strings.index_byte(entry.link, 0) >= 0 {
+		return nil, invalid(entry, "invalid name")
+	}
+	mode := entry.mode
+	flag := u8('0')
+	size := i64(0)
+	default_mode := u32(0x1a4) // 0644
+	switch entry.kind {
+	case .file:
+		size = entry.size
+		if strings.has_suffix(name, "/") {
+			return nil, invalid(entry, "file with the name of a directory")
+		}
+	case .directory:
+		flag = '5'
+		default_mode = 0x1ed // 0755
+		if !strings.has_suffix(name, "/") {
+			name += "/"
+		}
+	case .symlink:
+		flag = '2'
+		default_mode = 0x1ff // 0777
+	case .link:
+		flag = '1'
+	case .char_device:
+		flag = '3'
+	case .block_device:
+		flag = '4'
+	case .fifo:
+		flag = '6'
+	}
+	if mode == 0 {
+		mode = default_mode
+	}
+	if mode > os.mode_perm_mask {
+		return nil, invalid(entry, "mode is more than permission bits")
+	}
+	if (flag == '1' || flag == '2') && entry.link == "" {
+		return nil, invalid(entry, "link without a target")
+	}
+	if size < 0 || entry.uid < 0 || entry.gid < 0 {
+		return nil, invalid(entry, "negative number")
+	}
+	if !fits(entry.device_major, 8) || !fits(entry.device_minor, 8) {
+		return nil, invalid(entry, "device number out of range")
+	}
+
+	header := make([]u8, block_size)
+	records := map[str]str{}
+	for key, value := range entry.attributes {
+		if key == "" || value == "" || strings.contains(key, "=") || is_field(key) || strings.has_prefix(key, pax_sparse) {
+			return nil, invalid(entry, "invalid attribute " + key)
+		}
+		records[key] = value
+	}
+	split := split_name(name)
+	if is_ascii(name) && split >= 0 {
+		if split > 0 {
+			_ = copy(header[345:500], name[:split])
+			_ = copy(header[:100], name[split + 1:])
+		} else {
+			_ = copy(header[:100], name)
+		}
+	} else {
+		records[pax_path] = name
+		put_text(header[:100], name)
+	}
+	put := (field []u8, key str, value str) => {
+		if len(value) > len(field) || !is_ascii(value) {
+			records[key] = value
+		}
+		put_text(field, value)
+	}
+	if flag == '1' || flag == '2' {
+		put(header[157:257], pax_link, entry.link)
+	}
+	// These end with a NUL.
+	put(header[265:296], pax_user, entry.user)
+	put(header[297:328], pax_group, entry.group)
+	put_number := (field []u8, key str, value i64) => {
+		if !fits(value, len(field)) {
+			records[key] = strconv.itoa(value)
+			value = 0
+		}
+		put_octal(field, value)
+	}
+	put_octal(header[100:108], i64(mode))
+	put_number(header[108:116], pax_uid, entry.uid)
+	put_number(header[116:124], pax_gid, entry.gid)
+	put_number(header[124:136], pax_size, size)
+	put_number(header[136:148], pax_mod_time, entry.mod_time.unix())
+	put_octal(header[329:337], entry.device_major)
+	put_octal(header[337:345], entry.device_minor)
+	finish_header(header, flag)
+	if len(records) == 0 {
+		return header, nil
+	}
+
+	keys := []str{}
+	for key, _ := range records {
+		keys = append(keys, key)
+	}
+	slices.sort(keys)
+	data := []u8{}
+	for _, key := range keys {
+		data = append_record(data, key, records[key])
+	}
+	if len(data) > max_header {
+		return nil, invalid(entry, "too much metadata")
+	}
+	extended := make([]u8, block_size)
+	put_text(extended[:100], "PaxHeaders/" + name[strings.last_index_byte(name[:len(name) - 1], '/') + 1:])
+	put_octal(extended[100:108], 0x1a4)
+	put_octal(extended[108:116], 0)
+	put_octal(extended[116:124], 0)
+	put_octal(extended[124:136], len(data))
+	put_octal(extended[136:148], 0)
+	put_octal(extended[329:337], 0)
+	put_octal(extended[337:345], 0)
+	finish_header(extended, 'x')
+	extended = append(extended, ...data)
+	extended = append(extended, ...make([]u8, padding_of(len(data))))
+	return append(extended, ...header), nil
+}
+
+// Writes what is the same for all headers, and the checksum.
+fn finish_header(header []u8, flag u8) void {
+	header[156] = flag
+	_ = copy(header[257:], "ustar\0" + "00")
+	sum, _ := header_sums(header)
+	put_octal(header[148:155], sum)
+	header[155] = ' '
+}
+
+// Returns where to split a name into a prefix and the rest: 0 if it fits as it
+// is, or -1 if neither works.
+fn split_name(name str) i64 {
+	if len(name) <= 100 {
+		return 0
+	}
+	for i := len(name) - 101; i < len(name) - 1 && i <= 155; i++ {
+		if name[i] == '/' && i > 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+fn is_ascii(s str) bool {
+	for i := range len(s) {
+		if s[i] >= 128 {
+			return false
+		}
+	}
+	return true
+}
+
+// Reports whether value fits into a field in octal, with a NUL after it.
+fn fits(value i64, size i64) bool {
+	return value >= 0 && value < i64(1) << (3 * (size - 1))
+}
+
+fn put_octal(field []u8, value i64) void {
+	for i := len(field) - 2; i >= 0; i-- {
+		field[i] = '0' + u8(value & 7)
+		value = value >> 3
+	}
+}
+
+// Writes as much of value as fits, with something else for bytes that are not
+// ASCII. If that changes it, there is a record too.
+fn put_text(field []u8, value str) void {
+	for i := 0; i < len(field) && i < len(value); i++ {
+		field[i] = value[i]
+		if value[i] >= 128 {
+			field[i] = '_'
+		}
+	}
+}
+
+// Adds a pax record. Its length includes that of the length itself.
+fn append_record(dst []u8, key str, value str) []u8 {
+	rest := len(key) + len(value) + 3
+	size := rest + 1
+	for len(strconv.itoa(size)) + rest != size {
+		size = len(strconv.itoa(size)) + rest
+	}
+	return append(dst, ...strconv.itoa(size) + " " + key + "=" + value + "\n")
+}
