@@ -1,0 +1,272 @@
+import (
+	"encoding/hex"
+	"errors"
+	"io"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+const test_block_limit i64 = 40000
+
+// Delivers data at most chunk bytes a read.
+type ChunkReader struct {
+	data  []u8
+	chunk i64
+}
+
+fn (r *ChunkReader) read(buf []u8) (i64, error) {
+	if len(r.data) == 0 {
+		return 0, io.eof()
+	}
+	if len(buf) > r.chunk {
+		buf = buf[:r.chunk]
+	}
+	n := copy(buf, r.data)
+	r.data = r.data[n:]
+	return n, nil
+}
+
+fn describe(f *Frame) str {
+	var out strings.Builder
+	for _, n := range []i64{i64(f.kind), i64(f.flags), f.stream, f.flow_size, i64(f.code), f.last_stream, f.increment} {
+		_, _ = out.write_string(strconv.itoa(n) + " ")
+	}
+	for _, s := range f.settings {
+		_, _ = out.write_string(strconv.itoa(i64(s.id)) + "=" + strconv.itoa(i64(s.value)) + " ")
+	}
+	_, _ = out.write_string(hex.encode_to_string(f.payload) + "\n")
+	return out.string()
+}
+
+// Reads every frame of data. Returns what they say, with stream errors in
+// between, and the error that ended the connection.
+fn read_all_frames(data []u8, chunk i64) (str, error) {
+	r := new_frame_reader(&ChunkReader{data: data, chunk: chunk}, test_block_limit)
+	var out strings.Builder
+	for {
+		f, err := r.next()
+		if err != nil {
+			if stream_err, ok := errors.as<*StreamError>(err); ok {
+				_, _ = out.write_string(stream_err.error() + "\n")
+				continue
+			}
+			return out.string(), err
+		}
+		_, _ = out.write_string(describe(&f))
+	}
+}
+
+fn unhex(t *testing.T, digits str) []u8 {
+	data, err := hex.decode_string(strings.replace(digits, " ", ""))
+	t.assert(err == nil, "test data")
+	return data
+}
+
+fn test_read_frames(t *testing.T) void {
+	data := unhex(
+		t, "" +
+		// SETTINGS with an unknown setting, and its acknowledgment.
+		"00000c 04 00 00000000 000300000064 00ff00000001" + "000000 04 01 00000000" +
+		// HEADERS with padding and priority, whose block is 0x82 0x86.
+		"00000a 01 2d 80000001 02 0000000310 8286 0000" +
+		// HEADERS with two CONTINUATION frames, one of them empty.
+		"000001 01 00 00000003 82" + "000000 09 00 00000003" + "000001 09 04 00000003 86" +
+		// DATA without and with padding.
+		"000003 00 00 00000003 616263" + "000004 00 09 00000003 02 64 0000" +
+		"000008 06 00 00000000 0102030405060708" +
+		"000004 08 00 00000003 80000001" +
+		"000004 03 00 00000003 000000ff" +
+		"00000a 07 00 00000000 00000003 0000000b 6869" +
+		"000005 02 00 00000005 0000000310" +
+		// A type from the future.
+		"000002 fa 77 00000009 abcd",
+	)
+	want := "4 0 0 0 0 0 0 3=100 255=1 \n" + "4 1 0 0 0 0 0 \n" +
+		"1 45 1 0 0 0 0 8286\n" + "1 4 3 0 0 0 0 8286\n" +
+		"0 0 3 3 0 0 0 616263\n" + "0 9 3 4 0 0 0 64\n" +
+		"6 0 0 0 0 0 0 0102030405060708\n" + "8 0 3 0 0 0 1 \n" +
+		"3 0 3 0 255 0 0 \n" + "7 0 0 0 11 3 0 6869\n" +
+		"2 0 5 0 0 0 0 \n" + "250 119 9 0 0 0 0 abcd\n"
+	for _, chunk := range []i64{1, 5, 1 << 20} {
+		got, err := read_all_frames(data, chunk)
+		t.assert(err == io.eof(), "ends between frames")
+		t.assert(got == want, "frames: " + got)
+	}
+}
+
+type BadFrames struct {
+	frames str
+	code   ErrorCode
+	stream i64
+}
+
+fn test_malformed_frames(t *testing.T) void {
+	for _, bad := range []BadFrames{
+		// Streams where there may be none, and none where there has to be one.
+		{frames: "000001 00 00 00000000 61", code: .protocol_error},
+		{frames: "000001 01 04 00000000 82", code: .protocol_error},
+		{frames: "000005 02 00 00000000 0000000310", code: .protocol_error},
+		{frames: "000004 03 00 00000000 00000008", code: .protocol_error},
+		{frames: "000000 04 00 00000001", code: .protocol_error},
+		{frames: "000008 06 00 00000001 0102030405060708", code: .protocol_error},
+		{frames: "000008 07 00 00000001 0000000000000000", code: .protocol_error},
+		// Sizes.
+		{frames: "004001 00 00 00000001", code: .frame_size_error},
+		{frames: "000004 02 00 00000005 00000003", code: .frame_size_error, stream: 5},
+		{frames: "000003 03 00 00000001 000000", code: .frame_size_error},
+		{frames: "000005 04 00 00000000 0003000000", code: .frame_size_error},
+		{frames: "000006 04 01 00000000 000300000064", code: .frame_size_error},
+		{frames: "000007 06 00 00000000 01020304050607", code: .frame_size_error},
+		{frames: "000007 07 00 00000000 00000000000000", code: .frame_size_error},
+		{frames: "000003 08 00 00000000 000001", code: .frame_size_error},
+		{frames: "000004 01 24 00000001 00000000", code: .frame_size_error},
+		// Padding.
+		{frames: "000000 00 08 00000001", code: .frame_size_error},
+		{frames: "000002 00 08 00000001 0200", code: .protocol_error},
+		{frames: "000001 01 0c 00000001 01", code: .protocol_error},
+		// Values.
+		{frames: "000006 04 00 00000000 000200000002", code: .protocol_error},
+		{frames: "000006 04 00 00000000 000480000000", code: .flow_control_error},
+		{frames: "000006 04 00 00000000 000500003fff", code: .protocol_error},
+		{frames: "000006 04 00 00000000 000501000000", code: .protocol_error},
+		{frames: "000006 04 00 00000000 000800000002", code: .protocol_error},
+		{frames: "000004 08 00 00000000 80000000", code: .protocol_error},
+		{frames: "000004 08 00 00000007 00000000", code: .protocol_error, stream: 7},
+		// Order.
+		{frames: "000001 09 04 00000001 82", code: .protocol_error},
+		{frames: "000001 01 00 00000001 82 000001 00 00 00000001 61", code: .protocol_error},
+		{frames: "000001 01 00 00000001 82 000001 09 04 00000003 82", code: .protocol_error},
+		{frames: "000004 05 04 00000001 00000002", code: .protocol_error},
+	} {
+		r := new_frame_reader(&ChunkReader{data: unhex(t, bad.frames), chunk: 100}, test_block_limit)
+		var err error
+		for err == nil {
+			_, err = r.next()
+		}
+		if bad.stream != 0 {
+			stream_err, ok := errors.as<*StreamError>(err)
+			t.assert(ok && stream_err.code == bad.code && stream_err.stream == bad.stream, bad.frames)
+			_, err = r.next()
+			t.assert(err == io.eof(), "reading goes on after a stream error")
+			continue
+		}
+		conn_err, ok := errors.as<*ConnectionError>(err)
+		t.assert(ok && conn_err.code == bad.code, bad.frames)
+	}
+}
+
+fn test_truncated_frames(t *testing.T) void {
+	data := append_headers(nil, 1, make([]u8, 30), false, 10)
+	for n := 1; n < len(data); n++ {
+		_, err := read_all_frames(data[:n], 7)
+		t.assert(err == io.unexpected_eof(), "truncated after " + strconv.itoa(n))
+	}
+}
+
+fn test_preface(t *testing.T) void {
+	data := append_settings([]u8(client_preface), nil)
+	r := new_frame_reader(&ChunkReader{data: data, chunk: 5}, test_block_limit)
+	t.assert(r.read_preface() == nil, "preface")
+	f, err := r.next()
+	t.assert(err == nil && f.kind == frame_settings, "the frame after it")
+
+	r = new_frame_reader(&ChunkReader{data: []u8("GET / HTTP/1.1\r\nHost: baf.test\r\n\r\n"), chunk: 100}, 100)
+	_, ok := errors.as<*ConnectionError>(r.read_preface())
+	t.assert(ok, "HTTP/1.1 instead")
+}
+
+// CONTINUATION frames must not make a peer's header block grow without end,
+// not even empty ones.
+fn test_continuation_flood(t *testing.T) void {
+	for _, size := range []i64{0, 1, 16384} {
+		data := append_frame_header(nil, 1, frame_headers, 0, 1)
+		data = append(data, 0x82)
+		for len(data) < 4 * test_block_limit {
+			data = append_frame_header(data, size, frame_continuation, 0, 1)
+			data = append(data, ...make([]u8, size))
+		}
+		src := &ChunkReader{data: data, chunk: 1 << 20}
+		_, err := new_frame_reader(src, test_block_limit).next()
+		conn_err, ok := errors.as<*ConnectionError>(err)
+		t.assert(ok && conn_err.code == .enhance_your_calm, "refused")
+		t.assert(len(src.data) > test_block_limit, "before reading all of it")
+	}
+}
+
+fn test_append_frames(t *testing.T) void {
+	block := make([]u8, 0, 35000)
+	for i := 0; i < 35000; i++ {
+		block = append(block, u8(i * 7))
+	}
+	ping := []u8{1, 2, 3, 4, 5, 6, 7, 8}
+	data := append_settings(nil, {{id: setting_initial_window_size, value: 1 << 20}, {id: setting_enable_push}})
+	data = append_settings_ack(data)
+	data = append_headers(data, 1, block, true, default_max_frame_size)
+	data = append_headers(data, 3, block[:default_max_frame_size], false, default_max_frame_size)
+	data = append_headers(data, 5, nil, false, default_max_frame_size)
+	data = append_ping(data, false, ping)
+	data = append_ping(data, true, ping)
+	data = append_rst_stream(data, 3, .cancel)
+	data = append_window_update(data, 0, max_window)
+	data = append_goaway(data, 5, .enhance_your_calm)
+	got, err := read_all_frames(data, 1000)
+	t.assert(err == io.eof(), "reads what was written")
+	t.assert(
+		got == "4 0 0 0 0 0 0 4=1048576 2=0 \n4 1 0 0 0 0 0 \n" +
+		"1 5 1 0 0 0 0 " + hex.encode_to_string(block) + "\n" +
+		"1 4 3 0 0 0 0 " + hex.encode_to_string(block[:default_max_frame_size]) + "\n" +
+		"1 4 5 0 0 0 0 \n6 0 0 0 0 0 0 0102030405060708\n6 1 0 0 0 0 0 0102030405060708\n" +
+		"3 0 3 0 8 0 0 \n8 0 0 0 0 0 2147483647 \n7 0 0 0 11 5 0 \n", "frames",
+	)
+}
+
+fn test_send_window(t *testing.T) void {
+	w := new_send_window(default_window)
+	w.take(65000)
+	t.assert(w.sendable() == 535, "what is left")
+	t.assert(w.adjust(-65535) && w.sendable() == 0, "below zero after a setting")
+	t.assert(w.adjust(65000) && w.sendable() == 0, "back to zero")
+	t.assert(w.adjust(1) && w.sendable() == 1, "above zero")
+	t.assert(!w.adjust(max_window) && w.sendable() == 1, "overflow")
+	t.assert(w.adjust(max_window - 1) && w.sendable() == max_window, "the largest window")
+}
+
+fn test_receive_window(t *testing.T) void {
+	w := new_receive_window(1000)
+	t.assert(w.receive(600) && !w.receive(401) && w.receive(400), "no more than the window")
+	t.assert(w.release(499) == 0, "too little to give back")
+	t.assert(w.release(1) == 500, "half of the window")
+	t.assert(!w.receive(501) && w.receive(500), "what was given back")
+	t.assert(w.enlarge(900) == 0 && w.enlarge(5000) == 4000, "enlarged")
+	t.assert(w.receive(4000) && !w.receive(1), "the larger window")
+
+	// A peer that waits for room gets it once everything has been used.
+	for size := i64(1); size < 50; size++ {
+		w = new_receive_window(size)
+		peer := size
+		for range 200 {
+			t.assert(peer > 0 && w.receive(1), "never stuck")
+			peer--
+			peer += w.release(1)
+		}
+	}
+}
+
+fn test_fuzz_frames(t *testing.T) void {
+	block := make([]u8, 300)
+	var seeds [][]u8
+	seeds = append(seeds, append_headers(append_settings(nil, {{id: 4, value: 70000}, {id: 5, value: 16384}}), 1, block, true, 100))
+	control := append_ping(append_rst_stream(append_window_update(nil, 3, 5), 3, .cancel), false, block)
+	seeds = append(seeds, append_goaway(control, 7, .no_error))
+	seeds = append(seeds, unhex(t, "00000a 01 2d 80000001 02 0000000310 8286 0000 000004 00 09 00000003 02 64 0000 000002 fa 77 00000009 abcd"))
+	t.fuzz(seeds, (data []u8) => {
+		got, err := read_all_frames(data, 1 << 20)
+		t.assert(err != nil, "comes to an end")
+		// Frames do not depend on how the network splits them.
+		for _, chunk := range []i64{1, 13} {
+			again, again_err := read_all_frames(data, chunk)
+			t.assert(again == got && again_err.error() == err.error(), "the same frames")
+		}
+	})
+}

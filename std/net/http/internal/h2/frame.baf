@@ -1,0 +1,420 @@
+//! The parts of HTTP/2 (RFC 9113) below requests and responses: frames, flow
+//! control windows and error codes. Nothing here does I/O by itself but
+//! `FrameReader`, which reads from the reader it is given.
+//!
+//! `FrameReader` enforces the rules that a frame can be judged by alone, and
+//! joins a header block that is spread over CONTINUATION frames. Whether a
+//! frame suits the state of its stream is for its caller to decide, and so is
+//! how many frames without effect, such as PING, SETTINGS, PRIORITY or
+//! RST_STREAM, a peer may send.
+
+import (
+	"encoding/binary"
+	"io"
+)
+
+// What a client sends before its first frame.
+pub const client_preface str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+// The size of the header of a frame.
+pub const frame_header_size i64 = 9
+
+// The largest payload that a peer accepts until SETTINGS_MAX_FRAME_SIZE
+// allows more, and that a FrameReader accepts.
+pub const default_max_frame_size i64 = 16384
+
+// Frame types.
+pub const frame_data u8 = 0
+pub const frame_headers u8 = 1
+pub const frame_priority u8 = 2
+pub const frame_rst_stream u8 = 3
+pub const frame_settings u8 = 4
+pub const frame_push_promise u8 = 5
+pub const frame_ping u8 = 6
+pub const frame_goaway u8 = 7
+pub const frame_window_update u8 = 8
+pub const frame_continuation u8 = 9
+
+// Frame flags. flag_ack is for SETTINGS and PING, the others for DATA and
+// HEADERS.
+pub const flag_ack u8 = 0x1
+pub const flag_end_stream u8 = 0x1
+pub const flag_end_headers u8 = 0x4
+pub const flag_padded u8 = 0x8
+pub const flag_priority u8 = 0x20
+
+// Settings.
+pub const setting_header_table_size u16 = 1
+pub const setting_enable_push u16 = 2
+pub const setting_max_concurrent_streams u16 = 3
+pub const setting_initial_window_size u16 = 4
+pub const setting_max_frame_size u16 = 5
+pub const setting_max_header_list_size u16 = 6
+pub const setting_enable_connect_protocol u16 = 8
+
+// One parameter of a SETTINGS frame.
+pub type Setting struct {
+	pub id    u16
+	pub value u32
+}
+
+// A frame that was read.
+pub type Frame struct {
+	// The type, such as frame_data. Frames of unknown types have to be
+	// ignored.
+	pub kind        u8
+	pub flags       u8
+	// The stream, or 0 for the connection.
+	pub stream      i64
+	// The data of a DATA frame, the whole header block of a HEADERS frame,
+	// the 8 bytes of a PING frame, the debug data of a GOAWAY frame, or the
+	// payload of an unknown frame. Valid until the next frame is read.
+	pub payload     []u8
+	// What a DATA frame takes from the flow control windows, which is more
+	// than its data if it has padding.
+	pub flow_size   i64
+	// The settings of a SETTINGS frame, whose values are in range. Unknown
+	// ones have to be ignored.
+	pub settings    []Setting
+	// The error code of an RST_STREAM or GOAWAY frame, which need not be an
+	// ErrorCode.
+	pub code        u32
+	// The last stream that the sender of a GOAWAY frame handled.
+	pub last_stream i64
+	// The increment of a WINDOW_UPDATE frame, at least 1.
+	pub increment   i64
+}
+
+// Reports whether the frame is the last one of its stream from the peer.
+pub fn (f *Frame) ends_stream() bool {
+	return (f.kind == frame_data || f.kind == frame_headers) && f.flags & flag_end_stream != 0
+}
+
+// FrameReader reads the frames that a peer sends.
+pub type FrameReader struct {
+	src            io.Reader
+	buf            []u8
+	start          i64
+	end            i64
+	max_block_size i64
+	// The part of a header block before its last CONTINUATION frame.
+	block          []u8
+}
+
+// Returns a reader of the frames in src. A header block, with the headers of
+// its CONTINUATION frames, may take max_block_size bytes before
+// decompression.
+pub fn new_frame_reader(src io.Reader, max_block_size i64) *FrameReader {
+	return &FrameReader{src: src, buf: make([]u8, 2048), max_block_size: max_block_size}
+}
+
+// Reads what every client sends first.
+pub fn (r *FrameReader) read_preface() error {
+	try r.fill(len(client_preface))
+	got := str(r.buf[r.start:r.start + len(client_preface)])
+	r.start += len(client_preface)
+	if got != client_preface {
+		return connection_error(.protocol_error, "invalid connection preface")
+	}
+	return nil
+}
+
+// Reads the next frame. The error is `io.eof()` if the connection ends
+// before it, a `*StreamError` if only its stream has to end, after which
+// reading can go on, and otherwise one that ends the connection.
+pub fn (r *FrameReader) next() (Frame, error) {
+	f, length := try r.read_header()
+	payload := try r.read_payload(length)
+	switch f.kind {
+	case frame_data:
+		try on_stream(&f, "DATA")
+		f.flow_size = length
+		f.payload = try without_padding(&f, payload)
+	case frame_headers:
+		try on_stream(&f, "HEADERS")
+		payload = try without_padding(&f, payload)
+		if f.flags & flag_priority != 0 {
+			if len(payload) < 5 {
+				return Frame{}, connection_error(.frame_size_error, "HEADERS too short for its priority")
+			}
+			payload = payload[5:]
+		}
+		f.payload = payload
+		if f.flags & flag_end_headers == 0 {
+			f.payload = try r.join_block(f.stream, payload)
+			f.flags |= flag_end_headers
+		} else if len(payload) > r.max_block_size {
+			return Frame{}, block_too_large()
+		}
+	case frame_priority:
+		try on_stream(&f, "PRIORITY")
+		if length != 5 {
+			return Frame{}, stream_error(f.stream, .frame_size_error, "PRIORITY of the wrong size")
+		}
+	case frame_rst_stream:
+		try on_stream(&f, "RST_STREAM")
+		try has_size(length, 4, "RST_STREAM")
+		f.code = binary.big_endian().u32(payload)
+	case frame_settings:
+		try on_connection(&f, "SETTINGS")
+		f.settings = try parse_settings(&f, payload)
+	case frame_push_promise:
+		// Clients cannot push, and may not be pushed to unless they allow it.
+		return Frame{}, connection_error(.protocol_error, "unexpected PUSH_PROMISE")
+	case frame_ping:
+		try on_connection(&f, "PING")
+		try has_size(length, 8, "PING")
+		f.payload = payload
+	case frame_goaway:
+		try on_connection(&f, "GOAWAY")
+		if length < 8 {
+			return Frame{}, connection_error(.frame_size_error, "GOAWAY of the wrong size")
+		}
+		f.last_stream = i64(binary.big_endian().u32(payload) & 0x7fffffff)
+		f.code = binary.big_endian().u32(payload[4:])
+		f.payload = payload[8:]
+	case frame_window_update:
+		try has_size(length, 4, "WINDOW_UPDATE")
+		f.increment = i64(binary.big_endian().u32(payload) & 0x7fffffff)
+		if f.increment == 0 {
+			if f.stream == 0 {
+				return Frame{}, connection_error(.protocol_error, "WINDOW_UPDATE of 0")
+			}
+			return Frame{}, stream_error(f.stream, .protocol_error, "WINDOW_UPDATE of 0")
+		}
+	case frame_continuation:
+		return Frame{}, connection_error(.protocol_error, "CONTINUATION without HEADERS")
+	default:
+		f.payload = payload
+	}
+	return f, nil
+}
+
+// Reads a frame's header. Returns it and the length of its payload.
+fn (r *FrameReader) read_header() (Frame, i64, error) {
+	try r.fill(frame_header_size)
+	header := r.buf[r.start:r.start + frame_header_size]
+	r.start += frame_header_size
+	length := i64(header[0]) << 16 | i64(header[1]) << 8 | i64(header[2])
+	if length > default_max_frame_size {
+		return Frame{}, 0, connection_error(.frame_size_error, "frame too large")
+	}
+	stream := i64(binary.big_endian().u32(header[5:]) & 0x7fffffff)
+	return Frame{kind: header[3], flags: header[4], stream: stream}, length, nil
+}
+
+fn (r *FrameReader) read_payload(length i64) ([]u8, error) {
+	if err := r.fill(length); err != nil {
+		if err == io.eof() {
+			return nil, io.unexpected_eof()
+		}
+		return nil, err
+	}
+	payload := r.buf[r.start:r.start + length]
+	r.start += length
+	return payload, nil
+}
+
+// Reads the CONTINUATION frames after a HEADERS frame of stream, which held
+// the start of a header block. No other frame may come between them.
+fn (r *FrameReader) join_block(stream i64, first []u8) ([]u8, error) {
+	r.block = append(r.block[:0], ...first)
+	size := len(first)
+	for {
+		// Frame headers count too, so that empty frames come to an end.
+		size += frame_header_size
+		if size > r.max_block_size {
+			return nil, block_too_large()
+		}
+		f, length, err := r.read_header()
+		if err != nil {
+			if err == io.eof() {
+				return nil, io.unexpected_eof()
+			}
+			return nil, err
+		}
+		if f.kind != frame_continuation || f.stream != stream {
+			return nil, connection_error(.protocol_error, "header block without its end")
+		}
+		size += length
+		if size > r.max_block_size {
+			return nil, block_too_large()
+		}
+		r.block = append(r.block, ...try r.read_payload(length))
+		if f.flags & flag_end_headers != 0 {
+			return r.block, nil
+		}
+	}
+}
+
+// Reads until n bytes are in the buffer. The error is `io.eof()` only if
+// there are none.
+fn (r *FrameReader) fill(n i64) error {
+	have := r.end - r.start
+	if have >= n {
+		return nil
+	}
+	if r.start + n > len(r.buf) {
+		buf := r.buf
+		if n > len(buf) {
+			buf = make([]u8, n + frame_header_size)
+		}
+		_ = copy(buf, r.buf[r.start:r.end])
+		r.buf = buf
+		r.start = 0
+		r.end = have
+	}
+	for r.end - r.start < n {
+		got, err := r.src.read(r.buf[r.end:])
+		r.end += got
+		if r.end - r.start >= n {
+			// An error comes back with the next read.
+			return nil
+		}
+		if err == nil && got == 0 {
+			err = io.eof()
+		}
+		if err != nil {
+			if err == io.eof() && r.end > r.start {
+				return io.unexpected_eof()
+			}
+			return err
+		}
+	}
+	return nil
+}
+
+fn block_too_large() error {
+	return connection_error(.enhance_your_calm, "header block too large")
+}
+
+fn on_stream(f *Frame, name str) error {
+	if f.stream == 0 {
+		return connection_error(.protocol_error, name + " without a stream")
+	}
+	return nil
+}
+
+fn on_connection(f *Frame, name str) error {
+	if f.stream != 0 {
+		return connection_error(.protocol_error, name + " on a stream")
+	}
+	return nil
+}
+
+fn has_size(length i64, want i64, name str) error {
+	if length != want {
+		return connection_error(.frame_size_error, name + " of the wrong size")
+	}
+	return nil
+}
+
+fn without_padding(f *Frame, payload []u8) ([]u8, error) {
+	if f.flags & flag_padded == 0 {
+		return payload, nil
+	}
+	if len(payload) == 0 {
+		return nil, connection_error(.frame_size_error, "no room for the padding's length")
+	}
+	padding := i64(payload[0])
+	if padding >= len(payload) {
+		return nil, connection_error(.protocol_error, "more padding than payload")
+	}
+	return payload[1:len(payload) - padding], nil
+}
+
+fn parse_settings(f *Frame, payload []u8) ([]Setting, error) {
+	if len(payload) % 6 != 0 || (f.flags & flag_ack != 0 && len(payload) != 0) {
+		return nil, connection_error(.frame_size_error, "SETTINGS of the wrong size")
+	}
+	var settings []Setting
+	for ; len(payload) > 0; payload = payload[6:] {
+		s := Setting{id: binary.big_endian().u16(payload), value: binary.big_endian().u32(payload[2:])}
+		switch s.id {
+		case setting_enable_push, setting_enable_connect_protocol:
+			if s.value > 1 {
+				return nil, connection_error(.protocol_error, "setting neither 0 nor 1")
+			}
+		case setting_initial_window_size:
+			if i64(s.value) > max_window {
+				return nil, connection_error(.flow_control_error, "initial window too large")
+			}
+		case setting_max_frame_size:
+			if i64(s.value) < default_max_frame_size || s.value > 0xffffff {
+				return nil, connection_error(.protocol_error, "maximum frame size out of range")
+			}
+		}
+		settings = append(settings, s)
+	}
+	return settings, nil
+}
+
+// Appends the header of a frame whose payload has length bytes.
+pub fn append_frame_header(dst []u8, length i64, kind u8, flags u8, stream i64) []u8 {
+	dst = append(dst, u8(length >> 16), u8(length >> 8), u8(length), kind, flags)
+	return binary.big_endian().append_u32(dst, u32(stream))
+}
+
+// Appends a header block for stream: a HEADERS frame, and CONTINUATION frames
+// if it does not fit in max_frame_size bytes.
+pub fn append_headers(dst []u8, stream i64, block []u8, end_stream bool, max_frame_size i64) []u8 {
+	kind := frame_headers
+	flags := u8(0)
+	if end_stream {
+		flags = flag_end_stream
+	}
+	for len(block) > max_frame_size {
+		dst = append_frame_header(dst, max_frame_size, kind, flags, stream)
+		dst = append(dst, ...block[:max_frame_size])
+		block = block[max_frame_size:]
+		kind = frame_continuation
+		flags = 0
+	}
+	dst = append_frame_header(dst, len(block), kind, flags | flag_end_headers, stream)
+	return append(dst, ...block)
+}
+
+// Appends a SETTINGS frame.
+pub fn append_settings(dst []u8, settings []Setting) []u8 {
+	dst = append_frame_header(dst, 6 * len(settings), frame_settings, 0, 0)
+	for _, s := range settings {
+		dst = binary.big_endian().append_u16(dst, s.id)
+		dst = binary.big_endian().append_u32(dst, s.value)
+	}
+	return dst
+}
+
+// Appends the frame that acknowledges the peer's SETTINGS.
+pub fn append_settings_ack(dst []u8) []u8 {
+	return append_frame_header(dst, 0, frame_settings, flag_ack, 0)
+}
+
+// Appends a PING frame with 8 bytes of data, or with ack the answer to one.
+pub fn append_ping(dst []u8, ack bool, data []u8) []u8 {
+	flags := u8(0)
+	if ack {
+		flags = flag_ack
+	}
+	dst = append_frame_header(dst, 8, frame_ping, flags, 0)
+	return append(dst, ...data[:8])
+}
+
+// Appends an RST_STREAM frame.
+pub fn append_rst_stream(dst []u8, stream i64, code ErrorCode) []u8 {
+	dst = append_frame_header(dst, 4, frame_rst_stream, 0, stream)
+	return binary.big_endian().append_u32(dst, u32(code))
+}
+
+// Appends a GOAWAY frame without debug data. Streams above last_stream were
+// not handled, so that the peer may try them again.
+pub fn append_goaway(dst []u8, last_stream i64, code ErrorCode) []u8 {
+	dst = append_frame_header(dst, 8, frame_goaway, 0, 0)
+	dst = binary.big_endian().append_u32(dst, u32(last_stream))
+	return binary.big_endian().append_u32(dst, u32(code))
+}
+
+// Appends a WINDOW_UPDATE frame for stream, or for the connection if it is 0.
+pub fn append_window_update(dst []u8, stream i64, increment i64) []u8 {
+	dst = append_frame_header(dst, 4, frame_window_update, 0, stream)
+	return binary.big_endian().append_u32(dst, u32(increment))
+}

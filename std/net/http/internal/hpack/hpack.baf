@@ -1,0 +1,331 @@
+//! HPACK, the compression of HTTP/2 header fields (RFC 7541).
+//!
+//! Each direction of a connection has an `Encoder` on one side and a
+//! `Decoder` on the other, whose dynamic tables have to stay equal. So every
+//! header block has to be decoded, in the order in which it arrived, even if
+//! its fields are of no use, and an error leaves the connection unusable.
+//! Neither type is safe for use by several tasks at a time.
+
+import (
+	"errors"
+	"unsafe"
+)
+
+// The size of a dynamic table until SETTINGS_HEADER_TABLE_SIZE changes it.
+pub const default_table_size i64 = 4096
+
+// What a field counts for in a table or a header list besides its bytes.
+const field_overhead i64 = 32
+
+// The most that an integer may be: any table index, size or string length
+// beyond it is an error anyway.
+const max_integer i64 = 0x7fffffff
+
+// A header field. Names are lowercase; those of pseudo-header fields start
+// with a colon.
+pub type Field struct {
+	pub name      str
+	pub value     str
+	// Whether the field must never be in a dynamic table, here or in a
+	// proxy, so that its value cannot be guessed from compressed sizes.
+	pub sensitive bool
+}
+
+// Returns the size of the field as header list and table limits count it.
+pub fn (f Field) size() i64 {
+	return len(f.name) + len(f.value) + field_overhead
+}
+
+// A dynamic table: a ring of the fields added last.
+type Table struct {
+	ring     []Field
+	// The position in ring of the newest field.
+	newest   i64
+	count    i64
+	size     i64
+	max_size i64
+}
+
+// Returns the i-th newest field, from 0.
+fn (t *Table) at(i i64) Field {
+	return t.ring[(t.newest - i) & (len(t.ring) - 1)]
+}
+
+fn (t *Table) evict_to(size i64) void {
+	for t.size > size {
+		oldest := (t.newest - (t.count - 1)) & (len(t.ring) - 1)
+		t.size -= t.ring[oldest].size()
+		t.ring[oldest] = Field{}
+		t.count--
+	}
+}
+
+fn (t *Table) set_max_size(size i64) void {
+	t.max_size = size
+	t.evict_to(size)
+}
+
+// Adds f after making room for it. One larger than the table empties it.
+fn (t *Table) add(f Field) void {
+	size := f.size()
+	if size > t.max_size {
+		t.evict_to(0)
+		return
+	}
+	t.evict_to(t.max_size - size)
+	if t.count == len(t.ring) {
+		capacity := 2 * len(t.ring)
+		if capacity == 0 {
+			capacity = 16
+		}
+		ring := make([]Field, capacity)
+		for i := 0; i < t.count; i++ {
+			ring[i] = t.at(t.count - 1 - i)
+		}
+		t.ring = ring
+		t.newest = t.count - 1
+	}
+	t.newest = (t.newest + 1) & (len(t.ring) - 1)
+	t.ring[t.newest] = f
+	t.count++
+	t.size += size
+}
+
+// Decoder decodes the header blocks that a peer sends.
+pub type Decoder struct {
+	table Table
+	limit i64
+}
+
+// Returns a decoder for a peer that was told, with
+// SETTINGS_HEADER_TABLE_SIZE, to use at most max_table_size bytes.
+pub fn new_decoder(max_table_size i64) *Decoder {
+	return &Decoder{table: Table{max_size: max_table_size}, limit: max_table_size}
+}
+
+// Decodes a whole header block. If its fields are larger than max_list_size
+// in total, returns no fields and true, and stays in step with the peer. An
+// error is a COMPRESSION_ERROR of the connection.
+pub fn (d *Decoder) decode(block []u8, max_list_size i64) ([]Field, bool, error) {
+	var fields []Field
+	total := 0
+	too_large := false
+	may_resize := true
+	pos := 0
+	for pos < len(block) {
+		first := block[pos]
+		var f Field
+		if first & 0x80 != 0 {
+			index := 0
+			index, pos = try read_integer(block, pos, 7)
+			f = try d.lookup(index)
+		} else if first & 0xe0 == 0x20 {
+			size := 0
+			size, pos = try read_integer(block, pos, 5)
+			if !may_resize {
+				return nil, false, errors.new("hpack: table size update after a field")
+			}
+			if size > d.limit {
+				return nil, false, errors.new("hpack: table size update above the limit")
+			}
+			d.table.set_max_size(size)
+			continue
+		} else {
+			indexed := first & 0x40 != 0
+			prefix := 4
+			if indexed {
+				prefix = 6
+			}
+			index := 0
+			index, pos = try read_integer(block, pos, prefix)
+			if index != 0 {
+				named := try d.lookup(index)
+				f.name = named.name
+			} else {
+				f.name, pos = try read_string(block, pos)
+			}
+			f.value, pos = try read_string(block, pos)
+			f.sensitive = first & 0xf0 == 0x10
+			if indexed {
+				d.table.add(f)
+			}
+		}
+		may_resize = false
+		// The rest of a list that is too large still changes the table.
+		if !too_large {
+			total += f.size()
+			if total > max_list_size {
+				too_large = true
+				fields = nil
+			} else {
+				fields = append(fields, f)
+			}
+		}
+	}
+	return fields, too_large, nil
+}
+
+fn (d *Decoder) lookup(index i64) (Field, error) {
+	if index >= 1 && index <= len(static_table) {
+		return static_table[index - 1], nil
+	}
+	index -= len(static_table) + 1
+	if index < 0 || index >= d.table.count {
+		return Field{}, errors.new("hpack: index outside the tables")
+	}
+	return d.table.at(index), nil
+}
+
+// Reads an integer whose first byte, at pos, has prefix bits of it. Returns
+// it and the position after it.
+fn read_integer(block []u8, pos i64, prefix i64) (i64, i64, error) {
+	if pos >= len(block) {
+		return 0, 0, errors.new("hpack: truncated header block")
+	}
+	full := i64(1) << prefix - 1
+	value := i64(block[pos]) & full
+	pos++
+	if value < full {
+		return value, pos, nil
+	}
+	for shift := 0; shift <= 28; shift += 7 {
+		if pos >= len(block) {
+			return 0, 0, errors.new("hpack: truncated header block")
+		}
+		b := block[pos]
+		pos++
+		value += i64(b & 0x7f) << shift
+		if value > max_integer {
+			break
+		}
+		if b & 0x80 == 0 {
+			return value, pos, nil
+		}
+	}
+	return 0, 0, errors.new("hpack: integer too large")
+}
+
+fn read_string(block []u8, pos i64) (str, i64, error) {
+	huffman := pos < len(block) && block[pos] & 0x80 != 0
+	length, start := try read_integer(block, pos, 7)
+	if length > len(block) - start {
+		return "", 0, errors.new("hpack: truncated header block")
+	}
+	end := start + length
+	if !huffman {
+		return str(block[start:end]), end, nil
+	}
+	// The shortest code has 5 bits.
+	text := try append_huffman_decoded(make([]u8, 0, length * 8 / 5), block[start:end])
+	return unsafe.str_from_bytes(text), end, nil
+}
+
+// Encoder writes the header blocks for a peer.
+pub type Encoder struct {
+	table    Table
+	// Whether the next block has to announce a new table size, and the
+	// smallest one since the last block.
+	resized  bool
+	smallest i64
+}
+
+// Returns an encoder for a peer that has not sent
+// SETTINGS_HEADER_TABLE_SIZE.
+pub fn new_encoder() *Encoder {
+	return &Encoder{table: Table{max_size: default_table_size}}
+}
+
+// Follows the peer's SETTINGS_HEADER_TABLE_SIZE. The encoder uses no more
+// than the default size even if the peer allows it.
+pub fn (e *Encoder) set_max_table_size(size i64) void {
+	if size > default_table_size {
+		size = default_table_size
+	}
+	if size == e.table.max_size {
+		return
+	}
+	if !e.resized || size < e.smallest {
+		e.smallest = size
+	}
+	e.resized = true
+	e.table.set_max_size(size)
+}
+
+// Appends f to the header block in dst, which has to reach the peer before
+// any block encoded later.
+pub fn (e *Encoder) append_field(dst []u8, f Field) []u8 {
+	if e.resized {
+		e.resized = false
+		if e.smallest < e.table.max_size {
+			dst = append_integer(dst, 0x20, 5, e.smallest)
+		}
+		dst = append_integer(dst, 0x20, 5, e.table.max_size)
+	}
+	named := static_index(f.name)
+	if !f.sensitive {
+		for i := named; i > 0 && i <= len(static_table) && static_table[i - 1].name == f.name; i++ {
+			if static_table[i - 1].value == f.value {
+				return append_integer(dst, 0x80, 7, i)
+			}
+		}
+	}
+	for i := 0; i < e.table.count; i++ {
+		entry := e.table.at(i)
+		if entry.name != f.name {
+			continue
+		}
+		if !f.sensitive && entry.value == f.value {
+			return append_integer(dst, 0x80, 7, len(static_table) + 1 + i)
+		}
+		if named == 0 {
+			named = len(static_table) + 1 + i
+		}
+	}
+	if f.sensitive {
+		dst = append_integer(dst, 0x10, 4, named)
+	} else if e.worth_indexing(f) {
+		dst = append_integer(dst, 0x40, 6, named)
+		e.table.add(f)
+	} else {
+		dst = append_integer(dst, 0, 4, named)
+	}
+	if named == 0 {
+		dst = append_string(dst, f.name)
+	}
+	return append_string(dst, f.value)
+}
+
+// Reports whether f may come again, so that it should take the place of
+// older fields in the table.
+fn (e *Encoder) worth_indexing(f Field) bool {
+	switch f.name {
+	case ":path", "age", "content-length", "content-range", "etag", "if-modified-since", "if-none-match",
+		"last-modified", "location":
+		return false
+	}
+	return f.size() <= e.table.max_size / 2
+}
+
+// Appends an integer with the given bits above its prefix.
+fn append_integer(dst []u8, high u8, prefix i64, value i64) []u8 {
+	full := i64(1) << prefix - 1
+	if value < full {
+		return append(dst, high | u8(value))
+	}
+	dst = append(dst, high | u8(full))
+	value -= full
+	for value >= 0x80 {
+		dst = append(dst, u8(value & 0x7f | 0x80))
+		value = value >> 7
+	}
+	return append(dst, u8(value))
+}
+
+fn append_string(dst []u8, s str) []u8 {
+	coded := huffman_length(s)
+	if coded < len(s) {
+		return append_huffman(append_integer(dst, 0x80, 7, coded), s)
+	}
+	dst = append_integer(dst, 0, 7, len(s))
+	return append(dst, ...[]u8(s))
+}

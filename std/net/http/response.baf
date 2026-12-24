@@ -114,6 +114,11 @@ pub type ResponseWriter interface {
 	write(data []u8) (i64, error)
 }
 
+// A response that can say how long its body will be before it is written.
+type SizedResponse interface {
+	declare_length(length i64) void
+}
+
 type ServerResponse struct {
 	headers           Header
 	head              []u8
@@ -177,6 +182,14 @@ fn (b *ResponseBuffers) reuse(w *ServerResponse) void {
 // Returns the header map that will be sent with the response.
 pub fn (w *ServerResponse) header() *Header {
 	return &w.headers
+}
+
+// Declares the length of the whole body before the response starts.
+fn (w *ServerResponse) declare_length(length i64) void {
+	if w.status == 0 {
+		w.content_length = length
+		w.has_length = true
+	}
 }
 
 fn (w *ServerResponse) write_head(s str) void {
@@ -344,10 +357,17 @@ fn (w *ServerResponse) write_content_length(length i64) void {
 // as chunks on HTTP/1.1. HTTP/1.0 streaming closes the connection at the end
 // of the response. Call flush from the request's handler.
 pub fn (r *ServerRequest) flush() error {
-	if r.connection == nil || r.connection.response == nil {
+	if r.exchange == nil {
 		return errors.new("http: request is no longer active")
 	}
-	w := r.connection.response
+	return r.exchange.flush_response()
+}
+
+fn (cr *ConnReader) flush_response() error {
+	w := cr.response
+	if w == nil {
+		return errors.new("http: request is no longer active")
+	}
 	if w.stream != nil && w.stream.started {
 		return w.stream.err
 	}
@@ -356,7 +376,7 @@ pub fn (r *ServerRequest) flush() error {
 	}
 	if w.stream == nil {
 		stream := new(ResponseStream)
-		writer := r.connection.writer
+		writer := cr.writer
 		stream.write = (data []u8) error => {
 			_, err := writer.write(data)
 			return err
@@ -455,11 +475,19 @@ pub type Hijacked struct {
 // written. After hijack succeeds, the HTTP server stops tracking timeouts for
 // the connection and will not write to or close it.
 pub fn (r *ServerRequest) hijack() (Hijacked, error) {
-	if r.connection == nil || r.connection.response == nil || r.connection.hijacked {
+	if r.exchange == nil {
 		return Hijacked{}, errors.new("http: request is no longer active")
 	}
-	cr := r.connection
+	h := try r.exchange.release_conn()
+	r.exchange = nil
+	return h, nil
+}
+
+fn (cr *ConnReader) release_conn() (Hijacked, error) {
 	w := cr.response
+	if w == nil || cr.hijacked {
+		return Hijacked{}, errors.new("http: request is no longer active")
+	}
 	if w.status != 0 || (w.stream != nil && w.stream.started) {
 		return Hijacked{}, errors.new("http: response already started")
 	}
@@ -482,7 +510,6 @@ pub fn (r *ServerRequest) hijack() (Hijacked, error) {
 	cr.w = 0
 	cr.response = nil
 	cr.stall_ns = 0
-	r.connection = nil
 	w.head = nil
 	w.close_after_reply = true
 	return h, nil

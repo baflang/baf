@@ -171,7 +171,8 @@ pub type Server struct {
 	pub max_request_body_bytes   i64
 	// The TLS configuration for `listen_and_serve` and `serve_tls`, which copy
 	// it. When non-nil, `listen_and_serve` serves HTTPS (defaulting `addr` to
-	// ":443") and fails if it has no certificates or `get_certificate`.
+	// ":443") and fails if it has no certificates or `get_certificate`. ALPN
+	// agrees only on "http/1.1", whatever alpn_protocols says.
 	pub tls_config               *tls.Config
 	// Called when a handler panics, with the client's address. The server
 	// has closed the connection, and goes on with the others. nil writes the
@@ -248,9 +249,10 @@ pub fn (s *Server) serve_tls(listener net.Listener) error {
 	return s.serve(tls.new_listener(listener, &config))
 }
 
-// Returns a copy of s.tls_config with "http/1.1" among the ALPN protocols, so
-// that a client that offers only protocols this server does not speak, such as
-// "h2" alone, fails the handshake instead of misreading HTTP/1.1.
+// Returns a copy of s.tls_config that offers only "http/1.1" with ALPN, the
+// one protocol this server speaks. Otherwise it could agree on another that
+// tls_config lists, such as "h2", and then answer in HTTP/1.1. A client that
+// offers only other protocols fails the handshake.
 fn (s *Server) server_tls_config() (tls.Config, error) {
 	if s.tls_config == nil {
 		return tls.Config{}, errors.new("http: nil tls_config")
@@ -260,15 +262,7 @@ fn (s *Server) server_tls_config() (tls.Config, error) {
 	if len(config.certificates) == 0 && config.get_certificate == nil {
 		return tls.Config{}, errors.new("http: no TLS certificate")
 	}
-	has_http11 := false
-	for _, protocol := range config.alpn_protocols {
-		if protocol == "http/1.1" {
-			has_http11 = true
-		}
-	}
-	if !has_http11 {
-		config.alpn_protocols = append(append([]str{}, ...config.alpn_protocols), "http/1.1")
-	}
+	config.alpn_protocols = []str{"http/1.1"}
 	return config, nil
 }
 
@@ -562,6 +556,17 @@ fn (s *Server) serve_conn(conn net.Conn, entry *ServerConn, limits *ServerLimits
 			return
 		}
 	}
+	if secure, ok := unbox<*tls.Conn>(conn); ok && secure.connection_state().alpn_protocol == "h2" {
+		// A listener that the caller made agreed on a protocol that the
+		// server does not speak.
+		return
+	}
+	guard.released = s.serve_http1(conn, entry, limits)
+}
+
+// Serves the HTTP/1.x requests that arrive on conn. Returns whether a handler
+// took the connection over, so that it must not be closed.
+fn (s *Server) serve_http1(conn net.Conn, entry *ServerConn, limits *ServerLimits) bool {
 	reader := new_conn_reader(conn)
 	reader.header_limit = limits.header_bytes
 	reader.writer.stall_ns = limits.stall_ns
@@ -571,18 +576,18 @@ fn (s *Server) serve_conn(conn net.Conn, entry *ServerConn, limits *ServerLimits
 	first := true
 	for {
 		if !s.set_active(entry, false) {
-			return
+			return false
 		}
 		if !first && (!entry.arm(limits.idle_ns) || reader.await_input() != nil) {
-			return
+			return false
 		}
 		first = false
 		if !entry.arm(limits.header_ns) {
-			return
+			return false
 		}
 		req, wants_close, status := read_request_conn(&reader, limits.body_bytes)
 		if !entry.arm(0) {
-			return
+			return false
 		}
 
 		var w *ServerResponse
@@ -592,15 +597,15 @@ fn (s *Server) serve_conn(conn net.Conn, entry *ServerConn, limits *ServerLimits
 			w = buffers.new_response("HTTP/1.1", false, true)
 			error(w, status_text(status), status)
 		} else if req == nil {
-			return
+			return false
 		} else {
 			if !s.set_active(entry, true) {
-				return
+				return false
 			}
 			req.remote_addr = remote_addr
 			w = buffers.new_response(req.proto, req.method == method_head, wants_close)
 			reader.response = w
-			req.connection = &reader
+			req.exchange = &reader
 			if s.write_timeout.ns > 0 {
 				reader.writer.deadline = time.monotonic_now() + s.write_timeout.ns
 			}
@@ -624,12 +629,11 @@ fn (s *Server) serve_conn(conn net.Conn, entry *ServerConn, limits *ServerLimits
 			}
 			s.handler.serve_http(w, req)
 			if reader.hijacked {
-				guard.released = true
-				return
+				return true
 			}
 			reader.response = nil
 			reader.stall_ns = 0
-			req.connection = nil
+			req.exchange = nil
 			if body != nil {
 				if !body.done && !body.chunked && body.err == nil &&
 					!body.continue_pending && body.remaining <= reader.w - reader.r {
@@ -647,7 +651,7 @@ fn (s *Server) serve_conn(conn net.Conn, entry *ServerConn, limits *ServerLimits
 			w.close_after_reply = true
 		}
 		if w.finish_response(reader.writer) != nil || w.close_after_reply {
-			return
+			return false
 		}
 		buffers.reuse(w)
 	}

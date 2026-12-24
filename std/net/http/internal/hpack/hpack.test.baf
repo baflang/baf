@@ -1,0 +1,297 @@
+import (
+	"bytes"
+	"encoding/hex"
+	"strings"
+	"testing"
+)
+
+const no_list_limit i64 = 1 << 40
+
+fn block(t *testing.T, digits str) []u8 {
+	data, err := hex.decode_string(strings.replace(digits, " ", ""))
+	t.assert(err == nil, "test data")
+	return data
+}
+
+fn describe(fields []Field) str {
+	var out strings.Builder
+	for _, f := range fields {
+		mark := ""
+		if f.sensitive {
+			mark = " (sensitive)"
+		}
+		_, _ = out.write_string(f.name + "=" + f.value + mark + "\n")
+	}
+	return out.string()
+}
+
+fn describe_table(t *Table) str {
+	var fields []Field
+	for i := 0; i < t.count; i++ {
+		fields = append(fields, t.at(i))
+	}
+	return describe(fields)
+}
+
+type Step struct {
+	block str
+	want  str
+	table str
+	size  i64
+}
+
+fn check_steps(t *testing.T, name str, max_size i64, steps []Step) void {
+	d := new_decoder(max_size)
+	for _, step := range steps {
+		fields, too_large, err := d.decode(block(t, step.block), no_list_limit)
+		t.assert(err == nil && !too_large, name + ": decodes")
+		t.assert(describe(fields) == step.want, name + ": fields " + describe(fields))
+		t.assert(describe_table(&d.table) == step.table, name + ": table " + describe_table(&d.table))
+		t.assert(d.table.size == step.size, name + ": table size")
+	}
+}
+
+// RFC 7541, Appendix C.2.
+fn test_rfc_single_fields(t *testing.T) void {
+	check_steps(t, "C.2.1", 4096, {
+		{
+			block: "400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572",
+			want: "custom-key=custom-header\n", table: "custom-key=custom-header\n", size: 55,
+		},
+	})
+	check_steps(t, "C.2.2", 4096, {{block: "040c 2f73 616d 706c 652f 7061 7468", want: ":path=/sample/path\n"}})
+	check_steps(t, "C.2.3", 4096, {
+		{block: "1008 7061 7373 776f 7264 0673 6563 7265 74", want: "password=secret (sensitive)\n"},
+	})
+	check_steps(t, "C.2.4", 4096, {{block: "82", want: ":method=GET\n"}})
+}
+
+// RFC 7541, Appendix C.4: requests with the Huffman code.
+fn test_rfc_requests(t *testing.T) void {
+	start := ":method=GET\n:scheme=http\n:path=/\n:authority=www.example.com\n"
+	check_steps(t, "C.4", 4096, {
+		{
+			block: "8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff",
+			want: start, table: ":authority=www.example.com\n", size: 57,
+		},
+		{
+			block: "8286 84be 5886 a8eb 1064 9cbf",
+			want: start + "cache-control=no-cache\n",
+			table: "cache-control=no-cache\n:authority=www.example.com\n", size: 110,
+		},
+		{
+			block: "8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf",
+			want: ":method=GET\n:scheme=https\n:path=/index.html\n:authority=www.example.com\ncustom-key=custom-value\n",
+			table: "custom-key=custom-value\ncache-control=no-cache\n:authority=www.example.com\n", size: 164,
+		},
+	})
+}
+
+// RFC 7541, Appendix C.6: responses with evictions from a table of 256 bytes.
+fn test_rfc_responses(t *testing.T) void {
+	date := "date=Mon, 21 Oct 2013 20:13:21 GMT\n"
+	later := "date=Mon, 21 Oct 2013 20:13:22 GMT\n"
+	location := "location=https://www.example.com\n"
+	cookie := "set-cookie=foo=ASDJKHQKBZXOQWEOPIUAXQWEOIU; max-age=3600; version=1\n"
+	check_steps(t, "C.6", 256, {
+		{
+			block: "4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6" +
+			"2d1b ff6e 919d 29ad 1718 63c7 8f0b 97c8 e9ae 82ae 43d3",
+			want: ":status=302\ncache-control=private\n" + date + location,
+			table: location + date + "cache-control=private\n:status=302\n", size: 222,
+		},
+		{
+			block: "4883 640e ffc1 c0bf",
+			want: ":status=307\ncache-control=private\n" + date + location,
+			table: ":status=307\n" + location + date + "cache-control=private\n", size: 222,
+		},
+		{
+			block: "88c1 6196 d07a be94 1054 d444 a820 0595 040b 8166 e084 a62d 1bff c05a 839b d9ab" +
+			"77ad 94e7 821d d7f2 e6c7 b335 dfdf cd5b 3960 d5af 2708 7f36 72c1 ab27 0fb5 291f" +
+			"9587 3160 65c0 03ed 4ee5 b106 3d50 07",
+			want: ":status=200\ncache-control=private\n" + later + location + "content-encoding=gzip\n" + cookie,
+			table: cookie + "content-encoding=gzip\n" + later, size: 215,
+		},
+	})
+}
+
+// RFC 7541, Appendix C.1.
+fn test_integers(t *testing.T) void {
+	t.assert(bytes.equal(append_integer(nil, 0, 5, 10), block(t, "0a")), "C.1.1")
+	t.assert(bytes.equal(append_integer(nil, 0, 5, 1337), block(t, "1f9a0a")), "C.1.2")
+	t.assert(bytes.equal(append_integer(nil, 0, 8, 42), block(t, "2a")), "C.1.3")
+	for prefix := i64(4); prefix <= 7; prefix++ {
+		for _, value := range []i64{0, 14, 15, 16, 126, 127, 128, 255, 16383, 16511, 1 << 21, max_integer} {
+			data := append_integer(nil, 0, prefix, value)
+			got, end, err := read_integer(data, 0, prefix)
+			t.assert(err == nil && got == value && end == len(data), "integer round trip")
+			_, _, err = read_integer(data[:len(data) - 1], 0, prefix)
+			t.assert(err != nil, "truncated integer")
+		}
+	}
+}
+
+fn test_malformed_blocks(t *testing.T) void {
+	for _, digits := range []str{
+		// Index 0, and indices beyond the tables.
+		"80", "be", "7e0161", "ffffffffff07",
+		// Truncated fields.
+		"40", "4003", "400161", "40016102", "0f", "ff80",
+		// Integers over 2^31 - 1, or that never end.
+		"ff80808080080161", "ff808080808080808000", "007f8080808010",
+		// A size update after a field, and one above the limit.
+		"8220", "3fe21f",
+		// Padding of 8 bits, padding with zeros, and the end-of-string code.
+		"0082ffff00", "00811800", "0084ffffffff00", "0085fffffffcff00",
+	} {
+		_, _, err := new_decoder(4096).decode(block(t, digits), no_list_limit)
+		t.assert(err != nil, "refuses " + digits)
+	}
+}
+
+fn test_huffman_tables(t *testing.T) void {
+	code := 0
+	previous := 0
+	short := 0
+	long := 0
+	for length := 1; length <= 30; length++ {
+		for symbol := 0; symbol < 256; symbol++ {
+			if i64(huffman_lengths[symbol]) != length {
+				continue
+			}
+			code = code << (length - previous)
+			previous = length
+			t.assert(i64(huffman_codes[symbol]) == code, "code")
+			if length <= 8 {
+				for i := 0; i < i64(1) << (8 - length); i++ {
+					t.assert(i64(huffman_short[short]) == symbol << 4 | length, "short code")
+					short++
+				}
+			} else {
+				t.assert(i64(huffman_long_symbols[long]) == symbol, "long code")
+				long++
+			}
+			code++
+		}
+	}
+	// The one code left is that of the end of a string, 30 ones.
+	t.assert(code == 0x3fffffff && long == len(huffman_long_symbols), "complete code")
+	for ; short < 256; short++ {
+		t.assert(huffman_short[short] == 0, "starts of long codes")
+	}
+}
+
+fn test_huffman_round_trip(t *testing.T) void {
+	all := make([]u8, 0, 512)
+	for i := 0; i < 256; i++ {
+		// Every byte alone, and all of them at every bit offset.
+		one := str([]u8{u8(i)})
+		data := append_huffman(nil, one)
+		got, err := append_huffman_decoded(nil, data)
+		t.assert(err == nil && str(got) == one && len(data) == huffman_length(one), "one byte")
+		all = append(all, u8(i), u8(i * 7))
+		data = append_huffman(nil, str(all))
+		got, err = append_huffman_decoded(nil, data)
+		t.assert(err == nil && bytes.equal(got, all) && len(data) == huffman_length(str(all)), "many bytes")
+	}
+}
+
+fn test_encoder_uses_the_tables(t *testing.T) void {
+	e := new_encoder()
+	d := new_decoder(4096)
+	fields := []Field{
+		{name: ":status", value: "200"},
+		{name: "content-type", value: "text/html; charset=utf-8"},
+		{name: "x-service", value: "baf"},
+		{name: "etag", value: "\"1234\""},
+		{name: "set-cookie", value: "id=1", sensitive: true},
+	}
+	var sizes []i64
+	for range 3 {
+		var data []u8
+		for _, f := range fields {
+			data = e.append_field(data, f)
+		}
+		got, too_large, err := d.decode(data, no_list_limit)
+		t.assert(err == nil && !too_large && describe(got) == describe(fields), "round trip")
+		t.assert(describe_table(&e.table) == describe_table(&d.table), "tables stay equal")
+		sizes = append(sizes, len(data))
+	}
+	t.assert(e.table.count == 2, "indexes only what may repeat")
+	t.assert(sizes[1] < sizes[0] / 2 && sizes[2] == sizes[1], "repeated fields are short")
+}
+
+fn test_encoder_table_size(t *testing.T) void {
+	e := new_encoder()
+	d := new_decoder(4096)
+	field := Field{name: "x-service", value: "baf"}
+	for _, sizes := range [][]i64{{}, {0}, {100}, {0, 4096}, {64, 32, 1 << 20}, {4096}} {
+		for _, size := range sizes {
+			e.set_max_table_size(size)
+		}
+		for range 2 {
+			got, _, err := d.decode(e.append_field(nil, field), no_list_limit)
+			t.assert(err == nil && describe(got) == describe([]Field{field}), "round trip")
+			t.assert(e.table.max_size == d.table.max_size, "announced size")
+			t.assert(describe_table(&e.table) == describe_table(&d.table), "tables stay equal")
+		}
+	}
+}
+
+// A list over the limit is dropped, but its fields still enter the table.
+fn test_list_size_limit(t *testing.T) void {
+	e := new_encoder()
+	d := new_decoder(4096)
+	var data []u8
+	for _, value := range []str{"a", "b", "c"} {
+		data = e.append_field(data, Field{name: "x", value: value})
+	}
+	fields, too_large, err := d.decode(data, 3 * 34 - 1)
+	t.assert(err == nil && too_large && len(fields) == 0, "over the limit")
+	t.assert(describe_table(&e.table) == describe_table(&d.table), "tables stay equal")
+	fields, too_large, err = d.decode(block(t, "bebfc0"), 3 * 34)
+	t.assert(err == nil && !too_large && describe(fields) == "x=c\nx=b\nx=a\n", "the next block")
+
+	// One stored field, referred to many times.
+	big := strings.repeat("v", 2000)
+	bomb := append_string(append_string([]u8{0x40}, "n"), big)
+	for range 100000 {
+		bomb = append(bomb, 0xbe)
+	}
+	fields, too_large, err = d.decode(bomb, 16 * 1024)
+	t.assert(err == nil && too_large && len(fields) == 0, "a header bomb")
+}
+
+fn test_fuzz_decoder(t *testing.T) void {
+	seeds := [][]u8{
+		block(t, "8286 8441 8cf1 e3c2 e5f2 3a6b a0ab 90f4 ff"),
+		block(t, "8287 85bf 4088 25a8 49e9 5ba9 7d7f 8925 a849 e95b b8e8 b4bf be 1008 7061 7373 776f 7264 0673 6563 7265 74"),
+		block(t, "20 3fe1 1f 4882 6402 5885 aec3 771a 4b61 96d0 7abe 9410 54d4 44a8 2005 9504 0b81 66e0 82a6 2d1b ff be bf c0"),
+		block(t, "400a 6375 7374 6f6d 2d6b 6579 0d63 7573 746f 6d2d 6865 6164 6572 040c 2f73 616d 706c 652f 7061 7468"),
+	}
+	t.fuzz(seeds, (data []u8) => {
+		d := new_decoder(4096)
+		fields, _, err := d.decode(data, no_list_limit)
+		t.assert(d.table.size <= d.table.max_size && d.table.max_size <= 4096, "table within its limit")
+		limited := new_decoder(4096)
+		_, _, limited_err := limited.decode(data, 100)
+		t.assert((err == nil) == (limited_err == nil), "a list limit changes no error")
+		if err != nil {
+			return
+		}
+		t.assert(describe_table(&limited.table) == describe_table(&d.table), "a list limit changes no table")
+
+		// Encoded again, twice on one connection, the fields stay the same.
+		e := new_encoder()
+		again := new_decoder(4096)
+		for range 2 {
+			var out []u8
+			for _, f := range fields {
+				out = e.append_field(out, f)
+			}
+			got, _, err := again.decode(out, no_list_limit)
+			t.assert(err == nil && describe(got) == describe(fields), "round trip")
+			t.assert(describe_table(&again.table) == describe_table(&e.table), "tables stay equal")
+		}
+	})
+}
