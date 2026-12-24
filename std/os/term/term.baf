@@ -1,0 +1,193 @@
+//! Terminals: window size, raw mode and hidden input.
+//!
+//! `os.File.is_terminal` tells whether a file is a terminal at all. The functions
+//! here fail for one that is not.
+//!
+//! ```baf
+//! import (
+//!     "crypto/argon2"
+//!     "fmt"
+//!     "os/term"
+//! )
+//!
+//! fn main() error {
+//!     password := try term.read_password("New password: ")
+//!     fmt.println(argon2.hash_password(password, argon2.default_params))
+//!     return nil
+//! }
+//! ```
+
+import (
+	"crypto/subtle"
+	"errors"
+	"io"
+	"os"
+	"os/signal"
+)
+
+// The size of a terminal in characters.
+pub type Size struct {
+	pub columns i64
+	pub rows    i64
+}
+
+// Returns the current size of the terminal f, usually `os.stdout()`. Both numbers
+// can be 0 for a terminal without a window, such as a serial line. The signal
+// `sigwinch` of `os/signal` reports that the size has changed.
+pub fn size(f *os.File) (Size, error) {
+	return get_size(f)
+}
+
+// The mode of a terminal before `make_raw`.
+pub type State struct {
+	file  *os.File
+	saved Termios
+}
+
+// Puts the terminal f, usually `os.stdin()`, into raw mode: a read returns each
+// key as soon as it is pressed, nothing is echoed, and keys such as Ctrl-C and
+// Ctrl-Z arrive as bytes instead of sending signals. Output is not processed
+// either, so a new line takes "\r\n".
+//
+// Call `restore` on the result before the program ends, however it ends. The
+// mode belongs to the terminal and would stay for the shell.
+//
+// ```baf
+// state := try term.make_raw(os.stdin())
+// defer state.restore()
+// ```
+pub fn make_raw(f *os.File) (*State, error) {
+	saved := try get_termios(f)
+	try set_termios(f, raw_mode(saved))
+	return &State{file: f, saved: saved}, nil
+}
+
+// Puts the terminal back into the mode it had before `make_raw`. It can be
+// called more than once.
+pub fn (s *State) restore() error {
+	return set_termios(s.file, s.saved)
+}
+
+type InterruptedError struct {}
+
+pub fn (e *InterruptedError) error() str {
+	return "term: interrupted"
+}
+
+var interrupted_error InterruptedError
+
+// Returns the error of `read_password` when Ctrl-C was pressed and the program
+// handles or ignores `sigint`.
+pub fn err_interrupted() error {
+	return &interrupted_error
+}
+
+// Shows prompt and reads a line without echoing it, for passwords. It uses the
+// terminal that the program was started from, `/dev/tty`, even if standard input
+// and output are redirected, and fails if there is none.
+//
+// Backspace, Ctrl-W and Ctrl-U edit the line. Ctrl-D ends it, or returns
+// `io.eof()` if it is empty. Ctrl-C restores the terminal and then sends `sigint`,
+// which ends the program unless it handles the signal; then the result is
+// `err_interrupted()`.
+pub fn read_password(prompt str) (str, error) {
+	tty := try os.open_file("/dev/tty", os.o_rdwr, 0)
+	password, err := read_password_from(tty, prompt)
+	_ = tty.close()
+	return password, err
+}
+
+// Like `read_password`, on the terminal tty, which must be open for reading and
+// writing.
+pub fn read_password_from(tty *os.File, prompt str) (str, error) {
+	saved := try get_termios(tty)
+	try set_termios(tty, hidden_mode(saved))
+	password, err := hidden_line(tty, prompt)
+	restore_err := set_termios(tty, saved)
+	if err == err_interrupted() {
+		try signal.raise(signal.sigint)
+	}
+	if err == nil {
+		err = restore_err
+	}
+	return password, err
+}
+
+fn hidden_line(tty *os.File, prompt str) (str, error) {
+	_ = try tty.write_string(prompt)
+	var line Line
+	err := line.read(tty)
+	password := ""
+	if err == nil {
+		password = str(line.text)
+	}
+	subtle.clear(line.text[:cap(line.text)])
+	_, _ = tty.write_string("\n")
+	return password, err
+}
+
+const key_interrupt u8 = 3
+const key_end u8 = 4
+const key_erase_word u8 = 23
+const key_erase_line u8 = 21
+const max_line i64 = 4096
+
+type Line struct {
+	text []u8
+}
+
+fn (l *Line) read(tty *os.File) error {
+	// A fixed size, so that growing does not leave copies behind.
+	l.text = make([]u8, 0, max_line)
+	// One byte at a time, to leave what follows the line to other readers.
+	var key [1]u8
+	for {
+		_, err := tty.read(key[:])
+		if err == io.eof() && len(l.text) > 0 {
+			return io.unexpected_eof()
+		}
+		if err != nil {
+			return err
+		}
+		switch key[0] {
+		case '\n', '\r':
+			return nil
+		case key_interrupt:
+			return err_interrupted()
+		case key_end:
+			if len(l.text) == 0 {
+				return io.eof()
+			}
+			return nil
+		case key_erase_line:
+			l.text = l.text[:0]
+		case key_erase_word:
+			for len(l.text) > 0 && l.text[len(l.text) - 1] == ' ' {
+				l.erase()
+			}
+			for len(l.text) > 0 && l.text[len(l.text) - 1] != ' ' {
+				l.erase()
+			}
+		case 8, 127:
+			l.erase()
+		default:
+			if len(l.text) == max_line {
+				return errors.new("term: line is too long")
+			}
+			l.text = append(l.text, key[0])
+		}
+	}
+	return nil
+}
+
+// Removes the last character, which can be several bytes in UTF-8.
+fn (l *Line) erase() void {
+	n := len(l.text)
+	for n > 0 {
+		n--
+		if l.text[n] & 0xc0 != 0x80 {
+			break
+		}
+	}
+	l.text = l.text[:n]
+}

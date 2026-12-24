@@ -1,0 +1,169 @@
+import (
+	"errors"
+	"io"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"task"
+	"testing"
+)
+
+// Opens a pseudoterminal and returns the side of the terminal window and the
+// side of the program.
+fn open_pty(t *testing.T) (*os.File, *os.File) {
+	master := os.open_file("/dev/ptmx", os.o_rdwr, 0) catch {
+		t.skip("no pseudoterminals")
+		return nil, nil
+	}
+	var unlock i32
+	var number i32
+	err := control(master, "unlock", 0x40045431, &unlock)
+	t.assert(err == nil, "TIOCSPTLCK")
+	err = control(master, "number of", 0x80045430, &number)
+	t.assert(err == nil, "TIOCGPTN")
+	path := "/dev/pts/" + strconv.itoa(i64(number))
+	// O_NOCTTY, so that it does not become the terminal of the test.
+	terminal := os.open_file(path, os.o_rdwr | 0x100, 0) catch {
+		t.skip("cannot open " + path)
+		return nil, nil
+	}
+	t.cleanup(() => {
+		_ = terminal.close()
+		_ = master.close()
+	})
+	return master, terminal
+}
+
+fn test_size(t *testing.T) void {
+	master, terminal := open_pty(t)
+	w := WinSize{rows: 43, columns: 132}
+	t.assert(control(master, "resize", 0x5414, &w) == nil, "TIOCSWINSZ")
+	got, err := size(terminal)
+	t.assert(err == nil && got.columns == 132 && got.rows == 43, "size")
+}
+
+fn test_not_a_terminal(t *testing.T) void {
+	r, w, err := os.pipe()
+	t.assert(err == nil, "pipe")
+	_, err = size(r)
+	t.assert(err != nil && err.error() == "get terminal size of |0: inappropriate ioctl for device (errno 25)", "size of a pipe")
+	_, err = make_raw(r)
+	t.assert(err != nil, "raw pipe")
+	_, err = read_password_from(r, "")
+	t.assert(err != nil, "password from a pipe")
+	_ = w.close()
+	_ = r.close()
+	_, err = size(r)
+	t.assert(err != nil, "closed file")
+}
+
+fn test_raw_mode(t *testing.T) void {
+	master, terminal := open_pty(t)
+	before, err := get_termios(terminal)
+	t.assert(err == nil && before.lflag & lflag_echo != 0 && terminal.is_terminal(), "starts with echo")
+	state, err := make_raw(terminal)
+	t.assert(err == nil, "make_raw")
+	// Keys that otherwise send signals, edit the line or are translated.
+	keys := caret("a^C^Z^?^M^J")
+	_, _ = master.write_string(keys)
+	var buf [16]u8
+	n, err := io.read_full(terminal, buf[:len(keys)])
+	t.assert(err == nil && str(buf[:n]) == keys, "keys arrive as they are")
+	_, _ = terminal.write_string("x\ny")
+	n, err = io.read_full(master, buf[:3])
+	t.assert(err == nil && str(buf[:n]) == "x\ny", "no echo, and output as it is")
+	for range 2 {
+		t.assert(state.restore() == nil, "restore")
+		after, err := get_termios(terminal)
+		t.assert(err == nil && after.lflag == before.lflag && after.iflag == before.iflag && after.oflag == before.oflag && after.cc == before.cc, "mode is back")
+	}
+}
+
+// Replaces the caret notation of control characters, such as "^C", by these.
+fn caret(text str) str {
+	out := []u8{}
+	for i := 0; i < len(text); i++ {
+		if text[i] == '^' {
+			i++
+			out = append(out, text[i] ^ 0x40)
+		} else {
+			out = append(out, text[i])
+		}
+	}
+	return str(out)
+}
+
+// Types keys once the prompt shows. Returns the result of the prompt and what
+// the terminal showed after it.
+fn type_password(master *os.File, terminal *os.File, keys str) (str, error, str) {
+	prompt := "Password: "
+	password := ""
+	var result error
+	shown := ""
+	err := task.scope(s => {
+		s.spawn(() => {
+			password, result = read_password_from(terminal, prompt)
+			return nil
+		})
+		var buf [64]u8
+		n := try io.read_full(master, buf[:len(prompt)])
+		if str(buf[:n]) != prompt {
+			return errors.new("prompt is " + str(buf[:n]))
+		}
+		_ = try master.write_string(caret(keys))
+		n = try io.read_full(master, buf[:2])
+		shown = str(buf[:n])
+		return nil
+	})
+	if err != nil {
+		panic(err.error())
+	}
+	return password, result, shown
+}
+
+type Entry struct {
+	keys str
+	want str
+}
+
+fn test_read_password(t *testing.T) void {
+	master, terminal := open_pty(t)
+	before, _ := get_termios(terminal)
+	for _, e := range []Entry{
+		{keys: "secret^M", want: "secret"},
+		{keys: "secret^J", want: "secret"},
+		{keys: "^M", want: ""},
+		{keys: "pass word ^M", want: "pass word "},
+		{keys: "ab^?c^Hd^M", want: "ad"},
+		{keys: "^?^?a^M", want: "a"},
+		{keys: "pé^?世^?x^M", want: "px"},
+		{keys: "one two  ^Wthree^M", want: "one three"},
+		{keys: "wrong^Uright^M", want: "right"},
+		{keys: "end^D", want: "end"},
+	} {
+		got, err, shown := type_password(master, terminal, e.keys)
+		t.assert(err == nil && got == e.want, "result of " + e.keys)
+		t.assert(shown == "\r\n", "only a new line shows")
+	}
+	_, err, _ := type_password(master, terminal, "^D")
+	t.assert(err == io.eof(), "Ctrl-D on an empty line")
+	_, err, _ = type_password(master, terminal, strings.repeat("x", 4097))
+	t.assert(err != nil, "line that is too long")
+	after, err := get_termios(terminal)
+	t.assert(err == nil && after.lflag == before.lflag && after.cc == before.cc, "mode is back")
+}
+
+fn test_interrupt(t *testing.T) void {
+	master, terminal := open_pty(t)
+	before, _ := get_termios(terminal)
+	notifier, err := signal.notify([]i64{signal.sigint})
+	t.assert(err == nil, "notify")
+	password, err, _ := type_password(master, terminal, "sec^C")
+	t.assert(password == "" && err == err_interrupted(), "interrupted")
+	sig, err := notifier.wait()
+	t.assert(err == nil && sig == signal.sigint, "sends the signal")
+	notifier.stop()
+	after, _ := get_termios(terminal)
+	t.assert(after.lflag == before.lflag, "mode is back")
+}
