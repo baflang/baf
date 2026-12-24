@@ -1,0 +1,161 @@
+// The loop that decodes most of the data. It only runs while there is enough input
+// and room that single symbols need no checks.
+
+import "unsafe"
+
+// How much room a step can need: a match of 258 bytes, and words that are copied
+// beyond its end.
+const fast_output i64 = 274
+// How much input a step can load.
+const fast_input i64 = 16
+
+runtime fn load64(p unsafe.Ptr<u8>) u64 {
+	return p.cast<u64>().load_unaligned()
+}
+
+// Decodes symbols of the current block to dst, which has n bytes from this call of
+// read. Stops at the end of the block, at anything invalid, or when input or room
+// run low, always before the symbol. Returns the new n and how many bytes of the
+// input are used.
+runtime fn (r *Reader) decode_fast(dst []u8, n i64, data []u8) (i64, i64) {
+	output := unsafe.slice_ptr(dst)
+	input := unsafe.slice_ptr(data)
+	literals := unsafe.slice_ptr(r.literal.table)
+	distances := unsafe.slice_ptr(r.distance.table)
+	literal_mask := (u64(1) << u64(r.literal.index)) - 1
+	distance_mask := (u64(1) << u64(r.distance.index)) - 1
+	available := r.available
+	window := r.window_limit
+	last_output := len(dst) - fast_output
+	last_input := len(data) - fast_input
+	bits := r.bits.bits
+	count := u64(r.bits.count)
+	at := i64(0)
+
+	for n <= last_output && at <= last_input {
+		// Load as many whole bytes as fit, so that there are at least 56 bits. Those
+		// above count are the next ones already, and loading them again
+		// changes nothing.
+		bits = bits | (load64(input.add(at)) << (count & 63))
+		at += i64((63 - count) >> 3)
+		count = count | 56
+		entry := literals.add(i64(bits & literal_mask)).load()
+		if entry & entry_literal != 0 {
+			// Three literals need at most 30 bits.
+			output.add(n).store(u8(entry >> 16))
+			n++
+			bits = bits >> u64(entry & 63)
+			count -= u64(entry & 63)
+			entry = literals.add(i64(bits & literal_mask)).load()
+			if entry & entry_literal != 0 {
+				output.add(n).store(u8(entry >> 16))
+				n++
+				bits = bits >> u64(entry & 63)
+				count -= u64(entry & 63)
+				entry = literals.add(i64(bits & literal_mask)).load()
+				if entry & entry_literal != 0 {
+					output.add(n).store(u8(entry >> 16))
+					n++
+					bits = bits >> u64(entry & 63)
+					count -= u64(entry & 63)
+					continue
+				}
+			}
+			bits = bits | (load64(input.add(at)) << (count & 63))
+			at += i64((63 - count) >> 3)
+			count = count | 56
+		}
+
+		// A match needs at most 48 bits.
+		saved_bits := bits
+		saved_count := count
+		if entry & entry_special != 0 {
+			if entry & entry_nested == 0 {
+				break
+			}
+			bits = bits >> u64(entry & 63)
+			count -= u64(entry & 63)
+			mask := (u64(1) << u64((entry >> 8) & 15)) - 1
+			entry = literals.add(i64(entry >> 16) + i64(bits & mask)).load()
+			if entry & entry_literal != 0 {
+				output.add(n).store(u8(entry >> 16))
+				n++
+				bits = bits >> u64(entry & 63)
+				count -= u64(entry & 63)
+				continue
+			}
+			if entry & entry_special != 0 {
+				bits = saved_bits
+				count = saved_count
+				break
+			}
+		}
+		extra := bits & ((u64(1) << u64(entry & 63)) - 1)
+		length := i64(entry >> 16) + i64(extra >> u64((entry >> 8) & 15))
+		bits = bits >> u64(entry & 63)
+		count -= u64(entry & 63)
+
+		entry = distances.add(i64(bits & distance_mask)).load()
+		if entry & entry_nested != 0 {
+			bits = bits >> u64(entry & 63)
+			count -= u64(entry & 63)
+			mask := (u64(1) << u64((entry >> 8) & 15)) - 1
+			entry = distances.add(i64(entry >> 16) + i64(bits & mask)).load()
+		}
+		extra = bits & ((u64(1) << u64(entry & 63)) - 1)
+		distance := i64(entry >> 16) + i64(extra >> u64((entry >> 8) & 15))
+		if entry & entry_special != 0 || distance > available + n || distance > window {
+			bits = saved_bits
+			count = saved_count
+			break
+		}
+		bits = bits >> u64(entry & 63)
+		count -= u64(entry & 63)
+
+		if distance > n {
+			// It starts in the history, which ends where dst starts.
+			history := unsafe.slice_ptr(r.history)
+			from := r.pos - (distance - n)
+			for length > 0 && distance > n {
+				output.add(n).store(history.add(from & window_mask).load())
+				from++
+				n++
+				length--
+			}
+			if length == 0 {
+				continue
+			}
+		}
+		copy_words(output.add(n), distance, length)
+		n += length
+	}
+
+	// Give back whole bytes.
+	at -= i64(count >> 3)
+	count = count & 7
+	r.bits.bits = bits & ((u64(1) << count) - 1)
+	r.bits.count = i64(count)
+	return n, at
+}
+
+// Copies size bytes from distance bytes before dst, which repeats these bytes if
+// there are fewer, and up to 15 more.
+runtime fn copy_words(dst unsafe.Ptr<u8>, distance i64, size i64) void {
+	src := dst.add(-distance)
+	if distance < 8 {
+		// After the first 8 bytes, the data also repeats at a multiple of the
+		// distance that is at least 8.
+		for i := 0; i < 8; i++ {
+			dst.add(i).store(src.add(i).load())
+		}
+		if size <= 8 {
+			return
+		}
+		dst = dst.add(8)
+		size -= 8
+		src = dst.add(-((7 + distance) / distance * distance))
+	}
+	for i := i64(0); i < size; i += 8 {
+		dst.add(i).cast<u64>().store_unaligned(load64(src.add(i)))
+	}
+}

@@ -1,17 +1,19 @@
 import (
 	"errors"
 	"io"
+	"unsafe"
 )
 
 type BitWriter struct {
 	output io.Writer
 	out    []u8
-	bits   u32
+	bits   u64
 	count  i64
 }
 
+// Adds up to 32 bits.
 fn (b *BitWriter) put(value u32, n i64) void {
-	b.bits = b.bits | (value << u32(b.count))
+	b.bits = b.bits | (u64(value) << u64(b.count))
 	b.count += n
 	for b.count >= 8 {
 		b.out = append(b.out, u8(b.bits))
@@ -65,33 +67,16 @@ fn (b *BitWriter) send() error {
 	return nil
 }
 
-type Token struct {
-	symbol          u16
-	length_value    u8
-	distance_symbol u8
-	distance_value  u16
-}
-
-const hash_size i64 = 32768
-const search_depth [10]i64 = [10]i64{0, 1, 4, 8, 16, 32, 64, 128, 256, 1024}
-
 // A streaming raw DEFLATE encoder with bounded working storage.
 pub type Writer struct {
 	bits          BitWriter
 	tables        *FixedTables
 	level         i64
-	max_window    i64
-	data          []u8
-	prefix        i64
+	finder        Finder
+	// The current block is finder.data[start:end].
+	start         i64
 	end           i64
 	dict          []u8
-	head          []u16
-	previous      []u16
-	hash_shift    u32
-	hash_bits     i64
-	hash_ready    bool
-	hashed_up_to  i64
-	tokens        []Token
 	dynamic       *DynamicCodes
 	literal_freq  [286]i64
 	distance_freq [30]i64
@@ -128,35 +113,17 @@ pub fn new_writer_dict_window(output io.Writer, level i64, dict []u8, window i64
 	}
 	w := new(Writer)
 	w.level = level
-	w.max_window = window
 	w.tables = fixed()
-	w.bits.out = make([]u8, 0, block_size + 16)
+	w.bits.out = make([]u8, 0, block_size + output_slack)
 	if level > no_compression {
 		dict = window_tail(dict, window)
 		w.dict = make([]u8, len(dict))
 		_ = copy(w.dict, dict)
-		w.data = make([]u8, window + block_size)
-		// Hash entries are position + 1, and only positions with at least
-		// three bytes remaining are inserted. Even the 64 KiB buffer fits.
-		w.head = make([]u16, hash_size)
-		if level != best_speed {
-			w.previous = make([]u16, len(w.data))
-		}
-		bits := 8
-		max_hash_bits := i64(15)
-		if level == best_speed {
-			max_hash_bits = 14
-		}
-		for (1 << bits) < window && bits < max_hash_bits {
-			bits++
-		}
-		w.hash_bits = bits
-		w.hash_shift = u32(32 - bits)
+		w.finder.init(level_params[level], window, block_size)
 	} else {
-		w.data = make([]u8, block_size)
+		w.finder.data = make([]u8, block_size + slack)
 	}
-	if level != no_compression && level != best_speed {
-		w.tokens = make([]Token, 0, block_size)
+	if level != no_compression {
 		w.dynamic = new(DynamicCodes)
 	}
 	w.reset(output)
@@ -170,12 +137,17 @@ pub fn (w *Writer) reset(output io.Writer) void {
 	w.bits.out = w.bits.out[:0]
 	w.bits.bits = 0
 	w.bits.count = 0
-	w.prefix = copy(w.data, w.dict)
-	w.end = w.prefix
-	w.hash_ready = false
-	w.hashed_up_to = 0
+	w.finder.clear()
+	w.end = copy(w.finder.data, w.dict)
+	w.finder.index(w.end)
+	w.start = w.end
 	w.err = nil
 	w.is_closed = false
+}
+
+// Returns how many bytes the buffer has room for.
+fn (w *Writer) capacity() i64 {
+	return len(w.finder.data) - slack
 }
 
 // Accepts uncompressed bytes. Blocks are buffered until full or explicitly
@@ -189,15 +161,15 @@ pub fn (w *Writer) write(data []u8) (i64, error) {
 	}
 	written := 0
 	for written < len(data) {
-		block_end := w.prefix + block_size
-		if block_end > len(w.data) {
-			block_end = len(w.data)
+		block_end := w.start + block_size
+		if block_end > w.capacity() {
+			block_end = w.capacity()
 		}
-		n := copy(w.data[w.end:block_end], data[written:])
+		n := copy(w.finder.data[w.end:block_end], data[written:])
 		w.end += n
 		written += n
 		if w.end == block_end {
-			w.err = w.write_block(false)
+			w.err = w.write_block(false, false)
 			if w.err != nil {
 				return written, w.err
 			}
@@ -215,8 +187,8 @@ pub fn (w *Writer) flush() error {
 	if w.is_closed {
 		return closed()
 	}
-	if w.end > w.prefix {
-		w.err = w.write_block_sync(false, true)
+	if w.end > w.start {
+		w.err = w.write_block(false, true)
 		return w.err
 	}
 	w.bits.stored(nil, false)
@@ -231,23 +203,19 @@ pub fn (w *Writer) close() error {
 		return w.err
 	}
 	w.is_closed = true
-	w.err = w.write_block(true)
+	w.err = w.write_block(true, false)
 	return w.err
 }
 
-fn (w *Writer) write_block(final_block bool) error {
-	return w.write_block_sync(final_block, false)
-}
-
-fn (w *Writer) write_block_sync(final_block bool, sync_flush bool) error {
-	if w.level == best_speed {
-		return w.write_fast_block(final_block, sync_flush)
-	}
-	input := w.data[w.prefix:w.end]
+fn (w *Writer) write_block(final_block bool, sync_flush bool) error {
+	input := w.finder.data[w.start:w.end]
 	if w.level == no_compression {
 		w.bits.stored(input, final_block)
 	} else {
-		w.tokenize()
+		w.finder.count = 0
+		if w.level != huffman_only {
+			w.finder.run(w.start, w.end)
+		}
 		w.encode_block(input, final_block)
 	}
 	if final_block {
@@ -257,279 +225,164 @@ fn (w *Writer) write_block_sync(final_block bool, sync_flush bool) error {
 	}
 	try w.bits.send()
 
-	if w.level > no_compression {
-		if !final_block && len(w.data) - w.end >= 4096 {
-			// Keep hash chains live across flushes until buffer room runs low.
-			w.prefix = w.end
-		} else {
-			w.prefix = copy(w.data, window_tail(w.data[:w.end], w.max_window))
-			w.hash_ready = false
-			w.hashed_up_to = 0
-		}
-	} else {
-		w.prefix = 0
+	if w.level <= no_compression {
+		w.end = 0
+	} else if w.end == w.capacity() {
+		w.finder.slide(block_size, w.end)
+		w.end -= block_size
 	}
-	w.end = w.prefix
+	w.start = w.end
 	return nil
 }
 
-// Single-pass fixed-Huffman encoder for best_speed: skips token buffering,
-// hash-chain traversal, interior-match hashing, and dynamic tree construction.
-fn (w *Writer) write_fast_block(final_block bool, sync_flush bool) error {
-	final_bit := u32(0)
-	if final_block {
-		final_bit = 1
-	}
-	w.bits.put(2 | final_bit, 3)
+// Room for words that are stored beyond the end of the output.
+const output_slack i64 = 64
 
-	if !w.hash_ready {
-		table_len := 1 << w.hash_bits
-		for i := 0; i < table_len; i++ {
-			w.head[i] = 0
-		}
-		w.hash_ready = true
-		w.hashed_up_to = 0
+// Counts the symbols of the block.
+runtime fn (w *Writer) count_symbols(input []u8) void {
+	literals := unsafe.slice_ptr(w.literal_freq[:])
+	distances := unsafe.slice_ptr(w.distance_freq[:])
+	length_symbols := unsafe.slice_ptr(w.tables.length_symbol[:])
+	distance_symbols := unsafe.slice_ptr(w.tables.distance_symbol[:])
+	for i := i64(0); i < len(w.literal_freq); i++ {
+		literals.add(i).store(0)
 	}
-	shift := w.hash_shift
-	data := w.data
-	head := w.head
-	end := w.end
-	for i := w.hashed_up_to; i < w.prefix && i + 2 < end; i++ {
-		head[hash_at(data, i, shift)] = u16(i + 1)
-		w.hashed_up_to = i + 1
+	for i := i64(0); i < len(w.distance_freq); i++ {
+		distances.add(i).store(0)
 	}
-
-	tables := w.tables
-	max_win := w.max_window
-	pos := w.prefix
-	skip := i64(0)
-	for pos + 2 < end {
-		if len(w.bits.out) >= block_size {
-			try w.bits.send()
+	literals.add(end_block).store(1)
+	data := unsafe.slice_ptr(input)
+	end := data.add(len(input))
+	sequences := unsafe.slice_ptr(w.finder.sequences).cast<u16>()
+	extra := i64(0)
+	for i := i64(0); i < w.finder.count; i++ {
+		next := data.add(i64(sequences.load()))
+		for data.addr() < next.addr() {
+			slot := literals.add(i64(data.load()))
+			slot.store(slot.load() + 1)
+			data = data.add(1)
 		}
-		h := hash_at(data, pos, shift)
-		candidate := i64(head[h]) - 1
-		head[h] = u16(pos + 1)
-		if candidate >= 0 && pos - candidate <= max_win &&
-			data[candidate] == data[pos] &&
-			data[candidate + 1] == data[pos + 1] &&
-			data[candidate + 2] == data[pos + 2] {
-			maximum := end - pos
-			if maximum > max_match {
-				maximum = max_match
-			}
-			length := i64(3)
-			for length < maximum && data[candidate + length] == data[pos + length] {
-				length++
-			}
-			distance := pos - candidate
-			length_idx := tables.length_symbol[length]
-			dist_idx := tables.distance_symbol[distance_index(distance)]
-			w.bits.code(tables.literal_codes[i64(length_idx) + 257])
-			w.bits.put(u32(length - length_base[length_idx]), length_extra[length_idx])
-			w.bits.code(tables.distance_codes[dist_idx])
-			w.bits.put(u32(distance - distance_base[dist_idx]), distance_extra[dist_idx])
-			pos += length
-			if pos > 0 && pos + 1 < end {
-				prev := pos - 1
-				head[hash_at(data, prev, shift)] = u16(prev + 1)
-			}
-			skip = 0
-			continue
-		}
-		step := 1 + (skip >> 5)
-		if pos + step > end {
-			step = end - pos
-		}
-		for j := 0; j < step; j++ {
-			w.bits.code(tables.literal_codes[data[pos + j]])
-		}
-		pos += step
-		skip += step
+		length := i64(sequences.add(1).load())
+		length_symbol := i64(length_symbols.add(length).load())
+		distance_symbol := i64(distance_symbols.add(distance_index(i64(sequences.add(2).load()))).load())
+		slot := literals.add(257 + length_symbol)
+		slot.store(slot.load() + 1)
+		slot = distances.add(distance_symbol)
+		slot.store(slot.load() + 1)
+		extra += length_extra[length_symbol] + distance_extra[distance_symbol]
+		data = data.add(length)
+		sequences = sequences.add(3)
 	}
-	for pos < end {
-		w.bits.code(tables.literal_codes[data[pos]])
-		pos++
+	for data.addr() < end.addr() {
+		slot := literals.add(i64(data.load()))
+		slot.store(slot.load() + 1)
+		data = data.add(1)
 	}
-	w.bits.code(tables.literal_codes[end_block])
-	if final_block {
-		w.bits.align()
-	} else if sync_flush {
-		w.bits.stored(nil, false)
-	}
-	try w.bits.send()
-
-	if end > 2 {
-		w.hashed_up_to = end - 2
-	} else {
-		w.hashed_up_to = 0
-	}
-	if !final_block && len(w.data) - end >= 4096 {
-		w.prefix = end
-	} else {
-		keep := end
-		if keep > max_win {
-			keep = max_win
-		}
-		slide := end - keep
-		w.prefix = copy(w.data, w.data[slide:end])
-		if slide > 0 && slide < 65536 {
-			s := u16(slide)
-			table_len := 1 << w.hash_bits
-			for i := 0; i < table_len; i++ {
-				v := head[i]
-				if v > s {
-					head[i] = v - s
-				} else {
-					head[i] = 0
-				}
-			}
-			if w.hashed_up_to > slide {
-				w.hashed_up_to -= slide
-			} else {
-				w.hashed_up_to = 0
-			}
-		} else if slide >= 65536 {
-			w.hash_ready = false
-			w.hashed_up_to = 0
-		}
-	}
-	w.end = w.prefix
-	return nil
+	w.extra_bits = extra
 }
 
-fn hash_at(data []u8, pos i64, shift u32) i64 {
-	key := (u32(data[pos]) << 16) | (u32(data[pos + 1]) << 8) | u32(data[pos + 2])
-	return i64((key * 0x1e35a7bd) >> shift)
-}
-
-// Hash chains store positions plus one so zero means there is no candidate.
-fn (w *Writer) insert(pos i64) i64 {
-	hash := hash_at(w.data, pos, w.hash_shift)
-	candidate := w.head[hash]
-	w.previous[pos] = candidate
-	w.head[hash] = u16(pos + 1)
-	return i64(candidate) - 1
-}
-
-fn (w *Writer) find_match(pos i64, candidate i64, limit i64) (i64, i64) {
-	best := 2
-	distance := 0
-	maximum := w.end - pos
-	if maximum > max_match {
-		maximum = max_match
+// Writes the symbols of the block. The output has room for them.
+fn (w *Writer) write_symbols(input []u8, literal_codes []Code, distance_codes []Code) void {
+	// Combine each code with its length, and those for matches with the extra bits of
+	// each length.
+	literals := w.dynamic.literal_table[:]
+	for i := range literals {
+		literals[i] = u32(literal_codes[i].bits) << 8 | u32(literal_codes[i].length)
 	}
-	for depth := 0; candidate >= 0 && pos - candidate <= w.max_window && depth < limit; depth++ {
-		if w.data[candidate + best] == w.data[pos + best] &&
-			w.data[candidate] == w.data[pos] && w.data[candidate + 1] == w.data[pos + 1] &&
-			w.data[candidate + 2] == w.data[pos + 2] {
-			length := 3
-			for length < maximum && w.data[candidate + length] == w.data[pos + length] {
-				length++
-			}
-			if length > best {
-				best = length
-				distance = pos - candidate
-				if length == maximum {
-					break
-				}
-			}
-		}
-		candidate = i64(w.previous[candidate]) - 1
-	}
-	if best < 3 {
-		return 0, 0
-	}
-	return best, distance
-}
-
-fn (w *Writer) literal(value u8) void {
-	w.tokens = append(w.tokens, Token{symbol: u16(value)})
-	w.literal_freq[value]++
-}
-
-fn (w *Writer) match(length i64, distance i64) void {
-	length_index := w.tables.length_symbol[length]
-	dist_index := w.tables.distance_symbol[distance_index(distance)]
-	symbol := u16(length_index) + 257
-	w.tokens = append(w.tokens, Token{
-		symbol: symbol,
-		length_value: u8(length - length_base[length_index]),
-		distance_symbol: dist_index,
-		distance_value: u16(distance - distance_base[dist_index]),
-	})
-	w.literal_freq[symbol]++
-	w.distance_freq[dist_index]++
-	w.extra_bits += length_extra[length_index] + distance_extra[dist_index]
-}
-
-fn (w *Writer) tokenize() void {
-	w.tokens = w.tokens[:0]
-	for i := range w.literal_freq {
-		w.literal_freq[i] = 0
-	}
-	for i := range w.distance_freq {
-		w.distance_freq[i] = 0
-	}
-	w.literal_freq[end_block] = 1
-	w.extra_bits = 0
-
-	pos := w.prefix
-	if w.level == huffman_only {
-		for pos < w.end {
-			w.literal(w.data[pos])
-			pos++
-		}
-		return
-	}
-	if !w.hash_ready {
-		table_len := 1 << w.hash_bits
-		for i := 0; i < table_len; i++ {
-			w.head[i] = 0
-		}
-		w.hash_ready = true
-		w.hashed_up_to = 0
-	}
-	// Insert any pending prefix bytes (full history after reset/compact, or at most 2 tail bytes after flush).
-	for i := w.hashed_up_to; i < w.prefix && i + 2 < w.end; i++ {
-		_ = w.insert(i)
-		w.hashed_up_to = i + 1
-	}
-	limit := search_depth[w.level]
-	for pos + 2 < w.end {
-		candidate := w.insert(pos)
-		length, distance := w.find_match(pos, candidate, limit)
-		if length == 0 {
-			w.literal(w.data[pos])
-			pos++
-			continue
-		}
-		w.match(length, distance)
-		end := pos + length
-		for pos++; pos < end && pos + 2 < w.end; pos++ {
-			_ = w.insert(pos)
-		}
-		pos = end
-	}
-	if w.end > 2 {
-		w.hashed_up_to = w.end - 2
-	} else {
-		w.hashed_up_to = 0
-	}
-	for pos < w.end {
-		w.literal(w.data[pos])
-		pos++
-	}
-}
-
-fn (w *Writer) write_tokens(literal_codes []Code, distance_codes []Code) void {
-	for _, token := range w.tokens {
-		w.bits.code(literal_codes[token.symbol])
-		if i64(token.symbol) > end_block {
-			w.bits.put(u32(token.length_value), length_extra[token.symbol - 257])
-			w.bits.code(distance_codes[token.distance_symbol])
-			w.bits.put(u32(token.distance_value), distance_extra[token.distance_symbol])
+	lengths := w.dynamic.length_table[:]
+	if w.finder.count > 0 {
+		for length := 3; length <= longest_match; length++ {
+			symbol := w.tables.length_symbol[length]
+			code := literal_codes[257 + i64(symbol)]
+			extra := u32(length - length_base[symbol])
+			lengths[length] = (u32(code.bits) | extra << u32(code.length)) << 8 |
+				u32(code.length) + u32(length_extra[symbol])
 		}
 	}
-	w.bits.code(literal_codes[end_block])
+	distances := w.dynamic.distance_table[:]
+	for i := range distances {
+		distances[i] = u32(distance_codes[i].bits) << 8 | u32(distance_codes[i].length)
+	}
+	size := len(w.bits.out)
+	out := w.bits.out[:cap(w.bits.out)]
+	size += w.put_symbols(input, literals, lengths, distances, unsafe.slice_ptr(out).add(size))
+	w.bits.out = out[:size]
+	w.bits.put(literals[end_block] >> 8, i64(literals[end_block] & 255))
+}
+
+// Returns how many bytes it wrote.
+runtime fn (w *Writer) put_symbols(
+	input []u8, literal_codes []u32, length_codes []u32, distance_codes []u32, output unsafe.Ptr<u8>,
+) i64 {
+	literals := unsafe.slice_ptr(literal_codes)
+	lengths := unsafe.slice_ptr(length_codes)
+	distances := unsafe.slice_ptr(distance_codes)
+	distance_symbols := unsafe.slice_ptr(w.tables.distance_symbol[:])
+	data := unsafe.slice_ptr(input)
+	sequences := unsafe.slice_ptr(w.finder.sequences).cast<u16>()
+	left := len(input)
+	bits := w.bits.bits
+	count := u64(w.bits.count)
+	out := output
+	for i := i64(0); i <= w.finder.count; i++ {
+		run := left
+		if i < w.finder.count {
+			run = i64(sequences.load())
+		}
+		left -= run
+		// Fewer than 8 bits are left over from before, so there is room for three
+		// literals, or for a match.
+		for run >= 3 {
+			a := literals.add(i64(data.load())).load()
+			b := literals.add(i64(data.add(1).load())).load()
+			c := literals.add(i64(data.add(2).load())).load()
+			bits = bits | (u64(a >> 8) << (count & 63))
+			count += u64(a & 255)
+			bits = bits | (u64(b >> 8) << (count & 63))
+			count += u64(b & 255)
+			bits = bits | (u64(c >> 8) << (count & 63))
+			count += u64(c & 255)
+			out.cast<u64>().store_unaligned(bits)
+			out = out.add(i64(count >> 3))
+			bits = bits >> (count & 56)
+			count = count & 7
+			data = data.add(3)
+			run -= 3
+		}
+		for run > 0 {
+			a := literals.add(i64(data.load())).load()
+			bits = bits | (u64(a >> 8) << (count & 63))
+			count += u64(a & 255)
+			data = data.add(1)
+			run--
+		}
+		out.cast<u64>().store_unaligned(bits)
+		out = out.add(i64(count >> 3))
+		bits = bits >> (count & 56)
+		count = count & 7
+		if i == w.finder.count {
+			break
+		}
+		length := i64(sequences.add(1).load())
+		distance := i64(sequences.add(2).load())
+		code := lengths.add(length).load()
+		bits = bits | (u64(code >> 8) << (count & 63))
+		count += u64(code & 255)
+		symbol := i64(distance_symbols.add(distance_index(distance)).load())
+		code = distances.add(symbol).load()
+		bits = bits | (u64(code >> 8) << (count & 63))
+		count += u64(code & 255)
+		bits = bits | (u64(distance - distance_base[symbol]) << (count & 63))
+		count += u64(distance_extra[symbol])
+		out.cast<u64>().store_unaligned(bits)
+		out = out.add(i64(count >> 3))
+		bits = bits >> (count & 56)
+		count = count & 7
+		data = data.add(length)
+		left -= length
+		sequences = sequences.add(3)
+	}
+	w.bits.bits = bits
+	w.bits.count = i64(count)
+	return out.offset_from(output)
 }

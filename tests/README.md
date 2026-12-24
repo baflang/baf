@@ -53,7 +53,9 @@ runs a target on every prefix of each seed and on 2000 mutations of them,
 deterministically, so it runs in every `baf test`. A panic prints the input
 in hex after its stack trace. The parsers that face the network have
 targets: `std/net/tls/fuzz.test.baf`, `std/net/http/fuzz.test.baf`,
-`std/crypto/x509/fuzz.test.baf` and `std/net/dnsmsg_fuzz.test.baf`. For a longer search, raise the count and
+`std/crypto/x509/fuzz.test.baf` and `std/net/dnsmsg_fuzz.test.baf`. So do
+those of files from others: `std/compress/flate`, `std/compress/zstd`,
+`std/archive/tar` and `std/archive/zip`. For a longer search, raise the count and
 change the seed:
 
 ```sh

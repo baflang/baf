@@ -1,4 +1,5 @@
 import (
+	"bufio"
 	"bytes"
 	"encoding/hex"
 	"errors"
@@ -151,11 +152,12 @@ fn test_huffman_length_limits(t *testing.T) void {
 	}
 	var lengths [19]u8
 	var builder LengthBuilder
-	var tree Huffman
+	tree := new_huffman(lengths_index, 1 << lengths_index)
 	builder.build(freq[:], lengths[:], 15)
-	t.assert(tree.init(lengths[:], false) && tree.max_bits <= 15, "literal length limit")
+	long_tree := new_huffman(distance_index_bits, distance_table_size)
+	t.assert(long_tree.init(lengths[:], fixed().code_lengths[:], false) && long_tree.max_bits <= 15, "literal length limit")
 	builder.build(freq[:], lengths[:], 7)
-	t.assert(tree.init(lengths[:], false) && tree.max_bits <= 7, "code-length alphabet limit")
+	t.assert(tree.init(lengths[:], fixed().code_lengths[:], false) && tree.max_bits <= 7, "code-length alphabet limit")
 }
 
 fn test_dictionary_and_reset(t *testing.T) void {
@@ -298,4 +300,230 @@ fn test_writer_window_limit(t *testing.T) void {
 	buf := make([]u8, len(pattern))
 	n, rerr := io.read_full(r, buf)
 	t.assert(rerr == nil && n == len(pattern) && bytes.equal(buf, pattern), "256-byte window round trip")
+}
+
+// Returns text with matches of all lengths and distances, and parts without any.
+fn mixed_data(seed u64, size i64) []u8 {
+	rng := rand.seeded(seed)
+	out := make([]u8, 0, size)
+	for len(out) < size {
+		run := 1 + i64(rng.next_u64() % 40)
+		if rng.next_u64() % 50 == 0 {
+			run = run * 50
+		}
+		if len(out) > 0 && rng.next_u64() % 3 != 0 {
+			// Close distances are more likely.
+			distance := 1 + i64(rng.next_u64() % (u64(2) << (rng.next_u64() % 16)))
+			if distance > len(out) {
+				distance = len(out)
+			}
+			for ; run > 0 && len(out) < size; run-- {
+				out = append(out, out[len(out) - distance])
+			}
+		} else {
+			mask := u8(255 >> (rng.next_u64() % 8))
+			for ; run > 0 && len(out) < size; run-- {
+				out = append(out, u8(rng.next_u64()) & mask)
+			}
+		}
+	}
+	return out
+}
+
+fn compress_with(t *testing.T, w *Writer, data []u8) []u8 {
+	out := bytes.new_buffer(nil)
+	w.reset(out)
+	_, err := w.write(data)
+	t.assert(err == nil && w.close() == nil, "compress")
+	return out.bytes()
+}
+
+// Hides everything but the methods that a decoder needs.
+type PlainInput struct {
+	source *bytes.Buffer
+}
+
+fn (p *PlainInput) read(dst []u8) (i64, error) {
+	return p.source.read(dst)
+}
+
+fn (p *PlainInput) read_byte() (u8, error) {
+	return p.source.read_byte()
+}
+
+// Decodes with reads of the given size. Returns the data and how it ended.
+fn decode_with(input io.Reader, dict []u8, window i64, size i64) ([]u8, error) {
+	r := new_reader_dict_window(input, dict, window)
+	out := bytes.new_buffer(nil)
+	buf := make([]u8, size)
+	for {
+		n, err := r.read(buf)
+		_, _ = out.write(buf[:n])
+		if err != nil {
+			return out.bytes(), err
+		}
+	}
+	return nil, nil
+}
+
+fn test_read_sizes_and_inputs(t *testing.T) void {
+	data := mixed_data(7, 150000)
+	for _, level := range []i64{huffman_only, 0, 1, 2, 6, 9} {
+		w, _ := new_writer(nil, level)
+		stream := append(compress_with(t, w, data), ...[]u8("trailer"))
+		for _, size := range []i64{1, 7, 273, 274, 275, 300, 4096, 32768, 40000, 200000} {
+			memory := bytes.new_buffer(stream)
+			got, err := decode_with(memory, nil, window_size, size)
+			t.assert(err == io.eof() && bytes.equal(got, data), "decode from memory")
+			t.assert(memory.string() == "trailer", "leave the trailer in memory")
+			buffered := bufio.new_reader_size(bytes.new_buffer(stream), 100 + size % 100)
+			got, err = decode_with(buffered, nil, window_size, size)
+			t.assert(err == io.eof() && bytes.equal(got, data), "decode from a buffered reader")
+			rest, _ := io.read_all(buffered)
+			t.assert(str(rest) == "trailer", "leave the trailer in a buffered reader")
+		}
+		plain := &PlainInput{source: bytes.new_buffer(stream)}
+		got, err := decode_with(plain, nil, window_size, 5000)
+		t.assert(err == io.eof() && bytes.equal(got, data) && plain.source.string() == "trailer", "decode bytes")
+	}
+}
+
+fn test_truncation(t *testing.T) void {
+	data := mixed_data(8, 3000)
+	for _, level := range []i64{0, 1, 6} {
+		w, _ := new_writer(nil, level)
+		stream := compress_with(t, w, data)
+		for n := 0; n < len(stream); n++ {
+			got, err := decode_with(bytes.new_buffer(stream[:n]), nil, window_size, 4096)
+			t.assert(err == io.unexpected_eof(), "truncated stream")
+			t.assert(bytes.equal(got, data[:len(got)]), "data before the end")
+		}
+	}
+}
+
+fn test_reset_is_like_new(t *testing.T) void {
+	small := mixed_data(9, 700)
+	large := mixed_data(10, 120000)
+	for level := huffman_only; level <= best_compression; level++ {
+		reused, _ := new_writer(nil, level)
+		for _, data := range [][]u8{small, large, small, small, large} {
+			w, _ := new_writer(nil, level)
+			t.assert(bytes.equal(compress_with(t, reused, data), compress_with(t, w, data)), "same output")
+		}
+	}
+}
+
+fn test_dictionary_at_all_levels(t *testing.T) void {
+	rng := rand.seeded(11)
+	dict := make([]u8, 5000)
+	for i := range dict {
+		dict[i] = u8(rng.next_u64())
+	}
+	for level := 1; level <= best_compression; level++ {
+		w, _ := new_writer_dict(nil, level, dict)
+		for range 2 {
+			stream := compress_with(t, w, dict[1000:1200])
+			t.assert(len(stream) < 20, "finds the dictionary")
+			got, err := decode_with(bytes.new_buffer(stream), dict, window_size, 1000)
+			t.assert(err == io.eof() && bytes.equal(got, dict[1000:1200]), "round trip")
+		}
+	}
+}
+
+fn test_windows(t *testing.T) void {
+	data := mixed_data(12, 110000)
+	for _, window := range []i64{1, 5, 255, 256, 257, 1000, 4096, 32767, 32768} {
+		for level := 1; level <= best_compression; level++ {
+			w, _ := new_writer_dict_window(nil, level, data[:9000], window)
+			stream := compress_with(t, w, data)
+			// The decoder rejects longer distances.
+			got, err := decode_with(bytes.new_buffer(stream), data[:9000], window, 70000)
+			t.assert(err == io.eof() && bytes.equal(got, data), "round trip")
+		}
+	}
+}
+
+fn test_flush_anywhere(t *testing.T) void {
+	data := mixed_data(13, 200000)
+	rng := rand.seeded(14)
+	for level := huffman_only; level <= best_compression; level++ {
+		output := bytes.new_buffer(nil)
+		w, _ := new_writer(output, level)
+		r := new_reader(output)
+		got := make([]u8, len(data))
+		for at := 0; at < len(data); {
+			end := at + 1 + i64(rng.next_u64() % 9000)
+			if rng.next_u64() % 4 == 0 {
+				end = at + 1 + i64(rng.next_u64() % 50000)
+			}
+			if end > len(data) {
+				end = len(data)
+			}
+			_, _ = w.write(data[at:end])
+			t.assert(w.flush() == nil, "flush")
+			n, err := io.read_full(r, got[at:end])
+			t.assert(n == end - at && err == nil, "read what was flushed")
+			at = end
+		}
+		t.assert(bytes.equal(got, data), "round trip")
+	}
+}
+
+fn test_fuzz_decoder(t *testing.T) void {
+	seeds := [][]u8{}
+	for _, level := range []i64{0, 1, 6, 9} {
+		w, _ := new_writer(nil, level)
+		seeds = append(seeds, compress_with(t, w, mixed_data(15 + u64(level), 2000)))
+	}
+	t.fuzz(seeds, data => {
+		// Both ways to decode have to agree on everything.
+		fast := bytes.new_buffer(data)
+		a, a_err := decode_with(fast, nil, window_size, 3000)
+		slow := &PlainInput{source: bytes.new_buffer(data)}
+		b, b_err := decode_with(slow, nil, window_size, 1)
+		t.assert(bytes.equal(a, b), "same data")
+		t.assert(a_err.error() == b_err.error(), "same end")
+		t.assert(fast.len() == slow.source.len(), "same input used")
+	})
+}
+
+fn test_fuzz_round_trip(t *testing.T) void {
+	t.fuzz([][]u8{mixed_data(20, 500), []u8("abcabcabcabcabcabc"), []u8("aaaaaaaaaaaaaaaaaaaa")}, data => {
+		for level := huffman_only; level <= best_compression; level++ {
+			w, _ := new_writer(nil, level)
+			got, err := decode_with(bytes.new_buffer(compress_with(t, w, data)), nil, window_size, 1000)
+			t.assert(err == io.eof() && bytes.equal(got, data), "round trip")
+		}
+	})
+}
+
+fn test_window_edge(t *testing.T) void {
+	// At the last position before a repetition that is one byte too far away, there is
+	// a short match, so that levels with two tables try the next one too.
+	rng := rand.seeded(21)
+	for distance := 40; distance < 100; distance++ {
+		data := make([]u8, distance + 30)
+		for i := range data {
+			data[i] = u8(rng.next_u64())
+		}
+		_ = copy(data[distance:], data[:30])
+		_ = copy(data[25:], data[distance - 1:distance + 4])
+		for level := 1; level <= best_compression; level++ {
+			w, _ := new_writer_dict_window(nil, level, nil, distance - 1)
+			stream := compress_with(t, w, data)
+			got, err := decode_with(bytes.new_buffer(stream), nil, distance - 1, 1000)
+			t.assert(err == io.eof() && bytes.equal(got, data), "stay in the window")
+		}
+	}
+
+	// Larger distances are rejected however the data is read.
+	data := mixed_data(22, 20000)
+	w, _ := new_writer(nil, 6)
+	stream := compress_with(t, w, data)
+	first, _ := decode_with(bytes.new_buffer(stream), nil, 256, 1)
+	for _, size := range []i64{1, 300, 30000} {
+		got, err := decode_with(bytes.new_buffer(stream), nil, 256, size)
+		t.assert(bytes.equal(got, first), "stop at the first one")
+		t.assert(err.error() == corrupt().error(), "outside of the window")
+	}
 }

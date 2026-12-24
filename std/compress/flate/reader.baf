@@ -1,5 +1,6 @@
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 )
@@ -9,10 +10,57 @@ type ByteInput interface {
 	read_byte() (u8, error)
 }
 
+// What lets a Reader decode directly from the buffer of its input.
+type BufferedInput interface {
+	buffered() i64
+	peek(n i64) ([]u8, error)
+	discard(n i64) (i64, error)
+}
+
+// Makes a BufferedInput of a buffer in memory.
+type MemoryInput struct {
+	buffer *bytes.Buffer
+}
+
+fn (m *MemoryInput) buffered() i64 {
+	return m.buffer.len()
+}
+
+fn (m *MemoryInput) peek(n i64) ([]u8, error) {
+	return m.buffer.bytes()[:n], nil
+}
+
+fn (m *MemoryInput) discard(n i64) (i64, error) {
+	return m.buffer.discard(n)
+}
+
+// Reads single bits. It never holds a whole unread byte outside of decode_fast, so
+// that what follows the stream stays in the input.
 type BitReader struct {
-	input ByteInput
-	bits  u32
-	count i64
+	input    ByteInput
+	// The same input, if it has a buffer.
+	buffered BufferedInput
+	memory   MemoryInput
+	bits     u64
+	count    i64
+}
+
+fn (b *BitReader) reset(input io.Reader) void {
+	source, ok := unbox<ByteInput>(input)
+	if !ok {
+		source = bufio.new_reader(input)
+	}
+	b.input = source
+	b.buffered = nil
+	b.memory.buffer = nil
+	if buffer, ok := unbox<*bytes.Buffer>(source); ok {
+		b.memory.buffer = buffer
+		b.buffered = &b.memory
+	} else if buffered, ok := unbox<BufferedInput>(source); ok {
+		b.buffered = buffered
+	}
+	b.bits = 0
+	b.count = 0
 }
 
 fn (b *BitReader) more() error {
@@ -23,53 +71,52 @@ fn (b *BitReader) more() error {
 		}
 		return err
 	}
-	b.bits = b.bits | u32(c) << u32(b.count)
+	b.bits = b.bits | u64(c) << u64(b.count)
 	b.count += 8
 	return nil
 }
 
-fn (b *BitReader) read_bits(n i64) (u32, error) {
+fn (b *BitReader) read_bits(n i64) (i64, error) {
 	for b.count < n {
 		try b.more()
 	}
-	value := b.bits & ((1 << u32(n)) - 1)
-	b.bits = b.bits >> u32(n)
+	value := b.bits & ((1 << u64(n)) - 1)
+	b.bits = b.bits >> u64(n)
 	b.count -= n
-	return value, nil
+	return i64(value), nil
 }
 
-fn (b *BitReader) symbol(h *Huffman) (i64, error) {
-	if h.max_bits == 0 {
-		return 0, corrupt()
-	}
-	// Only fetch another byte when the available bits cannot resolve the
-	// symbol. In particular, never read into a gzip or zlib trailer.
+// Reads a code and returns its entry. The extra bits are still to be read.
+fn (b *BitReader) symbol(h *Huffman) (u32, error) {
 	for {
-		entry := h.table[b.bits & u32(lookup_size - 1)]
-		length := i64(entry >> 9)
+		// If there are too few bits, the zeros after them can only select an
+		// entry that needs more.
+		entry := h.table[i64(b.bits) & ((1 << h.index) - 1)]
+		length := i64((entry >> 8) & 15)
+		if entry & entry_nested != 0 {
+			at := i64(b.bits >> u64(h.index)) & ((1 << length) - 1)
+			entry = h.table[i64(entry >> 16) + at]
+			length = h.index + i64((entry >> 8) & 15)
+		}
 		if length != 0 && length <= b.count {
-			b.bits = b.bits >> u32(length)
+			b.bits = b.bits >> u64(length)
 			b.count -= length
-			return i64(entry & 511), nil
+			return entry, nil
 		}
-		if b.count >= lookup_bits || b.count >= h.max_bits {
-			break
+		if b.count >= h.max_bits {
+			return 0, corrupt()
 		}
+		// Only fetch another byte when the available bits cannot resolve the
+		// symbol. In particular, never read into a gzip or zlib trailer.
 		try b.more()
 	}
-
-	// Longer canonical codes are uncommon. Resolve them by length using
-	// the first code and first symbol of each length.
-	var code i64
-	for length := 1; length <= h.max_bits; length++ {
-		bit := try b.read_bits(1)
-		code = (code << 1) | i64(bit)
-		index := code - h.first[length]
-		if index >= 0 && index < h.count[length] {
-			return i64(h.symbols[h.offset[length] + index]), nil
-		}
-	}
 	return 0, corrupt()
+}
+
+// Reads the extra bits of an entry and returns what it stands for.
+fn (b *BitReader) value(entry u32) (i64, error) {
+	extra := try b.read_bits(i64((entry & 255) - ((entry >> 8) & 15)))
+	return i64(entry >> 16) + extra, nil
 }
 
 type ReadState enum {
@@ -89,6 +136,7 @@ pub type Reader struct {
 	lengths          [318]u8
 	literal          *Huffman
 	distance         *Huffman
+	// What came before the current call of read, in a ring.
 	history          []u8
 	pos              i64
 	available        i64
@@ -122,6 +170,9 @@ pub fn new_reader_dict_window(input io.Reader, dict []u8, window i64) *Reader {
 	r := new(Reader)
 	r.history = make([]u8, window_size)
 	r.fixed_tables = fixed()
+	r.dynamic_literal = new_huffman(literal_index, literal_table_size)
+	r.dynamic_distance = new_huffman(distance_index_bits, distance_table_size)
+	r.code_lengths = new_huffman(lengths_index, 1 << lengths_index)
 	r.reset_dict_window(input, dict, window)
 	return r
 }
@@ -143,13 +194,7 @@ pub fn (r *Reader) reset_dict_window(input io.Reader, dict []u8, window i64) voi
 	if window < 1 || window > window_size {
 		panic("flate: invalid window size")
 	}
-	if source, ok := unbox<ByteInput>(input); ok {
-		r.bits.input = source
-	} else {
-		r.bits.input = bufio.new_reader(input)
-	}
-	r.bits.bits = 0
-	r.bits.count = 0
+	r.bits.reset(input)
 	if len(dict) > window {
 		dict = dict[len(dict) - window:]
 	}
@@ -169,13 +214,7 @@ pub fn (r *Reader) reset_dict_window(input io.Reader, dict []u8, window i64) voi
 // Resumes decoding a new stream segment while preserving the current
 // sliding-window history, such as across RFC 7692 permessage-deflate messages.
 pub fn (r *Reader) continue_stream(input io.Reader) void {
-	if source, ok := unbox<ByteInput>(input); ok {
-		r.bits.input = source
-	} else {
-		r.bits.input = bufio.new_reader(input)
-	}
-	r.bits.bits = 0
-	r.bits.count = 0
+	r.bits.reset(input)
 	r.state = .header
 	r.final_block = false
 	r.stored = 0
@@ -187,7 +226,8 @@ pub fn (r *Reader) continue_stream(input io.Reader) void {
 
 // Reads decompressed bytes. Truncated streams return io.unexpected_eof()
 // and malformed streams return an error. After an error, reset is required
-// to use the decoder again.
+// to use the decoder again. The part of dst after the returned bytes may be
+// overwritten.
 pub fn (r *Reader) read(dst []u8) (i64, error) {
 	if r.err != nil {
 		return 0, r.err
@@ -199,6 +239,7 @@ pub fn (r *Reader) read(dst []u8) (i64, error) {
 		return 0, nil
 	}
 	n, err := r.decode(dst)
+	r.remember(dst[:n])
 	r.err = err
 	return n, err
 }
@@ -208,6 +249,8 @@ pub fn (r *Reader) read(dst []u8) (i64, error) {
 pub fn (r *Reader) close() error {
 	r.is_closed = true
 	r.bits.input = nil
+	r.bits.buffered = nil
+	r.bits.memory.buffer = nil
 	if r.err != nil && r.err != io.eof() {
 		return r.err
 	}
@@ -227,7 +270,7 @@ fn (r *Reader) next_block() error {
 		if length ^ complement != 0xffff {
 			return corrupt()
 		}
-		r.stored = i64(length)
+		r.stored = length
 		r.state = .stored
 	case 1:
 		r.literal = &r.fixed_tables.literal
@@ -245,9 +288,9 @@ fn (r *Reader) next_block() error {
 }
 
 fn (r *Reader) dynamic_block() error {
-	hlit := i64(try r.bits.read_bits(5)) + 257
-	hdist := i64(try r.bits.read_bits(5)) + 1
-	hclen := i64(try r.bits.read_bits(4)) + 4
+	hlit := (try r.bits.read_bits(5)) + 257
+	hdist := (try r.bits.read_bits(5)) + 1
+	hclen := (try r.bits.read_bits(4)) + 4
 	if hlit > 286 {
 		return corrupt()
 	}
@@ -255,13 +298,14 @@ fn (r *Reader) dynamic_block() error {
 	for i := 0; i < hclen; i++ {
 		alphabet[code_length_order[i]] = u8(try r.bits.read_bits(3))
 	}
-	if !r.code_lengths.init(alphabet[:], false) {
+	if !r.code_lengths.init(alphabet[:], r.fixed_tables.code_lengths[:], false) {
 		return corrupt()
 	}
 	lengths := r.lengths[:]
 	total := hlit + hdist
 	for i := 0; i < total; {
-		symbol := try r.bits.symbol(&r.code_lengths)
+		entry := try r.bits.symbol(&r.code_lengths)
+		symbol := i64(entry >> 16)
 		if symbol <= 15 {
 			lengths[i] = u8(symbol)
 			i++
@@ -274,12 +318,12 @@ fn (r *Reader) dynamic_block() error {
 			if i == 0 {
 				return corrupt()
 			}
-			repeat = i64(try r.bits.read_bits(2)) + 3
+			repeat = (try r.bits.read_bits(2)) + 3
 			value = lengths[i - 1]
 		case 17:
-			repeat = i64(try r.bits.read_bits(3)) + 3
+			repeat = (try r.bits.read_bits(3)) + 3
 		case 18:
-			repeat = i64(try r.bits.read_bits(7)) + 11
+			repeat = (try r.bits.read_bits(7)) + 11
 		default:
 			return corrupt()
 		}
@@ -291,8 +335,8 @@ fn (r *Reader) dynamic_block() error {
 			i++
 		}
 	}
-	if lengths[end_block] == 0 || !r.dynamic_literal.init(lengths[:hlit], true) ||
-		!r.dynamic_distance.init(lengths[hlit:total], true) {
+	if lengths[end_block] == 0 || !r.dynamic_literal.init(lengths[:hlit], r.fixed_tables.literals[:], true) ||
+		!r.dynamic_distance.init(lengths[hlit:total], r.fixed_tables.distances[:], true) {
 		return corrupt()
 	}
 	return nil
@@ -328,7 +372,6 @@ fn (r *Reader) read_stored(dst []u8) (i64, error) {
 		if n == 0 && err == nil {
 			continue
 		}
-		r.remember(dst[:n])
 		r.stored -= n
 		if r.stored == 0 {
 			r.finish_block()
@@ -347,54 +390,63 @@ fn (r *Reader) read_stored(dst []u8) (i64, error) {
 	return 0, errors.new("flate: reader returned zero bytes without error")
 }
 
-fn (r *Reader) read_match(symbol i64) error {
-	index := symbol - 257
-	if index < 0 || index >= len(length_base) {
+// Reads the rest of a match, after done bytes in this call of read.
+fn (r *Reader) read_match(entry u32, done i64) error {
+	if entry & entry_special != 0 {
 		return corrupt()
 	}
-	length := length_base[index] + i64(try r.bits.read_bits(length_extra[index]))
-	distance := try r.bits.symbol(r.distance)
-	if distance >= len(distance_base) {
+	length := try r.bits.value(entry)
+	entry = try r.bits.symbol(r.distance)
+	if entry & entry_special != 0 {
 		return corrupt()
 	}
-	offset := distance_base[distance] + i64(try r.bits.read_bits(distance_extra[distance]))
-	if offset > r.available {
+	distance := try r.bits.value(entry)
+	if distance > r.available + done || distance > r.window_limit {
 		return corrupt()
 	}
 	r.match_left = length
-	r.match_distance = offset
+	r.match_distance = distance
 	return nil
+}
+
+// Copies as much of the current match as there is room for after dst[:n]. Returns
+// the end of what is in dst then.
+fn (r *Reader) copy_match(dst []u8, n i64) i64 {
+	left := r.match_left
+	if left > len(dst) - n {
+		left = len(dst) - n
+	}
+	r.match_left -= left
+	distance := r.match_distance
+	for distance > n && left > 0 {
+		// It starts in the history, which ends where dst starts.
+		from := (r.pos - (distance - n)) & window_mask
+		size := distance - n
+		if size > left {
+			size = left
+		}
+		size = copy(dst[n:n + size], r.history[from:])
+		n += size
+		left -= size
+	}
+	// What is there repeats, so each copy can be twice as long.
+	from := n - distance
+	for left > 0 {
+		size := n - from
+		if size > left {
+			size = left
+		}
+		n += copy(dst[n:n + size], dst[from:n])
+		left -= size
+	}
+	return n
 }
 
 fn (r *Reader) decode(dst []u8) (i64, error) {
 	n := 0
 	for n < len(dst) {
 		if r.match_left > 0 {
-			// The source can overlap the output as bytes are added to history.
-			count := r.match_left
-			if count > len(dst) - n {
-				count = len(dst) - n
-			}
-			if r.pos >= r.match_distance && r.pos + count <= window_size && count <= r.match_distance {
-				src := r.pos - r.match_distance
-				_ = copy(dst[n:n + count], r.history[src:src + count])
-				_ = copy(r.history[r.pos:r.pos + count], r.history[src:src + count])
-				r.pos = (r.pos + count) & window_mask
-				n += count
-			} else {
-				for i := 0; i < count; i++ {
-					value := r.history[(r.pos - r.match_distance) & window_mask]
-					dst[n] = value
-					r.history[r.pos] = value
-					r.pos = (r.pos + 1) & window_mask
-					n++
-				}
-			}
-			r.available += count
-			if r.available > r.window_limit {
-				r.available = r.window_limit
-			}
-			r.match_left -= count
+			n = r.copy_match(dst, n)
 			continue
 		}
 		switch r.state {
@@ -416,23 +468,33 @@ fn (r *Reader) decode(dst []u8) (i64, error) {
 				return n, err
 			}
 		case .codes:
-			symbol, err := r.bits.symbol(r.literal)
+			if r.bits.buffered != nil && len(dst) - n > fast_output {
+				size := r.bits.buffered.buffered()
+				if size > fast_input {
+					input, err := r.bits.buffered.peek(size)
+					if err != nil {
+						return n, err
+					}
+					used := 0
+					n, used = r.decode_fast(dst, n, input)
+					_, err = r.bits.buffered.discard(used)
+					if err != nil {
+						return n, err
+					}
+				}
+			}
+			// This is also what comes next if the fast loop stopped early.
+			entry, err := r.bits.symbol(r.literal)
 			if err != nil {
 				return n, err
 			}
-			if symbol < end_block {
-				value := u8(symbol)
-				dst[n] = value
+			if entry & entry_literal != 0 {
+				dst[n] = u8(entry >> 16)
 				n++
-				r.history[r.pos] = value
-				r.pos = (r.pos + 1) & window_mask
-				if r.available < r.window_limit {
-					r.available++
-				}
-			} else if symbol == end_block {
+			} else if entry & entry_end != 0 {
 				r.finish_block()
 			} else {
-				err = r.read_match(symbol)
+				err = r.read_match(entry, n)
 				if err != nil {
 					return n, err
 				}

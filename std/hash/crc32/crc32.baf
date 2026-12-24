@@ -5,9 +5,11 @@
 //! corruption. Use a cryptographic MAC for message authentication.
 
 import (
+	"crypto/internal/cpu"
 	"encoding/binary"
 	"hash"
 	"sync"
+	"unsafe"
 )
 
 // The checksum size in bytes.
@@ -24,7 +26,11 @@ pub const koopman u32 = 0xeb31d82e
 
 // A read-only lookup table for a CRC polynomial.
 pub type Table struct {
-	values [256]u32
+	// Eight tables of 256 entries. Table n has the CRC of a byte that n zero
+	// bytes follow.
+	values    [2048]u32
+	// Factors for moving by 64 and by 16 bytes, each for both halves of a vector.
+	constants [4]u64
 }
 
 var ieee_once sync.Once
@@ -59,16 +65,28 @@ fn build_table(poly u32) *Table {
 		}
 		table.values[i] = crc
 	}
+	for i := 256; i < len(table.values); i++ {
+		crc := table.values[i - 256]
+		table.values[i] = table.values[u8(crc)] ^ (crc >> 8)
+	}
+	table.constants[0] = fold_constant(poly, 512 + 32)
+	table.constants[1] = fold_constant(poly, 512 - 32)
+	table.constants[2] = fold_constant(poly, 128 + 32)
+	table.constants[3] = fold_constant(poly, 128 - 32)
 	return table
 }
 
 // Updates an existing checksum with data. Start with zero for a new message.
 pub fn update(crc u32, table *Table, data []u8) u32 {
 	crc = crc ^ 0xffffffff
-	for _, b := range data {
-		crc = table.values[u8(crc) ^ b] ^ (crc >> 8)
+	values := unsafe.slice_ptr(table.values[:])
+	if len(data) >= folding_size && cpu.has_aes_gcm() {
+		size := len(data) & -16
+		low, high := fold(crc, unsafe.slice_ptr(table.constants[:]), unsafe.slice_ptr(data).addr(), size)
+		crc = update_word(update_word(0, values, low), values, high)
+		data = data[size:]
 	}
-	return crc ^ 0xffffffff
+	return update_bytes(crc, values, unsafe.slice_ptr(data), len(data)) ^ 0xffffffff
 }
 
 // Returns the checksum of data using table.

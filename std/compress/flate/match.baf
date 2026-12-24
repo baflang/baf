@@ -1,0 +1,416 @@
+// Finds what to replace with references to earlier data.
+
+import (
+	"math"
+	"unsafe"
+)
+
+// How to look for matches.
+type Params struct {
+	strategy  i64
+	hash_bits i64
+	// Without matches, the steps grow by one after every 1 << skip bytes. Only for
+	// tables without chains.
+	skip      i64
+	// The rest is for chains. Number of earlier positions to compare with.
+	attempts  i64
+	// A match of this length is good enough to stop looking for others.
+	nice      i64
+	// With a match shorter than this, try the next position too, where another one can
+	// be better. Try with a quarter of the attempts if it has at least good bytes.
+	lazy      i64
+	good      i64
+}
+
+// Uses what a table of hashes has last, and skips ahead faster and faster while
+// there are no matches.
+const strategy_fast i64 = 0
+// The same with a second table for longer matches, which it prefers.
+const strategy_double i64 = 1
+// Compares with several earlier positions, which are in a chain.
+const strategy_chain i64 = 2
+
+const level_params [10]Params = [10]Params{
+	Params{},
+	Params{strategy: strategy_fast, hash_bits: 14, skip: 5},
+	Params{strategy: strategy_double, hash_bits: 14, skip: 5},
+	Params{strategy: strategy_double, hash_bits: 15, skip: 6},
+	Params{strategy: strategy_chain, hash_bits: 15, attempts: 3, nice: 32, lazy: 5, good: 4},
+	Params{strategy: strategy_chain, hash_bits: 15, attempts: 6, nice: 32, lazy: 12, good: 6},
+	Params{strategy: strategy_chain, hash_bits: 15, attempts: 10, nice: 64, lazy: 24, good: 8},
+	Params{strategy: strategy_chain, hash_bits: 15, attempts: 32, nice: 128, lazy: 64, good: 16},
+	Params{strategy: strategy_chain, hash_bits: 15, attempts: 128, nice: 258, lazy: 128, good: 32},
+	Params{strategy: strategy_chain, hash_bits: 15, attempts: 1024, nice: 258, lazy: 258, good: 64},
+}
+
+// The bytes from the end of the last match on that are literals, followed by a
+// match.
+type Sequence struct {
+	literals u16
+	length   u16
+	distance u16
+}
+
+// The shortest match that a Finder reports. The format has matches of three bytes,
+// but these save little.
+const min_match i64 = 4
+const longest_match i64 = 258
+// The end of the buffer that is only there so that words can be loaded.
+const slack i64 = 8
+// How many bytes the table for strategy_fast hashes. Shorter matches than that are
+// not worth the time.
+const fast_bytes u64 = 6
+
+// Splits blocks into sequences.
+type Finder struct {
+	params     Params
+	// The data that can be referred to, followed by the block.
+	data       []u8
+	max_window i64
+	// The tables have positions plus one, and zero for none. Chain has the previous
+	// position with the same hash, for as many positions as it has entries.
+	table      []u16
+	second     []u16
+	chain      []u16
+	// The next position to add to the chains.
+	next       i64
+	sequences  []Sequence
+	count      i64
+}
+
+// Prepares for blocks of up to size bytes, and distances of up to window bytes.
+fn (f *Finder) init(params Params, window i64, size i64) void {
+	bits := 8
+	for 1 << bits < window {
+		bits++
+	}
+	f.max_window = window
+	f.data = make([]u8, (1 << bits) + size + slack)
+	if params.hash_bits > bits {
+		params.hash_bits = bits
+	}
+	f.params = params
+	f.table = make([]u16, 1 << params.hash_bits)
+	if params.strategy == strategy_double {
+		f.second = make([]u16, 1 << params.hash_bits)
+	}
+	if params.strategy == strategy_chain {
+		f.chain = make([]u16, 1 << bits)
+	}
+	f.sequences = make([]Sequence, size / min_match + 1)
+}
+
+// Forgets everything.
+fn (f *Finder) clear() void {
+	zero(f.table)
+	zero(f.second)
+	f.next = 0
+}
+
+runtime fn zero(table []u16) void {
+	entries := unsafe.slice_ptr(table)
+	for i := i64(0); i < len(table); i++ {
+		entries.add(i).store(0)
+	}
+}
+
+// Adds a preset dictionary, which is data[:end]. The chains do so by themselves.
+fn (f *Finder) index(end i64) void {
+	if f.params.strategy == strategy_chain {
+		return
+	}
+	data := unsafe.slice_ptr(f.data)
+	shift := u64(64 - f.params.hash_bits)
+	for at := 0; at + 8 <= end; at++ {
+		word := load64(data.add(at))
+		if f.params.strategy == strategy_fast {
+			f.table[hash_long(word, fast_bytes, shift)] = u16(at + 1)
+		} else {
+			f.table[hash_long(word, 5, shift)] = u16(at + 1)
+			f.second[hash_long(word, 7, shift)] = u16(at + 1)
+		}
+	}
+}
+
+// Moves the end of the data, with the window, to the start of the buffer. The
+// number of bytes in front of it has to be a multiple of the size of the chain.
+fn (f *Finder) slide(distance i64, end i64) void {
+	_ = copy(f.data, f.data[distance:end])
+	forget(f.table, distance)
+	forget(f.second, distance)
+	forget(f.chain, distance)
+	f.next = from_start(f.next, distance)
+}
+
+fn from_start(at i64, distance i64) i64 {
+	if at < distance {
+		return 0
+	}
+	return at - distance
+}
+
+// Subtracts distance from all positions, and removes those before it.
+runtime fn forget(table []u16, distance i64) void {
+	entries := unsafe.slice_ptr(table)
+	limit := u16(distance)
+	for i := i64(0); i < len(table); i++ {
+		position := entries.add(i).load()
+		if position < limit {
+			position = limit
+		}
+		entries.add(i).store(position - limit)
+	}
+}
+
+runtime fn load32(p unsafe.Ptr<u8>) u32 {
+	return p.cast<u32>().load_unaligned()
+}
+
+runtime fn hash4(word u32, shift u32) i64 {
+	return i64((word * 0x9e3779b1) >> (shift & 31))
+}
+
+// Hashes the lowest size bytes, of which there are at least 5.
+runtime fn hash_long(word u64, size u64, shift u64) i64 {
+	return i64(((word << ((64 - 8 * size) & 63)) * 0x9e3779b185ebca87) >> (shift & 63))
+}
+
+// Returns how many bytes are the same at a and b, up to limit.
+runtime fn same_bytes(a unsafe.Ptr<u8>, b unsafe.Ptr<u8>, limit i64) i64 {
+	n := i64(0)
+	for n + 8 <= limit {
+		diff := load64(a.add(n)) ^ load64(b.add(n))
+		if diff != 0 {
+			return n + i64(math.trailing_zeros(diff) >> 3)
+		}
+		n += 8
+	}
+	for n < limit && a.add(n).load() == b.add(n).load() {
+		n++
+	}
+	return n
+}
+
+runtime fn smaller(a i64, b i64) i64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// Adds a match after the bytes from anchor to at.
+runtime fn (f *Finder) add(anchor i64, at i64, length i64, distance i64) void {
+	next := unsafe.slice_ptr(f.sequences).add(f.count).cast<u16>()
+	next.store(u16(at - anchor))
+	next.add(1).store(u16(length))
+	next.add(2).store(u16(distance))
+	f.count++
+}
+
+// Finds matches in the block data[start:end]. What is after the last one are
+// literals.
+fn (f *Finder) run(start i64, end i64) void {
+	f.count = 0
+	switch f.params.strategy {
+	case strategy_fast:
+		f.fast(start, end)
+	case strategy_double:
+		f.double(start, end)
+	default:
+		f.search_chains(start, end)
+	}
+}
+
+runtime fn (f *Finder) fast(start i64, end i64) void {
+	data := unsafe.slice_ptr(f.data)
+	table := unsafe.slice_ptr(f.table)
+	shift := u64(64 - f.params.hash_bits)
+	window := f.max_window
+	skip := f.params.skip & 63
+	limit := end - 8
+	anchor := start
+	at := start
+	for at < limit {
+		whole := load64(data.add(at))
+		word := u32(whole)
+		slot := table.add(hash_long(whole, fast_bytes, shift))
+		candidate := i64(slot.load()) - 1
+		slot.store(u16(at + 1))
+		if candidate < 0 || at - candidate > window || load32(data.add(candidate)) != word {
+			at += 1 + ((at - anchor) >> skip)
+			continue
+		}
+		length := 4 + same_bytes(data.add(at + 4), data.add(candidate + 4), smaller(end - at, longest_match) - 4)
+		for at > anchor && candidate > 0 && length < longest_match &&
+			data.add(at - 1).load() == data.add(candidate - 1).load() {
+			at--
+			candidate--
+			length++
+		}
+		f.add(anchor, at, length, at - candidate)
+		at += length
+		anchor = at
+		if at < limit {
+			table.add(hash_long(load64(data.add(at - 2)), fast_bytes, shift)).store(u16(at - 1))
+		}
+	}
+}
+
+runtime fn (f *Finder) double(start i64, end i64) void {
+	data := unsafe.slice_ptr(f.data)
+	short := unsafe.slice_ptr(f.table)
+	long := unsafe.slice_ptr(f.second)
+	shift := u64(64 - f.params.hash_bits)
+	window := f.max_window
+	skip := f.params.skip & 63
+	limit := end - 9
+	anchor := start
+	at := start
+	for at < limit {
+		word := load64(data.add(at))
+		short_slot := short.add(hash_long(word, 5, shift))
+		long_slot := long.add(hash_long(word, 7, shift))
+		candidate := i64(short_slot.load()) - 1
+		other := i64(long_slot.load()) - 1
+		short_slot.store(u16(at + 1))
+		long_slot.store(u16(at + 1))
+		length := i64(0)
+		if other >= 0 && at - other <= window && load32(data.add(other)) == u32(word) {
+			length = 4 + same_bytes(data.add(at + 4), data.add(other + 4), smaller(end - at, longest_match) - 4)
+			candidate = other
+		} else if candidate >= 0 && at - candidate <= window && load32(data.add(candidate)) == u32(word) {
+			length = 4 + same_bytes(data.add(at + 4), data.add(candidate + 4), smaller(end - at, longest_match) - 4)
+			// A long match at the next position is better.
+			word = load64(data.add(at + 1))
+			long_slot = long.add(hash_long(word, 7, shift))
+			other = i64(long_slot.load()) - 1
+			if other >= 0 && at + 1 - other <= window && load32(data.add(other)) == u32(word) {
+				next := 4 + same_bytes(data.add(at + 5), data.add(other + 4), smaller(end - at - 1, longest_match) - 4)
+				if next > length {
+					length = next
+					candidate = other
+					at++
+					long_slot.store(u16(at + 1))
+				}
+			}
+		} else {
+			at += 1 + ((at - anchor) >> skip)
+			continue
+		}
+		searched := at
+		for at > anchor && candidate > 0 && length < longest_match &&
+			data.add(at - 1).load() == data.add(candidate - 1).load() {
+			at--
+			candidate--
+			length++
+		}
+		f.add(anchor, at, length, at - candidate)
+		at += length
+		anchor = at
+		if at < limit {
+			word = load64(data.add(searched + 2))
+			short.add(hash_long(word, 5, shift)).store(u16(searched + 3))
+			long.add(hash_long(word, 7, shift)).store(u16(searched + 3))
+			word = load64(data.add(at - 2))
+			short.add(hash_long(word, 5, shift)).store(u16(at - 1))
+			long.add(hash_long(word, 7, shift)).store(u16(at - 1))
+		}
+	}
+}
+
+// Adds the positions before at to the chains.
+runtime fn (f *Finder) insert(at i64) void {
+	data := unsafe.slice_ptr(f.data)
+	table := unsafe.slice_ptr(f.table)
+	chain := unsafe.slice_ptr(f.chain)
+	mask := len(f.chain) - 1
+	shift := u32(32 - f.params.hash_bits)
+	for next := f.next; next < at; next++ {
+		slot := table.add(hash4(load32(data.add(next)), shift))
+		chain.add(next & mask).store(slot.load())
+		slot.store(u16(next + 1))
+	}
+	if at > f.next {
+		f.next = at
+	}
+}
+
+// Returns the length and the distance of the longest match at a position that is
+// longer than best. If there is none, the distance is 0.
+runtime fn (f *Finder) search(at i64, end i64, best i64, attempts i64) (i64, i64) {
+	data := unsafe.slice_ptr(f.data)
+	chain := unsafe.slice_ptr(f.chain)
+	mask := len(f.chain) - 1
+	here := data.add(at)
+	f.insert(at)
+	slot := unsafe.slice_ptr(f.table).add(hash4(load32(here), u32(32 - f.params.hash_bits)))
+	candidate := i64(slot.load()) - 1
+	limit := smaller(end - at, longest_match)
+	nice := smaller(f.params.nice, limit)
+	distance := i64(0)
+	oldest := at - f.max_window
+	if oldest < 0 {
+		oldest = 0
+	}
+	if best >= limit {
+		return best, 0
+	}
+	for left := attempts; left > 0 && candidate >= oldest; left-- {
+		// Only a match in the last four bytes can be longer.
+		if load32(data.add(candidate + best - 3)) == load32(here.add(best - 3)) {
+			length := same_bytes(here, data.add(candidate), limit)
+			if length > best {
+				best = length
+				distance = at - candidate
+				if length >= nice {
+					break
+				}
+			}
+		}
+		candidate = i64(chain.add(candidate & mask).load()) - 1
+	}
+	return best, distance
+}
+
+// Returns about how many bits a distance takes, without its code.
+runtime fn distance_bits(distance i64) i64 {
+	return 64 - i64(math.leading_zeros(u64(distance)))
+}
+
+runtime fn (f *Finder) search_chains(start i64, end i64) void {
+	limit := end - 4
+	attempts := f.params.attempts
+	lazy := smaller(f.params.lazy, longest_match)
+	good := f.params.good
+	anchor := start
+	at := start
+	for at <= limit {
+		length, distance := f.search(at, end, min_match - 1, attempts)
+		if distance == 0 || (length == min_match && distance > 8192) {
+			step := 1 + ((at - anchor) >> 9)
+			at += step
+			if step > 8 {
+				// This looks like random data.
+				f.next = at
+			}
+			continue
+		}
+		for length < lazy && at < limit {
+			tries := attempts
+			if length >= good {
+				tries = tries >> 2
+			}
+			longer, away := f.search(at + 1, end, length, tries)
+			if away == 0 || (longer == length + 1 && distance_bits(away) > distance_bits(distance) + 6) {
+				break
+			}
+			at++
+			length = longer
+			distance = away
+		}
+		f.add(anchor, at, length, distance)
+		at += length
+		anchor = at
+		f.insert(smaller(at, limit + 1))
+	}
+}

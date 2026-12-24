@@ -1,0 +1,89 @@
+// CRC-32 with carry-less multiplication. A message is a polynomial, and the CRC
+// is its remainder. Multiplying a part of it by x^n mod P has the same effect on
+// the remainder as moving it n bits forward, where it is added to what is there.
+
+import (
+	"simd"
+	"unsafe"
+)
+
+// Data has to have at least this many bytes for `fold`.
+const folding_size i64 = 64
+
+// Returns x^n mod P, with reversed bits as in P and shifted for the product of two
+// reversed numbers, which is one bit short.
+fn fold_constant(poly u32, n i64) u64 {
+	value := u32(0x80000000)
+	for range n {
+		if value & 1 != 0 {
+			value = (value >> 1) ^ poly
+		} else {
+			value = value >> 1
+		}
+	}
+	return u64(value) << 1
+}
+
+// Moves state forward by the distance of key and adds next.
+@simd.target(folding_features)
+runtime fn fold_block(state simd.V128, key simd.V128, next simd.V128) simd.V128 {
+	return simd.bit_xor(simd.bit_xor(simd.clmul(state, key, 0x00), simd.clmul(state, key, 0x11)), next)
+}
+
+// Folds the size bytes at data, a multiple of 16 and at least folding_size, into
+// two words. These have the same CRC as the data, but start at zero. Only
+// call this if cpu.has_aes_gcm() is true.
+@simd.target(folding_features)
+runtime fn fold(crc u32, constants unsafe.Ptr<u64>, data u64, size i64) (u64, u64) {
+	four := simd.from_u64(constants.load(), constants.add(1).load())
+	one := simd.from_u64(constants.add(2).load(), constants.add(3).load())
+	a := simd.bit_xor(simd.load(data), simd.from_u64(u64(crc), 0))
+	b := simd.load(data + 16)
+	c := simd.load(data + 32)
+	d := simd.load(data + 48)
+	end := data + u64(size)
+	data += 64
+	for data + 64 <= end {
+		a = fold_block(a, four, simd.load(data))
+		b = fold_block(b, four, simd.load(data + 16))
+		c = fold_block(c, four, simd.load(data + 32))
+		d = fold_block(d, four, simd.load(data + 48))
+		data += 64
+	}
+	a = fold_block(a, one, b)
+	a = fold_block(a, one, c)
+	a = fold_block(a, one, d)
+	for data < end {
+		a = fold_block(a, one, simd.load(data))
+		data += 16
+	}
+	return simd.low64(a), simd.high64(a)
+}
+
+// Updates the state with eight bytes, the lowest first.
+runtime fn update_word(crc u32, table unsafe.Ptr<u32>, word u64) u32 {
+	word = word ^ u64(crc)
+	return table.add(1792 + i64(word & 255)).load() ^
+		table.add(1536 + i64((word >> 8) & 255)).load() ^
+		table.add(1280 + i64((word >> 16) & 255)).load() ^
+		table.add(1024 + i64((word >> 24) & 255)).load() ^
+		table.add(768 + i64((word >> 32) & 255)).load() ^
+		table.add(512 + i64((word >> 40) & 255)).load() ^
+		table.add(256 + i64((word >> 48) & 255)).load() ^
+		table.add(i64(word >> 56)).load()
+}
+
+// Updates the state with eight bytes at a time, and then single ones.
+runtime fn update_bytes(crc u32, table unsafe.Ptr<u32>, data unsafe.Ptr<u8>, size i64) u32 {
+	for size >= 8 {
+		crc = update_word(crc, table, data.cast<u64>().load_unaligned())
+		data = data.add(8)
+		size -= 8
+	}
+	for size > 0 {
+		crc = table.add(i64((crc ^ u32(data.load())) & 255)).load() ^ (crc >> 8)
+		data = data.add(1)
+		size--
+	}
+	return crc
+}
