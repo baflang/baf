@@ -35,7 +35,7 @@ on-demand issuance, logging, and lifecycle events, construct a `Manager` with
 - Protocol-agnostic TLS listener (HTTP, gRPC, WebSockets, custom protocols): call `mgr.listener(":443")` and pass it to `http.serve` or your own accept loop. Call `mgr.start(scope)` for background ARI and renewal when using `listener()` directly.
 - Opting into `http-01` (and HTTP-to-HTTPS redirects): serve `mgr.http_handler(nil)` on port 80, which enables `http-01` automatically unless `enabled_challenges` was set explicitly.
 
-`Manager.tls_config()` leaves `alpn_protocols` empty so `mgr.listener(":443")` stays protocol-agnostic; `http.Server` adds `"http/1.1"` automatically on its copy, and `net/tls` negotiates `acme-tls/1` whenever `get_certificate` is set. If you pass `mgr.listener(":443")` directly to `http.serve` and want strict rejection of `"h2"`-only clients, set `alpn_protocols: []str{"http/1.1"}` on a copy of `mgr.tls_config()`.
+`Manager.tls_config()` leaves `alpn_protocols` empty so `mgr.listener(":443")` stays protocol-agnostic; `http.Server` adds `"h2"` and `"http/1.1"` automatically on its copy, so clients that support HTTP/2 get it, and `net/tls` negotiates `acme-tls/1` whenever `get_certificate` is set. To serve only HTTP/1.1, set `alpn_protocols: []str{"http/1.1"}` on a copy of `mgr.tls_config()` and use that as `http.Server.tls_config`. If you pass `mgr.listener(":443")` directly to `http.serve`, nothing is negotiated and it serves HTTP/1.1.
 
 For static PEM credentials without ACME, construct a `*tls.Config` via `tls.config_from_files(cert, key)` or `tls.config_from_pem(cert_pem, key_pem)` and assign it to `http.Server.tls_config` (or pass it to `http.listen_and_serve_tls`).
 

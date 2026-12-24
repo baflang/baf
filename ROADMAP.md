@@ -24,7 +24,7 @@ Remaining work for Baf across language features, networking, tooling, and librar
   - Client-side TLS 1.3 resumption, BoGo shim ticket wiring, and a separate decision on 0-RTT (server-side stateless `psk_dhe_ke` tickets are done).
   - Additional hybrid groups (`SecP256r1MLKEM768`, `SecP384r1MLKEM1024`), standalone ML-KEM groups, Merkle Tree Certificates, ECH, composite ML-DSA certificates ([RFC 10073](https://www.rfc-editor.org/rfc/rfc10073.html)), encrypted private key formats, and OCSP/CRL revocation.
   - ACME: RSA certificate keys (needs RSA key generation in `crypto/rsa`), IP address identifiers ([RFC 8738](https://www.rfc-editor.org/rfc/rfc8738.html)), `dns-persist-01` once stable ([draft](https://datatracker.ietf.org/doc/draft-ietf-acme-dns-persist/)), shared `Cache` backends (SQL, object storage, KV stores), and a local development CA (`mkcert`-style) built on `create_certificate`.
-  - HTTP/2 over ALPN; HTTP/3 and QUIC.
+  - HTTP/2 in `http.Client`, and WebSockets over HTTP/2 ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441.html)); HTTP/3 and QUIC.
 - [ ] **HTTP content negotiation.** `Accept-Encoding` selection, `Content-Encoding`/`Vary`, and streaming gzip/zstd/brotli. Decoders for zstd have to limit the window to `zstd.http_max_window`.
 - [ ] **`compress/brotli`.** Streaming compression and decompression. `compress/zstd` is done, except for dictionaries.
 
