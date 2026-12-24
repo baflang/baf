@@ -90,6 +90,14 @@
         i = j;
         continue;
       }
+      // Raw string literal
+      if (ch === "`") {
+        const end = src.indexOf("`", i + 1);
+        const j = end < 0 ? n : end + 1;
+        out += `<span class="syn-str">${escapeHtml(src.slice(i, j))}</span>`;
+        i = j;
+        continue;
+      }
       // Char literal
       if (ch === "'") {
         let j = i + 1;

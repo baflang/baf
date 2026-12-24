@@ -1,0 +1,126 @@
+// Tasks replace and read shared pointers while the collector runs, which must
+// keep every object that one of them can still reach.
+
+import (
+	"atomic"
+	"fmt"
+	"gc"
+	"task"
+	"time"
+)
+
+type Node struct {
+	next  *Node
+	value i64
+	check []i64
+}
+
+type Stack struct {
+	head atomic.Pointer<Node>
+}
+
+fn (s *Stack) push(value i64) void {
+	node := &Node{value: value, check: []i64{value, -value}}
+	for {
+		old := s.head.load()
+		node.next = old
+		if s.head.compare_and_swap(old, node) {
+			return
+		}
+	}
+}
+
+fn (s *Stack) pop() *Node {
+	for {
+		old := s.head.load()
+		if old == nil || s.head.compare_and_swap(old, old.next) {
+			return old
+		}
+	}
+	return nil
+}
+
+fn verify(node *Node) i64 {
+	if node.check[0] != node.value || node.check[1] != -node.value {
+		panic("a node was reclaimed")
+	}
+	return node.value
+}
+
+const workers i64 = 4
+const rounds i64 = 4000
+
+// Every pushed value is popped once.
+fn stack() void {
+	s := new(Stack)
+	var total atomic.I64
+	err := task.scope(scope => {
+		for w := range workers {
+			scope.spawn(() => {
+				for i := range rounds {
+					s.push(w * rounds + i)
+					if i % 3 != 0 {
+						_ = total.add(verify(s.pop()))
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		panic(err)
+	}
+	for node := s.pop(); node != nil; node = s.pop() {
+		_ = total.add(verify(node))
+	}
+	n := workers * rounds
+	fmt.printf("stack %v\n", total.load() == n * (n - 1) / 2)
+}
+
+// Readers use a snapshot while a writer replaces it. Only the shared slot refers
+// to a snapshot between its store and the next load.
+fn snapshots() void {
+	slots := make([]atomic.Pointer<Node>, 64)
+	for i := range len(slots) {
+		slots[i].store(&Node{value: i, check: []i64{i, -i}})
+	}
+	var done atomic.Bool
+	err := task.scope(scope => {
+		for range workers {
+			scope.spawn(() => {
+				for !done.load() {
+					for i := range len(slots) {
+						_ = verify(slots[i].load())
+					}
+					time.sleep(time.Duration{ns: time.microsecond})
+				}
+				return nil
+			})
+		}
+		for round := range rounds {
+			i := round % len(slots)
+			j := round * 7 % len(slots)
+			// Moves a reference from one slot to another, behind the marker or ahead of it.
+			moved := slots[i].swap(&Node{value: round, check: []i64{round, -round}})
+			slots[j].store(moved)
+			if round % 500 == 0 {
+				gc.collect()
+			}
+		}
+		done.store(true)
+		return nil
+	})
+	if err != nil {
+		panic(err)
+	}
+	for i := range len(slots) {
+		_ = verify(slots[i].load())
+	}
+	fmt.println("snapshots true")
+}
+
+fn main() void {
+	stack()
+	snapshots()
+}

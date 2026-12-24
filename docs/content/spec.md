@@ -52,13 +52,14 @@ Canonical specification matching <code>SPEC.md</code> in the repository root.
 - **Comments:** Line comments `// ...` and non-nesting block comments `/* ... */`.
 - **ASI:** Automatic semicolon insertion at newlines after identifiers, literals, `true`, `false`, `nil`, `map`, `return`, `break`, `continue`, `++`, `--`, `)`, `]`, `}`, `>`, and `>>`.
 - **Keywords:** `import`, `pub`, `extern`, `intrinsic`, `fn`, `type`, `struct`, `interface`, `map`, `range`, `var`, `const`, `if`, `else`, `for`, `return`, `break`, `continue`, `switch`, `case`, `default`, `defer`, `attr`, `comptime`, `true`, `false`, `nil`, `try`, `catch`, `or`, and reserved `baf`.
-- **Literals:** Decimal/hex integers (default `i64`), floats with optional exponent (default `f64`), strings with `\n \r \t \\ \" \0`, and single-quoted byte literals `'a'`, `'\x08'` (default `u8`).
+- **Literals:** Decimal/hex integers (default `i64`), floats with optional exponent (default `f64`), strings with `\n \r \t \\ \" \0 \xHH`, raw strings in backquotes (no escapes, may span lines), and single-quoted byte literals `'a'`, `'\x08'` (default `u8`).
 - **Operator precedence (low to high):** `||` \< `&&` \< `== != < <= > >=` \< `+ - | ^` \< `* / % << >> &` \< `catch or`.
 
 ## 3. Types & Declarations {#types}
 
 - **Built-in types:** `void` (return only), `bool`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, `f32`, `f64`, `str`, `any`, and `error` (`interface { error() str }`). Builtin type names cannot be shadowed.
 - **Composites:** Pointers `*T` (with sound `&local` escape analysis), fixed-length arrays `[N]T` (inline values, copied on assignment), slices `[]T`, maps `map[K]V` (comparable `K`), structs, interfaces, function types `fn(A) B`, and multi-return tuples `(T1, T2)`.
+- **Struct equality:** `==` compares structs field by field when every field is `comparable`; such structs can also be map keys and `switch` values.
 - **Struct literals:** `Name{field: v}` names each field it sets; omitted fields are zeroed and `Name{}` is the zero value. Positional `Name{v1, v2}` is an error (slice, array and map literals stay positional). Where the expected type is one struct type (element, key or value of a composite literal, field, call argument, return value, typed declaration or assignment), `{field: v}` without the name means the same literal of that type. An expected slice type works the same way: `{a, b}` means `[]T{a, b}`, and `{}` is an empty slice. Array and map literals always write their type. With no expected type, or one that is `any`, an interface, a pointer or a type parameter still being inferred, it is an error. `&{...}` is never inferred.
 - **Conversions:** Call syntax `i64(x)`, `f64(n)`, `any(v)`, `str(bytes)`, and `[]u8(s)`.
 - **Visibility:** Top-level declarations (`fn`, `type`, `var`, `const`) and struct fields are package-private unless prefixed with `pub`.

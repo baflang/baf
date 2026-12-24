@@ -173,24 +173,41 @@ runtime fn (cache *ThreadCache) forget_type(i i64) void {
 	cache.spans[i] = null<Span>()
 }
 
-// Returns the place of a type's span in the cache, or -1.
-runtime fn (cache *ThreadCache) find_type(desc u64) i64 {
-	for i := 0; i < cached_types; i++ {
-		if cache.descs[i] == desc {
-			return i
+// Returns the first place in the cache for the type at desc. The others follow
+// it. Descriptors lie next to each other in the program and take more than 32
+// bytes, so neighbors get places of their own.
+runtime fn first_place(desc u64) i64 {
+	return i64(desc >> 5) & (cached_types - 1)
+}
+
+// Returns which of the places from first on holds desc, or -1.
+runtime fn (cache *ThreadCache) find_place(first i64, desc u64) i64 {
+	for i := first; i < first + type_places; i++ {
+		if cache.descs[i & (cached_types - 1)] == desc {
+			return i & (cached_types - 1)
 		}
 	}
 	return -1
 }
 
+// Returns the place of a type's span in the cache, or -1.
+runtime fn (cache *ThreadCache) find_type(desc u64) i64 {
+	first := first_place(desc)
+	if hint.likely(cache.descs[first] == desc) {
+		return first
+	}
+	return cache.find_place(first, desc)
+}
+
 runtime fn (cache *ThreadCache) keep_type(desc u64, s *Span) void {
-	i := cache.find_type(desc)
+	first := first_place(desc)
+	i := cache.find_place(first, desc)
 	if i < 0 {
-		i = cache.find_type(0)
+		i = cache.find_place(first, 0)
 	}
 	if i < 0 {
-		i = cache.next_evicted
-		cache.next_evicted = (i + 1) % cached_types
+		i = (first + cache.next_evicted) & (cached_types - 1)
+		cache.next_evicted = (cache.next_evicted + 1) % type_places
 	}
 	if cache.spans[i].addr() != s.address() {
 		return_span(cache.spans[i])
@@ -263,6 +280,15 @@ runtime fn (s *Span) take_slot(n u64) u64 {
 	s.cursor++
 	s.note_allocated(slot)
 	return s.slot_address(slot)
+}
+
+// Clears the slots of a span that new_span left as they were. Its caller does
+// this once it has released the heap lock, and before it uses a slot.
+runtime fn clear_new_span(uncleared u64) void {
+	if uncleared != 0 {
+		s := unsafe.from_addr<Span>(uncleared).ref()
+		clear_memory(s.data_start, u64(s.capacity) * u64(s.slot_size))
+	}
 }
 
 // Takes a free slot for an array and returns the address of its elements.
@@ -452,7 +478,12 @@ runtime fn alloc_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64 {
 	} else if !s.has_free() {
 		s.unlink_partial()
 	}
+	uncleared := take_uncleared_span()
 	unlock_heap()
+	if uncleared != 0 {
+		clear_new_span(uncleared)
+		unsafe.from_addr<ArrayHeader>(addr - array_header_size).store(ArrayHeader{desc: desc, count: u64(count)})
+	}
 	return addr
 }
 
@@ -519,6 +550,7 @@ extern runtime fn baf_gc_alloc_slow(desc *TypeDesc) *u8 {
 			if key != 0 {
 				cache.keep_type(key, s)
 			} else {
+				clear_new_span(take_uncleared_span()) // Others can take its slots next.
 				s.link_partial()
 			}
 		}
@@ -530,7 +562,9 @@ extern runtime fn baf_gc_alloc_slow(desc *TypeDesc) *u8 {
 	} else if allocated_bytes + larger(n, 1) < gc_threshold {
 		arm_fast_allocation(s, (gc_threshold - allocated_bytes - 1) / larger(n, 1))
 	}
+	uncleared := take_uncleared_span()
 	unlock_heap()
+	clear_new_span(uncleared)
 	return unsafe.ref_from<u8>(addr)
 }
 

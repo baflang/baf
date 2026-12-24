@@ -2,94 +2,57 @@
 
 import "baf/compiler/syntax"
 
-fn (c *Checker) any_expr_breaks(exprs []*syntax.Expr) bool {
-	for _, e := range exprs {
-		if c.expr_breaks(e) {
-			return true
-		}
-	}
-	return false
+// Looks for a `break` that leaves the statement around what it visits.
+type BreakFinder struct {
+	c     *Checker
+	found bool
 }
 
-// Reports whether e has a `break` in a block of a `catch` or `or`, which leaves
-// the statement around it.
-fn (c *Checker) expr_breaks(e *syntax.Expr) bool {
-	if e == nil {
-		return false
-	}
-	switch e.node {
-	case .unary(n):
-		return c.expr_breaks(n.operand)
-	case .binary(n):
-		return c.expr_breaks(n.left) || c.expr_breaks(n.right)
-	case .call(n):
-		return c.expr_breaks(n.callee) || c.any_expr_breaks(n.args)
-	case .field(n):
-		return c.expr_breaks(n.base)
-	case .index(n):
-		return c.expr_breaks(n.base) || c.expr_breaks(n.index)
-	case .try_expr(n):
-		return c.expr_breaks(n.operand)
-	case .catch_expr(n):
-		return c.expr_breaks(n.operand) || c.any_breaks(n.handler)
-	case .or_expr(n):
-		return c.expr_breaks(n.operand) || c.expr_breaks(n.fallback) || c.any_breaks(n.fallback_block)
-	default:
-		return false
+fn (b *BreakFinder) visit_expr(e *syntax.Expr) void {
+	// The blocks of a `catch` or `or` can break. A closure has loops of its own.
+	if e.as_func_lit() == nil {
+		syntax.walk_expr(b, e)
 	}
 }
 
-fn (c *Checker) any_breaks(block *syntax.Block) bool {
-	if block == nil {
-		return false
-	}
-	for _, s := range block.stmts {
-		if c.breaks(s) {
-			return true
-		}
-	}
-	return false
-}
-
-// Reports whether stmt has a `break` that leaves the statement around it.
-fn (c *Checker) breaks(stmt *syntax.Stmt) bool {
-	if stmt == nil {
-		return false
-	}
-	switch stmt.node {
+fn (b *BreakFinder) visit_stmt(s *syntax.Stmt) void {
+	res := b.c.res
+	switch s.node {
 	case .break_stmt:
-		return true
-	case .short_var(n):
-		return c.expr_breaks(n.init)
-	case .var_decl(n):
-		return c.expr_breaks(n.init)
-	case .assign(n):
-		return c.expr_breaks(n.target) || c.expr_breaks(n.value)
-	case .multi_assign(n):
-		return c.any_expr_breaks(n.values)
-	case .return_stmt(n):
-		return c.any_expr_breaks(n.values)
-	case .expr(e):
-		return c.expr_breaks(e)
-	case .block(b):
-		return c.any_breaks(b)
-	case .if_stmt(n):
-		return c.breaks(n.init) || c.expr_breaks(n.cond) || c.any_breaks(n.then_block) || c.breaks(n.else_stmt)
+		b.found = true
+	case .for_stmt(n):
+		// A `break` in the body leaves only this loop.
+		if n.init != nil {
+			b.visit_stmt(n.init)
+		}
+		if n.cond != nil {
+			b.visit_expr(n.cond)
+		}
+		if n.post != nil {
+			b.visit_stmt(n.post)
+		}
+	case .for_range(n):
+		b.visit_expr(n.iterable)
 	case .comptime_if(n):
-		if c.res.comptime_if_taken[stmt] {
-			return c.any_breaks(n.then_block)
+		if res.comptime_if_taken[s] {
+			syntax.walk_block(b, n.then_block)
+		} else if n.else_stmt != nil {
+			b.visit_stmt(n.else_stmt)
 		}
-		return c.breaks(n.else_stmt)
 	case .comptime_for(_):
-		for _, block := range c.res.unrolled_blocks[stmt] {
-			if c.any_breaks(block) {
-				return true
-			}
+		for _, block := range res.unrolled_blocks[s] {
+			syntax.walk_block(b, block)
 		}
-		return false
 	default:
-		return false
+		syntax.walk_stmt(b, s)
 	}
+}
+
+// Reports whether one of stmts has a `break` that leaves the statement around them.
+fn (c *Checker) any_breaks(stmts []*syntax.Stmt) bool {
+	finder := &BreakFinder{c: c}
+	syntax.walk_stmts(finder, stmts)
+	return finder.found
 }
 
 // Reports whether control never reaches the end of block. See ends.
@@ -102,8 +65,8 @@ fn (c *Checker) block_ends(block *syntax.Block, allow_break bool) bool {
 	return false
 }
 
-// Reports whether control never reaches the end of stmt, because it returns or
-// panics, or if allow_break is set, breaks or continues.
+// Reports whether control never reaches the end of stmt, because it returns,
+// panics or loops forever, or if allow_break is set, breaks or continues.
 fn (c *Checker) ends(stmt *syntax.Stmt, allow_break bool) bool {
 	if stmt == nil {
 		return false
@@ -129,15 +92,17 @@ fn (c *Checker) ends(stmt *syntax.Stmt, allow_break bool) bool {
 			}
 		}
 		return false
+	case .for_stmt(n):
+		return n.cond == nil && !c.any_breaks(n.body.stmts)
 	case .switch_stmt(_):
 		covers_all := c.res.exhaustive_switches[stmt]
 		for _, clause := range c.res.switch_cases[stmt] {
 			covers_all = covers_all || clause.is_default
+			if c.any_breaks(clause.body) {
+				return false
+			}
 			ends := false
 			for _, s := range clause.body {
-				if c.breaks(s) {
-					return false
-				}
 				ends = ends || c.ends(s, allow_break)
 			}
 			if !ends {

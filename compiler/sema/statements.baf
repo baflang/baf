@@ -16,10 +16,13 @@ fn (c *Checker) check_stmt(stmt *syntax.Stmt) void {
 		c.check_block(n)
 	case .var_decl(n):
 		c.check_var(stmt, n)
+		c.declare_unknown(stmt, n.name, n.name_span)
 	case .const_decl(n):
 		c.check_const(stmt, n)
+		c.declare_unknown(stmt, n.name, n.name_span)
 	case .short_var(n):
 		c.check_short_var(stmt, n)
+		c.declare_unknown(stmt, n.name, n.name_span)
 	case .comma_ok(n):
 		c.check_comma_ok(stmt, n)
 	case .multi_assign(n):
@@ -110,6 +113,16 @@ fn (c *Checker) declare_stmt_var(
 	c.res.stmt_vars[stmt] = StmtVars{first: v}
 	c.res.stmt_types[stmt] = t
 	return c.declare(v, name_span)
+}
+
+// Declares a name that a statement could not declare because of an error, so
+// that its uses are not reported as well. Does nothing if the scope has it.
+fn (c *Checker) declare_unknown(stmt *syntax.Stmt, name str, name_span syntax.Span) void {
+	_, found := c.scopes[len(c.scopes) - 1].vars[name]
+	if found {
+		return
+	}
+	_ = c.declare(&Variable{name: name, span: stmt.span}, name_span)
 }
 
 fn (c *Checker) check_var(stmt *syntax.Stmt, n *syntax.LocalVar) void {
@@ -241,11 +254,15 @@ fn (c *Checker) check_short_var(stmt *syntax.Stmt, n *syntax.ShortVar) void {
 
 fn (c *Checker) check_comma_ok(stmt *syntax.Stmt, n *syntax.CommaOk) void {
 	t := c.check_expr(n.map_expr, nil)
-	if t == nil {
-		return
-	}
-	if !t.is_map() {
+	if t != nil && !t.is_map() {
 		c.error(n.map_expr.span, fmt.sprintf("comma-ok lookup requires map, got '%s'", t.name))
+		t = nil
+	}
+	if t == nil {
+		if n.is_short_decl {
+			c.declare_unknown(stmt, n.val_name, n.val_span)
+			c.declare_unknown(stmt, n.ok_name, n.ok_span)
+		}
 		return
 	}
 	key := c.check_expr(n.key_expr, t.key)
@@ -464,21 +481,17 @@ fn (c *Checker) check_range(stmt *syntax.Stmt, n *syntax.ForRange) void {
 	c.pop_scope()
 }
 
-// Infers the result of a closure from its first return.
+// Infers the result of a closure from its first return. Returns nil after an error.
 fn (c *Checker) infer_result(n *syntax.Return) *Type {
 	void := c.types.void_t
-	nil_message := "cannot infer return type for closure returning 'nil'"
 	if len(n.values) == 0 {
 		return void
 	}
 	if len(n.values) == 1 {
 		t := c.check_expr(n.values[0], nil)
-		if t == nil {
-			return void
-		}
-		if t.is_nil() {
-			c.error(n.values[0].span, nil_message)
-			return void
+		if t != nil && t.is_nil() {
+			c.error(n.values[0].span, nil_result_message)
+			return nil
 		}
 		return t
 	}
@@ -491,7 +504,7 @@ fn (c *Checker) infer_result(n *syntax.Return) *Type {
 			continue
 		}
 		if t.is_nil() {
-			c.error(value.span, nil_message)
+			c.error(value.span, nil_result_message)
 			ok = false
 		} else if t.is_void() || t.is_tuple() {
 			c.error(value.span, fmt.sprintf("invalid closure return element type '%s'", t.name))
@@ -500,7 +513,7 @@ fn (c *Checker) infer_result(n *syntax.Return) *Type {
 		elems = append(elems, t)
 	}
 	if !ok {
-		return void
+		return nil
 	}
 	return c.types.tuple_of(elems)
 }
@@ -510,9 +523,16 @@ fn (c *Checker) check_return(stmt *syntax.Stmt, n *syntax.Return) void {
 	for _, iter := range frame.iters {
 		iter.may_return = true
 	}
+	if frame.is_unknown {
+		for _, value := range n.values {
+			_ = c.check_expr(value, nil)
+		}
+		return
+	}
 	if frame.infer_result && !frame.saw_return {
 		frame.saw_return = true
 		frame.result = c.infer_result(n)
+		frame.is_unknown = frame.result == nil
 		return
 	}
 	expected := frame.result
@@ -704,8 +724,8 @@ fn (c *Checker) check_switch(stmt *syntax.Stmt, n *syntax.Switch) void {
 				))
 				tag = nil
 			}
-		} else if tag != nil && (tag.is_void() || tag.is_tuple() || tag.is_user_struct() ||
-			tag.is_array() && !tag.is_comparable()) {
+		} else if tag != nil && (tag.is_void() || tag.is_tuple() ||
+			(tag.is_user_struct() || tag.is_array()) && !tag.is_comparable()) {
 			c.error(n.tag.span, fmt.sprintf("cannot switch on value of type '%s'", tag.name))
 		}
 	}
