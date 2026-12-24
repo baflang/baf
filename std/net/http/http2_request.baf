@@ -1,0 +1,169 @@
+// Requests from the header fields of HTTP/2 (RFC 9113, section 8).
+
+import (
+	"net/http/internal/hpack"
+	"strconv"
+	"strings"
+)
+
+// Fields that HTTP/1.x uses for the connection itself. HTTP/2 has other means,
+// so they make a request malformed and are left out of responses.
+fn is_connection_field(name str) bool {
+	switch name {
+	case "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade":
+		return true
+	}
+	return false
+}
+
+// Checks a field other than a pseudo-header field.
+fn valid_http2_field(f hpack.Field) bool {
+	if !valid_token(f.name) || !valid_field_value(f.value) || trim_ows(f.value) != f.value {
+		return false
+	}
+	for i := 0; i < len(f.name); i++ {
+		if f.name[i] >= 'A' && f.name[i] <= 'Z' {
+			return false
+		}
+	}
+	return !is_connection_field(f.name) && (f.name != "te" || f.value == "trailers")
+}
+
+// Reports whether fields may follow a request's body.
+fn valid_http2_trailers(fields []hpack.Field) bool {
+	for _, f := range fields {
+		if !valid_http2_field(f) || f.name == "content-length" {
+			return false
+		}
+	}
+	return true
+}
+
+// Makes a request of the fields that start a stream. ended reports that no
+// body follows. Returns nil if the request is malformed, and otherwise the
+// status that refuses it, or 0.
+fn new_http2_request(fields []hpack.Field, ended bool, body_limit i64) (*ServerRequest, i64) {
+	req := new(ServerRequest)
+	req.proto = "HTTP/2.0"
+	req.body = &empty_body
+	scheme := ""
+	authority := ""
+	has_authority := false
+	lengths := 0
+	hosts := 0
+	cookies := 0
+	cookie := ""
+	expects := 0
+	expect := ""
+	in_pseudo := true
+	for _, f := range fields {
+		if len(f.name) > 0 && f.name[0] == ':' {
+			// None of them may be empty, except :authority, which Host replaces.
+			if !in_pseudo || !valid_field_value(f.value) {
+				return nil, 0
+			}
+			switch f.name {
+			case ":method":
+				if req.method != "" || !valid_token(f.value) {
+					return nil, 0
+				}
+				req.method, _ = intern_method(f.value)
+			case ":scheme":
+				if scheme != "" || f.value == "" {
+					return nil, 0
+				}
+				scheme = f.value
+			case ":path":
+				if req.request_uri != "" || f.value == "" {
+					return nil, 0
+				}
+				req.request_uri = f.value
+			case ":authority":
+				if has_authority {
+					return nil, 0
+				}
+				has_authority = true
+				authority = f.value
+			default:
+				return nil, 0
+			}
+			continue
+		}
+		in_pseudo = false
+		if !valid_http2_field(f) {
+			return nil, 0
+		}
+		switch f.name {
+		case "host":
+			hosts++
+			req.host = f.value
+		case "content-length":
+			lengths++
+			if !all_digits(f.value) {
+				return nil, 0
+			}
+			size, err := strconv.parse_u64(f.value, 10)
+			if err != nil || size > u64(no_limit) {
+				return nil, 0
+			}
+			req.content_length = i64(size)
+		case "expect":
+			expects++
+			expect = f.value
+		case "cookie":
+			// Clients may send one field per cookie, to compress them better.
+			if cookies > 0 {
+				cookie += "; "
+			}
+			cookies++
+			cookie += f.value
+			continue
+		}
+		req.header.add_normalized(f.name, f.value)
+	}
+	if req.method == "" || lengths > 1 || hosts > 1 {
+		return nil, 0
+	}
+	if cookies > 0 {
+		req.header.add_normalized("cookie", cookie)
+	}
+	if req.method == "CONNECT" {
+		if scheme != "" || req.request_uri != "" || authority == "" {
+			return nil, 0
+		}
+		return req, status_not_implemented
+	}
+	if scheme == "" || req.request_uri == "" {
+		return nil, 0
+	}
+	if ended && req.content_length > 0 {
+		return nil, 0
+	}
+	if !ended && lengths == 0 {
+		req.content_length = -1
+	}
+	if authority != "" {
+		if hosts > 0 && !strings.equal_fold(req.host, authority) {
+			return nil, 0
+		}
+		req.host = authority
+		if hosts == 0 {
+			// Handlers may read the host from either place.
+			req.header.add_normalized("host", authority)
+		}
+	}
+	if req.host == "" || strings.index_byte(req.host, ',') >= 0 || strings.index_byte(req.host, ' ') >= 0 ||
+		strings.index_byte(req.host, '\t') >= 0 || strings.index_byte(req.host, '@') >= 0 ||
+		!valid_target(req.request_uri) {
+		return req, status_bad_request
+	}
+	path, query, _ := strings.cut(req.request_uri, "?")
+	req.url = URL{path: path, raw_query: query}
+	if expects > 0 && (expects > 1 || !strings.equal_fold(expect, "100-continue")) {
+		return req, status_expectation_failed
+	}
+	if req.content_length > body_limit {
+		return req, status_request_entity_too_large
+	}
+	return req, 0
+}

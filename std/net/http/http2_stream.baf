@@ -1,0 +1,533 @@
+// One request on an HTTP/2 connection, its body and its response.
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"net/http/internal/h2"
+	"net/http/internal/hpack"
+	"strconv"
+	"task"
+	"time"
+)
+
+type Http2Stream struct {
+	conn             *Http2Conn
+	id               i64
+	handler          Handler
+	req              *ServerRequest
+	response         Http2Response
+	// The monotonic times by which the body has to be read and the response
+	// written, or 0 for none.
+	read_deadline    i64
+	write_deadline   i64
+	// Whether the client waits for status 100 before it sends the body.
+	continue_pending bool
+
+	// Everything below is guarded by the connection's mu.
+	send_window    h2.SendWindow
+	receive_window h2.ReceiveWindow
+	// Data that the handler has not read.
+	unread         bytes.Buffer
+	received       i64
+	received_all   bool
+	// Why the body cannot be read any further.
+	body_err       error
+	// Set when the peer knows that the stream has ended.
+	is_closed      bool
+	err            error
+	// What the handler waits on, if it does.
+	send_waiter    *task.Channel<u8>
+	read_waiter    *task.Channel<u8>
+}
+
+fn new_http2_stream(c *Http2Conn, id i64, req *ServerRequest, ended bool) *Http2Stream {
+	st := &Http2Stream{
+		conn: c, id: id, req: req, received_all: ended,
+		receive_window: h2.new_receive_window(http2_stream_window),
+	}
+	st.response.stream = st
+	st.response.head_only = req.method == method_head
+	if c.server.write_timeout.ns > 0 {
+		st.write_deadline = time.monotonic_now() + c.server.write_timeout.ns
+	}
+	if !ended {
+		if c.server.read_timeout.ns > 0 {
+			st.read_deadline = time.monotonic_now() + c.server.read_timeout.ns
+		}
+		st.continue_pending = req.header.has_token("expect", "100-continue")
+		req.body = &Http2Body{stream: st}
+	}
+	return st
+}
+
+// Runs the handler and completes the response.
+fn (st *Http2Stream) serve() void {
+	c := st.conn
+	w := &st.response
+	st.req.exchange = st
+	err := task.contain(() error => {
+		st.handler.serve_http(w, st.req)
+		return nil
+	})
+	st.req.exchange = nil
+	if panicked, ok := unbox<*task.PanicError>(err); ok {
+		c.server.report_panic(c.remote_addr, panicked)
+	} else {
+		err = w.finish()
+	}
+	w.done = true
+	c.mu.lock()
+	if err == nil {
+		c.answered++
+	}
+	if err == nil && st.received_all && !st.is_closed {
+		c.close_stream(st, http2_stream_closed())
+	}
+	is_closed := st.is_closed
+	c.mu.unlock()
+	if is_closed {
+		return
+	}
+	// The response is complete, but the client need not send the rest of its
+	// request. Or it is not, and the client has to know.
+	code := h2.ErrorCode.no_error
+	if err != nil {
+		code = .internal_error
+	}
+	_ = c.reset(st.id, code)
+}
+
+fn (st *Http2Stream) is_open() bool {
+	st.conn.mu.lock()
+	defer st.conn.mu.unlock()
+	return !st.is_closed
+}
+
+// Takes in a DATA frame, with the connection's mu held. Returns how many bytes
+// of the connection's window are free again.
+fn (st *Http2Stream) receive(f *h2.Frame) (i64, error) {
+	if st.received_all {
+		return f.flow_size, h2.stream_error(st.id, .stream_closed, "DATA after the end of the request")
+	}
+	if !st.receive_window.receive(f.flow_size) {
+		return f.flow_size, h2.stream_error(st.id, .flow_control_error, "more data than the stream's window")
+	}
+	size := len(f.payload)
+	st.received += size
+	if st.req.content_length >= 0 && st.received > st.req.content_length {
+		return f.flow_size, h2.stream_error(st.id, .protocol_error, "more data than Content-Length")
+	}
+	unused := f.flow_size - size
+	if st.received > st.conn.limits.body_bytes && st.body_err == nil {
+		st.body_err = errors.new("http: request body exceeds limit")
+	}
+	if st.body_err != nil {
+		// The stream's window is not opened again, so this comes to an end.
+		unused = f.flow_size
+	} else {
+		_, _ = st.unread.write(f.payload)
+		// The handler gives back the padding with the data.
+		st.receive_window.forget(unused)
+	}
+	if f.ends_stream() {
+		return unused, st.end_request()
+	}
+	wake(st.read_waiter)
+	return unused, nil
+}
+
+// Notes that the request is complete, with the connection's mu held.
+fn (st *Http2Stream) end_request() error {
+	if st.req.content_length >= 0 && st.received != st.req.content_length {
+		return h2.stream_error(st.id, .protocol_error, "less data than Content-Length")
+	}
+	st.received_all = true
+	wake(st.read_waiter)
+	return nil
+}
+
+// Waits on waiter for at most ns nanoseconds, or without limit if ns is 0,
+// and until deadline if that is not 0.
+fn wait_http2(waiter *task.Channel<u8>, ns i64, deadline i64) error {
+	if deadline != 0 {
+		left := deadline - time.monotonic_now()
+		if left <= 0 {
+			return task.err_deadline_exceeded()
+		}
+		if ns == 0 || left < ns {
+			ns = left
+		}
+	}
+	var err error
+	if ns == 0 {
+		_, err = waiter.recv()
+	} else {
+		_, err = waiter.recv_timeout(time.nanoseconds(ns))
+	}
+	return err
+}
+
+type Http2Body struct {
+	stream *Http2Stream
+}
+
+// Reads what has arrived of the request's body, waiting if there is nothing.
+fn (b *Http2Body) read(dst []u8) (i64, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	st := b.stream
+	c := st.conn
+	if st.continue_pending {
+		st.continue_pending = false
+		if st.response.is_started {
+			return 0, errors.new("http: final response sent before 100 Continue")
+		}
+		try c.send_headers(st, []hpack.Field{{name: ":status", value: "100"}}, nil, false)
+	}
+	for {
+		c.mu.lock()
+		if st.unread.len() > 0 {
+			n, _ := st.unread.read(dst)
+			stream_increment := i64(0)
+			if !st.received_all {
+				stream_increment = st.receive_window.release(n)
+			}
+			conn_increment := c.receive_window.release(n)
+			c.mu.unlock()
+			// An error comes back with the next read.
+			_ = c.send_window_updates(st, stream_increment, conn_increment)
+			return n, nil
+		}
+		err := st.body_err
+		if err == nil && st.received_all && st.err == nil {
+			err = io.eof()
+		} else if err == nil {
+			err = st.err
+		}
+		if err != nil {
+			c.mu.unlock()
+			return 0, err
+		}
+		waiter := task.channel<u8>(1)
+		st.read_waiter = waiter
+		c.mu.unlock()
+		err = wait_http2(waiter, c.limits.stall_ns, st.read_deadline)
+		c.mu.lock()
+		st.read_waiter = nil
+		if err != nil && st.body_err == nil && errors.is(err, task.err_deadline_exceeded()) {
+			st.body_err = err
+		}
+		c.mu.unlock()
+		if err != nil {
+			return 0, err
+		}
+	}
+}
+
+// Takes up to want bytes of the windows without waiting.
+fn (c *Http2Conn) take_window_locked(st *Http2Stream, want i64) i64 {
+	n := want
+	if st.send_window.sendable() < n {
+		n = st.send_window.sendable()
+	}
+	if c.send_window.sendable() < n {
+		n = c.send_window.sendable()
+	}
+	st.send_window.take(n)
+	c.send_window.take(n)
+	return n
+}
+
+// Takes up to want bytes of the windows, waiting until there are some. The
+// client has to open them by until, or by the stream's write_deadline.
+fn (c *Http2Conn) take_window(st *Http2Stream, want i64, until i64) (i64, error) {
+	if st.write_deadline != 0 && (until == 0 || st.write_deadline < until) {
+		until = st.write_deadline
+	}
+	// Writes are shielded from cancellation, so it has to take effect here.
+	try task.check_canceled()
+	for {
+		c.mu.lock()
+		if st.is_closed {
+			err := st.err
+			c.mu.unlock()
+			return 0, err
+		}
+		if n := c.take_window_locked(st, want); n > 0 {
+			c.mu.unlock()
+			return n, nil
+		}
+		waiter := task.channel<u8>(1)
+		st.send_waiter = waiter
+		c.mu.unlock()
+		err := wait_http2(waiter, 0, until)
+		c.mu.lock()
+		st.send_waiter = nil
+		c.mu.unlock()
+		if err != nil {
+			return 0, err
+		}
+	}
+}
+
+// Checks, with write_mu held, that a frame can still be sent on st. If it is
+// the last one, notes that before the client can open another stream.
+fn (c *Http2Conn) begin_frame(st *Http2Stream, is_last bool) error {
+	c.mu.lock()
+	defer c.mu.unlock()
+	if st.is_closed {
+		return st.err
+	}
+	if st.write_deadline != 0 && time.monotonic_now() >= st.write_deadline {
+		return task.err_deadline_exceeded()
+	}
+	if is_last && st.received_all {
+		c.close_stream(st, http2_stream_closed())
+	}
+	return nil
+}
+
+// Sends a header block, and data with it as far as the windows allow and the
+// rest after it. ends says whether nothing follows.
+fn (c *Http2Conn) send_headers(st *Http2Stream, fields []hpack.Field, data []u8, ends bool) error {
+	c.write_mu.lock()
+	n := 0
+	if len(data) > 0 {
+		n = len(data)
+		if n > http2_chunk_size {
+			n = http2_chunk_size
+		}
+		c.mu.lock()
+		n = c.take_window_locked(st, n)
+		c.mu.unlock()
+	}
+	is_last := ends && n == len(data)
+	if err := c.begin_frame(st, is_last); err != nil {
+		c.mu.lock()
+		_ = c.send_window.adjust(n)
+		c.mu.unlock()
+		c.write_mu.unlock()
+		return err
+	}
+	c.block = c.block[:0]
+	for _, f := range fields {
+		c.block = c.encoder.append_field(c.block, f)
+	}
+	c.out = h2.append_headers(c.out[:0], st.id, c.block, ends && len(data) == 0, h2.default_max_frame_size)
+	if n > 0 {
+		c.out = append_http2_data(c.out, st.id, data[:n], is_last)
+	}
+	err := c.write_locked(c.out)
+	c.write_mu.unlock()
+	if err != nil || n == len(data) {
+		return err
+	}
+	return c.send_data(st, data[n:], ends)
+}
+
+fn append_http2_data(dst []u8, stream i64, data []u8, is_last bool) []u8 {
+	flags := u8(0)
+	if is_last {
+		flags = h2.flag_end_stream
+	}
+	dst = h2.append_frame_header(dst, len(data), h2.frame_data, flags, stream)
+	return append(dst, ...data)
+}
+
+// Sends data as far as the client allows, waiting for the rest. ends says
+// whether nothing follows.
+fn (c *Http2Conn) send_data(st *Http2Stream, data []u8, ends bool) error {
+	until := i64(0)
+	left_in_step := i64(0)
+	for {
+		n := 0
+		if len(data) > 0 {
+			// As over HTTP/1.x, a client has to take write_step bytes in time,
+			// however little it takes at once.
+			if left_in_step <= 0 {
+				until = deadline_after(time.monotonic_now(), c.limits.stall_ns)
+				left_in_step = write_step
+			}
+			want := len(data)
+			if want > http2_chunk_size {
+				want = http2_chunk_size
+			}
+			n = try c.take_window(st, want, until)
+			left_in_step -= n
+		}
+		is_last := ends && n == len(data)
+		c.write_mu.lock()
+		err := c.begin_frame(st, is_last)
+		if err == nil {
+			c.out = append_http2_data(c.out[:0], st.id, data[:n], is_last)
+			err = c.write_locked(c.out)
+		} else {
+			c.mu.lock()
+			_ = c.send_window.adjust(n)
+			c.mu.unlock()
+		}
+		c.write_mu.unlock()
+		if err != nil || n == len(data) {
+			return err
+		}
+		data = data[n:]
+	}
+}
+
+// Sends what the handler has written so far.
+fn (st *Http2Stream) flush_response() error {
+	return st.response.flush()
+}
+
+fn (st *Http2Stream) release_conn() (Hijacked, error) {
+	return Hijacked{}, errors.new("http: an HTTP/2 connection cannot be hijacked")
+}
+
+// Like ServerResponse, it holds the body back until the handler returns or
+// flushes.
+type Http2Response struct {
+	stream         *Http2Stream
+	headers        Header
+	// The fields to send, from write_header on.
+	fields         []hpack.Field
+	body           bytes.Buffer
+	status         i64
+	size           i64
+	head_only      bool
+	content_length i64
+	has_length     bool
+	// Whether the header block is out, so that writes go out at once.
+	is_started     bool
+	// Whether the last frame is out.
+	is_ended       bool
+	// Why the response could not be sent.
+	err            error
+	// Whether the handler has returned.
+	done           bool
+}
+
+fn (w *Http2Response) header() *Header {
+	return &w.headers
+}
+
+fn (w *Http2Response) write_header(code i64) void {
+	if w.status != 0 || code < 200 || code > 599 {
+		return
+	}
+	w.status = code
+	n := w.headers.len()
+	w.fields = make([]hpack.Field, 0, n + 3)
+	w.fields = append(w.fields, {name: ":status", value: strconv.itoa(code)})
+	for i := 0; i < n; i++ {
+		e := w.headers.entry(i)
+		if e.name == "content-length" || e.name == "trailer" || is_connection_field(e.name) ||
+			!valid_token(e.name) || !valid_field_value(e.value) {
+			continue
+		}
+		w.fields = append(w.fields, {name: e.name, value: trim_ows(e.value), sensitive: e.name == "set-cookie"})
+	}
+}
+
+fn (w *Http2Response) declare_length(length i64) void {
+	if w.status == 0 {
+		w.content_length = length
+		w.has_length = true
+	}
+}
+
+fn (w *Http2Response) write(data []u8) (i64, error) {
+	if w.done {
+		return 0, errors.new("http: response is no longer active")
+	}
+	if w.status == 0 {
+		w.write_header(status_ok)
+	}
+	if len(data) == 0 {
+		return 0, nil
+	}
+	if !status_allows_body(w.status) {
+		return 0, errors.new("http: status does not allow a response body")
+	}
+	if w.is_started && w.has_length && len(data) > w.content_length - w.size {
+		return 0, errors.new("http: response body exceeds its declared length")
+	}
+	w.size += len(data)
+	if w.head_only {
+		return len(data), nil
+	}
+	if w.is_started {
+		if w.err == nil {
+			w.err = w.stream.conn.send_data(w.stream, data, false)
+		}
+		if w.err != nil {
+			return 0, w.err
+		}
+		return len(data), nil
+	}
+	return w.body.write(data)
+}
+
+// Sends the header block with the body so far. length is that of the whole
+// body, or -1 if it is not known.
+fn (w *Http2Response) start(length i64, ends bool) error {
+	if (w.size > 0 || !ends) && !w.has_field("content-type") {
+		w.fields = append(w.fields, {name: "content-type", value: "application/octet-stream"})
+	}
+	if length >= 0 && w.status != status_no_content && w.status != status_not_modified {
+		w.fields = append(w.fields, {name: "content-length", value: strconv.itoa(length)})
+	}
+	w.is_started = true
+	w.is_ended = ends
+	body := w.body.bytes()
+	w.err = w.stream.conn.send_headers(w.stream, w.fields, body, ends)
+	w.fields = nil
+	w.body = {}
+	return w.err
+}
+
+fn (w *Http2Response) has_field(name str) bool {
+	for _, f := range w.fields {
+		if f.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+fn (w *Http2Response) flush() error {
+	if w.is_started {
+		return w.err
+	}
+	if w.status == 0 {
+		w.write_header(status_ok)
+	}
+	length := i64(-1)
+	if w.has_length {
+		length = w.content_length
+	}
+	return w.start(length, w.head_only || !status_allows_body(w.status))
+}
+
+// Completes the response after the handler has returned.
+fn (w *Http2Response) finish() error {
+	if !w.is_started {
+		if w.status == 0 {
+			w.write_header(status_ok)
+		}
+		length := w.size
+		if w.head_only && w.has_length {
+			length = w.content_length
+		}
+		return w.start(length, true)
+	}
+	if w.is_ended || w.err != nil {
+		return w.err
+	}
+	if w.has_length && w.size != w.content_length {
+		return errors.new("http: response body is shorter than its declared length")
+	}
+	w.is_ended = true
+	return w.stream.conn.send_data(w.stream, nil, true)
+}

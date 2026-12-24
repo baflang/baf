@@ -70,6 +70,9 @@ fn with_https_server(t *testing.T, server *Server, body fn(str) error) void {
 	defer os.remove_all(dir)
 	cfg, cfg_err := tls.config_from_files(dir + "/chain.pem", dir + "/key.pem")
 	t.assert(cfg_err == nil, "config_from_files")
+	if server.tls_config != nil {
+		cfg.alpn_protocols = server.tls_config.alpn_protocols
+	}
 	server.tls_config = cfg
 	listener := try_test_listener(t)
 	if listener == nil {
@@ -89,7 +92,7 @@ fn with_https_server(t *testing.T, server *Server, body fn(str) error) void {
 }
 
 fn test_https_round_trip(t *testing.T) void {
-	server := &Server{handler: handler_func((w, req) => {
+	server := &Server{tls_config: &tls.Config{alpn_protocols: {"http/1.1"}}, handler: handler_func((w, req) => {
 		_, _ = io.write_string(w, "secure " + req.url.path)
 	})}
 	with_https_server(t, server, addr => {
@@ -108,7 +111,8 @@ fn test_https_round_trip(t *testing.T) void {
 			}
 		}
 
-		// A client that speaks only HTTP/2 fails the handshake.
+		// A client that speaks only HTTP/2 fails the handshake if the server
+		// does not offer it.
 		config := https_client_config([]str{"h2"})
 		_, err := tls.dial("tcp", addr, &config)
 		alert_err, ok := errors.as<*tls.AlertError>(err)
@@ -117,51 +121,31 @@ fn test_https_round_trip(t *testing.T) void {
 	})
 }
 
-// The server speaks only HTTP/1.1, so it must not agree on HTTP/2 even if
-// tls_config or the caller's own TLS listener lists it.
-fn test_https_never_answers_http2(t *testing.T) void {
+// A listener that the caller made can agree on HTTP/2, too, which the server
+// then speaks.
+fn test_https_own_listener_with_http2(t *testing.T) void {
 	dir := write_https_files(t)
 	defer os.remove_all(dir)
 	cfg, cfg_err := tls.config_from_files(dir + "/chain.pem", dir + "/key.pem")
 	t.assert(cfg_err == nil, "config_from_files")
-	cfg.alpn_protocols = []str{"h2", "http/1.1"}
-	for _, own_listener := range []bool{false, true} {
-		listener := try_test_listener(t)
-		if listener == nil {
-			return
-		}
-		addr := listener.addr().string()
-		server := &Server{tls_config: cfg, handler: handler_func((w, req) => {
-			_, _ = io.write_string(w, "one")
-		})}
-		err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
-			defer server.shutdown()
-			scope.spawn(() error => {
-				if own_listener {
-					return server.serve(tls.new_listener(listener, cfg))
-				}
-				return server.serve_tls(listener)
-			})
-			config := https_client_config([]str{"h2", "http/1.1"})
-			conn := try tls.dial("tcp", addr, &config)
-			defer conn.close()
-			negotiated := conn.connection_state().alpn_protocol
-			if own_listener {
-				// The listener agreed on HTTP/2 before the server saw it.
-				t.assert(negotiated == "h2", "the listener's ALPN")
-			} else {
-				t.assert(negotiated == "http/1.1", "ALPN without h2")
-			}
-			_, _ = io.write_string(conn, "GET / HTTP/1.1\r\nHost: www.example.test\r\nConnection: close\r\n\r\n")
-			data, _ := io.read_all(conn)
-			t.assert((len(data) == 0) == own_listener, "HTTP/1.1 only where it was agreed on")
-			return nil
-		})
-		if err != nil {
-			t.error(err.error())
-		}
+	cfg.alpn_protocols = []str{"h2"}
+	listener := try_test_listener(t)
+	if listener == nil {
+		return
 	}
-	t.assert(len(cfg.alpn_protocols) == 2, "tls_config unchanged")
+	server := &Server{handler: http2_test_mux()}
+	err := task.with_timeout(time.seconds(5), (scope task.Scope) error => {
+		defer server.shutdown()
+		scope.spawn(() error => server.serve(tls.new_listener(listener, cfg)))
+		c := try dial_http2(listener.addr().string(), nil)
+		defer c.conn.close()
+		r := try c.get(1, "/hello")
+		t.assert(r.status == "200", "HTTP/2 response")
+		return nil
+	})
+	if err != nil {
+		t.error(err.error())
+	}
 }
 
 // A client that connects and sends nothing is cut off after the handshake
@@ -232,7 +216,7 @@ fn test_https_configuration_errors(t *testing.T) void {
 	_, err = tls.config_from_files("/nonexistent/chain.pem", "/nonexistent/key.pem")
 	t.assert(err != nil, "missing files")
 
-	// Certificates from config_from_files and config_from_pem; ALPN becomes http/1.1 without changing it.
+	// Certificates from config_from_files and config_from_pem; ALPN gets a protocol without changing it.
 	dir := write_https_files(t)
 	defer os.remove_all(dir)
 	config, err := tls.config_from_files(dir + "/chain.pem", dir + "/key.pem")
@@ -244,10 +228,10 @@ fn test_https_configuration_errors(t *testing.T) void {
 	pem_cfg, err := tls.config_from_pem(chain_pem, key_pem)
 	t.assert(err == nil && pem_cfg != nil && len(pem_cfg.certificates) == 1, "config_from_pem")
 	cert := config.certificates[0]
-	config.alpn_protocols = []str{"h2"}
+	config.alpn_protocols = []str{"spdy/3"}
 	server.tls_config = config
 	copied, err := server.server_tls_config()
-	t.assert(err == nil && len(copied.alpn_protocols) == 1 && copied.alpn_protocols[0] == "http/1.1", "only http/1.1")
+	t.assert(err == nil && len(copied.alpn_protocols) == 1 && copied.alpn_protocols[0] == "http/1.1", "a protocol it speaks")
 	t.assert(len(config.alpn_protocols) == 1, "tls_config unchanged")
 
 	// Server.listen_and_serve() uses tls_config when set.

@@ -1,0 +1,685 @@
+// The server's side of an HTTP/2 connection (RFC 9113).
+//
+// One task reads frames, and every request runs its handler in a task of its
+// own, which writes the response itself. Two locks order them. `write_mu` is
+// held while frames are written, since the peer has to decode header blocks
+// in the order in which they were encoded. `mu` guards the state of the
+// connection and its streams, never during I/O. A task that needs both takes
+// write_mu first.
+//
+// Whoever writes can wait for a peer that does not read, also the reading
+// task when it answers a PING. A peer that makes the server wait so gets no
+// more of its frames read, so nothing piles up.
+
+import (
+	"errors"
+	"net"
+	"net/http/internal/h2"
+	"net/http/internal/hpack"
+	"net/tls"
+	"sync"
+	"task"
+	"time"
+)
+
+const default_max_concurrent_streams i64 = 100
+
+// How much the peer may send before handlers read it, on one stream and in
+// total.
+const http2_stream_window i64 = 256 * 1024
+const http2_conn_window i64 = 1024 * 1024
+
+// The contents of a DATA frame that fills one TLS record.
+const http2_chunk_size i64 = h2.default_max_frame_size - h2.frame_header_size
+
+// How long a connection stays open for reading after the last response, so
+// that frames still on their way do not make the kernel discard it.
+const http2_linger_ns i64 = time.second
+
+// Frames that cost the server work and the peer little, such as RST_STREAM and
+// PING, may come in a burst, and then at this rate per second. Every request
+// that was answered allows for some more: a busy client that cancels a part of
+// its requests is no attacker.
+const http2_control_burst i64 = 1000
+const http2_control_rate i64 = 200
+const http2_control_per_response i64 = 4
+
+// The streams that the server reset last. The peer may not know yet, so
+// frames on them are no mistake.
+const http2_reset_memory i64 = 128
+
+type Http2Conn struct {
+	server      *Server
+	conn        net.Conn
+	entry       *ServerConn
+	limits      *ServerLimits
+	remote_addr str
+	max_streams i64
+
+	// Used only by the reading task.
+	frames       *h2.FrameReader
+	decoder      *hpack.Decoder
+	frames_read  i64
+	control_left i64
+	control_time i64
+
+	write_mu sync.Mutex
+	encoder  *hpack.Encoder
+	out      []u8
+	block    []u8
+	// Set when a write failed, perhaps in the middle of a frame.
+	broken   bool
+
+	mu              sync.Mutex
+	// Streams that the peer has not seen end.
+	streams         map[i64]*Http2Stream
+	// Tasks that run handlers, also those of streams that were reset.
+	handlers        i64
+	// Open streams that wait for one of these tasks.
+	waiting         []*Http2Stream
+	// Responses completed since the last look at control_left.
+	answered        i64
+	// The highest stream that the peer opened.
+	last_stream     i64
+	send_window     h2.SendWindow
+	receive_window  h2.ReceiveWindow
+	// The window of a new stream for sending.
+	initial_window  i64
+	reset_streams   [http2_reset_memory]i64
+	reset_count     i64
+	// Set once GOAWAY is out, with the last stream that it accepted.
+	is_leaving      bool
+	accepted_stream i64
+	// When the reading task gives up; see update_deadline.
+	idle_since      i64
+	progress        h2.Progress
+	progress_frame  i64
+	progress_since  i64
+	ends_at         i64
+}
+
+// The peer's or the connection's end of a stream, as its handler sees it.
+fn http2_stream_closed() error {
+	return errors.new("http: stream closed by the client")
+}
+
+// Serves the requests on conn, whose peer agreed on HTTP/2. Returns when the
+// connection has ended and every handler has returned.
+fn (s *Server) serve_http2(conn net.Conn, entry *ServerConn, limits *ServerLimits) void {
+	now := time.monotonic_now()
+	c := &Http2Conn{
+		server: s, conn: conn, entry: entry, limits: limits,
+		remote_addr: conn.remote_addr().string(),
+		max_streams: size_limit(s.max_concurrent_streams, default_max_concurrent_streams),
+		decoder: hpack.new_decoder(hpack.default_table_size),
+		encoder: hpack.new_encoder(),
+		control_left: http2_control_burst, control_time: now,
+		streams: make(map[i64]*Http2Stream),
+		send_window: h2.new_send_window(h2.default_window),
+		receive_window: h2.new_receive_window(h2.default_window),
+		initial_window: h2.default_window,
+		idle_since: now, progress_frame: -1,
+	}
+	// Compressed, a header block that is within its limit can hardly be larger.
+	// Beyond the limit, a request gets status 431 as long as it can be decoded.
+	block_limit := limits.header_bytes
+	if block_limit < no_limit / 4 {
+		block_limit = 2 * block_limit + h2.default_max_frame_size
+	}
+	c.frames = h2.new_frame_reader(&Http2Source{conn: c}, block_limit)
+	if !s.share(entry, c) {
+		return
+	}
+	_ = task.supervise((scope task.Scope) error => {
+		// Ends writes that are blocked, too.
+		defer c.abandon()
+		c.run(scope)
+		return nil
+	})
+}
+
+// Registers c with its server's shutdown. Returns false if that has begun.
+fn (s *Server) share(entry *ServerConn, c *Http2Conn) bool {
+	s.mu.lock()
+	defer s.mu.unlock()
+	if s.closing.load() {
+		return false
+	}
+	entry.http2 = c
+	return true
+}
+
+fn (c *Http2Conn) run(scope task.Scope) void {
+	err := c.send_preface()
+	if err == nil {
+		err = c.frames.read_preface()
+	}
+	for err == nil {
+		var f h2.Frame
+		f, err = c.frames.next()
+		c.frames_read++
+		if err == nil {
+			if c.frames_read == 1 && (f.kind != h2.frame_settings || f.flags & h2.flag_ack != 0) {
+				err = h2.connection_error(.protocol_error, "no SETTINGS after the preface")
+			} else {
+				err = c.handle_frame(&f, scope)
+			}
+		}
+		if stream_err, ok := unbox<*h2.StreamError>(err); ok {
+			err = c.charge()
+			if err == nil {
+				err = c.reset(stream_err.stream, stream_err.code)
+			}
+		}
+	}
+	if conn_err, ok := unbox<*h2.ConnectionError>(err); ok {
+		c.leave(conn_err.code)
+		c.stop()
+		// Reads what is on its way until the peer has seen the reason.
+		buf := make([]u8, 2048)
+		src := &Http2Source{conn: c}
+		for {
+			if n, read_err := src.read(buf); read_err != nil || n == 0 {
+				return
+			}
+		}
+	}
+}
+
+fn (c *Http2Conn) send_preface() error {
+	settings := []h2.Setting{{id: h2.setting_initial_window_size, value: u32(http2_stream_window)}}
+	if c.max_streams <= 0x7fffffff {
+		settings = append(settings, {id: h2.setting_max_concurrent_streams, value: u32(c.max_streams)})
+	}
+	if c.limits.header_bytes <= 0x7fffffff {
+		settings = append(settings, {id: h2.setting_max_header_list_size, value: u32(c.limits.header_bytes)})
+	}
+	c.mu.lock()
+	increment := c.receive_window.enlarge(http2_conn_window)
+	c.mu.unlock()
+	c.write_mu.lock()
+	defer c.write_mu.unlock()
+	return c.write_locked(h2.append_window_update(h2.append_settings(nil, settings), 0, increment))
+}
+
+fn (c *Http2Conn) handle_frame(f *h2.Frame, scope task.Scope) error {
+	switch f.kind {
+	case h2.frame_data:
+		if len(f.payload) == 0 && !f.ends_stream() {
+			try c.charge()
+		}
+		return c.handle_data(f)
+	case h2.frame_headers:
+		return c.handle_headers(f, scope)
+	case h2.frame_rst_stream:
+		try c.charge()
+		c.mu.lock()
+		is_idle := f.stream > c.last_stream && !c.is_leaving
+		if st, ok := c.streams[f.stream]; ok {
+			c.close_stream(st, http2_stream_closed())
+		}
+		increment := c.receive_window.release(0)
+		c.mu.unlock()
+		if is_idle {
+			return h2.connection_error(.protocol_error, "RST_STREAM on an idle stream")
+		}
+		return c.send_window_updates(nil, 0, increment)
+	case h2.frame_settings:
+		if f.flags & h2.flag_ack == 0 {
+			try c.charge()
+			return c.apply_settings(f.settings)
+		}
+	case h2.frame_ping:
+		if f.flags & h2.flag_ack == 0 {
+			try c.charge()
+			c.write_mu.lock()
+			defer c.write_mu.unlock()
+			c.out = h2.append_ping(c.out[:0], true, f.payload)
+			return c.write_locked(c.out)
+		}
+	case h2.frame_window_update:
+		return c.handle_window_update(f)
+	case h2.frame_goaway:
+	// The peer opens no more streams. Those that are open go on.
+	default:
+		// PRIORITY, which is obsolete, and unknown types.
+		return c.charge()
+	}
+	return nil
+}
+
+// Counts a frame that costs the peer little.
+fn (c *Http2Conn) charge() error {
+	c.control_left--
+	if c.control_left >= 0 {
+		return nil
+	}
+	now := time.monotonic_now()
+	c.mu.lock()
+	earned := (now - c.control_time) / (time.second / http2_control_rate) + c.answered * http2_control_per_response
+	c.answered = 0
+	c.mu.unlock()
+	if earned < 1 {
+		return h2.connection_error(.enhance_your_calm, "too many control frames")
+	}
+	if earned > http2_control_burst {
+		earned = http2_control_burst
+	}
+	c.control_time = now
+	c.control_left = earned - 1
+	return nil
+}
+
+fn (c *Http2Conn) apply_settings(settings []h2.Setting) error {
+	c.write_mu.lock()
+	defer c.write_mu.unlock()
+	c.mu.lock()
+	for _, s := range settings {
+		switch s.id {
+		case h2.setting_header_table_size:
+			c.encoder.set_max_table_size(i64(s.value))
+		case h2.setting_initial_window_size:
+			delta := i64(s.value) - c.initial_window
+			c.initial_window = i64(s.value)
+			for _, st := range c.streams {
+				if !st.send_window.adjust(delta) {
+					c.mu.unlock()
+					return h2.connection_error(.flow_control_error, "stream window too large")
+				}
+				wake(st.send_waiter)
+			}
+		}
+		// Frames always fit in the smallest SETTINGS_MAX_FRAME_SIZE.
+	}
+	c.mu.unlock()
+	c.out = h2.append_settings_ack(c.out[:0])
+	return c.write_locked(c.out)
+}
+
+fn (c *Http2Conn) handle_window_update(f *h2.Frame) error {
+	c.mu.lock()
+	defer c.mu.unlock()
+	if f.stream == 0 {
+		if !c.send_window.adjust(f.increment) {
+			return h2.connection_error(.flow_control_error, "connection window too large")
+		}
+		for _, st := range c.streams {
+			wake(st.send_waiter)
+		}
+		return nil
+	}
+	if f.stream > c.last_stream && !c.is_leaving {
+		return h2.connection_error(.protocol_error, "WINDOW_UPDATE on an idle stream")
+	}
+	if st, ok := c.streams[f.stream]; ok {
+		if !st.send_window.adjust(f.increment) {
+			return h2.stream_error(f.stream, .flow_control_error, "stream window too large")
+		}
+		wake(st.send_waiter)
+	}
+	return nil
+}
+
+fn (c *Http2Conn) handle_headers(f *h2.Frame, scope task.Scope) error {
+	// Every block changes the decoder's table, even that of a refused stream.
+	fields, too_large, decode_err := c.decoder.decode(f.payload, c.limits.header_bytes)
+	if decode_err != nil {
+		return h2.connection_error(.compression_error, decode_err.error())
+	}
+	if f.stream & 1 == 0 {
+		return h2.connection_error(.protocol_error, "stream with an even number")
+	}
+	c.mu.lock()
+	if f.stream <= c.last_stream {
+		defer c.mu.unlock()
+		return c.handle_trailers(f, fields)
+	}
+	if c.is_leaving {
+		// GOAWAY told the peer that this stream is not handled.
+		c.mu.unlock()
+		return nil
+	}
+	c.last_stream = f.stream
+	is_full := len(c.streams) >= c.max_streams
+	c.mu.unlock()
+	if is_full {
+		return h2.stream_error(f.stream, .refused_stream, "too many streams")
+	}
+
+	ended := f.ends_stream()
+	var req *ServerRequest
+	status := i64(0)
+	if too_large {
+		req = &ServerRequest{proto: "HTTP/2.0", body: &empty_body}
+		status = status_request_header_fields_too_large
+	} else {
+		req, status = new_http2_request(fields, ended, c.limits.body_bytes)
+		if req == nil {
+			return h2.stream_error(f.stream, .protocol_error, "malformed request")
+		}
+	}
+	req.remote_addr = c.remote_addr
+	st := new_http2_stream(c, f.stream, req, ended)
+	st.handler = c.server.handler
+	if status != 0 {
+		st.handler = handler_func((w, r) => {
+			error(w, status_text(status), status)
+		})
+	}
+	c.mu.lock()
+	st.send_window = h2.new_send_window(c.initial_window)
+	c.streams[f.stream] = st
+	// Handlers go on after their stream was reset. So that a client cannot
+	// pile them up by resetting streams, there is a limit to them as well.
+	must_wait := c.handlers >= 2 * c.max_streams
+	if must_wait {
+		c.waiting = append(c.waiting, st)
+	} else {
+		c.handlers++
+	}
+	c.mu.unlock()
+	if !must_wait {
+		scope.spawn(() error => {
+			for next := st; next != nil; next = c.next_stream() {
+				next.serve()
+			}
+			return nil
+		})
+	}
+	return nil
+}
+
+// Handles HEADERS on a stream that was opened before. Called with mu held.
+fn (c *Http2Conn) handle_trailers(f *h2.Frame, fields []hpack.Field) error {
+	st, ok := c.streams[f.stream]
+	if !ok {
+		if c.was_reset(f.stream) {
+			return nil
+		}
+		return h2.connection_error(.stream_closed, "HEADERS on a closed stream")
+	}
+	if st.received_all {
+		return h2.stream_error(f.stream, .stream_closed, "HEADERS after the end of the request")
+	}
+	if !f.ends_stream() || !valid_http2_trailers(fields) {
+		return h2.stream_error(f.stream, .protocol_error, "malformed trailers")
+	}
+	return st.end_request()
+}
+
+fn (c *Http2Conn) handle_data(f *h2.Frame) error {
+	c.mu.lock()
+	if !c.receive_window.receive(f.flow_size) {
+		c.mu.unlock()
+		return h2.connection_error(.flow_control_error, "more data than the connection's window")
+	}
+	st, ok := c.streams[f.stream]
+	unused := f.flow_size
+	var err error
+	if ok {
+		unused, err = st.receive(f)
+	} else if f.stream > c.last_stream && !c.is_leaving {
+		err = h2.connection_error(.protocol_error, "DATA on an idle stream")
+	} else if f.stream <= c.last_stream && !c.was_reset(f.stream) {
+		err = h2.stream_error(f.stream, .stream_closed, "DATA on a closed stream")
+	}
+	increment := c.receive_window.release(unused)
+	c.mu.unlock()
+	try c.send_window_updates(nil, 0, increment)
+	return err
+}
+
+fn (c *Http2Conn) was_reset(stream i64) bool {
+	for _, id := range c.reset_streams {
+		if id == stream {
+			return true
+		}
+	}
+	return false
+}
+
+// Lets the peer send more on st, if it is still open, and on the connection.
+fn (c *Http2Conn) send_window_updates(st *Http2Stream, stream_increment i64, conn_increment i64) error {
+	if stream_increment == 0 && conn_increment == 0 {
+		return nil
+	}
+	c.write_mu.lock()
+	defer c.write_mu.unlock()
+	c.out = c.out[:0]
+	if stream_increment > 0 && st.is_open() {
+		c.out = h2.append_window_update(c.out, st.id, stream_increment)
+	}
+	if conn_increment > 0 {
+		c.out = h2.append_window_update(c.out, 0, conn_increment)
+	}
+	if len(c.out) == 0 {
+		return nil
+	}
+	return c.write_locked(c.out)
+}
+
+// Ends a stream with RST_STREAM. It need not be one that was accepted.
+fn (c *Http2Conn) reset(stream i64, code h2.ErrorCode) error {
+	c.write_mu.lock()
+	defer c.write_mu.unlock()
+	c.mu.lock()
+	if stream > c.last_stream {
+		c.mu.unlock()
+		return h2.connection_error(.protocol_error, "invalid frame on an idle stream")
+	}
+	if st, ok := c.streams[stream]; ok {
+		c.close_stream(st, errors.new("http: stream reset"))
+	}
+	increment := c.receive_window.release(0)
+	c.reset_streams[c.reset_count % http2_reset_memory] = stream
+	c.reset_count++
+	c.mu.unlock()
+	c.out = h2.append_rst_stream(c.out[:0], stream, code)
+	if increment > 0 {
+		c.out = h2.append_window_update(c.out, 0, increment)
+	}
+	return c.write_locked(c.out)
+}
+
+// Forgets a stream that has ended for the peer, and wakes its handler if err
+// is not nil. Called with mu held.
+fn (c *Http2Conn) close_stream(st *Http2Stream, err error) void {
+	delete(c.streams, st.id)
+	for i, other := range c.waiting {
+		if other == st {
+			_ = copy(c.waiting[i:], c.waiting[i + 1:])
+			c.waiting[len(c.waiting) - 1] = nil
+			c.waiting = c.waiting[:len(c.waiting) - 1]
+			break
+		}
+	}
+	st.is_closed = true
+	if st.err == nil {
+		st.err = err
+	}
+	// The connection's window gets back what nobody will read. Callers see to
+	// it that an update goes out if it is due.
+	c.receive_window.forget(st.unread.len())
+	st.unread = {}
+	wake(st.send_waiter)
+	wake(st.read_waiter)
+}
+
+// Returns the stream that a task whose handler has returned serves next, or
+// nil if the task has to end.
+fn (c *Http2Conn) next_stream() *Http2Stream {
+	c.mu.lock()
+	if len(c.waiting) > 0 {
+		st := c.waiting[0]
+		_ = copy(c.waiting, c.waiting[1:])
+		c.waiting[len(c.waiting) - 1] = nil
+		c.waiting = c.waiting[:len(c.waiting) - 1]
+		increment := c.receive_window.release(0)
+		c.mu.unlock()
+		_ = c.send_window_updates(nil, 0, increment)
+		return st
+	}
+	c.handlers--
+	is_idle := c.handlers == 0 && len(c.streams) == 0
+	if is_idle {
+		c.idle_since = time.monotonic_now()
+		_ = c.update_deadline()
+	}
+	ends := is_idle && c.is_leaving
+	increment := c.receive_window.release(0)
+	c.mu.unlock()
+	_ = c.send_window_updates(nil, 0, increment)
+	if ends {
+		c.stop()
+	} else if is_idle && c.write_mu.try_lock() {
+		// Idle connections should be small.
+		if cap(c.out) > 4096 {
+			c.out = nil
+		}
+		c.write_mu.unlock()
+	}
+	return nil
+}
+
+// Sends GOAWAY, unless it was sent before. The streams that are open go on.
+fn (c *Http2Conn) leave(code h2.ErrorCode) void {
+	c.write_mu.lock()
+	defer c.write_mu.unlock()
+	c.mu.lock()
+	was_leaving := c.is_leaving
+	c.is_leaving = true
+	if !was_leaving {
+		c.accepted_stream = c.last_stream
+	}
+	accepted := c.accepted_stream
+	c.mu.unlock()
+	if !was_leaving || code != .no_error {
+		c.out = h2.append_goaway(c.out[:0], accepted, code)
+		_ = c.write_locked(c.out)
+	}
+}
+
+// Lets the open streams finish, and then ends the connection.
+fn (c *Http2Conn) drain() void {
+	c.leave(.no_error)
+	c.mu.lock()
+	is_idle := c.handlers == 0 && len(c.streams) == 0
+	c.mu.unlock()
+	if is_idle {
+		c.stop()
+	}
+}
+
+// Ends the connection after the last frame was written.
+fn (c *Http2Conn) stop() void {
+	secure, ok := unbox<*tls.Conn>(c.conn)
+	if !ok || c.limits.tick_ns == 0 {
+		_ = c.conn.close()
+		return
+	}
+	c.mu.lock()
+	c.ends_at = time.monotonic_now() + http2_linger_ns
+	_ = c.update_deadline()
+	c.mu.unlock()
+	c.write_mu.lock()
+	defer c.write_mu.unlock()
+	if !c.broken {
+		c.broken = true
+		limit := start_shielded_limit(c.limits.stall_ns)
+		_ = secure.close_write()
+		limit.end()
+	}
+}
+
+// Closes a connection whose time has passed.
+fn (c *Http2Conn) expire() void {
+	c.leave(.no_error)
+	_ = c.conn.close()
+}
+
+// Closes the connection and wakes every handler.
+fn (c *Http2Conn) abandon() void {
+	_ = c.conn.close()
+	c.mu.lock()
+	c.is_leaving = true
+	for _, st := range c.streams {
+		st.is_closed = true
+		if st.err == nil {
+			st.err = http2_stream_closed()
+		}
+		wake(st.send_waiter)
+		wake(st.read_waiter)
+	}
+	c.streams = make(map[i64]*Http2Stream)
+	c.waiting = nil
+	c.mu.unlock()
+}
+
+// Writes whole frames with write_mu held. The cancellation or deadline of a
+// handler must not cut a frame short, as others share the connection.
+fn (c *Http2Conn) write_locked(data []u8) error {
+	if c.broken {
+		return http2_stream_closed()
+	}
+	limit := start_shielded_limit(c.limits.stall_ns)
+	_, err := c.conn.write(data)
+	limit.end()
+	if err != nil {
+		c.broken = true
+		// Wakes the reading task, which then wakes the others.
+		_ = c.conn.close()
+	}
+	return err
+}
+
+// Where the frames come from. Sets the time limit of every read.
+type Http2Source struct {
+	conn *Http2Conn
+}
+
+fn (src *Http2Source) read(buf []u8) (i64, error) {
+	c := src.conn
+	c.mu.lock()
+	c.progress = c.frames.in_progress()
+	if c.progress != .none && c.progress_frame != c.frames_read {
+		c.progress_frame = c.frames_read
+		c.progress_since = time.monotonic_now()
+	}
+	in_time := c.update_deadline()
+	c.mu.unlock()
+	if !in_time {
+		return 0, task.err_deadline_exceeded()
+	}
+	return c.conn.read(buf)
+}
+
+// Sets when the server's watchdog closes the connection, for what the
+// reading task waits for. Called with mu held.
+fn (c *Http2Conn) update_deadline() bool {
+	at := i64(0)
+	if c.ends_at != 0 {
+		at = c.ends_at
+	} else if c.progress == .control {
+		at = deadline_after(c.progress_since, c.limits.header_ns)
+	} else if c.progress == .data {
+		at = deadline_after(time.monotonic_now(), c.limits.stall_ns)
+	} else if c.handlers == 0 {
+		at = deadline_after(c.idle_since, c.limits.idle_ns)
+	}
+	return c.entry.arm_until(at)
+}
+
+// Returns the time ns after start, or 0 for none if ns is 0.
+fn deadline_after(start i64, ns i64) i64 {
+	if ns == 0 {
+		return 0
+	}
+	return start + ns
+}
+
+// Wakes the task that waits on waiter, if any.
+fn wake(waiter *task.Channel<u8>) void {
+	if waiter != nil {
+		_, _ = waiter.try_send(0)
+	}
+}

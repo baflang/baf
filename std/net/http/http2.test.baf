@@ -1,0 +1,816 @@
+// HTTP/2 on the server, with a small client that sends raw frames over TLS.
+
+import (
+	"atomic"
+	"errors"
+	"io"
+	"net/http/internal/h2"
+	"net/http/internal/hpack"
+	"net/tls"
+	"strconv"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+type Http2Client struct {
+	conn    *tls.Conn
+	frames  *h2.FrameReader
+	encoder *hpack.Encoder
+	decoder *hpack.Decoder
+	// What came for streams other than the one asked for.
+	replies map[i64]*Http2Reply
+	goaway  i64
+}
+
+type Http2Reply struct {
+	status  str
+	fields  str
+	body    strings.Builder
+	is_done bool
+	// The code of RST_STREAM, or -1.
+	reset   i64
+	interim i64
+}
+
+fn dial_http2(addr str, settings []h2.Setting) (*Http2Client, error) {
+	config := https_client_config([]str{"h2", "http/1.1"})
+	conn := try tls.dial("tcp", addr, &config)
+	if conn.connection_state().alpn_protocol != "h2" {
+		return nil, errors.new("server does not agree on h2")
+	}
+	c := &Http2Client{
+		conn: conn, frames: h2.new_frame_reader(conn, 1 << 20),
+		encoder: hpack.new_encoder(), decoder: hpack.new_decoder(4096),
+		replies: make(map[i64]*Http2Reply), goaway: -1,
+	}
+	try c.send(h2.append_settings([]u8(h2.client_preface), settings))
+	return c, nil
+}
+
+fn (c *Http2Client) send(data []u8) error {
+	_, err := c.conn.write(data)
+	return err
+}
+
+fn request_fields(method str, path str, more ...hpack.Field) []hpack.Field {
+	fields := []hpack.Field{
+		{name: ":method", value: method}, {name: ":scheme", value: "https"},
+		{name: ":path", value: path}, {name: ":authority", value: "www.example.test"},
+	}
+	return append(fields, ...more)
+}
+
+fn (c *Http2Client) headers(stream i64, fields []hpack.Field, ends bool) []u8 {
+	var block []u8
+	for _, f := range fields {
+		block = c.encoder.append_field(block, f)
+	}
+	return h2.append_headers(nil, stream, block, ends, 16384)
+}
+
+fn (c *Http2Client) reply(stream i64) *Http2Reply {
+	r, ok := c.replies[stream]
+	if !ok {
+		r = &Http2Reply{reset: -1}
+		c.replies[stream] = r
+	}
+	return r
+}
+
+// Reads one frame and notes what it says.
+fn (c *Http2Client) read_frame() (h2.Frame, error) {
+	f := try c.frames.next()
+	switch f.kind {
+	case h2.frame_headers:
+		r := c.reply(f.stream)
+		fields, _, err := c.decoder.decode(f.payload, 1 << 20)
+		if err != nil {
+			return f, err
+		}
+		if len(fields) == 0 || fields[0].name != ":status" {
+			return f, errors.new("response without a status")
+		}
+		if fields[0].value == "100" {
+			r.interim++
+			return f, nil
+		}
+		if r.status != "" {
+			return f, errors.new("two responses")
+		}
+		r.status = fields[0].value
+		for _, field := range fields[1:] {
+			r.fields += field.name + ": " + field.value + "\n"
+		}
+	case h2.frame_data:
+		_, _ = c.reply(f.stream).body.write(f.payload)
+	case h2.frame_rst_stream:
+		c.reply(f.stream).reset = i64(f.code)
+	case h2.frame_goaway:
+		c.goaway = i64(f.code)
+	}
+	if f.ends_stream() {
+		c.reply(f.stream).is_done = true
+	}
+	return f, nil
+}
+
+// Waits until the server has handled everything sent so far.
+fn (c *Http2Client) sync() error {
+	try c.send(h2.append_ping(nil, false, make([]u8, 8)))
+	for {
+		f := try c.read_frame()
+		if f.kind == h2.frame_ping {
+			return nil
+		}
+	}
+}
+
+// Reads until stream has ended.
+fn (c *Http2Client) wait_for(stream i64) (*Http2Reply, error) {
+	r := c.reply(stream)
+	for !r.is_done && r.reset < 0 {
+		_ = try c.read_frame()
+	}
+	return r, nil
+}
+
+// Reads until the server closes the connection. Returns the code of its
+// GOAWAY, or -1.
+fn (c *Http2Client) wait_for_end() i64 {
+	for {
+		_ = c.read_frame() catch _ {
+			return c.goaway
+		}
+	}
+}
+
+fn (c *Http2Client) get(stream i64, path str) (*Http2Reply, error) {
+	try c.send(c.headers(stream, request_fields("GET", path), true))
+	return c.wait_for(stream)
+}
+
+fn data_frame(stream i64, data []u8, ends bool) []u8 {
+	return append_http2_data(nil, stream, data, ends)
+}
+
+// Runs body with a new connection to a server with server's settings.
+fn with_http2(t *testing.T, server *Server, body fn(*Http2Client) error) void {
+	with_https_server(t, server, addr => {
+		c := try dial_http2(addr, nil)
+		defer c.conn.close()
+		return body(c)
+	})
+}
+
+fn http2_test_mux() Handler {
+	mux := new_serve_mux()
+	_ = mux.get("/hello", (w, r) => {
+		w.header().set("X-Proto", r.proto)
+		w.header().set("Connection", "keep-alive")
+		_, _ = io.write_string(w, "hello " + r.host + " " + r.header.get("Host") + " " + r.header.get("Cookie") + r.url.raw_query)
+	})
+	_ = mux.post("/echo", (w, r) => {
+		data, err := io.read_all(r.body)
+		if err != nil {
+			error(w, err.error(), status_bad_request)
+			return
+		}
+		_, _ = w.write(data)
+	})
+	_ = mux.post("/hold", (w, r) => {
+		_ = task.sleep(time.milliseconds(300))
+	})
+	_ = mux.post("/ignore", (w, r) => {
+		// Time for the body to arrive.
+		_ = task.sleep(time.milliseconds(5))
+		_, _ = io.write_string(w, "ignored")
+	})
+	_ = mux.get("/size/{n}", (w, r) => {
+		n, _ := strconv.atoi(r.path_value("n"))
+		_, _ = io.write_string(w, strings.repeat("x", n))
+	})
+	_ = mux.get("/stream", (w, r) => {
+		for i := 0; i < 3; i++ {
+			_, _ = io.write_string(w, "part" + strconv.itoa(i))
+			if r.flush() != nil {
+				return
+			}
+		}
+	})
+	_ = mux.get("/hijack", (w, r) => {
+		_, err := r.hijack()
+		if err != nil {
+			error(w, err.error(), status_not_implemented)
+		}
+	})
+	_ = mux.get("/panic", (w, r) => {
+		panic("on purpose")
+	})
+	_ = mux.get("/empty", (w, r) => {
+		w.write_header(status_no_content)
+	})
+	return mux
+}
+
+fn test_http2_requests(t *testing.T) void {
+	with_http2(t, &Server{handler: http2_test_mux(), on_panic: (addr, e) => {}}, c => {
+		try c.send(c.headers(1, request_fields(
+			"GET", "/hello?q=1", {name: "cookie", value: "a=1"}, {name: "cookie", value: "b=2"},
+		), true))
+		r := try c.wait_for(1)
+		t.assert(r.status == "200", "status")
+		t.assert(r.body.string() == "hello www.example.test www.example.test a=1; b=2q=1", "what the handler sees: " + r.body.string())
+		t.assert(r.fields == "x-proto: HTTP/2.0\ncontent-type: application/octet-stream\ncontent-length: 51\n", "fields: " + r.fields)
+
+		r = try c.get(3, "/missing")
+		t.assert(r.status == "404", "no route")
+		r = try c.get(5, "/empty")
+		t.assert(r.status == "204" && r.fields == "" && r.body.len() == 0, "no content")
+		try c.send(c.headers(7, request_fields("HEAD", "/hello"), true))
+		r = try c.wait_for(7)
+		t.assert(r.status == "200" && r.body.len() == 0 && strings.contains(r.fields, "content-length: "), "HEAD")
+		r = try c.get(9, "/stream")
+		t.assert(r.body.string() == "part0part1part2" && !strings.contains(r.fields, "content-length"), "streamed")
+		r = try c.get(11, "/hijack")
+		t.assert(r.status == "501", "a shared connection cannot be hijacked")
+		r = try c.get(13, "/panic")
+		t.assert(r.reset == i64(h2.ErrorCode.internal_error) && r.status == "", "a panic ends its stream")
+
+		// The body in several frames, one of them padded, then trailers.
+		try c.send(c.headers(15, request_fields("POST", "/echo", {name: "content-length", value: "7"}), false))
+		try c.send(data_frame(15, []u8("abc"), false))
+		try c.send(append(h2.append_frame_header(nil, 8, h2.frame_data, h2.flag_padded, 15), 3, 'd', 'e', 'f', 'g', 0, 0, 0))
+		try c.send(c.headers(15, []hpack.Field{{name: "x-sum", value: "1"}}, true))
+		r = try c.wait_for(15)
+		t.assert(r.status == "200" && r.body.string() == "abcdefg", "echo: " + r.body.string())
+		t.assert(c.goaway == -1, "still open")
+		return nil
+	})
+}
+
+fn test_http2_is_multiplexed(t *testing.T) void {
+	gate := task.channel<u8>(0)
+	server := &Server{handler: handler_func((w, r) => {
+		if r.url.path == "/slow" {
+			_, _ = gate.recv()
+		}
+		_, _ = io.write_string(w, r.url.path)
+	})}
+	with_http2(t, server, c => {
+		try c.send(append(c.headers(1, request_fields("GET", "/slow"), true), ...c.headers(3, request_fields("GET", "/fast"), true)))
+		r := try c.wait_for(3)
+		t.assert(r.body.string() == "/fast" && !c.reply(1).is_done, "a slow handler holds up nobody")
+		gate.close()
+		r = try c.wait_for(1)
+		t.assert(r.body.string() == "/slow", "the slow one")
+		return nil
+	})
+}
+
+// Every limit is off, so that only the windows decide.
+fn test_http2_send_windows(t *testing.T) void {
+	with_https_server(t, &Server{handler: http2_test_mux()}, addr => {
+		c := try dial_http2(addr, {{id: h2.setting_initial_window_size, value: 10}})
+		defer c.conn.close()
+		try c.send(c.headers(1, request_fields("GET", "/size/100000"), true))
+		r := c.reply(1)
+		for r.body.len() < 10 {
+			_ = try c.read_frame()
+		}
+		// A second stream has a window of its own.
+		small := try c.get(3, "/size/10")
+		t.assert(small.body.len() == 10 && r.body.len() == 10, "no more than the stream's window")
+		try c.send(h2.append_window_update(nil, 1, 5))
+		for r.body.len() < 15 {
+			_ = try c.read_frame()
+		}
+		// The setting changes open streams as well, up to the connection's window.
+		try c.send(h2.append_settings(nil, {{id: h2.setting_initial_window_size, value: 1000000}}))
+		for r.body.len() < h2.default_window - 10 {
+			_ = try c.read_frame()
+		}
+		try c.sync()
+		t.assert(r.body.len() == h2.default_window - 10 && !r.is_done, "no more than the connection's window")
+		try c.send(h2.append_window_update(nil, 0, 100000))
+		_ = try c.wait_for(1)
+		t.assert(r.is_done && r.body.len() == 100000, "all of it")
+		return nil
+	})
+}
+
+fn test_http2_uploads(t *testing.T) void {
+	size := 3 * http2_conn_window
+	server := &Server{handler: http2_test_mux(), max_request_body_bytes: size}
+	with_http2(t, server, c => {
+		// More than every window, so the server has to open them again. The
+		// response comes only after the upload.
+		try c.send(h2.append_window_update(h2.append_settings(nil, {{id: h2.setting_initial_window_size, value: 1 << 30}}), 0, 1 << 30))
+		try c.send(c.headers(1, request_fields("POST", "/echo"), false))
+		stream_window := http2_stream_window
+		conn_window := h2.default_window
+		chunk := make([]u8, 16384)
+		for sent := i64(0); sent < size; {
+			for stream_window < len(chunk) || conn_window < len(chunk) {
+				f := try c.read_frame()
+				if f.kind == h2.frame_window_update && f.stream == 0 {
+					conn_window += f.increment
+				} else if f.kind == h2.frame_window_update {
+					stream_window += f.increment
+				}
+			}
+			sent += len(chunk)
+			stream_window -= len(chunk)
+			conn_window -= len(chunk)
+			try c.send(data_frame(1, chunk, sent == size))
+		}
+		r := try c.wait_for(1)
+		t.assert(r.status == "200" && r.body.len() == size, "a large upload")
+
+		// Bodies that nobody reads must not use up the connection's window.
+		conn_window = http2_conn_window
+		for id := i64(3); id < 43; id += 2 {
+			try c.send(c.headers(id, request_fields("POST", "/ignore"), false))
+			for range 8 {
+				try c.send(data_frame(id, chunk, false))
+				conn_window -= len(chunk)
+			}
+			r = c.reply(id)
+			for !r.is_done || r.reset < 0 || conn_window < 8 * len(chunk) {
+				f := try c.read_frame()
+				if f.kind == h2.frame_window_update && f.stream == 0 {
+					conn_window += f.increment
+				}
+			}
+			t.assert(r.body.string() == "ignored" && r.reset == 0, "answered without reading the body")
+		}
+		return nil
+	})
+}
+
+fn test_http2_request_limits(t *testing.T) void {
+	server := &Server{handler: http2_test_mux(), max_request_body_bytes: 10, max_request_header_bytes: 300}
+	with_http2(t, server, c => {
+		try c.send(c.headers(1, request_fields("POST", "/echo", {name: "content-length", value: "11"}), false))
+		r := try c.wait_for(1)
+		t.assert(r.status == "413", "declared size")
+		try c.send(c.headers(3, request_fields("POST", "/echo"), false))
+		try c.send(data_frame(3, []u8("12345678901"), true))
+		r = try c.wait_for(3)
+		t.assert(r.status == "400" && strings.contains(r.body.string(), "exceeds limit"), "actual size")
+		try c.send(c.headers(5, request_fields("GET", "/hello", {name: "x-big", value: strings.repeat("a", 200)}), true))
+		r = try c.wait_for(5)
+		t.assert(r.status == "431", "header size")
+		try c.send(c.headers(7, request_fields("GET", "/hello", {name: "expect", value: "a miracle"}), true))
+		r = try c.wait_for(7)
+		t.assert(r.status == "417", "expectation")
+		try c.send(c.headers(9, request_fields("OPTIONS", "*"), true))
+		r = try c.wait_for(9)
+		t.assert(r.status == "400", "target")
+		try c.send(c.headers(11, request_fields("POST", "/echo", {name: "expect", value: "100-continue"}), false))
+		for c.reply(11).interim == 0 {
+			_ = try c.read_frame()
+		}
+		try c.send(data_frame(11, []u8("ready"), true))
+		r = try c.wait_for(11)
+		t.assert(r.status == "200" && r.body.string() == "ready", "100-continue")
+		return nil
+	})
+}
+
+// Each ends its stream with PROTOCOL_ERROR and nothing else.
+fn test_http2_malformed_requests(t *testing.T) void {
+	method := hpack.Field{name: ":method", value: "GET"}
+	scheme := hpack.Field{name: ":scheme", value: "https"}
+	path := hpack.Field{name: ":path", value: "/hello"}
+	host := hpack.Field{name: ":authority", value: "a"}
+	malformed := [][]hpack.Field{
+		{}, {scheme, path, host}, {method, path, host}, {method, scheme, host},
+		{method, method, scheme, path, host}, {method, scheme, path, path, host}, {method, scheme, path, host, host},
+		{method, scheme, {name: ":path"}, host},
+		{method, scheme, path, host, {name: ":status", value: "200"}},
+		{method, scheme, path, host, {name: ":protocol", value: "websocket"}},
+		{method, scheme, path, {name: "x", value: "1"}, host},
+		{method, scheme, path, host, {name: "X-Upper", value: "1"}},
+		{method, scheme, path, host, {name: "", value: "1"}},
+		{method, scheme, path, host, {name: "a b", value: "1"}},
+		{method, scheme, path, host, {name: "x", value: "a\r\nb: c"}},
+		{method, scheme, path, host, {name: "x", value: " padded"}},
+		{method, scheme, path, host, {name: "connection", value: "close"}},
+		{method, scheme, path, host, {name: "transfer-encoding", value: "chunked"}},
+		{method, scheme, path, host, {name: "te", value: "gzip"}},
+		{method, scheme, path, host, {name: "host", value: "b"}},
+		{method, scheme, path, host, {name: "content-length", value: "1"}},
+		{method, scheme, path, host, {name: "content-length", value: "-0"}},
+		{method, scheme, path, host, {name: "content-length", value: "0"}, {name: "content-length", value: "0"}},
+		{{name: ":method", value: "CONNECT"}, scheme, path, host},
+	}
+	with_http2(t, &Server{handler: http2_test_mux()}, c => {
+		id := i64(1)
+		for i, fields := range malformed {
+			try c.send(c.headers(id, fields, true))
+			r := try c.wait_for(id)
+			t.assert(r.reset == i64(h2.ErrorCode.protocol_error) && r.status == "", "malformed request " + strconv.itoa(i))
+			id += 2
+		}
+		// Bodies that do not have the declared length, and bad trailers.
+		length := hpack.Field{name: "content-length", value: "3"}
+		for i := 0; i < 4; i++ {
+			frames := c.headers(id, request_fields("POST", "/echo", length), false)
+			switch i {
+			case 0:
+				frames = append(frames, ...data_frame(id, []u8("ab"), true))
+			case 1:
+				frames = append(frames, ...data_frame(id, []u8("abcd"), false))
+			case 2:
+				frames = append(frames, ...c.headers(id, []hpack.Field{{name: "x", value: "1"}}, false))
+			case 3:
+				frames = append(frames, ...data_frame(id, []u8("abc"), false))
+				frames = append(frames, ...c.headers(id, []hpack.Field{{name: ":path", value: "/"}}, true))
+			}
+			try c.send(frames)
+			r := try c.wait_for(id)
+			t.assert(r.reset == i64(h2.ErrorCode.protocol_error), "malformed body " + strconv.itoa(i))
+			id += 2
+		}
+		r := try c.get(id, "/hello")
+		t.assert(r.status == "200" && c.goaway == -1, "the connection goes on")
+		return nil
+	})
+}
+
+// A client that resets a stream must not send more on it. Data that crosses
+// the server's own reset is fine, as test_http2_uploads shows.
+fn test_http2_data_after_reset(t *testing.T) void {
+	with_http2(t, &Server{handler: http2_test_mux()}, c => {
+		frames := c.headers(1, request_fields("POST", "/hold"), false)
+		frames = h2.append_rst_stream(frames, 1, .cancel)
+		try c.send(append(frames, ...data_frame(1, []u8("late"), true)))
+		r := try c.wait_for(1)
+		t.assert(r.reset == i64(h2.ErrorCode.stream_closed) && r.status == "", "a stream error")
+		r = try c.get(3, "/hello")
+		t.assert(r.status == "200" && c.goaway == -1, "the connection goes on")
+		return nil
+	})
+}
+
+fn test_http2_connection_errors(t *testing.T) void {
+	server := &Server{handler: http2_test_mux()}
+	with_https_server(t, server, addr => {
+		for i := 0; i < 11; i++ {
+			c := try dial_http2(addr, nil)
+			_ = try c.get(1, "/hello")
+			want := h2.ErrorCode.protocol_error
+			var frames []u8
+			switch i {
+			case 0:
+				// An even stream.
+				frames = c.headers(2, request_fields("GET", "/"), true)
+			case 1:
+				frames = c.headers(1, request_fields("GET", "/"), true)
+				want = .stream_closed
+			case 2:
+				frames = data_frame(5, []u8("x"), true)
+			case 3:
+				frames = h2.append_rst_stream(nil, 5, .cancel)
+			case 4:
+				frames = h2.append_window_update(nil, 5, 1)
+			case 5:
+				frames = h2.append_window_update(nil, 0, h2.max_window)
+				want = .flow_control_error
+			case 6:
+				// An index that the table does not have.
+				frames = h2.append_headers(nil, 3, []u8{0xfe}, true, 100)
+				want = .compression_error
+			case 7:
+				frames = h2.append_headers(nil, 3, make([]u8, 60000), true, 16384)
+				want = .enhance_your_calm
+			case 8:
+				// More than the connection's window.
+				for id := i64(3); id < 30; id += 2 {
+					frames = append(frames, ...c.headers(id, request_fields("POST", "/hold"), false))
+				}
+				for n := 0; n < 80; n++ {
+					frames = append(frames, ...data_frame(3 + 2 * (n % 13), make([]u8, 16384), false))
+				}
+				want = .flow_control_error
+			case 9:
+				frames = h2.append_window_update(nil, 7, 0)
+			case 10:
+				frames = h2.append_frame_header(nil, 20000, h2.frame_data, 0, 1)
+				want = .frame_size_error
+			}
+			// The server may close before it has read everything.
+			_ = c.send(frames)
+			code := c.wait_for_end()
+			t.assert(code == i64(want), "connection error " + strconv.itoa(i) + ": " + strconv.itoa(code))
+			_ = c.conn.close()
+		}
+		return nil
+	})
+}
+
+fn test_http2_floods(t *testing.T) void {
+	handled := &atomic.I64{}
+	server := &Server{max_concurrent_streams: 4, handler: handler_func((w, r) => {
+		_ = handled.add(1)
+		_ = task.sleep(time.milliseconds(20))
+	})}
+	with_https_server(t, server, addr => {
+		for i := 0; i < 4; i++ {
+			c := try dial_http2(addr, nil)
+			for n := i64(0); n < 20000; n++ {
+				var frames []u8
+				switch i {
+				case 0:
+					// Rapid reset: a request and its end at once.
+					frames = c.headers(2 * n + 1, request_fields("GET", "/"), true)
+					frames = append(frames, ...h2.append_rst_stream(nil, 2 * n + 1, .cancel))
+				case 1:
+					frames = h2.append_settings(nil, nil)
+				case 2:
+					if n == 0 {
+						frames = c.headers(1, request_fields("POST", "/"), false)
+					}
+					frames = append(frames, ...data_frame(1, nil, false))
+				case 3:
+					frames = h2.append_frame_header(nil, 5, h2.frame_priority, 0, 1)
+					frames = append(frames, 0, 0, 0, 0, 0)
+				}
+				c.send(frames) catch _ {
+					break
+				}
+			}
+			t.assert(c.wait_for_end() == i64(h2.ErrorCode.enhance_your_calm), "flood " + strconv.itoa(i))
+			_ = c.conn.close()
+		}
+		t.assert(handled.load() < 200, "few handlers started: " + strconv.itoa(handled.load()))
+		return nil
+	})
+}
+
+// Clients that do real work may send as many control frames along with it.
+fn test_http2_busy_client_is_no_flood(t *testing.T) void {
+	with_http2(t, &Server{handler: http2_test_mux()}, c => {
+		ping := h2.append_ping(nil, false, make([]u8, 8))
+		for id := i64(1); id < 2400; id += 4 {
+			frames := c.headers(id, request_fields("GET", "/hello"), true)
+			frames = append(frames, ...c.headers(id + 2, request_fields("GET", "/hello"), true))
+			frames = append(append(h2.append_rst_stream(frames, id + 2, .cancel), ...ping), ...ping)
+			try c.send(frames)
+			r := try c.wait_for(id)
+			t.assert(r.status == "200", "answered")
+		}
+		return nil
+	})
+}
+
+// Requests wait while handlers of streams that were reset are still running,
+// and there are never more handlers than twice the limit.
+fn test_http2_handlers_of_reset_streams(t *testing.T) void {
+	gate := task.channel<u8>(0)
+	running := &atomic.I64{}
+	excess := &atomic.I64{}
+	server := &Server{max_concurrent_streams: 3, handler: handler_func((w, r) => {
+		if running.add(1) > 6 {
+			_ = excess.add(1)
+		}
+		if r.url.path == "/stuck" {
+			_, _ = gate.recv()
+		}
+		data, _ := io.read_all(r.body)
+		_, _ = w.write(data)
+		_ = running.add(-1)
+	})}
+	with_http2(t, server, c => {
+		for id := i64(1); id < 41; id += 2 {
+			try c.send(append(c.headers(id, request_fields("GET", "/stuck"), true), ...h2.append_rst_stream(nil, id, .cancel)))
+		}
+		for id := i64(41); id < 47; id += 2 {
+			try c.send(append(c.headers(id, request_fields("POST", "/"), false), ...data_frame(id, []u8("body"), true)))
+		}
+		try c.send(c.headers(47, request_fields("GET", "/"), true))
+		r := try c.wait_for(47)
+		t.assert(r.reset == i64(h2.ErrorCode.refused_stream), "waiting streams count as open")
+		try c.send(h2.append_rst_stream(nil, 43, .cancel))
+		// The server has to know before a handler is free for it.
+		try c.sync()
+		for running.load() < 6 {
+			try task.sleep(time.milliseconds(1))
+		}
+		gate.close()
+		for _, id := range []i64{41, 45} {
+			r = try c.wait_for(id)
+			t.assert(r.status == "200" && r.body.string() == "body", "answered after the wait")
+		}
+		t.assert(excess.load() == 0, "never more than six handlers at a time")
+		t.assert(c.reply(43).status == "", "a request that was canceled while it waited")
+		return nil
+	})
+}
+
+fn test_http2_concurrency_limit(t *testing.T) void {
+	gate := task.channel<u8>(0)
+	server := &Server{max_concurrent_streams: 2, handler: handler_func((w, r) => {
+		_, _ = gate.recv()
+	})}
+	with_http2(t, server, c => {
+		for id := i64(1); id <= 5; id += 2 {
+			try c.send(c.headers(id, request_fields("GET", "/"), true))
+		}
+		r := try c.wait_for(5)
+		t.assert(r.reset == i64(h2.ErrorCode.refused_stream), "one too many")
+		gate.close()
+		_ = try c.wait_for(1)
+		_ = try c.wait_for(3)
+		// A stream that the client saw end makes room at once.
+		for id := i64(7); id < 207; id += 4 {
+			try c.send(append(c.headers(id, request_fields("GET", "/"), true), ...c.headers(id + 2, request_fields("GET", "/"), true)))
+			r = try c.wait_for(id)
+			t.assert(r.status == "200", "room for one")
+			r = try c.wait_for(id + 2)
+			t.assert(r.status == "200", "room for another")
+		}
+		return nil
+	})
+}
+
+fn test_http2_shutdown(t *testing.T) void {
+	started := task.channel<u8>(0)
+	gate := task.channel<u8>(0)
+	server := &Server{handler: handler_func((w, r) => {
+		_ = started.send(0)
+		_, _ = gate.recv()
+		_, _ = io.write_string(w, "finished")
+	})}
+	with_https_server(t, server, addr => {
+		idle := try dial_http2(addr, nil)
+		defer idle.conn.close()
+		busy := try dial_http2(addr, nil)
+		defer busy.conn.close()
+		try busy.send(busy.headers(1, request_fields("GET", "/"), true))
+		_, _ = started.recv()
+		try idle.sync()
+		return task.scope((scope task.Scope) error => {
+			scope.spawn(() error => server.shutdown())
+			t.assert(idle.wait_for_end() == 0, "an idle connection ends with NO_ERROR")
+			for busy.goaway < 0 {
+				_ = try busy.read_frame()
+			}
+			// Too late, so it is not answered.
+			try busy.send(busy.headers(3, request_fields("GET", "/"), true))
+			gate.close()
+			r := try busy.wait_for(1)
+			t.assert(r.body.string() == "finished", "an open request finishes")
+			t.assert(busy.wait_for_end() == 0 && busy.reply(3).status == "", "then the connection ends")
+			return nil
+		})
+	})
+}
+
+fn test_http2_timeouts(t *testing.T) void {
+	short := time.milliseconds(80)
+	outcome := task.channel<error>(10)
+	server := &Server{
+		read_header_timeout: short, idle_timeout: short, stall_timeout: short,
+		tls_handshake_timeout: time.seconds(3),
+		handler: handler_func((w, r) => {
+			if r.url.path == "/slow" {
+				_ = task.sleep(time.milliseconds(250))
+			}
+			_, err := io.read_all(r.body)
+			if err == nil && r.url.path == "/big" {
+				_, _ = io.write_string(w, strings.repeat("x", 100000))
+				err = r.flush()
+			}
+			_ = outcome.send(err)
+		}),
+	}
+	with_https_server(t, server, addr => {
+		for i := 0; i < 5; i++ {
+			c := try dial_http2(addr, nil)
+			start := time.now()
+			switch i {
+			case 0:
+				t.assert(c.wait_for_end() == 0, "idle")
+			case 1:
+				// A header block that does not end.
+				try c.send(h2.append_frame_header(nil, 100, h2.frame_headers, 0, 1))
+				_ = c.wait_for_end()
+			case 2:
+				r := try c.get(1, "/slow")
+				t.assert(r.status == "200", "a slow handler is not idle")
+				_, _ = outcome.recv()
+				start = time.now()
+				_ = c.wait_for_end()
+			case 3:
+				try c.send(c.headers(1, request_fields("POST", "/"), false))
+				err, _ := outcome.recv()
+				t.assert(errors.is(err, task.err_deadline_exceeded()), "stalled upload")
+				_ = try c.wait_for(1)
+			case 4:
+				try c.send(c.headers(1, request_fields("GET", "/big"), true))
+				err, _ := outcome.recv()
+				t.assert(errors.is(err, task.err_deadline_exceeded()), "a window that stays shut")
+				r := try c.wait_for(1)
+				t.assert(r.reset == i64(h2.ErrorCode.internal_error), "the client learns of it")
+			}
+			t.assert(time.since(start).ns < time.seconds(1).ns, "in time " + strconv.itoa(i))
+			_ = c.conn.close()
+		}
+		return nil
+	})
+}
+
+// A handler whose own time runs out while it writes must not cut a frame that
+// others follow. Part of what it wrote is missing, so its response is not
+// passed off as complete.
+fn test_http2_canceled_handler(t *testing.T) void {
+	server := &Server{handler: handler_func((w, r) => {
+		if r.url.path == "/canceled" {
+			_ = task.with_timeout(time.milliseconds(100), (scope task.Scope) error => {
+				for {
+					_ = try io.write_string(w, strings.repeat("x", 5000))
+					try r.flush()
+				}
+			})
+		}
+		_, _ = io.write_string(w, "ok")
+	})}
+	with_http2(t, server, c => {
+		// With windows this large and nobody reading, its time runs out in the
+		// middle of a write.
+		try c.send(h2.append_settings(nil, {{id: h2.setting_initial_window_size, value: 1 << 30}}))
+		try c.send(h2.append_window_update(nil, 0, 1 << 30))
+		try c.send(c.headers(1, request_fields("GET", "/canceled"), true))
+		_ = task.sleep(time.milliseconds(200))
+		for id := i64(3); id < 43; id += 2 {
+			r := try c.get(id, "/")
+			t.assert(r.body.string() == "ok", "other streams go on")
+		}
+		r := try c.wait_for(1)
+		t.assert(!r.is_done && r.reset == i64(h2.ErrorCode.internal_error), "the canceled one is reset")
+		return nil
+	})
+}
+
+fn test_http2_alpn(t *testing.T) void {
+	for _, offered := range [][]str{{}, {"h2", "http/1.1"}, {"http/1.1"}, {"spdy/3"}} {
+		server := &Server{tls_config: &tls.Config{alpn_protocols: offered, certificates: make([]tls.Certificate, 1)}}
+		config, err := server.server_tls_config()
+		want := "http/1.1"
+		if len(offered) != 1 {
+			want = "h2,http/1.1"
+		}
+		t.assert(err == nil && strings.join(config.alpn_protocols, ",") == want, "ALPN")
+	}
+}
+
+fn test_fuzz_http2_connection(t *testing.T) void {
+	settings := []h2.Setting{{id: h2.setting_initial_window_size, value: 100}, {id: h2.setting_header_table_size, value: 50}}
+	client := &Http2Client{encoder: hpack.new_encoder()}
+	first := h2.append_settings([]u8(h2.client_preface), settings)
+	first = append(first, ...client.headers(1, request_fields("GET", "/hello"), true))
+	first = append(first, ...client.headers(3, request_fields("POST", "/echo", {name: "content-length", value: "5"}), false))
+	first = append(first, ...data_frame(3, []u8("hello"), true))
+	first = h2.append_ping(first, false, make([]u8, 8))
+	client.encoder = hpack.new_encoder()
+	second := h2.append_settings([]u8(h2.client_preface), settings)
+	second = append(second, ...client.headers(1, request_fields("GET", "/size/300"), true))
+	second = h2.append_window_update(second, 1, 50)
+	second = append(second, ...client.headers(3, request_fields("POST", "/ignore"), false))
+	second = h2.append_rst_stream(second, 3, .cancel)
+	second = h2.append_goaway(h2.append_window_update(second, 0, 9), 0, .no_error)
+	handler := http2_test_mux()
+	t.fuzz([][]u8{first, second}, (data []u8) => {
+		conn := &FuzzConn{input: data, chunk: 1 << 20}
+		server := &Server{handler: handler, on_panic: (addr, e) => {
+			t.assert(e.message == "on purpose", "handler panic: " + e.message)
+		}}
+		entry := &ServerConn{conn: conn}
+		server.serve_http2(conn, entry, server.limits())
+		c := entry.http2
+		t.assert(c.handlers == 0 && len(c.streams) == 0, "everything has ended")
+		// What the server wrote is well-formed.
+		t.assert(valid_http2_frames([]u8(conn.written.string())), "the server's frames")
+	})
+}
+
+// Reports whether data is a series of frames with decodable header blocks.
+fn valid_http2_frames(data []u8) bool {
+	r := h2.new_frame_reader(&FuzzConn{input: data, chunk: 1 << 20}, 1 << 20)
+	d := hpack.new_decoder(4096)
+	for {
+		f, err := r.next()
+		if err != nil {
+			return err == io.eof()
+		}
+		if f.kind == h2.frame_headers {
+			_, _, err = d.decode(f.payload, 1 << 20)
+			if err != nil {
+				return false
+			}
+		}
+	}
+}
