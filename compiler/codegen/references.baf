@@ -1,7 +1,4 @@
-import (
-	"baf/compiler/llvm"
-	"slices"
-)
+import "baf/compiler/llvm"
 
 fn is_nil_ptr(value *llvm.Value) bool {
 	return value.is_constant() && value.ty().is_pointer() && value.is_zero()
@@ -64,7 +61,6 @@ fn in_cycle(block *llvm.Block) bool {
 // Follows the uses of references through a function and those it calls.
 type ReferenceUses struct {
 	g         *Generator
-	slots     map[*llvm.Value]bool // the root slots of all functions
 	borrowing map[*llvm.Value]bool // functions that keep no argument
 	flows     map[*llvm.Value]*Flow
 	memcpy    u32
@@ -72,11 +68,9 @@ type ReferenceUses struct {
 	memset    u32
 }
 
-fn (g *Generator) new_reference_uses(
-	slots map[*llvm.Value]bool, borrowing map[*llvm.Value]bool,
-) *ReferenceUses {
+fn (g *Generator) new_reference_uses(borrowing map[*llvm.Value]bool) *ReferenceUses {
 	return &ReferenceUses{
-		g: g, slots: slots, borrowing: borrowing, flows: map[*llvm.Value]*Flow{},
+		g: g, borrowing: borrowing, flows: map[*llvm.Value]*Flow{},
 		memcpy: llvm.intrinsic_id("llvm.memcpy"), memmove: llvm.intrinsic_id("llvm.memmove"),
 		memset: llvm.intrinsic_id("llvm.memset"),
 	}
@@ -95,8 +89,9 @@ fn (r *ReferenceUses) dominates(x *llvm.Value, y *llvm.Value) bool {
 	return r.flow(x.inst_func()).dominates(x, y)
 }
 
-fn (r *ReferenceUses) is_write_only_slot(ptr *llvm.Value) bool {
-	if !r.slots[ptr] {
+// Reports whether ptr is a variable that nothing reads.
+fn is_write_only(ptr *llvm.Value) bool {
+	if !ptr.is_op(.alloca) {
 		return false
 	}
 	for use := ptr.first_use(); use != nil; use = use.next() {
@@ -113,7 +108,7 @@ fn (r *ReferenceUses) is_write_only_slot(ptr *llvm.Value) bool {
 fn (r *ReferenceUses) spill_loads(definition *llvm.Value) ([]*llvm.Value, bool) {
 	ptr := definition.operand(1)
 	var loads []*llvm.Value
-	if !r.slots[ptr] && !ptr.is_op(.alloca) {
+	if !ptr.is_op(.alloca) {
 		return nil, false
 	}
 	for use := ptr.first_use(); use != nil; use = use.next() {
@@ -133,7 +128,7 @@ fn (r *ReferenceUses) spill_loads(definition *llvm.Value) ([]*llvm.Value, bool) 
 // something else.
 fn (r *ReferenceUses) carrier_loads(ptr *llvm.Value) ([]*llvm.Value, bool) {
 	var loads []*llvm.Value
-	if !r.slots[ptr] && !ptr.is_op(.alloca) {
+	if !ptr.is_op(.alloca) {
 		return nil, false
 	}
 	pending := []*llvm.Value{ptr}
@@ -156,36 +151,12 @@ fn (r *ReferenceUses) carrier_loads(ptr *llvm.Value) ([]*llvm.Value, bool) {
 	return loads, true
 }
 
-// Reports whether the object that a call allocates can be on the stack. Returns
-// the root slots that only hold references to it.
-fn (r *ReferenceUses) stack_candidate(allocation *llvm.Value) ([]*llvm.Value, bool) {
+// Reports whether the object that a call allocates can be on the stack.
+fn (r *ReferenceUses) can_be_on_stack(allocation *llvm.Value) bool {
 	block := allocation.inst_block()
-	w := &UseWalk{r: r, spills: map[*llvm.Value]bool{}, block: block, is_acyclic: !in_cycle(block)}
+	w := &UseWalk{r: r, block: block, is_acyclic: !in_cycle(block)}
 	w.add(allocation, true)
-	is_known := w.run() // fills the list
-	return w.spill_list, is_known
-}
-
-// Reports whether all uses of a local variable at address are evident, and
-// returns them. roots are the slots that mirror its references.
-fn (r *ReferenceUses) local_root(address *llvm.Value, roots []*llvm.Value) (map[*llvm.Value]bool, bool) {
-	uses := map[*llvm.Value]bool{}
-	w := &UseWalk{r: r, uses: uses}
-	if address != roots[0] {
-		w.mirrored = roots
-		w.add(address, true)
-		return uses, w.run()
-	}
-	for use := address.first_use(); use != nil; use = use.next() {
-		user := use.user()
-		uses[user] = true
-		if user.is_op(.load) && user.is_simple() {
-			w.add(user, true)
-		} else if !is_simple_store_to(user, address) {
-			return uses, false
-		}
-	}
-	return uses, w.run()
+	return w.run()
 }
 
 type Followed struct {
@@ -206,11 +177,7 @@ type Followed struct {
 // which end before the caller's allocation can run again.
 type UseWalk struct {
 	r             *ReferenceUses
-	mirrored      []*llvm.Value
-	uses          map[*llvm.Value]bool // of a local variable, or nil
-	spills        map[*llvm.Value]bool // of an allocation, or nil
-	spill_list    []*llvm.Value
-	block         *llvm.Block // of the allocation, or nil
+	block         *llvm.Block // of the allocation
 	is_acyclic    bool
 	pending       []Followed
 	local_seen    map[*llvm.Value]bool
@@ -247,9 +214,6 @@ fn (w *UseWalk) run() bool {
 			if !user.is_instruction() {
 				return false
 			}
-			if next.is_local && w.uses != nil {
-				w.uses[user] = true
-			}
 			if !w.follow(user, next.value, next.is_local) {
 				return false
 			}
@@ -264,18 +228,11 @@ fn carries_reference(ty *llvm.Type) bool {
 
 // Goes on with what inst makes of value. Reports whether that is known.
 fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool) bool {
-	follows_loads := w.uses != nil
 	if is_integer_atomic(inst) || inst.is_op(.icmp) {
 		return true
 	}
 	if inst.is_op(.load) {
-		if !inst.is_simple() {
-			return false
-		}
-		if follows_loads && carries_reference(inst.ty()) {
-			w.add(inst, is_local)
-		}
-		return true
+		return inst.is_simple()
 	}
 	if inst.is_op(.store) {
 		return inst.is_simple() && (inst.operand(0) != value || w.follow_store(inst, is_local))
@@ -285,7 +242,7 @@ fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool) bool 
 		return true
 	}
 	if inst.is_op(.select) || inst.is_op(.extract_value) || inst.is_op(.insert_value) ||
-		inst.is_op(.phi) && (follows_loads || !is_local || w.spills != nil && w.is_acyclic) {
+		inst.is_op(.phi) && (!is_local || w.is_acyclic) {
 		// Slices and strings carry the reference inside an aggregate.
 		if carries_reference(inst.ty()) {
 			w.add(inst, is_local)
@@ -301,31 +258,23 @@ fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool) bool 
 fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool) bool {
 	r := w.r
 	ptr := store.operand(1)
-	if is_local && slices.contains(w.mirrored, ptr) {
-		return true
-	}
 	loads, is_spill := r.spill_loads(store)
-	if is_spill && (!is_local || w.block == nil || store.inst_block() == w.block) {
+	if is_spill && (!is_local || store.inst_block() == w.block) {
 		// The definition must come before all loads of the spilled reference.
 		is_defined := true
 		for _, load := range loads {
 			is_defined = is_defined && r.dominates(store, load)
 		}
 		if is_defined {
-			if is_local && w.spills != nil && r.slots[ptr] && !w.spills[ptr] {
-				w.spills[ptr] = true
-				w.spill_list = append(w.spill_list, ptr)
-			}
 			return w.add_all(loads, is_local)
 		}
 	}
-	if r.is_write_only_slot(ptr) {
+	if is_write_only(ptr) {
 		return true
 	}
-	if w.spills == nil || is_local && !w.is_acyclic {
+	if is_local && !w.is_acyclic {
 		return false
 	}
-	// The memory may also hold other references, so it stays a root.
 	carried, is_carrier := r.carrier_loads(carrier_base(ptr))
 	return is_carrier && w.add_all(carried, is_local)
 }
@@ -340,13 +289,10 @@ fn (w *UseWalk) follow_call(call *llvm.Value, value *llvm.Value) bool {
 		return true
 	}
 	// memset, memcpy and memmove read or write the bytes
-	// behind the reference but keep no copy of it. Root
-	// tracking must still see a copy of an object's
-	// contents, since it may carry the object's references.
-	// A volatile memset used to erase a secret still only
+	// behind the reference but keep no copy of it. A volatile memset used to erase a secret still only
 	// writes to the object and cannot make it escape.
 	kind := callee.intrinsic_kind()
-	if w.uses == nil && kind != 0 &&
+	if kind != 0 &&
 		(kind == r.memset || (kind == r.memcpy || kind == r.memmove) && call.operand(3).is_zero()) {
 		return true
 	}

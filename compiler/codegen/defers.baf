@@ -5,6 +5,60 @@ import (
 	"fmt"
 )
 
+// Looks for the defers of a function, which can also be in the body of a loop over an iterator
+// function, but not in a closure.
+type DeferScan struct {
+	res   *sema.Result
+	found bool
+}
+
+fn (scan *DeferScan) visit_expr(e *syntax.Expr) void {
+	switch e.node {
+	case .func_lit(_):
+	default:
+		syntax.walk_expr(scan, e)
+	}
+}
+
+fn (scan *DeferScan) visit_stmt(s *syntax.Stmt) void {
+	switch s.node {
+	case .defer_stmt(_):
+		scan.found = true
+	default:
+		if !scan.found {
+			scan.res.walk_resolved(scan, s)
+		}
+	}
+}
+
+// Sets up what the deferred calls of a function need: the list of them, and a runtime.DeferFrame
+// with which a panic finds the list. body is nil if the function is a single expression.
+fn (g *Generator) setup_defers(f *Func, body *syntax.Block) void {
+	if body == nil {
+		return
+	}
+	scan := &DeferScan{res: g.res}
+	syntax.walk_block(scan, body)
+	if !scan.found {
+		return
+	}
+	f.has_defers = true
+	f.defer_frame = g.entry_alloca(f, g.defer_frame_ty, "defer.frame")
+	f.defer_top = g.rt.defer_top
+	if g.res.uses_spawn {
+		f.defer_top = g.b.call(g.rt.defer_top_slot, nil, "defer.top.slot")
+	}
+	outer := g.b.load(g.ptr_ty, f.defer_top, "defer.outer")
+	g.b.store(outer, g.b.field_ptr(g.defer_frame_ty, f.defer_frame, 0, ""))
+	f.defer_head = g.b.field_ptr(g.defer_frame_ty, f.defer_frame, 1, "defer.head")
+	g.b.store(g.nil_ptr, f.defer_head)
+	g.b.store(f.defer_frame, f.defer_top)
+	if !f.result.is_void() {
+		f.result_storage = g.alloc_storage(f, nil, "defer.ret", f.result)
+	}
+	f.defer_exit = g.ctx.add_block(f.value, "defer.exit")
+}
+
 // Generates the end of a function with deferred calls, which runs them last to first.
 fn (g *Generator) run_deferred_calls(f *Func) void {
 	if f.defer_exit == nil {
@@ -24,21 +78,19 @@ fn (g *Generator) run_deferred_calls(f *Func) void {
 	g.b.at_end(run)
 	thunk := g.b.load(g.ptr_ty, g.b.field_ptr(g.defer_node_ty, node, 1, "defer.thunk_ptr"), "defer.thunk")
 	env := g.b.load(g.ptr_ty, g.b.field_ptr(g.defer_node_ty, node, 2, "defer.env_ptr"), "defer.env")
-	// Take the call off the list first, so that it does not run again if it
-	// panics. Another slot keeps its environment alive.
+	// Take the call off the list first, so that it does not run again if it panics.
 	next := g.b.load(g.ptr_ty, g.b.field_ptr(g.defer_node_ty, node, 0, "defer.next_ptr"), "defer.next")
-	g.b.store(node, f.call_env_root)
 	g.b.store(next, f.defer_head)
 	g.b.call_ptr(g.thunk_type(), thunk, []*llvm.Value{env}, "")
 	g.b.br(loop)
 
 	g.b.at_end(done)
+	outer := g.b.load(g.ptr_ty, g.b.field_ptr(g.defer_frame_ty, f.defer_frame, 0, ""), "defer.outer")
+	g.b.store(outer, f.defer_top)
 	if f.result.is_void() {
-		g.pop_frame(f)
 		g.b.ret_void()
 	} else {
 		value := g.b.load(g.llvm_type(f.result), g.address(f.result_storage), "defer.ret_val")
-		g.pop_frame(f)
 		g.b.ret(value)
 	}
 }
@@ -57,11 +109,11 @@ fn (g *Generator) delayed_call(e *syntax.Expr, f *Func) void {
 	}
 }
 
-// Reports whether a defer at this point runs at most once in each call of an optimized function, so
-// that the function's frame has room for what it leaves behind. The body of a loop over an iterator
+// Reports whether a defer at this point runs at most once in each call of the function, so that the
+// function's stack frame has room for what it leaves behind. The body of a loop over an iterator
 // function is a function of its own, but its defers belong to the one that the loop is in.
 fn (f *Func) runs_once() bool {
-	if f.frame == nil || f.iter_defer_head != nil {
+	if f.iter_defer_head != nil {
 		return false
 	}
 	for _, target := range f.loops {
@@ -70,13 +122,6 @@ fn (f *Func) runs_once() bool {
 		}
 	}
 	return true
-}
-
-// Makes room in the shadow frame, which starts out as zeros and whose words the collector scans.
-fn (g *Generator) frame_object(f *Func, ty *llvm.Type, name str) *llvm.Value {
-	object := g.entry_alloca(f, ty, name)
-	f.frame.root_objects = append(f.frame.root_objects, object)
-	return object
 }
 
 fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
@@ -110,7 +155,7 @@ fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
 
 	id := g.delayed_counter
 	g.delayed_counter++
-	in_frame := f.runs_once()
+	on_stack := g.opts.is_optimized && f.runs_once()
 	env := g.nil_ptr
 	var env_type *llvm.Type = nil
 	if len(types) > 0 || keeps_location {
@@ -130,8 +175,8 @@ fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
 			}
 		}
 		size := i64(g.data.size(env_type))
-		if in_frame && size <= max_frame_object && g.data.align(env_type) <= 8 {
-			env = g.frame_object(f, env_type, "call.env")
+		if on_stack && size <= max_small_bytes {
+			env = g.entry_alloca(f, env_type, "call.env")
 		} else {
 			desc := g.layout_desc(fmt.sprintf("deferEnv_%d", id), size, offsets)
 			reason := "retained until defer runs"
@@ -141,9 +186,7 @@ fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
 			g.report_escape(e.span, "deferred call environment", reason)
 			env = g.gc_alloc_size(f, size, desc, "call.env")
 		}
-		g.b.store(env, f.call_env_root)
 
-		// Store each value before evaluating the next, which may collect.
 		field := 0
 		if receiver_type != nil {
 			g.b.store(g.receiver(base, receiver_type, rc, f), g.b.field_ptr(env_type, env, field, ""))
@@ -192,8 +235,8 @@ fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
 	})
 
 	var node *llvm.Value = nil
-	if in_frame {
-		node = g.frame_object(f, g.defer_node_ty, "defer.node")
+	if on_stack {
+		node = g.entry_alloca(f, g.defer_node_ty, "defer.node")
 	} else {
 		node = g.gc_alloc_size(f, i64(g.data.size(g.defer_node_ty)), g.defer_node_type_desc(), "defer.node")
 	}
@@ -205,8 +248,4 @@ fn (g *Generator) delay(e *syntax.Expr, call *syntax.Call, f *Func) void {
 	g.b.store(thunk, g.b.field_ptr(g.defer_node_ty, node, 1, ""))
 	g.b.store(env, g.b.field_ptr(g.defer_node_ty, node, 2, ""))
 	g.b.store(node, head)
-	if env_type != nil {
-		g.b.store(g.nil_ptr, f.call_env_root)
-	}
-	g.clear_temp_roots(f)
 }

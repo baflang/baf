@@ -17,7 +17,7 @@
 | **Interfaces** | Implicit structural satisfaction (`error` built in; generic interfaces supported) |
 | **Metaprogramming** | User-defined `attr` structs, `@Attr` annotations, `attr fn`, `comptime if`, `comptime for` |
 | **Concurrency** | Structured task scopes on an M:N scheduler with integrated netpoller & timer heap |
-| **Memory management** | Precise shadow-stack mark-and-sweep GC with escape analysis |
+| **Memory management** | Concurrent mark-and-sweep GC with escape analysis |
 | **Linking & runtime** | Freestanding runtime (`no libc`, `no libstdc++`), `_start` entry point, static `ld.lld` |
 | **Testing & benchmarks** | `xxx.test.baf` (`test_` functions), `xxx.bench.baf` (`bench_` functions) |
 
@@ -79,7 +79,7 @@ Builtin type names cannot be shadowed by user struct or interface declarations.
 
 ### 3.2 Composite & Reference Types
 - **Pointers:** `*T`. Dereferenced with `*p`, field/method access auto-dereferences (`p.field`, `p.method()`). Taking `&local` is sound: escape analysis automatically boxes escaped locals onto the GC heap.
-- **Arrays:** `[N]T`. A fixed-length sequence of `N` elements stored inline, with no header or heap allocation of its own. `N` is a non-negative integer constant expression, such as `[4]u8` or `[Rows * Cols]f64`. Arrays are values: they are zero-initialized, and assignment, argument passing and returning copy every element. Literals `[3]i64{1, 2}` list leading elements and zero the rest. Supports indexing `a[i]` (bounds-checked at runtime; a constant out-of-range index is a compile-time error), `len(a)` (a constant), `for i, v := range a` (over a copy taken when the loop starts), `&a[i]`, and slicing `a[low:high]`, which needs an addressable array and shares its storage. Arrays whose element type is `comparable` can be compared with `==` and `!=`, used in `switch`, used as map keys (with float elements compared by bits in maps, as scalar float keys are), and satisfy the `comparable` constraint. Arrays cannot appear in `extern` signatures. Elements may hold garbage-collected references (`str`, pointers, slices, maps, interfaces, functions), up to 4096 of them in one array value; a larger table of references needs a slice. A local array larger than 16 KiB, or a local holding more than 16 references with some of them in an array, lives on the heap.
+- **Arrays:** `[N]T`. A fixed-length sequence of `N` elements stored inline, with no header or heap allocation of its own. `N` is a non-negative integer constant expression, such as `[4]u8` or `[Rows * Cols]f64`. Arrays are values: they are zero-initialized, and assignment, argument passing and returning copy every element. Literals `[3]i64{1, 2}` list leading elements and zero the rest. Supports indexing `a[i]` (bounds-checked at runtime; a constant out-of-range index is a compile-time error), `len(a)` (a constant), `for i, v := range a` (over a copy taken when the loop starts), `&a[i]`, and slicing `a[low:high]`, which needs an addressable array and shares its storage. Arrays whose element type is `comparable` can be compared with `==` and `!=`, used in `switch`, used as map keys (with float elements compared by bits in maps, as scalar float keys are), and satisfy the `comparable` constraint. Arrays cannot appear in `extern` signatures. Elements may hold garbage-collected references (`str`, pointers, slices, maps, interfaces, functions), up to 4096 of them in one array value; a larger table of references needs a slice. A local variable larger than 16 KiB lives on the heap.
 - **Slices:** `[]T`. Dynamic view over a contiguous GC-managed backing array (`[]T{1, 2, 3}`, `make([]T, len)` or `make([]T, len, cap)`). Supports indexing `s[i]`, slicing `s[low:high]`, `s[:high]`, `s[low:]`, `s[:]`, `len(s)`, `cap(s)`, `append(s, x, ...)`, `grow(s, n)`, and `copy(dst, src)`.
 - **Maps:** `map[K]V`. Hash map keyed by any `comparable` type (`bool`, numeric types, enums, `str`, `*T`, arrays of comparable elements, and structs whose fields are all comparable). Supports literals `map[str]i64{"a": 1}`, `make(map[K]V)` or `make(map[K]V, cap_hint)`, indexing `m[k]`, comma-ok lookup `v, ok := m[k]`, fallback `m[k] or default_val`, `len(m)`, `grow(m, n)`, `shrink(m)`, and `delete(m, k)`. In a `map[str]V`, a lookup or `delete` whose key is written `str(b)` with `b` a byte slice reads `b` in place instead of copying it; assigning `m[str(b)] = v` still copies the key.
 - **Structs:** `type Name struct { ... }`. Value types. A struct literal names each field it sets, `Name{field: val, other: val}`; omitted fields are zero-initialized and `Name{}` is the zero value. Positional literals such as `Name{v1, v2}` are a compile-time error, so reordering or inserting fields never silently changes what a literal means. (Slice, array and map literals stay positional: `[]i64{1, 2}`.) Fields are stored in declared order, each at its natural alignment, matching the target's C struct layout. `@unsafe.packed()` removes the padding.
@@ -494,16 +494,16 @@ pub type Account struct {
 
 ## 10. Memory Management & Garbage Collection
 
-- Baf uses a **precise shadow-stack mark-and-sweep garbage collector** with parallel collection support across scheduler worker threads.
+- Baf uses a **concurrent, non-moving mark-and-sweep garbage collector** that marks on several threads.
 - Heap allocations (`new(T)`, slices, maps, boxed interfaces/closures/`any`, and escaped locals) carry exact `BafTypeDesc` pointer-offset metadata computed from LLVM's target `DataLayout`, with interior-pointer range tracking for sub-slices and field pointers.
-- Functions holding heap pointers maintain a stack-allocated `BafGcFrame` linked into a per-task root stack, making stack scanning 100% precise without conservative scanning.
+- Stacks and registers have no such metadata. Any word in them that is an address in a heap object keeps that object alive, whatever the type of the word is. A reference that a function no longer uses may or may not keep its object alive, so a program must not rely on when an object is freed.
 
 ### 10.1 Raw Memory (`unsafe`)
 
 Importing the standard `unsafe` package gives a program access to memory that the compiler and collector do not check.
 
 - `unsafe.Ptr<T>` holds an address that the collector does not trace. It supports typed `load` and `store`, unaligned access, arithmetic, `cast<U>()`, and conversion to and from `u64`. `T` cannot contain garbage-collected references.
-- A `Ptr` into a heap object does not keep that object alive. Heap objects do not move, so the address stays valid while a normal reference to the object remains in scope.
+- A `Ptr` into a heap object does not keep that object alive. Heap objects do not move, so the address stays valid while something else keeps the object alive: a normal reference that is used later, or one in a global variable or another live object. A variable that is still in scope but not used again does not count. An address in a local variable happens to keep the object, since the collector scans stacks, but one stored in another object does not.
 - `unsafe.size_of<T>()` and `unsafe.align_of<T>()` return the size and alignment of `T` in bytes as `i64`.
 - `p.ref()` and `unsafe.ref_from<T>(addr)` turn an address into a `*T`, which gives access to fields. The collector ignores it unless it points at an object of its own.
 - `unsafe.func_addr(f)` returns the machine address of a named function, and `unsafe.func_from<F>(code, env)` makes a function value from a code address and the word it receives as its first argument.
@@ -515,7 +515,7 @@ Importing the standard `unsafe` package gives a program access to memory that th
 
 The runtime multiplexes tasks onto worker threads with an M:N scheduler, a Linux epoll netpoller, and a timer heap.
 
-- Tasks share the process heap and file descriptors. The garbage collector coordinates tasks at safepoints and traces the shadow stacks of running and blocked tasks.
+- Tasks share the process heap and file descriptors. The garbage collector coordinates tasks at safepoints and scans the stacks of running and blocked tasks.
 - Blocking operations integrated with the scheduler park the task so the worker thread can run other tasks.
 - Tasks that access the same memory, with at least one of them writing, must synchronize through `sync`, `task`, or `atomic`. The standard `atomic` package provides atomic integer and `bool` types, `atomic.Pointer<T>`, and functions that operate on an ordinary variable or field with an explicit memory ordering. Orderings must be compile-time values.
 - `task.Channel<T>` passes values between tasks, and `task.select` waits for the first of several channel operations and timers. Both are library code without syntax of their own. See [design/channels.md](design/channels.md).

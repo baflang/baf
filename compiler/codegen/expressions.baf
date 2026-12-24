@@ -233,15 +233,32 @@ fn (g *Generator) has_address(e *syntax.Expr) bool {
 	}
 }
 
-// Returns the address of an element of an array, after checking the index, and
-// the local variable that it is in, or nil.
-fn (g *Generator) array_element(n *syntax.Index, f *Func) (*llvm.Value, *Storage) {
+// Reports whether evaluating e could do more than read memory: call a function or allocate.
+fn (g *Generator) may_have_effects(e *syntax.Expr) bool {
+	if g.res.comptime_values[e] != nil {
+		return false
+	}
+	switch e.node {
+	case .ident(_), .int_lit(_), .float_lit(_), .bool_lit(_), .string_lit(_), .nil_lit:
+		return false
+	case .field(n):
+		return g.res.bound_methods[n] != nil || g.may_have_effects(n.base)
+	case .index(n):
+		return g.res.expr_types[n.base].is_map() || g.may_have_effects(n.base) || g.may_have_effects(n.index)
+	case .unary(n):
+		return g.may_have_effects(n.operand)
+	default:
+		return true
+	}
+}
+
+// Returns the address of an element of an array, after checking the index.
+fn (g *Generator) array_element(n *syntax.Index, f *Func) *llvm.Value {
 	array_type := g.res.expr_types[n.base]
 	ty := g.llvm_type(array_type)
 	var base *llvm.Value = nil
-	var vs *Storage = nil
 	if g.has_address(n.base) {
-		base, vs = g.lvalue(n.base, f)
+		base = g.lvalue(n.base, f)
 	} else {
 		value := g.expr(n.base, f)
 		base = g.entry_alloca(f, ty, "array.tmp")
@@ -249,56 +266,50 @@ fn (g *Generator) array_element(n *syntax.Index, f *Func) (*llvm.Value, *Storage
 	}
 	index := g.index_value(n.index, f)
 	g.bounds_check(f, index, g.i64_ty.uint(array_type.array_len))
-	return g.b.gep(ty, base, []*llvm.Value{g.const_i64(0), index}, ""), vs
+	return g.b.gep(ty, base, []*llvm.Value{g.const_i64(0), index}, "")
 }
 
-// Returns the address of a variable, or a part of one. If that is a local
-// variable whose references are mirrored in root slots, returns that too.
-fn (g *Generator) lvalue(e *syntax.Expr, f *Func) (*llvm.Value, *Storage) {
+// Returns the address of a variable, or a part of one.
+fn (g *Generator) lvalue(e *syntax.Expr, f *Func) *llvm.Value {
 	span := f.span
 	loc := g.b.location()
 	g.enter_span(f, e.span)
-	ptr, vs := g.lvalue_node(e, f)
+	ptr := g.lvalue_node(e, f)
 	f.span = span
 	g.b.set_location(loc)
-	return ptr, vs
+	return ptr
 }
 
-fn (g *Generator) lvalue_node(e *syntax.Expr, f *Func) (*llvm.Value, *Storage) {
+fn (g *Generator) lvalue_node(e *syntax.Expr, f *Func) *llvm.Value {
 	switch e.node {
 	case .ident(_):
-		vs := g.lookup_expr(f, e)
-		if !vs.is_box && vs.root_count > 0 {
-			return g.address(vs), vs
-		}
-		return g.address(vs), nil
+		return g.address(g.lookup_expr(f, e))
 	case .field(n):
 		if global := g.res.qualified_globals[n]; global != nil {
-			return g.globals[global.pkg][global.name].ptr, nil
+			return g.globals[global.pkg][global.name].ptr
 		}
 		field := g.res.fields[n]
 		var base *llvm.Value = nil
-		var vs *Storage = nil
 		if field.auto_deref {
 			base = g.expr(n.base, f)
 			g.nil_check(f, base)
 		} else {
-			base, vs = g.lvalue(n.base, f)
+			base = g.lvalue(n.base, f)
 		}
-		return g.b.field_ptr(g.struct_types[field.struct_type], base, field.index, ""), vs
+		return g.b.field_ptr(g.struct_types[field.struct_type], base, field.index, "")
 	case .index(n):
 		base_type := g.res.expr_types[n.base]
 		if base_type.is_array() {
 			return g.array_element(n, f)
 		}
 		base := g.expr(n.base, f)
-		return g.slice_element(base, g.index_value(n.index, f), g.llvm_type(base_type.elem), f), nil
+		return g.slice_element(base, g.index_value(n.index, f), g.llvm_type(base_type.elem), f)
 	case .unary(n):
 		ptr := g.expr(n.operand, f)
 		g.nil_check(f, ptr)
-		return ptr, nil
+		return ptr
 	default:
-		return nil, nil
+		return nil
 	}
 }
 
@@ -341,23 +352,14 @@ fn (g *Generator) expr(e *syntax.Expr, f *Func) *llvm.Value {
 	value := g.plain_expr(e, f)
 	if iface := g.res.iface_coercions[e]; iface != nil {
 		value = g.box(value, g.res.expr_types[e], iface, f, e.span)
-		if slot, ok := f.iface_temp_slots[e]; ok {
-			slot += f.var_root_count
-			g.b.store(g.b.extract(value, 1, "iface.temp.root"), g.root_slot(f, slot))
-			f.active_temps = append(f.active_temps, slot)
-		}
 	}
 	if tuple := g.res.any_tuple_coercions[e]; tuple != nil {
 		original := g.res.expr_types[e].tuple_elems
-		slot := f.var_root_count + f.any_tuple_slots[e]
 		out := g.llvm_type(tuple).undef()
 		for i, ty := range tuple.tuple_elems {
 			elem := g.b.extract(value, i, "")
 			if original[i] != ty {
 				elem = g.box(elem, original[i], ty, f, e.span)
-				g.b.store(g.b.extract(elem, 1, ""), g.root_slot(f, slot))
-				f.active_temps = append(f.active_temps, slot)
-				slot++
 			}
 			out = g.b.with(out, elem, i, "")
 		}
@@ -481,7 +483,7 @@ fn (g *Generator) comptime_field(
 		if access.auto_deref {
 			base = g.expr(target, f)
 		} else {
-			base, _ = g.lvalue(target, f)
+			base = g.lvalue(target, f)
 		}
 		out = g.b.field_ptr(struct_ty, base, access.index, "cf.ptr")
 	} else if access.auto_deref {
@@ -490,7 +492,7 @@ fn (g *Generator) comptime_field(
 	} else {
 		out = g.b.extract(g.expr(target, f), access.index, "cf.val")
 	}
-	return g.rooted(f, e, ty, out)
+	return out
 }
 
 fn (g *Generator) func_value(e *syntax.Expr, func *syntax.FuncDecl, f *Func) *llvm.Value {
@@ -527,7 +529,7 @@ fn (g *Generator) expr_node(e *syntax.Expr, f *Func) *llvm.Value {
 	case .nil_lit:
 		return g.llvm_type(ty).zero()
 	case .ident(name):
-		return g.rooted(f, e, ty, g.b.load(g.llvm_type(ty), g.address(g.lookup_expr(f, e)), name))
+		return g.b.load(g.llvm_type(ty), g.address(g.lookup_expr(f, e)), name)
 	case .unary(n):
 		return g.unary(e, n, ty, f)
 	case .binary(n):
@@ -549,17 +551,16 @@ fn (g *Generator) expr_node(e *syntax.Expr, f *Func) *llvm.Value {
 	case .slice_conv(n):
 		value := g.expr(n.arg, f)
 		if !g.res.expr_types[n.arg].is_string() {
-			return g.rooted(f, e, ty, value)
+			return value
 		}
 		s := g.entry_alloca(f, g.str_ty, "bconv.s")
 		out := g.entry_alloca(f, g.slice_ty, "bconv.out")
 		g.b.store(value, s)
 		g.b.call(g.rt.bytes_from_str, []*llvm.Value{s, g.byte_desc(), out}, "")
-		return g.rooted(f, e, ty, g.b.load(g.slice_ty, out, "bconv.res"))
+		return g.b.load(g.slice_ty, out, "bconv.res")
 	case .map_lit(n):
 		funcs := g.res.map_funcs[ty]
 		m := g.map_call(funcs.make_map, []*llvm.Value{g.const_i64(len(n.entries))}, "mlit")
-		g.record_temp_root(f, e, ty, m)
 		for _, entry := range n.entries {
 			key := g.expr(entry.key, f)
 			value := g.expr(entry.val, f)
@@ -567,7 +568,7 @@ fn (g *Generator) expr_node(e *syntax.Expr, f *Func) *llvm.Value {
 		}
 		return m
 	case .new_object(_):
-		return g.rooted(f, e, ty, g.local_alloc(f, ty.elem, "new.ptr", e.span, "new(" + ty.elem.name + ")"))
+		return g.local_alloc(f, ty.elem, "new.ptr", e.span, "new(" + ty.elem.name + ")")
 	case .make(n):
 		return g.make_expr(e, n, ty, f)
 	case .index(n):
@@ -611,17 +612,17 @@ fn (g *Generator) unary(e *syntax.Expr, n *syntax.Unary, ty *sema.Type, f *Func)
 		value := g.expr(n.operand, f)
 		ptr := g.local_alloc(f, ty.elem, "lit.ptr", e.span, "&" + ty.elem.name + "{...}")
 		g.b.store(value, ptr)
-		return g.rooted(f, e, ty, ptr)
+		return ptr
 	}
 	if n.op == .amp {
-		ptr, _ := g.lvalue(n.operand, f)
+		ptr := g.lvalue(n.operand, f)
 		return ptr
 	}
 	value := g.expr(n.operand, f)
 	switch n.op {
 	case .star:
 		g.nil_check(f, value)
-		return g.rooted(f, e, ty, g.b.load(g.llvm_type(ty), value, ""))
+		return g.b.load(g.llvm_type(ty), value, "")
 	case .bang:
 		return g.b.not_of(value, "")
 	case .minus:
@@ -672,7 +673,7 @@ fn (g *Generator) binary(e *syntax.Expr, n *syntax.Binary, ty *sema.Type, f *Fun
 	default:
 	}
 	if operand.is_string() {
-		return g.rooted(f, e, ty, g.concat(x, y, f))
+		return g.concat(x, y, f)
 	}
 	return g.arithmetic(f, n.op, operand, x, y)
 }
@@ -724,7 +725,7 @@ fn (g *Generator) field(e *syntax.Expr, n *syntax.Field, ty *sema.Type, f *Func)
 	}
 	if global := g.res.qualified_globals[n]; global != nil {
 		ptr := g.globals[global.pkg][global.name].ptr
-		return g.rooted(f, e, ty, g.b.load(g.llvm_type(ty), ptr, global.name))
+		return g.b.load(g.llvm_type(ty), ptr, global.name)
 	}
 	field := g.res.fields[n]
 	var out *llvm.Value = nil
@@ -734,12 +735,12 @@ fn (g *Generator) field(e *syntax.Expr, n *syntax.Field, ty *sema.Type, f *Func)
 		ptr := g.b.field_ptr(g.struct_types[field.struct_type], base, field.index, "")
 		out = g.b.load(g.llvm_type(ty), ptr, "")
 	} else if g.has_address(n.base) {
-		ptr, _ := g.lvalue(e, f)
+		ptr := g.lvalue(e, f)
 		out = g.b.load(g.llvm_type(ty), ptr, "")
 	} else {
 		out = g.b.extract(g.expr(n.base, f), field.index, "")
 	}
-	return g.rooted(f, e, ty, out)
+	return out
 }
 
 fn (g *Generator) struct_lit(e *syntax.Expr, n *syntax.StructLit, ty *sema.Type, f *Func) *llvm.Value {
@@ -754,7 +755,7 @@ fn (g *Generator) struct_lit(e *syntax.Expr, n *syntax.StructLit, ty *sema.Type,
 		}
 		out = g.b.with(out, g.expr(field.value, f), index, "")
 	}
-	return g.rooted(f, e, ty, out)
+	return out
 }
 
 fn (g *Generator) slice_lit(e *syntax.Expr, n *syntax.SliceLit, ty *sema.Type, f *Func) *llvm.Value {
@@ -762,7 +763,7 @@ fn (g *Generator) slice_lit(e *syntax.Expr, n *syntax.SliceLit, ty *sema.Type, f
 	count := g.const_i64(len(n.elems))
 	tmp := g.entry_alloca(f, g.slice_ty, "slit.tmp")
 	g.b.call(g.rt.slice_make, []*llvm.Value{desc, count, count, tmp}, "")
-	out := g.rooted(f, e, ty, g.b.load(g.slice_ty, tmp, ""))
+	out := g.b.load(g.slice_ty, tmp, "")
 	data := g.b.extract(out, 0, "")
 	elem_ty := g.llvm_type(ty.elem)
 	for i, elem := range n.elems {
@@ -782,13 +783,13 @@ fn (g *Generator) make_expr(e *syntax.Expr, n *syntax.Make, ty *sema.Type, f *Fu
 		}
 		tmp := g.entry_alloca(f, g.slice_ty, "make.slice")
 		g.b.call(g.rt.slice_make, []*llvm.Value{desc, len_value, cap_value, tmp}, "")
-		return g.rooted(f, e, ty, g.b.load(g.slice_ty, tmp, ""))
+		return g.b.load(g.slice_ty, tmp, "")
 	}
 	hint := g.const_i64(0)
 	if len(n.args) > 0 {
 		hint = g.index_value(n.args[0], f)
 	}
-	return g.rooted(f, e, ty, g.map_call(g.res.map_funcs[ty].make_map, []*llvm.Value{hint}, "make.map"))
+	return g.map_call(g.res.map_funcs[ty].make_map, []*llvm.Value{hint}, "make.map")
 }
 
 fn (g *Generator) index(e *syntax.Expr, n *syntax.Index, ty *sema.Type, f *Func) *llvm.Value {
@@ -797,17 +798,17 @@ fn (g *Generator) index(e *syntax.Expr, n *syntax.Index, ty *sema.Type, f *Func)
 		m := g.expr(n.base, f)
 		key := g.map_probe_key(base_type, n.index, f)
 		value, _ := g.map_get(f, base_type, m, key)
-		return g.rooted(f, e, ty, value)
+		return value
 	}
 	elem_ty := g.llvm_type(ty)
 	var ptr *llvm.Value = nil
 	if base_type.is_array() {
-		ptr, _ = g.array_element(n, f)
+		ptr = g.array_element(n, f)
 	} else {
 		base := g.expr(n.base, f)
 		ptr = g.slice_element(base, g.index_value(n.index, f), elem_ty, f)
 	}
-	return g.rooted(f, e, ty, g.b.load(elem_ty, ptr, ""))
+	return g.b.load(elem_ty, ptr, "")
 }
 
 fn (g *Generator) slice_expr(e *syntax.Expr, n *syntax.Slice, ty *sema.Type, f *Func) *llvm.Value {
@@ -817,7 +818,7 @@ fn (g *Generator) slice_expr(e *syntax.Expr, n *syntax.Slice, ty *sema.Type, f *
 	var len_value *llvm.Value = nil
 	if base_type.is_array() {
 		// The type checker allows only addressable arrays, and makes a local one escape.
-		data, _ = g.lvalue(n.base, f)
+		data = g.lvalue(n.base, f)
 		len_value = g.i64_ty.uint(base_type.array_len)
 		base = g.slice_value(data, len_value, len_value)
 	} else {
@@ -851,7 +852,7 @@ fn (g *Generator) slice_expr(e *syntax.Expr, n *syntax.Slice, ty *sema.Type, f *
 			is_full := g.b.icmp(.eq, new_cap, g.const_i64(0), "")
 			data = g.b.select(is_full, empty, start, "slice.data")
 		}
-		return g.rooted(f, e, ty, g.slice_value(data, new_len, new_cap))
+		return g.slice_value(data, new_len, new_cap)
 	}
 
 	g.slice_bounds_check(f, low, high, len_value)
@@ -865,7 +866,7 @@ fn (g *Generator) slice_expr(e *syntax.Expr, n *syntax.Slice, ty *sema.Type, f *
 		is_empty := g.b.icmp(.eq, new_len, g.const_i64(0), "")
 		data = g.b.select(is_empty, empty, start, "str.data")
 	}
-	return g.rooted(f, e, ty, g.str_value(data, new_len))
+	return g.str_value(data, new_len)
 }
 
 // Returns the variable called name that another module or the runtime defines.
@@ -914,18 +915,7 @@ fn (g *Generator) try_expr(e *syntax.Expr, n *syntax.Try, ty *sema.Type, f *Func
 	if ty.is_void() {
 		return g.void_ty.undef()
 	}
-	return g.rooted(f, e, ty, g.without_last(value, operand, ty, "try.val"))
-}
-
-// Clears the roots of the temporaries that were added since there were count of them.
-fn (g *Generator) clear_temps_since(f *Func, count i64) void {
-	// A statement in a branch can have cleared all of them.
-	if count > len(f.active_temps) {
-		return
-	}
-	for _, slot := range f.active_temps[count:] {
-		g.b.store(g.nil_ptr, g.root_slot(f, slot))
-	}
+	return g.without_last(value, operand, ty, "try.val")
 }
 
 fn (g *Generator) catch_expr(e *syntax.Expr, n *syntax.Catch, ty *sema.Type, f *Func) *llvm.Value {
@@ -937,20 +927,17 @@ fn (g *Generator) catch_expr(e *syntax.Expr, n *syntax.Catch, ty *sema.Type, f *
 	fail_block := g.ctx.add_block(f.value, "catch.fail_bb")
 	merge := g.ctx.add_block(f.value, "catch.merge")
 	g.b.cond_br(is_ok, ok_block, fail_block)
-	temps := f.active_temps
 
 	g.b.at_end(fail_block)
 	var fallback Fallback
 	if n.fallback != nil {
-		fallback = g.fallback_value(n.fallback, f, temps, merge)
+		fallback = g.fallback_value(n.fallback, f, merge)
 	} else {
-		f.open_scope()
 		if len(n.binding) > 0 && n.binding != "_" {
 			g.declare_var(f, g.res.expr_vars[e], n.binding, g.res.types.builtin("error"), err, e.span)
 		}
 		g.stmts(n.handler.stmts, f)
-		g.end_fallback(f, temps, merge)
-		f.close_scope()
+		g.br_if_open(merge)
 	}
 
 	g.b.at_end(ok_block)
@@ -963,7 +950,7 @@ fn (g *Generator) catch_expr(e *syntax.Expr, n *syntax.Catch, ty *sema.Type, f *
 	if ty.is_void() {
 		return g.void_ty.undef()
 	}
-	return g.rooted(f, e, ty, g.merge_fallback(ty, out, ok_block, fallback, "catch.phi"))
+	return g.merge_fallback(ty, out, ok_block, fallback, "catch.phi")
 }
 
 // The value after a `catch` or an `or`, and the block that it is known at the
@@ -974,14 +961,12 @@ type Fallback struct {
 }
 
 // Evaluates the value after a `catch` or an `or`, and goes on to merge.
-fn (g *Generator) fallback_value(e *syntax.Expr, f *Func, temps []i64, merge *llvm.Block) Fallback {
+fn (g *Generator) fallback_value(e *syntax.Expr, f *Func, merge *llvm.Block) Fallback {
 	fallback := Fallback{value: g.expr(e, f)}
 	if !g.b.is_done() {
 		fallback.end = g.b.block()
-		g.clear_temps_since(f, len(temps))
 		g.b.br(merge)
 	}
-	f.active_temps = temps
 	return fallback
 }
 
@@ -997,16 +982,6 @@ fn (g *Generator) merge_fallback(
 	phi.add_incoming(value, ok_block)
 	phi.add_incoming(fallback.value, fallback.end)
 	return phi
-}
-
-// Ends the block of a catch or an or, which can also leave the function or a loop.
-fn (g *Generator) end_fallback(f *Func, temps []i64, merge *llvm.Block) void {
-	if !g.b.is_done() {
-		g.clear_scope_roots(f, f.top_scope())
-		g.clear_temps_since(f, len(temps))
-		g.b.br(merge)
-	}
-	f.active_temps = temps
 }
 
 fn (g *Generator) or_expr(e *syntax.Expr, n *syntax.Or, ty *sema.Type, f *Func) *llvm.Value {
@@ -1037,17 +1012,14 @@ fn (g *Generator) or_expr(e *syntax.Expr, n *syntax.Or, ty *sema.Type, f *Func) 
 	fail_block := g.ctx.add_block(f.value, "or.fail_bb")
 	merge := g.ctx.add_block(f.value, "or.merge")
 	g.b.cond_br(is_ok, ok_block, fail_block)
-	temps := f.active_temps
 
 	g.b.at_end(fail_block)
 	var fallback Fallback
 	if n.fallback_block != nil {
-		f.open_scope()
 		g.stmts(n.fallback_block.stmts, f)
-		g.end_fallback(f, temps, merge)
-		f.close_scope()
+		g.br_if_open(merge)
 	} else {
-		fallback = g.fallback_value(n.fallback, f, temps, merge)
+		fallback = g.fallback_value(n.fallback, f, merge)
 	}
 
 	g.b.at_end(ok_block)
@@ -1060,5 +1032,5 @@ fn (g *Generator) or_expr(e *syntax.Expr, n *syntax.Or, ty *sema.Type, f *Func) 
 	if ty.is_void() {
 		return g.void_ty.undef()
 	}
-	return g.rooted(f, e, ty, g.merge_fallback(ty, out, ok_block, fallback, "or.phi"))
+	return g.merge_fallback(ty, out, ok_block, fallback, "or.phi")
 }

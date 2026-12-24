@@ -36,55 +36,19 @@ type Storage struct {
 	ty         *sema.Type
 	ptr        *llvm.Value
 	name       str
-	is_slot    bool // in a root slot, which holds the reference itself
-	is_box     bool // on the heap, with its address in a root slot at ptr
+	is_box     bool // on the heap, with its address at ptr
 	is_capture bool // on the heap, with its address in a closure's environment at ptr
-	// The root slots that mirror the references in a variable outside the frame's roots.
-	root_base  i64
-	root_count i64
 }
 
 type LoopTarget struct {
 	break_block    *llvm.Block
 	continue_block *llvm.Block // nil for a switch
-	depth          i64 // the number of scopes outside
-}
-
-type SlotRange struct {
-	base  i64
-	count i64
-}
-
-type LocalRoots struct {
-	address *llvm.Value
-	first   i64
-	count   i64
-}
-
-// The instructions that set up the shadow stack frame of a function in an
-// optimized build, which optimize_gc_storage changes.
-type GcFrame struct {
-	func         *llvm.Value
-	storage      *llvm.Value
-	prev         *llvm.Value
-	count        *llvm.Value
-	init         *llvm.Value
-	push         *llvm.Value
-	pops         []*llvm.Value
-	slots        []*llvm.Value
-	defer_slot   *llvm.Value // the slot that lists the deferred calls, or nil
-	locals       []LocalRoots
-	// Promoted objects that contain references. Each one is placed in the
-	// frame's root array so the collector scans its words while the frame
-	// is live.
-	root_objects []*llvm.Value
 }
 
 // An allocation that could move to the stack.
 type StackCandidate struct {
 	allocation  *llvm.Value
 	ty          *llvm.Type
-	has_refs    bool
 	span        syntax.Span
 	file        str
 	description str
@@ -92,61 +56,41 @@ type StackCandidate struct {
 
 // The state of the function that is being generated.
 type Func struct {
-	pkg               i64
-	value             *llvm.Value
-	decl              *syntax.FuncDecl // nil for closures
-	result            *sema.Type // nil for generated code
-	root_count        i64
-	var_root_count    i64
-	temp_root_count   i64
-	temp_root_cursor  i64
-	root_variables    bool // whether temporaries read from variables need roots
-	gc_frame          *llvm.Value
-	frame             *GcFrame // in an optimized build
-	frame_count       *llvm.Value // the instruction that stores the frame's count
-	gc_frame_type     *llvm.Type
-	gc_top_slot       *llvm.Value
-	roots_type        *llvm.Type
-	next_slot         i64
-	has_defers        bool
-	has_delayed_calls bool
-	call_env_root     *llvm.Value
-	defer_head        *llvm.Value
-	defer_exit        *llvm.Block
-	result_storage    *Storage
-	temp_slots        map[*syntax.Expr]SlotRange
-	iface_temp_slots  map[*syntax.Expr]i64
-	any_tuple_slots   map[*syntax.Expr]i64
-	active_temps      []i64
-	scopes            [][]*Storage
-	storage           map[*sema.Variable]*Storage
-	loops             []LoopTarget
+	pkg             i64
+	value           *llvm.Value
+	decl            *syntax.FuncDecl // nil for closures
+	result          *sema.Type // nil for generated code
+	has_defers      bool
+	defer_frame     *llvm.Value
+	defer_top       *llvm.Value // where the address of the newest defer frame is
+	defer_head      *llvm.Value
+	defer_exit      *llvm.Block
+	result_storage  *Storage
+	storage         map[*sema.Variable]*Storage
+	loops           []LoopTarget
 	// For a case of a `switch type` that binds an interface it found by lookup, the method table found.
-	switch_itabs      map[*syntax.Stmt]*llvm.Value
+	switch_itabs    map[*syntax.Stmt]*llvm.Value
 	// The innermost expression or statement being generated, which the inserted checks report.
-	span              syntax.Span
-	shown_name        str // the function name that locations in this code show
-	caller_loc        *llvm.Value // the hidden location argument of a tracked function
+	span            syntax.Span
+	shown_name      str // the function name that locations in this code show
+	caller_loc      *llvm.Value // the hidden location argument of a tracked function
 	// The innermost scope and the file in the debug info, or nil without any.
-	di_scope          *llvm.Metadata
-	di_file           *llvm.Metadata
-	di_builder        *llvm.DIBuilder
-	env_slot          *llvm.Value // the frame slot that holds a closure's environment
-	end               syntax.Loc // the end of the function, where deferred calls run
-	closure_count     i64 // names closures "outer.func1", "outer.func2", ...
+	di_scope        *llvm.Metadata
+	di_file         *llvm.Metadata
+	di_builder      *llvm.DIBuilder
+	env_slot        *llvm.Value // holds a closure's environment, for the debug info
+	end             syntax.Loc // the end of the function, where deferred calls run
+	closure_count   i64 // names closures "outer.func1", "outer.func2", ...
 	// The state of a loop over an iterator function, inside the closure made of its body.
-	iter_state        *llvm.Value
-	iter_ret_flag     *llvm.Value
-	iter_ret_box      *llvm.Value
-	iter_defer_head   *llvm.Value
-	push_iter_slots   map[*syntax.Stmt]i64
+	iter_state      *llvm.Value
+	iter_ret_flag   *llvm.Value
+	iter_ret_box    *llvm.Value
+	iter_defer_head *llvm.Value
 }
 
 fn new_func(value *llvm.Value) *Func {
 	return &Func{
-		value: value, temp_slots: map[*syntax.Expr]SlotRange{}, iface_temp_slots: map[*syntax.Expr]i64{},
-		any_tuple_slots: map[*syntax.Expr]i64{}, storage: map[*sema.Variable]*Storage{},
-		switch_itabs: map[*syntax.Stmt]*llvm.Value{}, push_iter_slots: map[*syntax.Stmt]i64{},
+		value: value, storage: map[*sema.Variable]*Storage{}, switch_itabs: map[*syntax.Stmt]*llvm.Value{},
 	}
 }
 
@@ -154,21 +98,8 @@ fn (f *Func) is_runtime() bool {
 	return f.decl != nil && f.decl.is_runtime
 }
 
-fn (f *Func) open_scope() void {
-	f.scopes = append(f.scopes, nil)
-}
-
-fn (f *Func) close_scope() void {
-	f.scopes = f.scopes[:len(f.scopes) - 1]
-}
-
-fn (f *Func) top_scope() []*Storage {
-	return f.scopes[len(f.scopes) - 1]
-}
-
-// Makes a variable, which is nil if it has no name, known in the innermost scope.
+// Makes a variable known, unless it is nil because it has no name.
 fn (f *Func) declare(v *sema.Variable, vs *Storage) void {
-	f.scopes[len(f.scopes) - 1] = append(f.scopes[len(f.scopes) - 1], vs)
 	if v != nil {
 		f.storage[v] = vs
 	}
@@ -213,27 +144,28 @@ pub type Generator struct {
 	data           *llvm.TargetData
 	features       str // of the target machine
 
-	ptr_ty        *llvm.Type
-	i8_ty         *llvm.Type
-	i16_ty        *llvm.Type
-	i32_ty        *llvm.Type
-	i64_ty        *llvm.Type
-	f32_ty        *llvm.Type
-	f64_ty        *llvm.Type
-	bool_ty       *llvm.Type
-	void_ty       *llvm.Type
-	str_ty        *llvm.Type
-	slice_ty      *llvm.Type
-	type_desc_ty  *llvm.Type
-	iface_ty      *llvm.Type
-	fmt_arg_ty    *llvm.Type
-	gc_fast_ty    *llvm.Type
-	closure_ty    *llvm.Type
-	location_ty   *llvm.Type
-	defer_node_ty *llvm.Type
-	nil_ptr       *llvm.Value
-	rt            Runtime
-	attrs         Attrs
+	ptr_ty         *llvm.Type
+	i8_ty          *llvm.Type
+	i16_ty         *llvm.Type
+	i32_ty         *llvm.Type
+	i64_ty         *llvm.Type
+	f32_ty         *llvm.Type
+	f64_ty         *llvm.Type
+	bool_ty        *llvm.Type
+	void_ty        *llvm.Type
+	str_ty         *llvm.Type
+	slice_ty       *llvm.Type
+	type_desc_ty   *llvm.Type
+	iface_ty       *llvm.Type
+	fmt_arg_ty     *llvm.Type
+	gc_fast_ty     *llvm.Type
+	closure_ty     *llvm.Type
+	location_ty    *llvm.Type
+	defer_node_ty  *llvm.Type
+	defer_frame_ty *llvm.Type
+	nil_ptr        *llvm.Value
+	rt             Runtime
+	attrs          Attrs
 
 	closure_counter i64
 	wrapper_counter i64
@@ -267,8 +199,6 @@ pub type Generator struct {
 	runner_bridges      map[*syntax.FuncDecl]*llvm.Value
 	locations           map[str]*llvm.Value
 	location_strings    map[str]*llvm.Value
-	may_gc_funcs        map[*syntax.FuncDecl]bool
-	gc_frames           map[*llvm.Value]*GcFrame
 	stack_candidates    []*StackCandidate
 	globals             []map[str]*Storage // of each package
 	global_vars         []*Storage // without the constants
@@ -316,8 +246,8 @@ pub fn new_generator(prog *sema.Program, res *sema.Result, opts Options, diag *s
 		wrappers: map[*syntax.FuncDecl]map[*llvm.Value]*llvm.Value{},
 		bound_thunks: map[*syntax.FuncDecl]map[*llvm.Value]*llvm.Value{},
 		runner_bridges: map[*syntax.FuncDecl]*llvm.Value{}, locations: map[str]*llvm.Value{},
-		location_strings: map[str]*llvm.Value{}, may_gc_funcs: map[*syntax.FuncDecl]bool{},
-		gc_frames: map[*llvm.Value]*GcFrame{}, static_objects: map[*sema.StaticObject]*llvm.Value{},
+		location_strings: map[str]*llvm.Value{},
+		static_objects: map[*sema.StaticObject]*llvm.Value{},
 		escapes: map[str]Escape{}, debug_units: map[str]DebugUnit{}, debug_files: map[str]*llvm.Metadata{},
 		debug_functions: map[*llvm.Metadata]*llvm.Metadata{}, debug_types: map[*sema.Type]*llvm.Metadata{},
 	}
@@ -462,7 +392,6 @@ pub fn (g *Generator) generate(only_escapes bool, prune bool) bool {
 	g.declare_runtime()
 	g.declare_structs()
 	g.declare_globals()
-	g.find_may_gc_funcs()
 
 	if !only_escapes && (g.prog.mode != .main || g.res.entry_main != nil) {
 		g.start_wrapper()
@@ -510,7 +439,7 @@ pub fn (g *Generator) generate(only_escapes bool, prune bool) bool {
 	g.lower_large_values()
 	g.align_packed_accesses()
 	if g.opts.is_optimized {
-		g.optimize_gc_storage()
+		g.place_allocations()
 	}
 	if only_escapes {
 		g.print_escapes("hint: ")
@@ -539,6 +468,7 @@ pub fn (g *Generator) generate(only_escapes bool, prune bool) bool {
 			return false
 		}
 		g.forward_results()
+		g.guard_base_pointers()
 	}
 	if g.is_unit() {
 		g.share_runtime_symbols()
