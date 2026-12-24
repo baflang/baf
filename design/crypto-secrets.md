@@ -63,6 +63,10 @@ The regressions cover:
   fault check can fail. Timing across different widths is outside this check.
 - AES key expansion and encryption/decryption for all three key sizes, GHASH,
   ChaCha20-Poly1305 sealing, and equal-length comparison and conditional copy.
+- Keyed BLAKE2b over keys and messages of equal length. Argon2 starts tasks for
+  its lanes, so its tests cannot take the single-threaded snapshots these
+  counts need. Argon2i reads memory independently of the password. Argon2id does
+  so for the first half of the first pass and Argon2d never, by design.
 - ML-KEM-768 decapsulation over valid and mutated ciphertexts and varied seeds.
 
 The optimized x86-64 code review found two LLVM rewrites of arithmetic
@@ -111,6 +115,8 @@ reused. Contained panics carry their message, so never put a secret in one.
 | `crypto/rand` | Fills caller-provided buffers. Key generators clear their temporary seed or scalar on return when it was copied, including error paths. | Random output passed to the caller belongs to the caller. |
 | `crypto/subtle` | The clear intrinsics erase the addressed slice or value. | Comparisons, masks and XOR can use registers and compiler temporaries. |
 | `crypto/sha256`, `crypto/sha512`, `crypto/sha3` | Chaining/permutation state and buffered input can hold key material. Reset clears owned buffers, one-shot digests clear their local state, and sum clears its copied finalization state. SHAKE one-shot and reset clear their sponges. | Compression schedules, permutation intermediates, spills, live incremental digests and caller-owned output or clones can retain data. |
+| `crypto/blake2b` | Chaining state and buffered input are cleared by reset, by the one-shot digests and in the copy that sum finalizes. | A keyed hash keeps its padded key for its lifetime. Message words and working state can remain on the stack. |
+| `crypto/argon2` | Clears the whole memory, the seed block H0, the final block, the intermediate values of H' and the password bytes that the string functions copy. | The password string and the derived key belong to the caller. Copies of blocks in the compression function can remain on the stack. |
 | `crypto/hmac` | Key pads, optional hashed long key, intermediate inner digest and owned hash state. One-shot HMAC clears pads and resets the hashes after use. Call `hmac.clear` to discard an incremental MAC. | A caller-supplied hash controls its own reset behavior. MAC outputs belong to the caller. |
 | `crypto/hkdf` | One-shot extract's PRK, expand's previous block and reused HMAC are cleared after deriving output. | Separate extract/expand inputs and outputs belong to the caller. |
 | `crypto/bigmod` | Clears residue import buffers, Montgomery product and reduction scratch, exponentiation accumulator, selected entry and secret power table. `Nat.clear` clears owned residue limbs. | Live residues, modulus limbs and Montgomery constants remain, including RSA prime moduli. Arithmetic temporaries may be copied. |

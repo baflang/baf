@@ -1,0 +1,330 @@
+//! Password hashing with Argon2 (RFC 9106).
+//!
+//! Argon2 takes a chosen amount of time and memory for each password, so that
+//! someone who steals the hashes can only try few passwords, even with special
+//! hardware. `hash_password` returns a string to store, which includes a random
+//! salt and the parameters, and `verify_password` checks a password against it.
+//!
+//! ```baf
+//! import (
+//!     "crypto/argon2"
+//!     "fmt"
+//! )
+//!
+//! fn main() error {
+//!     stored := argon2.hash_password("correct horse", argon2.default_params)
+//!     if try argon2.verify_password(stored, "correct horse") {
+//!         fmt.println("welcome")
+//!     }
+//!     return nil
+//! }
+//! ```
+//!
+//! With `default_params` a hash uses 64 MiB of memory until it is done. A server
+//! should limit how many it computes at a time, such as with a
+//! `task.Channel` that holds a fixed number of permits. Use `derive_key` for an
+//! encryption key.
+
+import (
+	"crypto/blake2b"
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"hash"
+	"task"
+	"time"
+	"unsafe"
+)
+
+// The kinds of Argon2, which differ in how they choose the memory to read.
+pub type Variant enum {
+	// Argon2id, the one to use. It resists both of the attacks below.
+	id
+	// Argon2i, whose memory accesses do not depend on the password, so they
+	// do not reveal it to other programs on the same processor. It is weaker
+	// against guessing with special hardware.
+	i
+	// Argon2d, whose memory accesses depend on the password.
+	d
+}
+
+// How much work a hash takes. More memory is the better defense, so choose as
+// much as is affordable, and then the number of passes for the time a login may
+// take.
+pub type Params struct {
+	pub variant    Variant
+	// Memory in KiB, at least 8 for each lane.
+	pub memory_kib i64
+	// Number of passes over the memory, at least 1.
+	pub passes     i64
+	// Number of parts of the memory that are computed in parallel, each in a
+	// task of its own, 1 to 255. It changes the result.
+	pub lanes      i64
+	// Length of the salt in bytes that hash_password makes, at least 8.
+	pub salt_len   i64
+	// Length of the hash in bytes that hash_password makes, at least 4.
+	pub hash_len   i64
+}
+
+// The second choice that RFC 9106 recommends, which suits most servers:
+// Argon2id with 64 MiB of memory, 3 passes, 4 lanes, a salt of 16 bytes and a
+// hash of 32 bytes. The first is 2 GiB of memory and 1 pass.
+pub const default_params Params = Params{
+	memory_kib: 65536, passes: 3, lanes: 4, salt_len: 16, hash_len: 32,
+}
+
+const version u32 = 0x13
+const slices i64 = 4
+const max_lanes i64 = 255
+const max_u32 i64 = 0xffffffff
+
+fn (p Params) check() error {
+	if p.lanes < 1 || p.lanes > max_lanes {
+		return errors.new("argon2: lanes must be 1 to 255")
+	}
+	if p.passes < 1 || p.passes > max_u32 {
+		return errors.new("argon2: passes must be 1 to 4294967295")
+	}
+	if p.memory_kib < 8 * p.lanes || p.memory_kib > max_u32 {
+		return errors.new("argon2: memory must be 8 KiB for each lane to 4 TiB")
+	}
+	return nil
+}
+
+fn (v Variant) number() u64 {
+	switch v {
+	case .d:
+		return 0
+	case .i:
+		return 1
+	case .id:
+		return 2
+	}
+}
+
+// Returns key_len bytes derived from password and salt, for use as a key. The
+// same input always gives the same key. salt should be 16 random bytes and must
+// be at least 8, and key_len at least 4. The salt_len and hash_len of params are
+// not used.
+pub fn derive_key(password []u8, salt []u8, params Params, key_len i64) ([]u8, error) {
+	return compute(params, password, salt, nil, nil, key_len)
+}
+
+// Computes the tag of RFC 9106 with all of its inputs.
+fn compute(params Params, password []u8, salt []u8, secret []u8, data []u8, tag_len i64) ([]u8, error) {
+	try params.check()
+	if len(salt) < 8 || len(salt) > max_u32 {
+		return nil, errors.new("argon2: salt must be at least 8 bytes")
+	}
+	if tag_len < 4 || tag_len > max_u32 {
+		return nil, errors.new("argon2: output must be at least 4 bytes")
+	}
+	if len(password) > max_u32 {
+		return nil, errors.new("argon2: password is too long")
+	}
+
+	h := blake2b.new512()
+	for _, value := range []i64{params.lanes, tag_len, params.memory_kib, params.passes, i64(version), i64(params.variant.number())} {
+		write_u32(h, value)
+	}
+	for _, input := range [][]u8{password, salt, secret, data} {
+		write_u32(h, len(input))
+		_, _ = h.write(input)
+	}
+	// The hash of the inputs, followed by the numbers of a block.
+	var seed [72]u8
+	_ = h.sum(seed[:0])
+	h.reset()
+
+	segment := params.memory_kib / (slices * params.lanes)
+	f := &Fill{params: params, segment: segment, lane_len: slices * segment}
+	f.memory = make([]u64, params.lanes * f.lane_len * block_words)
+	first := make([]u8, block_words * 8)
+	order := binary.little_endian()
+	for lane := range params.lanes {
+		for column := range i64(2) {
+			order.put_u32(seed[64:], u32(column))
+			order.put_u32(seed[68:], u32(lane))
+			expand(first, seed[:])
+			at := (lane * f.lane_len + column) * block_words
+			for i := range block_words {
+				f.memory[at + i] = order.u64(first[i * 8:])
+			}
+		}
+	}
+	subtle.clear(seed[:])
+	f.run()
+
+	last := f.memory[(f.lane_len - 1) * block_words:][:block_words]
+	for lane := i64(1); lane < params.lanes; lane++ {
+		other := f.memory[((lane + 1) * f.lane_len - 1) * block_words:][:block_words]
+		for i := range last {
+			last[i] ^= other[i]
+		}
+	}
+	for i, word := range last {
+		order.put_u64(first[i * 8:], word)
+	}
+	tag := make([]u8, tag_len)
+	expand(tag, first)
+	subtle.clear(first)
+	subtle.clear(f.memory)
+	return tag, nil
+}
+
+fn write_u32(h hash.Hash, value i64) void {
+	var b [4]u8
+	binary.little_endian().put_u32(b[:], u32(value))
+	_, _ = h.write(b[:])
+}
+
+// The hash function H' of RFC 9106, section 3.3, which fills out.
+fn expand(out []u8, input []u8) void {
+	first_size := len(out)
+	if first_size > 64 {
+		first_size = 64
+	}
+	h := sized_hash(first_size)
+	write_u32(h, len(out))
+	_, _ = h.write(input)
+	if len(out) <= 64 {
+		_ = h.sum(out[:0])
+		h.reset()
+		return
+	}
+	var v [64]u8
+	_ = h.sum(v[:0])
+	for {
+		_ = copy(out, v[:32])
+		out = out[32:]
+		if len(out) <= 64 {
+			break
+		}
+		h.reset()
+		_, _ = h.write(v[:])
+		_ = h.sum(v[:0])
+	}
+	h.reset()
+	h = sized_hash(len(out))
+	_, _ = h.write(v[:])
+	_ = h.sum(out[:0])
+	h.reset()
+	subtle.clear(v[:])
+}
+
+fn sized_hash(digest_size i64) hash.Hash {
+	h := blake2b.new_keyed(digest_size, nil) catch err {
+		panic(err.error())
+	}
+	return h
+}
+
+// The memory and how it is divided. Each lane has slices segments.
+type Fill struct {
+	params   Params
+	memory   []u64
+	segment  i64
+	lane_len i64
+}
+
+fn (f *Fill) run() void {
+	for pass := range f.params.passes {
+		for slice := range slices {
+			if f.params.lanes == 1 {
+				f.fill_segment(pass, slice, 0)
+				continue
+			}
+			// Segments of one slice do not read each other. The scope is
+			// shielded and its tasks do not fail, so it returns no error.
+			_ = task.shield(time.Duration{}, s => {
+				for lane := range f.params.lanes {
+					s.spawn(() => {
+						f.fill_segment(pass, slice, lane)
+						return nil
+					})
+				}
+				return nil
+			})
+		}
+	}
+}
+
+fn (f *Fill) fill_segment(pass i64, slice i64, lane i64) void {
+	independent := f.params.variant == .i || (f.params.variant == .id && pass == 0 && slice < 2)
+	// The words of a block that select 128 blocks to read, and what it is
+	// computed from.
+	var addresses [block_words]u64
+	var input [block_words]u64
+	var zero [block_words]u64
+	if independent {
+		input[0] = u64(pass)
+		input[1] = u64(lane)
+		input[2] = u64(slice)
+		input[3] = u64(f.params.lanes * f.lane_len)
+		input[4] = u64(f.params.passes)
+		input[5] = f.params.variant.number()
+	}
+
+	memory := unsafe.slice_ptr(f.memory)
+	start := lane * f.lane_len
+	index := i64(0)
+	if pass == 0 && slice == 0 {
+		index = 2
+	}
+	for ; index < f.segment; index++ {
+		column := slice * f.segment + index
+		previous := column - 1
+		if column == 0 {
+			previous = f.lane_len - 1
+		}
+		var random u64
+		if independent {
+			if index % block_words == 0 || input[6] == 0 {
+				input[6]++
+				out := unsafe.ptr_of(&addresses[0])
+				compress(unsafe.ptr_of(&zero[0]), unsafe.ptr_of(&input[0]), out, false)
+				compress(unsafe.ptr_of(&zero[0]), out, out, false)
+			}
+			random = addresses[index % block_words]
+		} else {
+			random = memory.add((start + previous) * block_words).load()
+		}
+		source := f.reference(pass, slice, lane, index, random)
+		compress(
+			memory.add((start + previous) * block_words), memory.add(source * block_words),
+			memory.add((start + column) * block_words), pass > 0,
+		)
+	}
+}
+
+// Returns the number of the block to read for the block at index in a segment
+// (RFC 9106, section 3.4.2).
+fn (f *Fill) reference(pass i64, slice i64, lane i64, index i64, random u64) i64 {
+	from := i64((random >> 32) % u64(f.params.lanes))
+	if pass == 0 && slice == 0 {
+		from = lane
+	}
+	// The blocks that are finished: those of the last three segments, or of
+	// all before this one in the first pass, and in this lane also those
+	// before this block.
+	area := (slices - 1) * f.segment
+	first := i64(0)
+	if pass == 0 {
+		area = slice * f.segment
+	} else if slice != slices - 1 {
+		first = (slice + 1) * f.segment
+	}
+	if from == lane {
+		area += index - 1
+	} else if index == 0 {
+		area--
+	}
+	x := random & 0xffffffff
+	x = (x * x) >> 32
+	x = (u64(area) * x) >> 32
+	column := first + area - 1 - i64(x)
+	if column >= f.lane_len {
+		column -= f.lane_len
+	}
+	return from * f.lane_len + column
+}

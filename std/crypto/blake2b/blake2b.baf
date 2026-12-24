@@ -1,0 +1,196 @@
+//! The BLAKE2b hash and MAC (RFC 7693).
+//!
+//! BLAKE2b is as strong as SHA-3 and, without processor support for either,
+//! faster than SHA-512. Digests are 1 to 64 bytes long. A key makes it a message
+//! authentication code by itself, without HMAC.
+//!
+//! It is fast, so it must not be used to store passwords; use `crypto/argon2`
+//! for these.
+//!
+//! ```baf
+//! import (
+//!     "crypto/blake2b"
+//!     "encoding/hex"
+//!     "fmt"
+//! )
+//!
+//! fn main() void {
+//!     digest := blake2b.sum256([]u8("hello"))
+//!     fmt.println(hex.encode_to_string(digest[:]))
+//! }
+//! ```
+
+import (
+	"crypto/subtle"
+	"encoding/binary"
+	"errors"
+	"hash"
+)
+
+// The largest digest size in bytes, which is that of `new512` and `sum512`.
+pub const size i64 = 64
+
+// The digest size in bytes of `new256` and `sum256`.
+pub const size256 i64 = 32
+
+// The largest key size in bytes.
+pub const max_key_size i64 = 64
+
+// The block size in bytes.
+pub const block_size i64 = 128
+
+const iv [8]u64 = [8]u64{
+	0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+	0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+}
+
+type Digest struct {
+	state       [8]u64
+	buf         [block_size]u8
+	used        i64
+	total       u64
+	total_high  u64
+	digest_size i64
+	// The key padded to a block, which is hashed first if key_size is not 0.
+	key         [block_size]u8
+	key_size    i64
+}
+
+// Returns a new incremental hash with a digest of 64 bytes.
+pub fn new512() hash.Hash {
+	return new_digest(size, nil)
+}
+
+// Returns a new incremental hash with a digest of 32 bytes. It is not the
+// start of the longer digest.
+pub fn new256() hash.Hash {
+	return new_digest(size256, nil)
+}
+
+// Returns a new incremental hash with a digest of digest_size bytes, 1 to 64,
+// which depends on key if that is not empty. The key is at most 64 bytes long,
+// and should have at least 32 random bytes for use as a MAC. Compare MACs with
+// `subtle.constant_time_compare`.
+pub fn new_keyed(digest_size i64, key []u8) (hash.Hash, error) {
+	if digest_size < 1 || digest_size > size {
+		return nil, errors.new("blake2b: digest size must be 1 to 64 bytes")
+	}
+	if len(key) > max_key_size {
+		return nil, errors.new("blake2b: key is longer than 64 bytes")
+	}
+	return new_digest(digest_size, key), nil
+}
+
+fn new_digest(digest_size i64, key []u8) *Digest {
+	d := new(Digest)
+	d.digest_size = digest_size
+	d.key_size = copy(d.key[:], key)
+	d.reset()
+	return d
+}
+
+// Returns the 64-byte digest of data.
+pub fn sum512(data []u8) [size]u8 {
+	d := Digest{digest_size: size}
+	d.reset()
+	_, _ = d.write(data)
+	var out [size]u8
+	d.finish(out[:])
+	d.clear()
+	return out
+}
+
+// Returns the 32-byte digest of data.
+pub fn sum256(data []u8) [size256]u8 {
+	d := Digest{digest_size: size256}
+	d.reset()
+	_, _ = d.write(data)
+	var out [size256]u8
+	d.finish(out[:])
+	d.clear()
+	return out
+}
+
+// Clears the chaining state and the buffered message, but not the key.
+fn (d *Digest) clear() void {
+	subtle.clear(d.state[:])
+	subtle.clear(d.buf[:])
+}
+
+fn (d *Digest) reset() void {
+	d.clear()
+	d.state = iv
+	// Parameter block: digest size, key size, fanout 1 and depth 1.
+	d.state[0] ^= u64(d.digest_size) | (u64(d.key_size) << 8) | 0x01010000
+	d.total = 0
+	d.total_high = 0
+	d.used = 0
+	if d.key_size > 0 {
+		_, _ = d.write(d.key[:])
+	}
+}
+
+fn (d *Digest) size() i64 {
+	return d.digest_size
+}
+
+fn (d *Digest) block_size() i64 {
+	return block_size
+}
+
+fn (d *Digest) write(data []u8) (i64, error) {
+	n := len(data)
+	// The last block is hashed differently, so a full buffer waits until
+	// there is more.
+	if d.used > 0 {
+		copied := copy(d.buf[d.used:], data)
+		d.used += copied
+		data = data[copied:]
+		if len(data) == 0 {
+			return n, nil
+		}
+		d.count(block_size)
+		d.block(d.buf[:], 0)
+		d.used = 0
+	}
+	for len(data) > block_size {
+		d.count(block_size)
+		d.block(data, 0)
+		data = data[block_size:]
+	}
+	d.used = copy(d.buf[:], data)
+	return n, nil
+}
+
+fn (d *Digest) sum(dst []u8) []u8 {
+	snapshot := *d
+	start := len(dst)
+	dst = grow(dst, d.digest_size)[:start + d.digest_size]
+	snapshot.finish(dst[start:])
+	snapshot.clear()
+	subtle.clear(snapshot.key[:])
+	return dst
+}
+
+fn (d *Digest) count(n i64) void {
+	d.total += u64(n)
+	if d.total < u64(n) {
+		d.total_high++
+	}
+}
+
+// Finalization mutates its receiver. dst has the size of the digest.
+fn (d *Digest) finish(dst []u8) void {
+	for i := d.used; i < block_size; i++ {
+		d.buf[i] = 0
+	}
+	d.count(d.used)
+	d.block(d.buf[:], 0xffffffffffffffff)
+	var out [size]u8
+	order := binary.little_endian()
+	for i := range 8 {
+		order.put_u64(out[i * 8:], d.state[i])
+	}
+	_ = copy(dst, out[:])
+	subtle.clear(out[:])
+}
