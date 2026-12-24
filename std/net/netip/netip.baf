@@ -1,0 +1,455 @@
+//! IP addresses, address and port pairs, and CIDR prefixes as values.
+//!
+//! An `Addr` is an enum of the two address families. It can be compared with
+//! `==`, used as the key of a map, and taken apart with `switch`. A `Prefix` is
+//! a block of addresses such as `10.0.0.0/8`, and an `AddrPort` is the address
+//! of a socket. None of them allocate.
+//!
+//! ```baf
+//! import (
+//!     "fmt"
+//!     "net/netip"
+//! )
+//!
+//! fn main() error {
+//!     office := try netip.parse_prefix("192.0.2.0/24")
+//!     addr := try netip.parse_addr("192.0.2.17")
+//!     if office.contains(addr) {
+//!         fmt.println(addr.string() + " is in " + office.string())
+//!     }
+//!     return nil
+//! }
+//! ```
+//!
+//! Addresses have no zone. The scope that a link-local IPv6 address needs
+//! belongs to the socket address, so it is part of `AddrPort`.
+
+import (
+	"bytes"
+	"errors"
+	"strconv"
+	"strings"
+)
+
+// An IP address. The zero value is `.none`, which is not an address and is in
+// no prefix, so an address that was never set does not stand for a real one.
+//
+// The bytes are in network order. `Addr.v4([4]u8{127, 0, 0, 1})` makes an
+// address, and `case .v4(b):` in a `switch` reads its bytes.
+pub type Addr enum {
+	none
+	v4([4]u8)
+	v6([16]u8)
+}
+
+type ParseError struct {
+	what str
+	text str
+}
+
+pub fn (e *ParseError) error() str {
+	return "netip: invalid " + e.what + " \"" + e.text + "\""
+}
+
+fn invalid(what str, text str) error {
+	return &ParseError{what: what, text: text}
+}
+
+// Returns the address with the given bytes in network order, of which there
+// must be 4 or 16. Reports false for any other length.
+pub fn addr_from_bytes(b []u8) (Addr, bool) {
+	if len(b) == 4 {
+		return .v4([4]u8{b[0], b[1], b[2], b[3]}), true
+	}
+	if len(b) == 16 {
+		var out [16]u8
+		_ = copy(out[:], b)
+		return .v6(out), true
+	}
+	return .none, false
+}
+
+// Reads a decimal number of at most three digits without leading zeros.
+fn parse_octets(text []u8) ([4]u8, bool) {
+	var out [4]u8
+	at := 0
+	for i := range 4 {
+		if i > 0 {
+			if at >= len(text) || text[at] != '.' {
+				return out, false
+			}
+			at++
+		}
+		start := at
+		value := i64(0)
+		for at < len(text) && text[at] >= '0' && text[at] <= '9' && at - start < 4 {
+			value = value * 10 + i64(text[at] - '0')
+			at++
+		}
+		digits := at - start
+		if digits == 0 || value > 255 || (digits > 1 && text[start] == '0') {
+			return out, false
+		}
+		out[i] = u8(value)
+	}
+	return out, at == len(text)
+}
+
+fn hex_digit(c u8) i64 {
+	if c >= '0' && c <= '9' {
+		return i64(c - '0')
+	}
+	if c >= 'a' && c <= 'f' {
+		return i64(c - 'a') + 10
+	}
+	if c >= 'A' && c <= 'F' {
+		return i64(c - 'A') + 10
+	}
+	return -1
+}
+
+fn parse_words(text []u8) ([16]u8, bool) {
+	var out [16]u8
+	// Bytes read so far, and where "::" was among them.
+	used := 0
+	gap := i64(-1)
+	at := 0
+	if len(text) >= 2 && text[0] == ':' && text[1] == ':' {
+		gap = 0
+		at = 2
+	}
+	for at < len(text) {
+		if used == 16 {
+			return out, false
+		}
+		start := at
+		value := i64(0)
+		for at < len(text) && at - start < 5 && hex_digit(text[at]) >= 0 {
+			value = value * 16 + hex_digit(text[at])
+			at++
+		}
+		if at < len(text) && text[at] == '.' {
+			ip, ok := parse_octets(text[start:])
+			if !ok || used > 12 {
+				return out, false
+			}
+			_ = copy(out[used:], ip[:])
+			used += 4
+			break
+		}
+		if at == start || at - start > 4 {
+			return out, false
+		}
+		out[used] = u8(value >> 8)
+		out[used + 1] = u8(value)
+		used += 2
+		if at == len(text) {
+			break
+		}
+		if text[at] != ':' {
+			return out, false
+		}
+		at++
+		if at == len(text) {
+			return out, false
+		}
+		if text[at] == ':' {
+			if gap >= 0 {
+				return out, false
+			}
+			gap = used
+			at++
+		}
+	}
+	if gap < 0 {
+		return out, used == 16
+	}
+	if used == 16 {
+		return out, false
+	}
+	// Move what follows "::" to the end.
+	tail := used - gap
+	for i := 1; i <= tail; i++ {
+		out[16 - i] = out[used - i]
+	}
+	for i := gap; i < 16 - tail; i++ {
+		out[i] = 0
+	}
+	return out, true
+}
+
+// Parses an IPv4 address in dotted decimal or an IPv6 address, without a
+// port, brackets or a zone.
+//
+// Octets with leading zeros are rejected, since some programs read them as
+// octal numbers. An IPv4-mapped IPv6 address such as `::ffff:192.0.2.1` stays an
+// IPv6 address; see `Addr.unmap`.
+pub fn parse_addr(text str) (Addr, error) {
+	addr, ok := addr_of_text([]u8(text))
+	if !ok {
+		return .none, invalid("IP address", text)
+	}
+	return addr, nil
+}
+
+fn addr_of_text(text []u8) (Addr, bool) {
+	if bytes.index_byte(text, ':') >= 0 {
+		words, ok := parse_words(text)
+		if !ok {
+			return .none, false
+		}
+		return .v6(words), true
+	}
+	octets, ok := parse_octets(text)
+	if !ok {
+		return .none, false
+	}
+	return .v4(octets), true
+}
+
+// Reports whether a is an address, and not `.none`.
+pub fn (a Addr) is_valid() bool {
+	return a != .none
+}
+
+// Reports whether a is an IPv4 address.
+pub fn (a Addr) is_v4() bool {
+	return a.bit_len() == 32
+}
+
+// Reports whether a is an IPv6 address, including an IPv4-mapped one.
+pub fn (a Addr) is_v6() bool {
+	return a.bit_len() == 128
+}
+
+// Returns the number of bits in the address: 32, 128, or 0 for `.none`.
+pub fn (a Addr) bit_len() i64 {
+	switch a {
+	case .none:
+		return 0
+	case .v4:
+		return 32
+	case .v6:
+		return 128
+	}
+}
+
+// Returns the 4 or 16 bytes of the address in network order, or nil for
+// `.none`.
+pub fn (a Addr) bytes() []u8 {
+	switch a {
+	case .none:
+		return nil
+	case .v4(b):
+		return []u8{b[0], b[1], b[2], b[3]}
+	case .v6(b):
+		out := make([]u8, 16)
+		_ = copy(out, b[:])
+		return out
+	}
+}
+
+fn is_mapped(b [16]u8) bool {
+	for i := range 10 {
+		if b[i] != 0 {
+			return false
+		}
+	}
+	return b[10] == 0xff && b[11] == 0xff
+}
+
+// Reports whether a is an IPv4 address written as an IPv6 one, in
+// `::ffff:0:0/96`.
+pub fn (a Addr) is_v4_mapped() bool {
+	switch a {
+	case .v6(b):
+		return is_mapped(b)
+	default:
+		return false
+	}
+}
+
+// Returns the IPv4 address in an IPv4-mapped IPv6 address, and any other
+// address as it is. Sockets that accept both families report IPv4 peers in the
+// mapped form, so unmap these before looking for them in a prefix or a map.
+pub fn (a Addr) unmap() Addr {
+	switch a {
+	case .v6(b):
+		if is_mapped(b) {
+			return .v4([4]u8{b[12], b[13], b[14], b[15]})
+		}
+		return a
+	default:
+		return a
+	}
+}
+
+// Orders addresses and returns -1, 0 or 1: `.none` first, then IPv4 before
+// IPv6, and by value within a family.
+pub fn (a Addr) compare(other Addr) i64 {
+	x, y := a.bit_len(), other.bit_len()
+	if x != y {
+		if x < y {
+			return -1
+		}
+		return 1
+	}
+	p, q := spread(a), spread(other)
+	return bytes.compare(p[:], q[:])
+}
+
+// Returns the bytes of the address followed by zeros.
+fn spread(a Addr) [16]u8 {
+	var out [16]u8
+	switch a {
+	case .none:
+	case .v4(b):
+		_ = copy(out[:], b[:])
+	case .v6(b):
+		out = b
+	}
+	return out
+}
+
+// The inverse of spread, for an address with the given number of bits.
+fn gather(b [16]u8, bits i64) Addr {
+	if bits == 32 {
+		return .v4([4]u8{b[0], b[1], b[2], b[3]})
+	}
+	if bits == 128 {
+		return .v6(b)
+	}
+	return .none
+}
+
+// Returns the address after a. Reports false after the last address of the
+// family and for `.none`.
+pub fn (a Addr) next() (Addr, bool) {
+	return a.step(0xff, 1)
+}
+
+// Returns the address before a. Reports false before the first address of the
+// family and for `.none`.
+pub fn (a Addr) prev() (Addr, bool) {
+	return a.step(0, 0xff)
+}
+
+// Adds delta to the last byte and carries on past bytes equal to wrap.
+fn (a Addr) step(wrap u8, delta u8) (Addr, bool) {
+	b := spread(a)
+	for i := a.bit_len() / 8 - 1; i >= 0; i-- {
+		carry := b[i] == wrap
+		b[i] += delta
+		if !carry {
+			return gather(b, a.bit_len()), true
+		}
+	}
+	return .none, false
+}
+
+// Appends the text form of the address to dst, as `string` returns it.
+pub fn (a Addr) append_to(dst []u8) []u8 {
+	switch a {
+	case .none:
+		return append(dst, ..."none")
+	case .v4(b):
+		return append_v4(dst, b[0], b[1], b[2], b[3])
+	case .v6(b):
+		if is_mapped(b) {
+			return append_v4(append(dst, ..."::ffff:"), b[12], b[13], b[14], b[15])
+		}
+		return append_v6(dst, b)
+	}
+}
+
+fn append_v4(dst []u8, a u8, b u8, c u8, d u8) []u8 {
+	dst = append(strconv.append_u64(dst, u64(a), 10), '.')
+	dst = append(strconv.append_u64(dst, u64(b), 10), '.')
+	dst = append(strconv.append_u64(dst, u64(c), 10), '.')
+	return strconv.append_u64(dst, u64(d), 10)
+}
+
+fn append_v6(dst []u8, b [16]u8) []u8 {
+	// The longest run of two or more zero words becomes "::", the first one
+	// if there are several.
+	start := i64(-1)
+	count := i64(1)
+	for i := 0; i < 8; {
+		from := i
+		for i < 8 && b[i * 2] == 0 && b[i * 2 + 1] == 0 {
+			i++
+		}
+		if i - from > count {
+			start = from
+			count = i - from
+		}
+		if i == from {
+			i++
+		}
+	}
+	for i := 0; i < 8; {
+		if i == start {
+			dst = append(dst, ':', ':')
+			i += count
+			continue
+		}
+		if i > 0 && i != start + count {
+			dst = append(dst, ':')
+		}
+		dst = strconv.append_u64(dst, u64(b[i * 2]) << 8 | u64(b[i * 2 + 1]), 16)
+		i++
+	}
+	return dst
+}
+
+// Returns the text form of the address: dotted decimal for IPv4, the
+// canonical form of RFC 5952 for IPv6, and `none` for `.none`.
+pub fn (a Addr) string() str {
+	var buf [48]u8
+	return str(a.append_to(buf[:0]))
+}
+
+// Returns the block of the first bits of a, with the rest of its bits
+// cleared. Fails if a does not have that many bits.
+pub fn (a Addr) prefix(bits i64) (Prefix, error) {
+	p := try prefix_from(a, bits)
+	return p.masked(), nil
+}
+
+// Encodes a as a JSON string, or as `null` for `.none`.
+pub fn (a Addr) marshal_json() ([]u8, error) {
+	if a == .none {
+		return []u8("null"), nil
+	}
+	return quoted(a.string()), nil
+}
+
+// Decodes a JSON string that holds an address. As for other types, `null`
+// leaves a as it is.
+pub fn (a *Addr) unmarshal_json(data []u8) error {
+	text, set := try unquoted(data)
+	if set {
+		*a = try parse_addr(text)
+	}
+	return nil
+}
+
+fn quoted(text str) []u8 {
+	out := make([]u8, 0, len(text) + 2)
+	out = append(out, '"')
+	out = append(out, ...text)
+	return append(out, '"')
+}
+
+// Returns the contents of a JSON string, or false for null. None of the text
+// forms needs an escape, but some encoders write the slash of a prefix as "\/".
+fn unquoted(data []u8) (str, bool, error) {
+	text := str(data)
+	if text == "null" {
+		return "", false, nil
+	}
+	if len(text) < 2 || text[0] != '"' || text[len(text) - 1] != '"' {
+		return "", false, errors.new("netip: expected a JSON string")
+	}
+	return strings.replace(text[1:len(text) - 1], "\\/", "/"), true, nil
+}

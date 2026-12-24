@@ -1,0 +1,246 @@
+import (
+	"encoding/json"
+	"iter"
+	"slices"
+	"testing"
+)
+
+fn must_addr(text str) Addr {
+	return parse_addr(text) catch err {
+		panic(err.error())
+	}
+}
+
+fn must_prefix(text str) Prefix {
+	return parse_prefix(text) catch err {
+		panic(err.error())
+	}
+}
+
+fn test_parse_addr(t *testing.T) void {
+	for text, want := range map[str]str{
+		"192.0.2.1": "192.0.2.1",
+		"0.0.0.0": "0.0.0.0",
+		"255.255.255.255": "255.255.255.255",
+		"::": "::",
+		"::1": "::1",
+		"1::": "1::",
+		"2001:DB8::00a1": "2001:db8::a1",
+		"2001:db8:0:0:1:0:0:1": "2001:db8::1:0:0:1",
+		"2001:db8:0:1:1:1:1:1": "2001:db8:0:1:1:1:1:1",
+		"1:0:0:2:0:0:0:3": "1:0:0:2::3",
+		"::ffff:192.0.2.1": "::ffff:192.0.2.1",
+		"::ffff:c000:201": "::ffff:192.0.2.1",
+		"64:ff9b::192.0.2.1": "64:ff9b::c000:201",
+		"1:2:3:4:5:6:192.0.2.1": "1:2:3:4:5:6:c000:201",
+		"1:2:3:4:5:6:7::": "1:2:3:4:5:6:7:0",
+	} {
+		a, err := parse_addr(text)
+		t.assert(err == nil && a.string() == want, "parses " + text)
+	}
+	for _, text := range []str{
+		"", "1.2.3", "1.2.3.4.5", "1.2.3.", ".1.2.3", "1..2.3", "256.0.0.1", "192.0.002.1", "1.2.3.0004",
+		"1.2.3.4 ", "-1.2.3.4", "0x1.2.3.4", ":", ":::", "1:", ":1", "1::2::3", "1:2:3:4:5:6:7", "1:2:3:4:5:6:7:8:9",
+		"1:2:3:4:5:6:7:8::", "::1:2:3:4:5:6:7:8", "12345::", "g::", "1:2:3:4:5:6:7:1.2.3.4", "::1.2.3", "::1.2.3.4:5",
+		"::ffff:192.0.02.1", "1.2.3.4::", "fe80::1%2", "[::1]", "::1/64",
+	} {
+		a, err := parse_addr(text)
+		t.assert(err != nil && a == .none, "rejects '" + text + "'")
+	}
+	_, err := parse_addr("1.2.3")
+	t.assert(err.error() == "netip: invalid IP address \"1.2.3\"", "error text")
+}
+
+fn test_addr_values(t *testing.T) void {
+	a := must_addr("192.0.2.1")
+	t.assert(a == Addr.v4([4]u8{192, 0, 2, 1}) && a != must_addr("::ffff:192.0.2.1"), "comparison")
+	names := map[Addr]str{a: "host", must_addr("::1"): "loopback"}
+	t.assert(names[must_addr("0::0.0.0.1")] == "loopback" && !((names[.none] or "") != ""), "map keys")
+	zero := AddrPort{}
+	t.assert(!zero.addr.is_valid() && zero.addr.string() == "none" && zero.addr.bytes() == nil, "zero value")
+	for _, text := range []str{"192.0.2.1", "2001:db8::1"} {
+		a = must_addr(text)
+		back, ok := addr_from_bytes(a.bytes())
+		t.assert(ok && back == a, "bytes")
+	}
+	_, ok := addr_from_bytes([]u8{1, 2, 3})
+	t.assert(!ok, "wrong length")
+	t.assert(must_addr("::ffff:192.0.2.1").unmap() == must_addr("192.0.2.1"), "unmap")
+	t.assert(must_addr("::fffe:192.0.2.1").unmap().is_v6() && !must_addr("::fffe:0:0").is_v4_mapped(), "not mapped")
+
+	sorted := []str{"0.0.0.0", "9.0.0.0", "10.0.0.0", "10.0.0.1", "::", "::ffff:1.2.3.4", "2001::"}
+	for i, x := range sorted {
+		for j, y := range sorted {
+			order := must_addr(x).compare(must_addr(y))
+			t.assert((order < 0) == (i < j) && (order > 0) == (i > j), "order")
+		}
+	}
+	t.assert(Addr.none.compare(must_addr("0.0.0.0")) == -1 && Addr.none.compare(.none) == 0, "none is first")
+}
+
+fn test_next_and_prev(t *testing.T) void {
+	for a, b := range map[str]str{
+		"10.0.0.255": "10.0.1.0",
+		"9.255.255.255": "10.0.0.0",
+		"::ffff:ffff": "::1:0:0",
+		"::": "::1",
+	} {
+		up, ok := must_addr(a).next()
+		t.assert(ok && up == must_addr(b), "next of " + a)
+		down, ok := must_addr(b).prev()
+		t.assert(ok && down == must_addr(a), "prev of " + b)
+	}
+	for _, a := range []Addr{must_addr("255.255.255.255"), must_addr("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"), .none} {
+		_, ok := a.next()
+		t.assert(!ok, "no next address")
+	}
+	for _, a := range []Addr{must_addr("0.0.0.0"), must_addr("::"), .none} {
+		_, ok := a.prev()
+		t.assert(!ok, "no previous address")
+	}
+}
+
+fn test_prefixes(t *testing.T) void {
+	p := must_prefix("192.0.2.77/26")
+	t.assert(p.string() == "192.0.2.77/26" && p.masked().string() == "192.0.2.64/26", "masked")
+	t.assert(p.last() == must_addr("192.0.2.127") && p.bits() == 26 && p.addr() == must_addr("192.0.2.77"), "last")
+	t.assert(p.contains(must_addr("192.0.2.64")) && p.contains(must_addr("192.0.2.127")), "contains its ends")
+	t.assert(!p.contains(must_addr("192.0.2.63")) && !p.contains(must_addr("192.0.2.128")), "not its neighbors")
+	t.assert(!p.contains(must_addr("::ffff:192.0.2.77")) && p.contains(must_addr("::ffff:192.0.2.77").unmap()), "mapped")
+	v6 := must_prefix("2001:db8::/33")
+	t.assert(v6.contains(must_addr("2001:db8:7fff::")) && !v6.contains(must_addr("2001:db8:8000::")), "within a byte")
+	t.assert(v6.last() == must_addr("2001:db8:7fff:ffff:ffff:ffff:ffff:ffff"), "last IPv6 address")
+	all := must_prefix("0.0.0.0/0")
+	t.assert(all.contains(must_addr("255.1.2.3")) && !all.contains(must_addr("::1")) && !all.contains(.none), "everything in a family")
+	t.assert(must_prefix("::1/128").is_single_addr() && !all.is_single_addr(), "single address")
+
+	zero := Prefix{}
+	t.assert(!zero.is_valid() && !zero.contains(must_addr("0.0.0.0")) && !zero.contains(.none), "zero value contains nothing")
+	t.assert(zero.string() == "none" && !zero.overlaps(all) && !all.overlaps(zero) && !zero.overlaps(zero), "zero value")
+
+	t.assert(must_prefix("10.0.0.0/8").overlaps(must_prefix("10.1.0.0/16")) && must_prefix("10.1.0.0/16").overlaps(must_prefix("10.0.0.0/8")), "overlap")
+	t.assert(!must_prefix("10.0.0.0/16").overlaps(must_prefix("10.1.0.0/16")) && !all.overlaps(must_prefix("::/0")), "no overlap")
+	t.assert(must_prefix("10.0.0.0/8").compare(must_prefix("10.0.0.0/16")) == -1 && must_prefix("10.0.0.0/8").compare(must_prefix("9.0.0.0/16")) == 1, "order")
+
+	made, err := must_addr("10.1.2.3").prefix(8)
+	t.assert(err == nil && made.equal(must_prefix("10.0.0.0/8")), "prefix of an address")
+	for _, bits := range []i64{-1, 33} {
+		_, err := must_addr("10.1.2.3").prefix(bits)
+		t.assert(err != nil, "bits out of range")
+	}
+	_, err = prefix_from(.none, 0)
+	t.assert(err != nil, "prefix of no address")
+	for _, text := range []str{
+		"", "/", "10.0.0.0", "10.0.0.0/", "/8", "10.0.0.0/33", "10.0.0.0/08", "10.0.0.0/+8", "10.0.0.0/-1", "10.0.0.0/8/8",
+		"::/129", "::/0128", "10.0.0.0/255.0.0.0", "10.0.0.0/ 8", "fe80::%1/64",
+	} {
+		_, err := parse_prefix(text)
+		t.assert(err != nil, "rejects '" + text + "'")
+	}
+}
+
+fn test_prefix_addrs(t *testing.T) void {
+	found := []str{}
+	for a := range must_prefix("10.0.0.254/30").addrs() {
+		found = append(found, a.string())
+	}
+	t.assert(slices.equal(found, []str{"10.0.0.252", "10.0.0.253", "10.0.0.254", "10.0.0.255"}), "all addresses")
+	t.assert(iter.count(must_prefix("255.255.255.0/24").addrs()) == 256, "ends at the last address")
+	t.assert(iter.count(must_prefix("::1/128").addrs()) == 1 && iter.count(Prefix{}.addrs()) == 0, "one and none")
+	t.assert(iter.count(iter.take(must_prefix("::/0").addrs(), 5)) == 5, "stops early")
+}
+
+fn test_addr_ports(t *testing.T) void {
+	for _, text := range []str{"192.0.2.1:80", "0.0.0.0:0", "[2001:db8::1]:65535", "[fe80::1%2]:443", "[::1%4294967295]:1"} {
+		a, err := parse_addr_port(text)
+		t.assert(err == nil && a.string() == text, "round trip " + text)
+	}
+	a, err := parse_addr_port("[fe80::1%2]:443")
+	t.assert(err == nil && a.equal({addr: must_addr("fe80::1"), port: 443, scope: 2}), "fields")
+	b := AddrPort{addr: a.addr, port: 443, scope: 3}
+	t.assert(!a.equal(b) && a.compare(b) == -1 && b.compare(a) == 1 && a.compare(a) == 0, "order")
+	for _, text := range []str{
+		"", ":", ":80", "192.0.2.1", "192.0.2.1:", "192.0.2.1:65536", "192.0.2.1:080", "192.0.2.1:+80", "[192.0.2.1]:80",
+		"::1:80", "[::1]", "[::1]80", "[::1:80", "::1]:80", "[]:80", "[::1%]:80", "[::1%0]:80", "[::1%01]:80",
+		"[::1%eth0]:80", "[::1%4294967296]:80", "192.0.2.1%1:80", "localhost:80",
+	} {
+		_, err := parse_addr_port(text)
+		t.assert(err != nil, "rejects '" + text + "'")
+	}
+}
+
+fn test_classification(t *testing.T) void {
+	local := []str{
+		"0.0.0.0", "10.1.2.3", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255",
+		"192.0.0.8", "192.0.2.1", "192.168.1.1", "198.19.0.1", "198.51.100.1", "203.0.113.1", "224.0.0.1", "239.1.1.1",
+		"240.0.0.1", "255.255.255.255", "::", "::1", "::ffff:127.0.0.1", "::ffff:10.0.0.1", "::7f00:1", "64:ff9b::10.0.0.1",
+		"64:ff9b:1::8.8.8.8", "100::1", "2001::1", "2001:db8::1", "2002:7f00:1::", "2002:a00:1::1", "3fff::1", "5f00::1",
+		"fc00::1", "fdff::1", "fe80::1", "fec0::1", "ff02::1",
+	}
+	for _, text := range local {
+		t.assert(!must_addr(text).is_global(), text + " is not global")
+	}
+	for _, text := range []str{
+		"1.1.1.1", "100.63.255.255", "100.128.0.0", "172.15.0.1", "172.32.0.1", "192.0.0.9", "198.17.0.1", "198.20.0.1",
+		"223.255.255.255", "::ffff:8.8.8.8", "64:ff9b::8.8.8.8", "2002:808:808::1", "2001:1::1", "2001:20::1", "2001:200::1",
+		"2606:4700::1111", "2a00:1450::1", "3ffe::1",
+	} {
+		t.assert(must_addr(text).is_global(), text + " is global")
+	}
+	t.assert(!Addr.none.is_global(), "none")
+
+	t.assert(must_addr("127.9.9.9").is_loopback() && must_addr("::1").is_loopback() && must_addr("::ffff:127.0.0.1").is_loopback(), "loopback")
+	t.assert(!must_addr("128.0.0.1").is_loopback() && !must_addr("::2").is_loopback(), "not loopback")
+	t.assert(must_addr("172.31.0.1").is_private() && must_addr("fd00::1").is_private() && !must_addr("172.32.0.1").is_private() && !must_addr("fe00::").is_private(), "private")
+	t.assert(must_addr("169.254.1.1").is_link_local() && must_addr("febf::1").is_link_local() && !must_addr("fec0::1").is_link_local(), "link-local")
+	t.assert(must_addr("239.0.0.1").is_multicast() && must_addr("ff02::1").is_multicast() && !must_addr("240.0.0.1").is_multicast(), "multicast")
+	t.assert(must_addr("::").is_unspecified() && must_addr("0.0.0.0").is_unspecified() && !Addr.none.is_unspecified(), "unspecified")
+}
+
+type Config struct {
+	pub listen  AddrPort
+	pub gateway Addr
+	pub allow   []Prefix
+}
+
+fn test_json(t *testing.T) void {
+	text := "{\"listen\":\"[::1]:80\",\"gateway\":\"192.0.2.1\",\"allow\":[\"10.0.0.0/8\",\"::/0\"]}"
+	config, err := json.decode<Config>([]u8(text))
+	t.assert(err == nil && config.listen.port == 80 && len(config.allow) == 2, "decode")
+	out, err := json.marshal_string(&config)
+	t.assert(err == nil && out == text, "encode")
+	empty := Config{allow: []Prefix{{}}}
+	out, err = json.marshal_string(&empty)
+	t.assert(err == nil && out == "{\"listen\":null,\"gateway\":null,\"allow\":[null]}", "encode zero values")
+	config, err = json.decode<Config>([]u8(out))
+	t.assert(err == nil && !config.gateway.is_valid() && !config.allow[0].is_valid(), "decode null")
+	config, err = json.decode<Config>([]u8("{\"allow\":[\"10.0.0.0\\/8\"]}"))
+	t.assert(err == nil && config.allow[0].string() == "10.0.0.0/8", "escaped slash")
+	for _, bad := range []str{"{\"gateway\":1}", "{\"gateway\":\"\"}", "{\"listen\":\"::1\"}", "{\"allow\":[\"10.0.0.0\"]}"} {
+		_, err := json.decode<Config>([]u8(bad))
+		t.assert(err != nil, "rejects " + bad)
+	}
+}
+
+fn test_fuzz_parsers(t *testing.T) void {
+	seeds := [][]u8{}
+	for _, text := range []str{"192.0.2.1", "2001:db8::1:0:192.0.2.1", "1:2:3:4:5:6:7:8", "10.0.0.0/8", "2001:db8::/32", "[fe80::1%2]:443"} {
+		seeds = append(seeds, []u8(text))
+	}
+	t.fuzz(seeds, data => {
+		text := str(data)
+		// Whatever is accepted has a text form that means the same.
+		if a, err := parse_addr(text); err == nil && must_addr(a.string()) != a {
+			panic("address")
+		}
+		if p, err := parse_prefix(text); err == nil && !must_prefix(p.string()).equal(p) {
+			panic("prefix")
+		}
+		if a, err := parse_addr_port(text); err == nil {
+			back, err := parse_addr_port(a.string())
+			if err != nil || !back.equal(a) {
+				panic("address and port")
+			}
+		}
+	})
+}
