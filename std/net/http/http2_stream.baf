@@ -295,10 +295,7 @@ fn (c *Http2Conn) send_headers(st *Http2Stream, fields []hpack.Field, data []u8,
 	c.write_mu.lock()
 	n := 0
 	if len(data) > 0 {
-		n = len(data)
-		if n > http2_chunk_size {
-			n = http2_chunk_size
-		}
+		n = one_http2_write(len(data))
 		c.mu.lock()
 		n = c.take_window_locked(st, n)
 		c.mu.unlock()
@@ -315,6 +312,7 @@ fn (c *Http2Conn) send_headers(st *Http2Stream, fields []hpack.Field, data []u8,
 	for _, f := range fields {
 		c.block = c.encoder.append_field(c.block, f)
 	}
+	c.reserve_out(len(c.block) + n + http2_write_frames * h2.frame_header_size)
 	c.out = h2.append_headers(c.out[:0], st.id, c.block, ends && len(data) == 0, h2.default_max_frame_size)
 	if n > 0 {
 		c.out = append_http2_data(c.out, st.id, data[:n], is_last)
@@ -327,13 +325,35 @@ fn (c *Http2Conn) send_headers(st *Http2Stream, fields []hpack.Field, data []u8,
 	return c.send_data(st, data[n:], ends)
 }
 
+// Returns how many of n bytes to send in one write.
+fn one_http2_write(n i64) i64 {
+	if n > http2_write_frames * http2_chunk_size {
+		return http2_write_frames * http2_chunk_size
+	}
+	return n
+}
+
+// Appends data in as many DATA frames as it takes, at least one.
 fn append_http2_data(dst []u8, stream i64, data []u8, is_last bool) []u8 {
+	for len(data) > http2_chunk_size {
+		dst = h2.append_frame_header(dst, http2_chunk_size, h2.frame_data, 0, stream)
+		dst = append(dst, ...data[:http2_chunk_size])
+		data = data[http2_chunk_size:]
+	}
 	flags := u8(0)
 	if is_last {
 		flags = h2.flag_end_stream
 	}
 	dst = h2.append_frame_header(dst, len(data), h2.frame_data, flags, stream)
 	return append(dst, ...data)
+}
+
+// Makes room for n bytes in out, with write_mu held.
+fn (c *Http2Conn) reserve_out(n i64) void {
+	if n > cap(c.out) && n >= min_pooled_buffer && n <= max_pooled_buffer {
+		buffer_pool.put(c.out)
+		c.out = buffer_pool.get(n)
+	}
 }
 
 // Sends data as far as the client allows, waiting for the rest. ends says
@@ -350,17 +370,14 @@ fn (c *Http2Conn) send_data(st *Http2Stream, data []u8, ends bool) error {
 				until = deadline_after(time.monotonic_now(), c.limits.stall_ns)
 				left_in_step = write_step
 			}
-			want := len(data)
-			if want > http2_chunk_size {
-				want = http2_chunk_size
-			}
-			n = try c.take_window(st, want, until)
+			n = try c.take_window(st, one_http2_write(len(data)), until)
 			left_in_step -= n
 		}
 		is_last := ends && n == len(data)
 		c.write_mu.lock()
 		err := c.begin_frame(st, is_last)
 		if err == nil {
+			c.reserve_out(n + http2_write_frames * h2.frame_header_size)
 			c.out = append_http2_data(c.out[:0], st.id, data[:n], is_last)
 			err = c.write_locked(c.out)
 		} else {
@@ -392,7 +409,7 @@ type Http2Response struct {
 	headers        Header
 	// The fields to send, from write_header on.
 	fields         []hpack.Field
-	body           bytes.Buffer
+	body           BodyBuffer
 	status         i64
 	size           i64
 	head_only      bool
@@ -466,7 +483,8 @@ fn (w *Http2Response) write(data []u8) (i64, error) {
 		}
 		return len(data), nil
 	}
-	return w.body.write(data)
+	w.body.write(data)
+	return len(data), nil
 }
 
 // Sends the header block with the body so far. length is that of the whole
@@ -480,10 +498,9 @@ fn (w *Http2Response) start(length i64, ends bool) error {
 	}
 	w.is_started = true
 	w.is_ended = ends
-	body := w.body.bytes()
-	w.err = w.stream.conn.send_headers(w.stream, w.fields, body, ends)
+	w.err = w.stream.conn.send_headers(w.stream, w.fields, w.body.buf, ends)
 	w.fields = nil
-	w.body = {}
+	w.body.release()
 	return w.err
 }
 

@@ -1,0 +1,89 @@
+import (
+	"io"
+	"net/http/internal/h2"
+	"strconv"
+	"strings"
+	"task"
+	"testing"
+)
+
+fn test_buffer_pool(t *testing.T) void {
+	var p BufferPool
+	first := p.get(min_pooled_buffer + 1)
+	t.assert(len(first) == 0 && cap(first) == 2 * min_pooled_buffer, "the next size up")
+	first = append(first, 1, 2, 3)
+	p.put(first)
+	t.assert(p.size == 2 * min_pooled_buffer, "kept")
+	t.assert(cap(p.get(1)) == min_pooled_buffer && p.size == 2 * min_pooled_buffer, "other sizes are left alone")
+	again := p.get(2 * min_pooled_buffer)
+	t.assert(len(again) == 0 && &again[:1][0] == &first[0] && p.size == 0, "reused, and empty")
+
+	p.put(nil)
+	p.put(make([]u8, 0, min_pooled_buffer / 2))
+	p.put(make([]u8, 0, min_pooled_buffer + 8))
+	p.put(make([]u8, 0, 2 * max_pooled_buffer))
+	t.assert(p.size == 0, "only its own sizes")
+	for range 20 {
+		p.put(p.get(1))
+		p.put(make([]u8, 0, max_pooled_buffer))
+	}
+	t.assert(p.size <= max_pooled_bytes && p.size > max_pooled_bytes - max_pooled_buffer, "bounded")
+}
+
+// Bodies of every size, in pieces of every size, arrive as they were written
+// although the buffers behind them are shared.
+fn test_large_responses_share_buffers(t *testing.T) void {
+	mux := new_serve_mux()
+	_ = mux.get("/{fill}/{size}/{piece}", (w, r) => {
+		size, _ := strconv.atoi(r.path_value("size"))
+		piece, _ := strconv.atoi(r.path_value("piece"))
+		data := []u8(strings.repeat(r.path_value("fill"), size))
+		for len(data) > 0 {
+			n := piece
+			if n > len(data) {
+				n = len(data)
+			}
+			_, _ = w.write(data[:n])
+			data = data[n:]
+		}
+	})
+	sizes := []i64{100, 32767, 32768, 65500, 65536, 262144, 1048576, 1048577, 2100000}
+	with_https_server(t, &Server{handler: mux}, addr => {
+		return task.scope((scope task.Scope) error => {
+			for worker := 0; worker < 6; worker++ {
+				scope.spawn(() error => {
+					fill := strconv.itoa(worker)
+					c := try dial_http2(addr, {{id: h2.setting_initial_window_size, value: 1 << 30}})
+					defer c.conn.close()
+					try c.send(h2.append_window_update(nil, 0, 1 << 30))
+					for i, size := range sizes {
+						piece := []i64{1000000000, 5000, 40000}[(i + worker) % 3]
+						r := try c.get(2 * i + 1, "/" + fill + "/" + strconv.itoa(size) + "/" + strconv.itoa(piece))
+						t.assert(r.status == "200" && r.body.string() == strings.repeat(fill, size), "body of " + strconv.itoa(size))
+					}
+					return nil
+				})
+			}
+			return nil
+		})
+	})
+	with_client_server(t, &Server{handler: mux}, addr => {
+		return task.scope((scope task.Scope) error => {
+			for worker := 0; worker < 6; worker++ {
+				scope.spawn(() error => {
+					fill := strconv.itoa(worker)
+					client := &Client{}
+					defer client.close_idle()
+					for i, size := range sizes {
+						piece := []i64{1000000000, 5000, 40000}[(i + worker) % 3]
+						r := try client.get(addr + "/" + fill + "/" + strconv.itoa(size) + "/" + strconv.itoa(piece))
+						body := try io.read_all(r.body)
+						t.assert(str(body) == strings.repeat(fill, size), "body of " + strconv.itoa(size))
+					}
+					return nil
+				})
+			}
+			return nil
+		})
+	})
+}

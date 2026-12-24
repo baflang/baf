@@ -1,0 +1,89 @@
+import (
+	"sync"
+)
+
+// Large buffers get new pages from the kernel, which clears them first. For a
+// response that is written once, this costs more than everything else, so
+// responses share a few buffers. Connections do not keep them, since most
+// connections are idle.
+const min_pooled_buffer i64 = 32 * 1024
+const max_pooled_buffer i64 = 1024 * 1024
+const max_pooled_bytes i64 = 8 * 1024 * 1024
+
+type BufferPool struct {
+	mu   sync.Mutex
+	// Empty buffers whose capacity is min_pooled_buffer, twice that, and so on.
+	free [6][][]u8
+	size i64
+}
+
+var buffer_pool BufferPool
+
+// Returns the index in BufferPool.free for buffers of at least n bytes, and
+// their capacity.
+fn pooled_size(n i64) (i64, i64) {
+	class := 0
+	size := min_pooled_buffer
+	for size < n {
+		size *= 2
+		class++
+	}
+	return class, size
+}
+
+// Returns an empty buffer that holds at least n bytes, which must be at most
+// max_pooled_buffer.
+fn (p *BufferPool) get(n i64) []u8 {
+	class, size := pooled_size(n)
+	p.mu.lock()
+	free := p.free[class]
+	if last := len(free) - 1; last >= 0 {
+		buf := free[last]
+		free[last] = nil
+		p.free[class] = free[:last]
+		p.size -= size
+		p.mu.unlock()
+		return buf
+	}
+	p.mu.unlock()
+	return make([]u8, 0, size)
+}
+
+// Takes back a buffer that nothing uses any more. Those that did not come from
+// the pool are left to the garbage collector.
+fn (p *BufferPool) put(buf []u8) void {
+	if cap(buf) < min_pooled_buffer || cap(buf) > max_pooled_buffer {
+		return
+	}
+	class, size := pooled_size(cap(buf))
+	if size != cap(buf) {
+		return
+	}
+	p.mu.lock()
+	if p.size + size <= max_pooled_bytes {
+		p.free[class] = append(p.free[class], buf[:0])
+		p.size += size
+	}
+	p.mu.unlock()
+}
+
+// The part of a response's body that is not sent yet.
+type BodyBuffer struct {
+	buf []u8
+}
+
+fn (b *BodyBuffer) write(data []u8) void {
+	need := len(b.buf) + len(data)
+	if need > cap(b.buf) && need >= min_pooled_buffer && need <= max_pooled_buffer {
+		next := append(buffer_pool.get(need), ...b.buf)
+		buffer_pool.put(b.buf)
+		b.buf = next
+	}
+	b.buf = append(b.buf, ...data)
+}
+
+// Discards the contents and gives the storage back.
+fn (b *BodyBuffer) release() void {
+	buffer_pool.put(b.buf)
+	b.buf = nil
+}
