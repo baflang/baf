@@ -1,0 +1,577 @@
+// `t.equal`: comparing values of any type and showing how they differ.
+
+import (
+	"source"
+	"sys"
+)
+
+extern fn baf_rt_format_f64(value f64, verb u8, prec i64, dst u64, capacity i64) i64
+
+type Equaler<V> interface {
+	equal(other V) bool
+}
+
+type Failure interface {
+	error() str
+}
+
+// Marks the test as failed if got is not equal to want. Writes msg to standard
+// error, after the file and line of the call, and shows both values, or for
+// large ones the lines in which they differ.
+//
+// This compares the contents of slices, maps, arrays, pointers and structs. A type
+// with a method `equal(V) bool` is compared with that. Structs with private fields
+// need one: without it the test fails, as this cannot read such fields. Nil slices and maps are equal to empty ones, and NaN is equal to
+// itself. Functions are equal only if both are nil. Enums with payloads, and values
+// in interfaces other than `[]any` and `map[str]any`, are compared with `==`.
+@source.track_caller()
+pub fn (self *T) equal<V>(got V, want V, msg str) void {
+	var c Comparison
+	if c.equal(got, want) {
+		return
+	}
+	self.failed = true
+	if c.private_field != "" {
+		write_message(
+			source.caller(),
+			msg + "\n        cannot compare a struct with the private field '" + c.private_field +
+			"': its type needs a method equal",
+		)
+		return
+	}
+	write_message(source.caller(), msg + describe_difference(got, want))
+}
+
+// A comparison that is under way.
+type Comparison struct {
+	// Pairs of pointers to the objects that contain the current one. Such
+	// a pair is taken as equal, since any difference is found where it started.
+	active        []any
+	// The first private field that it came to.
+	private_field str
+}
+
+fn (c *Comparison) equal<V>(a V, b V) bool {
+	comptime if is_ptr<V>() {
+		if a == nil || b == nil || a == b {
+			return a == b
+		}
+		var x any = a
+		var y any = b
+		for i := 0; i < len(c.active); i += 2 {
+			if c.active[i] == x && c.active[i + 1] == y {
+				return true
+			}
+		}
+		comptime if implements<V, Equaler<V>>() {
+			var e Equaler<V> = a
+			return e.equal(b)
+		} else {
+			c.active = append(c.active, x, y)
+			is_equal := c.equal(*a, *b)
+			c.active = c.active[:len(c.active) - 2]
+			return is_equal
+		}
+	} else comptime if is_interface<V>() || is_same<V, any>() {
+		return c.equal_dynamic(a, b)
+	} else comptime if implements<V, Equaler<V>>() {
+		var e Equaler<V> = a
+		return e.equal(b)
+	} else comptime if implements<*V, Equaler<*V>>() {
+		var e Equaler<*V> = &a
+		return e.equal(&b)
+	} else comptime if is_float<V>() {
+		return a == b || a != a && b != b
+	} else comptime if is_bool<V>() || is_int<V>() || is_string<V>() || is_enum<V>() {
+		return a == b
+	} else comptime if is_slice<V>() || is_array<V>() {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range len(a) {
+			if !c.equal(a[i], b[i]) {
+				return false
+			}
+		}
+		return true
+	} else comptime if is_map<V>() {
+		if len(a) != len(b) {
+			return false
+		}
+		for key, value := range a {
+			other, ok := b[key]
+			if !ok || !c.equal(value, other) {
+				return false
+			}
+		}
+		return true
+	} else comptime if is_struct<V>() {
+		comptime for f := range fields_of<V>() {
+			comptime if f.is_pub {
+				if !c.equal(f.get(&a), f.get(&b)) {
+					return false
+				}
+			} else {
+				c.private_field = f.name
+				return false
+			}
+		}
+		return true
+	} else {
+		return a == nil && b == nil
+	}
+}
+
+fn (c *Comparison) equal_dynamic(a any, b any) bool {
+	// The dynamic types of parsed documents, which == panics on.
+	if x, ok := unbox<[]any>(a); ok {
+		y, is_same_type := unbox<[]any>(b)
+		return is_same_type && c.equal(x, y)
+	}
+	if x, ok := unbox<map[str]any>(a); ok {
+		y, is_same_type := unbox<map[str]any>(b)
+		return is_same_type && c.equal(x, y)
+	}
+	return a == b
+}
+
+// Writes values as text that resembles literals.
+type Printer struct {
+	out     []u8
+	// Puts each element on a line of its own.
+	is_tall bool
+	indent  i64
+	// Pointers to the objects that contain the current one.
+	active  []any
+}
+
+fn (p *Printer) text(s str) void {
+	p.out = append(p.out, ...s)
+}
+
+fn (p *Printer) open(bracket str) void {
+	p.text(bracket)
+	p.indent++
+}
+
+// Begins the element at index i of a list.
+fn (p *Printer) next(i i64) void {
+	if p.is_tall {
+		p.new_line()
+	} else if i > 0 {
+		p.text(", ")
+	}
+}
+
+fn (p *Printer) new_line() void {
+	p.text("\n")
+	for range p.indent {
+		p.text("  ")
+	}
+}
+
+fn (p *Printer) close(bracket str, count i64) void {
+	p.indent--
+	if p.is_tall && count > 0 {
+		p.new_line()
+	}
+	p.text(bracket)
+}
+
+fn (p *Printer) show<V>(v V) void {
+	comptime if is_ptr<V>() {
+		if v == nil {
+			p.text("nil")
+			return
+		}
+		p.text("&")
+		var pointer any = v
+		for _, outer := range p.active {
+			if outer == pointer {
+				p.text("(a value that contains this)")
+				return
+			}
+		}
+		p.active = append(p.active, pointer)
+		p.show(*v)
+		p.active = p.active[:len(p.active) - 1]
+	} else comptime if is_interface<V>() || is_same<V, any>() {
+		p.show_dynamic(v)
+	} else comptime if is_bool<V>() {
+		if v {
+			p.text("true")
+		} else {
+			p.text("false")
+		}
+	} else comptime if is_float<V>() {
+		var digits [64]u8
+		n := baf_rt_format_f64(f64(v), 'g', -1, sys.slice_data_addr(digits[:]), len(digits))
+		p.out = append(p.out, ...digits[:n])
+	} else comptime if is_int<V>() {
+		comptime if is_signed<V>() {
+			p.out = append_int(p.out, i64(v))
+		} else {
+			p.out = append_uint(p.out, u64(v))
+		}
+	} else comptime if is_string<V>() {
+		p.text("\"")
+		p.out = append_escaped(p.out, v)
+		p.text("\"")
+	} else comptime if is_enum<V>() {
+		p.show_enum(v)
+	} else comptime if is_same<V, []u8>() {
+		p.show_bytes(v)
+	} else comptime if is_slice<V>() || is_array<V>() {
+		p.open("[")
+		for i := range len(v) {
+			p.next(i)
+			p.show(v[i])
+		}
+		p.close("]", len(v))
+	} else comptime if is_map<V>() {
+		p.show_map(v)
+	} else comptime if is_struct<V>() {
+		p.open("{")
+		count := 0
+		comptime for f := range fields_of<V>() {
+			p.next(count)
+			p.text(f.name + ": ")
+			comptime if f.is_pub {
+				p.show(f.get(&v))
+			} else {
+				p.text("(private)")
+			}
+			count++
+		}
+		p.close("}", count)
+	} else {
+		if v == nil {
+			p.text("nil")
+		} else {
+			p.text("a function")
+		}
+	}
+}
+
+fn (p *Printer) show_dynamic(v any) void {
+	if v == nil {
+		p.text("nil")
+		return
+	}
+	switch type e := v {
+	case Failure:
+		p.text("error ")
+		p.show(e.error())
+	case []any:
+		p.show(e)
+	case map[str]any:
+		p.show(e)
+	case str:
+		p.show(e)
+	case i64:
+		p.show(e)
+	case f64:
+		p.show(e)
+	case bool:
+		p.show(e)
+	default:
+		p.text("a value in an interface")
+	}
+}
+
+fn (p *Printer) show_enum<V>(v V) void {
+	p.text("." + v.name())
+	comptime for variant := range variants_of<V>() {
+		comptime if variant.has_payload {
+			if v.name() == variant.name {
+				p.text("(...)")
+			}
+		}
+	}
+}
+
+type MapEntry struct {
+	key  str
+	text str
+}
+
+// Shows a map in the order of its keys.
+fn (p *Printer) show_map<K comparable, E>(m map[K]E) void {
+	entries := make([]MapEntry, 0, len(m))
+	for key, value := range m {
+		inner := Printer{is_tall: p.is_tall, indent: p.indent + 1, active: p.active}
+		inner.show(key)
+		key_len := len(inner.out)
+		inner.text(": ")
+		inner.show(value)
+		text := str(inner.out)
+		entries = append(entries, MapEntry{key: text[:key_len], text: text})
+	}
+	// Shorter integers come first, so that 9 comes before 10.
+	is_less := (a str, b str) => {
+		comptime if is_int<K>() {
+			if len(a) != len(b) {
+				return len(a) < len(b)
+			}
+		}
+		return a < b
+	}
+	for gap := len(entries) / 2; gap > 0; gap = gap / 2 {
+		for i := gap; i < len(entries); i++ {
+			entry := entries[i]
+			j := i
+			for j >= gap && is_less(entry.key, entries[j - gap].key) {
+				entries[j] = entries[j - gap]
+				j -= gap
+			}
+			entries[j] = entry
+		}
+	}
+	p.open("{")
+	for i, entry := range entries {
+		p.next(i)
+		p.text(entry.text)
+	}
+	p.close("}", len(entries))
+}
+
+// Shows bytes in hexadecimal and, with 16 of them on a line, as text.
+fn (p *Printer) show_bytes(b []u8) void {
+	const hex = "0123456789abcdef"
+	p.open("[")
+	for start := 0; start < len(b); start += 16 {
+		if p.is_tall {
+			p.new_line()
+		} else if start > 0 {
+			p.text(" ")
+		}
+		for i := start; i < start + 16; i++ {
+			if i < len(b) {
+				if i > start {
+					p.text(" ")
+				}
+				p.out = append(p.out, hex[b[i] >> 4], hex[b[i] & 15])
+			} else if p.is_tall {
+				p.text("   ")
+			}
+		}
+		if p.is_tall {
+			p.text("  ")
+			for i := start; i < start + 16 && i < len(b); i++ {
+				if b[i] >= ' ' && b[i] < 0x7f {
+					p.out = append(p.out, b[i])
+				} else {
+					p.text(".")
+				}
+			}
+		}
+	}
+	p.close("]", len(b))
+}
+
+// Returns the length of the UTF-8 character at the start of s, or 0 if that is
+// malformed.
+fn char_len(s str) i64 {
+	n := 0
+	switch {
+	case s[0] < 0x80:
+		n = 1
+	case s[0] < 0xc2:
+		n = 0
+	case s[0] < 0xe0:
+		n = 2
+	case s[0] < 0xf0:
+		n = 3
+	case s[0] < 0xf5:
+		n = 4
+	}
+	for i := 1; i < n; i++ {
+		if i >= len(s) || s[i] & 0xc0 != 0x80 {
+			return 0
+		}
+	}
+	return n
+}
+
+fn append_escaped(dst []u8, s str) []u8 {
+	const hex = "0123456789abcdef"
+	for i := 0; i < len(s); {
+		c := s[i]
+		n := char_len(s[i:])
+		switch {
+		case c == '\n':
+			dst = append(dst, ..."\\n")
+		case c == '\r':
+			dst = append(dst, ..."\\r")
+		case c == '\t':
+			dst = append(dst, ..."\\t")
+		case c == '"' || c == '\\':
+			dst = append(dst, '\\', c)
+		case n == 0 || c < ' ' || c == 0x7f:
+			dst = append(dst, '\\', 'x', hex[c >> 4], hex[c & 15])
+			n = 1
+		default:
+			dst = append(dst, ...s[i:i + n])
+		}
+		i += n
+	}
+	return dst
+}
+
+fn show_value<V>(v V, is_tall bool) str {
+	p := Printer{is_tall: is_tall}
+	p.show(v)
+	return str(p.out)
+}
+
+// The longest value that is shown on one line.
+const max_wide_len i64 = 72
+
+// Returns the text after the message of a failed comparison.
+fn describe_difference<V>(got V, want V) str {
+	comptime if is_string<V>() {
+		if has_line_break(got) && has_line_break(want) {
+			return " (-want +got):" + diff_lines(escaped_lines(want), escaped_lines(got))
+		}
+	}
+	got_text := show_value(got, false)
+	want_text := show_value(want, false)
+	if got_text == want_text {
+		return "\n        got a value that differs, but looks the same: " + got_text
+	}
+	if len(got_text) > max_wide_len || len(want_text) > max_wide_len {
+		got_lines := split_lines(show_value(got, true))
+		want_lines := split_lines(show_value(want, true))
+		if len(got_lines) > 1 && len(want_lines) > 1 {
+			return " (-want +got):" + diff_lines(want_lines, got_lines)
+		}
+	}
+	return "\n        got:  " + got_text + "\n        want: " + want_text
+}
+
+fn has_line_break(s str) bool {
+	for i := range len(s) {
+		if s[i] == '\n' {
+			return true
+		}
+	}
+	return false
+}
+
+fn split_lines(s str) []str {
+	lines := []str{}
+	start := 0
+	for i := range len(s) {
+		if s[i] == '\n' {
+			lines = append(lines, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(lines, s[start:])
+}
+
+fn escaped_lines(s str) []str {
+	lines := split_lines(s)
+	for i, line := range lines {
+		lines[i] = str(append_escaped(nil, line))
+	}
+	return lines
+}
+
+// The number of equal lines to show before and after those that differ.
+const diff_context i64 = 3
+// The most pairs of lines to compare for the shortest difference.
+const max_diff_pairs i64 = 4000000
+
+// Returns the lines that differ between a and b, those of a after a '-' and
+// those of b after a '+'.
+fn diff_lines(a []str, b []str) str {
+	marks, lines := match_lines(a, b)
+	out := []u8{}
+	shown := 0
+	for i, mark := range marks {
+		is_near := false
+		for j := i - diff_context; j <= i + diff_context; j++ {
+			is_near = is_near || j >= 0 && j < len(marks) && marks[j] != ' '
+		}
+		if !is_near {
+			continue
+		}
+		if i > shown {
+			out = append(out, ..."\n        ...")
+		}
+		out = append(out, ..."\n        ")
+		out = append(out, mark, ' ')
+		out = append(out, ...lines[i])
+		shown = i + 1
+	}
+	if shown < len(marks) {
+		out = append(out, ..."\n        ...")
+	}
+	return str(out)
+}
+
+// Merges a and b into lines that are in both, marked with ' ', only in a,
+// marked with '-', and only in b, marked with '+'.
+fn match_lines(a []str, b []str) ([]u8, []str) {
+	marks := []u8{}
+	lines := []str{}
+	start := 0
+	for start < len(a) && start < len(b) && a[start] == b[start] {
+		marks = append(marks, ' ')
+		lines = append(lines, a[start])
+		start++
+	}
+	a_end := len(a)
+	b_end := len(b)
+	for a_end > start && b_end > start && a[a_end - 1] == b[b_end - 1] {
+		a_end--
+		b_end--
+	}
+
+	// common[i * width + j] is the largest number of lines that a[start + i:a_end]
+	// and b[start + j:b_end] have in common in the same order.
+	rows := a_end - start
+	columns := b_end - start
+	width := columns + 1
+	var common []i32
+	if rows * columns <= max_diff_pairs {
+		common = make([]i32, (rows + 1) * width)
+		for i := rows - 1; i >= 0; i-- {
+			for j := columns - 1; j >= 0; j-- {
+				best := common[(i + 1) * width + j]
+				if a[start + i] == b[start + j] {
+					best = common[(i + 1) * width + j + 1] + 1
+				} else if common[i * width + j + 1] > best {
+					best = common[i * width + j + 1]
+				}
+				common[i * width + j] = best
+			}
+		}
+	}
+	i := 0
+	j := 0
+	for i < rows || j < columns {
+		if common != nil && i < rows && j < columns && a[start + i] == b[start + j] {
+			marks = append(marks, ' ')
+			lines = append(lines, a[start + i])
+			i++
+			j++
+		} else if i < rows && (j == columns || common == nil ||
+			common[(i + 1) * width + j] >= common[i * width + j + 1]) {
+			marks = append(marks, '-')
+			lines = append(lines, a[start + i])
+			i++
+		} else {
+			marks = append(marks, '+')
+			lines = append(lines, b[start + j])
+			j++
+		}
+	}
+
+	for i := a_end; i < len(a); i++ {
+		marks = append(marks, ' ')
+		lines = append(lines, a[i])
+	}
+	return marks, lines
+}

@@ -640,6 +640,7 @@ Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally fol
 Pass `--no-recursive` to run the suite in a single package directory without searching its subdirectories.
 
 - `baf test` runs non-generic `test_` functions in `*.test.baf` that return `void`. A test can take a test context or declare no parameters.
+- A test that takes a context can end itself with `t.skip(reason)`, and run others within it with `t.run(name, f)`. Those that fail or are skipped are named, as `test/subtest`. The totals count a skipped test as neither passed nor failed, and do not count subtests.
 - Tests run with the path of the compiler in the environment variable `BAF` and the build profile, `debug` or `optimized`, in `BAF_PROFILE`.
 - `baf bench` runs non-generic `bench_` functions in `*.bench.baf` that take a benchmark context and return `void`. It also supports existing benchmarks in `*.test.baf`. Results report elapsed nanoseconds, bytes allocated, and allocations per operation using cumulative Baf heap accounting.
 - By convention, a suite file is named after the file that holds the code it tests or benchmarks and sits beside it in the same package: tests of `parse_float.baf` go in `parse_float.test.baf`, and its benchmarks in `parse_float.bench.baf`.

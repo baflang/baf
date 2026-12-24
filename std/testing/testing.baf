@@ -1,17 +1,51 @@
-//! Test contexts and assertions for tests run by `baf test`.
+//! Test contexts, comparisons and subtests for tests run by `baf test`.
 //!
 //! In a `*.test.baf` file, declare `fn test_name(t *testing.T) void` to
 //! receive a context. A test can also use `fn test_name() void`.
+//!
+//! ```baf
+//! import (
+//!     "os"
+//!     "testing"
+//! )
+//!
+//! fn test_square(t *testing.T) void {
+//!     t.assert(square(3) > 0, "squares are positive")
+//!     t.equal(square(3), 9, "square of 3")
+//!
+//!     for name, input := range map[str]i64{"zero": 0, "negative": -2} {
+//!         t.run(name, t => {
+//!             t.equal(square(input), input * input, "square")
+//!         })
+//!     }
+//! }
+//!
+//! fn test_save(t *testing.T) void {
+//!     path := t.temp_dir() + "/out.txt" // removed when the test ends
+//!     t.equal(os.write_file(path, []u8("text"), 0x1a4), nil, "write")
+//! }
+//! ```
 
 import (
 	"source"
 	"sys"
 )
 
+// Calls f, up to a panic or a skip in it. Returns whether it panicked.
+extern fn baf_rt_test_contain(f fn() void) bool
+extern fn baf_rt_test_stop() void
+extern fn baf_rt_test_note_skipped() void
+
 // T is the context passed to a test. It records whether the test failed.
 pub type T struct {
 	// Whether the test has failed.
-	pub failed bool
+	pub failed    bool
+	name          str
+	is_skipped    bool
+	skip_reason   str
+	is_in_subtest bool
+	// What `cleanup` was called with.
+	cleanups      []fn() void
 }
 
 // Marks the test as failed and writes a nonempty msg to standard error,
@@ -20,14 +54,7 @@ pub type T struct {
 pub fn (self *T) error(msg str) void {
 	self.failed = true
 	if len(msg) > 0 {
-		loc := source.caller()
-		_ = sys.write(sys.stderr, "    ")
-		_ = sys.write(sys.stderr, loc.file)
-		_ = sys.write(sys.stderr, ":")
-		write_line_number(loc.line)
-		_ = sys.write(sys.stderr, ": ")
-		_ = sys.write(sys.stderr, msg)
-		_ = sys.write(sys.stderr, "\n")
+		write_message(source.caller(), msg)
 	}
 }
 
@@ -40,17 +67,101 @@ pub fn (self *T) assert(cond bool, msg str) void {
 	}
 }
 
-fn write_line_number(n i32) void {
-	var digits [10]u8
+// Ends the test at once without a result, for reason: say, because the machine
+// lacks something that it needs. `baf test` counts it as skipped, unless it has
+// already failed. Deferred calls and cleanups run. Only the test's own task can
+// skip it, and not while tasks that it started are running.
+pub fn (self *T) skip(reason str) void {
+	if self.is_in_subtest {
+		panic("testing: skip called on a test while its subtest runs")
+	}
+	self.is_skipped = true
+	self.skip_reason = reason
+	baf_rt_test_stop()
+}
+
+// Calls f as a test of its own with a new context, and returns whether it did
+// not fail. If it fails, so does this test, which continues in any case. A panic
+// in f also ends only the subtest, unless tasks that the test started are running.
+//
+// `baf test` names the subtests that fail or are skipped, after the name of this
+// test, but counts them as a part of it.
+pub fn (self *T) run(name str, f fn(*T) void) bool {
+	sub := begin_test(self.name + "/" + name)
+	was_in_subtest := self.is_in_subtest
+	self.is_in_subtest = true
+	sub.finish(baf_rt_test_contain(() => f(sub)))
+	self.is_in_subtest = was_in_subtest
+	if sub.failed {
+		self.failed = true
+		_ = sys.write(sys.stdout, "✗ " + sub.name + "\n")
+	}
+	return !sub.failed
+}
+
+// Calls f when the test ends, even if it panics or is skipped, and after the
+// tasks that a test other than a subtest started. The last f runs first. Unlike
+// with `defer`, a helper function can clean up what it made for its caller.
+pub fn (self *T) cleanup(f fn() void) void {
+	self.cleanups = append(self.cleanups, f)
+}
+
+// Runs the cleanups, and reports a test that was skipped.
+fn (self *T) finish(panicked bool) void {
+	self.failed = self.failed || panicked
+	for len(self.cleanups) > 0 {
+		last := len(self.cleanups) - 1
+		f := self.cleanups[last]
+		self.cleanups = self.cleanups[:last]
+		if baf_rt_test_contain(f) {
+			self.failed = true
+		}
+	}
+	if self.is_skipped && !self.failed {
+		_ = sys.write(sys.stdout, "○ " + self.name + " (skipped: " + self.skip_reason + ")\n")
+	}
+}
+
+// Returns the context for a test. The code that the compiler makes for
+// `baf test` calls this before each test, and `finish_test` after it.
+fn begin_test(name str) *T {
+	return &T{name: name}
+}
+
+// Returns whether the test failed.
+fn finish_test(t *T, panicked bool) bool {
+	t.finish(panicked)
+	if t.is_skipped && !t.failed {
+		baf_rt_test_note_skipped()
+	}
+	return t.failed
+}
+
+fn write_message(loc source.Location, msg str) void {
+	_ = sys.write(sys.stderr, "    " + loc.file + ":" + int_text(i64(loc.line)) + ": " + msg + "\n")
+}
+
+fn int_text(n i64) str {
+	return str(append_int(nil, n))
+}
+
+fn append_int(dst []u8, n i64) []u8 {
+	if n < 0 {
+		return append_uint(append(dst, '-'), 0 - u64(n))
+	}
+	return append_uint(dst, u64(n))
+}
+
+fn append_uint(dst []u8, n u64) []u8 {
+	var digits [20]u8
 	i := len(digits)
-	v := n
 	for {
 		i--
-		digits[i] = u8('0') + u8(v % 10)
-		v /= 10
-		if v == 0 {
+		digits[i] = u8('0') + u8(n % 10)
+		n /= 10
+		if n == 0 {
 			break
 		}
 	}
-	_ = sys.write(sys.stderr, str(digits[i:]))
+	return append(dst, ...digits[i:])
 }

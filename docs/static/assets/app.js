@@ -25,7 +25,7 @@
     { title: "Structured Concurrency (task)", page: "Guide", url: "./guide/#concurrency", desc: "task.scope, task.with_timeout, task.supervise, task.shield, s.spawn, M:N netpoller." },
     { title: "Dates, Times & Time Zones", page: "Guide", url: "./guide/#time", desc: "time.Date, DateTime, strftime layouts, parse_duration, and zones with time/tz." },
     { title: "Memory & Garbage Collection", page: "Guide", url: "./guide/#gc", desc: "Precise shadow-stack mark-and-sweep GC, escape analysis, BafGcFrame." },
-    { title: "Testing & Benchmarking", page: "Guide", url: "./guide/#testing", desc: "xxx.test.baf and xxx.bench.baf files, testing.T, bench.B, baf test, baf bench." },
+    { title: "Testing & Benchmarking", page: "Guide", url: "./guide/#testing", desc: "xxx.test.baf and xxx.bench.baf files, testing.T, t.equal, subtests, t.temp_dir, t.skip, bench.B, baf test, baf bench." },
     { title: "Strings, Slices & Iterators", page: "Guide", url: "./guide/#collections", desc: "slices.sort, binary_search, compact, cmp.compare, iter.map, filter, take, zip, collect, strings.fields, replace, lines." },
     { title: "Automatic HTTPS", page: "Guide", url: "./autocert/", desc: "Deploy net/acme/autocert: challenges, firewalls, staging, rate limits, certbot migration." },
     { title: "Language Specification", page: "Spec", url: "./spec/", desc: "Formal specification of Baf lexical rules, types, operators, runtime, and CLI." },

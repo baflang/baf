@@ -706,7 +706,47 @@ Directory searches skip hidden subdirectories, directory symlinks, and nested pr
 import "testing"
 
 fn test_addition(t *testing.T) void {
-    t.assert(2 + 2 == 4, "2 + 2 should be 4")
+    t.assert(2 + 2 > 3, "2 + 2 should be more than 3")
+    t.equal(2 + 2, 4, "2 + 2")
+}
+```
+
+`t.equal(got, want, message)` compares values of any type by their contents and shows both if they differ. For long values it shows only the lines that differ:
+
+```text
+    app/users.test.baf:12: users (-want +got):
+        ...
+              name: "Ann"
+        -     age: 30
+        +     age: 31
+            }
+        ...
+```
+
+A type with a method `equal(other) bool` is compared with that. A struct with private fields needs such a method: without one, `t.equal` fails and names the field.
+
+- `t.run(name, t => { ... })` runs a subtest, which fails and can be skipped on its own.
+- `t.temp_dir()` returns a new directory that is removed when the test ends.
+- `t.cleanup(f)` calls `f` when the test ends, even after a panic.
+- `t.skip(reason)` ends a test that cannot run here. `baf test` counts it separately.
+- `t.fuzz(seeds, target)` calls `target` with mutations of the seeds to find panics.
+
+```baf title="files.test.baf"
+import (
+    "os"
+    "testing"
+)
+
+fn test_round_trip(t *testing.T) void {
+    path := t.temp_dir() + "/data"
+    for name, text := range map[str]str{"empty": "", "short": "hello"} {
+        t.run(name, t => {
+            t.equal(os.write_file(path, []u8(text), 0x180), nil, "write")
+            data, err := os.read_file(path)
+            t.equal(err, nil, "read")
+            t.equal(str(data), text, "contents")
+        })
+    }
 }
 ```
 

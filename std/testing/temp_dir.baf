@@ -1,0 +1,127 @@
+// Temporary directories. This uses system calls because `os` has tests, which
+// import this package.
+
+import "sys"
+
+const at_fdcwd i64 = -100
+const at_removedir i64 = 0x200
+const o_cloexec i64 = 0x80000
+const enoent i64 = 2
+// Where the fields of the kernel's struct linux_dirent64 are.
+const dirent_reclen_offset i64 = 16
+const dirent_name_offset i64 = 19
+
+// Returns the path of a new directory that is removed with all it contains
+// when the test ends. It is in `$TMPDIR`, or in `/tmp`. A program that ends
+// during the test leaves it behind.
+pub fn (self *T) temp_dir() str {
+	base := env_var("TMPDIR")
+	if base == "" {
+		base = "/tmp"
+	}
+	path := base + "/baf-test-" + random_name()
+	rc := sys.syscall3(sys.sys_mkdirat, u64(at_fdcwd), path_addr(c_path(path)), 0x1c0)
+	if rc < 0 {
+		panic("testing: cannot create " + path + " (errno " + int_text(-rc) + ")")
+	}
+	self.cleanup(() => {
+		if errno := remove_tree(at_fdcwd, path); errno != 0 {
+			self.failed = true
+			_ = sys.write(sys.stderr, "    cannot remove " + path + " (errno " + int_text(errno) + ")\n")
+		}
+	})
+	return path
+}
+
+// Returns the value of the environment variable name, or "".
+fn env_var(name str) str {
+	for i := range baf_os_envc() {
+		size := baf_os_env_copy(i, nil, 0)
+		if size <= len(name) {
+			continue
+		}
+		entry := make([]u8, size)
+		_ = baf_os_env_copy(i, &entry[0], size)
+		if entry[len(name)] == '=' && str(entry[:len(name)]) == name {
+			return str(entry[len(name) + 1:])
+		}
+	}
+	return ""
+}
+
+fn random_name() str {
+	raw := make([]u8, 10)
+	if sys.syscall3(sys.sys_getrandom, sys.slice_data_addr(raw), u64(len(raw)), 0) != len(raw) {
+		panic("testing: getrandom failed")
+	}
+	out := make([]u8, 0, 2 * len(raw))
+	for _, c := range raw {
+		out = append(out, "0123456789abcdef"[c >> 4], "0123456789abcdef"[c & 15])
+	}
+	return str(out)
+}
+
+fn c_path(path str) []u8 {
+	return append([]u8(path), 0)
+}
+
+fn path_addr(path []u8) u64 {
+	return sys.slice_data_addr(path)
+}
+
+// Removes the file or directory name in the directory dir with all it contains.
+// Does not follow symbolic links. Returns 0 or an error number.
+fn remove_tree(dir i64, name str) i64 {
+	path := c_path(name)
+	// This fails for directories.
+	rc := sys.syscall3(sys.sys_unlinkat, u64(dir), path_addr(path), 0)
+	if rc == 0 || rc == -enoent {
+		return 0
+	}
+	unlink_errno := -rc
+	fd := sys.syscall6(sys.sys_openat, u64(dir), path_addr(path), u64(o_cloexec), 0, 0, 0)
+	if fd < 0 {
+		return -fd
+	}
+	names, is_dir := dir_names(fd)
+	errno := i64(0)
+	for _, child := range names {
+		if child_errno := remove_tree(fd, child); child_errno != 0 {
+			errno = child_errno
+		}
+	}
+	_ = sys.syscall1(sys.sys_close, u64(fd))
+	if !is_dir {
+		return unlink_errno
+	}
+	rc = sys.syscall3(sys.sys_unlinkat, u64(dir), path_addr(path), u64(at_removedir))
+	if errno == 0 && rc < 0 {
+		errno = -rc
+	}
+	return errno
+}
+
+// Returns the names in the directory open as fd, or false if it is none.
+fn dir_names(fd i64) ([]str, bool) {
+	buf := make([]u8, 4096)
+	names := []str{}
+	n := i64(0)
+	for {
+		n = sys.syscall3(sys.sys_getdents64, u64(fd), sys.slice_data_addr(buf), u64(len(buf)))
+		if n <= 0 {
+			break
+		}
+		for at := 0; at < n; {
+			start := at + dirent_name_offset
+			stop := start
+			for buf[stop] != 0 {
+				stop++
+			}
+			if name := str(buf[start:stop]); name != "." && name != ".." {
+				names = append(names, name)
+			}
+			at += i64(buf[at + dirent_reclen_offset]) | (i64(buf[at + dirent_reclen_offset + 1]) << 8)
+		}
+	}
+	return names, n == 0
+}
