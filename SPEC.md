@@ -631,7 +631,9 @@ For `baf build`, `baf run`, and `baf check`, pass a directory to compile the pac
 
 The package loader includes ordinary files alongside files that match the build target. For example, `clock.baf` is shared, `clock.linux.baf` is shared by Linux targets, and `clock.linux_x86_64.baf` is specific to Linux x86-64. Target-specific tests and benchmarks put the target before `.test.baf` or `.bench.baf`, as in `clock.linux_aarch64.test.baf`. An explicitly named file for a different target produces an error.
 
-Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally followed by `_x86_64` or `_aarch64`. Baf builds native executables on Linux x86-64 and AArch64. The runtime assumes 4 KiB memory pages.
+Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally followed by `_x86_64` or `_aarch64`. Baf builds native executables on Linux x86-64 and AArch64, and on macOS 11 or later on Apple silicon. `BAF_TARGET` names the target if it is not the host, such as `aarch64-unknown-linux-gnu` or `arm64-apple-macosx11.0.0`.
+
+On macOS, `sys` keeps the system call numbers, constants and error numbers of Linux on AArch64, and the runtime translates them, so code that uses them runs on both. Programs that link C libraries need Apple's command line tools; other programs do not.
 
 ### 13.2 Tests & Benchmarks
 
