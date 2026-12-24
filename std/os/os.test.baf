@@ -604,3 +604,144 @@ fn test_read_at(t *testing.T) void {
 	n, err = f.read_at(buf, 0)
 	t.assert(n == 0 && err != nil, "closed")
 }
+
+fn test_write_at(t *testing.T) void {
+	path := t.temp_dir() + "/file"
+	f, err := open_file(path, o_rdwr | o_create | o_trunc, u32(0x180))
+	t.assert(err == nil, "open")
+	if err != nil {
+		return
+	}
+	_, err = f.write_string("0123456789")
+	t.assert(err == nil, "initial write")
+	pos, err := f.seek(2, seek_start)
+	t.assert(err == nil && pos == 2, "seek to 2")
+
+	// Overwrite middle without moving the file offset.
+	n, err := f.write_at([]u8("ABCD"), 3)
+	t.assert(n == 4 && err == nil, "overwrite middle")
+	pos, err = f.seek(0, seek_current)
+	t.assert(err == nil && pos == 2, "file offset unchanged")
+
+	// Empty write succeeds without modifying the file.
+	n, err = f.write_at([]u8{}, 3)
+	t.assert(n == 0 && err == nil, "empty write_at")
+
+	// Writing past EOF zero-fills the gap.
+	n, err = f.write_at([]u8("ZZ"), 12)
+	t.assert(n == 2 && err == nil, "write past eof")
+	got, err := read_file(path)
+	t.assert(err == nil && len(got) == 14, "extended length")
+	t.assert(
+		str(got[:10]) == "012ABCD789" && got[10] == 0 && got[11] == 0 && str(got[12:]) == "ZZ",
+		"file contents after write_at",
+	)
+
+	// Negative offset fails with EINVAL for both non-empty and empty slices.
+	n, err = f.write_at([]u8("x"), -1)
+	t.assert(n == 0 && has_errno(err, err_einval), "negative offset")
+	n, err = f.write_at([]u8{}, -1)
+	t.assert(n == 0 && has_errno(err, err_einval), "negative offset empty")
+
+	// Pipe has no position.
+	pr, pw, perr := pipe()
+	t.assert(perr == nil, "pipe")
+	n, err = pw.write_at([]u8("x"), 0)
+	t.assert(n == 0 && err != nil, "write_at on pipe fails")
+	_ = pr.close()
+	_ = pw.close()
+
+	// Closed and nil files return EBADF.
+	t.assert(f.close() == nil, "close")
+	n, err = f.write_at([]u8("x"), 0)
+	t.assert(n == 0 && has_errno(err, err_ebadf), "closed write_at")
+	var nil_file *File
+	n, err = nil_file.write_at([]u8("x"), 0)
+	t.assert(n == 0 && has_errno(err, err_ebadf), "nil write_at")
+
+	// Read-only file fails.
+	ro, err := open(path)
+	t.assert(err == nil, "open read-only")
+	if err == nil {
+		n, err = ro.write_at([]u8("x"), 0)
+		t.assert(n == 0 && err != nil, "write_at on read-only file fails")
+		_ = ro.close()
+	}
+}
+
+fn test_truncate(t *testing.T) void {
+	path := t.temp_dir() + "/trunc"
+	f, err := open_file(path, o_rdwr | o_create | o_trunc, u32(0x180))
+	t.assert(err == nil, "open")
+	if err != nil {
+		return
+	}
+	_, err = f.write_string("0123456789")
+	t.assert(err == nil, "initial write")
+	pos, err := f.seek(4, seek_start)
+	t.assert(err == nil && pos == 4, "seek to 4")
+
+	// Shrink without changing the file offset.
+	t.assert(f.truncate(6) == nil, "shrink to 6")
+	info, err := f.stat()
+	t.assert(err == nil && info.size == 6, "size after shrink")
+	pos, err = f.seek(0, seek_current)
+	t.assert(err == nil && pos == 4, "offset unchanged after shrink")
+	got, err := read_file(path)
+	t.assert(err == nil && str(got) == "012345", "contents after shrink")
+
+	// Extend zero-fills new bytes.
+	t.assert(f.truncate(9) == nil, "extend to 9")
+	got, err = read_file(path)
+	t.assert(err == nil && len(got) == 9, "size after extend")
+	t.assert(str(got[:6]) == "012345" && got[6] == 0 && got[7] == 0 && got[8] == 0, "zero-filled tail")
+
+	// Truncate to zero.
+	t.assert(f.truncate(0) == nil, "truncate to 0")
+	info, err = f.stat()
+	t.assert(err == nil && info.size == 0, "size after truncate to 0")
+
+	// Negative size fails with EINVAL.
+	t.assert(has_errno(f.truncate(-1), err_einval), "negative truncate size")
+
+	// Closed and nil files return EBADF.
+	t.assert(f.close() == nil, "close")
+	t.assert(has_errno(f.truncate(0), err_ebadf), "closed truncate")
+	var nil_file *File
+	t.assert(has_errno(nil_file.truncate(0), err_ebadf), "nil truncate")
+
+	// Read-only file fails.
+	ro, err := open(path)
+	t.assert(err == nil, "open read-only")
+	if err == nil {
+		t.assert(ro.truncate(0) != nil, "truncate on read-only file fails")
+		_ = ro.close()
+	}
+}
+
+fn test_datasync(t *testing.T) void {
+	path := t.temp_dir() + "/datasync"
+	f, err := open_file(path, o_rdwr | o_create | o_trunc, u32(0x180))
+	t.assert(err == nil, "open")
+	if err != nil {
+		return
+	}
+	_, err = f.write_at([]u8("durable"), 0)
+	t.assert(err == nil, "write_at")
+	t.assert(f.datasync() == nil, "datasync succeeds")
+	t.assert(f.truncate(4) == nil, "truncate")
+	t.assert(f.datasync() == nil, "datasync after truncate succeeds")
+
+	// Pipe cannot be datasynced.
+	pr, pw, perr := pipe()
+	t.assert(perr == nil, "pipe")
+	t.assert(pw.datasync() != nil, "datasync on pipe fails")
+	_ = pr.close()
+	_ = pw.close()
+
+	// Closed and nil files return EBADF.
+	t.assert(f.close() == nil, "close")
+	t.assert(has_errno(f.datasync(), err_ebadf), "closed datasync")
+	var nil_file *File
+	t.assert(has_errno(nil_file.datasync(), err_ebadf), "nil datasync")
+}
