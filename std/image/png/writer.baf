@@ -1,0 +1,197 @@
+import (
+	"bytes"
+	"compress/zlib"
+	"hash/crc32"
+	"image"
+)
+
+// Encodes an image. The file has a palette, only gray, or no alpha if that is
+// enough to represent it, which makes it smaller; decoding it yields the same pixels.
+pub fn encode(m *image.Image) ([]u8, error) {
+	if m.width <= 0 || m.height <= 0 || m.width >= 1 << 31 || m.height >= 1 << 31 ||
+		len(m.pixels) != m.width * m.height * 4 {
+		return nil, invalid("invalid size")
+	}
+	color, palette := choose_color(m)
+	out := []u8(signature)
+	header := append(append_u32(append_u32(nil, m.width), m.height), 8, u8(color), 0, 0, 0)
+	out = append_chunk(out, "IHDR", header)
+	if color == color_palette {
+		var colors []u8
+		var alphas []u8
+		for _, rgba := range palette.colors {
+			colors = append(colors, u8(rgba >> 24), u8(rgba >> 16), u8(rgba >> 8))
+			alphas = append(alphas, u8(rgba))
+		}
+		out = append_chunk(out, "PLTE", colors)
+		for len(alphas) > 0 && alphas[len(alphas) - 1] == 255 {
+			alphas = alphas[:len(alphas) - 1]
+		}
+		if len(alphas) > 0 {
+			out = append_chunk(out, "tRNS", alphas)
+		}
+	}
+	var packed bytes.Buffer
+	w := zlib.new_writer(&packed)
+	try write_rows(w, m, color, palette)
+	try w.close()
+	out = append_chunk(out, "IDAT", packed.bytes())
+	return append_chunk(out, "IEND", nil), nil
+}
+
+fn append_u32(b []u8, n i64) []u8 {
+	return append(b, u8(n >> 24), u8(n >> 16), u8(n >> 8), u8(n))
+}
+
+fn append_chunk(b []u8, name str, data []u8) []u8 {
+	b = append_u32(b, len(data))
+	start := len(b)
+	b = append(b, ...name)
+	b = append(b, ...data)
+	return append_u32(b, i64(crc32.checksum_ieee(b[start:])))
+}
+
+type Palette struct {
+	index  map[u32]u8
+	colors []u32
+}
+
+fn rgba_at(m *image.Image, i i64) u32 {
+	return read_u32(m.pixels, i)
+}
+
+fn choose_color(m *image.Image) (i64, *Palette) {
+	palette := &Palette{index: map[u32]u8{}}
+	fits_palette := true
+	is_gray := true
+	is_opaque := true
+	last := rgba_at(m, 0) ^ 1 // something else
+	for i := 0; i < len(m.pixels); i += 4 {
+		rgba := rgba_at(m, i)
+		if rgba == last {
+			continue
+		}
+		last = rgba
+		is_gray = is_gray && rgba >> 24 == rgba >> 16 & 255 && rgba >> 24 == rgba >> 8 & 255
+		is_opaque = is_opaque && rgba & 255 == 255
+		if fits_palette {
+			if _, is_known := palette.index[rgba]; !is_known {
+				if len(palette.colors) == 256 {
+					fits_palette = false
+				} else {
+					palette.index[rgba] = u8(len(palette.colors))
+					palette.colors = append(palette.colors, rgba)
+				}
+			}
+		} else if !is_gray && !is_opaque {
+			break
+		}
+	}
+	if is_gray && is_opaque {
+		return color_gray, nil
+	}
+	if fits_palette {
+		return color_palette, palette
+	}
+	if is_gray {
+		return color_gray_alpha, nil
+	}
+	if is_opaque {
+		return color_rgb, nil
+	}
+	return color_rgba, nil
+}
+
+fn write_rows(w *zlib.Writer, m *image.Image, color i64, palette *Palette) error {
+	size := 1 // of a pixel
+	switch color {
+	case color_rgb:
+		size = 3
+	case color_gray_alpha:
+		size = 2
+	case color_rgba:
+		size = 4
+	}
+	stride := m.width * size
+	row := make([]u8, stride)
+	above := make([]u8, stride)
+	var candidates [][]u8
+	for filter := range 5 {
+		candidates = append(candidates, make([]u8, stride + 1))
+		candidates[filter][0] = u8(filter)
+	}
+	for y := range m.height {
+		pixels := m.pixels[y * m.width * 4:(y + 1) * m.width * 4]
+		to := 0
+		for i := 0; i < len(pixels); i += 4 {
+			switch color {
+			case color_gray:
+				row[to] = pixels[i]
+			case color_palette:
+				row[to] = palette.index[read_u32(pixels, i)]
+			case color_gray_alpha:
+				row[to] = pixels[i]
+				row[to + 1] = pixels[i + 3]
+			case color_rgb:
+				copy(row[to:to + 3], pixels[i:i + 3])
+			default:
+				copy(row[to:to + 4], pixels[i:i + 4])
+			}
+			to += size
+		}
+		best := 0
+		if color != color_palette { // whose numbers say nothing about the colors
+			best = apply_filters(row, above, size, candidates)
+		} else {
+			copy(candidates[0][1:], row)
+		}
+		_ = try w.write(candidates[best])
+		row, above = above, row
+	}
+	return nil
+}
+
+fn magnitude(difference u8) i64 {
+	if difference < 128 {
+		return i64(difference)
+	}
+	return 256 - i64(difference)
+}
+
+// Applies each filter to row. Returns the one with the smallest differences,
+// which usually compresses best.
+fn apply_filters(row []u8, above []u8, size i64, out [][]u8) i64 {
+	above = above[:len(row)]
+	plain := out[0][1:]
+	sub := out[1][1:]
+	up := out[2][1:]
+	average := out[3][1:]
+	diagonal := out[4][1:]
+	sums := []i64{0, 0, 0, 0, 0}
+	for i, value := range row {
+		left := i64(0)
+		corner := i64(0)
+		if i >= size {
+			left = i64(row[i - size])
+			corner = i64(above[i - size])
+		}
+		over := i64(above[i])
+		plain[i] = value
+		sub[i] = value - u8(left)
+		up[i] = value - u8(over)
+		average[i] = value - u8((left + over) / 2)
+		diagonal[i] = value - u8(paeth(left, over, corner))
+		sums[0] += magnitude(plain[i])
+		sums[1] += magnitude(sub[i])
+		sums[2] += magnitude(up[i])
+		sums[3] += magnitude(average[i])
+		sums[4] += magnitude(diagonal[i])
+	}
+	best := 0
+	for filter, sum := range sums {
+		if sum < sums[best] {
+			best = filter
+		}
+	}
+	return best
+}

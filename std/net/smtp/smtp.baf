@@ -1,0 +1,435 @@
+//! Sends mail through an SMTP server, such as that of a mail provider.
+//!
+//! ```baf
+//! import (
+//!     "net/smtp"
+//!     "os"
+//! )
+//!
+//! fn main() error {
+//!     return smtp.send(smtp.Config{
+//!         address: "smtp.example.com:587", username: "app", password: os.getenv("SMTP_PASSWORD"),
+//!     }, smtp.Message{
+//!         from: smtp.Address{name: "Example", email: "hello@example.com"},
+//!         to: []smtp.Address{smtp.Address{email: "ann@example.net"}},
+//!         subject: "Welcome",
+//!         text: "Hello Ann!\n",
+//!         html: "<p>Hello <b>Ann</b>!</p>\n",
+//!     })
+//! }
+//! ```
+//!
+//! `send` makes a connection for one message. `dial` returns a `Client` that
+//! sends several over one.
+//!
+//! The connection is encrypted unless `Config.security` is `plaintext`: a
+//! server that does not offer STARTTLS is an error, since someone on the
+//! network can hide the offer. `net/tls` speaks TLS 1.3 only, so the server
+//! has to as well.
+//!
+//! This is a client for the server that accepts an application's mail, usually
+//! on port 587 or 465. It does not look up the servers of recipients.
+
+import (
+	"bufio"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/tls"
+	"slices"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+	"unsafe"
+)
+
+// How a connection is encrypted.
+pub type Security enum {
+	starttls // starts in plain text and has to change to TLS, as on port 587
+	implicit_tls // is TLS from the first byte, as on port 465
+	plaintext // is never encrypted; for a server on this machine, as in development
+}
+
+// Says how to reach a server.
+pub type Config struct {
+	// The host and port, such as "smtp.example.com:587".
+	pub address  str
+	pub security Security
+	// Without a username, the client does not log in. A password is never sent
+	// over a connection that is not encrypted, unless it is to this machine.
+	pub username str
+	pub password str
+	// The name that the client gives itself. "localhost" if empty, which the
+	// servers that accept an application's mail do not mind.
+	pub hello    str
+	// Settings for TLS, or nil. Without a server name in it, that is the host in address.
+	pub tls      *tls.Config
+	// The longest time to connect and log in, and to send each message. Two minutes if zero.
+	pub timeout  time.Duration
+}
+
+// What the server says if it refuses something.
+pub type ReplyError struct {
+	// The command, without its arguments, or "connect".
+	pub command str
+	// The three digits of the reply.
+	pub code    i64
+	// The text of the reply, with a newline between its lines.
+	pub message str
+}
+
+// Returns the command and the reply, such as "smtp: RCPT: 550 no such user".
+pub fn (e *ReplyError) error() str {
+	return fmt.sprintf("smtp: %s: %d %s", e.command, e.code, e.message)
+}
+
+// Reports whether the same mail can succeed later, as when a mailbox is busy.
+pub fn (e *ReplyError) is_temporary() bool {
+	return e.code >= 400 && e.code < 500
+}
+
+// A connection to a server that is ready to send. Use it from one task at a time.
+pub type Client struct {
+	conn       net.Conn
+	reader     *bufio.Reader
+	config     Config
+	extensions map[str]str // what the server supports, with parameters
+	is_broken  bool // the state of the connection is not known
+}
+
+const default_timeout i64 = 120 * 1000
+
+// Limits for replies, which RFC 5321 has at 512 bytes a line.
+const max_line i64 = 4096
+const max_lines i64 = 128
+
+fn split_address(address str) (str, error) {
+	colon := strings.last_index_byte(address, ':')
+	if colon <= 0 || colon == len(address) - 1 {
+		return "", errors.new("smtp: the address must be a host and a port, such as \"smtp.example.com:587\"")
+	}
+	host := address[:colon]
+	if strings.has_prefix(host, "[") && strings.has_suffix(host, "]") {
+		host = host[1:len(host) - 1]
+	}
+	return host, nil
+}
+
+fn is_loopback(ip str) bool {
+	return ip == "::1" || strings.has_prefix(ip, "127.") || strings.has_prefix(ip, "::ffff:127.")
+}
+
+fn (config *Config) limit() time.Duration {
+	if config.timeout.nanoseconds() > 0 {
+		return config.timeout
+	}
+	return time.milliseconds(default_timeout)
+}
+
+// Connects to a server, and logs in if config has a username. Close the client to end the connection.
+pub fn dial(config Config) (*Client, error) {
+	host := try split_address(config.address)
+	if config.hello == "" {
+		config.hello = "localhost"
+	}
+	if !is_word(config.hello) {
+		return nil, errors.new("smtp: the name in Config.hello has a space or control character")
+	}
+	c := &Client{config: config}
+	try c.guard(() => c.connect(host))
+	return c, nil
+}
+
+// Runs an exchange with the server within the time limit. If it fails, the
+// connection is closed, unless f reports a refusal after which it can go on.
+fn (c *Client) guard(f fn() error) error {
+	if c.is_broken {
+		return errors.wrap(net.err_closed(), "smtp")
+	}
+	c.is_broken = true
+	err := task.with_timeout(c.config.limit(), (scope task.Scope) error => f())
+	if c.is_broken && c.conn != nil {
+		_ = c.conn.close()
+	}
+	return err
+}
+
+fn (c *Client) connect(host str) error {
+	c.conn = try net.dial("tcp", c.config.address)
+	if c.config.security == .implicit_tls {
+		try c.encrypt(host)
+	}
+	c.reader = bufio.new_reader_size(c.conn, max_line)
+	_ = try c.expect("connect", 220)
+	try c.greet()
+	if c.config.security == .starttls {
+		if _, is_offered := c.extensions["STARTTLS"]; !is_offered {
+			return errors.new("smtp: the server does not offer STARTTLS, so the connection would not be encrypted")
+		}
+		_ = try c.command("STARTTLS", "STARTTLS", 220)
+		// What came before the encryption can be from anyone on the network.
+		if c.reader.buffered() > 0 {
+			return errors.new("smtp: the server sent data between STARTTLS and TLS")
+		}
+		try c.encrypt(host)
+		c.reader = bufio.new_reader_size(c.conn, max_line)
+		try c.greet()
+	}
+	if c.config.username != "" {
+		try c.log_in()
+	}
+	c.is_broken = false
+	return nil
+}
+
+fn (c *Client) encrypt(host str) error {
+	var settings tls.Config
+	if c.config.tls != nil {
+		settings = *c.config.tls
+	}
+	if settings.server_name == "" {
+		settings.server_name = host
+	}
+	conn := tls.client(c.conn, &settings)
+	c.conn = conn
+	return conn.handshake()
+}
+
+// Learns what the server supports.
+fn (c *Client) greet() error {
+	reply := try c.command("EHLO", "EHLO " + c.config.hello, 250)
+	c.extensions = map[str]str{}
+	for i, line := range strings.split(reply, "\n") {
+		if i > 0 {
+			name, params, _ := strings.cut(line, " ")
+			c.extensions[strings.to_upper(name)] = params
+		}
+	}
+	return nil
+}
+
+fn (c *Client) log_in() error {
+	if c.config.security == .plaintext && !is_loopback(c.conn.remote_addr().ip) {
+		return errors.new("smtp: refusing to send a password over a connection that is not encrypted")
+	}
+	user := c.config.username
+	password := c.config.password
+	mechanisms := strings.fields(strings.to_upper(c.extensions["AUTH"]))
+	encode := (text str) str => base64.standard.encode_to_string([]u8(text))
+	if slices.contains(mechanisms, "PLAIN") {
+		if strings.index_byte(user, 0) >= 0 || strings.index_byte(password, 0) >= 0 {
+			return errors.new("smtp: the username or password has a zero byte")
+		}
+		_ = try c.command("AUTH", "AUTH PLAIN " + encode("\0" + user + "\0" + password), 235)
+		return nil
+	}
+	if slices.contains(mechanisms, "LOGIN") {
+		_ = try c.command("AUTH", "AUTH LOGIN", 334)
+		_ = try c.command("AUTH", encode(user), 334)
+		_ = try c.command("AUTH", encode(password), 235)
+		return nil
+	}
+	return errors.new("smtp: the server offers neither PLAIN nor LOGIN to log in")
+}
+
+fn (c *Client) write(data []u8) error {
+	_, err := c.conn.write(data)
+	return err
+}
+
+// Sends a line, and returns the text of the reply, which must have the given
+// code. name is what an error calls the command; line can hold a secret.
+fn (c *Client) command(name str, line str, code i64) (str, error) {
+	try c.write([]u8(line + "\r\n"))
+	return c.expect(name, code)
+}
+
+fn (c *Client) expect(name str, want i64) (str, error) {
+	code, message := try c.read_reply()
+	if code != want {
+		return "", &ReplyError{command: name, code: code, message: message}
+	}
+	return message, nil
+}
+
+// Reads a reply, which can have several lines: "250-first", "250 last".
+fn (c *Client) read_reply() (i64, str, error) {
+	invalid := errors.new("smtp: the server sent an invalid reply")
+	code := 0
+	var lines []str
+	for len(lines) < max_lines {
+		raw, err := c.reader.read_slice('\n')
+		if err != nil {
+			if err == io.eof() {
+				return 0, "", errors.new("smtp: the server closed the connection")
+			}
+			if err == bufio.err_buffer_full() {
+				return 0, "", invalid
+			}
+			return 0, "", err
+		}
+		line := strings.trim_suffix(strings.trim_suffix(str(raw), "\n"), "\r")
+		if len(line) < 3 || len(line) > 3 && line[3] != ' ' && line[3] != '-' {
+			return 0, "", invalid
+		}
+		number := 0
+		for _, digit := range []u8(line[:3]) {
+			if digit < '0' || digit > '9' {
+				return 0, "", invalid
+			}
+			number = number * 10 + i64(digit - '0')
+		}
+		if number < 200 || number > 599 || len(lines) > 0 && number != code {
+			return 0, "", invalid
+		}
+		code = number
+		if len(line) == 3 {
+			return code, strings.join(append(lines, ""), "\n"), nil
+		}
+		lines = append(lines, line[4:])
+		if line[3] == ' ' {
+			return code, strings.join(lines, "\n"), nil
+		}
+	}
+	return 0, "", invalid
+}
+
+// Sends a message to everyone in its `to`, `cc` and `bcc`. If the server
+// refuses one recipient, nobody gets it. After a `ReplyError`, the client can
+// send further messages; any other error closes the connection.
+pub fn (c *Client) send(message Message) error {
+	data := try message.encode()
+	var recipients []str
+	for _, list := range [][]Address{message.to, message.cc, message.bcc} {
+		for _, address := range list {
+			if !slices.contains(recipients, address.email) {
+				recipients = append(recipients, address.email)
+			}
+		}
+	}
+	return c.send_raw(message.sender_email(), recipients, data)
+}
+
+// Sends a message that is already encoded, with its headers. sender is the
+// address that gets a report if it cannot be delivered, or empty for none.
+// Line ends of any kind become CRLF.
+pub fn (c *Client) send_raw(sender str, recipients []str, data []u8) error {
+	if len(recipients) == 0 {
+		return errors.new("smtp: the message has no recipients")
+	}
+	options := ""
+	is_ascii_only := is_ascii(sender)
+	if sender != "" {
+		try check_email(sender)
+	}
+	for _, recipient := range recipients {
+		try check_email(recipient)
+		is_ascii_only = is_ascii_only && is_ascii(recipient)
+	}
+	if !is_ascii_only {
+		if _, is_supported := c.extensions["SMTPUTF8"]; !is_supported {
+			return errors.new("smtp: the server does not support addresses that are not ASCII")
+		}
+		options += " SMTPUTF8"
+	}
+	if !is_ascii(unsafe.str_from_bytes(data)) {
+		if _, is_supported := c.extensions["8BITMIME"]; !is_supported {
+			return errors.new("smtp: the server does not support messages that are not ASCII")
+		}
+		options += " BODY=8BITMIME"
+	}
+	body := stuff_dots(data)
+	if limit, has_size := c.extensions["SIZE"]; has_size {
+		most := strconv.atoi(limit) catch 0
+		if most > 0 && len(body) > most {
+			return errors.new(fmt.sprintf("smtp: the message has %d bytes, but the server takes %d", len(body), most))
+		}
+		options += fmt.sprintf(" SIZE=%d", len(body))
+	}
+	return c.guard(() => c.transmit("MAIL FROM:<" + sender + ">" + options, recipients, body))
+}
+
+fn (c *Client) transmit(mail str, recipients []str, body []u8) error {
+	err := c.offer(mail, recipients)
+	if err != nil {
+		if _, is_refusal := errors.as<*ReplyError>(err); is_refusal {
+			_ = try c.command("RSET", "RSET", 250)
+			c.is_broken = false
+		}
+		return err
+	}
+	try c.write(body)
+	_, err = c.command("DATA", ".", 250)
+	if _, is_refusal := errors.as<*ReplyError>(err); err == nil || is_refusal {
+		c.is_broken = false
+	}
+	return err
+}
+
+fn (c *Client) offer(mail str, recipients []str) error {
+	_ = try c.command("MAIL", mail, 250)
+	for _, recipient := range recipients {
+		_, err := c.command("RCPT", "RCPT TO:<" + recipient + ">", 250)
+		refusal, is_refusal := errors.as<*ReplyError>(err)
+		if is_refusal && refusal.code != 251 { // 251: the server forwards it
+			refusal.message = recipient + ": " + refusal.message
+			return err
+		}
+		if !is_refusal {
+			try err
+		}
+	}
+	_ = try c.command("DATA", "DATA", 354)
+	return nil
+}
+
+// Ends the connection.
+pub fn (c *Client) close() error {
+	if c.is_broken {
+		return nil // guard closed it
+	}
+	// The mail is delivered, whatever the server says to this.
+	_ = c.guard(() => {
+		_, err := c.command("QUIT", "QUIT", 221)
+		return err
+	})
+	return nil
+}
+
+// Connects to a server, sends one message, and ends the connection.
+pub fn send(config Config, message Message) error {
+	client := try dial(config)
+	defer client.close()
+	return client.send(message)
+}
+
+// Returns data with CRLF at the end of each line, and with a second dot in
+// front of a line that starts with one, since a single dot ends the message.
+// A lone CR or LF becomes CRLF too: servers disagree on what these mean, which
+// would let text in a message pass for its end.
+fn stuff_dots(data []u8) []u8 {
+	out := make([]u8, 0, len(data) + len(data) / 32 + 2)
+	is_start := true
+	for i, c := range data {
+		if c == '\n' && i > 0 && data[i - 1] == '\r' {
+			continue // the CR has already made a line end
+		}
+		if c == '\r' || c == '\n' {
+			out = append(out, '\r', '\n')
+			is_start = true
+			continue
+		}
+		if is_start && c == '.' {
+			out = append(out, '.')
+		}
+		out = append(out, c)
+		is_start = false
+	}
+	if !is_start {
+		out = append(out, '\r', '\n')
+	}
+	return out
+}

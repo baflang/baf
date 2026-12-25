@@ -384,3 +384,145 @@ fn test_tidy(t *testing.T) void {
 	harness.equal(t, "none are used", r.dir.read("dep-app/baf.toml"), header)
 	t.assert(!r.dir.exists("dep-app/baf.lock"), "baf.lock without dependencies")
 }
+
+// Writes a project that is not in Git, with a function value like those of release.
+fn (r *Repositories) local_project(dir str, name str, value str, needs str) void {
+	r.dir.write(dir + "/baf.toml", "name = \"" + name + "\"\n[dependencies]\n" + needs)
+	source := "pub fn value() i64 { return " + value + " }\n"
+	if strings.contains(value, "lib.") {
+		source = "import \"" + lib + "\"\n" + source
+	}
+	r.dir.write(dir + "/code.baf", source)
+}
+
+fn test_replace(t *testing.T) void {
+	r := new_repositories(t)
+	defer r.dir.remove()
+
+	// A project of any name, without Git, a revision or a lockfile. Changes count at once.
+	r.local_project("near", "near", "1", "")
+	r.use("near")
+	header := "name = \"dep_app\"\n\n"
+	r.dir.write("dep-app/baf.toml", header + "[replace]\nnear = \"../near\"\n")
+	r.prints("1")
+	r.local_project("near", "near", "2", "")
+	r.prints("2")
+	for _, args := range [][]str{[]str{"run", "--locked"}, []str{"get"}, []str{"get", "-u"}, []str{"tidy"}} {
+		_ = r.succeeds(...args)
+	}
+	t.assert(!r.dir.exists("dep-app/baf.lock"), "baf.lock with only a replacement")
+	r.dir.write("near/detail/detail.baf", "pub fn value() i64 { return 3 }\n")
+	result := r.succeeds("resolve-import", "near/detail")
+	harness.equal(t, "resolve-import", result.output(), r.dir.join("near/detail"))
+	r.dir.write("dep-app/baf.toml", header + "[replace]\nnear = \"" + r.dir.join("near") + "\"\n")
+	r.prints("2")
+
+	// It replaces the revision in [dependencies], and those that dependencies ask for.
+	_ = r.release(lib, "10", "", "v1.0.0")
+	_ = r.release(lib, "20", "", "v1.1.0")
+	needs_lib := "\"" + lib + "\" = "
+	_ = r.release(left, "lib.value()", needs_lib + "\"v1.0.0\"\n", "v1.0.0")
+	r.local_project("lib-copy", lib, "77", "")
+	r.use(left, lib)
+	of_left := "\"" + left + "\" = \"v1.0.0\"\n"
+	replace_lib := "\n[replace]\n" + needs_lib + "\"../lib-copy\"\n"
+	r.manifest(of_left + needs_lib + "\"v1.1.0\"\n")
+	r.prints("20\n20")
+	r.manifest(of_left + needs_lib + "\"v1.1.0\"\n" + replace_lib)
+	r.prints("77\n77")
+	lock := r.dir.read("dep-app/baf.lock")
+	is_listed := strings.contains(lock, "\nreplaced = [\"" + lib + "\"]\n")
+	t.assert(is_listed && !strings.contains(lock, "name = \"" + lib), "a replaced dependency in baf.lock")
+	_ = r.succeeds("get", "--locked")
+	r.use(left)
+	r.manifest(of_left)
+	r.prints("10")
+	r.manifest(of_left + replace_lib)
+	r.prints("77")
+	r.manifest(of_left)
+	result = r.app("run", "--locked")
+	harness.check(t, result.failed_with("does not match baf.toml"), "--locked without [replace]", result)
+	r.prints("10")
+
+	// baf get and baf tidy change only [dependencies].
+	r.manifest(of_left + needs_lib + "\"v1.0.0\"\n" + replace_lib)
+	_ = r.succeeds("get", "-u")
+	harness.equal(
+		t, "baf get -u", r.dir.read("dep-app/baf.toml"),
+		header + "[dependencies]\n" + of_left + needs_lib + "\"v1.1.0\"\n" + replace_lib,
+	)
+	r.dir.write("dep-app/main.baf", "fn main() void {}\n")
+	_ = r.succeeds("tidy")
+	harness.equal(t, "baf tidy", r.dir.read("dep-app/baf.toml"), header + "[dependencies]\n" + replace_lib)
+}
+
+fn test_replacement_needs(t *testing.T) void {
+	r := new_repositories(t)
+	defer r.dir.remove()
+	_ = r.release(lib, "10", "", "v1.0.0")
+	_ = r.release(lib, "20", "", "v1.1.0")
+	needs_lib := "\"" + lib + "\" = "
+
+	// What a replacement needs from Git is locked.
+	r.local_project("near", "near", "lib.value()", needs_lib + "\"v1.0.0\"\n")
+	r.use("near")
+	replace_near := "\n[replace]\nnear = \"../near\"\n"
+	r.manifest(replace_near)
+	result := r.app("run", "--locked")
+	harness.check(t, result.failed_with("does not match baf.toml"), "--locked with a new need", result)
+	r.prints("10")
+	_ = r.succeeds("run", "--locked")
+	_ = r.succeeds("tidy")
+	_ = r.succeeds("run", "--locked")
+	r.local_project("near", "near", "lib.value()", needs_lib + "\"v1.1.0\"\n")
+	result = r.app("run", "--locked")
+	harness.check(t, result.failed_with("does not match baf.toml"), "--locked with a newer need", result)
+	r.prints("20")
+	// An older version is no reason to go back.
+	r.local_project("near", "near", "lib.value()", needs_lib + "\"v1.0.0\"\n")
+	_ = r.succeeds("run", "--locked")
+	r.prints("20")
+	// The project's own baf.toml decides.
+	r.manifest(needs_lib + "\"v1.0.0\"\n" + replace_near)
+	r.prints("10")
+
+	// The [replace] of any other project does not count.
+	r.local_project("lib-copy", lib, "77", "")
+	copy := "\n[replace]\n" + needs_lib + "\"../lib-copy\"\n"
+	r.local_project("near", "near", "lib.value()", needs_lib + "\"v1.0.0\"\n" + copy)
+	r.manifest(replace_near)
+	r.prints("10")
+	_ = r.release(left, "lib.value()", needs_lib + "\"v1.0.0\"\n" + copy, "v1.0.0")
+	r.use(left)
+	r.manifest("\"" + left + "\" = \"v1.0.0\"\n")
+	r.prints("10")
+	r.use("near")
+	r.local_project("near", "near", "lib.value()", copy)
+	r.manifest(replace_near)
+	result = r.app("run")
+	want := "'near' has '" + lib + "' only in [replace], which counts only in the root project"
+	harness.check(t, result.failed_with(want), "a need that only [replace] has", result)
+	r.manifest(replace_near + needs_lib + "\"../lib-copy\"\n")
+	r.prints("77")
+}
+
+fn test_replace_errors(t *testing.T) void {
+	r := new_repositories(t)
+	defer r.dir.remove()
+	r.local_project("near", "near", "1", "")
+	r.dir.mkdir("bare")
+	r.use("near")
+	for _, test := range [][2]str{
+		{"near = \"../none\"", "there is no baf.toml in '" + r.dir.join("none") + "'"},
+		{"near = \"../bare\"", "there is no baf.toml"},
+		{"nearby = \"../near\"", "the project is called 'near'"},
+		{"near = \"\"", "must be the path of a directory"},
+		{"near = { path = \"../near\" }", "must be the path of a directory"},
+		{"\"../near\" = \"../near\"", "must use the name of a project"},
+		{"dep_app = \"../near\"", "has the same name as the project"},
+	} {
+		r.manifest("\n[replace]\n" + test[0] + "\n")
+		result := r.app("check")
+		harness.check(t, result.failed_with(test[1]), test[0], result)
+	}
+}

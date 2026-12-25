@@ -1,0 +1,811 @@
+//! Reads and writes JPEG files (ITU-T T.81).
+//!
+//! `decode` reads baseline and progressive files with 8 bits per sample, in
+//! gray, YCbCr, RGB, CMYK or YCCK, which are all that are in common use. It
+//! turns the image upright if its EXIF data says how the camera was held.
+//! Color profiles are ignored. `encode` writes baseline files.
+//!
+//! Both compute the same as libjpeg does by default, to the last bit.
+
+import (
+	"errors"
+	"image"
+	"math"
+)
+
+// The position in a block of the coefficients, in the order they are stored.
+const zigzag [64]u8 = {
+	0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21,
+	28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54,
+	47, 55, 62, 63,
+}
+
+const marker_sof0 i64 = 0xc0 // baseline
+const marker_sof1 i64 = 0xc1 // extended sequential
+const marker_sof2 i64 = 0xc2 // progressive
+const marker_dht i64 = 0xc4
+const marker_rst0 i64 = 0xd0
+const marker_soi i64 = 0xd8
+const marker_eoi i64 = 0xd9
+const marker_sos i64 = 0xda
+const marker_dqt i64 = 0xdb
+const marker_dri i64 = 0xdd
+const marker_app0 i64 = 0xe0
+const marker_app1 i64 = 0xe1
+const marker_app14 i64 = 0xee
+
+// More scans than any encoder makes. Each can cost the time of a whole image for a few bytes.
+const max_scans i64 = 200
+
+fn invalid(what str) error {
+	return errors.new("jpeg: " + what)
+}
+
+type Component struct {
+	id          i64
+	h           i64 // the sampling factors
+	v           i64
+	table       i64 // for quantization
+	quant       []i64 // that table as of the first scan
+	dc          i64 // the Huffman tables of the scan
+	ac          i64
+	previous    i64 // the last DC coefficient
+	// The size in samples and in blocks, without padding, and the blocks in a row with it.
+	width       i64
+	height      i64
+	blocks_wide i64
+	blocks_high i64
+	stride      i64
+	samples     []u8 // stride * 8 in each row
+	coefs       []i16 // of all blocks, in progressive files
+}
+
+type Decoder struct {
+	data             []u8
+	pos              i64
+	max_pixels       i64
+	width            i64
+	height           i64
+	is_progressive   bool
+	components       []*Component
+	h_max            i64
+	v_max            i64
+	quants           [][]i64
+	dc_tables        []*Huffman
+	ac_tables        []*Huffman
+	restart_interval i64
+	scans            i64
+	has_jfif         bool
+	adobe            i64 // the color transform in Adobe's marker, or -1
+	orientation      i64
+	bits             BitReader
+}
+
+// Returns the width and height of the image that decode returns, without decoding it.
+pub fn decode_size(data []u8) (i64, i64, error) {
+	d := new_decoder(data, 1 << 62)
+	try d.read_segments(true)
+	if d.orientation >= 5 {
+		return d.height, d.width, nil
+	}
+	return d.width, d.height, nil
+}
+
+// Decodes a file. One with more than `image.default_max_pixels` is an error.
+pub fn decode(data []u8) (*image.Image, error) {
+	return decode_limited(data, image.default_max_pixels)
+}
+
+// Decodes a file unless it has more than max_pixels.
+pub fn decode_limited(data []u8, max_pixels i64) (*image.Image, error) {
+	d := new_decoder(data, max_pixels)
+	try d.read_segments(false)
+	for _, c := range d.components {
+		if c.quant == nil {
+			return nil, invalid("a part of the image is missing")
+		}
+		if d.is_progressive {
+			c.transform_all()
+		}
+	}
+	return d.convert().upright(d.orientation), nil
+}
+
+fn new_decoder(data []u8, max_pixels i64) *Decoder {
+	return &Decoder{
+		data: data, max_pixels: max_pixels, quants: make([][]i64, 4), dc_tables: make([]*Huffman, 4),
+		ac_tables: make([]*Huffman, 4), adobe: -1, orientation: 1,
+	}
+}
+
+fn u16_at(b []u8, at i64) i64 {
+	return i64(b[at]) << 8 | i64(b[at + 1])
+}
+
+// Moves to the next marker, and returns it. What is in front of it, if anything, does not matter.
+fn (d *Decoder) next_marker() (i64, error) {
+	for d.pos + 1 < len(d.data) {
+		if d.data[d.pos] == 0xff && d.data[d.pos + 1] != 0 && d.data[d.pos + 1] != 0xff {
+			d.pos += 2
+			return i64(d.data[d.pos - 1]), nil
+		}
+		d.pos++
+	}
+	return 0, invalid("the file is cut off")
+}
+
+// Reads up to the end of the image, or to its size if only that matters.
+fn (d *Decoder) read_segments(is_size_only bool) error {
+	if len(d.data) < 3 || d.data[0] != 0xff || i64(d.data[1]) != marker_soi || d.data[2] != 0xff {
+		return invalid("not a JPEG file")
+	}
+	d.pos = 2
+	for {
+		marker, err := d.next_marker()
+		if err != nil {
+			if d.is_complete() {
+				return nil // only the end marker is missing
+			}
+			return err
+		}
+		if marker == marker_eoi {
+			if d.width == 0 {
+				return invalid("the image is missing")
+			}
+			return nil
+		}
+		if marker >= marker_rst0 && marker <= marker_soi || marker == 0x01 {
+			continue // these have no content
+		}
+		if d.pos + 2 > len(d.data) {
+			return invalid("the file is cut off")
+		}
+		size := u16_at(d.data, d.pos)
+		if size < 2 || d.pos + size > len(d.data) {
+			return invalid("the file is cut off")
+		}
+		b := d.data[d.pos + 2:d.pos + size]
+		d.pos += size
+		switch marker {
+		case marker_sof0, marker_sof1, marker_sof2:
+			try d.read_frame(b, marker == marker_sof2)
+			if is_size_only {
+				return nil
+			}
+			d.allocate()
+		case marker_dht:
+			try d.read_huffman(b)
+		case marker_dqt:
+			try d.read_quantization(b)
+		case marker_dri:
+			if len(b) != 2 {
+				return invalid("invalid restart interval")
+			}
+			d.restart_interval = u16_at(b, 0)
+		case marker_sos:
+			try d.read_scan(b)
+		case marker_app0:
+			d.has_jfif = d.has_jfif || len(b) >= 5 && str(b[:5]) == "JFIF\0"
+		case marker_app1:
+			if len(b) > 6 && str(b[:6]) == "Exif\0\0" && d.width == 0 {
+				d.orientation = exif_orientation(b[6:])
+			}
+		case marker_app14:
+			if len(b) >= 12 && str(b[:5]) == "Adobe" {
+				d.adobe = i64(b[11])
+			}
+		default:
+			if marker >= 0xc3 && marker <= 0xcf && marker != 0xc8 {
+				return invalid("lossless, hierarchical and arithmetic-coded files are not supported")
+			}
+		}
+	}
+	return nil
+}
+
+// Reports whether there is something for all of the image.
+fn (d *Decoder) is_complete() bool {
+	for _, c := range d.components {
+		if c.quant == nil {
+			return false
+		}
+	}
+	return len(d.components) > 0
+}
+
+// Returns the orientation in EXIF data, which is a TIFF file, or 1.
+fn exif_orientation(b []u8) i64 {
+	if len(b) < 8 {
+		return 1
+	}
+	is_little := b[0] == 'I'
+	read := (at i64, size i64) i64 => {
+		value := 0
+		for i := range size {
+			if at < 0 || at + size > len(b) {
+				return 0
+			}
+			if is_little {
+				value |= i64(b[at + i]) << (8 * i)
+			} else {
+				value = value << 8 | i64(b[at + i])
+			}
+		}
+		return value
+	}
+	directory := read(4, 4)
+	for i := range read(directory, 2) {
+		entry := directory + 2 + i * 12
+		if entry + 12 > len(b) {
+			break
+		}
+		if read(entry, 2) == 0x0112 {
+			value := read(entry + 8, 2)
+			if read(entry + 2, 2) == 3 && value >= 1 && value <= 8 {
+				return value
+			}
+			return 1
+		}
+	}
+	return 1
+}
+
+fn divide_up(a i64, b i64) i64 {
+	return (a + b - 1) / b
+}
+
+fn (d *Decoder) read_frame(b []u8, is_progressive bool) error {
+	if d.width != 0 {
+		return invalid("the file has several images")
+	}
+	if len(b) < 6 || len(b) != 6 + 3 * i64(b[5]) {
+		return invalid("invalid header")
+	}
+	if b[0] != 8 {
+		return invalid("only files with 8 bits per sample are supported")
+	}
+	d.height = u16_at(b, 1)
+	d.width = u16_at(b, 3)
+	d.is_progressive = is_progressive
+	count := i64(b[5])
+	if d.width == 0 || d.height == 0 {
+		return invalid("invalid size")
+	}
+	if d.width > d.max_pixels / d.height {
+		return invalid("the image is too large")
+	}
+	if count != 1 && count != 3 && count != 4 {
+		return invalid("unsupported number of components")
+	}
+	for i := range count {
+		c := &Component{
+			id: i64(b[6 + i * 3]), h: i64(b[7 + i * 3]) >> 4, v: i64(b[7 + i * 3]) & 15, table: i64(b[8 + i * 3]),
+		}
+		if c.h < 1 || c.h > 4 || c.v < 1 || c.v > 4 || c.table > 3 {
+			return invalid("invalid header")
+		}
+		for _, other := range d.components {
+			if other.id == c.id {
+				return invalid("invalid header")
+			}
+		}
+		d.h_max = math.max(d.h_max, c.h)
+		d.v_max = math.max(d.v_max, c.v)
+		d.components = append(d.components, c)
+	}
+	return nil
+}
+
+fn (d *Decoder) allocate() void {
+	for _, c := range d.components {
+		c.width = divide_up(d.width * c.h, d.h_max)
+		c.height = divide_up(d.height * c.v, d.v_max)
+		c.blocks_wide = divide_up(c.width, 8)
+		c.blocks_high = divide_up(c.height, 8)
+		c.stride = divide_up(d.width, 8 * d.h_max) * c.h
+		blocks := c.stride * divide_up(d.height, 8 * d.v_max) * c.v
+		c.samples = make([]u8, blocks * 64)
+		if d.is_progressive {
+			c.coefs = make([]i16, blocks * 64)
+		}
+	}
+}
+
+fn (d *Decoder) read_quantization(b []u8) error {
+	for len(b) > 0 {
+		wide := i64(b[0]) >> 4
+		index := i64(b[0]) & 15
+		size := 1 + 64 * (wide + 1)
+		if wide > 1 || index > 3 || len(b) < size {
+			return invalid("invalid quantization table")
+		}
+		table := make([]i64, 64)
+		for i := range 64 {
+			if wide == 1 {
+				table[zigzag[i]] = u16_at(b, 1 + i * 2)
+			} else {
+				table[zigzag[i]] = i64(b[1 + i])
+			}
+		}
+		d.quants[index] = table
+		b = b[size:]
+	}
+	return nil
+}
+
+fn (d *Decoder) read_huffman(b []u8) error {
+	for len(b) > 0 {
+		if len(b) < 17 {
+			return invalid("invalid Huffman table")
+		}
+		kind := i64(b[0]) >> 4
+		index := i64(b[0]) & 15
+		count := 0
+		for _, n := range b[1:17] {
+			count += i64(n)
+		}
+		if kind > 1 || index > 3 || count > 256 || len(b) < 17 + count {
+			return invalid("invalid Huffman table")
+		}
+		table := try new_huffman(b[1:17], b[17:17 + count])
+		if kind == 0 {
+			d.dc_tables[index] = table
+		} else {
+			d.ac_tables[index] = table
+		}
+		b = b[17 + count:]
+	}
+	return nil
+}
+
+// What a scan has of the coefficients of its components.
+type Scan struct {
+	first i64 // coefficients
+	last  i64
+	high  i64 // the bit that earlier scans went down to, or 0 if there were none
+	low   i64 // the lowest bit that this scan has
+	run   i64 // how many more blocks have nothing in this scan
+}
+
+fn (d *Decoder) read_scan(b []u8) error {
+	if len(d.components) == 0 {
+		return invalid("the header is missing")
+	}
+	d.scans++
+	if d.scans > max_scans {
+		return invalid("there are too many scans")
+	}
+	if len(b) < 1 || b[0] < 1 || b[0] > 4 || len(b) != 4 + 2 * i64(b[0]) {
+		return invalid("invalid scan")
+	}
+	count := i64(b[0])
+	tail := b[1 + 2 * count:]
+	scan := &Scan{first: i64(tail[0]), last: i64(tail[1]), high: i64(tail[2]) >> 4, low: i64(tail[2]) & 15}
+	if d.is_progressive {
+		is_dc := scan.first == 0
+		if is_dc && scan.last != 0 || !is_dc && (count != 1 || scan.last < scan.first || scan.last > 63) ||
+			scan.low > 13 || scan.high != 0 && scan.high != scan.low + 1 {
+			return invalid("invalid scan")
+		}
+	} else {
+		scan = &Scan{first: 0, last: 63} // whatever the file says, as in other decoders
+	}
+	var components []*Component
+	blocks := 0
+	for i := range count {
+		var c *Component
+		for _, candidate := range d.components {
+			if candidate.id == i64(b[1 + i * 2]) {
+				c = candidate
+			}
+		}
+		if c == nil {
+			return invalid("invalid scan")
+		}
+		for _, other := range components {
+			if other == c {
+				return invalid("invalid scan")
+			}
+		}
+		c.dc = i64(b[2 + i * 2]) >> 4
+		c.ac = i64(b[2 + i * 2]) & 15
+		if c.dc > 3 || c.ac > 3 {
+			return invalid("invalid scan")
+		}
+		needs_dc := scan.first == 0 && scan.high == 0
+		if needs_dc && d.dc_tables[c.dc] == nil || scan.last > 0 && d.ac_tables[c.ac] == nil {
+			return invalid("a Huffman table is missing")
+		}
+		if c.quant == nil {
+			c.quant = d.quants[c.table]
+			if c.quant == nil {
+				return invalid("a quantization table is missing")
+			}
+		}
+		blocks += c.h * c.v
+		components = append(components, c)
+	}
+	if count > 1 && blocks > 10 {
+		return invalid("invalid scan")
+	}
+	return d.read_blocks(scan, components)
+}
+
+fn (d *Decoder) read_blocks(scan *Scan, components []*Component) error {
+	// A scan with one component has just its blocks, without padding.
+	is_single := len(components) == 1
+	wide := divide_up(d.width, 8 * d.h_max)
+	high := divide_up(d.height, 8 * d.v_max)
+	if is_single {
+		wide = components[0].blocks_wide
+		high = components[0].blocks_high
+	}
+	d.bits = BitReader{data: d.data, pos: d.pos}
+	bits := &d.bits
+	left := d.restart_interval
+	next_restart := marker_rst0
+	block := make([]i64, 64)
+	for _, c := range components {
+		c.previous = 0
+	}
+	for y := range high {
+		for x := range wide {
+			if d.restart_interval > 0 && left == 0 {
+				d.pos = bits.pos
+				marker := try d.next_marker()
+				if marker != next_restart {
+					return invalid("a restart marker is missing")
+				}
+				next_restart = marker_rst0 + (next_restart + 1) % 8
+				*bits = BitReader{data: d.data, pos: d.pos}
+				left = d.restart_interval
+				scan.run = 0
+				for _, c := range components {
+					c.previous = 0
+				}
+			}
+			left--
+			for _, c := range components {
+				if is_single {
+					if !d.read_block(scan, c, x, y, block) {
+						return invalid("invalid image data")
+					}
+					continue
+				}
+				for v := range c.v {
+					for h := range c.h {
+						if !d.read_block(scan, c, x * c.h + h, y * c.v + v, block) {
+							return invalid("invalid image data")
+						}
+					}
+				}
+			}
+			if bits.is_past_end() {
+				return invalid("the image data is cut off")
+			}
+		}
+	}
+	d.pos = bits.pos
+	return nil
+}
+
+// Reads one block. Reports whether it is valid.
+fn (d *Decoder) read_block(scan *Scan, c *Component, x i64, y i64, block []i64) bool {
+	bits := &d.bits
+	if d.is_progressive {
+		at := (y * c.stride + x) * 64
+		coefs := c.coefs[at:at + 64]
+		if scan.first == 0 {
+			return read_dc(bits, scan, c, d.dc_tables[c.dc], coefs)
+		}
+		if scan.high == 0 {
+			return read_ac(bits, scan, d.ac_tables[c.ac], coefs)
+		}
+		return refine_ac(bits, scan, d.ac_tables[c.ac], coefs)
+	}
+	block = block[:64]
+	for i := range 64 {
+		block[i] = 0
+	}
+	quant := c.quant[:64]
+	size := bits.symbol(d.dc_tables[c.dc])
+	if size > 15 || size < 0 {
+		return false
+	}
+	c.previous += bits.signed(size)
+	block[0] = c.previous * quant[0]
+	table := d.ac_tables[c.ac]
+	is_flat := true
+	for k := 1; k < 64; k++ {
+		symbol := bits.symbol(table)
+		if symbol < 0 {
+			return false
+		}
+		size = symbol & 15
+		if size == 0 {
+			if symbol != 0xf0 {
+				break
+			}
+			k += 15
+			continue
+		}
+		k += symbol >> 4
+		if k > 63 {
+			return false
+		}
+		at := i64(zigzag[k]) & 63
+		block[at] = bits.signed(size) * quant[at]
+		is_flat = false
+	}
+	c.put_block(x, y, block, is_flat)
+	return true
+}
+
+// Writes the samples of a block. is_flat says that it has only a DC coefficient.
+fn (c *Component) put_block(x i64, y i64, block []i64, is_flat bool) void {
+	stride := c.stride * 8
+	start := y * 8 * stride + x * 8
+	if !is_flat {
+		inverse_dct(block, c.samples[start:start + 7 * stride + 8], stride)
+		return
+	}
+	value := to_byte(((block[0] + 4) >> 3) + 128)
+	for row := range 8 {
+		line := c.samples[start + row * stride:start + row * stride + 8]
+		for i := range 8 {
+			line[i] = value
+		}
+	}
+}
+
+fn (c *Component) transform_all() void {
+	block := make([]i64, 64)
+	quant := c.quant[:64]
+	for y := range c.blocks_high {
+		for x := range c.blocks_wide {
+			at := (y * c.stride + x) * 64
+			coefs := c.coefs[at:at + 64]
+			var rest i64 = 0
+			for i := range 64 {
+				block[i] = i64(coefs[i]) * quant[i]
+				if i > 0 {
+					rest |= i64(coefs[i])
+				}
+			}
+			c.put_block(x, y, block, rest == 0)
+		}
+	}
+}
+
+// The first scan of the DC coefficients, or one that adds a bit to them.
+fn read_dc(bits *BitReader, scan *Scan, c *Component, table *Huffman, coefs []i16) bool {
+	if scan.high != 0 {
+		if bits.take(1) == 1 {
+			coefs[0] |= i16(1 << scan.low)
+		}
+		return true
+	}
+	size := bits.symbol(table)
+	if size > 15 || size < 0 {
+		return false
+	}
+	c.previous += bits.signed(size)
+	coefs[0] = i16(c.previous << scan.low)
+	return true
+}
+
+// The first scan of some AC coefficients.
+fn read_ac(bits *BitReader, scan *Scan, table *Huffman, coefs []i16) bool {
+	if scan.run > 0 {
+		scan.run--
+		return true
+	}
+	for k := scan.first; k <= scan.last; k++ {
+		symbol := bits.symbol(table)
+		if symbol < 0 {
+			return false
+		}
+		zeros := symbol >> 4
+		size := symbol & 15
+		if size == 0 {
+			if zeros < 15 {
+				scan.run = (1 << zeros) - 1 + bits.take(zeros)
+				break
+			}
+			k += 15
+			continue
+		}
+		k += zeros
+		if k > 63 {
+			return false
+		}
+		coefs[zigzag[k]] = i16(bits.signed(size) << scan.low)
+	}
+	return true
+}
+
+// A scan that adds a bit to some AC coefficients.
+fn refine_ac(bits *BitReader, scan *Scan, table *Huffman, coefs []i16) bool {
+	bit := i16(1 << scan.low)
+	k := scan.first
+	if scan.run == 0 {
+		for ; k <= scan.last; k++ {
+			symbol := bits.symbol(table)
+			if symbol < 0 {
+				return false
+			}
+			zeros := symbol >> 4
+			var value i16 = 0
+			if symbol & 15 == 0 {
+				if zeros < 15 {
+					scan.run = 1 << zeros | bits.take(zeros)
+					break
+				}
+			} else if symbol & 15 != 1 {
+				return false
+			} else if bits.take(1) == 1 {
+				value = bit
+			} else {
+				value = -bit
+			}
+			// The new coefficient goes after that many that are still zero. The
+			// others on the way get their next bit.
+			for ; k <= scan.last; k++ {
+				at := zigzag[k]
+				if coefs[at] != 0 {
+					refine(bits, coefs, i64(at), bit)
+				} else {
+					if zeros == 0 {
+						coefs[at] = value
+						break
+					}
+					zeros--
+				}
+			}
+		}
+	}
+	if scan.run > 0 {
+		for ; k <= scan.last; k++ {
+			if coefs[zigzag[k]] != 0 {
+				refine(bits, coefs, i64(zigzag[k]), bit)
+			}
+		}
+		scan.run--
+	}
+	return true
+}
+
+fn refine(bits *BitReader, coefs []i16, at i64, bit i16) void {
+	if bits.take(1) == 1 && coefs[at] & bit == 0 {
+		if coefs[at] > 0 {
+			coefs[at] += bit
+		} else {
+			coefs[at] -= bit
+		}
+	}
+}
+
+const fast_bits i64 = 9
+
+type Huffman struct {
+	// For each start of a code of up to fast_bits, its value << 8 | its length, or 0 if it is longer.
+	fast   []u16
+	// For each length, what is above all codes of it as 16 bits, and what leads from a code to its value.
+	limit  []i64
+	offset []i64
+	values []u8
+}
+
+fn new_huffman(counts []u8, values []u8) (*Huffman, error) {
+	h := &Huffman{
+		fast: make([]u16, 1 << fast_bits), limit: make([]i64, 18), offset: make([]i64, 18), values: values,
+	}
+	code := 0
+	index := 0
+	for size := 1; size <= 16; size++ {
+		h.offset[size] = index - code
+		for range i64(counts[size - 1]) {
+			if size <= fast_bits {
+				first := code << (fast_bits - size)
+				for i := range 1 << (fast_bits - size) {
+					if first + i < len(h.fast) {
+						h.fast[first + i] = u16(i64(values[index]) << 8 | size)
+					}
+				}
+			}
+			code++
+			index++
+		}
+		if code > 1 << size {
+			return nil, invalid("invalid Huffman table")
+		}
+		h.limit[size] = code << (16 - size)
+		code <<= 1
+	}
+	h.limit[17] = 1 << 62
+	return h, nil
+}
+
+// Reads the bits of a scan, up to the next marker. After it come zeros.
+type BitReader struct {
+	data   []u8
+	pos    i64
+	buffer u64 // the next bits, from the highest on
+	count  i64 // how many bits are in buffer
+	extra  i64 // how many of them are not from the file
+}
+
+fn (r *BitReader) fill() void {
+	for r.count <= 56 {
+		var next u8 = 0
+		if r.pos < len(r.data) && r.data[r.pos] != 0xff {
+			next = r.data[r.pos]
+			r.pos++
+		} else if r.pos + 1 < len(r.data) && r.data[r.pos + 1] == 0 {
+			next = 0xff
+			r.pos += 2
+		} else if r.pos + 1 < len(r.data) && r.data[r.pos + 1] == 0xff {
+			r.pos++ // padding in front of a marker
+			continue
+		} else {
+			r.extra += 8
+		}
+		r.buffer |= u64(next) << u64(56 - r.count)
+		r.count += 8
+	}
+}
+
+fn (r *BitReader) is_past_end() bool {
+	return r.count < r.extra
+}
+
+// Returns the next bits, at most 16.
+fn (r *BitReader) take(count i64) i64 {
+	if count == 0 {
+		return 0
+	}
+	if r.count < count {
+		r.fill()
+	}
+	value := i64(r.buffer >> u64(64 - count))
+	r.buffer <<= u64(count)
+	r.count -= count
+	return value
+}
+
+// Returns the number that so many bits stand for. Those that start with 0 are negative.
+fn (r *BitReader) signed(size i64) i64 {
+	if size == 0 {
+		return 0
+	}
+	value := r.take(size)
+	if value < 1 << (size - 1) {
+		return value - (1 << size) + 1
+	}
+	return value
+}
+
+// Returns the value of the next code, or -1 if there is no such code.
+fn (r *BitReader) symbol(h *Huffman) i64 {
+	if r.count < 32 {
+		r.fill() // enough for the code and the bits after it
+	}
+	entry := i64(h.fast[r.buffer >> u64(64 - fast_bits)])
+	if entry != 0 {
+		size := entry & 255
+		r.buffer <<= u64(size)
+		r.count -= size
+		return entry >> 8
+	}
+	next := i64(r.buffer >> 48)
+	size := fast_bits + 1
+	for next >= h.limit[size] {
+		size++
+	}
+	if size > 16 {
+		return -1
+	}
+	r.buffer <<= u64(size)
+	r.count -= size
+	return i64(h.values[(next >> (16 - size)) + h.offset[size]])
+}

@@ -27,6 +27,7 @@ Remaining work for Baf across language features, networking, tooling, and librar
   - HTTP/2 in `http.Client`, and WebSockets over HTTP/2 ([RFC 8441](https://www.rfc-editor.org/rfc/rfc8441.html)); HTTP/3 and QUIC.
 - [ ] **HTTP content negotiation.** `Accept-Encoding` selection, `Content-Encoding`/`Vary`, and streaming gzip/zstd/brotli. Decoders for zstd have to limit the window to `zstd.http_max_window`.
 - [ ] **`compress/brotli`.** Streaming compression and decompression. `compress/zstd` is done, except for dictionaries.
+- [ ] **`image/webp` and `image/gif`.** Decoders for uploads in these formats; `image/png` and `image/jpeg` are done. Color profiles, such as Display P3 in photos from phones, are ignored so far.
 
 ## 3. Tooling
 

@@ -444,6 +444,7 @@ pub type Account struct {
   - `v.name` (`str`) — variant name
   - `v.has_payload` (`bool`) — whether the variant carries a payload
   - `v.value` (`T`) — compile-time constant value for a unit variant (error for a payload variant)
+- **`embed.file("path")`** and **`embed.dir("path")`** (package `embed`): The contents of a file (`str`), and a directory as a read-only `fs.FS` (`embed.FS`), as compile-time constants that the executable contains. The path must be a string literal and is relative to the directory of the source file. It uses slashes, and may contain `..`, but neither it nor a symbolic link may lead out of the project. A directory leaves out entries whose names start with `.`; without any files left, or with a link to a directory in it, it is a compile error, as is a path that cannot be read.
 - **`comptime for a := range f.attrs() { ... }`** and **`comptime for a := range attrs_of<T>() { ... }`:** Unroll the loop over the attributes of field `f`, or of type `T`, in declaration order (also supported inside `switch`). `attrs_of<T>()` is empty for a type without attributes, including builtins. `a` is a compile-time constant of the attribute's own type, so its fields and methods can be used directly or it can be passed to a generic function. It cannot be assigned to or have its address taken. The loop visits every attribute, whichever package declares it, so a library that supports attributes it does not know marks them with one of its own:
 
   ```baf
@@ -546,6 +547,17 @@ Baf prepends `https://` to fetch Git dependencies into `.baf/deps/` at the root 
 
 - `baf.lock`, next to the root project's `baf.toml`, records the commit of every dependency, including indirect ones. Commit it to version control. `baf build`, `run`, `test`, `bench` and `check` write it when it does not match `[dependencies]`, and keep the commits it already has, so a branch or tag that moves changes nothing until `baf get`. With `--locked` they fail instead of writing it. Editors (`baf lsp`, `baf check --overlay`, `baf resolve-import`) never write it. The `baf.lock` of a dependency is ignored.
 - A program has one version of each dependency. The root project's `baf.toml` decides if it lists the dependency. Otherwise it is the newest semantic version (a tag such as `1.2.0` or `v1.2.0`) that any of the dependencies asks for, provided they agree on the major version. Different major versions, or revisions that are not versions and name different commits, are an error; list the dependency in the root `baf.toml` to choose one.
+- Optional `[replace]` says to use a directory in place of a dependency, to work on both at once:
+
+  ```toml
+  [dependencies]
+  "example.com/acme/http_tools" = "1.0.0"
+
+  [replace]
+  "example.com/acme/http_tools" = "../http_tools"   # relative to baf.toml, or absolute
+  ```
+
+  The directory's `baf.toml` must have the same `name`. Its files are used as they are, whatever revision `[dependencies]` asks for, and its own `[dependencies]` count as those of any dependency. Only the root project's table counts, and it also replaces indirect dependencies. An entry needs no counterpart in `[dependencies]`; without one, the name can be any project's, such as `emsql`. A replaced package has no commit in `baf.lock`, which lists its name under `replaced` instead, so removing the entry brings the locked dependency back. `baf get` and `baf tidy` never change `[replace]`.
 
 - Optional `[build]` settings apply to `baf build`. Only the root project's `baf.toml` counts. Dependencies are compiled into the root project's binary, so their `[build]` tables are ignored.
 

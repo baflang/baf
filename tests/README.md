@@ -15,6 +15,7 @@ as there are CPUs. CI runs the same (`.github/workflows/test.yml`).
 | `tests/std_profiles`      | the standard library again, in the profile that `baf test` was not run in |
 | `tests/compile_errors`    | programs that must fail to compile, and the errors they report            |
 | `tests/programs`          | programs in both build profiles, compared with their expected output      |
+| `tests/embed`             | `std/embed`, with files next to it to embed                               |
 | `tests/cli/...`           | panics on stderr, exit statuses, and the `baf` command                    |
 
 Name a directory to run only the tests in it, such as `./build/baf test
@@ -53,9 +54,9 @@ runs a target on every prefix of each seed and on 2000 mutations of them,
 deterministically, so it runs in every `baf test`. A panic prints the input
 in hex after its stack trace. The parsers that face the network have
 targets: `std/net/tls/fuzz.test.baf`, `std/net/http/fuzz.test.baf`,
-`std/crypto/x509/fuzz.test.baf` and `std/net/dnsmsg_fuzz.test.baf`. So do
+`std/crypto/x509/fuzz.test.baf`, `std/net/dnsmsg_fuzz.test.baf` and `std/net/smtp/smtp.test.baf`. So do
 those of files from others: `std/compress/flate`, `std/compress/zstd`,
-`std/archive/tar` and `std/archive/zip`. For a longer search, raise the count and
+`std/archive/tar`, `std/archive/zip`, `std/image/png` and `std/image/jpeg`. For a longer search, raise the count and
 change the seed:
 
 ```sh

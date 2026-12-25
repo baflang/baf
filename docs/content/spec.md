@@ -123,6 +123,9 @@ The nearest ancestor `baf.toml` sets the project root and import prefix (`name`)
 
 Optional `[build]` and `[gc]` tables apply to the program being built. Only the root project's `baf.toml` counts: dependencies are compiled into its binary, so their tables are ignored.
 
+`[replace]` maps the name of a dependency to a directory that is used in its place, relative to `baf.toml` or absolute. It
+also applies to indirect dependencies, and only the root project's table counts.
+
 <div class="table-wrap">
 
 | Setting | Values | Effect |

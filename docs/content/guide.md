@@ -15,6 +15,9 @@ links = [
   { url = "#dynamic-any", title = "Dynamic any & unbox" },
   { url = "#comptime", title = "Attributes & comptime" },
   { url = "#concurrency", title = "Structured Concurrency" },
+  { url = "#embed", title = "Embedded Files" },
+  { url = "#images", title = "Images" },
+  { url = "#mail", title = "Mail" },
   { url = "#gc", title = "Memory & GC" },
   { url = "#testing", title = "Testing & Benchmarks" },
 ]
@@ -124,6 +127,16 @@ name = "myapp"
 `baf get example.com/acme/http-tools` adds a dependency at its newest version, or upgrades it.
 Baf records the exact commits in `baf.lock`. Commit that file, so that every build uses the
 same code even if a branch or tag moves. In CI, `baf build --locked` fails if it is out of date.
+
+To work on a dependency along with your program, use your copy of it in place of the published one:
+
+``` title="baf.toml"
+[replace]
+"example.com/acme/http-tools" = "../http-tools"
+```
+
+The path is relative to `baf.toml`. Only the `[replace]` of the program that you build counts, so a dependency cannot
+bring its own. A project that is not published anywhere works too, under the `name` in its `baf.toml`.
 
 ```baf title="imports & visibility"
 import (
@@ -750,6 +763,88 @@ fn main() error {
 
 Names in an archive can be anything, such as `../../.bashrc`. Before writing an entry to a path from an archive that
 somebody else made, check it with `filepath.is_local`.
+
+## Embedded Files {#embed}
+
+`embed.file` and `embed.dir` put files into the executable when it is built, so that it runs without them:
+
+```baf title="embed.baf"
+import (
+    "embed"
+    "net/http"
+)
+
+const version str = embed.file("VERSION")
+
+fn main() error {
+    mux := http.new_serve_mux()
+    try mux.handle("GET /", http.file_server(embed.dir("public")))
+    try mux.handle_func("GET /version", (w, r) => {
+        _, _ = w.write([]u8(version))
+    })
+    return http.listen_and_serve(":8080", mux)
+}
+```
+
+Paths are string literals, relative to the source file, and cannot leave the project. A directory is an `fs.FS`; files in
+it whose names start with a dot are left out. `[]u8(embed.file("logo.png"))` copies a file into bytes.
+
+## Images {#images}
+
+`image/png` and `image/jpeg` decode and encode pictures, and `image` has what thumbnails need:
+
+```baf title="thumbnail.baf"
+import (
+    "errors"
+    "image"
+    "image/jpeg"
+    "image/png"
+)
+
+fn thumbnail(upload []u8) ([]u8, error) {
+    var picture *image.Image
+    switch image.sniff(upload) {
+    case "image/png":
+        picture = try png.decode(upload)
+    case "image/jpeg":
+        picture = try jpeg.decode(upload)
+    default:
+        return nil, errors.new("unsupported picture")
+    }
+    return jpeg.encode(picture.cover(100, 100), jpeg.default_quality)
+}
+```
+
+`cover` fills the size and cuts off what sticks out, `fit` keeps all of the picture, and `resize` takes any size.
+`jpeg.decode` turns photos upright. The decoders refuse pictures of more than 67 million pixels, which take 256 MiB each;
+`decode_limited` sets another limit.
+
+## Mail {#mail}
+
+`net/smtp` hands mail to a server that delivers it, such as that of a mail provider:
+
+```baf title="mail.baf"
+import (
+    "net/smtp"
+    "os"
+)
+
+fn main() error {
+    return smtp.send(smtp.Config{
+        address: "smtp.example.com:587",
+        username: "app",
+        password: os.getenv("SMTP_PASSWORD"),
+    }, smtp.Message{
+        from: smtp.Address{name: "Example", email: "hello@example.com"},
+        to: []smtp.Address{smtp.Address{email: "ann@example.net"}},
+        subject: "Verify your address",
+        text: "Open https://example.com/verify?token=...\n",
+    })
+}
+```
+
+The connection has to switch to TLS 1.3 with STARTTLS. Set `security: .implicit_tls` for port 465, and `.plaintext` for a
+server on your own machine.
 
 ## Memory Management & GC {#gc}
 

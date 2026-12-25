@@ -1,0 +1,150 @@
+import "image"
+
+const red_cr i64 = 91881 // 1.40200, with 16 bits after the point, as the others
+const green_cb i64 = 22554 // 0.34414
+const green_cr i64 = 46802 // 0.71414
+const blue_cb i64 = 116130 // 1.77200
+const half i64 = 1 << 15
+
+// Writes row y of a component in the size of the image to line, which has room for one more sample.
+fn (d *Decoder) upsample(c *Component, y i64, line []u8) void {
+	stride := c.stride * 8
+	is_half_wide := c.h * 2 == d.h_max
+	is_half_high := c.v * 2 == d.v_max
+	is_full_wide := c.h == d.h_max
+	is_full_high := c.v == d.v_max
+	is_smooth := c.width > 2
+	row := y * c.v / d.v_max
+	near := c.samples[row * stride:row * stride + c.width]
+	if is_full_wide && is_full_high {
+		copy(line, near)
+		return
+	}
+	if (is_half_wide && is_smooth || is_full_wide) && is_half_high {
+		// Mixes in a quarter of the closest other row, and then of the closest other column.
+		other := row - 1 + (y & 1) * 2
+		if other < 0 || other >= c.height {
+			other = row
+		}
+		far := c.samples[other * stride:other * stride + c.width]
+		if is_full_wide {
+			for i := range c.width {
+				line[i] = u8((i64(near[i]) * 3 + i64(far[i]) + 1 + (y & 1)) >> 2)
+			}
+			return
+		}
+		last := i64(near[0]) * 3 + i64(far[0])
+		this := last
+		for i := range c.width {
+			next := this
+			if i + 1 < c.width {
+				next = i64(near[i + 1]) * 3 + i64(far[i + 1])
+			}
+			line[i * 2] = u8((this * 3 + last + 8) >> 4)
+			line[i * 2 + 1] = u8((this * 3 + next + 7) >> 4)
+			last = this
+			this = next
+		}
+		return
+	}
+	if is_half_wide && is_full_high && is_smooth {
+		last := i64(near[0])
+		this := last
+		for i := range c.width {
+			next := this
+			if i + 1 < c.width {
+				next = i64(near[i + 1])
+			}
+			line[i * 2] = u8((this * 3 + last + 1) >> 2)
+			line[i * 2 + 1] = u8((this * 3 + next + 2) >> 2)
+			last = this
+			this = next
+		}
+		return
+	}
+	for x := range d.width {
+		line[x] = near[x * c.h / d.h_max]
+	}
+}
+
+fn (d *Decoder) is_rgb() bool {
+	if d.adobe >= 0 {
+		return d.adobe == 0
+	}
+	c := d.components
+	return !d.has_jfif && c[0].id == 'R' && c[1].id == 'G' && c[2].id == 'B'
+}
+
+fn (d *Decoder) convert() *image.Image {
+	out := image.new_image(d.width, d.height)
+	count := len(d.components)
+	var lines [][]u8
+	for range count {
+		lines = append(lines, make([]u8, d.width + 1))
+	}
+	is_ycc := count == 3 && !d.is_rgb() || count == 4 && d.adobe == 2
+	for y := range d.height {
+		for i, c := range d.components {
+			d.upsample(c, y, lines[i])
+		}
+		pixels := out.pixels[y * d.width * 4:(y + 1) * d.width * 4]
+		if count == 1 {
+			gray := lines[0][:d.width]
+			for x, value := range gray {
+				pixel := pixels[x * 4:x * 4 + 4]
+				pixel[0] = value
+				pixel[1] = value
+				pixel[2] = value
+				pixel[3] = 255
+			}
+			continue
+		}
+		first := lines[0][:d.width]
+		second := lines[1][:d.width]
+		third := lines[2][:d.width]
+		if is_ycc {
+			for x := range d.width {
+				luma := i64(first[x])
+				cb := i64(second[x]) - 128
+				cr := i64(third[x]) - 128
+				pixel := pixels[x * 4:x * 4 + 4]
+				pixel[0] = to_byte(luma + ((red_cr * cr + half) >> 16))
+				pixel[1] = to_byte(luma + ((half - green_cb * cb - green_cr * cr) >> 16))
+				pixel[2] = to_byte(luma + ((blue_cb * cb + half) >> 16))
+				pixel[3] = 255
+			}
+		} else {
+			for x := range d.width {
+				pixel := pixels[x * 4:x * 4 + 4]
+				pixel[0] = first[x]
+				pixel[1] = second[x]
+				pixel[2] = third[x]
+				pixel[3] = 255
+			}
+		}
+		if count == 4 {
+			d.apply_black(pixels, lines[3], is_ycc)
+		}
+	}
+	return out
+}
+
+// Turns pixels of cyan, magenta and yellow, or what YCCK has in their place, into colors, given the black.
+// Adobe's programs store inks inverted, so that 255 is none.
+fn (d *Decoder) apply_black(pixels []u8, black []u8, is_ycc bool) void {
+	is_inverted := d.adobe >= 0
+	for x := range d.width {
+		light := i64(black[x])
+		if !is_inverted {
+			light = 255 - light
+		}
+		pixel := pixels[x * 4:x * 4 + 4]
+		for i := range 3 {
+			value := i64(pixel[i])
+			if is_ycc == is_inverted {
+				value = 255 - value
+			}
+			pixel[i] = u8((value * light + 127) / 255)
+		}
+	}
+}

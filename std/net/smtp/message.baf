@@ -1,0 +1,431 @@
+import (
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/utf8"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// Someone's address.
+pub type Address struct {
+	// The name to show, or empty. It can have any characters but control characters.
+	pub name  str
+	// The address itself, such as "ann@example.com".
+	pub email str
+}
+
+// A file to send along.
+pub type Attachment struct {
+	// The name of the file, without a directory.
+	pub name         str
+	// Its media type, such as "application/pdf". "application/octet-stream" if empty.
+	pub content_type str
+	pub data         []u8
+}
+
+// A header that `Message` has no field for.
+pub type Header struct {
+	pub name  str
+	pub value str
+}
+
+// A message to send. It needs `from`, a recipient, and `text`, `html` or both,
+// of which mail programs show the last one that they support. Values that
+// contain line breaks where a header cannot have any are errors, so that input
+// from users cannot add headers or recipients.
+pub type Message struct {
+	pub from        Address
+	pub to          []Address
+	pub cc          []Address
+	// Recipients that the others do not see. They are in no header.
+	pub bcc         []Address
+	// Where replies go, if not to from.
+	pub reply_to    []Address
+	// The address that gets a report if the message cannot be delivered. from if empty.
+	pub sender      str
+	pub subject     str
+	// The message as plain text, in UTF-8.
+	pub text        str
+	// The message as HTML, in UTF-8.
+	pub html        str
+	pub attachments []Attachment
+	// Further headers, such as "List-Unsubscribe".
+	pub headers     []Header
+	// The time that the message shows. Now if zero.
+	pub date        time.Time
+	// The unique name of the message, without angle brackets. Made up if empty.
+	pub message_id  str
+}
+
+// The usual length of lines, without their CRLF.
+const text_width i64 = 76
+
+// The longest word that a header can have as it is. A line has to end before 1000 characters.
+const max_word i64 = 900
+
+fn (m *Message) sender_email() str {
+	if m.sender != "" {
+		return m.sender
+	}
+	return m.from.email
+}
+
+fn is_ascii(text str) bool {
+	for _, c := range []u8(text) {
+		if c >= 128 {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_control(c u8) bool {
+	return c < ' ' || c == 127
+}
+
+fn has_control(text str) bool {
+	for _, c := range []u8(text) {
+		if is_control(c) {
+			return true
+		}
+	}
+	return false
+}
+
+// Reports whether text is not empty and can be a word of a command.
+fn is_word(text str) bool {
+	return text != "" && strings.index_byte(text, ' ') < 0 && !has_control(text)
+}
+
+// Checks that an address cannot be mistaken for more than one, or for a part
+// of a command. Whether it exists is for the server to say.
+fn check_email(email str) error {
+	at := strings.last_index_byte(email, '@')
+	is_valid := is_word(email) && at > 0 && at < len(email) - 1 && len(email) <= 254 && utf8.valid_string(email)
+	for _, c := range []u8(email) {
+		is_valid = is_valid && strings.index_byte("<>()[]\\,;:\"", c) < 0
+	}
+	if !is_valid || strings.index_byte(email[:at], '@') >= 0 {
+		return errors.new("smtp: invalid address " + quote(email))
+	}
+	return nil
+}
+
+// Returns text for an error message, without what could upset a log.
+fn quote(text str) str {
+	out := []u8{'"'}
+	for _, c := range []u8(text) {
+		if is_control(c) {
+			c = '?'
+		}
+		out = append(out, c)
+	}
+	return str(append(out, '"'))
+}
+
+// Builds the text of a message.
+type Encoder struct {
+	out []u8
+}
+
+fn (e *Encoder) add(text str) void {
+	e.out = append(e.out, ...text)
+}
+
+// Adds a header made of words, which it puts on several lines if they do not fit on one.
+fn (e *Encoder) header(name str, words []str) void {
+	e.add(name + ":")
+	column := len(name) + 1
+	for i, word := range words {
+		if i > 0 && column + 1 + len(word) > text_width {
+			e.add("\r\n")
+			column = 0
+		}
+		e.add(" " + word)
+		column += len(word) + 1
+	}
+	e.add("\r\n")
+}
+
+fn hex_digit(n u8) u8 {
+	return "0123456789ABCDEF"[n]
+}
+
+// Returns the words of text for a header. Text that is not ASCII, or that a
+// reader could take for an encoded word, becomes encoded words (RFC 2047).
+fn header_words(text str, what str) ([]str, error) {
+	if has_control(text) {
+		return nil, errors.new("smtp: " + what + " has a control character")
+	}
+	if !utf8.valid_string(text) {
+		return nil, errors.new("smtp: " + what + " is not UTF-8")
+	}
+	is_plain := is_ascii(text) && !strings.contains(text, "=?") && strings.trim_space(text) == text &&
+		!strings.contains(text, "  ")
+	words := strings.fields(text)
+	for _, word := range words {
+		is_plain = is_plain && len(word) <= max_word
+	}
+	if is_plain {
+		return words, nil
+	}
+	// Each encoded word has whole code points, and fits on a line with the header's name.
+	words = nil
+	for text != "" {
+		end := 0
+		for end < len(text) {
+			_, size := utf8.decode_string(text[end:])
+			if end + size > 39 {
+				break
+			}
+			end += size
+		}
+		words = append(words, "=?UTF-8?B?" + base64.standard.encode_to_string([]u8(text[:end])) + "?=")
+		text = text[end:]
+	}
+	return words, nil
+}
+
+fn address_words(address Address) ([]str, error) {
+	try check_email(address.email)
+	if address.name == "" {
+		return []str{address.email}, nil
+	}
+	words := try header_words(address.name, "a name")
+	is_encoded := len(words) > 0 && strings.has_prefix(words[0], "=?")
+	if !is_encoded {
+		// Quoted, so that a comma or an address in a name is nothing but a name.
+		name := strings.replace(strings.replace(address.name, "\\", "\\\\"), "\"", "\\\"")
+		words = strings.fields("\"" + name + "\"")
+	}
+	return append(words, "<" + address.email + ">"), nil
+}
+
+fn (e *Encoder) address_header(name str, list []Address) error {
+	if len(list) == 0 {
+		return nil
+	}
+	var all []str
+	for i, address := range list {
+		words := try address_words(address)
+		if i < len(list) - 1 {
+			words[len(words) - 1] += ","
+		}
+		all = append(all, ...words)
+	}
+	e.header(name, all)
+	return nil
+}
+
+fn check_header(header Header) error {
+	for _, c := range []u8(header.name) {
+		if c <= ' ' || c >= 127 || c == ':' {
+			return errors.new("smtp: invalid header name " + quote(header.name))
+		}
+	}
+	name := strings.to_lower(header.name)
+	is_own := slices.contains([]str{
+		"", "from", "to", "cc", "bcc", "reply-to", "sender", "subject", "date", "message-id", "mime-version",
+	}, name)
+	if is_own || strings.has_prefix(name, "content-") {
+		return errors.new("smtp: header " + quote(header.name) + " cannot be in Message.headers")
+	}
+	return nil
+}
+
+// Adds text in the quoted-printable encoding (RFC 2045), which keeps ASCII readable.
+fn (e *Encoder) quoted_printable(text str) void {
+	column := 0
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c == '\r' && i + 1 < len(text) && text[i + 1] == '\n' {
+			continue
+		}
+		if c == '\n' || c == '\r' {
+			e.add("\r\n")
+			column = 0
+			continue
+		}
+		is_last := i + 1 == len(text) || text[i + 1] == '\n' || text[i + 1] == '\r'
+		is_literal := c > ' ' && c < 127 && c != '=' || (c == ' ' || c == '\t') && !is_last
+		width := 3
+		if is_literal {
+			width = 1
+		}
+		// Every line but the last of a paragraph needs a column for the "=" that continues it.
+		if column + width > text_width - 1 {
+			e.add("=\r\n")
+			column = 0
+		}
+		if is_literal {
+			e.out = append(e.out, c)
+		} else {
+			e.out = append(e.out, '=', hex_digit(c >> 4), hex_digit(c & 15))
+		}
+		column += width
+	}
+	if column > 0 {
+		e.add("\r\n")
+	}
+}
+
+fn (e *Encoder) base64(data []u8) void {
+	const line_bytes = 57 // which make 76 characters
+	for start := 0; start < len(data); start += line_bytes {
+		end := start + line_bytes
+		if end > len(data) {
+			end = len(data)
+		}
+		e.out = base64.standard.append_encode(e.out, data[start:end])
+		e.add("\r\n")
+	}
+}
+
+fn random_name() str {
+	bytes := make([]u8, 16)
+	rand.fill(bytes)
+	return hex.encode_to_string(bytes)
+}
+
+fn (e *Encoder) text_part(content_type str, text str) void {
+	e.add("Content-Type: " + content_type + "; charset=utf-8\r\n")
+	e.add("Content-Transfer-Encoding: quoted-printable\r\n\r\n")
+	e.quoted_printable(text)
+}
+
+// Adds a multipart entity whose parts add writes. It calls next before each.
+fn (e *Encoder) multipart(kind str, add fn(fn() void) error) error {
+	boundary := "=_" + random_name() // cannot occur in either encoding
+	e.add("Content-Type: multipart/" + kind + ";\r\n boundary=\"" + boundary + "\"\r\n\r\n")
+	try add(() => e.add("--" + boundary + "\r\n"))
+	e.add("--" + boundary + "--\r\n")
+	return nil
+}
+
+fn (e *Encoder) body(m *Message) error {
+	if m.text == "" && m.html != "" {
+		e.text_part("text/html", m.html)
+		return nil
+	}
+	if m.html == "" {
+		e.text_part("text/plain", m.text)
+		return nil
+	}
+	return e.multipart("alternative", next => {
+		next()
+		e.text_part("text/plain", m.text)
+		next()
+		e.text_part("text/html", m.html)
+		return nil
+	})
+}
+
+fn (e *Encoder) attachment(file Attachment) error {
+	if file.name == "" || has_control(file.name) || !utf8.valid_string(file.name) {
+		return errors.new("smtp: invalid attachment name " + quote(file.name))
+	}
+	content_type := file.content_type
+	if content_type == "" {
+		content_type = "application/octet-stream"
+	}
+	if has_control(content_type) || !is_ascii(content_type) || len(content_type) > 200 ||
+		strings.index_byte(content_type, '/') < 1 {
+		return errors.new("smtp: invalid content type " + quote(content_type))
+	}
+	e.add("Content-Type: " + content_type + "\r\nContent-Transfer-Encoding: base64\r\n")
+	e.add("Content-Disposition: attachment;\r\n " + filename_parameter(file.name) + "\r\n\r\n")
+	e.base64(file.data)
+	return nil
+}
+
+// Returns the parameter with the name of a file, in the form of RFC 2231 unless it is plain and short.
+fn filename_parameter(name str) str {
+	is_plain := is_ascii(name) && len(name) <= 60
+	for _, c := range []u8(name) {
+		is_plain = is_plain && c != '"' && c != '\\' && c != '%'
+	}
+	if is_plain {
+		return "filename=\"" + name + "\""
+	}
+	// Continuations keep the lines short; none splits an escape.
+	var parts []str
+	part := "UTF-8''"
+	for _, c := range []u8(name) {
+		is_safe := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' ||
+			c == '_'
+		if len(part) > 55 {
+			parts = append(parts, part)
+			part = ""
+		}
+		if is_safe {
+			part += str([]u8{c})
+		} else {
+			part += str([]u8{'%', hex_digit(c >> 4), hex_digit(c & 15)})
+		}
+	}
+	parts = append(parts, part)
+	if len(parts) == 1 {
+		return "filename*=" + part
+	}
+	lines := []str{}
+	for i, text := range parts {
+		lines = append(lines, "filename*" + strconv.itoa(i) + "*=" + text)
+	}
+	return strings.join(lines, ";\r\n ")
+}
+
+// Returns the message in the Internet Message Format (RFC 5322) with MIME, as
+// `Client.send` transmits it. The recipients in bcc are not in it.
+pub fn (m Message) encode() ([]u8, error) {
+	if len(m.to) + len(m.cc) + len(m.bcc) == 0 {
+		return nil, errors.new("smtp: the message has no recipients")
+	}
+	for _, address := range m.bcc {
+		try check_email(address.email)
+	}
+	if !utf8.valid_string(m.text) || !utf8.valid_string(m.html) {
+		return nil, errors.new("smtp: the text of the message is not UTF-8")
+	}
+	e := &Encoder{}
+	date := m.date
+	if date.is_zero() {
+		date = time.now()
+	}
+	e.add("Date: " + date.format("%a, %d %b %Y %H:%M:%S +0000") + "\r\n")
+	try e.address_header("From", []Address{m.from})
+	try e.address_header("Reply-To", m.reply_to)
+	try e.address_header("To", m.to)
+	try e.address_header("Cc", m.cc)
+	id := m.message_id
+	if id == "" {
+		id = random_name() + m.from.email[strings.last_index_byte(m.from.email, '@'):]
+	}
+	if !is_word(id) || strings.index_byte(id, '<') >= 0 || strings.index_byte(id, '>') >= 0 || len(id) > 900 {
+		return nil, errors.new("smtp: invalid message ID " + quote(id))
+	}
+	e.add("Message-ID: <" + id + ">\r\n")
+	e.header("Subject", try header_words(m.subject, "the subject"))
+	for _, header := range m.headers {
+		try check_header(header)
+		e.header(header.name, try header_words(header.value, "header " + quote(header.name)))
+	}
+	e.add("MIME-Version: 1.0\r\n")
+	if len(m.attachments) == 0 {
+		try e.body(&m)
+		return e.out, nil
+	}
+	try e.multipart("mixed", next => {
+		next()
+		try e.body(&m)
+		for _, file := range m.attachments {
+			next()
+			try e.attachment(file)
+		}
+		return nil
+	})
+	return e.out, nil
+}

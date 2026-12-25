@@ -1,0 +1,234 @@
+//! Files that the compiler puts into the program.
+//!
+//! `embed.file` is the contents of one file, and `embed.dir` a directory as a
+//! read-only filesystem. The compiler reads both when it builds the program,
+//! which then needs none of the files to run.
+//!
+//! ```baf
+//! import (
+//!     "embed"
+//!     "net/http"
+//! )
+//!
+//! const version str = embed.file("VERSION")
+//!
+//! fn main() error {
+//!     mux := http.new_serve_mux()
+//!     try mux.handle("GET /", http.file_server(embed.dir("public")))
+//!     return http.listen_and_serve(":8080", mux)
+//! }
+//! ```
+//!
+//! The path has to be a string literal. It is relative to the directory of the
+//! source file that has the call, uses slashes, and can lead to other
+//! directories of the same project with `..`, but not out of the project. That
+//! goes for symbolic links too.
+//!
+//! Both calls are compile-time constants, so they can initialize package-level
+//! variables and constants. The contents are in the read-only data of the
+//! executable, and nothing copies them at run time.
+
+import (
+	"io"
+	"io/fs"
+	"os"
+	"slices"
+	"strings"
+)
+
+const err_noent i64 = 2
+const err_badf i64 = 9
+const err_notdir i64 = 20
+const err_isdir i64 = 21
+const err_invalid i64 = 22
+
+// Returns the contents of the file at path. They do not have to be text; use
+// `[]u8(...)` for a copy that can be changed.
+pub intrinsic fn file(path str) str
+
+// Returns the directory at path, whose files have the names that they have
+// relative to it: `embed.dir("public")` has `index.html`, not
+// `public/index.html`.
+//
+// It has the regular files at any depth, except those whose name, or that of a
+// directory they are in, starts with a dot. Links to files of the project count
+// as files, and a link to a directory is an error. So is a directory without
+// any files.
+pub intrinsic fn dir(path str) FS
+
+// The compiler builds these, so the fields keep this order and these types.
+type Entry struct {
+	path str
+	data str
+}
+
+// A read-only filesystem of embedded files, which implements `fs.FS`. Copies
+// share the files, and tasks can use it at the same time. Its metadata has
+// read-only permission bits and zero modification times. The zero value has
+// no files.
+pub type FS struct {
+	files []Entry // in the order of their paths
+}
+
+fn path_error(op str, path str, code i64) error {
+	return &os.PathError{op: op, path: path, code: code}
+}
+
+fn base_name(path str) str {
+	return path[strings.last_index_byte(path, '/') + 1:]
+}
+
+fn file_info(name str, size i64) os.FileInfo {
+	return os.FileInfo{name: name, size: size, mode: 0x8124} // a regular file, 0444
+}
+
+fn dir_info(name str) os.FileInfo {
+	return os.FileInfo{name: name, is_dir: true, mode: 0x416d} // a directory, 0555
+}
+
+// Returns the index of the first file whose path does not sort before path.
+fn (f FS) search(path str) i64 {
+	low := 0
+	high := len(f.files)
+	for low < high {
+		middle := (low + high) / 2
+		if strings.compare(f.files[middle].path, path) < 0 {
+			low = middle + 1
+		} else {
+			high = middle
+		}
+	}
+	return low
+}
+
+// Returns the files in a directory at any depth, and what their paths start with.
+fn (f FS) below(path str) ([]Entry, str) {
+	if path == "." {
+		return f.files, ""
+	}
+	prefix := path + "/"
+	start := f.search(prefix)
+	end := start
+	for end < len(f.files) && strings.has_prefix(f.files[end].path, prefix) {
+		end++
+	}
+	return f.files[start:end], prefix
+}
+
+// Returns the file at path, or true if that is a directory.
+fn (f FS) find(op str, path str) (Entry, bool, error) {
+	if !fs.valid_path(path) {
+		return Entry{}, false, path_error(op, path, err_invalid)
+	}
+	if path == "." {
+		return Entry{}, true, nil
+	}
+	at := f.search(path)
+	if at < len(f.files) && f.files[at].path == path {
+		return f.files[at], false, nil
+	}
+	at = f.search(path + "/")
+	if at < len(f.files) && strings.has_prefix(f.files[at].path, path + "/") {
+		return Entry{}, true, nil
+	}
+	// Tells a path that goes through a file from one that is not there.
+	for i, c := range []u8(path) {
+		if c != '/' {
+			continue
+		}
+		at = f.search(path[:i])
+		if at < len(f.files) && f.files[at].path == path[:i] {
+			return Entry{}, false, path_error(op, path, err_notdir)
+		}
+	}
+	return Entry{}, false, path_error(op, path, err_noent)
+}
+
+// Returns the contents of the file at path without copying them.
+pub fn (f FS) file(path str) (str, error) {
+	entry, is_dir := try f.find("read", path)
+	if is_dir {
+		return "", path_error("read", path, err_isdir)
+	}
+	return entry.data, nil
+}
+
+// Opens an independent read-only handle for path.
+pub fn (f FS) open(path str) (fs.File, error) {
+	entry, is_dir := try f.find("open", path)
+	info := file_info(base_name(path), len(entry.data))
+	if is_dir {
+		info = dir_info(base_name(path))
+	}
+	return &OpenFile{path: path, info: info, data: entry.data}, nil
+}
+
+// Returns the metadata for path.
+pub fn (f FS) stat(path str) (os.FileInfo, error) {
+	entry, is_dir := try f.find("stat", path)
+	if is_dir {
+		return dir_info(base_name(path)), nil
+	}
+	return file_info(base_name(path), len(entry.data)), nil
+}
+
+// Returns the directory's entries sorted by name.
+pub fn (f FS) read_dir(path str) ([]os.DirEntry, error) {
+	_, is_dir := try f.find("readdir", path)
+	if !is_dir {
+		return nil, path_error("readdir", path, err_notdir)
+	}
+	files, prefix := f.below(path)
+	var entries []os.DirEntry
+	for _, file := range files {
+		name, _, is_below := strings.cut(file.path[len(prefix):], "/")
+		// The files of a directory are next to each other.
+		if len(entries) == 0 || entries[len(entries) - 1].name != name {
+			entries = append(entries, os.DirEntry{name: name, is_dir: is_below})
+		}
+	}
+	// `a-b` sorts before `a/b`, but after the directory `a`.
+	slices.sort_func(entries, (a, b) => strings.compare(a.name, b.name))
+	return entries, nil
+}
+
+type OpenFile struct {
+	path      str
+	info      os.FileInfo
+	data      str // what is left to read
+	is_closed bool
+}
+
+pub fn (f *OpenFile) read(buf []u8) (i64, error) {
+	if f.is_closed {
+		return 0, path_error("read", f.path, err_badf)
+	}
+	if len(buf) == 0 {
+		return 0, nil
+	}
+	if f.info.is_dir {
+		return 0, path_error("read", f.path, err_isdir)
+	}
+	if f.data == "" {
+		return 0, io.eof()
+	}
+	n := copy(buf, f.data)
+	f.data = f.data[n:]
+	return n, nil
+}
+
+pub fn (f *OpenFile) stat() (os.FileInfo, error) {
+	if f.is_closed {
+		return os.FileInfo{}, path_error("stat", f.path, err_badf)
+	}
+	return f.info, nil
+}
+
+pub fn (f *OpenFile) close() error {
+	if f.is_closed {
+		return path_error("close", f.path, err_badf)
+	}
+	f.is_closed = true
+	f.data = ""
+	return nil
+}

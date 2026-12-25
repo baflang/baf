@@ -1,0 +1,345 @@
+//! Pictures in memory, and what it takes to make thumbnails of them. The
+//! packages image/png and image/jpeg read and write files.
+//!
+//! ```baf
+//! import (
+//!     "errors"
+//!     "image"
+//!     "image/jpeg"
+//!     "image/png"
+//! )
+//!
+//! // Returns a JPEG of 100 by 100 pixels from the middle of an uploaded picture.
+//! fn thumbnail(upload []u8) ([]u8, error) {
+//!     var picture *image.Image
+//!     switch image.sniff(upload) {
+//!     case "image/png":
+//!         picture = try png.decode(upload)
+//!     case "image/jpeg":
+//!         picture = try jpeg.decode(upload)
+//!     default:
+//!         return nil, errors.new("unsupported picture")
+//!     }
+//!     return jpeg.encode(picture.cover(100, 100), jpeg.default_quality)
+//! }
+//! ```
+//!
+//! A small file can hold a huge picture. The decoders therefore refuse those
+//! with more than `default_max_pixels`; their `decode_limited` takes another
+//! limit.
+
+import (
+	"math"
+	"strings"
+)
+
+// The most pixels that the decoders accept by default: 67 million, which take 256 MiB.
+pub const default_max_pixels i64 = 1 << 26
+
+// A picture with 8 bits for each of red, green, blue and alpha.
+pub type Image struct {
+	pub width  i64
+	pub height i64
+	// The rows from top to bottom without gaps, with 4 bytes for each pixel:
+	// red, green, blue, and alpha, which is 0 where nothing shows and 255
+	// where nothing shines through. The colors are not multiplied by alpha.
+	pub pixels []u8
+}
+
+// Returns a transparent image. Panics if a side is not positive.
+pub fn new_image(width i64, height i64) *Image {
+	if width <= 0 || height <= 0 || width > (1 << 40) / height {
+		panic("image: invalid size")
+	}
+	return &Image{width: width, height: height, pixels: make([]u8, width * height * 4)}
+}
+
+// Returns the media type of a file from its first bytes: "image/png",
+// "image/jpeg", "image/gif", "image/webp", or empty if it is none of these.
+pub fn sniff(data []u8) str {
+	head := str(data[:math.min(len(data), 16)])
+	if strings.has_prefix(head, "\x89PNG\r\n\x1a\n") {
+		return "image/png"
+	}
+	if strings.has_prefix(head, "\xff\xd8\xff") {
+		return "image/jpeg"
+	}
+	if strings.has_prefix(head, "GIF87a") || strings.has_prefix(head, "GIF89a") {
+		return "image/gif"
+	}
+	if strings.has_prefix(head, "RIFF") && len(head) >= 12 && head[8:12] == "WEBP" {
+		return "image/webp"
+	}
+	return ""
+}
+
+// Reports whether no pixel lets anything shine through.
+pub fn (m *Image) is_opaque() bool {
+	for i := 3; i < len(m.pixels); i += 4 {
+		if m.pixels[i] != 255 {
+			return false
+		}
+	}
+	return true
+}
+
+// Returns a part of the image, from the pixel at x and y. What of it is
+// outside of the image is left out. Panics if nothing remains.
+pub fn (m *Image) crop(x i64, y i64, width i64, height i64) *Image {
+	right := math.min(x + width, m.width)
+	bottom := math.min(y + height, m.height)
+	x = math.max(x, 0)
+	y = math.max(y, 0)
+	out := new_image(right - x, bottom - y)
+	for row := range out.height {
+		start := ((y + row) * m.width + x) * 4
+		copy(out.pixels[row * out.width * 4:], m.pixels[start:start + out.width * 4])
+	}
+	return out
+}
+
+// Returns the length of a side that keeps the proportions, but at least 1.
+fn scaled(side i64, by i64, of i64) i64 {
+	return math.max((side * by + of / 2) / of, 1)
+}
+
+// Returns the image in another size. If one of width and height is 0, it is
+// what keeps the proportions. Panics if both are, or one is negative.
+pub fn (m *Image) resize(width i64, height i64) *Image {
+	if width < 0 || height < 0 || width == 0 && height == 0 {
+		panic("image: invalid size")
+	}
+	if width == 0 {
+		width = scaled(m.width, height, m.height)
+	}
+	if height == 0 {
+		height = scaled(m.height, width, m.width)
+	}
+	return m.resample(0.0, 0.0, f64(m.width), f64(m.height), width, height)
+}
+
+// Returns the whole image in the largest size that fits into width by height,
+// but never larger than it is.
+pub fn (m *Image) fit(width i64, height i64) *Image {
+	if m.width <= width && m.height <= height {
+		return m
+	}
+	if m.width * height > m.height * width {
+		return m.resize(width, math.min(scaled(m.height, width, m.width), height))
+	}
+	return m.resize(math.min(scaled(m.width, height, m.height), width), height)
+}
+
+// Returns an image of exactly width by height, from the middle of the image:
+// what sticks out on two sides once it is scaled to cover this area is cut off.
+pub fn (m *Image) cover(width i64, height i64) *Image {
+	if width <= 0 || height <= 0 {
+		panic("image: invalid size")
+	}
+	w := f64(m.width)
+	h := f64(m.height)
+	if m.width * height > m.height * width {
+		w = h * f64(width) / f64(height)
+	} else {
+		h = w * f64(height) / f64(width)
+	}
+	return m.resample((f64(m.width) - w) / 2.0, (f64(m.height) - h) / 2.0, w, h, width, height)
+}
+
+// Returns the image turned upright. orientation is the value of the EXIF tag
+// of that name, from 1 to 8, which cameras write into their files; anything
+// else counts as 1, which means that the image is upright. jpeg.decode already does this.
+pub fn (m *Image) upright(orientation i64) *Image {
+	if orientation < 2 || orientation > 8 {
+		return m
+	}
+	w := m.width
+	h := m.height
+	var out *Image
+	if orientation < 5 {
+		out = new_image(w, h)
+	} else {
+		out = new_image(h, w)
+	}
+	// Where the first pixel of a row goes, and the steps to the next pixel and row.
+	last := w * h - 1
+	start := 0
+	step := 1
+	line := w
+	switch orientation {
+	case 2:
+		start = w - 1
+		step = -1
+	case 3:
+		start = last
+		step = -1
+		line = -w
+	case 4:
+		start = last - (w - 1)
+		line = -w
+	case 5:
+		step = h
+		line = 1
+	case 6:
+		start = h - 1
+		step = h
+		line = -1
+	case 7:
+		start = last
+		step = -h
+		line = -1
+	case 8:
+		start = last - (h - 1)
+		step = -h
+		line = 1
+	}
+	from := 0
+	for y := range h {
+		to := (start + y * line) * 4
+		for range w {
+			copy(out.pixels[to:to + 4], m.pixels[from:from + 4])
+			from += 4
+			to += step * 4
+		}
+	}
+	return out
+}
+
+// For each pixel of a line in the new size, which pixels of the old one it is made of.
+type Filter struct {
+	first   []i64 // the first of them
+	taps    i64 // how many, for all
+	weights []f32 // taps for each pixel
+}
+
+// The Catmull-Rom spline, which keeps edges sharp with little overshoot.
+fn catmull_rom(x f64) f64 {
+	x = math.abs(x)
+	if x < 1.0 {
+		return (1.5 * x - 2.5) * x * x + 1.0
+	}
+	if x < 2.0 {
+		return ((2.5 - 0.5 * x) * x - 4.0) * x + 2.0
+	}
+	return 0.0
+}
+
+// Spreads length pixels from start, of a line that has size, over count pixels.
+fn new_filter(start f64, length f64, size i64, count i64) *Filter {
+	ratio := length / f64(count)
+	stretch := math.max(ratio, 1.0) // to shrink, each pixel takes in all that it replaces
+	taps := math.min(i64(math.ceil(stretch * 4.0)) + 1, size)
+	f := &Filter{first: make([]i64, count), taps: taps, weights: make([]f32, count * taps)}
+	raw := make([]f64, taps)
+	for i := range count {
+		center := start + (f64(i) + 0.5) * ratio - 0.5
+		first := i64(math.ceil(center - 2.0 * stretch))
+		first = math.max(math.min(first, size - taps), 0)
+		sum := 0.0
+		for j := range taps {
+			raw[j] = catmull_rom((f64(first + j) - center) / stretch)
+			sum += raw[j]
+		}
+		for j := range taps {
+			f.weights[i * taps + j] = f32(raw[j] / sum)
+		}
+		f.first[i] = first
+	}
+	return f
+}
+
+fn to_byte(x f32) u8 {
+	if x <= 0.0 {
+		return 0
+	}
+	if x >= 255.0 {
+		return 255
+	}
+	return u8(i64(x + 0.5))
+}
+
+// Scales a rectangle of the image. Colors count by their alpha, so that the
+// invisible color of transparent pixels does not bleed into others.
+fn (m *Image) resample(x f64, y f64, w f64, h f64, width i64, height i64) *Image {
+	out := new_image(width, height)
+	across := new_filter(x, w, m.width, width)
+	down := new_filter(y, h, m.height, height)
+	is_opaque := m.is_opaque()
+	stride := width * 4
+	taps := across.taps
+
+	// The rows in the new width that the current row is made of, as a ring.
+	ring := make([]f32, down.taps * stride)
+	scaled_rows := 0 // how many rows from the top are done, or were not needed
+	sums := make([]f32, stride)
+	line := make([]f32, m.width * 4)
+	for row := range height {
+		first := down.first[row]
+		scaled_rows = math.max(scaled_rows, first)
+		for ; scaled_rows < first + down.taps; scaled_rows++ {
+			source := m.pixels[scaled_rows * m.width * 4:(scaled_rows + 1) * m.width * 4]
+			if is_opaque {
+				for i := range math.min(len(line), len(source)) {
+					line[i] = f32(source[i])
+				}
+			} else {
+				for i := 0; i + 3 < len(source); i += 4 {
+					alpha := f32(source[i + 3])
+					line[i] = f32(source[i]) * alpha / 255.0
+					line[i + 1] = f32(source[i + 1]) * alpha / 255.0
+					line[i + 2] = f32(source[i + 2]) * alpha / 255.0
+					line[i + 3] = alpha
+				}
+			}
+			slot := scaled_rows % down.taps * stride
+			target := ring[slot:slot + stride]
+			for column := range width {
+				var r f32 = 0.0
+				var g f32 = 0.0
+				var b f32 = 0.0
+				var a f32 = 0.0
+				weights := across.weights[column * taps:(column + 1) * taps]
+				pixels := line[across.first[column] * 4:(across.first[column] + taps) * 4]
+				for i, weight := range weights {
+					part := pixels[i * 4:i * 4 + 4]
+					r += part[0] * weight
+					g += part[1] * weight
+					b += part[2] * weight
+					a += part[3] * weight
+				}
+				pixel := target[column * 4:column * 4 + 4]
+				pixel[0] = r
+				pixel[1] = g
+				pixel[2] = b
+				pixel[3] = a
+			}
+		}
+		for i := range stride {
+			sums[i] = 0.0
+		}
+		for i := range down.taps {
+			weight := down.weights[row * down.taps + i]
+			slot := (first + i) % down.taps * stride
+			source := ring[slot:slot + stride]
+			for j := range math.min(len(sums), len(source)) {
+				sums[j] += source[j] * weight
+			}
+		}
+		target := out.pixels[row * stride:(row + 1) * stride]
+		for i := 0; i + 3 < len(target) && i + 3 < len(sums); i += 4 {
+			alpha := sums[i + 3]
+			if is_opaque {
+				target[i] = to_byte(sums[i])
+				target[i + 1] = to_byte(sums[i + 1])
+				target[i + 2] = to_byte(sums[i + 2])
+				target[i + 3] = 255
+			} else if to_byte(alpha) > 0 {
+				target[i] = to_byte(sums[i] * 255.0 / alpha)
+				target[i + 1] = to_byte(sums[i + 1] * 255.0 / alpha)
+				target[i + 2] = to_byte(sums[i + 2] * 255.0 / alpha)
+				target[i + 3] = to_byte(alpha)
+			}
+		}
+	}
+	return out
+}

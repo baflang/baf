@@ -1,0 +1,140 @@
+//! Reads the files that a program embeds with std/embed.
+
+import (
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// Reads what the calls of embed.file and embed.dir in a file name. This works
+// on tokens, since the files have to be known to look for the program in the
+// cache, which is before anything checks it. A call that turns out not to be
+// one, or is in code that is left out, costs only time: problems are for the
+// checker to report, where it gets to the call.
+fn embed_files(file *sema.SourceFile, tokens []syntax.Token, alias str, root str) void {
+	kinds := []syntax.TokenKind{.ident, .dot, .ident, .l_paren, .string_lit}
+	var window []syntax.Token
+	for _, token := range tokens {
+		if token.is_newline {
+			continue
+		}
+		window = append(window, token)
+		if len(window) > len(kinds) {
+			window = window[1:]
+		}
+		if len(window) < len(kinds) || window[0].text != alias {
+			continue
+		}
+		is_call := true
+		for i, kind := range kinds {
+			is_call = is_call && window[i].kind == kind
+		}
+		name := window[2].text
+		if !is_call || name != "file" && name != "dir" {
+			continue
+		}
+		path := window[4].string
+		key := sema.embedded_key(name == "dir", path)
+		if file.embedded[key] == nil {
+			file.embedded[key] = read_embedded(filepath.dir(file.path), path, name == "dir", root)
+		}
+	}
+}
+
+// Reads the file or directory at path, relative to the directory dir. Nothing
+// outside of root can be embedded, so that a dependency cannot take files of
+// the machine it is built on.
+fn read_embedded(dir str, path str, is_dir bool, root str) *sema.Embedded {
+	out := &sema.Embedded{}
+	files, err := collect_embedded(dir, path, is_dir, root)
+	if err != nil {
+		out.problem = err.error()
+		return out
+	}
+	for _, file := range files {
+		data, read_err := os.read_file(file.source)
+		if read_err != nil {
+			out.problem = fmt.sprintf("cannot read '%s': %s", file.source, reason(read_err))
+			return out
+		}
+		out.files = append(out.files, sema.EmbeddedFile{path: file.path, data: str(data)})
+	}
+	return out
+}
+
+type EmbeddedSource struct {
+	path   str // in the embedded directory
+	source str
+}
+
+// Checks that path is in root and a regular file, and returns where it is without links.
+fn embeddable_file(path str, shown str, root str) (str, error) {
+	real := canonical(path)
+	if _, is_inside := path_below(root, real); !is_inside {
+		return "", errors.new(fmt.sprintf("'%s' is outside of the project at '%s'", shown, root))
+	}
+	info, err := os.stat(real)
+	if err != nil {
+		return "", errors.new(fmt.sprintf("cannot read '%s': %s", shown, reason(err)))
+	}
+	if info.is_dir {
+		return "", errors.new(fmt.sprintf("'%s' is a directory", shown))
+	}
+	if info.mode & os.mode_type_mask != os.mode_regular {
+		return "", errors.new(fmt.sprintf("'%s' is not a regular file", shown))
+	}
+	return real, nil
+}
+
+fn collect_embedded(dir str, path str, is_dir bool, root str) ([]EmbeddedSource, error) {
+	if path == "" || filepath.is_abs(path) || strings.index_byte(path, 0) >= 0 {
+		return nil, errors.new(fmt.sprintf("'%s' is not a relative path", path))
+	}
+	full := filepath.join(dir, path)
+	if !is_dir {
+		return []EmbeddedSource{EmbeddedSource{source: try embeddable_file(full, path, root)}}, nil
+	}
+	top := canonical(full)
+	if _, is_inside := path_below(root, top); !is_inside {
+		return nil, errors.new(fmt.sprintf("'%s' is outside of the project at '%s'", path, root))
+	}
+	info, stat_err := os.stat(top)
+	if stat_err != nil {
+		return nil, errors.new(fmt.sprintf("cannot read '%s': %s", path, reason(stat_err)))
+	}
+	if !info.is_dir {
+		return nil, errors.new(fmt.sprintf("'%s' is not a directory", path))
+	}
+	var files []EmbeddedSource
+	try filepath.walk_dir(top, (at str, entry os.DirEntry, err error) error => {
+		if at == top && err == nil {
+			return nil
+		}
+		below, _ := path_below(top, at)
+		shown := filepath.join(path, below)
+		if err != nil {
+			return errors.new(fmt.sprintf("cannot read '%s': %s", shown, reason(err)))
+		}
+		if entry.name[0] == '.' {
+			if entry.is_dir {
+				return fs.skip_dir()
+			}
+			return nil
+		}
+		if !entry.is_dir {
+			files = append(files, EmbeddedSource{path: below, source: try embeddable_file(at, shown, root)})
+		}
+		return nil
+	})
+	if len(files) == 0 {
+		return nil, errors.new(fmt.sprintf("'%s' has no files to embed", path))
+	}
+	slices.sort_func(files, (a, b) => strings.compare(a.path, b.path))
+	return files, nil
+}

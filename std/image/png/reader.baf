@@ -1,0 +1,389 @@
+//! Reads and writes PNG files (W3C PNG, third edition).
+//!
+//! All kinds of PNG are supported. Samples of 16 bits become 8 bits. Color
+//! profiles and gamma are ignored, and an animation yields its still image.
+
+import (
+	"bytes"
+	"compress/zlib"
+	"errors"
+	"hash/crc32"
+	"image"
+	"io"
+	"math"
+)
+
+const signature str = "\x89PNG\r\n\x1a\n"
+
+const color_gray i64 = 0
+const color_rgb i64 = 2
+const color_palette i64 = 3
+const color_gray_alpha i64 = 4
+const color_rgba i64 = 6
+
+fn invalid(what str) error {
+	return errors.new("png: " + what)
+}
+
+type Chunk struct {
+	name str
+	data []u8
+}
+
+// Takes the next chunk off *data.
+fn next_chunk(data *[]u8) (Chunk, error) {
+	rest := *data
+	if len(rest) < 12 {
+		return Chunk{}, invalid("the file is cut off")
+	}
+	size := i64(read_u32(rest, 0))
+	if size > len(rest) - 12 {
+		return Chunk{}, invalid("the file is cut off")
+	}
+	if crc32.checksum_ieee(rest[4:8 + size]) != read_u32(rest, 8 + size) {
+		return Chunk{}, invalid("a checksum does not match")
+	}
+	*data = rest[12 + size:]
+	return Chunk{name: str(rest[4:8]), data: rest[8:8 + size]}, nil
+}
+
+fn read_u32(b []u8, at i64) u32 {
+	return u32(b[at]) << 24 | u32(b[at + 1]) << 16 | u32(b[at + 2]) << 8 | u32(b[at + 3])
+}
+
+type Header struct {
+	width         i64
+	height        i64
+	depth         i64
+	color         i64
+	is_interlaced bool
+}
+
+fn read_header(data *[]u8) (Header, error) {
+	if len(*data) < len(signature) || str((*data)[:len(signature)]) != signature {
+		return Header{}, invalid("not a PNG file")
+	}
+	*data = (*data)[len(signature):]
+	chunk := try next_chunk(data)
+	b := chunk.data
+	if chunk.name != "IHDR" || len(b) != 13 {
+		return Header{}, invalid("the header is missing")
+	}
+	h := Header{
+		width: i64(read_u32(b, 0)), height: i64(read_u32(b, 4)), depth: i64(b[8]), color: i64(b[9]),
+		is_interlaced: b[12] == 1,
+	}
+	if h.width == 0 || h.height == 0 || h.width >= 1 << 31 || h.height >= 1 << 31 {
+		return Header{}, invalid("invalid size")
+	}
+	is_valid := false
+	switch h.color {
+	case color_gray:
+		is_valid = h.depth == 1 || h.depth == 2 || h.depth == 4 || h.depth == 8 || h.depth == 16
+	case color_palette:
+		is_valid = h.depth == 1 || h.depth == 2 || h.depth == 4 || h.depth == 8
+	case color_rgb, color_gray_alpha, color_rgba:
+		is_valid = h.depth == 8 || h.depth == 16
+	}
+	if !is_valid || b[10] != 0 || b[11] != 0 || b[12] > 1 {
+		return Header{}, invalid("invalid header")
+	}
+	return h, nil
+}
+
+// Returns the width and height of a file without decoding the rest.
+pub fn decode_size(data []u8) (i64, i64, error) {
+	h := try read_header(&data)
+	return h.width, h.height, nil
+}
+
+// Decodes a file. One with more than `image.default_max_pixels` is an error.
+pub fn decode(data []u8) (*image.Image, error) {
+	return decode_limited(data, image.default_max_pixels)
+}
+
+// Decodes a file unless it has more than max_pixels.
+pub fn decode_limited(data []u8, max_pixels i64) (*image.Image, error) {
+	h := try read_header(&data)
+	if h.width > max_pixels / h.height {
+		return nil, invalid("the image is too large")
+	}
+	d := &Decoder{header: h, transparent: []i64{-1, -1, -1}}
+	var parts [][]u8
+	is_done := false // after the image data, which must be in one piece
+	for {
+		chunk := try next_chunk(&data)
+		if chunk.name == "IDAT" {
+			if is_done {
+				return nil, invalid("the image data is in several places")
+			}
+			parts = append(parts, chunk.data)
+			continue
+		}
+		is_done = len(parts) > 0
+		if chunk.name == "IEND" {
+			break
+		}
+		if chunk.name == "PLTE" && !is_done {
+			try d.read_palette(chunk.data)
+		} else if chunk.name == "tRNS" && !is_done {
+			try d.read_transparency(chunk.data)
+		} else if chunk.name[0] & 0x20 == 0 && chunk.name != "PLTE" {
+			return nil, invalid("the file has an unknown critical chunk")
+		}
+	}
+	if len(parts) == 0 {
+		return nil, invalid("the image data is missing")
+	}
+	if h.color == color_palette && len(d.palette) == 0 {
+		return nil, invalid("the palette is missing")
+	}
+	d.input = try zlib.new_reader(bytes.new_buffer(bytes.join(parts, nil)))
+	d.out = image.new_image(h.width, h.height)
+	if !h.is_interlaced {
+		try d.read_pass(0, 0, 1, 1)
+	} else {
+		// Adam7: the start and step of each pass.
+		for _, pass := range [][4]i64{
+			{0, 0, 8, 8}, {4, 0, 8, 8}, {0, 4, 4, 8}, {2, 0, 4, 4}, {0, 2, 2, 4}, {1, 0, 2, 2}, {0, 1, 1, 2},
+		} {
+			try d.read_pass(pass[0], pass[1], pass[2], pass[3])
+		}
+	}
+	// The end of the data has a checksum, which reading past the last byte checks.
+	_, err := d.input.read(make([]u8, 1))
+	if err == io.eof() {
+		return d.out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return nil, invalid("there is too much image data")
+}
+
+type Decoder struct {
+	header      Header
+	palette     []u8 // RGBA
+	transparent []i64 // the samples of the color that is transparent, or -1
+	input       *zlib.Reader
+	out         *image.Image
+}
+
+fn (d *Decoder) read_palette(data []u8) error {
+	if len(data) == 0 || len(data) % 3 != 0 || len(data) > 768 || len(d.palette) > 0 {
+		return invalid("invalid palette")
+	}
+	for i := 0; i < len(data); i += 3 {
+		d.palette = append(d.palette, data[i], data[i + 1], data[i + 2], 255)
+	}
+	return nil
+}
+
+fn (d *Decoder) read_transparency(data []u8) error {
+	switch d.header.color {
+	case color_palette:
+		if len(data) > len(d.palette) / 4 {
+			return invalid("invalid transparency")
+		}
+		for i, alpha := range data {
+			d.palette[i * 4 + 3] = alpha
+		}
+	case color_gray, color_rgb:
+		count := 1
+		if d.header.color == color_rgb {
+			count = 3
+		}
+		if len(data) != count * 2 {
+			return invalid("invalid transparency")
+		}
+		for i := range count {
+			d.transparent[i] = i64(data[i * 2]) << 8 | i64(data[i * 2 + 1])
+		}
+	default:
+		return invalid("invalid transparency")
+	}
+	return nil
+}
+
+// Reads the pixels from x and y on, with the given steps between them.
+fn (d *Decoder) read_pass(x i64, y i64, step_x i64, step_y i64) error {
+	h := &d.header
+	width := (h.width - x + step_x - 1) / step_x
+	height := (h.height - y + step_y - 1) / step_y
+	if width <= 0 || height <= 0 {
+		return nil
+	}
+	samples := 1
+	switch h.color {
+	case color_rgb:
+		samples = 3
+	case color_gray_alpha:
+		samples = 2
+	case color_rgba:
+		samples = 4
+	}
+	size := (width * samples * h.depth + 7) / 8
+	pixel := math.max(samples * h.depth / 8, 1)
+	row := make([]u8, size + 1)
+	above := make([]u8, size + 1)
+	for line := range height {
+		_ = io.read_full(d.input, row) catch err {
+			if err == io.eof() || err == io.unexpected_eof() {
+				return invalid("the image data is cut off")
+			}
+			return err
+		}
+		if !undo_filter(row[0], row[1:], above[1:], pixel) {
+			return invalid("invalid filter")
+		}
+		d.put_row(row[1:], ((y + line * step_y) * h.width + x) * 4, step_x * 4, width)
+		row, above = above, row
+	}
+	return nil
+}
+
+fn paeth(left i64, up i64, corner i64) i64 {
+	to_left := up - corner
+	to_up := left - corner
+	to_corner := to_left + to_up
+	if to_left < 0 {
+		to_left = -to_left
+	}
+	if to_up < 0 {
+		to_up = -to_up
+	}
+	if to_corner < 0 {
+		to_corner = -to_corner
+	}
+	if to_left <= to_up && to_left <= to_corner {
+		return left
+	}
+	if to_up <= to_corner {
+		return up
+	}
+	return corner
+}
+
+// Turns the differences in row into the bytes themselves. Reports whether there is such a filter.
+fn undo_filter(filter u8, row []u8, above []u8, pixel i64) bool {
+	above = above[:len(row)]
+	switch filter {
+	case 0:
+		return true
+	case 1:
+		for i := pixel; i < len(row); i++ {
+			row[i] += row[i - pixel]
+		}
+	case 2:
+		for i := range len(row) {
+			row[i] += above[i]
+		}
+	case 3:
+		for i := range math.min(pixel, len(row)) {
+			row[i] += above[i] / 2
+		}
+		for i := pixel; i < len(row); i++ {
+			row[i] += u8((i64(row[i - pixel]) + i64(above[i])) / 2)
+		}
+	case 4:
+		for i := range math.min(pixel, len(row)) {
+			row[i] += above[i]
+		}
+		for i := pixel; i < len(row); i++ {
+			row[i] += u8(paeth(i64(row[i - pixel]), i64(above[i]), i64(above[i - pixel])))
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+// Rounds a sample of 16 bits to 8 bits.
+fn narrow(high u8, low u8) u8 {
+	return u8(((i64(high) << 8 | i64(low)) * 255 + 32767) / 65535)
+}
+
+// Writes the pixels of a row to the image, from the byte at `to` on.
+fn (d *Decoder) put_row(row []u8, to i64, step i64, width i64) void {
+	h := &d.header
+	out := d.out.pixels
+	if h.depth < 8 {
+		mask := (1 << h.depth) - 1
+		for i := range width {
+			bit := i * h.depth
+			value := i64(row[bit / 8]) >> (8 - h.depth - bit % 8) & mask
+			if h.color == color_palette {
+				d.put_palette(value, to)
+			} else {
+				gray := u8(value * 255 / mask)
+				out[to] = gray
+				out[to + 1] = gray
+				out[to + 2] = gray
+				out[to + 3] = 255
+				if value == d.transparent[0] {
+					out[to + 3] = 0
+				}
+			}
+			to += step
+		}
+		return
+	}
+	if h.color == color_palette {
+		for i := range width {
+			d.put_palette(i64(row[i]), to)
+			to += step
+		}
+		return
+	}
+	wide := h.depth / 8 // bytes in a sample
+	is_gray := h.color == color_gray || h.color == color_gray_alpha
+	has_alpha := h.color == color_gray_alpha || h.color == color_rgba
+	colors := 3
+	if is_gray {
+		colors = 1
+	}
+	has_transparent := d.transparent[0] >= 0
+	at := 0
+	for range width {
+		pixel := out[to:to + 4]
+		is_transparent := has_transparent
+		for c := range colors {
+			value := row[at]
+			if wide == 2 {
+				if has_transparent && (i64(row[at]) << 8 | i64(row[at + 1])) != d.transparent[c] {
+					is_transparent = false
+				}
+				value = narrow(row[at], row[at + 1])
+			} else if has_transparent && i64(value) != d.transparent[c] {
+				is_transparent = false
+			}
+			pixel[c] = value
+			at += wide
+		}
+		if is_gray {
+			pixel[1] = pixel[0]
+			pixel[2] = pixel[0]
+		}
+		pixel[3] = 255
+		if is_transparent {
+			pixel[3] = 0
+		}
+		if has_alpha {
+			pixel[3] = row[at]
+			if wide == 2 {
+				pixel[3] = narrow(row[at], row[at + 1])
+			}
+			at += wide
+		}
+		to += step
+	}
+}
+
+// A value that the palette does not have is black, as in other decoders.
+fn (d *Decoder) put_palette(value i64, to i64) void {
+	if value * 4 < len(d.palette) {
+		copy(d.out.pixels[to:to + 4], d.palette[value * 4:value * 4 + 4])
+	} else {
+		d.out.pixels[to + 3] = 255
+	}
+}

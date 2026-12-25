@@ -80,22 +80,59 @@ type Request struct {
 
 type Resolver struct {
 	project  *Project
+	replaced map[str]*Manifest // the dependencies that are not from Git
 	requests map[str][]*Request // by name, each with another commit
 	answered map[str]bool // names with revisions
 }
 
-// Chooses the version of each dependency. That in the project's own baf.toml
+// What the project, or one that replaces a dependency of it, needs from Git.
+type GitNeed struct {
+	from     *Manifest
+	name     str
+	revision str
+}
+
+// Returns what the project and its replacements need from Git. What the
+// project's own baf.toml says about a dependency decides over what theirs say.
+fn (p *Project) git_needs() ([]GitNeed, error) {
+	replaced := try p.replacements()
+	root := p.manifest
+	manifests := []*Manifest{root}
+	for _, name := range sorted_keys(replaced) {
+		manifests = append(manifests, replaced[name])
+	}
+	var needs []GitNeed
+	for _, from := range manifests {
+		for _, name := range sorted_keys(from.dependencies) {
+			_, is_in_root := root.dependencies[name]
+			if name != root.name && replaced[name] == nil && (from == root || !is_in_root) {
+				needs = append(needs, GitNeed{from: from, name: name, revision: from.dependencies[name]})
+			}
+		}
+	}
+	return needs, nil
+}
+
+// Chooses the version of each dependency from Git. That in the project's own baf.toml
 // always counts. Otherwise it is the newest that any version of a dependency
 // asks for, so that the result does not depend on their order. What baf.lock
 // has for a revision stays.
 fn (p *Project) resolve_dependencies() (map[str]LockedPackage, error) {
-	r := &Resolver{project: p, requests: map[str][]*Request{}, answered: map[str]bool{}}
-	for _, name := range sorted_keys(p.manifest.dependencies) {
-		try r.visit(name, p.manifest.dependencies[name], p.manifest)
+	r := &Resolver{
+		project: p, replaced: try p.replacements(), requests: map[str][]*Request{}, answered: map[str]bool{},
+	}
+	needs := try p.git_needs()
+	for _, need := range needs {
+		try r.visit(need.name, need.revision, need.from)
 	}
 	chosen := map[str]LockedPackage{}
-	for _, name := range sorted_keys(p.manifest.dependencies) {
-		try r.choose(name, chosen)
+	for _, need := range needs {
+		try r.choose(need.name, chosen)
+	}
+	for _, need := range needs {
+		item := chosen[need.name]
+		item.is_direct = true
+		chosen[need.name] = item
 	}
 	return chosen, nil
 }
@@ -103,7 +140,7 @@ fn (p *Project) resolve_dependencies() (map[str]LockedPackage, error) {
 // Records what a manifest asks for, and what that asks for in turn.
 fn (r *Resolver) visit(name str, revision str, from *Manifest) error {
 	root := r.project.manifest
-	if name == root.name {
+	if name == root.name || r.replaced[name] != nil {
 		return nil
 	}
 	if _, is_direct := root.dependencies[name]; is_direct && from != root {
@@ -171,15 +208,11 @@ fn (r *Resolver) newest(name str) (*Request, error) {
 
 // Adds the chosen version of a dependency, and of those that it needs.
 fn (r *Resolver) choose(name str, chosen map[str]LockedPackage) error {
-	root := r.project.manifest
-	if _, is_done := chosen[name]; is_done || name == root.name {
+	if _, is_done := chosen[name]; is_done || name == r.project.manifest.name || r.replaced[name] != nil {
 		return nil
 	}
 	best := try r.newest(name)
-	_, is_direct := root.dependencies[name]
-	chosen[name] = LockedPackage{
-		name: name, revision: best.revision, commit: best.commit, is_direct: is_direct,
-	}
+	chosen[name] = LockedPackage{name: name, revision: best.revision, commit: best.commit}
 	for _, next := range sorted_keys(best.manifest.dependencies) {
 		try r.choose(next, chosen)
 	}

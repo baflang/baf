@@ -1,0 +1,422 @@
+//! The client with servers that follow a script. The certificates are those of
+//! std/net/http/https.test.baf.
+
+import (
+	"bufio"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/pem"
+	"errors"
+	"io"
+	"net"
+	"net/tls"
+	"slices"
+	"strconv"
+	"strings"
+	"task"
+	"testing"
+	"time"
+)
+
+const test_root str =
+	"-----BEGIN CERTIFICATE-----\n" +
+	"MIIBEDCBw6ADAgECAgEBMAUGAytlcDAPMQ0wCwYDVQQDEwRSb290MCAXDTIwMDEw\n" +
+	"MTAwMDAwMFoYDzIxMjAwMTAxMDAwMDAwWjAPMQ0wCwYDVQQDEwRSb290MCowBQYD\n" +
+	"K2VwAyEA0vxOuV9yZdNvBvzYNyCDwZE1UgQgUjogYrBzm7GO1XajQjBAMA4GA1Ud\n" +
+	"DwEB/wQEAwIBBjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRJcInrR2Z75uIR\n" +
+	"0VPkHCNxYdr9wzAFBgMrZXADQQCsmMgJzONlcHkiBv7KbFbJ/hAXtTNuBh98KvNr\n" +
+	"sLo4MjB5JxHst2GWa2a/KobJ9fkm7K2Kjzs+s5O116AnGZQD\n" +
+	"-----END CERTIFICATE-----\n"
+
+const test_intermediate str = "3082013c3081efa003020102020102300506032b6570300f310d300b06035504031304526f6f743020170d3230303130313030303030305a180f32313230303130313030303030305a3017311530130603550403130c496e7465726d656469617465302a300506032b6570032100747e8b5880b3ff940241c07b8db6c06ea7c3fa374c76cded7813144584a08844a3663064300e0603551d0f0101ff04040302010630120603551d130101ff040830060101ff020100301d0603551d0e0416041492140c87e7840ee821a6a37d8f2c016f913deab1301f0603551d23041830168014497089eb47667be6e211d153e41c237161dafdc3300506032b6570034100c75d382579129506371737540d9d998de64d1209f7f682f9c48152ee942bcf668d99619e03c138ffcd3181a2988a8a25aa0b6d56ebbd02e6e03df9e54672f10f"
+
+// A P-256 leaf for example.test and *.example.test, and its private scalar.
+const test_leaf str = "3082018030820132a00302010202010e300506032b65703017311530130603550403130c496e7465726d6564696174653020170d3230303130313030303030305a180f32313230303130313030303030305a3018311630140603550403130d544c532070323536206c6561663059301306072a8648ce3d020106082a8648ce3d030107034200046db23bac0153d8943055d2d29a01948399bdeb71c836aaa6b44176ffa6f1a01e298f6d51a9e72453bb404f222f16f05bb5dc419aa8b05e896864362cdd5d80bba371306f300e0603551d0f0101ff04040302078030130603551d25040c300a06082b06010505070301301f0603551d2304183016801492140c87e7840ee821a6a37d8f2c016f913deab130270603551d110420301e820c6578616d706c652e74657374820e2a2e6578616d706c652e74657374300506032b65700341001b99eb632f47cd16df85529da270c02bf013b27a63cca3b1acbdd2fddd68b1f094bc532006ebbe391932774eb6df01f20278ee41e419766de5f79d6d3a1c510c"
+
+const test_leaf_key str = "0c4408e6c9f0a6f28472c0a7c7f2a687d83485e02ec3e1643e60ee56c10caced"
+
+fn pem_block(label str, hex_der str) str {
+	der, err := hex.decode_string(hex_der)
+	if err != nil {
+		panic(err)
+	}
+	data, err := pem.encode(pem.Block{label: label, data: der})
+	if err != nil {
+		panic(err)
+	}
+	return str(data)
+}
+
+fn server_tls() *tls.Config {
+	chain := pem_block("CERTIFICATE", test_leaf) + pem_block("CERTIFICATE", test_intermediate)
+	key := pem_block(
+		"PRIVATE KEY",
+		"3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420" + test_leaf_key,
+	)
+	config, err := tls.config_from_pem([]u8(chain), []u8(key))
+	if err != nil {
+		panic(err)
+	}
+	return config
+}
+
+// How a server behaves, and what it got.
+type Script struct {
+	security   Security
+	extensions str // for EHLO, separated by newlines
+	// Replies to use in place of the usual ones, by the start of the line that they answer.
+	replies    map[str]str
+	greeting   str
+	// Sent along with the reply to STARTTLS.
+	injected   str
+	lines      []str // all lines, with "TLS" where encryption started
+	mail       []str // the bodies, as they were sent
+}
+
+fn new_script(security Security) *Script {
+	return &Script{
+		security: security, extensions: "STARTTLS\nAUTH LOGIN PLAIN\n8BITMIME\nSIZE 100000", replies: map[str]str{},
+		greeting: "220 ready",
+	}
+}
+
+fn (s *Script) reply(line str) str {
+	for start, reply := range s.replies {
+		if strings.has_prefix(line, start) {
+			return reply
+		}
+	}
+	switch strings.to_upper(line[:4]) {
+	case "EHLO":
+		reply := "250-hello"
+		for _, extension := range strings.split(s.extensions, "\n") {
+			reply += "\r\n250-" + extension
+		}
+		return reply + "\r\n250 HELP"
+	case "STAR":
+		return "220 go ahead"
+	case "AUTH":
+		if line == "AUTH LOGIN" {
+			return "334 VXNlcm5hbWU6"
+		}
+		return "235 welcome"
+	case "DATA":
+		return "354 go on"
+	case "QUIT":
+		return "221 bye"
+	}
+	return "250 fine"
+}
+
+fn (s *Script) serve(conn net.Conn) error {
+	defer conn.close()
+	if s.security == .implicit_tls {
+		conn = tls.server(conn, server_tls())
+		s.lines = append(s.lines, "TLS")
+	}
+	reader := bufio.new_reader(conn)
+	if s.greeting == "" {
+		_, err := reader.read_byte() // never answers
+		return err
+	}
+	_ = try conn.write([]u8(s.greeting + "\r\n"))
+	for {
+		raw, err := reader.read_slice('\n')
+		if err != nil {
+			return nil // the client left
+		}
+		line := strings.trim_suffix(str(raw), "\r\n")
+		s.lines = append(s.lines, line)
+		reply := s.reply(line)
+		if line == "STARTTLS" && strings.has_prefix(reply, "220") {
+			_ = try conn.write([]u8(reply + "\r\n" + s.injected))
+			conn = tls.server(conn, server_tls())
+			reader = bufio.new_reader(conn)
+			s.lines = append(s.lines, "TLS")
+			continue
+		}
+		_ = try conn.write([]u8(reply + "\r\n"))
+		if line == "DATA" && strings.has_prefix(reply, "354") {
+			body := ""
+			for !strings.has_suffix(body, "\r\n.\r\n") {
+				part := try reader.read_slice('\n')
+				body += str(part)
+			}
+			s.mail = append(s.mail, strings.trim_suffix(body, ".\r\n"))
+			end := s.replies["."] or "250 queued"
+			_ = try conn.write([]u8(end + "\r\n"))
+		}
+		if line == "QUIT" {
+			return nil
+		}
+	}
+	return nil
+}
+
+// Runs use with the settings for a server that follows s. Returns the error of use.
+fn (s *Script) run(t *testing.T, use fn(Config) error) error {
+	listener, listen_err := net.listen("tcp", "127.0.0.1:0")
+	if listen_err != nil {
+		t.error(listen_err.error())
+		return nil
+	}
+	roots := x509.new_cert_pool()
+	_ = roots.append_certs_from_pem([]u8(test_root))
+	config := Config{
+		address: listener.addr().string(), security: s.security, timeout: time.seconds(20),
+		tls: &tls.Config{server_name: "www.example.test", root_cas: roots},
+	}
+	var result error = nil
+	err := task.scope((scope task.Scope) error => {
+		scope.spawn(() => {
+			conn := listener.accept() catch {
+				return nil
+			}
+			_ = s.serve(conn) // fails if the client gives up, as some tests want
+			return nil
+		})
+		result = use(config)
+		_ = listener.close()
+		return nil
+	})
+	t.assert(err == nil, "the server failed")
+	return result
+}
+
+fn (s *Script) has(line str) bool {
+	return slices.contains(s.lines, line)
+}
+
+const plain_login str = "AUTH PLAIN AGFubgBwNHNz" // "\0ann\0p4ss"
+
+fn test_send(t *testing.T) void {
+	for _, security := range []Security{.starttls, .implicit_tls, .plaintext} {
+		s := new_script(security)
+		err := s.run(t, config => {
+			config.username = "ann"
+			config.password = "p4ss"
+			return send(config, plain_message())
+		})
+		t.assert(err == nil, "send failed")
+		if err != nil {
+			t.error(err.error())
+			continue
+		}
+		at_tls := slices.index(s.lines, "TLS")
+		at_login := slices.index(s.lines, plain_login)
+		t.assert(at_login > at_tls && (at_tls >= 0) == (security != .plaintext), "logs in after encryption")
+		body, _ := plain_message().encode()
+		for _, line := range []str{
+			"EHLO localhost", "RCPT TO:<ann@example.net>", "RCPT TO:<bob@example.net>", "RCPT TO:<secret@example.net>",
+			"QUIT", "MAIL FROM:<hello@example.com> SIZE=" + strconv.itoa(len(body)),
+		} {
+			t.assert(s.has(line), "no " + line + " in " + strings.join(s.lines, "|"))
+		}
+		t.assert(len(s.mail) == 1 && s.mail[0] == str(body), "the mail")
+	}
+}
+
+fn test_several_messages(t *testing.T) void {
+	s := new_script(.starttls)
+	s.replies["RCPT TO:<none@"] = "550-no\r\n550 such user"
+	err := s.run(t, config => {
+		config.hello = "app.example.com"
+		client := try dial(config)
+		defer client.close()
+		m := plain_message()
+		try client.send(m)
+		m.cc = []Address{Address{email: "none@example.net"}}
+		refusal, ok := errors.as<*ReplyError>(client.send(m))
+		t.assert(ok && refusal.code == 550 && refusal.command == "RCPT" && !refusal.is_temporary(), "a refusal")
+		t.assert(ok && refusal.message == "none@example.net: no\nsuch user", "the message of a refusal")
+		return client.send_raw("", []str{"bob@example.net"}, []u8("Subject: x\n\n.dot\n.\nRCPT TO:<x@y>\n"))
+	})
+	t.assert(err == nil, "send failed")
+	t.assert(s.has("EHLO app.example.com") && s.has("RSET") && s.has("MAIL FROM:<> SIZE=40"), strings.join(s.lines, "|"))
+	is_whole := len(s.mail) == 2 && s.mail[1] == "Subject: x\r\n\r\n..dot\r\n..\r\nRCPT TO:<x@y>\r\n"
+	t.assert(is_whole && !s.has("RCPT TO:<x@y>"), "lines with dots")
+}
+
+fn test_encryption_is_required(t *testing.T) void {
+	fails := (what str, want str, s *Script, change fn(*Config) void) void => {
+		err := s.run(t, config => {
+			config.username = "ann"
+			config.password = "p4ss"
+			change(&config)
+			return send(config, plain_message())
+		})
+		t.assert(err != nil && strings.contains(err.error(), want), what)
+		if err != nil {
+			t.assert(!strings.contains(err.error(), "p4ss") && !strings.contains(err.error(), "AGFubgBwNHNz"), "a password")
+		}
+		t.assert(!s.has(plain_login) && len(s.mail) == 0, what + " must not send anything")
+	}
+	s := new_script(.starttls)
+	s.extensions = "AUTH PLAIN"
+	fails("without STARTTLS", "does not offer STARTTLS", s, config => {})
+	s = new_script(.starttls)
+	s.replies["STARTTLS"] = "454 not now"
+	fails("STARTTLS refused", "STARTTLS: 454 not now", s, config => {})
+	s = new_script(.starttls)
+	s.injected = "250 fine\r\n"
+	fails("a reply before encryption", "between STARTTLS and TLS", s, config => {})
+	fails("a certificate for another host", "", new_script(.starttls), config => {
+		config.tls.server_name = "other.test"
+	})
+	fails("an unknown root", "", new_script(.implicit_tls), config => {
+		config.tls = nil
+	})
+	t.assert(is_loopback("127.0.0.1") && is_loopback("::1") && !is_loopback("10.0.0.1"), "is_loopback")
+}
+
+fn test_login(t *testing.T) void {
+	log_in := (config Config) error => {
+		config.username = "ann"
+		config.password = "p4ss"
+		client := try dial(config)
+		return client.close()
+	}
+	s := new_script(.plaintext)
+	s.extensions = "AUTH LOGIN XOAUTH2"
+	s.replies["cDRzcw=="] = "235 welcome"
+	s.replies["YW5u"] = "334 UGFzc3dvcmQ6"
+	t.assert(s.run(t, log_in) == nil && s.has(base64.standard.encode_to_string([]u8("p4ss"))), "AUTH LOGIN")
+
+	s = new_script(.plaintext)
+	s.extensions = "AUTH XOAUTH2"
+	err := s.run(t, log_in)
+	t.assert(err != nil && strings.contains(err.error(), "neither PLAIN nor LOGIN"), "no mechanism")
+
+	s = new_script(.plaintext)
+	s.replies["AUTH PLAIN"] = "535 5.7.8 wrong password"
+	err = s.run(t, log_in)
+	refusal, ok := errors.as<*ReplyError>(err)
+	t.assert(ok && refusal.code == 535 && err.error() == "smtp: AUTH: 535 5.7.8 wrong password", "a wrong password")
+}
+
+fn test_limits(t *testing.T) void {
+	fails := (want str, s *Script, m Message) void => {
+		err := s.run(t, config => send(config, m))
+		t.assert(err != nil && strings.contains(err.error(), want), "should fail with " + want)
+		t.assert(len(s.mail) == 0, "nothing is sent: " + want)
+	}
+	s := new_script(.plaintext)
+	s.extensions = "SIZE 100"
+	fails("the server takes 100", s, plain_message())
+	m := plain_message()
+	m.to = []Address{Address{email: "jürgen@example.net"}}
+	fails("not ASCII", new_script(.plaintext), m)
+	s = new_script(.plaintext)
+	s.extensions = "SMTPUTF8\n8BITMIME"
+	t.assert(s.run(t, config => send(config, m)) == nil, "SMTPUTF8")
+	t.assert(s.has("MAIL FROM:<hello@example.com> SMTPUTF8 BODY=8BITMIME"), strings.join(s.lines, "|"))
+
+	s = new_script(.plaintext)
+	s.replies["."] = "452 full"
+	refusal, ok := errors.as<*ReplyError>(s.run(t, config => send(config, plain_message())))
+	t.assert(ok && refusal.is_temporary() && refusal.command == "DATA", "a refusal after the data")
+}
+
+fn test_bad_servers(t *testing.T) void {
+	for _, greeting := range []str{
+		"hello", "22", "220x", "2x0 a", "999 a", "220-a\r\n221 b", "220 " + strings.repeat("a", 5000),
+		strings.repeat("220-a\r\n", 200) + "220 b", "HTTP/1.1 400 Bad Request",
+	} {
+		s := new_script(.plaintext)
+		s.greeting = greeting
+		err := s.run(t, config => send(config, plain_message()))
+		t.assert(err != nil && strings.contains(err.error(), "invalid reply"), "greeting " + greeting[:2])
+	}
+	s := new_script(.plaintext)
+	s.greeting = "554 go away"
+	err := s.run(t, config => send(config, plain_message()))
+	t.assert(err != nil && err.error() == "smtp: connect: 554 go away", "a server that refuses")
+
+	// A server that says nothing.
+	s = new_script(.plaintext)
+	s.greeting = ""
+	start := time.now()
+	err = s.run(t, config => {
+		config.timeout = time.milliseconds(50)
+		return send(config, plain_message())
+	})
+	t.assert(errors.is(err, task.err_deadline_exceeded()), "a timeout")
+	t.assert(time.since(start).seconds() < 10.0, "the timeout took too long")
+
+	// After a failure, the client does not go on.
+	s = new_script(.plaintext)
+	s.replies["MAIL"] = "what"
+	err = s.run(t, config => {
+		client := try dial(config)
+		first := client.send(plain_message())
+		t.assert(first != nil, "an invalid reply")
+		again := client.send(plain_message())
+		t.assert(errors.is(again, net.err_closed()), "a closed client")
+		return client.close()
+	})
+	t.assert(err == nil, "close after a failure")
+	for _, address := range []str{"", "example.com", ":25", "example.com:"} {
+		_, dial_err := dial(Config{address: address})
+		t.assert(dial_err != nil && strings.contains(dial_err.error(), "a host and a port"), "address " + address)
+	}
+}
+
+// A connection whose other end has already sent everything.
+type FuzzConn struct {
+	input []u8
+	sent  []u8
+}
+
+fn (c *FuzzConn) read(buf []u8) (i64, error) {
+	if len(c.input) == 0 {
+		return 0, io.eof()
+	}
+	n := copy(buf, c.input)
+	c.input = c.input[n:]
+	return n, nil
+}
+
+fn (c *FuzzConn) write(data []u8) (i64, error) {
+	c.sent = append(c.sent, ...data)
+	return len(data), nil
+}
+
+fn (c *FuzzConn) close() error {
+	return nil
+}
+
+fn (c *FuzzConn) local_addr() net.TCPAddr {
+	return net.TCPAddr{ip: "127.0.0.1", port: 1}
+}
+
+fn (c *FuzzConn) remote_addr() net.TCPAddr {
+	return net.TCPAddr{ip: "127.0.0.1", port: 25}
+}
+
+fn test_fuzz_replies(t *testing.T) void {
+	seed := "250-a\r\n250-AUTH PLAIN LOGIN\r\n250-SIZE 9999\r\n250 8BITMIME\r\n235 in\r\n250 ok\r\n250 ok\r\n354 go\r\n250 done\r\n"
+	refused := "250-a\r\n250 AUTH LOGIN\r\n334 a\r\n334 b\r\n235 in\r\n250 ok\r\n550-no\r\n550 no\r\n250 reset\r\n"
+	accepted := 0
+	t.fuzz([][]u8{[]u8(seed), []u8(refused)}, data => {
+		conn := &FuzzConn{input: data}
+		c := &Client{
+			config: Config{security: .plaintext, hello: "a", username: "ann", password: "p4ss"}, conn: conn,
+			reader: bufio.new_reader_size(conn, max_line), is_broken: true,
+		}
+		err := c.greet()
+		if err == nil {
+			err = c.log_in()
+		}
+		if err == nil {
+			err = c.transmit("MAIL FROM:<a@b>", []str{"c@d"}, []u8("Subject: x\r\n\r\nhi\r\n"))
+		}
+		if err == nil {
+			accepted++
+			t.assert(!c.is_broken && strings.has_suffix(str(conn.sent), "\r\nhi\r\n.\r\n"), "sent")
+		} else {
+			t.assert(!strings.contains(err.error(), "p4ss"), "a password in an error")
+		}
+	})
+	t.assert(accepted > 0, "no input was accepted")
+}

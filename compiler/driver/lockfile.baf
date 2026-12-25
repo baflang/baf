@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -23,7 +24,7 @@ type LockedPackage struct {
 	name      str
 	revision  str // the tag, branch or commit in the manifest that decided
 	commit    str
-	is_direct bool // whether the root project's manifest has it
+	is_direct bool // whether the root project's manifest has it, or that of a replacement
 }
 
 // Reports whether a package is locked for a revision that a manifest asks for.
@@ -42,8 +43,12 @@ fn quote_toml(text str) str {
 	return str(append(quoted, '"'))
 }
 
-fn format_lockfile(packages map[str]LockedPackage) str {
+// Formats packages, which lack those that [replace] names and what only they need.
+fn format_lockfile(packages map[str]LockedPackage, replaced []str) str {
 	text := fmt.sprintf("# Written by baf. Commit this file.\nversion = %d\n", lockfile_version)
+	if len(replaced) > 0 {
+		text += "replaced = [" + strings.join(slices.map(replaced, name => quote_toml(name)), ", ") + "]\n"
+	}
 	for _, name := range sorted_keys(packages) {
 		item := packages[name]
 		text += fmt.sprintf(
@@ -57,16 +62,17 @@ fn format_lockfile(packages map[str]LockedPackage) str {
 	return text
 }
 
-fn parse_lockfile(path str, source str) (map[str]LockedPackage, error) {
+// Returns the packages in a lockfile, and the names that [replace] had when it was written.
+fn parse_lockfile(path str, source str) (map[str]LockedPackage, []str, error) {
 	config, err := toml.parse_string(source)
 	if err != nil {
-		return nil, errors.new(fmt.sprintf(
+		return nil, nil, errors.new(fmt.sprintf(
 			"%s: %s; after a merge conflict, delete the file and run 'baf get'", path, err.error(),
 		))
 	}
 	format := config.obj["version"]
 	if format.kind != .integer || format.integer != lockfile_version {
-		return nil, errors.new(fmt.sprintf(
+		return nil, nil, errors.new(fmt.sprintf(
 			"%s: expected version = %d; a newer baf may have written the file", path, lockfile_version,
 		))
 	}
@@ -80,14 +86,15 @@ fn parse_lockfile(path str, source str) (map[str]LockedPackage, error) {
 		if !is_dependency_path(locked.name) || !is_git_ref(locked.revision) || !is_object_id(locked.commit) ||
 			is_repeated {
 			line, column := position(source, item.obj["name"].offset)
-			return nil, errors.new(fmt.sprintf(
+			return nil, nil, errors.new(fmt.sprintf(
 				"%s:%d:%d: invalid or repeated package '%s'", path, line, column, locked.name,
 			))
 		}
 		locked.commit = strings.to_lower(locked.commit)
 		packages[locked.name] = locked
 	}
-	return packages, nil
+	replaced := string_list(config.obj["replaced"]) or nil
+	return packages, replaced, nil
 }
 
 fn (p *Project) lockfile() str {
@@ -108,7 +115,7 @@ fn (p *Project) read_lock() error {
 		p.locked = map[str]LockedPackage{}
 		return nil
 	}
-	p.locked = try parse_lockfile(path, str(source))
+	p.locked, p.locked_replaced = try parse_lockfile(path, str(source))
 	return nil
 }
 
@@ -116,6 +123,7 @@ fn (p *Project) read_lock() error {
 // without dependencies has no such file.
 fn (p *Project) save_lock(packages map[str]LockedPackage) error {
 	p.locked = packages
+	p.locked_replaced = sorted_keys(p.manifest.replace)
 	path := p.lockfile()
 	if len(packages) == 0 {
 		err := os.remove(path)
@@ -124,7 +132,7 @@ fn (p *Project) save_lock(packages map[str]LockedPackage) error {
 		}
 		return nil
 	}
-	text := format_lockfile(packages)
+	text := format_lockfile(packages, p.locked_replaced)
 	old, read_err := os.read_file(path)
 	if read_err == nil && str(old) == text {
 		return nil
@@ -136,21 +144,37 @@ fn (p *Project) save_lock(packages map[str]LockedPackage) error {
 	return nil
 }
 
-// Reports whether the locked packages are for the dependencies in baf.toml.
-fn (p *Project) is_lock_current() bool {
+// Reports whether a package can stay locked although a replacement asks
+// for another revision, because that is an older version.
+fn (l LockedPackage) covers(revision str) bool {
+	have, is_version := parse_tag_version(l.revision)
+	wanted, is_wanted_version := parse_tag_version(revision)
+	return is_version && is_wanted_version && have.parts[0] == wanted.parts[0] && have.compare(wanted) >= 0
+}
+
+// Reports whether the locked packages are for the dependencies in baf.toml, and
+// in those of the projects that replace some.
+fn (p *Project) is_lock_current() (bool, error) {
+	// A package that is no longer replaced is missing, also if only another package needs it.
+	if len(p.locked) > 0 && !slices.equal(p.locked_replaced, sorted_keys(p.manifest.replace)) {
+		return false, nil
+	}
+	wanted := map[str]bool{}
+	for _, need := range try p.git_needs() {
+		locked, found := p.locked[need.name]
+		if !found || !locked.is_direct ||
+			!locked.matches(need.revision) && (need.from == p.manifest || !locked.covers(need.revision)) {
+			return false, nil
+		}
+		wanted[need.name] = true
+	}
 	direct := 0
 	for _, item := range p.locked {
 		if item.is_direct {
 			direct++
 		}
 	}
-	for name, revision := range p.manifest.dependencies {
-		locked, found := p.locked[name]
-		if !found || !locked.is_direct || !locked.matches(revision) {
-			return false
-		}
-	}
-	return direct == len(p.manifest.dependencies) && (direct > 0 || len(p.locked) == 0)
+	return direct == len(wanted) && (direct > 0 || len(p.locked) == 0), nil
 }
 
 // Makes baf.lock match baf.toml, or checks that it does.
@@ -159,7 +183,7 @@ fn (p *Project) prepare_lock(mode LockMode) error {
 		return nil
 	}
 	try p.read_lock()
-	if p.is_lock_current() {
+	if try p.is_lock_current() {
 		return nil
 	}
 	if mode == .locked {
