@@ -133,7 +133,11 @@ pub fn object_val(obj map[str]Value) Value {
 
 // Encodes v as JSON bytes.
 pub fn (v *Value) marshal_json() ([]u8, error) {
-	enc := encode_state{buf: make([]u8, 0, 64)}
+	init_cap := estimate_dynamic_size(v, 0)
+	if init_cap > 1048576 {
+		init_cap = 1048576
+	}
+	enc := encode_state{buf: make([]u8, 0, init_cap)}
 	try encode_dynamic_value(&enc, v)
 	return enc.buf, nil
 }
@@ -268,6 +272,7 @@ pub fn (e *Encoder) encode<T>(v T) error {
 		e.state.buf = e.state.buf[:0]
 	}
 	if err := encode_value(&e.state, &v); err != nil {
+		e.state.reset_keys()
 		if cap(e.state.buf) > max_reuse_buf_size {
 			e.state.buf = nil
 		} else {
@@ -275,6 +280,7 @@ pub fn (e *Encoder) encode<T>(v T) error {
 		}
 		return err
 	}
+	e.state.reset_keys()
 	e.state.write_byte('\n')
 	data := e.state.buf
 	off := 0
@@ -664,14 +670,52 @@ fn (d *Decoder) read_value() ([]u8, error) {
 
 // --- Encoder ---
 
+type val_key struct {
+	k   str
+	idx i64
+}
+
 type encode_state struct {
 	buf       []u8
+	key_stack []str
+	val_keys  []val_key
+	val_stack []Value
 	any_depth i64
 }
 
-type map_kv<V> struct {
-	k str
-	v V
+fn (e *encode_state) reset_keys() void {
+	if cap(e.key_stack) > 256 {
+		e.key_stack = nil
+	} else {
+		e.key_stack = e.key_stack[:0]
+	}
+	if cap(e.val_keys) > 256 {
+		e.val_keys = nil
+	} else {
+		e.val_keys = e.val_keys[:0]
+	}
+	if cap(e.val_stack) > 256 {
+		e.val_stack = nil
+	} else {
+		e.val_stack = e.val_stack[:0]
+	}
+}
+
+fn sort_val_keys(items []val_key) void {
+	n := len(items)
+	if n <= 24 {
+		for i := 1; i < n; i++ {
+			cur := items[i]
+			j := i - 1
+			for j >= 0 && cur.k < items[j].k {
+				items[j + 1] = items[j]
+				j--
+			}
+			items[j + 1] = cur
+		}
+		return
+	}
+	slices.sort_func(items, (a val_key, b val_key) => strings.compare(a.k, b.k))
 }
 
 fn (e *encode_state) grow_slow(extra i64) void {
@@ -739,6 +783,42 @@ fn (e *encode_state) write_float(v f64) void {
 	e.buf = e.buf[:old_len + n]
 }
 
+fn estimate_dynamic_size(v *Value, depth i64) i64 {
+	if v == nil {
+		return 4
+	}
+	switch v.kind {
+	case .null:
+		return 4
+	case .bool:
+		if v.b {
+			return 4
+		}
+		return 5
+	case .number:
+		return 12
+	case .string:
+		return len(v.s) + 2
+	case .array:
+		if v.arr == nil {
+			return 4
+		}
+		n := len(v.arr)
+		if n == 0 {
+			return 2
+		}
+		if depth >= 16 {
+			return 32
+		}
+		return 1 + n * (estimate_dynamic_size(&v.arr[0], depth + 1) + 1)
+	case .object:
+		if v.obj == nil {
+			return 4
+		}
+		return estimate_size(&v.obj, depth)
+	}
+}
+
 // estimate_size predicts the encoded size of v so marshal can usually
 // allocate once. It stays cheap rather than exact: allocations round up to
 // size classes, and the encoder grows the buffer if the guess is short.
@@ -748,7 +828,9 @@ fn estimate_size<T>(v *T, depth i64) i64 {
 			return 32
 		}
 	}
-	comptime if implements<*T, Marshaler>() {
+	comptime if is_same<T, Value>() {
+		return estimate_dynamic_size(v, depth)
+	} else comptime if implements<*T, Marshaler>() {
 		return 16
 	} else comptime if is_bool<T>() {
 		if *v {
@@ -789,7 +871,30 @@ fn estimate_size<T>(v *T, depth i64) i64 {
 		if *v == nil {
 			return 4
 		}
-		return 2 + len(*v) * 20
+		n := len(*v)
+		if n == 0 {
+			return 2
+		}
+		comptime if is_same<key_of<T>, str>() {
+			total := i64(0)
+			sampled := i64(0)
+			limit := i64(32)
+			if n > limit {
+				limit = 8
+			}
+			for k, mv := range *v {
+				total += len(k) + 4 + estimate_size<val_of<T>>(&mv, depth + 1)
+				sampled++
+				if sampled >= limit {
+					break
+				}
+			}
+			if sampled < n {
+				total = total * n / sampled
+			}
+			return 1 + total
+		}
+		return 2 + n * 20
 	} else comptime if is_struct<T>() {
 		total := i64(2)
 		comptime for f := range fields_of<T>() {
@@ -823,6 +928,38 @@ fn estimate_size<T>(v *T, depth i64) i64 {
 
 fn key_needs_escape(s str) bool {
 	return baf_json_scan_string(sys.str_data_addr(s), len(s)) != len(s)
+}
+
+fn write_json_key(enc *encode_state, s str, comma bool) void {
+	n := len(s)
+	esc_idx := baf_json_scan_string(sys.str_data_addr(s), n)
+	if esc_idx == n {
+		extra := n + 3
+		if comma {
+			extra++
+		}
+		enc.ensure(extra)
+		pos := len(enc.buf)
+		enc.buf = enc.buf[:pos + extra]
+		if comma {
+			enc.buf[pos] = ','
+			pos++
+		}
+		enc.buf[pos] = '"'
+		pos++
+		if n > 0 {
+			_ = copy(enc.buf[pos:], s)
+			pos += n
+		}
+		enc.buf[pos] = '"'
+		enc.buf[pos + 1] = ':'
+		return
+	}
+	if comma {
+		enc.write_byte(',')
+	}
+	write_escaped_string(enc, s, esc_idx)
+	enc.write_byte(':')
 }
 
 fn write_json_string(enc *encode_state, s str) void {
@@ -947,36 +1084,7 @@ fn encode_dynamic_value(enc *encode_state, v *Value) error {
 		enc.write_byte(']')
 		return nil
 	case .object:
-		if v.obj == nil {
-			enc.write_str("null")
-			return nil
-		}
-		keys := make([]str, 0, len(v.obj))
-		for k, _ := range v.obj {
-			keys = append(keys, k)
-		}
-		slices.sort(keys)
-		enc.write_byte('{')
-		for i := 0; i < len(keys); i++ {
-			if i > 0 {
-				enc.write_byte(',')
-			}
-			write_json_string(enc, keys[i])
-			enc.write_byte(':')
-			elem := v.obj[keys[i]]
-			try encode_dynamic_value(enc, &elem)
-		}
-		enc.write_byte('}')
-		return nil
-	}
-}
-
-fn encode_map_value<T>(enc *encode_state, v T) error {
-	comptime if is_string<T>() {
-		write_json_string(enc, v)
-		return nil
-	} else {
-		return encode_value(enc, &v)
+		return encode_value(enc, &v.obj)
 	}
 }
 
@@ -1038,6 +1146,8 @@ fn encode_any(enc *encode_state, v any) error {
 fn encode_value<T>(enc *encode_state, v *T) error {
 	comptime if is_same<T, any>() {
 		return encode_any(enc, *v)
+	} else comptime if is_same<T, Value>() {
+		return encode_dynamic_value(enc, v)
 	} else comptime if implements<*T, Marshaler>() {
 		var m Marshaler = v
 		raw := try m.marshal_json()
@@ -1118,7 +1228,7 @@ fn encode_value<T>(enc *encode_state, v *T) error {
 				for k, mv := range *v {
 					write_json_string(enc, k)
 					enc.write_byte(':')
-					try encode_map_value(enc, mv)
+					try encode_value<val_of<T>>(enc, &mv)
 				}
 				enc.write_byte('}')
 				return nil
@@ -1150,11 +1260,11 @@ fn encode_value<T>(enc *encode_state, v *T) error {
 				enc.write_byte('{')
 				write_json_string(enc, k0)
 				enc.write_byte(':')
-				try encode_map_value(enc, v0)
+				try encode_value<val_of<T>>(enc, &v0)
 				enc.write_byte(',')
 				write_json_string(enc, k1)
 				enc.write_byte(':')
-				try encode_map_value(enc, v1)
+				try encode_value<val_of<T>>(enc, &v1)
 				enc.write_byte('}')
 				return nil
 			}
@@ -1206,32 +1316,116 @@ fn encode_value<T>(enc *encode_state, v *T) error {
 				enc.write_byte('{')
 				write_json_string(enc, k0)
 				enc.write_byte(':')
-				try encode_map_value(enc, v0)
+				try encode_value<val_of<T>>(enc, &v0)
 				enc.write_byte(',')
 				write_json_string(enc, k1)
 				enc.write_byte(':')
-				try encode_map_value(enc, v1)
+				try encode_value<val_of<T>>(enc, &v1)
 				enc.write_byte(',')
 				write_json_string(enc, k2)
 				enc.write_byte(':')
-				try encode_map_value(enc, v2)
+				try encode_value<val_of<T>>(enc, &v2)
 				enc.write_byte('}')
 				return nil
 			}
-			entries := make([]map_kv<val_of<T>>, 0, mlen)
-			for k, mv := range *v {
-				entries = append(entries, map_kv<val_of<T>>{k: k, v: mv})
-			}
-			slices.sort_func(entries, (a map_kv<val_of<T>>, b map_kv<val_of<T>>) => strings.compare(a.k, b.k))
-			enc.write_byte('{')
-			for i := 0; i < len(entries); i++ {
-				if i > 0 {
-					enc.write_byte(',')
+			comptime if is_same<val_of<T>, Value>() {
+				base := len(enc.val_keys)
+				vbase := len(enc.val_stack)
+				if cap(enc.val_keys) - base < mlen {
+					need := base + mlen
+					new_cap := cap(enc.val_keys) * 2
+					if new_cap < 32 {
+						new_cap = 32
+					}
+					if new_cap < need {
+						new_cap = need
+					}
+					next := make([]val_key, base, new_cap)
+					if base > 0 {
+						_ = copy(next, enc.val_keys)
+					}
+					enc.val_keys = next
 				}
-				write_json_string(enc, entries[i].k)
-				enc.write_byte(':')
-				try encode_value<val_of<T>>(enc, &entries[i].v)
+				if cap(enc.val_stack) - vbase < mlen {
+					need := vbase + mlen
+					new_cap := cap(enc.val_stack) * 2
+					if new_cap < 32 {
+						new_cap = 32
+					}
+					if new_cap < need {
+						new_cap = need
+					}
+					next := make([]Value, vbase, new_cap)
+					if vbase > 0 {
+						_ = copy(next, enc.val_stack)
+					}
+					enc.val_stack = next
+				}
+				for k, mv := range *v {
+					idx := len(enc.val_stack)
+					enc.val_stack = append(enc.val_stack, mv)
+					enc.val_keys = append(enc.val_keys, val_key{k: k, idx: idx})
+				}
+				end := len(enc.val_keys)
+				sort_val_keys(enc.val_keys[base:end])
+				enc.write_byte('{')
+				for i := base; i < end; i++ {
+					entry := enc.val_keys[i]
+					enc.val_keys[i] = {}
+					write_json_key(enc, entry.k, i > base)
+					err := encode_dynamic_value(enc, &enc.val_stack[entry.idx])
+					enc.val_stack[entry.idx] = {}
+					if err != nil {
+						for j := i + 1; j < end; j++ {
+							enc.val_stack[enc.val_keys[j].idx] = {}
+							enc.val_keys[j] = {}
+						}
+						enc.val_keys = enc.val_keys[:base]
+						enc.val_stack = enc.val_stack[:vbase]
+						return err
+					}
+				}
+				enc.val_keys = enc.val_keys[:base]
+				enc.val_stack = enc.val_stack[:vbase]
+				enc.write_byte('}')
+				return nil
 			}
+			base := len(enc.key_stack)
+			if cap(enc.key_stack) - base < mlen {
+				need := base + mlen
+				new_cap := cap(enc.key_stack) * 2
+				if new_cap < 32 {
+					new_cap = 32
+				}
+				if new_cap < need {
+					new_cap = need
+				}
+				next := make([]str, base, new_cap)
+				if base > 0 {
+					_ = copy(next, enc.key_stack)
+				}
+				enc.key_stack = next
+			}
+			for k, _ := range *v {
+				enc.key_stack = append(enc.key_stack, k)
+			}
+			end := len(enc.key_stack)
+			slices.sort(enc.key_stack[base:end])
+			enc.write_byte('{')
+			for i := base; i < end; i++ {
+				k := enc.key_stack[i]
+				enc.key_stack[i] = ""
+				write_json_key(enc, k, i > base)
+				mv := (*v)[k]
+				if err := encode_value<val_of<T>>(enc, &mv); err != nil {
+					for j := i + 1; j < end; j++ {
+						enc.key_stack[j] = ""
+					}
+					enc.key_stack = enc.key_stack[:base]
+					return err
+				}
+			}
+			enc.key_stack = enc.key_stack[:base]
 			enc.write_byte('}')
 			return nil
 		}
