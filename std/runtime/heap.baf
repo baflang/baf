@@ -18,6 +18,9 @@ const bitmap_words i64 = 32
 
 const class_count i64 = 30
 const max_small_bytes u64 = 4096
+// The largest slot for arrays. Only 3 slots of 4096 bytes fit in a span, so a
+// larger array gets a page of its own, unless the kernel's pages are larger.
+const max_array_slot u64 = 3936
 
 // Sizes of slots: 16 bytes apart up to 128, then about a quarter apart. Past
 // 1024, each is the largest multiple of 16 that fits a whole number of slots in
@@ -107,7 +110,9 @@ type ArrayHeader struct {
 
 const array_header_size u64 = 16
 
-// The start of a large object's mapping. The payload follows.
+// Describes a large object. It lies outside of the object's mapping, so that a
+// payload of a whole number of pages takes no page more: the usual sizes of
+// buffers are powers of two.
 type LargeObject struct {
 	next          unsafe.Ptr<LargeObject>
 	desc          unsafe.Ptr<TypeDesc>
@@ -116,10 +121,12 @@ type LargeObject struct {
 	mapped_bytes  u64
 	marked        u64
 	birth_epoch   u64
-	reserved      u64
+	// The address of the mapping, which starts with the payload.
+	payload       u64
 }
 
 const large_header_size u64 = 64
+const large_header_chunk u64 = 65536
 
 // A marked object with references that the collector has yet to trace.
 type MarkItem struct {
@@ -176,6 +183,12 @@ var large_mapped_bytes u64
 var large_cache [65]unsafe.Ptr<LargeObject>
 var large_cache_bytes u64
 var thread_large_cache_bytes u64
+// Headers for large objects to come: used ones without a mapping, and the rest
+// of the last chunk. None are unmapped.
+var free_large_headers unsafe.Ptr<LargeObject>
+var large_header_next u64
+var large_header_end u64
+var large_header_bytes u64
 var live_objects u64
 var allocated_bytes u64
 var sweep_epoch u64
@@ -342,12 +355,39 @@ runtime fn (o *LargeObject) address() u64 {
 	return unsafe.ptr_of(o).addr()
 }
 
-runtime fn (o *LargeObject) payload() u64 {
-	return o.address() + large_header_size
+runtime fn (o *LargeObject) publish() void {
+	publish_pages(o.payload, o.mapped_bytes, o.address() | large_tag)
 }
 
-runtime fn (o *LargeObject) publish() void {
-	publish_pages(o.address(), o.mapped_bytes, o.address() | large_tag)
+// Returns a header for a new large object.
+runtime fn take_large_header() *LargeObject {
+	if !free_large_headers.is_null() {
+		o := free_large_headers.ref()
+		free_large_headers = o.next
+		return o
+	}
+	if large_header_next == large_header_end {
+		large_header_next = map_pages(large_header_chunk)
+		if large_header_next == 0 {
+			heap_panic("out of memory allocating large GC object")
+		}
+		large_header_end = large_header_next + large_header_chunk
+	}
+	o := unsafe.ref_from<LargeObject>(large_header_next)
+	large_header_next += large_header_size
+	large_header_bytes += large_header_size
+	return o
+}
+
+runtime fn (o *LargeObject) free_header() void {
+	o.next = free_large_headers
+	free_large_headers = unsafe.ptr_of(o)
+}
+
+// Hands back the mapping of an object that is not in use, and its header.
+runtime fn (o *LargeObject) retire() void {
+	retire_mapping(o.payload, o.mapped_bytes)
+	o.free_header()
 }
 
 // Ends the program with a message about the heap.

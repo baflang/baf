@@ -154,7 +154,8 @@ extern runtime fn baf_gc_free_cache(cache *ThreadCache) void {
 				large_cache[i] = unsafe.ptr_of(o)
 				large_cache_bytes += o.mapped_bytes
 			} else {
-				unmap_pages(o.address(), o.mapped_bytes)
+				unmap_pages(o.payload, o.mapped_bytes)
+				o.free_header()
 			}
 		}
 	}
@@ -355,7 +356,7 @@ runtime fn take_cached_large(cache *ThreadCache, pages i64) *LargeObject {
 
 // Allocates an object of n bytes with a mapping of its own.
 runtime fn alloc_large(desc unsafe.Ptr<TypeDesc>, count u64, n u64, clear bool) u64 {
-	mapped := round_up(large_header_size + n, page_size)
+	mapped := round_up(n, page_size)
 	pages := i64(mapped >> page_shift)
 	clear = clear || type_has_refs(desc)
 	if baf_rt_threaded && pages <= max_thread_cached_pages {
@@ -365,17 +366,21 @@ runtime fn alloc_large(desc unsafe.Ptr<TypeDesc>, count u64, n u64, clear bool) 
 			cache.large[pages] = o.next
 			atomic.store(&cache.large_bytes, cache.large_bytes - mapped, atomic.relaxed)
 			if clear {
-				clear_memory(o.payload(), n)
+				clear_memory(o.payload, n)
 			}
 			o.init(desc, count, n)
 			cache.add_large(o)
-			return o.payload()
+			return o.payload
 		}
 	}
 
 	assist_marking()
 	cache := enter_heap(n)
 	o := take_cached_large(cache, pages)
+	is_cached := o != nil
+	if !is_cached {
+		o = take_large_header()
+	}
 	if cache != nil {
 		cache.budget = refill_budget()
 	}
@@ -383,9 +388,9 @@ runtime fn alloc_large(desc unsafe.Ptr<TypeDesc>, count u64, n u64, clear bool) 
 
 	// Unmap at least as much as this maps.
 	_ = unmap_retired(larger(mapped, unmap_batch))
-	if o != nil {
+	if is_cached {
 		if clear {
-			clear_memory(o.payload(), n)
+			clear_memory(o.payload, n)
 		}
 	} else {
 		addr := map_pages(mapped)
@@ -395,7 +400,7 @@ runtime fn alloc_large(desc unsafe.Ptr<TypeDesc>, count u64, n u64, clear bool) 
 		if addr == 0 {
 			heap_panic("out of memory allocating large GC object")
 		}
-		o = unsafe.ref_from<LargeObject>(addr)
+		o.payload = addr
 		o.mapped_bytes = mapped
 	}
 	o.init(desc, count, n)
@@ -409,7 +414,7 @@ runtime fn alloc_large(desc unsafe.Ptr<TypeDesc>, count u64, n u64, clear bool) 
 		live_objects++
 		allocated_bytes += n
 	}
-	return o.payload()
+	return o.payload
 }
 
 runtime fn alloc_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64 {
@@ -429,7 +434,7 @@ runtime fn alloc_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64 {
 	if has_refs {
 		need += array_header_size
 	}
-	if need > max_small_bytes {
+	if need > max_small_bytes || need > max_array_slot && page_size <= max_small_bytes {
 		return alloc_large(desc, u64(count), n, clear)
 	}
 	class := class_of(need)
