@@ -1,5 +1,6 @@
 import (
 	"baf/compiler/ir"
+	"math"
 	"strings"
 )
 
@@ -510,7 +511,16 @@ fn (x *X86) divide_by(s *Selector, v *ir.Value, to i64, a i64, divisor i64, size
 		s.add(&Inst{op: x_add, size: 8, dst: quotient, b: sign})
 	} else {
 		factor, shift, needs_add := unsigned_magic(d)
-		if !needs_add {
+		if needs_add && d & 1 == 0 {
+			// Without its lowest bits the number leaves room for the factor.
+			zeros := i64(math.trailing_zeros(d))
+			half := s.mark(s.new_reg(false))
+			s.copy(half, a)
+			s.add(&Inst{op: x_shr, size: 8, dst: half, has_imm: true, imm: zeros})
+			factor, shift = short_magic(d >> u64(zeros))
+			s.high_part(quotient, half, factor, false)
+			s.add(&Inst{op: x_shr, size: 8, dst: quotient, has_imm: true, imm: shift})
+		} else if !needs_add {
 			s.high_part(quotient, a, factor, false)
 			if shift > 0 {
 				s.add(&Inst{op: x_shr, size: 8, dst: quotient, has_imm: true, imm: shift})
@@ -623,6 +633,25 @@ fn unsigned_magic(d u64) (u64, i64, bool) {
 		}
 	}
 	return q2 + 1, p - 64, needs_add
+}
+
+// Returns the factor and shift for the division by d, which is odd and more than
+// 1, of numbers below 2^63: the factor is 2^(64 + shift) / d, rounded up.
+fn short_magic(d u64) (u64, i64) {
+	shift := log2(d)
+	factor := u64(0)
+	rest := u64(1) << u64(shift)
+	for _ := range 64 {
+		// rest < d, so that its double can only be too large for 64 bits if d is large too.
+		is_carried := rest >> 63 != 0
+		rest <<= 1
+		factor <<= 1
+		if is_carried || rest >= d {
+			rest -= d
+			factor |= 1
+		}
+	}
+	return factor + 1, shift
 }
 
 // Numbers of 128 bits. The code generator only uses them for the upper half of
@@ -1069,7 +1098,7 @@ fn (x *X86) vector_operand(s *Selector, inst *Inst, v *ir.Value) *Inst {
 		s.can_fold_load(v) && !s.keeps_loads {
 		return inst.at(s.address(v.operand(0), size))
 	}
-	if v.is_const_real() && !v.is_zero() {
+	if v.is_const_real() && !v.is_zero() || size == 16 && v.is_constant() && !v.is_zero() && !v.is_undef() {
 		inst.sym = s.mach.pool_constant(v)
 		inst.is_mem = true
 		return inst
@@ -1158,20 +1187,33 @@ fn (x *X86) vector_binary(s *Selector, v *ir.Value, to i64) void {
 // Compares the lanes of two vectors, which gives lanes with all bits set or none.
 fn (x *X86) compare_vectors(s *Selector, v *ir.Value, to i64) void {
 	a := s.use(v.operand(0))
-	b := s.use(v.operand(1))
 	bits := v.operand(0).ty().elem().size() * 8
 	switch v.predicate() {
 	case .eq:
-		s.copy(to, a)
 		op := v_pcmpeqb
 		if bits == 32 {
 			op = v_pcmpeqd
 		}
-		s.add(&Inst{op: op, size: 16, dst: to, b: b})
+		inst := x.vector_operand(s, &Inst{op: op, size: 16, dst: to}, v.operand(1))
+		s.copy(to, a)
+		s.add(inst)
 	case .slt:
-		s.copy(to, b)
+		s.copy(to, s.use(v.operand(1)))
 		s.add(&Inst{op: v_pcmpgtb, size: 16, dst: to, b: a})
 	case .ult:
+		if limit := v.operand(1); limit.is_constant() && !limit.is_undef() && is_above_zero(limit) {
+			// a < b if a is the minimum of a and b - 1.
+			lanes := make([]*ir.Value, limit.ty().part_count())
+			for i := range lanes {
+				lanes[i] = limit.ty().elem().uint(limit.const_elem(i).uint_value() - 1)
+			}
+			inst := x.vector_operand(s, &Inst{op: v_pminub, size: 16, dst: to}, ir.const_vector(lanes))
+			s.copy(to, a)
+			s.add(inst)
+			s.add(&Inst{op: v_pcmpeqb, size: 16, dst: to, b: a})
+			return
+		}
+		b := s.use(v.operand(1))
 		// a < b unless the maximum of both is a.
 		s.copy(to, b)
 		s.add(&Inst{op: v_pmaxub, size: 16, dst: to, b: a})
@@ -1182,6 +1224,15 @@ fn (x *X86) compare_vectors(s *Selector, v *ir.Value, to i64) void {
 	default:
 		panic("a comparison of vectors")
 	}
+}
+
+fn is_above_zero(v *ir.Value) bool {
+	for i := range v.ty().part_count() {
+		if v.const_elem(i).is_zero() {
+			return false
+		}
+	}
+	return true
 }
 
 fn (x *X86) shuffle(s *Selector, v *ir.Value, to i64) void {

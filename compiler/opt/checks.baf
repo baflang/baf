@@ -1,0 +1,113 @@
+import "baf/compiler/ir"
+
+// Moves checks that end the program, and that come out the same each time
+// around a loop, to the block before the loop. Only those at its start can
+// move, where nothing has happened yet that they would come before.
+
+const largest_failure i64 = 8 // instructions of a block that ends the program
+
+fn move_checks(func *ir.Value, c *ir.Context, a *Aliases) bool {
+	l := &LoopPass{func: func, c: c, b: c.new_builder(), a: a}
+	add_preheaders(func, c, a)
+	is_changed := false
+	for _, loop := range find_loops(ir.new_dominators(func)) {
+		is_changed = l.move_check(loop) || is_changed
+	}
+	return is_changed
+}
+
+fn (l *LoopPass) move_check(loop *Loop) bool {
+	header := loop.header
+	last := header.last()
+	if !last.is_op(.cond_br) {
+		return false
+	}
+	fails_first := is_failure(last.successor(0))
+	if fails_first == is_failure(last.successor(1)) {
+		return false
+	}
+	failure := last.successor(1)
+	rest := last.successor(0)
+	if fails_first {
+		failure, rest = rest, failure
+	}
+	if !loop.has[rest] {
+		return false
+	}
+	cond := last.condition()
+	is_copied := !l.is_outside(loop, cond)
+	if is_copied {
+		if !cond.is_op(.icmp) || cond.inst_block() != header {
+			return false
+		}
+		for i := range cond.operand_count() {
+			if !l.is_outside(loop, cond.operand(i)) {
+				return false
+			}
+		}
+	}
+	for inst := header.first_non_phi(); inst != last; inst = inst.next_inst() {
+		if !has_no_effect(inst) {
+			return false
+		}
+	}
+	before, _ := l.preheader(loop)
+	values := map[*ir.Value]*ir.Value{}
+	for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		values[phi] = phi.incoming_from(before)
+	}
+	// What the failure tells about has to be known before the loop.
+	for inst := failure.first(); inst != nil; inst = inst.next_inst() {
+		for i := range inst.operand_count() {
+			v := inst.operand(i)
+			if v.is_instruction() && v.inst_block() != failure && !l.is_outside(loop, v) && values[v] == nil {
+				return false
+			}
+		}
+	}
+	copied := l.c.add_block(l.func, failure.name() + ".before")
+	copied.move_after(failure)
+	l.b.at_end(copied)
+	for inst := failure.first(); inst != nil; inst = inst.next_inst() {
+		by := inst.copy_inst()
+		l.b.insert(by)
+		for i := range by.operand_count() {
+			if v := values[by.operand(i)]; v != nil {
+				by.set_operand(i, v)
+			}
+		}
+		values[inst] = by
+	}
+	jump := before.last()
+	if is_copied {
+		cond = cond.copy_inst()
+		l.b.before(jump)
+		l.b.insert(cond)
+	}
+	jump.erase()
+	l.b.at_end(before)
+	l.b.set_location(last.debug_loc())
+	if fails_first {
+		last.copy_metadata_to(l.b.cond_br(cond, copied, header))
+	} else {
+		last.copy_metadata_to(l.b.cond_br(cond, header, copied))
+	}
+	loc := last.debug_loc()
+	last.erase()
+	l.b.at_end(header)
+	l.b.set_location(loc)
+	l.b.br(rest)
+	return true
+}
+
+// Reports whether a block only ends the program, and only one block leads there.
+fn is_failure(block *ir.Block) bool {
+	if !block.last().is_op(.unreachable) || block.predecessor_count() != 1 || block.first().is_op(.phi) {
+		return false
+	}
+	count := 0
+	for inst := block.first(); inst != nil; inst = inst.next_inst() {
+		count++
+	}
+	return count <= largest_failure
+}

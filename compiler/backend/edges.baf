@@ -1,0 +1,174 @@
+// The registers that are needed at the start of a block, for the code after
+// registers were assigned.
+
+fn (f *MFunc) needed_at_starts() []u64 {
+	uses := make([]u64, len(f.blocks))
+	sets := make([]u64, len(f.blocks))
+	for i, block := range f.blocks {
+		for _, inst := range block.insts {
+			uses[i] |= f.used_by(inst) & (sets[i] ^ all_registers)
+			sets[i] |= f.set_by(inst)
+		}
+	}
+	needed := make([]u64, len(f.blocks))
+	order := f.postorder()
+	for is_changed := true; is_changed; {
+		is_changed = false
+		for _, block := range order {
+			after := u64(0)
+			for _, next := range block.succs {
+				after |= needed[next.number]
+			}
+			now := uses[block.number] | after & (sets[block.number] ^ all_registers)
+			if now != needed[block.number] {
+				needed[block.number] = now
+				is_changed = true
+			}
+		}
+	}
+	return needed
+}
+
+const all_registers u64 = 0xffffffffffffffff
+const most_moved i64 = 3
+
+// The way back to the start of a loop often copies what the loop counts. If
+// nothing needs the old values once the loop ends, the copies move before the
+// branch, and the branch goes to the start of the loop without another jump.
+fn (f *MFunc) move_copies() void {
+	f.connect()
+	var needed []u64 = nil
+	for _, block := range f.blocks {
+		if len(block.insts) == 0 || block.is_cold {
+			continue
+		}
+		last := block.insts[len(block.insts) - 1]
+		if last.op != op_branch {
+			continue
+		}
+		for side := range 2 {
+			way := last.target
+			rest := last.other
+			if side == 1 {
+				way, rest = rest, way
+			}
+			if way == rest || !f.leads_back(way, block) {
+				continue
+			}
+			if needed == nil {
+				needed = f.needed_at_starts()
+			}
+			if !f.can_move(way, needed[rest.number] | f.used_by(last)) {
+				continue
+			}
+			f.move_before_end(block, way, rest)
+			// What the block needs did not change for those before it, unless a
+			// copy reads something that only this way needed.
+			needed = f.needed_at_starts()
+			break
+		}
+	}
+}
+
+// Reports whether a block has only copies and goes back to the start of a loop that from is in.
+fn (f *MFunc) leads_back(way *MBlock, from *MBlock) bool {
+	count := len(way.insts)
+	if count < 2 || count > most_moved + 1 || len(way.preds) != 1 || from.loop == nil {
+		return false
+	}
+	last := way.insts[count - 1]
+	if last.op != op_jump || last.target.loop == nil || last.target.loop.header != last.target || !last.target.loop.contains(from.loop) {
+		return false
+	}
+	for _, inst := range way.insts[:count - 1] {
+		if inst.op != op_copy {
+			return false
+		}
+	}
+	return true
+}
+
+fn (f *MFunc) can_move(way *MBlock, needed u64) bool {
+	for _, inst := range way.insts[:len(way.insts) - 1] {
+		if needed & reg_bit(inst.dst) != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+fn (f *MFunc) move_before_end(block *MBlock, way *MBlock, rest *MBlock) void {
+	moved := way.insts[:len(way.insts) - 1]
+	at := len(block.insts) - 1
+	if at > 0 {
+		// A comparison stays next to its branch if it does not need the old values.
+		before := block.insts[at - 1]
+		if before.op >= first_machine_op && f.flags(before) & sets_flags != 0 && f.set_by(before) == 0 &&
+			before.kills == 0 && f.can_move(way, f.used_by(before)) {
+			at--
+		}
+	}
+	insts := make([]*Inst, 0, len(block.insts) + len(moved))
+	insts = append(insts, ...block.insts[:at])
+	insts = append(insts, ...moved)
+	insts = append(insts, ...block.insts[at:])
+	block.insts = insts
+	// The other way may have started with the same copies.
+	if len(rest.preds) == 1 && len(rest.insts) > len(moved) {
+		count := 0
+		for count < len(moved) && rest.insts[count].op == op_copy && rest.insts[count].dst == moved[count].dst &&
+			rest.insts[count].a == moved[count].a {
+			count++
+		}
+		if count == len(moved) {
+			rest.insts = rest.insts[count:]
+		}
+	}
+	way.insts = way.insts[len(way.insts) - 1:]
+}
+
+// Drops the instructions whose results no block needs.
+fn (f *MFunc) drop_unused() void {
+	f.connect()
+	for _ := range 3 {
+		needed := f.needed_at_starts()
+		is_changed := false
+		for _, block := range f.blocks {
+			live := u64(0)
+			for _, next := range block.succs {
+				live |= needed[next.number]
+			}
+			count := 0
+			for i := len(block.insts) - 1; i >= 0; i-- {
+				inst := block.insts[i]
+				if f.is_unused(inst, live) {
+					inst.op = op_none
+					count++
+					continue
+				}
+				live = live & (f.set_by(inst) ^ all_registers) | f.used_by(inst)
+			}
+			if count > 0 {
+				kept := block.insts[:0]
+				for _, inst := range block.insts {
+					if inst.op != op_none {
+						kept = append(kept, inst)
+					}
+				}
+				block.insts = kept
+				is_changed = true
+			}
+		}
+		if !is_changed {
+			return
+		}
+	}
+}
+
+fn (f *MFunc) is_unused(inst *Inst, live u64) bool {
+	if !is_physical(inst.dst) || live & reg_bit(inst.dst) != 0 || inst.defs != 0 || inst.kills != 0 || inst.keep {
+		return false
+	}
+	flags := f.flags(inst)
+	return flags & def_dst != 0 && flags & sets_flags == 0 && (flags & is_pure_op != 0 || inst.op == op_copy)
+}

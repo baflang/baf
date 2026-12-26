@@ -220,7 +220,7 @@ fn promote_variables(func *ir.Value, c *ir.Context, count i64) bool {
 	at := 0
 	for block := func.entry(); block != nil; block = block.next() {
 		for inst := block.first(); inst != nil; inst = inst.next_inst() {
-			at++
+			at += 2 // which leaves a place before each one
 			if inst.is_op(.alloca) {
 				allocas = append(allocas, inst)
 			} else if inst.is_op(.load) || inst.is_op(.store) || inst.is_op(.call) {
@@ -274,7 +274,8 @@ fn (p *Promoter) promote(v *ir.Value) bool {
 		}
 		group := accesses[i:k]
 		// Each group that has to stay in memory gets a variable of its own.
-		if p.promote_group(group, zeros) || p.separate(v, group, zeros, group[0].from, end) {
+		if p.promote_group(group, zeros) || p.promote_parts(v, group, zeros, group[0].from, end) ||
+			p.separate(v, group, zeros, group[0].from, end) {
 			is_changed = true
 		} else {
 			stays = true
@@ -352,6 +353,61 @@ fn offset_in(ptr *ir.Value, base *ir.Value) i64 {
 		ptr = ptr.operand(0)
 	}
 	return total
+}
+
+// Makes a number of what is stored in parts but read as a whole, or the other
+// way around. A processor waits for a narrow store before it reads more than that.
+fn (p *Promoter) promote_parts(v *ir.Value, group []Access, zeros []Access, from i64, to i64) bool {
+	size := to - from
+	if size != 2 && size != 4 && size != 8 {
+		return false
+	}
+	for _, access := range group {
+		if access.is_bad || access.inst.is_op(.call) || stored_type(access.inst).is_vector() {
+			return false
+		}
+	}
+	for _, zero := range zeros {
+		if zero.from < to && zero.to > from && (zero.from > from || zero.to < to) {
+			return false
+		}
+	}
+	c := p.b.context()
+	whole := c.int_type(size * 8)
+	p.b.before(v.next_inst())
+	place := p.b.offset(v, from, "")
+	var wide []Access
+	for _, access := range group {
+		if access.from == from && access.to == to {
+			wide = append(wide, access)
+			continue
+		}
+		inst := access.inst
+		part := c.int_type((access.to - access.from) * 8)
+		shift := whole.int((access.from - from) * 8)
+		p.b.before(inst)
+		p.b.set_location(inst.debug_loc())
+		old := p.b.load(whole, place, "")
+		wide = append(wide, Access{inst: old, from: from, to: to, order: access.order - 1})
+		if inst.is_op(.load) {
+			bits := p.b.trunc(p.b.lshr(old, shift, ""), part, "")
+			inst.replace_uses(convert(p.b, bits, inst.ty()))
+		} else {
+			bits := p.b.zext(convert(p.b, inst.operand(0), part), whole, "")
+			mask := mask_of((access.to - access.from) * 8) << u64((access.from - from) * 8)
+			rest := p.b.and_of(old, whole.uint((mask ^ 0xffffffffffffffff) & mask_of(size * 8)), "")
+			store := p.b.store(p.b.or_of(rest, p.b.shl(bits, shift, ""), ""), place)
+			wide = append(wide, Access{inst: store, from: from, to: to, order: access.order})
+		}
+		inst.erase()
+	}
+	if !p.promote_group(wide, zeros) {
+		panic("a variable in parts stays in memory")
+	}
+	if place != v && place.is_unused() {
+		place.erase()
+	}
+	return true
 }
 
 fn (p *Promoter) promote_group(group []Access, zeros []Access) bool {

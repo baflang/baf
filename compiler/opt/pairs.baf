@@ -1,0 +1,131 @@
+import "baf/compiler/ir"
+
+// Copies two numbers that are next to each other in memory at once, in a vector
+// register. Code that moves structs by their fields has many such copies.
+
+type Copy struct {
+	load     *ir.Value
+	store    *ir.Value
+	from     Place
+	to       Place
+	load_at  i64 // the positions in the block
+	store_at i64
+}
+
+type PairPass struct {
+	b     *ir.Builder
+	a     *Aliases
+	insts []*ir.Value // of the block
+}
+
+const most_apart i64 = 64
+
+fn is_next(x Place, y Place) bool {
+	return !x.is_any && !y.is_any && x.base == y.base && x.index == y.index && x.scale == y.scale &&
+		x.offset + x.size == y.offset
+}
+
+// Reports whether the earlier one of two accesses can move to the later one.
+fn (p *PairPass) can_meet(at i64, other i64, x Place, y Place, is_store bool) bool {
+	first := at
+	last := other
+	moved := x
+	if at > other {
+		first = other
+		last = at
+		moved = y
+	}
+	if last - first > most_apart {
+		return false
+	}
+	for i := first + 1; i < last; i++ {
+		if p.a.may_write(p.insts[i], moved) || is_store && p.a.may_read(p.insts[i], moved) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (p *PairPass) join(x *Copy, y *Copy) void {
+	t := ir.vector_type(x.load.ty(), 2)
+	later := x.load
+	if y.load_at > x.load_at {
+		later = y.load
+	}
+	p.b.before(later)
+	p.b.set_location(later.debug_loc())
+	both := p.b.load(t, x.load.operand(0), "")
+	both.set_align(x.load.align())
+	later = x.store
+	if y.store_at > x.store_at {
+		later = y.store
+	}
+	p.b.before(later)
+	p.b.set_location(later.debug_loc())
+	p.b.store(both, x.store.operand(1)).set_align(x.store.align())
+	for _, one := range []*Copy{x, y} {
+		one.store.erase()
+		one.load.erase()
+	}
+}
+
+fn (p *PairPass) block(block *ir.Block) bool {
+	p.insts = []*ir.Value{}
+	places := map[*ir.Value]i64{}
+	var copies []*Copy
+	for inst := block.first(); inst != nil; inst = inst.next_inst() {
+		at := len(p.insts)
+		p.insts = append(p.insts, inst)
+		if inst.is_op(.call) && inst.called_intrinsic() == 0 {
+			// A call would have to save the vector register.
+			places = map[*ir.Value]i64{}
+		}
+		if inst.is_op(.load) && inst.is_simple() && inst.has_one_use() && inst.operand(0).ty().address_space() == 0 &&
+			(inst.ty().is_integer() || inst.ty().is_float()) && inst.ty().size() == 8 {
+			places[inst] = at + 1
+		}
+		if !inst.is_op(.store) || !inst.is_simple() || inst.operand(1).ty().address_space() != 0 {
+			continue
+		}
+		load := inst.operand(0)
+		if load_at := places[load]; load_at > 0 {
+			copies = append(copies, &Copy{
+				load: load, store: inst, load_at: load_at - 1, store_at: at, from: place_of(load.operand(0), 8),
+				to: place_of(inst.operand(1), 8),
+			})
+		}
+	}
+	is_changed := false
+	is_done := make([]bool, len(copies))
+	for i, x := range copies {
+		for j, y := range copies {
+			if is_done[i] || is_done[j] || i == j || x.load.ty() != y.load.ty() || !is_next(x.from, y.from) ||
+				!is_next(x.to, y.to) || !p.can_meet(x.load_at, y.load_at, x.from, y.from, false) ||
+				!p.can_meet(x.store_at, y.store_at, x.to, y.to, true) {
+				continue
+			}
+			p.join(x, y)
+			is_done[i] = true
+			is_done[j] = true
+			is_changed = true
+			break
+		}
+		if is_changed {
+			return true
+		}
+	}
+	return false
+}
+
+fn pair_copies(func *ir.Value, c *ir.Context, a *Aliases) bool {
+	a.captured = map[*ir.Value]i64{}
+	p := &PairPass{b: c.new_builder(), a: a}
+	any_change := false
+	for block := func.entry(); block != nil; block = block.next() {
+		// The positions change with each pair.
+		for p.block(block) {
+			any_change = true
+		}
+	}
+	return any_change
+}

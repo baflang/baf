@@ -120,10 +120,13 @@ type Facts struct {
 	lowest     []Lowest // phis that are taken for not below a number meanwhile
 	through    []*ir.Block // of the phis whose values are looked at
 	dom        *ir.Dominators
+	fresh      u32 // the metadata of new memory
 }
 
-fn new_facts(dom *ir.Dominators) *Facts {
-	return &Facts{of: map[*ir.Value][]Fact{}, known: map[*ir.Value]*ir.Value{}, dom: dom}
+fn new_facts(dom *ir.Dominators, c *ir.Context) *Facts {
+	return &Facts{
+		of: map[*ir.Value][]Fact{}, known: map[*ir.Value]*ir.Value{}, dom: dom, fresh: c.metadata_kind("baf.fresh"),
+	}
 }
 
 // Returns what is known about a value. What a phi gets from the last time
@@ -397,31 +400,52 @@ fn (f *Facts) is_not_zero(v *ir.Value) bool {
 			}
 		}
 	}
+	if v.is_op(.phi) && v.has_metadata(f.fresh) {
+		return true // memory that was just allocated
+	}
 	return f.is_at_least(v, 1, 0)
 }
 
-// Returns a number that v is not above when the program goes from one block to
-// another, as the branch between them tells. This limits what counts in a loop.
-fn (f *Facts) top_on_edge(v *ir.Value, from *ir.Block, to *ir.Block, depth i64) u64 {
+// Finds the comparison that decides whether the program goes from one block to
+// another. Returns nil if there is none.
+fn comparison_on_edge(from *ir.Block, to *ir.Block) (*ir.Value, ir.IntPredicate) {
 	for _ := range 3 {
-		last := from.last()
-		if !last.is_op(.br) || from.predecessor_count() != 1 {
+		if !from.last().is_op(.br) || from.predecessor_count() != 1 {
 			break
 		}
 		to = from
 		from = from.predecessors()[0]
 	}
 	last := from.last()
-	if !last.is_op(.cond_br) || last.successor(0) == last.successor(1) {
-		return all_bits
+	if !last.is_op(.cond_br) || last.successor(0) == last.successor(1) || !last.condition().is_op(.icmp) {
+		return nil, .eq
 	}
-	cond := last.condition()
-	if !cond.is_op(.icmp) || cond.operand(0) != v || !cond.operand(1).is_const_int() {
-		return all_bits
-	}
-	pred := cond.predicate()
+	pred := last.condition().predicate()
 	if last.successor(0) != to {
 		pred = inverse(pred)
+	}
+	return last.condition(), pred
+}
+
+// Reports whether the way from one block to another tells that v is not below c, as a signed number.
+fn is_at_least_on_edge(v *ir.Value, c i64, from *ir.Block, to *ir.Block) bool {
+	if v.is_constant() {
+		return false
+	}
+	cond, pred := comparison_on_edge(from, to)
+	if cond == nil || cond.operand(0) != v || !cond.operand(1).is_const_int() {
+		return false
+	}
+	n := cond.operand(1).int_value()
+	return (pred == .sge || pred == .eq) && n >= c || pred == .sgt && n >= c - 1
+}
+
+// Returns a number that v is not above when the program goes from one block to
+// another, as the branch between them tells. This limits what counts in a loop.
+fn (f *Facts) top_on_edge(v *ir.Value, from *ir.Block, to *ir.Block, depth i64) u64 {
+	cond, pred := comparison_on_edge(from, to)
+	if cond == nil || cond.operand(0) != v || !cond.operand(1).is_const_int() {
+		return all_bits
 	}
 	limit := cond.operand(1)
 	switch pred {
@@ -500,7 +524,8 @@ fn (f *Facts) is_not_negative(v *ir.Value, depth i64) bool {
 		f.through = append(f.through, v.inst_block())
 		is_fine := true
 		for i := range v.incoming_count() {
-			if !f.is_not_negative(v.incoming_value(i), depth + 1) {
+			from := v.incoming_value(i)
+			if !is_at_least_on_edge(from, 0, v.incoming_block(i), v.inst_block()) && !f.is_not_negative(from, depth + 1) {
 				is_fine = false
 				break
 			}
@@ -530,6 +555,9 @@ fn (f *Facts) decide(pred ir.IntPredicate, x *ir.Value, y *ir.Value, depth i64) 
 		if out := f.decide_by_limits(pred, x, y); out >= 0 {
 			return out
 		}
+	}
+	if x.ty().is_pointer() && y.is_zero() && (pred == .eq || pred == .ne) && f.is_not_zero(x) {
+		return i64_of(pred == .ne)
 	}
 	if depth > 0 {
 		return -1
@@ -722,6 +750,10 @@ fn (f *Facts) is_below(x *ir.Value, y *ir.Value, is_signed bool, is_equal_fine b
 		less = .slt
 		less_equal = .sle
 	}
+	if is_signed && x.is_const_int() && depth < 3 && x.ty().int_width() <= 64 {
+		c := x.int_value()
+		return c < 1 << 32 && c > -1 << 32 && f.is_at_least(y, c + 1 - i64_of(is_equal_fine), depth + 1)
+	}
 	if is_signed && depth < 3 && x.is_op(.phi) && f.is_phi_below(x, y, is_equal_fine, depth) {
 		return true
 	}
@@ -830,7 +862,8 @@ fn (f *Facts) is_at_least(v *ir.Value, c i64, depth i64) bool {
 		f.through = append(f.through, v.inst_block())
 		is_fine := true
 		for i := range v.incoming_count() {
-			if !f.is_at_least(v.incoming_value(i), c, depth + 1) {
+			from := v.incoming_value(i)
+			if !is_at_least_on_edge(from, c, v.incoming_block(i), v.inst_block()) && !f.is_at_least(from, c, depth + 1) {
 				is_fine = false
 				break
 			}
@@ -867,25 +900,76 @@ fn (f *Facts) is_phi_below(x *ir.Value, y *ir.Value, is_equal_fine bool, depth i
 		break
 	}
 	f.through = f.through[:len(f.through) - 1]
-	return is_fine
+	if is_fine || depth > 0 {
+		return is_fine
+	}
+	for other := block.first(); other != nil && other.is_op(.phi); other = other.next_inst() {
+		if other != x && other.ty() == x.ty() && keeps_below(x, other) &&
+			f.is_phi_below(other, y, is_equal_fine, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+// Reports whether a phi is never above another one of its block, as signed
+// numbers: it starts no higher, and never grows by more at a time.
+fn keeps_below(x *ir.Value, y *ir.Value) bool {
+	for i := range x.incoming_count() {
+		from := x.incoming_block(i)
+		if count_ways(from, x.inst_block()) != 1 {
+			return false
+		}
+		a := x.incoming_value(i)
+		b := y.incoming_from(from)
+		if a.is_const_int() && b.is_const_int() && a.int_value() <= b.int_value() {
+			continue
+		}
+		by := 0
+		if b.is_op(.add) && b.has_no_signed_wrap() && b.operand(1).is_const_int() && b.operand(0) == y {
+			by = b.operand(1).int_value()
+		} else if b != y {
+			return false
+		}
+		if by < 0 || !grows_by_at_most(a, x, by, 0) {
+			return false
+		}
+	}
+	return true
+}
+
+fn grows_by_at_most(v *ir.Value, x *ir.Value, most i64, depth i64) bool {
+	if v == x {
+		return true
+	}
+	if !v.is_instruction() || depth > 3 {
+		return false
+	}
+	switch v.opcode() {
+	case .add:
+		return v.operand(1).is_const_int() && v.operand(1).int_value() >= 0 && v.operand(1).int_value() <= most &&
+			v.operand(0) == x
+	case .select:
+		return grows_by_at_most(v.operand(1), x, most, depth + 1) && grows_by_at_most(v.operand(2), x, most, depth + 1)
+	case .phi:
+		if v.inst_block() == x.inst_block() || v.incoming_count() > 4 {
+			return false
+		}
+		for i := range v.incoming_count() {
+			if !grows_by_at_most(v.incoming_value(i), x, most, depth + 1) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 fn is_less_on_edge(x *ir.Value, y *ir.Value, from *ir.Block, to *ir.Block) bool {
-	for _ := range 3 {
-		if !from.last().is_op(.br) || from.predecessor_count() != 1 {
-			break
-		}
-		to = from
-		from = from.predecessors()[0]
-	}
-	last := from.last()
-	if !last.is_op(.cond_br) || last.successor(0) == last.successor(1) || !last.condition().is_op(.icmp) {
+	cond, pred := comparison_on_edge(from, to)
+	if cond == nil {
 		return false
-	}
-	cond := last.condition()
-	pred := cond.predicate()
-	if last.successor(0) != to {
-		pred = inverse(pred)
 	}
 	a := cond.operand(0)
 	b := cond.operand(1)

@@ -5,7 +5,7 @@ import "baf/compiler/ir"
 // the variable afterwards, the copy is not needed.
 
 type TableUses struct {
-	copy_   *ir.Value // what fills the variable
+	copy_   *ir.Value // what fills the variable, which is a copy or a store
 	markers []*ir.Value // of its lifetime
 }
 
@@ -21,6 +21,12 @@ fn (t *TableUses) collect(ptr *ir.Value, is_start bool) bool {
 			if !inst.is_simple() {
 				return false
 			}
+		case .store:
+			if use.index() != 1 || t.copy_ != nil || !is_start || !inst.is_simple() || !inst.operand(0).is_constant() ||
+				inst.operand(0).is_undef() {
+				return false
+			}
+			t.copy_ = inst
 		case .gep:
 			if use.index() != 0 || !t.collect(inst, false) {
 				return false
@@ -49,7 +55,27 @@ fn (t *TableUses) collect(ptr *ir.Value, is_start bool) bool {
 	return true
 }
 
-fn read_tables(func *ir.Value) bool {
+// Constants that got a place in memory because code indexes them.
+type Tables struct {
+	mod  *ir.Module
+	list []*ir.Value
+}
+
+const table_size i64 = 16 // bytes that are worth a place of their own
+
+fn (t *Tables) place(v *ir.Value) *ir.Value {
+	for _, known := range t.list {
+		if known.value_type() == v.ty() && known.initializer().same(v) {
+			return known
+		}
+	}
+	added := t.mod.add_global(".table", v.ty(), .private_linkage, v, true)
+	added.set_align(v.ty().align())
+	t.list = append(t.list, added)
+	return added
+}
+
+fn (t *Tables) read(func *ir.Value) bool {
 	is_changed := false
 	for _, inst := range func.entry().instructions() {
 		if !inst.is_op(.alloca) {
@@ -59,22 +85,109 @@ fn read_tables(func *ir.Value) bool {
 		if !uses.collect(inst, true) || uses.copy_ == nil {
 			continue
 		}
+		if uses.copy_.is_op(.store) {
+			v := uses.copy_.operand(0)
+			if v.ty() != inst.alloca_type() || !v.ty().is_aggregate() || i64(v.ty().size()) < table_size ||
+				!is_indexed(inst) {
+				continue
+			}
+			take_from(inst, t.place(v), &uses)
+			is_changed = true
+			continue
+		}
 		size := uses.copy_.operand(2)
 		from := uses.copy_.operand(1)
 		if !size.is_const_int() || size.int_value() != i64(inst.alloca_type().size()) || !from.is_global_variable() ||
 			!from.is_global_constant() || from.is_declaration() || i64(from.value_type().size()) < size.int_value() {
 			continue
 		}
-		if from.align() < inst.align() {
-			from.set_align(inst.align())
-		}
-		uses.copy_.erase()
-		for _, marker := range uses.markers {
-			marker.erase()
-		}
-		inst.replace_uses(from)
-		inst.erase()
+		take_from(inst, from, &uses)
 		is_changed = true
 	}
 	return is_changed
+}
+
+// Reads a table where it is instead of the variable that it is copied to.
+fn take_from(variable *ir.Value, from *ir.Value, uses *TableUses) void {
+	if from.align() < variable.align() {
+		from.set_align(variable.align())
+	}
+	uses.copy_.erase()
+	for _, marker := range uses.markers {
+		marker.erase()
+	}
+	variable.replace_uses(from)
+	variable.erase()
+}
+
+// Reports whether code reads a variable at a place that is only known when it runs.
+fn is_indexed(v *ir.Value) bool {
+	for use := v.first_use(); use != nil; use = use.next() {
+		if user := use.user(); user.is_op(.gep) {
+			if _, ok := gep_offset(user); !ok || is_indexed(user) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Returns what a load finds in a variable that never changes, or nil.
+fn read_constant(load *ir.Value) *ir.Value {
+	if !load.is_simple() || load.ty().is_aggregate() {
+		return nil
+	}
+	size := i64(load.ty().size())
+	p := place_of(load.operand(0), size)
+	if p.is_any || p.index != nil || p.offset < 0 || !p.base.is_global_variable() || !p.base.is_global_constant() ||
+		p.base.is_declaration() || !p.base.has_local_linkage() {
+		return nil
+	}
+	return part_at(p.base.initializer(), p.offset, load.ty())
+}
+
+fn part_at(v *ir.Value, offset i64, t *ir.Type) *ir.Value {
+	for _ := range 16 {
+		size := i64(t.size())
+		if v == nil || offset < 0 || offset + size > i64(v.ty().size()) {
+			return nil
+		}
+		if offset == 0 && v.ty() == t {
+			return v
+		}
+		if !v.ty().is_aggregate() {
+			return nil
+		}
+		// Several bytes that are read as one number.
+		if elem := v.ty().elem(); elem != nil && elem.size() == 1 && t.is_integer() && t.int_width() == size * 8 && size <= 8 {
+			n := u64(0)
+			for i := range size {
+				byte := v.const_elem(offset + i)
+				if byte == nil || !byte.is_const_int() && !byte.is_zero() {
+					return nil
+				}
+				n |= byte.uint_value() << u64(8 * i)
+			}
+			return t.uint(n)
+		}
+		index := -1
+		if elem := v.ty().elem(); elem != nil {
+			if elem.size() == 0 {
+				return nil
+			}
+			index = offset / i64(elem.size())
+		} else {
+			for i := range v.ty().part_count() {
+				if i64(v.ty().part_offset(i)) <= offset {
+					index = i
+				}
+			}
+		}
+		if index < 0 {
+			return nil
+		}
+		offset -= i64(v.ty().part_offset(index))
+		v = v.const_elem(index)
+	}
+	return nil
 }

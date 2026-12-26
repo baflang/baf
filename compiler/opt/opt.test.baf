@@ -149,3 +149,157 @@ fn test_checks_that_hold_go_away(t *testing.T) void {
 	text = other.optimized()
 	t.assert(strings.contains(text, "icmp slt") || strings.contains(text, "icmp sgt"), text)
 }
+
+fn (t *Case) text_with_vectors() str {
+	optimize(t.mod, Level{vector_bytes: 16})
+	return t.mod.text()
+}
+
+// Copies two numbers from the first argument to 64 bytes after it. The second
+// argument is where something is written between the copies, or an offset.
+fn (t *Case) copy_two(writes_between bool) void {
+	at := (offset i64) *ir.Value => t.b.offset(t.func.param(0), offset, "")
+	x := t.b.load(t.i64_t, at(0), "")
+	if writes_between {
+		t.b.store(t.i64_t.int(5), t.b.gep(t.i64_t, t.func.param(0), []*ir.Value{t.func.param(1)}, ""))
+	}
+	y := t.b.load(t.i64_t, at(8), "")
+	t.b.store(x, at(64))
+	t.b.store(y, at(72))
+	t.b.ret(t.i64_t.int(0))
+}
+
+fn test_neighbors_are_copied_at_once(t *testing.T) void {
+	c := new_case(64)
+	c.copy_two(false)
+	text := c.text_with_vectors()
+	t.assert(strings.contains(text, "load <2 x i64>") && !strings.contains(text, "load i64"), text)
+
+	// What is written may be one of the numbers.
+	other := new_case(64)
+	other.copy_two(true)
+	text = other.text_with_vectors()
+	t.assert(!strings.contains(text, "<2 x i64>"), text)
+
+	// The copy of the first number changes the second one.
+	near := new_case(64)
+	base := near.func.param(0)
+	x := near.b.load(near.i64_t, base, "")
+	near.b.store(x, near.b.offset(base, 8, ""))
+	y := near.b.load(near.i64_t, near.b.offset(base, 8, ""), "")
+	near.b.store(y, near.b.offset(base, 16, ""))
+	near.b.ret(near.i64_t.int(0))
+	text = near.text_with_vectors()
+	t.assert(!strings.contains(text, "<2 x i64>"), text)
+}
+
+// Indexes a table that is written to a variable first.
+fn (t *Case) read_table(index *ir.Value, is_changed bool) void {
+	ty := ir.array_type(t.i64_t, 4)
+	table := t.b.alloca(ty, "table")
+	values := []*ir.Value{t.i64_t.int(10), t.i64_t.int(20), t.i64_t.int(30), t.i64_t.int(40)}
+	t.b.store(t.i64_t.const_array(values), table)
+	if is_changed {
+		t.b.store(t.i64_t.int(50), t.b.gep(t.i64_t, table, []*ir.Value{t.func.param(2)}, ""))
+	}
+	t.b.ret(t.b.load(t.i64_t, t.b.gep(t.i64_t, table, []*ir.Value{index}, ""), ""))
+}
+
+fn test_constant_tables_are_not_copied(t *testing.T) void {
+	c := new_case(64)
+	c.read_table(c.func.param(1), false)
+	text := c.optimized()
+	t.assert(!strings.contains(text, "alloca") && !strings.contains(text, "store"), text)
+
+	known := new_case(64)
+	known.read_table(known.i64_t.int(2), false)
+	text = known.optimized()
+	t.assert(strings.contains(text, "ret i64 30\n"), text)
+
+	changed := new_case(64)
+	changed.read_table(changed.func.param(1), true)
+	text = changed.optimized()
+	t.assert(strings.contains(text, "alloca"), text)
+}
+
+fn test_products_are_computed_once(t *testing.T) void {
+	c := new_case(64)
+	wide := c.c.int_type(128)
+	x := c.func.param(1)
+	y := c.func.param(2)
+	low := c.b.mul(x, y, "")
+	product := c.b.mul(c.b.zext(x, wide, ""), c.b.zext(y, wide, ""), "")
+	high := c.b.trunc(c.b.lshr(product, wide.int(64), ""), c.i64_t, "")
+	c.b.ret(c.b.xor(low, high, ""))
+	text := c.optimized()
+	t.assert(!strings.contains(text, "mul i64") && strings.contains(text, "i128"), text)
+}
+
+fn test_masked_index_is_below_the_length(t *testing.T) void {
+	// if n > 0 { return x & (n - 1) >= n }, unsigned
+	c := new_case(1)
+	yes := c.c.add_block(c.func, "yes")
+	no := c.c.add_block(c.func, "no")
+	x := c.func.param(1)
+	n := c.func.param(2)
+	c.b.cond_br(c.b.icmp(.sgt, n, c.i64_t.int(0), ""), yes, no)
+	c.b.at_end(yes)
+	masked := c.b.and_of(x, c.b.add(n, c.i64_t.int(-1), ""), "")
+	c.b.ret(c.b.icmp(.uge, masked, n, ""))
+	c.b.at_end(no)
+	c.b.ret(c.c.int_type(1).int(0))
+	text := c.optimized()
+	t.assert(!strings.contains(text, "uge") && !strings.contains(text, "and i64"), text)
+}
+
+fn test_parts_of_a_number_need_no_memory(t *testing.T) void {
+	// Bytes 2 and 3 of a variable change, and it is read as a whole.
+	c := new_case(64)
+	place := c.b.alloca(c.i64_t, "place")
+	c.b.store(c.i64_t.int(0x1122334455667788), place)
+	c.b.store(c.c.int_type(16).int(0x1234), c.b.offset(place, 2, ""))
+	c.b.ret(c.b.load(c.i64_t, place, ""))
+	text := c.optimized()
+	t.assert(strings.contains(text, fmt.sprintf("ret i64 %d\n", 0x1122334412347788)), text)
+
+	// A number is stored, and one of its bytes is read.
+	other := new_case(8)
+	place = other.b.alloca(other.i64_t, "place")
+	other.b.store(other.func.param(1), place)
+	other.b.ret(other.b.load(other.i8_t, other.b.offset(place, 5, ""), ""))
+	text = other.optimized()
+	t.assert(!strings.contains(text, "alloca") && strings.contains(text, "lshr i64 %t1, 40"), text)
+}
+
+// Adds a function that goes around a loop a few times, and returns a function that calls it once.
+fn caller_of_loop(c *Case, conv u32) str {
+	inner := c.mod.add_function("inner", ir.function_type(c.c.void_type(), []*ir.Type{c.c.pointer_type()}), .internal)
+	entry := c.c.add_block(inner, "entry")
+	body := c.c.add_block(inner, "body")
+	done := c.c.add_block(inner, "done")
+	c.b.at_end(entry)
+	c.b.br(body)
+	c.b.at_end(body)
+	i := c.b.phi(c.i64_t, "i")
+	for k := range 12 {
+		c.b.store(i, c.b.gep(c.i64_t, inner.param(0), []*ir.Value{c.b.add(c.b.mul(i, i, ""), c.i64_t.int(k), "")}, ""))
+	}
+	next := c.b.add(i, c.i64_t.int(1), "")
+	i.add_incoming(c.i64_t.int(0), entry)
+	i.add_incoming(next, body)
+	c.b.cond_br(c.b.icmp(.slt, next, c.i64_t.int(1000), ""), body, done)
+	c.b.at_end(done)
+	c.b.ret_void()
+	c.func.set_calling_conv(conv)
+	c.b.at_end(c.func.entry())
+	c.b.call(inner, []*ir.Value{c.func.param(0)}, "")
+	c.b.ret(c.i64_t.int(0))
+	return c.optimized()
+}
+
+fn test_functions_that_save_registers_stay_small(t *testing.T) void {
+	text := caller_of_loop(new_case(64), 0)
+	t.assert(!strings.contains(text, "call void @inner"), text)
+	text = caller_of_loop(new_case(64), ir.conv_preserve_most)
+	t.assert(strings.contains(text, "call void @inner"), text)
+}
