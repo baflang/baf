@@ -49,6 +49,7 @@ type Stretch struct {
 	cond    i64 // or -1 if it always jumps
 	is_near bool // It needs the longer form.
 	align   i64
+	last    *MBlock // the last block of the loop that starts here, or nil
 	// The register that the condition looks at, on AArch64.
 	reg     i64
 	bit     i64
@@ -72,6 +73,7 @@ type Emitter struct {
 	has_avx   bool
 	below     i64 // how far the stack pointer is below the frame pointer
 	is_cold   bool // whether the current block seldom runs
+	alignment i64 // what the function has to be aligned to, or 0
 }
 
 fn (e *Emitter) byte(b i64) void {
@@ -374,6 +376,38 @@ fn (e *Emitter) align(bytes i64) void {
 	e.stretches = append(e.stretches, Stretch{at: len(e.code), align: bytes})
 }
 
+// The longest loop that has to be within one half of a cache line. Processors
+// fetch a line at a time, so a loop this short takes up to twice as long to run
+// if it is in two.
+const short_loop i64 = 32
+
+// Aligns the start of a loop, which is the block with this index.
+fn (e *Emitter) align_loop(index i64) void {
+	blocks := e.f.blocks
+	last := index
+	for last + 1 < len(blocks) && blocks[index].loop.contains(blocks[last + 1].loop) {
+		last++
+	}
+	e.stretches = append(e.stretches, Stretch{at: len(e.code), align: 16, last: blocks[last]})
+}
+
+// Returns how many bytes there are from a stretch to the end of a loop's last block.
+fn (e *Emitter) loop_size(index i64) i64 {
+	s := &e.stretches[index]
+	number := s.last.number + 1
+	to := len(e.code)
+	stretch := len(e.stretches)
+	if number < len(e.f.blocks) {
+		to = e.f.blocks[number].offset
+		stretch = e.f.blocks[number].first_stretch
+	}
+	size := to - s.at
+	for i := index + 1; i < stretch && size <= short_loop; i++ {
+		size += e.stretches[i].size
+	}
+	return size
+}
+
 // Emits what a branch needs, given that the next block follows.
 fn (e *Emitter) branch(inst *Inst) void {
 	yes := inst.target
@@ -413,6 +447,12 @@ fn (e *Emitter) resolve_jumps(size_of fn(*Stretch, i64) i64, write fn(*Emitter, 
 		for i := range count {
 			s := &e.stretches[i]
 			if s.align > 0 {
+				if s.last != nil {
+					s.align = 16
+					if e.loop_size(i) <= short_loop {
+						s.align = short_loop
+					}
+				}
 				at := s.at + added[i]
 				s.size = (s.align - at % s.align) % s.align
 			}
@@ -436,6 +476,9 @@ fn (e *Emitter) resolve_jumps(size_of fn(*Stretch, i64) i64, write fn(*Emitter, 
 	}
 	if count == 0 {
 		return
+	}
+	for i := range count {
+		e.alignment = max(e.alignment, e.stretches[i].align)
 	}
 	old := e.code
 	e.code = make([]u8, 0, len(old) + added[count])
