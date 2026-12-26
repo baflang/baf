@@ -1,7 +1,13 @@
-import "cmp"
+import (
+	"cmp"
+	"hint"
+)
 
 const insertion_threshold i64 = 24
 const partition_block_size i64 = 16
+// The longest range of numbers that small_sort takes.
+const small_sort_size i64 = 32
+const scratch_mask i64 = 2 * small_sort_size - 1
 
 extern runtime fn baf_rt_count_trailing_zeros(bits u64) i64
 
@@ -124,7 +130,11 @@ fn sort_with<T, O>(items []T, compare fn(T, T) i64) void {
 	for n := size; n > 1; n = n >> 1 {
 		depth += 2
 	}
-	intro_sort<T, O>(items, 0, size, depth, compare)
+	comptime if is_int<T>() || is_float<T>() {
+		sort_numbers<T, O>(items, depth, compare)
+	} else {
+		intro_sort<T, O>(items, 0, size, depth, nil, compare)
+	}
 }
 
 fn finish_ordered<T, O>(items []T, compare fn(T, T) i64) bool {
@@ -164,8 +174,19 @@ fn finish_ordered<T, O>(items []T, compare fn(T, T) i64) bool {
 	return true
 }
 
-fn intro_sort<T, O>(items []T, lo i64, hi i64, depth i64, compare fn(T, T) i64) void {
-	for hi - lo > insertion_threshold {
+// The scratch space is not in sort_with, which is small enough to be inlined.
+@hint.no_inline()
+fn sort_numbers<T, O>(items []T, depth i64, compare fn(T, T) i64) void {
+	var scratch [2 * small_sort_size]T
+	intro_sort<T, O>(items, 0, len(items), depth, &scratch, compare)
+}
+
+fn intro_sort<T, O>(items []T, lo i64, hi i64, depth i64, scratch *[2 * small_sort_size]T, compare fn(T, T) i64) void {
+	threshold := insertion_threshold
+	comptime if is_int<T>() || is_float<T>() {
+		threshold = small_sort_size
+	}
+	for hi - lo > threshold {
 		if depth == 0 {
 			heap_sort<T, O>(items[lo:hi], compare)
 			return
@@ -182,14 +203,153 @@ fn intro_sort<T, O>(items []T, lo i64, hi i64, depth i64, compare fn(T, T) i64) 
 		middle := partition<T, O>(items[lo:hi], pivot - lo, compare) + lo
 		// Recurse on the smaller side and iterate over the larger side.
 		if middle - lo < hi - middle - 1 {
-			intro_sort<T, O>(items, lo, middle, depth, compare)
+			intro_sort<T, O>(items, lo, middle, depth, scratch, compare)
 			lo = middle + 1
 		} else {
-			intro_sort<T, O>(items, middle + 1, hi, depth, compare)
+			intro_sort<T, O>(items, middle + 1, hi, depth, scratch, compare)
 			hi = middle
 		}
 	}
-	insertion_sort<T, O>(items, lo, hi, compare)
+	comptime if is_int<T>() || is_float<T>() {
+		small_sort<T, O>(items[lo:hi], scratch, compare)
+	} else {
+		insertion_sort<T, O>(items, lo, hi, compare)
+	}
+}
+
+// Sorts up to small_sort_size numbers without branches that depend on their
+// order. In random data, insertion_sort mispredicts about one for each element,
+// which takes longer than all else it does.
+//
+// It sorts pieces of up to four and merges neighbors. Scratch has room for the
+// range twice, for each merge to go from one half of it to the other.
+fn small_sort<T, O>(items []T, scratch *[2 * small_sort_size]T, compare fn(T, T) i64) void {
+	size := len(items)
+	// Piece i of 1 << splits starts at i * size >> splits.
+	splits := 0
+	for size > 4 << splits {
+		splits++
+	}
+	start := 0
+	for i := 1; i <= 1 << splits; i++ {
+		end := i * size >> splits
+		sort_four<T, O>(items[start:end], compare)
+		start = end
+	}
+	if splits == 0 {
+		return
+	}
+	for i, value := range items {
+		(*scratch)[i & scratch_mask] = value
+	}
+	from := 0
+	for ; splits > 0; splits-- {
+		low := from
+		for i := 1; i < 1 << splits; i += 2 {
+			middle := from + (i * size >> splits)
+			high := from + ((i + 1) * size >> splits)
+			merge_ends<T, O>(scratch, low, middle, high, small_sort_size - 2 * from, compare)
+			low = high
+		}
+		from = small_sort_size - from
+	}
+	for i := range items {
+		items[i] = (*scratch)[(from + i) & scratch_mask]
+	}
+}
+
+// Sorts up to four numbers.
+fn sort_four<T, O>(items []T, compare fn(T, T) i64) void {
+	switch len(items) {
+	case 4:
+		a, b := in_order<T, O>(items[0], items[1], compare)
+		c, d := in_order<T, O>(items[2], items[3], compare)
+		a, c = in_order<T, O>(a, c, compare)
+		b, d = in_order<T, O>(b, d, compare)
+		b, c = in_order<T, O>(b, c, compare)
+		items[0] = a
+		items[1] = b
+		items[2] = c
+		items[3] = d
+	case 3:
+		a, b := in_order<T, O>(items[0], items[1], compare)
+		b, c := in_order<T, O>(b, items[2], compare)
+		a, b = in_order<T, O>(a, b, compare)
+		items[0] = a
+		items[1] = b
+		items[2] = c
+	case 2:
+		a, b := in_order<T, O>(items[0], items[1], compare)
+		items[0] = a
+		items[1] = b
+	default:
+	}
+}
+
+fn in_order<T, O>(a T, b T, compare fn(T, T) i64) (T, T) {
+	low := a
+	high := b
+	if order<T, O>(compare, b, a) < 0 {
+		low = b
+		high = a
+	}
+	return low, high
+}
+
+// Merges two sorted runs in scratch, from low to middle and from there to high,
+// whose lengths differ by at most one. The result goes offset places further.
+// It fills both halves of the result at once, from the ends to the middle. The
+// longer run has at least half of the elements, so neither end needs a check for
+// having used up a run.
+fn merge_ends<T, O>(scratch *[2 * small_sort_size]T, low i64, middle i64, high i64, offset i64, compare fn(T, T) i64) void {
+	left := low
+	right := middle
+	left_end := middle - 1
+	right_end := high - 1
+	first := low + offset
+	last := high - 1 + offset
+	for ; first < last; first++ {
+		a := (*scratch)[left & scratch_mask]
+		b := (*scratch)[right & scratch_mask]
+		takes_right := 0
+		value := a
+		if order<T, O>(compare, b, a) < 0 {
+			takes_right = 1
+			value = b
+		}
+		(*scratch)[first & scratch_mask] = value
+		right += takes_right
+		left += 1 - takes_right
+
+		a = (*scratch)[left_end & scratch_mask]
+		b = (*scratch)[right_end & scratch_mask]
+		takes_left := 0
+		value = b
+		if order<T, O>(compare, b, a) < 0 {
+			takes_left = 1
+			value = a
+		}
+		(*scratch)[last & scratch_mask] = value
+		left_end -= takes_left
+		right_end -= 1 - takes_left
+		last--
+	}
+	if first == last {
+		if left <= left_end {
+			(*scratch)[first & scratch_mask] = (*scratch)[left & scratch_mask]
+			left++
+		} else {
+			(*scratch)[first & scratch_mask] = (*scratch)[right & scratch_mask]
+			right++
+		}
+	}
+	if left != left_end + 1 || right != right_end + 1 {
+		// The comparisons contradict each other, as those with NaN may. Keep
+		// the runs as they were, so that no element gets lost.
+		for i := low; i < high; i++ {
+			(*scratch)[(i + offset) & scratch_mask] = (*scratch)[i & scratch_mask]
+		}
+	}
 }
 
 fn choose_pivot<T, O>(items []T, lo i64, hi i64, compare fn(T, T) i64) i64 {
