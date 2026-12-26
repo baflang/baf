@@ -260,11 +260,37 @@ fn (r *ReferenceUses) defer_loads(store *llvm.Value) ([]*llvm.Value, bool) {
 	return loads, true
 }
 
+// Reports whether call is a slice append/grow runtime call that only takes
+// field as its input/output RawSlice carrier (not as an element or source slice).
+fn (r *ReferenceUses) is_slice_inout_call(call *llvm.Value, field *llvm.Value) bool {
+	if !call.is_op(.call) {
+		return false
+	}
+	callee := call.called()
+	out_arg := i64(-1)
+	if callee == r.g.rt.slice_append || callee == r.g.rt.slice_grow {
+		out_arg = 3
+	} else if callee == r.g.rt.slice_append_slice {
+		out_arg = 4
+	} else {
+		return false
+	}
+	if call.arg_count() <= out_arg || call.operand(0) != field || call.operand(out_arg) != field {
+		return false
+	}
+	for i := range call.arg_count() {
+		if i != 0 && i != out_arg && call.operand(i) == field {
+			return false
+		}
+	}
+	return true
+}
+
 // Returns the loads from a carrier: compiler-owned memory, such as a local
 // slice, whose address is never exposed but which any store may write. Its
 // loads, including loads of fields, may return the stored reference or
 // something else.
-fn (r *ReferenceUses) carrier_loads(ptr *llvm.Value) ([]*llvm.Value, bool) {
+fn (r *ReferenceUses) carrier_loads(ptr *llvm.Value, allow_slice_ops bool) ([]*llvm.Value, bool) {
 	var loads []*llvm.Value
 	if !ptr.is_op(.alloca) {
 		return nil, false
@@ -284,6 +310,8 @@ fn (r *ReferenceUses) carrier_loads(ptr *llvm.Value) ([]*llvm.Value, bool) {
 				continue
 			} else if user.is_op(.gep) && user.operand(0) == field && has_constant_indices(user) {
 				pending = append(pending, user)
+			} else if allow_slice_ops && field == ptr && r.is_slice_inout_call(user, field) {
+				continue
 			} else {
 				return nil, false
 			}
@@ -295,27 +323,30 @@ fn (r *ReferenceUses) carrier_loads(ptr *llvm.Value) ([]*llvm.Value, bool) {
 // Reports whether the object that a call allocates can be on the stack.
 fn (r *ReferenceUses) can_be_on_stack(allocation *llvm.Value) bool {
 	block := allocation.inst_block()
-	w := &UseWalk{r: r, root: allocation, block: block, is_acyclic: !in_cycle(block)}
-	w.add(allocation, true)
+	w := &UseWalk{r: r, root: allocation, block: block, is_acyclic: !in_cycle(block), self_off: -1}
+	w.add_at(allocation, true, 0)
 	return w.run()
 }
 
 // Finds all reference-carrying loads from a non-escaping candidate container
 // that may read bytes written at [store_off, store_off + store_size) (or any
-// offset when store_off < 0).
+// offset when store_off < 0). Also reports whether origin_store is the only
+// store that can write to those bytes, and returns the container's borrowed aliases.
 fn (r *ReferenceUses) container_loads(
-	container *llvm.Value, store_off i64, store_size i64, depth i64,
-) ([]Followed, bool) {
+	container *llvm.Value, origin_store *llvm.Value, store_off i64, store_size i64, depth i64,
+) ([]Followed, bool, map[*llvm.Value]SeenState, bool) {
 	block := container.inst_block()
 	w := &UseWalk{
 		r: r, root: container, block: block, is_acyclic: !in_cycle(block),
-		collect_loads: true, store_off: store_off, store_size: store_size, depth: depth,
+		collect_loads: true, origin_store: origin_store, store_off: store_off, store_size: store_size,
+		self_off: -1, depth: depth,
 	}
 	w.add_at(container, true, 0)
 	if !w.run() {
-		return nil, false
+		return nil, false, nil, false
 	}
-	return w.loaded, true
+	is_unique := store_off >= 0 && !w.has_other_store
+	return w.loaded, is_unique, w.borrowed_seen, true
 }
 
 type Followed struct {
@@ -434,18 +465,23 @@ fn matching_iface_thunk(g *Generator, itab *llvm.Value, callee *llvm.Value, valu
 // stack slot would then overwrite. Borrowed aliases live in callee frames,
 // which end before the caller's allocation can run again.
 type UseWalk struct {
-	r             *ReferenceUses
-	root          *llvm.Value
-	block         *llvm.Block // of the allocation
-	is_acyclic    bool
-	collect_loads bool // collecting reference-carrying loads from root
-	store_off     i64
-	store_size    i64
-	depth         i64
-	loaded        []Followed
-	pending       []Followed
-	local_seen    map[*llvm.Value]SeenState
-	borrowed_seen map[*llvm.Value]SeenState
+	r               *ReferenceUses
+	root            *llvm.Value
+	block           *llvm.Block // of the allocation
+	is_acyclic      bool
+	collect_loads   bool // collecting reference-carrying loads from root
+	origin_store    *llvm.Value
+	has_other_store bool
+	store_off       i64
+	store_size      i64
+	self_off        i64 // constant field offset of tracked self-reference in root, or -1
+	self_size       i64
+	self_borrowed   map[*llvm.Value]SeenState
+	depth           i64
+	loaded          []Followed
+	pending         []Followed
+	local_seen      map[*llvm.Value]SeenState
+	borrowed_seen   map[*llvm.Value]SeenState
 }
 
 fn (w *UseWalk) add_closure(value *llvm.Value, is_local bool, offset i64, closure *llvm.Value) void {
@@ -533,16 +569,32 @@ fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool, offse
 					return true
 				}
 			}
-			w.loaded = append(w.loaded, Followed{value: inst, is_local: is_local, offset: -1})
+			w.loaded = append(w.loaded, Followed{value: inst, is_local: is_local, offset: offset})
 		}
 		return true
 	}
 	if inst.is_op(.store) {
-		return inst.is_simple() && (inst.operand(0) != value || w.follow_store(inst, is_local, offset, closure))
+		if !inst.is_simple() {
+			return false
+		}
+		if inst.operand(0) != value {
+			if w.collect_loads && inst != w.origin_store {
+				if w.store_off < 0 || offset < 0 {
+					w.has_other_store = true
+				} else {
+					other_size := i64(w.r.g.data.store_size(inst.operand(0).ty()))
+					if offset < w.store_off + w.store_size && w.store_off < offset + other_size {
+						w.has_other_store = true
+					}
+				}
+			}
+			return true
+		}
+		return w.follow_store(inst, is_local, offset, closure)
 	}
 	if inst.is_op(.gep) {
 		next_off := i64(-1)
-		if w.collect_loads && offset >= 0 {
+		if offset >= 0 {
 			if delta, ok := w.r.g.gep_offset(inst); ok {
 				next_off = offset + delta
 			}
@@ -567,18 +619,20 @@ fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool, offse
 			}
 		}
 		if carries_reference(inst.ty()) {
-			w.add_at(inst, is_local, offset)
+			w.add_at(inst, is_local, -1)
 		}
 		return true
 	}
 	if inst.is_op(.insert_value) {
 		idx := inst.indices()
+		next_off := i64(-1)
 		var next_closure *llvm.Value = nil
 		if w.r.g.is_pair_type(inst.ty()) && len(idx) == 1 && idx[0] == 1 && inst.operand(1) == value {
+			next_off = offset
 			next_closure = known_pair_tag(inst.operand(0))
 		}
 		if carries_reference(inst.ty()) {
-			w.add_closure(inst, is_local, offset, next_closure)
+			w.add_closure(inst, is_local, next_off, next_closure)
 		}
 		return true
 	}
@@ -593,12 +647,84 @@ fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool, offse
 	return inst.is_op(.call) && w.follow_call(inst, value, offset, closure)
 }
 
+// Resolves ptr through constant GEPs and loads of single-store allocas
+// (such as parameter and local variable slots before mem2reg).
+fn (r *ReferenceUses) resolve_field_base(ptr *llvm.Value) (*llvm.Value, i64) {
+	base, off := r.g.constant_offset(ptr)
+	for steps := 0; steps < 8; steps++ {
+		if base.is_op(.gep) || !base.is_op(.load) || !base.is_simple() || !base.operand(0).is_op(.alloca) {
+			return base, off
+		}
+		slot := base.operand(0)
+		var sole_store *llvm.Value = nil
+		ok := true
+		for use := slot.first_use(); use != nil; use = use.next() {
+			user := use.user()
+			if r.is_lifetime(user) || (user.is_op(.load) && user.is_simple()) {
+				continue
+			}
+			if is_simple_store_to(user, slot) && user.operand(0) != slot && sole_store == nil {
+				sole_store = user
+				continue
+			}
+			ok = false
+			break
+		}
+		if !ok || sole_store == nil || !r.dominates(sole_store, base) {
+			return base, off
+		}
+		next_base, delta := r.g.constant_offset(sole_store.operand(0))
+		base = next_base
+		off += delta
+	}
+	return base, off
+}
+
+// Reports whether ptr points to a constant offset within w.root itself
+// (either directly or through the sole root-pointing parameter of a callee).
+fn (w *UseWalk) self_field_offset(ptr *llvm.Value, store *llvm.Value, is_local bool) (i64, bool) {
+	base, dst_off := w.r.resolve_field_base(ptr)
+	if base.is_op(.gep) {
+		return -1, false
+	}
+	if base == w.root {
+		return dst_off, true
+	}
+	if is_local {
+		return -1, false
+	}
+	aliases := w.self_borrowed
+	if aliases == nil {
+		aliases = w.borrowed_seen
+	}
+	state, found := aliases[base]
+	if !found || state.offset != 0 {
+		return -1, false
+	}
+	func := store.inst_func()
+	is_param := false
+	root_params := 0
+	for i := range func.param_count() {
+		p := func.param(i)
+		if p == base {
+			is_param = true
+		}
+		if _, seen := aliases[p]; seen {
+			root_params++
+		}
+	}
+	if !is_param || root_params != 1 {
+		return -1, false
+	}
+	return dst_off, true
+}
+
 // Goes on after a reference was stored to memory.
 fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool, offset i64, closure *llvm.Value) bool {
 	r := w.r
 	ptr := store.operand(1)
 	loads, is_spill := r.spill_loads(store)
-	if is_spill && (!is_local || store.inst_block() == w.block) {
+	if is_spill && (!is_local || w.is_acyclic || store.inst_block() == w.block) {
 		// The definition must come before all loads of the spilled reference.
 		is_defined := true
 		for _, load := range loads {
@@ -614,20 +740,55 @@ fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool, offset i64, closu
 	if deferred, ok := r.defer_loads(store); ok {
 		return w.add_all(deferred, false)
 	}
-	if !w.collect_loads && w.depth < 2 {
-		base, store_off := r.g.constant_offset(ptr)
+	store_size := i64(r.g.data.store_size(store.operand(0).ty()))
+	if self_off, is_self := w.self_field_offset(ptr, store, is_local); is_self {
+		if w.collect_loads {
+			// Storing a self-pointer back into the exact field whose loads we are
+			// already collecting cannot hide it from our callers.
+			if w.store_off >= 0 && self_off >= w.store_off && self_off + store_size <= w.store_off + w.store_size {
+				if store != w.origin_store {
+					w.has_other_store = true
+				}
+				return true
+			}
+			return false
+		}
+		if w.depth < 3 && (!is_local || w.is_acyclic) {
+			if w.self_off >= 0 {
+				return self_off >= w.self_off && self_off + store_size <= w.self_off + w.self_size
+			}
+			w.self_off = self_off
+			w.self_size = store_size
+			if self_reads, _, aliases, ok := r.container_loads(w.root, store, self_off, store_size, w.depth + 1); ok {
+				w.self_borrowed = aliases
+				for _, read := range self_reads {
+					w.add(read.value, is_local && read.is_local)
+				}
+				return true
+			}
+		}
+		return false
+	}
+	if w.depth < 3 {
+		base, store_off := r.resolve_field_base(ptr)
 		if base.is_op(.gep) {
 			store_off = -1
 			for base.is_op(.gep) {
 				base = base.operand(0)
 			}
 		}
-		if base != w.root && base.is_op(.call) && base.has_metadata(r.g.attrs.alloc) {
+		if base != w.root && (base.is_op(.alloca) || base.is_op(.call) && base.has_metadata(r.g.attrs.alloc)) {
 			if !is_local || w.is_acyclic || !in_cycle_avoiding(w.block, base.inst_block()) {
-				store_size := i64(r.g.data.store_size(store.operand(0).ty()))
-				if container_reads, ok := r.container_loads(base, store_off, store_size, w.depth + 1); ok {
+				if container_reads, is_unique, _, ok := r.container_loads(base, store, store_off, store_size, w.depth + 1); ok {
+					stored_ty := store.operand(0).ty()
 					for _, read := range container_reads {
-						w.add(read.value, is_local && read.is_local)
+						next_off := i64(-1)
+						var next_clos *llvm.Value = nil
+						if is_unique && read.offset == store_off && read.value.ty() == stored_ty {
+							next_off = offset
+							next_clos = closure
+						}
+						w.add_closure(read.value, is_local && read.is_local, next_off, next_clos)
 					}
 					return true
 				}
@@ -637,7 +798,7 @@ fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool, offset i64, closu
 	if is_local && !w.is_acyclic {
 		return false
 	}
-	carried, is_carrier := r.carrier_loads(carrier_base(ptr))
+	carried, is_carrier := r.carrier_loads(carrier_base(ptr), !w.collect_loads)
 	return is_carrier && w.add_all(carried, is_local)
 }
 
@@ -674,9 +835,15 @@ fn (w *UseWalk) follow_call(call *llvm.Value, value *llvm.Value, offset i64, clo
 	kind := callee.intrinsic_kind()
 	if kind != 0 {
 		if kind == r.memset {
+			if w.collect_loads {
+				w.has_other_store = true
+			}
 			return true
 		}
 		if (kind == r.memcpy || kind == r.memmove) && call.operand(3).is_zero() {
+			if w.collect_loads && call.operand(0) == value {
+				w.has_other_store = true
+			}
 			// When collecting loads from a container, copying bytes out of it can move stored refs.
 			return !w.collect_loads || call.operand(1) != value
 		}

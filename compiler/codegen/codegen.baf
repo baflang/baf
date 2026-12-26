@@ -451,14 +451,13 @@ pub fn (g *Generator) generate(only_escapes bool, prune bool) bool {
 			// Stack traces leave out the functions without debug info.
 			g.mod.strip_debug_info()
 		}
-		early_passes := "function(mem2reg,instsimplify)"
-		if !g.is_unit() && len(g.stack_candidates) > 0 {
-			early_passes = "function(mem2reg,instsimplify),inliner-wrapper,function(mem2reg,instsimplify),inliner-wrapper,function(mem2reg,instsimplify)"
+		stack_bytes := map[*llvm.Value]i64{}
+		if g.promote_allocations(stack_bytes, false) {
+			if !g.run_early_inlining() {
+				return false
+			}
+			g.promote_allocations(stack_bytes, true)
 		}
-		if !g.run_passes(early_passes) {
-			return false
-		}
-		g.place_allocations()
 	}
 	if only_escapes {
 		g.print_escapes("hint: ")
@@ -495,6 +494,62 @@ pub fn (g *Generator) generate(only_escapes bool, prune bool) bool {
 		g.share_runtime_symbols()
 	}
 	return !g.diag.has_errors
+}
+
+// Maximum IR size for a factory or wrapper to be inlined before the second
+// stack promotion pass. Large functions are left for default<O3>.
+const max_early_inline_instructions i64 = 120
+
+fn (g *Generator) should_inline_early(func *llvm.Value) bool {
+	has_alloc := false
+	count := 0
+	for _, block := range func.blocks() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			count++
+			if count > max_early_inline_instructions {
+				return false
+			}
+			if inst.is_op(.call) && inst.has_metadata(g.attrs.alloc) {
+				has_alloc = true
+			}
+		}
+	}
+	return has_alloc
+}
+
+// Runs targeted inlining before stack promotion so constructors, iterator
+// factories, and closure/interface wrappers expose local allocations, while
+// leaving alloca layouts intact for default<O3>'s SROA and leaving ordinary
+// allocation-free helpers for default<O3> to simplify before inlining.
+fn (g *Generator) run_early_inlining() bool {
+	if g.is_unit() || len(g.stack_candidates) == 0 {
+		return true
+	}
+	var deferred []*llvm.Value
+	for _, func := range g.mod.defined_functions() {
+		if !func.has_attr(g.attrs.no_inline) && !g.should_inline_early(func) {
+			g.set_attr(func, g.attrs.no_inline)
+			deferred = append(deferred, func)
+		}
+	}
+	ok := g.run_passes("inliner-wrapper,function(instsimplify)")
+	if ok {
+		// Unmark any wrapper that now contains an inlined allocation candidate.
+		var still_deferred []*llvm.Value
+		for _, func := range deferred {
+			if g.should_inline_early(func) {
+				func.remove_attr(g.attrs.no_inline)
+			} else {
+				still_deferred = append(still_deferred, func)
+			}
+		}
+		deferred = still_deferred
+		ok = g.run_passes("inliner-wrapper,function(instsimplify)")
+	}
+	for _, func := range deferred {
+		func.remove_attr(g.attrs.no_inline)
+	}
+	return ok
 }
 
 fn (g *Generator) run_passes(passes str) bool {
