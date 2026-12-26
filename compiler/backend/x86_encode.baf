@@ -758,9 +758,9 @@ fn (e *Emitter) clear_upper_halves() void {
 
 const morestack_name str = "__morestack"
 
-fn (x *X86) prologue(e *Emitter, frame i64) void {
-	// Compares the end of the frame with the limit of the stack, and continues
-	// on another segment if it does not fit.
+// Compares the end of the frame with the limit of the stack, and goes to grow if
+// it does not fit.
+fn (x *X86) check_stack(e *Emitter, frame i64, grow *MBlock) void {
 	limit := &Inst{is_mem: true, is_tls: true, disp: 112}
 	if frame < 256 {
 		e.modrm(0, true, 0, 0x3b, number_of(rsp), 0, limit, 8, 0)
@@ -768,8 +768,13 @@ fn (x *X86) prologue(e *Emitter, frame i64) void {
 		e.modrm(0, true, 0, 0x8d, number_of(r11), 0, &Inst{is_mem: true, base: rsp, disp: 0 - frame}, 8, 0)
 		e.modrm(0, true, 0, 0x3b, number_of(r11), 0, limit, 8, 0)
 	}
-	e.byte(0x77) // ja over the call
-	e.byte(18)
+	e.jump(grow, 6) // jbe
+}
+
+// Continues at body on another segment of the stack. This is at the end of the
+// function, so that the check falls through.
+fn (x *X86) grow_stack(e *Emitter, frame i64, body *MBlock) void {
+	e.frame_rule([]u8{0x0c, 7, 8, 0xc6}) // As at the start, rbp is the caller's.
 	e.byte(0x41) // mov $frame, %r10d
 	e.byte(0xba)
 	e.word32(frame)
@@ -779,7 +784,9 @@ fn (x *X86) prologue(e *Emitter, frame i64) void {
 	e.byte(0xe8)
 	e.relocs = append(e.relocs, Reloc{at: len(e.code), kind: .call32, name: morestack_name, addend: -4})
 	e.word32(0)
+	// __morestack goes to the byte after this, and returns through it.
 	e.byte(0xc3)
+	e.jump(body, -1)
 }
 
 // Takes the whole pages of a frame one by one and writes to each, so that a
@@ -822,8 +829,13 @@ pub fn (x *X86) emit(e *Emitter, f *MFunc) void {
 		size += (16 - (saved_bytes + size) % 16) % 16
 	}
 	f.frame_size = 8 + saved_bytes + size
-	if f.is_checked && (f.has_calls || f.frame_size > max_unchecked_frame) {
-		x.prologue(e, f.frame_size)
+	is_checked := f.is_checked && (f.has_calls || f.frame_size > max_unchecked_frame)
+	grow := &MBlock{}
+	start := &MBlock{}
+	if is_checked {
+		e.labels = append(e.labels, grow, start)
+		x.check_stack(e, f.frame_size, grow)
+		e.place(start)
 	}
 	e.byte(0x55) // push %rbp
 	e.frame_rule([]u8{0x0e, 16, 0x86, 2}) // The caller's frame is 16 bytes up, and its rbp was saved.
@@ -851,8 +863,7 @@ pub fn (x *X86) emit(e *Emitter, f *MFunc) void {
 		if block.is_aligned {
 			e.align(16)
 		}
-		block.offset = len(e.code)
-		block.first_stretch = len(e.stretches)
+		e.place(block)
 		for _, inst := range block.insts {
 			e.set_loc(inst.loc)
 			switch inst.op {
@@ -884,6 +895,13 @@ pub fn (x *X86) emit(e *Emitter, f *MFunc) void {
 				x.encode(e, inst)
 			}
 		}
+	}
+	if is_checked {
+		if len(e.lines) > 0 {
+			e.set_loc(e.lines[0].loc)
+		}
+		e.place(grow)
+		x.grow_stack(e, f.frame_size, start)
 	}
 	e.resolve_jumps(x86_jump_size, x86_write_jump)
 }

@@ -64,6 +64,7 @@ type Emitter struct {
 	tables    [][]*MBlock
 	f         *MFunc
 	next      *MBlock // the block that follows the current one
+	labels    []*MBlock // places outside of the function's blocks
 	has_loc   bool
 	loc       *ir.Metadata
 	rules     []FrameRule
@@ -101,19 +102,34 @@ fn (e *Emitter) set_loc(loc *ir.Metadata) void {
 // Places the stack slots that something uses. Returns the size of the frame
 // below the registers that are saved, whose size is given.
 fn (f *MFunc) lay_out_frame(saved i64) i64 {
-	used := make([]bool, len(f.slots))
+	weights := make([]f64, len(f.slots))
+	var order []i64
 	for _, block := range f.blocks {
 		for _, inst := range block.insts {
 			if inst.is_mem && inst.slot > 0 {
-				used[inst.slot - 1] = true
+				i := inst.slot - 1
+				if weights[i] == 0.0 {
+					order = append(order, i)
+				}
+				weights[i] += (block.weight + 0.001) / f64(f.slots[i].size + 1)
 			}
 		}
 	}
+	slices.sort(order)
+	if f.mach.is_optimized {
+		// Those that are used most are near, where their offsets take fewer bytes.
+		slices.sort_stable_func(order, (x i64, y i64) i64 => {
+			if weights[x] > weights[y] {
+				return -1
+			}
+			if weights[x] < weights[y] {
+				return 1
+			}
+			return 0
+		})
+	}
 	offset := saved
-	for i := range f.slots {
-		if !used[i] {
-			continue
-		}
+	for _, i := range order {
 		slot := &f.slots[i]
 		slot.is_used = true
 		align := min(max(slot.align, 1), 16)
@@ -256,6 +272,12 @@ fn (e *Emitter) jump(target *MBlock, cond i64) void {
 	e.stretches = append(e.stretches, Stretch{at: len(e.code), target: target, cond: cond})
 }
 
+// Makes a block start here.
+fn (e *Emitter) place(block *MBlock) void {
+	block.offset = len(e.code)
+	block.first_stretch = len(e.stretches)
+}
+
 fn (e *Emitter) align(bytes i64) void {
 	e.stretches = append(e.stretches, Stretch{at: len(e.code), align: bytes})
 }
@@ -304,8 +326,10 @@ fn (e *Emitter) resolve_jumps(size_of fn(*Stretch, i64) i64, write fn(*Emitter, 
 			}
 			added[i + 1] = added[i] + s.size
 		}
-		for _, block := range e.f.blocks {
-			block.place = block.offset + added[block.first_stretch]
+		for _, list := range [][]*MBlock{e.f.blocks, e.labels} {
+			for _, block := range list {
+				block.place = block.offset + added[block.first_stretch]
+			}
 		}
 		for i := range count {
 			s := &e.stretches[i]

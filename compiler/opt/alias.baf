@@ -56,12 +56,17 @@ fn place_of(ptr *ir.Value, size i64) Place {
 type Aliases struct {
 	captured  map[*ir.Value]i64 // 1 if it is, 2 if not
 	effects   map[*ir.Value]u8 // of the functions of the module
+	params    map[*ir.Value]u8 // what functions do with what a parameter points to
+	sret      u32 // the attribute of a parameter that points to the place for the result
 	alloc     u32 // the metadata of calls that allocate
 	invariant u32
 }
 
 const reads_memory u8 = 1
 const writes_memory u8 = 2
+// The address of an argument can be found after the call.
+const keeps_address u8 = 4
+const is_result_place u8 = 8
 
 // Reports whether v is the address of an object of its own, that no other
 // value in the function pointed to before.
@@ -78,7 +83,7 @@ fn (a *Aliases) is_captured(v *ir.Value) bool {
 	known := a.captured[v]
 	if known == 0 {
 		known = 2
-		if leaks(v, 0) {
+		if a.leaks(v, 0) {
 			known = 1
 		}
 		a.captured[v] = known
@@ -86,7 +91,7 @@ fn (a *Aliases) is_captured(v *ir.Value) bool {
 	return known == 1
 }
 
-fn leaks(v *ir.Value, depth i64) bool {
+fn (a *Aliases) leaks(v *ir.Value, depth i64) bool {
 	count := 0
 	for use := v.first_use(); use != nil; use = use.next() {
 		count++
@@ -104,7 +109,7 @@ fn leaks(v *ir.Value, depth i64) bool {
 				return true
 			}
 		case .gep:
-			if depth > 6 || leaks(inst, depth + 1) {
+			if depth > 6 || a.leaks(inst, depth + 1) {
 				return true
 			}
 		case .call:
@@ -112,7 +117,9 @@ fn leaks(v *ir.Value, depth i64) bool {
 			case ir.id_lifetime_start, ir.id_lifetime_end, ir.id_memset, ir.id_fake_use:
 			case ir.id_memcpy, ir.id_memmove:
 			default:
-				return true
+				if a.argument_facts(inst, use.index()) & keeps_address != 0 {
+					return true
+				}
 			}
 		default:
 			return true
@@ -216,7 +223,7 @@ fn (a *Aliases) may_write(inst *ir.Value, p Place) bool {
 		if a.call_effects(inst) & writes_memory == 0 {
 			return false
 		}
-		return !(a.is_new_object(p.base) && !a.is_captured(p.base))
+		return a.call_reaches(inst, p, writes_memory)
 	default:
 		return false
 	}
@@ -248,12 +255,94 @@ fn (a *Aliases) may_read(inst *ir.Value, p Place) bool {
 		if a.call_effects(inst) & reads_memory == 0 {
 			return false
 		}
-		return !(a.is_new_object(p.base) && !a.is_captured(p.base))
+		return a.call_reaches(inst, p, reads_memory)
 	case .ret:
 		return !a.is_new_object(p.base) || !p.base.is_op(.alloca)
 	default:
 		return false
 	}
+}
+
+// Reports whether a call can get to a place, and do there what a bit stands for.
+fn (a *Aliases) call_reaches(call *ir.Value, p Place, bit u8) bool {
+	if !a.is_new_object(p.base) || a.is_captured(p.base) {
+		return true
+	}
+	for i := range call.arg_count() {
+		arg := call.operand(i)
+		if arg.ty().is_pointer() && a.argument_facts(call, i) & bit != 0 && place_of(arg, 0).base == p.base {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns what a call does with what an argument points to.
+fn (a *Aliases) argument_facts(call *ir.Value, index i64) u8 {
+	all := reads_memory | writes_memory | keeps_address
+	if call.called_intrinsic() == ir.id_fake_use {
+		return reads_memory
+	}
+	callee := call.called()
+	if !callee.is_function() || callee.intrinsic_kind() != 0 || index >= callee.param_count() {
+		return all
+	}
+	if callee.param_has_attr(index, a.sret) {
+		return writes_memory | is_result_place
+	}
+	if known, ok := a.params[callee.param(index)]; ok {
+		return known
+	}
+	return all
+}
+
+// Finds what is done with what a pointer points to.
+fn (a *Aliases) pointer_facts(v *ir.Value, depth i64) u8 {
+	all := reads_memory | writes_memory | keeps_address
+	out := u8(0)
+	count := 0
+	for use := v.first_use(); use != nil && out != all; use = use.next() {
+		count++
+		inst := use.user()
+		if count > 100 || depth > 6 || !inst.is_instruction() {
+			return all
+		}
+		switch inst.opcode() {
+		case .icmp:
+		case .load:
+			out |= reads_memory
+			if !inst.is_simple() {
+				return all
+			}
+		case .store:
+			out |= writes_memory
+			if use.index() == 0 || !inst.is_simple() {
+				return all
+			}
+		case .gep:
+			if use.index() != 0 {
+				return all
+			}
+			out |= a.pointer_facts(inst, depth + 1)
+		case .call:
+			switch inst.called_intrinsic() {
+			case ir.id_lifetime_start, ir.id_lifetime_end:
+			case ir.id_memset:
+				out |= writes_memory
+			case ir.id_memcpy, ir.id_memmove:
+				if use.index() == 0 {
+					out |= writes_memory
+				} else {
+					out |= reads_memory
+				}
+			default:
+				out |= a.argument_facts(inst, use.index()) & all
+			}
+		default:
+			return all
+		}
+	}
+	return out
 }
 
 // Finds what a function does with memory, once its body is simplified.
@@ -292,4 +381,9 @@ fn (a *Aliases) learn(func *ir.Value) void {
 		}
 	}
 	a.effects[func] = out
+	for _, param := range func.params() {
+		if param.ty().is_pointer() {
+			a.params[param] = a.pointer_facts(param, 0)
+		}
+	}
 }

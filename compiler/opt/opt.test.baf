@@ -131,7 +131,7 @@ fn test_checks_that_hold_go_away(t *testing.T) void {
 	c.b.at_end(yes)
 	c.b.ret(c.b.icmp(.sge, a, b, ""))
 	c.b.at_end(no)
-	c.b.ret(flag.int(1))
+	c.b.ret(flag.int(0))
 	text := c.optimized()
 	t.assert(!strings.contains(text, "icmp sge"), text)
 
@@ -302,4 +302,149 @@ fn test_functions_that_save_registers_stay_small(t *testing.T) void {
 	t.assert(!strings.contains(text, "call void @inner"), text)
 	text = caller_of_loop(new_case(64), ir.conv_preserve_most)
 	t.assert(strings.contains(text, "call void @inner"), text)
+}
+
+fn (t *Case) block(name str) *ir.Block {
+	return t.c.add_block(t.func, name)
+}
+
+fn test_copied_variables_share_a_place(t *testing.T) void {
+	// Copies a variable to another one that is passed on.
+	build := (is_changed bool, is_kept bool) str => {
+		c := new_case(64)
+		ty := ir.function_type(c.i64_t, []*ir.Type{c.c.pointer_type()})
+		read := c.mod.add_function("read", ty, .external)
+		if !is_kept {
+			read.add_attr(c.c.attribute(ir.attr_kind("noinline"), 0))
+			c.b.at_end(c.c.add_block(read, "entry"))
+			c.b.ret(c.b.load(c.i64_t, c.b.offset(read.param(0), 24, ""), ""))
+			c.b.at_end(c.func.entry())
+		}
+		large := ir.array_type(c.i64_t, 16)
+		first := c.b.alloca(large, "first")
+		second := c.b.alloca(large, "second")
+		c.b.memset(first, c.i8_t.int(0), c.i64_t.int(128), 8)
+		c.b.store(c.func.param(2), c.b.offset(first, 24, ""))
+		c.b.memmove(second, first, c.i64_t.int(128), 8)
+		if is_changed {
+			// Both are needed now, with different values.
+			c.b.store(c.func.param(1), second)
+			c.b.call(read, []*ir.Value{first}, "")
+		}
+		c.b.ret(c.b.call(read, []*ir.Value{second}, ""))
+		return c.optimized()
+	}
+	text := build(false, false)
+	t.assert(len(strings.split(text, "= alloca")) == 2, text)
+	text = build(true, false)
+	t.assert(len(strings.split(text, "= alloca")) == 3, text)
+	// The function that is called may keep the address.
+	text = build(false, true)
+	t.assert(len(strings.split(text, "= alloca")) == 3, text)
+}
+
+fn test_two_returns_become_one(t *testing.T) void {
+	c := new_case(64)
+	yes := c.block("yes")
+	no := c.block("no")
+	c.b.cond_br(c.b.icmp(.slt, c.func.param(1), c.func.param(2), ""), yes, no)
+	c.b.at_end(yes)
+	c.b.ret(c.i64_t.int(1))
+	c.b.at_end(no)
+	c.b.ret(c.i64_t.int(5))
+	text := c.optimized()
+	t.assert(!strings.contains(text, "br i1") && len(strings.split(text, "ret i64")) == 2, text)
+}
+
+fn test_runs_of_zeros_are_stored_at_once(t *testing.T) void {
+	c := new_case(64)
+	for i := range 4 {
+		c.b.store(c.i64_t.int(0), c.b.offset(c.func.param(0), i * 8, ""))
+	}
+	c.b.ret(c.i64_t.int(0))
+	text := c.text_with_vectors()
+	t.assert(!strings.contains(text, "store i64 0") && strings.contains(text, "zeroinitializer"), text)
+}
+
+fn test_both_conditions_become_branches(t *testing.T) void {
+	c := new_case(64)
+	func := c.mod.add_function("g", ir.function_type(c.i64_t, []*ir.Type{c.i64_t}), .external)
+	yes := c.block("yes")
+	no := c.block("no")
+	x := c.func.param(1)
+	y := c.func.param(2)
+	both := c.b.and_of(c.b.icmp(.slt, x, c.i64_t.int(9), ""), c.b.icmp(.sgt, y, c.i64_t.int(3), ""), "")
+	c.b.cond_br(both, yes, no)
+	c.b.at_end(yes)
+	c.b.ret(c.b.call(func, []*ir.Value{x}, ""))
+	c.b.at_end(no)
+	c.b.ret(c.b.call(func, []*ir.Value{y}, ""))
+	text := c.optimized()
+	t.assert(len(strings.split(text, "br i1")) == 3 && !strings.contains(text, "and i1"), text)
+}
+
+fn test_searches_keep_their_branches(t *testing.T) void {
+	// for low < high { mid := (low + high) / 2; if list[mid] < x { low = mid + 1 } else { high = mid } }
+	c := new_case(64)
+	entry := c.func.entry()
+	header := c.block("header")
+	body := c.block("body")
+	right := c.block("right")
+	left := c.block("left")
+	next := c.block("next")
+	done := c.block("done")
+	c.b.br(header)
+	c.b.at_end(header)
+	low := c.b.phi(c.i64_t, "low")
+	high := c.b.phi(c.i64_t, "high")
+	c.b.cond_br(c.b.icmp(.slt, low, high, ""), body, done)
+	c.b.at_end(body)
+	mid := c.b.lshr(c.b.add(low, high, ""), c.i64_t.int(1), "")
+	found := c.b.load(c.i64_t, c.b.gep(c.i64_t, c.func.param(0), []*ir.Value{mid}, ""), "")
+	c.b.cond_br(c.b.icmp(.slt, found, c.func.param(1), ""), right, left)
+	c.b.at_end(right)
+	above := c.b.add(mid, c.i64_t.int(1), "")
+	c.b.br(next)
+	c.b.at_end(left)
+	c.b.br(next)
+	c.b.at_end(next)
+	new_low := c.b.phi(c.i64_t, "")
+	new_low.add_incoming(above, right)
+	new_low.add_incoming(low, left)
+	new_high := c.b.phi(c.i64_t, "")
+	new_high.add_incoming(high, right)
+	new_high.add_incoming(mid, left)
+	c.b.br(header)
+	low.add_incoming(c.i64_t.int(0), entry)
+	low.add_incoming(new_low, next)
+	high.add_incoming(c.func.param(2), entry)
+	high.add_incoming(new_high, next)
+	c.b.at_end(done)
+	c.b.ret(low)
+	text := c.optimized()
+	t.assert(!strings.contains(text, "select"), text)
+}
+
+fn test_parts_of_objects_are_not_nil(t *testing.T) void {
+	// if p != nil { return &p[1] == nil }
+	build := (is_checked bool) str => {
+		c := new_case(1)
+		yes := c.block("yes")
+		no := c.block("no")
+		p := c.func.param(0)
+		cond := c.b.is_not_null(p, "")
+		if !is_checked {
+			cond = c.b.icmp(.slt, c.func.param(1), c.func.param(2), "")
+		}
+		c.b.cond_br(cond, yes, no)
+		c.b.at_end(yes)
+		c.b.ret(c.b.is_null(c.b.gep(c.i64_t, p, []*ir.Value{c.func.param(1)}, ""), ""))
+		c.b.at_end(no)
+		c.b.ret(c.c.int_type(1).int(1))
+		return c.optimized()
+	}
+	text := build(true)
+	t.assert(!strings.contains(text, "getelementptr"), text)
+	text = build(false)
+	t.assert(strings.contains(text, "getelementptr"), text)
 }

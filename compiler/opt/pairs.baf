@@ -1,4 +1,7 @@
-import "baf/compiler/ir"
+import (
+	"baf/compiler/ir"
+	"slices"
+)
 
 // Copies two numbers that are next to each other in memory at once, in a vector
 // register. Code that moves structs by their fields has many such copies.
@@ -128,4 +131,132 @@ fn pair_copies(func *ir.Value, c *ir.Context, a *Aliases) bool {
 		}
 	}
 	return any_change
+}
+
+// Clearing memory.
+
+type Clear struct {
+	store *ir.Value
+	at    i64 // the position in the block
+	to    Place
+}
+
+fn compare_clears(x Clear, y Clear) i64 {
+	return x.to.offset - y.to.offset
+}
+
+// Clears what some stores clear with fewer ones, at the place of the last of them.
+fn (p *PairPass) join_clears(list []Clear) bool {
+	is_changed := false
+	for len(list) > 1 {
+		var group []Clear
+		var rest []Clear
+		for _, one := range list {
+			first := list[0].to
+			if one.to.base == first.base && one.to.index == first.index && one.to.scale == first.scale {
+				group = append(group, one)
+			} else {
+				rest = append(rest, one)
+			}
+		}
+		list = rest
+		slices.sort_stable_func(group, compare_clears)
+		for i := 0; i < len(group); {
+			k := i + 1
+			last := group[i]
+			end := last.to.offset + last.to.size
+			for k < len(group) && group[k].to.offset == end {
+				end += group[k].to.size
+				if group[k].at > last.at {
+					last = group[k]
+				}
+				k++
+			}
+			if p.clear(group[i:k], group[i].to.offset, end, last.store) {
+				is_changed = true
+			}
+			i = k
+		}
+	}
+	return is_changed
+}
+
+// Clears the bytes from one offset to another, which some stores do one by one.
+fn (p *PairPass) clear(group []Clear, from i64, to i64, last *ir.Value) bool {
+	c := p.b.context()
+	var sizes []i64
+	for left := to - from; left > 0; {
+		size := 16
+		for size > left {
+			size /= 2
+		}
+		sizes = append(sizes, size)
+		left -= size
+	}
+	if len(sizes) >= len(group) {
+		return false
+	}
+	base := group[0].to.base
+	p.b.before(last)
+	p.b.set_location(last.debug_loc())
+	at := from
+	for _, size := range sizes {
+		t := c.int_type(size * 8)
+		if size == 16 {
+			t = ir.vector_type(c.int_type(64), 2)
+		}
+		p.b.store(t.zero(), p.b.offset(base, at, "")).set_align(1)
+		at += size
+	}
+	for _, one := range group {
+		one.store.erase()
+	}
+	return true
+}
+
+fn (p *PairPass) join_clears_of(block *ir.Block) bool {
+	is_changed := false
+	var list []Clear
+	at := 0
+	var next *ir.Value = nil
+	for inst := block.first(); inst != nil; inst = next {
+		next = inst.next_inst()
+		at++
+		if inst.is_op(.store) && inst.is_simple() && inst.operand(0).is_zero() &&
+			!inst.operand(0).ty().is_aggregate() && inst.operand(1).ty().address_space() == 0 {
+			to := place_of(inst.operand(1), i64(inst.operand(0).ty().size()))
+			if !to.is_any && to.index == nil {
+				for _, one := range list {
+					if p.a.may_alias(one.to, to) {
+						is_changed = p.join_clears(list) || is_changed
+						list = nil
+						break
+					}
+				}
+				list = append(list, Clear{store: inst, at: at, to: to})
+				continue
+			}
+		}
+		if len(list) == 0 {
+			continue
+		}
+		for _, one := range list {
+			if inst.is_terminator() || p.a.may_write(inst, one.to) || p.a.may_read(inst, one.to) {
+				is_changed = p.join_clears(list) || is_changed
+				list = nil
+				break
+			}
+		}
+	}
+	return is_changed
+}
+
+fn join_clears(func *ir.Value, c *ir.Context, a *Aliases) bool {
+	a.captured = map[*ir.Value]i64{}
+	p := &PairPass{b: c.new_builder(), a: a}
+	is_changed := false
+	for block := func.entry(); block != nil; block = block.next() {
+		is_changed = p.join_clears_of(block) || is_changed
+	}
+	return is_changed
 }

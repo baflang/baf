@@ -1,0 +1,573 @@
+import (
+	"baf/compiler/ir"
+	"slices"
+)
+
+// Merges variables on the stack that copies connect. The code generator gives
+// each large value a place of its own, so that returning one from a function
+// copies it several times. Two places can be one if neither changes while the
+// other still has a value that something reads, other than by a copy between
+// them: then they hold the same at all times when both matter.
+
+// What an instruction does with some bytes of a slot.
+type SlotUse struct {
+	inst   *ir.Value
+	order  i64
+	from   i64
+	to     i64
+	reads  bool
+	writes bool
+	covers bool // It writes all of the bytes.
+}
+
+// A variable whose address stays in the function and in the calls that get it, or
+// the place that the caller wants the result in.
+type Slot struct {
+	v       *ir.Value
+	size    i64
+	uses    []SlotUse
+	markers []*ir.Value // of its lifetime
+}
+
+type SlotPass struct {
+	c       *ir.Context
+	a       *Aliases
+	b       *ir.Builder
+	entry   *ir.Block
+	order   map[*ir.Value]i64
+	slots   map[*ir.Value]*Slot // nil if the address goes elsewhere
+	blocks  i64
+	work    i64
+	// By block: which segments matter to later code, of the smaller slot and of the other one.
+	facts   []SlotFacts
+	touched []*ir.Block
+}
+
+type SlotFacts struct {
+	is_touched bool
+	is_waiting bool
+	events     []SlotEvent
+	gen        [2]u64
+	kill       [2]u64
+	out        [2]u64
+}
+
+// What an instruction does with the segments of both slots.
+type SlotEvent struct {
+	order  i64
+	reads  [2]u64
+	writes [2]u64
+	covers [2]u64
+	same   u64 // copied to the same segments of the other one
+}
+
+const all_segments u64 = 0xffffffffffffffff
+const max_slot_uses i64 = 400
+const max_slot_work i64 = 2000000
+
+fn (p *SlotPass) add(s *Slot, inst *ir.Value, from i64, to i64, is_exact bool, reads bool, writes bool) bool {
+	if from < 0 || to > s.size || len(s.uses) == max_slot_uses {
+		return false
+	}
+	s.uses = append(s.uses, SlotUse{
+		inst: inst, order: p.order[inst], from: from, to: to, reads: reads, writes: writes, covers: writes && is_exact,
+	})
+	return true
+}
+
+// Collects what is done with a pointer to the bytes from an offset on, or to any of
+// those in a range if it is not exact. Reports false if the address goes elsewhere.
+fn (p *SlotPass) collect(s *Slot, ptr *ir.Value, from i64, to i64, is_exact bool) bool {
+	for use := ptr.first_use(); use != nil; use = use.next() {
+		inst := use.user()
+		if !inst.is_instruction() {
+			return false
+		}
+		size := 0
+		switch inst.opcode() {
+		case .load:
+			size = i64(inst.ty().size())
+		case .store:
+			size = i64(inst.operand(0).ty().size())
+		case .call:
+			if inst.called_intrinsic() != 0 && inst.arg_count() > 2 && inst.operand(2).is_const_int() {
+				size = inst.operand(2).int_value()
+			} else {
+				size = -1
+			}
+		default:
+		}
+		low := from
+		high := to
+		if is_exact && size >= 0 {
+			high = from + size
+		} else if size < 0 {
+			low = 0
+			high = s.size
+		}
+		exact := is_exact && size >= 0
+		switch inst.opcode() {
+		case .load:
+			if !p.add(s, inst, low, high, exact, true, !inst.is_simple()) {
+				return false
+			}
+		case .store:
+			if use.index() == 0 || !p.add(s, inst, low, high, exact, !inst.is_simple(), true) {
+				return false
+			}
+		case .gep:
+			if use.index() != 0 {
+				return false
+			}
+			if step, ok := gep_offset(inst); ok && is_exact {
+				if !p.collect(s, inst, from + step, 0, true) {
+					return false
+				}
+			} else if is_exact {
+				first, last := indexed_part(inst, from, s.size)
+				if first < 0 || last > s.size || !p.collect(s, inst, first, last, false) {
+					return false
+				}
+			} else if !p.collect(s, inst, from, to, false) {
+				return false
+			}
+		case .call:
+			switch inst.called_intrinsic() {
+			case ir.id_lifetime_start, ir.id_lifetime_end:
+				s.markers = append(s.markers, inst)
+			case ir.id_memset:
+				is_volatile := !inst.operand(3).is_zero()
+				if use.index() != 0 || !p.add(s, inst, low, high, exact, is_volatile, true) {
+					return false
+				}
+			case ir.id_memcpy, ir.id_memmove:
+				if use.index() > 1 {
+					return false
+				}
+				is_volatile := !inst.operand(3).is_zero()
+				is_target := use.index() == 0
+				if !p.add(s, inst, low, high, exact, !is_target || is_volatile, is_target || is_volatile) {
+					return false
+				}
+			default:
+				facts := p.a.argument_facts(inst, use.index())
+				if facts & keeps_address != 0 {
+					return false
+				}
+				if facts & is_result_place != 0 {
+					// The callee writes all of the result, and does not look at what was there.
+					bytes := i64(inst.called().param_attr_value(use.index(), p.a.sret))
+					if !is_exact || !p.add(s, inst, from, from + bytes, true, false, true) {
+						return false
+					}
+				} else if !p.add(
+					s, inst, 0, s.size, false, facts & reads_memory != 0, facts & writes_memory != 0,
+				) {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+fn (p *SlotPass) slot_of(v *ir.Value) *Slot {
+	if known, ok := p.slots[v]; ok {
+		return known
+	}
+	s := &Slot{v: v}
+	is_fine := false
+	if v.is_op(.alloca) {
+		is_fine = v.inst_block() == p.entry
+		s.size = i64(v.alloca_type().size())
+	} else if v.is_argument() {
+		func := p.entry.parent()
+		is_fine = func.param_has_attr(v.param_index(), p.a.sret)
+		if is_fine {
+			s.size = i64(func.param_attr_value(v.param_index(), p.a.sret))
+			for block := p.entry; block != nil; block = block.next() {
+				if last := block.last(); last.is_op(.ret) {
+					is_fine = p.add(s, last, 0, s.size, false, true, false) && is_fine
+				}
+			}
+		}
+	}
+	if !is_fine || !p.collect(s, v, 0, 0, true) {
+		s = nil
+	}
+	p.slots[v] = s
+	return s
+}
+
+// Returns whether an instruction copies a known number of bytes.
+fn is_plain_copy(inst *ir.Value) bool {
+	id := inst.called_intrinsic()
+	return (id == ir.id_memcpy || id == ir.id_memmove) && inst.operand(2).is_const_int() && inst.operand(3).is_zero()
+}
+
+fn (p *SlotPass) facts_of(block *ir.Block) *SlotFacts {
+	f := &p.facts[block.index]
+	if !f.is_touched {
+		*f = SlotFacts{is_touched: true, events: f.events[:0]}
+		p.touched = append(p.touched, block)
+	}
+	return f
+}
+
+type SlotPart struct {
+	use   SlotUse
+	which i64
+}
+
+fn compare_parts(x SlotPart, y SlotPart) i64 {
+	return x.use.order - y.use.order
+}
+
+// Reports whether small can be the part of large at an offset.
+fn (p *SlotPass) can_merge(small *Slot, large *Slot, offset i64) bool {
+	parts := make([]SlotPart, 0, len(small.uses) + len(large.uses))
+	bounds := []i64{0, small.size}
+	for which, s := range []*Slot{small, large} {
+		for _, use := range s.uses {
+			if which == 1 {
+				use.from = max(use.from - offset, 0)
+				use.to = min(use.to - offset, small.size)
+			}
+			if use.from >= use.to {
+				continue
+			}
+			if !slices.contains(bounds, use.from) {
+				bounds = append(bounds, use.from)
+			}
+			if !slices.contains(bounds, use.to) {
+				bounds = append(bounds, use.to)
+			}
+			if len(bounds) > 64 {
+				return false
+			}
+			parts = append(parts, SlotPart{use: use, which: which})
+		}
+	}
+	slices.sort(bounds)
+	slices.sort_stable_func(parts, compare_parts)
+	p.touched = p.touched[:0]
+	is_fine := true
+	for i := 0; i < len(parts); {
+		inst := parts[i].use.inst
+		e := SlotEvent{order: parts[i].use.order}
+		for ; i < len(parts) && parts[i].use.inst == inst; i++ {
+			use := parts[i].use
+			segments := u64(0)
+			for k := 0; k + 1 < len(bounds); k++ {
+				if bounds[k] >= use.from && bounds[k] < use.to {
+					segments |= 1 << u64(k)
+				}
+			}
+			if use.reads {
+				e.reads[parts[i].which] |= segments
+			}
+			if use.writes {
+				e.writes[parts[i].which] |= segments
+			}
+			if use.covers {
+				e.covers[parts[i].which] |= segments
+			}
+		}
+		if is_plain_copy(inst) && p.is_same(inst, small.v, large.v, offset) {
+			e.same = e.writes[0] | e.writes[1]
+		}
+		f := p.facts_of(inst.inst_block())
+		f.events = append(f.events, e)
+	}
+	p.spread()
+	for _, block := range p.touched {
+		f := &p.facts[block.index]
+		live := f.out
+		for i := len(f.events) - 1; i >= 0; i-- {
+			e := &f.events[i]
+			if e.writes[0] & (e.same ^ all_segments) & (live[1] | e.reads[1] | e.writes[1]) != 0 ||
+				e.writes[1] & (e.same ^ all_segments) & (live[0] | e.reads[0]) != 0 {
+				is_fine = false
+			}
+			for k := range 2 {
+				live[k] = live[k] & (e.covers[k] ^ all_segments) | e.reads[k]
+			}
+		}
+		f.is_touched = false
+	}
+	return is_fine
+}
+
+// Reports whether a copy is between the same bytes of both slots, if small is a part of large.
+fn (p *SlotPass) is_same(inst *ir.Value, small *ir.Value, large *ir.Value, offset i64) bool {
+	to := place_of(inst.operand(0), 0)
+	from := place_of(inst.operand(1), 0)
+	if to.index != nil || from.index != nil || to.is_any || from.is_any {
+		return false
+	}
+	return to.base == small && from.base == large && to.offset + offset == from.offset ||
+		to.base == large && from.base == small && from.offset + offset == to.offset
+}
+
+// Finds which segments matter at the end of each block.
+fn (p *SlotPass) spread() void {
+	waiting := append([]*ir.Block{}, ...p.touched)
+	for _, block := range waiting {
+		f := &p.facts[block.index]
+		f.is_waiting = true
+		for i := len(f.events) - 1; i >= 0; i-- {
+			e := &f.events[i]
+			for k := range 2 {
+				f.gen[k] = f.gen[k] & (e.covers[k] ^ all_segments) | e.reads[k]
+				f.kill[k] |= e.covers[k]
+			}
+		}
+	}
+	for len(waiting) > 0 {
+		block := waiting[len(waiting) - 1]
+		waiting = waiting[:len(waiting) - 1]
+		f := &p.facts[block.index]
+		f.is_waiting = false
+		var start [2]u64
+		for k := range 2 {
+			start[k] = f.gen[k] | f.out[k] & (f.kill[k] ^ all_segments)
+		}
+		if start[0] | start[1] == 0 {
+			continue
+		}
+		for _, from := range block.predecessors() {
+			p.work++
+			q := p.facts_of(from)
+			if (start[0] | q.out[0]) == q.out[0] && (start[1] | q.out[1]) == q.out[1] {
+				continue
+			}
+			q.out[0] |= start[0]
+			q.out[1] |= start[1]
+			if !q.is_waiting {
+				q.is_waiting = true
+				waiting = append(waiting, from)
+			}
+		}
+	}
+}
+
+fn (p *SlotPass) merge(small *Slot, large *Slot, offset i64) void {
+	for _, use := range small.uses {
+		if use.inst.is_op(.call) && is_plain_copy(use.inst) && p.is_same(use.inst, small.v, large.v, offset) {
+			// Both slots can have the same copy only once in small.uses.
+			use.inst.erase()
+		}
+	}
+	for _, s := range []*Slot{small, large} {
+		for _, marker := range s.markers {
+			marker.erase()
+		}
+	}
+	if large.v.is_op(.alloca) {
+		first := p.entry.first()
+		if large.v != first {
+			large.v.move_before(first)
+		}
+		large.v.set_align(max(large.v.align(), small.v.align()))
+	}
+	p.b.before(small.v)
+	small.v.replace_uses(p.b.offset(large.v, offset, ""))
+	small.v.erase()
+	delete(p.slots, small.v)
+	delete(p.slots, large.v)
+}
+
+fn (p *SlotPass) try_merge(copy *ir.Value) bool {
+	to := place_of(copy.operand(0), 0)
+	from := place_of(copy.operand(1), 0)
+	if to.index != nil || from.index != nil || to.is_any || from.is_any || to.base == from.base ||
+		!to.base.is_op(.alloca) && !from.base.is_op(.alloca) {
+		return false
+	}
+	x := p.slot_of(to.base)
+	y := p.slot_of(from.base)
+	if x == nil || y == nil {
+		return false
+	}
+	for _, is_swapped := range []bool{false, true} {
+		small := x
+		large := y
+		offset := from.offset - to.offset
+		if is_swapped {
+			small = y
+			large = x
+			offset = -offset
+		}
+		if !small.v.is_op(.alloca) || offset < 0 || offset + small.size > large.size ||
+			offset % max(small.v.align(), 1) != 0 || !large.v.is_op(.alloca) && small.v.align() > 8 {
+			continue
+		}
+		p.work += p.blocks / 16 + len(small.uses) + len(large.uses)
+		if p.can_merge(small, large, offset) {
+			p.merge(small, large, offset)
+			return true
+		}
+	}
+	return false
+}
+
+// Reads what a slot was copied from, where that has not changed yet, and removes
+// what is written to a slot that nothing reads.
+fn (p *SlotPass) forward(v *ir.Value) bool {
+	s := p.slot_of(v)
+	if s == nil {
+		return false
+	}
+	var copy *ir.Value = nil
+	writes := 0
+	reads := 0
+	for _, use := range s.uses {
+		if use.writes {
+			writes++
+			copy = use.inst
+		}
+		if use.reads {
+			reads++
+		}
+	}
+	is_changed := false
+	if reads > 0 && writes == 1 && is_plain_copy(copy) {
+		n := copy.operand(2).int_value()
+		to := place_of(copy.operand(0), n)
+		from := place_of(copy.operand(1), n)
+		wanted := map[*ir.Value]bool{}
+		for _, use := range s.uses {
+			inst := use.inst
+			if use.writes || inst.inst_block() != copy.inst_block() || use.order < p.order[copy] ||
+				use.from < to.offset || use.to > to.offset + n {
+				continue
+			}
+			if is_plain_copy(inst) {
+				wanted[inst] = true
+			} else if at := place_of(inst.operand(0), 0); inst.is_op(.load) && at.index == nil && !at.is_any {
+				// The program may change the original at the same time in another
+				// task, so all of it is still read at once.
+				p.b.before(copy)
+				p.b.set_location(inst.debug_loc())
+				load := p.b.load(inst.ty(), p.b.offset(copy.operand(1), at.offset - to.offset, ""), inst.name())
+				load.set_align(1)
+				inst.replace_uses(load)
+				inst.erase()
+				reads--
+				is_changed = true
+			}
+		}
+		for inst := copy.next_inst(); inst != nil && len(wanted) > 0; inst = inst.next_inst() {
+			at := Place{}
+			if wanted[inst] {
+				at = place_of(inst.operand(1), 0)
+			}
+			if at.base == v && at.index == nil && !at.is_any &&
+				(inst.called_intrinsic() == ir.id_memmove || !p.a.may_write(inst, from)) {
+				p.b.before(inst)
+				inst.set_operand(1, p.b.offset(copy.operand(1), at.offset - to.offset, ""))
+				delete(wanted, inst)
+				reads--
+				is_changed = true
+			}
+			p.work++
+			if p.a.may_write(inst, from) {
+				break
+			}
+		}
+		if is_changed {
+			delete(p.slots, v)
+			delete(p.slots, from.base)
+		}
+	}
+	if reads > 0 {
+		return is_changed
+	}
+	for _, use := range s.uses {
+		if use.writes && use.inst.is_op(.call) && use.inst.called_intrinsic() == 0 {
+			return is_changed
+		}
+	}
+	for _, use := range s.uses {
+		if use.writes {
+			if is_plain_copy(use.inst) {
+				delete(p.slots, place_of(use.inst.operand(1), 0).base)
+			}
+			if use.inst.inst_block() != nil {
+				use.inst.erase()
+			}
+			is_changed = true
+		}
+	}
+	delete(p.slots, v)
+	return is_changed
+}
+
+// Merges the slots of a function. All blocks have to be reachable and numbered.
+fn merge_slots(func *ir.Value, c *ir.Context, a *Aliases, count i64) bool {
+	var copies []*ir.Value
+	for block := func.entry(); block != nil; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if inst.is_op(.call) && is_plain_copy(inst) {
+				copies = append(copies, inst)
+			}
+		}
+	}
+	if len(copies) == 0 {
+		return false
+	}
+	a.captured = map[*ir.Value]i64{}
+	p := &SlotPass{
+		c: c, a: a, b: c.new_builder(), entry: func.entry(), order: map[*ir.Value]i64{}, slots: map[*ir.Value]*Slot{},
+		blocks: count, facts: make([]SlotFacts, count),
+	}
+	at := 0
+	for block := func.entry(); block != nil; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			at++
+			if inst.is_op(.load) || inst.is_op(.store) || inst.is_op(.call) || inst.is_op(.ret) {
+				p.order[inst] = at
+			}
+		}
+	}
+	is_changed := false
+	for _, copy := range copies {
+		// Those between slots that were merged already are gone.
+		if copy.inst_block() != nil && p.work < max_slot_work {
+			is_changed = p.try_merge(copy) || is_changed
+		}
+	}
+	var variables []*ir.Value
+	for inst := p.entry.first(); inst != nil; inst = inst.next_inst() {
+		if inst.is_op(.alloca) {
+			variables = append(variables, inst)
+		}
+	}
+	for _, v := range variables {
+		if p.work < max_slot_work {
+			is_changed = p.forward(v) || is_changed
+		}
+	}
+	return is_changed
+}
+
+// Removes the write barriers for what turned out to be variables on the stack.
+fn remove_stack_barriers(func *ir.Value, barrier *ir.Value) bool {
+	if barrier == nil {
+		return false
+	}
+	is_changed := false
+	for block := func.entry(); block != nil; block = block.next() {
+		var next *ir.Value = nil
+		for inst := block.first(); inst != nil; inst = next {
+			next = inst.next_inst()
+			if inst.is_op(.call) && inst.called() == barrier && place_of(inst.operand(0), 0).base.is_op(.alloca) {
+				inst.erase()
+				is_changed = true
+			}
+		}
+	}
+	return is_changed
+}

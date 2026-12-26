@@ -347,7 +347,10 @@ fn (s *Shaper) convert_branch(block *ir.Block) bool {
 		yes_from = yes
 		no_from = no
 	}
-	if to == nil || to == block || !to.first().is_op(.phi) {
+	if to == nil {
+		return s.join_returns(block, yes, no)
+	}
+	if to == block || !to.first().is_op(.phi) {
 		return false
 	}
 	cost := 0
@@ -409,6 +412,56 @@ fn (s *Shaper) convert_branch(block *ir.Block) bool {
 	s.b.at_end(block)
 	s.b.set_location(loc)
 	s.b.br(to)
+	return true
+}
+
+// Turns a branch to two returns of cheap values into a select. Which one a
+// comparison leads to is often hard to predict, as in a binary search.
+fn (s *Shaper) join_returns(block *ir.Block, yes *ir.Block, no *ir.Block) bool {
+	last := block.last()
+	cost := 0
+	for _, side := range []*ir.Block{yes, no} {
+		end := side.last()
+		if side == block || !end.is_op(.ret) || end.operand_count() != 1 || end.operand(0).ty().is_aggregate() ||
+			end.operand(0).ty().is_float() || end.operand(0).ty().is_vector() {
+			return false
+		}
+		if side.first() != end {
+			added := cost_to_speculate(side)
+			if side.predecessor_count() != 1 || added < 0 {
+				return false
+			}
+			cost += added
+		}
+	}
+	if cost > 2 {
+		return false
+	}
+	var values [2]*ir.Value
+	for i, side := range []*ir.Block{yes, no} {
+		values[i] = side.last().operand(0)
+		if side.predecessor_count() != 1 {
+			continue
+		}
+		for side.first() != side.last() {
+			side.first().move_before(last)
+		}
+	}
+	s.b.before(last)
+	value := values[0]
+	if !value.same(values[1]) {
+		value = s.b.select(last.condition(), value, values[1], "")
+	}
+	s.b.set_location(yes.last().debug_loc())
+	s.b.ret(value)
+	last.erase()
+	for _, side := range []*ir.Block{yes, no} {
+		if side.predecessor_count() == 0 && !side.last().is_op(.unreachable) {
+			side.last().erase()
+			s.b.at_end(side)
+			s.b.unreachable()
+		}
+	}
 	return true
 }
 
@@ -530,6 +583,7 @@ fn (s *Shaper) thread_jumps() bool {
 		if !last.is_op(.cond_br) || block.predecessor_count() < 2 {
 			continue
 		}
+		is_changed = sink_results(block) || is_changed
 		is_fit := true
 		for inst := block.first_non_phi(); inst != last; inst = inst.next_inst() {
 			if !has_no_effect(inst) || inst.is_op(.load) {
@@ -587,6 +641,33 @@ fn (s *Shaper) thread_jumps() bool {
 			if block.predecessor_count() < 2 {
 				break
 			}
+		}
+	}
+	return is_changed
+}
+
+// Moves what a block computes only for one of the blocks after it there.
+fn sink_results(block *ir.Block) bool {
+	is_changed := false
+	var before *ir.Value = nil
+	for inst := block.last().prev_inst(); inst != nil && !inst.is_op(.phi); inst = before {
+		before = inst.prev_inst()
+		if !has_no_effect(inst) || inst.is_op(.load) || inst.is_op(.alloca) || inst.is_unused() {
+			continue
+		}
+		var to *ir.Block = nil
+		is_fine := true
+		for use := inst.first_use(); use != nil && is_fine; use = use.next() {
+			user := use.user()
+			is_fine = user.is_instruction() && !user.is_op(.phi) && user.inst_block() != block &&
+				(to == nil || to == user.inst_block())
+			if is_fine {
+				to = user.inst_block()
+			}
+		}
+		if is_fine && to.single_predecessor() == block {
+			inst.move_before(to.first_non_phi())
+			is_changed = true
 		}
 	}
 	return is_changed

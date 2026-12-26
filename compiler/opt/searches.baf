@@ -1,0 +1,215 @@
+import "baf/compiler/ir"
+
+// Turns selects back into branches in loops like a binary search, where what was
+// loaded decides which address the next iteration loads from. A processor
+// guesses which way a branch goes and starts the next load at once, but with a
+// select each load waits for the one before it.
+
+type SearchPass struct {
+	b    *ir.Builder
+	c    *ir.Context
+	loop *Loop
+	seen map[*ir.Value]bool
+}
+
+const max_search_depth i64 = 12
+
+// Reports whether a value in the loop depends on a load whose address depends
+// on what cond chose in the iteration before.
+fn (p *SearchPass) comes_from_load(v *ir.Value, cond *ir.Value, depth i64) bool {
+	if !v.is_instruction() || !p.loop.has[v.inst_block()] || depth == max_search_depth || p.seen[v] ||
+		v.is_op(.phi) && v.inst_block() == p.loop.header {
+		return false
+	}
+	p.seen[v] = true
+	if v.is_op(.load) && p.is_chosen(v.operand(0), cond, 0) {
+		return true
+	}
+	for i := range v.operand_count() {
+		if p.comes_from_load(v.operand(i), cond, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+// Reports whether a value depends on what cond chose in the iteration before.
+fn (p *SearchPass) is_chosen(v *ir.Value, cond *ir.Value, depth i64) bool {
+	if !v.is_instruction() || !p.loop.has[v.inst_block()] || depth == max_search_depth {
+		return false
+	}
+	if v.is_op(.phi) {
+		if v.inst_block() != p.loop.header {
+			return false
+		}
+		for i := range v.incoming_count() {
+			from := v.incoming_value(i)
+			if p.loop.has[v.incoming_block(i)] && from.is_op(.select) && from.operand(0) == cond {
+				return true
+			}
+		}
+		return false
+	}
+	if v.is_op(.load) || v.is_op(.call) {
+		return false
+	}
+	for i := range v.operand_count() {
+		if p.is_chosen(v.operand(i), cond, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+// Replaces the selects of a condition in the block of one of them, the last.
+fn (p *SearchPass) branch(last *ir.Value) void {
+	cond := last.operand(0)
+	var group []*ir.Value
+	for inst := last; inst != nil; inst = inst.prev_inst() {
+		if !inst.is_op(.select) || inst.operand(0) != cond {
+			continue
+		}
+		is_free := true
+		for use := inst.first_use(); use != nil; use = use.next() {
+			user := use.user()
+			if user.is_op(.phi) || user.inst_block() != last.inst_block() {
+				continue
+			}
+			// It must not be used before the branch.
+			for at := inst.next_inst(); at != nil && at != last.next_inst(); at = at.next_inst() {
+				is_free = is_free && at != user
+			}
+		}
+		if is_free {
+			group = append(group, inst)
+		}
+	}
+	block := last.inst_block()
+	after := p.c.split_block(last, block.name() + ".next")
+	side := p.c.add_block(block.parent(), block.name() + ".other")
+	side.move_after(block)
+	p.b.at_end(block)
+	p.b.set_location(last.debug_loc())
+	p.b.cond_br(cond, after, side)
+	p.b.at_end(side)
+	p.b.br(after)
+	for _, inst := range group {
+		p.b.before(after.first())
+		phi := p.b.phi(inst.ty(), inst.name())
+		phi.add_incoming(inst.operand(1), block)
+		phi.add_incoming(inst.operand(2), side)
+		inst.replace_uses(phi)
+		inst.erase()
+	}
+	for _, added := range []*ir.Block{after, side} {
+		p.loop.has[added] = true
+	}
+}
+
+fn branch_in_searches(func *ir.Value, c *ir.Context) bool {
+	remove_unreachable(func)
+	is_changed := false
+	p := &SearchPass{b: c.new_builder(), c: c}
+	headers := map[*ir.Block]bool{}
+	for _, loop := range find_loops(ir.new_dominators(func)) {
+		p.loop = loop
+		// The choices of a loop around others do not come often.
+		is_innermost := true
+		for _, block := range loop.blocks {
+			is_innermost = is_innermost && !headers[block]
+		}
+		headers[loop.header] = true
+		if !is_innermost {
+			continue
+		}
+		for phi := loop.header.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+			for i := range phi.incoming_count() {
+				last := phi.incoming_value(i)
+				if !loop.has[phi.incoming_block(i)] || !last.is_op(.select) || !loop.has[last.inst_block()] {
+					continue
+				}
+				p.seen = map[*ir.Value]bool{}
+				if !p.comes_from_load(last.operand(0), last.operand(0), 0) {
+					continue
+				}
+				for inst := last.next_inst(); inst != nil; inst = inst.next_inst() {
+					if inst.is_op(.select) && inst.operand(0) == last.operand(0) {
+						last = inst
+					}
+				}
+				p.branch(last)
+				is_changed = true
+			}
+		}
+	}
+	return is_changed
+}
+
+// Makes two branches of one on whether two comparisons both hold, or one of
+// them. That takes fewer instructions than to compute both and join them.
+fn split_conditions(func *ir.Value, c *ir.Context) void {
+	b := c.new_builder()
+	for block := func.entry(); block != nil; block = block.next() {
+		last := block.last()
+		for last.is_op(.cond_br) && last.successor(0) != last.successor(1) {
+			cond := last.condition()
+			is_and := cond.is_op(.and_op)
+			if !is_and && !cond.is_op(.or_op) || !cond.has_one_use() || cond.inst_block() != block {
+				break
+			}
+			first := cond.operand(0)
+			second := cond.operand(1)
+			if !is_own_comparison(first, block) || !is_own_comparison(second, block) {
+				break
+			}
+			side := c.add_block(func, block.name() + ".both")
+			side.move_after(block)
+			yes := last.successor(0)
+			no := last.successor(1)
+			decided := yes // by the first one alone
+			if is_and {
+				decided = no
+			}
+			b.at_end(side)
+			b.set_location(last.debug_loc())
+			branch := b.cond_br(second, yes, no)
+			last.copy_metadata_to(branch)
+			for _, to := range []*ir.Block{yes, no} {
+				for phi := to.first(); phi.is_op(.phi); phi = phi.next_inst() {
+					if to == decided {
+						phi.add_incoming(phi.incoming_from(block), side)
+					} else {
+						phi.set_incoming_block(index_of(phi, block), side)
+					}
+				}
+			}
+			b.before(last)
+			b.set_location(last.debug_loc())
+			if is_and {
+				last.copy_metadata_to(b.cond_br(first, side, no))
+			} else {
+				last.copy_metadata_to(b.cond_br(first, yes, side))
+			}
+			last.erase()
+			cond.erase()
+			move_comparison(second, branch)
+			last = block.last()
+		}
+	}
+}
+
+fn move_comparison(v *ir.Value, at *ir.Value) void {
+	if v.is_op(.and_op) || v.is_op(.or_op) {
+		move_comparison(v.operand(0), at)
+		move_comparison(v.operand(1), at)
+	}
+	v.move_before(at)
+}
+
+fn is_own_comparison(v *ir.Value, block *ir.Block) bool {
+	if !v.is_instruction() || !v.has_one_use() || v.inst_block() != block || v.is_op(.icmp) && v.operand(0).ty().is_vector() {
+		return false
+	}
+	return v.is_op(.icmp) || v.is_op(.fcmp) ||
+		(v.is_op(.and_op) || v.is_op(.or_op)) && is_own_comparison(v.operand(0), block) && is_own_comparison(v.operand(1), block)
+}
