@@ -1,0 +1,313 @@
+// Operations on constants.
+
+import "math"
+
+fn const_bool(like *Type, value bool) *Value {
+	t := like.owner.int_type(1)
+	if value {
+		return t.uint(1)
+	}
+	return t.uint(0)
+}
+
+fn is_int_pair(x *Value, y *Value) bool {
+	return x.tag == .constant_int && y.tag == .constant_int
+}
+
+// Returns the result of an operation on two constants, or of one that leaves
+// an operand as it is; nil if it depends on the operands.
+pub fn fold_binary(op Op, x *Value, y *Value) *Value {
+	if x.tag == .constant_fp && y.tag == .constant_fp {
+		return fold_float(op, x, y)
+	}
+	if x.is_undef() && x.is_constant() || y.is_undef() && y.is_constant() {
+		return nil
+	}
+	if is_int_pair(x, y) {
+		if x.t.bits > 64 {
+			return fold_wide(op, x, y)
+		}
+		return fold_int(op, x, y)
+	}
+	if y.tag == .constant_int && y.is_zero() {
+		switch op {
+		case .add, .sub, .shl, .lshr, .ashr, .or_op, .xor:
+			return x
+		case .mul, .and_op:
+			return y
+		default:
+			return nil
+		}
+	}
+	if x.tag == .constant_int && x.is_zero() {
+		switch op {
+		case .add, .or_op, .xor:
+			return y
+		case .mul, .and_op, .shl, .lshr, .ashr:
+			return x
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+fn fold_int(op Op, x *Value, y *Value) *Value {
+	t := x.t
+	a := x.number
+	b := y.number
+	switch op {
+	case .add:
+		return t.uint(a + b)
+	case .sub:
+		return t.uint(a - b)
+	case .mul:
+		return t.uint(a * b)
+	case .and_op:
+		return t.uint(a & b)
+	case .or_op:
+		return t.uint(a | b)
+	case .xor:
+		return t.uint(a ^ b)
+	case .udiv, .urem:
+		if b == 0 {
+			return nil
+		}
+		if op == .udiv {
+			return t.uint(a / b)
+		}
+		return t.uint(a % b)
+	case .sdiv, .srem:
+		if b == 0 || y.int_value() == -1 {
+			return nil
+		}
+		if op == .sdiv {
+			return t.int(x.int_value() / y.int_value())
+		}
+		return t.int(x.int_value() % y.int_value())
+	case .shl, .lshr, .ashr:
+		if b >= u64(t.bits) {
+			return t.poison()
+		}
+		if op == .shl {
+			return t.uint(a << b)
+		}
+		if op == .lshr {
+			return t.uint(a >> b)
+		}
+		return t.int(x.int_value() >> i64(b))
+	default:
+		return nil
+	}
+}
+
+// Folds the few operations that the code generator has for 128 bits.
+fn fold_wide(op Op, x *Value, y *Value) *Value {
+	switch op {
+	case .lshr:
+		if y.number == 64 {
+			return x.t.wide_int(x.high, 0)
+		}
+		return nil
+	case .add:
+		low := x.number + y.number
+		carry := u64(0)
+		if low < x.number {
+			carry = 1
+		}
+		return x.t.wide_int(low, x.high + y.high + carry)
+	case .mul:
+		if x.high == 0 && y.high == 0 {
+			return x.t.wide_int(x.number * y.number, math.mul_high(x.number, y.number))
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+fn fold_float(op Op, x *Value, y *Value) *Value {
+	a := x.real_value()
+	b := y.real_value()
+	out := f64(0)
+	switch op {
+	case .fadd:
+		out = a + b
+	case .fsub:
+		out = a - b
+	case .fmul:
+		out = a * b
+	case .fdiv:
+		out = a / b
+	default:
+		return nil
+	}
+	if x.t.tag == .float_kind {
+		// Two roundings of these operations give the same as one.
+		return x.t.real_bits(u64(math.f32_bits(f32(out))))
+	}
+	return x.t.real_bits(math.f64_bits(out))
+}
+
+// Returns the outcome of comparing two numbers of a width.
+pub fn compare_ints(op IntPredicate, a u64, b u64, bits i64) bool {
+	x := sign_extend_bits(a, bits)
+	y := sign_extend_bits(b, bits)
+	switch op {
+	case .eq:
+		return a == b
+	case .ne:
+		return a != b
+	case .ugt:
+		return a > b
+	case .uge:
+		return a >= b
+	case .ult:
+		return a < b
+	case .ule:
+		return a <= b
+	case .sgt:
+		return x > y
+	case .sge:
+		return x >= y
+	case .slt:
+		return x < y
+	case .sle:
+		return x <= y
+	case .always:
+		return true
+	}
+}
+
+// Reports whether v is the address of a function or variable, or in a variable.
+fn is_global_address(v *Value) bool {
+	return v.tag == .function || v.tag == .global_variable || v.tag == .constant_expr && v.code == .gep &&
+		v.operand(0).tag != .constant_zero
+}
+
+pub fn fold_icmp(op IntPredicate, x *Value, y *Value) *Value {
+	if is_int_pair(x, y) && x.t.bits <= 64 {
+		return const_bool(x.t, compare_ints(op, x.number, y.number, x.t.bits))
+	}
+	if op != .eq && op != .ne {
+		return nil
+	}
+	if !x.t.is_pointer() || !x.is_constant() || !y.is_constant() {
+		return nil
+	}
+	if x == y {
+		return const_bool(x.t, op == .eq)
+	}
+	if is_global_address(x) && y.is_zero() || is_global_address(y) && x.is_zero() {
+		return const_bool(x.t, op == .ne)
+	}
+	return nil
+}
+
+pub fn fold_fcmp(op FloatPredicate, x *Value, y *Value) *Value {
+	if x.tag != .constant_fp || y.tag != .constant_fp {
+		return nil
+	}
+	a := x.real_value()
+	b := y.real_value()
+	switch op {
+	case .oeq:
+		return const_bool(x.t, a == b)
+	case .une:
+		return const_bool(x.t, a != b)
+	case .ogt:
+		return const_bool(x.t, a > b)
+	case .oge:
+		return const_bool(x.t, a >= b)
+	case .olt:
+		return const_bool(x.t, a < b)
+	case .ole:
+		return const_bool(x.t, a <= b)
+	case .never:
+		return const_bool(x.t, false)
+	}
+}
+
+pub fn fold_convert(code Opcode, x *Value, t *Type) *Value {
+	if x.tag == .undef || x.tag == .poison {
+		if code == .zext || code == .sext {
+			return t.zero()
+		}
+		return t.undef()
+	}
+	if x.tag == .constant_fp {
+		return fold_float_convert(code, x, t)
+	}
+	if x.is_zero() && (code == .ptr_to_int || code == .int_to_ptr || code == .bitcast) {
+		return t.zero()
+	}
+	if x.is_constant() && x.t.is_pointer() && code == .ptr_to_int {
+		return x.const_ptr_to_int(t)
+	}
+	if x.tag == .constant_expr && x.code == .ptr_to_int && code == .int_to_ptr {
+		return x.operand(0)
+	}
+	if x.tag != .constant_int {
+		return nil
+	}
+	switch code {
+	case .zext:
+		return t.wide_int(x.number, x.high)
+	case .trunc:
+		if t.bits > 64 {
+			return nil
+		}
+		return t.uint(x.number)
+	case .sext:
+		if x.t.bits > 64 {
+			return nil
+		}
+		return t.int(x.int_value())
+	case .si_to_fp:
+		if t.tag == .float_kind {
+			return t.real_bits(u64(math.f32_bits(f32(x.int_value()))))
+		}
+		return t.real(f64(x.int_value()))
+	case .ui_to_fp:
+		if t.tag == .float_kind {
+			return t.real_bits(u64(math.f32_bits(f32(x.number))))
+		}
+		return t.real(f64(x.number))
+	case .bitcast:
+		if t.is_float() {
+			return t.real_bits(x.number)
+		}
+		return nil
+	default:
+		return nil
+	}
+}
+
+fn fold_float_convert(code Opcode, x *Value, t *Type) *Value {
+	switch code {
+	case .fpext:
+		return t.real(x.real_value())
+	case .fptrunc:
+		return t.real_bits(u64(math.f32_bits(f32(x.real_value()))))
+	case .bitcast:
+		if t.is_integer() {
+			return t.uint(x.number)
+		}
+		return nil
+	case .fp_to_si:
+		value := x.real_value()
+		limit := f64(u64(1) << u64(t.bits - 1))
+		if value > -limit && value < limit {
+			return t.int(i64(value))
+		}
+		return nil
+	case .fp_to_ui:
+		value := x.real_value()
+		if value >= 0.0 && value < f64(u64(1) << u64(t.bits - 1)) {
+			return t.uint(u64(value))
+		}
+		return nil
+	default:
+		return nil
+	}
+}

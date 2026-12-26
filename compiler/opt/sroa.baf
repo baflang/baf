@@ -1,0 +1,448 @@
+import (
+	"baf/compiler/ir"
+	"slices"
+)
+
+// Turns variables on the stack into values, if only loads and stores at fixed
+// places use them. A variable of several parts is split first, so that only
+// the parts whose address matters stay in memory.
+
+type Access struct {
+	inst   *ir.Value
+	from   i64
+	to     i64
+	order  i64 // of the instruction in its function
+	is_bad bool // It needs memory.
+}
+
+type AllocaUses struct {
+	accesses []Access
+	markers  []*ir.Value // of its lifetime
+	geps     []*ir.Value
+	size     i64
+}
+
+// Collects what is done with a pointer to an offset of the variable. Reports
+// false if the address goes somewhere else.
+fn (u *AllocaUses) collect(ptr *ir.Value, offset i64, order map[*ir.Value]i64) bool {
+	for use := ptr.first_use(); use != nil; use = use.next() {
+		inst := use.user()
+		if !inst.is_instruction() {
+			return false
+		}
+		switch inst.opcode() {
+		case .load:
+			size := i64(inst.ty().size())
+			u.accesses = append(u.accesses, Access{
+				inst: inst, from: offset, to: offset + size, order: order[inst],
+				is_bad: !inst.is_simple() || inst.ty().is_aggregate(),
+			})
+		case .store:
+			if inst.operand(0) == ptr {
+				return false
+			}
+			t := inst.operand(0).ty()
+			u.accesses = append(u.accesses, Access{
+				inst: inst, from: offset, to: offset + i64(t.size()), order: order[inst],
+				is_bad: !inst.is_simple() || t.is_aggregate() && !inst.operand(0).is_zero(),
+			})
+		case .gep:
+			if use.index() != 0 {
+				return false
+			}
+			step, is_constant := gep_offset(inst)
+			if is_constant {
+				u.geps = append(u.geps, inst)
+				if !u.collect(inst, offset + step, order) {
+					return false
+				}
+				continue
+			}
+			from, to := indexed_part(inst, offset, u.size)
+			u.accesses = append(u.accesses, Access{inst: inst, from: from, to: to, is_bad: true})
+			if !stays_local(inst, 0) {
+				return false
+			}
+		case .call:
+			switch inst.called_intrinsic() {
+			case ir.id_lifetime_start, ir.id_lifetime_end:
+				u.markers = append(u.markers, inst)
+			case ir.id_memset:
+				size := inst.operand(2)
+				if !size.is_const_int() {
+					u.accesses = append(u.accesses, Access{inst: inst, from: 0, to: u.size, is_bad: true})
+					continue
+				}
+				u.accesses = append(u.accesses, Access{
+					inst: inst, from: offset, to: offset + size.int_value(), order: order[inst],
+					is_bad: !inst.operand(1).is_zero() || !inst.operand(3).is_zero(),
+				})
+			case ir.id_memcpy, ir.id_memmove:
+				if use.index() > 1 || !inst.operand(2).is_const_int() {
+					return false
+				}
+				size := inst.operand(2).int_value()
+				u.accesses = append(u.accesses, Access{inst: inst, from: offset, to: offset + size, is_bad: true})
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+fn gep_offset(gep *ir.Value) (i64, bool) {
+	t := gep.gep_type()
+	total := 0
+	for i := 1; i < gep.operand_count(); i++ {
+		index := gep.operand(i)
+		if !index.is_const_int() {
+			return 0, false
+		}
+		if i == 1 {
+			total += index.int_value() * i64(t.size())
+		} else {
+			total += i64(t.part_offset(index.int_value()))
+			t = t.part(index.int_value())
+		}
+	}
+	return total, true
+}
+
+// Returns the bytes that an address with a variable index can be in.
+fn indexed_part(gep *ir.Value, offset i64, size i64) (i64, i64) {
+	t := gep.gep_type()
+	if !gep.operand(1).is_const_int() {
+		return 0, size
+	}
+	offset += gep.operand(1).int_value() * i64(t.size())
+	for i := 2; i < gep.operand_count(); i++ {
+		index := gep.operand(i)
+		if !index.is_const_int() {
+			break
+		}
+		offset += i64(t.part_offset(index.int_value()))
+		t = t.part(index.int_value())
+	}
+	return offset, offset + i64(t.size())
+}
+
+// Reports whether an address is only used to load and store.
+fn stays_local(ptr *ir.Value, depth i64) bool {
+	for use := ptr.first_use(); use != nil; use = use.next() {
+		inst := use.user()
+		if !inst.is_instruction() {
+			return false
+		}
+		switch inst.opcode() {
+		case .load:
+		case .store:
+			if use.index() == 0 {
+				return false
+			}
+		case .gep:
+			if use.index() != 0 || depth > 4 || !stays_local(inst, depth + 1) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+fn compare_accesses(x Access, y Access) i64 {
+	if x.from != y.from {
+		return x.from - y.from
+	}
+	return y.to - x.to
+}
+
+fn compare_order(x Access, y Access) i64 {
+	return x.order - y.order
+}
+
+fn stored_type(inst *ir.Value) *ir.Type {
+	if inst.is_op(.load) {
+		return inst.ty()
+	}
+	if inst.is_op(.store) {
+		return inst.operand(0).ty()
+	}
+	return nil
+}
+
+// Reports whether the bits of a value of one type can become one of another.
+fn can_convert(from *ir.Type, to *ir.Type) bool {
+	return from == to || from.size() == to.size() && !from.is_aggregate() && !to.is_aggregate()
+}
+
+// Returns the same bits as a value of another type of the same size.
+fn convert(b *ir.Builder, v *ir.Value, t *ir.Type) *ir.Value {
+	from := v.ty()
+	if from == t {
+		return v
+	}
+	if from.is_integer() && t.is_integer() {
+		if from.int_width() < t.int_width() {
+			return b.zext(v, t, "")
+		}
+		return b.trunc(v, t, "")
+	}
+	if from.is_pointer() && t.is_pointer() {
+		return b.bitcast(v, t, "")
+	}
+	number := b.context().int_type(i64(t.size()) * 8)
+	if from.is_pointer() {
+		return convert(b, b.ptr_to_int(v, number, ""), t)
+	}
+	if t.is_pointer() {
+		if !from.is_integer() {
+			v = b.bitcast(v, number, "")
+		}
+		return b.int_to_ptr(v, t, "")
+	}
+	return b.bitcast(v, t, "")
+}
+
+type Promoter struct {
+	b     *ir.Builder
+	ssa   *Ssa
+	order map[*ir.Value]i64
+}
+
+// Promotes the variables of a function. All blocks have to be reachable and numbered.
+fn promote_variables(func *ir.Value, c *ir.Context, count i64) bool {
+	var allocas []*ir.Value
+	p := &Promoter{b: c.new_builder(), ssa: new_ssa(c, count), order: map[*ir.Value]i64{}}
+	at := 0
+	for block := func.entry(); block != nil; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			at++
+			if inst.is_op(.alloca) {
+				allocas = append(allocas, inst)
+			} else if inst.is_op(.load) || inst.is_op(.store) || inst.is_op(.call) {
+				p.order[inst] = at
+			}
+		}
+	}
+	is_changed := false
+	for _, v := range allocas {
+		is_changed = p.promote(v) || is_changed
+	}
+	return is_changed
+}
+
+fn (p *Promoter) promote(v *ir.Value) bool {
+	u := &AllocaUses{size: i64(v.alloca_type().size())}
+	if v.is_unused() {
+		v.erase()
+		return true
+	}
+	if !u.collect(v, 0, p.order) {
+		return false
+	}
+	for _, access := range u.accesses {
+		if access.from < 0 || access.to > u.size {
+			return false
+		}
+	}
+	// What sets everything to zero does not tie the parts together.
+	var accesses []Access
+	var zeros []Access
+	for _, access := range u.accesses {
+		sets_zero := access.inst.is_op(.store) && access.inst.operand(0).ty().is_aggregate() ||
+			access.inst.called_intrinsic() == ir.id_memset
+		if sets_zero && !access.is_bad {
+			zeros = append(zeros, access)
+		} else {
+			accesses = append(accesses, access)
+		}
+	}
+	slices.sort_stable_func(accesses, compare_accesses)
+	is_changed := false
+	stays := false
+	// Groups of accesses that have bytes in common.
+	for i := 0; i < len(accesses); {
+		end := accesses[i].to
+		k := i + 1
+		for k < len(accesses) && accesses[k].from < end {
+			end = max(end, accesses[k].to)
+			k++
+		}
+		group := accesses[i:k]
+		// Each group that has to stay in memory gets a variable of its own.
+		if p.promote_group(group, zeros) || p.separate(v, group, zeros, group[0].from, end) {
+			is_changed = true
+		} else {
+			stays = true
+		}
+		i = k
+	}
+	if !stays {
+		for _, zero := range zeros {
+			zero.inst.erase()
+		}
+		for _, marker := range u.markers {
+			marker.erase()
+		}
+	}
+	for i := len(u.geps) - 1; i >= 0; i-- {
+		if u.geps[i].is_unused() {
+			u.geps[i].erase()
+		}
+	}
+	if v.is_unused() {
+		v.erase()
+		is_changed = true
+	}
+	return is_changed
+}
+
+// Moves the part of a variable that some accesses use to a variable of its own.
+fn (p *Promoter) separate(v *ir.Value, group []Access, zeros []Access, from i64, to i64) bool {
+	if from == 0 && to == i64(v.alloca_type().size()) {
+		return false
+	}
+	for _, access := range group {
+		if access.inst.is_op(.call) || access.is_bad && access.inst.is_op(.store) {
+			return false
+		}
+	}
+	align := v.align()
+	for from % align != 0 {
+		align /= 2
+	}
+	c := p.b.context()
+	bytes := c.int_type(8)
+	p.b.before(v)
+	part := p.b.alloca(ir.array_type(bytes, u64(to - from)), v.name())
+	part.set_align(align)
+	for _, access := range group {
+		inst := access.inst
+		slot := 0
+		if inst.is_op(.store) {
+			slot = 1
+		}
+		at := offset_in(inst.operand(slot), v)
+		p.b.before(inst)
+		inst.set_operand(slot, p.b.plain_gep(bytes, part, []*ir.Value{c.int_type(64).int(at - from)}, ""))
+	}
+	for _, zero := range zeros {
+		low := max(zero.from, from)
+		high := min(zero.to, to)
+		if low < high {
+			p.b.before(zero.inst)
+			p.b.memset(
+				p.b.offset(part, low - from, ""), bytes.zero(), c.int_type(64).int(high - low),
+				aligned_at(align, low - from),
+			)
+		}
+	}
+	return true
+}
+
+fn offset_in(ptr *ir.Value, base *ir.Value) i64 {
+	total := 0
+	for ptr != base {
+		step, _ := gep_offset(ptr)
+		total += step
+		ptr = ptr.operand(0)
+	}
+	return total
+}
+
+fn (p *Promoter) promote_group(group []Access, zeros []Access) bool {
+	var t *ir.Type = nil
+	from := group[0].from
+	to := group[0].to
+	is_loaded := false
+	for _, access := range group {
+		if access.is_bad {
+			return false
+		}
+		found := stored_type(access.inst)
+		is_loaded = is_loaded || access.inst.is_op(.load)
+		if t == nil || found.is_pointer() || t.is_integer() && t.int_width() == 1 {
+			t = found
+		}
+	}
+	if !is_loaded {
+		for _, access := range group {
+			access.inst.erase()
+		}
+		return true
+	}
+	for _, access := range group {
+		if access.from != from || access.to != to || !can_convert(stored_type(access.inst), t) {
+			return false
+		}
+	}
+	for _, zero := range zeros {
+		if zero.from < to && zero.to > from {
+			if zero.from > from || zero.to < to {
+				return false
+			}
+			group = append(append(make([]Access, 0, len(group) + 1), ...group), zero)
+		}
+	}
+	slices.sort_stable_func(group, compare_order)
+	s := p.ssa
+	s.begin(t)
+	// The last value of each block.
+	for _, access := range group {
+		inst := access.inst
+		if !inst.is_op(.load) {
+			s.define(inst.inst_block(), p.stored(inst, t))
+		}
+	}
+	var block *ir.Block = nil
+	var current *ir.Value = nil
+	for _, access := range group {
+		inst := access.inst
+		if inst.inst_block() != block {
+			block = inst.inst_block()
+			current = nil
+		}
+		if !inst.is_op(.load) {
+			current = p.stored(inst, t)
+			continue
+		}
+		if current == nil {
+			current = s.at_start(block)
+		}
+		current = s.current(current)
+		p.b.before(inst)
+		s.replace(inst, convert(p.b, current, inst.ty()))
+	}
+	s.finish()
+	for _, access := range group {
+		if access.inst.is_op(.store) && !access.inst.operand(0).ty().is_aggregate() {
+			access.inst.erase()
+		}
+	}
+	return true
+}
+
+// Returns the value that an instruction stores, as one of type t.
+fn (p *Promoter) stored(inst *ir.Value, t *ir.Type) *ir.Value {
+	if !inst.is_op(.store) {
+		return t.zero()
+	}
+	value := p.ssa.current(inst.operand(0))
+	if value.ty() == t {
+		return value
+	}
+	if value.ty().is_aggregate() {
+		return t.zero()
+	}
+	p.b.before(inst)
+	converted := convert(p.b, value, t)
+	if converted.is_instruction() {
+		// The same one is used the next time.
+		inst.set_operand(0, converted)
+	}
+	return converted
+}

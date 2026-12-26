@@ -43,7 +43,7 @@ Canonical specification matching <code>SPEC.md</code> in the repository root.
 | **Interfaces** | Implicit structural satisfaction (non-generic methods participate) |
 | **Metaprogramming** | `attr type` structs, `@Attr` annotations, `comptime if`, `comptime for` |
 | **Concurrency** | Structured task scopes on an M:N scheduler with an epoll netpoller and timer heap |
-| **GC & Linking** | Concurrent mark-and-sweep GC; freestanding static ELF via `ld.lld` |
+| **GC & Linking** | Concurrent mark-and-sweep GC; freestanding static ELF from a built-in linker |
 
 </div>
 
@@ -111,7 +111,7 @@ Executables start in root package `fn main() void` or `fn main() error`.
 
 ## 10. Memory Management & GC {#gc}
 
-Concurrent, non-moving mark-and-sweep GC with exact `BafTypeDesc` pointer maps of heap objects computed from LLVM `DataLayout`, interior-pointer tracking, conservative scanning of stacks and registers, and pauses at task safepoints.
+Concurrent, non-moving mark-and-sweep GC with exact `BafTypeDesc` pointer maps of heap objects computed from the target's data layout, interior-pointer tracking, conservative scanning of stacks and registers, and pauses at task safepoints.
 
 ## 11. Task Scheduling {#tasks}
 
@@ -143,8 +143,8 @@ also applies to indirect dependencies, and only the root project's table counts.
 - `baf get` fetches, adds and upgrades dependencies, and `baf tidy` removes those that nothing needs. `--locked` makes `get`, `build`, `run`, `test`, `bench` and `check` fail if `baf.lock` does not match `baf.toml`.
 - `baf new <name>` creates a project directory with `baf.toml`, a runnable `main.baf` and a `.gitignore`. It accepts a single package name and fails if the destination already exists. The names `fmt`, `baf.toml` and `main.baf` are reserved for the starter's import and files.
 - `--debug`: generic CPU, `-O0` (default for `baf run`, `baf test`).
-- `--optimized` / `-O`: LLVM `-O3` aggressive (default for `baf build` with a generic CPU and `baf bench` with the host CPU).
-- `--cpu <cpu>`: select the target CPU for `baf build`, `baf run`, `baf test`, or `baf bench` (`generic`, `native`, or an LLVM CPU name such as `x86-64-v2` or `x86-64-v3`).
+- `--optimized` / `-O`: all optimizations (default for `baf build` with a generic CPU and `baf bench` with the host CPU).
+- `--cpu <cpu>`: select the target CPU for `baf build`, `baf run`, `baf test`, or `baf bench` (`generic`, `native`, or a CPU name such as `x86-64-v2` or `x86-64-v3`).
 - `baf test` runs `test_` functions in `*.test.baf` files. `baf bench` runs `bench_` functions in `*.bench.baf` files and supports existing benchmarks in `*.test.baf`.
 - `baf build`, `baf run` and `baf check` take a package directory or a single `.baf` file, defaulting to `.`.
 - `baf build -o <out>` sets the executable's path. Without `-o` it goes in the working directory, named after the last element of `name` in `baf.toml` for the project root (`example.com/you/tool` → `tool`), the directory for other packages (`cmd/server` → `server`), or the file stem for a single file (`hello.baf` → `hello`), falling back to `a.out`. `baf.toml` has no output-path setting.
@@ -152,4 +152,4 @@ also applies to indirect dependencies, and only the root project's table counts.
 
 ## 14. Future / Planned Features {#planned}
 
-- DWARF debug info emission in LLVM codegen
+- DWARF debug info emission

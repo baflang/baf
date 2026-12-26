@@ -1,0 +1,1436 @@
+// Assigns registers. The values that live longest choose first, and give their
+// register back if a value that is used more often needs it. A value without a
+// register is split into parts: some for the blocks where a register is free,
+// then one for each other block, then one for each instruction. Between them it
+// is in memory.
+
+import (
+	"baf/compiler/ir"
+	"slices"
+)
+
+const stage_whole i64 = 0
+const last_region_stage i64 = 3 // Parts of several blocks are split again a few times.
+const stage_block i64 = 4
+const stage_tiny i64 = 5
+
+type Segment struct {
+	from  i64
+	to    i64
+	owner *Interval
+}
+
+type Allocator struct {
+	f         *MFunc
+	b         *IntervalBuilder
+	queue     []*Interval // a heap with the longest first
+	bucket    i64 // the positions that share a bucket
+	taken     [][][]Segment // by register and bucket
+	order     []i64 // the general registers
+	vectors   []i64
+	preserved u64
+	kept      u64 // the registers that this function has to preserve
+	used      u64 // the registers that were assigned
+	homes     []*Home
+	reps      []i64 // of registers that were joined, by number
+}
+
+fn (v *Interval) density() f64 {
+	if v.is_tiny {
+		return 1.0e30
+	}
+	return v.weight / f64(v.size() + 16)
+}
+
+// The queue.
+
+fn (a *Allocator) push(v *Interval) void {
+	a.queue = append(a.queue, v)
+	i := len(a.queue) - 1
+	for i > 0 {
+		up := (i - 1) / 2
+		if !comes_before(a.queue[i], a.queue[up]) {
+			break
+		}
+		a.queue[i], a.queue[up] = a.queue[up], a.queue[i]
+		i = up
+	}
+}
+
+fn comes_before(x *Interval, y *Interval) bool {
+	if x.is_tiny != y.is_tiny {
+		return y.is_tiny
+	}
+	if x.length != y.length {
+		return x.length > y.length
+	}
+	return x.reg < y.reg
+}
+
+fn (a *Allocator) pop() *Interval {
+	top := a.queue[0]
+	last := len(a.queue) - 1
+	a.queue[0] = a.queue[last]
+	a.queue = a.queue[:last]
+	i := 0
+	for {
+		next := 2 * i + 1
+		if next >= last {
+			break
+		}
+		if next + 1 < last && comes_before(a.queue[next + 1], a.queue[next]) {
+			next++
+		}
+		if !comes_before(a.queue[next], a.queue[i]) {
+			break
+		}
+		a.queue[i], a.queue[next] = a.queue[next], a.queue[i]
+		i = next
+	}
+	return top
+}
+
+fn (a *Allocator) enqueue(v *Interval) void {
+	v.length = v.size()
+	a.find_avoided(v)
+	a.push(v)
+}
+
+// Finds the registers that something overwrites while the value is needed.
+fn (a *Allocator) find_avoided(v *Interval) void {
+	calls := a.b.calls
+	v.avoid = 0
+	low := 0
+	for _, r := range v.ranges {
+		high := len(calls)
+		for low < high {
+			mid := (low + high) / 2
+			if calls[mid].pos < r.from {
+				low = mid + 1
+			} else {
+				high = mid
+			}
+		}
+		for i := low; i < len(calls) && calls[i].pos + write_step < r.to; i++ {
+			v.avoid |= calls[i].kills
+			if i - low > 64 {
+				break // They all overwrite the same ones, but for a few.
+			}
+		}
+	}
+}
+
+// Interference.
+
+fn (a *Allocator) hits_fixed(v *Interval, r i64) bool {
+	fixed := a.b.fixed[r]
+	if len(fixed) == 0 {
+		return false
+	}
+	low := 0
+	for _, part := range v.ranges {
+		high := len(fixed)
+		for low < high {
+			mid := (low + high) / 2
+			if fixed[mid].to <= part.from {
+				low = mid + 1
+			} else {
+				high = mid
+			}
+		}
+		if low == len(fixed) {
+			return false
+		}
+		if fixed[low].from < part.to {
+			return true
+		}
+	}
+	return false
+}
+
+// Calls use with each interval in register r that overlaps v, until it returns false.
+fn (a *Allocator) each_conflict(v *Interval, r i64, use fn(*Interval) bool) void {
+	buckets := a.taken[r]
+	if buckets == nil {
+		return
+	}
+	for _, part := range v.ranges {
+		last := (part.to - 1) / a.bucket
+		for i := part.from / a.bucket; i <= last; i++ {
+			for _, s := range buckets[i] {
+				if s.from < part.to && part.from < s.to && !use(s.owner) {
+					return
+				}
+			}
+		}
+	}
+}
+
+fn (a *Allocator) is_free(v *Interval, r i64) bool {
+	is_free := true
+	a.each_conflict(v, r, (_) => {
+		is_free = false
+		return false
+	})
+	return is_free
+}
+
+fn (a *Allocator) assign(v *Interval, r i64) void {
+	v.assigned = r
+	a.used |= reg_bit(r)
+	if a.taken[r] == nil {
+		a.taken[r] = make([][]Segment, a.f.end() / a.bucket + 1)
+	}
+	for _, part := range v.ranges {
+		last := (part.to - 1) / a.bucket
+		for i := part.from / a.bucket; i <= last; i++ {
+			a.taken[r][i] = append(a.taken[r][i], Segment{from: part.from, to: part.to, owner: v})
+		}
+	}
+}
+
+fn (a *Allocator) unassign(v *Interval) void {
+	buckets := a.taken[v.assigned]
+	for _, part := range v.ranges {
+		last := (part.to - 1) / a.bucket
+		for i := part.from / a.bucket; i <= last; i++ {
+			list := buckets[i]
+			for k := 0; k < len(list); {
+				if list[k].owner == v {
+					list[k] = list[len(list) - 1]
+					list = list[:len(list) - 1]
+				} else {
+					k++
+				}
+			}
+			buckets[i] = list
+		}
+	}
+	v.assigned = 0
+}
+
+fn (f *MFunc) end() i64 {
+	return f.blocks[len(f.blocks) - 1].to
+}
+
+fn (a *Allocator) candidates(v *Interval) []i64 {
+	if v.is_vector {
+		return a.vectors
+	}
+	return a.order
+}
+
+fn (a *Allocator) can_have(v *Interval, r i64) bool {
+	return v.avoid & reg_bit(r) == 0 && !a.hits_fixed(v, r)
+}
+
+// Finds a register that nothing else needs meanwhile, or 0.
+fn (a *Allocator) find_free(v *Interval) i64 {
+	// Registers that save copies come first.
+	var wishes [6]Hint
+	count := 0
+	for _, hint := range v.hints {
+		r := hint.reg
+		if is_virtual(r) {
+			other := a.b.intervals[a.rep(r) - last_physical - 1]
+			if other == nil || other.assigned == 0 {
+				continue
+			}
+			r = other.assigned
+		}
+		is_known := false
+		for i := range count {
+			if wishes[i].reg == r {
+				wishes[i].weight += hint.weight
+				is_known = true
+			}
+		}
+		if !is_known && count < len(wishes) {
+			wishes[count] = Hint{reg: r, weight: hint.weight}
+			count++
+		}
+	}
+	for _ := range count {
+		best := 0
+		for i := range count {
+			if wishes[i].weight > wishes[best].weight {
+				best = i
+			}
+		}
+		r := wishes[best].reg
+		if wishes[best].weight >= 0.0 && is_vector_register(r) == v.is_vector && a.is_allocatable(r) &&
+			a.can_have(v, r) && a.is_free(v, r) {
+			return r
+		}
+		wishes[best].weight = -1.0
+	}
+	for _, r := range a.candidates(v) {
+		if a.can_have(v, r) && a.is_free(v, r) {
+			return r
+		}
+	}
+	return 0
+}
+
+fn (a *Allocator) is_allocatable(r i64) bool {
+	for _, known := range a.order {
+		if known == r {
+			return true
+		}
+	}
+	return is_vector_register(r)
+}
+
+// Takes the register of values that are used less often. Returns it, or 0.
+fn (a *Allocator) evict(v *Interval) i64 {
+	density := v.density()
+	best := 0
+	best_cost := density
+	for _, r := range a.candidates(v) {
+		if !a.can_have(v, r) {
+			continue
+		}
+		cost := 0.0
+		a.each_conflict(v, r, (other) => {
+			other_density := other.density()
+			if other_density > cost {
+				cost = other_density
+			}
+			return cost < best_cost
+		})
+		if cost < best_cost {
+			best = r
+			best_cost = cost
+		}
+	}
+	if best == 0 {
+		return 0
+	}
+	var evicted []*Interval
+	a.each_conflict(v, best, (other) => {
+		for _, known := range evicted {
+			if known == other {
+				return true
+			}
+		}
+		evicted = append(evicted, other)
+		return true
+	})
+	for _, other := range evicted {
+		a.unassign(other)
+		a.push(other)
+	}
+	return best
+}
+
+// Joining the registers of copies.
+
+fn (a *Allocator) rep(r i64) i64 {
+	if r <= last_physical || r - last_physical > len(a.reps) {
+		return r
+	}
+	for a.reps[r - last_physical - 1] != r {
+		up := a.reps[r - last_physical - 1]
+		a.reps[r - last_physical - 1] = a.reps[up - last_physical - 1]
+		r = up
+	}
+	return r
+}
+
+type Copy struct {
+	inst   *Inst
+	weight f64
+}
+
+fn compare_copies(x Copy, y Copy) i64 {
+	if x.weight > y.weight {
+		return -1
+	}
+	if x.weight < y.weight {
+		return 1
+	}
+	return x.inst.pos - y.inst.pos
+}
+
+fn (a *Allocator) join_copies() void {
+	var copies []Copy
+	for _, block := range a.f.blocks {
+		for _, inst := range block.insts {
+			if inst.op == op_copy && is_virtual(inst.dst) && is_virtual(inst.a) {
+				copies = append(copies, Copy{inst: inst, weight: block.weight})
+			}
+		}
+	}
+	slices.sort_func(copies, compare_copies)
+	for _, copy := range copies {
+		x := a.rep(copy.inst.dst)
+		y := a.rep(copy.inst.a)
+		if x == y {
+			continue
+		}
+		vx := a.b.intervals[x - last_physical - 1]
+		vy := a.b.intervals[y - last_physical - 1]
+		if vx == nil || vy == nil || vx.is_vector != vy.is_vector || overlap(vx.ranges, vy.ranges) {
+			continue
+		}
+		if len(vx.ranges) + len(vy.ranges) > 4000 {
+			continue
+		}
+		vx.ranges = merge_ranges(vx.ranges, vy.ranges)
+		vx.weight += vy.weight
+		vx.uses += vy.uses
+		a.b.intervals[y - last_physical - 1] = nil
+		a.reps[y - last_physical - 1] = x
+		a.f.info(x).remake = nil
+	}
+}
+
+// Collects the instructions that use each register, and what they wish for.
+fn (a *Allocator) find_refs() void {
+	var found [6]i64
+	add := (r i64, inst *Inst, block *MBlock) void => {
+		v := a.b.intervals[r - last_physical - 1]
+		if n := len(v.refs); n > 0 && v.refs[n - 1].inst == inst {
+			return
+		}
+		v.refs = append(v.refs, Ref{inst: inst, block: block})
+	}
+	for _, block := range a.f.blocks {
+		for _, inst := range block.insts {
+			a.rename(inst)
+			for i := range a.f.reads(inst, found[:]) {
+				add(found[i], inst, block)
+			}
+			if r := a.f.writes(inst); r != 0 {
+				add(r, inst, block)
+			}
+			if inst.op == op_copy && inst.dst != inst.a {
+				if is_virtual(inst.dst) {
+					v := a.b.intervals[inst.dst - last_physical - 1]
+					v.hints = append(v.hints, Hint{reg: inst.a, weight: block.weight})
+				}
+				if is_virtual(inst.a) {
+					v := a.b.intervals[inst.a - last_physical - 1]
+					v.hints = append(v.hints, Hint{reg: inst.dst, weight: block.weight})
+				}
+			}
+		}
+	}
+}
+
+fn (a *Allocator) rename(inst *Inst) void {
+	if inst.dst > last_physical {
+		inst.dst = a.rep(inst.dst)
+	}
+	if inst.a > last_physical {
+		inst.a = a.rep(inst.a)
+	}
+	if inst.b > last_physical {
+		inst.b = a.rep(inst.b)
+	}
+	if inst.base > last_physical {
+		inst.base = a.rep(inst.base)
+	}
+	if inst.index > last_physical {
+		inst.index = a.rep(inst.index)
+	}
+}
+
+// Splitting.
+
+fn replace_reg(inst *Inst, from i64, to i64) void {
+	if inst.dst == from {
+		inst.dst = to
+	}
+	if inst.a == from {
+		inst.a = to
+	}
+	if inst.b == from {
+		inst.b = to
+	}
+	if inst.base == from {
+		inst.base = to
+	}
+	if inst.index == from {
+		inst.index = to
+	}
+}
+
+fn (a *Allocator) new_interval(like *Interval, stage i64) *Interval {
+	r := a.f.new_reg(like.is_vector)
+	v := &Interval{reg: r, is_vector: like.is_vector, stage: stage, home: like.home}
+	a.b.intervals = append(a.b.intervals, v)
+	a.reps = append(a.reps, r)
+	return v
+}
+
+// Gives a value a place in memory, or a way to compute it anew.
+fn (a *Allocator) give_home(v *Interval) void {
+	if v.home != nil {
+		return
+	}
+	home := &Home{slot: -1, ranges: v.ranges, is_vector: v.is_vector}
+	if remake := a.only_writer(v); remake != nil && can_remake(remake) {
+		home.remake = remake
+		home.remake_op = remake.op
+	} else {
+		a.homes = append(a.homes, home)
+	}
+	v.home = home
+}
+
+fn (a *Allocator) only_writer(v *Interval) *Inst {
+	var writer *Inst = nil
+	for _, ref := range v.refs {
+		if ref.inst.dst == v.reg && a.f.flags(ref.inst) & def_dst != 0 {
+			if writer != nil {
+				return nil
+			}
+			writer = ref.inst
+		}
+	}
+	return writer
+}
+
+fn can_remake(inst *Inst) bool {
+	return inst.op == op_constant || inst.op == op_address && inst.base == 0 && inst.index == 0
+}
+
+fn (a *Allocator) reload(v *Interval) *Inst {
+	if v.home.remake != nil {
+		from := v.home.remake
+		inst := &Inst{
+			op: v.home.remake_op, size: from.size, dst: v.reg, has_imm: from.has_imm, imm: from.imm, sym: from.sym,
+			disp: from.disp, slot: from.slot, is_mem: from.is_mem, name: from.name, is_tls: from.is_tls,
+		}
+		v.added = append(v.added, inst)
+		return inst
+	}
+	size := 8
+	if v.is_vector {
+		size = a.f.vector_bytes
+	}
+	inst := &Inst{op: op_reload, size: size, dst: v.reg, home: v.home}
+	v.added = append(v.added, inst)
+	return inst
+}
+
+fn (a *Allocator) spill(v *Interval) *Inst {
+	size := 8
+	if v.is_vector {
+		size = a.f.vector_bytes
+	}
+	inst := &Inst{op: op_spill, size: size, a: v.reg, home: v.home}
+	v.added = append(v.added, inst)
+	return inst
+}
+
+fn add_before(inst *Inst, added *Inst) void {
+	added.loc = inst.loc
+	added.chain = inst.prior
+	inst.prior = added
+}
+
+// Adds an instruction before all others that were added before inst. Another part
+// of the value may be loaded there, which is after it was stored.
+fn add_first(inst *Inst, added *Inst) void {
+	added.loc = inst.loc
+	if inst.prior == nil {
+		inst.prior = added
+		return
+	}
+	at := inst.prior
+	for at.chain != nil {
+		at = at.chain
+	}
+	at.chain = added
+}
+
+fn add_after(inst *Inst, added *Inst) void {
+	added.loc = inst.loc
+	added.chain = inst.later
+	inst.later = added
+}
+
+// Reports whether an instruction reads and writes a register.
+fn (a *Allocator) access(inst *Inst, r i64) (bool, bool) {
+	flags := a.f.flags(inst)
+	reads := inst.base == r || inst.index == r || inst.a == r && flags & use_a != 0 ||
+		inst.b == r && flags & use_b != 0 || inst.dst == r && flags & use_dst != 0
+	return reads, inst.dst == r && flags & def_dst != 0
+}
+
+fn (a *Allocator) split(v *Interval) void {
+	a.give_home(v)
+	for _, inst := range v.added {
+		inst.op = op_none
+	}
+	if v.stage < last_region_stage && a.split_by_regions(v) {
+		return
+	}
+	if v.stage < stage_block {
+		for i := 0; i < len(v.refs); {
+			k := i
+			for k < len(v.refs) && v.refs[k].block == v.refs[i].block {
+				k++
+			}
+			a.split_block(v, v.refs[i:k])
+			i = k
+		}
+		return
+	}
+	a.split_all(v, v.refs)
+}
+
+// Makes a part of v for the instructions of one block, or one for each instruction.
+fn (a *Allocator) split_block(v *Interval, refs []Ref) void {
+	if len(refs) == 1 {
+		a.split_all(v, refs)
+		return
+	}
+	part := a.new_interval(v, stage_block)
+	block := refs[0].block
+	first := refs[0].inst
+	reads, _ := a.access(first, v.reg)
+	from := first.pos + write_step
+	if reads {
+		reload := a.reload(part)
+		add_before(first, reload)
+		from = first.pos - 1
+		part.weight += block.weight
+	}
+	a.store_writes(v, part, refs)
+	last := refs[len(refs) - 1].inst
+	_, writes_last := a.access(last, v.reg)
+	to := last.pos + 1
+	if writes_last {
+		to = last.pos + write_step + 1
+	}
+	part.ranges = []Range{Range{from: from, to: to}}
+	a.take_refs(v, part, refs)
+	a.enqueue(part)
+}
+
+// Writes the value to memory after each instruction that writes the register,
+// if something may read it there.
+fn (a *Allocator) store_writes(v *Interval, part *Interval, refs []Ref) void {
+	if v.home.remake != nil {
+		return
+	}
+	for _, ref := range refs {
+		if _, writes := a.access(ref.inst, v.reg); writes {
+			add_after(ref.inst, a.spill(part))
+			part.weight += ref.block.weight
+		}
+	}
+}
+
+// Makes instructions use the register of a part instead of that of the whole.
+fn (a *Allocator) take_refs(v *Interval, part *Interval, refs []Ref) void {
+	for _, ref := range refs {
+		replace_reg(ref.inst, v.reg, part.reg)
+		part.weight += ref.block.weight
+		part.uses++
+		if ref.inst.op == op_copy {
+			other := ref.inst.a
+			if other == part.reg {
+				other = ref.inst.dst
+			}
+			if other != part.reg {
+				part.hints = append(part.hints, Hint{reg: other, weight: ref.block.weight})
+			}
+		}
+	}
+	part.refs = refs
+}
+
+fn (a *Allocator) split_all(v *Interval, refs []Ref) void {
+	for _, ref := range refs {
+		inst := ref.inst
+		if inst.op == op_use {
+			inst.op = op_none // Memory keeps the value.
+			inst.a = 0
+			continue
+		}
+		reads, writes := a.access(inst, v.reg)
+		if v.home.remake != nil && writes && !reads {
+			// The value is computed where it is needed.
+			if inst == v.home.remake {
+				inst.op = op_none
+				inst.dst = 0
+				continue
+			}
+		}
+		if v.home.remake == nil && !v.is_tiny {
+			if reads && !writes && inst.op == op_copy && inst.a == v.reg {
+				inst.op = op_reload
+				inst.size = 8
+				if v.is_vector {
+					inst.size = a.f.vector_bytes
+				}
+				inst.a = 0
+				inst.home = v.home
+				continue
+			}
+			if writes && !reads && inst.op == op_copy && inst.a != v.reg {
+				inst.op = op_spill
+				inst.size = 8
+				if v.is_vector {
+					inst.size = a.f.vector_bytes
+				}
+				inst.dst = 0
+				inst.home = v.home
+				continue
+			}
+			if reads && !writes && a.f.mach.isa.fold_slot(inst, v.reg, 0) {
+				inst.slot = 0
+				inst.home = v.home
+				continue
+			}
+		}
+		part := a.new_interval(v, stage_tiny)
+		part.is_tiny = true
+		from := inst.pos + write_step
+		to := inst.pos + 1
+		if reads {
+			add_before(inst, a.reload(part))
+			from = inst.pos - 1
+		} else if a.f.flags(inst) & early_dst != 0 {
+			from = inst.pos
+		}
+		if writes {
+			to = inst.pos + write_step + 1
+			if v.home.remake == nil {
+				add_after(inst, a.spill(part))
+			}
+		}
+		part.ranges = []Range{Range{from: from, to: to}}
+		a.take_refs(v, part, []Ref{ref})
+		a.enqueue(part)
+	}
+}
+
+// A block where a value is needed.
+type LiveBlock struct {
+	block      *MBlock
+	ranges     []Range // of the value in it
+	refs       []Ref
+	reads      f64 // how often it reads the value
+	writes     f64
+	killed     u64 // the registers that calls overwrite meanwhile
+	is_entered bool // The value comes from before the block.
+	is_left    bool // The value is needed after it.
+	preds      []i64 // the blocks before and after it among those with the value
+	succs      []i64
+}
+
+// Blocks that keep a value in one register.
+type Region struct {
+	reg         i64
+	has         []bool // by number of the live block
+	score       f64 // what it saves
+	writes_late bool // The value is written to memory when it leaves the blocks.
+}
+
+// Lists the blocks where the value is needed that v is or is a part of.
+fn (a *Allocator) live_blocks(v *Interval, whole []Range) []LiveBlock {
+	var out []LiveBlock
+	index := map[*MBlock]i64{}
+	blocks := a.f.blocks
+	low := 0
+	next_ref := 0
+	next_call := 0
+	calls := a.b.calls
+	for _, part := range whole {
+		high := len(blocks)
+		for low < high {
+			mid := (low + high) / 2
+			if blocks[mid].to <= part.from {
+				low = mid + 1
+			} else {
+				high = mid
+			}
+		}
+		for i := low; i < len(blocks) && blocks[i].from < part.to; i++ {
+			clip := Range{from: max(part.from, blocks[i].from), to: min(part.to, blocks[i].to)}
+			if n := len(out); n > 0 && out[n - 1].block == blocks[i] {
+				out[n - 1].ranges = append(out[n - 1].ranges, clip)
+				continue
+			}
+			index[blocks[i]] = len(out)
+			out = append(out, LiveBlock{block: blocks[i], ranges: []Range{clip}})
+		}
+	}
+	for i := range out {
+		b := &out[i]
+		b.is_entered = b.ranges[0].from == b.block.from
+		b.is_left = b.ranges[len(b.ranges) - 1].to == b.block.to
+		start := next_ref
+		for next_ref < len(v.refs) && v.refs[next_ref].block == b.block {
+			reads, writes := a.access(v.refs[next_ref].inst, v.reg)
+			if reads {
+				b.reads += b.block.weight
+			}
+			if writes {
+				b.writes += b.block.weight
+			}
+			next_ref++
+		}
+		b.refs = v.refs[start:next_ref]
+		for _, r := range b.ranges {
+			high := len(calls)
+			for next_call < high {
+				mid := (next_call + high) / 2
+				if calls[mid].pos < r.from {
+					next_call = mid + 1
+				} else {
+					high = mid
+				}
+			}
+			for k := next_call; k < len(calls) && calls[k].pos + write_step < r.to; k++ {
+				b.killed |= calls[k].kills
+			}
+		}
+		for _, to := range b.block.succs {
+			if k, ok := index[to]; ok && b.is_left && out[k].ranges[0].from == to.from {
+				b.succs = append(b.succs, k)
+				out[k].preds = append(out[k].preds, i)
+			}
+		}
+	}
+	return out
+}
+
+fn edge_weight(from *MBlock, to *MBlock) f64 {
+	if len(from.succs) == 1 {
+		return from.weight
+	}
+	if len(to.preds) == 1 {
+		return to.weight
+	}
+	return smaller(from.weight, to.weight)
+}
+
+fn (a *Allocator) is_free_in(v *Interval, r i64, ranges []Range) bool {
+	trial := Interval{ranges: ranges, is_vector: v.is_vector}
+	return !a.hits_fixed(&trial, r) && a.is_free(&trial, r)
+}
+
+// The end of a block, where a value can be loaded or stored for the next one.
+fn end_of(block *MBlock) Range {
+	return Range{from: block.insts[len(block.insts) - 1].pos - 1, to: block.to}
+}
+
+fn is_none(has []bool, list []i64) bool {
+	for _, i := range list {
+		if has[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_all(has []bool, list []i64) bool {
+	for _, i := range list {
+		if !has[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// Chooses the blocks that should keep v in register r.
+fn (a *Allocator) region_for(v *Interval, live []LiveBlock, is_done []bool, r i64) Region {
+	has := make([]bool, len(live))
+	out := Region{reg: r, has: has}
+	total := 0.0
+	for i := range live {
+		b := &live[i]
+		has[i] = !is_done[i] && b.killed & reg_bit(r) == 0 && a.is_free_in(v, r, b.ranges)
+		if has[i] {
+			total += b.reads
+		}
+	}
+	if total == 0.0 {
+		return out
+	}
+	for _ := range 12 {
+		is_changed := false
+		for i := range live {
+			if !has[i] {
+				continue
+			}
+			b := &live[i]
+			gain := b.reads
+			for _, from := range b.preds {
+				if !has[from] {
+					gain -= edge_weight(live[from].block, b.block)
+					if !is_none(has, b.preds) && !a.is_free_in(v, r, []Range{end_of(live[from].block)}) {
+						gain = -1.0e30
+					}
+				}
+			}
+			for _, to := range b.succs {
+				if has[to] && to != i {
+					gain += edge_weight(b.block, live[to].block)
+				}
+			}
+			if gain <= 0.0 {
+				has[i] = false
+				is_changed = true
+			}
+		}
+		if !is_changed {
+			break
+		}
+	}
+	// Blocks after the last use do not need the register.
+	is_needed := make([]bool, len(live))
+	var stack []i64
+	for i := range live {
+		if has[i] && live[i].reads > 0.0 {
+			is_needed[i] = true
+			stack = append(stack, i)
+		}
+	}
+	for len(stack) > 0 {
+		at := stack[len(stack) - 1]
+		stack = stack[:len(stack) - 1]
+		for _, from := range live[at].preds {
+			if has[from] && !is_needed[from] {
+				is_needed[from] = true
+				stack = append(stack, from)
+			}
+		}
+	}
+	out.has = is_needed
+	a.rate(v, live, &out)
+	return out
+}
+
+// Computes what a region saves, and how it best writes the value to memory.
+fn (a *Allocator) rate(v *Interval, live []LiveBlock, region *Region) void {
+	has := region.has
+	writes := 0.0
+	leaves := 0.0
+	uses := 0
+	count := 0
+	for i := range live {
+		b := &live[i]
+		if !has[i] {
+			continue
+		}
+		count++
+		uses += len(b.refs)
+		region.score += b.reads
+		writes += b.writes
+		if is_none(has, b.preds) {
+			if b.is_entered {
+				region.score -= b.block.weight
+			}
+		} else {
+			for _, from := range b.preds {
+				if !has[from] {
+					region.score -= live[from].block.weight
+					if !a.is_free_in(v, region.reg, []Range{end_of(live[from].block)}) {
+						region.score = -1.0e30
+					}
+				}
+			}
+		}
+		is_stored := false
+		for _, to := range b.succs {
+			if has[to] {
+				continue
+			}
+			next := live[to].block
+			if is_all(has, live[to].preds) {
+				leaves += edge_weight(b.block, next)
+				if !a.is_free_in(v, region.reg, []Range{Range{from: next.from, to: next.from + 1}}) {
+					leaves = 1.0e30
+				}
+			} else if !is_stored {
+				leaves += b.block.weight
+				is_stored = true
+			}
+		}
+	}
+	if count < 2 || uses < 2 {
+		region.score = -1.0
+		return
+	}
+	if v.home.remake == nil {
+		region.writes_late = leaves < writes
+		if region.writes_late {
+			region.score += writes - leaves
+		}
+	}
+}
+
+// Makes parts of v for groups of blocks that have a register for it, and parts
+// for the blocks that are left. Reports whether it did.
+fn (a *Allocator) split_by_regions(v *Interval) bool {
+	if len(v.refs) < 2 || v.refs[0].block == v.refs[len(v.refs) - 1].block {
+		return false
+	}
+	whole := v.ranges
+	if v.whole != nil {
+		whole = v.whole
+	}
+	live := a.live_blocks(v, whole)
+	if len(live) > max_region_blocks {
+		return false
+	}
+	is_done := make([]bool, len(live))
+	if v.whole != nil {
+		for i := range live {
+			part := Interval{ranges: v.needed}
+			is_done[i] = !part.covers(live[i].ranges[0].from)
+		}
+	}
+	is_split := false
+	for _ := range max_regions {
+		best := Region{}
+		for _, r := range a.candidates(v) {
+			if region := a.region_for(v, live, is_done, r); region.score > best.score {
+				best = region
+			}
+		}
+		if best.score <= 0.0 {
+			break
+		}
+		a.add_region(v, live, best, whole)
+		for i, has := range best.has {
+			is_done[i] = is_done[i] || has
+		}
+		is_split = true
+	}
+	if !is_split {
+		return false
+	}
+	for i := range live {
+		if !is_done[i] && len(live[i].refs) > 0 {
+			a.split_block(v, live[i].refs)
+		}
+	}
+	return true
+}
+
+const max_regions i64 = 4
+const max_region_blocks i64 = 1000
+
+fn (a *Allocator) add_region(v *Interval, live []LiveBlock, region Region, whole []Range) void {
+	has := region.has
+	part := a.new_interval(v, v.stage + 1)
+	var refs []Ref
+	var ends []Range
+	for i := range live {
+		if !has[i] {
+			continue
+		}
+		b := &live[i]
+		block := b.block
+		refs = append(refs, ...b.refs)
+		ranges := b.ranges
+		if is_none(has, b.preds) {
+			if b.is_entered {
+				first := block.insts[0]
+				add_before(first, a.reload(part))
+				part.weight += block.weight
+				ends = append(ends, Range{from: first.pos - 1, to: first.pos + 1})
+			}
+		} else {
+			for _, from := range b.preds {
+				if !has[from] {
+					end := end_of(live[from].block)
+					if !has_range(ends, end) {
+						last := live[from].block.insts[len(live[from].block.insts) - 1]
+						add_before(last, a.reload(part))
+						part.weight += live[from].block.weight
+						ends = append(ends, end)
+					}
+				}
+			}
+		}
+		if region.writes_late {
+			is_stored := false
+			for _, to := range b.succs {
+				if has[to] {
+					continue
+				}
+				next := live[to].block
+				if is_all(has, live[to].preds) {
+					start := Range{from: next.from, to: next.from + 1}
+					if !has_range(ends, start) {
+						add_first(next.insts[0], a.spill(part))
+						part.weight += next.weight
+						ends = append(ends, start)
+					}
+				} else if !is_stored {
+					add_first(block.insts[len(block.insts) - 1], a.spill(part))
+					part.weight += block.weight
+					is_stored = true
+				}
+			}
+		}
+		part.ranges = merge_ranges(part.ranges, ranges)
+	}
+	part.needed = part.ranges
+	part.whole = whole
+	slices.sort_func(ends, (x Range, y Range) i64 => x.from - y.from)
+	part.ranges = merge_ranges(part.ranges, ends)
+	if !region.writes_late {
+		a.store_writes(v, part, refs)
+	}
+	a.take_refs(v, part, refs)
+	a.enqueue(part)
+}
+
+fn has_range(list []Range, one Range) bool {
+	for _, r := range list {
+		if r.from == one.from && r.to == one.to {
+			return true
+		}
+	}
+	return false
+}
+
+fn (l *MLoop) contains(other *MLoop) bool {
+	for at := other; at != nil; at = at.outer {
+		if at == l {
+			return true
+		}
+	}
+	return false
+}
+
+// Assigns registers to the code of a function.
+fn (f *MFunc) allocate() void {
+	f.connect()
+	f.find_loops()
+	f.number_insts()
+	f.find_live_sets()
+	a := &Allocator{f: f, b: f.build_intervals()}
+	a.order = f.mach.general
+	a.vectors = f.mach.vectors
+	a.preserved = f.mach.isa.preserved(ir.conv_c)
+	a.kept = f.mach.isa.preserved(f.value.calling_conv())
+	a.bucket = max(256, f.end() / 256)
+	a.taken = make([][][]Segment, last_physical + 1)
+	a.reps = make([]i64, len(f.regs))
+	for i := range a.reps {
+		a.reps[i] = last_physical + 1 + i
+	}
+	a.join_copies()
+	a.find_refs()
+	for _, v := range a.b.intervals {
+		if v != nil && len(v.ranges) > 0 {
+			a.enqueue(v)
+		}
+	}
+	for len(a.queue) > 0 {
+		v := a.pop()
+		r := a.find_free(v)
+		if r == 0 {
+			r = a.evict(v)
+		}
+		if r != 0 {
+			a.assign(v, r)
+			continue
+		}
+		if v.is_tiny {
+			panic("no register for an instruction of " + f.value.name())
+		}
+		a.split(v)
+	}
+	a.place_homes()
+	a.rewrite()
+}
+
+// Gives values places in the frame. Two that are never needed at the same time
+// can have the same one.
+fn (a *Allocator) place_homes() void {
+	a.join_homes()
+	var used [][]Range
+	var slots []i64
+	var sizes []i64
+	for _, home := range a.homes {
+		if home.joined != nil {
+			continue
+		}
+		size := 8
+		if home.is_vector {
+			size = a.f.vector_bytes
+		}
+		found := -1
+		for i := max(0, len(used) - 64); i < len(used); i++ {
+			if sizes[i] == size && !overlap(used[i], home.ranges) {
+				found = i
+				break
+			}
+		}
+		if found < 0 {
+			found = len(used)
+			used = append(used, nil)
+			sizes = append(sizes, size)
+			slots = append(slots, a.f.new_slot(size, size))
+		}
+		used[found] = merge_ranges(used[found], home.ranges)
+		home.slot = slots[found]
+	}
+}
+
+fn (a *Allocator) final(r i64) i64 {
+	if r <= last_physical {
+		return r
+	}
+	v := a.b.intervals[r - last_physical - 1]
+	if v == nil {
+		return 0
+	}
+	return v.assigned
+}
+
+fn (a *Allocator) finish(inst *Inst) void {
+	inst.dst = a.final(inst.dst)
+	inst.a = a.final(inst.a)
+	inst.b = a.final(inst.b)
+	inst.base = a.final(inst.base)
+	inst.index = a.final(inst.index)
+	if inst.home != nil {
+		inst.slot = inst.home.group().slot + 1
+		inst.is_mem = true
+	}
+}
+
+// Returns the load and the store of an instruction that only copies a value from
+// one place in memory to another, or nil.
+fn (a *Allocator) memory_copy(inst *Inst) (*Inst, *Inst) {
+	load := inst
+	store := inst.later
+	if inst.op == op_spill {
+		load = inst.prior
+		store = inst
+	}
+	if load == nil || store == nil || load.op != op_reload || store.op != op_spill || store.a != load.dst ||
+		!is_virtual(load.dst) || !a.b.intervals[load.dst - last_physical - 1].is_tiny {
+		return nil, nil
+	}
+	if inst == load && (inst.prior != nil || store.chain != nil) || inst == store && (inst.later != nil || load.chain != nil) {
+		return nil, nil
+	}
+	return load, store
+}
+
+fn (h *Home) group() *Home {
+	at := h
+	for at.joined != nil {
+		at = at.joined
+	}
+	return at
+}
+
+type HomePair struct {
+	x      *Home
+	y      *Home
+	weight f64
+}
+
+// Gives values that are copied to each other in memory the same place, if they can have it.
+fn (a *Allocator) join_homes() void {
+	var pairs []HomePair
+	for _, block := range a.f.blocks {
+		for _, inst := range block.insts {
+			if inst.op != op_reload && inst.op != op_spill {
+				continue
+			}
+			if load, store := a.memory_copy(inst); load != nil && load.home != store.home {
+				pairs = append(pairs, HomePair{x: load.home, y: store.home, weight: block.weight})
+			}
+		}
+	}
+	slices.sort_stable_func(pairs, (x HomePair, y HomePair) i64 => {
+		if x.weight > y.weight {
+			return -1
+		}
+		if x.weight < y.weight {
+			return 1
+		}
+		return 0
+	})
+	for _, pair := range pairs {
+		x := pair.x.group()
+		y := pair.y.group()
+		if x == y || x.is_vector != y.is_vector || overlap(x.ranges, y.ranges) {
+			continue
+		}
+		x.ranges = merge_ranges(x.ranges, y.ranges)
+		y.joined = x
+	}
+}
+
+fn (a *Allocator) rewrite() void {
+	for _, block := range a.f.blocks {
+		out := make([]*Inst, 0, len(block.insts) + 4)
+		chain := (inst *Inst) void => {
+			start := len(out)
+			for at := inst; at != nil; at = at.chain {
+				if at.op != op_none {
+					a.finish(at)
+					out = append(out, at)
+				}
+			}
+			for i := range (len(out) - start) / 2 {
+				k := len(out) - 1 - i
+				out[start + i], out[k] = out[k], out[start + i]
+			}
+		}
+		for _, inst := range block.insts {
+			if inst.op == op_reload || inst.op == op_spill {
+				if load, store := a.memory_copy(inst); load != nil && load.home.group() == store.home.group() {
+					continue // It is there already.
+				}
+			}
+			chain(inst.prior)
+			a.finish(inst)
+			if inst.op != op_none && inst.op != op_use && !(inst.op == op_copy && inst.dst == inst.a) {
+				out = append(out, inst)
+			}
+			chain(inst.later)
+		}
+		block.insts = a.f.drop_moves(out)
+	}
+	changed := a.used
+	results := u64(0)
+	if a.kept != a.preserved {
+		// Calls of other functions change more than this one may.
+		for _, block := range a.f.blocks {
+			for _, inst := range block.insts {
+				changed |= inst.kills | inst.defs
+				if is_physical(inst.dst) {
+					changed |= reg_bit(inst.dst)
+				}
+				if inst.op == op_ret {
+					results |= inst.uses
+				}
+			}
+		}
+	}
+	a.f.saved_set = changed & a.kept & (results ^ 0xffffffffffffffff)
+}
+
+// A place in the frame that has the same value as a register.
+type Known struct {
+	slot i64
+	reg  i64
+}
+
+// Drops loads and stores of values at their places in the frame that change
+// nothing, stores that another one follows before anything reads the place, and
+// loads that nothing uses.
+fn (f *MFunc) drop_moves(insts []*Inst) []*Inst {
+	var known []Known
+	count := 0
+	for _, inst := range insts {
+		is_move := inst.home != nil && inst.is_mem && (inst.op == op_reload || inst.op == op_spill)
+		r := inst.dst
+		if inst.op == op_spill {
+			r = inst.a
+		}
+		if is_move && slices.contains(known, Known{slot: inst.slot, reg: r}) {
+			inst.op = op_none
+			count++
+			continue
+		}
+		gone := inst.defs | inst.kills
+		if is_physical(inst.dst) && f.flags(inst) & def_dst != 0 {
+			gone |= reg_bit(inst.dst)
+		}
+		if len(known) > 0 && (gone != 0 || inst.home != nil && inst.op != op_reload) {
+			kept := known[:0]
+			for _, k := range known {
+				if gone & reg_bit(k.reg) == 0 && (inst.home == nil || inst.op == op_reload || k.slot != inst.slot) {
+					kept = append(kept, k)
+				}
+			}
+			known = kept
+		}
+		if is_move && inst.size == 8 {
+			known = append(known, Known{slot: inst.slot, reg: r})
+		}
+	}
+	var pending []i64 // the places that are written later
+	dead := u64(0) // the registers that are written later
+	for i := len(insts) - 1; i >= 0; i-- {
+		inst := insts[i]
+		if inst.op == op_none {
+			continue
+		}
+		if inst.op == op_reload && dead & reg_bit(inst.dst) != 0 {
+			inst.op = op_none
+			count++
+			continue
+		}
+		dead = (dead | f.set_by(inst)) & (f.used_by(inst) ^ 0xffffffffffffffff)
+		if !inst.is_mem || inst.home == nil {
+			continue
+		}
+		if inst.op == op_spill {
+			if slices.contains(pending, inst.slot) {
+				inst.op = op_none
+				count++
+			} else {
+				pending = append(pending, inst.slot)
+			}
+			continue
+		}
+		for k, slot := range pending {
+			if slot == inst.slot {
+				pending[k] = pending[len(pending) - 1]
+				pending = pending[:len(pending) - 1]
+				break
+			}
+		}
+	}
+	if count == 0 {
+		return insts
+	}
+	kept := insts[:0]
+	for _, inst := range insts {
+		if inst.op != op_none {
+			kept = append(kept, inst)
+		}
+	}
+	return kept
+}
+
+fn (f *MFunc) set_by(inst *Inst) u64 {
+	if inst.target != nil || len(inst.table) > 0 {
+		return 0
+	}
+	if is_physical(inst.dst) && f.flags(inst) & def_dst != 0 {
+		return inst.defs | reg_bit(inst.dst)
+	}
+	return inst.defs
+}
+
+fn (f *MFunc) used_by(inst *Inst) u64 {
+	flags := f.flags(inst)
+	uses := inst.uses
+	if flags & use_dst != 0 && is_physical(inst.dst) {
+		uses |= reg_bit(inst.dst)
+	}
+	if flags & use_a != 0 && is_physical(inst.a) {
+		uses |= reg_bit(inst.a)
+	}
+	if flags & use_b != 0 && is_physical(inst.b) {
+		uses |= reg_bit(inst.b)
+	}
+	if is_physical(inst.base) {
+		uses |= reg_bit(inst.base)
+	}
+	if is_physical(inst.index) {
+		uses |= reg_bit(inst.index)
+	}
+	return uses
+}

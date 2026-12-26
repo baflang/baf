@@ -1,0 +1,932 @@
+// Instruction selection. It goes through each block from its end to its start,
+// so that an instruction is only made if something needs its result, and so
+// that the instruction that uses a value can do the work of the one that
+// computes it.
+
+import (
+	"baf/compiler/ir"
+	"slices"
+)
+
+// A register's worth of a value. Structs, arrays and wide integers have several.
+type Part struct {
+	t         *ir.Type
+	offset    i64
+	size      i64
+	is_vector bool
+}
+
+type Selector struct {
+	mach           *Machine
+	abi            Abi
+	f              *MFunc
+	func           *ir.Value
+	first          []i64 // the register of the first part of each value, by its slot
+	used           []bool // by the number of the register
+	parts          map[*ir.Type][]Part
+	epochs         []i64 // by the slot of an instruction: how often memory may have changed before it
+	cur            []*Inst // what the current instruction becomes
+	out            []*Inst // the block so far, from its end
+	block          *MBlock
+	blocks         []*MBlock // by the index of the IR's block
+	from           *ir.Block
+	at             *ir.Value
+	allocas        map[*ir.Value]i64 // the slots of the frame that they are
+	edges          []*MBlock // blocks for the moves of phis between two others
+	loc            *ir.Metadata
+	extra          *MBlock // another block, that the current instruction continues in
+	before_extra   []*Inst // what was made before it
+	result_address i64 // the register with the address for the result, or 0
+	keeps_loads    bool // Loads must stay where they are.
+}
+
+fn is_vector_type(t *ir.Type) bool {
+	return t.is_float() || t.is_vector()
+}
+
+fn add_parts(t *ir.Type, offset i64, out []Part) []Part {
+	switch t.kind() {
+	case .void_kind:
+		return out
+	case .struct_kind, .array_kind:
+		for i := range t.part_count() {
+			out = add_parts(t.part(i), offset + i64(t.part_offset(i)), out)
+		}
+		return out
+	case .integer_kind:
+		if t.int_width() > 64 {
+			word := t.context().int_type(64)
+			out = append(out, Part{t: word, offset: offset, size: 8})
+			return append(out, Part{t: word, offset: offset + 8, size: 8})
+		}
+	default:
+	}
+	return append(out, Part{t: t, offset: offset, size: i64(t.size()), is_vector: is_vector_type(t)})
+}
+
+fn (s *Selector) parts_of(t *ir.Type) []Part {
+	known := s.parts[t]
+	if known == nil && !t.is_void() {
+		known = add_parts(t, 0, nil)
+		s.parts[t] = known
+	}
+	return known
+}
+
+fn (s *Selector) part_count(t *ir.Type) i64 {
+	if !t.is_aggregate() && !t.is_integer() {
+		return 1
+	}
+	return len(s.parts_of(t))
+}
+
+fn (s *Selector) new_reg(is_vector bool) i64 {
+	s.used = append(s.used, false)
+	return s.f.new_reg(is_vector)
+}
+
+// Gives a value registers for its parts.
+fn (s *Selector) number(v *ir.Value) void {
+	v.set_slot(len(s.first))
+	if v.ty().is_void() {
+		s.first = append(s.first, 0)
+		return
+	}
+	first := 0
+	if v.ty().is_vector() {
+		s.f.vector_bytes = max(s.f.vector_bytes, i64(v.ty().size()))
+	}
+	if !v.ty().is_aggregate() && !(v.ty().is_integer() && v.ty().int_width() > 64) {
+		first = s.new_reg(is_vector_type(v.ty()))
+	} else {
+		for i, part := range s.parts_of(v.ty()) {
+			r := s.new_reg(part.is_vector)
+			if i == 0 {
+				first = r
+			}
+		}
+	}
+	s.first = append(s.first, first)
+}
+
+fn (s *Selector) add(inst *Inst) *Inst {
+	inst.loc = s.loc
+	s.cur = append(s.cur, inst)
+	return inst
+}
+
+// Moves what was made for an instruction to the block.
+fn (s *Selector) flush() void {
+	for i := len(s.cur) - 1; i >= 0; i-- {
+		s.out = append(s.out, s.cur[i])
+	}
+	s.cur = s.cur[:0]
+}
+
+// Returns the register that holds the result of an instruction, and whether something uses it.
+fn (s *Selector) result(v *ir.Value, part i64) (i64, bool) {
+	r := s.first[v.slot()] + part
+	return r, s.used[r - last_physical - 1]
+}
+
+fn (s *Selector) is_needed(v *ir.Value) bool {
+	first := s.first[v.slot()]
+	if first == 0 {
+		return false
+	}
+	for i := range s.part_count(v.ty()) {
+		if s.used[first + i - last_physical - 1] {
+			return true
+		}
+	}
+	return false
+}
+
+// A part of a value. It can be a constant, for which no register exists yet.
+type PartRef struct {
+	v    *ir.Value
+	part i64
+}
+
+// Returns how many parts come before one of an aggregate's.
+fn (s *Selector) parts_before(t *ir.Type, index i64) i64 {
+	if t.is_array() {
+		return index * s.part_count(t.elem())
+	}
+	total := 0
+	for i := range index {
+		total += s.part_count(t.part(i))
+	}
+	return total
+}
+
+fn (s *Selector) path_offset(t *ir.Type, path []i64) i64 {
+	total := 0
+	for _, index := range path {
+		total += s.parts_before(t, index)
+		t = t.part(index)
+	}
+	return total
+}
+
+// Finds where a part of a value comes from.
+fn (s *Selector) resolve(v *ir.Value, part i64) PartRef {
+	for v.is_instruction() {
+		switch v.opcode() {
+		case .extract_value:
+			agg := v.operand(0)
+			part += s.path_offset(agg.ty(), v.indices())
+			v = agg
+		case .insert_value:
+			from := s.path_offset(v.ty(), v.indices())
+			value := v.operand(1)
+			if part >= from && part < from + s.part_count(value.ty()) {
+				part -= from
+				v = value
+			} else {
+				v = v.operand(0)
+			}
+		case .freeze, .ptr_to_int, .int_to_ptr:
+			v = v.operand(0)
+		case .bitcast:
+			from := v.operand(0).ty()
+			if is_vector_type(from) != is_vector_type(v.ty()) || is_mask(from) {
+				return PartRef{v: v, part: part}
+			}
+			v = v.operand(0)
+		case .trunc:
+			if v.ty().int_width() < 8 || v.operand(0).ty().int_width() > 64 && part > 0 || v.ty().int_width() > 64 {
+				return PartRef{v: v, part: part}
+			}
+			v = v.operand(0)
+		case .call:
+			if v.called_intrinsic() != ir.id_expect {
+				return PartRef{v: v, part: part}
+			}
+			v = v.operand(0)
+		case .zext:
+			if v.ty().int_width() <= 64 || v.operand(0).ty().int_width() != 64 {
+				return PartRef{v: v, part: part}
+			}
+			if part > 0 {
+				return PartRef{v: v.operand(0).ty().zero(), part: 0}
+			}
+			v = v.operand(0)
+		case .lshr:
+			// The upper half of a number of 128 bits.
+			if !v.ty().is_integer() || v.ty().int_width() <= 64 || !v.operand(1).is_int(64) {
+				return PartRef{v: v, part: part}
+			}
+			if part > 0 {
+				return PartRef{v: v.ty().zero(), part: 0}
+			}
+			part = 1
+			v = v.operand(0)
+		default:
+			return PartRef{v: v, part: part}
+		}
+	}
+	if v.is_argument() {
+		return PartRef{v: v, part: part}
+	}
+	// Parts of constants are constants.
+	for v.ty().is_aggregate() {
+		t := v.ty()
+		for i := range t.part_count() {
+			count := s.part_count(t.part(i))
+			if part < count {
+				v = v.const_elem(i)
+				break
+			}
+			part -= count
+		}
+	}
+	return PartRef{v: v, part: part}
+}
+
+// Reports whether t is a vector of truth values, as a comparison of vectors gives.
+fn is_mask(t *ir.Type) bool {
+	return t.is_vector() && t.elem().is_integer() && t.elem().int_width() == 1
+}
+
+fn (s *Selector) mark(r i64) i64 {
+	s.used[r - last_physical - 1] = true
+	return r
+}
+
+// Returns a register with a part of a value.
+fn (s *Selector) use_part(v *ir.Value, part i64) i64 {
+	from := s.resolve(v, part)
+	if from.v.is_instruction() || from.v.is_argument() {
+		if from.v.is_op(.alloca) {
+			r := s.new_reg(false)
+			s.mark(r)
+			s.add(&Inst{op: op_address, size: 8, dst: r, slot: s.allocas[from.v] + 1, is_mem: true})
+			return r
+		}
+		return s.mark(s.first[from.v.slot()] + from.part)
+	}
+	return s.constant_reg(from.v, from.part)
+}
+
+fn (s *Selector) use(v *ir.Value) i64 {
+	return s.use_part(v, 0)
+}
+
+// Returns the bits of a constant if it is a number that fits a register.
+fn (s *Selector) constant_bits(v *ir.Value, part i64) (i64, bool) {
+	from := s.resolve(v, part)
+	switch from.v.kind() {
+	case .constant_int:
+		if from.part == 1 {
+			return i64(from.v.high_bits()), true
+		}
+		if from.v.ty().int_width() == 1 {
+			return i64(from.v.uint_value()), true // A truth value is 0 or 1 in a byte.
+		}
+		return from.v.int_value(), true
+	case .constant_zero, .undef, .poison:
+		return 0, !is_vector_type(from.v.ty())
+	default:
+		return 0, false
+	}
+}
+
+fn (s *Selector) constant_int(value i64) i64 {
+	r := s.new_reg(false)
+	s.mark(r)
+	s.add(&Inst{op: op_constant, size: 8, dst: r, has_imm: true, imm: value})
+	return r
+}
+
+fn (s *Selector) constant_reg(v *ir.Value, part i64) i64 {
+	if value, ok := s.constant_bits(v, part); ok {
+		return s.constant_int(value)
+	}
+	if is_vector_type(v.ty()) {
+		return s.mach.isa.vector_constant(s, v)
+	}
+	// The address of a function or variable.
+	r := s.new_reg(false)
+	s.mark(r)
+	sym, offset := split_address(v)
+	s.add(&Inst{op: op_address, size: 8, dst: r, sym: sym, disp: offset, is_mem: true})
+	return r
+}
+
+// Returns the variable or function and the offset that a constant address is made of.
+fn split_address(v *ir.Value) (*ir.Value, i64) {
+	offset := 0
+	for v.is_kind(.constant_expr) {
+		if v.operand_count() == 2 {
+			offset += v.operand(1).int_value()
+		}
+		v = v.operand(0)
+	}
+	return v, offset
+}
+
+fn (s *Selector) copy(to i64, from i64) void {
+	s.add(&Inst{op: op_copy, size: 8, dst: to, a: from})
+}
+
+// Reports whether the only user of an instruction can do its work instead,
+// where memory still is the same.
+fn (s *Selector) can_fold_load(v *ir.Value) bool {
+	return v.is_op(.load) && v.has_one_use() && v.inst_block() == s.from && !v.is_volatile() &&
+		s.epochs[v.slot()] == s.epochs[s.at.slot()]
+}
+
+fn changes_memory(v *ir.Value) bool {
+	switch v.opcode() {
+	case .store, .fence, .cmp_xchg, .atomic_rmw:
+		return true
+	case .load:
+		return v.is_volatile() || v.is_atomic()
+	case .call:
+		id := v.called_intrinsic()
+		return id == 0 || !ir.is_pure_intrinsic(id) && id != ir.id_fake_use && id != ir.id_lifetime_start &&
+			id != ir.id_lifetime_end && id != ir.id_frameaddress
+	default:
+		return false
+	}
+}
+
+// Machine code of a function, before registers are assigned.
+fn (m *Machine) select(func *ir.Value, order []*ir.Block) *MFunc {
+	f := &MFunc{value: func, mach: m, vector_bytes: 16}
+	s := &Selector{
+		mach: m, abi: m.isa.abi(), f: f, func: func, parts: m.parts, allocas: map[*ir.Value]i64{},
+		first: []i64{0}, epochs: []i64{0},
+	}
+	for i := range func.param_count() {
+		s.number(func.param(i))
+		s.epochs = append(s.epochs, 0)
+	}
+	s.blocks = make([]*MBlock, len(order))
+	for i, block := range order {
+		block.index = i
+		s.blocks[i] = &MBlock{}
+		epoch := 0
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			s.number(inst)
+			s.epochs = append(s.epochs, epoch)
+			if changes_memory(inst) {
+				epoch++
+			}
+			if inst.is_op(.alloca) {
+				size := i64(inst.alloca_type().size())
+				s.allocas[inst] = f.new_slot(size, max(inst.align(), 1))
+			}
+		}
+	}
+	s.mark_cold(order)
+	for i := len(order) - 1; i >= 0; i-- {
+		s.select_block(order[i], s.blocks[i], i == 0)
+	}
+	f.places = s.allocas
+	f.blocks = s.blocks
+	s.place_edges()
+	return f
+}
+
+// Finds the blocks that seldom run: those that end the program or call a
+// function that is marked as cold, those behind unlikely branches, and what
+// only leads to or comes from such blocks.
+fn (s *Selector) mark_cold(order []*ir.Block) void {
+	mark_side := (last *ir.Value, index i64) void => {
+		if to := last.successor(index); to.predecessor_count() == 1 {
+			s.block_of(to).is_cold = true
+		}
+	}
+	for i, block := range order {
+		last := block.last()
+		if last.is_op(.unreachable) {
+			s.blocks[i].is_cold = true
+		} else if last.is_op(.cond_br) && last.successor(0) != last.successor(1) {
+			if yes, no, ok := s.mach.branch_weights(last); ok {
+				if yes > 100 * no {
+					mark_side(last, 1)
+				} else if no > 100 * yes {
+					mark_side(last, 0)
+				}
+			}
+			if cond := last.condition(); cond.called_intrinsic() == ir.id_expect {
+				if cond.operand(1).is_zero() {
+					mark_side(last, 0)
+				} else {
+					mark_side(last, 1)
+				}
+			}
+		}
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if inst.is_op(.call) && (inst.call_has_attr(s.mach.cold) ||
+				inst.called().is_function() && inst.called().has_attr(s.mach.cold)) {
+				s.blocks[i].is_cold = true
+				break
+			}
+		}
+	}
+	for i := len(order) - 1; i > 0; i-- {
+		targets := order[i].targets()
+		all_cold := len(targets) > 0
+		for _, to := range targets {
+			all_cold = all_cold && s.block_of(to).is_cold
+		}
+		if all_cold {
+			s.blocks[i].is_cold = true
+		}
+	}
+	for i := 1; i < len(order); i++ {
+		all_cold := true
+		for _, from := range order[i].predecessors() {
+			// Blocks that nothing leads to have no place in the order.
+			if from.index >= 0 && from.index < len(order) && order[from.index] == from {
+				all_cold = all_cold && s.block_of(from).is_cold
+			}
+		}
+		if all_cold {
+			s.blocks[i].is_cold = true
+		}
+	}
+	s.blocks[0].is_cold = false
+}
+
+fn (s *Selector) select_block(from *ir.Block, to *MBlock, is_entry bool) void {
+	s.from = from
+	s.block = to
+	s.out = make([]*Inst, 0, 16)
+	s.cur = s.cur[:0]
+	last := from.last()
+	s.at = last
+	s.loc = last.debug_loc()
+	s.terminator(last)
+	s.flush()
+	for inst := last.prev_inst(); inst != nil && !inst.is_op(.phi); inst = inst.prev_inst() {
+		s.at = inst
+		s.loc = inst.debug_loc()
+		s.mach.isa.instruction(s, inst)
+		s.flush()
+	}
+	if is_entry {
+		s.loc = nil
+		s.arguments()
+		s.flush()
+	}
+	for i := range len(s.out) / 2 {
+		k := len(s.out) - 1 - i
+		s.out[i], s.out[k] = s.out[k], s.out[i]
+	}
+	to.insts = s.out
+}
+
+fn (s *Selector) block_of(b *ir.Block) *MBlock {
+	return s.blocks[b.index]
+}
+
+type Move struct {
+	to   i64
+	from PartRef
+}
+
+// Emits the moves of values to the phis of a block that is reached from the
+// current one.
+fn (s *Selector) phi_moves(to *ir.Block) void {
+	var moves []Move
+	for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		value := phi.incoming_from(s.from)
+		if value == nil || phi.is_unused() {
+			continue
+		}
+		first := s.first[phi.slot()]
+		for i := range s.part_count(phi.ty()) {
+			from := s.resolve(value, i)
+			if from.v.is_undef() || from.v == phi && from.part == i {
+				continue
+			}
+			moves = append(moves, Move{to: first + i, from: from})
+		}
+	}
+	if len(moves) == 0 {
+		return
+	}
+	// All moves happen at once, so one that others would overwrite the source
+	// of reads it first.
+	written := map[i64]bool{}
+	source := (m Move) i64 => {
+		if m.from.v.is_instruction() && !m.from.v.is_op(.alloca) || m.from.v.is_argument() {
+			return s.first[m.from.v.slot()] + m.from.part
+		}
+		return 0
+	}
+	is_apart := true
+	if len(moves) > 1 {
+		for _, m := range moves {
+			if r := source(m); r != 0 && written[r] {
+				is_apart = false
+			}
+			written[m.to] = true
+		}
+	}
+	if is_apart {
+		for _, m := range moves {
+			s.move_to(m.to, m.from)
+		}
+		return
+	}
+	saved := make([]i64, len(moves))
+	for i, m := range moves {
+		if r := source(m); r != 0 && written[r] {
+			saved[i] = s.mark(s.new_reg(s.f.is_vector(m.to)))
+			s.copy(saved[i], s.mark(r))
+		}
+	}
+	for i, m := range moves {
+		if saved[i] != 0 {
+			s.copy(m.to, saved[i])
+		} else {
+			s.move_to(m.to, m.from)
+		}
+	}
+}
+
+// Puts a part of a value into a register.
+fn (s *Selector) move_to(to i64, from PartRef) void {
+	if value, ok := s.constant_bits(from.v, from.part); ok {
+		s.add(&Inst{op: op_constant, size: 8, dst: to, has_imm: true, imm: value})
+		return
+	}
+	s.copy(to, s.use_part(from.v, from.part))
+}
+
+fn has_phis(b *ir.Block) bool {
+	return b.first() != nil && b.first().is_op(.phi)
+}
+
+// Returns the block to go to on the way to another, which can be one of its own
+// for moves.
+fn (s *Selector) edge_to(to *ir.Block) *MBlock {
+	if !has_phis(to) {
+		return s.block_of(to)
+	}
+	if len(s.from.targets()) == 1 {
+		s.phi_moves(to)
+		return s.block_of(to)
+	}
+	kept := s.cur
+	s.cur = nil
+	s.phi_moves(to)
+	moves := s.cur
+	s.cur = kept
+	if len(moves) == 0 {
+		return s.block_of(to)
+	}
+	moves = append(moves, &Inst{op: op_jump, target: s.block_of(to), loc: s.loc})
+	edge := &MBlock{insts: moves}
+	edge.preds = []*MBlock{s.block, s.block_of(to)} // where it belongs, for place_edges
+	s.edges = append(s.edges, edge)
+	return edge
+}
+
+// Puts the blocks of edges into the function. One on the way back to the start
+// of a loop follows the block that it comes from.
+fn (s *Selector) place_edges() void {
+	if len(s.edges) == 0 {
+		return
+	}
+	after := map[*MBlock][]*MBlock{}
+	for _, edge := range s.edges {
+		for _, end := range edge.preds {
+			edge.is_cold = edge.is_cold || end != nil && end.is_cold
+		}
+		after[edge.preds[0]] = append(after[edge.preds[0]], edge)
+	}
+	blocks := make([]*MBlock, 0, len(s.f.blocks) + len(s.edges))
+	for _, block := range s.f.blocks {
+		blocks = append(blocks, block)
+		blocks = append(blocks, ...after[block])
+	}
+	s.f.blocks = blocks
+}
+
+fn (s *Selector) terminator(v *ir.Value) void {
+	switch v.opcode() {
+	case .br:
+		target := s.edge_to(v.successor(0))
+		s.add(&Inst{op: op_jump, target: target})
+	case .cond_br:
+		yes := v.successor(0)
+		no := v.successor(1)
+		if value, ok := s.constant_bits(v.operand(0), 0); ok || yes == no {
+			if ok && value & 1 == 0 {
+				yes = no
+			}
+			target := s.edge_to(yes)
+			s.add(&Inst{op: op_jump, target: target})
+			return
+		}
+		target := s.edge_to(yes)
+		other := s.edge_to(no)
+		s.mach.isa.branch(s, v.operand(0), target, other)
+	case .switch_op:
+		s.switch_op(v)
+	case .ret:
+		s.ret(v)
+	case .unreachable:
+		// The end of the code must not be reached. After a call that does not
+		// return, the trap also keeps its return address inside of the function.
+		s.add(&Inst{op: op_trap})
+	default:
+		panic("an instruction that cannot end a block")
+	}
+}
+
+type SwitchCase struct {
+	value  i64
+	target *MBlock
+}
+
+fn (s *Selector) switch_op(v *ir.Value) void {
+	otherwise := s.edge_to(v.successor(0))
+	cases := make([]SwitchCase, 0, v.successor_count() - 1)
+	for i := 1; i < v.successor_count(); i++ {
+		cases = append(cases, SwitchCase{value: v.operand(i).int_value(), target: s.edge_to(v.successor(i))})
+	}
+	slices.sort_func(cases, compare_cases)
+	if len(cases) == 0 {
+		s.add(&Inst{op: op_jump, target: otherwise})
+		return
+	}
+	// The value is compared as one of 64 bits.
+	r := s.mach.isa.extended(s, v.operand(0), true)
+	s.switch_range(r, cases, otherwise)
+	s.finish_extra()
+	if s.before_extra != nil {
+		s.cur = s.before_extra
+		s.before_extra = nil
+		s.extra = nil
+	}
+}
+
+// Chooses among cases in order of their values. The first instructions of the
+// choice go to the current block, and others to new ones.
+fn (s *Selector) switch_range(r i64, cases []SwitchCase, otherwise *MBlock) void {
+	span := u64(cases[len(cases) - 1].value) - u64(cases[0].value)
+	if len(cases) >= 4 && span < u64(len(cases)) * 5 {
+		s.jump_table(r, cases, otherwise, i64(span))
+		return
+	}
+	if len(cases) <= 3 {
+		// One comparison after the other.
+		for i, c := range cases {
+			next := otherwise
+			if i < len(cases) - 1 {
+				next = &MBlock{}
+			}
+			s.mach.isa.compare_branch(s, r, c.value, true, c.target, next)
+			if i < len(cases) - 1 {
+				s.start_extra(next)
+			}
+		}
+		return
+	}
+	mid := len(cases) / 2
+	low := &MBlock{}
+	high := &MBlock{}
+	s.mach.isa.compare_branch(s, r, cases[mid].value, false, low, high)
+	s.start_extra(low)
+	s.switch_range(r, cases[:mid], otherwise)
+	s.start_extra(high)
+	s.switch_range(r, cases[mid:], otherwise)
+}
+
+// Continues with another block, which follows the current one.
+fn (s *Selector) start_extra(next *MBlock) void {
+	s.finish_extra()
+	s.cur = nil
+	s.extra = next
+	next.preds = []*MBlock{s.block, nil}
+	s.edges = append(s.edges, next)
+}
+
+fn (s *Selector) finish_extra() void {
+	if s.extra == nil {
+		s.before_extra = s.cur
+	} else {
+		s.extra.insts = s.cur
+	}
+}
+
+fn (s *Selector) jump_table(r i64, cases []SwitchCase, otherwise *MBlock, span i64) void {
+	table := make([]*MBlock, span + 1)
+	for i := range table {
+		table[i] = otherwise
+	}
+	for _, c := range cases {
+		table[c.value - cases[0].value] = c.target
+	}
+	inside := &MBlock{}
+	index := s.mach.isa.table_index(s, r, cases[0].value, span, inside, otherwise)
+	s.start_extra(inside)
+	s.mach.isa.table_jump(s, index, table)
+}
+
+fn compare_cases(a SwitchCase, b SwitchCase) i64 {
+	if a.value < b.value {
+		return -1
+	}
+	if a.value > b.value {
+		return 1
+	}
+	return 0
+}
+
+// An operand in memory.
+type Mem struct {
+	base   i64
+	index  i64
+	scale  i64
+	disp   i64
+	sym    *ir.Value
+	slot   i64 // a place in the frame plus 1, or 0
+	is_tls bool
+}
+
+fn (inst *Inst) at(m Mem) *Inst {
+	inst.base = m.base
+	inst.index = m.index
+	inst.scale = m.scale
+	inst.disp = m.disp
+	inst.sym = m.sym
+	inst.slot = m.slot
+	inst.is_tls = m.is_tls
+	inst.is_mem = true
+	return inst
+}
+
+const max_displacement i64 = 0x3fffffff
+
+// What an address is made of while it is taken apart.
+type AddressParts struct {
+	mem   Mem
+	index *ir.Value // which mem.scale multiplies
+	rest  *ir.Value // the part that is left, or nil
+}
+
+// Takes one step of the computation of an address into its parts. Reports
+// whether that worked.
+fn (s *Selector) absorb(a *AddressParts, v *ir.Value, size i64) bool {
+	if v.is_op(.gep) {
+		t := v.gep_type()
+		disp := 0
+		var index *ir.Value = nil
+		scale := 0
+		for i := 1; i < v.operand_count(); i++ {
+			step := v.operand(i)
+			unit := 0
+			if i == 1 {
+				unit = i64(t.size())
+			} else if step.is_const_int() {
+				disp += i64(t.part_offset(step.int_value()))
+				t = t.part(step.int_value())
+				continue
+			} else {
+				t = t.elem()
+				unit = i64(t.size())
+			}
+			if step.is_const_int() {
+				disp += step.int_value() * unit
+				continue
+			}
+			if index != nil {
+				return false
+			}
+			index = step
+			scale = unit
+		}
+		disp += a.mem.disp
+		if disp > max_displacement || disp < 0 - max_displacement {
+			return false
+		}
+		if index != nil {
+			if a.index != nil || size == 0 && v.inst_block() != s.from || index.ty().int_width() != 64 ||
+				!s.mach.isa.can_scale(scale, size) {
+				return false
+			}
+			a.index = index
+			a.mem.scale = scale
+		}
+		a.mem.disp = disp
+		a.rest = v.operand(0)
+		return true
+	}
+	if v.is_op(.add) && v.ty().int_width() == 64 {
+		step := v.operand(1)
+		if step.is_const_int() {
+			disp := a.mem.disp + step.int_value()
+			if disp > max_displacement || disp < 0 - max_displacement {
+				return false
+			}
+			a.mem.disp = disp
+			a.rest = v.operand(0)
+			return true
+		}
+		if a.index == nil && (size > 0 || v.inst_block() == s.from) && s.mach.isa.can_scale(1, size) {
+			a.index = step
+			a.mem.scale = 1
+			a.rest = v.operand(0)
+			return true
+		}
+	}
+	return false
+}
+
+// Returns the operand for what is at an address. Its size in bytes is 0 if
+// only the address itself matters.
+fn (s *Selector) address(ptr *ir.Value, size i64) Mem {
+	a := &AddressParts{rest: ptr}
+	a.mem.is_tls = ptr.ty().is_pointer() && ptr.ty().address_space() == 257
+	return s.finish_address(a, size)
+}
+
+fn (s *Selector) finish_address(a *AddressParts, size i64) Mem {
+	for {
+		from := s.resolve(a.rest, 0)
+		if from.part != 0 {
+			break // It is one of the results of an instruction.
+		}
+		a.rest = from.v
+		if !a.rest.is_instruction() || !s.absorb(a, a.rest, size) {
+			break
+		}
+	}
+	m := a.mem
+	rest := a.rest
+	if a.index != nil {
+		m.index = s.use(a.index)
+	}
+	if rest.is_op(.alloca) {
+		m.slot = s.allocas[rest] + 1
+	} else if value, ok := s.constant_bits(rest, 0); ok {
+		if value + m.disp >= 0 && value + m.disp <= max_displacement {
+			m.disp += value
+		} else {
+			m.base = s.constant_int(value)
+		}
+	} else if rest.is_constant() {
+		sym, offset := split_address(rest)
+		m.sym = sym
+		m.disp += offset
+	} else {
+		m.base = s.use(rest)
+	}
+	return s.mach.isa.fit_address(s, m, size)
+}
+
+// Computes the address of a gep into a register.
+fn (s *Selector) gep(v *ir.Value, to i64) void {
+	a := &AddressParts{rest: v}
+	if s.absorb(a, v, 0) {
+		s.add((&Inst{op: op_address, size: 8, dst: to}).at(s.finish_address(a, 0)))
+		return
+	}
+	// One index after the other.
+	t := v.gep_type()
+	m := Mem{base: s.use(v.operand(0))}
+	for i := 1; i < v.operand_count(); i++ {
+		step := v.operand(i)
+		if i > 1 {
+			if step.is_const_int() {
+				m.disp += i64(t.part_offset(step.int_value()))
+				t = t.part(step.int_value())
+				continue
+			}
+			t = t.elem()
+		}
+		unit := i64(t.size())
+		if step.is_const_int() {
+			m.disp += step.int_value() * unit
+			continue
+		}
+		if m.index != 0 {
+			sum := s.mark(s.new_reg(false))
+			s.add((&Inst{op: op_address, size: 8, dst: sum}).at(s.mach.isa.fit_address(s, m, 0)))
+			m = Mem{base: sum}
+		}
+		m.index = s.mach.isa.extended(s, step, true)
+		m.scale = 1
+		if s.mach.isa.can_scale(unit, 0) {
+			m.scale = unit
+		} else {
+			m.index = s.mach.isa.multiple(s, m.index, unit)
+		}
+	}
+	if m.disp > max_displacement || m.disp < 0 - max_displacement {
+		sum := s.mark(s.new_reg(false))
+		disp := s.constant_int(m.disp)
+		m.disp = 0
+		s.add((&Inst{op: op_address, size: 8, dst: sum}).at(s.mach.isa.fit_address(s, m, 0)))
+		m = Mem{base: sum, index: disp, scale: 1}
+	}
+	s.add((&Inst{op: op_address, size: 8, dst: to}).at(s.mach.isa.fit_address(s, m, 0)))
+}

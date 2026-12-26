@@ -1,0 +1,235 @@
+import "strings"
+
+// Returns the register with a name such as x3, w3, sp or q0 and the size of
+// what it names, or 0 if it is none.
+fn arm_parse_register(text str) (i64, i64) {
+	if text == "sp" {
+		return arm_sp, 8
+	}
+	if text == "xzr" {
+		return arm_sp, 8 // which has the same number
+	}
+	if text == "wzr" {
+		return arm_sp, 4
+	}
+	if len(text) < 2 || !is_digits(text[1:]) {
+		return 0, 0
+	}
+	number := decimal(text[1:])
+	switch text[0] {
+	case 'x':
+		return x0 + number, 8
+	case 'w':
+		return x0 + number, 4
+	case 'd':
+		return v0 + number, 8
+	case 'q':
+		return v0 + number, 16
+	default:
+		return 0, 0
+	}
+}
+
+fn (a *Assembler) arm_register(text str) i64 {
+	r, _ := arm_parse_register(text)
+	if r == 0 {
+		a.fail("expected a register")
+	}
+	return number_of(r)
+}
+
+fn (a *Assembler) arm_number(text str) i64 {
+	return a.number(strings.trim_prefix(text, "#"))
+}
+
+const arm_conditions [16]str = [16]str{
+	"eq", "ne", "hs", "lo", "mi", "pl", "vs", "vc", "hi", "ls", "ge", "lt", "gt", "le", "al", "nv",
+}
+
+fn (a *Assembler) arm_target(name str, kind RelocKind, word i64) void {
+	a.e.relocs = append(a.e.relocs, Reloc{at: 0, kind: kind, name: name})
+	a.e.word32(word)
+}
+
+// Encodes ldr, str, ldp and stp, given how many registers come first.
+fn (a *Assembler) arm_transfer(args []str, count i64, is_load bool) void {
+	e := a.e
+	r, size := arm_parse_register(args[0])
+	if r == 0 {
+		a.fail("expected a register")
+	}
+	place := args[count]
+	is_before := strings.has_suffix(place, "!")
+	place = strings.trim_suffix(place, "!")
+	if !strings.has_prefix(place, "[") || !strings.has_suffix(place, "]") {
+		a.fail("expected an address")
+	}
+	parts := split_operands(place[1:len(place) - 1])
+	base := a.arm_register(parts[0])
+	is_after := len(args) > count + 1
+	offset := 0
+	if is_after {
+		offset = a.arm_number(args[count + 1])
+	} else if len(parts) == 2 && parts[1][0] == '#' {
+		offset = a.arm_number(parts[1])
+	}
+	if count == 1 {
+		word := arm_load_word(size)
+		if is_vector_register(r) {
+			word = arm_vector_load_word(size)
+		}
+		if !is_load {
+			word ^= 0x400000
+		}
+		if len(parts) == 2 && parts[1][0] != '#' {
+			e.registers(word & 0xfeffffff | 0x206800, number_of(r), base, a.arm_register(parts[1]))
+		} else if offset < 0 || offset % size != 0 || offset / size > 4095 || is_before || is_after {
+			a.fail("an offset without an encoding")
+		} else {
+			e.registers(word | offset / size << 10, number_of(r), base, 0)
+		}
+		return
+	}
+	word := 0x29000000
+	if is_vector_register(r) {
+		word = 0x2d000000 | (log2(u64(size)) - 2) << 30
+	} else if size == 8 {
+		word = 0xa9000000
+	}
+	if is_after {
+		word ^= 0x01800000
+	} else if is_before {
+		word |= 0x00800000
+	}
+	if is_load {
+		word |= 0x400000
+	}
+	if offset % size != 0 || offset / size > 63 || offset / size < -64 {
+		a.fail("an offset without an encoding")
+	}
+	e.registers(word | (offset / size & 0x7f) << 15 | a.arm_register(args[1]) << 10, number_of(r), base, 0)
+}
+
+fn (a *Assembler) arm_arithmetic(name str, args []str) void {
+	e := a.e
+	first, size := arm_parse_register(args[0])
+	d := number_of(first)
+	rest := args[1:]
+	if name == "cmp" {
+		d = zero_number
+		rest = args
+	}
+	n := a.arm_register(rest[0])
+	last := rest[1]
+	wide := width_bit(size)
+	if strings.has_prefix(last, ":lo12:") {
+		a.arm_target(last[6:], .arm_low12_add, 0x91000000 | n << 5 | d)
+		return
+	}
+	if last[0] == '#' {
+		value := a.arm_number(last)
+		if name == "and" {
+			bits, ok := logical_bits(value, size)
+			if !ok {
+				a.fail("an immediate without an encoding")
+			}
+			e.registers(0x12000000 | wide | bits, d, n, 0)
+			return
+		}
+		if value < 0 || value > 4095 {
+			a.fail("an immediate without an encoding")
+		}
+		word := 0x11000000
+		if name == "sub" {
+			word = 0x51000000
+		} else if name == "cmp" {
+			word = 0x71000000
+		}
+		e.registers(word | wide | value << 10, d, n, 0)
+		return
+	}
+	word := 0x0b000000
+	switch name {
+	case "sub":
+		word = 0x4b000000
+	case "cmp":
+		word = 0x6b000000
+	case "and":
+		word = 0x0a000000
+	default:
+	}
+	e.registers(word | wide, d, n, a.arm_register(last))
+}
+
+fn arm_assemble(a *Assembler, name str, args []str) void {
+	e := a.e
+	switch name {
+	case "ret":
+		e.word32(0xd65f03c0)
+	case "nop":
+		e.word32(0xd503201f)
+	case "svc":
+		e.word32(0xd4000001 | a.arm_number(args[0]) << 5)
+	case "brk":
+		e.word32(0xd4200000 | a.arm_number(args[0]) << 5)
+	case "blr":
+		e.registers(0xd63f0000, 0, a.arm_register(args[0]), 0)
+	case "br":
+		e.registers(0xd61f0000, 0, a.arm_register(args[0]), 0)
+	case "bl":
+		a.arm_target(args[0], .arm_call26, 0x94000000)
+	case "b":
+		a.arm_target(args[0], .arm_call26, 0x14000000)
+	case "cbz", "cbnz":
+		r, size := arm_parse_register(args[0])
+		word := 0x34000000 | width_bit(size)
+		if name == "cbnz" {
+			word |= 0x01000000
+		}
+		a.arm_target(args[1], .arm_branch19, word | number_of(r))
+	case "adrp":
+		a.arm_target(args[1], .arm_page21, 0x90000000 | a.arm_register(args[0]))
+	case "mrs":
+		if args[1] != "tpidr_el0" {
+			a.fail("unknown system register")
+		}
+		e.word32(0xd53bd040 | a.arm_register(args[0]))
+	case "msr":
+		if args[0] != "tpidr_el0" {
+			a.fail("unknown system register")
+		}
+		e.word32(0xd51bd040 | a.arm_register(args[1]))
+	case "mov":
+		to, size := arm_parse_register(args[0])
+		if args[1][0] == '#' {
+			value := a.arm_number(args[1])
+			if size == 4 {
+				value &= 0xffffffff
+			}
+			e.arm_constant(number_of(to), value)
+			return
+		}
+		from := a.arm_register(args[1])
+		if args[0] == "sp" || args[1] == "sp" {
+			e.registers(0x91000000, number_of(to), from, 0)
+		} else {
+			e.registers(0x2a000000 | width_bit(size), number_of(to), zero_number, from)
+		}
+	case "add", "sub", "and", "cmp":
+		a.arm_arithmetic(name, args)
+	case "ldr", "str":
+		a.arm_transfer(args, 1, name == "ldr")
+	case "ldp", "stp":
+		a.arm_transfer(args, 2, name == "ldp")
+	default:
+		if strings.has_prefix(name, "b.") {
+			for i, known := range arm_conditions {
+				if known == name[2:] {
+					a.arm_target(args[0], .arm_branch19, 0x54000000 | i)
+					return
+				}
+			}
+		}
+		a.fail("unknown instruction")
+	}
+}

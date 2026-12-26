@@ -1,0 +1,638 @@
+import "math"
+
+pub type ValueKind enum u8 {
+	argument
+	function
+	global_variable
+	constant_expr // a pointer at an offset, or the integer of a pointer
+	constant_aggregate // a struct, array or vector
+	constant_bytes // an array of bytes
+	constant_int
+	constant_fp
+	constant_zero // of a pointer or an aggregate
+	undef
+	poison
+	inline_asm
+	instruction
+}
+
+// An argument of an instruction or constant. It is in the list of the uses of
+// its value.
+pub type Use struct {
+	value  *Value
+	holder *Value
+	after  *Use
+	before *Use
+}
+
+type MetadataEntry struct {
+	kind u32
+	node *Metadata
+}
+
+// A value, including functions, global variables and instructions.
+pub type Value struct {
+	tag      ValueKind
+	code     Opcode
+	flags    u16
+	order    Ordering
+	fail     Ordering // of a compare_exchange that fails
+	tail     TailCall
+	pred     u8 // of a comparison
+	conv     u8 // of a call or function
+	space    i32 // free for the pass that runs
+	bytes    i64 // the alignment, or 0
+	t        *Type
+	label    str
+	args     []Use
+	uses     *Use
+	number   u64 // the bits of a constant number, or free for the pass that runs
+	high     u64 // the upper bits of an integer wider than 64 bits
+	aux      *Type // that a gep steps over, of a call's function, or that an alloca holds
+	home     *Block
+	after    *Value
+	before   *Value
+	blocks_  []*Block // that a terminator goes to, or that a phi's values come from
+	path     []i64 // of an extractvalue or insertvalue
+	metadata []MetadataEntry
+	loc      *Metadata
+	attrs    []*Attribute // of a call
+	info     *Global // of a function, a variable or inline assembly
+}
+
+const flag_volatile u16 = 1
+const flag_in_bounds u16 = 2
+const flag_no_signed_wrap u16 = 4
+const flag_no_unsigned_wrap u16 = 8
+const flag_linked u16 = 16 // The uses of a constant's parts are known.
+
+pub type Block struct {
+	label     str
+	func      *Value
+	head      *Value
+	tail      *Value
+	after     *Block
+	before    *Block
+	edges     []*Value // the terminators that go here, once for each way
+	// Free for the pass that runs.
+	pub index i64
+	pub mark  i64
+}
+
+// Uses.
+
+fn (u *Use) link(value *Value, holder *Value) void {
+	u.value = value
+	u.holder = holder
+	u.before = nil
+	u.after = nil
+	if value == nil || !value.has_uses() {
+		return
+	}
+	u.after = value.uses
+	if value.uses != nil {
+		value.uses.before = u
+	}
+	value.uses = u
+}
+
+fn (u *Use) unlink() void {
+	value := u.value
+	if value == nil || !value.has_uses() {
+		return
+	}
+	if u.before != nil {
+		u.before.after = u.after
+	} else {
+		value.uses = u.after
+	}
+	if u.after != nil {
+		u.after.before = u.before
+	}
+	u.before = nil
+	u.after = nil
+}
+
+// Reports whether the uses of v are known. Those of plain constants are not,
+// since functions share them.
+fn (v *Value) has_uses() bool {
+	switch v.tag {
+	case .argument, .function, .global_variable, .instruction:
+		return true
+	case .constant_expr, .constant_aggregate:
+		return v.flags & flag_linked != 0
+	default:
+		return false
+	}
+}
+
+fn (v *Value) set_args(values []*Value) void {
+	for i := range v.args {
+		v.args[i].unlink()
+	}
+	v.args = make([]Use, len(values))
+	for i, value := range values {
+		v.args[i].link(value, v)
+	}
+}
+
+fn (v *Value) append_arg(value *Value) void {
+	if len(v.args) == cap(v.args) {
+		// The uses move, so they leave their lists for a moment.
+		values := make([]*Value, len(v.args))
+		for i := range v.args {
+			values[i] = v.args[i].value
+			v.args[i].unlink()
+		}
+		grown := make([]Use, len(values), 2 * len(values) + 2)
+		v.args = grown
+		for i, value_ := range values {
+			v.args[i].link(value_, v)
+		}
+	}
+	v.args = append(v.args, Use{})
+	v.args[len(v.args) - 1].link(value, v)
+}
+
+fn (v *Value) drop_args() void {
+	for i := range v.args {
+		v.args[i].unlink()
+	}
+	v.args = nil
+}
+
+pub fn (v *Value) set_operand(index i64, value *Value) void {
+	v.args[index].unlink()
+	v.args[index].link(value, v)
+}
+
+// Drops an operand, whose followers move up.
+fn (v *Value) remove_arg(index i64) void {
+	values := make([]*Value, 0, len(v.args))
+	for i := range v.args {
+		if i != index {
+			values = append(values, v.args[i].value)
+		}
+	}
+	v.set_args(values)
+}
+
+pub fn (v *Value) replace_uses(by *Value) void {
+	if v == by {
+		return
+	}
+	for v.uses != nil {
+		u := v.uses
+		u.unlink()
+		u.link(by, u.holder)
+	}
+}
+
+pub fn (v *Value) first_use() *Use {
+	return v.uses
+}
+
+pub fn (v *Value) has_one_use() bool {
+	return v.uses != nil && v.uses.after == nil
+}
+
+pub fn (v *Value) is_unused() bool {
+	return v.uses == nil
+}
+
+pub fn (u *Use) next() *Use {
+	return u.after
+}
+
+pub fn (u *Use) user() *Value {
+	return u.holder
+}
+
+// Returns the instructions and constants that use v, once for each use.
+pub fn (v *Value) users() []*Value {
+	var out []*Value
+	for use := v.uses; use != nil; use = use.after {
+		out = append(out, use.holder)
+	}
+	return out
+}
+
+pub fn (v *Value) operand_count() i64 {
+	return len(v.args)
+}
+
+pub fn (v *Value) operand(index i64) *Value {
+	return v.args[index].value
+}
+
+// Properties.
+
+pub fn (v *Value) ty() *Type {
+	return v.t
+}
+
+pub fn (v *Value) set_name(name str) void {
+	if v.info != nil && v.tag != .inline_asm {
+		v.info.rename(v, name)
+		return
+	}
+	v.label = name
+}
+
+pub fn (v *Value) name() str {
+	return v.label
+}
+
+// Gives v the name of other, which loses it.
+pub fn (v *Value) take_name(other *Value) void {
+	name := other.name()
+	other.set_name("")
+	v.set_name(name)
+}
+
+pub fn (v *Value) kind() ValueKind {
+	return v.tag
+}
+
+pub fn (v *Value) is_kind(kind ValueKind) bool {
+	return v.tag == kind
+}
+
+pub fn (v *Value) is_instruction() bool {
+	return v.tag == .instruction
+}
+
+pub fn (v *Value) is_argument() bool {
+	return v.tag == .argument
+}
+
+pub fn (v *Value) is_function() bool {
+	return v.tag == .function
+}
+
+pub fn (v *Value) is_global_variable() bool {
+	return v.tag == .global_variable
+}
+
+// Reports whether v is undefined or poison.
+pub fn (v *Value) is_undef() bool {
+	return v.tag == .undef || v.tag == .poison
+}
+
+pub fn (v *Value) is_const_int() bool {
+	return v.tag == .constant_int
+}
+
+pub fn (v *Value) is_const_real() bool {
+	return v.tag == .constant_fp
+}
+
+pub fn (v *Value) is_constant() bool {
+	return v.tag != .instruction && v.tag != .argument && v.tag != .inline_asm
+}
+
+// Reports whether v is the zero value of its type.
+pub fn (v *Value) is_zero() bool {
+	return v.tag == .constant_zero || (v.tag == .constant_int || v.tag == .constant_fp) && v.number == 0 && v.high == 0
+}
+
+// Reports whether v is an integer constant with this value.
+pub fn (v *Value) is_int(value i64) bool {
+	return v.tag == .constant_int && v.int_value() == value
+}
+
+// Numbers for the use of the pass that runs.
+
+pub fn (v *Value) slot() i64 {
+	return i64(v.space)
+}
+
+pub fn (v *Value) set_slot(n i64) void {
+	v.space = i32(n)
+}
+
+// Constants.
+
+fn new_constant(tag ValueKind, t *Type) *Value {
+	return &Value{tag: tag, t: t}
+}
+
+// Returns the bits of value that a number of the given width has.
+pub fn truncate_bits(value u64, bits i64) u64 {
+	if bits >= 64 {
+		return value
+	}
+	return value & (u64(1) << u64(bits) - 1)
+}
+
+// Returns the lowest bits of value as a signed number.
+pub fn sign_extend_bits(value u64, bits i64) i64 {
+	if bits >= 64 {
+		return i64(value)
+	}
+	shift := u64(64 - bits)
+	return i64(value << shift) >> i64(shift)
+}
+
+pub fn (t *Type) zero() *Value {
+	if t.tag == .integer_kind {
+		return t.uint(0)
+	}
+	if t.zero_value == nil {
+		if t.is_float() {
+			t.zero_value = new_constant(.constant_fp, t)
+		} else {
+			t.zero_value = new_constant(.constant_zero, t)
+		}
+	}
+	return t.zero_value
+}
+
+pub fn (t *Type) undef() *Value {
+	if t.undef_value == nil {
+		t.undef_value = new_constant(.undef, t)
+	}
+	return t.undef_value
+}
+
+pub fn (t *Type) poison() *Value {
+	if t.poison_value == nil {
+		t.poison_value = new_constant(.poison, t)
+	}
+	return t.poison_value
+}
+
+pub fn (t *Type) int(value i64) *Value {
+	high := u64(0)
+	if value < 0 && t.bits > 64 {
+		high = truncate_bits(0xffffffffffffffff, t.bits - 64)
+	}
+	return t.wide_int(u64(value), high)
+}
+
+pub fn (t *Type) uint(value u64) *Value {
+	return t.wide_int(value, 0)
+}
+
+// Returns an integer constant that can have more than 64 bits.
+pub fn (t *Type) wide_int(low u64, high u64) *Value {
+	low = truncate_bits(low, t.bits)
+	if high != 0 {
+		v := new_constant(.constant_int, t)
+		v.number = low
+		v.high = high
+		return v
+	}
+	known := t.ints[low]
+	if known == nil {
+		known = new_constant(.constant_int, t)
+		known.number = low
+		t.ints[low] = known
+	}
+	return known
+}
+
+pub fn (t *Type) all_ones() *Value {
+	if t.tag == .integer_kind {
+		return t.int(-1)
+	}
+	if t.ones_value == nil {
+		parts := make([]*Value, i64(t.count))
+		for i := range parts {
+			parts[i] = t.inner.int(-1)
+		}
+		t.ones_value = const_vector(parts)
+	}
+	return t.ones_value
+}
+
+pub fn (t *Type) real(value f64) *Value {
+	bits := math.f64_bits(value)
+	if t.tag == .float_kind {
+		bits = u64(math.f32_bits(f32(value)))
+	}
+	return t.real_bits(bits)
+}
+
+// Returns the floating-point constant with these bits.
+pub fn (t *Type) real_bits(bits u64) *Value {
+	if bits == 0 {
+		return t.zero()
+	}
+	v := new_constant(.constant_fp, t)
+	v.number = bits
+	return v
+}
+
+// Returns the bits of a floating-point constant.
+pub fn (v *Value) real_value_bits() u64 {
+	return v.number
+}
+
+pub fn (v *Value) real_value() f64 {
+	if v.t.tag == .float_kind {
+		return f64(math.f32_from_bits(u32(v.number)))
+	}
+	return math.f64_from_bits(v.number)
+}
+
+pub fn (c *Context) string(text str, terminated bool) *Value {
+	if terminated {
+		text += "\0"
+	}
+	v := new_constant(.constant_bytes, array_type(c.int_type(8), u64(len(text))))
+	v.label = text
+	return v
+}
+
+// Returns the bytes of a string constant.
+pub fn (v *Value) byte_text() str {
+	return v.label
+}
+
+fn aggregate_constant(t *Type, values []*Value) *Value {
+	is_zero := true
+	is_undef := len(values) > 0
+	is_poison := len(values) > 0
+	for _, value := range values {
+		is_zero = is_zero && value.is_zero()
+		is_undef = is_undef && value.is_undef()
+		is_poison = is_poison && value.tag == .poison
+	}
+	if is_zero {
+		return t.zero()
+	}
+	if is_poison {
+		return t.poison()
+	}
+	if is_undef {
+		return t.undef()
+	}
+	if t.tag == .array_kind && t.inner.tag == .integer_kind && t.inner.bits == 8 && len(values) >= 16 {
+		if v := bytes_constant(t, values); v != nil {
+			return v
+		}
+	}
+	v := new_constant(.constant_aggregate, t)
+	v.args = make([]Use, len(values))
+	for i, value := range values {
+		if value.has_uses() {
+			v.flags |= flag_linked
+		}
+		v.args[i].link(value, v)
+	}
+	return v
+}
+
+fn bytes_constant(t *Type, values []*Value) *Value {
+	data := make([]u8, len(values))
+	for i, value := range values {
+		if value.tag != .constant_int {
+			return nil
+		}
+		data[i] = u8(value.number)
+	}
+	v := new_constant(.constant_bytes, t)
+	v.label = str(data)
+	return v
+}
+
+// Returns a constant of a named struct type.
+pub fn (t *Type) const_struct(values []*Value) *Value {
+	return aggregate_constant(t, values)
+}
+
+// Returns a constant of a struct type without a name.
+pub fn (c *Context) const_struct(values []*Value) *Value {
+	types := make([]*Type, len(values))
+	for i, value := range values {
+		types[i] = value.t
+	}
+	return aggregate_constant(c.struct_type(types), values)
+}
+
+// Returns a constant array whose elements have type t.
+pub fn (t *Type) const_array(values []*Value) *Value {
+	return aggregate_constant(array_type(t, u64(len(values))), values)
+}
+
+pub fn const_vector(values []*Value) *Value {
+	return aggregate_constant(vector_type(values[0].t, len(values)), values)
+}
+
+fn const_expr(code Opcode, t *Type, args []*Value) *Value {
+	v := new_constant(.constant_expr, t)
+	v.code = code
+	v.args = make([]Use, len(args))
+	for i, arg := range args {
+		if arg.has_uses() {
+			v.flags |= flag_linked
+		}
+		v.args[i].link(arg, v)
+	}
+	return v
+}
+
+// Returns the constant address offset times the size of elem after base.
+pub fn const_gep(elem *Type, base *Value, offset *Value) *Value {
+	return const_offset(base, offset.int_value() * i64(elem.size()))
+}
+
+// Returns the constant address that is some bytes after a constant one.
+pub fn const_offset(base *Value, bytes i64) *Value {
+	if base.tag == .constant_expr && base.code == .gep {
+		bytes += base.operand(1).int_value()
+		base = base.operand(0)
+	}
+	if bytes == 0 {
+		return base
+	}
+	c := base.t.owner
+	v := const_expr(.gep, base.t, []*Value{base, c.int_type(64).int(bytes)})
+	v.aux = c.int_type(8)
+	v.flags |= flag_in_bounds
+	return v
+}
+
+pub fn (v *Value) const_ptr_to_int(t *Type) *Value {
+	if v.is_zero() {
+		return t.zero()
+	}
+	return const_expr(.ptr_to_int, t, []*Value{v})
+}
+
+pub fn (v *Value) int_value() i64 {
+	return sign_extend_bits(v.number, v.t.bits)
+}
+
+pub fn (v *Value) uint_value() u64 {
+	return v.number
+}
+
+// Returns the bits of an integer constant above the lowest 64.
+pub fn (v *Value) high_bits() u64 {
+	return v.high
+}
+
+// Returns an element of a constant struct, array or vector, or nil.
+pub fn (v *Value) const_elem(index i64) *Value {
+	if !v.t.is_aggregate() && !v.t.is_vector() || index >= v.t.part_count() {
+		return nil
+	}
+	switch v.tag {
+	case .constant_aggregate:
+		return v.args[index].value
+	case .constant_bytes:
+		return v.t.inner.uint(u64(v.label[index]))
+	case .constant_zero:
+		return v.t.part(index).zero()
+	case .undef:
+		return v.t.part(index).undef()
+	case .poison:
+		return v.t.part(index).poison()
+	default:
+		return nil
+	}
+}
+
+// Returns which operand of its user a use is.
+pub fn (u *Use) index() i64 {
+	for i := range u.holder.args {
+		if &u.holder.args[i] == u {
+			return i
+		}
+	}
+	return -1
+}
+
+pub fn (u *Use) set(value *Value) void {
+	holder := u.holder
+	u.unlink()
+	u.link(value, holder)
+}
+
+// Reports whether a and b are the same value. Equal constants can be different objects.
+pub fn (a *Value) same(b *Value) bool {
+	if a == b {
+		return true
+	}
+	if a.tag != b.tag || a.t != b.t {
+		return false
+	}
+	switch a.tag {
+	case .constant_int, .constant_fp:
+		return a.number == b.number && a.high == b.high
+	case .constant_expr:
+		return a.code == b.code && len(a.args) == len(b.args) && a.args[0].value == b.args[0].value &&
+			(len(a.args) == 1 || a.args[1].value.same(b.args[1].value))
+	case .constant_aggregate:
+		for i := range a.args {
+			if !a.args[i].value.same(b.args[i].value) {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
+}

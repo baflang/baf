@@ -1,10 +1,8 @@
 import (
-	"baf/compiler/codegen"
-	"baf/compiler/llvm"
+	"baf/compiler/linker"
 	"baf/compiler/target"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,12 +31,12 @@ fn find_in(dirs []str, name str) (str, error) {
 	))
 }
 
-// Returns the linker inputs before and after the program's own objects. A
-// program that calls libraries starts through the C library's startup files.
-fn (job *LinkJob) library_inputs() ([]str, []str, error) {
+// Adds what a program that calls libraries needs: the libraries, and the C
+// library's startup files, through which it starts.
+fn (job *LinkJob) add_libraries(to *linker.Job) error {
 	arch := "x86_64"
 	loaders := []str{"/lib64/ld-linux-x86-64.so.2", "/lib/ld-musl-x86_64.so.1"}
-	if target.current().arch == .aarch64 {
+	if to.arch == .aarch64 {
 		arch = "aarch64"
 		loaders = []str{"/lib/ld-linux-aarch64.so.1", "/lib/ld-musl-aarch64.so.1"}
 	}
@@ -47,26 +45,22 @@ fn (job *LinkJob) library_inputs() ([]str, []str, error) {
 		dirs, "/usr/lib/" + arch + "-linux-gnu", "/lib/" + arch + "-linux-gnu", "/usr/lib64", "/usr/local/lib",
 		"/usr/lib", "/lib",
 	)
-	var before []str
-	if job.settings.is_static {
-		before = append(before, "-static")
-	} else {
+	to.search = dirs
+	to.has_libraries = true
+	to.is_static = job.settings.is_static
+	if !to.is_static {
 		for _, loader := range loaders {
 			if os.exists(loader) {
-				before = append(before, "--dynamic-linker=" + loader)
+				to.loader = loader
 				break
 			}
 		}
-		if len(before) == 0 {
-			return nil, nil, errors.new("cannot find the dynamic loader of the C library")
+		if to.loader == "" {
+			return errors.new("cannot find the dynamic loader of the C library")
 		}
 	}
-	before = append(before, try find_in(dirs, "crt1.o"), try find_in(dirs, "crti.o"))
-	var after []str
-	for _, dir := range dirs {
-		after = append(after, "-L" + dir)
-	}
-	after = append(after, "--start-group")
+	before := []str{try find_in(dirs, "crt1.o"), try find_in(dirs, "crti.o")}
+	to.inputs = append(before, ...to.inputs)
 	for _, library := range job.libraries {
 		inputs, ok := job.settings.libraries[library]
 		if !ok {
@@ -76,51 +70,29 @@ fn (job *LinkJob) library_inputs() ([]str, []str, error) {
 			if !strings.contains(input, "/") {
 				input = "-l" + input
 			}
-			after = append(after, input)
+			to.inputs = append(to.inputs, input)
 		}
 	}
-	return before, append(after, "-lc", "--end-group", try find_in(dirs, "crtn.o")), nil
+	to.inputs = append(to.inputs, "-lc", try find_in(dirs, "crtn.o"))
+	return nil
 }
 
 fn (job *LinkJob) run() error {
-	args := []str{"ld.lld", "--gc-sections", "-e", "_start", "-o", job.output}
-	var after []str
-	if len(job.libraries) == 0 {
-		args = append(args, "-static")
-	} else {
-		before, inputs, err := job.library_inputs()
-		if err != nil {
+	to := &linker.Job{
+		arch: target.current().arch, inputs: []str{job.object}, output: job.output, is_static: true,
+		strip_debug: job.strip,
+	}
+	if job.runtime != "" {
+		// Before the libraries, whose libgcc also has a __morestack.
+		to.inputs = append(to.inputs, job.runtime)
+	}
+	if len(job.libraries) > 0 {
+		if err := job.add_libraries(to); err != nil {
 			return err
 		}
-		// Libraries in C++ find the handlers of exceptions through this header.
-		args = append(append(args, "--eh-frame-hdr"), ...before)
-		after = inputs
 	}
-	args = append(args, job.object)
-	if job.runtime != "" {
-		runtime := job.runtime
-		if len(job.libraries) > 0 && target.current().arch == .aarch64 {
-			runtime = try temp_file("baf_runtime_*.o")
-			defer os.remove(runtime)
-			unchecked := try codegen.without_stack_checks(try os.read_file(job.runtime))
-			try os.write_file(runtime, unchecked, 0x180)
-		}
-		// Before the libraries, whose libgcc also has a __morestack.
-		args = append(args, runtime)
+	linker.link(to) catch err {
+		return errors.new("linker failed: " + err.error())
 	}
-	args = append(args, ...after)
-	if job.strip {
-		args = append(args, "--strip-debug")
-	}
-	messages := try memory_file("linker messages")
-	defer messages.close()
-	if llvm.link(args, messages.fd()) {
-		return nil
-	}
-	_ = try messages.seek(0, os.seek_start)
-	text := str(try io.read_all(messages))
-	if text == "" {
-		text = "lld failed"
-	}
-	return errors.new("linker failed: " + text)
+	return nil
 }

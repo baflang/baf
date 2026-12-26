@@ -1,0 +1,80 @@
+import "baf/compiler/ir"
+
+// Reads constant tables where they are. A table that is indexed has an address,
+// for which it is first copied to a variable on the stack. If nothing changes
+// the variable afterwards, the copy is not needed.
+
+type TableUses struct {
+	copy_   *ir.Value // what fills the variable
+	markers []*ir.Value // of its lifetime
+}
+
+// Reports whether everything that has the address only reads, besides one copy.
+fn (t *TableUses) collect(ptr *ir.Value, is_start bool) bool {
+	for use := ptr.first_use(); use != nil; use = use.next() {
+		inst := use.user()
+		if !inst.is_instruction() {
+			return false
+		}
+		switch inst.opcode() {
+		case .load:
+			if !inst.is_simple() {
+				return false
+			}
+		case .gep:
+			if use.index() != 0 || !t.collect(inst, false) {
+				return false
+			}
+		case .call:
+			switch inst.called_intrinsic() {
+			case ir.id_lifetime_start, ir.id_lifetime_end:
+				t.markers = append(t.markers, inst)
+			case ir.id_memcpy, ir.id_memmove:
+				if !inst.operand(3).is_zero() {
+					return false
+				}
+				if use.index() == 0 {
+					if t.copy_ != nil || !is_start {
+						return false
+					}
+					t.copy_ = inst
+				}
+			default:
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+fn read_tables(func *ir.Value) bool {
+	is_changed := false
+	for _, inst := range func.entry().instructions() {
+		if !inst.is_op(.alloca) {
+			continue
+		}
+		uses := TableUses{}
+		if !uses.collect(inst, true) || uses.copy_ == nil {
+			continue
+		}
+		size := uses.copy_.operand(2)
+		from := uses.copy_.operand(1)
+		if !size.is_const_int() || size.int_value() != i64(inst.alloca_type().size()) || !from.is_global_variable() ||
+			!from.is_global_constant() || from.is_declaration() || i64(from.value_type().size()) < size.int_value() {
+			continue
+		}
+		if from.align() < inst.align() {
+			from.set_align(inst.align())
+		}
+		uses.copy_.erase()
+		for _, marker := range uses.markers {
+			marker.erase()
+		}
+		inst.replace_uses(from)
+		inst.erase()
+		is_changed = true
+	}
+	return is_changed
+}

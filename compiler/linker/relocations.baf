@@ -1,0 +1,259 @@
+// What the relocations of a file ask for. Each machine has its own kinds.
+
+import "fmt"
+
+// What a relocation needs besides the address of its symbol.
+type Need enum u8 {
+	nothing // The value does not depend on where things are.
+	value
+	call // of a function, which can go through the PLT
+	entry // the address of an entry in the GOT with the symbol's address
+	table // the address of the GOT
+	thread_value // the distance of a thread-local variable from the thread pointer
+	thread_entry // the address of an entry in the GOT with that distance
+	thread_general // code that calls the loader for the address of a thread-local variable
+	thread_module // the same for all those of a module
+	thread_offset // the offset of a thread-local variable in its module
+	unknown
+}
+
+const size_of_plt_entry i64 = 16
+
+fn (l *Linker) need_of(kind i64) Need {
+	if l.machine == machine_x86_64 {
+		return x86_need(kind)
+	}
+	return arm_need(kind)
+}
+
+fn (l *Linker) got_entry(s *Symbol) void {
+	if s.got == 0 {
+		l.got_symbols = append(l.got_symbols, GotEntry{sym: s})
+		s.got = len(l.got_symbols)
+	}
+}
+
+fn (l *Linker) thread_entry(s *Symbol) void {
+	if s.tls_got == 0 {
+		l.got_symbols = append(l.got_symbols, GotEntry{sym: s, is_thread: true})
+		s.tls_got = len(l.got_symbols)
+	}
+}
+
+fn (l *Linker) plt_entry(s *Symbol) void {
+	if s.plt == 0 {
+		l.plt_symbols = append(l.plt_symbols, s)
+		s.plt = len(l.plt_symbols)
+	}
+}
+
+type GotEntry struct {
+	sym       *Symbol
+	is_thread bool // It has the distance from the thread pointer instead of the address.
+}
+
+// Goes through the relocations of what gets loaded, to find what the tables
+// that the linker makes have to contain.
+fn (l *Linker) scan() void {
+	for _, s := range l.sections {
+		if !s.is_live || s.flags & flag_alloc == 0 || s.file == nil {
+			continue
+		}
+		for i := 0; i < s.rel_count(); i++ {
+			if l.scan_one(s, s.rel(i)) {
+				i++
+			}
+		}
+	}
+	for _, f := range l.frames {
+		for i := range f.count {
+			_ = l.scan_one(f.section, f.section.rel(f.first + i))
+		}
+	}
+}
+
+// Returns whether the next relocation belongs to this one.
+fn (l *Linker) scan_one(s *Section, r Rel) bool {
+	sym := r.sym
+	need := l.need_of(r.kind)
+	if need == .nothing {
+		return false
+	}
+	if need == .unknown {
+		l.fail(fmt.sprintf("'%s' has a relocation of an unknown kind: %d", s.file.name, r.kind))
+		return false
+	}
+	if sym.state == .shared {
+		sym.file.is_used = true
+		l.import_symbol(sym)
+	} else if sym.state == .undefined || sym.state == .in_archive {
+		if sym.is_wanted && sym.name != "" && need != .table {
+			l.missing(sym, s)
+		}
+	}
+	is_indirect := sym.kind == sym_ifunc && sym.is_here()
+	is_x86 := l.machine == machine_x86_64
+	switch need {
+	case .call:
+		if sym.state == .shared || is_indirect {
+			l.plt_entry(sym)
+		}
+	case .value:
+		if is_indirect || sym.state == .shared && (sym.kind == sym_func || sym.kind == sym_ifunc) {
+			l.plt_entry(sym)
+			sym.has_address = true
+		} else if sym.state == .shared {
+			l.copy_variable(sym)
+		}
+	case .entry:
+		if is_indirect {
+			l.plt_entry(sym)
+			sym.has_address = true
+		}
+		l.got_entry(sym)
+	case .thread_entry:
+		l.thread_entry(sym)
+	case .thread_general:
+		if sym.state == .shared {
+			l.thread_entry(sym)
+		}
+		return is_x86 && r.kind == x86_tlsgd
+	case .thread_module:
+		return is_x86
+	default:
+	}
+	return false
+}
+
+fn (l *Linker) missing(sym *Symbol, s *Section) void {
+	if l.missing_names[sym.name] {
+		return
+	}
+	l.missing_names[sym.name] = true
+	l.fail(fmt.sprintf("undefined symbol: %s, which '%s' uses", sym.name, s.file.name))
+}
+
+// Returns the distance of a thread-local variable from the thread pointer.
+fn (l *Linker) thread_distance(address i64) i64 {
+	if l.machine == machine_x86_64 {
+		// The variables end at the thread pointer.
+		return address - (l.tls_start + align_up(l.tls_size, l.tls_align))
+	}
+	// They come after 16 bytes at the thread pointer.
+	return address - l.tls_start + align_up(16, l.tls_align)
+}
+
+fn (l *Linker) got_address(number i64) i64 {
+	return l.got.addr() + (number - 1) * 8
+}
+
+fn (l *Linker) plt_address(s *Symbol) i64 {
+	return l.plt.addr() + (s.plt - 1) * size_of_plt_entry
+}
+
+// Writes what the relocations of a section ask for to its data in the program.
+fn (l *Linker) relocate(s *Section, data []u8) void {
+	is_loaded := s.flags & flag_alloc != 0
+	base := s.addr()
+	skip := false
+	for i := range s.rel_count() {
+		if skip {
+			skip = false
+			continue
+		}
+		r := s.rel(i)
+		if r.at < 0 || r.at > len(data) {
+			l.fail(fmt.sprintf("'%s' has a relocation outside of %s", s.file.name, s.name))
+			return
+		}
+		if !is_loaded {
+			l.relocate_note(s, r, data)
+			continue
+		}
+		if l.machine == machine_x86_64 {
+			skip = l.relocate_x86(s, r, data, base + r.at)
+		} else {
+			l.relocate_arm(s, r, data, base + r.at)
+		}
+	}
+}
+
+// Fills in an address in debug info and the like. What describes code that is
+// not in the program gets one that no code has.
+fn (l *Linker) relocate_note(s *Section, r Rel, data []u8) void {
+	value := i64(0)
+	sym := r.sym
+	if sym.section != nil && sym.section.pool == nil && (!sym.section.is_live || sym.section.is_dropped) {
+		if s.name == ".debug_ranges" || s.name == ".debug_loc" {
+			value = 1 // Two zeros end a list.
+		}
+	} else {
+		value = l.target(r)
+	}
+	size := 8
+	if l.machine == machine_x86_64 {
+		switch r.kind {
+		case 0:
+			return
+		case x86_64:
+		case x86_32, x86_32s:
+			size = 4
+		case x86_16:
+			size = 2
+		case x86_8:
+			size = 1
+		case x86_pc32:
+			size = 4
+			value -= s.addr() + r.at
+		case x86_pc64:
+			value -= s.addr() + r.at
+		case x86_dtpoff64:
+			value -= l.tls_start
+		case x86_dtpoff32:
+			value -= l.tls_start
+			size = 4
+		default:
+			l.fail(fmt.sprintf("'%s' has a relocation of an unknown kind in %s: %d", s.file.name, s.name, r.kind))
+			return
+		}
+	} else {
+		switch r.kind {
+		case 0, 256:
+			return
+		case arm_abs64:
+		case arm_abs32:
+			size = 4
+		case arm_abs16:
+			size = 2
+		case arm_prel32:
+			size = 4
+			value -= s.addr() + r.at
+		case arm_prel64:
+			value -= s.addr() + r.at
+		case arm_dtprel64:
+			value -= l.tls_start
+		default:
+			l.fail(fmt.sprintf("'%s' has a relocation of an unknown kind in %s: %d", s.file.name, s.name, r.kind))
+			return
+		}
+	}
+	if r.at + size > len(data) {
+		return
+	}
+	switch size {
+	case 1:
+		data[r.at] = u8(value & 255)
+	case 2:
+		put16(data, r.at, value)
+	case 4:
+		put32(data, r.at, value)
+	default:
+		put64(data, r.at, value)
+	}
+}
+
+fn (l *Linker) check_range(s *Section, r Rel, value i64, low i64, high i64) void {
+	if value < low || value > high {
+		l.fail(fmt.sprintf("'%s' refers to '%s', which is too far away", s.file.name, r.sym.name))
+	}
+}

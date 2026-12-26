@@ -1,0 +1,789 @@
+// The text form of the IR, a subset of LLVM's.
+
+import (
+	"math"
+	"strconv"
+)
+
+pub type Text struct {
+	data []u8
+}
+
+fn new_text() *Text {
+	return &Text{data: make([]u8, 0, 64)}
+}
+
+fn (t *Text) add(text str) void {
+	t.data = append(t.data, ...text)
+}
+
+fn (t *Text) number(n i64) void {
+	t.add(strconv.itoa(n))
+}
+
+fn (t *Text) string() str {
+	return str(t.data)
+}
+
+const hex_digits str = "0123456789ABCDEF"
+
+fn (t *Text) hex(n u64, digits i64) void {
+	for i := digits - 1; i >= 0; i-- {
+		t.data = append(t.data, hex_digits[i64(n >> u64(4 * i) & 15)])
+	}
+}
+
+fn is_plain_byte(c u8) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '.' ||
+		c == '$' || c == '-'
+}
+
+fn (t *Text) escaped(text str) void {
+	for i := range len(text) {
+		c := text[i]
+		if c < 32 || c > 126 || c == '"' || c == '\\' {
+			t.data = append(t.data, '\\')
+			t.hex(u64(c), 2)
+		} else {
+			t.data = append(t.data, c)
+		}
+	}
+}
+
+fn (t *Text) name(text str) void {
+	is_plain := len(text) > 0 && !(text[0] >= '0' && text[0] <= '9')
+	for i := range len(text) {
+		is_plain = is_plain && is_plain_byte(text[i])
+	}
+	if is_plain {
+		t.add(text)
+	} else {
+		t.add("\"")
+		t.escaped(text)
+		t.add("\"")
+	}
+}
+
+pub fn (t *Type) string() str {
+	text := new_text()
+	text.ty(t)
+	return text.string()
+}
+
+fn (o *Text) ty(t *Type) void {
+	switch t.tag {
+	case .void_kind:
+		o.add("void")
+	case .float_kind:
+		o.add("float")
+	case .double_kind:
+		o.add("double")
+	case .integer_kind:
+		o.add("i")
+		o.number(t.bits)
+	case .pointer_kind:
+		o.add("ptr")
+		if t.bits != 0 {
+			o.add(" addrspace(")
+			o.number(t.bits)
+			o.add(")")
+		}
+	case .array_kind, .vector_kind:
+		open := "["
+		close := "]"
+		if t.tag == .vector_kind {
+			open = "<"
+			close = ">"
+		}
+		o.add(open)
+		o.number(i64(t.count))
+		o.add(" x ")
+		o.ty(t.inner)
+		o.add(close)
+	case .struct_kind:
+		if t.label != "" {
+			o.add("%")
+			o.name(t.label)
+		} else {
+			o.struct_body(t)
+		}
+	case .function_kind:
+		o.ty(t.inner)
+		o.add(" (")
+		o.types(t.parts)
+		o.add(")")
+	}
+}
+
+fn (o *Text) types(types []*Type) void {
+	for i, t := range types {
+		if i > 0 {
+			o.add(", ")
+		}
+		o.ty(t)
+	}
+}
+
+fn (o *Text) struct_body(t *Type) void {
+	if t.is_dense {
+		o.add("<")
+	}
+	if len(t.parts) == 0 {
+		o.add("{}")
+	} else {
+		o.add("{ ")
+		o.types(t.parts)
+		o.add(" }")
+	}
+	if t.is_dense {
+		o.add(">")
+	}
+}
+
+type Printer struct {
+	out         *Text
+	mod         *Module
+	kinds       []str
+	groups      map[str]i64 // of attributes
+	group_texts []str
+	nodes       []*Metadata
+	locals      map[*Value]str
+	blocks      map[*Block]str
+	structs     []*Type
+	seen        map[*Type]bool
+}
+
+// Returns the text of the module.
+pub fn (m *Module) text() str {
+	p := &Printer{
+		out: new_text(), mod: m, kinds: m.ctx.kind_names(), groups: map[str]i64{}, seen: map[*Type]bool{},
+	}
+	return p.module()
+}
+
+fn (p *Printer) module() str {
+	body := new_text()
+	head := p.out
+	p.out = body
+	for _, v := range p.mod.vars {
+		if v.info.is_alive {
+			p.variable(v)
+		}
+	}
+	for _, v := range p.mod.funcs {
+		if v.info.is_alive {
+			p.function(v)
+		}
+	}
+	for i, group := range p.group_texts {
+		body.add("\nattributes #")
+		body.number(i)
+		body.add(" = { ")
+		body.add(group)
+		body.add(" }\n")
+	}
+	p.metadata()
+	p.out = head
+	head.add("; ModuleID = '" + p.mod.label + "'\nsource_filename = \"")
+	head.escaped(p.mod.label)
+	head.add("\"\ntarget triple = \"" + p.mod.triple + "\"\n\n")
+	if p.mod.assembly != "" {
+		start := 0
+		for i := range len(p.mod.assembly) {
+			if p.mod.assembly[i] == '\n' {
+				head.add("module asm \"")
+				head.escaped(p.mod.assembly[start:i])
+				head.add("\"\n")
+				start = i + 1
+			}
+		}
+		head.add("\n")
+	}
+	for i := 0; i < len(p.structs); i++ {
+		t := p.structs[i]
+		for _, part := range t.parts {
+			p.see(part)
+		}
+		head.add("%")
+		head.name(t.label)
+		head.add(" = type ")
+		head.struct_body(t)
+		head.add("\n")
+	}
+	return head.string() + body.string()
+}
+
+fn (p *Printer) see(t *Type) void {
+	if t == nil || p.seen[t] {
+		return
+	}
+	p.seen[t] = true
+	if t.tag == .struct_kind && t.label != "" {
+		p.structs = append(p.structs, t)
+		return
+	}
+	p.see(t.inner)
+	for _, part := range t.parts {
+		p.see(part)
+	}
+}
+
+fn (p *Printer) ty(t *Type) void {
+	p.see(t)
+	p.out.ty(t)
+}
+
+fn (p *Printer) typed(v *Value) void {
+	p.ty(v.t)
+	p.out.add(" ")
+	p.value(v)
+}
+
+fn (p *Printer) value(v *Value) void {
+	o := p.out
+	switch v.tag {
+	case .argument, .instruction:
+		o.add("%")
+		o.name(p.locals[v])
+	case .function, .global_variable:
+		o.add("@")
+		o.name(v.label)
+	case .constant_int:
+		if v.t.bits == 1 {
+			if v.number != 0 {
+				o.add("true")
+			} else {
+				o.add("false")
+			}
+		} else if v.high != 0 {
+			o.add("u0x")
+			o.hex(v.high, 16)
+			o.hex(v.number, 16)
+		} else {
+			o.number(v.int_value())
+		}
+	case .constant_fp:
+		o.add("0x")
+		o.hex(math.f64_bits(v.real_value()), 16)
+	case .constant_zero:
+		if v.t.is_pointer() {
+			o.add("null")
+		} else {
+			o.add("zeroinitializer")
+		}
+	case .undef:
+		o.add("undef")
+	case .poison:
+		o.add("poison")
+	case .constant_bytes:
+		o.add("c\"")
+		o.escaped(v.label)
+		o.add("\"")
+	case .constant_aggregate:
+		p.aggregate(v)
+	case .constant_expr:
+		if v.code == .gep {
+			o.add("getelementptr inbounds (")
+			p.ty(v.aux)
+			o.add(", ")
+			p.values(v, len(v.args))
+			o.add(")")
+		} else {
+			o.add("ptrtoint (")
+			p.typed(v.operand(0))
+			o.add(" to ")
+			p.ty(v.t)
+			o.add(")")
+		}
+	case .inline_asm:
+		o.add("asm ")
+		if v.info.has_effects {
+			o.add("sideeffect ")
+		}
+		o.add("\"")
+		o.escaped(v.info.text)
+		o.add("\", \"")
+		o.escaped(v.info.constraints)
+		o.add("\"")
+	}
+}
+
+fn (p *Printer) aggregate(v *Value) void {
+	open := "["
+	close := "]"
+	if v.t.tag == .vector_kind {
+		open = "<"
+		close = ">"
+	} else if v.t.tag == .struct_kind {
+		open = "{ "
+		close = " }"
+		if v.t.is_dense {
+			open = "<{ "
+			close = " }>"
+		}
+	}
+	p.out.add(open)
+	p.values(v, len(v.args))
+	p.out.add(close)
+}
+
+fn (p *Printer) values(v *Value, count i64) void {
+	for i := range count {
+		if i > 0 {
+			p.out.add(", ")
+		}
+		p.typed(v.args[i].value)
+	}
+}
+
+fn linkage_text(linkage Linkage) str {
+	switch linkage {
+	case .external:
+		return ""
+	case .available_externally:
+		return "available_externally "
+	case .weak_any:
+		return "weak "
+	case .internal:
+		return "internal "
+	case .private_linkage:
+		return "private "
+	}
+}
+
+fn (p *Printer) variable(v *Value) void {
+	o := p.out
+	o.add("@")
+	o.name(v.label)
+	o.add(" = ")
+	init := v.initializer()
+	if init == nil {
+		o.add("external ")
+	} else {
+		o.add(linkage_text(v.info.linkage))
+	}
+	if v.info.is_unnamed {
+		o.add("unnamed_addr ")
+	}
+	if v.info.is_constant {
+		o.add("constant ")
+	} else {
+		o.add("global ")
+	}
+	p.ty(v.info.value_ty)
+	if init != nil {
+		o.add(" ")
+		p.value(init)
+	}
+	if v.info.section != "" {
+		o.add(", section \"" + v.info.section + "\"")
+	}
+	if v.bytes > 0 {
+		o.add(", align ")
+		o.number(v.bytes)
+	}
+	o.add("\n")
+}
+
+fn attribute_text(a *Attribute) str {
+	if a.kind == 0 {
+		text := new_text()
+		text.add("\"")
+		text.escaped(a.name)
+		if a.text != "" {
+			text.add("\"=\"")
+			text.escaped(a.text)
+		}
+		text.add("\"")
+		return text.string()
+	}
+	name := attribute_names[i64(a.kind)]
+	if name == "memory" {
+		if a.value == 0 {
+			return "memory(none)"
+		}
+		return "memory(read, inaccessiblemem: readwrite)"
+	}
+	return name
+}
+
+// Prints the group that some attributes are in.
+fn (p *Printer) attributes(list []*Attribute) void {
+	if len(list) == 0 {
+		return
+	}
+	text := ""
+	for kind := u32(1); kind < u32(len(attribute_names)); kind++ {
+		if a := find_attr(list, kind); a != nil {
+			text += attribute_text(a) + " "
+		}
+	}
+	for _, a := range list {
+		if a.kind == 0 {
+			text += attribute_text(a) + " "
+		}
+	}
+	text = text[:len(text) - 1]
+	number, known := p.groups[text]
+	if !known {
+		number = len(p.group_texts)
+		p.groups[text] = number
+		p.group_texts = append(p.group_texts, text)
+	}
+	p.out.add(" #")
+	p.out.number(number)
+}
+
+fn conv_text(conv u8) str {
+	switch u32(conv) {
+	case conv_fast:
+		return "fastcc "
+	case conv_preserve_most:
+		return "preserve_mostcc "
+	case conv_preserve_all:
+		return "preserve_allcc "
+	default:
+		return ""
+	}
+}
+
+fn (p *Printer) param_attributes(list []*Attribute) void {
+	for _, a := range list {
+		p.out.add(attribute_text(a) + " ")
+	}
+}
+
+// Gives each value and block of a function a name of its own.
+fn (p *Printer) name_locals(v *Value) void {
+	p.locals = map[*Value]str{}
+	p.blocks = map[*Block]str{}
+	used := map[str]i64{}
+	number := 0
+	pick := (name str) str => {
+		if name == "" {
+			name = "t" + strconv.itoa(number)
+			number++
+		}
+		for {
+			count, is_used := used[name]
+			if !is_used {
+				used[name] = 0
+				return name
+			}
+			used[name] = count + 1
+			name += strconv.itoa(count + 1)
+		}
+		return name
+	}
+	for _, param := range v.info.params {
+		p.locals[param] = pick(param.label)
+	}
+	for block := v.info.first_block; block != nil; block = block.after {
+		p.blocks[block] = pick(block.label)
+		for inst := block.head; inst != nil; inst = inst.after {
+			if !inst.t.is_void() {
+				p.locals[inst] = pick(inst.label)
+			}
+		}
+	}
+}
+
+fn (p *Printer) function(v *Value) void {
+	o := p.out
+	info := v.info
+	is_defined := info.first_block != nil
+	if is_defined {
+		p.name_locals(v)
+		o.add("\ndefine " + linkage_text(info.linkage))
+	} else {
+		o.add("\ndeclare ")
+	}
+	o.add(conv_text(v.conv))
+	p.param_attributes(info.param_attrs[0])
+	p.ty(info.value_ty.inner)
+	o.add(" @")
+	o.name(v.label)
+	o.add("(")
+	if info.operation == id_fake_use {
+		o.add("...")
+	}
+	for i, param := range info.params {
+		if i > 0 {
+			o.add(", ")
+		}
+		p.ty(param.t)
+		o.add(" ")
+		p.param_attributes(info.param_attrs[i + 1])
+		if is_defined {
+			p.value(param)
+		}
+	}
+	o.add(")")
+	p.attributes(info.attrs)
+	if info.section != "" {
+		o.add(" section \"" + info.section + "\"")
+	}
+	if !is_defined {
+		o.add("\n")
+		return
+	}
+	o.add(" {\n")
+	for block := info.first_block; block != nil; block = block.after {
+		o.name(p.blocks[block])
+		o.add(":\n")
+		for inst := block.head; inst != nil; inst = inst.after {
+			o.add("  ")
+			p.instruction(inst)
+			for _, entry := range inst.metadata {
+				o.add(", !" + p.kinds[i64(entry.kind)] + " !")
+				o.number(p.node(entry.node))
+			}
+			o.add("\n")
+		}
+	}
+	o.add("}\n")
+}
+
+fn (p *Printer) node(node *Metadata) i64 {
+	for i, known := range p.nodes {
+		if known == node {
+			return i
+		}
+	}
+	p.nodes = append(p.nodes, node)
+	return len(p.nodes) - 1
+}
+
+fn (p *Printer) metadata() void {
+	for i, node := range p.nodes {
+		p.out.add("\n!")
+		p.out.number(i)
+		p.out.add(" = !{")
+		for k, part := range node.parts {
+			if k > 0 {
+				p.out.add(", ")
+			}
+			if part.tag == .text {
+				p.out.add("!\"" + part.name + "\"")
+			} else if part.value != nil {
+				p.typed(part.value)
+			}
+		}
+		p.out.add("}")
+	}
+	p.out.add("\n")
+}
+
+const opcode_names [72]str = [72]str{
+	"", "ret", "", "switch", "", "", "", "unreachable", "add", "fadd", "sub", "fsub", "mul", "fmul", "udiv", "sdiv",
+	"fdiv", "urem", "srem", "frem", "shl", "lshr", "ashr", "and", "or", "xor", "alloca", "load", "store",
+	"getelementptr", "trunc", "zext", "sext", "fptoui", "fptosi", "uitofp", "sitofp", "fptrunc", "fpext",
+	"ptrtoint", "inttoptr", "bitcast", "icmp", "fcmp", "phi", "call", "select", "", "", "", "extractelement",
+	"insertelement", "shufflevector", "extractvalue", "insertvalue", "fence", "cmpxchg", "atomicrmw", "", "", "",
+	"", "", "", "", "", "fneg", "", "freeze", "", "br", "br",
+}
+
+const predicate_names [42]str = [42]str{
+	"false", "oeq", "ogt", "oge", "olt", "ole", "", "", "", "", "", "", "", "", "une", "", "", "", "", "", "", "",
+	"", "", "", "", "", "", "", "", "", "", "eq", "ne", "ugt", "uge", "ult", "ule", "sgt", "sge", "slt", "sle",
+}
+
+fn ordering_text(order Ordering) str {
+	switch order {
+	case .not_atomic:
+		return ""
+	case .monotonic:
+		return " monotonic"
+	case .acquire:
+		return " acquire"
+	case .release:
+		return " release"
+	case .acquire_release:
+		return " acq_rel"
+	case .sequentially_consistent:
+		return " seq_cst"
+	}
+}
+
+fn (p *Printer) block_name(block *Block) void {
+	p.out.add("%")
+	p.out.name(p.blocks[block])
+}
+
+fn (p *Printer) label(block *Block) void {
+	p.out.add("label ")
+	p.block_name(block)
+}
+
+fn (p *Printer) alignment(v *Value) void {
+	if v.bytes > 0 {
+		p.out.add(", align ")
+		p.out.number(v.bytes)
+	}
+}
+
+fn (p *Printer) memory_flags(v *Value) void {
+	if v.order != .not_atomic {
+		p.out.add(" atomic")
+	}
+	if v.is_volatile() {
+		p.out.add(" volatile")
+	}
+	p.out.add(" ")
+}
+
+fn (p *Printer) instruction(v *Value) void {
+	o := p.out
+	if !v.t.is_void() {
+		p.value(v)
+		o.add(" = ")
+	}
+	if v.code == .call {
+		p.call(v)
+		return
+	}
+	o.add(opcode_names[i64(u8(v.code))])
+	switch v.code {
+	case .ret:
+		o.add(" ")
+		if len(v.args) == 0 {
+			o.add("void")
+		} else {
+			p.typed(v.operand(0))
+		}
+	case .unreachable:
+	case .br:
+		o.add(" ")
+		p.label(v.blocks_[0])
+	case .cond_br:
+		o.add(" ")
+		p.typed(v.operand(0))
+		o.add(", ")
+		p.label(v.blocks_[0])
+		o.add(", ")
+		p.label(v.blocks_[1])
+	case .switch_op:
+		o.add(" ")
+		p.typed(v.operand(0))
+		o.add(", ")
+		p.label(v.blocks_[0])
+		o.add(" [")
+		for i := 1; i < len(v.args); i++ {
+			o.add(" ")
+			p.typed(v.operand(i))
+			o.add(", ")
+			p.label(v.blocks_[i])
+		}
+		o.add(" ]")
+	case .alloca:
+		o.add(" ")
+		p.ty(v.aux)
+		p.alignment(v)
+	case .load:
+		p.memory_flags(v)
+		p.ty(v.t)
+		o.add(", ")
+		p.typed(v.operand(0))
+		o.add(ordering_text(v.order))
+		p.alignment(v)
+	case .store:
+		p.memory_flags(v)
+		p.values(v, 2)
+		o.add(ordering_text(v.order))
+		p.alignment(v)
+	case .gep:
+		o.add(" ")
+		if v.is_in_bounds() {
+			o.add("inbounds ")
+		}
+		p.ty(v.aux)
+		o.add(", ")
+		p.values(v, len(v.args))
+	case .icmp, .fcmp:
+		o.add(" " + predicate_names[i64(v.pred)] + " ")
+		p.typed(v.operand(0))
+		o.add(", ")
+		p.value(v.operand(1))
+	case .phi:
+		o.add(" ")
+		p.ty(v.t)
+		for i := range v.args {
+			if i > 0 {
+				o.add(",")
+			}
+			o.add(" [ ")
+			p.value(v.args[i].value)
+			o.add(", ")
+			p.block_name(v.blocks_[i])
+			o.add(" ]")
+		}
+	case .extract_value, .insert_value:
+		o.add(" ")
+		p.values(v, len(v.args))
+		for _, index := range v.path {
+			o.add(", ")
+			o.number(index)
+		}
+	case .fence:
+		o.add(ordering_text(v.order))
+	case .cmp_xchg:
+		o.add(" ")
+		p.values(v, 3)
+		o.add(ordering_text(v.order))
+		o.add(ordering_text(v.fail))
+	case .atomic_rmw:
+		if v.atomic_op() == .xchg {
+			o.add(" xchg ")
+		} else {
+			o.add(" add ")
+		}
+		p.values(v, 2)
+		o.add(ordering_text(v.order))
+	case .trunc, .zext, .sext, .fp_to_ui, .fp_to_si, .ui_to_fp, .si_to_fp, .fptrunc, .fpext, .ptr_to_int,
+		.int_to_ptr, .bitcast:
+		o.add(" ")
+		p.typed(v.operand(0))
+		o.add(" to ")
+		p.ty(v.t)
+	case .select, .extract_lane, .insert_lane, .shuffle, .fneg, .freeze:
+		o.add(" ")
+		p.values(v, len(v.args))
+	default:
+		if v.has_no_unsigned_wrap() {
+			o.add(" nuw")
+		}
+		if v.has_no_signed_wrap() {
+			o.add(" nsw")
+		}
+		o.add(" ")
+		p.typed(v.operand(0))
+		o.add(", ")
+		p.value(v.operand(1))
+	}
+}
+
+fn (p *Printer) call(v *Value) void {
+	o := p.out
+	switch v.tail {
+	case .none:
+	case .tail:
+		o.add("tail ")
+	case .must_tail:
+		o.add("musttail ")
+	case .no_tail:
+		o.add("notail ")
+	}
+	o.add("call " + conv_text(v.conv))
+	callee := v.called()
+	if callee.intrinsic_kind() == id_fake_use {
+		o.add("void (...)")
+	} else {
+		p.ty(v.t)
+	}
+	o.add(" ")
+	p.value(callee)
+	o.add("(")
+	p.values(v, v.arg_count())
+	o.add(")")
+	p.attributes(v.attrs)
+}

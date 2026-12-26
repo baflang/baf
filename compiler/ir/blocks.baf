@@ -1,0 +1,423 @@
+pub fn (c *Context) add_block(func *Value, name str) *Block {
+	block := &Block{label: name, func: func}
+	info := func.info
+	if info.last_block == nil {
+		info.first_block = block
+	} else {
+		info.last_block.after = block
+		block.before = info.last_block
+	}
+	info.last_block = block
+	return block
+}
+
+pub fn (v *Value) entry() *Block {
+	return v.info.first_block
+}
+
+pub fn (v *Value) blocks() []*Block {
+	var out []*Block
+	for block := v.info.first_block; block != nil; block = block.after {
+		out = append(out, block)
+	}
+	return out
+}
+
+pub fn (b *Block) name() str {
+	return b.label
+}
+
+pub fn (b *Block) next() *Block {
+	return b.after
+}
+
+pub fn (b *Block) prev() *Block {
+	return b.before
+}
+
+pub fn (b *Block) parent() *Value {
+	return b.func
+}
+
+pub fn (b *Block) terminator() *Value {
+	if b.tail != nil && b.tail.is_terminator() {
+		return b.tail
+	}
+	return nil
+}
+
+pub fn (b *Block) is_done() bool {
+	return b.terminator() != nil
+}
+
+pub fn (b *Block) first() *Value {
+	return b.head
+}
+
+pub fn (b *Block) last() *Value {
+	return b.tail
+}
+
+// Returns the first instruction that is not a phi, or nil.
+pub fn (b *Block) first_non_phi() *Value {
+	inst := b.head
+	for inst != nil && inst.code == .phi {
+		inst = inst.after
+	}
+	return inst
+}
+
+pub fn (b *Block) instructions() []*Value {
+	var out []*Value
+	for v := b.head; v != nil; v = v.after {
+		out = append(out, v)
+	}
+	return out
+}
+
+fn (b *Block) unlink() void {
+	info := b.func.info
+	if b.before != nil {
+		b.before.after = b.after
+	} else {
+		info.first_block = b.after
+	}
+	if b.after != nil {
+		b.after.before = b.before
+	} else {
+		info.last_block = b.before
+	}
+	b.before = nil
+	b.after = nil
+}
+
+// Moves the block to after another one, which can be of another function.
+pub fn (b *Block) move_after(other *Block) void {
+	if b == other || other.after == b {
+		return
+	}
+	b.unlink()
+	b.func = other.func
+	b.before = other
+	b.after = other.after
+	if other.after != nil {
+		other.after.before = b
+	} else {
+		other.func.info.last_block = b
+	}
+	other.after = b
+}
+
+// Removes a block that nothing goes to. Phis no longer take values from it.
+pub fn (b *Block) delete() void {
+	for _, to := range b.targets() {
+		to.remove_incoming(b)
+	}
+	for inst := b.head; inst != nil; inst = inst.after {
+		if inst.uses != nil {
+			inst.replace_uses(inst.t.poison())
+		}
+		inst.drop_args()
+		inst.drop_targets()
+	}
+	b.head = nil
+	b.tail = nil
+	b.unlink()
+}
+
+// Makes the phis of b take nothing from a block that no longer goes to it.
+pub fn (b *Block) remove_incoming(from *Block) void {
+	for phi := b.head; phi != nil && phi.code == .phi; phi = phi.after {
+		for i := len(phi.blocks_) - 1; i >= 0; i-- {
+			if phi.blocks_[i] == from {
+				phi.remove_incoming(i)
+				break
+			}
+		}
+	}
+}
+
+// Returns the blocks that a block can continue in.
+pub fn (b *Block) successors() []*Block {
+	return append([]*Block{}, ...b.targets())
+}
+
+// Returns the same as successors. The caller must not change the slice.
+pub fn (b *Block) targets() []*Block {
+	last := b.terminator()
+	if last == nil {
+		return nil
+	}
+	return last.blocks_
+}
+
+// Returns the blocks that can continue in b, once for each way.
+pub fn (b *Block) predecessors() []*Block {
+	out := make([]*Block, 0, len(b.edges))
+	for _, terminator := range b.edges {
+		out = append(out, terminator.home)
+	}
+	return out
+}
+
+pub fn (b *Block) predecessor_count() i64 {
+	return len(b.edges)
+}
+
+// Returns the only block that can continue in b, if there is just one way.
+pub fn (b *Block) single_predecessor() *Block {
+	if len(b.edges) != 1 {
+		return nil
+	}
+	return b.edges[0].home
+}
+
+fn (b *Block) remove_edge(terminator *Value) void {
+	for i := len(b.edges) - 1; i >= 0; i-- {
+		if b.edges[i] == terminator {
+			b.edges[i] = b.edges[len(b.edges) - 1]
+			b.edges = b.edges[:len(b.edges) - 1]
+			return
+		}
+	}
+}
+
+// Sets the blocks that a terminator goes to.
+fn (v *Value) set_targets(targets []*Block) void {
+	v.drop_targets()
+	v.blocks_ = targets
+	for _, to := range targets {
+		to.edges = append(to.edges, v)
+	}
+}
+
+fn (v *Value) drop_targets() void {
+	if v.code != .phi {
+		for _, to := range v.blocks_ {
+			to.remove_edge(v)
+		}
+	}
+	v.blocks_ = nil
+}
+
+pub fn (v *Value) set_successor(index i64, to *Block) void {
+	v.blocks_[index].remove_edge(v)
+	v.blocks_[index] = to
+	to.edges = append(to.edges, v)
+}
+
+// Makes b continue in by where it continued in old. The phis stay as they are.
+pub fn (b *Block) replace_successor(old *Block, by *Block) void {
+	last := b.terminator()
+	for i, to := range last.blocks_ {
+		if to == old {
+			last.set_successor(i, by)
+		}
+	}
+}
+
+// Makes the phis of the blocks after b take what they took from old from b.
+pub fn (b *Block) replace_successor_phi_uses(old *Block) void {
+	for _, to := range b.targets() {
+		for phi := to.head; phi != nil && phi.code == .phi; phi = phi.after {
+			for i, from := range phi.blocks_ {
+				if from == old {
+					phi.blocks_[i] = b
+				}
+			}
+		}
+	}
+}
+
+// Instructions in a block.
+
+fn (b *Block) insert_before(v *Value, at *Value) void {
+	v.home = b
+	v.after = at
+	if at == nil {
+		v.before = b.tail
+		b.tail = v
+	} else {
+		v.before = at.before
+		at.before = v
+	}
+	if v.before != nil {
+		v.before.after = v
+	} else {
+		b.head = v
+	}
+}
+
+pub fn (v *Value) next_inst() *Value {
+	return v.after
+}
+
+pub fn (v *Value) prev_inst() *Value {
+	return v.before
+}
+
+pub fn (v *Value) inst_block() *Block {
+	return v.home
+}
+
+// Returns the function that an instruction is in.
+pub fn (v *Value) inst_func() *Value {
+	return v.home.func
+}
+
+// Takes an instruction out of its block without deleting it.
+pub fn (v *Value) detach() void {
+	b := v.home
+	if v.before != nil {
+		v.before.after = v.after
+	} else {
+		b.head = v.after
+	}
+	if v.after != nil {
+		v.after.before = v.before
+	} else {
+		b.tail = v.before
+	}
+	v.before = nil
+	v.after = nil
+	v.home = nil
+}
+
+pub fn (v *Value) erase() void {
+	v.detach()
+	v.drop_args()
+	v.drop_targets()
+}
+
+// Moves an instruction to before another one.
+pub fn (v *Value) move_before(at *Value) void {
+	v.detach()
+	at.home.insert_before(v, at)
+}
+
+// Moves an instruction to the end of a block, before its terminator if it has one.
+pub fn (v *Value) move_to_end(b *Block) void {
+	v.detach()
+	b.insert_before(v, b.terminator())
+}
+
+pub fn (v *Value) is_terminator() bool {
+	switch v.code {
+	case .ret, .br, .cond_br, .switch_op, .unreachable:
+		return v.tag == .instruction
+	default:
+		return false
+	}
+}
+
+// Phis.
+
+pub fn (v *Value) add_incoming(value *Value, block *Block) void {
+	v.append_arg(value)
+	v.blocks_ = append(v.blocks_, block)
+}
+
+pub fn (v *Value) incoming_count() i64 {
+	return len(v.args)
+}
+
+pub fn (v *Value) incoming_value(index i64) *Value {
+	return v.args[index].value
+}
+
+pub fn (v *Value) incoming_block(index i64) *Block {
+	return v.blocks_[index]
+}
+
+pub fn (v *Value) set_incoming_block(index i64, block *Block) void {
+	v.blocks_[index] = block
+}
+
+// Returns what a phi takes from a block, or nil.
+pub fn (v *Value) incoming_from(block *Block) *Value {
+	for i, from := range v.blocks_ {
+		if from == block {
+			return v.args[i].value
+		}
+	}
+	return nil
+}
+
+pub fn (v *Value) remove_incoming(index i64) void {
+	v.remove_arg(index)
+	blocks := make([]*Block, 0, len(v.blocks_))
+	for i, block := range v.blocks_ {
+		if i != index {
+			blocks = append(blocks, block)
+		}
+	}
+	v.blocks_ = blocks
+}
+
+// Reports whether a jump leads to the block.
+pub fn (b *Block) is_reached() bool {
+	return len(b.edges) > 0
+}
+
+// Returns a block that a terminator goes to.
+pub fn (v *Value) successor(index i64) *Block {
+	return v.blocks_[index]
+}
+
+pub fn (v *Value) successor_count() i64 {
+	return len(v.blocks_)
+}
+
+// Moves an instruction and all after it to a new block, which follows b. The
+// phis of the blocks that b went to take their values from the new one. The
+// caller has to end b.
+pub fn (c *Context) split_block(at *Value, name str) *Block {
+	b := at.home
+	rest := c.add_block(b.func, name)
+	rest.move_after(b)
+	rest.head = at
+	rest.tail = b.tail
+	b.tail = at.before
+	if at.before != nil {
+		at.before.after = nil
+	} else {
+		b.head = nil
+	}
+	at.before = nil
+	for v := at; v != nil; v = v.after {
+		v.home = rest
+	}
+	rest.replace_successor_phi_uses(b)
+	return rest
+}
+
+// Adds the instructions of a block that only b goes to to the end of b, whose
+// jump there goes. The other block is gone after this.
+pub fn (b *Block) absorb(next *Block) void {
+	b.tail.erase()
+	first := next.head
+	for v := first; v != nil; v = v.after {
+		v.home = b
+	}
+	if first != nil {
+		first.before = b.tail
+		if b.tail != nil {
+			b.tail.after = first
+		} else {
+			b.head = first
+		}
+		b.tail = next.tail
+	}
+	for _, to := range b.targets() {
+		for phi := to.head; phi != nil && phi.code == .phi; phi = phi.after {
+			for i, from := range phi.blocks_ {
+				if from == next {
+					phi.blocks_[i] = b
+				}
+			}
+		}
+	}
+	next.head = nil
+	next.tail = nil
+	next.unlink()
+}

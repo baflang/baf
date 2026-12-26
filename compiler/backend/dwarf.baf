@@ -1,0 +1,789 @@
+// Debug info in the DWARF 4 format, which std/runtime/dwarf.baf reads for stack
+// traces, and debuggers do.
+
+import (
+	"baf/compiler/ir"
+	"slices"
+)
+
+const tag_array_type i64 = 0x01
+const tag_formal_parameter i64 = 0x05
+const tag_lexical_block i64 = 0x0b
+const tag_member i64 = 0x0d
+const tag_pointer_type i64 = 0x0f
+const tag_compile_unit i64 = 0x11
+const tag_structure_type i64 = 0x13
+const tag_inlined_subroutine i64 = 0x1d
+const tag_subrange_type i64 = 0x21
+const tag_base_type i64 = 0x24
+const tag_subprogram i64 = 0x2e
+const tag_variable i64 = 0x34
+
+const at_location i64 = 0x02
+const at_name i64 = 0x03
+const at_byte_size i64 = 0x0b
+const at_stmt_list i64 = 0x10
+const at_low_pc i64 = 0x11
+const at_high_pc i64 = 0x12
+const at_language i64 = 0x13
+const at_comp_dir i64 = 0x1b
+const at_inline i64 = 0x20
+const at_producer i64 = 0x25
+const at_prototyped i64 = 0x27
+const at_abstract_origin i64 = 0x31
+const at_count i64 = 0x37
+const at_data_member_location i64 = 0x38
+const at_decl_file i64 = 0x3a
+const at_decl_line i64 = 0x3b
+const at_declaration i64 = 0x3c
+const at_encoding i64 = 0x3e
+const at_external i64 = 0x3f
+const at_frame_base i64 = 0x40
+const at_type i64 = 0x49
+const at_ranges i64 = 0x55
+const at_call_column i64 = 0x57
+const at_call_file i64 = 0x58
+const at_call_line i64 = 0x59
+
+const form_addr i64 = 0x01
+const form_data2 i64 = 0x05
+const form_data4 i64 = 0x06
+const form_strp i64 = 0x0e
+const form_udata i64 = 0x0f
+const form_ref_addr i64 = 0x10
+const form_ref4 i64 = 0x13
+const form_sec_offset i64 = 0x17
+const form_exprloc i64 = 0x18
+const form_flag_present i64 = 0x19
+
+const op_fbreg i64 = 0x91
+const language_c99 i64 = 0x0c
+
+fn append_uleb(out []u8, n u64) []u8 {
+	for n >= 128 {
+		out = append(out, u8(n & 127 | 128))
+		n >>= 7
+	}
+	return append(out, u8(n))
+}
+
+fn append_sleb(out []u8, n i64) []u8 {
+	for n < -64 || n > 63 {
+		out = append(out, u8(n & 127 | 128))
+		n >>= 7
+	}
+	return append(out, u8(n & 127))
+}
+
+// The code between two offsets in a section.
+type CodeRange struct {
+	section i64
+	from    i64
+	to      i64
+}
+
+// Code of a block of variables, or of a call that was inlined.
+type ScopeNode struct {
+	scope     *ir.Metadata // the block, or the function that was inlined
+	call      *ir.Metadata // where it was inlined, or nil for a block
+	ranges    []CodeRange
+	inner     []*ScopeNode
+	variables []*ir.Metadata
+}
+
+type DebugFunction struct {
+	func    *ir.Value
+	root    *ScopeNode
+	lines   []LineEntry
+	section i64
+	start   i64
+	size    i64
+	body    i64
+	frame   *MFunc
+}
+
+type DwarfUnit struct {
+	meta         *ir.Metadata
+	number       i64
+	functions    []*DebugFunction
+	inlined      []*ir.Metadata // functions that were inlined somewhere
+	files        []*ir.Metadata
+	file_numbers map[*ir.Metadata]i64
+	dirs         []str
+	types        []*ir.Metadata // that are still to be described
+	start        i64 // of the unit in its section
+}
+
+// A reference to an entry whose offset is not known yet.
+type EntryRef struct {
+	at    i64
+	to    *ir.Metadata
+	start i64 // of the unit that it is in, or -1 if the reference is to all of the section
+}
+
+type Dwarf struct {
+	o             *Object
+	units         []*DwarfUnit
+	of_unit       map[*ir.Metadata]*DwarfUnit
+	known_inlined map[*ir.Metadata]bool
+	info          *ObjSection
+	info_number   i64
+	line          *ObjSection
+	ranges        *ObjSection
+	texts         *ObjSection
+	line_number   i64
+	ranges_number i64
+	texts_number  i64
+	names         *NameTable
+	abbrevs       []u8
+	abbrev_codes  map[str]i64
+	offsets       map[*ir.Metadata]i64 // of the entries that others refer to
+	type_unit     map[*ir.Metadata]*DwarfUnit
+	refs          []EntryRef
+	// The entry that is being made.
+	spec          []u8
+	body          []u8
+	body_relocs   []Reloc
+	body_refs     []EntryRef
+	unit          *DwarfUnit
+}
+
+fn new_dwarf(o *Object) *Dwarf {
+	return &Dwarf{
+		o: o, of_unit: map[*ir.Metadata]*DwarfUnit{}, known_inlined: map[*ir.Metadata]bool{},
+		names: &NameTable{data: []u8{0}, known: map[str]i64{}}, abbrev_codes: map[str]i64{},
+		offsets: map[*ir.Metadata]i64{}, type_unit: map[*ir.Metadata]*DwarfUnit{},
+	}
+}
+
+fn (d *Dwarf) unit_of(meta *ir.Metadata) *DwarfUnit {
+	known := d.of_unit[meta]
+	if known == nil {
+		known = &DwarfUnit{meta: meta, number: len(d.units), file_numbers: map[*ir.Metadata]i64{}}
+		d.of_unit[meta] = known
+		d.units = append(d.units, known)
+	}
+	return known
+}
+
+// Takes note of a function whose code starts at an offset in a section.
+fn (d *Dwarf) add(func *ir.Value, e *Emitter, section i64, start i64) void {
+	meta := func.subprogram()
+	if meta == nil || meta.scope == nil {
+		return
+	}
+	size := len(e.code)
+	f := &DebugFunction{
+		func: func, root: &ScopeNode{scope: meta}, section: section, start: start, size: size, body: e.body, frame: e.f,
+	}
+	// An instruction without a location belongs to the one before it.
+	for _, entry := range e.lines {
+		if entry.loc == nil {
+			continue
+		}
+		n := len(f.lines)
+		if n > 0 && f.lines[n - 1].at == entry.at {
+			f.lines[n - 1] = entry
+		} else if n == 0 || f.lines[n - 1].loc != entry.loc {
+			f.lines = append(f.lines, entry)
+		}
+	}
+	for i, entry := range f.lines {
+		to := size
+		if i + 1 < len(f.lines) {
+			to = f.lines[i + 1].at
+		}
+		if to > entry.at {
+			d.place(f, entry.loc, CodeRange{section: section, from: start + entry.at, to: start + to})
+		}
+	}
+	for _, v := range meta.variables {
+		node := find_scope(f.root, v.scope)
+		if node == nil {
+			node = f.root
+		}
+		node.variables = append(node.variables, v)
+	}
+	unit := d.unit_of(meta.scope)
+	unit.functions = append(unit.functions, f)
+}
+
+fn find_scope(node *ScopeNode, scope *ir.Metadata) *ScopeNode {
+	if node.scope == scope && node.call == nil {
+		return node
+	}
+	for _, inner := range node.inner {
+		if found := find_scope(inner, scope); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+fn is_same_place(x *ir.Metadata, y *ir.Metadata) bool {
+	if x == y {
+		return true
+	}
+	return x != nil && y != nil && x.line == y.line && x.col == y.col && x.scope == y.scope
+}
+
+fn add_code(list []CodeRange, r CodeRange) []CodeRange {
+	if n := len(list); n > 0 && list[n - 1].section == r.section && list[n - 1].to == r.from {
+		list[n - 1].to = r.to
+		return list
+	}
+	return append(list, r)
+}
+
+// Adds code to the scopes that its location is in.
+fn (d *Dwarf) place(f *DebugFunction, loc *ir.Metadata, code CodeRange) void {
+	var scopes []*ir.Metadata // from the inside, each with the call if it was inlined
+	var calls []*ir.Metadata
+	for at := loc; at != nil; at = at.inlined {
+		scope := at.scope
+		for scope != nil && scope.tag == .lexical_block {
+			scopes = append(scopes, scope)
+			calls = append(calls, nil)
+			scope = scope.scope
+		}
+		if scope == nil {
+			return
+		}
+		if at.inlined == nil {
+			if scope != f.root.scope {
+				return // It is from elsewhere.
+			}
+			break
+		}
+		scopes = append(scopes, scope)
+		calls = append(calls, at.inlined)
+	}
+	f.root.ranges = add_code(f.root.ranges, code)
+	node := f.root
+	for i := len(scopes) - 1; i >= 0; i-- {
+		var next *ScopeNode = nil
+		for _, inner := range node.inner {
+			if inner.scope == scopes[i] && is_same_place(inner.call, calls[i]) {
+				next = inner
+				break
+			}
+		}
+		if next == nil {
+			next = &ScopeNode{scope: scopes[i], call: calls[i]}
+			node.inner = append(node.inner, next)
+			if calls[i] != nil && !d.known_inlined[scopes[i]] {
+				d.known_inlined[scopes[i]] = true
+				unit := d.unit_of(scopes[i].scope)
+				unit.inlined = append(unit.inlined, scopes[i])
+			}
+		}
+		next.ranges = add_code(next.ranges, code)
+		node = next
+	}
+}
+
+// Entries.
+
+fn (d *Dwarf) form(name i64, form i64) void {
+	d.spec = append_uleb(append_uleb(d.spec, u64(name)), u64(form))
+}
+
+fn (d *Dwarf) number(name i64, n i64) void {
+	d.form(name, form_udata)
+	d.body = append_uleb(d.body, u64(n))
+}
+
+fn (d *Dwarf) flag(name i64) void {
+	d.form(name, form_flag_present)
+}
+
+fn (d *Dwarf) in_section(name i64, form i64, section i64, offset i64) void {
+	d.form(name, form)
+	d.body_relocs = append(d.body_relocs, Reloc{
+		at: len(d.body), kind: .absolute32, section: section + 1, addend: offset,
+	})
+	d.body = append32(d.body, 0)
+}
+
+fn (d *Dwarf) text(name i64, value str) void {
+	d.in_section(name, form_strp, d.texts_number, d.names.add(value))
+}
+
+fn (d *Dwarf) expression(name i64, bytes []u8) void {
+	d.form(name, form_exprloc)
+	d.body = append(append_uleb(d.body, u64(len(bytes))), ...bytes)
+}
+
+// Refers to the entry of a function or type in a unit.
+fn (d *Dwarf) refer(name i64, to *ir.Metadata, unit *DwarfUnit) void {
+	start := i64(-1)
+	if unit == d.unit {
+		d.form(name, form_ref4)
+		start = unit.start
+	} else {
+		d.form(name, form_ref_addr)
+	}
+	d.body_refs = append(d.body_refs, EntryRef{at: len(d.body), to: to, start: start})
+	d.body = append32(d.body, 0)
+}
+
+fn (d *Dwarf) type_attr(t *ir.Metadata) void {
+	if t == nil {
+		return
+	}
+	unit := d.type_unit[t]
+	if unit == nil {
+		unit = d.unit
+		d.type_unit[t] = unit
+		unit.types = append(unit.types, t)
+	}
+	d.refer(at_type, t, unit)
+}
+
+// Adds the entry with the attributes that were made. of is what others may
+// refer to it as, or nil.
+fn (d *Dwarf) entry(tag i64, has_children bool, of *ir.Metadata) void {
+	key := append_uleb(nil, u64(tag))
+	if has_children {
+		key = append(key, 1)
+	} else {
+		key = append(key, 0)
+	}
+	key = append(append(key, ...d.spec), 0, 0)
+	code := d.abbrev_codes[str(key)]
+	if code == 0 {
+		code = len(d.abbrev_codes) + 1
+		d.abbrev_codes[str(key)] = code
+		d.abbrevs = append(append_uleb(d.abbrevs, u64(code)), ...key)
+	}
+	if of != nil {
+		d.offsets[of] = len(d.info.data)
+	}
+	d.info.data = append_uleb(d.info.data, u64(code))
+	start := len(d.info.data)
+	d.info.data = append(d.info.data, ...d.body)
+	for _, r := range d.body_relocs {
+		r.at += start
+		d.info.relocs = append(d.info.relocs, r)
+	}
+	for _, r := range d.body_refs {
+		r.at += start
+		d.refs = append(d.refs, r)
+	}
+	d.spec = d.spec[:0]
+	d.body = d.body[:0]
+	d.body_relocs = d.body_relocs[:0]
+	d.body_refs = d.body_refs[:0]
+}
+
+fn (d *Dwarf) end_children() void {
+	d.info.data = append(d.info.data, 0)
+}
+
+fn (d *Dwarf) code_ranges(list []CodeRange) void {
+	if len(list) == 1 {
+		d.form(at_low_pc, form_addr)
+		d.body_relocs = append(d.body_relocs, Reloc{
+			at: len(d.body), kind: .absolute64, section: list[0].section + 1, addend: list[0].from,
+		})
+		d.body = append64(d.body, 0)
+		d.form(at_high_pc, form_data4)
+		d.body = append32(d.body, list[0].to - list[0].from)
+		return
+	}
+	d.range_list(list)
+}
+
+fn (d *Dwarf) range_list(list []CodeRange) void {
+	d.in_section(at_ranges, form_sec_offset, d.ranges_number, len(d.ranges.data))
+	for _, r := range list {
+		for _, at := range []i64{r.from, r.to} {
+			d.ranges.relocs = append(d.ranges.relocs, Reloc{
+				at: len(d.ranges.data), kind: .absolute64, section: r.section + 1, addend: at,
+			})
+			d.ranges.zeros(8)
+		}
+	}
+	d.ranges.zeros(16)
+}
+
+fn (d *Dwarf) declared_at(file *ir.Metadata, line u32) void {
+	if file != nil {
+		d.number(at_decl_file, d.unit.file_number(file))
+		d.number(at_decl_line, i64(line))
+	}
+}
+
+// Returns the number of a file in the line table of the unit.
+fn (u *DwarfUnit) file_number(file *ir.Metadata) i64 {
+	if known, ok := u.file_numbers[file]; ok {
+		return known
+	}
+	for i, other := range u.files {
+		if other.name == file.name && other.dir == file.dir {
+			u.file_numbers[file] = i + 1
+			return i + 1
+		}
+	}
+	u.files = append(u.files, file)
+	u.file_numbers[file] = len(u.files)
+	return len(u.files)
+}
+
+fn (d *Dwarf) function(f *DebugFunction) void {
+	meta := f.root.scope
+	d.code_ranges([]CodeRange{CodeRange{section: f.section, from: f.start, to: f.start + f.size}})
+	d.expression(at_frame_base, []u8{u8(0x50 + f.frame.mach.isa.frame_register())})
+	d.text(at_name, meta.name)
+	d.declared_at(meta.file, meta.line)
+	if meta.base != nil && len(meta.base.parts) > 0 {
+		d.flag(at_prototyped)
+		d.type_attr(meta.base.parts[0])
+	}
+	if !meta.is_local {
+		d.flag(at_external)
+	}
+	has_children := len(f.root.inner) > 0 || len(f.root.variables) > 0
+	d.entry(tag_subprogram, has_children, nil)
+	if has_children {
+		d.contents(f, f.root)
+		d.end_children()
+	}
+}
+
+fn compare_parameters(x *ir.Metadata, y *ir.Metadata) i64 {
+	a := x.number
+	b := y.number
+	if a == 0 {
+		a = 1 << 32
+	}
+	if b == 0 {
+		b = 1 << 32
+	}
+	return a - b
+}
+
+fn (d *Dwarf) contents(f *DebugFunction, node *ScopeNode) void {
+	slices.sort_stable_func(node.variables, compare_parameters)
+	for _, v := range node.variables {
+		d.variable(f, v)
+	}
+	for _, inner := range node.inner {
+		if inner.call == nil {
+			if len(inner.variables) == 0 {
+				d.contents(f, inner) // The block itself says nothing.
+				continue
+			}
+			d.code_ranges(inner.ranges)
+			d.entry(tag_lexical_block, true, nil)
+			d.contents(f, inner)
+			d.end_children()
+			continue
+		}
+		d.refer(at_abstract_origin, inner.scope, d.unit_of(inner.scope.scope))
+		d.code_ranges(inner.ranges)
+		if file := file_of(inner.call.scope); file != nil {
+			d.number(at_call_file, d.unit.file_number(file))
+		}
+		d.number(at_call_line, i64(inner.call.line))
+		d.number(at_call_column, i64(inner.call.col))
+		has_children := len(inner.inner) > 0
+		d.entry(tag_inlined_subroutine, has_children, nil)
+		if has_children {
+			d.contents(f, inner)
+			d.end_children()
+		}
+	}
+}
+
+fn file_of(scope *ir.Metadata) *ir.Metadata {
+	for scope != nil && scope.file == nil {
+		scope = scope.scope
+	}
+	if scope == nil {
+		return nil
+	}
+	return scope.file
+}
+
+fn (d *Dwarf) variable(f *DebugFunction, v *ir.Metadata) void {
+	place := v.value
+	offset := 0
+	for place != nil && place.is_op(.gep) {
+		step, ok := constant_step(place)
+		if !ok {
+			break
+		}
+		offset += step
+		place = place.operand(0)
+	}
+	slot, ok := f.frame.places[place]
+	if !ok || !f.frame.slots[slot].is_used {
+		return // It is not in memory.
+	}
+	where := append_sleb([]u8{u8(op_fbreg)}, f.frame.slots[slot].offset + offset)
+	for i := 0; i < len(v.ops); i++ {
+		where = append(where, u8(v.ops[i]))
+		if v.ops[i] == ir.op_plus_uconst {
+			i++
+			where = append_uleb(where, v.ops[i])
+		}
+	}
+	d.expression(at_location, where)
+	d.text(at_name, v.name)
+	d.declared_at(v.file, v.line)
+	d.type_attr(v.base)
+	if v.number > 0 {
+		d.entry(tag_formal_parameter, false, nil)
+	} else {
+		d.entry(tag_variable, false, nil)
+	}
+}
+
+// Returns how many bytes a gep adds, if that is constant.
+fn constant_step(v *ir.Value) (i64, bool) {
+	t := v.gep_type()
+	total := 0
+	for i := 1; i < v.operand_count(); i++ {
+		if !v.operand(i).is_const_int() {
+			return 0, false
+		}
+		n := v.operand(i).int_value()
+		if i == 1 {
+			total += n * i64(t.size())
+		} else {
+			total += i64(t.part_offset(n))
+			t = t.part(n)
+		}
+	}
+	return total, true
+}
+
+fn (d *Dwarf) describe_type(t *ir.Metadata) void {
+	switch t.tag {
+	case .basic_type:
+		d.text(at_name, t.name)
+		d.number(at_encoding, i64(t.encoding))
+		d.number(at_byte_size, i64((t.bits + 7) / 8))
+		d.entry(tag_base_type, false, t)
+	case .pointer_type:
+		if t.name != "" {
+			d.text(at_name, t.name)
+		}
+		d.type_attr(t.base)
+		d.number(at_byte_size, 8)
+		d.entry(tag_pointer_type, false, t)
+	case .struct_type:
+		d.text(at_name, t.name)
+		if t.is_opaque {
+			d.flag(at_declaration)
+			d.entry(tag_structure_type, false, t)
+			return
+		}
+		d.number(at_byte_size, i64((t.bits + 7) / 8))
+		d.entry(tag_structure_type, len(t.parts) > 0, t)
+		for _, member := range t.parts {
+			d.text(at_name, member.name)
+			d.type_attr(member.base)
+			d.number(at_data_member_location, i64(member.offset / 8))
+			d.entry(tag_member, false, nil)
+		}
+		if len(t.parts) > 0 {
+			d.end_children()
+		}
+	case .array_type:
+		d.type_attr(t.base)
+		d.entry(tag_array_type, true, t)
+		d.number(at_count, t.count)
+		d.entry(tag_subrange_type, false, nil)
+		d.end_children()
+	default:
+		panic("not a type in debug info")
+	}
+}
+
+fn (d *Dwarf) add_section(name str, flags u64) (*ObjSection, i64) {
+	number := d.o.section(name, progbits, flags)
+	return d.o.sections[number], number
+}
+
+// Writes the sections.
+fn (d *Dwarf) finish() void {
+	if len(d.units) == 0 {
+		return
+	}
+	d.info, d.info_number = d.add_section(".debug_info", 0)
+	abbrev, abbrev_number := d.add_section(".debug_abbrev", 0)
+	d.line, d.line_number = d.add_section(".debug_line", 0)
+	d.ranges, d.ranges_number = d.add_section(".debug_ranges", 0)
+	d.texts, d.texts_number = d.add_section(".debug_str", section_merge | section_strings)
+	for _, unit := range d.units {
+		d.compile_unit(unit, abbrev_number)
+	}
+	for _, r := range d.refs {
+		offset := d.offsets[r.to]
+		if r.start >= 0 {
+			put32(d.info.data, r.at, offset - r.start)
+		} else {
+			d.info.relocs = append(d.info.relocs, Reloc{
+				at: r.at, kind: .absolute32, section: d.info_number + 1, addend: offset,
+			})
+		}
+	}
+	abbrev.data = append(d.abbrevs, 0)
+	d.texts.data = d.names.data
+}
+
+fn (d *Dwarf) compile_unit(unit *DwarfUnit, abbrev_number i64) void {
+	d.unit = unit
+	unit.start = len(d.info.data)
+	d.info.data = append32(d.info.data, 0) // the length
+	d.info.data = append16(d.info.data, 4)
+	d.info.relocs = append(d.info.relocs, Reloc{
+		at: len(d.info.data), kind: .absolute32, section: abbrev_number + 1,
+	})
+	d.info.data = append(append32(d.info.data, 0), 8)
+
+	meta := unit.meta
+	d.text(at_producer, meta.name)
+	d.form(at_language, form_data2)
+	d.body = append16(d.body, language_c99)
+	d.text(at_name, meta.file.name)
+	d.in_section(at_stmt_list, form_sec_offset, d.line_number, len(d.line.data))
+	d.text(at_comp_dir, meta.file.dir)
+	var code []CodeRange
+	for _, f := range unit.functions {
+		code = add_code(code, CodeRange{section: f.section, from: f.start, to: f.start + f.size})
+	}
+	if len(code) > 0 {
+		// Lists of ranges are relative to this address.
+		d.form(at_low_pc, form_addr)
+		d.body = append64(d.body, 0)
+		d.range_list(code)
+	}
+	d.entry(tag_compile_unit, true, nil)
+	for _, func := range unit.inlined {
+		d.text(at_name, func.name)
+		d.declared_at(func.file, func.line)
+		d.number(at_inline, 1)
+		d.entry(tag_subprogram, false, func)
+	}
+	for _, f := range unit.functions {
+		d.function(f)
+	}
+	for i := 0; i < len(unit.types); i++ {
+		d.describe_type(unit.types[i])
+	}
+	d.end_children()
+	put32(d.info.data, unit.start, len(d.info.data) - unit.start - 4)
+	d.line_table(unit)
+}
+
+// The table of lines.
+
+const line_base i64 = -5
+const line_range i64 = 14
+const opcode_base i64 = 13
+
+fn (d *Dwarf) line_table(unit *DwarfUnit) void {
+	program := &LineProgram{unit: unit}
+	for _, f := range unit.functions {
+		program.function(f)
+	}
+	var dirs []str
+	files := make([]u8, 0, 64)
+	for _, file := range unit.files {
+		dir := 0
+		if file.dir != unit.meta.file.dir {
+			dir = slices.index(dirs, file.dir) + 1
+			if dir == 0 {
+				dirs = append(dirs, file.dir)
+				dir = len(dirs)
+			}
+		}
+		files = append(append(files, ...file.name), 0)
+		files = append(append_uleb(files, u64(dir)), 0, 0)
+	}
+	s := d.line
+	start := len(s.data)
+	s.data = append16(append32(s.data, 0), 4)
+	header := len(s.data)
+	s.data = append32(s.data, 0)
+	s.data = append(s.data, 1, 1, 1, u8(line_base & 255), u8(line_range), u8(opcode_base))
+	s.data = append(s.data, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1)
+	for _, dir := range dirs {
+		s.data = append(append(s.data, ...dir), 0)
+	}
+	s.data = append(s.data, 0)
+	s.data = append(append(s.data, ...files), 0)
+	put32(s.data, header, len(s.data) - header - 4)
+	for _, r := range program.relocs {
+		r.at += len(s.data)
+		s.relocs = append(s.relocs, r)
+	}
+	s.data = append(s.data, ...program.data)
+	put32(s.data, start, len(s.data) - start - 4)
+}
+
+type LineProgram struct {
+	unit   *DwarfUnit
+	data   []u8
+	relocs []Reloc
+	at     i64
+	line   i64
+	col    i64
+	file   i64
+}
+
+fn (p *LineProgram) row(at i64, file *ir.Metadata, line i64, col i64) void {
+	if file != nil {
+		if number := p.unit.file_number(file); number != p.file {
+			p.data = append_uleb(append(p.data, 4), u64(number))
+			p.file = number
+		}
+	}
+	if col != p.col {
+		p.data = append_uleb(append(p.data, 5), u64(col))
+		p.col = col
+	}
+	step := line - p.line
+	if step < line_base || step >= line_base + line_range {
+		p.data = append_sleb(append(p.data, 3), step)
+		step = 0
+	}
+	distance := at - p.at
+	code := step - line_base + line_range * distance + opcode_base
+	if code > 255 {
+		p.data = append_uleb(append(p.data, 2), u64(distance))
+		code = step - line_base + opcode_base
+	}
+	p.data = append(p.data, u8(code))
+	p.at = at
+	p.line = line
+}
+
+fn (p *LineProgram) function(f *DebugFunction) void {
+	p.data = append(p.data, 0, 9, 2)
+	p.relocs = append(p.relocs, Reloc{
+		at: len(p.data), kind: .absolute64, section: f.section + 1, addend: f.start,
+	})
+	p.data = append64(p.data, 0)
+	p.at = 0
+	p.line = 1
+	p.col = 0
+	p.file = 1
+	meta := f.root.scope
+	if len(f.lines) == 0 || f.lines[0].at > 0 {
+		p.row(0, meta.file, i64(meta.line), 0)
+	}
+	is_body := false
+	for _, entry := range f.lines {
+		if !is_body && entry.at >= f.body {
+			p.data = append(p.data, 10) // the end of the prologue
+			is_body = true
+		}
+		p.row(entry.at, file_of(entry.loc.scope), i64(entry.loc.line), i64(entry.loc.col))
+	}
+	p.data = append_uleb(append(p.data, 2), u64(f.size - p.at))
+	p.data = append(p.data, 0, 1, 1)
+}

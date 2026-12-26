@@ -1,0 +1,180 @@
+// Checks that a module makes sense, to find mistakes of the compiler early.
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+type Verifier struct {
+	func     *Value
+	problems []str
+	order    map[*Value]i64
+}
+
+fn (v *Verifier) fail(inst *Value, what str) void {
+	if len(v.problems) < 20 {
+		p := &Printer{
+			out: new_text(), mod: v.func.info.mod, kinds: v.func.info.mod.ctx.kind_names(), groups: map[str]i64{},
+			seen: map[*Type]bool{},
+		}
+		p.name_locals(v.func)
+		if inst != nil {
+			p.instruction(inst)
+		}
+		v.problems = append(v.problems, fmt.sprintf("%s in %s: %s", what, v.func.label, p.out.string()))
+	}
+}
+
+pub fn (m *Module) verify() error {
+	v := &Verifier{}
+	for _, func := range m.funcs {
+		if func.info.is_alive && func.info.first_block != nil {
+			v.function(func)
+		}
+	}
+	if len(v.problems) > 0 {
+		return errors.new(strings.join(v.problems, "\n"))
+	}
+	return nil
+}
+
+fn (v *Verifier) function(func *Value) void {
+	v.func = func
+	for block := func.info.first_block; block != nil; block = block.after {
+		if !block.is_done() {
+			v.fail(block.tail, "block '" + block.label + "' without an end")
+			continue
+		}
+		if block.func != func {
+			v.fail(nil, "block of another function")
+		}
+		is_start := true
+		for inst := block.head; inst != nil; inst = inst.after {
+			if inst.home != block {
+				v.fail(inst, "instruction of another block")
+			}
+			if inst.is_terminator() && inst != block.tail {
+				v.fail(inst, "end in the middle of a block")
+			}
+			if inst.code == .phi {
+				if !is_start {
+					v.fail(inst, "phi in the middle of a block")
+				}
+				if len(inst.args) != len(block.edges) {
+					v.fail(inst, "phi with the wrong number of values")
+				}
+				for _, from := range block.predecessors() {
+					if inst.incoming_from(from) == nil {
+						v.fail(inst, "phi without a value for a way into its block")
+					}
+				}
+			} else {
+				is_start = false
+			}
+			v.types(inst)
+		}
+	}
+	v.dominance(func)
+}
+
+fn (v *Verifier) types(inst *Value) void {
+	for i := range inst.args {
+		arg := inst.args[i].value
+		if arg == nil {
+			v.fail(nil, "missing operand")
+			return
+		}
+		if arg.tag == .instruction && (arg.home == nil || arg.home.func != v.func) {
+			v.fail(inst, "operand of another function")
+			return
+		}
+		if arg.tag == .argument && (arg.number >= u64(len(v.func.info.params)) ||
+			v.func.info.params[i64(arg.number)] != arg) {
+			v.fail(inst, "argument of another function")
+			return
+		}
+	}
+	switch inst.code {
+	case .ret:
+		result := v.func.info.value_ty.inner
+		if result.is_void() != (len(inst.args) == 0) || len(inst.args) > 0 && inst.operand(0).t != result {
+			v.fail(inst, "wrong type of result")
+		}
+	case .call:
+		callee := inst.called()
+		params := inst.aux.parts
+		if callee.intrinsic_kind() == id_fake_use {
+			return
+		}
+		if len(params) != inst.arg_count() {
+			v.fail(inst, "wrong number of arguments")
+			return
+		}
+		for i, param := range params {
+			if inst.operand(i).t != param {
+				v.fail(inst, "wrong type of argument")
+			}
+		}
+	case .store, .load:
+		if !inst.operand(len(inst.args) - 1).t.is_pointer() {
+			v.fail(inst, "access without an address")
+		}
+	case .cond_br, .select:
+		if inst.operand(0).t.is_integer() && inst.operand(0).t.bits != 1 {
+			v.fail(inst, "condition that is no bool")
+		}
+		if inst.code == .select && (inst.operand(1).t != inst.t || inst.operand(2).t != inst.t) {
+			v.fail(inst, "select of different types")
+		}
+	case .phi:
+		for i := range inst.args {
+			if inst.operand(i).t != inst.t {
+				v.fail(inst, "phi of different types")
+			}
+		}
+	case .icmp, .fcmp:
+		if inst.operand(0).t != inst.operand(1).t {
+			v.fail(inst, "comparison of different types")
+		}
+	default:
+		if inst.arithmetic_op() != .none && (inst.operand(0).t != inst.t || inst.operand(1).t != inst.t) {
+			v.fail(inst, "operands of different types")
+		}
+	}
+}
+
+// Each value has to be there before it is used.
+fn (v *Verifier) dominance(func *Value) void {
+	tree := new_dominators(func)
+	position := 0
+	order := map[*Value]i64{}
+	for _, block := range tree.order {
+		for inst := block.head; inst != nil; inst = inst.after {
+			order[inst] = position
+			position++
+		}
+	}
+	for _, block := range tree.order {
+		for inst := block.head; inst != nil; inst = inst.after {
+			for i := range inst.args {
+				arg := inst.args[i].value
+				if arg.tag != .instruction {
+					continue
+				}
+				if inst.code == .phi {
+					from := inst.blocks_[i]
+					if tree.is_reachable(from) && !tree.dominates(arg.home, from) {
+						v.fail(inst, "phi of a value that is not there yet")
+					}
+				} else if arg.home == block {
+					if order[arg] >= order[inst] {
+						v.fail(inst, "use before the value")
+					}
+				} else if !tree.dominates(arg.home, block) {
+					v.fail(inst, "use of a value that may not be there")
+				}
+			}
+		}
+	}
+}

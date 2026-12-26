@@ -1,0 +1,271 @@
+import "strings"
+
+const x86_names [16]str = [16]str{
+	"ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "8", "9", "10", "11", "12", "13", "14", "15",
+}
+
+// Returns the register with a name such as %rax or %eax, or 0.
+fn x86_parse_register(text str) i64 {
+	if len(text) < 3 || text[0] != '%' {
+		return 0
+	}
+	name := text[1:]
+	if strings.has_prefix(name, "xmm") {
+		return xmm0 + decimal(name[3:])
+	}
+	if name[0] != 'r' && name[0] != 'e' {
+		return 0
+	}
+	name = strings.trim_suffix(name[1:], "d")
+	for i, known := range x86_names {
+		if known == name {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+fn (a *Assembler) number(text str) i64 {
+	is_negative := strings.has_prefix(text, "-")
+	digits := strings.trim_prefix(text, "-")
+	value := 0
+	if strings.has_prefix(digits, "0x") {
+		value = hexadecimal(digits[2:])
+	} else {
+		value = decimal(digits)
+		if !is_digits(digits) {
+			a.fail("expected a number")
+		}
+	}
+	if is_negative {
+		return 0 - value
+	}
+	return value
+}
+
+// Parses an operand in memory, such as 8(%rax,%rcx,4), %fs:8 or name(%rip).
+fn (a *Assembler) x86_memory(text str) *Inst {
+	m := &Inst{is_mem: true, scale: 1}
+	if strings.has_prefix(text, "%fs:") {
+		m.is_tls = true
+		text = text[4:]
+	}
+	open := strings.index(text, "(")
+	before := text
+	if open >= 0 {
+		before = text[:open]
+		parts := split_operands(text[open + 1:len(text) - 1])
+		if parts[0] != "%rip" {
+			m.base = x86_parse_register(parts[0])
+			if m.base == 0 {
+				a.fail("unknown register")
+			}
+		}
+		if len(parts) > 1 {
+			m.index = x86_parse_register(parts[1])
+		}
+		if len(parts) > 2 {
+			m.scale = a.number(parts[2])
+		}
+	}
+	if before != "" {
+		if before[0] == '-' || before[0] >= '0' && before[0] <= '9' {
+			m.disp = a.number(before)
+		} else {
+			m.name = before
+		}
+	}
+	return m
+}
+
+fn x86_condition_named(name str) i64 {
+	switch name {
+	case "z", "e":
+		return cc_equal
+	case "nz", "ne":
+		return cc_not_equal
+	case "ae", "nc", "nb":
+		return cc_above_equal
+	case "b", "c":
+		return cc_below
+	case "a":
+		return cc_above
+	case "be":
+		return cc_below_equal
+	case "s":
+		return cc_negative
+	case "l":
+		return cc_less
+	case "ge":
+		return cc_greater_equal
+	case "g":
+		return cc_greater
+	case "le":
+		return cc_less_equal
+	default:
+		return -1
+	}
+}
+
+fn (a *Assembler) x86_target(name str) void {
+	e := a.e
+	e.relocs = append(e.relocs, Reloc{at: len(e.code), kind: .call32, name: name, addend: -4})
+	e.word32(0)
+}
+
+fn x86_assemble(a *Assembler, name str, args []str) void {
+	e := a.e
+	plain := []u8{}
+	switch name {
+	case "ret", "retq":
+		plain = []u8{0xc3}
+	case "syscall":
+		plain = []u8{0x0f, 0x05}
+	case "ud2":
+		plain = []u8{0x0f, 0x0b}
+	case "cpuid":
+		plain = []u8{0x0f, 0xa2}
+	case "hlt":
+		plain = []u8{0xf4}
+	default:
+	}
+	if len(plain) > 0 {
+		e.code = plain
+		return
+	}
+	if name == "call" || name == "callq" || name == "jmp" || name == "jmpq" {
+		is_call := name[0] == 'c'
+		if args[0][0] == '*' {
+			extension := 4
+			if is_call {
+				extension = 2
+			}
+			if r := x86_parse_register(args[0][1:]); r != 0 {
+				e.modrm(0, false, 0, 0xff, extension, number_of(r), nil, 8, 0)
+			} else {
+				e.modrm(0, false, 0, 0xff, extension, 0, a.x86_memory(args[0][1:]), 8, 0)
+			}
+			return
+		}
+		if is_call {
+			e.byte(0xe8)
+		} else {
+			e.byte(0xe9)
+		}
+		a.x86_target(args[0])
+		return
+	}
+	if name[0] == 'j' {
+		cc := x86_condition_named(name[1:])
+		if cc < 0 {
+			a.fail("unknown condition")
+		}
+		e.byte(0x0f)
+		e.byte(0x80 | cc)
+		a.x86_target(args[0])
+		return
+	}
+	if name == "movdqu" || name == "movups" {
+		if r := x86_parse_register(args[0]); r != 0 {
+			e.store_vector(16, number_of(r), a.x86_memory(args[1]))
+		} else {
+			e.load_vector(16, number_of(x86_parse_register(args[1])), a.x86_memory(args[0]))
+		}
+		return
+	}
+	operation := name
+	size := 8
+	last := args[len(args) - 1]
+	if strings.has_prefix(last, "%e") || len(args) == 2 && strings.has_prefix(args[0], "%e") {
+		size = 4
+	}
+	for _, known := range []str{"mov", "push", "pop", "add", "or", "and", "sub", "xor", "cmp", "test", "lea", "inc", "dec"} {
+		if name == known + "q" {
+			operation = known
+			size = 8
+		} else if name == known + "l" {
+			operation = known
+			size = 4
+		}
+	}
+	to := x86_parse_register(last)
+	switch operation {
+	case "push", "pop":
+		if to == 0 {
+			a.fail("expected a register")
+		}
+		if number_of(to) >= 8 {
+			e.byte(0x41)
+		}
+		if operation == "push" {
+			e.byte(0x50 | number_of(to) & 7)
+		} else {
+			e.byte(0x58 | number_of(to) & 7)
+		}
+		return
+	case "inc", "dec":
+		extension := 0
+		if operation == "dec" {
+			extension = 1
+		}
+		if to != 0 {
+			e.modrm(0, size == 8, 0, 0xff, extension, number_of(to), nil, size, 0)
+		} else {
+			e.modrm(0, size == 8, 0, 0xff, extension, 0, a.x86_memory(last), size, 0)
+		}
+		return
+	case "lea":
+		e.modrm(0, size == 8, 0, 0x8d, number_of(to), 0, a.x86_memory(args[0]), size, 0)
+		return
+	default:
+	}
+	op := -1
+	for i, known := range []str{"add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"} {
+		if known == operation {
+			op = i
+		}
+	}
+	first := args[0]
+	from := x86_parse_register(first)
+	var mem *Inst = nil
+	if to == 0 {
+		mem = a.x86_memory(last)
+	}
+	rm := 0
+	if to != 0 {
+		rm = number_of(to)
+	}
+	if first[0] == '$' {
+		value := a.number(first[1:])
+		if operation == "mov" {
+			if size == 4 && mem == nil {
+				e.constant(&Inst{dst: to, imm: value & 0xffffffff, keeps_flags: true})
+			} else {
+				e.sized(size, 0xc7, 0, rm, mem, 4)
+				e.word32(value)
+			}
+			return
+		}
+		if op < 0 {
+			a.fail("unknown instruction")
+		}
+		e.alu_immediate(op, size, rm, mem, value)
+		return
+	}
+	code := 0x89
+	if operation == "test" {
+		code = 0x85
+	} else if op >= 0 {
+		code = op << 3 | 1
+	} else if operation != "mov" {
+		a.fail("unknown instruction")
+	}
+	if from != 0 {
+		e.sized(size, code, number_of(from), rm, mem, 0)
+		return
+	}
+	if to == 0 {
+		a.fail("expected a register")
+	}
+	e.sized(size, code + 2, rm, 0, a.x86_memory(first), 0)
+}

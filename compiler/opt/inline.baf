@@ -1,0 +1,413 @@
+import "baf/compiler/ir"
+
+// Puts the bodies of functions in the place of their calls.
+
+const small_function i64 = 45 // instructions that are worth it at any call
+const hinted_function i64 = 120
+const only_call i64 = 400 // of a function that nothing else calls
+const cold_function i64 = 6
+const largest_function i64 = 12000 // that still grows
+const largest_frame i64 = 256 // bytes of variables that a function may add to those that call it
+
+type Inliner struct {
+	c       *ir.Context
+	b       *ir.Builder
+	size_of map[*ir.Value]i64 // what functions cost, once they are optimized
+	is_done map[*ir.Value]bool
+	limit   i64 // for all functions, or 0 to weigh each call
+	attrs   InlineAttrs
+	inlined map[*ir.Value]bool // the functions whose calls were replaced
+}
+
+type InlineAttrs struct {
+	always u32
+	cold   u32
+	hint   u32
+	naked  u32
+	never  u32
+}
+
+fn new_inliner(c *ir.Context) *Inliner {
+	return &Inliner{
+		c: c, b: c.new_builder(), size_of: map[*ir.Value]i64{}, is_done: map[*ir.Value]bool{},
+		inlined: map[*ir.Value]bool{},
+		attrs: InlineAttrs{
+			always: ir.attr_kind("alwaysinline"), cold: ir.attr_kind("cold"), hint: ir.attr_kind("inlinehint"),
+			naked: ir.attr_kind("naked"), never: ir.attr_kind("noinline"),
+		},
+	}
+}
+
+fn cost_of(inst *ir.Value) i64 {
+	switch inst.opcode() {
+	case .phi, .alloca, .bitcast, .ptr_to_int, .int_to_ptr, .extract_value, .insert_value, .freeze, .unreachable,
+		.ret, .br, .trunc:
+		return 0
+	case .gep:
+		if _, ok := gep_offset(inst); ok {
+			return 0
+		}
+		return 1
+	case .call:
+		switch inst.called_intrinsic() {
+		case 0:
+			return 3 + inst.arg_count() / 2
+		case ir.id_fake_use, ir.id_lifetime_start, ir.id_lifetime_end, ir.id_expect:
+			return 0
+		case ir.id_memcpy, ir.id_memmove, ir.id_memset:
+			return 4
+		default:
+			return 1
+		}
+	case .switch_op:
+		return inst.successor_count() + 1
+	default:
+		return 1
+	}
+}
+
+const cannot_inline i64 = 0x40000000
+
+// Counts the instructions of a function that is about to be inlined. Those on
+// ways that end the program count little.
+fn (n *Inliner) measure(func *ir.Value) i64 {
+	if known, ok := n.size_of[func]; ok {
+		return known
+	}
+	total := 0
+	frame := 0
+	for block := func.entry(); block != nil; block = block.next() {
+		is_rare := block.last().is_op(.unreachable)
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if inst.is_op(.call) {
+				if inst.called() == func || inst.tail_call() == .must_tail ||
+					inst.called_intrinsic() == ir.id_frameaddress {
+					total += cannot_inline
+				}
+			}
+			if inst.is_op(.alloca) {
+				frame += i64(inst.alloca_type().size())
+			}
+			if is_rare {
+				continue
+			}
+			total += cost_of(inst)
+		}
+		if is_rare {
+			total += 2
+		}
+	}
+	if frame > largest_frame && total < cannot_inline && !func.has_attr(n.attrs.always) {
+		// The memory would be taken on every way through the caller.
+		total += cannot_inline
+	}
+	n.size_of[func] = total
+	return total
+}
+
+fn (n *Inliner) can_inline(call *ir.Value, caller *ir.Value) bool {
+	func := call.called()
+	if !func.is_function() || func.is_declaration() || func == caller || func.has_attr(n.attrs.never) ||
+		call.call_has_attr(n.attrs.never) ||
+		func.has_attr(n.attrs.naked) || caller.has_attr(n.attrs.naked) || func.linkage() == .weak_any {
+		return false
+	}
+	if call.tail_call() == .must_tail || !fits(call, func) {
+		return false
+	}
+	if needs := func.string_attr("target-features"); len(needs) > 0 && needs != caller.string_attr("target-features") {
+		return false
+	}
+	return true
+}
+
+// Reports whether a call passes what a function takes. An address may be a number for one of them.
+fn fits(call *ir.Value, func *ir.Value) bool {
+	t := call.call_type()
+	if t == func.value_type() {
+		return true
+	}
+	if t.result() != func.value_type().result() || call.arg_count() != func.param_count() {
+		return false
+	}
+	for i := range call.arg_count() {
+		if !can_convert(call.operand(i).ty(), func.param(i).ty()) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (n *Inliner) is_worth(call *ir.Value, caller *ir.Value) bool {
+	func := call.called()
+	size := n.measure(func)
+	if size >= cannot_inline {
+		return false
+	}
+	if func.has_attr(n.attrs.always) {
+		return true
+	}
+	if n.limit > 0 {
+		return size <= n.limit
+	}
+	if !n.is_done[func] {
+		return false // It calls the caller in turn.
+	}
+	if func.has_attr(n.attrs.cold) || call.inst_block().last().is_op(.unreachable) ||
+		call.call_has_attr(n.attrs.cold) {
+		return size <= cold_function
+	}
+	if func.has_local_linkage() && func.has_one_use() {
+		return size <= only_call
+	}
+	limit := small_function
+	if func.has_attr(n.attrs.hint) {
+		limit = hinted_function
+	}
+	// Much of the function goes away if it is about something known.
+	for i := range call.arg_count() {
+		arg := call.operand(i)
+		if arg.is_undef() || func.param(i).is_unused() {
+			continue
+		}
+		if arg.is_function() {
+			limit += 40
+		} else if arg.is_constant() || arg.is_op(.alloca) {
+			limit += 8
+		}
+	}
+	return size <= limit
+}
+
+// Inlines calls of a function. Reports whether there were any.
+fn (n *Inliner) run(caller *ir.Value) bool {
+	is_changed := false
+	total := 0
+	var calls []*ir.Value
+	for block := caller.entry(); block != nil; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			total++
+			if inst.is_op(.call) && inst.called_intrinsic() == 0 && n.can_inline(inst, caller) {
+				calls = append(calls, inst)
+			}
+		}
+	}
+	for _, call := range calls {
+		if total > largest_function || !n.is_worth(call, caller) {
+			continue
+		}
+		total += n.measure(call.called())
+		n.inlined[call.called()] = true
+		n.expand(call, caller)
+		is_changed = true
+	}
+	if is_changed {
+		delete(n.size_of, caller)
+	}
+	return is_changed
+}
+
+type Copier struct {
+	c             *ir.Context
+	values        map[*ir.Value]*ir.Value
+	blocks        map[*ir.Block]*ir.Block
+	calls         map[*ir.Metadata]*ir.Metadata // locations where the function's own code was inlined
+	at            *ir.Metadata // of the call
+	has_locations bool
+}
+
+fn (p *Copier) value(v *ir.Value) *ir.Value {
+	if v.is_instruction() || v.is_argument() {
+		if by := p.values[v]; by != nil {
+			return by
+		}
+	}
+	return v
+}
+
+fn (p *Copier) location(loc *ir.Metadata) *ir.Metadata {
+	if p.at == nil {
+		return nil
+	}
+	if loc == nil || !p.has_locations {
+		return p.at
+	}
+	by := p.calls[loc]
+	if by == nil {
+		if loc.inlined_at() == nil {
+			by = loc.with_inlined_at(p.at)
+		} else {
+			by = loc.with_inlined_at(p.location(loc.inlined_at()))
+		}
+		p.calls[loc] = by
+	}
+	return by
+}
+
+fn (n *Inliner) expand(call *ir.Value, caller *ir.Value) void {
+	func := call.called()
+	head := call.inst_block()
+	rest := n.c.split_block(call, head.name() + ".after")
+	p := &Copier{
+		c: n.c, values: map[*ir.Value]*ir.Value{}, blocks: map[*ir.Block]*ir.Block{},
+		calls: map[*ir.Metadata]*ir.Metadata{}, has_locations: func.subprogram() != nil,
+	}
+	if loc := call.debug_loc(); loc != nil {
+		p.at = loc
+		if p.has_locations {
+			// Each call is one of its own, even if two are at the same place.
+			p.at = loc.with_inlined_at(loc.inlined_at())
+		}
+	}
+	n.b.at_end(head)
+	n.b.set_location(call.debug_loc())
+	for i := range func.param_count() {
+		p.values[func.param(i)] = convert(n.b, call.operand(i), func.param(i).ty())
+	}
+	last := head
+	for block := func.entry(); block != nil; block = block.next() {
+		copied := n.c.add_block(caller, block.name())
+		copied.move_after(last)
+		last = copied
+		p.blocks[block] = copied
+	}
+	n.b.at_end(head)
+	n.b.set_location(call.debug_loc())
+	n.b.br(p.blocks[func.entry()])
+	var result *ir.Value = nil
+	var results []*ir.Value
+	var from []*ir.Block
+	var copies []*ir.Value
+	first := caller.entry().first()
+	for block := func.entry(); block != nil; block = block.next() {
+		to := p.blocks[block]
+		n.b.at_end(to)
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if inst.is_op(.ret) {
+				n.b.set_location(call.debug_loc())
+				if inst.operand_count() > 0 {
+					results = append(results, inst.operand(0))
+				}
+				from = append(from, to)
+				n.b.br(rest)
+				continue
+			}
+			copied := inst.copy_inst()
+			copied.set_debug_loc(p.location(inst.debug_loc()))
+			p.values[inst] = copied
+			copies = append(copies, copied)
+			if inst.is_op(.alloca) {
+				n.b.before(first)
+				n.b.insert(copied)
+				n.b.at_end(to)
+				continue
+			}
+			n.b.insert(copied)
+			if inst.is_op(.call) && copied.tail_call() == .tail {
+				copied.set_tail_call(.none)
+			}
+		}
+	}
+	for _, copied := range copies {
+		for i := range copied.operand_count() {
+			v := copied.operand(i)
+			if by := p.value(v); by != v {
+				copied.set_operand(i, by)
+			}
+		}
+		if copied.is_op(.phi) {
+			for i := range copied.incoming_count() {
+				copied.set_incoming_block(i, p.blocks[copied.incoming_block(i)])
+			}
+		} else if copied.is_terminator() {
+			for i := range copied.successor_count() {
+				copied.set_successor(i, p.blocks[copied.successor(i)])
+			}
+		}
+	}
+	if !call.is_unused() {
+		if len(results) == 0 {
+			result = call.ty().undef()
+		} else if len(results) == 1 {
+			result = p.value(results[0])
+		} else {
+			n.b.at_start(rest)
+			n.b.set_location(call.debug_loc())
+			result = n.b.phi(call.ty(), "")
+			for i, v := range results {
+				result.add_incoming(p.value(v), from[i])
+			}
+		}
+		call.replace_uses(result)
+	}
+	call.erase()
+	if len(from) == 0 {
+		// It never comes back. The rest goes later, since other calls can be there.
+		return
+	}
+}
+
+// Returns the functions of a module so that each comes after those that it calls.
+fn bottom_up(mod *ir.Module) []*ir.Value {
+	var order []*ir.Value
+	state := map[*ir.Value]bool{}
+	var stack []FunctionVisit
+	enter := (func *ir.Value) void => {
+		state[func] = true
+		var callees []*ir.Value
+		for block := func.entry(); block != nil; block = block.next() {
+			for inst := block.first(); inst != nil; inst = inst.next_inst() {
+				if inst.is_op(.call) && inst.called().is_function() && !inst.called().is_declaration() {
+					callees = append(callees, inst.called())
+				}
+			}
+		}
+		stack = append(stack, FunctionVisit{func: func, callees: callees})
+	}
+	for _, func := range mod.defined_functions() {
+		if state[func] {
+			continue
+		}
+		enter(func)
+		for len(stack) > 0 {
+			top := &stack[len(stack) - 1]
+			if top.next == len(top.callees) {
+				order = append(order, top.func)
+				stack = stack[:len(stack) - 1]
+				continue
+			}
+			callee := top.callees[top.next]
+			top.next++
+			if !state[callee] {
+				enter(callee)
+			}
+		}
+	}
+	return order
+}
+
+type FunctionVisit struct {
+	func    *ir.Value
+	callees []*ir.Value
+	next    i64
+}
+
+const early_limit i64 = 150
+
+// Inlines the small functions that may be inlined, and nothing else.
+pub fn inline_functions(mod *ir.Module) void {
+	n := new_inliner(mod.context())
+	n.limit = early_limit
+	for _, func := range bottom_up(mod) {
+		if n.run(func) {
+			remove_unreachable(func)
+		}
+	}
+	// Functions that nothing ever called stay, for the hints about them.
+	for _, func := range mod.defined_functions() {
+		if n.inlined[func] && func.has_local_linkage() && func.is_unused() {
+			func.delete_body()
+			func.delete_function()
+		}
+	}
+}

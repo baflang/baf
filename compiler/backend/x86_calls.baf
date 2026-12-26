@@ -1,0 +1,257 @@
+import "baf/compiler/ir"
+
+pub fn (x *X86) register_named(name str) i64 {
+	names := []str{
+		"rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15",
+	}
+	for i, known := range names {
+		if known == name {
+			return i + 1
+		}
+	}
+	return 0
+}
+
+pub fn (x *X86) intrinsic_call(s *Selector, v *ir.Value, id u32) void {
+	switch id {
+	case ir.id_memcpy, ir.id_memmove, ir.id_memset:
+		s.memory_call(v, id)
+		return
+	case ir.id_fake_use:
+		s.keep_alive(v)
+		return
+	case ir.id_lifetime_start, ir.id_lifetime_end:
+		return
+	case ir.id_trap:
+		s.add(&Inst{op: op_trap})
+		return
+	case ir.id_x86_pause:
+		s.add(&Inst{op: x_pause})
+		return
+	default:
+	}
+	if !s.is_needed(v) {
+		return
+	}
+	to := s.first[v.slot()]
+	size := i64(v.ty().size())
+	switch id {
+	case ir.id_expect:
+		s.copy(to, s.use(v.operand(0)))
+	case ir.id_frameaddress:
+		s.copy(to, rbp)
+	case ir.id_ctpop:
+		x.count_ones(s, v, to)
+	case ir.id_bswap:
+		s.copy(to, s.use(v.operand(0)))
+		s.add(&Inst{op: x_bswap, size: size, dst: to})
+	case ir.id_ctlz, ir.id_cttz:
+		x.count_zeros(s, v, to, id == ir.id_cttz)
+	case ir.id_sqrt:
+		op := v_sqrtss
+		if size == 8 {
+			op = v_sqrtsd
+		}
+		s.add(x.vector_operand(s, &Inst{op: op, size: 16, dst: to}, v.operand(0)))
+	case ir.id_reduce_add:
+		x.sum_bytes(s, v, to)
+	case ir.id_x86_aesimc:
+		s.add(&Inst{op: v_aesimc, size: 16, dst: to, b: s.use(v.operand(0))})
+	case ir.id_x86_aeskeygenassist:
+		s.add(&Inst{
+			op: v_aeskeygen, size: 16, dst: to, b: s.use(v.operand(0)), has_imm: true,
+			imm: v.operand(1).int_value() & 255,
+		})
+	case ir.id_x86_sha256rnds2:
+		first := s.use(v.operand(0))
+		second := s.use(v.operand(1))
+		words := s.use(v.operand(2))
+		s.copy(to, first)
+		s.copy(xmm0, words)
+		s.add(&Inst{op: v_sha256rnds2, size: 16, dst: to, b: second, uses: reg_bit(xmm0)})
+	default:
+		op := 0
+		switch id {
+		case ir.id_x86_aesdec:
+			op = v_aesdec
+		case ir.id_x86_aesdeclast:
+			op = v_aesdeclast
+		case ir.id_x86_aesenc:
+			op = v_aesenc
+		case ir.id_x86_aesenclast:
+			op = v_aesenclast
+		case ir.id_x86_sha256msg1:
+			op = v_sha256msg1
+		case ir.id_x86_sha256msg2:
+			op = v_sha256msg2
+		case ir.id_x86_pshufb:
+			op = v_pshufb
+		case ir.id_x86_pclmulqdq:
+			op = v_pclmul
+		default:
+			panic("an intrinsic of another machine")
+		}
+		first := s.use(v.operand(0))
+		inst := x.vector_operand(s, &Inst{op: op, size: 16, dst: to}, v.operand(1))
+		if id == ir.id_x86_pclmulqdq {
+			inst.has_imm = true
+			inst.imm = v.operand(2).int_value() & 255
+		}
+		s.copy(to, first)
+		s.add(inst)
+	}
+}
+
+// Adds up the bytes of a vector. The numbers were extended before, in the IR.
+fn (x *X86) sum_bytes(s *Selector, v *ir.Value, to i64) void {
+	zero := s.mark(s.new_reg(true))
+	sums := s.mark(s.new_reg(true))
+	upper := s.mark(s.new_reg(true))
+	s.copy(sums, s.use(v.operand(0)))
+	s.add(&Inst{op: op_constant, size: 16, dst: zero, has_imm: true})
+	s.add(&Inst{op: v_psadbw, size: 16, dst: sums, b: zero})
+	s.add(&Inst{op: v_pshufd, size: 16, dst: upper, b: sums, has_imm: true, imm: 0xee})
+	s.add(&Inst{op: v_paddq, size: 16, dst: sums, b: upper})
+	s.add(&Inst{op: x_from_vector, size: 8, dst: to, b: sums})
+}
+
+fn (x *X86) count_ones(s *Selector, v *ir.Value, to i64) void {
+	from := x.extended(s, v.operand(0), false)
+	if x.has_popcnt {
+		s.add(&Inst{op: x_popcnt, size: 8, dst: to, b: from})
+		return
+	}
+	// Adds up pairs of bits, then groups of four, then bytes.
+	step := (dst i64, op i64, value i64) void => {
+		s.add(&Inst{op: op, size: 8, dst: dst, has_imm: true, imm: value})
+	}
+	twos := s.constant_int(0x5555555555555555)
+	fours := s.constant_int(0x3333333333333333)
+	bytes := s.constant_int(0x0f0f0f0f0f0f0f0f)
+	ones := s.constant_int(0x0101010101010101)
+	half := s.mark(s.new_reg(false))
+	sum := s.mark(s.new_reg(false))
+	s.copy(half, from)
+	step(half, x_shr, 1)
+	s.add(&Inst{op: x_and, size: 8, dst: half, b: twos})
+	s.copy(sum, from)
+	s.add(&Inst{op: x_sub, size: 8, dst: sum, b: half})
+	upper := s.mark(s.new_reg(false))
+	s.copy(upper, sum)
+	step(upper, x_shr, 2)
+	s.add(&Inst{op: x_and, size: 8, dst: upper, b: fours})
+	s.add(&Inst{op: x_and, size: 8, dst: sum, b: fours})
+	s.add(&Inst{op: x_add, size: 8, dst: sum, b: upper})
+	s.copy(to, sum)
+	step(to, x_shr, 4)
+	s.add(&Inst{op: x_add, size: 8, dst: to, b: sum})
+	s.add(&Inst{op: x_and, size: 8, dst: to, b: bytes})
+	s.add(&Inst{op: x_imul, size: 8, dst: to, b: ones})
+	step(to, x_shr, 56)
+}
+
+fn (x *X86) count_zeros(s *Selector, v *ir.Value, to i64, from_low bool) void {
+	bits := v.ty().int_width()
+	from := s.use(v.operand(0))
+	size := max(i64(v.ty().size()), 4)
+	if bits < 32 {
+		from = x.extended(s, v.operand(0), false)
+	}
+	zero_is_undefined := v.operand(1).is_const_int() && !v.operand(1).is_zero()
+	if from_low {
+		if bits < 32 {
+			// A bit above the number stops the search.
+			stop := s.mark(s.new_reg(false))
+			s.copy(stop, from)
+			s.add(&Inst{op: x_or, size: 4, dst: stop, has_imm: true, imm: 1 << bits})
+			s.add(&Inst{op: x_bsf, size: 4, dst: to, b: stop})
+			return
+		}
+		if x.has_lzcnt || zero_is_undefined {
+			s.add(&Inst{op: x_bsf, size: size, dst: to, b: from}) // As tzcnt, if the machine has it.
+			return
+		}
+		limit := s.constant_int(bits)
+		found := s.mark(s.new_reg(false))
+		s.add(&Inst{op: x_bsf, size: size, dst: found, b: from})
+		s.add(&Inst{op: x_test, size: size, a: from, b: from})
+		s.copy(to, found)
+		s.add(&Inst{op: x_cmov, size: 8, dst: to, b: limit, cond: cc_equal})
+		return
+	}
+	if x.has_lzcnt {
+		s.add(&Inst{op: x_lzcnt, size: size, dst: to, b: from})
+		if bits < 32 {
+			s.add(&Inst{op: x_sub, size: 4, dst: to, has_imm: true, imm: 32 - bits})
+		}
+		return
+	}
+	found := s.mark(s.new_reg(false))
+	s.add(&Inst{op: x_bsr, size: size, dst: found, b: from})
+	if !zero_is_undefined {
+		// This becomes the number of bits by the exclusive or below.
+		limit := s.constant_int(2 * bits - 1)
+		s.add(&Inst{op: x_test, size: size, a: from, b: from})
+		s.add(&Inst{op: x_cmov, size: 8, dst: found, b: limit, cond: cc_equal})
+	}
+	s.copy(to, found)
+	s.add(&Inst{op: x_xor, size: 4, dst: to, has_imm: true, imm: bits - 1})
+}
+
+pub fn (x *X86) fill_inline(s *Selector, v *ir.Value, count i64) void {
+	byte := v.operand(1).uint_value() & 255
+	to := s.block_address(v.operand(0))
+	word := i64(byte * 0x0101010101010101)
+	vector := 0
+	number := 0
+	for _, piece := range pieces_of(count) {
+		inst := (&Inst{op: op_store, size: piece.size}).at(to)
+		inst.disp += piece.offset
+		if piece.size == 16 {
+			if vector == 0 {
+				vector = s.mark(s.new_reg(true))
+				if byte == 0 {
+					s.add(&Inst{op: op_constant, size: 16, dst: vector, has_imm: true})
+				} else {
+					s.add(&Inst{op: x_to_vector, size: 8, dst: vector, b: s.constant_int(word)})
+					s.add(&Inst{op: v_punpcklqdq, size: 16, dst: vector, b: vector})
+				}
+			}
+			inst.op = op_store_vector
+			inst.a = vector
+		} else if piece.size < 8 || byte == 0 || byte == 255 {
+			inst.has_imm = true
+			inst.imm = ir.sign_extend_bits(u64(word), min(piece.size * 8, 32))
+			if piece.size == 8 {
+				inst.imm = word
+			}
+		} else {
+			if number == 0 {
+				number = s.constant_int(word)
+			}
+			inst.a = number
+		}
+		s.add(inst)
+	}
+}
+
+// Returns the registers that a call can change.
+pub fn (x *X86) clobbers(conv u32) u64 {
+	set := x86_clobbers()
+	if conv == ir.conv_preserve_most || conv == ir.conv_preserve_all {
+		vectors := set >> 32 << 32
+		return vectors | reg_bit(r11)
+	}
+	return set
+}
+
+pub fn (x *X86) can_store(value i64) bool {
+	return fits_i32(value)
+}
+
+pub fn (x *X86) abi() Abi {
+	return Abi{
+		arguments: []i64{rdi, rsi, rdx, rcx, r8, r9}, results: []i64{rax, rdx, rcx, r8}, vector_results: 4, vector: xmm0, address: rdi,
+		frame: rbp, stack: rsp,
+	}
+}

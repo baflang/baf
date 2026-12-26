@@ -1,0 +1,690 @@
+// The binary form of a module, in which the prebuilt runtime keeps the
+// functions that programs inline. It leaves out debug info.
+//
+// Numbers take seven bits of each byte, the lowest first. Types, and then
+// functions and variables, are in tables that the rest refers to by number.
+
+import "errors"
+
+const format_mark str = "baf ir 1\n"
+
+type Encoder struct {
+	data    []u8
+	mod     *Module
+	types   map[*Type]u64
+	list    []*Type
+	globals map[*Value]u64
+	locals  map[*Value]u64
+	blocks  map[*Block]u64
+}
+
+fn (e *Encoder) number(n u64) void {
+	for n >= 128 {
+		e.data = append(e.data, u8(n & 127 | 128))
+		n >>= 7
+	}
+	e.data = append(e.data, u8(n))
+}
+
+fn (e *Encoder) flag(value bool) void {
+	if value {
+		e.number(1)
+	} else {
+		e.number(0)
+	}
+}
+
+fn (e *Encoder) text(s str) void {
+	e.number(u64(len(s)))
+	e.data = append(e.data, ...s)
+}
+
+// Numbers a type and those it is made of. A struct can be part of itself only
+// through a pointer, which does not say what it points to.
+fn (e *Encoder) add_type(t *Type) void {
+	if _, ok := e.types[t]; ok {
+		return
+	}
+	if t.inner != nil {
+		e.add_type(t.inner)
+	}
+	for _, part := range t.parts {
+		e.add_type(part)
+	}
+	e.types[t] = u64(len(e.list))
+	e.list = append(e.list, t)
+}
+
+fn (e *Encoder) add_value_types(v *Value) void {
+	e.add_type(v.t)
+	if v.aux != nil {
+		e.add_type(v.aux)
+	}
+	if v.tag == .inline_asm {
+		e.add_type(v.info.value_ty)
+	}
+	if v.tag == .function || v.tag == .global_variable {
+		return
+	}
+	for i := range v.args {
+		arg := v.args[i].value
+		if arg.tag != .instruction && arg.tag != .argument {
+			e.add_value_types(arg)
+		}
+	}
+}
+
+fn (e *Encoder) type_table() void {
+	for _, v := range e.mod.vars {
+		e.add_type(v.info.value_ty)
+		if init := v.initializer(); init != nil {
+			e.add_value_types(init)
+		}
+	}
+	for _, v := range e.mod.funcs {
+		e.add_type(v.info.value_ty)
+		for block := v.info.first_block; block != nil; block = block.after {
+			for inst := block.head; inst != nil; inst = inst.after {
+				e.add_value_types(inst)
+			}
+		}
+	}
+	e.number(u64(len(e.list)))
+	for _, t := range e.list {
+		e.number(u64(u8(t.tag)))
+		switch t.tag {
+		case .integer_kind, .pointer_kind:
+			e.number(u64(t.bits))
+		case .array_kind, .vector_kind:
+			e.number(e.types[t.inner])
+			e.number(t.count)
+		case .struct_kind, .function_kind:
+			if t.tag == .function_kind {
+				e.number(e.types[t.inner])
+			} else {
+				e.text(t.label)
+				e.flag(t.is_dense)
+			}
+			e.number(u64(len(t.parts)))
+			for _, part := range t.parts {
+				e.number(e.types[part])
+			}
+		default:
+		}
+	}
+}
+
+fn (e *Encoder) attributes(list []*Attribute) void {
+	e.number(u64(len(list)))
+	for _, a := range list {
+		e.number(u64(a.kind))
+		e.number(a.value)
+		if a.kind == 0 {
+			e.text(a.name)
+			e.text(a.text)
+		}
+	}
+}
+
+fn (e *Encoder) header(v *Value) void {
+	info := v.info
+	e.text(v.label)
+	e.number(e.types[info.value_ty])
+	e.number(u64(u8(info.linkage)))
+	e.number(u64(v.bytes))
+	e.text(info.section)
+	e.flag(info.is_unnamed)
+	e.flag(info.is_constant)
+	if v.tag == .function {
+		e.number(u64(v.conv))
+		e.attributes(info.attrs)
+		for _, list := range info.param_attrs {
+			e.attributes(list)
+		}
+	}
+}
+
+fn (e *Encoder) value(v *Value) void {
+	e.number(u64(u8(v.tag)))
+	switch v.tag {
+	case .argument:
+		e.number(v.number)
+	case .instruction:
+		e.number(e.locals[v])
+	case .function, .global_variable:
+		e.number(e.globals[v])
+	case .constant_int:
+		e.number(e.types[v.t])
+		e.number(v.number)
+		e.number(v.high)
+	case .constant_fp:
+		e.number(e.types[v.t])
+		e.number(v.number)
+	case .constant_zero, .undef, .poison:
+		e.number(e.types[v.t])
+	case .constant_bytes:
+		e.number(e.types[v.t])
+		e.text(v.label)
+	case .constant_aggregate:
+		e.number(e.types[v.t])
+		e.number(u64(len(v.args)))
+		for i := range v.args {
+			e.value(v.args[i].value)
+		}
+	case .constant_expr:
+		e.number(u64(u8(v.code)))
+		e.number(e.types[v.t])
+		e.value(v.args[0].value)
+		if v.code == .gep {
+			e.value(v.args[1].value)
+		}
+	case .inline_asm:
+		e.number(e.types[v.info.value_ty])
+		e.text(v.info.text)
+		e.text(v.info.constraints)
+		e.flag(v.info.has_effects)
+	}
+}
+
+fn (e *Encoder) body(v *Value) void {
+	e.locals = map[*Value]u64{}
+	e.blocks = map[*Block]u64{}
+	count := u64(0)
+	for block := v.info.first_block; block != nil; block = block.after {
+		e.blocks[block] = u64(len(e.blocks))
+		for inst := block.head; inst != nil; inst = inst.after {
+			e.locals[inst] = count
+			count++
+		}
+	}
+	e.number(u64(len(e.blocks)))
+	e.number(count)
+	for block := v.info.first_block; block != nil; block = block.after {
+		n := 0
+		for inst := block.head; inst != nil; inst = inst.after {
+			n++
+		}
+		e.number(u64(n))
+		for inst := block.head; inst != nil; inst = inst.after {
+			e.instruction(inst)
+		}
+	}
+}
+
+fn (e *Encoder) instruction(v *Value) void {
+	e.number(u64(u8(v.code)))
+	e.number(e.types[v.t])
+	e.number(u64(v.flags))
+	e.number(u64(u8(v.order)) | u64(u8(v.fail)) << 8 | u64(u8(v.tail)) << 16 | u64(v.pred) << 24 | u64(v.conv) << 32)
+	e.number(u64(v.bytes))
+	if v.aux != nil {
+		e.number(e.types[v.aux] + 1)
+	} else {
+		e.number(0)
+	}
+	e.number(u64(len(v.args)))
+	for i := range v.args {
+		e.value(v.args[i].value)
+	}
+	e.number(u64(len(v.blocks_)))
+	for _, block := range v.blocks_ {
+		e.number(e.blocks[block])
+	}
+	e.number(u64(len(v.path)))
+	for _, index := range v.path {
+		e.number(u64(index))
+	}
+	e.attributes(v.attrs)
+	e.number(u64(len(v.metadata)))
+	for _, entry := range v.metadata {
+		e.number(u64(entry.kind))
+		e.metadata(entry.node)
+	}
+}
+
+fn (e *Encoder) metadata(node *Metadata) void {
+	e.number(u64(len(node.parts)))
+	for _, part := range node.parts {
+		if part.tag == .value {
+			e.number(1)
+			e.add_type(part.value.t)
+			e.number(u64(part.value.t.bits))
+			e.number(part.value.number)
+		} else {
+			e.number(0)
+			e.text(part.name)
+		}
+	}
+}
+
+// Returns the binary form of the module.
+pub fn (m *Module) encode() []u8 {
+	m.funcs = alive(m.funcs)
+	m.vars = alive(m.vars)
+	e := &Encoder{mod: m, types: map[*Type]u64{}, globals: map[*Value]u64{}}
+	e.data = append(make([]u8, 0, 65536), ...format_mark)
+	e.text(m.label)
+	e.text(m.triple)
+	names := m.ctx.kind_names()
+	e.number(u64(len(names)))
+	for _, name := range names {
+		e.text(name)
+	}
+	e.type_table()
+	e.number(u64(len(m.vars)))
+	e.number(u64(len(m.funcs)))
+	for _, v := range m.vars {
+		e.globals[v] = u64(len(e.globals))
+		e.header(v)
+	}
+	for _, v := range m.funcs {
+		e.globals[v] = u64(len(e.globals))
+		e.header(v)
+	}
+	for _, v := range m.vars {
+		init := v.initializer()
+		e.flag(init != nil)
+		if init != nil {
+			e.value(init)
+		}
+	}
+	for _, v := range m.funcs {
+		e.body(v)
+	}
+	return e.data
+}
+
+type Decoder struct {
+	ctx     *Context
+	mod     *Module
+	data    []u8
+	at      i64
+	kinds   []u32
+	types   []*Type
+	globals []*Value
+	func    *Value
+	locals  []*Value
+	blocks  []*Block
+	is_bad  bool
+}
+
+fn (d *Decoder) number() u64 {
+	n := u64(0)
+	shift := u64(0)
+	for d.at < len(d.data) {
+		c := d.data[d.at]
+		d.at++
+		n |= u64(c & 127) << shift
+		if c < 128 {
+			return n
+		}
+		shift += 7
+	}
+	d.is_bad = true
+	return 0
+}
+
+fn (d *Decoder) count() i64 {
+	n := i64(d.number())
+	if n < 0 || n > len(d.data) * 8 {
+		d.is_bad = true
+		return 0
+	}
+	return n
+}
+
+fn (d *Decoder) flag() bool {
+	return d.number() != 0
+}
+
+fn (d *Decoder) text() str {
+	n := d.count()
+	if d.at + n > len(d.data) {
+		d.is_bad = true
+		return ""
+	}
+	s := str(d.data[d.at:d.at + n])
+	d.at += n
+	return s
+}
+
+fn (d *Decoder) ty() *Type {
+	n := i64(d.number())
+	if n >= len(d.types) {
+		d.is_bad = true
+		return d.ctx.void_ty
+	}
+	return d.types[n]
+}
+
+// Returns a struct with this name and these fields, a known one if there is any.
+fn (c *Context) matching_struct(name str, fields []*Type, is_packed bool) *Type {
+	for _, known := range c.names[name] {
+		is_same := len(known.parts) == len(fields) && known.is_dense == is_packed
+		for i, field := range fields {
+			is_same = is_same && known.parts[i] == field
+		}
+		if is_same {
+			return known
+		}
+	}
+	t := c.named_struct(name)
+	t.set_body(fields, is_packed)
+	return t
+}
+
+fn (d *Decoder) type_table() void {
+	count := d.count()
+	for i := 0; i < count && !d.is_bad; i++ {
+		tag, ok := enum_from<TypeKind>(u8(d.number()))
+		if !ok {
+			d.is_bad = true
+			return
+		}
+		t := d.ctx.void_ty
+		switch tag {
+		case .void_kind:
+		case .float_kind:
+			t = d.ctx.f32_ty
+		case .double_kind:
+			t = d.ctx.f64_ty
+		case .integer_kind:
+			t = d.ctx.int_type(i64(d.number()))
+		case .pointer_kind:
+			t = d.ctx.pointer_type_in(i64(d.number()))
+		case .array_kind:
+			elem := d.ty()
+			t = array_type(elem, d.number())
+		case .vector_kind:
+			elem := d.ty()
+			t = vector_type(elem, i64(d.number()))
+		case .function_kind:
+			result := d.ty()
+			t = function_type(result, d.type_list())
+		case .struct_kind:
+			name := d.text()
+			is_packed := d.flag()
+			fields := d.type_list()
+			if name == "" {
+				t = d.ctx.struct_type(fields)
+			} else {
+				t = d.ctx.matching_struct(name, fields, is_packed)
+			}
+		}
+		d.types = append(d.types, t)
+	}
+}
+
+fn (d *Decoder) type_list() []*Type {
+	out := make([]*Type, d.count())
+	for i := range out {
+		out[i] = d.ty()
+	}
+	return out
+}
+
+fn (d *Decoder) attributes() []*Attribute {
+	count := d.count()
+	if count == 0 {
+		return nil
+	}
+	out := make([]*Attribute, count)
+	for i := range out {
+		kind := u32(d.number())
+		value := d.number()
+		if kind == 0 {
+			name := d.text()
+			out[i] = d.ctx.string_attr(name, d.text())
+		} else {
+			out[i] = d.ctx.attribute(kind, value)
+		}
+	}
+	return out
+}
+
+fn (d *Decoder) header(is_function bool) void {
+	name := d.text()
+	t := d.ty()
+	linkage, _ := enum_from<Linkage>(u8(d.number()))
+	bytes := i64(d.number())
+	section := d.text()
+	is_unnamed := d.flag()
+	is_constant := d.flag()
+	var v *Value = nil
+	if is_function {
+		v = d.mod.add_function(name, t, linkage)
+		v.conv = u8(d.number())
+		v.info.attrs = d.attributes()
+		for i := range v.info.param_attrs {
+			v.info.param_attrs[i] = d.attributes()
+		}
+		v.recognize_intrinsic()
+	} else {
+		v = d.mod.add_global(name, t, linkage, nil, is_constant)
+	}
+	v.bytes = bytes
+	v.info.section = section
+	v.info.is_unnamed = is_unnamed
+	d.globals = append(d.globals, v)
+}
+
+fn (d *Decoder) value() *Value {
+	tag, ok := enum_from<ValueKind>(u8(d.number()))
+	if !ok || d.is_bad {
+		d.is_bad = true
+		return d.ctx.int_type(1).zero()
+	}
+	switch tag {
+	case .argument:
+		return d.func.info.params[i64(d.number())]
+	case .instruction:
+		return d.locals[i64(d.number())]
+	case .function, .global_variable:
+		return d.globals[i64(d.number())]
+	case .constant_int:
+		t := d.ty()
+		low := d.number()
+		return t.wide_int(low, d.number())
+	case .constant_fp:
+		t := d.ty()
+		return t.real_bits(d.number())
+	case .constant_zero:
+		return d.ty().zero()
+	case .undef:
+		return d.ty().undef()
+	case .poison:
+		return d.ty().poison()
+	case .constant_bytes:
+		v := new_constant(.constant_bytes, d.ty())
+		v.label = d.text()
+		return v
+	case .constant_aggregate:
+		t := d.ty()
+		parts := make([]*Value, d.count())
+		for i := range parts {
+			parts[i] = d.value()
+		}
+		return aggregate_constant(t, parts)
+	case .constant_expr:
+		is_gep := d.number() == u64(u8(Opcode.gep))
+		t := d.ty()
+		base := d.value()
+		if is_gep {
+			return const_offset(base, d.value().int_value())
+		}
+		return base.const_ptr_to_int(t)
+	case .inline_asm:
+		t := d.ty()
+		text := d.text()
+		constraints := d.text()
+		return make_asm(t, text, constraints, d.flag())
+	}
+}
+
+fn (d *Decoder) body(v *Value) void {
+	d.func = v
+	d.blocks = make([]*Block, d.count())
+	for i := range d.blocks {
+		d.blocks[i] = d.ctx.add_block(v, "")
+	}
+	// Values can be used before they are read, as by phis.
+	d.locals = make([]*Value, d.count())
+	for i := range d.locals {
+		d.locals[i] = &Value{tag: .instruction}
+	}
+	next := 0
+	for _, block := range d.blocks {
+		for _ := range d.count() {
+			if d.is_bad {
+				return
+			}
+			d.instruction(d.locals[next], block)
+			next++
+		}
+	}
+}
+
+fn (d *Decoder) instruction(v *Value, block *Block) void {
+	code, _ := enum_from<Opcode>(u8(d.number()))
+	v.code = code
+	v.t = d.ty()
+	v.flags = u16(d.number())
+	packed := d.number()
+	order, _ := enum_from<Ordering>(u8(packed & 255))
+	fail, _ := enum_from<Ordering>(u8(packed >> 8 & 255))
+	tail, _ := enum_from<TailCall>(u8(packed >> 16 & 255))
+	v.order = order
+	v.fail = fail
+	v.tail = tail
+	v.pred = u8(packed >> 24 & 255)
+	v.conv = u8(packed >> 32 & 255)
+	v.bytes = i64(d.number())
+	if aux := i64(d.number()); aux > 0 {
+		v.aux = d.types[aux - 1]
+	}
+	args := make([]*Value, d.count())
+	for i := range args {
+		args[i] = d.value()
+	}
+	v.set_args(args)
+	targets := make([]*Block, d.count())
+	for i := range targets {
+		targets[i] = d.blocks[i64(d.number())]
+	}
+	if len(targets) > 0 {
+		if v.code == .phi {
+			v.blocks_ = targets
+		} else {
+			v.set_targets(targets)
+		}
+	}
+	if count := d.count(); count > 0 {
+		v.path = make([]i64, count)
+		for i := range v.path {
+			v.path[i] = i64(d.number())
+		}
+	}
+	v.attrs = d.attributes()
+	for _ := range d.count() {
+		kind := d.kinds[i64(d.number())]
+		v.set_metadata(kind, d.metadata())
+	}
+	block.insert_before(v, nil)
+}
+
+fn (d *Decoder) metadata() *Metadata {
+	parts := make([]*Metadata, d.count())
+	for i := range parts {
+		if d.flag() {
+			t := d.ctx.int_type(i64(d.number()))
+			parts[i] = t.uint(d.number()).as_metadata()
+		} else {
+			parts[i] = d.ctx.metadata_string(d.text())
+		}
+	}
+	return d.ctx.metadata_node(parts)
+}
+
+// Returns the module that encode wrote.
+pub fn (c *Context) decode_module(data []u8) (*Module, error) {
+	if len(data) < len(format_mark) || str(data[:len(format_mark)]) != format_mark {
+		return nil, errors.new("not a module of this version")
+	}
+	d := &Decoder{ctx: c, data: data, at: len(format_mark)}
+	label := d.text()
+	d.mod = c.new_module(label)
+	d.mod.triple = d.text()
+	for i := range d.count() {
+		name := d.text()
+		kind := u32(0)
+		if i > 0 {
+			kind = c.metadata_kind(name)
+		}
+		d.kinds = append(d.kinds, kind)
+	}
+	d.type_table()
+	var_count := d.count()
+	func_count := d.count()
+	for i := 0; i < var_count && !d.is_bad; i++ {
+		d.header(false)
+	}
+	for i := 0; i < func_count && !d.is_bad; i++ {
+		d.header(true)
+	}
+	for i := 0; i < var_count && !d.is_bad; i++ {
+		if d.flag() {
+			d.globals[i].set_initializer(d.value())
+		}
+	}
+	for i := 0; i < func_count && !d.is_bad; i++ {
+		d.body(d.globals[var_count + i])
+	}
+	if d.is_bad {
+		return nil, errors.new("the module ends too early")
+	}
+	return d.mod, nil
+}
+
+// Returns a copy of the module without its debug info.
+pub fn (m *Module) clone() (*Module, error) {
+	return m.ctx.decode_module(m.encode())
+}
+
+// Moves everything in other to m, whose declarations get the definitions of other.
+pub fn (m *Module) link(other *Module) void {
+	for _, list := range [][]*Value{other.globals(), other.functions()} {
+		for _, v := range list {
+			name := v.label
+			known := m.by_name[name]
+			delete(other.by_name, name)
+			v.label = ""
+			v.info.mod = m
+			if v.tag == .function {
+				m.funcs = append(m.funcs, v)
+			} else {
+				m.vars = append(m.vars, v)
+			}
+			if known == nil || v.has_local_linkage() || known.has_local_linkage() || known.tag != v.tag {
+				v.info.rename(v, name)
+				continue
+			}
+			if v.is_declaration() || !known.is_declaration() {
+				v.replace_uses(known)
+				v.info.is_alive = false
+				continue
+			}
+			known.replace_uses(v)
+			for _, a := range known.info.attrs {
+				if find_attr(v.info.attrs, a.kind) == nil {
+					v.add_attr(a)
+				}
+			}
+			known.forget()
+			v.info.rename(v, name)
+		}
+	}
+	other.funcs = nil
+	other.vars = nil
+	m.funcs = alive(m.funcs)
+	m.vars = alive(m.vars)
+}

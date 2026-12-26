@@ -1,0 +1,139 @@
+// Which definition each name refers to.
+
+import "fmt"
+
+type SymbolState enum u8 {
+	undefined
+	in_archive // A member of an archive that is not loaded defines it.
+	common // a variable without a value, which several files can have
+	shared
+	defined // in a section, or at a value if that is nil
+	absolute
+}
+
+type Symbol struct {
+	name        str
+	file        *File
+	section     *Section
+	value       i64
+	size        i64
+	align       i64 // of a shared variable
+	kind        u8
+	state       SymbolState
+	is_weak     bool
+	is_local    bool
+	is_hidden   bool
+	is_wanted   bool // Something refers to it that needs a definition.
+	archive     *Archive
+	version     i64
+	// The numbers of its entries in the tables that the linker makes, plus 1.
+	got         i64
+	tls_got     i64
+	plt         i64
+	number      i64 // among the dynamic symbols
+	has_address bool // Its address is that of its entry in the PLT.
+	copied      bool // The variable of a library that lives in the program.
+}
+
+// Adds what a file says about a name, and returns the symbol of that name.
+fn (l *Linker) add(new *Symbol) *Symbol {
+	if new.kind == sym_common && new.state == .defined {
+		new.kind = sym_object
+	}
+	old := l.table[new.name]
+	if old == nil {
+		if new.state == .undefined {
+			new.is_wanted = !new.is_weak
+		}
+		out := &Symbol{}
+		*out = *new
+		l.table[new.name] = out
+		l.symbols = append(l.symbols, out)
+		return out
+	}
+	switch new.state {
+	case .undefined:
+		if !new.is_weak {
+			old.is_weak = old.is_weak && old.state != .undefined
+			old.is_wanted = true
+			if old.state == .in_archive {
+				l.wanted = append(l.wanted, old)
+			}
+		}
+	case .shared:
+		if old.state == .undefined {
+			old.take(new)
+		}
+	case .common:
+		if old.state == .common {
+			old.size = max(old.size, new.size)
+			old.value = max(old.value, new.value) // the alignment
+		} else if old.state != .absolute && (old.state != .defined || old.is_weak) {
+			old.take(new)
+		}
+	case .defined, .absolute:
+		if old.state == .defined || old.state == .absolute {
+			if old.is_weak && !new.is_weak {
+				old.take(new)
+			} else if !old.is_weak && !new.is_weak {
+				l.fail(fmt.sprintf("'%s' is defined in both '%s' and '%s'", new.name, old.file.name, new.file.name))
+			}
+		} else if old.state != .common || !new.is_weak {
+			old.take(new)
+		}
+	case .in_archive:
+		if old.state == .undefined {
+			old.state = .in_archive
+			old.archive = new.archive
+			old.value = new.value
+			if old.is_wanted {
+				l.wanted = append(l.wanted, old)
+			}
+		}
+	}
+	return old
+}
+
+fn (s *Symbol) take(new *Symbol) void {
+	is_wanted := s.is_wanted
+	*s = *new
+	s.is_wanted = is_wanted
+}
+
+fn (l *Linker) add_from_archive(name str, archive *Archive, at i64) void {
+	new := Symbol{name: name, state: .in_archive, archive: archive, value: at}
+	_ = l.add(&new)
+}
+
+// Reports whether the program itself defines the symbol, which includes the
+// variables of libraries that were moved to it.
+fn (s *Symbol) is_here() bool {
+	return s.state == .defined || s.state == .absolute
+}
+
+fn (l *Linker) address(s *Symbol) i64 {
+	if s.has_address {
+		return l.plt_address(s)
+	}
+	if s.state == .defined && s.section != nil {
+		if s.section.pool != nil {
+			return s.section.pool.section.addr() + s.section.pooled(s.value)
+		}
+		if s.section.out == nil {
+			return 0
+		}
+		return s.section.addr() + s.value
+	}
+	if s.state == .absolute {
+		return s.value
+	}
+	return 0
+}
+
+// Returns the address of what a relocation refers to, with its addend.
+fn (l *Linker) target(r Rel) i64 {
+	if s := r.sym; s.section != nil && s.section.pool != nil && s.kind == sym_section {
+		return s.section.pool.section.addr() + s.section.pooled(s.value + r.addend)
+	}
+	return l.address(r.sym) + r.addend
+}

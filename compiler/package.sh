@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the archive of a release in OUT_DIR (default: build). See build.sh
-# for more settings; its options, such as --static, can be given here.
+# for more settings; its options can be given here.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

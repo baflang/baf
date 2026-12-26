@@ -1,0 +1,421 @@
+import (
+	"baf/compiler/ir"
+	"slices"
+)
+
+// Removes loads of what is known already, and stores that nothing sees.
+
+type MemoryEvent struct {
+	inst  *ir.Value
+	order i64
+	kind  u8
+	p     Place // that a simple store changes
+}
+
+const event_load u8 = 0
+const event_store u8 = 1
+const event_clobber u8 = 2
+
+// What is done with one place in memory.
+type Accesses struct {
+	p            Place
+	t            *ir.Type
+	list         []MemoryEvent
+	loads        i64
+	is_invariant bool // Nothing ever changes it.
+}
+
+type MemoryPass struct {
+	c          *ir.Context
+	a          *Aliases
+	b          *ir.Builder
+	ssa        *Ssa
+	dom        *ir.Dominators
+	places     []*Accesses
+	lookup     map[u64][]i64
+	ids        map[*ir.Value]i64
+	writers    []MemoryEvent
+	// By block, for the place that has its turn.
+	gen        []*ir.Value // the value at the end, if there is one
+	kills      []bool
+	exposed    []*ir.Value // a load before any change
+	into       []bool // The value is known at the start.
+	is_changed bool
+	gone       map[*ir.Value]*ir.Value // what became of loads that addresses depend on
+}
+
+const max_memory_work i64 = 3000000
+
+fn (m *MemoryPass) id_of(v *ir.Value) u64 {
+	if v == nil {
+		return 0
+	}
+	id := m.ids[v]
+	if id == 0 {
+		id = len(m.ids) + 1
+		m.ids[v] = id
+	}
+	return u64(id)
+}
+
+fn (m *MemoryPass) add_access(ptr *ir.Value, t *ir.Type, e MemoryEvent, is_invariant bool) void {
+	p := place_of(ptr, i64(t.size()))
+	if p.is_any {
+		return
+	}
+	h := mix(mix(mix(m.id_of(p.base), m.id_of(p.index)), u64(p.offset)), u64(p.size * 1000003 + p.scale))
+	for _, i := range m.lookup[h] {
+		k := m.places[i]
+		q := k.p
+		if q.base == p.base && q.index == p.index && q.offset == p.offset && q.size == p.size && q.scale == p.scale {
+			k.list = append(k.list, e)
+			if e.kind == event_load {
+				k.loads++
+			}
+			k.is_invariant = k.is_invariant && is_invariant
+			return
+		}
+	}
+	k := &Accesses{p: p, t: t, is_invariant: is_invariant}
+	k.list = append(k.list, e)
+	if e.kind == event_load {
+		k.loads++
+	}
+	m.lookup[h] = append(m.lookup[h], len(m.places))
+	m.places = append(m.places, k)
+}
+
+fn can_know(t *ir.Type) bool {
+	return !t.is_aggregate() && !(t.is_integer() && t.int_width() % 8 != 0 && t.int_width() != 1)
+}
+
+fn remove_loads(func *ir.Value, c *ir.Context, a *Aliases) bool {
+	a.captured = map[*ir.Value]i64{}
+	remove_unreachable(func)
+	dom := ir.new_dominators(func)
+	count := len(dom.order)
+	m := &MemoryPass{
+		c: c, a: a, b: c.new_builder(), ssa: new_ssa(c, count), dom: dom, lookup: map[u64][]i64{},
+		ids: map[*ir.Value]i64{}, gen: make([]*ir.Value, count), kills: make([]bool, count),
+		exposed: make([]*ir.Value, count), into: make([]bool, count),
+		gone: map[*ir.Value]*ir.Value{},
+	}
+	order := 0
+	for _, block := range dom.order {
+		m.remove_stores(block)
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			order++
+			switch inst.opcode() {
+			case .load:
+				if inst.is_simple() && can_know(inst.ty()) && inst.operand(0).ty().address_space() == 0 {
+					m.add_access(
+						inst.operand(0), inst.ty(), MemoryEvent{inst: inst, order: order, kind: event_load},
+						inst.has_metadata(a.invariant),
+					)
+				} else if !inst.is_simple() {
+					m.writers = append(m.writers, MemoryEvent{inst: inst, order: order, kind: event_clobber})
+				}
+			case .store:
+				t := inst.operand(0).ty()
+				m.writers = append(m.writers, MemoryEvent{
+					inst: inst, order: order, kind: event_clobber, p: place_of(inst.operand(1), i64(t.size())),
+				})
+				if inst.is_simple() && can_know(t) && inst.operand(1).ty().address_space() == 0 {
+					m.add_access(
+						inst.operand(1), t, MemoryEvent{inst: inst, order: order, kind: event_store}, false,
+					)
+				}
+			case .call, .fence, .cmp_xchg, .atomic_rmw:
+				if inst.is_op(.call) && inst.called_intrinsic() != ir.id_memset &&
+					inst.called_intrinsic() != ir.id_memcpy && inst.called_intrinsic() != ir.id_memmove &&
+					a.call_effects(inst) & writes_memory == 0 {
+					continue
+				}
+				m.writers = append(m.writers, MemoryEvent{inst: inst, order: order, kind: event_clobber})
+			default:
+			}
+		}
+	}
+	work := 0
+	for _, k := range m.places {
+		if k.loads == 0 || len(k.list) < 2 && len(m.writers) > 200 {
+			continue
+		}
+		work += len(m.writers) + count
+		if work > max_memory_work {
+			break
+		}
+		k.p = m.follow(k.p)
+		m.eliminate(k)
+		for v, by := range m.ssa.gone {
+			m.gone[v] = by
+		}
+	}
+	return m.is_changed
+}
+
+fn compare_events(x MemoryEvent, y MemoryEvent) i64 {
+	if x.order != y.order {
+		return x.order - y.order
+	}
+	return i64(x.kind) - i64(y.kind)
+}
+
+// Returns a place whose base or index was replaced as it is now.
+fn (m *MemoryPass) follow(p Place) Place {
+	for m.gone[p.base] != nil {
+		q := place_of(m.gone[p.base], p.size)
+		if p.index != nil && q.index != nil {
+			q.is_any = true
+		}
+		if q.index == nil {
+			q.index = p.index
+			q.scale = p.scale
+		}
+		q.offset += p.offset
+		q.is_any = q.is_any || p.is_any
+		p = q
+	}
+	for p.index != nil && m.gone[p.index] != nil {
+		p.index = m.gone[p.index]
+	}
+	return p
+}
+
+fn (m *MemoryPass) eliminate(k *Accesses) void {
+	s := m.ssa
+	s.begin(k.t)
+	if k.p.is_any {
+		return
+	}
+	events := k.list
+	if !k.is_invariant {
+		for _, w := range m.writers {
+			if w.inst.is_op(.store) && w.inst.is_simple() {
+				q := m.follow(w.p)
+				if can_know(w.inst.operand(0).ty()) && q.base == k.p.base && q.index == k.p.index &&
+					q.scale == k.p.scale && q.offset == k.p.offset && q.size == k.p.size && !q.is_any {
+					continue // It is one of the events.
+				}
+				if !m.a.may_alias(q, k.p) {
+					continue
+				}
+			} else if !m.a.may_write(w.inst, k.p) {
+				continue
+			}
+			events = append(events, w)
+		}
+		slices.sort_func(events, compare_events)
+	}
+	for i := range m.gen {
+		m.gen[i] = nil
+		m.kills[i] = false
+		m.exposed[i] = nil
+		m.into[i] = false
+	}
+	has_exposed := false
+	var block *ir.Block = nil
+	var current *ir.Value = nil
+	for _, e := range events {
+		at := e.inst.inst_block()
+		if at != block {
+			block = at
+			current = nil
+		}
+		i := block.index
+		switch e.kind {
+		case event_load:
+			if current != nil {
+				m.b.before(e.inst)
+				s.replace(e.inst, convert(m.b, s.current(current), e.inst.ty()))
+				m.is_changed = true
+			} else {
+				current = e.inst
+				if !m.kills[i] {
+					m.exposed[i] = e.inst
+					has_exposed = true
+				}
+			}
+		case event_store:
+			current = e.inst.operand(0)
+		default:
+			current = nil
+			m.kills[i] = true
+		}
+		m.gen[i] = current
+	}
+	if !has_exposed {
+		return
+	}
+	m.solve()
+	if m.load_early(k) {
+		m.solve()
+	}
+	// Values of other types become the right one at the end of their block.
+	is_ready := false
+	for i, one := range m.dom.order {
+		if m.exposed[i] == nil || !m.into[i] {
+			continue
+		}
+		if !is_ready {
+			is_ready = true
+			for n, from := range m.dom.order {
+				if v := m.gen[n]; v != nil {
+					v = s.current(v)
+					if v.ty() != k.t {
+						if v.is_instruction() && !v.is_op(.phi) && v.inst_block() == from && v.next_inst() != nil {
+							m.b.before(v.next_inst())
+						} else {
+							m.b.before(from.last())
+						}
+						v = convert(m.b, v, k.t)
+					}
+					m.gen[n] = v
+					s.define(from, v)
+				}
+			}
+		}
+		load := m.exposed[i]
+		v := s.at_start(one)
+		m.b.before(load)
+		by := convert(m.b, s.current(v), load.ty())
+		// A value that was converted at the end of the block may come from this load.
+		s.replace(load, by)
+		m.is_changed = true
+	}
+	if is_ready {
+		s.finish()
+	}
+}
+
+// Finds the blocks at whose start the value is known on all ways.
+fn (m *MemoryPass) solve() void {
+	for i := range m.into {
+		m.into[i] = i > 0
+	}
+	for is_changed := true; is_changed; {
+		is_changed = false
+		for i, block := range m.dom.order {
+			if i == 0 || !m.into[i] {
+				continue
+			}
+			for _, from := range block.predecessors() {
+				if !m.is_known_after(from) {
+					m.into[i] = false
+					is_changed = true
+					break
+				}
+			}
+		}
+	}
+}
+
+fn (m *MemoryPass) is_known_after(block *ir.Block) bool {
+	i := block.index
+	return m.gen[i] != nil || !m.kills[i] && m.into[i]
+}
+
+// Where the value is known on some of the ways to a load, loads it on the
+// others, so that the load can go. This takes loads out of loops.
+fn (m *MemoryPass) load_early(k *Accesses) bool {
+	is_changed := false
+	for i, block := range m.dom.order {
+		load := m.exposed[i]
+		if load == nil || m.into[i] || i == 0 {
+			continue
+		}
+		known := 0
+		var others []*ir.Block
+		is_fine := true
+		for _, from := range block.predecessors() {
+			if m.is_known_after(from) {
+				known++
+			} else if from.last().successor_count() != 1 || !m.is_there(k.p, from) {
+				is_fine = false
+				break
+			} else {
+				others = append(others, from)
+			}
+		}
+		if !is_fine || known == 0 || len(others) != 1 {
+			continue
+		}
+		from := others[0]
+		m.b.before(from.last())
+		m.b.set_location(load.debug_loc())
+		added := m.b.load(load.ty(), m.address(k.p), load.name())
+		added.set_align(load.align())
+		load.copy_metadata_to(added)
+		m.gen[from.index] = added
+		is_changed = true
+	}
+	return is_changed
+}
+
+// Reports whether what an address is made of is known at the end of a block.
+fn (m *MemoryPass) is_there(p Place, at *ir.Block) bool {
+	for _, v := range []*ir.Value{p.base, p.index} {
+		if v != nil && v.is_instruction() && !m.dom.dominates(v.inst_block(), at) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (m *MemoryPass) address(p Place) *ir.Value {
+	at := p.base
+	if p.index != nil {
+		number := m.c.int_type(64)
+		index := p.index
+		if index.ty() != number {
+			index = m.b.sext(index, number, "")
+		}
+		if p.scale == 1 || p.scale == 2 || p.scale == 4 || p.scale == 8 {
+			at = m.b.plain_gep(m.c.int_type(p.scale * 8), at, []*ir.Value{index}, "")
+		} else {
+			at = m.b.plain_gep(m.c.int_type(8), at, []*ir.Value{m.b.mul(index, number.int(p.scale), "")}, "")
+		}
+	}
+	return m.b.offset(at, p.offset, "")
+}
+
+// Removes stores whose value is overwritten in the same block before anything reads it.
+fn (m *MemoryPass) remove_stores(block *ir.Block) void {
+	var later []Place
+	var before *ir.Value = nil
+	for inst := block.last(); inst != nil; inst = before {
+		before = inst.prev_inst()
+		if inst.is_op(.store) && inst.is_simple() {
+			p := place_of(inst.operand(1), i64(inst.operand(0).ty().size()))
+			is_dead := false
+			for _, q := range later {
+				if q.base == p.base && q.index == p.index && q.scale == p.scale && !q.is_any && !p.is_any &&
+					q.offset <= p.offset && p.offset + p.size <= q.offset + q.size {
+					is_dead = true
+					break
+				}
+			}
+			if is_dead {
+				inst.erase()
+				m.is_changed = true
+			} else if len(later) < 16 {
+				later = append(later, p)
+			}
+			continue
+		}
+		if len(later) == 0 {
+			continue
+		}
+		switch inst.opcode() {
+		case .load, .call, .fence, .cmp_xchg, .atomic_rmw:
+			kept := later[:0]
+			for _, q := range later {
+				if !m.a.may_read(inst, q) {
+					kept = append(kept, q)
+				}
+			}
+			later = kept
+		default:
+		}
+	}
+}

@@ -1,0 +1,197 @@
+import "baf/compiler/ir"
+
+// Finds the value that a variable has at a place, given the values that it gets
+// in some blocks. It adds phis where different values meet, but only where a
+// value is asked for (Braun et al., Simple and Efficient Construction of Static
+// Single Assignment Form). All blocks have to be reachable and numbered.
+type Ssa struct {
+	t           *ir.Type
+	epoch       i64
+	starts      []*ir.Value // by block
+	ends        []*ir.Value
+	start_epoch []i64
+	end_epoch   []i64
+	phis        []*ir.Value
+	gone        map[*ir.Value]*ir.Value // what became of values that were replaced
+	b           *ir.Builder
+}
+
+fn new_ssa(c *ir.Context, count i64) *Ssa {
+	return &Ssa{
+		starts: make([]*ir.Value, count), ends: make([]*ir.Value, count), start_epoch: make([]i64, count),
+		end_epoch: make([]i64, count), b: c.new_builder(),
+	}
+}
+
+// Starts with another variable.
+fn (s *Ssa) begin(t *ir.Type) void {
+	s.t = t
+	s.epoch++
+	s.phis = nil
+	s.gone = nil
+}
+
+// Sets the value that the variable has at the end of a block.
+fn (s *Ssa) define(block *ir.Block, v *ir.Value) void {
+	s.ends[block.index] = v
+	s.end_epoch[block.index] = s.epoch
+}
+
+fn (s *Ssa) current(v *ir.Value) *ir.Value {
+	for s.gone != nil {
+		next := s.gone[v]
+		if next == nil {
+			break
+		}
+		v = next
+	}
+	return v
+}
+
+// Replaces a value for which another one was found.
+fn (s *Ssa) replace(v *ir.Value, by *ir.Value) void {
+	if s.gone == nil {
+		s.gone = map[*ir.Value]*ir.Value{}
+	}
+	by = s.current(by)
+	if by == v {
+		by = s.t.undef() // It is its own source, in code that never runs.
+	}
+	s.gone[v] = by
+	v.replace_uses(by)
+	v.erase()
+}
+
+fn (s *Ssa) at_end(block *ir.Block) *ir.Value {
+	i := block.index
+	if s.end_epoch[i] == s.epoch {
+		return s.current(s.ends[i])
+	}
+	v := s.at_start(block)
+	s.define(block, v)
+	return v
+}
+
+fn (s *Ssa) at_start(block *ir.Block) *ir.Value {
+	i := block.index
+	if s.start_epoch[i] == s.epoch {
+		return s.current(s.starts[i])
+	}
+	from := block.predecessors()
+	if len(from) == 0 {
+		return s.t.undef()
+	}
+	if len(from) == 1 {
+		// The loop saves a deep recursion along a chain of blocks.
+		chain := []*ir.Block{block}
+		at := from[0]
+		var v *ir.Value = nil
+		for {
+			if s.end_epoch[at.index] == s.epoch {
+				v = s.current(s.ends[at.index])
+				break
+			}
+			before := at.predecessors()
+			if len(before) != 1 || s.start_epoch[at.index] == s.epoch {
+				v = s.at_end(at)
+				break
+			}
+			chain = append(chain, at)
+			at = before[0]
+		}
+		for k, one := range chain {
+			s.starts[one.index] = v
+			s.start_epoch[one.index] = s.epoch
+			if k > 0 {
+				s.define(one, v)
+			}
+		}
+		return v
+	}
+	s.b.at_start(block)
+	s.b.set_location(nil)
+	phi := s.b.phi(s.t, "")
+	s.phis = append(s.phis, phi)
+	s.starts[i] = phi
+	s.start_epoch[i] = s.epoch
+	if s.end_epoch[i] != s.epoch {
+		s.define(block, phi)
+	}
+	for _, one := range from {
+		phi.add_incoming(s.at_end(one), one)
+	}
+	return phi
+}
+
+// Removes the phis that all ways give the same value.
+fn (s *Ssa) finish() void {
+	for is_changed := true; is_changed; {
+		is_changed = false
+		for i, phi := range s.phis {
+			if phi == nil {
+				continue
+			}
+			if v := only_value(phi); v != nil {
+				s.replace(phi, v)
+				s.phis[i] = nil
+				is_changed = true
+			}
+		}
+	}
+}
+
+// Returns the only value that a phi can have besides itself, or nil.
+fn only_value(phi *ir.Value) *ir.Value {
+	var out *ir.Value = nil
+	for i := range phi.incoming_count() {
+		v := phi.incoming_value(i)
+		if v == phi {
+			continue
+		}
+		if out != nil && !out.same(v) {
+			return nil
+		}
+		out = v
+	}
+	if out == nil {
+		return phi.ty().undef()
+	}
+	return out
+}
+
+// After code was copied, values that were computed in one block come from
+// several. This makes each use of v outside of the block with a definition take
+// the one that reaches it. The first definition is v itself.
+fn (s *Ssa) repair(v *ir.Value, blocks []*ir.Block, values []*ir.Value) void {
+	var uses []*ir.Use
+	for use := v.first_use(); use != nil; use = use.next() {
+		user := use.user()
+		at := user.inst_block()
+		if user.is_op(.phi) {
+			at = user.incoming_block(use.index())
+		}
+		if at != v.inst_block() {
+			uses = append(uses, use)
+		}
+	}
+	s.repair_uses(v, uses, blocks, values)
+}
+
+fn (s *Ssa) repair_uses(v *ir.Value, uses []*ir.Use, blocks []*ir.Block, values []*ir.Value) void {
+	if len(uses) == 0 {
+		return
+	}
+	s.begin(v.ty())
+	for i, block := range blocks {
+		s.define(block, values[i])
+	}
+	for _, use := range uses {
+		user := use.user()
+		if user.is_op(.phi) {
+			use.set(s.at_end(user.incoming_block(use.index())))
+		} else {
+			use.set(s.at_start(user.inst_block()))
+		}
+	}
+	s.finish()
+}

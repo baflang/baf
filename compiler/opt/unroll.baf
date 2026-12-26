@@ -1,0 +1,294 @@
+import "baf/compiler/ir"
+
+// Writes out loops that run a few times, always as often. What is left often
+// does its work with constants.
+
+const max_times i64 = 16
+const max_unrolled i64 = 320 // instructions of all iterations
+
+type Unroller struct {
+	l      *LoopPass
+	loop   *Loop
+	blocks []*ir.Block // in the order of the function, the header first
+	latch  *ir.Block
+	exit   *ir.Block // where the last iteration goes
+	before *ir.Block
+	times  i64
+}
+
+fn unroll_loops(func *ir.Value, c *ir.Context, a *Aliases) bool {
+	is_changed := false
+	for _ := range 20 {
+		remove_unreachable(func)
+		dom := ir.new_dominators(func)
+		loops := find_loops(dom)
+		is_unrolled := false
+		for i, loop := range loops {
+			if len(loop.latches) != 1 || !is_innermost(loop, loops[:i]) {
+				continue
+			}
+			u := &Unroller{l: &LoopPass{func: func, c: c, b: c.new_builder(), a: a}, loop: loop, latch: loop.latches[0]}
+			if u.count_times() && u.is_small() {
+				for _, block := range dom.order {
+					if loop.has[block] {
+						u.blocks = append(u.blocks, block)
+					}
+				}
+				u.unroll()
+				is_unrolled = true
+				break
+			}
+		}
+		if !is_unrolled {
+			break
+		}
+		is_changed = true
+	}
+	return is_changed
+}
+
+fn is_innermost(loop *Loop, smaller []*Loop) bool {
+	for _, other := range smaller {
+		if loop.has[other.header] {
+			return false
+		}
+	}
+	return true
+}
+
+// Finds how often the loop runs if nothing else leaves it.
+fn (u *Unroller) count_times() bool {
+	last := u.latch.last()
+	header := u.loop.header
+	if !last.is_op(.cond_br) || last.successor(0) == last.successor(1) || !last.condition().is_op(.icmp) {
+		return false
+	}
+	stays := last.successor(0) == header
+	u.exit = last.successor(0)
+	if stays {
+		u.exit = last.successor(1)
+	}
+	if u.loop.has[u.exit] {
+		return false
+	}
+	cond := last.condition()
+	limit := cond.operand(1)
+	at := cond.operand(0)
+	if !limit.is_const_int() {
+		return false
+	}
+	for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		next := phi.incoming_from(u.latch)
+		if at != phi && at != next || !next.is_op(.add) || next.operand(0) != phi || !next.operand(1).is_const_int() {
+			continue
+		}
+		var value *ir.Value = nil
+		for i := range phi.incoming_count() {
+			from := phi.incoming_value(i)
+			if phi.incoming_block(i) == u.latch {
+				continue
+			}
+			if !from.is_const_int() || value != nil && !value.same(from) {
+				return false
+			}
+			value = from
+		}
+		if value == nil {
+			return false
+		}
+		t := phi.ty()
+		for n := 1; n <= max_times; n++ {
+			after := t.int(value.int_value() + next.operand(1).int_value())
+			seen := after
+			if at == phi {
+				seen = value
+			}
+			holds := ir.fold_icmp(cond.predicate(), seen, limit)
+			if holds == nil || !holds.is_const_int() {
+				return false
+			}
+			if holds.is_zero() == stays {
+				u.times = n
+				return true
+			}
+			value = after
+		}
+		return false
+	}
+	return false
+}
+
+fn (u *Unroller) is_small() bool {
+	total := 0
+	for _, block := range u.loop.blocks {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if inst.is_op(.alloca) || inst.is_op(.call) && inst.called_intrinsic() == 0 && u.times > 1 &&
+				!block.last().is_op(.unreachable) {
+				return false
+			}
+			total += cost_of(inst)
+		}
+	}
+	return total * u.times <= max_unrolled
+}
+
+fn (u *Unroller) unroll() void {
+	u.before, _ = u.l.preheader(u.loop)
+	header := u.loop.header
+	b := u.l.b
+	maps := make([]map[*ir.Value]*ir.Value, u.times)
+	copies := make([]map[*ir.Block]*ir.Block, u.times)
+	maps[0] = map[*ir.Value]*ir.Value{}
+	copies[0] = map[*ir.Block]*ir.Block{}
+	for _, block := range u.blocks {
+		copies[0][block] = block
+	}
+	value := (k i64, v *ir.Value) *ir.Value => {
+		if by := maps[k][v]; by != nil {
+			return by
+		}
+		return v
+	}
+	var kept []Outside
+	for _, block := range u.blocks {
+		for _, inst := range block.instructions() {
+			if uses := u.uses_outside(inst); len(uses) > 0 {
+				kept = append(kept, Outside{v: inst, uses: uses})
+			}
+		}
+	}
+	after := u.blocks[len(u.blocks) - 1]
+	for k := 1; k < u.times; k++ {
+		maps[k] = map[*ir.Value]*ir.Value{}
+		copies[k] = map[*ir.Block]*ir.Block{}
+		for _, block := range u.blocks {
+			copied := u.l.c.add_block(u.l.func, block.name())
+			copied.move_after(after)
+			after = copied
+			copies[k][block] = copied
+		}
+		for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+			maps[k][phi] = value(k - 1, phi.incoming_from(u.latch))
+		}
+		var added []*ir.Value
+		for _, block := range u.blocks {
+			b.at_end(copies[k][block])
+			for inst := block.first(); inst != nil; inst = inst.next_inst() {
+				if block == header && inst.is_op(.phi) || inst == u.latch.last() {
+					continue
+				}
+				copied := inst.copy_inst()
+				b.insert(copied)
+				maps[k][inst] = copied
+				added = append(added, copied)
+			}
+		}
+		for _, copied := range added {
+			for i := range copied.operand_count() {
+				if by := value(k, copied.operand(i)); by != copied.operand(i) {
+					copied.set_operand(i, by)
+				}
+			}
+			if copied.is_op(.phi) {
+				for i := range copied.incoming_count() {
+					copied.set_incoming_block(i, copies[k][copied.incoming_block(i)])
+				}
+			} else if copied.is_terminator() {
+				for i := range copied.successor_count() {
+					if to := copies[k][copied.successor(i)]; to != nil {
+						copied.set_successor(i, to)
+					}
+				}
+			}
+		}
+	}
+	// Each way out has the values of its iteration.
+	for _, block := range u.blocks {
+		var known []*ir.Block
+		for _, to := range block.targets() {
+			if u.loop.has[to] || block == u.latch && to == u.exit {
+				continue
+			}
+			for _, one := range known {
+				if one == to {
+					to = nil
+					break
+				}
+			}
+			if to == nil {
+				continue
+			}
+			known = append(known, to)
+			for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+				for i := range phi.incoming_count() {
+					if phi.incoming_block(i) == block {
+						v := phi.incoming_value(i)
+						for k := 1; k < u.times; k++ {
+							phi.add_incoming(value(k, v), copies[k][block])
+						}
+					}
+				}
+			}
+		}
+	}
+	end := u.times - 1
+	for phi := u.exit.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		i := index_of(phi, u.latch)
+		v := value(end, phi.incoming_value(i))
+		phi.set_operand(i, v)
+		phi.set_incoming_block(i, copies[end][u.latch])
+	}
+	old := u.latch.last()
+	for k := range u.times {
+		b.at_end(copies[k][u.latch])
+		b.set_location(old.debug_loc())
+		if k == end {
+			b.br(u.exit)
+		} else {
+			b.br(copies[k + 1][header])
+		}
+	}
+	old.erase()
+	for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		phi.remove_incoming(index_of(phi, u.latch))
+	}
+	if u.times > 1 {
+		ssa := new_ssa(u.l.c, number_blocks(u.l.func))
+		for _, one := range kept {
+			at := make([]*ir.Block, u.times)
+			values := make([]*ir.Value, u.times)
+			for k := range u.times {
+				at[k] = copies[k][one.v.inst_block()]
+				values[k] = value(k, one.v)
+			}
+			ssa.repair_uses(one.v, one.uses, at, values)
+		}
+	}
+	for _, phi := range header.instructions() {
+		if phi.is_op(.phi) {
+			phi.replace_uses(phi.incoming_value(0))
+			phi.erase()
+		}
+	}
+}
+
+// A value of the loop, and what uses it after the loop.
+type Outside struct {
+	v    *ir.Value
+	uses []*ir.Use
+}
+
+fn (u *Unroller) uses_outside(v *ir.Value) []*ir.Use {
+	var out []*ir.Use
+	for use := v.first_use(); use != nil; use = use.next() {
+		user := use.user()
+		at := user.inst_block()
+		if user.is_op(.phi) {
+			at = user.incoming_block(use.index())
+		}
+		if !u.loop.has[at] {
+			out = append(out, use)
+		}
+	}
+	return out
+}

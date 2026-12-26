@@ -1,0 +1,372 @@
+import "baf/compiler/ir"
+
+// Reads and writes numbers whose bytes the program takes one by one at once.
+
+// Some bytes of a number that come from memory.
+type Piece struct {
+	load  *ir.Value
+	place Place
+	at    i64 // the first byte of the number that it is
+	size  i64
+}
+
+type BytePass struct {
+	mod        *ir.Module
+	a          *Aliases
+	b          *ir.Builder
+	is_changed bool
+}
+
+fn merge_bytes(func *ir.Value, c *ir.Context, mod *ir.Module, a *Aliases) bool {
+	m := &BytePass{mod: mod, a: a, b: c.new_builder()}
+	for _, block := range func.blocks() {
+		m.merge_loads(block)
+		m.merge_stores(block)
+	}
+	return m.is_changed
+}
+
+fn (m *BytePass) merge_loads(block *ir.Block) void {
+	var before *ir.Value = nil
+	for inst := block.last(); inst != nil; inst = before {
+		before = inst.prev_inst()
+		if !inst.is_op(.or_op) || !inst.ty().is_integer() || inst.ty().int_width() > 64 || is_part_of_or(inst) {
+			continue
+		}
+		var pieces []Piece
+		if !collect_pieces(inst, 0, &pieces, 0) || len(pieces) < 2 {
+			continue
+		}
+		if by := m.load_at_once(inst, pieces); by != nil {
+			after := inst.next_inst()
+			inst.replace_uses(by)
+			remove_tree(inst)
+			before = after.prev_inst()
+			m.is_changed = true
+		}
+	}
+}
+
+// Reports whether a larger number is built from v.
+fn is_part_of_or(v *ir.Value) bool {
+	for _ := range 3 {
+		if !v.has_one_use() {
+			return false
+		}
+		v = v.first_use().user()
+		if v.is_op(.or_op) {
+			return true
+		}
+		if !v.is_op(.shl) && !v.is_op(.zext) {
+			return false
+		}
+	}
+	return false
+}
+
+// Finds the loads that v consists of, if it is moved to the left by some bytes.
+fn collect_pieces(v *ir.Value, at i64, out *[]Piece, depth i64) bool {
+	if !v.is_instruction() || depth > 20 || depth > 0 && !v.has_one_use() || !v.ty().is_integer() {
+		return false
+	}
+	switch v.opcode() {
+	case .or_op:
+		return collect_pieces(v.operand(0), at, out, depth + 1) && collect_pieces(v.operand(1), at, out, depth + 1)
+	case .shl:
+		by := v.operand(1)
+		return by.is_const_int() && by.int_value() % 8 == 0 &&
+			collect_pieces(v.operand(0), at + by.int_value() / 8, out, depth + 1)
+	case .zext:
+		return v.operand(0).ty().int_width() % 8 == 0 && collect_pieces(v.operand(0), at, out, depth + 1)
+	case .load:
+		size := i64(v.ty().size())
+		if !v.is_simple() || v.ty().int_width() != 8 * size {
+			return false
+		}
+		*out = append(*out, Piece{load: v, place: place_of(v.operand(0), size), at: at, size: size})
+		return true
+	default:
+		return false
+	}
+}
+
+fn sort_pieces(list []Piece) void {
+	for i := 1; i < len(list); i++ {
+		for k := i; k > 0 && list[k].at < list[k - 1].at; k-- {
+			list[k], list[k - 1] = list[k - 1], list[k]
+		}
+	}
+}
+
+fn (m *BytePass) load_at_once(whole *ir.Value, pieces []Piece) *ir.Value {
+	sort_pieces(pieces)
+	first := pieces[0]
+	size := 0
+	is_little := true
+	is_big := true
+	for _, p := range pieces {
+		// Each one follows the one before it.
+		if p.at != first.at + size || p.place.is_any || p.place.base != first.place.base ||
+			p.place.index != first.place.index || p.place.index != nil && p.place.scale != first.place.scale ||
+			p.load.inst_block() != whole.inst_block() {
+			return nil
+		}
+		is_little = is_little && p.place.offset == first.place.offset + size
+		is_big = is_big && p.size == 1 && p.place.offset == first.place.offset - size
+		size += p.size
+	}
+	if size != 2 && size != 4 && size != 8 || !is_little && (!is_big || size == 2) ||
+		8 * (first.at + size) > whole.ty().int_width() {
+		return nil
+	}
+	lowest := first
+	if !is_little {
+		lowest = pieces[len(pieces) - 1]
+	}
+	// All of them are read where the last one is.
+	last := m.last_load(whole, pieces)
+	if last == nil {
+		return nil
+	}
+	address := lowest.load.operand(0)
+	m.b.before(last)
+	c := m.mod.context()
+	t := c.int_type(8 * size)
+	loaded := m.b.load(t, address, "")
+	loaded.set_align(1)
+	m.b.before(whole)
+	out := loaded
+	if !is_little {
+		out = m.b.call(m.mod.intrinsic_func("llvm.bswap", []*ir.Type{t}), []*ir.Value{out}, "")
+	}
+	if t != whole.ty() {
+		out = m.b.zext(out, whole.ty(), "")
+	}
+	if first.at > 0 {
+		out = m.b.shl(out, whole.ty().int(8 * first.at), "")
+	}
+	return out
+}
+
+// Returns the last load, or nil if something may change memory between them.
+fn (m *BytePass) last_load(whole *ir.Value, pieces []Piece) *ir.Value {
+	left := len(pieces)
+	var last *ir.Value = nil
+	steps := 0
+	for inst := whole.prev_inst(); inst != nil && steps < 300; inst = inst.prev_inst() {
+		steps++
+		is_one := false
+		if inst.is_op(.load) {
+			for _, p := range pieces {
+				is_one = is_one || p.load == inst
+			}
+		}
+		if is_one {
+			if last == nil {
+				last = inst
+			}
+			left--
+			if left == 0 {
+				return last
+			}
+		} else if last != nil {
+			for _, p := range pieces {
+				if m.a.may_write(inst, p.place) {
+					return nil
+				}
+			}
+		}
+	}
+	return nil
+}
+
+fn remove_tree(v *ir.Value) void {
+	if !v.is_instruction() || !v.is_unused() || !has_no_effect(v) {
+		return
+	}
+	var parts []*ir.Value
+	for i := range v.operand_count() {
+		parts = append(parts, v.operand(i))
+	}
+	v.erase()
+	for i, part := range parts {
+		is_again := false
+		for _, other := range parts[:i] {
+			is_again = is_again || other == part
+		}
+		if !is_again {
+			remove_tree(part)
+		}
+	}
+}
+
+// A store of some bytes of a number, or of a constant.
+type Part struct {
+	store  *ir.Value
+	place  Place
+	size   i64
+	from   *ir.Value // nil for a constant
+	at     i64 // the first byte of the number that it is
+	number u64
+}
+
+fn part_of(store *ir.Value) (Part, bool) {
+	v := store.operand(0)
+	if !store.is_simple() || !v.ty().is_integer() || v.ty().int_width() > 32 || v.ty().int_width() % 8 != 0 {
+		return Part{}, false
+	}
+	size := i64(v.ty().size())
+	if v.ty().int_width() != 8 * size {
+		return Part{}, false
+	}
+	p := Part{store: store, place: place_of(store.operand(1), size), size: size}
+	if p.place.is_any {
+		return p, false
+	}
+	if v.is_const_int() {
+		p.number = v.uint_value()
+		return p, true
+	}
+	p.from = v
+	if v.is_op(.trunc) {
+		v = v.operand(0)
+		p.from = v
+		if v.is_op(.lshr) && v.operand(1).is_const_int() && v.operand(1).int_value() % 8 == 0 {
+			p.from = v.operand(0)
+			p.at = v.operand(1).int_value() / 8
+		}
+	}
+	return p, p.from.ty().int_width() <= 64
+}
+
+fn (m *BytePass) merge_stores(block *ir.Block) void {
+	var run []Part
+	for _, inst := range block.instructions() {
+		if inst.is_op(.store) {
+			p, ok := part_of(inst)
+			if ok && len(run) > 0 && (p.place.base != run[0].place.base || p.place.index != run[0].place.index ||
+				p.place.index != nil && p.place.scale != run[0].place.scale || len(run) >= 64) {
+				m.finish(run)
+				run = nil
+			}
+			if ok {
+				for _, other := range run {
+					if p.place.offset < other.place.offset + other.size && other.place.offset < p.place.offset + p.size {
+						m.finish(run)
+						run = nil
+						break
+					}
+				}
+				run = append(run, p)
+				continue
+			}
+		}
+		if len(run) == 0 {
+			continue
+		}
+		for _, p := range run {
+			if m.a.may_write(inst, p.place) || m.a.may_read(inst, p.place) {
+				m.finish(run)
+				run = nil
+				break
+			}
+		}
+	}
+	m.finish(run)
+}
+
+// Replaces stores with larger ones where that is possible. Nothing between
+// them reads or writes what they write.
+fn (m *BytePass) finish(run []Part) void {
+	if len(run) < 2 {
+		return
+	}
+	order := make([]i64, len(run)) // by offset
+	for i := range len(run) {
+		order[i] = i
+		for k := i; k > 0 && run[order[k]].place.offset < run[order[k - 1]].place.offset; k-- {
+			order[k], order[k - 1] = order[k - 1], order[k]
+		}
+	}
+	at := 0
+	for at < len(order) {
+		used := 1
+		for _, size := range []i64{8, 4, 2} {
+			if count := m.store_at_once(run, order[at:], size); count > 0 {
+				used = count
+				break
+			}
+		}
+		at += used
+	}
+}
+
+fn (m *BytePass) store_at_once(run []Part, order []i64, size i64) i64 {
+	first := run[order[0]]
+	total := 0
+	count := 0
+	is_little := true
+	is_big := true
+	number := u64(0)
+	last := order[0]
+	for count < len(order) && total < size {
+		p := run[order[count]]
+		if p.from != first.from || p.place.offset != first.place.offset + total {
+			return 0
+		}
+		is_little = is_little && p.at == first.at + total
+		is_big = is_big && p.size == 1 && p.at == first.at - total
+		number |= p.number << u64(8 * total)
+		last = max_of(last, order[count])
+		total += p.size
+		count++
+	}
+	if total != size || count < 2 {
+		return 0
+	}
+	c := m.mod.context()
+	t := c.int_type(8 * size)
+	at := run[last].store
+	m.b.before(at)
+	m.b.set_location(at.debug_loc())
+	address := first.store.operand(1)
+	var value *ir.Value = nil
+	if first.from == nil {
+		value = t.uint(number)
+	} else {
+		lowest := first.at
+		if !is_little {
+			lowest = first.at - size + 1
+			if !is_big || size == 2 {
+				return 0
+			}
+		}
+		bits := first.from.ty().int_width()
+		if 8 * (lowest + size) > bits {
+			return 0
+		}
+		value = first.from
+		if lowest > 0 {
+			value = m.b.lshr(value, value.ty().int(8 * lowest), "")
+		}
+		if value.ty() != t {
+			value = m.b.trunc(value, t, "")
+		}
+		if !is_little {
+			value = m.b.call(m.mod.intrinsic_func("llvm.bswap", []*ir.Type{t}), []*ir.Value{value}, "")
+		}
+	}
+	m.b.store(value, address).set_align(1)
+	for _, i := range order[:count] {
+		run[i].store.erase()
+	}
+	m.is_changed = true
+	return count
+}
+
+fn max_of(x i64, y i64) i64 {
+	if x > y {
+		return x
+	}
+	return y
+}

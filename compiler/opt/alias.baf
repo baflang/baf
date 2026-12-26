@@ -1,0 +1,295 @@
+import "baf/compiler/ir"
+
+// What is known about addresses and what instructions do to memory.
+
+// The place base + index * scale + offset, of some bytes.
+type Place struct {
+	base   *ir.Value
+	index  *ir.Value // or nil
+	scale  i64
+	offset i64
+	size   i64 // or -1 if it is not known
+	is_any bool // The offset is not known.
+}
+
+fn place_of(ptr *ir.Value, size i64) Place {
+	p := Place{base: ptr, size: size}
+	for p.base.is_gep() {
+		gep := p.base
+		if !gep.is_instruction() {
+			p.offset += gep.operand(1).int_value()
+			p.base = gep.operand(0)
+			continue
+		}
+		t := gep.gep_type()
+		for i := 1; i < gep.operand_count(); i++ {
+			step := gep.operand(i)
+			unit := i64(t.size())
+			if i > 1 {
+				if step.is_const_int() {
+					p.offset += i64(t.part_offset(step.int_value()))
+					t = t.part(step.int_value())
+					continue
+				}
+				t = t.elem()
+				unit = i64(t.size())
+			}
+			if step.is_const_int() {
+				p.offset += step.int_value() * unit
+			} else if p.index == nil {
+				p.index = step
+				p.scale = unit
+				// index + constant is a part of the offset.
+				if step.is_op(.add) && step.operand(1).is_const_int() && step.ty().int_width() == 64 {
+					p.index = step.operand(0)
+					p.offset += step.operand(1).int_value() * unit
+				}
+			} else {
+				p.is_any = true
+			}
+		}
+		p.base = gep.operand(0)
+	}
+	return p
+}
+
+type Aliases struct {
+	captured  map[*ir.Value]i64 // 1 if it is, 2 if not
+	effects   map[*ir.Value]u8 // of the functions of the module
+	alloc     u32 // the metadata of calls that allocate
+	invariant u32
+}
+
+const reads_memory u8 = 1
+const writes_memory u8 = 2
+
+// Reports whether v is the address of an object of its own, that no other
+// value in the function pointed to before.
+fn (a *Aliases) is_new_object(v *ir.Value) bool {
+	return v.is_op(.alloca) || v.is_op(.call) && v.has_metadata(a.alloc)
+}
+
+fn (a *Aliases) is_object(v *ir.Value) bool {
+	return v.is_global_variable() || a.is_new_object(v)
+}
+
+// Reports whether the address of a new object goes somewhere where others can find it.
+fn (a *Aliases) is_captured(v *ir.Value) bool {
+	known := a.captured[v]
+	if known == 0 {
+		known = 2
+		if leaks(v, 0) {
+			known = 1
+		}
+		a.captured[v] = known
+	}
+	return known == 1
+}
+
+fn leaks(v *ir.Value, depth i64) bool {
+	count := 0
+	for use := v.first_use(); use != nil; use = use.next() {
+		count++
+		if count > 100 {
+			return true
+		}
+		inst := use.user()
+		if !inst.is_instruction() {
+			return true
+		}
+		switch inst.opcode() {
+		case .load, .icmp:
+		case .store:
+			if use.index() == 0 {
+				return true
+			}
+		case .gep:
+			if depth > 6 || leaks(inst, depth + 1) {
+				return true
+			}
+		case .call:
+			switch inst.called_intrinsic() {
+			case ir.id_lifetime_start, ir.id_lifetime_end, ir.id_memset, ir.id_fake_use:
+			case ir.id_memcpy, ir.id_memmove:
+			default:
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+fn (a *Aliases) may_alias(x Place, y Place) bool {
+	if x.base == y.base {
+		if x.is_any || y.is_any || x.size < 0 || y.size < 0 {
+			return true
+		}
+		if x.index != y.index || x.index != nil && x.scale != y.scale {
+			return true
+		}
+		return x.offset < y.offset + y.size && y.offset < x.offset + x.size
+	}
+	if x.base.is_constant() && !x.base.is_global_variable() || y.base.is_constant() && !y.base.is_global_variable() {
+		return true
+	}
+	x_is_object := a.is_object(x.base)
+	y_is_object := a.is_object(y.base)
+	if x_is_object && y_is_object {
+		return false
+	}
+	if x_is_object && a.is_new_object(x.base) && !a.is_captured(x.base) {
+		return false
+	}
+	if y_is_object && a.is_new_object(y.base) && !a.is_captured(y.base) {
+		return false
+	}
+	return true
+}
+
+// Returns whether a call can read or write memory that the program sees.
+fn (a *Aliases) call_effects(call *ir.Value) u8 {
+	id := call.called_intrinsic()
+	if id != 0 {
+		if ir.is_pure_intrinsic(id) || id == ir.id_fake_use || id == ir.id_lifetime_start ||
+			id == ir.id_lifetime_end || id == ir.id_frameaddress || id == ir.id_x86_pause {
+			return 0
+		}
+		return reads_memory | writes_memory
+	}
+	callee := call.called()
+	if callee.is_kind(.inline_asm) {
+		if callee.asm_has_effects() {
+			return reads_memory | writes_memory
+		}
+		return 0
+	}
+	if call.has_metadata(a.alloc) {
+		return 0
+	}
+	if !callee.is_function() {
+		return reads_memory | writes_memory
+	}
+	return a.function_effects(callee)
+}
+
+fn (a *Aliases) function_effects(func *ir.Value) u8 {
+	if known, ok := a.effects[func]; ok {
+		return known
+	}
+	// Two bits for each kind of memory. The second kind is what the program cannot see.
+	if value, ok := func.attr_value(ir.attr_kind("memory")); ok {
+		out := u8(0)
+		for i := range 8 {
+			if i != 1 {
+				out |= u8(value >> u64(2 * i) & 3)
+			}
+		}
+		return out
+	}
+	return reads_memory | writes_memory
+}
+
+// Reports whether an instruction may change what is at a place.
+fn (a *Aliases) may_write(inst *ir.Value, p Place) bool {
+	switch inst.opcode() {
+	case .store:
+		if inst.is_atomic() || inst.is_volatile() {
+			return true
+		}
+		return a.may_alias(place_of(inst.operand(1), i64(inst.operand(0).ty().size())), p)
+	case .load:
+		return inst.is_volatile() || inst.is_atomic() && inst.ordering() != .monotonic
+	case .fence, .cmp_xchg, .atomic_rmw:
+		return !(a.is_new_object(p.base) && !a.is_captured(p.base))
+	case .call:
+		switch inst.called_intrinsic() {
+		case ir.id_memset, ir.id_memcpy, ir.id_memmove:
+			size := -1
+			if inst.operand(2).is_const_int() {
+				size = inst.operand(2).int_value()
+			}
+			return a.may_alias(place_of(inst.operand(0), size), p)
+		default:
+		}
+		if a.call_effects(inst) & writes_memory == 0 {
+			return false
+		}
+		return !(a.is_new_object(p.base) && !a.is_captured(p.base))
+	default:
+		return false
+	}
+}
+
+fn (a *Aliases) may_read(inst *ir.Value, p Place) bool {
+	switch inst.opcode() {
+	case .load:
+		if inst.is_atomic() || inst.is_volatile() {
+			return true
+		}
+		return a.may_alias(place_of(inst.operand(0), i64(inst.ty().size())), p)
+	case .fence, .cmp_xchg, .atomic_rmw:
+		return !(a.is_new_object(p.base) && !a.is_captured(p.base))
+	case .store:
+		return inst.is_atomic() || inst.is_volatile()
+	case .call:
+		switch inst.called_intrinsic() {
+		case ir.id_memset:
+			return false
+		case ir.id_memcpy, ir.id_memmove:
+			size := -1
+			if inst.operand(2).is_const_int() {
+				size = inst.operand(2).int_value()
+			}
+			return a.may_alias(place_of(inst.operand(1), size), p)
+		default:
+		}
+		if a.call_effects(inst) & reads_memory == 0 {
+			return false
+		}
+		return !(a.is_new_object(p.base) && !a.is_captured(p.base))
+	case .ret:
+		return !a.is_new_object(p.base) || !p.base.is_op(.alloca)
+	default:
+		return false
+	}
+}
+
+// Finds what a function does with memory, once its body is simplified.
+fn (a *Aliases) learn(func *ir.Value) void {
+	out := u8(0)
+	for block := func.entry(); block != nil && out != reads_memory | writes_memory; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			switch inst.opcode() {
+			case .load:
+				if !inst.is_simple() {
+					out = reads_memory | writes_memory
+				} else if base := place_of(inst.operand(0), 0).base; !base.is_op(.alloca) {
+					out |= reads_memory
+				}
+			case .store:
+				if !inst.is_simple() {
+					out = reads_memory | writes_memory
+				} else if base := place_of(inst.operand(1), 0).base; !base.is_op(.alloca) {
+					out |= writes_memory
+				}
+			case .fence, .cmp_xchg, .atomic_rmw:
+				out = reads_memory | writes_memory
+			case .call:
+				id := inst.called_intrinsic()
+				if id == ir.id_memset || id == ir.id_memcpy || id == ir.id_memmove {
+					if place_of(inst.operand(0), 0).base.is_op(.alloca) {
+						if id != ir.id_memset {
+							out |= reads_memory
+						}
+						continue
+					}
+				}
+				out |= a.call_effects(inst)
+			default:
+			}
+		}
+	}
+	a.effects[func] = out
+}

@@ -1,0 +1,379 @@
+// Where each virtual register holds a value that is still needed.
+
+// Positions count instructions, four for each: an instruction reads its
+// operands at its position and writes its result two later.
+const steps i64 = 4
+const write_step i64 = 2
+
+type Range struct {
+	from i64
+	to   i64 // the first position that is not part of it
+}
+
+type Interval struct {
+	reg       i64
+	ranges    []Range // in order, with gaps between them
+	needed    []Range // without where it is only loaded or stored, if it is a part
+	whole     []Range // of the value that it is a part of
+	weight    f64 // what it costs to keep the value in memory
+	uses      i64
+	hints     []Hint
+	assigned  i64 // the physical register, or 0
+	avoid     u64 // the registers that something overwrites meanwhile
+	is_vector bool
+	is_tiny   bool // It is only there for one instruction, and has to get a register.
+	added     []*Inst // that load it or store it, and go if it is split again
+	stage     i64 // how much it was split
+	home      *Home // where the value is in memory, if it is there
+	refs      []Ref // the instructions that use it, in order
+	length    i64
+}
+
+// An instruction that uses a register.
+type Ref struct {
+	inst  *Inst
+	block *MBlock
+}
+
+// The place in memory of a value that is not always in a register. What writes
+// the value also writes it there.
+type Home struct {
+	slot      i64
+	remake    *Inst // Computes the value anew instead, if it is not nil.
+	remake_op i64 // The instruction may go once nothing uses its register.
+	ranges    []Range // when the place is needed
+	joined    *Home // the one whose place this shares, or nil
+	is_vector bool
+}
+
+// A register that would save a copy.
+type Hint struct {
+	reg    i64
+	weight f64
+}
+
+fn (v *Interval) start() i64 {
+	return v.ranges[0].from
+}
+
+fn (v *Interval) end() i64 {
+	return v.ranges[len(v.ranges) - 1].to
+}
+
+fn (v *Interval) size() i64 {
+	total := 0
+	for _, r := range v.ranges {
+		total += r.to - r.from
+	}
+	return total
+}
+
+// Reports whether the value is there at a position.
+fn (v *Interval) covers(at i64) bool {
+	low := 0
+	high := len(v.ranges)
+	for low < high {
+		mid := (low + high) / 2
+		if v.ranges[mid].to <= at {
+			low = mid + 1
+		} else {
+			high = mid
+		}
+	}
+	return low < len(v.ranges) && v.ranges[low].from <= at
+}
+
+fn overlap(a []Range, b []Range) bool {
+	i := 0
+	k := 0
+	for i < len(a) && k < len(b) {
+		if a[i].to <= b[k].from {
+			i++
+		} else if b[k].to <= a[i].from {
+			k++
+		} else {
+			return true
+		}
+	}
+	return false
+}
+
+// Returns the union of two lists of ranges.
+fn merge_ranges(a []Range, b []Range) []Range {
+	out := make([]Range, 0, len(a) + len(b))
+	i := 0
+	k := 0
+	for i < len(a) || k < len(b) {
+		var next Range
+		if k == len(b) || i < len(a) && a[i].from <= b[k].from {
+			next = a[i]
+			i++
+		} else {
+			next = b[k]
+			k++
+		}
+		if len(out) > 0 && out[len(out) - 1].to >= next.from {
+			out[len(out) - 1].to = max(out[len(out) - 1].to, next.to)
+		} else {
+			out = append(out, next)
+		}
+	}
+	return out
+}
+
+fn bit_words(n i64) i64 {
+	return (n + 63) / 64
+}
+
+fn has_bit(set []u64, n i64) bool {
+	return set[n / 64] >> u64(n % 64) & 1 != 0
+}
+
+fn set_bit(set []u64, n i64) void {
+	set[n / 64] |= u64(1) << u64(n % 64)
+}
+
+fn clear_bit(set []u64, n i64) void {
+	set[n / 64] &= 0xffffffffffffffff ^ u64(1) << u64(n % 64)
+}
+
+// Calls use for each virtual register that an instruction reads.
+fn (f *MFunc) reads(inst *Inst, out []i64) i64 {
+	count := 0
+	flags := f.flags(inst)
+	if flags & use_dst != 0 && inst.dst > last_physical {
+		out[count] = inst.dst
+		count++
+	}
+	if flags & use_a != 0 && inst.a > last_physical {
+		out[count] = inst.a
+		count++
+	}
+	if flags & use_b != 0 && inst.b > last_physical {
+		out[count] = inst.b
+		count++
+	}
+	if inst.base > last_physical {
+		out[count] = inst.base
+		count++
+	}
+	if inst.index > last_physical {
+		out[count] = inst.index
+		count++
+	}
+	return count
+}
+
+// Returns the virtual register that an instruction writes, or 0.
+fn (f *MFunc) writes(inst *Inst) i64 {
+	if inst.dst > last_physical && f.flags(inst) & def_dst != 0 {
+		return inst.dst
+	}
+	return 0
+}
+
+// Numbers the instructions.
+fn (f *MFunc) number_insts() void {
+	at := 0
+	for _, block := range f.blocks {
+		block.from = at
+		for _, inst := range block.insts {
+			inst.pos = at
+			at += steps
+		}
+		block.to = at
+	}
+}
+
+// Finds the registers that hold a value at the start and the end of each block.
+fn (f *MFunc) find_live_sets() void {
+	base := last_physical + 1
+	words := bit_words(len(f.regs))
+	written := make([][]u64, len(f.blocks))
+	var found [6]i64
+	for i, block := range f.blocks {
+		block.live_in = make([]u64, words)
+		block.live_out = make([]u64, words)
+		written[i] = make([]u64, words)
+		for _, inst := range block.insts {
+			for k := range f.reads(inst, found[:]) {
+				if !has_bit(written[i], found[k] - base) {
+					set_bit(block.live_in, found[k] - base)
+				}
+			}
+			if r := f.writes(inst); r != 0 {
+				set_bit(written[i], r - base)
+			}
+		}
+	}
+	order := f.postorder()
+	for is_changed := true; is_changed; {
+		is_changed = false
+		for _, block := range order {
+			out := block.live_out
+			before := block.live_in
+			gone := written[block.number]
+			for _, next := range block.succs {
+				for w, bits := range next.live_in {
+					out[w] |= bits
+				}
+			}
+			for w := range words {
+				bits := before[w] | out[w] & (0xffffffffffffffff ^ gone[w])
+				if bits != before[w] {
+					before[w] = bits
+					is_changed = true
+				}
+			}
+		}
+	}
+}
+
+type IntervalBuilder struct {
+	f         *MFunc
+	intervals []*Interval // by the number of the register
+	fixed     [][]Range // where each physical register holds something
+	calls     []*Inst // that overwrite registers
+}
+
+fn (b *IntervalBuilder) of(r i64) *Interval {
+	i := r - last_physical - 1
+	v := b.intervals[i]
+	if v == nil {
+		v = &Interval{reg: r, is_vector: b.f.regs[i].is_vector}
+		b.intervals[i] = v
+	}
+	return v
+}
+
+// Adds a range before those that the interval has.
+fn (v *Interval) extend(from i64, to i64) void {
+	// The ranges are in reverse while the interval is made.
+	n := len(v.ranges)
+	if n > 0 && v.ranges[n - 1].from <= to {
+		last := &v.ranges[n - 1]
+		last.from = min(last.from, from)
+		last.to = max(last.to, to)
+		return
+	}
+	v.ranges = append(v.ranges, Range{from: from, to: to})
+}
+
+fn add_fixed(list []Range, from i64, to i64) []Range {
+	n := len(list)
+	if n > 0 && list[n - 1].from <= to {
+		list[n - 1].from = min(list[n - 1].from, from)
+		return list
+	}
+	return append(list, Range{from: from, to: to})
+}
+
+fn reverse_ranges(list []Range) void {
+	for i := range len(list) / 2 {
+		k := len(list) - 1 - i
+		list[i], list[k] = list[k], list[i]
+	}
+}
+
+fn (f *MFunc) build_intervals() *IntervalBuilder {
+	b := &IntervalBuilder{
+		f: f, intervals: make([]*Interval, len(f.regs)), fixed: make([][]Range, last_physical + 1),
+	}
+	var found [6]i64
+	base := last_physical + 1
+	physical_end := make([]i64, last_physical + 1) // where it is last read, or -1
+	for n := len(f.blocks) - 1; n >= 0; n-- {
+		block := f.blocks[n]
+		for w, bits := range block.live_out {
+			for k := 0; bits != 0; k++ {
+				if bits & 1 != 0 {
+					b.of(base + w * 64 + k).extend(block.from, block.to)
+				}
+				bits >>= 1
+			}
+		}
+		for r := range physical_end {
+			physical_end[r] = -1
+		}
+		for i := len(block.insts) - 1; i >= 0; i-- {
+			inst := block.insts[i]
+			flags := f.flags(inst)
+			at := inst.pos
+			if inst.kills != 0 {
+				b.calls = append(b.calls, inst)
+			}
+			// What the instruction writes begins here.
+			defs := inst.defs
+			if flags & def_dst != 0 && is_physical(inst.dst) {
+				defs |= reg_bit(inst.dst)
+			}
+			for r := 1; defs != 0; r++ {
+				if defs & 1 != 0 {
+					end := physical_end[r]
+					if end < 0 {
+						end = at + write_step + 1
+					}
+					b.fixed[r] = add_fixed(b.fixed[r], at + write_step, end)
+					physical_end[r] = -1
+				}
+				defs >>= 1
+			}
+			if r := f.writes(inst); r != 0 {
+				v := b.of(r)
+				begin := at + write_step
+				if flags & early_dst != 0 {
+					begin = at
+				}
+				if len(v.ranges) == 0 || v.ranges[len(v.ranges) - 1].from > begin ||
+					v.ranges[len(v.ranges) - 1].to <= begin {
+					v.extend(begin, begin + 1) // Nothing reads it.
+				} else if v.ranges[len(v.ranges) - 1].from < begin {
+					v.ranges[len(v.ranges) - 1].from = begin
+				}
+				v.uses++
+				v.weight += block.weight
+			}
+			uses := inst.uses
+			if flags & use_a != 0 && is_physical(inst.a) {
+				uses |= reg_bit(inst.a)
+			}
+			if flags & use_b != 0 && is_physical(inst.b) {
+				uses |= reg_bit(inst.b)
+			}
+			if flags & use_dst != 0 && is_physical(inst.dst) {
+				uses |= reg_bit(inst.dst)
+			}
+			for r := 1; uses != 0; r++ {
+				if uses & 1 != 0 && physical_end[r] < 0 {
+					physical_end[r] = at + 1
+				}
+				uses >>= 1
+			}
+			for k := range f.reads(inst, found[:]) {
+				v := b.of(found[k])
+				v.extend(block.from, at + 1)
+				v.uses++
+				v.weight += block.weight
+			}
+		}
+		// What is still needed came from before the block, as arguments do.
+		for r, end := range physical_end {
+			if end >= 0 {
+				b.fixed[r] = add_fixed(b.fixed[r], block.from, end)
+			}
+		}
+	}
+	for _, v := range b.intervals {
+		if v != nil {
+			reverse_ranges(v.ranges)
+		}
+	}
+	for r := range b.fixed {
+		reverse_ranges(b.fixed[r])
+	}
+	for i := range len(b.calls) / 2 {
+		k := len(b.calls) - 1 - i
+		b.calls[i], b.calls[k] = b.calls[k], b.calls[i]
+	}
+	return b
+}

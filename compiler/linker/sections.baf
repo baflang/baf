@@ -1,0 +1,457 @@
+// Which sections of the files the program needs, and what becomes of them.
+
+import (
+	"slices"
+	"strings"
+)
+
+// Strings that sections share.
+type StringPool struct {
+	section *Section
+	known   map[str]i64
+}
+
+// A string of a section, and where it is in the pool.
+type Piece struct {
+	from i64
+	to   i64
+}
+
+// Returns the offset in the pool of what is at an offset in the section.
+fn (s *Section) pooled(at i64) i64 {
+	low := 0
+	high := len(s.pieces)
+	for low + 1 < high {
+		mid := (low + high) / 2
+		if s.pieces[mid].from <= at {
+			low = mid
+		} else {
+			high = mid
+		}
+	}
+	if len(s.pieces) == 0 {
+		return 0
+	}
+	return s.pieces[low].to + at - s.pieces[low].from
+}
+
+fn (l *Linker) synthetic(name str, kind i64, flags u64, align i64) *Section {
+	s := &Section{name: name, kind: kind, flags: flags, align: align, is_live: true, order: len(l.sections)}
+	l.sections = append(l.sections, s)
+	return s
+}
+
+fn (l *Linker) pool_strings() void {
+	pools := map[str]*StringPool{}
+	for _, s := range l.sections {
+		if !s.is_live || s.flags & flag_strings == 0 || s.flags & flag_merge == 0 || s.entry != 1 || s.align > 1 ||
+			len(s.rela) > 0 || len(s.data) == 0 || s.data[len(s.data) - 1] != 0 {
+			continue
+		}
+		name := output_name(s)
+		pool := pools[name]
+		if pool == nil {
+			pool = &StringPool{section: l.synthetic(name, kind_progbits, s.flags, 1), known: map[str]i64{}}
+			pool.section.entry = 1
+			pools[name] = pool
+		}
+		s.pool = pool
+		s.is_live = false
+		out := pool.section
+		for at := 0; at < len(s.data); {
+			text := text_at(s.data, at)
+			to, ok := pool.known[text]
+			if !ok {
+				to = len(out.data)
+				pool.known[text] = to
+				out.data = append(append(out.data, ...text), 0)
+			}
+			s.pieces = append(s.pieces, Piece{from: at, to: to})
+			at += len(text) + 1
+		}
+		out.size = len(out.data)
+	}
+}
+
+// An entry of .eh_frame: how to unwind a function, or what several of those have in common.
+type Frame struct {
+	section *Section
+	at      i64
+	size    i64
+	first   i64 // its relocations
+	count   i64
+	common  *Frame
+	target  *Section // with the function
+	out     i64 // the offset in the program's .eh_frame, or -1
+}
+
+// Takes apart the .eh_frame of a file.
+fn (l *Linker) read_frames(s *Section) void {
+	l.eh_frames = append(l.eh_frames, s)
+	commons := map[i64]*Frame{}
+	rel := 0
+	for at := 0; at + 4 <= len(s.data); {
+		size := get32(s.data, at) + 4
+		if size == 4 {
+			at += 4
+			continue
+		}
+		if at + size > len(s.data) {
+			l.fail("'" + s.file.name + "' has a damaged .eh_frame")
+			return
+		}
+		f := &Frame{section: s, at: at, size: size, out: -1}
+		for rel < s.rel_count() && s.rel(rel).at < at {
+			rel++
+		}
+		f.first = rel
+		for rel < s.rel_count() && s.rel(rel).at < at + size {
+			rel++
+		}
+		f.count = rel - f.first
+		if id := get32(s.data, at + 4); id == 0 {
+			commons[at] = f
+		} else {
+			f.common = commons[at + 4 - id]
+			if f.count > 0 && f.common != nil {
+				if r := s.rel(f.first); r.sym.section != nil && r.at == at + 8 {
+					f.target = r.sym.section
+					f.target.frames = append(f.target.frames, f)
+				}
+			}
+		}
+		at += size
+	}
+}
+
+fn is_identifier(name str) bool {
+	for i := range len(name) {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || i > 0 && c >= '0' && c <= '9') {
+			return false
+		}
+	}
+	return len(name) > 0
+}
+
+fn (l *Linker) mark(s *Section) void {
+	if s == nil || s.is_live || s.is_dropped {
+		return
+	}
+	s.is_live = true
+	l.marked = append(l.marked, s)
+}
+
+fn (l *Linker) mark_symbol(sym *Symbol) void {
+	if sym.section != nil {
+		l.mark(sym.section)
+	} else if sym.state == .undefined && strings.has_prefix(sym.name, "__st") {
+		// The bounds of a section keep all sections with its name.
+		name := strings.trim_prefix(strings.trim_prefix(sym.name, "__start_"), "__stop_")
+		if name != sym.name && is_identifier(name) {
+			for _, s := range l.by_name[name] {
+				l.mark(s)
+			}
+		}
+	}
+}
+
+// Finds the sections that the program can reach.
+fn (l *Linker) find_live() void {
+	for _, s := range l.sections {
+		if s.is_dropped {
+			continue
+		}
+		if s.name == ".eh_frame" {
+			l.read_frames(s)
+			continue
+		}
+		if is_identifier(s.name) {
+			l.by_name[s.name] = append(l.by_name[s.name], s)
+		}
+	}
+	for _, s := range l.sections {
+		if s.name == ".eh_frame" || s.is_dropped {
+			continue
+		}
+		if s.flags & flag_alloc == 0 {
+			s.is_live = true // What it says about code that is gone does no harm.
+			continue
+		}
+		is_root := s.kind == kind_init_array || s.kind == kind_fini_array || s.kind == kind_preinit_array ||
+			s.kind == kind_note || s.flags & flag_retain != 0 || s.name == ".init" || s.name == ".fini" ||
+			strings.has_prefix(s.name, ".ctors") || strings.has_prefix(s.name, ".dtors")
+		if is_root {
+			l.mark(s)
+		}
+	}
+	l.mark_symbol(l.entry)
+	for _, library := range l.libraries {
+		for _, name := range library.wants {
+			if sym := l.table[name]; sym != nil && sym.is_here() && !sym.is_hidden {
+				sym.is_wanted = true
+				l.exported = append(l.exported, sym)
+				l.mark_symbol(sym)
+			}
+		}
+	}
+	for len(l.marked) > 0 {
+		s := l.marked[len(l.marked) - 1]
+		l.marked = l.marked[:len(l.marked) - 1]
+		for i := range s.rel_count() {
+			l.mark_symbol(s.rel(i).sym)
+		}
+		for _, f := range s.frames {
+			// The tables of exceptions, and the functions that read them.
+			for i := 1; i < f.count; i++ {
+				l.mark_symbol(f.section.rel(f.first + i).sym)
+			}
+			for i := range f.common.count {
+				l.mark_symbol(f.section.rel(f.common.first + i).sym)
+			}
+		}
+	}
+}
+
+// Makes the program's .eh_frame of the entries for code that is in it.
+fn (l *Linker) join_frames() void {
+	var out *Section = nil
+	commons := map[str]*Frame{}
+	for _, s := range l.sections {
+		if !s.is_live || len(s.frames) == 0 {
+			continue
+		}
+		if out == nil {
+			out = l.synthetic(".eh_frame", kind_progbits, flag_alloc, 8)
+			l.eh_frame = out
+		}
+		for _, f := range s.frames {
+			c := f.common
+			if c.out < 0 {
+				key := str(c.section.data[c.at:c.at + c.size])
+				if c.count > 0 {
+					r := c.section.rel(c.first)
+					key += r.sym.name + "\0" + r.sym.file.name
+				}
+				if known := commons[key]; known != nil {
+					c.out = known.out
+				} else {
+					commons[key] = c
+					l.copy_frame(out, c)
+				}
+			}
+			l.copy_frame(out, f)
+			put32(out.data, f.out + 4, f.out + 4 - c.out)
+		}
+	}
+	if out != nil {
+		out.data = add32(out.data, 0)
+		out.size = len(out.data)
+	}
+}
+
+fn (l *Linker) copy_frame(out *Section, f *Frame) void {
+	f.out = len(out.data)
+	out.data = append(out.data, ...f.section.data[f.at:f.at + f.size])
+	l.frames = append(l.frames, f)
+}
+
+fn compare_pairs(a FramePair, b FramePair) i64 {
+	if a.code != b.code {
+		return a.code - b.code
+	}
+	return a.frame - b.frame
+}
+
+type FramePair struct {
+	code  i64
+	frame i64
+}
+
+// Fills .eh_frame_hdr, a table to search for the entry of a function.
+fn (l *Linker) write_frame_table(data []u8) void {
+	s := l.frame_table
+	at := s.out.offset + s.at
+	base := s.addr()
+	copy(data[at:], "\x01\x1b\x03\x3b")
+	put32(data, at + 4, l.eh_frame.addr() - base - 4)
+	pairs := make([]FramePair, 0, len(l.frames))
+	for _, f := range l.frames {
+		if f.common != nil {
+			pairs = append(pairs, FramePair{
+				code: l.target(f.section.rel(f.first)), frame: l.eh_frame.addr() + f.out,
+			})
+		}
+	}
+	slices.sort_func(pairs, compare_pairs)
+	put32(data, at + 8, len(pairs))
+	for i, pair := range pairs {
+		put32(data, at + 12 + i * 8, pair.code - base)
+		put32(data, at + 16 + i * 8, pair.frame - base)
+	}
+}
+
+// The sections of the program.
+
+type Output struct {
+	name     str
+	kind     i64
+	flags    u64
+	align    i64
+	entry    i64
+	size     i64
+	addr     i64
+	offset   i64
+	sections []*Section
+	number   i64
+	rank     i64
+	link     *Output
+	info     i64
+}
+
+const joined_names [18]str = [18]str{
+	".text", ".rodata", ".data.rel.ro", ".data", ".bss.rel.ro", ".bss", ".tdata", ".tbss", ".init_array", ".fini_array",
+	".preinit_array", ".ctors", ".dtors", ".gcc_except_table", ".ldata", ".lrodata", ".lbss", ".ltext",
+}
+
+// Returns the name of the section of the program that a section goes to.
+fn output_name(s *Section) str {
+	if s.flags & flag_alloc == 0 {
+		if strings.has_prefix(s.name, ".zdebug") {
+			return ".debug" + s.name[7:]
+		}
+		return s.name
+	}
+	for _, name := range joined_names {
+		if s.name == name || strings.has_prefix(s.name, name) && s.name[len(name)] == '.' {
+			if name == ".bss.rel.ro" {
+				return ".bss"
+			}
+			return name
+		}
+	}
+	return s.name
+}
+
+// Where a section goes in the program. What can only be read comes first, then
+// the code, what the loader protects after it filled it in, and the variables.
+fn rank_of(name str, kind i64, flags u64) i64 {
+	if flags & flag_alloc == 0 {
+		return 100
+	}
+	if flags & flag_exec != 0 {
+		return 30
+	}
+	if flags & flag_write == 0 {
+		if name == ".interp" {
+			return 0
+		}
+		if kind == kind_note {
+			return 1
+		}
+		if kind == kind_dynsym || kind == kind_hash || kind == kind_versym || kind == kind_verneed ||
+			kind == kind_strtab || kind == kind_rela {
+			return 2
+		}
+		if name == ".eh_frame_hdr" {
+			return 11
+		}
+		if name == ".eh_frame" {
+			return 12
+		}
+		return 10
+	}
+	if flags & flag_tls != 0 {
+		if kind == kind_nobits {
+			return 41
+		}
+		return 40
+	}
+	if kind == kind_init_array || kind == kind_fini_array || kind == kind_preinit_array || name == ".ctors" ||
+		name == ".dtors" || name == ".data.rel.ro" || kind == kind_dynamic || name == ".got" ||
+		name == ".got.plt" {
+		return 42
+	}
+	if kind == kind_nobits {
+		return 51
+	}
+	return 50
+}
+
+const rank_code i64 = 30
+const rank_protected i64 = 40
+const rank_variables i64 = 50
+const rank_unloaded i64 = 100
+
+fn compare_outputs(a *Output, b *Output) i64 {
+	return a.rank - b.rank
+}
+
+// The order in which functions of .init_array.<n> run, which is that of n.
+fn priority_of(s *Section) i64 {
+	is_old := strings.has_prefix(s.name, ".ctors") || strings.has_prefix(s.name, ".dtors")
+	at := strings.last_index(s.name, ".")
+	if at <= 0 {
+		return 1 << 20
+	}
+	n := 0
+	for i := at + 1; i < len(s.name); i++ {
+		if s.name[i] < '0' || s.name[i] > '9' {
+			return 1 << 20
+		}
+		n = n * 10 + i64(s.name[i] - '0')
+	}
+	if is_old {
+		return 65535 - n
+	}
+	return n
+}
+
+fn compare_priorities(a *Section, b *Section) i64 {
+	return priority_of(a) - priority_of(b)
+}
+
+fn (l *Linker) make_outputs() void {
+	by_name := map[str]*Output{}
+	for _, s := range l.sections {
+		if !s.is_live || s.name == ".eh_frame" && s != l.eh_frame {
+			continue
+		}
+		name := output_name(s)
+		out := by_name[name]
+		if out == nil {
+			out = &Output{name: name, kind: s.kind, flags: s.flags, align: 1, entry: s.entry}
+			by_name[name] = out
+			l.outputs = append(l.outputs, out)
+		}
+		if out.kind == kind_nobits && s.kind != kind_nobits {
+			out.kind = s.kind
+		}
+		if out.entry != s.entry {
+			out.entry = 0
+		}
+		both := out.flags & s.flags & (flag_merge | flag_strings)
+		out.flags = (out.flags | s.flags) & (flag_write | flag_alloc | flag_exec | flag_tls) | both
+		s.out = out
+		out.sections = append(out.sections, s)
+	}
+	for _, out := range l.outputs {
+		if out.entry == 0 {
+			out.flags &= flag_write | flag_alloc | flag_exec | flag_tls
+		}
+		if out.kind == kind_init_array || out.kind == kind_fini_array || out.kind == kind_preinit_array ||
+			out.name == ".ctors" || out.name == ".dtors" {
+			slices.sort_stable_func(out.sections, compare_priorities)
+		}
+		out.rank = rank_of(out.name, out.kind, out.flags)
+		at := 0
+		for _, s := range out.sections {
+			at = align_up(at, s.align)
+			s.at = at
+			at += s.size
+			out.align = max(out.align, s.align)
+		}
+		out.size = at
+	}
+	slices.sort_stable_func(l.outputs, compare_outputs)
+}

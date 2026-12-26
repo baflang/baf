@@ -1,0 +1,286 @@
+import "baf/compiler/ir"
+
+// Simplifies the instructions of a function, and uses a value that is there
+// already instead of computing it again. The walk goes from each block to those
+// that only it leads to, so what holds in a block holds there too.
+
+type Entry struct {
+	v    *ir.Value
+	hash u64
+	next i64 // the entry before it in the same bucket, or -1
+}
+
+type Mark struct {
+	block   *ir.Block // nil to leave a block
+	entries i64
+	facts   i64
+	known   i64
+}
+
+type Numberer struct {
+	s          *Simplifier
+	f          *Facts
+	buckets    []i64
+	entries    []Entry
+	ids        i64
+	is_changed bool
+}
+
+const bucket_count i64 = 1024
+
+fn number_values(func *ir.Value, c *ir.Context) bool {
+	dom := ir.new_dominators(func)
+	f := new_facts(dom)
+	n := &Numberer{s: &Simplifier{b: c.new_builder(), c: c, facts: f}, f: f, buckets: make([]i64, bucket_count)}
+	for i := range n.buckets {
+		n.buckets[i] = -1
+	}
+	for _, arg := range func.params() {
+		n.ids++
+		arg.set_slot(n.ids)
+	}
+	for _, block := range dom.order {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			n.ids++
+			inst.set_slot(n.ids)
+		}
+	}
+	stack := []Mark{Mark{block: func.entry()}}
+	for len(stack) > 0 {
+		top := stack[len(stack) - 1]
+		stack = stack[:len(stack) - 1]
+		if top.block == nil {
+			n.leave(top)
+			continue
+		}
+		stack = append(stack, Mark{entries: len(n.entries), facts: len(f.undo), known: len(f.undo_known)})
+		n.learn(top.block)
+		n.visit(top.block)
+		for _, child := range dom.children_of(top.block) {
+			stack = append(stack, Mark{block: child})
+		}
+	}
+	return n.is_changed
+}
+
+fn (n *Numberer) leave(m Mark) void {
+	for len(n.entries) > m.entries {
+		last := n.entries[len(n.entries) - 1]
+		n.buckets[i64(last.hash % u64(bucket_count))] = last.next
+		n.entries = n.entries[:len(n.entries) - 1]
+	}
+	n.f.forget(m.facts, m.known)
+}
+
+// Takes note of what the only way to a block tells.
+fn (n *Numberer) learn(block *ir.Block) void {
+	if block.predecessor_count() != 1 {
+		return
+	}
+	last := block.predecessors()[0].last()
+	if last.is_op(.cond_br) {
+		if !last.condition().is_constant() {
+			n.f.assume(last.condition(), last.successor(0) == block, 0)
+		}
+		return
+	}
+	if last.is_op(.switch_op) && !last.operand(0).is_constant() {
+		for i := 1; i < last.successor_count(); i++ {
+			if last.successor(i) == block {
+				n.f.set_known(last.operand(0), last.operand(i))
+			}
+		}
+	}
+}
+
+fn (n *Numberer) visit(block *ir.Block) void {
+	var next *ir.Value = nil
+	steps := 0
+	limit := 20 * len(block.instructions()) + 100
+	for inst := block.first(); inst != nil; inst = next {
+		steps++
+		if steps > limit {
+			panic("the rules of the optimizer go in circles in " + block.parent().name())
+		}
+		next = inst.next_inst()
+		n.use_known(inst)
+		if inst.is_unused() && has_no_effect(inst) {
+			inst.erase()
+			n.is_changed = true
+			continue
+		}
+		before := inst.prev_inst()
+		by, is_new := n.s.simplify(inst)
+		if by != nil {
+			replace(inst, by)
+			n.is_changed = true
+		} else if is_new {
+			n.is_changed = true
+		}
+		// What was added has its turn first.
+		first := block.first()
+		if before != nil {
+			first = before.next_inst()
+		}
+		if by != nil {
+			next = first
+			continue
+		}
+		if first != inst {
+			next = first
+			n.is_changed = true
+			// It does not add the same again, since it only adds what it returns or uses.
+			continue
+		}
+		if can_share(inst) {
+			n.share(inst)
+		}
+	}
+	last := block.last()
+	if len(n.f.known) == 0 && !last.is_op(.cond_br) {
+		return
+	}
+	for i := range last.successor_count() {
+		to := last.successor(i)
+		for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+			for k := range phi.incoming_count() {
+				if phi.incoming_block(k) != block {
+					continue
+				}
+				v := phi.incoming_value(k)
+				if v.is_constant() {
+					continue
+				}
+				if known := n.f.known[v]; known != nil {
+					phi.set_operand(k, known)
+					n.is_changed = true
+				} else if last.is_op(.cond_br) && v == last.condition() && last.successor(0) != last.successor(1) {
+					phi.set_operand(k, v.ty().uint(u64(1 - i)))
+					n.is_changed = true
+				}
+			}
+		}
+	}
+}
+
+fn (n *Numberer) use_known(inst *ir.Value) void {
+	if len(n.f.known) == 0 || inst.is_op(.phi) {
+		return
+	}
+	for i := range inst.operand_count() {
+		v := inst.operand(i)
+		if v.is_constant() || v.is_kind(.inline_asm) {
+			continue
+		}
+		if known := n.f.known[v]; known != nil {
+			inst.set_operand(i, known)
+			n.is_changed = true
+		}
+	}
+}
+
+fn can_share(inst *ir.Value) bool {
+	switch inst.opcode() {
+	case .phi, .alloca, .load, .freeze:
+		return false
+	case .call:
+		return inst.called_intrinsic() != 0 && ir.is_pure_intrinsic(inst.called_intrinsic())
+	default:
+		return has_no_effect(inst)
+	}
+}
+
+fn is_commutative(op ir.Opcode) bool {
+	switch op {
+	case .add, .mul, .and_op, .or_op, .xor, .fadd, .fmul:
+		return true
+	default:
+		return false
+	}
+}
+
+fn mix(h u64, n u64) u64 {
+	h = (h ^ n) * 0x9e3779b97f4a7c15
+	return h ^ h >> 29
+}
+
+fn hash_operand(v *ir.Value) u64 {
+	switch v.kind() {
+	case .instruction, .argument:
+		return u64(v.slot())
+	case .constant_int, .constant_fp:
+		return v.uint_value() * 31 + 7
+	default:
+		return u64(v.kind()) << 40
+	}
+}
+
+fn hash_of(inst *ir.Value) u64 {
+	h := mix(u64(inst.opcode()), u64(inst.ty().size()))
+	if is_commutative(inst.opcode()) {
+		return mix(h, hash_operand(inst.operand(0)) + hash_operand(inst.operand(1)))
+	}
+	if inst.is_op(.icmp) {
+		h = mix(h, u64(inst.predicate()))
+	}
+	for i := range inst.operand_count() {
+		h = mix(h, hash_operand(inst.operand(i)))
+	}
+	return h
+}
+
+// Reports whether two instructions compute the same.
+fn is_equal(x *ir.Value, y *ir.Value) bool {
+	if x.opcode() != y.opcode() || x.ty() != y.ty() || x.operand_count() != y.operand_count() {
+		return false
+	}
+	switch x.opcode() {
+	case .icmp:
+		if x.predicate() != y.predicate() || x.operand(0).ty() != y.operand(0).ty() {
+			return false
+		}
+	case .fcmp:
+		if x.float_predicate() != y.float_predicate() {
+			return false
+		}
+	case .gep:
+		if x.gep_type() != y.gep_type() {
+			return false
+		}
+	case .extract_value, .insert_value:
+		if len(x.indices()) != len(y.indices()) || !same_path(x.indices(), y.indices()) {
+			return false
+		}
+	case .add, .mul, .and_op, .or_op, .xor, .fadd, .fmul:
+		if x.operand(0).same(y.operand(1)) && x.operand(1).same(y.operand(0)) {
+			return true
+		}
+	default:
+	}
+	for i := range x.operand_count() {
+		if !x.operand(i).same(y.operand(i)) {
+			return false
+		}
+	}
+	return true
+}
+
+fn (n *Numberer) share(inst *ir.Value) void {
+	if inst.slot() == 0 {
+		n.ids++
+		inst.set_slot(n.ids)
+	}
+	h := hash_of(inst)
+	bucket := i64(h % u64(bucket_count))
+	for at := n.buckets[bucket]; at >= 0; at = n.entries[at].next {
+		e := &n.entries[at]
+		if e.hash == h && is_equal(e.v, inst) {
+			e.v.keep_common_flags(inst)
+			replace(inst, e.v)
+			n.is_changed = true
+			return
+		}
+	}
+	n.entries = append(n.entries, Entry{v: inst, hash: h, next: n.buckets[bucket]})
+	n.buckets[bucket] = len(n.entries) - 1
+}

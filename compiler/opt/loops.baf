@@ -1,0 +1,369 @@
+import (
+	"baf/compiler/ir"
+	"slices"
+)
+
+type Loop struct {
+	header  *ir.Block
+	latches []*ir.Block // that go back to the header
+	blocks  []*ir.Block
+	has     map[*ir.Block]bool
+}
+
+fn compare_loops(x *Loop, y *Loop) i64 {
+	return len(x.blocks) - len(y.blocks)
+}
+
+// Finds the loops of a function, those inside of others first.
+fn find_loops(dom *ir.Dominators) []*Loop {
+	var out []*Loop
+	for _, header := range dom.order {
+		var latches []*ir.Block
+		for _, from := range header.predecessors() {
+			if dom.dominates(header, from) && !slices.contains(latches, from) {
+				latches = append(latches, from)
+			}
+		}
+		if len(latches) == 0 {
+			continue
+		}
+		loop := &Loop{header: header, latches: latches, has: map[*ir.Block]bool{}}
+		loop.has[header] = true
+		loop.blocks = append(loop.blocks, header)
+		var stack []*ir.Block
+		add := (block *ir.Block) void => {
+			if !loop.has[block] {
+				loop.has[block] = true
+				loop.blocks = append(loop.blocks, block)
+				stack = append(stack, block)
+			}
+		}
+		for _, latch := range latches {
+			add(latch)
+		}
+		for len(stack) > 0 {
+			block := stack[len(stack) - 1]
+			stack = stack[:len(stack) - 1]
+			for _, from := range block.predecessors() {
+				add(from)
+			}
+		}
+		out = append(out, loop)
+	}
+	slices.sort_stable_func(out, compare_loops)
+	return out
+}
+
+type LoopPass struct {
+	func *ir.Value
+	c    *ir.Context
+	b    *ir.Builder
+	a    *Aliases
+}
+
+// Returns the block that is always before a loop and only goes there. It adds one if needed.
+fn (l *LoopPass) preheader(loop *Loop) (*ir.Block, bool) {
+	var outside []*ir.Block
+	for _, from := range loop.header.predecessors() {
+		if !loop.has[from] && !slices.contains(outside, from) {
+			outside = append(outside, from)
+		}
+	}
+	if len(outside) == 1 && outside[0].last().is_op(.br) {
+		return outside[0], false
+	}
+	header := loop.header
+	block := l.c.add_block(l.func, header.name() + ".before")
+	block.move_after(outside[len(outside) - 1])
+	l.b.at_end(block)
+	l.b.set_location(header.last().debug_loc())
+	jump := l.b.br(header)
+	for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		// What comes from the outside meets in the new block.
+		l.b.before(jump)
+		merged := l.b.phi(phi.ty(), "")
+		for i := phi.incoming_count() - 1; i >= 0; i-- {
+			if !loop.has[phi.incoming_block(i)] {
+				merged.add_incoming(phi.incoming_value(i), phi.incoming_block(i))
+				phi.remove_incoming(i)
+			}
+		}
+		if v := only_value(merged); merged.incoming_count() == 1 || v != nil && !v.is_instruction() {
+			merged.erase()
+			merged = v
+		}
+		phi.add_incoming(merged, block)
+	}
+	for _, from := range outside {
+		from.replace_successor(header, block)
+	}
+	return block, true
+}
+
+const max_copied_header i64 = 24
+
+// A loop that checks its condition at the start and jumps back at the end
+// becomes one that checks at the end, after a check before the loop.
+fn (l *LoopPass) rotate(loop *Loop) bool {
+	header := loop.header
+	last := header.last()
+	if !last.is_op(.cond_br) {
+		return false
+	}
+	in_first := loop.has[last.successor(0)]
+	if in_first == loop.has[last.successor(1)] {
+		return false
+	}
+	for _, latch := range loop.latches {
+		if latch == header || !latch.last().is_op(.br) {
+			return false
+		}
+	}
+	body := last.successor(1)
+	exit := last.successor(0)
+	if in_first {
+		body, exit = exit, body
+	}
+	if body == header || exit.last().is_op(.unreachable) {
+		return false
+	}
+	cost := 0
+	for inst := header.first_non_phi(); inst != last; inst = inst.next_inst() {
+		if inst.is_op(.alloca) || inst.is_op(.call) && inst.called_intrinsic() == 0 {
+			return false
+		}
+		cost++
+	}
+	if cost > max_copied_header {
+		return false
+	}
+	before, _ := l.preheader(loop)
+	copies := map[*ir.Value]*ir.Value{}
+	value := (v *ir.Value) *ir.Value => {
+		if v.is_instruction() && v.inst_block() == header {
+			return copies[v]
+		}
+		return v
+	}
+	var defined []*ir.Value
+	for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		copies[phi] = phi.incoming_from(before)
+		defined = append(defined, phi)
+	}
+	jump := before.last()
+	for inst := header.first_non_phi(); inst != last; inst = inst.next_inst() {
+		copied := inst.copy_inst()
+		l.b.before(jump)
+		l.b.insert(copied)
+		for i := range copied.operand_count() {
+			if by := value(copied.operand(i)); by != copied.operand(i) {
+				copied.set_operand(i, by)
+			}
+		}
+		copies[inst] = copied
+		if !inst.ty().is_void() {
+			defined = append(defined, inst)
+		}
+	}
+	// The way into the loop gets a block of its own.
+	entry := l.c.add_block(l.func, header.name() + ".entry")
+	entry.move_after(before)
+	l.b.at_end(entry)
+	l.b.set_location(last.debug_loc())
+	l.b.br(body)
+	for phi := body.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		phi.add_incoming(value(phi.incoming_from(header)), entry)
+	}
+	for phi := exit.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		phi.add_incoming(value(phi.incoming_from(header)), before)
+	}
+	cond := value(last.condition())
+	jump.erase()
+	l.b.at_end(before)
+	l.b.set_location(last.debug_loc())
+	if in_first {
+		last.copy_metadata_to(l.b.cond_br(cond, entry, exit))
+	} else {
+		last.copy_metadata_to(l.b.cond_br(cond, exit, entry))
+	}
+	for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		phi.remove_incoming(index_of(phi, before))
+	}
+	ssa := new_ssa(l.c, number_blocks(l.func))
+	for _, v := range defined {
+		ssa.repair(v, []*ir.Block{header, before}, []*ir.Value{v, copies[v]})
+	}
+	return true
+}
+
+fn (l *LoopPass) is_outside(loop *Loop, v *ir.Value) bool {
+	return !v.is_instruction() || !loop.has[v.inst_block()]
+}
+
+// Moves what is the same each time around a loop to the block before it.
+fn (l *LoopPass) hoist(loop *Loop, dom *ir.Dominators) bool {
+	before, _ := l.preheader(loop)
+	var writers []*ir.Value
+	var exits []*ir.Block // that leave the loop, or go back to its start
+	for _, block := range loop.blocks {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			switch inst.opcode() {
+			case .store, .call, .fence, .cmp_xchg, .atomic_rmw:
+				if inst.called_intrinsic() == ir.id_fake_use {
+					continue
+				}
+				writers = append(writers, inst)
+			case .load:
+				if !inst.is_simple() {
+					writers = append(writers, inst)
+				}
+			default:
+			}
+		}
+		for _, to := range block.targets() {
+			if !loop.has[to] || to == loop.header {
+				exits = append(exits, block)
+				break
+			}
+		}
+	}
+	is_changed := false
+	for again := true; again; {
+		again = false
+		for _, block := range dom.order {
+			if !loop.has[block] {
+				continue
+			}
+			var next *ir.Value = nil
+			for inst := block.first_non_phi(); inst != nil; inst = next {
+				next = inst.next_inst()
+				if inst.is_terminator() || !l.can_hoist(loop, inst, writers, exits, dom) {
+					continue
+				}
+				inst.move_before(before.last())
+				is_changed = true
+				again = true
+			}
+		}
+	}
+	return is_changed
+}
+
+fn (l *LoopPass) can_hoist(loop *Loop, inst *ir.Value, writers []*ir.Value, exits []*ir.Block, dom *ir.Dominators) bool {
+	for i := range inst.operand_count() {
+		if !l.is_outside(loop, inst.operand(i)) {
+			return false
+		}
+	}
+	is_certain := () bool => {
+		for _, block := range exits {
+			if !dom.dominates(inst.inst_block(), block) {
+				return false
+			}
+		}
+		return true
+	}
+	switch inst.opcode() {
+	case .load:
+		if !inst.is_simple() {
+			return false
+		}
+		p := place_of(inst.operand(0), i64(inst.ty().size()))
+		if !inst.has_metadata(l.a.invariant) {
+			for _, w := range writers {
+				if l.a.may_write(w, p) {
+					return false
+				}
+			}
+		}
+		return is_dereferenceable(p) || is_certain()
+	case .add, .sub, .mul, .and_op, .or_op, .xor, .shl, .lshr, .ashr, .fadd, .fsub, .fmul, .fdiv, .fneg, .select,
+		.sext, .si_to_fp, .ui_to_fp, .fp_to_si, .fp_to_ui, .fpext, .fptrunc, .bitcast, .int_to_ptr, .ptr_to_int,
+		.extract_value, .insert_value, .shuffle, .insert_lane, .extract_lane, .zext, .trunc:
+		return true
+	case .icmp, .fcmp:
+		// A branch right after a comparison is cheaper than one on a value from before.
+		for use := inst.first_use(); use != nil; use = use.next() {
+			if use.user().is_op(.cond_br) || use.user().is_op(.select) {
+				return false
+			}
+		}
+		return true
+	case .gep:
+		// Constant offsets are free where the address is used.
+		_, is_constant := gep_offset(inst)
+		return !is_constant
+	case .udiv, .sdiv, .urem, .srem:
+		y := inst.operand(1)
+		return y.is_const_int() && !y.is_zero() && y.int_value() != -1
+	case .call:
+		return inst.called_intrinsic() != 0 && ir.is_pure_intrinsic(inst.called_intrinsic()) &&
+			inst.called_intrinsic() != ir.id_expect
+	default:
+		return false
+	}
+}
+
+// Reports whether a place can surely be read.
+fn is_dereferenceable(p Place) bool {
+	if p.is_any || p.index != nil || p.offset < 0 {
+		return false
+	}
+	if p.base.is_op(.alloca) {
+		return p.offset + p.size <= i64(p.base.alloca_type().size())
+	}
+	return p.base.is_global_variable() && p.offset + p.size <= i64(p.base.value_type().size())
+}
+
+fn rotate_loops(func *ir.Value, c *ir.Context, a *Aliases) bool {
+	l := &LoopPass{func: func, c: c, b: c.new_builder(), a: a}
+	any_change := false
+	for _ := range 200 {
+		is_changed := false
+		remove_unreachable(func)
+		for _, loop := range find_loops(ir.new_dominators(func)) {
+			if l.rotate(loop) {
+				is_changed = true
+				break
+			}
+		}
+		if !is_changed {
+			break
+		}
+		any_change = true
+	}
+	return any_change
+}
+
+// Gives each loop a block before it, where code can go.
+fn add_preheaders(func *ir.Value, c *ir.Context, a *Aliases) bool {
+	l := &LoopPass{func: func, c: c, b: c.new_builder(), a: a}
+	remove_unreachable(func)
+	is_changed := false
+	loops := find_loops(ir.new_dominators(func))
+	for _, loop := range loops {
+		before, is_new := l.preheader(loop)
+		if is_new {
+			is_changed = true
+			for _, other := range loops {
+				if other != loop && other.has[loop.header] && other.header != loop.header {
+					other.has[before] = true
+					other.blocks = append(other.blocks, before)
+				}
+			}
+		}
+	}
+	return is_changed
+}
+
+fn hoist_from_loops(func *ir.Value, c *ir.Context, a *Aliases) bool {
+	a.captured = map[*ir.Value]i64{}
+	add_preheaders(func, c, a)
+	l := &LoopPass{func: func, c: c, b: c.new_builder(), a: a}
+	dom := ir.new_dominators(func)
+	is_changed := false
+	for _, loop := range find_loops(dom) {
+		is_changed = l.hoist(loop, dom) || is_changed
+	}
+	return is_changed
+}

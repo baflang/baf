@@ -1,9 +1,9 @@
 import (
-	"baf/compiler/llvm"
+	"baf/compiler/ir"
 	"fmt"
 )
 
-// Codegen treats arrays as values, like structs, but LLVM handles an aggregate
+// Codegen treats arrays as values, like structs, but the backend handles an aggregate
 // value element by element: a load or store of a large array becomes as many
 // instructions, and is slow to compile. This pass gives each large value a
 // stack slot and moves it with memmove instead. A function takes a large
@@ -13,7 +13,7 @@ import (
 // Values up to this size stay in registers, which suits small arrays.
 const max_register_bytes u64 = 64
 
-fn contains_array(ty *llvm.Type) bool {
+fn contains_array(ty *ir.Type) bool {
 	if ty.is_struct() {
 		for i := range ty.field_count() {
 			if contains_array(ty.field(i)) {
@@ -26,19 +26,19 @@ fn contains_array(ty *llvm.Type) bool {
 
 type LargeValues struct {
 	g         *Generator
-	b         *llvm.Builder
-	large     map[*llvm.Type]bool // whether a type is large
-	func      *llvm.Value
-	addresses map[*llvm.Value]*llvm.Value
-	results   map[*llvm.Value]*llvm.Value // the parameter that points to a function's result
-	replaced  map[*llvm.Value]*llvm.Value // old functions
-	rewritten map[*llvm.Value]bool // calls
-	phis      []*llvm.Value
-	dead      []*llvm.Value
-	is_dead   map[*llvm.Value]bool
+	b         *ir.Builder
+	large     map[*ir.Type]bool // whether a type is large
+	func      *ir.Value
+	addresses map[*ir.Value]*ir.Value
+	results   map[*ir.Value]*ir.Value // the parameter that points to a function's result
+	replaced  map[*ir.Value]*ir.Value // old functions
+	rewritten map[*ir.Value]bool // calls
+	phis      []*ir.Value
+	dead      []*ir.Value
+	is_dead   map[*ir.Value]bool
 }
 
-fn (l *LargeValues) is_large(ty *llvm.Type) bool {
+fn (l *LargeValues) is_large(ty *ir.Type) bool {
 	if !ty.is_struct() && !ty.is_array() {
 		return false
 	}
@@ -52,10 +52,10 @@ fn (l *LargeValues) is_large(ty *llvm.Type) bool {
 
 // Returns the type that a function of type ty has once its large values are
 // passed in memory, or nil if it has none.
-fn (l *LargeValues) lowered_type(ty *llvm.Type) *llvm.Type {
+fn (l *LargeValues) lowered_type(ty *ir.Type) *ir.Type {
 	ptr := l.g.ptr_ty
 	result := ty.result()
-	var params []*llvm.Type
+	var params []*ir.Type
 	is_changed := l.is_large(result)
 	if is_changed {
 		params = append(params, ptr)
@@ -71,13 +71,13 @@ fn (l *LargeValues) lowered_type(ty *llvm.Type) *llvm.Type {
 	if !is_changed {
 		return nil
 	}
-	return llvm.function_type(result, params)
+	return ir.function_type(result, params)
 }
 
 // Recreates every function whose signature has a large value. Returns the old functions.
-fn (l *LargeValues) rewrite_signatures() []*llvm.Value {
+fn (l *LargeValues) rewrite_signatures() []*ir.Value {
 	g := l.g
-	var out []*llvm.Value
+	var out []*ir.Value
 	for _, old := range g.mod.functions() {
 		ty := l.lowered_type(old.value_type())
 		if ty == nil {
@@ -110,7 +110,7 @@ fn (l *LargeValues) fail(what str) void {
 	panic(fmt.sprintf("%s in %s", what, l.func.name()))
 }
 
-fn (l *LargeValues) is_involved(inst *llvm.Value) bool {
+fn (l *LargeValues) is_involved(inst *ir.Value) bool {
 	if l.is_large(inst.ty()) {
 		return true
 	}
@@ -122,7 +122,7 @@ fn (l *LargeValues) is_involved(inst *llvm.Value) bool {
 	return inst.is_op(.call) && l.lowered_type(inst.call_type()) != nil
 }
 
-fn (l *LargeValues) kill(inst *llvm.Value) void {
+fn (l *LargeValues) kill(inst *ir.Value) void {
 	if !l.is_dead[inst] {
 		l.is_dead[inst] = true
 		l.dead = append(l.dead, inst)
@@ -130,9 +130,9 @@ fn (l *LargeValues) kill(inst *llvm.Value) void {
 }
 
 // Rewrites the body of a function.
-fn (l *LargeValues) lower(func *llvm.Value) void {
+fn (l *LargeValues) lower(func *ir.Value) void {
 	l.func = func
-	var work []*llvm.Value
+	var work []*ir.Value
 	for block := func.entry(); block != nil; block = block.next() {
 		for inst := block.first(); inst != nil; inst = inst.next_inst() {
 			if l.is_involved(inst) {
@@ -187,15 +187,15 @@ fn (l *LargeValues) lower(func *llvm.Value) void {
 		inst.erase()
 	}
 	l.dead = nil
-	l.is_dead = map[*llvm.Value]bool{}
+	l.is_dead = map[*ir.Value]bool{}
 }
 
-fn (l *LargeValues) slot(ty *llvm.Type, name str) *llvm.Value {
+fn (l *LargeValues) slot(ty *ir.Type, name str) *ir.Value {
 	return l.g.func_alloca(l.func, ty, name)
 }
 
 // Copies a value of type ty. A copy that moves references must be seen by the write barriers.
-fn (l *LargeValues) copy_value(dst *llvm.Value, src *llvm.Value, ty *llvm.Type) void {
+fn (l *LargeValues) copy_value(dst *ir.Value, src *ir.Value, ty *ir.Type) void {
 	move := l.b.memmove(dst, src, l.g.i64_ty.uint(l.g.data.store_size(ty)), 1)
 	if holds_pointer(ty) {
 		l.g.mark_refs(move)
@@ -203,7 +203,7 @@ fn (l *LargeValues) copy_value(dst *llvm.Value, src *llvm.Value, ty *llvm.Type) 
 }
 
 // Stores value to dst before the instruction at, without making it an SSA value.
-fn (l *LargeValues) store_value(at *llvm.Value, dst *llvm.Value, value *llvm.Value) void {
+fn (l *LargeValues) store_value(at *ir.Value, dst *ir.Value, value *ir.Value) void {
 	ty := value.ty()
 	if value.is_undef() {
 		return
@@ -222,8 +222,8 @@ fn (l *LargeValues) store_value(at *llvm.Value, dst *llvm.Value, value *llvm.Val
 	l.copy_value(dst, src, ty)
 }
 
-fn (l *LargeValues) element_ptr(base *llvm.Value, ty *llvm.Type, indices []i64) *llvm.Value {
-	path := []*llvm.Value{l.g.i32_ty.int(0)}
+fn (l *LargeValues) element_ptr(base *ir.Value, ty *ir.Type, indices []i64) *ir.Value {
+	path := []*ir.Value{l.g.i32_ty.int(0)}
 	current := ty
 	for _, index := range indices {
 		if current.is_struct() {
@@ -238,7 +238,7 @@ fn (l *LargeValues) element_ptr(base *llvm.Value, ty *llvm.Type, indices []i64) 
 }
 
 // Returns the address of memory that holds the large value v and does not change while v is used.
-fn (l *LargeValues) address(v *llvm.Value) *llvm.Value {
+fn (l *LargeValues) address(v *ir.Value) *ir.Value {
 	if known := l.addresses[v]; known != nil {
 		return known
 	}
@@ -265,7 +265,7 @@ fn (l *LargeValues) address(v *llvm.Value) *llvm.Value {
 		l.kill(v)
 		return slot
 	}
-	var out *llvm.Value = nil
+	var out *ir.Value = nil
 	if v.is_op(.load) {
 		out = l.slot(ty, "large.load")
 		l.b.before(v)
@@ -300,12 +300,12 @@ fn (l *LargeValues) address(v *llvm.Value) *llvm.Value {
 }
 
 // Reports whether an instruction can write to memory. It is not exact about calls.
-fn may_write(inst *llvm.Value) bool {
+fn may_write(inst *ir.Value) bool {
 	return inst.is_op(.store) || inst.is_op(.call) || inst.is_op(.fence) || inst.is_op(.cmp_xchg) ||
 		inst.is_op(.atomic_rmw) || inst.is_op(.load) && !inst.is_simple()
 }
 
-fn (l *LargeValues) lower_store(store *llvm.Value) void {
+fn (l *LargeValues) lower_store(store *ir.Value) void {
 	value := store.operand(0)
 	if !l.is_large(value.ty()) {
 		l.fail("unexpected store of a large value")
@@ -330,7 +330,7 @@ fn (l *LargeValues) lower_store(store *llvm.Value) void {
 	l.kill(store)
 }
 
-fn (l *LargeValues) rewrite_call(call *llvm.Value) void {
+fn (l *LargeValues) rewrite_call(call *ir.Value) void {
 	if l.rewritten[call] {
 		return
 	}
@@ -339,7 +339,7 @@ fn (l *LargeValues) rewrite_call(call *llvm.Value) void {
 	if ty == nil {
 		l.fail("unexpected call with a large value")
 	}
-	var args []*llvm.Value
+	var args []*ir.Value
 	is_large := l.is_large(call.ty())
 	if is_large {
 		slot := l.slot(call.ty(), "large.ret")
@@ -370,7 +370,7 @@ fn (l *LargeValues) rewrite_call(call *llvm.Value) void {
 	l.kill(call)
 }
 
-fn (l *LargeValues) lower_phi(phi *llvm.Value) void {
+fn (l *LargeValues) lower_phi(phi *ir.Value) void {
 	slot := l.addresses[phi]
 	for i := range phi.incoming_count() {
 		value := phi.incoming_value(i)
@@ -382,7 +382,7 @@ fn (l *LargeValues) lower_phi(phi *llvm.Value) void {
 	}
 }
 
-fn rename_funcs<K>(funcs map[K]*llvm.Value, renamed map[*llvm.Value]*llvm.Value) void {
+fn rename_funcs<K>(funcs map[K]*ir.Value, renamed map[*ir.Value]*ir.Value) void {
 	for key, func := range funcs {
 		if replacement := renamed[func]; replacement != nil {
 			funcs[key] = replacement
@@ -392,9 +392,9 @@ fn rename_funcs<K>(funcs map[K]*llvm.Value, renamed map[*llvm.Value]*llvm.Value)
 
 fn (g *Generator) lower_large_values() void {
 	l := &LargeValues{
-		g: g, b: g.b, large: map[*llvm.Type]bool{}, addresses: map[*llvm.Value]*llvm.Value{},
-		results: map[*llvm.Value]*llvm.Value{}, replaced: map[*llvm.Value]*llvm.Value{},
-		rewritten: map[*llvm.Value]bool{}, is_dead: map[*llvm.Value]bool{},
+		g: g, b: g.b, large: map[*ir.Type]bool{}, addresses: map[*ir.Value]*ir.Value{},
+		results: map[*ir.Value]*ir.Value{}, replaced: map[*ir.Value]*ir.Value{},
+		rewritten: map[*ir.Value]bool{}, is_dead: map[*ir.Value]bool{},
 	}
 	old_funcs := l.rewrite_signatures()
 	// Later passes find functions through these maps.

@@ -1,0 +1,193 @@
+import (
+	"baf/compiler/ir"
+	"baf/compiler/opt"
+	"baf/compiler/target"
+	"errors"
+	"fmt"
+	"os"
+	"strconv"
+	"strings"
+)
+
+// A machine to generate code for.
+pub type Machine struct {
+	arch         target.Arch
+	is_optimized bool
+	isa          Isa
+	general      []i64 // the registers that code can use
+	vectors      []i64
+	parts        map[*ir.Type][]Part
+	mod          *ir.Module
+	pool         map[str]*ir.Value // the constants in memory that instructions use
+	pool_list    []*ir.Value
+	zero_ext     u32
+	sign_ext     u32
+	prof         u32
+	cold         u32
+	naked        u32
+}
+
+pub fn new_machine(arch target.Arch, cpu str, is_optimized bool) (*Machine, error) {
+	m := &Machine{
+		arch: arch, is_optimized: is_optimized, zero_ext: ir.attr_kind("zeroext"),
+		sign_ext: ir.attr_kind("signext"), cold: ir.attr_kind("cold"), naked: ir.attr_kind("naked"),
+	}
+	m.isa = try new_isa(arch, cpu)
+	m.general = m.isa.allocatable(false)
+	m.vectors = m.isa.allocatable(true)
+	return m, nil
+}
+
+fn new_isa(arch target.Arch, cpu str) (Isa, error) {
+	if arch == .x86_64 {
+		level := try x86_level(cpu)
+		return &X86{
+			has_popcnt: level >= 2, has_ssse3: level >= 2, has_sse41: level >= 2, has_lzcnt: level >= 3, has_avx2: level >= 3,
+		}, nil
+	}
+	return try arm_isa(cpu), nil
+}
+
+pub fn (m *Machine) level() opt.Level {
+	return m.isa.level()
+}
+
+// Returns a variable with the value of a constant that instructions read from memory.
+fn (m *Machine) pool_constant(v *ir.Value) *ir.Value {
+	key := constant_key(v)
+	known := m.pool[key]
+	if known == nil {
+		known = m.mod.add_global(
+			".const." + strconv.itoa(len(m.pool_list)), v.ty(), .private_linkage, v, true,
+		)
+		known.set_align(i64(v.ty().size()))
+		m.pool[key] = known
+		m.pool_list = append(m.pool_list, known)
+	}
+	return known
+}
+
+fn constant_key(v *ir.Value) str {
+	if v.ty().is_vector() {
+		key := "v"
+		for i := range v.ty().part_count() {
+			key += constant_key(v.const_elem(i))
+		}
+		return key
+	}
+	bits := v.real_value_bits()
+	return strconv.itoa(i64(v.ty().size())) + ":" + strconv.itoa(i64(bits)) + ","
+}
+
+// Returns how often a branch goes each way, if that is known.
+fn (m *Machine) branch_weights(branch *ir.Value) (i64, i64, bool) {
+	if !branch.has_metadata(m.prof) {
+		return 0, 0, false
+	}
+	node := branch.metadata_of(m.prof)
+	if len(node.parts) != 3 {
+		return 0, 0, false
+	}
+	return node.parts[1].value.int_value(), node.parts[2].value.int_value(), true
+}
+
+// Generates the code of a function.
+fn (m *Machine) function(func *ir.Value) *Emitter {
+	f := m.select(func, ir.reverse_postorder(func))
+	f.is_checked = !func.has_string_attr("baf-no-split-stack") && !func.has_attr(m.naked)
+	f.skip_empty_blocks()
+	f.allocate()
+	f.skip_empty_blocks()
+	f.lay_out_blocks()
+	e := &Emitter{f: f}
+	m.isa.emit(e, f)
+	return e
+}
+
+// Returns an object file with the code and data of a module.
+pub fn (m *Machine) object(mod *ir.Module) ([]u8, error) {
+	m.mod = mod
+	m.prof = mod.context().metadata_kind("prof")
+	m.parts = map[*ir.Type][]Part{}
+	m.pool = map[str]*ir.Value{}
+	m.pool_list = nil
+	o := new_object(m.arch)
+	dwarf := new_dwarf(o)
+	for _, func := range mod.defined_functions() {
+		if func.linkage() == ir.Linkage.available_externally {
+			continue
+		}
+		e := m.function(func)
+		name := ".text"
+		if func.group() != "" {
+			name += "." + func.name()
+		}
+		number := o.section(name, progbits, section_alloc | section_exec)
+		s := o.sections[number]
+		fill := 0
+		if m.arch == .x86_64 {
+			fill = 0xcc
+		}
+		s.pad(16, u8(fill))
+		sym := o.symbol_of(func)
+		sym.section = number + 1
+		sym.is_func = true
+		sym.at = len(s.data)
+		sym.size = len(e.code)
+		o.code(s, number, sym.at, e, func)
+		o.frame(e, m.isa, number, sym.at)
+		dwarf.add(func, e, number, sym.at)
+	}
+	for _, v := range mod.globals() {
+		if !v.is_declaration() && v.linkage() != ir.Linkage.available_externally {
+			o.variable(v, v.group() != "")
+		}
+	}
+	if text := mod.asm_text(); text != "" {
+		if m.arch == .aarch64 {
+			o.assemble(text, arm_assemble)
+		} else {
+			o.assemble(text, x86_assemble)
+		}
+	}
+	dwarf.finish()
+	o.section(".note.GNU-stack", progbits, 0)
+	return o.bytes(), nil
+}
+
+// Adds the code of a function to a section.
+fn (o *Object) code(s *ObjSection, number i64, start i64, e *Emitter, func *ir.Value) void {
+	table_section := 0
+	places := make([]i64, len(e.tables))
+	if len(e.tables) > 0 {
+		name := ".rodata"
+		if func.group() != "" {
+			name += "." + func.name()
+		}
+		table_section = o.section(name, progbits, section_alloc)
+		t := o.sections[table_section]
+		t.pad(8, 0)
+		for i, table := range e.tables {
+			places[i] = len(t.data)
+			for _, block := range table {
+				t.relocs = append(t.relocs, Reloc{
+					at: len(t.data), kind: .absolute64, section: number + 1, addend: start + block.place,
+				})
+				t.zeros(8)
+			}
+		}
+	}
+	for _, r := range e.relocs {
+		r.at += start
+		if r.is_table {
+			r.section = table_section + 1
+			r.addend = places[r.table]
+		} else if r.sym != nil {
+			o.symbol_of(r.sym)
+		} else {
+			o.symbol(r.name)
+		}
+		s.relocs = append(s.relocs, r)
+	}
+	s.data = append(s.data, ...e.code)
+}

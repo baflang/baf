@@ -1,0 +1,1559 @@
+import (
+	"baf/compiler/ir"
+	"strings"
+)
+
+fn fits_i32(n i64) bool {
+	return n >= -2147483648 && n <= 2147483647
+}
+
+pub fn (x *X86) can_scale(scale i64, size i64) bool {
+	return scale == 1 || scale == 2 || scale == 4 || scale == 8
+}
+
+pub fn (x *X86) fit_address(s *Selector, m Mem, size i64) Mem {
+	return m
+}
+
+pub fn (x *X86) multiple(s *Selector, r i64, factor i64) i64 {
+	out := s.mark(s.new_reg(false))
+	x.multiply(s, out, r, factor, 8)
+	return out
+}
+
+// Sets to to r * factor.
+fn (x *X86) multiply(s *Selector, to i64, r i64, factor i64, size i64) void {
+	if factor > 0 && factor & (factor - 1) == 0 {
+		s.copy(to, r)
+		if factor > 1 {
+			s.add(&Inst{op: x_shl, size: size, dst: to, has_imm: true, imm: log2(u64(factor))})
+		}
+		return
+	}
+	if factor == 3 || factor == 5 || factor == 9 {
+		s.add(&Inst{op: op_address, size: size, dst: to, base: r, index: r, scale: factor - 1, is_mem: true})
+		return
+	}
+	if fits_i32(factor) {
+		s.add(&Inst{op: x_imul_by, size: size, dst: to, b: r, has_imm: true, imm: factor})
+		return
+	}
+	s.copy(to, r)
+	s.add(&Inst{op: x_imul, size: size, dst: to, b: s.constant_int(factor)})
+}
+
+fn log2(n u64) i64 {
+	count := 0
+	for n > 1 {
+		n >>= 1
+		count++
+	}
+	return count
+}
+
+// Returns the size of the operation for a number of a type.
+fn op_size(t *ir.Type) i64 {
+	return max(4, i64(t.size()))
+}
+
+// Reports whether the register of an integer has only zeros above its bits.
+fn (s *Selector) is_clean(v *ir.Value, depth i64) bool {
+	from := s.resolve(v, 0)
+	if from.v.ty() != v.ty() && !(from.v.ty().is_pointer() || v.ty().is_pointer()) || !from.v.is_instruction() ||
+		from.part != 0 {
+		return false
+	}
+	v = from.v
+	bits := v.ty().size() * 8
+	if v.ty().is_integer() {
+		bits = u64(v.ty().int_width())
+	}
+	switch v.opcode() {
+	case .icmp, .fcmp, .load, .zext, .atomic_rmw:
+		return true
+	case .and_op:
+		if bits == 32 || is_small_constant(v.operand(1)) {
+			return true
+		}
+		return depth < 3 && s.is_clean(v.operand(0), depth + 1) && s.is_clean(v.operand(1), depth + 1)
+	case .or_op, .xor:
+		if bits == 32 {
+			return true
+		}
+		if depth >= 3 || !s.is_clean(v.operand(0), depth + 1) {
+			return false
+		}
+		return is_small_constant(v.operand(1)) || s.is_clean(v.operand(1), depth + 1)
+	case .add, .sub, .mul, .shl, .ashr, .udiv, .sdiv, .urem, .srem:
+		return bits == 32
+	case .lshr:
+		return true
+	default:
+		return false
+	}
+}
+
+// Reports whether a constant has only zeros above its bits as an immediate.
+fn is_small_constant(v *ir.Value) bool {
+	return v.is_const_int() && (v.ty().int_width() == 1 || v.int_value() >= 0)
+}
+
+// Puts a number extended to 64 bits into a register.
+fn (x *X86) extend(s *Selector, to i64, v *ir.Value, is_signed bool) void {
+	t := v.ty()
+	bits := 64
+	if t.is_integer() {
+		bits = t.int_width()
+	}
+	if value, ok := s.constant_bits(v, 0); ok {
+		if !is_signed {
+			value = i64(ir.truncate_bits(u64(value), bits))
+		}
+		s.add(&Inst{op: op_constant, size: 8, dst: to, has_imm: true, imm: value})
+		return
+	}
+	if bits >= 64 || !is_signed && s.is_clean(v, 0) {
+		s.copy(to, s.use(v))
+		return
+	}
+	if bits == 1 {
+		if s.is_clean(v, 0) {
+			s.copy(to, s.use(v))
+		} else {
+			s.add(&Inst{op: op_zext, size: 1, dst: to, b: s.use(v)})
+		}
+		if is_signed {
+			s.add(&Inst{op: x_neg, size: 8, dst: to})
+		}
+		return
+	}
+	size := i64(t.size())
+	op := op_zext
+	if is_signed {
+		op = op_sext
+		if s.can_fold_load(v) {
+			s.add((&Inst{op: op_load_signed, size: size, dst: to}).at(s.address(v.operand(0), size)))
+			return
+		}
+	}
+	s.add(&Inst{op: op, size: size, dst: to, b: s.use(v)})
+}
+
+pub fn (x *X86) extended(s *Selector, v *ir.Value, is_signed bool) i64 {
+	if v.ty().size() == 8 && !v.ty().is_aggregate() || !is_signed && s.is_clean(v, 0) {
+		return s.use(v)
+	}
+	r := s.mark(s.new_reg(false))
+	x.extend(s, r, v, is_signed)
+	return r
+}
+
+// Makes a value the second operand of an instruction: a number, memory or a register.
+fn (x *X86) operand(s *Selector, inst *Inst, v *ir.Value, size i64) *Inst {
+	if value, ok := s.constant_bits(v, 0); ok && fits_i32(value) {
+		inst.has_imm = true
+		inst.imm = value
+		return inst
+	}
+	if i64(v.ty().size()) == size && !v.ty().is_aggregate() && s.can_fold_load(v) && !s.keeps_loads {
+		return inst.at(s.address(v.operand(0), size))
+	}
+	inst.b = s.use(v)
+	return inst
+}
+
+fn is_commutative(op ir.Opcode) bool {
+	switch op {
+	case .add, .mul, .and_op, .or_op, .xor, .fadd, .fmul:
+		return true
+	default:
+		return false
+	}
+}
+
+fn x86_alu_op(op ir.Opcode) i64 {
+	switch op {
+	case .add:
+		return x_add
+	case .sub:
+		return x_sub
+	case .and_op:
+		return x_and
+	case .or_op:
+		return x_or
+	case .xor:
+		return x_xor
+	default:
+		return 0
+	}
+}
+
+fn (x *X86) binary(s *Selector, v *ir.Value, to i64) void {
+	a := v.operand(0)
+	b := v.operand(1)
+	op := v.opcode()
+	if v.ty().is_vector() {
+		x.vector_binary(s, v, to)
+		return
+	}
+	if is_commutative(op) && (a.is_constant() && !b.is_constant() || s.can_fold_load(a) && !s.can_fold_load(b) &&
+		!b.is_constant()) {
+		a, b = b, a
+	}
+	if v.ty().is_float() {
+		s.copy(to, s.use(a))
+		base := v_addss
+		if v.ty().is_double() {
+			base = v_addsd
+		}
+		switch op {
+		case .fmul:
+			base += 1
+		case .fsub:
+			base += 2
+		case .fdiv:
+			base += 3
+		default:
+		}
+		s.add(x.vector_operand(s, &Inst{op: base, size: 16, dst: to}, b))
+		return
+	}
+	if v.ty().int_width() > 64 {
+		x.wide_binary(s, v, to)
+		return
+	}
+	size := op_size(v.ty())
+	switch op {
+	case .add, .sub, .and_op, .or_op, .xor:
+		if op == .or_op {
+			if from, count, ok := s.rotation(v); ok {
+				s.copy(to, s.use(from))
+				s.add(&Inst{op: x_rol, size: size, dst: to, has_imm: true, imm: count})
+				return
+			}
+			if from := reversed(v); from != nil {
+				s.copy(to, s.use(from))
+				s.add(&Inst{op: x_bswap, size: size, dst: to})
+				return
+			}
+		}
+		if op == .and_op && size == 8 && b.is_const_int() && b.uint_value() == 0xffffffff {
+			s.add(&Inst{op: op_zext, size: 4, dst: to, b: s.use(a)})
+			return
+		}
+		if (op == .add || op == .sub) && size == v.ty().int_width() / 8 && s.is_inner(b) && b.is_op(.zext) &&
+			x.add_condition(s, b.operand(0), to, a, op == .sub, false) {
+			return
+		}
+		if op == .sub {
+			if value, ok := s.constant_bits(a, 0); ok && value == 0 {
+				s.copy(to, s.use(b))
+				s.add(&Inst{op: x_neg, size: size, dst: to})
+				return
+			}
+		}
+		if op == .xor && v.ty().int_width() > 1 {
+			if value, ok := s.constant_bits(b, 0); ok && value == -1 {
+				s.copy(to, s.use(a))
+				s.add(&Inst{op: x_not, size: size, dst: to})
+				return
+			}
+		}
+		if op == .add && size >= 4 && !b.is_constant() && !s.can_fold_load(b) {
+			// The sum of two registers can go to a third.
+			s.add(&Inst{op: op_address, size: size, dst: to, base: s.use(a), index: s.use(b), scale: 1, is_mem: true})
+			return
+		}
+		from := s.use(a)
+		inst := x.operand(s, &Inst{op: x86_alu_op(op), size: size, dst: to}, b, size)
+		if v.ty().int_width() == 1 && inst.has_imm {
+			inst.imm &= 1
+		}
+		s.copy(to, from)
+		s.add(inst)
+	case .mul:
+		if value, ok := s.constant_bits(b, 0); ok {
+			x.multiply(s, to, s.use(a), value, size)
+			return
+		}
+		from := s.use(a)
+		inst := x.operand(s, &Inst{op: x_imul, size: size, dst: to}, b, size)
+		s.copy(to, from)
+		s.add(inst)
+	case .shl, .lshr, .ashr:
+		x.shift(s, v, to, size)
+	default:
+		x.divide(s, v, to, size)
+	}
+}
+
+fn (x *X86) shift(s *Selector, v *ir.Value, to i64, size i64) void {
+	a := v.operand(0)
+	b := v.operand(1)
+	inst := &Inst{op: x_shl, size: size, dst: to}
+	from := 0
+	if v.opcode() == .shl {
+		from = s.use(a)
+	} else {
+		is_signed := v.opcode() == .ashr
+		inst.op = x_shr
+		if is_signed {
+			inst.op = x_sar
+		}
+		from = s.use(a)
+		if v.ty().int_width() < 32 {
+			from = x.extended(s, a, is_signed)
+		}
+	}
+	if value, ok := s.constant_bits(b, 0); ok {
+		inst.has_imm = true
+		inst.imm = value & (size * 8 - 1)
+		s.copy(to, from)
+		if inst.imm != 0 {
+			s.add(inst)
+		}
+		return
+	}
+	b = s.shift_count(b, v.ty().int_width())
+	// Only the lowest bits of the count matter, for which ~n is 63 - n.
+	change := 0
+	if b.is_op(.sub) && s.is_inner(b) && b.operand(0).is_const_int() && v.ty().int_width() == size * 8 {
+		rest := b.operand(0).int_value() & (size * 8 - 1)
+		if rest == 0 {
+			change = x_neg
+		} else if rest == size * 8 - 1 {
+			change = x_not
+		}
+		if change != 0 {
+			b = b.operand(1)
+		}
+	}
+	count := s.use(b)
+	s.copy(to, from)
+	s.copy(rcx, count)
+	if change != 0 {
+		s.add(&Inst{op: change, size: 4, dst: rcx})
+	}
+	inst.uses = reg_bit(rcx)
+	s.add(inst)
+}
+
+// Adds 1 to a number if a condition holds, or subtracts it, with the carry of a
+// comparison. Reports whether that is possible.
+fn (x *X86) add_condition(
+	s *Selector, cond *ir.Value, to i64, a *ir.Value, is_negative bool, is_inverse bool,
+) bool {
+	if !cond.is_op(.icmp) || !s.is_inner(cond) || a.is_constant() || !cond.operand(0).ty().is_integer() ||
+		cond.operand(0).ty().int_width() > 64 {
+		return false
+	}
+	// The carry is whether first < second.
+	first := cond.operand(0)
+	second := cond.operand(1)
+	switch cond.predicate() {
+	case .ult:
+	case .uge:
+		is_inverse = !is_inverse
+	case .ugt:
+		first, second = second, first
+	case .ule:
+		first, second = second, first
+		is_inverse = !is_inverse
+	default:
+		return false
+	}
+	from := s.use(a)
+	size := i64(first.ty().size())
+	left := s.use(first)
+	s.add(x.operand(s, &Inst{op: x_cmp, size: size, a: left}, second, size))
+	s.copy(to, from)
+	inst := &Inst{op: x_adc, size: op_size(a.ty()), dst: to, has_imm: true}
+	if is_negative {
+		inst.op = x_sbb
+	}
+	if is_inverse {
+		// a + 1 - carry is a - -1 - carry.
+		inst.op = x_adc + x_sbb - inst.op
+		inst.imm = -1
+	}
+	s.add(inst)
+	return true
+}
+
+// Turns a choice between a number and the next one into an addition.
+fn (x *X86) select_next(s *Selector, v *ir.Value, to i64) bool {
+	if !v.ty().is_integer() || v.ty().int_width() != 32 && v.ty().int_width() != 64 {
+		return false
+	}
+	yes := v.operand(1)
+	no := v.operand(2)
+	is_next := (next *ir.Value, from *ir.Value) bool => {
+		return next.is_op(.add) && s.is_inner(next) && next.operand(0) == from && next.operand(1).is_int(1)
+	}
+	if is_next(yes, no) {
+		return x.add_condition(s, v.operand(0), to, no, false, false)
+	}
+	return is_next(no, yes) && x.add_condition(s, v.operand(0), to, yes, false, true)
+}
+
+fn (x *X86) divide(s *Selector, v *ir.Value, to i64, size i64) void {
+	op := v.opcode()
+	is_signed := op == .sdiv || op == .srem
+	a := s.use(v.operand(0))
+	b := v.operand(1)
+	if v.ty().int_width() < 32 {
+		a = x.extended(s, v.operand(0), is_signed)
+	}
+	if divisor, ok := s.constant_bits(b, 0); ok && divisor != 0 && s.mach.is_optimized {
+		if !is_signed {
+			divisor = i64(ir.truncate_bits(u64(divisor), v.ty().int_width()))
+		}
+		if x.divide_by(s, v, to, a, divisor, size) {
+			return
+		}
+	}
+	by := 0
+	if v.ty().int_width() < 32 {
+		by = x.extended(s, b, is_signed)
+	} else {
+		by = s.use(b)
+	}
+	s.copy(rax, a)
+	inst := &Inst{op: x_div, size: size, b: by, uses: reg_bit(rax) | reg_bit(rdx), defs: reg_bit(rax) | reg_bit(rdx)}
+	if is_signed {
+		inst.op = x_idiv
+		s.add(&Inst{op: x_cdq, size: size, uses: reg_bit(rax), defs: reg_bit(rdx)})
+	} else {
+		s.add(&Inst{op: op_constant, size: 8, dst: rdx, has_imm: true, imm: 0})
+	}
+	s.add(inst)
+	if op == .udiv || op == .sdiv {
+		s.copy(to, rax)
+	} else {
+		s.copy(to, rdx)
+	}
+}
+
+// Divides by a constant without a division. Reports whether that is possible.
+fn (x *X86) divide_by(s *Selector, v *ir.Value, to i64, a i64, divisor i64, size i64) bool {
+	op := v.opcode()
+	is_signed := op == .sdiv || op == .srem
+	wants_rest := op == .urem || op == .srem
+	if is_signed && (divisor == -1 || divisor == 1 || divisor < 0) {
+		return false
+	}
+	bits := size * 8
+	quotient := to
+	if wants_rest {
+		quotient = s.mark(s.new_reg(false))
+	}
+	d := u64(divisor)
+	if d & (d - 1) == 0 {
+		n := log2(d)
+		if !is_signed {
+			if wants_rest {
+				if !fits_i32(divisor - 1) {
+					mask := s.constant_int(divisor - 1)
+					s.copy(to, a)
+					s.add(&Inst{op: x_and, size: size, dst: to, b: mask})
+				} else {
+					s.copy(to, a)
+					s.add(&Inst{op: x_and, size: size, dst: to, has_imm: true, imm: divisor - 1})
+				}
+				return true
+			}
+			s.copy(to, a)
+			if n > 0 {
+				s.add(&Inst{op: x_shr, size: size, dst: to, has_imm: true, imm: n})
+			}
+			return true
+		}
+		// Negative numbers get divisor - 1 added, so that the result is rounded to zero.
+		s.copy(quotient, a)
+		if n > 1 {
+			s.add(&Inst{op: x_sar, size: size, dst: quotient, has_imm: true, imm: bits - 1})
+		}
+		s.add(&Inst{op: x_shr, size: size, dst: quotient, has_imm: true, imm: bits - n})
+		s.add(&Inst{op: x_add, size: size, dst: quotient, b: a})
+		s.add(&Inst{op: x_sar, size: size, dst: quotient, has_imm: true, imm: n})
+	} else if size == 4 && !is_signed {
+		// The product with a 33-bit factor fits 64 bits and a carry; an easier
+		// way is that of 64 bits with a factor rounded up.
+		wide := s.mark(s.new_reg(false))
+		s.add(&Inst{op: op_zext, size: 4, dst: wide, b: a})
+		x.multiply_high(s, quotient, wide, 0xffffffffffffffff / d + 1, false)
+	} else if size == 4 {
+		wide := s.mark(s.new_reg(false))
+		s.add(&Inst{op: op_sext, size: 4, dst: wide, b: a})
+		sign := s.mark(s.new_reg(false))
+		s.copy(sign, wide)
+		s.add(&Inst{op: x_shr, size: 8, dst: sign, has_imm: true, imm: 63})
+		shift := 32 + log2(d)
+		factor := (u64(1) << u64(shift)) / d + 1
+		product := s.mark(s.new_reg(false))
+		x.multiply(s, product, wide, i64(factor), 8)
+		s.copy(quotient, product)
+		s.add(&Inst{op: x_sar, size: 8, dst: quotient, has_imm: true, imm: shift})
+		s.add(&Inst{op: x_add, size: 8, dst: quotient, b: sign})
+	} else if is_signed {
+		factor, shift := signed_magic(d)
+		s.high_part(quotient, a, factor, true)
+		if factor >> 63 != 0 {
+			s.add(&Inst{op: x_add, size: 8, dst: quotient, b: a})
+		}
+		if shift > 0 {
+			s.add(&Inst{op: x_sar, size: 8, dst: quotient, has_imm: true, imm: shift})
+		}
+		sign := s.mark(s.new_reg(false))
+		s.copy(sign, a)
+		s.add(&Inst{op: x_shr, size: 8, dst: sign, has_imm: true, imm: 63})
+		s.add(&Inst{op: x_add, size: 8, dst: quotient, b: sign})
+	} else {
+		factor, shift, needs_add := unsigned_magic(d)
+		if !needs_add {
+			s.high_part(quotient, a, factor, false)
+			if shift > 0 {
+				s.add(&Inst{op: x_shr, size: 8, dst: quotient, has_imm: true, imm: shift})
+			}
+		} else {
+			high := s.mark(s.new_reg(false))
+			s.high_part(high, a, factor, false)
+			s.copy(quotient, a)
+			s.add(&Inst{op: x_sub, size: 8, dst: quotient, b: high})
+			s.add(&Inst{op: x_shr, size: 8, dst: quotient, has_imm: true, imm: 1})
+			s.add(&Inst{op: x_add, size: 8, dst: quotient, b: high})
+			if shift > 1 {
+				s.add(&Inst{op: x_shr, size: 8, dst: quotient, has_imm: true, imm: shift - 1})
+			}
+		}
+	}
+	if wants_rest {
+		product := s.mark(s.new_reg(false))
+		x.multiply(s, product, quotient, divisor, size)
+		s.copy(to, a)
+		s.add(&Inst{op: x_sub, size: size, dst: to, b: product})
+	}
+	return true
+}
+
+fn (x *X86) multiply_high(s *Selector, to i64, a i64, factor u64, is_signed bool) void {
+	s.high_part(to, a, factor, is_signed)
+}
+
+// Sets to to the upper 64 bits of a * factor.
+fn (s *Selector) high_part(to i64, a i64, factor u64, is_signed bool) void {
+	by := s.constant_int(i64(factor))
+	s.copy(rax, a)
+	inst := &Inst{op: x_mul, size: 8, b: by, uses: reg_bit(rax), defs: reg_bit(rax) | reg_bit(rdx), has_imm: false}
+	if is_signed {
+		inst.cond = 1
+	}
+	s.add(inst)
+	s.copy(to, rdx)
+}
+
+// Returns the factor and shift for the division of signed numbers by d, which
+// is more than 1 and no power of 2 (Hacker's Delight, 10-1).
+fn signed_magic(d u64) (u64, i64) {
+	two63 := u64(1) << 63
+	anc := two63 - 1 - two63 % d
+	p := 63
+	q1 := two63 / anc
+	r1 := two63 - q1 * anc
+	q2 := two63 / d
+	r2 := two63 - q2 * d
+	for {
+		p++
+		q1 *= 2
+		r1 *= 2
+		if r1 >= anc {
+			q1++
+			r1 -= anc
+		}
+		q2 *= 2
+		r2 *= 2
+		if r2 >= d {
+			q2++
+			r2 -= d
+		}
+		delta := d - r2
+		if !(q1 < delta || q1 == delta && r1 == 0) {
+			break
+		}
+	}
+	return q2 + 1, p - 64
+}
+
+// Returns the factor and shift for the division of unsigned numbers by d, and
+// whether the factor has a 65th bit (Hacker's Delight, 10-2).
+fn unsigned_magic(d u64) (u64, i64, bool) {
+	two63 := u64(1) << 63
+	needs_add := false
+	nc := 0xffffffffffffffff - (0 - d) % d
+	p := 63
+	q1 := two63 / nc
+	r1 := two63 - q1 * nc
+	q2 := (two63 - 1) / d
+	r2 := two63 - 1 - q2 * d
+	for {
+		p++
+		if r1 >= nc - r1 {
+			q1 = 2 * q1 + 1
+			r1 = 2 * r1 - nc
+		} else {
+			q1 = 2 * q1
+			r1 = 2 * r1
+		}
+		if r2 + 1 >= d - r2 {
+			if q2 >= two63 - 1 {
+				needs_add = true
+			}
+			q2 = 2 * q2 + 1
+			r2 = 2 * r2 + 1 - d
+		} else {
+			if q2 >= two63 {
+				needs_add = true
+			}
+			q2 = 2 * q2
+			r2 = 2 * r2 + 1
+		}
+		delta := d - 1 - r2
+		if !(p < 128 && (q1 < delta || q1 == delta && r1 == 0)) {
+			break
+		}
+	}
+	return q2 + 1, p - 64, needs_add
+}
+
+// Numbers of 128 bits. The code generator only uses them for the upper half of
+// a product or sum of 64-bit numbers.
+fn (x *X86) wide_binary(s *Selector, v *ir.Value, to i64) void {
+	a := v.operand(0)
+	b := v.operand(1)
+	low := to
+	high := to + 1
+	switch v.opcode() {
+	case .mul:
+		if !is_widened(a) || !is_widened(b) {
+			panic("a product of 128-bit numbers")
+		}
+		x_ := s.use_part(a, 0)
+		inst := &Inst{op: x_mul, size: 8, uses: reg_bit(rax), defs: reg_bit(rax) | reg_bit(rdx)}
+		inst.b = s.use_part(b, 0)
+		s.copy(rax, x_)
+		s.add(inst)
+		if s.used[low - last_physical - 1] {
+			s.copy(low, rax)
+		}
+		if s.used[high - last_physical - 1] {
+			s.copy(high, rdx)
+		}
+	case .add, .sub:
+		first := x_add
+		second := x_adc
+		if v.opcode() == .sub {
+			first = x_sub
+			second = x_sbb
+		}
+		s.mark(low)
+		s.mark(high)
+		a0 := s.use_part(a, 0)
+		a1 := s.use_part(a, 1)
+		b0 := s.use_part(b, 0)
+		b1 := s.use_part(b, 1)
+		s.copy(low, a0)
+		s.copy(high, a1)
+		s.add(&Inst{op: first, size: 8, dst: low, b: b0})
+		s.add(&Inst{op: second, size: 8, dst: high, b: b1})
+	case .and_op, .or_op, .xor:
+		for i := range 2 {
+			from := s.use_part(a, i)
+			with := s.use_part(b, i)
+			s.copy(to + i, from)
+			s.add(&Inst{op: x86_alu_op(v.opcode()), size: 8, dst: to + i, b: with})
+		}
+	default:
+		panic("an operation on 128-bit numbers")
+	}
+}
+
+fn is_widened(v *ir.Value) bool {
+	return v.is_op(.zext) || v.is_const_int() && v.high_bits() == 0
+}
+
+// Comparisons.
+
+fn x86_condition(pred ir.IntPredicate) i64 {
+	switch pred {
+	case .eq:
+		return cc_equal
+	case .ne:
+		return cc_not_equal
+	case .ugt:
+		return cc_above
+	case .uge:
+		return cc_above_equal
+	case .ult:
+		return cc_below
+	case .ule:
+		return cc_below_equal
+	case .sgt:
+		return cc_greater
+	case .sge:
+		return cc_greater_equal
+	case .slt:
+		return cc_less
+	default:
+		return cc_less_equal
+	}
+}
+
+fn swapped_condition(cc i64) i64 {
+	switch cc {
+	case cc_above:
+		return cc_below
+	case cc_above_equal:
+		return cc_below_equal
+	case cc_below:
+		return cc_above
+	case cc_below_equal:
+		return cc_above_equal
+	case cc_greater:
+		return cc_less
+	case cc_greater_equal:
+		return cc_less_equal
+	case cc_less:
+		return cc_greater
+	case cc_less_equal:
+		return cc_greater_equal
+	default:
+		return cc
+	}
+}
+
+// Sets the flags for a truth value, and returns the condition that it holds.
+fn (x *X86) condition(s *Selector, v *ir.Value) i64 {
+	kept := s.keeps_loads
+	cc := x.find_condition(s, v)
+	s.keeps_loads = kept
+	return cc
+}
+
+fn (x *X86) find_condition(s *Selector, v *ir.Value) i64 {
+	from := s.resolve(v, 0)
+	v = from.v
+	if v.is_instruction() && from.part == 0 {
+		if !v.has_one_use() {
+			s.keeps_loads = true
+		}
+		switch v.opcode() {
+		case .icmp:
+			if !v.operand(0).ty().is_vector() {
+				return x.compare(s, v)
+			}
+		case .fcmp:
+			return x.compare_floats(s, v)
+		case .xor:
+			if v.ty().int_width() == 1 && v.operand(1).is_const_int() && !v.operand(1).is_zero() {
+				return inverse_condition(x.condition(s, v.operand(0)))
+			}
+		default:
+		}
+	}
+	r := s.use_part(v, from.part)
+	s.add(&Inst{op: x_test, size: 1, a: r, b: r})
+	return cc_not_equal
+}
+
+fn (x *X86) compare(s *Selector, v *ir.Value) i64 {
+	a := v.operand(0)
+	b := v.operand(1)
+	cc := x86_condition(v.predicate())
+	size := i64(a.ty().size())
+	if a.is_constant() && !b.is_constant() {
+		a, b = b, a
+		cc = swapped_condition(cc)
+	}
+	if value, ok := s.constant_bits(b, 0); ok {
+		can_load := s.can_fold_load(a) && !s.keeps_loads
+		if value == 0 && !can_load {
+			if (cc == cc_equal || cc == cc_not_equal) && a.is_op(.and_op) && a.has_one_use() &&
+				a.inst_block() == s.from {
+				x_ := s.use(a.operand(0))
+				inst := &Inst{op: x_test, size: size, a: x_}
+				if mask, is_mask := s.constant_bits(a.operand(1), 0); is_mask && fits_i32(mask) {
+					inst.has_imm = true
+					inst.imm = mask
+				} else {
+					inst.b = s.use(a.operand(1))
+				}
+				s.add(inst)
+				return cc
+			}
+			r := s.use(a)
+			s.add(&Inst{op: x_test, size: size, a: r, b: r})
+			return cc
+		}
+		if fits_i32(value) {
+			if can_load {
+				s.add((&Inst{op: x_alu_store + 7, size: size, has_imm: true, imm: value}).at(
+					s.address(a.operand(0), size),
+				))
+			} else {
+				s.add(&Inst{op: x_cmp, size: size, a: s.use(a), has_imm: true, imm: value})
+			}
+			return cc
+		}
+	}
+	if s.can_fold_load(a) && !s.can_fold_load(b) && !s.keeps_loads {
+		a, b = b, a
+		cc = swapped_condition(cc)
+	}
+	first := s.use(a)
+	s.add(x.operand(s, &Inst{op: x_cmp, size: size, a: first}, b, size))
+	return cc
+}
+
+fn (x *X86) compare_floats(s *Selector, v *ir.Value) i64 {
+	a := v.operand(0)
+	b := v.operand(1)
+	cc := cc_above
+	switch v.float_predicate() {
+	case .oeq:
+		cc = cc_equal_ordered
+	case .une:
+		cc = cc_not_equal_unordered
+	case .oge:
+		cc = cc_above_equal
+	case .olt:
+		a, b = b, a
+	case .ole:
+		a, b = b, a
+		cc = cc_above_equal
+	default:
+	}
+	first := s.use(a)
+	inst := &Inst{op: x_ucomis, size: i64(a.ty().size()), a: first}
+	if s.keeps_loads {
+		inst.b = s.use(b)
+		s.add(inst)
+	} else {
+		s.add(x.vector_operand(s, inst, b))
+	}
+	return cc
+}
+
+// Puts whether a condition holds into a register, as 0 or 1 in 64 bits.
+fn (x *X86) set_condition(s *Selector, to i64, cc i64) void {
+	if cc < 16 {
+		bit := s.mark(s.new_reg(false))
+		s.add(&Inst{op: x_setcc, size: 1, dst: bit, cond: cc})
+		s.add(&Inst{op: op_zext, size: 1, dst: to, b: bit})
+		return
+	}
+	first := s.mark(s.new_reg(false))
+	second := s.mark(s.new_reg(false))
+	op := x_and
+	if cc == cc_equal_ordered {
+		s.add(&Inst{op: x_setcc, size: 1, dst: first, cond: cc_equal})
+		s.add(&Inst{op: x_setcc, size: 1, dst: second, cond: cc_no_parity})
+	} else {
+		op = x_or
+		s.add(&Inst{op: x_setcc, size: 1, dst: first, cond: cc_not_equal})
+		s.add(&Inst{op: x_setcc, size: 1, dst: second, cond: cc_parity})
+	}
+	s.add(&Inst{op: op, size: 4, dst: first, b: second})
+	s.add(&Inst{op: op_zext, size: 1, dst: to, b: first})
+}
+
+pub fn (x *X86) branch(s *Selector, cond *ir.Value, yes *MBlock, no *MBlock) void {
+	cc := x.condition(s, cond)
+	s.add(&Inst{op: op_branch, cond: cc, target: yes, other: no})
+}
+
+pub fn (x *X86) compare_branch(s *Selector, r i64, value i64, is_equal bool, yes *MBlock, no *MBlock) void {
+	inst := &Inst{op: x_cmp, size: 8, a: r}
+	if fits_i32(value) {
+		inst.has_imm = true
+		inst.imm = value
+	} else {
+		inst.b = s.constant_int(value)
+	}
+	s.add(inst)
+	cc := cc_less
+	if is_equal {
+		cc = cc_equal
+	}
+	s.add(&Inst{op: op_branch, cond: cc, target: yes, other: no})
+}
+
+pub fn (x *X86) table_index(
+	s *Selector, r i64, low i64, span i64, inside *MBlock, otherwise *MBlock,
+) i64 {
+	index := s.mark(s.new_reg(false))
+	if low == 0 {
+		s.copy(index, r)
+	} else if fits_i32(0 - low) {
+		s.add(&Inst{op: op_address, size: 8, dst: index, base: r, disp: 0 - low, is_mem: true})
+	} else {
+		by := s.constant_int(low)
+		s.copy(index, r)
+		s.add(&Inst{op: x_sub, size: 8, dst: index, b: by})
+	}
+	s.add(&Inst{op: x_cmp, size: 8, a: index, has_imm: true, imm: span})
+	s.add(&Inst{op: op_branch, cond: cc_below_equal, target: inside, other: otherwise})
+	return index
+}
+
+pub fn (x *X86) table_jump(s *Selector, index i64, table []*MBlock) void {
+	s.add(&Inst{op: op_jump_table, size: 8, a: index, table: table})
+}
+
+fn (x *X86) select(s *Selector, v *ir.Value) void {
+	parts := s.parts_of(v.ty())
+	for i, part := range parts {
+		to, is_used := s.result(v, i)
+		if !is_used || x.select_next(s, v, to) {
+			continue
+		}
+		yes := s.use_part(v.operand(1), i)
+		no := s.use_part(v.operand(2), i)
+		if part.is_vector {
+			// General registers have conditional moves.
+			if part.size == 16 {
+				x.select_vector(s, v.operand(0), to, yes, no)
+				continue
+			}
+			yes_bits := s.mark(s.new_reg(false))
+			no_bits := s.mark(s.new_reg(false))
+			s.add(&Inst{op: x_from_vector, size: 8, dst: yes_bits, b: yes})
+			s.add(&Inst{op: x_from_vector, size: 8, dst: no_bits, b: no})
+			bits := s.mark(s.new_reg(false))
+			x.choose(s, v.operand(0), bits, yes_bits, no_bits)
+			s.add(&Inst{op: x_to_vector, size: 8, dst: to, b: bits})
+			continue
+		}
+		x.choose(s, v.operand(0), to, yes, no)
+	}
+}
+
+fn (x *X86) choose(s *Selector, cond *ir.Value, to i64, yes i64, no i64) void {
+	cc := x.condition(s, cond)
+	if cc == cc_equal_ordered {
+		s.copy(to, yes)
+		s.add(&Inst{op: x_cmov, size: 8, dst: to, b: no, cond: cc_not_equal})
+		s.add(&Inst{op: x_cmov, size: 8, dst: to, b: no, cond: cc_parity})
+	} else if cc == cc_not_equal_unordered {
+		s.copy(to, no)
+		s.add(&Inst{op: x_cmov, size: 8, dst: to, b: yes, cond: cc_not_equal})
+		s.add(&Inst{op: x_cmov, size: 8, dst: to, b: yes, cond: cc_parity})
+	} else {
+		s.copy(to, no)
+		s.add(&Inst{op: x_cmov, size: 8, dst: to, b: yes, cond: cc})
+	}
+}
+
+// Chooses between two vectors with a mask made of the condition.
+fn (x *X86) select_vector(s *Selector, cond *ir.Value, to i64, yes i64, no i64) void {
+	bit := s.mark(s.new_reg(false))
+	x.extend(s, bit, cond, true)
+	mask := s.mark(s.new_reg(true))
+	s.add(&Inst{op: x_to_vector, size: 8, dst: mask, b: bit})
+	s.add(&Inst{op: v_pshufd, size: 16, dst: mask, b: mask, has_imm: true, imm: 0x44})
+	rest := s.mark(s.new_reg(true))
+	s.copy(rest, mask)
+	s.add(&Inst{op: v_pandn, size: 16, dst: rest, b: no})
+	s.copy(to, mask)
+	s.add(&Inst{op: v_pand, size: 16, dst: to, b: yes})
+	s.add(&Inst{op: v_por, size: 16, dst: to, b: rest})
+}
+
+// Memory.
+
+fn (x *X86) load(s *Selector, v *ir.Value) void {
+	parts := s.parts_of(v.ty())
+	for i, part := range parts {
+		to, is_used := s.result(v, i)
+		if !is_used && !v.is_volatile() {
+			continue
+		}
+		m := s.address(v.operand(0), part.size)
+		m.disp += part.offset
+		op := op_load
+		if part.is_vector {
+			op = op_load_vector
+		}
+		inst := &Inst{op: op, size: part.size, dst: to}
+		if v.is_volatile() || v.is_atomic() {
+			inst.keep = true
+		}
+		s.add(inst.at(m))
+	}
+}
+
+fn (x *X86) store(s *Selector, v *ir.Value) void {
+	value := v.operand(0)
+	ptr := v.operand(1)
+	if v.is_simple() && x.update_memory(s, v) {
+		return
+	}
+	is_exchange := v.ordering() == .sequentially_consistent
+	for i, part := range s.parts_of(value.ty()) {
+		from := s.resolve(value, i)
+		if from.v.is_undef() && v.is_simple() {
+			continue
+		}
+		inst := &Inst{op: op_store, size: part.size}
+		if is_exchange {
+			inst.op = x_xchg
+			inst.dst = s.mark(s.new_reg(false))
+			s.copy(inst.dst, s.use_part(value, i))
+		} else if number, ok := s.constant_bits(value, i); ok && fits_i32(number) {
+			inst.has_imm = true
+			inst.imm = number
+		} else if part.is_vector && from.v.is_const_real() && fits_i32(i64(from.v.real_value_bits())) {
+			inst.has_imm = true
+			inst.imm = i64(from.v.real_value_bits())
+		} else {
+			if part.is_vector {
+				inst.op = op_store_vector
+			}
+			inst.a = s.use_part(value, i)
+		}
+		m := s.address(ptr, part.size)
+		m.disp += part.offset
+		s.add(inst.at(m))
+	}
+}
+
+// Turns the change of a number in memory into one instruction, if that is what a store does.
+fn (x *X86) update_memory(s *Selector, v *ir.Value) bool {
+	value := v.operand(0)
+	ptr := v.operand(1)
+	if !value.is_instruction() || !value.ty().is_integer() || value.ty().int_width() > 64 ||
+		value.ty().int_width() < 8 || !value.has_one_use() || value.inst_block() != s.from {
+		return false
+	}
+	op := x86_alu_op(value.opcode())
+	if op == 0 {
+		return false
+	}
+	load := value.operand(0)
+	by := value.operand(1)
+	if !(load.is_op(.load) && load.operand(0) == ptr && s.can_fold_load(load)) {
+		if op == x_sub {
+			return false
+		}
+		load, by = by, load
+		if !(load.is_op(.load) && load.operand(0) == ptr && s.can_fold_load(load)) {
+			return false
+		}
+	}
+	size := i64(value.ty().size())
+	inst := &Inst{op: op - x_alu + x_alu_store, size: size}
+	if number, ok := s.constant_bits(by, 0); ok && fits_i32(number) {
+		inst.has_imm = true
+		inst.imm = number
+	} else {
+		inst.a = s.use(by)
+	}
+	s.add(inst.at(s.address(ptr, size)))
+	return true
+}
+
+// Floating-point numbers and vectors.
+
+fn (x *X86) vector_operand(s *Selector, inst *Inst, v *ir.Value) *Inst {
+	size := i64(v.ty().size())
+	if (size < 16 || v.is_op(.load) && v.align() >= 16 || x.has_avx2 && !(inst.op >= v_sha256rnds2 && inst.op <= v_sha256msg2)) &&
+		s.can_fold_load(v) && !s.keeps_loads {
+		return inst.at(s.address(v.operand(0), size))
+	}
+	if v.is_const_real() && !v.is_zero() {
+		inst.sym = s.mach.pool_constant(v)
+		inst.is_mem = true
+		return inst
+	}
+	inst.b = s.use(v)
+	return inst
+}
+
+pub fn (x *X86) vector_constant(s *Selector, v *ir.Value) i64 {
+	r := s.mark(s.new_reg(true))
+	if v.is_undef() || v.is_zero() {
+		s.add(&Inst{op: op_constant, size: 16, dst: r, has_imm: true})
+		return r
+	}
+	s.add(&Inst{op: op_load_vector, size: i64(v.ty().size()), dst: r, sym: s.mach.pool_constant(v), is_mem: true})
+	return r
+}
+
+fn (x *X86) vector_binary(s *Selector, v *ir.Value, to i64) void {
+	t := v.ty()
+	bits := t.elem().size() * 8
+	size := i64(t.size())
+	op := 0
+	switch v.opcode() {
+	case .xor:
+		op = v_pxor
+	case .and_op:
+		op = v_pand
+	case .or_op:
+		op = v_por
+	case .add:
+		op = v_paddb
+		if bits == 32 {
+			op = v_paddd
+		} else if bits == 64 {
+			op = v_paddq
+		}
+	case .sub:
+		op = v_psubb
+		if bits == 32 {
+			op = v_psubd
+		} else if bits == 64 {
+			op = v_psubq
+		}
+	case .shl, .lshr, .ashr:
+		count := v.operand(1).const_elem(0)
+		if v.opcode() == .shl {
+			op = v_psllq
+			if bits == 32 {
+				op = v_pslld
+			}
+		} else if v.opcode() == .lshr {
+			op = v_psrlq
+			if bits == 32 {
+				op = v_psrld
+			}
+		} else {
+			op = v_psrad
+		}
+		s.copy(to, s.use(v.operand(0)))
+		s.add(&Inst{op: op, size: size, dst: to, has_imm: true, imm: count.int_value()})
+		return
+	case .fadd, .fmul, .fsub, .fdiv:
+		op = v_addps
+		if bits == 64 {
+			op = v_addpd
+		}
+		if v.opcode() == .fmul {
+			op += 1
+		} else if v.opcode() == .fsub {
+			op += 2
+		} else if v.opcode() == .fdiv {
+			op += 3
+		}
+	case .mul:
+		op = v_pmulld
+	default:
+		panic("an operation on vectors")
+	}
+	first := s.use(v.operand(0))
+	inst := x.vector_operand(s, &Inst{op: op, size: size, dst: to}, v.operand(1))
+	s.copy(to, first)
+	s.add(inst)
+}
+
+// Compares the lanes of two vectors, which gives lanes with all bits set or none.
+fn (x *X86) compare_vectors(s *Selector, v *ir.Value, to i64) void {
+	a := s.use(v.operand(0))
+	b := s.use(v.operand(1))
+	bits := v.operand(0).ty().elem().size() * 8
+	switch v.predicate() {
+	case .eq:
+		s.copy(to, a)
+		op := v_pcmpeqb
+		if bits == 32 {
+			op = v_pcmpeqd
+		}
+		s.add(&Inst{op: op, size: 16, dst: to, b: b})
+	case .slt:
+		s.copy(to, b)
+		s.add(&Inst{op: v_pcmpgtb, size: 16, dst: to, b: a})
+	case .ult:
+		// a < b unless the maximum of both is a.
+		s.copy(to, b)
+		s.add(&Inst{op: v_pmaxub, size: 16, dst: to, b: a})
+		s.add(&Inst{op: v_pcmpeqb, size: 16, dst: to, b: a})
+		ones := s.mark(s.new_reg(true))
+		s.add(&Inst{op: op_constant, size: 16, dst: ones, has_imm: true, imm: -1})
+		s.add(&Inst{op: v_pxor, size: 16, dst: to, b: ones})
+	default:
+		panic("a comparison of vectors")
+	}
+}
+
+fn (x *X86) shuffle(s *Selector, v *ir.Value, to i64) void {
+	mask := v.operand(2)
+	lanes := i64(v.ty().array_len())
+	a := v.operand(0)
+	b := v.operand(1)
+	if a.ty().size() == 32 {
+		from := mask.const_elem(0).int_value()
+		if v.ty().size() == 16 {
+			// One half.
+			if from == 0 {
+				s.copy(to, s.use(a))
+			} else {
+				s.add(&Inst{op: v_vextracti128, size: 32, dst: to, b: s.use(a), has_imm: true, imm: 1})
+			}
+			return
+		}
+		if !mask.is_zero() {
+			panic("a shuffle of 32 bytes")
+		}
+		op := v_pbroadcastb
+		if lanes == 4 {
+			op = v_pbroadcastq
+		} else if lanes == 8 {
+			op = v_pbroadcastd
+		}
+		s.add(&Inst{op: op, size: 32, dst: to, b: s.use(a)})
+		return
+	}
+	if lanes == 4 {
+		order := 0
+		for i := range 4 {
+			order |= (mask.const_elem(i).int_value() & 3) << (2 * i)
+		}
+		s.add(&Inst{op: v_pshufd, size: 16, dst: to, b: s.use(a), has_imm: true, imm: order})
+		return
+	}
+	if lanes == 2 {
+		order := 0
+		for i := range 2 {
+			order |= ((mask.const_elem(i).int_value() & 1) * 10 + 4) << (4 * i)
+		}
+		s.add(&Inst{op: v_pshufd, size: 16, dst: to, b: s.use(a), has_imm: true, imm: order})
+		return
+	}
+	if mask.is_zero() {
+		// The first byte in all lanes.
+		s.copy(to, s.use(a))
+		s.add(&Inst{op: v_punpcklbw, size: 16, dst: to, b: to})
+		s.add(&Inst{op: v_pshuflw, size: 16, dst: to, b: to, has_imm: true, imm: 0})
+		s.add(&Inst{op: v_pshufd, size: 16, dst: to, b: to, has_imm: true, imm: 0x44})
+		return
+	}
+	// 16 bytes of both after each other.
+	from := mask.const_elem(0).int_value()
+	for i := range 16 {
+		if mask.const_elem(i).int_value() != from + i {
+			panic("a shuffle of bytes")
+		}
+	}
+	if a.is_zero() {
+		s.copy(to, s.use(b))
+		s.add(&Inst{op: v_pslldq, size: 16, dst: to, has_imm: true, imm: 16 - from})
+		return
+	}
+	if b.is_zero() {
+		s.copy(to, s.use(a))
+		s.add(&Inst{op: v_psrldq, size: 16, dst: to, has_imm: true, imm: from})
+		return
+	}
+	low := s.use(a)
+	high := s.use(b)
+	if x.has_ssse3 || s.has_feature("+ssse3") {
+		s.copy(to, high)
+		s.add(&Inst{op: v_palignr, size: 16, dst: to, b: low, has_imm: true, imm: from})
+		return
+	}
+	other := s.mark(s.new_reg(true))
+	s.copy(other, high)
+	s.add(&Inst{op: v_pslldq, size: 16, dst: other, has_imm: true, imm: 16 - from})
+	s.copy(to, low)
+	s.add(&Inst{op: v_psrldq, size: 16, dst: to, has_imm: true, imm: from})
+	s.add(&Inst{op: v_por, size: 16, dst: to, b: other})
+}
+
+// Reports whether the function is for machines with a feature, such as +ssse3.
+fn (s *Selector) has_feature(name str) bool {
+	return strings.contains(s.func.string_attr("target-features"), name)
+}
+
+fn (x *X86) insert_lane(s *Selector, v *ir.Value, to i64) void {
+	vector := v.operand(0)
+	value := v.operand(1)
+	index := v.operand(2).int_value()
+	size := i64(value.ty().size())
+	if index == 0 && vector.is_undef() {
+		if is_vector_type(value.ty()) {
+			s.copy(to, s.use(value))
+		} else {
+			s.add(&Inst{op: x_to_vector, size: max(size, 4), dst: to, b: s.use(value)})
+		}
+		return
+	}
+	if size != 8 {
+		panic("an insertion into a vector")
+	}
+	lane := s.mark(s.new_reg(true))
+	if is_vector_type(value.ty()) {
+		s.copy(lane, s.use(value))
+	} else {
+		s.add(&Inst{op: x_to_vector, size: 8, dst: lane, b: s.use(value)})
+	}
+	if index == 1 {
+		s.copy(to, s.use(vector))
+		s.add(&Inst{op: v_punpcklqdq, size: 16, dst: to, b: lane})
+	} else {
+		s.copy(to, lane)
+		upper := s.mark(s.new_reg(true))
+		s.add(&Inst{op: v_pshufd, size: 16, dst: upper, b: s.use(vector), has_imm: true, imm: 0xee})
+		s.add(&Inst{op: v_punpcklqdq, size: 16, dst: to, b: upper})
+	}
+}
+
+fn (x *X86) extract_lane(s *Selector, v *ir.Value, to i64) void {
+	from := s.use(v.operand(0))
+	index := v.operand(1).int_value()
+	size := i64(v.ty().size())
+	if index != 0 {
+		lane := s.mark(s.new_reg(true))
+		if size == 8 {
+			s.add(&Inst{op: v_pshufd, size: 16, dst: lane, b: from, has_imm: true, imm: 0xee})
+		} else {
+			s.copy(lane, from)
+			s.add(&Inst{op: v_psrldq, size: 16, dst: lane, has_imm: true, imm: index * size})
+		}
+		from = lane
+	}
+	if is_vector_type(v.ty()) {
+		s.copy(to, from)
+	} else {
+		s.add(&Inst{op: x_from_vector, size: max(size, 4), dst: to, b: from})
+	}
+}
+
+// Conversions.
+
+fn (x *X86) convert(s *Selector, v *ir.Value, to i64) void {
+	from := v.operand(0)
+	t := v.ty()
+	size := i64(t.size())
+	switch v.opcode() {
+	case .zext:
+		if t.is_vector() {
+			s.copy(to, s.use(from)) // for a sum of bytes, see reduce_add
+			return
+		}
+		x.extend(s, to, from, false)
+	case .sext:
+		if t.is_vector() {
+			s.copy(to, s.use(from)) // The lanes of a comparison have all bits set.
+			return
+		}
+		x.extend(s, to, from, true)
+	case .trunc: // to a truth value
+		s.copy(to, s.use(from))
+		s.add(&Inst{op: x_and, size: 4, dst: to, has_imm: true, imm: 1})
+	case .bitcast:
+		if is_mask(from.ty()) {
+			if from.is_op(.icmp) && from.predicate() == .slt && from.operand(1).is_zero() {
+				from = from.operand(0) // The signs are the mask.
+			}
+			s.add(&Inst{op: x_movmskb, size: 4, dst: to, b: s.use(from)})
+		} else if is_vector_type(t) {
+			s.add(&Inst{op: x_to_vector, size: max(size, 4), dst: to, b: s.use(from)})
+		} else {
+			s.add(&Inst{op: x_from_vector, size: max(size, 4), dst: to, b: s.use(from)})
+		}
+	case .fpext, .fptrunc:
+		op := v_cvtss2sd
+		if v.opcode() == .fptrunc {
+			op = v_cvtsd2ss
+		}
+		s.add(x.vector_operand(s, &Inst{op: op, size: 16, dst: to}, from))
+	case .si_to_fp:
+		s.add(&Inst{op: x_int_to_float, size: size, imm: 8, dst: to, b: x.extended(s, from, true)})
+	case .ui_to_fp:
+		if from.ty().int_width() < 64 {
+			s.add(&Inst{op: x_int_to_float, size: size, imm: 8, dst: to, b: x.extended(s, from, false)})
+			return
+		}
+		x.unsigned_to_float(s, s.use(from), to, size)
+	case .fp_to_si:
+		s.add(&Inst{op: x_float_to_int, size: i64(from.ty().size()), imm: 8, dst: to, b: s.use(from)})
+	case .fp_to_ui:
+		if t.int_width() < 64 {
+			s.add(&Inst{op: x_float_to_int, size: i64(from.ty().size()), imm: 8, dst: to, b: s.use(from)})
+			return
+		}
+		// Numbers from 2^63 are converted without that part.
+		wide := s.use(from)
+		if !from.ty().is_double() {
+			wide = s.mark(s.new_reg(true))
+			s.add(&Inst{op: v_cvtss2sd, size: 16, dst: wide, b: s.use(from)})
+		}
+		small := s.mark(s.new_reg(false))
+		s.add(&Inst{op: x_float_to_int, size: 8, imm: 8, dst: small, b: wide})
+		less := s.mark(s.new_reg(true))
+		s.copy(less, wide)
+		limit := v.ty().context().double_type().real(9223372036854775808.0)
+		s.add(&Inst{op: v_subsd, size: 16, dst: less, sym: s.mach.pool_constant(limit), is_mem: true})
+		large := s.mark(s.new_reg(false))
+		s.add(&Inst{op: x_float_to_int, size: 8, imm: 8, dst: large, b: less})
+		sign := s.mark(s.new_reg(false))
+		s.copy(sign, small)
+		s.add(&Inst{op: x_sar, size: 8, dst: sign, has_imm: true, imm: 63})
+		s.add(&Inst{op: x_and, size: 8, dst: sign, b: large})
+		s.copy(to, small)
+		s.add(&Inst{op: x_or, size: 8, dst: to, b: sign})
+	default:
+		panic("a conversion")
+	}
+}
+
+fn (x *X86) unsigned_to_float(s *Selector, from i64, to i64, size i64) void {
+	// A number with the highest bit set is halved, with its lowest bit kept for
+	// the rounding, and the result is doubled.
+	half := s.mark(s.new_reg(false))
+	low := s.mark(s.new_reg(false))
+	s.copy(half, from)
+	s.add(&Inst{op: x_shr, size: 8, dst: half, has_imm: true, imm: 1})
+	s.copy(low, from)
+	s.add(&Inst{op: x_and, size: 4, dst: low, has_imm: true, imm: 1})
+	s.add(&Inst{op: x_or, size: 8, dst: half, b: low})
+	s.add(&Inst{op: x_test, size: 8, a: from, b: from})
+	number := s.mark(s.new_reg(false))
+	s.copy(number, from)
+	s.add(&Inst{op: x_cmov, size: 8, dst: number, b: half, cond: cc_negative})
+	single := s.mark(s.new_reg(true))
+	s.add(&Inst{op: x_int_to_float, size: size, imm: 8, dst: single, b: number})
+	double := s.mark(s.new_reg(true))
+	s.copy(double, single)
+	op := v_addss
+	if size == 8 {
+		op = v_addsd
+	}
+	s.add(&Inst{op: op, size: 16, dst: double, b: single})
+	bits := s.mark(s.new_reg(false))
+	double_bits := s.mark(s.new_reg(false))
+	s.add(&Inst{op: x_from_vector, size: 8, dst: bits, b: single})
+	s.add(&Inst{op: x_from_vector, size: 8, dst: double_bits, b: double})
+	s.add(&Inst{op: x_test, size: 8, a: from, b: from})
+	s.add(&Inst{op: x_cmov, size: 8, dst: bits, b: double_bits, cond: cc_negative})
+	s.add(&Inst{op: x_to_vector, size: 8, dst: to, b: bits})
+}
+
+pub fn (x *X86) instruction(s *Selector, v *ir.Value) void {
+	switch v.opcode() {
+	case .load:
+		if v.is_volatile() || s.is_needed(v) {
+			x.load(s, v)
+		}
+		return
+	case .store:
+		x.store(s, v)
+		return
+	case .call:
+		s.call(v)
+		return
+	case .fence:
+		if v.ordering() == .sequentially_consistent {
+			s.add(&Inst{op: x_mfence})
+		}
+		return
+	case .cmp_xchg:
+		size := i64(v.operand(1).ty().size())
+		old := s.use(v.operand(1))
+		inst := (&Inst{op: x_cmpxchg, size: size, a: s.use(v.operand(2))}).at(s.address(v.operand(0), size))
+		inst.uses = reg_bit(rax)
+		inst.defs = reg_bit(rax)
+		s.copy(rax, old)
+		s.add(inst)
+		if to, is_used := s.result(v, 0); is_used {
+			s.copy(to, rax)
+		}
+		if to, is_used := s.result(v, 1); is_used {
+			x.set_condition(s, to, cc_equal)
+		}
+		return
+	case .atomic_rmw:
+		size := i64(v.ty().size())
+		value := v.operand(1)
+		if v.atomic_op() == .add && !s.is_needed(v) {
+			inst := &Inst{op: x_alu_store, size: size, is_locked: true}
+			if number, ok := s.constant_bits(value, 0); ok && fits_i32(number) {
+				inst.has_imm = true
+				inst.imm = number
+			} else {
+				inst.a = s.use(value)
+			}
+			s.add(inst.at(s.address(v.operand(0), size)))
+			return
+		}
+		both := s.mark(s.new_reg(false))
+		s.copy(both, s.use(value))
+		inst := &Inst{op: x_xchg, size: size, dst: both}
+		if v.atomic_op() == .add {
+			inst.op = x_xadd
+		}
+		s.add(inst.at(s.address(v.operand(0), size)))
+		if to, is_used := s.result(v, 0); is_used {
+			if size < 4 {
+				s.add(&Inst{op: op_zext, size: size, dst: to, b: both})
+			} else {
+				if size == 4 {
+					s.add(&Inst{op: op_zext, size: size, dst: to, b: both})
+				} else {
+					s.copy(to, both)
+				}
+			}
+		}
+		return
+	case .alloca, .extract_value, .insert_value, .freeze, .ptr_to_int, .int_to_ptr:
+		return
+	default:
+	}
+	if !s.is_needed(v) {
+		return
+	}
+	to := s.first[v.slot()]
+	switch v.opcode() {
+	case .gep:
+		s.gep(v, to)
+	case .icmp:
+		if v.operand(0).ty().is_vector() {
+			x.compare_vectors(s, v, to)
+			return
+		}
+		x.set_condition(s, to, x.condition(s, v))
+	case .fcmp:
+		x.set_condition(s, to, x.condition(s, v))
+	case .select:
+		x.select(s, v)
+	case .trunc, .zext, .sext, .bitcast, .fpext, .fptrunc, .si_to_fp, .ui_to_fp, .fp_to_si, .fp_to_ui:
+		if v.ty().is_integer() && v.ty().int_width() > 64 {
+			s.copy(to, x.extended(s, v.operand(0), v.opcode() == .sext))
+			s.mark(to)
+			if s.used[to + 1 - last_physical - 1] {
+				s.copy(to + 1, to)
+				if v.opcode() == .sext {
+					s.add(&Inst{op: x_sar, size: 8, dst: to + 1, has_imm: true, imm: 63})
+				} else {
+					s.add(&Inst{op: op_constant, size: 8, dst: to + 1, has_imm: true})
+				}
+			}
+			return
+		}
+		x.convert(s, v, to)
+	case .fneg:
+		from := v.operand(0)
+		t := v.ty()
+		s.copy(to, s.use(from))
+		sign := t.real_bits(u64(1) << (t.size() * 8 - 1))
+		mask := s.use(sign)
+		s.add(&Inst{op: v_pxor, size: 16, dst: to, b: mask})
+	case .shuffle:
+		x.shuffle(s, v, to)
+	case .insert_lane:
+		x.insert_lane(s, v, to)
+	case .extract_lane:
+		x.extract_lane(s, v, to)
+	default:
+		x.binary(s, v, to)
+	}
+}

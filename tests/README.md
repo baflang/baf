@@ -10,7 +10,7 @@ as there are CPUs. CI runs the same (`.github/workflows/test.yml`).
 
 | Package                   | What it covers                                                            |
 |---------------------------|---------------------------------------------------------------------------|
-| `compiler/...`            | the lexer, parser, type checker, code generation and manifests            |
+| `compiler/...`            | the lexer, parser, type checker, code generation, optimizer, backends, linker and manifests |
 | `std/...`                 | the standard library and the runtime                                      |
 | `tests/std_profiles`      | the standard library again, in the profile that `baf test` was not run in |
 | `tests/compile_errors`    | programs that must fail to compile, and the errors they report            |
@@ -196,7 +196,7 @@ which certificate the shim presents, so the shim ignores
 ### Conformance in CI
 
 The `tls-conformance` job in [test.yml](../.github/workflows/test.yml) builds
-Baf with LLVM 23 on Alpine Linux and runs both full baseline checks on
+Baf on Alpine Linux and runs both full baseline checks on
 pushes to `master` or `main`, pull requests and manual workflow runs. The
 job uploads the two JSON results and BoGo's log as the `tls-conformance`
 artifact, including on failure. Run `python3 tools/test_conformance.py` for

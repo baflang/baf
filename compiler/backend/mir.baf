@@ -1,0 +1,431 @@
+//! Turns the IR into machine code: it selects instructions, allocates
+//! registers, lays out frames and encodes the result into an object file.
+
+import "baf/compiler/ir"
+
+// A register. 0 is none, those up to last_physical are the machine's, and the
+// others are virtual, of which a function has as many as it needs.
+type Reg = i64
+
+const no_reg i64 = 0
+const last_physical i64 = 64
+const first_vector i64 = 33 // Vector registers follow the general ones.
+
+fn is_virtual(r i64) bool {
+	return r > last_physical
+}
+
+fn is_physical(r i64) bool {
+	return r > 0 && r <= last_physical
+}
+
+fn is_vector_register(r i64) bool {
+	return r >= first_vector && r <= last_physical
+}
+
+// Returns the bit of a physical register in a set of them.
+fn reg_bit(r i64) u64 {
+	return u64(1) << u64(r - 1)
+}
+
+// Which registers an instruction reads and writes, besides those of its address.
+const def_dst u16 = 1
+const use_dst u16 = 2 // the instruction changes dst
+const use_a u16 = 4
+const use_b u16 = 8
+const tied_a u16 = 16 // dst has to be the same register as a
+const commutes u16 = 32
+const is_pure_op u16 = 64 // can go if nothing uses dst
+const can_load_b u16 = 128 // b can be in memory
+const sets_flags u16 = 256
+const early_dst u16 = 512 // dst is written before the operands are read
+
+// The operations of all machines. Those of one machine have higher numbers.
+const op_none i64 = 0
+const op_copy i64 = 1 // dst = a
+const op_use i64 = 2 // keeps a until here
+const op_jump i64 = 3 // to target
+const op_branch i64 = 4 // to target if cond holds, else to other
+const op_call i64 = 5 // of sym, or of a
+const op_ret i64 = 6
+const op_reload i64 = 7 // dst = the stack slot imm
+const op_spill i64 = 8 // the stack slot imm = a
+const op_constant i64 = 9 // dst = imm
+const op_address i64 = 10 // dst = the address of the operand in memory
+const op_trap i64 = 11
+const op_jump_table i64 = 12 // to the block of table at a
+const op_opaque i64 = 13 // dst = a, which stays in this order
+const op_asm i64 = 14 // the assembly in text
+const first_machine_op i64 = 16 // Each machine says itself what these read and write.
+const op_load i64 = 16 // extends with zeros to 64 bits
+const op_load_signed i64 = 17 // extends to 64 bits
+const op_zext i64 = 18
+const op_sext i64 = 19
+const op_store i64 = 20 // of a or the immediate
+const op_load_vector i64 = 21 // 4 bytes or more
+const op_store_vector i64 = 22
+
+type Inst struct {
+	op          i64
+	size        i64 // of the operation, in bytes
+	cond        i64
+	dst         i64
+	a           i64
+	b           i64
+	// An operand in memory: base + index * scale + disp, or sym + disp, or a stack slot.
+	base        i64
+	index       i64
+	scale       i64
+	disp        i64
+	sym         *ir.Value
+	name        str // of a symbol without a value
+	slot        i64 // a stack slot plus 1, or 0
+	is_mem      bool
+	keeps_flags bool // The conditions are still needed after it.
+	is_tls      bool
+	is_spill    bool // The place is one of the register allocator.
+	is_locked   bool // of an atomic operation
+	keep        bool // even if nothing uses the result
+	has_imm     bool
+	imm         i64
+	target      *MBlock
+	other       *MBlock
+	table       []*MBlock
+	// The physical registers that the instruction uses, sets and clobbers, as sets.
+	uses        u64
+	defs        u64
+	kills       u64
+	text        str // of assembly
+	loc         *ir.Metadata
+	pos         i64 // in the order of the function
+	// Instructions that the register allocator adds.
+	prior       *Inst // the last one before this
+	later       *Inst // the last one after this
+	chain       *Inst // the one added before it, if it was added
+	home        *Home // the place in memory that it uses
+}
+
+type MBlock struct {
+	insts         []*Inst
+	number        i64
+	preds         []*MBlock
+	succs         []*MBlock
+	from          i64 // the position of its first instruction
+	to            i64 // the position after its last one
+	depth         i64 // how many loops it is in
+	weight        f64 // how often it runs, compared to the entry
+	loop          *MLoop // the innermost one
+	live_in       []u64
+	live_out      []u64
+	offset        i64 // of its code
+	place         i64 // the offset with the jumps
+	first_stretch i64 // the number of the first jump in it
+	is_cold       bool
+	// Whether it is aligned as the start of a loop.
+	is_aligned    bool
+}
+
+type MLoop struct {
+	header *MBlock
+	outer  *MLoop
+	blocks []*MBlock
+	depth  i64
+}
+
+// A place in the frame.
+type StackSlot struct {
+	size    i64
+	align   i64
+	offset  i64 // from the frame pointer, once it is known
+	is_used bool
+}
+
+type VirtualReg struct {
+	is_vector bool
+	// The instruction that computes the value anew, if that takes no register.
+	remake    *Inst
+}
+
+type MFunc struct {
+	value        *ir.Value
+	mach         *Machine
+	blocks       []*MBlock
+	regs         []VirtualReg // by number, less last_physical + 1
+	slots        []StackSlot
+	places       map[*ir.Value]i64 // the numbers of the slots that allocas are
+	frame_size   i64
+	vector_bytes i64 // how much of the vector registers it uses
+	arg_bytes    i64 // of the arguments that the function gets on the stack
+	out_bytes    i64 // of those that its calls pass
+	saved_set    u64 // the registers that it has to preserve
+	has_calls    bool
+	is_checked   bool // It checks for space on the stack.
+}
+
+fn (f *MFunc) new_reg(is_vector bool) i64 {
+	f.regs = append(f.regs, VirtualReg{is_vector: is_vector})
+	return last_physical + len(f.regs)
+}
+
+fn (f *MFunc) info(r i64) *VirtualReg {
+	return &f.regs[r - last_physical - 1]
+}
+
+fn (f *MFunc) is_vector(r i64) bool {
+	if is_virtual(r) {
+		return f.regs[r - last_physical - 1].is_vector
+	}
+	return is_vector_register(r)
+}
+
+fn (f *MFunc) new_slot(size i64, align i64) i64 {
+	f.slots = append(f.slots, StackSlot{size: size, align: align})
+	return len(f.slots) - 1
+}
+
+fn (f *MFunc) flags(inst *Inst) u16 {
+	switch inst.op {
+	case op_copy, op_opaque:
+		return def_dst | use_a
+	case op_use, op_call, op_spill, op_jump_table, op_branch:
+		return use_a
+	case op_reload, op_constant, op_address:
+		return def_dst | is_pure_op
+	default:
+		if inst.op >= first_machine_op {
+			return f.mach.isa.op_flags(inst.op)
+		}
+		return 0
+	}
+}
+
+// Connects the blocks by where their last instructions go.
+fn (f *MFunc) connect() void {
+	for i, block := range f.blocks {
+		block.number = i
+		block.preds = nil
+		block.succs = nil
+	}
+	link := (from *MBlock, to *MBlock) void => {
+		for _, known := range from.succs {
+			if known == to {
+				return
+			}
+		}
+		from.succs = append(from.succs, to)
+		to.preds = append(to.preds, from)
+	}
+	for _, block := range f.blocks {
+		if len(block.insts) == 0 {
+			continue
+		}
+		last := block.insts[len(block.insts) - 1]
+		if last.target != nil {
+			link(block, last.target)
+		}
+		if last.other != nil {
+			link(block, last.other)
+		}
+		for _, to := range last.table {
+			link(block, to)
+		}
+	}
+}
+
+// Finds the loops, and from them how often each block runs. The blocks have to
+// be in an order in which each comes after one that leads to it.
+fn (f *MFunc) find_loops() void {
+	count := len(f.blocks)
+	parents := make([]i64, count)
+	for i := range parents {
+		parents[i] = -1
+		f.blocks[i].loop = nil
+		f.blocks[i].depth = 0
+	}
+	if count == 0 {
+		return
+	}
+	order := f.postorder()
+	rank := make([]i64, count)
+	for i, block := range order {
+		rank[block.number] = i // higher is earlier
+	}
+	parents[0] = 0
+	for is_changed := true; is_changed; {
+		is_changed = false
+		for i := len(order) - 1; i >= 0; i-- {
+			block := order[i]
+			if block.number == 0 {
+				continue
+			}
+			parent := -1
+			for _, from := range block.preds {
+				if parents[from.number] < 0 {
+					continue
+				}
+				other := from.number
+				if parent < 0 {
+					parent = other
+					continue
+				}
+				for parent != other {
+					if rank[parent] < rank[other] {
+						parent = parents[parent]
+					} else {
+						other = parents[other]
+					}
+				}
+			}
+			if parents[block.number] != parent {
+				parents[block.number] = parent
+				is_changed = true
+			}
+		}
+	}
+	dominates := (x i64, y i64) bool => {
+		for rank[y] < rank[x] {
+			y = parents[y]
+		}
+		return x == y
+	}
+	// Outer loops have earlier headers, and so come first.
+	for i := len(order) - 1; i >= 0; i-- {
+		header := order[i]
+		var stack []*MBlock
+		for _, from := range header.preds {
+			if parents[from.number] >= 0 && dominates(header.number, from.number) {
+				stack = append(stack, from)
+			}
+		}
+		if len(stack) == 0 {
+			continue
+		}
+		loop := &MLoop{header: header, outer: header.loop, depth: header.depth + 1}
+		header.loop = loop
+		header.depth = loop.depth
+		loop.blocks = append(loop.blocks, header)
+		for len(stack) > 0 {
+			block := stack[len(stack) - 1]
+			stack = stack[:len(stack) - 1]
+			if block.loop == loop || parents[block.number] < 0 {
+				continue
+			}
+			block.loop = loop
+			block.depth = loop.depth
+			loop.blocks = append(loop.blocks, block)
+			for _, from := range block.preds {
+				stack = append(stack, from)
+			}
+		}
+	}
+	f.estimate_weights(order)
+}
+
+const loop_times f64 = 10.0
+
+// Estimates how often each block runs. A loop runs ten times, and the ways out
+// of a block are equally likely, but for those into cold code and out of a loop.
+fn (f *MFunc) estimate_weights(order []*MBlock) void {
+	rank := make([]i64, len(f.blocks))
+	exits := map[*MLoop]f64{}
+	for i, block := range order {
+		block.weight = 0.0
+		rank[block.number] = i
+		for _, to := range block.succs {
+			if loop := left_loop(block, to); loop != nil && !to.is_cold {
+				exits[loop] += 1.0
+			}
+		}
+	}
+	if len(order) > 0 {
+		order[len(order) - 1].weight = 1.0
+	}
+	for i := len(order) - 1; i >= 0; i-- {
+		block := order[i]
+		if block.loop != nil && block.loop.header == block {
+			block.weight = smaller(block.weight * loop_times, 1.0e9)
+		}
+		// What leaves a loop is as much as what enters it.
+		left := block.weight
+		inside := 0.0
+		for _, to := range block.succs {
+			if to.is_cold && !block.is_cold {
+				to.weight += block.weight * 0.0001
+				continue
+			}
+			loop := left_loop(block, to)
+			if loop == nil {
+				inside += 1.0
+				continue
+			}
+			part := smaller(loop.header.weight / loop_times / exits[loop], block.weight * 0.5)
+			to.weight += part
+			left -= part
+			if left < 0.0 {
+				left = 0.0
+			}
+		}
+		for _, to := range block.succs {
+			if !(to.is_cold && !block.is_cold) && left_loop(block, to) == nil && rank[to.number] < i {
+				to.weight += left / inside
+			}
+		}
+	}
+}
+
+fn smaller(x f64, y f64) f64 {
+	if x < y {
+		return x
+	}
+	return y
+}
+
+// Returns the outermost loop that a jump leaves, or nil.
+fn left_loop(from *MBlock, to *MBlock) *MLoop {
+	var out *MLoop = nil
+	for at := from.loop; at != nil && !at.contains(to.loop); at = at.outer {
+		out = at
+	}
+	return out
+}
+
+type BlockVisit struct {
+	block *MBlock
+	next  i64
+}
+
+fn (f *MFunc) postorder() []*MBlock {
+	seen := make([]bool, len(f.blocks))
+	order := make([]*MBlock, 0, len(f.blocks))
+	seen[0] = true
+	stack := []BlockVisit{BlockVisit{block: f.blocks[0]}}
+	for len(stack) > 0 {
+		top := &stack[len(stack) - 1]
+		if top.next == len(top.block.succs) {
+			order = append(order, top.block)
+			stack = stack[:len(stack) - 1]
+			continue
+		}
+		next := top.block.succs[top.next]
+		top.next++
+		if !seen[next.number] {
+			seen[next.number] = true
+			stack = append(stack, BlockVisit{block: next})
+		}
+	}
+	return order
+}
+
+fn min(a i64, b i64) i64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+fn max(a i64, b i64) i64 {
+	if a > b {
+		return a
+	}
+	return b
+}

@@ -1,0 +1,435 @@
+// The layout of the program and the file itself.
+
+type ProgramHeader struct {
+	kind   i64
+	flags  i64
+	at     i64
+	addr   i64
+	size   i64 // in the file
+	memory i64
+	align  i64
+}
+
+const load i64 = 1
+const readable i64 = 4
+const writable i64 = 2
+const executable i64 = 1
+
+// Returns the number of the segment that a section is in, which have different rights.
+fn segment_of(rank i64) i64 {
+	if rank < rank_code {
+		return 0
+	}
+	if rank < rank_protected {
+		return 1
+	}
+	if rank < rank_variables {
+		return 2
+	}
+	return 3
+}
+
+const segment_rights [4]i64 = [4]i64{readable, readable | executable, readable | writable, readable | writable}
+
+// Gives everything its address and its place in the file.
+fn (l *Linker) lay_out() []ProgramHeader {
+	var is_used [4]bool
+	is_used[0] = true
+	count := 3 // for the headers themselves, what can be read, and the stack
+	has_notes := false
+	has_thread_variables := false
+	for _, out := range l.outputs {
+		if out.rank >= rank_unloaded {
+			continue
+		}
+		if segment := segment_of(out.rank); !is_used[segment] {
+			is_used[segment] = true
+			count++
+			if segment == 2 {
+				count++ // what is protected
+			}
+		}
+		if out.kind == kind_note && !has_notes {
+			has_notes = true
+			count++
+		}
+		if out.flags & flag_tls != 0 {
+			l.tls_align = max(l.tls_align, out.align)
+			if !has_thread_variables {
+				has_thread_variables = true
+				count++
+			}
+		}
+		l.page = max(l.page, out.align)
+	}
+	if l.dynamic != nil {
+		count += 2
+	}
+	if l.frame_table != nil {
+		count++
+	}
+
+	offset := 64 + count * 56
+	addr := image_base + offset
+	loads := []ProgramHeader{ProgramHeader{
+		kind: load, flags: readable, addr: image_base, size: offset, memory: offset, align: l.page,
+	}}
+	segment := 0
+	var thread ProgramHeader
+	var notes ProgramHeader
+	is_first_thread := true
+	protected := -1
+	for i, out := range l.outputs {
+		out.number = i + 1
+		if out.rank >= rank_unloaded {
+			offset = align_up(offset, out.align)
+			out.offset = offset
+			if out.kind != kind_nobits {
+				offset += out.size
+			}
+			continue
+		}
+		align := out.align
+		if out.flags & flag_tls != 0 && is_first_thread {
+			align = l.tls_align
+		}
+		if next := segment_of(out.rank); next != segment {
+			segment = next
+			addr = align_up(addr, l.page) + offset % l.page
+			step := align_up(addr, align) - addr
+			addr += step
+			offset += step
+			if segment == 2 {
+				protected = len(loads)
+			}
+			loads = append(loads, ProgramHeader{
+				kind: load, flags: segment_rights[segment], at: offset, addr: addr, align: l.page,
+			})
+		}
+		at := align_up(addr, align)
+		out.addr = at
+		out.offset = offset + at - addr
+		is_thread_space := out.flags & flag_tls != 0 && out.kind == kind_nobits
+		if !is_thread_space {
+			offset += at - addr
+			if out.kind != kind_nobits {
+				offset += out.size
+			}
+			addr = at + out.size
+			last := &loads[len(loads) - 1]
+			last.memory = addr - last.addr
+			if out.kind != kind_nobits {
+				last.size = offset - last.at
+			}
+		}
+		if out.flags & flag_tls != 0 {
+			if is_first_thread {
+				is_first_thread = false
+				thread = ProgramHeader{kind: 7, flags: readable, at: out.offset, addr: at, align: l.tls_align}
+			}
+			thread.memory = at + out.size - thread.addr
+			if out.kind != kind_nobits {
+				thread.size = thread.memory
+			}
+		}
+		if out.kind == kind_note {
+			if notes.kind == 0 {
+				notes = ProgramHeader{kind: 4, flags: readable, at: out.offset, addr: at, align: out.align}
+			}
+			notes.size = at + out.size - notes.addr
+			notes.memory = notes.size
+			notes.align = max(notes.align, out.align)
+		}
+	}
+	l.end = addr
+	l.tls_start = thread.addr
+	l.tls_size = thread.memory
+	if protected >= 0 {
+		// The loader protects whole pages.
+		p := &loads[protected]
+		p.memory = align_up(p.addr + p.memory, l.page) - p.addr
+	}
+
+	at := 64
+	headers := []ProgramHeader{ProgramHeader{
+		kind: 6, flags: readable, at: at, addr: image_base + at, size: count * 56, memory: count * 56, align: 8,
+	}}
+	section_header := (kind i64, s *Section) void => {
+		size := s.size
+		headers = append(headers, ProgramHeader{
+			kind: kind, flags: readable, at: s.out.offset + s.at, addr: s.addr(), size: size, memory: size,
+			align: s.align,
+		})
+	}
+	if l.dynamic != nil {
+		section_header(3, l.dynamic.interp)
+	}
+	headers = append(headers, ...loads)
+	if has_thread_variables {
+		headers = append(headers, thread)
+	}
+	if l.dynamic != nil {
+		section_header(2, l.dynamic.table)
+		headers[len(headers) - 1].flags = readable | writable
+	}
+	if protected >= 0 {
+		p := loads[protected]
+		p.kind = 0x6474e552
+		p.flags = readable
+		p.align = 1
+		headers = append(headers, p)
+	}
+	if l.frame_table != nil {
+		section_header(0x6474e550, l.frame_table)
+	}
+	headers = append(headers, ProgramHeader{kind: 0x6474e551, flags: readable | writable})
+	if has_notes {
+		headers = append(headers, notes)
+	}
+	if len(headers) != count {
+		panic("the program has another number of headers than planned")
+	}
+	return headers
+}
+
+fn (l *Linker) write(headers []ProgramHeader) []u8 {
+	symbols, names, first_global := l.symbol_table()
+	section_names := new_names()
+	end := 0
+	for _, out := range l.outputs {
+		if out.kind != kind_nobits {
+			end = max(end, out.offset + out.size)
+		}
+		section_names.add(out.name)
+	}
+	for _, h := range headers {
+		end = max(end, h.at + h.size)
+	}
+	symbols_at := align_up(end, 8)
+	names_at := symbols_at + len(symbols)
+	section_names.add(".symtab")
+	section_names.add(".strtab")
+	section_names.add(".shstrtab")
+	section_names_at := names_at + len(names)
+	headers_at := align_up(section_names_at + len(section_names.data), 8)
+	count := len(l.outputs) + 4
+	data := make([]u8, headers_at + count * 64)
+
+	copy(data, "\x7fELF\x02\x01\x01")
+	put16(data, 16, 2)
+	put16(data, 18, l.machine)
+	put32(data, 20, 1)
+	put64(data, 24, l.address(l.entry))
+	put64(data, 32, 64)
+	put64(data, 40, headers_at)
+	put16(data, 52, 64)
+	put16(data, 54, 56)
+	put16(data, 56, len(headers))
+	put16(data, 58, 64)
+	put16(data, 60, count)
+	put16(data, 62, count - 1)
+	for i, h := range headers {
+		at := 64 + i * 56
+		put32(data, at, h.kind)
+		put32(data, at + 4, h.flags)
+		put64(data, at + 8, h.at)
+		put64(data, at + 16, h.addr)
+		put64(data, at + 24, h.addr)
+		put64(data, at + 32, h.size)
+		put64(data, at + 40, h.memory)
+		put64(data, at + 48, h.align)
+	}
+
+	for _, out := range l.outputs {
+		if out.kind == kind_nobits {
+			continue
+		}
+		place := data[out.offset:out.offset + out.size]
+		if out.flags & flag_exec != 0 && l.machine == machine_x86_64 {
+			for i := range place {
+				place[i] = 0xcc
+			}
+		}
+		for _, s := range out.sections {
+			if s.kind == kind_nobits || s.size == 0 {
+				continue
+			}
+			to := place[s.at:s.at + s.size]
+			copy(to, s.data)
+			if s.file != nil {
+				l.relocate(s, to)
+			}
+		}
+	}
+	l.relocate_frames(data)
+	l.write_tables(data)
+	if l.dynamic != nil {
+		l.write_dynamic(data)
+	}
+
+	copy(data[symbols_at:], symbols)
+	copy(data[names_at:], names)
+	copy(data[section_names_at:], section_names.data)
+	at := headers_at + 64
+	add := (name str, kind i64, flags u64, addr i64, offset i64, size i64, link i64, info i64, align i64, entry i64) void => {
+		put32(data, at, section_names.add(name))
+		put32(data, at + 4, kind)
+		put64(data, at + 8, i64(flags))
+		put64(data, at + 16, addr)
+		put64(data, at + 24, offset)
+		put64(data, at + 32, size)
+		put32(data, at + 40, link)
+		put32(data, at + 44, info)
+		put64(data, at + 48, align)
+		put64(data, at + 56, entry)
+		at += 64
+	}
+	for _, out := range l.outputs {
+		link, info := l.section_link(out)
+		add(out.name, out.kind, out.flags, out.addr, out.offset, out.size, link, info, out.align, out.entry)
+	}
+	add(".symtab", kind_symtab, 0, 0, symbols_at, len(symbols), count - 2, first_global, 8, 24)
+	add(".strtab", kind_strtab, 0, 0, names_at, len(names), 0, 0, 1, 0)
+	add(".shstrtab", kind_strtab, 0, 0, section_names_at, len(section_names.data), 0, 0, 1, 0)
+	return data
+}
+
+fn (l *Linker) section_link(out *Output) (i64, i64) {
+	d := l.dynamic
+	if d == nil {
+		return 0, 0
+	}
+	switch out.name {
+	case ".dynsym":
+		return d.names.out.number, 1
+	case ".dynamic":
+		return d.names.out.number, 0
+	case ".gnu.version_r":
+		return d.names.out.number, d.needs.info
+	case ".gnu.version", ".hash", ".rela.dyn":
+		return d.symbols.out.number, 0
+	case ".rela.plt":
+		return d.symbols.out.number, l.got_plt.out.number
+	default:
+		return 0, 0
+	}
+}
+
+// Fills in the addresses in .eh_frame.
+fn (l *Linker) relocate_frames(data []u8) void {
+	if l.eh_frame == nil {
+		return
+	}
+	start := l.eh_frame.out.offset + l.eh_frame.at
+	for _, f := range l.frames {
+		for i := range f.count {
+			r := f.section.rel(f.first + i)
+			// The entry moved, so the relocation applies to a section of its own.
+			r.at += f.out - f.at
+			to := data[start:start + l.eh_frame.size]
+			at := l.eh_frame.addr() + r.at
+			if l.machine == machine_x86_64 {
+				_ = l.relocate_x86(f.section, r, to, at)
+			} else {
+				l.relocate_arm(f.section, r, to, at)
+			}
+		}
+	}
+	if l.frame_table != nil {
+		l.write_frame_table(data)
+	}
+}
+
+fn (l *Linker) write_tables(data []u8) void {
+	for i, e := range l.got_symbols {
+		value := i64(0)
+		if e.sym.state != .shared || e.sym.has_address && !e.is_thread {
+			value = l.address(e.sym)
+			if e.is_thread {
+				value = l.thread_distance(value)
+			}
+		}
+		put64(data, l.got.out.offset + l.got.at + i * 8, value)
+	}
+	if l.plt == nil {
+		return
+	}
+	table_at := l.got_plt.out.offset + l.got_plt.at
+	if l.dynamic != nil {
+		put64(data, table_at, l.dynamic.table.addr())
+	}
+	for i, sym := range l.plt_symbols {
+		entry := l.got_plt.addr() + (i + 3) * 8
+		address := l.plt.addr() + i * size_of_plt_entry
+		at := l.plt.out.offset + l.plt.at + i * size_of_plt_entry
+		kind := x86_jump_slot
+		indirect := x86_irelative
+		if l.machine == machine_x86_64 {
+			write_x86_plt(data, at, entry, address)
+		} else {
+			write_arm_plt(data, at, entry, address)
+			kind = arm_jump_slot
+			indirect = arm_irelative
+		}
+		number := sym.number
+		addend := i64(0)
+		if sym.is_here() {
+			// The start of the program asks the function for the address to use.
+			kind = indirect
+			number = 0
+			addend = sym.section.addr() + sym.value
+		}
+		at = l.plt_relocations.out.offset + l.plt_relocations.at + i * 24
+		put64(data, at, entry)
+		put64(data, at + 8, number << 32 | kind)
+		put64(data, at + 16, addend)
+	}
+}
+
+// Returns the table of the program's symbols, their names, and the number of the first global one.
+fn (l *Linker) symbol_table() ([]u8, []u8, i64) {
+	names := new_names()
+	out := make([]u8, 24, 4096)
+	add := (sym *Symbol, binding i64) void => {
+		section := index_absolute
+		if sym.section != nil {
+			if sym.section.out == nil {
+				return
+			}
+			section = sym.section.out.number
+		} else if sym.state != .absolute {
+			section = 0
+		}
+		value := l.address(sym)
+		if sym.kind == sym_tls {
+			value -= l.tls_start
+		}
+		out = add32(out, names.add(sym.name))
+		other := i64(0)
+		if sym.is_hidden {
+			other = 2
+		}
+		out = append(out, u8(binding << 4) | sym.kind, u8(other))
+		out = add64(add64(add16(out, section), value), sym.size)
+	}
+	for _, file := range l.files {
+		for i, sym := range file.symbols {
+			if i == 0 || !sym.is_local || sym.name == "" || sym.kind == sym_section ||
+				sym.name[0] == '.' && len(sym.name) > 1 && sym.name[1] == 'L' || sym.state == .undefined {
+				continue
+			}
+			add(sym, 0)
+		}
+	}
+	first_global := len(out) / 24
+	for _, sym := range l.symbols {
+		if sym.is_here() || sym.number > 0 {
+			binding := 1
+			if sym.is_weak {
+				binding = 2
+			}
+			add(sym, binding)
+		}
+	}
+	return out, names.data, first_global
+}

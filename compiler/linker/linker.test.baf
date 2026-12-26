@@ -1,0 +1,93 @@
+import (
+	"baf/compiler/backend"
+	"baf/compiler/ir"
+	"baf/compiler/target"
+	"encoding/binary"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Writes an object file with a function that calls another one, or that only
+// returns if callee is empty.
+fn write_object(t *testing.T, path str, arch target.Arch, name str, callee str) void {
+	c := ir.new_context()
+	mod := c.new_module(name)
+	b := c.new_builder()
+	ty := ir.function_type(c.void_type(), nil)
+	func := mod.add_function(name, ty, .external)
+	// There is no runtime to go on with another stack segment.
+	func.add_attr(c.string_attr("baf-no-split-stack", ""))
+	b.at_end(c.add_block(func, "entry"))
+	if callee != "" {
+		b.call(mod.add_function(callee, ty, .external), nil, "")
+	}
+	b.ret_void()
+	m, err := backend.new_machine(arch, "generic", true)
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	data, object_err := m.object(mod)
+	if object_err != nil {
+		t.error(object_err.error())
+		return
+	}
+	if write_err := os.write_file(path, data, 0x1a4); write_err != nil {
+		t.error(write_err.error())
+	}
+}
+
+fn test_link(t *testing.T) void {
+	dir := t.temp_dir()
+	start := filepath.join(dir, "start.o")
+	other := filepath.join(dir, "other.o")
+	output := filepath.join(dir, "program")
+	for _, arch := range []target.Arch{.x86_64, .aarch64} {
+		write_object(t, start, arch, "_start", "other")
+		write_object(t, other, arch, "other", "")
+		job := &Job{arch: arch, inputs: []str{start, other}, output: output, is_static: true}
+		if err := link(job); err != nil {
+			t.error(err.error())
+			return
+		}
+		data, err := os.read_file(output)
+		if err != nil {
+			t.error(err.error())
+			return
+		}
+		order := binary.little_endian()
+		machine := 62
+		if arch == .aarch64 {
+			machine = 183
+		}
+		t.assert(str(data[:4]) == "\x7fELF" && order.u16(data[16:]) == 2 && i64(order.u16(data[18:])) == machine, "header")
+		t.assert(order.u64(data[24:]) != 0, "entry point")
+
+		job.inputs = []str{start}
+		missing := link(job)
+		t.assert(missing != nil && strings.contains(missing.error(), "other"), "a function that is missing")
+	}
+	write_object(t, start, .x86_64, "_start", "")
+	wrong := link(&Job{arch: .aarch64, inputs: []str{start}, output: output, is_static: true})
+	t.assert(wrong != nil && strings.contains(wrong.error(), "another architecture"), "an object for another machine")
+}
+
+fn test_damaged_inputs(t *testing.T) void {
+	dir := t.temp_dir()
+	path := filepath.join(dir, "input.o")
+	write_object(t, path, .x86_64, "_start", "")
+	good, err := os.read_file(path)
+	if err != nil {
+		t.error(err.error())
+		return
+	}
+	job := &Job{arch: .x86_64, inputs: []str{path}, output: filepath.join(dir, "program"), is_static: true}
+	for _, size := range []i64{0, 3, 40, 64, 100, len(good) - 1} {
+		if write_err := os.write_file(path, good[:size], 0x1a4); write_err != nil {
+			t.error(write_err.error())
+		}
+		t.assert(link(job) != nil, "part of an object file")
+	}
+}

@@ -1,0 +1,301 @@
+import (
+	"baf/compiler/target"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// What to link.
+pub type Job struct {
+	pub arch          target.Arch
+	pub inputs        []str // paths, and names of libraries after "-l"
+	pub search        []str // where libraries are
+	pub output        str
+	pub is_static     bool
+	pub loader        str // the path of the dynamic loader
+	pub strip_debug   bool
+	// The program calls libraries, whose code does not check for stack space.
+	// It runs on a stack that the system grows, so nothing has to check.
+	pub has_libraries bool
+}
+
+type Linker struct {
+	job             *Job
+	machine         i64
+	page            i64
+	files           []*File
+	libraries       []*File
+	sections        []*Section
+	symbols         []*Symbol
+	table           map[str]*Symbol
+	loaded          map[str]bool
+	groups          map[str]bool
+	by_name         map[str][]*Section
+	wanted          []*Symbol // of archives, whose members have to be loaded
+	marked          []*Section
+	exported        []*Symbol
+	problems        []str
+	missing_names   map[str]bool
+	entry           *Symbol
+	outputs         []*Output
+	eh_frames       []*Section
+	eh_frame        *Section
+	frames          []*Frame
+	frame_table     *Section
+	got             *Section
+	got_plt         *Section
+	plt             *Section
+	plt_relocations *Section
+	got_symbols     []GotEntry
+	plt_symbols     []*Symbol
+	dynamic         *DynamicSections
+	dynamic_symbols []*Symbol
+	copies          []*Symbol
+	has_init        bool
+	has_fini        bool
+	has_preinit     bool
+	edges           []Edge
+	tls_start       i64
+	tls_size        i64
+	tls_align       i64
+	end             i64
+}
+
+// Links an executable.
+pub fn link(job *Job) error {
+	l := &Linker{
+		job: job, machine: machine_x86_64, page: 4096, table: map[str]*Symbol{}, loaded: map[str]bool{},
+		groups: map[str]bool{}, by_name: map[str][]*Section{}, missing_names: map[str]bool{}, tls_align: 1,
+	}
+	if job.arch == .aarch64 {
+		l.machine = machine_aarch64
+		l.page = 65536 // Kernels use pages of 4, 16 or 64 KiB.
+	}
+	start := Symbol{name: "_start"}
+	l.entry = l.add(&start)
+	for _, input := range job.inputs {
+		if strings.has_prefix(input, "-l") {
+			if err := l.load_library(input[2:], false); err != nil {
+				return err
+			}
+		} else if err := l.load(input, false); err != nil {
+			return err
+		}
+	}
+	if job.has_libraries {
+		l.remove_stack_checks()
+	}
+	if !l.entry.is_here() {
+		l.fail("the program has no _start")
+	}
+	l.place_commons()
+	l.define_edges()
+	if err := l.failure(); err != nil {
+		return err
+	}
+	l.find_live()
+	l.define_bounds()
+	l.join_frames()
+	l.scan()
+	if err := l.failure(); err != nil {
+		return err
+	}
+	l.pool_strings()
+	l.make_tables()
+	l.make_outputs()
+	headers := l.lay_out()
+	l.set_edges()
+	data := l.write(headers)
+	if err := l.failure(); err != nil {
+		return err
+	}
+	// Another program may still run from the old file.
+	if info, err := os.stat(job.output); err == nil && info.mode & os.mode_type_mask == os.mode_regular {
+		_ = os.remove(job.output)
+	}
+	return os.write_file(job.output, data, 0x1ff)
+}
+
+fn (l *Linker) failure() error {
+	if len(l.problems) == 0 {
+		return nil
+	}
+	return errors.new(strings.join(l.problems, "\n"))
+}
+
+// Gives variables without a value places.
+fn (l *Linker) place_commons() void {
+	for _, sym := range l.symbols {
+		if sym.state == .common {
+			place := l.synthetic(".bss", kind_nobits, flag_alloc | flag_write, max(sym.value, 1))
+			place.size = sym.size
+			sym.section = place
+			sym.value = 0
+			sym.state = .defined
+			sym.kind = sym_object
+		}
+	}
+}
+
+const arm_check_start i64 = 0xd53bd050 // mrs x16, tpidr_el0
+const arm_check_load i64 = 0xf9403a10 // ldr x16, [x16, #112]
+const arm_skip_check i64 = 0x1400000b // b to the function's body
+
+// Makes functions run without the checks for stack space, which look at the
+// thread pointer. That belongs to the C library.
+fn (l *Linker) remove_stack_checks() void {
+	if l.machine == machine_x86_64 {
+		// A check that fails goes on with the body of the function.
+		from := l.table["__morestack"]
+		to := l.table["__morestack_non_split"]
+		if from != nil && to != nil && from.state == .defined && to.state == .defined {
+			from.section = to.section
+			from.value = to.value
+		}
+		return
+	}
+	for _, file := range l.files {
+		for _, sym := range file.symbols {
+			s := sym.section
+			if sym.kind != sym_func || s == nil || sym.file != file || sym.value + 8 > len(s.data) ||
+				sym.size < 44 {
+				continue
+			}
+			if get32(s.data, sym.value) == arm_check_start && get32(s.data, sym.value + 4) == arm_check_load {
+				put32(s.data, sym.value, arm_skip_check)
+			}
+		}
+	}
+}
+
+// A name that the linker defines: the start or the end of something.
+type Edge struct {
+	sym    *Symbol
+	output str
+	is_end bool
+}
+
+const edge_names [20]str = [20]str{
+	"__init_array_start", ".init_array", "__init_array_end", ".init_array", "__fini_array_start", ".fini_array",
+	"__fini_array_end", ".fini_array", "__preinit_array_start", ".preinit_array", "__preinit_array_end", ".preinit_array",
+	"__bss_start", ".bss", "_edata", ".data", "edata", ".data", "_etext", ".text",
+}
+
+fn (l *Linker) edge(name str, output str, is_end bool) void {
+	sym := l.table[name]
+	if sym != nil && (sym.state == .undefined || sym.state == .in_archive) {
+		sym.state = .absolute
+		sym.section = nil
+		sym.value = 0
+		sym.is_hidden = true
+		l.edges = append(l.edges, Edge{sym: sym, output: output, is_end: is_end})
+	}
+}
+
+fn (l *Linker) define_edges() void {
+	for i := 0; i < len(edge_names); i += 2 {
+		name := edge_names[i]
+		is_end := strings.has_suffix(name, "_end") || strings.has_prefix(name, "_e") || name == "edata"
+		l.edge(name, edge_names[i + 1], is_end)
+	}
+	l.edge("etext", ".text", true)
+	l.edge("__rela_iplt_start", ".rela.plt", false)
+	l.edge("__rela_iplt_end", ".rela.plt", l.job.is_static)
+	for _, name := range []str{
+		"_end", "end", "__ehdr_start", "__executable_start", "__dso_handle", "_GLOBAL_OFFSET_TABLE_",
+		"_TLS_MODULE_BASE_",
+	} {
+		l.edge(name, "", false)
+	}
+	if !l.job.is_static {
+		l.edge("_DYNAMIC", ".dynamic", false)
+	}
+}
+
+// Defines the names of the bounds of sections whose names are identifiers.
+fn (l *Linker) define_bounds() void {
+	for name, _ := range l.by_name {
+		l.edge("__start_" + name, name, false)
+		l.edge("__stop_" + name, name, true)
+	}
+}
+
+const image_base i64 = 0x200000
+
+fn (l *Linker) set_edges() void {
+	for _, e := range l.edges {
+		value := image_base
+		switch e.sym.name {
+		case "_end", "end":
+			value = l.end
+		case "_GLOBAL_OFFSET_TABLE_":
+			value = l.table_address()
+		case "_TLS_MODULE_BASE_":
+			value = l.tls_start
+		default:
+			if out := l.output(e.output); out != nil {
+				value = out.addr
+				if e.is_end {
+					value += out.size
+				}
+			}
+		}
+		e.sym.value = value
+	}
+}
+
+fn (l *Linker) output(name str) *Output {
+	for _, out := range l.outputs {
+		if out.name == name {
+			return out
+		}
+	}
+	return nil
+}
+
+fn (l *Linker) table_address() i64 {
+	if l.got_plt != nil && l.machine == machine_x86_64 {
+		return l.got_plt.addr()
+	}
+	if l.got != nil {
+		return l.got.addr()
+	}
+	return image_base
+}
+
+fn (l *Linker) make_tables() void {
+	is_dynamic := !l.job.is_static
+	if l.eh_frame != nil && l.job.has_libraries {
+		// Libraries in C++ find the handlers of exceptions through this table.
+		count := 0
+		for _, f := range l.frames {
+			if f.common != nil {
+				count++
+			}
+		}
+		l.frame_table = l.synthetic(".eh_frame_hdr", kind_progbits, flag_alloc, 4)
+		l.frame_table.size = 12 + count * 8
+	}
+	needs_table := false
+	for _, e := range l.edges {
+		needs_table = needs_table || e.sym.name == "_GLOBAL_OFFSET_TABLE_"
+	}
+	if len(l.got_symbols) > 0 || needs_table {
+		l.got = l.synthetic(".got", kind_progbits, flag_alloc | flag_write, 8)
+		l.got.size = len(l.got_symbols) * 8
+	}
+	if len(l.plt_symbols) > 0 {
+		l.plt = l.synthetic(".plt", kind_progbits, flag_alloc | flag_exec, 16)
+		l.plt.size = len(l.plt_symbols) * size_of_plt_entry
+		l.got_plt = l.synthetic(".got.plt", kind_progbits, flag_alloc | flag_write, 8)
+		l.got_plt.size = (len(l.plt_symbols) + 3) * 8
+		l.plt_relocations = l.synthetic(".rela.plt", kind_rela, flag_alloc, 8)
+		l.plt_relocations.entry = 24
+		l.plt_relocations.data = make([]u8, len(l.plt_symbols) * 24)
+		l.plt_relocations.size = len(l.plt_relocations.data)
+	}
+	if is_dynamic {
+		l.make_dynamic()
+	}
+}

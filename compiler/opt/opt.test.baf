@@ -1,0 +1,151 @@
+import (
+	"baf/compiler/ir"
+	"fmt"
+	"strings"
+	"testing"
+)
+
+// A function that is about to be optimized.
+type Case struct {
+	c     *ir.Context
+	mod   *ir.Module
+	b     *ir.Builder
+	func  *ir.Value
+	i8_t  *ir.Type
+	i64_t *ir.Type
+}
+
+fn new_case(result_bits i64) *Case {
+	c := ir.new_context()
+	t := &Case{c: c, mod: c.new_module("test"), b: c.new_builder(), i8_t: c.int_type(8), i64_t: c.int_type(64)}
+	ty := ir.function_type(c.int_type(result_bits), []*ir.Type{c.pointer_type(), t.i64_t, t.i64_t})
+	t.func = t.mod.add_function("f", ty, .external)
+	t.b.at_end(c.add_block(t.func, "entry"))
+	return t
+}
+
+fn (t *Case) optimized() str {
+	optimize(t.mod, Level{})
+	return t.mod.text()
+}
+
+fn (t *Case) byte_at(offset i64) *ir.Value {
+	return t.b.load(t.i8_t, t.b.offset(t.func.param(0), offset, ""), "")
+}
+
+// Builds a number from bytes, of which the first in the list is the lowest one.
+fn (t *Case) number_of(offsets []i64) *ir.Value {
+	out := t.i64_t.int(0)
+	for i, offset := range offsets {
+		byte := t.b.zext(t.byte_at(offset), t.i64_t, "")
+		out = t.b.or_of(out, t.b.shl(byte, t.i64_t.int(8 * i), ""), "")
+	}
+	return out
+}
+
+fn test_bytes_are_read_at_once(t *testing.T) void {
+	little := new_case(64)
+	little.b.ret(little.number_of([]i64{0, 1, 2, 3, 4, 5, 6, 7}))
+	text := little.optimized()
+	t.assert(strings.contains(text, "load i64") && !strings.contains(text, "load i8"), text)
+
+	big := new_case(64)
+	big.b.ret(big.number_of([]i64{3, 2, 1, 0}))
+	text = big.optimized()
+	t.assert(strings.contains(text, "load i32") && strings.contains(text, "@llvm.bswap.i32"), text)
+	t.assert(!strings.contains(text, "load i8"), text)
+
+	mixed := new_case(64)
+	mixed.b.ret(mixed.number_of([]i64{0, 2, 1, 3}))
+	text = mixed.optimized()
+	t.assert(strings.contains(text, "load i8"), text)
+}
+
+fn test_bytes_around_a_store_stay_apart(t *testing.T) void {
+	c := new_case(64)
+	low := c.b.zext(c.byte_at(0), c.i64_t, "")
+	c.b.store(c.i8_t.int(7), c.b.gep(c.i8_t, c.func.param(0), []*ir.Value{c.func.param(1)}, ""))
+	high := c.b.zext(c.byte_at(1), c.i64_t, "")
+	c.b.ret(c.b.or_of(low, c.b.shl(high, c.i64_t.int(8), ""), ""))
+	text := c.optimized()
+	t.assert(strings.contains(text, "load i8") && !strings.contains(text, "load i16"), text)
+}
+
+fn test_bytes_are_written_at_once(t *testing.T) void {
+	c := new_case(64)
+	for i := range 8 {
+		byte := c.b.trunc(c.b.lshr(c.func.param(1), c.i64_t.int(8 * i), ""), c.i8_t, "")
+		c.b.store(byte, c.b.offset(c.func.param(0), i, ""))
+	}
+	c.b.ret(c.i64_t.int(0))
+	text := c.optimized()
+	t.assert(strings.contains(text, "store i64") && !strings.contains(text, "store i8"), text)
+}
+
+// Builds `for i := first; i < last; i++ { sum = sum * 3 + i }`, which returns sum.
+fn (t *Case) count(first i64, last *ir.Value) void {
+	entry := t.b.block()
+	body := t.c.add_block(t.func, "body")
+	done := t.c.add_block(t.func, "done")
+	t.b.br(body)
+	t.b.at_end(body)
+	i := t.b.phi(t.i64_t, "i")
+	sum := t.b.phi(t.i64_t, "sum")
+	next_sum := t.b.add(t.b.mul(sum, t.i64_t.int(3), ""), i, "")
+	next := t.b.add(i, t.i64_t.int(1), "")
+	i.add_incoming(t.i64_t.int(first), entry)
+	i.add_incoming(next, body)
+	sum.add_incoming(t.i64_t.int(0), entry)
+	sum.add_incoming(next_sum, body)
+	t.b.cond_br(t.b.icmp(.slt, next, last, ""), body, done)
+	t.b.at_end(done)
+	t.b.ret(next_sum)
+}
+
+fn test_short_loops_are_written_out(t *testing.T) void {
+	for _, times := range []i64{1, 2, 7, 16} {
+		c := new_case(64)
+		c.count(0, c.i64_t.int(times))
+		sum := 0
+		for i := range times {
+			sum = sum * 3 + i
+		}
+		text := c.optimized()
+		t.assert(strings.contains(text, fmt.sprintf("ret i64 %d\n", sum)), text)
+	}
+	long := new_case(64)
+	long.count(0, long.i64_t.int(1000))
+	text := long.optimized()
+	t.assert(strings.contains(text, "phi i64"), text)
+}
+
+fn test_checks_that_hold_go_away(t *testing.T) void {
+	// if a < b { return a >= b }
+	c := new_case(1)
+	flag := c.c.int_type(1)
+	yes := c.c.add_block(c.func, "yes")
+	no := c.c.add_block(c.func, "no")
+	a := c.func.param(1)
+	b := c.func.param(2)
+	c.b.cond_br(c.b.icmp(.slt, a, b, ""), yes, no)
+	c.b.at_end(yes)
+	c.b.ret(c.b.icmp(.sge, a, b, ""))
+	c.b.at_end(no)
+	c.b.ret(flag.int(1))
+	text := c.optimized()
+	t.assert(!strings.contains(text, "icmp sge"), text)
+
+	// An unsigned comparison tells nothing about a signed one.
+	other := new_case(1)
+	yes = other.c.add_block(other.func, "yes")
+	no = other.c.add_block(other.func, "no")
+	a = other.func.param(1)
+	b = other.func.param(2)
+	other.b.cond_br(other.b.icmp(.ult, a, b, ""), yes, no)
+	other.b.at_end(yes)
+	other.b.ret(other.b.icmp(.slt, a, b, ""))
+	other.b.at_end(no)
+	other.b.ret(other.c.int_type(1).int(1))
+	text = other.optimized()
+	t.assert(strings.contains(text, "icmp slt") || strings.contains(text, "icmp sgt"), text)
+}

@@ -1,0 +1,713 @@
+// Encoding of instructions for AArch64.
+
+fn width_bit(size i64) i64 {
+	if size == 8 {
+		return 0x80000000
+	}
+	return 0
+}
+
+// Emits an instruction with up to three registers in the usual places.
+fn (e *Emitter) registers(word i64, d i64, n i64, m i64) void {
+	e.word32(word | m << 16 | n << 5 | d)
+}
+
+fn (e *Emitter) arm_constant(d i64, value i64) void {
+	if bits, ok := logical_bits(value, 8); ok && (value >> 16 != 0 && value >> 16 != -1) {
+		e.registers(0xb2000000 | bits, d, zero_number, 0)
+		return
+	}
+	zeros := 0
+	ones := 0
+	for i := range 4 {
+		part := value >> (16 * i) & 0xffff
+		if part == 0 {
+			zeros++
+		} else if part == 0xffff {
+			ones++
+		}
+	}
+	fill := 0
+	first := 0xd2800000 // movz
+	if ones > zeros {
+		fill = 0xffff
+		first = 0x92800000 // movn
+	}
+	is_first := true
+	for i := range 4 {
+		part := value >> (16 * i) & 0xffff
+		if part == fill && !(i == 3 && is_first) {
+			continue
+		}
+		if is_first {
+			e.word32(first | i << 21 | (part ^ fill) << 5 | d)
+			is_first = false
+		} else {
+			e.word32(0xf2800000 | i << 21 | part << 5 | d)
+		}
+	}
+}
+
+// Adds a number to a register. Large ones go through x17, or the result.
+fn (e *Emitter) add_number(size i64, d i64, n i64, value i64) void {
+	word := 0x11000000 | width_bit(size)
+	rest := value
+	if value < 0 {
+		word |= 0x40000000 // sub
+		rest = 0 - value
+	}
+	if rest == 0 && d == n {
+		return
+	}
+	if rest < 4096 {
+		e.registers(word | rest << 10, d, n, 0)
+	} else if rest < 1 << 24 {
+		e.registers(word | 1 << 22 | rest >> 12 << 10, d, n, 0)
+		if rest & 0xfff != 0 {
+			e.registers(word | (rest & 0xfff) << 10, d, d, 0)
+		}
+	} else {
+		e.arm_constant(17, value)
+		e.registers(0x8b206000, d, n, 17) // The form that takes the stack pointer.
+	}
+}
+
+fn (e *Emitter) arm_move(d i64, n i64) void {
+	if d == n {
+		return
+	}
+	if is_vector_register(d) {
+		e.registers(0x4ea01c00, number_of(d), number_of(n), number_of(n))
+	} else if d == arm_sp || n == arm_sp {
+		e.registers(0x91000000, number_of(d), number_of(n), 0)
+	} else {
+		e.registers(0xaa000000, number_of(d), zero_number, number_of(n))
+	}
+}
+
+// Returns the base register and the offset of an operand in memory.
+fn (e *Emitter) arm_place(inst *Inst) (i64, i64) {
+	if inst.slot > 0 {
+		return number_of(arm_sp), inst.disp + e.f.slots[inst.slot - 1].offset + e.below
+	}
+	return number_of(inst.base), inst.disp
+}
+
+// Emits a load or store, whose form with an offset in units of the size is given.
+fn (e *Emitter) arm_memory(word i64, size i64, t i64, inst *Inst) void {
+	base, disp := e.arm_place(inst)
+	unscaled := word & 0xfeffffff
+	if inst.index != 0 {
+		shifted := 0
+		if inst.scale > 1 {
+			shifted = 1 << 12
+		}
+		e.registers(unscaled | 0x206800 | shifted, t, base, number_of(inst.index))
+		return
+	}
+	if inst.has_symbol() {
+		kind := RelocKind.arm_low12_load8
+		switch size {
+		case 2:
+			kind = .arm_low12_load16
+		case 4:
+			kind = .arm_low12_load32
+		case 8:
+			kind = .arm_low12_load64
+		case 16:
+			kind = .arm_low12_load128
+		default:
+		}
+		e.symbol(inst, kind, disp)
+		e.registers(word, t, base, 0)
+		return
+	}
+	if disp >= 0 && disp % size == 0 && disp / size < 4096 {
+		e.registers(word | disp / size << 10, t, base, 0)
+	} else if disp >= -256 && disp < 256 {
+		e.registers(unscaled | (disp & 0x1ff) << 12, t, base, 0)
+	} else {
+		e.arm_constant(16, disp)
+		e.registers(unscaled | 0x206800, t, base, 16)
+	}
+}
+
+fn arm_load_word(size i64) i64 {
+	return 0x39400000 | log2(u64(size)) << 30
+}
+
+fn arm_vector_load_word(size i64) i64 {
+	if size == 16 {
+		return 0x3dc00000
+	}
+	return 0x3d400000 | log2(u64(size)) << 30
+}
+
+fn (e *Emitter) arm_address(inst *Inst) void {
+	d := number_of(inst.dst)
+	if inst.has_symbol() {
+		e.symbol(inst, .arm_page21, inst.disp)
+		e.word32(0x90000000 | d)
+		e.symbol(inst, .arm_low12_add, inst.disp)
+		e.registers(0x91000000, d, d, 0)
+		return
+	}
+	base, disp := e.arm_place(inst)
+	if inst.slot == 0 && inst.base == 0 {
+		base = zero_number
+	}
+	if inst.index == 0 {
+		if inst.slot == 0 && inst.base == 0 {
+			e.arm_constant(d, disp)
+		} else {
+			e.add_number(8, d, base, disp)
+		}
+		return
+	}
+	shift := log2(u64(max(inst.scale, 1)))
+	if inst.slot > 0 {
+		// The extended form of the addition, as it takes the stack pointer.
+		if shift <= 4 {
+			e.registers(0x8b206000 | shift << 10, d, base, number_of(inst.index))
+		} else {
+			e.registers(0x91000000, 17, base, 0)
+			e.registers(0x8b000000 | shift << 10, d, 17, number_of(inst.index))
+		}
+	} else {
+		e.registers(0x8b000000 | shift << 10, d, base, number_of(inst.index))
+	}
+	if disp != 0 {
+		e.add_number(8, d, d, disp)
+	}
+}
+
+const arm_logical [5]i64 = [5]i64{0x0b000000, 0x4b000000, 0x0a000000, 0x2a000000, 0x4a000000}
+
+fn (e *Emitter) arm_alu(inst *Inst) void {
+	size := max(inst.size, 4)
+	wide := width_bit(size)
+	d := number_of(inst.dst)
+	n := number_of(inst.a)
+	op := inst.op
+	if !inst.has_imm_b() {
+		word := 0
+		switch op {
+		case a_adds:
+			word = 0x2b000000
+		case a_subs:
+			word = 0x6b000000
+		case a_cmp:
+			word = 0x6b000000
+			d = zero_number
+		case a_tst:
+			word = 0x6a000000
+			d = zero_number
+		default:
+			word = arm_logical[op - a_add]
+		}
+		e.registers(word | wide | inst.scale << 10, d, n, number_of(inst.b))
+		return
+	}
+	value := inst.imm
+	switch op {
+	case a_add:
+		e.add_number(size, d, n, value)
+		if value == 0 && d == n && size == 4 {
+			e.registers(0x2a000000, d, zero_number, n)
+		}
+	case a_sub:
+		e.add_number(size, d, n, 0 - value)
+		if value == 0 && d == n && size == 4 {
+			e.registers(0x2a000000, d, zero_number, n)
+		}
+	case a_cmp:
+		word := 0x71000000 // subs
+		if value < 0 {
+			word = 0x31000000 // adds
+			value = 0 - value
+		}
+		if value >= 4096 {
+			word |= 1 << 22
+			value >>= 12
+		}
+		e.registers(word | wide | value << 10, zero_number, n, 0)
+	default:
+		bits, _ := logical_bits(value, size)
+		word := 0x12000000
+		switch op {
+		case a_orr:
+			word = 0x32000000
+		case a_eor:
+			word = 0x52000000
+		case a_tst:
+			word = 0x72000000
+			d = zero_number
+		default:
+		}
+		e.registers(word | wide | bits, d, n, 0)
+	}
+}
+
+// Emits a shift by an immediate, or an extension: bits from immr to imms.
+fn (e *Emitter) bitfield(is_signed bool, size i64, d i64, n i64, immr i64, imms i64) void {
+	word := 0x53000000
+	if is_signed {
+		word = 0x13000000
+	}
+	if size == 8 {
+		word |= 0x80400000
+	}
+	e.registers(word | immr << 16 | imms << 10, d, n, 0)
+}
+
+fn (e *Emitter) arm_shift(inst *Inst) void {
+	size := max(inst.size, 4)
+	d := number_of(inst.dst)
+	n := number_of(inst.a)
+	bits := size * 8
+	if !inst.has_imm_b() {
+		e.registers(0x1ac02000 | (inst.op - a_lsl) << 10 | width_bit(size), d, n, number_of(inst.b))
+		return
+	}
+	count := inst.imm
+	switch inst.op {
+	case a_lsl:
+		e.bitfield(false, size, d, n, (bits - count) % bits, bits - 1 - count)
+	case a_lsr:
+		e.bitfield(false, size, d, n, count, bits - 1)
+	case a_asr:
+		e.bitfield(true, size, d, n, count, bits - 1)
+	default:
+		word := 0x13800000
+		if size == 8 {
+			word = 0x93c00000
+		}
+		e.registers(word | count << 10, d, n, n)
+	}
+}
+
+// Changes a number in memory. Before Armv8.1 that takes a loop, which starts
+// again if something else wrote to the memory meanwhile.
+fn (x *Arm) update(e *Emitter, inst *Inst) void {
+	size := log2(u64(inst.size)) << 30
+	base := number_of(inst.base)
+	d := number_of(inst.dst)
+	b := number_of(inst.b)
+	if x.has_atomics {
+		if inst.op == a_compare_swap {
+			e.arm_move(inst.dst, inst.a)
+			e.registers(0x08e0fc00 | size, b, base, d) // casal
+			e.registers(0x6b000000 | width_bit(inst.size), zero_number, d, number_of(inst.a))
+		} else if inst.cond == 0 {
+			e.registers(0x38e08000 | size, d, base, b) // swpal
+		} else {
+			e.registers(0x38e00000 | size, d, base, b) // ldaddal
+		}
+		return
+	}
+	e.registers(0x085ffc00 | size, d, base, 0) // ldaxr
+	if inst.op == a_compare_swap {
+		e.registers(0x6b000000 | width_bit(inst.size), zero_number, d, number_of(inst.a))
+		e.word32(0x54000000 | 3 << 5 | arm_ne)
+	} else if inst.cond != 0 {
+		e.registers(0x0b000000 | width_bit(inst.size), 16, d, b)
+		b = 16
+	}
+	back := -2
+	if inst.op == a_compare_swap {
+		back = -4
+	} else if inst.cond != 0 {
+		back = -3
+	}
+	e.registers(0x0800fc00 | size, b, base, 17) // stlxr
+	e.word32(0x35000000 | (back & 0x7ffff) << 5 | 17) // cbnz
+}
+
+fn (x *Arm) encode(e *Emitter, inst *Inst) void {
+	size := inst.size
+	wide := width_bit(size)
+	d := number_of(inst.dst)
+	a := number_of(inst.a)
+	b := number_of(inst.b)
+	op := inst.op
+	if op >= a_neon {
+		word := neon_ops[op - a_neon].word | inst.imm
+		if neon_ops[op - a_neon].shape == neon_two || neon_ops[op - a_neon].shape == neon_tied {
+			e.registers(word, d, a, b)
+		} else {
+			e.registers(word, d, a, 0)
+		}
+		return
+	}
+	switch op {
+	case op_copy, op_opaque:
+		e.arm_move(inst.dst, inst.a)
+	case op_constant:
+		if is_vector_register(inst.dst) {
+			if inst.imm == 0 {
+				e.word32(0x4f00e400 | d)
+			} else {
+				e.word32(0x4f07e7e0 | d)
+			}
+		} else {
+			e.arm_constant(d, inst.imm)
+		}
+	case op_address:
+		e.arm_address(inst)
+	case a_page:
+		e.symbol(inst, .arm_page21, inst.disp)
+		e.word32(0x90000000 | d)
+	case op_reload:
+		if is_vector_register(inst.dst) {
+			e.arm_memory(arm_vector_load_word(16), 16, d, inst)
+		} else {
+			e.arm_memory(arm_load_word(8), 8, d, inst)
+		}
+	case op_spill:
+		if is_vector_register(inst.a) {
+			e.arm_memory(arm_vector_load_word(16) ^ 0x400000, 16, a, inst)
+		} else {
+			e.arm_memory(arm_load_word(8) ^ 0x400000, 8, a, inst)
+		}
+	case op_load:
+		e.arm_memory(arm_load_word(size), size, d, inst)
+	case op_load_signed:
+		if size == 8 {
+			e.arm_memory(arm_load_word(8), 8, d, inst)
+		} else {
+			e.arm_memory(arm_load_word(size) ^ 0xc00000, size, d, inst)
+		}
+	case op_store:
+		if inst.has_imm {
+			a = zero_number
+		}
+		e.arm_memory(arm_load_word(size) ^ 0x400000, size, a, inst)
+	case op_load_vector:
+		e.arm_memory(arm_vector_load_word(size), size, d, inst)
+	case op_store_vector:
+		e.arm_memory(arm_vector_load_word(size) ^ 0x400000, size, a, inst)
+	case a_load_acquire:
+		e.registers(0x08dffc00 | log2(u64(size)) << 30, d, number_of(inst.base), 0)
+	case a_store_release:
+		if inst.has_imm {
+			a = zero_number
+		}
+		e.registers(0x089ffc00 | log2(u64(size)) << 30, a, number_of(inst.base), 0)
+	case op_trap:
+		e.word32(0xd4200020) // brk #1
+	case op_call:
+		if inst.has_symbol() {
+			e.symbol(inst, .arm_call26, 0)
+			e.word32(0x94000000)
+		} else {
+			e.registers(0xd63f0000, 0, a, 0)
+		}
+	case op_jump_table:
+		for _, kind := range []RelocKind{.arm_page21, .arm_low12_add} {
+			e.relocs = append(e.relocs, Reloc{at: len(e.code), kind: kind, is_table: true, table: len(e.tables)})
+			if kind == .arm_page21 {
+				e.word32(0x90000010)
+			} else {
+				e.word32(0x91000210)
+			}
+		}
+		e.tables = append(e.tables, inst.table)
+		e.registers(0xf8607800, 16, 16, a) // ldr x16, [x16, a, lsl #3]
+		e.registers(0xd61f0000, 0, 16, 0)
+	case op_zext:
+		if size == 4 {
+			e.registers(0x2a000000, d, zero_number, b)
+		} else if size == 8 {
+			e.arm_move(inst.dst, inst.b)
+		} else {
+			e.bitfield(false, 4, d, b, 0, size * 8 - 1)
+		}
+	case op_sext:
+		if size == 8 {
+			e.arm_move(inst.dst, inst.b)
+		} else {
+			e.bitfield(true, 8, d, b, 0, size * 8 - 1)
+		}
+	case a_add, a_sub, a_and, a_orr, a_eor, a_adds, a_subs, a_cmp, a_tst:
+		e.arm_alu(inst)
+	case a_adc:
+		e.registers(0x1a000000 | wide, d, a, b)
+	case a_sbc:
+		e.registers(0x5a000000 | wide, d, a, b)
+	case a_mul:
+		e.registers(0x1b007c00 | wide, d, a, b)
+	case a_madd:
+		e.registers(0x1b000000 | wide | d << 10, d, a, b)
+	case a_msub:
+		e.registers(0x1b008000 | wide | d << 10, d, a, b)
+	case a_smulh:
+		e.registers(0x9b407c00, d, a, b)
+	case a_umulh:
+		e.registers(0x9bc07c00, d, a, b)
+	case a_sdiv:
+		e.registers(0x1ac00c00 | wide, d, a, b)
+	case a_udiv:
+		e.registers(0x1ac00800 | wide, d, a, b)
+	case a_lsl, a_lsr, a_asr, a_ror:
+		e.arm_shift(inst)
+	case a_neg:
+		e.registers(0x4b000000 | wide, d, zero_number, b)
+	case a_mvn:
+		e.registers(0x2a200000 | wide, d, zero_number, b)
+	case a_clz:
+		e.registers(0x5ac01000 | wide, d, b, 0)
+	case a_rbit:
+		e.registers(0x5ac00000 | wide, d, b, 0)
+	case a_rev:
+		if size == 8 {
+			e.registers(0xdac00c00, d, b, 0)
+		} else {
+			e.registers(0x5ac00800, d, b, 0)
+		}
+	case a_cset:
+		e.registers(0x9a800400 | (inst.cond ^ 1) << 12, d, zero_number, zero_number)
+	case a_csetm:
+		e.registers(0xda800000 | (inst.cond ^ 1) << 12, d, zero_number, zero_number)
+	case a_csel:
+		e.registers(0x9a800000 | inst.cond << 12, d, a, b)
+	case a_fcsel:
+		e.registers(0x1e600c00 | inst.cond << 12, d, a, b)
+	case a_update, a_compare_swap:
+		x.update(e, inst)
+	case a_barrier:
+		e.word32(inst.imm)
+	case a_hint:
+		e.word32(0xd503201f | inst.imm << 5)
+	case a_fcmp:
+		e.registers(0x1e202000 | wide >> 9, 0, a, b)
+	case a_to_vector:
+		if size == 8 {
+			e.registers(0x9e670000, d, b, 0)
+		} else {
+			e.registers(0x1e270000, d, b, 0)
+		}
+	case a_from_vector:
+		if size == 8 {
+			e.registers(0x9e660000, d, b, 0)
+		} else {
+			e.registers(0x1e260000, d, b, 0)
+		}
+	case a_int_to_float:
+		e.registers(0x9e220000 | inst.cond << 16 | wide >> 9, d, b, 0)
+	case a_float_to_int:
+		e.registers(0x9e380000 | inst.cond << 16 | wide >> 9, d, b, 0)
+	case a_fill:
+		e.word32(0x4f00e400 | (inst.imm >> 5 & 7) << 16 | (inst.imm & 31) << 5 | d)
+	case a_thread:
+		e.word32(0xd53bd040 | d)
+	case op_asm:
+		if inst.text != "svc #0" {
+			panic("inline assembly '" + inst.text + "'")
+		}
+		e.word32(0xd4000001)
+	default:
+		panic("an instruction without an encoding")
+	}
+}
+
+const max_unchecked_arm_frame i64 = 256
+
+// Compares the end of the frame with the limit of the stack, and continues on
+// another segment if it does not fit. The two words at the end are for the
+// runtime. The linker skips all this in programs that call libraries, so its
+// form has to stay the same.
+fn (x *Arm) prologue(e *Emitter, frame i64) void {
+	e.word32(0xd53bd050) // mrs x16, tpidr_el0
+	e.word32(0xf9403a10) // ldr x16, [x16, #112]
+	pages := (frame + 4095) >> 12
+	if frame < 4096 {
+		e.word32(0xd10003f1 | frame << 10) // sub x17, sp, the frame
+	} else if pages < 4096 {
+		e.word32(0xd14003f1 | pages << 10)
+	} else {
+		e.word32(0xd2800011) // mov x17, #0, as no segment is this large
+	}
+	e.word32(0xeb10023f) // cmp x17, x16
+	e.word32(0x540000e2) // b.hs to the body
+	e.word32(0xd53bd050) // mrs x16, tpidr_el0
+	e.word32(0xf9403610) // ldr x16, [x16, #104]
+	e.word32(0x10000051) // adr x17, the next word but one
+	e.word32(0xd61f0200) // br x16
+	e.word32(frame)
+	e.word32(e.f.arg_bytes)
+}
+
+// Takes the whole pages of a frame one by one and writes to each, so that a
+// stack that is too small ends at its guard page. Returns the bytes that are left.
+fn (x *Arm) touch_pages(e *Emitter, size i64) i64 {
+	pages := size / page_size
+	is_loop := pages > most_pages_in_line
+	if is_loop {
+		e.add_number(8, 16, 31, 0 - pages * page_size)
+		pages = 1
+	}
+	for _ := range pages {
+		e.word32(0xd14007ff) // sub sp, sp, #1, lsl #12
+		e.word32(0xf90003ff) // str xzr, [sp]
+	}
+	if is_loop {
+		e.word32(0xeb3063ff) // cmp sp, x16
+		e.word32(0x54ffffa1) // b.ne to the first one
+	}
+	return size % page_size
+}
+
+// Emits the loads or stores of the registers that the function has to keep.
+fn (e *Emitter) save_registers(saved []i64, is_load bool) void {
+	load := 0
+	if is_load {
+		load = 0x400000
+	}
+	for i := 0; i < len(saved); i += 2 {
+		at := 0 - 8 * (i + 2)
+		if i + 1 < len(saved) {
+			e.registers(0xa9000000 | load | (at / 8 & 0x7f) << 15 | number_of(saved[i]) << 10, number_of(saved[i + 1]), 29, 0)
+		} else {
+			e.registers(0xf8000000 | load | ((at + 8) & 0x1ff) << 12, number_of(saved[i]), 29, 0)
+		}
+	}
+}
+
+pub fn (x *Arm) emit(e *Emitter, f *MFunc) void {
+	saved := make([]i64, 0, 16)
+	for r := 1; r <= last_physical; r++ {
+		if f.saved_set & reg_bit(r) != 0 {
+			saved = append(saved, r)
+		}
+	}
+	saved_bytes := 8 * len(saved)
+	size := saved_bytes + f.lay_out_frame(saved_bytes) + f.out_bytes
+	size = (size + 15) / 16 * 16
+	e.below = size
+	f.frame_size = 16 + size
+	if f.is_checked && (f.has_calls || f.frame_size > max_unchecked_arm_frame) {
+		x.prologue(e, f.frame_size)
+	}
+	e.word32(0xa9bf7bfd) // stp x29, x30, [sp, #-16]!
+	e.frame_rule([]u8{0x0e, 16, 0x9d, 2, 0x9e, 1})
+	e.word32(0x910003fd) // mov x29, sp
+	e.frame_rule([]u8{0x0d, 29})
+	if rest := x.touch_pages(e, size); rest > 0 {
+		e.add_number(8, 31, 31, 0 - rest)
+	}
+	e.save_registers(saved, false)
+	e.body = len(e.code)
+	for i, block := range f.blocks {
+		x.simplify(block)
+		e.next = nil
+		if i + 1 < len(f.blocks) {
+			e.next = f.blocks[i + 1]
+		}
+		if block.is_aligned {
+			e.align(16)
+		}
+		block.offset = len(e.code)
+		block.first_stretch = len(e.stretches)
+		for _, inst := range block.insts {
+			e.set_loc(inst.loc)
+			switch inst.op {
+			case op_none, op_use:
+			case op_jump:
+				if inst.target != e.next {
+					e.jump(inst.target, -1)
+				}
+			case op_branch:
+				first := len(e.stretches)
+				e.branch(inst)
+				for k := first; k < len(e.stretches); k++ {
+					s := &e.stretches[k]
+					s.reg = number_of(inst.a)
+					s.bit = inst.imm
+					s.is_wide = inst.size == 8
+				}
+			case op_ret:
+				e.save_registers(saved, true)
+				if size > 0 {
+					e.word32(0x910003bf) // mov sp, x29
+				}
+				e.word32(0xa8c17bfd) // ldp x29, x30, [sp], #16
+				e.frame_rule([]u8{0x0a, 0x0c, 31, 0, 0xdd, 0xde})
+				e.word32(0xd65f03c0)
+				e.frame_rule([]u8{0x0b})
+			default:
+				x.encode(e, inst)
+			}
+		}
+	}
+	e.resolve_jumps(arm_jump_size, arm_write_jump)
+}
+
+// Drops what the register allocator made superfluous.
+fn (x *Arm) simplify(block *MBlock) void {
+	for i, inst := range block.insts {
+		if inst.op == a_add && inst.has_imm_b() && inst.imm == 0 && inst.dst == inst.a && inst.size == 8 {
+			block.insts[i].op = op_none
+		}
+	}
+}
+
+pub fn (x *Arm) frame_register() i64 {
+	return 29
+}
+
+pub fn (x *Arm) frame_start() (i64, []u8) {
+	// Offsets in steps of -8, the return address in x30, addresses relative to
+	// where they are in 4 bytes, and at the start the caller's frame is at sp.
+	return 4, []u8{0x78, 30, 1, 0x1b, 0x0c, 31, 0}
+}
+
+fn arm_jump_size(s *Stretch, distance i64) i64 {
+	limit := 1 << 20
+	if s.cond == arm_bit_clear || s.cond == arm_bit_set {
+		limit = 1 << 15
+	}
+	if s.cond < 0 || distance >= 0 - limit && distance < limit {
+		return 4
+	}
+	return 8
+}
+
+fn arm_write_jump(e *Emitter, s *Stretch, at i64) void {
+	if s.align > 0 {
+		for i := 0; i < s.size; i += 4 {
+			e.word32(0xd503201f)
+		}
+		return
+	}
+	distance := s.target.place - at
+	if s.cond < 0 {
+		e.word32(0x14000000 | distance >> 2 & 0x3ffffff)
+		return
+	}
+	cond := s.cond
+	if s.size == 8 {
+		cond ^= 1 // over the jump
+		distance = 8
+	}
+	field := (distance >> 2 & 0x7ffff) << 5
+	wide := 0
+	if s.is_wide {
+		wide = 0x80000000
+	}
+	switch cond {
+	case arm_zero:
+		e.word32(0x34000000 | wide | field | s.reg)
+	case arm_not_zero:
+		e.word32(0x35000000 | wide | field | s.reg)
+	case arm_bit_clear, arm_bit_set:
+		e.word32(
+			0x36000000 | (cond - arm_bit_clear) << 24 | s.bit >> 5 << 31 | (s.bit & 31) << 19 |
+			(distance >> 2 & 0x3fff) << 5 | s.reg,
+		)
+	default:
+		e.word32(0x54000000 | field | cond)
+	}
+	if s.size == 8 {
+		e.word32(0x14000000 | (s.target.place - at - 4) >> 2 & 0x3ffffff)
+	}
+}

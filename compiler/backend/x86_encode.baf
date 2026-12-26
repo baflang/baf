@@ -1,0 +1,950 @@
+import "baf/compiler/ir"
+
+// Encoding of instructions for x86-64.
+
+fn number_of(r i64) i64 {
+	if r >= first_vector {
+		return r - first_vector
+	}
+	return r - 1
+}
+
+// An operand of an instruction: a register, or a place in memory.
+type Operand struct {
+	rm    i64
+	mem   *Inst // or nil for a register
+	base  i64
+	index i64
+	disp  i64
+	rex   i64 // the bits of its registers
+}
+
+fn (e *Emitter) operand_of(rm i64, mem *Inst) Operand {
+	o := Operand{rm: rm, mem: mem}
+	if mem == nil {
+		if rm >= 8 {
+			o.rex = 1
+		}
+		return o
+	}
+	o.base = mem.base
+	o.index = mem.index
+	o.disp = mem.disp
+	if mem.slot > 0 {
+		slot := &e.f.slots[mem.slot - 1]
+		o.base = rbp
+		o.disp += slot.offset
+		if mem.base != 0 {
+			panic("a place in the frame with a base")
+		}
+	}
+	if o.base != 0 && number_of(o.base) >= 8 {
+		o.rex |= 1
+	}
+	if o.index != 0 && number_of(o.index) >= 8 {
+		o.rex |= 2
+	}
+	return o
+}
+
+// Emits an instruction with a register and an operand that is a register or in
+// memory. imm_bytes is how many bytes of an immediate follow, for addresses
+// relative to the end of the instruction.
+fn (e *Emitter) modrm(
+	prefix i64, is_wide bool, space i64, code i64, reg i64, rm i64, mem *Inst, bytes i64, imm_bytes i64,
+) void {
+	if mem != nil && mem.is_tls {
+		e.byte(0x64)
+	}
+	if prefix != 0 {
+		e.byte(prefix)
+	}
+	o := e.operand_of(rm, mem)
+	rex := o.rex
+	if is_wide {
+		rex |= 8
+	}
+	if reg >= 8 {
+		rex |= 4
+	}
+	if mem == nil && (bytes == 1 || bytes == -1) && rm >= 4 || bytes == 1 && reg >= 4 {
+		rex |= 0x40
+	}
+	if rex != 0 {
+		e.byte(0x40 | rex)
+	}
+	if space > 0 {
+		e.byte(0x0f)
+		if space == 2 {
+			e.byte(0x38)
+		} else if space == 3 {
+			e.byte(0x3a)
+		}
+	}
+	e.byte(code)
+	e.operand(o, reg, imm_bytes)
+}
+
+// Emits an instruction on vector registers. With AVX it has a form of its own,
+// with first as another operand, or -1 if there is none.
+fn (e *Emitter) vector_op(
+	prefix i64, is_wide bool, space i64, code i64, reg i64, first i64, rm i64, mem *Inst, bytes i64, imm_bytes i64,
+) void {
+	if !e.has_avx {
+		e.modrm(prefix, is_wide, space, code, reg, rm, mem, 16, imm_bytes)
+		return
+	}
+	if mem != nil && mem.is_tls {
+		e.byte(0x64)
+	}
+	o := e.operand_of(rm, mem)
+	last := (15 - max(first, 0)) << 3
+	if bytes == 32 {
+		last |= 4
+	}
+	switch prefix {
+	case 0x66:
+		last |= 1
+	case 0xf3:
+		last |= 2
+	case 0xf2:
+		last |= 3
+	default:
+	}
+	high := 0x80
+	if reg >= 8 {
+		high = 0
+	}
+	if o.rex == 0 && !is_wide && space == 1 {
+		e.byte(0xc5)
+		e.byte(high | last)
+	} else {
+		e.byte(0xc4)
+		e.byte(high | (3 ^ o.rex) << 5 | space)
+		if is_wide {
+			last |= 0x80
+		}
+		e.byte(last)
+	}
+	e.byte(code)
+	e.operand(o, reg, imm_bytes)
+}
+
+fn (e *Emitter) operand(o Operand, reg i64, imm_bytes i64) void {
+	mem := o.mem
+	base := o.base
+	index := o.index
+	disp := o.disp
+	field := (reg & 7) << 3
+	if mem == nil {
+		e.byte(0xc0 | field | o.rm & 7)
+		return
+	}
+	if mem.has_symbol() {
+		if base == 0 && index == 0 {
+			e.byte(field | 5)
+			e.symbol(mem, .relative32, disp - 4 - imm_bytes)
+			e.word32(0)
+			return
+		}
+		e.sib(field, 2, base, index, mem.scale)
+		e.symbol(mem, .absolute32_signed, disp)
+		e.word32(0)
+		return
+	}
+	if base == 0 {
+		e.sib(field, 0, 0, index, mem.scale)
+		e.word32(disp)
+		return
+	}
+	mode := 2
+	if disp == 0 && number_of(base) & 7 != 5 {
+		mode = 0
+	} else if disp >= -128 && disp <= 127 {
+		mode = 1
+	}
+	if index != 0 || number_of(base) & 7 == 4 {
+		e.sib(field, mode, base, index, mem.scale)
+	} else {
+		e.byte(mode << 6 | field | number_of(base) & 7)
+	}
+	if mode == 1 {
+		e.byte(disp)
+	} else if mode == 2 {
+		e.word32(disp)
+	}
+}
+
+fn (inst *Inst) has_symbol() bool {
+	return inst.sym != nil || inst.name != ""
+}
+
+fn (e *Emitter) symbol(inst *Inst, kind RelocKind, addend i64) void {
+	e.relocs = append(e.relocs, Reloc{at: len(e.code), kind: kind, sym: inst.sym, name: inst.name, addend: addend})
+}
+
+fn (e *Emitter) sib(field i64, mode i64, base i64, index i64, scale i64) void {
+	base_bits := 5
+	if base != 0 {
+		base_bits = number_of(base) & 7
+	} else {
+		mode = 0
+	}
+	e.byte(mode << 6 | field | 4)
+	index_bits := 4
+	scale_bits := 0
+	if index != 0 {
+		index_bits = number_of(index) & 7
+		scale_bits = log2(u64(max(scale, 1)))
+	}
+	e.byte(scale_bits << 6 | index_bits << 3 | base_bits)
+}
+
+// The usual form: an opcode for sizes of more than a byte, and the one before
+// it for a byte.
+fn (e *Emitter) sized(size i64, code i64, reg i64, rm i64, mem *Inst, imm_bytes i64) void {
+	prefix := 0
+	if size == 2 {
+		prefix = 0x66
+	}
+	if size == 1 {
+		code--
+	}
+	e.modrm(prefix, size == 8, 0, code, reg, rm, mem, size, imm_bytes)
+}
+
+fn (e *Emitter) immediate(value i64, size i64) void {
+	if size == 1 {
+		e.byte(value)
+	} else if size == 2 {
+		e.byte(value)
+		e.byte(value >> 8)
+	} else {
+		e.word32(value)
+	}
+}
+
+// Returns the operand in memory of an instruction, or nil if it is a register.
+fn (inst *Inst) memory() *Inst {
+	if inst.is_mem {
+		return inst
+	}
+	return nil
+}
+
+fn (e *Emitter) reg_or_memory(inst *Inst) (i64, *Inst) {
+	if inst.is_mem {
+		return 0, inst
+	}
+	return number_of(inst.b), nil
+}
+
+fn (e *Emitter) alu(op i64, size i64, reg i64, inst *Inst) void {
+	if inst.has_imm_b() && !inst.is_mem {
+		e.alu_immediate(op, size, reg, nil, inst.imm)
+		return
+	}
+	rm, mem := e.reg_or_memory(inst)
+	e.sized(size, op << 3 | 3, reg, rm, mem, 0)
+}
+
+fn (e *Emitter) alu_immediate(op i64, size i64, rm i64, mem *Inst, value i64) void {
+	value = ir.sign_extend_bits(u64(value), min(size * 8, 32))
+	if size == 1 {
+		e.modrm(0, false, 0, 0x80, op, rm, mem, 0 + rm_bytes(mem), 1)
+		e.byte(value)
+	} else if value >= -128 && value <= 127 {
+		e.sized(size, 0x83, op, rm, mem, 1)
+		e.byte(value)
+	} else {
+		e.sized(size, 0x81, op, rm, mem, min(size, 4))
+		e.immediate(value, size)
+	}
+}
+
+// A register of one byte may need a prefix, but the opcode's extension in the
+// place of the other register does not.
+fn rm_bytes(mem *Inst) i64 {
+	if mem == nil {
+		return 1
+	}
+	return 0
+}
+
+fn (e *Emitter) move(to i64, from i64) void {
+	if to == from {
+		return
+	}
+	if is_vector_register(to) {
+		e.vector_op(0, false, 1, 0x28, number_of(to), -1, number_of(from), nil, e.f.vector_bytes, 0)
+	} else {
+		e.modrm(0, true, 0, 0x8b, number_of(to), number_of(from), nil, 8, 0)
+	}
+}
+
+fn (e *Emitter) constant(inst *Inst) void {
+	r := number_of(inst.dst)
+	if is_vector_register(inst.dst) {
+		if inst.imm == 0 {
+			e.vector_op(0, false, 1, 0x57, r, r, r, nil, 16, 0)
+		} else {
+			e.vector_op(0x66, false, 1, 0x76, r, r, r, nil, e.f.vector_bytes, 0)
+		}
+		return
+	}
+	value := inst.imm
+	if value == 0 && !inst.keeps_flags {
+		e.modrm(0, false, 0, 0x31, r, r, nil, 4, 0)
+	} else if value >= 0 && value <= 0xffffffff {
+		if r >= 8 {
+			e.byte(0x41)
+		}
+		e.byte(0xb8 | r & 7)
+		e.word32(value)
+	} else if fits_i32(value) {
+		e.modrm(0, true, 0, 0xc7, 0, r, nil, 8, 4)
+		e.word32(value)
+	} else {
+		if r >= 8 {
+			e.byte(0x49)
+		} else {
+			e.byte(0x48)
+		}
+		e.byte(0xb8 | r & 7)
+		e.word64(value)
+	}
+}
+
+fn (e *Emitter) load_vector(size i64, reg i64, mem *Inst) void {
+	if size == 4 {
+		e.vector_op(0xf3, false, 1, 0x10, reg, -1, 0, mem, size, 0)
+	} else if size == 8 {
+		e.vector_op(0xf2, false, 1, 0x10, reg, -1, 0, mem, size, 0)
+	} else {
+		e.vector_op(0, false, 1, 0x10, reg, -1, 0, mem, size, 0)
+	}
+}
+
+fn (e *Emitter) store_vector(size i64, reg i64, mem *Inst) void {
+	if size == 4 {
+		e.vector_op(0xf3, false, 1, 0x11, reg, -1, 0, mem, size, 0)
+	} else if size == 8 {
+		e.vector_op(0xf2, false, 1, 0x11, reg, -1, 0, mem, size, 0)
+	} else {
+		e.vector_op(0, false, 1, 0x11, reg, -1, 0, mem, size, 0)
+	}
+}
+
+fn (e *Emitter) address(inst *Inst) void {
+	r := number_of(inst.dst)
+	if inst.has_symbol() && inst.base == 0 && inst.index == 0 {
+		if r >= 8 {
+			e.byte(0x41)
+		}
+		e.byte(0xb8 | r & 7)
+		e.symbol(inst, .absolute32, inst.disp)
+		e.word32(0)
+		return
+	}
+	e.modrm(0, inst.size == 8, 0, 0x8d, r, 0, inst, inst.size, 0)
+}
+
+fn (x *X86) encode(e *Emitter, inst *Inst) void {
+	size := inst.size
+	dst := number_of(inst.dst)
+	op := inst.op
+	if op >= x_sse {
+		x.encode_vector(e, inst, dst)
+		return
+	}
+	if op >= x_alu && op < x_alu + 7 {
+		e.alu(op - x_alu, size, dst, inst)
+		return
+	}
+	if op >= x_alu_store && op < x_alu_store + 8 {
+		if inst.is_locked {
+			e.byte(0xf0)
+		}
+		if inst.has_imm {
+			e.alu_immediate(op - x_alu_store, size, 0, inst, inst.imm)
+		} else {
+			e.sized(size, (op - x_alu_store) << 3 | 1, number_of(inst.a), 0, inst, 0)
+		}
+		return
+	}
+	switch op {
+	case op_copy, op_opaque:
+		e.move(inst.dst, inst.a)
+	case op_constant:
+		e.constant(inst)
+	case op_address:
+		e.address(inst)
+	case op_reload:
+		if is_vector_register(inst.dst) {
+			e.load_vector(e.f.vector_bytes, dst, inst)
+		} else {
+			e.modrm(0, true, 0, 0x8b, dst, 0, inst, 8, 0)
+		}
+	case op_spill:
+		if is_vector_register(inst.a) {
+			e.store_vector(e.f.vector_bytes, number_of(inst.a), inst)
+		} else {
+			e.modrm(0, true, 0, 0x89, number_of(inst.a), 0, inst, 8, 0)
+		}
+	case op_trap:
+		e.byte(0x0f)
+		e.byte(0x0b)
+	case op_call:
+		if e.f.vector_bytes > 16 {
+			e.clear_upper_halves()
+		}
+		if inst.is_mem {
+			e.modrm(0, false, 0, 0xff, 2, 0, inst, 8, 0)
+		} else if inst.has_symbol() {
+			e.byte(0xe8)
+			e.symbol(inst, .call32, -4)
+			e.word32(0)
+		} else {
+			e.modrm(0, false, 0, 0xff, 2, number_of(inst.a), nil, 8, 0)
+		}
+	case op_jump_table:
+		// jmp *table(,index,8)
+		index := number_of(inst.a)
+		if index >= 8 {
+			e.byte(0x42)
+		}
+		e.byte(0xff)
+		e.byte(0x24)
+		e.byte(0xc5 | (index & 7) << 3)
+		e.relocs = append(e.relocs, Reloc{at: len(e.code), kind: .absolute32, is_table: true, table: len(e.tables)})
+		e.tables = append(e.tables, inst.table)
+		e.word32(0)
+	case op_load, op_zext:
+		rm, mem := e.reg_or_memory(inst)
+		if size == 1 {
+			e.modrm(0, false, 1, 0xb6, dst, rm, mem, low_byte(rm, mem), 0)
+		} else if size == 2 {
+			e.modrm(0, false, 1, 0xb7, dst, rm, mem, 2, 0)
+		} else {
+			e.modrm(0, size == 8, 0, 0x8b, dst, rm, mem, size, 0)
+		}
+	case op_load_signed, op_sext:
+		rm, mem := e.reg_or_memory(inst)
+		if size == 1 {
+			e.modrm(0, true, 1, 0xbe, dst, rm, mem, low_byte(rm, mem), 0)
+		} else if size == 2 {
+			e.modrm(0, true, 1, 0xbf, dst, rm, mem, 2, 0)
+		} else if size == 4 {
+			e.modrm(0, true, 0, 0x63, dst, rm, mem, 4, 0)
+		} else {
+			e.modrm(0, true, 0, 0x8b, dst, rm, mem, 8, 0)
+		}
+	case op_store:
+		if inst.has_imm {
+			e.sized(size, 0xc7, 0, 0, inst, min(size, 4))
+			e.immediate(inst.imm, min(size, 4))
+		} else {
+			e.sized(size, 0x89, number_of(inst.a), 0, inst, 0)
+		}
+	case x_cmp:
+		e.alu(7, size, number_of(inst.a), inst)
+	case x_test:
+		if inst.has_imm_b() && !inst.is_mem {
+			a := number_of(inst.a)
+			if size == 1 {
+				e.modrm(0, false, 0, 0xf6, 0, a, nil, 1, 1)
+				e.byte(inst.imm)
+			} else if inst.imm >= 0 && inst.imm <= 127 && a < 4 {
+				e.modrm(0, false, 0, 0xf6, 0, a, nil, 1, 1)
+				e.byte(inst.imm)
+			} else {
+				e.sized(size, 0xf7, 0, a, nil, min(size, 4))
+				e.immediate(inst.imm, size)
+			}
+		} else {
+			rm, mem := e.reg_or_memory(inst)
+			e.sized(size, 0x85, number_of(inst.a), rm, mem, 0)
+		}
+	case x_imul:
+		if inst.has_imm_b() && !inst.is_mem {
+			e.multiply_by(size, dst, dst, nil, inst.imm)
+		} else {
+			rm, mem := e.reg_or_memory(inst)
+			e.modrm(0, size == 8, 1, 0xaf, dst, rm, mem, size, 0)
+		}
+	case x_imul_by:
+		rm, mem := e.reg_or_memory(inst)
+		e.multiply_by(size, dst, rm, mem, inst.imm)
+	case x_mul:
+		rm, mem := e.reg_or_memory(inst)
+		e.modrm(0, size == 8, 0, 0xf7, 4 + inst.cond, rm, mem, size, 0)
+	case x_div:
+		rm, mem := e.reg_or_memory(inst)
+		e.modrm(0, size == 8, 0, 0xf7, 6, rm, mem, size, 0)
+	case x_idiv:
+		rm, mem := e.reg_or_memory(inst)
+		e.modrm(0, size == 8, 0, 0xf7, 7, rm, mem, size, 0)
+	case x_cdq:
+		if size == 8 {
+			e.byte(0x48)
+		}
+		e.byte(0x99)
+	case x_shl, x_shr, x_sar, x_rol, x_ror:
+		extension := 4
+		switch op {
+		case x_shr:
+			extension = 5
+		case x_sar:
+			extension = 7
+		case x_rol:
+			extension = 0
+		case x_ror:
+			extension = 1
+		default:
+		}
+		if !inst.has_imm {
+			e.modrm(0, size == 8, 0, 0xd3, extension, dst, nil, size, 0)
+		} else if inst.imm == 1 {
+			e.modrm(0, size == 8, 0, 0xd1, extension, dst, nil, size, 0)
+		} else {
+			e.modrm(0, size == 8, 0, 0xc1, extension, dst, nil, size, 1)
+			e.byte(inst.imm)
+		}
+	case x_neg:
+		e.modrm(0, size == 8, 0, 0xf7, 3, dst, nil, size, 0)
+	case x_not:
+		e.modrm(0, size == 8, 0, 0xf7, 2, dst, nil, size, 0)
+	case x_setcc:
+		e.modrm(0, false, 1, 0x90 | inst.cond, 0, dst, nil, 1, 0)
+	case x_cmov:
+		rm, mem := e.reg_or_memory(inst)
+		e.modrm(0, size == 8, 1, 0x40 | inst.cond, dst, rm, mem, size, 0)
+	case x_bsf:
+		rm, mem := e.reg_or_memory(inst)
+		e.modrm(0xf3, size == 8, 1, 0xbc, dst, rm, mem, size, 0)
+	case x_bsr:
+		rm, mem := e.reg_or_memory(inst)
+		e.modrm(0, size == 8, 1, 0xbd, dst, rm, mem, size, 0)
+	case x_lzcnt:
+		rm, mem := e.reg_or_memory(inst)
+		e.modrm(0xf3, size == 8, 1, 0xbd, dst, rm, mem, size, 0)
+	case x_popcnt:
+		rm, mem := e.reg_or_memory(inst)
+		e.modrm(0xf3, size == 8, 1, 0xb8, dst, rm, mem, size, 0)
+	case x_xchg:
+		e.sized(size, 0x87, dst, 0, inst, 0)
+	case x_xadd, x_cmpxchg:
+		reg := dst
+		code := 0xc1
+		if op == x_cmpxchg {
+			reg = number_of(inst.a)
+			code = 0xb1
+		}
+		e.byte(0xf0)
+		prefix := 0
+		if size == 2 {
+			prefix = 0x66
+		}
+		if size == 1 {
+			code--
+		}
+		e.modrm(prefix, size == 8, 1, code, reg, 0, inst, size, 0)
+	case x_mfence:
+		e.byte(0x0f)
+		e.byte(0xae)
+		e.byte(0xf0)
+	case x_pause:
+		e.byte(0xf3)
+		e.byte(0x90)
+	case x_bswap:
+		rex := 0
+		if inst.size == 8 {
+			rex = 0x48
+		}
+		if dst >= 8 {
+			rex |= 0x41
+		}
+		if rex != 0 {
+			e.byte(rex)
+		}
+		e.byte(0x0f)
+		e.byte(0xc8 | dst & 7)
+	case op_load_vector:
+		e.load_vector(size, dst, inst)
+	case op_store_vector:
+		e.store_vector(size, number_of(inst.a), inst)
+	case x_to_vector:
+		e.vector_op(0x66, size == 8, 1, 0x6e, dst, -1, number_of(inst.b), nil, 16, 0)
+	case x_from_vector:
+		if inst.is_mem {
+			e.modrm(0, size == 8, 0, 0x8b, dst, 0, inst, size, 0)
+		} else {
+			e.vector_op(0x66, size == 8, 1, 0x7e, number_of(inst.b), -1, dst, nil, 16, 0)
+		}
+	case x_int_to_float:
+		// The instruction keeps the rest of the register, so clear it first.
+		e.vector_op(0, false, 1, 0x57, dst, dst, dst, nil, 16, 0)
+		rm, mem := e.reg_or_memory(inst)
+		e.vector_op(scalar_prefix(size), inst.imm == 8, 1, 0x2a, dst, dst, rm, mem, 16, 0)
+	case x_float_to_int:
+		rm, mem := e.reg_or_memory(inst)
+		e.vector_op(scalar_prefix(size), inst.imm == 8, 1, 0x2c, dst, -1, rm, mem, 16, 0)
+	case x_ucomis:
+		rm, mem := e.reg_or_memory(inst)
+		prefix := 0
+		if size == 8 {
+			prefix = 0x66
+		}
+		e.vector_op(prefix, false, 1, 0x2e, number_of(inst.a), -1, rm, mem, 16, 0)
+	case x_movmskb:
+		e.vector_op(0x66, false, 1, 0xd7, dst, -1, number_of(inst.b), nil, 16, 0)
+	case op_asm:
+		if inst.text != "syscall" {
+			panic("inline assembly '" + inst.text + "'")
+		}
+		e.byte(0x0f)
+		e.byte(0x05)
+	default:
+		panic("an instruction without an encoding")
+	}
+}
+
+// The registers rsp to rdi need a prefix where a byte of them is read.
+fn low_byte(rm i64, mem *Inst) i64 {
+	if mem == nil && rm >= 4 {
+		return -1
+	}
+	return 0
+}
+
+fn scalar_prefix(size i64) i64 {
+	if size == 8 {
+		return 0xf2
+	}
+	return 0xf3
+}
+
+fn (e *Emitter) multiply_by(size i64, dst i64, rm i64, mem *Inst, factor i64) void {
+	if factor >= -128 && factor <= 127 {
+		e.modrm(0, size == 8, 0, 0x6b, dst, rm, mem, size, 1)
+		e.byte(factor)
+	} else {
+		e.modrm(0, size == 8, 0, 0x69, dst, rm, mem, size, 4)
+		e.word32(factor)
+	}
+}
+
+fn (x *X86) encode_vector(e *Emitter, inst *Inst, dst i64) void {
+	op := sse_ops[inst.op - x_sse]
+	size := 16
+	if inst.size == 32 {
+		size = 32
+	}
+	first := dst
+	if inst.a != 0 {
+		first = number_of(inst.a)
+	}
+	if op.shape == shift_immediate {
+		e.vector_op(op.prefix, false, op.space, op.code, op.group, dst, first, nil, size, 1)
+		e.byte(inst.imm)
+		return
+	}
+	rm, mem := e.reg_or_memory(inst)
+	imm_bytes := 0
+	if op.shape == with_immediate || op.shape == one_with_immediate {
+		imm_bytes = 1
+	}
+	if op.shape == one_operand || op.shape == one_with_immediate {
+		first = -1
+		if op.prefix >= 0xf2 && op.shape == one_operand {
+			first = dst // which has the rest of the register
+			if mem != nil || rm != dst {
+				e.vector_op(0, false, 1, 0x57, dst, dst, dst, nil, 16, 0) // clears it
+			}
+		}
+	}
+	if inst.op >= v_sha256rnds2 && inst.op <= v_sha256msg2 {
+		e.modrm(op.prefix, false, op.space, op.code, dst, rm, mem, 16, 0) // The only form it has.
+		return
+	}
+	if inst.op == v_vextracti128 {
+		e.vector_op(op.prefix, false, op.space, op.code, rm, -1, dst, nil, size, imm_bytes)
+	} else {
+		e.vector_op(op.prefix, false, op.space, op.code, dst, first, rm, mem, size, imm_bytes)
+	}
+	if imm_bytes == 1 {
+		e.byte(inst.imm)
+	}
+}
+
+// Finds where the flags have to be kept, and joins copies with what follows.
+fn (x *X86) simplify(block *MBlock) void {
+	is_live := false
+	only_zero := true // whether the flags are only needed to tell if a number is 0
+	for i := len(block.insts) - 1; i >= 0; i-- {
+		inst := block.insts[i]
+		inst.keeps_flags = is_live
+		if inst.op == x_test && i > 0 && inst.a == inst.b && !inst.is_mem && !inst.has_imm &&
+			gives_flags(block.insts[i - 1], inst, only_zero) {
+			inst.op = op_none
+			continue
+		}
+		if inst.op == op_copy && x.has_avx2 && i + 1 < len(block.insts) && is_vector_register(inst.dst) {
+			// With AVX the first operand can be another register than the result.
+			next := block.insts[i + 1]
+			if next.op >= x_sse && next.dst == inst.dst && next.b != inst.dst && next.a == 0 &&
+				x.op_flags(next.op) & use_dst != 0 && !(next.op >= v_sha256rnds2 && next.op <= v_sha256msg2) {
+				next.a = inst.a
+				inst.op = op_none
+				continue
+			}
+		}
+		if inst.op == op_copy && i + 1 < len(block.insts) && !is_vector_register(inst.dst) {
+			next := block.insts[i + 1]
+			if next.dst == inst.dst && !next.keeps_flags && !next.is_mem && next.size >= 4 &&
+				(next.op == x_add || next.op == x_sub && next.has_imm_b() && next.imm > -0x80000000) && next.b != inst.dst {
+				is_difference := next.op == x_sub
+				next.op = op_address
+				next.base = inst.a
+				next.is_mem = true
+				if next.has_imm_b() {
+					next.disp = next.imm
+					if is_difference {
+						next.disp = 0 - next.imm
+					}
+					next.has_imm = false
+				} else {
+					next.index = next.b
+					next.scale = 1
+					next.b = 0
+				}
+				inst.op = op_none
+				continue
+			}
+		}
+		if inst.op == x_cmov || inst.op == x_setcc || inst.op == op_branch || inst.op == x_adc || inst.op == x_sbb {
+			is_live = true
+			if inst.op == x_adc || inst.op == x_sbb || inst.cond != cc_equal && inst.cond != cc_not_equal {
+				only_zero = false
+			}
+		} else if inst.op == op_call || inst.op >= first_machine_op && x.op_flags(inst.op) & sets_flags != 0 {
+			is_live = false
+			only_zero = true
+		}
+	}
+}
+
+// Reports whether an instruction leaves the flags as a test of its result would.
+fn gives_flags(inst *Inst, test *Inst, only_zero bool) bool {
+	if inst.dst != test.a || inst.size != test.size || inst.size < 4 {
+		return false
+	}
+	switch inst.op {
+	case x_and, x_or, x_xor:
+		return true
+	case x_add, x_sub:
+		return only_zero
+	default:
+		return false
+	}
+}
+
+// Code without AVX is slow while the upper halves of the registers are in use.
+fn (e *Emitter) clear_upper_halves() void {
+	e.byte(0xc5)
+	e.byte(0xf8)
+	e.byte(0x77)
+}
+
+const morestack_name str = "__morestack"
+
+fn (x *X86) prologue(e *Emitter, frame i64) void {
+	// Compares the end of the frame with the limit of the stack, and continues
+	// on another segment if it does not fit.
+	limit := &Inst{is_mem: true, is_tls: true, disp: 112}
+	if frame < 256 {
+		e.modrm(0, true, 0, 0x3b, number_of(rsp), 0, limit, 8, 0)
+	} else {
+		e.modrm(0, true, 0, 0x8d, number_of(r11), 0, &Inst{is_mem: true, base: rsp, disp: 0 - frame}, 8, 0)
+		e.modrm(0, true, 0, 0x3b, number_of(r11), 0, limit, 8, 0)
+	}
+	e.byte(0x77) // ja over the call
+	e.byte(18)
+	e.byte(0x41) // mov $frame, %r10d
+	e.byte(0xba)
+	e.word32(frame)
+	e.byte(0x41) // mov $arguments, %r11d
+	e.byte(0xbb)
+	e.word32(e.f.arg_bytes)
+	e.byte(0xe8)
+	e.relocs = append(e.relocs, Reloc{at: len(e.code), kind: .call32, name: morestack_name, addend: -4})
+	e.word32(0)
+	e.byte(0xc3)
+}
+
+// Takes the whole pages of a frame one by one and writes to each, so that a
+// stack that is too small ends at its guard page. Returns the bytes that are left.
+fn (x *X86) touch_pages(e *Emitter, size i64) i64 {
+	pages := size / page_size
+	next_page := []u8{
+		0x48, 0x81, 0xec, 0, 0x10, 0, 0, // sub $0x1000, %rsp
+		0x48, 0xc7, 0x04, 0x24, 0, 0, 0, 0, // movq $0, (%rsp)
+	}
+	if pages <= most_pages_in_line {
+		for _ := range pages {
+			for _, b := range next_page {
+				e.byte(i64(b))
+			}
+		}
+		return size % page_size
+	}
+	e.modrm(0, true, 0, 0x8d, number_of(r11), 0, &Inst{is_mem: true, base: rsp, disp: 0 - pages * page_size}, 8, 0)
+	for _, b := range next_page {
+		e.byte(i64(b))
+	}
+	for _, b := range []u8{0x4c, 0x39, 0xdc, 0x75, 0xec} { // cmp %r11, %rsp and jne to the first one
+		e.byte(i64(b))
+	}
+	return size % page_size
+}
+
+pub fn (x *X86) emit(e *Emitter, f *MFunc) void {
+	e.has_avx = x.has_avx2
+	saved := make([]i64, 0, 8)
+	for r := 1; r <= last_physical; r++ {
+		if f.saved_set & reg_bit(r) != 0 {
+			saved = append(saved, r)
+		}
+	}
+	saved_bytes := 8 * len(saved)
+	size := f.lay_out_frame(saved_bytes) + f.out_bytes
+	if f.has_calls || f.is_checked {
+		size += (16 - (saved_bytes + size) % 16) % 16
+	}
+	f.frame_size = 8 + saved_bytes + size
+	if f.is_checked && (f.has_calls || f.frame_size > max_unchecked_frame) {
+		x.prologue(e, f.frame_size)
+	}
+	e.byte(0x55) // push %rbp
+	e.frame_rule([]u8{0x0e, 16, 0x86, 2}) // The caller's frame is 16 bytes up, and its rbp was saved.
+	e.modrm(0, true, 0, 0x89, number_of(rsp), number_of(rbp), nil, 8, 0)
+	e.frame_rule([]u8{0x0d, 6}) // It is found with rbp from here.
+	for _, r := range saved {
+		if number_of(r) >= 8 {
+			e.byte(0x41)
+		}
+		e.byte(0x50 | number_of(r) & 7)
+	}
+	// Signal handlers have a stack of their own, but may also run on this one,
+	// so everything that is in use is above the stack pointer.
+	rest := x.touch_pages(e, size)
+	if rest > 0 {
+		e.alu_immediate(5, 8, number_of(rsp), nil, rest)
+	}
+	e.body = len(e.code)
+	for i, block := range f.blocks {
+		x.simplify(block)
+		e.next = nil
+		if i + 1 < len(f.blocks) {
+			e.next = f.blocks[i + 1]
+		}
+		if block.is_aligned {
+			e.align(16)
+		}
+		block.offset = len(e.code)
+		block.first_stretch = len(e.stretches)
+		for _, inst := range block.insts {
+			e.set_loc(inst.loc)
+			switch inst.op {
+			case op_none, op_use:
+			case op_jump:
+				if inst.target != e.next {
+					e.jump(inst.target, -1)
+				}
+			case op_branch:
+				e.branch(inst)
+			case op_ret:
+				if f.vector_bytes > 16 {
+					e.clear_upper_halves()
+				}
+				if size > 0 {
+					e.alu_immediate(0, 8, number_of(rsp), nil, size)
+				}
+				for k := len(saved) - 1; k >= 0; k-- {
+					if number_of(saved[k]) >= 8 {
+						e.byte(0x41)
+					}
+					e.byte(0x58 | number_of(saved[k]) & 7)
+				}
+				e.byte(0x5d)
+				e.frame_rule([]u8{0x0a, 0x0c, 7, 8})
+				e.byte(0xc3)
+				e.frame_rule([]u8{0x0b})
+			default:
+				x.encode(e, inst)
+			}
+		}
+	}
+	e.resolve_jumps(x86_jump_size, x86_write_jump)
+}
+
+pub fn (x *X86) frame_register() i64 {
+	return 6
+}
+
+pub fn (x *X86) frame_start() (i64, []u8) {
+	// Offsets in steps of -8, the return address in 16, addresses relative to
+	// where they are in 4 bytes, and at the start the caller's frame is at rsp + 8.
+	return 1, []u8{0x78, 16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1}
+}
+
+// A function that calls nothing can use this much of the reserve of a segment.
+const max_unchecked_frame i64 = 128
+
+fn x86_jump_size(s *Stretch, distance i64) i64 {
+	distance -= 2
+	if distance >= -128 && distance <= 127 {
+		return 2
+	}
+	if s.cond < 0 {
+		return 5
+	}
+	return 6
+}
+
+fn x86_write_jump(e *Emitter, s *Stretch, at i64) void {
+	if s.align > 0 {
+		e.write_nops(s.size)
+		return
+	}
+	distance := s.target.place - at - s.size
+	if s.size == 2 {
+		if s.cond < 0 {
+			e.byte(0xeb)
+		} else {
+			e.byte(0x70 | s.cond)
+		}
+		e.byte(distance)
+		return
+	}
+	if s.cond < 0 {
+		e.byte(0xe9)
+	} else {
+		e.byte(0x0f)
+		e.byte(0x80 | s.cond)
+	}
+	e.word32(distance)
+}
+
+const nops [10]str = [10]str{
+	"", "\x90", "\x66\x90", "\x0f\x1f\x00", "\x0f\x1f\x40\x00", "\x0f\x1f\x44\x00\x00", "\x66\x0f\x1f\x44\x00\x00",
+	"\x0f\x1f\x80\x00\x00\x00\x00", "\x0f\x1f\x84\x00\x00\x00\x00\x00", "\x66\x0f\x1f\x84\x00\x00\x00\x00\x00",
+}
+
+fn (e *Emitter) write_nops(count i64) void {
+	for count > 0 {
+		n := min(count, 9)
+		e.code = append(e.code, ...nops[n])
+		count -= n
+	}
+}

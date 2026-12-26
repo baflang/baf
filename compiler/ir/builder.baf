@@ -1,0 +1,808 @@
+// Adds instructions to blocks. An operation on constants gives a constant.
+pub type Builder struct {
+	ctx *Context
+	at_ *Block
+	pos *Value // new instructions go before this one, or to the end if it is nil
+	loc *Metadata
+}
+
+pub fn (c *Context) new_builder() *Builder {
+	return &Builder{ctx: c}
+}
+
+pub fn (b *Builder) dispose() void {}
+
+pub fn (b *Builder) context() *Context {
+	return b.ctx
+}
+
+pub fn (b *Builder) at_end(block *Block) void {
+	b.at_ = block
+	b.pos = nil
+}
+
+pub fn (b *Builder) before(inst *Value) void {
+	b.at_ = inst.home
+	b.pos = inst
+	b.loc = inst.loc
+}
+
+// Moves to the start of a block.
+pub fn (b *Builder) at_start(block *Block) void {
+	b.at_ = block
+	b.pos = block.head
+}
+
+pub fn (b *Builder) block() *Block {
+	return b.at_
+}
+
+// Reports whether the current block already ends in a jump or return.
+pub fn (b *Builder) is_done() bool {
+	return b.at_.is_done()
+}
+
+// Adds an instruction that is in no block. It keeps its source location.
+pub fn (b *Builder) insert(inst *Value) void {
+	b.at_.insert_before(inst, b.pos)
+}
+
+pub fn (b *Builder) set_location(loc *Metadata) void {
+	b.loc = loc
+}
+
+pub fn (b *Builder) location() *Metadata {
+	return b.loc
+}
+
+// Returns a new instruction that is in no block.
+pub fn new_inst(code Opcode, t *Type, args []*Value) *Value {
+	v := &Value{tag: .instruction, code: code, t: t}
+	v.args = make([]Use, len(args))
+	for i, arg := range args {
+		v.args[i].link(arg, v)
+	}
+	return v
+}
+
+fn (b *Builder) add_inst(code Opcode, t *Type, args []*Value, name str) *Value {
+	v := new_inst(code, t, args)
+	v.label = name
+	v.loc = b.loc
+	b.at_.insert_before(v, b.pos)
+	return v
+}
+
+// Memory.
+
+pub fn (b *Builder) alloca(t *Type, name str) *Value {
+	v := b.add_inst(.alloca, b.ctx.pointer_type(), nil, name)
+	v.aux = t
+	v.bytes = t.align()
+	return v
+}
+
+pub fn (v *Value) alloca_type() *Type {
+	return v.aux
+}
+
+pub fn (b *Builder) load(t *Type, from *Value, name str) *Value {
+	v := b.add_inst(.load, t, []*Value{from}, name)
+	v.bytes = t.align()
+	return v
+}
+
+pub fn (b *Builder) store(value *Value, to *Value) *Value {
+	v := b.add_inst(.store, b.ctx.void_ty, []*Value{value, to}, "")
+	v.bytes = value.t.align()
+	return v
+}
+
+pub fn (b *Builder) field_ptr(t *Type, base *Value, index i64, name str) *Value {
+	number := b.ctx.int_type(32)
+	return b.gep(t, base, []*Value{number.int(0), number.int(index)}, name)
+}
+
+pub fn (b *Builder) gep(t *Type, base *Value, indices []*Value, name str) *Value {
+	v := b.plain_gep(t, base, indices, name)
+	if v.code == .gep {
+		v.flags |= flag_in_bounds
+	}
+	return v
+}
+
+// Returns the bytes that constant indices add to an address, if all of them are constant.
+pub fn constant_gep_offset(t *Type, indices []*Value) (i64, bool) {
+	total := 0
+	for i, index := range indices {
+		if !index.is_const_int() {
+			return 0, false
+		}
+		if i == 0 {
+			total += index.int_value() * i64(t.size())
+		} else {
+			total += i64(t.part_offset(index.int_value()))
+			t = t.part(index.int_value())
+		}
+	}
+	return total, true
+}
+
+pub fn (b *Builder) plain_gep(t *Type, base *Value, indices []*Value, name str) *Value {
+	if base.is_constant() && !base.is_undef() {
+		if bytes, ok := constant_gep_offset(t, indices); ok {
+			return const_offset(base, bytes)
+		}
+	}
+	v := b.add_inst(.gep, base.t, append([]*Value{base}, ...indices), name)
+	v.aux = t
+	return v
+}
+
+// Returns the address some bytes after another one in the same object.
+pub fn (b *Builder) offset(base *Value, bytes i64, name str) *Value {
+	if bytes == 0 {
+		return base
+	}
+	return b.gep(b.ctx.int_type(8), base, []*Value{b.ctx.int_type(64).int(bytes)}, name)
+}
+
+pub fn (b *Builder) memmove(dst *Value, src *Value, size *Value, align i64) *Value {
+	func := b.at_.func.info.mod.intrinsic_func("llvm.memmove", []*Type{dst.t, src.t, size.t})
+	v := b.call(func, []*Value{dst, src, size, b.ctx.int_type(1).int(0)}, "")
+	v.bytes = align
+	return v
+}
+
+pub fn (b *Builder) memset(dst *Value, byte *Value, size *Value, align i64) *Value {
+	func := b.at_.func.info.mod.intrinsic_func("llvm.memset", []*Type{dst.t, size.t})
+	v := b.call(func, []*Value{dst, byte, size, b.ctx.int_type(1).int(0)}, "")
+	v.bytes = align
+	return v
+}
+
+// Arithmetic. The numbers of operations are also their opcodes.
+
+pub type Op enum u8 {
+	none = 0
+	add = 8
+	fadd = 9
+	sub = 10
+	fsub = 11
+	mul = 12
+	fmul = 13
+	udiv = 14
+	sdiv = 15
+	fdiv = 16
+	urem = 17
+	srem = 18
+	frem = 19
+	shl = 20
+	lshr = 21
+	ashr = 22
+	and_op = 23
+	or_op = 24
+	xor = 25
+}
+
+pub fn (b *Builder) binary(op Op, x *Value, y *Value, name str) *Value {
+	if known := fold_binary(op, x, y); known != nil {
+		return known
+	}
+	return b.add_inst(op_code(op), x.t, []*Value{x, y}, name)
+}
+
+pub fn (b *Builder) add(x *Value, y *Value, name str) *Value {
+	return b.binary(.add, x, y, name)
+}
+
+pub fn (b *Builder) sub(x *Value, y *Value, name str) *Value {
+	return b.binary(.sub, x, y, name)
+}
+
+pub fn (b *Builder) mul(x *Value, y *Value, name str) *Value {
+	return b.binary(.mul, x, y, name)
+}
+
+pub fn (b *Builder) and_of(x *Value, y *Value, name str) *Value {
+	return b.binary(.and_op, x, y, name)
+}
+
+pub fn (b *Builder) or_of(x *Value, y *Value, name str) *Value {
+	return b.binary(.or_op, x, y, name)
+}
+
+pub fn (b *Builder) xor(x *Value, y *Value, name str) *Value {
+	return b.binary(.xor, x, y, name)
+}
+
+pub fn (b *Builder) shl(x *Value, y *Value, name str) *Value {
+	return b.binary(.shl, x, y, name)
+}
+
+pub fn (b *Builder) lshr(x *Value, y *Value, name str) *Value {
+	return b.binary(.lshr, x, y, name)
+}
+
+pub fn (b *Builder) ashr(x *Value, y *Value, name str) *Value {
+	return b.binary(.ashr, x, y, name)
+}
+
+pub fn (b *Builder) neg(x *Value, name str) *Value {
+	return b.binary(.sub, x.t.zero(), x, name)
+}
+
+pub fn (b *Builder) fneg(x *Value, name str) *Value {
+	if x.is_const_real() {
+		sign := u64(1) << (x.t.size() * 8 - 1)
+		return x.t.real_bits(x.number ^ sign)
+	}
+	return b.add_inst(.fneg, x.t, []*Value{x}, name)
+}
+
+pub fn (b *Builder) not_of(x *Value, name str) *Value {
+	return b.binary(.xor, x, x.t.all_ones(), name)
+}
+
+// Adds numbers whose signed sum is known to fit.
+pub fn (b *Builder) add_no_overflow(x *Value, y *Value, name str) *Value {
+	return b.add(x, y, name).with_flag(flag_no_signed_wrap)
+}
+
+// Adds numbers whose unsigned sum is known to fit.
+pub fn (b *Builder) add_no_carry(x *Value, y *Value, name str) *Value {
+	return b.add(x, y, name).with_flag(flag_no_unsigned_wrap)
+}
+
+// Multiplies numbers whose unsigned product is known to fit.
+pub fn (b *Builder) mul_no_carry(x *Value, y *Value, name str) *Value {
+	return b.mul(x, y, name).with_flag(flag_no_unsigned_wrap)
+}
+
+fn (v *Value) with_flag(flag u16) *Value {
+	if v.is_instruction() {
+		v.flags |= flag
+	}
+	return v
+}
+
+pub fn (v *Value) has_no_signed_wrap() bool {
+	return v.flags & flag_no_signed_wrap != 0
+}
+
+pub fn (v *Value) set_no_signed_wrap() void {
+	v.flags |= flag_no_signed_wrap
+}
+
+pub fn (v *Value) has_no_unsigned_wrap() bool {
+	return v.flags & flag_no_unsigned_wrap != 0
+}
+
+// Forgets what is known about the result of an instruction.
+pub fn (v *Value) clear_wrap_flags() void {
+	v.flags &= flag_volatile | flag_in_bounds
+}
+
+pub type IntPredicate enum u8 {
+	always = 0
+	eq = 32
+	ne = 33
+	ugt = 34
+	uge = 35
+	ult = 36
+	ule = 37
+	sgt = 38
+	sge = 39
+	slt = 40
+	sle = 41
+}
+
+pub type FloatPredicate enum u8 {
+	never = 0
+	oeq = 1
+	ogt = 2
+	oge = 3
+	olt = 4
+	ole = 5
+	une = 14
+}
+
+pub fn (b *Builder) icmp(op IntPredicate, x *Value, y *Value, name str) *Value {
+	if known := fold_icmp(op, x, y); known != nil {
+		return known
+	}
+	t := b.ctx.int_type(1)
+	if x.t.is_vector() {
+		t = vector_type(t, i64(x.t.count))
+	}
+	v := b.add_inst(.icmp, t, []*Value{x, y}, name)
+	v.pred = u8(op)
+	return v
+}
+
+pub fn (b *Builder) fcmp(op FloatPredicate, x *Value, y *Value, name str) *Value {
+	if known := fold_fcmp(op, x, y); known != nil {
+		return known
+	}
+	v := b.add_inst(.fcmp, b.ctx.int_type(1), []*Value{x, y}, name)
+	v.pred = u8(op)
+	return v
+}
+
+pub fn (b *Builder) is_null(x *Value, name str) *Value {
+	return b.icmp(.eq, x, x.t.zero(), name)
+}
+
+pub fn (b *Builder) is_not_null(x *Value, name str) *Value {
+	return b.icmp(.ne, x, x.t.zero(), name)
+}
+
+// Conversions.
+
+fn (b *Builder) convert(code Opcode, x *Value, t *Type, name str) *Value {
+	if x.t == t && code != .fneg {
+		return x
+	}
+	if known := fold_convert(code, x, t); known != nil {
+		return known
+	}
+	return b.add_inst(code, t, []*Value{x}, name)
+}
+
+pub fn (b *Builder) cast(code Opcode, x *Value, t *Type, name str) *Value {
+	return b.convert(code, x, t, name)
+}
+
+pub fn (b *Builder) zext(x *Value, t *Type, name str) *Value {
+	return b.convert(.zext, x, t, name)
+}
+
+pub fn (b *Builder) sext(x *Value, t *Type, name str) *Value {
+	return b.convert(.sext, x, t, name)
+}
+
+pub fn (b *Builder) trunc(x *Value, t *Type, name str) *Value {
+	return b.convert(.trunc, x, t, name)
+}
+
+pub fn (b *Builder) fpext(x *Value, t *Type, name str) *Value {
+	return b.convert(.fpext, x, t, name)
+}
+
+pub fn (b *Builder) fptrunc(x *Value, t *Type, name str) *Value {
+	return b.convert(.fptrunc, x, t, name)
+}
+
+pub fn (b *Builder) signed_to_float(x *Value, t *Type, name str) *Value {
+	return b.convert(.si_to_fp, x, t, name)
+}
+
+pub fn (b *Builder) unsigned_to_float(x *Value, t *Type, name str) *Value {
+	return b.convert(.ui_to_fp, x, t, name)
+}
+
+pub fn (b *Builder) float_to_signed(x *Value, t *Type, name str) *Value {
+	return b.convert(.fp_to_si, x, t, name)
+}
+
+pub fn (b *Builder) float_to_unsigned(x *Value, t *Type, name str) *Value {
+	return b.convert(.fp_to_ui, x, t, name)
+}
+
+pub fn (b *Builder) ptr_to_int(x *Value, t *Type, name str) *Value {
+	return b.convert(.ptr_to_int, x, t, name)
+}
+
+pub fn (b *Builder) int_to_ptr(x *Value, t *Type, name str) *Value {
+	return b.convert(.int_to_ptr, x, t, name)
+}
+
+pub fn (b *Builder) bitcast(x *Value, t *Type, name str) *Value {
+	return b.convert(.bitcast, x, t, name)
+}
+
+// Control flow.
+
+fn (b *Builder) terminate(code Opcode, args []*Value, targets []*Block) *Value {
+	v := b.add_inst(code, b.ctx.void_ty, args, "")
+	if len(targets) > 0 {
+		v.set_targets(targets)
+	}
+	return v
+}
+
+pub fn (b *Builder) br(to *Block) *Value {
+	return b.terminate(.br, nil, []*Block{to})
+}
+
+pub fn (b *Builder) cond_br(cond *Value, yes *Block, no *Block) *Value {
+	return b.terminate(.cond_br, []*Value{cond}, []*Block{yes, no})
+}
+
+// The first target of a switch is that of all other values. Its operands are
+// the value and then those of the cases.
+pub fn (b *Builder) switch_on(value *Value, otherwise *Block, cases i64) *Value {
+	return b.terminate(.switch_op, []*Value{value}, []*Block{otherwise})
+}
+
+pub fn (v *Value) add_case(value *Value, block *Block) void {
+	v.append_arg(value)
+	v.blocks_ = append(v.blocks_, block)
+	block.edges = append(block.edges, v)
+}
+
+pub fn (b *Builder) ret(value *Value) *Value {
+	return b.terminate(.ret, []*Value{value}, nil)
+}
+
+pub fn (b *Builder) ret_void() *Value {
+	return b.terminate(.ret, nil, nil)
+}
+
+pub fn (b *Builder) unreachable() *Value {
+	return b.terminate(.unreachable, nil, nil)
+}
+
+pub fn (b *Builder) select(cond *Value, yes *Value, no *Value, name str) *Value {
+	if cond.is_const_int() {
+		if cond.is_zero() {
+			return no
+		}
+		return yes
+	}
+	return b.add_inst(.select, yes.t, []*Value{cond, yes, no}, name)
+}
+
+pub fn (b *Builder) phi(t *Type, name str) *Value {
+	return b.add_inst(.phi, t, nil, name)
+}
+
+// Calls a function.
+pub fn (b *Builder) call(func *Value, args []*Value, name str) *Value {
+	return b.call_ptr(func.info.value_ty, func, args, name)
+}
+
+// Calls the function at an address. The address is the last operand.
+pub fn (b *Builder) call_ptr(t *Type, func *Value, args []*Value, name str) *Value {
+	operands := append(append(make([]*Value, 0, len(args) + 1), ...args), func)
+	v := b.add_inst(.call, t.inner, operands, name)
+	if t.inner.is_void() {
+		v.label = ""
+	}
+	v.aux = t
+	return v
+}
+
+// Aggregates and vectors.
+
+pub fn (b *Builder) extract(aggregate *Value, index i64, name str) *Value {
+	if known := aggregate.const_elem(index); known != nil {
+		return known
+	}
+	// Looks through the insertions of other parts.
+	at := aggregate
+	for at.is_op(.insert_value) && len(at.path) == 1 {
+		if at.path[0] == index {
+			return at.operand(1)
+		}
+		at = at.operand(0)
+	}
+	if known := at.const_elem(index); known != nil {
+		return known
+	}
+	v := b.add_inst(.extract_value, at.t.part(index), []*Value{at}, name)
+	v.path = []i64{index}
+	return v
+}
+
+pub fn (b *Builder) with(aggregate *Value, value *Value, index i64, name str) *Value {
+	if aggregate.is_constant() && value.is_constant() && aggregate.t.part_count() <= 4096 {
+		parts := make([]*Value, aggregate.t.part_count())
+		for i := range parts {
+			parts[i] = aggregate.const_elem(i)
+		}
+		parts[index] = value
+		return aggregate_constant(aggregate.t, parts)
+	}
+	v := b.add_inst(.insert_value, aggregate.t, []*Value{aggregate, value}, name)
+	v.path = []i64{index}
+	return v
+}
+
+pub fn (b *Builder) extract_lane(vector *Value, index *Value, name str) *Value {
+	if index.is_const_int() {
+		if known := vector.const_elem(index.int_value()); known != nil {
+			return known
+		}
+	}
+	return b.add_inst(.extract_lane, vector.t.inner, []*Value{vector, index}, name)
+}
+
+pub fn (b *Builder) with_lane(vector *Value, value *Value, index *Value, name str) *Value {
+	return b.add_inst(.insert_lane, vector.t, []*Value{vector, value, index}, name)
+}
+
+pub fn (b *Builder) shuffle(x *Value, y *Value, mask *Value, name str) *Value {
+	return b.add_inst(.shuffle, vector_type(x.t.inner, i64(mask.t.count)), []*Value{x, y, mask}, name)
+}
+
+// Atomic operations.
+
+pub type Ordering enum u8 {
+	not_atomic = 0
+	monotonic = 2
+	acquire = 4
+	release = 5
+	acquire_release = 6
+	sequentially_consistent = 7
+}
+
+pub type AtomicOp enum u8 {
+	xchg = 0
+	add = 1
+}
+
+pub fn (v *Value) set_ordering(order Ordering) void {
+	v.order = order
+}
+
+pub fn (v *Value) ordering() Ordering {
+	return v.order
+}
+
+pub fn (v *Value) set_volatile() void {
+	v.flags |= flag_volatile
+}
+
+pub fn (v *Value) is_volatile() bool {
+	return v.flags & flag_volatile != 0
+}
+
+pub fn (v *Value) is_atomic() bool {
+	return v.order != .not_atomic
+}
+
+// Reports whether a load or store is neither atomic nor volatile.
+pub fn (v *Value) is_simple() bool {
+	return v.flags & flag_volatile == 0 && v.order == .not_atomic
+}
+
+pub fn (b *Builder) atomic_rmw(op AtomicOp, ptr *Value, value *Value, order Ordering) *Value {
+	v := b.add_inst(.atomic_rmw, value.t, []*Value{ptr, value}, "")
+	v.pred = u8(op)
+	v.order = order
+	v.bytes = value.t.align()
+	return v
+}
+
+// Returns what an atomic_rmw does.
+pub fn (v *Value) atomic_op() AtomicOp {
+	if v.pred == 0 {
+		return .xchg
+	}
+	return .add
+}
+
+// Returns the value from before and whether it was old, in a struct.
+pub fn (b *Builder) compare_exchange(
+	ptr *Value, old *Value, new_value *Value, success Ordering, failure Ordering,
+) *Value {
+	t := b.ctx.struct_type([]*Type{old.t, b.ctx.int_type(1)})
+	v := b.add_inst(.cmp_xchg, t, []*Value{ptr, old, new_value}, "")
+	v.order = success
+	v.fail = failure
+	v.bytes = old.t.align()
+	return v
+}
+
+pub fn (b *Builder) fence(order Ordering) *Value {
+	v := b.add_inst(.fence, b.ctx.void_ty, nil, "")
+	v.order = order
+	return v
+}
+
+// Instructions.
+
+// Those of arithmetic have the numbers of Op.
+pub type Opcode enum u8 {
+	none = 0
+	ret = 1
+	switch_op = 3
+	unreachable = 7
+	add = 8
+	fadd = 9
+	sub = 10
+	fsub = 11
+	mul = 12
+	fmul = 13
+	udiv = 14
+	sdiv = 15
+	fdiv = 16
+	urem = 17
+	srem = 18
+	frem = 19
+	shl = 20
+	lshr = 21
+	ashr = 22
+	and_op = 23
+	or_op = 24
+	xor = 25
+	alloca = 26
+	load = 27
+	store = 28
+	gep = 29
+	trunc = 30
+	zext = 31
+	sext = 32
+	fp_to_ui = 33
+	fp_to_si = 34
+	ui_to_fp = 35
+	si_to_fp = 36
+	fptrunc = 37
+	fpext = 38
+	ptr_to_int = 39
+	int_to_ptr = 40
+	bitcast = 41
+	icmp = 42
+	fcmp = 43
+	phi = 44
+	call = 45
+	select = 46
+	extract_lane = 50
+	insert_lane = 51
+	shuffle = 52
+	extract_value = 53
+	insert_value = 54
+	fence = 55
+	cmp_xchg = 56
+	atomic_rmw = 57
+	fneg = 66
+	freeze = 68
+	br = 70
+	cond_br = 71
+}
+
+fn op_code(op Op) Opcode {
+	code, _ := enum_from<Opcode>(u8(op))
+	return code
+}
+
+// Returns the operation of an arithmetic instruction, or none.
+pub fn (v *Value) arithmetic_op() Op {
+	op, ok := enum_from<Op>(u8(v.code))
+	if !ok || v.tag != .instruction {
+		return .none
+	}
+	return op
+}
+
+// Reports whether v is an instruction of a kind.
+pub fn (v *Value) is_op(op Opcode) bool {
+	return v.tag == .instruction && v.code == op
+}
+
+pub fn (v *Value) opcode() Opcode {
+	return v.code
+}
+
+// Returns the opcode of a constant expression.
+pub fn (v *Value) const_opcode() Opcode {
+	return v.code
+}
+
+// Returns what a call calls. It is the last operand.
+pub fn (v *Value) called() *Value {
+	return v.args[len(v.args) - 1].value
+}
+
+pub fn (v *Value) call_type() *Type {
+	return v.aux
+}
+
+// Changes the type of the function that a call takes its callee for.
+pub fn (v *Value) set_call_type(t *Type) void {
+	v.aux = t
+}
+
+pub fn (v *Value) arg_count() i64 {
+	return len(v.args) - 1
+}
+
+pub fn (v *Value) gep_type() *Type {
+	return v.aux
+}
+
+pub fn (v *Value) is_in_bounds() bool {
+	return v.flags & flag_in_bounds != 0
+}
+
+// Returns the indices of an extractvalue or insertvalue instruction.
+pub fn (v *Value) indices() []i64 {
+	return v.path
+}
+
+pub fn (v *Value) predicate() IntPredicate {
+	pred, _ := enum_from<IntPredicate>(v.pred)
+	return pred
+}
+
+pub fn (v *Value) set_predicate(pred IntPredicate) void {
+	v.pred = u8(pred)
+}
+
+pub fn (v *Value) float_predicate() FloatPredicate {
+	pred, _ := enum_from<FloatPredicate>(v.pred)
+	return pred
+}
+
+pub fn (v *Value) set_float_predicate(pred FloatPredicate) void {
+	v.pred = u8(pred)
+}
+
+pub fn (v *Value) condition() *Value {
+	return v.args[0].value
+}
+
+pub type TailCall enum u8 {
+	none
+	tail
+	must_tail
+	no_tail
+}
+
+pub fn (v *Value) set_tail_call(kind TailCall) void {
+	v.tail = kind
+}
+
+pub fn (v *Value) tail_call() TailCall {
+	return v.tail
+}
+
+pub fn (v *Value) is_gep() bool {
+	return v.is_op(.gep) || v.tag == .constant_expr && v.code == .gep
+}
+
+// Returns a copy of an instruction that is in no block. Its operands and
+// targets are the same.
+pub fn (v *Value) copy_inst() *Value {
+	args := make([]*Value, len(v.args))
+	for i := range args {
+		args[i] = v.args[i].value
+	}
+	c := new_inst(v.code, v.t, args)
+	c.flags = v.flags
+	c.order = v.order
+	c.fail = v.fail
+	c.tail = v.tail
+	c.pred = v.pred
+	c.conv = v.conv
+	c.bytes = v.bytes
+	c.label = v.label
+	c.aux = v.aux
+	c.path = v.path
+	c.metadata = v.metadata
+	c.loc = v.loc
+	c.attrs = v.attrs
+	if len(v.blocks_) > 0 {
+		targets := append([]*Block{}, ...v.blocks_)
+		if v.code == .phi {
+			c.blocks_ = targets
+		} else {
+			c.set_targets(targets)
+		}
+	}
+	return c
+}
+
+// Returns the opcode of an instruction, or none for other values.
+pub fn (v *Value) opcode_or_none() Opcode {
+	if v.tag != .instruction {
+		return .none
+	}
+	return v.code
+}
+
+// Forgets what is only known about one of two instructions that compute the same.
+pub fn (v *Value) keep_common_flags(other *Value) void {
+	v.flags &= other.flags
+}

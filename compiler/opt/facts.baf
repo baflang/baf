@@ -1,0 +1,907 @@
+import "baf/compiler/ir"
+
+// What branches tell about the values in the blocks that they lead to.
+
+type Fact struct {
+	pred  ir.IntPredicate
+	other *ir.Value
+}
+
+fn inverse(pred ir.IntPredicate) ir.IntPredicate {
+	switch pred {
+	case .eq:
+		return .ne
+	case .ne:
+		return .eq
+	case .ugt:
+		return .ule
+	case .uge:
+		return .ult
+	case .ult:
+		return .uge
+	case .ule:
+		return .ugt
+	case .sgt:
+		return .sle
+	case .sge:
+		return .slt
+	case .slt:
+		return .sge
+	case .sle:
+		return .sgt
+	default:
+		return pred
+	}
+}
+
+// Returns the predicate for the operands in the other order.
+fn swapped(pred ir.IntPredicate) ir.IntPredicate {
+	switch pred {
+	case .ugt:
+		return .ult
+	case .uge:
+		return .ule
+	case .ult:
+		return .ugt
+	case .ule:
+		return .uge
+	case .sgt:
+		return .slt
+	case .sge:
+		return .sle
+	case .slt:
+		return .sgt
+	case .sle:
+		return .sge
+	default:
+		return pred
+	}
+}
+
+// Whether a comparison of the same values holds if another one does: 1 if so,
+// 0 if it cannot, and -1 if that is not known.
+fn implied(known ir.IntPredicate, wanted ir.IntPredicate) i64 {
+	if known == wanted {
+		return 1
+	}
+	if inverse(known) == wanted {
+		return 0
+	}
+	switch known {
+	case .eq:
+		if wanted == .uge || wanted == .ule || wanted == .sge || wanted == .sle {
+			return 1
+		}
+		return 0
+	case .ugt:
+		if wanted == .uge || wanted == .ne {
+			return 1
+		}
+		if wanted == .ult || wanted == .eq {
+			return 0
+		}
+	case .ult:
+		if wanted == .ule || wanted == .ne {
+			return 1
+		}
+		if wanted == .ugt || wanted == .eq {
+			return 0
+		}
+	case .sgt:
+		if wanted == .sge || wanted == .ne {
+			return 1
+		}
+		if wanted == .slt || wanted == .eq {
+			return 0
+		}
+	case .slt:
+		if wanted == .sle || wanted == .ne {
+			return 1
+		}
+		if wanted == .sgt || wanted == .eq {
+			return 0
+		}
+	default:
+	}
+	return -1
+}
+
+type Lowest struct {
+	other *ir.Value
+	least i64
+}
+
+type Facts struct {
+	of         map[*ir.Value][]Fact
+	undo       []*ir.Value
+	known      map[*ir.Value]*ir.Value // the constants that values are here
+	undo_known []*ir.Value
+	assumed    []*ir.Value // phis that are taken for not negative while that is checked
+	lowest     []Lowest // phis that are taken for not below a number meanwhile
+	through    []*ir.Block // of the phis whose values are looked at
+	dom        *ir.Dominators
+}
+
+fn new_facts(dom *ir.Dominators) *Facts {
+	return &Facts{of: map[*ir.Value][]Fact{}, known: map[*ir.Value]*ir.Value{}, dom: dom}
+}
+
+// Returns what is known about a value. What a phi gets from the last time
+// around a loop is older than what is known now, so there only the facts about
+// values from before the loop count.
+fn (f *Facts) about(v *ir.Value) []Fact {
+	if len(f.through) > 0 && v.is_instruction() {
+		at := v.inst_block()
+		for _, block := range f.through {
+			if at == block || !f.dom.dominates(at, block) {
+				return nil
+			}
+		}
+	}
+	return f.of[v]
+}
+
+fn (f *Facts) add(pred ir.IntPredicate, x *ir.Value, y *ir.Value) void {
+	if !x.is_constant() {
+		f.of[x] = append(f.of[x], Fact{pred: pred, other: y})
+		f.undo = append(f.undo, x)
+	}
+	if !y.is_constant() {
+		f.of[y] = append(f.of[y], Fact{pred: swapped(pred), other: x})
+		f.undo = append(f.undo, y)
+	}
+}
+
+fn (f *Facts) set_known(v *ir.Value, value *ir.Value) void {
+	if v.is_constant() || f.known[v] != nil {
+		return
+	}
+	f.known[v] = value
+	f.undo_known = append(f.undo_known, v)
+}
+
+fn (f *Facts) forget(count i64, known_count i64) void {
+	for len(f.undo) > count {
+		v := f.undo[len(f.undo) - 1]
+		f.undo = f.undo[:len(f.undo) - 1]
+		list := f.of[v]
+		f.of[v] = list[:len(list) - 1]
+	}
+	for len(f.undo_known) > known_count {
+		delete(f.known, f.undo_known[len(f.undo_known) - 1])
+		f.undo_known = f.undo_known[:len(f.undo_known) - 1]
+	}
+}
+
+// Takes note that a condition holds, or does not.
+fn (f *Facts) assume(cond *ir.Value, holds bool, depth i64) void {
+	f.set_known(cond, cond.ty().uint(u64(i64_of(holds))))
+	if !cond.is_instruction() || depth > 5 {
+		return
+	}
+	switch cond.opcode() {
+	case .icmp:
+		x := cond.operand(0)
+		y := cond.operand(1)
+		pred := cond.predicate()
+		if !holds {
+			pred = inverse(pred)
+		}
+		if x.ty().is_vector() {
+			return
+		}
+		if pred == .eq && y.is_constant() && !y.is_undef() && !y.is_kind(.constant_expr) {
+			f.set_known(x, y)
+		}
+		f.add(pred, x, y)
+	case .and_op:
+		if holds {
+			f.assume(cond.operand(0), true, depth + 1)
+			f.assume(cond.operand(1), true, depth + 1)
+		}
+	case .or_op:
+		if !holds {
+			f.assume(cond.operand(0), false, depth + 1)
+			f.assume(cond.operand(1), false, depth + 1)
+		}
+	case .xor:
+		if cond.operand(1).is_const_int() && !cond.operand(1).is_zero() {
+			f.assume(cond.operand(0), !holds, depth + 1)
+		}
+	case .call:
+		if cond.called_intrinsic() == ir.id_expect {
+			f.assume(cond.operand(0), holds, depth + 1)
+		}
+	default:
+	}
+}
+
+fn i64_of(b bool) i64 {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+fn width_of(t *ir.Type) i64 {
+	if t.is_integer() {
+		return t.int_width()
+	}
+	return 64
+}
+
+const all_bits u64 = 0xffffffffffffffff
+const sign_bit u64 = 0x8000000000000000
+
+fn mask_of(bits i64) u64 {
+	return ir.truncate_bits(all_bits, bits)
+}
+
+// Rounds up to one less than a power of two.
+fn fill_down(n u64) u64 {
+	n |= n >> 1
+	n |= n >> 2
+	n |= n >> 4
+	n |= n >> 8
+	n |= n >> 16
+	return n | n >> 32
+}
+
+// Returns a number that v, taken as unsigned, is not above.
+fn (f *Facts) top(v *ir.Value, depth i64) u64 {
+	if !v.ty().is_integer() || v.ty().int_width() > 64 {
+		return all_bits
+	}
+	bits := v.ty().int_width()
+	all := mask_of(bits)
+	if v.is_const_int() {
+		return v.uint_value()
+	}
+	best := all
+	for _, fact := range f.about(v) {
+		if fact.other.is_const_int() {
+			n := fact.other.uint_value()
+			if fact.pred == .ule && n < best {
+				best = n
+			} else if fact.pred == .ult && n > 0 && n - 1 < best {
+				best = n - 1
+			} else if (fact.pred == .slt || fact.pred == .sle) && depth < 3 && fact.other.int_value() > 0 {
+				if fact.pred == .slt {
+					n--
+				}
+				if n < best && f.is_not_negative(v, depth + 5) {
+					best = n
+				}
+			}
+		}
+	}
+	if !v.is_instruction() || depth > 5 {
+		return best
+	}
+	found := all
+	switch v.opcode() {
+	case .zext:
+		found = f.top(v.operand(0), depth + 1)
+	case .and_op:
+		x := f.top(v.operand(0), depth + 1)
+		y := f.top(v.operand(1), depth + 1)
+		if x < y {
+			found = x
+		} else {
+			found = y
+		}
+	case .or_op, .xor:
+		found = fill_down(f.top(v.operand(0), depth + 1) | f.top(v.operand(1), depth + 1))
+	case .lshr:
+		if v.operand(1).is_const_int() {
+			found = f.top(v.operand(0), depth + 1) >> (v.operand(1).uint_value() & 63)
+		} else {
+			found = f.top(v.operand(0), depth + 1)
+		}
+	case .shl:
+		if v.operand(1).is_const_int() {
+			n := f.top(v.operand(0), depth + 1)
+			by := v.operand(1).uint_value() & 63
+			if n <= all >> by {
+				found = n << by
+			}
+		}
+	case .urem:
+		y := f.top(v.operand(1), depth + 1)
+		if y > 0 {
+			found = y - 1
+		}
+		if x := f.top(v.operand(0), depth + 1); x < found {
+			found = x
+		}
+	case .udiv:
+		found = f.top(v.operand(0), depth + 1)
+		if v.operand(1).is_const_int() && !v.operand(1).is_zero() {
+			found /= v.operand(1).uint_value()
+		}
+	case .add:
+		x := f.top(v.operand(0), depth + 1)
+		y := f.top(v.operand(1), depth + 1)
+		if x <= all - y {
+			found = x + y
+		}
+	case .mul:
+		x := f.top(v.operand(0), depth + 1)
+		y := f.top(v.operand(1), depth + 1)
+		if x < 1 << 32 && y < 1 << 32 && x * y <= all {
+			found = x * y
+		}
+	case .trunc:
+		if n := f.top(v.operand(0), depth + 1); n < found {
+			found = n
+		}
+	case .select:
+		x := f.top(v.operand(1), depth + 1)
+		y := f.top(v.operand(2), depth + 1)
+		found = x
+		if y > x {
+			found = y
+		}
+	case .phi:
+		if v.incoming_count() <= 4 && depth < 3 {
+			found = 0
+			f.through = append(f.through, v.inst_block())
+			for i := range v.incoming_count() {
+				n := all
+				if v.incoming_value(i) != v {
+					n = f.top(v.incoming_value(i), depth + 2)
+					limit := f.top_on_edge(v.incoming_value(i), v.incoming_block(i), v.inst_block(), depth)
+					if limit < n {
+						n = limit
+					}
+				} else {
+					n = 0
+				}
+				if n > found {
+					found = n
+				}
+			}
+			f.through = f.through[:len(f.through) - 1]
+		}
+	case .call:
+		id := v.called_intrinsic()
+		if id == ir.id_ctlz || id == ir.id_cttz || id == ir.id_ctpop {
+			found = u64(bits)
+			if id != ir.id_ctpop && f.is_not_zero(v.operand(0)) {
+				found--
+			}
+		}
+	case .sub:
+		if v.operand(0).is_const_int() && f.top(v.operand(1), depth + 1) <= v.operand(0).uint_value() {
+			found = v.operand(0).uint_value()
+		}
+	default:
+	}
+	if found < best {
+		return found
+	}
+	return best
+}
+
+fn (f *Facts) is_not_zero(v *ir.Value) bool {
+	for _, fact := range f.about(v) {
+		if fact.other.is_const_int() && fact.other.is_zero() && (fact.pred == .ne || fact.pred == .ugt) {
+			return true
+		}
+	}
+	if v.is_op(.xor) {
+		// Different numbers differ in a bit.
+		for _, fact := range f.about(v.operand(0)) {
+			if fact.pred == .ne && fact.other.same(v.operand(1)) {
+				return true
+			}
+		}
+	}
+	return f.is_at_least(v, 1, 0)
+}
+
+// Returns a number that v is not above when the program goes from one block to
+// another, as the branch between them tells. This limits what counts in a loop.
+fn (f *Facts) top_on_edge(v *ir.Value, from *ir.Block, to *ir.Block, depth i64) u64 {
+	for _ := range 3 {
+		last := from.last()
+		if !last.is_op(.br) || from.predecessor_count() != 1 {
+			break
+		}
+		to = from
+		from = from.predecessors()[0]
+	}
+	last := from.last()
+	if !last.is_op(.cond_br) || last.successor(0) == last.successor(1) {
+		return all_bits
+	}
+	cond := last.condition()
+	if !cond.is_op(.icmp) || cond.operand(0) != v || !cond.operand(1).is_const_int() {
+		return all_bits
+	}
+	pred := cond.predicate()
+	if last.successor(0) != to {
+		pred = inverse(pred)
+	}
+	limit := cond.operand(1)
+	switch pred {
+	case .ule, .eq:
+		return limit.uint_value()
+	case .ult:
+		if !limit.is_zero() {
+			return limit.uint_value() - 1
+		}
+	case .slt, .sle:
+		n := limit.int_value()
+		if pred == .slt {
+			n--
+		}
+		if n >= 0 && f.is_not_negative(v, depth + 4) {
+			return u64(n)
+		}
+	default:
+	}
+	return all_bits
+}
+
+// Reports whether a signed number is at least 0.
+fn (f *Facts) is_not_negative(v *ir.Value, depth i64) bool {
+	if v.is_const_int() {
+		return v.int_value() >= 0
+	}
+	if !v.ty().is_integer() || v.ty().int_width() > 64 {
+		return false
+	}
+	for _, known := range f.assumed {
+		if known == v {
+			return true
+		}
+	}
+	for _, fact := range f.about(v) {
+		if fact.other.is_const_int() {
+			n := fact.other.int_value()
+			if fact.pred == .sge && n >= 0 || fact.pred == .sgt && n >= -1 {
+				return true
+			}
+		}
+		if (fact.pred == .ult || fact.pred == .ule) && depth < 2 && f.is_not_negative(fact.other, depth + 3) {
+			return true
+		}
+		if (fact.pred == .sgt || fact.pred == .sge) && depth < 2 && !fact.other.is_constant() &&
+			f.is_not_negative(fact.other, depth + 3) {
+			return true
+		}
+	}
+	if depth < 4 && f.top(v, depth + 2) <= mask_of(v.ty().int_width() - 1) {
+		return true
+	}
+	if !v.is_instruction() || depth > 6 {
+		return false
+	}
+	switch v.opcode() {
+	case .add, .mul:
+		return v.has_no_signed_wrap() && f.is_not_negative(v.operand(0), depth + 1) &&
+			f.is_not_negative(v.operand(1), depth + 1)
+	case .and_op:
+		return f.is_not_negative(v.operand(0), depth + 1) || f.is_not_negative(v.operand(1), depth + 1)
+	case .or_op, .xor:
+		return f.is_not_negative(v.operand(0), depth + 1) && f.is_not_negative(v.operand(1), depth + 1)
+	case .sdiv:
+		return f.is_not_negative(v.operand(0), depth + 1) && f.is_not_negative(v.operand(1), depth + 1)
+	case .srem, .ashr, .sext:
+		return f.is_not_negative(v.operand(0), depth + 1)
+	case .select:
+		return f.is_not_negative(v.operand(1), depth + 1) && f.is_not_negative(v.operand(2), depth + 1)
+	case .phi:
+		if len(f.assumed) > 6 || v.incoming_count() > 8 {
+			return false
+		}
+		f.assumed = append(f.assumed, v)
+		f.through = append(f.through, v.inst_block())
+		is_fine := true
+		for i := range v.incoming_count() {
+			if !f.is_not_negative(v.incoming_value(i), depth + 1) {
+				is_fine = false
+				break
+			}
+		}
+		f.assumed = f.assumed[:len(f.assumed) - 1]
+		f.through = f.through[:len(f.through) - 1]
+		return is_fine
+	default:
+		return false
+	}
+}
+
+// Finds whether a comparison holds: 1 if it does, 0 if not, and -1 if that is
+// not known.
+fn (f *Facts) decide(pred ir.IntPredicate, x *ir.Value, y *ir.Value, depth i64) i64 {
+	if x.same(y) {
+		return implied(.eq, pred)
+	}
+	for _, fact := range f.of[x] {
+		if fact.other == y || fact.other.same(y) {
+			if out := implied(fact.pred, pred); out >= 0 {
+				return out
+			}
+		}
+	}
+	if x.ty().is_integer() && x.ty().int_width() <= 64 {
+		if out := f.decide_by_limits(pred, x, y); out >= 0 {
+			return out
+		}
+	}
+	if depth > 0 {
+		return -1
+	}
+	switch pred {
+	case .uge, .ule, .sge, .sle, .ne:
+		out := f.decide(inverse(pred), x, y, 0)
+		if out >= 0 {
+			return 1 - out
+		}
+		return -1
+	case .ugt:
+		return f.decide_less(y, x, false)
+	case .sgt:
+		return f.decide_less(y, x, true)
+	case .ult:
+		return f.decide_less(x, y, false)
+	case .slt:
+		return f.decide_less(x, y, true)
+	default:
+		return -1
+	}
+}
+
+fn (f *Facts) decide_by_limits(pred ir.IntPredicate, x *ir.Value, y *ir.Value) i64 {
+	if x.is_const_int() {
+		x, y = y, x
+		pred = swapped(pred)
+	}
+	if !y.is_const_int() {
+		return -1
+	}
+	n := y.uint_value()
+	bits := x.ty().int_width()
+	top := f.top(x, 0)
+	if n == 0 && (pred == .eq || pred == .ne) && f.is_not_zero(x) {
+		return i64_of(pred == .ne)
+	}
+	switch pred {
+	case .ult:
+		if top < n {
+			return 1
+		}
+		if n == 0 {
+			return 0
+		}
+	case .ule:
+		if top <= n {
+			return 1
+		}
+	case .ugt:
+		if top <= n {
+			return 0
+		}
+	case .uge:
+		if n == 0 {
+			return 1
+		}
+		if top < n {
+			return 0
+		}
+	case .eq:
+		if top < n {
+			return 0
+		}
+	case .ne:
+		if top < n {
+			return 1
+		}
+	default:
+		// Signed comparisons with facts about constants.
+		value := y.int_value()
+		if top <= mask_of(bits - 1) {
+			highest := i64(top)
+			switch pred {
+			case .slt:
+				if highest < value {
+					return 1
+				}
+				if value <= 0 {
+					return 0
+				}
+			case .sle:
+				if highest <= value {
+					return 1
+				}
+				if value < 0 {
+					return 0
+				}
+			case .sgt:
+				if highest <= value {
+					return 0
+				}
+				if value < 0 {
+					return 1
+				}
+			case .sge:
+				if highest < value {
+					return 0
+				}
+				if value <= 0 {
+					return 1
+				}
+			default:
+			}
+		}
+		if value == 0 && (pred == .slt || pred == .sge) || value == -1 && (pred == .sgt || pred == .sle) {
+			if f.is_not_negative(x, 0) {
+				return i64_of(pred == .sge || pred == .sgt)
+			}
+		}
+		if (pred == .sgt || pred == .sle) && value >= 0 && value < 1 << 32 && f.is_at_least(x, value + 1, 0) {
+			return i64_of(pred == .sgt)
+		}
+		if (pred == .sge || pred == .slt) && value > 0 && f.is_at_least(x, value, 0) {
+			return i64_of(pred == .sge)
+		}
+		for _, fact := range f.of[x] {
+			if !fact.other.is_const_int() {
+				continue
+			}
+			c := fact.other.int_value()
+			switch fact.pred {
+			case .sgt, .sge:
+				lowest := c
+				if fact.pred == .sgt {
+					lowest = c + 1
+				}
+				if pred == .sge && lowest >= value || pred == .sgt && lowest > value {
+					return 1
+				}
+				if pred == .slt && lowest >= value || pred == .sle && lowest > value {
+					return 0
+				}
+			case .slt, .sle:
+				highest := c
+				if fact.pred == .slt {
+					highest = c - 1
+				}
+				if pred == .sle && highest <= value || pred == .slt && highest < value {
+					return 1
+				}
+				if pred == .sgt && highest <= value || pred == .sge && highest < value {
+					return 0
+				}
+			default:
+			}
+		}
+		return -1
+	}
+	for _, fact := range f.of[x] {
+		if fact.other.is_const_int() && (fact.pred == .ugt || fact.pred == .uge) {
+			lowest := fact.other.uint_value()
+			if fact.pred == .ugt {
+				lowest++
+			}
+			if pred == .uge && lowest >= n || pred == .ugt && lowest > n || pred == .ne && lowest > n {
+				return 1
+			}
+			if pred == .ult && lowest >= n || pred == .ule && lowest > n || pred == .eq && lowest > n {
+				return 0
+			}
+		}
+		if fact.other.is_const_int() && fact.pred == .ne && fact.other.uint_value() == 0 && n == 0 {
+			if pred == .ugt {
+				return 1
+			}
+			if pred == .ule {
+				return 0
+			}
+		}
+	}
+	return -1
+}
+
+// Reports whether x is less than y, or not above it if is_equal_fine.
+fn (f *Facts) is_below(x *ir.Value, y *ir.Value, is_signed bool, is_equal_fine bool, depth i64) bool {
+	if x == y {
+		return is_equal_fine
+	}
+	if x.is_const_int() && y.is_const_int() {
+		if is_signed {
+			return x.int_value() < y.int_value() || is_equal_fine && x.int_value() == y.int_value()
+		}
+		return x.uint_value() < y.uint_value() || is_equal_fine && x.uint_value() == y.uint_value()
+	}
+	less := ir.IntPredicate.ult
+	less_equal := ir.IntPredicate.ule
+	if is_signed {
+		less = .slt
+		less_equal = .sle
+	}
+	if is_signed && depth < 3 && x.is_op(.phi) && f.is_phi_below(x, y, is_equal_fine, depth) {
+		return true
+	}
+	for _, fact := range f.about(x) {
+		is_less := fact.pred == less
+		if !is_less && fact.pred != less_equal && fact.pred != .eq {
+			continue
+		}
+		if fact.other.same(y) && (is_less || is_equal_fine) {
+			return true
+		}
+		if depth < 2 && !fact.other.is_constant() &&
+			f.is_below(fact.other, y, is_signed, is_equal_fine || is_less, depth + 1) {
+			return true
+		}
+	}
+	return false
+}
+
+// Decides x < y.
+fn (f *Facts) decide_less(x *ir.Value, y *ir.Value, is_signed bool) i64 {
+	if f.is_below(x, y, is_signed, false, 0) {
+		return 1
+	}
+	if f.is_below(y, x, is_signed, true, 0) {
+		return 0
+	}
+	if !x.ty().is_integer() || !x.ty().is_integer() || x.ty().int_width() > 64 {
+		return -1
+	}
+	if !is_signed {
+		// The same as a signed comparison if x is not negative.
+		if f.is_not_negative(x, 0) && f.is_below(x, y, true, false, 0) {
+			return 1
+		}
+	}
+	if x.is_op(.add) && x.operand(1).is_const_int() && x.operand(1).int_value() < 0 {
+		// a - c < y if a <= y and a is at least c.
+		a := x.operand(0)
+		c := 0 - x.operand(1).int_value()
+		if f.is_below(a, y, true, true, 0) && f.is_at_least(a, c, 0) {
+			return 1
+		}
+		if !is_signed && f.is_below(a, y, false, true, 0) && f.is_at_least(a, c, 0) && f.is_not_negative(a, 0) {
+			return 1
+		}
+	}
+	if !is_signed {
+		if x.is_op(.urem) && x.operand(1) == y {
+			return 1
+		}
+		if (x.is_op(.lshr) || x.is_op(.udiv) || x.is_op(.and_op)) && f.is_below(x.operand(0), y, false, false, 1) {
+			return 1
+		}
+	}
+	return -1
+}
+
+// Reports whether a signed number is not below c.
+fn (f *Facts) is_at_least(v *ir.Value, c i64, depth i64) bool {
+	if v.is_const_int() {
+		return v.int_value() >= c
+	}
+	if !v.ty().is_integer() || v.ty().int_width() > 64 {
+		return false
+	}
+	for _, known := range f.lowest {
+		if known.other == v && known.least >= c {
+			return true
+		}
+	}
+	for _, fact := range f.about(v) {
+		if fact.other.is_const_int() {
+			n := fact.other.int_value()
+			if (fact.pred == .sge || fact.pred == .eq) && n >= c || fact.pred == .sgt && n >= c - 1 {
+				return true
+			}
+			if fact.pred == .ne && n == 0 && c == 1 && f.is_not_negative(v, 0) {
+				return true
+			}
+		} else if fact.pred == .sgt && c == 1 && f.is_not_negative(fact.other, 0) {
+			return true
+		}
+	}
+	if c <= 0 && c >= -1 && depth < 3 && f.is_not_negative(v, depth + 1) {
+		return true
+	}
+	if !v.is_instruction() || depth > 4 {
+		return false
+	}
+	switch v.opcode() {
+	case .add:
+		if !v.has_no_signed_wrap() || !v.operand(1).is_const_int() {
+			return false
+		}
+		by := v.operand(1).int_value()
+		return by < 1 << 32 && by > -1 << 32 && c < 1 << 32 && c > -1 << 32 &&
+			f.is_at_least(v.operand(0), c - by, depth + 1)
+	case .select:
+		return f.is_at_least(v.operand(1), c, depth + 1) && f.is_at_least(v.operand(2), c, depth + 1)
+	case .phi:
+		if len(f.lowest) > 3 || v.incoming_count() > 4 {
+			return false
+		}
+		f.lowest = append(f.lowest, Lowest{other: v, least: c})
+		f.through = append(f.through, v.inst_block())
+		is_fine := true
+		for i := range v.incoming_count() {
+			if !f.is_at_least(v.incoming_value(i), c, depth + 1) {
+				is_fine = false
+				break
+			}
+		}
+		f.lowest = f.lowest[:len(f.lowest) - 1]
+		f.through = f.through[:len(f.through) - 1]
+		return is_fine
+	default:
+		return false
+	}
+}
+
+// Reports whether x < y holds, as signed numbers, for a phi: what comes from
+// outside of a loop is less, and in the loop it only gets smaller, or a branch
+// on the way back tells so.
+fn (f *Facts) is_phi_below(x *ir.Value, y *ir.Value, is_equal_fine bool, depth i64) bool {
+	block := x.inst_block()
+	if x.incoming_count() > 4 || y.is_instruction() &&
+		(y.inst_block() == block || !f.dom.dominates(y.inst_block(), block)) {
+		return false
+	}
+	f.through = append(f.through, block)
+	is_fine := true
+	for i := range x.incoming_count() {
+		v := x.incoming_value(i)
+		if v == x || v.is_op(.add) && v.has_no_signed_wrap() && v.operand(0) == x && v.operand(1).is_const_int() &&
+			v.operand(1).int_value() <= 0 {
+			continue
+		}
+		if is_less_on_edge(v, y, x.incoming_block(i), block) || f.is_below(v, y, true, is_equal_fine, depth + 1) {
+			continue
+		}
+		is_fine = false
+		break
+	}
+	f.through = f.through[:len(f.through) - 1]
+	return is_fine
+}
+
+fn is_less_on_edge(x *ir.Value, y *ir.Value, from *ir.Block, to *ir.Block) bool {
+	for _ := range 3 {
+		if !from.last().is_op(.br) || from.predecessor_count() != 1 {
+			break
+		}
+		to = from
+		from = from.predecessors()[0]
+	}
+	last := from.last()
+	if !last.is_op(.cond_br) || last.successor(0) == last.successor(1) || !last.condition().is_op(.icmp) {
+		return false
+	}
+	cond := last.condition()
+	pred := cond.predicate()
+	if last.successor(0) != to {
+		pred = inverse(pred)
+	}
+	a := cond.operand(0)
+	b := cond.operand(1)
+	if pred == .sgt {
+		a, b = b, a
+		pred = .slt
+	}
+	if pred != .slt {
+		return false
+	}
+	if b.is_op(.add) && b.has_no_signed_wrap() && b.operand(1).is_const_int() && b.operand(1).int_value() <= 0 {
+		b = b.operand(0)
+	}
+	if !b.same(y) {
+		return false
+	}
+	// 1 < y also tells that 0 < y.
+	return a.same(x) || a.is_const_int() && x.is_const_int() && x.int_value() <= a.int_value()
+}

@@ -1,8 +1,8 @@
 import (
-	"baf/compiler/llvm"
+	"baf/compiler/ir"
 )
 
-fn holds_pointer(ty *llvm.Type) bool {
+fn holds_pointer(ty *ir.Type) bool {
 	if ty.is_pointer() {
 		return true
 	}
@@ -20,7 +20,7 @@ fn holds_pointer(ty *llvm.Type) bool {
 }
 
 // Returns the object that a pointer points into, as far as that is evident.
-fn underlying_object(ptr *llvm.Value) *llvm.Value {
+fn underlying_object(ptr *ir.Value) *ir.Value {
 	for {
 		if ptr.is_gep() {
 			ptr = ptr.operand(0)
@@ -35,7 +35,7 @@ fn underlying_object(ptr *llvm.Value) *llvm.Value {
 
 // Adds a block before inst that runs if cond holds. Returns the block that
 // starts at inst, and leaves b at the end of the new block.
-fn (g *Generator) split_if(b *llvm.Builder, cond *llvm.Value, inst *llvm.Value) *llvm.Block {
+fn (g *Generator) split_if(b *ir.Builder, cond *ir.Value, inst *ir.Value) *ir.Block {
 	head := inst.inst_block()
 	func := head.parent()
 	tail := g.ctx.add_block(func, "")
@@ -59,31 +59,31 @@ fn (g *Generator) split_if(b *llvm.Builder, cond *llvm.Value, inst *llvm.Value) 
 }
 
 type HeapWrite struct {
-	inst  *llvm.Value
-	dst   *llvm.Value
-	bytes *llvm.Value
+	inst  *ir.Value
+	dst   *ir.Value
+	bytes *ir.Value
 }
 
-fn (g *Generator) is_allocation_call(v *llvm.Value) bool {
+fn (g *Generator) is_allocation_call(v *ir.Value) bool {
 	return v.is_op(.call) && (v.called() == g.rt.gc_alloc || v.called() == g.rt.gc_alloc_slow)
 }
 
-fn (g *Generator) is_allocation(v *llvm.Value) bool {
+fn (g *Generator) is_allocation(v *ir.Value) bool {
 	return g.is_allocation_call(v) || v.is_op(.phi) && v.has_metadata(g.attrs.fresh_alloc)
 }
 
-fn is_real_call(inst *llvm.Value) bool {
+fn is_real_call(inst *ir.Value) bool {
 	return inst.is_op(.call) && inst.called().intrinsic_kind() == 0
 }
 
 // If ptr was loaded from a local alloca whose most recent store in the same
 // block (with no intervening call) wrote a fresh allocation, returns that allocation.
-fn (g *Generator) forwarded_allocation(ptr *llvm.Value) *llvm.Value {
+fn (g *Generator) forwarded_allocation(ptr *ir.Value) *ir.Value {
 	if !ptr.is_op(.load) || !ptr.is_simple() || !ptr.operand(0).is_op(.alloca) {
 		return ptr
 	}
 	slot := ptr.operand(0)
-	var latest *llvm.Value = nil
+	var latest *ir.Value = nil
 	for inst := ptr.inst_block().first(); inst != nil && inst != ptr; inst = inst.next_inst() {
 		if inst.is_op(.store) && inst.is_simple() && inst.operand(1) == slot {
 			latest = underlying_object(inst.operand(0))
@@ -98,7 +98,7 @@ fn (g *Generator) forwarded_allocation(ptr *llvm.Value) *llvm.Value {
 }
 
 // A new object holds only nulls until the first call that could open a cycle.
-fn (g *Generator) is_still_new(object *llvm.Value, write *llvm.Value) bool {
+fn (g *Generator) is_still_new(object *ir.Value, write *ir.Value) bool {
 	object = g.forwarded_allocation(object)
 	if !object.is_instruction() || object.inst_block() != write.inst_block() || !g.is_allocation(object) {
 		return false
@@ -111,7 +111,7 @@ fn (g *Generator) is_still_new(object *llvm.Value, write *llvm.Value) bool {
 	return true
 }
 
-fn (g *Generator) heap_write(inst *llvm.Value) (HeapWrite, bool) {
+fn (g *Generator) heap_write(inst *ir.Value) (HeapWrite, bool) {
 	write := HeapWrite{inst: inst}
 	if inst.is_op(.store) {
 		ty := inst.operand(0).ty()
@@ -141,7 +141,7 @@ fn (g *Generator) heap_write(inst *llvm.Value) (HeapWrite, bool) {
 
 // Inserts the snapshot barrier before every store that can overwrite a reference
 // in the heap. This runs after storage promotion, which needs to see the plain
-// stores, and before LLVM's pipeline, which may merge or retype them.
+// stores, and before the optimizer, which may merge or retype them.
 //
 // Roots need no barrier: the opening pause records them all. The collector
 // tolerates any word in a reference slot, so the stores stay ordinary.
@@ -161,18 +161,18 @@ fn (g *Generator) insert_write_barriers() void {
 	}
 
 	marking := g.extern_global("baf_gc_marking", g.i32_ty)
-	barrier := g.extern_func("baf_gc_write_barrier", g.void_ty, []*llvm.Type{g.ptr_ty, g.i64_ty})
+	barrier := g.extern_func("baf_gc_write_barrier", g.void_ty, []*ir.Type{g.ptr_ty, g.i64_ty})
 	// Keep the rare call from spilling registers on the usual path.
-	barrier.set_calling_conv(llvm.conv_preserve_most)
+	barrier.set_calling_conv(ir.conv_preserve_most)
 	g.set_attr(barrier, g.attrs.cold)
 	g.set_attr(barrier, g.attrs.no_unwind)
 	g.set_attr(barrier, g.attrs.will_return)
 	// It reads program memory but writes only collector state: two bits for
-	// each of LLVM's kinds of memory, of which the second is inaccessible to
+	// each kind of memory, of which the second is inaccessible to
 	// the program.
-	barrier.add_attr(g.ctx.attribute(llvm.attr_kind("memory"), 0x55d))
+	barrier.add_attr(g.ctx.attribute(ir.attr_kind("memory"), 0x55d))
 
-	unlikely := g.ctx.metadata_node([]*llvm.Metadata{
+	unlikely := g.ctx.metadata_node([]*ir.Metadata{
 		g.ctx.metadata_string("branch_weights"), g.i32_ty.int(1).as_metadata(),
 		g.i32_ty.int((1 << 20) - 1).as_metadata(),
 	})
@@ -189,8 +189,8 @@ fn (g *Generator) insert_write_barriers() void {
 		active := b.icmp(.ne, state, g.i32_ty.int(0), "")
 		head := write.inst.inst_block()
 		g.split_if(b, active, write.inst)
-		head.terminator().set_metadata(g.ctx, weights, unlikely)
-		b.call(barrier, []*llvm.Value{write.dst, write.bytes}, "").set_call_conv(llvm.conv_preserve_most)
+		head.terminator().set_metadata(weights, unlikely)
+		b.call(barrier, []*ir.Value{write.dst, write.bytes}, "").set_call_conv(ir.conv_preserve_most)
 	}
 	b.dispose()
 }

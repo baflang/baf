@@ -1,0 +1,815 @@
+import (
+	"baf/compiler/ir"
+	"slices"
+)
+
+// Runs several iterations of a loop at once, on vectors.
+//
+// A loop can have many exits, such as those of bounds checks, as long as the
+// number of iterations before each is known at the start. The vectors stop
+// before the first of them, and the old loop does the rest. It always runs
+// at least once more, so that all exits are its own.
+
+// A number of a loop: the sum of values from outside, and the number of the
+// iteration if it changes.
+type Affine struct {
+	terms   []*ir.Value
+	offset  i64
+	changes bool
+}
+
+// An exit of a loop: it stays inside as long as x < limit or x != limit.
+type Exit struct {
+	x     Affine
+	limit *ir.Value
+	pred  ir.IntPredicate
+}
+
+// The places that an instruction reads or writes, one after the other.
+type Series struct {
+	inst   *ir.Value
+	base   *ir.Value
+	index  Affine
+	offset i64 // in bytes
+	size   i64
+	place  Place
+	start  *ir.Value // the first address, once it is computed
+}
+
+type Reduction struct {
+	phi   *ir.Value
+	next  *ir.Value
+	by    *ir.Value // what each iteration adds
+	parts []*ir.Value // the vectors at the start of an iteration
+	ends  []*ir.Value // and at its end
+}
+
+type Vectorizer struct {
+	func       *ir.Value
+	c          *ir.Context
+	b          *ir.Builder
+	a          *Aliases
+	level      Level
+	loop       *Loop
+	chain      []*ir.Block // the blocks in the order in which they run
+	latch      *ir.Block
+	size       i64 // of the numbers in the vectors
+	lanes      i64
+	times      i64 // how many vectors each value has
+	steps      map[*ir.Value]*ir.Value // what each iteration adds to a variable of the loop
+	exits      []Exit
+	reads      []*Series
+	writes     []*Series
+	reductions []*Reduction
+	wide       map[*ir.Value][]*ir.Value
+	access     map[*ir.Value]*Series
+	counters   map[*ir.Value]bool // affine numbers that are needed in vectors
+	setup      *ir.Value // the end of the block before the vectors
+	number     *ir.Value // of the iteration
+}
+
+const max_exits i64 = 6
+const max_overlap_checks i64 = 8
+
+fn vectorize(func *ir.Value, c *ir.Context, a *Aliases, level Level) bool {
+	if level.vector_bytes == 0 || func.has_attr(ir.attr_kind("cold")) {
+		return false
+	}
+	is_changed := false
+	loops := find_loops(ir.new_dominators(func))
+	for i, loop := range loops {
+		is_innermost := true
+		for k, other := range loops {
+			if k != i && loop.has[other.header] {
+				is_innermost = false
+			}
+		}
+		if !is_innermost {
+			continue
+		}
+		v := &Vectorizer{
+			func: func, c: c, b: c.new_builder(), a: a, level: level, loop: loop, steps: map[*ir.Value]*ir.Value{},
+			wide: map[*ir.Value][]*ir.Value{}, access: map[*ir.Value]*Series{}, counters: map[*ir.Value]bool{},
+		}
+		if v.find_chain() && v.find_variables() && v.check_body() && v.find_exits() {
+			v.build()
+			is_changed = true
+		}
+	}
+	return is_changed
+}
+
+fn (v *Vectorizer) is_outside(x *ir.Value) bool {
+	return !x.is_instruction() || !v.loop.has[x.inst_block()]
+}
+
+// Finds the blocks of a loop without choices inside.
+fn (v *Vectorizer) find_chain() bool {
+	if len(v.loop.latches) != 1 || len(v.loop.blocks) > 12 {
+		return false
+	}
+	v.latch = v.loop.latches[0]
+	block := v.loop.header
+	for {
+		v.chain = append(v.chain, block)
+		last := block.last()
+		if !last.is_op(.br) && !last.is_op(.cond_br) {
+			return false
+		}
+		var next *ir.Block = nil
+		for i := range last.successor_count() {
+			if to := last.successor(i); v.loop.has[to] {
+				if next != nil {
+					return false
+				}
+				next = to
+			}
+		}
+		if next == v.loop.header {
+			return block == v.latch && len(v.chain) == len(v.loop.blocks)
+		}
+		block = next
+	}
+}
+
+// Finds out how the variables of the loop change: they count, or gather a sum.
+fn (v *Vectorizer) find_variables() bool {
+	for phi := v.loop.header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		if !phi.ty().is_integer() {
+			return false
+		}
+		next := phi.incoming_from(v.latch)
+		if !next.is_instruction() || v.is_outside(next) {
+			return false
+		}
+		if next.is_op(.add) && phi.ty().int_width() == 64 {
+			if next.operand(0) == phi && v.is_outside(next.operand(1)) {
+				v.steps[phi] = next.operand(1)
+				continue
+			}
+			if next.operand(1) == phi && v.is_outside(next.operand(0)) {
+				v.steps[phi] = next.operand(0)
+				continue
+			}
+		}
+		if !next.is_op(.add) && !next.is_op(.xor) && !next.is_op(.or_op) && !next.is_op(.and_op) {
+			return false
+		}
+		if phi.ty().int_width() < 32 {
+			return false
+		}
+		r := &Reduction{phi: phi, next: next}
+		if next.operand(0) == phi {
+			r.by = next.operand(1)
+		} else if next.operand(1) == phi {
+			r.by = next.operand(0)
+		} else {
+			return false
+		}
+		if r.by == phi || !v.is_only_used_by(phi, next) || !v.is_only_used_by(next, phi) || !v.set_size(phi.ty()) {
+			return false
+		}
+		v.reductions = append(v.reductions, r)
+	}
+	return true
+}
+
+// Reports whether nothing else in the loop uses x.
+fn (v *Vectorizer) is_only_used_by(x *ir.Value, user *ir.Value) bool {
+	for use := x.first_use(); use != nil; use = use.next() {
+		if use.user() != user && !v.is_outside(use.user()) {
+			return false
+		}
+	}
+	return true
+}
+
+// All vectors have lanes of the same size.
+fn (v *Vectorizer) set_size(t *ir.Type) bool {
+	if t.is_vector() || t.is_aggregate() || t.is_pointer() || !t.is_integer() && !t.is_float() && !t.is_double() {
+		return false
+	}
+	size := i64(t.size())
+	if size == 2 || size > 8 || t.is_integer() && t.int_width() != size * 8 || v.size != 0 && v.size != size {
+		return false
+	}
+	v.size = size
+	return true
+}
+
+fn (v *Vectorizer) affine(x *ir.Value, depth i64) (Affine, bool) {
+	if x.is_const_int() {
+		return Affine{offset: x.int_value()}, true
+	}
+	if v.is_outside(x) {
+		return Affine{terms: []*ir.Value{x}}, true
+	}
+	if step := v.steps[x]; step != nil {
+		if !step.is_int(1) {
+			return Affine{}, false
+		}
+		out, _ := v.affine(x.incoming_from(v.before()), depth + 1)
+		out.changes = true
+		return out, true
+	}
+	if !x.is_op(.add) || x.ty().int_width() != 64 || depth > 6 {
+		return Affine{}, false
+	}
+	a, ok := v.affine(x.operand(0), depth + 1)
+	if !ok {
+		return a, false
+	}
+	b, both := v.affine(x.operand(1), depth + 1)
+	if !both || a.changes && b.changes {
+		return b, false
+	}
+	out := Affine{offset: a.offset + b.offset, changes: a.changes || b.changes}
+	out.terms = append(append(out.terms, ...a.terms), ...b.terms)
+	return out, true
+}
+
+// Returns the block that is always before the loop.
+fn (v *Vectorizer) before() *ir.Block {
+	for _, from := range v.loop.header.predecessors() {
+		if !v.loop.has[from] {
+			return from
+		}
+	}
+	return nil
+}
+
+fn (x Affine) same_terms(y Affine) bool {
+	return x.changes == y.changes && slices.equal(x.terms, y.terms)
+}
+
+fn (v *Vectorizer) find_access(inst *ir.Value, ptr *ir.Value, t *ir.Type) bool {
+	if !inst.is_simple() || !v.set_size(t) {
+		return false
+	}
+	p := place_of(ptr, v.size)
+	if p.is_any || !v.is_outside(p.base) {
+		return false
+	}
+	x := &Series{inst: inst, base: p.base, offset: p.offset, size: v.size, place: p}
+	if p.index != nil {
+		index, ok := v.affine(p.index, 0)
+		if !ok || p.scale != v.size || p.index.ty().int_width() != 64 {
+			return false
+		}
+		x.index = index
+		x.offset += index.offset * v.size
+		x.index.offset = 0
+	}
+	v.access[inst] = x
+	if inst.is_op(.store) {
+		if !x.index.changes {
+			return false
+		}
+		v.writes = append(v.writes, x)
+	} else {
+		v.reads = append(v.reads, x)
+	}
+	return true
+}
+
+// Reports whether all instructions of the loop have a form for vectors.
+fn (v *Vectorizer) check_body() bool {
+	count := 0
+	for _, block := range v.chain {
+		for inst := block.first_non_phi(); inst != block.last(); inst = inst.next_inst() {
+			count++
+			if count > 60 {
+				return false
+			}
+			switch inst.opcode() {
+			case .load:
+				if !v.find_access(inst, inst.operand(0), inst.ty()) {
+					return false
+				}
+			case .store:
+				if !v.find_access(inst, inst.operand(1), inst.operand(0).ty()) {
+					return false
+				}
+			case .gep, .icmp:
+			// These are only for addresses and exits, which is checked where values are used.
+			case .add:
+				if _, ok := v.affine(inst, 0); !ok && !v.check_operation(inst) {
+					return false
+				}
+			case .sub, .and_op, .or_op, .xor, .shl, .lshr, .ashr, .mul, .fadd, .fsub, .fmul, .fdiv:
+				if !v.check_operation(inst) {
+					return false
+				}
+			default:
+				return false
+			}
+		}
+	}
+	if v.size == 0 || len(v.reads) + len(v.writes) == 0 {
+		return false
+	}
+	// Only now the size is known, which decides what the operations can do.
+	v.lanes = v.level.vector_bytes / v.size
+	for _, block := range v.chain {
+		for inst := block.first_non_phi(); inst != block.last(); inst = inst.next_inst() {
+			is_fine := true
+			switch inst.opcode() {
+			case .store:
+				is_fine = v.check_value(inst.operand(0))
+			case .add, .sub, .and_op, .or_op, .xor, .fadd, .fsub, .fmul, .fdiv:
+				if _, ok := v.affine(inst, 0); !ok {
+					is_fine = v.has_operation(inst) && v.check_value(inst.operand(0)) && v.check_value(inst.operand(1))
+				}
+			case .shl, .lshr, .ashr, .mul:
+				is_fine = v.has_operation(inst) && v.check_value(inst.operand(0)) && v.check_value(inst.operand(1))
+			default:
+			}
+			if !is_fine {
+				return false
+			}
+		}
+	}
+	v.times = 2
+	if len(v.reductions) > 0 {
+		v.times = 4
+	}
+	return v.check_overlaps()
+}
+
+fn (v *Vectorizer) check_operation(inst *ir.Value) bool {
+	return v.set_size(inst.ty())
+}
+
+fn (v *Vectorizer) has_operation(inst *ir.Value) bool {
+	switch inst.opcode() {
+	case .shl, .lshr:
+		return v.size >= 4 && inst.operand(1).is_const_int()
+	case .ashr:
+		return v.size == 4 && inst.operand(1).is_const_int()
+	case .mul:
+		return v.size == 4 && v.level.has_vector_mul
+	default:
+		return true
+	}
+}
+
+// Reports whether a value can be in a vector.
+fn (v *Vectorizer) check_value(x *ir.Value) bool {
+	if v.is_outside(x) {
+		return !x.is_kind(.constant_expr)
+	}
+	for _, r := range v.reductions {
+		if x == r.phi || x == r.next {
+			return true // Only the sum itself uses it.
+		}
+	}
+	if index, ok := v.affine(x, 0); ok {
+		if v.size != 8 || !index.changes {
+			return false
+		}
+		v.counters[x] = true
+		return true
+	}
+	return !x.is_op(.icmp) && !x.is_op(.gep) && !x.is_op(.phi)
+}
+
+// Reports whether the iterations do not depend on each other, or that can be
+// checked before the loop.
+fn (v *Vectorizer) check_overlaps() bool {
+	count := 0
+	for i, w := range v.writes {
+		check := (x *Series) bool => {
+			if x.base == w.base && x.index.same_terms(w.index) {
+				if x.offset == w.offset {
+					return true
+				}
+				return false // An iteration needs what another one writes, or nearly.
+			}
+			if v.are_apart(x, w) {
+				return true
+			}
+			count++
+			return count <= max_overlap_checks
+		}
+		for _, r := range v.reads {
+			if !check(r) {
+				return false
+			}
+		}
+		for _, other := range v.writes[i + 1:] {
+			if !check(other) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// Reports whether two accesses surely go to different objects.
+fn (v *Vectorizer) are_apart(x *Series, y *Series) bool {
+	return x.base != y.base && !v.a.may_alias(
+		Place{base: x.base, is_any: true, size: -1}, Place{base: y.base, is_any: true, size: -1},
+	)
+}
+
+fn (v *Vectorizer) find_exits() bool {
+	for _, block := range v.chain {
+		last := block.last()
+		if !last.is_op(.cond_br) {
+			continue
+		}
+		cond := last.condition()
+		if !cond.is_op(.icmp) || cond.operand(0).ty().is_pointer() || cond.operand(0).ty().is_vector() ||
+			cond.operand(0).ty().int_width() != 64 || !v.is_only_used_by(cond, last) {
+			return false
+		}
+		x := cond.operand(0)
+		limit := cond.operand(1)
+		pred := cond.predicate()
+		if !v.loop.has[last.successor(0)] {
+			pred = inverse(pred)
+		}
+		if !v.is_outside(limit) {
+			x, limit = limit, x
+			pred = swapped(pred)
+		}
+		index, ok := v.affine(x, 0)
+		if !ok || !index.changes || !v.is_outside(limit) {
+			return false
+		}
+		switch pred {
+		case .ult, .slt, .ne:
+		case .ule:
+			if !limit.is_const_int() || limit.int_value() == -1 {
+				return false
+			}
+			limit = limit.ty().int(limit.int_value() + 1)
+			pred = .ult
+		case .sle:
+			if !limit.is_const_int() || limit.int_value() == 0x7fffffffffffffff {
+				return false
+			}
+			limit = limit.ty().int(limit.int_value() + 1)
+			pred = .slt
+		default:
+			return false
+		}
+		// A loop that is known to be short gains nothing.
+		if limit.is_const_int() && len(index.terms) == 0 {
+			count := limit.int_value() - index.offset
+			if count >= 0 && count <= v.lanes * v.times {
+				return false
+			}
+		}
+		v.exits = append(v.exits, Exit{x: index, limit: limit, pred: pred})
+	}
+	return len(v.exits) > 0 && len(v.exits) <= max_exits
+}
+
+fn (v *Vectorizer) sum(x Affine) *ir.Value {
+	t := v.c.int_type(64)
+	var out *ir.Value = nil
+	for _, term := range x.terms {
+		if out == nil {
+			out = term
+		} else {
+			out = v.b.add(out, term, "")
+		}
+	}
+	if out == nil {
+		return t.int(x.offset)
+	}
+	if x.offset != 0 {
+		out = v.b.add(out, t.int(x.offset), "")
+	}
+	return out
+}
+
+fn (v *Vectorizer) vector_type(t *ir.Type) *ir.Type {
+	return ir.vector_type(t, v.lanes)
+}
+
+// Returns a vector with the same value in all lanes.
+fn (v *Vectorizer) splat(x *ir.Value) *ir.Value {
+	if x.is_constant() && !x.is_undef() && !x.is_kind(.constant_expr) {
+		values := make([]*ir.Value, v.lanes)
+		for i := range values {
+			values[i] = x
+		}
+		return ir.const_vector(values)
+	}
+	index := v.c.int_type(32)
+	t := v.vector_type(x.ty())
+	one := v.b.with_lane(t.poison(), x, index.int(0), "")
+	zeros := make([]*ir.Value, v.lanes)
+	for i := range zeros {
+		zeros[i] = index.int(0)
+	}
+	return v.b.shuffle(one, t.poison(), ir.const_vector(zeros), "")
+}
+
+fn repeat(x *ir.Value, count i64) []*ir.Value {
+	out := make([]*ir.Value, count)
+	for i := range out {
+		out[i] = x
+	}
+	return out
+}
+
+fn (v *Vectorizer) build() void {
+	b := v.b
+	l := &LoopPass{func: v.func, c: v.c, b: v.c.new_builder(), a: v.a}
+	header := v.loop.header
+	before, _ := l.preheader(v.loop)
+	i64_type := v.c.int_type(64)
+	loc := v.latch.last().debug_loc()
+	b.before(before.last())
+	b.set_location(loc)
+
+	// The number of iterations before the first exit.
+	var count *ir.Value = nil
+	for _, exit := range v.exits {
+		x := v.sum(exit.x)
+		n := b.sub(exit.limit, x, "")
+		if exit.pred != .ne {
+			n = b.select(b.icmp(exit.pred, x, exit.limit, ""), n, i64_type.int(0), "")
+		}
+		if count == nil {
+			count = n
+		} else if count != n {
+			count = b.select(b.icmp(.ult, n, count, ""), n, count, "")
+		}
+	}
+	step := v.lanes * v.times
+	total := b.and_of(count, i64_type.int(0 - step), "")
+	setup := v.c.add_block(v.func, header.name() + ".vectors")
+	setup.move_after(before)
+	enough := b.icmp(.uge, count, i64_type.int(step), "")
+	old := before.last()
+	b.cond_br(enough, setup, header)
+	old.erase()
+
+	b.at_end(setup)
+	v.compute_starts(v.reads)
+	v.compute_starts(v.writes)
+	is_apart := v.overlap_check(total)
+	body := v.c.add_block(v.func, header.name() + ".vector")
+	body.move_after(setup)
+	ready := setup
+	if is_apart != nil {
+		ready = v.c.add_block(v.func, header.name() + ".apart")
+		ready.move_after(setup)
+		b.cond_br(is_apart, ready, header)
+		b.at_end(ready)
+	}
+	v.setup = b.br(body)
+	b.at_end(body)
+	b.set_location(loc)
+	v.number = b.phi(i64_type, "")
+	v.number.add_incoming(i64_type.int(0), ready)
+	for _, r := range v.reductions {
+		zero := v.vector_type(r.phi.ty()).zero()
+		if r.next.is_op(.and_op) {
+			zero = v.splat(r.phi.ty().all_ones())
+		}
+		for _ := range v.times {
+			part := b.phi(zero.ty(), "")
+			part.add_incoming(zero, ready)
+			r.parts = append(r.parts, part)
+		}
+		v.wide[r.phi] = r.parts
+	}
+	v.make_counters(ready, body)
+	for _, block := range v.chain {
+		for inst := block.first_non_phi(); inst != block.last(); inst = inst.next_inst() {
+			b.set_location(inst.debug_loc())
+			v.widen(inst)
+		}
+	}
+	b.set_location(loc)
+	next := b.add(v.number, i64_type.int(step), "")
+	v.number.add_incoming(next, body)
+	for _, r := range v.reductions {
+		r.ends = v.wide[r.next]
+		for i, part := range r.parts {
+			part.add_incoming(r.ends[i], body)
+		}
+	}
+	v.finish_counters(body)
+	after := v.c.add_block(v.func, header.name() + ".rest")
+	after.move_after(body)
+	b.cond_br(b.icmp(.ne, next, total, ""), body, after)
+
+	b.at_end(after)
+	for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		start := phi.incoming_from(before)
+		if ready != setup {
+			phi.add_incoming(start, setup)
+		}
+		if by := v.steps[phi]; by != nil {
+			phi.add_incoming(b.add(start, b.mul(total, by, ""), ""), after)
+		}
+	}
+	for _, r := range v.reductions {
+		r.phi.add_incoming(v.reduce(r, r.phi.incoming_from(before)), after)
+	}
+	b.br(header)
+}
+
+fn (v *Vectorizer) compute_starts(list []*Series) void {
+	for _, x := range list {
+		at := x.base
+		if len(x.index.terms) > 0 || x.index.offset != 0 {
+			at = v.b.plain_gep(v.c.int_type(v.size * 8), at, []*ir.Value{v.sum(x.index)}, "")
+		}
+		if x.offset != 0 {
+			at = v.b.offset(at, x.offset, "")
+		}
+		x.start = at
+	}
+}
+
+// Returns whether the places that the loop writes to are apart from the others,
+// or nil if they surely are.
+fn (v *Vectorizer) overlap_check(total *ir.Value) *ir.Value {
+	b := v.b
+	var out *ir.Value = nil
+	t := v.c.int_type(64)
+	bytes := b.mul(total, t.int(v.size), "")
+	check := (x *Series, y *Series) void => {
+		if x.base == y.base && x.index.same_terms(y.index) || v.are_apart(x, y) {
+			return
+		}
+		first := b.ptr_to_int(x.start, t, "")
+		second := b.ptr_to_int(y.start, t, "")
+		first_size := bytes
+		if !x.index.changes {
+			first_size = t.int(v.size)
+		}
+		is_apart := b.or_of(
+			b.icmp(.ule, b.add(first, first_size, ""), second, ""), b.icmp(.ule, b.add(second, bytes, ""), first, ""), "",
+		)
+		if out == nil {
+			out = is_apart
+		} else {
+			out = b.and_of(out, is_apart, "")
+		}
+	}
+	for i, w := range v.writes {
+		for _, r := range v.reads {
+			check(r, w)
+		}
+		for _, other := range v.writes[i + 1:] {
+			check(other, w)
+		}
+	}
+	return out
+}
+
+// Makes vectors of the numbers that change with the iteration.
+fn (v *Vectorizer) make_counters(ready *ir.Block, body *ir.Block) void {
+	t := v.c.int_type(64)
+	first := body.first()
+	for _, block := range v.chain {
+		for inst := block.first(); inst != block.last(); inst = inst.next_inst() {
+			if !v.counters[inst] {
+				continue
+			}
+			index, _ := v.affine(inst, 0)
+			v.b.before(v.setup)
+			lanes := make([]*ir.Value, v.lanes)
+			for i := range lanes {
+				lanes[i] = t.int(i)
+			}
+			start := v.b.add(v.splat(v.sum(index)), ir.const_vector(lanes), "")
+			v.b.before(first)
+			phi := v.b.phi(start.ty(), "")
+			phi.add_incoming(start, ready)
+			v.b.at_end(body)
+			parts := []*ir.Value{phi}
+			for i := 1; i < v.times; i++ {
+				parts = append(parts, v.b.add(phi, v.splat(t.int(i * v.lanes)), ""))
+			}
+			v.wide[inst] = parts
+		}
+	}
+}
+
+fn (v *Vectorizer) finish_counters(body *ir.Block) void {
+	t := v.c.int_type(64)
+	for _, block := range v.chain {
+		for inst := block.first(); inst != block.last(); inst = inst.next_inst() {
+			if v.counters[inst] {
+				phi := v.wide[inst][0]
+				phi.add_incoming(v.b.add(phi, v.splat(t.int(v.lanes * v.times)), ""), body)
+			}
+		}
+	}
+}
+
+// Returns the vectors for a value.
+fn (v *Vectorizer) vectors(x *ir.Value) []*ir.Value {
+	if known, ok := v.wide[x]; ok {
+		return known
+	}
+	at := v.b.block()
+	v.b.before(v.setup)
+	out := repeat(v.splat(x), v.times)
+	v.b.at_end(at)
+	v.wide[x] = out
+	return out
+}
+
+fn (v *Vectorizer) address(x *Series, part i64) *ir.Value {
+	at := v.b.plain_gep(v.c.int_type(v.size * 8), x.start, []*ir.Value{v.number}, "")
+	if part == 0 {
+		return at
+	}
+	return v.b.offset(at, part * v.lanes * v.size, "")
+}
+
+fn (v *Vectorizer) widen(inst *ir.Value) void {
+	if v.wide[inst] != nil {
+		return
+	}
+	var out []*ir.Value
+	switch inst.opcode() {
+	case .load:
+		x := v.access[inst]
+		if !x.index.changes {
+			at := v.b.block()
+			v.b.before(v.setup)
+			one := v.b.load(inst.ty(), x.start, "")
+			one.set_align(inst.align())
+			out = repeat(v.splat(one), v.times)
+			v.b.at_end(at)
+		} else {
+			for i := range v.times {
+				part := v.b.load(v.vector_type(inst.ty()), v.address(x, i), "")
+				part.set_align(inst.align())
+				out = append(out, part)
+			}
+		}
+	case .store:
+		x := v.access[inst]
+		parts := v.vectors(inst.operand(0))
+		for i := range v.times {
+			part := v.b.store(parts[i], v.address(x, i))
+			part.set_align(inst.align())
+		}
+		return
+	case .icmp, .gep:
+		return
+	default:
+		if inst.is_op(.add) {
+			if _, ok := v.affine(inst, 0); ok {
+				return
+			}
+		}
+		x := v.vectors(inst.operand(0))
+		y := v.vectors(inst.operand(1))
+		for i := range v.times {
+			out = append(out, v.b.binary(inst.arithmetic_op(), x[i], y[i], ""))
+		}
+	}
+	v.wide[inst] = out
+}
+
+// Joins the sums of all lanes and the value from before the loop.
+fn (v *Vectorizer) reduce(r *Reduction, start *ir.Value) *ir.Value {
+	op := r.next.arithmetic_op()
+	parts := append([]*ir.Value{}, ...r.ends)
+	for len(parts) > 1 {
+		half := len(parts) / 2
+		for i := range half {
+			parts[i] = v.b.binary(op, parts[i], parts[i + half], "")
+		}
+		parts = parts[:half]
+	}
+	index := v.c.int_type(32)
+	all := parts[0]
+	// Folds the upper half onto the lower one until one lane has everything.
+	for lanes := v.lanes; lanes > 1; lanes /= 2 {
+		order := make([]*ir.Value, lanes)
+		width := lanes
+		if lanes * v.size == 32 {
+			width = lanes / 2
+			order = order[:width]
+			low := make([]*ir.Value, width)
+			for i := range width {
+				low[i] = index.int(i)
+				order[i] = index.int(i + width)
+			}
+			high := v.b.shuffle(all, all.ty().poison(), ir.const_vector(order), "")
+			all = v.b.binary(op, v.b.shuffle(all, all.ty().poison(), ir.const_vector(low), ""), high, "")
+			continue
+		}
+		width = 16 / v.size
+		order = make([]*ir.Value, width)
+		for i := range width {
+			order[i] = index.int((i + lanes / 2) % width)
+		}
+		all = v.b.binary(op, all, v.b.shuffle(all, all.ty().poison(), ir.const_vector(order), ""), "")
+	}
+	return v.b.binary(op, start, v.b.extract_lane(all, index.int(0), ""), "")
+}

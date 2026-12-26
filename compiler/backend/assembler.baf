@@ -1,0 +1,262 @@
+// Translates the assembly of the standard library: that of the program's start,
+// and the bodies of its asm functions. It knows the instructions that these use.
+
+import (
+	"strconv"
+	"strings"
+)
+
+type AsmLabel struct {
+	name    str
+	section i64
+	at      i64
+}
+
+type LabelUse struct {
+	reloc      Reloc
+	at_        i64
+	name       str
+	is_forward bool
+	section    i64
+}
+
+type Assembler struct {
+	object  *Object
+	section i64
+	labels  []AsmLabel // the numbered ones
+	uses    []LabelUse
+	e       *Emitter // the code of the current instruction
+	line    str
+	encode  fn(*Assembler, str, []str) void
+}
+
+fn (a *Assembler) fail(why str) void {
+	panic("assembly '" + a.line + "': " + why)
+}
+
+fn is_digits(s str) bool {
+	for _, c := range []u8(s) {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
+fn is_label(s str) bool {
+	for _, c := range []u8(s) {
+		is_letter := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+		if !is_letter && c != '_' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+fn (a *Assembler) here() *ObjSection {
+	return a.object.sections[a.section]
+}
+
+// Splits operands at the commas that are not in parentheses or brackets.
+fn split_operands(text str) []str {
+	var out []str
+	depth := 0
+	start := 0
+	for i := range len(text) {
+		switch text[i] {
+		case '(', '[':
+			depth++
+		case ')', ']':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, strings.trim_space(text[start:i]))
+				start = i + 1
+			}
+		default:
+		}
+	}
+	last := strings.trim_space(text[start:])
+	if last != "" || len(out) > 0 {
+		out = append(out, last)
+	}
+	return out
+}
+
+fn (o *Object) assemble(text str, encode fn(*Assembler, str, []str) void) void {
+	a := &Assembler{object: o, encode: encode}
+	a.section = o.section(".text", progbits, section_alloc | section_exec)
+	for _, line := range strings.split(text, "\n") {
+		a.line = line
+		line = strings.trim_space(line)
+		for {
+			// Labels.
+			colon := strings.index(line, ":")
+			if colon <= 0 || !is_label(line[:colon]) {
+				break
+			}
+			a.label(line[:colon])
+			line = strings.trim_space(line[colon + 1:])
+		}
+		if line == "" {
+			continue
+		}
+		name := strings.fields(line)[0]
+		rest := strings.trim_space(line[len(name):])
+		if name[0] == '.' {
+			a.directive(name, split_operands(rest))
+			continue
+		}
+		a.e = &Emitter{}
+		encode(a, name, split_operands(rest))
+		s := a.here()
+		for _, r := range a.e.relocs {
+			r.at += len(s.data)
+			a.add_reloc(r)
+		}
+		s.data = append(s.data, ...a.e.code)
+	}
+	a.resolve()
+}
+
+fn (a *Assembler) label(name str) void {
+	if is_digits(name) {
+		a.labels = append(a.labels, AsmLabel{name: name, section: a.section, at: len(a.here().data)})
+		return
+	}
+	sym := a.object.symbol(name)
+	sym.section = a.section + 1
+	sym.at = len(a.here().data)
+}
+
+fn (a *Assembler) add_reloc(r Reloc) void {
+	name := r.name
+	if n := len(name); n > 1 && is_digits(name[:n - 1]) && (name[n - 1] == 'f' || name[n - 1] == 'b') {
+		a.uses = append(a.uses, LabelUse{
+			reloc: r, name: name[:n - 1], is_forward: name[n - 1] == 'f', section: a.section,
+			at_: len(a.here().data),
+		})
+		return
+	}
+	a.object.symbol(name)
+	s := a.here()
+	s.relocs = append(s.relocs, r)
+}
+
+fn (a *Assembler) directive(name str, args []str) void {
+	switch name {
+	case ".text":
+		a.section = a.object.section(".text", progbits, section_alloc | section_exec)
+	case ".section":
+		a.section = a.object.section(args[0], progbits, section_alloc | section_exec)
+	case ".p2align":
+		bytes := 1 << decimal(args[0])
+		fill := 0
+		if a.object.arch == .x86_64 {
+			fill = 0xcc
+		}
+		a.here().pad(bytes, u8(fill))
+	case ".globl":
+		_ = a.object.symbol(args[0])
+	case ".type":
+		a.object.symbol(args[0]).is_func = true
+	case ".size":
+		sym := a.object.symbol(args[0])
+		sym.size = len(a.here().data) - sym.at
+	default:
+		a.fail("unknown directive")
+	}
+}
+
+// Fills in the distances to numbered labels.
+fn (a *Assembler) resolve() void {
+	for _, use := range a.uses {
+		best := -1
+		for _, label := range a.labels {
+			if label.name != use.name || label.section != use.section {
+				continue
+			}
+			if use.is_forward {
+				if label.at > use.at_ && (best < 0 || label.at < best) {
+					best = label.at
+				}
+			} else if label.at <= use.at_ && label.at > best {
+				best = label.at
+			}
+		}
+		if best < 0 {
+			panic("assembly without the label " + use.name)
+		}
+		data := a.object.sections[use.section].data
+		apply_reloc(use.reloc.kind, data, use.reloc.at, best + use.reloc.addend, use.reloc.at)
+	}
+}
+
+// Fills in a relocation: the place at an offset of data, which will be at an
+// address, gets the address target.
+fn apply_reloc(kind RelocKind, data []u8, at i64, target i64, address i64) void {
+	switch kind {
+	case .absolute64:
+		put64(data, at, target)
+	case .relative64:
+		put64(data, at, target - address)
+	case .absolute32, .absolute32_signed:
+		put32(data, at, target)
+	case .relative32, .call32:
+		put32(data, at, target - address)
+	default:
+		word := get32(data, at)
+		switch kind {
+		case .arm_call26:
+			word |= (target - address) >> 2 & 0x3ffffff
+		case .arm_page21:
+			pages := (target >> 12) - (address >> 12)
+			word |= (pages & 3) << 29 | (pages >> 2 & 0x7ffff) << 5
+		case .arm_low12_add, .arm_low12_load8:
+			word |= (target & 0xfff) << 10
+		case .arm_low12_load16:
+			word |= (target & 0xfff) >> 1 << 10
+		case .arm_low12_load32:
+			word |= (target & 0xfff) >> 2 << 10
+		case .arm_low12_load64:
+			word |= (target & 0xfff) >> 3 << 10
+		case .arm_low12_load128:
+			word |= (target & 0xfff) >> 4 << 10
+		case .arm_branch19:
+			word |= ((target - address) >> 2 & 0x7ffff) << 5
+		default:
+			panic("a relocation of another machine")
+		}
+		put32(data, at, word)
+	}
+}
+
+fn get32(data []u8, at i64) i64 {
+	return i64(data[at]) | i64(data[at + 1]) << 8 | i64(data[at + 2]) << 16 | i64(data[at + 3]) << 24
+}
+
+fn get64(data []u8, at i64) i64 {
+	return get32(data, at) | get32(data, at + 4) << 32
+}
+
+fn get16(data []u8, at i64) i64 {
+	return i64(data[at]) | i64(data[at + 1]) << 8
+}
+
+fn decimal(text str) i64 {
+	return strconv.atoi(text) catch {
+		return 0
+	}
+}
+
+fn hexadecimal(text str) i64 {
+	value := 0
+	for _, c := range []u8(text) {
+		digit := i64(c) - '0'
+		if digit > 9 {
+			digit = i64(c | 32) - 'a' + 10
+		}
+		value = value << 4 | digit
+	}
+	return value
+}

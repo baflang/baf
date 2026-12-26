@@ -1,0 +1,417 @@
+// Object files in the ELF format.
+
+import (
+	"baf/compiler/ir"
+	"baf/compiler/target"
+)
+
+const section_alloc u64 = 2
+const section_write u64 = 1
+const section_exec u64 = 4
+const section_merge u64 = 16
+const section_strings u64 = 32
+
+type ObjSection struct {
+	name   str
+	data   []u8
+	relocs []Reloc
+	align  i64
+	flags  u64
+	kind   u32 // of the header
+	size   i64 // of a section without data
+	number i64 // of the header
+}
+
+type ObjSymbol struct {
+	name     str
+	section  i64 // plus 1, or 0 if it is not here
+	at       i64
+	size     i64
+	is_local bool
+	is_func  bool
+	is_weak  bool
+	number   i64
+}
+
+type Object struct {
+	arch     target.Arch
+	sections []*ObjSection
+	symbols  []*ObjSymbol
+	by_name  map[str]*ObjSymbol
+	by_value map[*ir.Value]*ObjSymbol
+	named    map[str]i64 // the numbers of sections by name
+}
+
+fn new_object(arch target.Arch) *Object {
+	return &Object{
+		arch: arch, by_name: map[str]*ObjSymbol{}, by_value: map[*ir.Value]*ObjSymbol{}, named: map[str]i64{},
+	}
+}
+
+// Returns the section with a name, which this adds if there is none.
+fn (o *Object) section(name str, kind u32, flags u64) i64 {
+	if known, ok := o.named[name]; ok {
+		return known
+	}
+	o.sections = append(o.sections, &ObjSection{name: name, align: 1, flags: flags, kind: kind})
+	o.named[name] = len(o.sections) - 1
+	return len(o.sections) - 1
+}
+
+fn (o *Object) symbol(name str) *ObjSymbol {
+	known := o.by_name[name]
+	if known == nil {
+		known = &ObjSymbol{name: name}
+		o.by_name[name] = known
+		o.symbols = append(o.symbols, known)
+	}
+	return known
+}
+
+fn (o *Object) symbol_of(v *ir.Value) *ObjSymbol {
+	known := o.by_value[v]
+	if known == nil {
+		if v.name() == "" {
+			known = &ObjSymbol{is_local: true}
+			o.symbols = append(o.symbols, known)
+		} else {
+			known = o.symbol(v.name())
+		}
+		known.is_local = v.has_local_linkage()
+		known.is_weak = v.linkage() == ir.Linkage.weak_any
+		o.by_value[v] = known
+	}
+	return known
+}
+
+fn (s *ObjSection) pad(align i64, with u8) void {
+	s.align = max(s.align, align)
+	for len(s.data) % align != 0 {
+		s.data = append(s.data, with)
+	}
+}
+
+fn put32(data []u8, at i64, n i64) void {
+	data[at] = u8(n & 255)
+	data[at + 1] = u8(n >> 8 & 255)
+	data[at + 2] = u8(n >> 16 & 255)
+	data[at + 3] = u8(n >> 24 & 255)
+}
+
+fn put64(data []u8, at i64, n i64) void {
+	put32(data, at, n & 0xffffffff)
+	put32(data, at + 4, n >> 32 & 0xffffffff)
+}
+
+fn append16(data []u8, n i64) []u8 {
+	return append(data, u8(n & 255), u8(n >> 8 & 255))
+}
+
+fn append32(data []u8, n i64) []u8 {
+	return append(data, u8(n & 255), u8(n >> 8 & 255), u8(n >> 16 & 255), u8(n >> 24 & 255))
+}
+
+fn append64(data []u8, n i64) []u8 {
+	return append32(append32(data, n & 0xffffffff), n >> 32 & 0xffffffff)
+}
+
+// Writes the bytes of a constant to the end of a section.
+fn (o *Object) constant(s *ObjSection, v *ir.Value) void {
+	size := i64(v.ty().size())
+	switch v.kind() {
+	case .constant_zero, .undef, .poison:
+		s.zeros(size)
+	case .constant_int:
+		n := v.uint_value()
+		for i := range size {
+			if i == 8 {
+				n = v.high_bits()
+			}
+			s.data = append(s.data, u8(n & 255))
+			n >>= 8
+		}
+	case .constant_fp:
+		n := v.real_value_bits()
+		for _ := range size {
+			s.data = append(s.data, u8(n & 255))
+			n >>= 8
+		}
+	case .constant_bytes:
+		s.data = append(s.data, ...v.byte_text())
+	case .constant_aggregate:
+		start := len(s.data)
+		for i := range v.ty().part_count() {
+			s.zeros(start + i64(v.ty().part_offset(i)) - len(s.data))
+			o.constant(s, v.const_elem(i))
+		}
+		s.zeros(start + size - len(s.data))
+	default:
+		sym, offset := split_address(v)
+		o.symbol_of(sym)
+		s.relocs = append(s.relocs, Reloc{at: len(s.data), kind: .absolute64, sym: sym, addend: offset})
+		s.zeros(8)
+	}
+}
+
+fn (s *ObjSection) zeros(count i64) void {
+	for _ := range count {
+		s.data = append(s.data, 0)
+	}
+}
+
+const progbits u32 = 1
+const nobits u32 = 8
+
+fn is_all_zero(v *ir.Value) bool {
+	return v.is_zero() || v.is_undef()
+}
+
+// Adds a global variable.
+fn (o *Object) variable(v *ir.Value, is_apart bool) void {
+	init := v.initializer()
+	name := ".data"
+	kind := progbits
+	flags := section_alloc | section_write
+	if v.is_global_constant() {
+		name = ".rodata"
+		flags = section_alloc
+	} else if is_all_zero(init) {
+		name = ".bss"
+		kind = nobits
+	}
+	if is_apart {
+		name += "." + v.name()
+	}
+	if v.section() != "" {
+		name = v.section()
+		kind = progbits
+	}
+	number := o.section(name, kind, flags)
+	s := o.sections[number]
+	align := v.align()
+	if align == 0 {
+		align = v.value_type().align()
+	}
+	sym := o.symbol_of(v)
+	sym.section = number + 1
+	sym.size = i64(v.value_type().size())
+	if kind == nobits {
+		s.align = max(s.align, align)
+		s.size = (s.size + align - 1) / align * align
+		sym.at = s.size
+		s.size += sym.size
+		return
+	}
+	s.pad(align, 0)
+	sym.at = len(s.data)
+	o.constant(s, init)
+}
+
+type NameTable struct {
+	data  []u8
+	known map[str]i64
+}
+
+fn (t *NameTable) add(name str) i64 {
+	if name == "" {
+		return 0
+	}
+	if at, ok := t.known[name]; ok {
+		return at
+	}
+	at := len(t.data)
+	t.data = append(append(t.data, ...name), 0)
+	t.known[name] = at
+	return at
+}
+
+// Returns the number of a relocation in object files for x86-64 or AArch64.
+fn (o *Object) reloc_type(kind RelocKind) i64 {
+	if o.arch == .x86_64 {
+		switch kind {
+		case .absolute64:
+			return 1
+		case .relative32:
+			return 2
+		case .call32:
+			return 4
+		case .absolute32:
+			return 10
+		case .absolute32_signed:
+			return 11
+		default:
+			return 24
+		}
+	}
+	switch kind {
+	case .absolute64:
+		return 257
+	case .absolute32:
+		return 258
+	case .relative64:
+		return 260
+	case .relative32:
+		return 261
+	case .arm_page21:
+		return 275
+	case .arm_low12_add:
+		return 277
+	case .arm_low12_load8:
+		return 278
+	case .arm_call26:
+		return 283
+	case .arm_low12_load16:
+		return 284
+	case .arm_low12_load32:
+		return 285
+	case .arm_low12_load64:
+		return 286
+	default:
+		return 299
+	}
+}
+
+// Returns the file.
+fn (o *Object) bytes() []u8 {
+	names := &NameTable{data: []u8{0}, known: map[str]i64{}}
+	section_names := &NameTable{data: []u8{0}, known: map[str]i64{}}
+	// The null section, those of the program, their relocations, and three tables.
+	count := 1
+	for _, s := range o.sections {
+		s.number = count
+		count++
+	}
+	first_rela := count
+	for _, s := range o.sections {
+		if len(s.relocs) > 0 {
+			count++
+		}
+	}
+	symtab := count
+	count += 3
+	// Local symbols come first: those of the sections, and then the others.
+	symbols := make([]u8, 24, 24 * (len(o.symbols) + len(o.sections) + 1))
+	number := 1
+	for _, s := range o.sections {
+		symbols = append(append32(symbols, 0), 3, 0)
+		symbols = append64(append64(append16(symbols, s.number), 0), 0)
+		number++
+	}
+	first_global := 0
+	for pass := range 2 {
+		if pass == 1 {
+			first_global = number
+		}
+		for _, sym := range o.symbols {
+			is_local := sym.is_local && sym.section != 0
+			if is_local != (pass == 0) {
+				continue
+			}
+			info := i64(0)
+			if !is_local {
+				info = 16
+				if sym.is_weak {
+					info = 32
+				}
+			}
+			if sym.is_func {
+				info |= 2
+			} else if sym.section != 0 {
+				info |= 1
+			}
+			symbols = append(append32(symbols, names.add(sym.name)), u8(info), 0)
+			section := 0
+			if sym.section != 0 {
+				section = o.sections[sym.section - 1].number
+			}
+			symbols = append64(append64(append16(symbols, section), sym.at), sym.size)
+			sym.number = number
+			number++
+		}
+	}
+
+	out := make([]u8, 64)
+	headers := make([]u8, 64)
+	header := (name str, kind u32, flags u64, at i64, size i64, link i64, info i64, align i64, entry i64) void => {
+		headers = append32(append32(headers, section_names.add(name)), i64(kind))
+		headers = append64(append64(append64(append64(headers, i64(flags)), 0), at), size)
+		headers = append64(append64(append32(append32(headers, link), info), align), entry)
+	}
+	pad := (align i64) void => {
+		for len(out) % align != 0 {
+			out = append(out, 0)
+		}
+	}
+	for _, s := range o.sections {
+		pad(max(s.align, 1))
+		at := len(out)
+		out = append(out, ...s.data)
+		size := len(s.data)
+		if s.kind == nobits {
+			size = s.size
+		}
+		entry := 0
+		if s.flags & section_merge != 0 {
+			entry = 1
+		}
+		header(s.name, s.kind, s.flags, at, size, 0, 0, s.align, entry)
+	}
+	for _, s := range o.sections {
+		if len(s.relocs) == 0 {
+			continue
+		}
+		pad(8)
+		at := len(out)
+		for _, r := range s.relocs {
+			target := r.section // the symbol of a section has its number
+			if target == 0 {
+				if r.sym != nil {
+					target = o.symbol_of(r.sym).number
+				} else {
+					target = o.by_name[r.name].number
+				}
+			}
+			out = append64(append64(append64(out, r.at), target << 32 | o.reloc_type(r.kind)), r.addend)
+		}
+		header(".rela" + s.name, 4, 0x40, at, len(out) - at, symtab, s.number, 8, 24)
+	}
+	_ = first_rela
+	pad(8)
+	at := len(out)
+	out = append(out, ...symbols)
+	header(".symtab", 2, 0, at, len(symbols), symtab + 1, first_global, 8, 24)
+	at = len(out)
+	out = append(out, ...names.data)
+	header(".strtab", 3, 0, at, len(names.data), 0, 0, 1, 0)
+	at = len(out)
+	section_names.add(".shstrtab")
+	header(".shstrtab", 3, 0, at, len(section_names.data), 0, 0, 1, 0)
+	out = append(out, ...section_names.data)
+	pad(8)
+	headers_at := len(out)
+
+	copy(out, "\x7fELF\x02\x01\x01")
+	out[16] = 1
+	machine := 62
+	if o.arch == .aarch64 {
+		machine = 183
+	}
+	out[18] = u8(machine)
+	put32(out, 20, 1)
+	put64(out, 40, headers_at)
+	out[52] = 64
+	out[58] = 64
+	names_at := count - 1
+	if count >= 0xff00 {
+		// The null section has the numbers that do not fit.
+		put64(headers, 32, count)
+		put32(headers, 40, names_at)
+		count = 0
+		names_at = 0xffff
+	}
+	out[60] = u8(count & 255)
+	out[61] = u8(count >> 8)
+	out[62] = u8(names_at & 255)
+	out[63] = u8(names_at >> 8)
+	return append(out, ...headers)
+}

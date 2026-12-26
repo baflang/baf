@@ -7,7 +7,6 @@
 #
 # Options:
 #   --debug     Build a debug compiler. Its own build is faster.
-#   --static    Link LLVM, LLD and the C library statically, for a release.
 #   --strip     Leave out debug info.
 #   -o FILE     Write the compiler to FILE.
 #
@@ -16,7 +15,6 @@
 #                      in an installation. By default, the seed is the release
 #                      below, which is downloaded once into build/seed.
 #   BAF_BUILD_VERSION  The version to build. By default, it comes from Git.
-#   LLVM_CONFIG        The llvm-config of the LLVM to link with.
 set -euo pipefail
 
 # The release that is the seed, and the SHA-256 sums of its archives.
@@ -27,7 +25,6 @@ SEED_SHA256_aarch64=75781e8403f282d1f4e7f5938e511145b9afe19311bf640d31e89bf63626
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD="$ROOT/build"
 PROFILE=--optimized
-STATIC=false
 OUT="$BUILD/baf"
 STRIP=--no-strip
 
@@ -39,7 +36,6 @@ die() {
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --debug) PROFILE=--debug ;;
-        --static) STATIC=true ;;
         --strip) STRIP=--strip ;;
         -o)
             [[ $# -ge 2 ]] || die "missing argument after -o"
@@ -52,12 +48,6 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
-
-LLVM_CONFIG="${LLVM_CONFIG:-$(command -v llvm-config-23 || command -v llvm23-config || command -v llvm-config || true)}"
-[[ -n "$LLVM_CONFIG" ]] || die "llvm-config is not in PATH; install the LLVM 23 development files or set LLVM_CONFIG"
-LLVM_VERSION="$("$LLVM_CONFIG" --version)"
-[[ "$LLVM_VERSION" == 23.* ]] || die "$LLVM_CONFIG is of LLVM $LLVM_VERSION, but Baf needs LLVM 23"
-LIB_DIR="$("$LLVM_CONFIG" --libdir)"
 
 # Git in a container refuses a checkout of another user without this.
 git_here() {
@@ -120,72 +110,18 @@ SEED_STD="$(dirname "$SEED")/../share/baf/std"
 [[ -d "$SEED_STD" ]] || SEED_STD="$(dirname "$SEED")/../std"
 [[ -d "$SEED_STD" ]] || die "$SEED has no standard library next to it"
 
-# Prints names as a TOML list.
-toml_list() {
-    printf '['
-    printf '"%s", ' "$@"
-    printf ']'
-}
-
-# Compile a copy of the source that has the version and says how to link.
+# Compile a copy of the source that has the version.
 SOURCE="$BUILD/source"
 rm -rf "$SOURCE"
 mkdir -p "$SOURCE" "$(dirname "$OUT")"
 cp -R "$ROOT/compiler" "$SOURCE/compiler"
 sed -i "s/^const version str = .*/const version str = \"$VERSION\"/" "$SOURCE/compiler/driver/version.baf"
 
-# Writes the manifest for a compiler that is linked statically or not.
-write_manifest() {
-    local static="$1" library libraries=(LLVM) lld_libraries=() search=("$LIB_DIR") system=""
-    # Fails without static libraries.
-    system="$("$LLVM_CONFIG" --link-static --system-libs 2>/dev/null)" || [[ "$static" != true ]] ||
-        die "$LLVM_CONFIG has no static libraries"
-    if [[ "$static" == true ]]; then
-        libraries=()
-        for library in "$LIB_DIR"/libLLVM*.a; do
-            library="$(basename "$library" .a)"
-            libraries+=("${library#lib}")
-        done
-        for library in $system; do
-            libraries+=("${library#-l}")
-        done
-    fi
-    if [[ "$static" == true || ! -e "$LIB_DIR/liblldELF.so" && ! -e /usr/lib/liblldELF.so ]]; then
-        # C++ in static libraries needs the libraries of the C++ compiler.
-        search+=("$(dirname "$(find_file libstdc++.a)")" "$(dirname "$(find_file libgcc.a)")")
-        lld_libraries=(stdc++ gcc_eh gcc m)
-        # LLD compresses debug info with these if LLVM has them.
-        for library in $system; do
-            case "$library" in
-                -lz | -lzstd) lld_libraries+=("${library#-l}") ;;
-            esac
-        done
-        if [[ "$static" == true ]]; then
-            lld_libraries+=("$(find_file crtbeginT.o)" "$(find_file crtend.o)")
-        fi
-    fi
-    cat >"$SOURCE/baf.toml" <<EOF
-name = "baf"
-
-[link]
-static = $static
-search = $(toml_list "${search[@]}")
-
-[link.libraries]
-LLVM = $(toml_list "${libraries[@]}")
-lldELF = $(toml_list lldELF "${lld_libraries[@]}")
-EOF
-}
-
-find_file() {
-    "${CXX:-c++}" "-print-file-name=$1"
-}
+echo 'name = "baf"' >"$SOURCE/baf.toml"
 
 cd "$SOURCE"
 echo "Building baf $VERSION"
-write_manifest false # links faster
 BAF_STD_DIR="$SEED_STD" "$SEED" build --debug compiler -o "$BUILD/stage1"
-write_manifest "$STATIC"
 BAF_STD_DIR="$ROOT/std" "$BUILD/stage1" build "$PROFILE" "$STRIP" compiler -o "$OUT.new"
 mv -f "$OUT.new" "$OUT"
 echo "Built $OUT"

@@ -1,25 +1,25 @@
 import (
-	"baf/compiler/llvm"
+	"baf/compiler/ir"
 	"strings"
 )
 
-fn is_nil_ptr(value *llvm.Value) bool {
+fn is_nil_ptr(value *ir.Value) bool {
 	return value.is_constant() && value.ty().is_pointer() && value.is_zero()
 }
 
-fn is_simple_store_to(inst *llvm.Value, ptr *llvm.Value) bool {
+fn is_simple_store_to(inst *ir.Value, ptr *ir.Value) bool {
 	return inst.is_op(.store) && inst.is_simple() && inst.operand(1) == ptr
 }
 
 // Returns the memory that ptr is a constant offset into.
-fn carrier_base(ptr *llvm.Value) *llvm.Value {
+fn carrier_base(ptr *ir.Value) *ir.Value {
 	for ptr.is_op(.gep) && has_constant_indices(ptr) {
 		ptr = ptr.operand(0)
 	}
 	return ptr
 }
 
-fn has_constant_indices(gep *llvm.Value) bool {
+fn has_constant_indices(gep *ir.Value) bool {
 	for i := 1; i < gep.operand_count(); i++ {
 		if !gep.operand(i).is_const_int() {
 			return false
@@ -30,7 +30,7 @@ fn has_constant_indices(gep *llvm.Value) bool {
 
 // Reports whether inst atomically accesses an integer, which neither captures
 // the address nor moves a reference.
-fn is_integer_atomic(inst *llvm.Value) bool {
+fn is_integer_atomic(inst *ir.Value) bool {
 	if inst.is_op(.load) {
 		return !inst.is_simple() && !inst.is_volatile() && inst.ty().is_integer()
 	}
@@ -44,11 +44,11 @@ fn is_integer_atomic(inst *llvm.Value) bool {
 }
 
 // Reports whether block can reach itself again without passing through stop.
-fn in_cycle_avoiding(block *llvm.Block, stop *llvm.Block) bool {
+fn in_cycle_avoiding(block *ir.Block, stop *ir.Block) bool {
 	if block == stop {
 		return false
 	}
-	seen := map[*llvm.Block]bool{}
+	seen := map[*ir.Block]bool{}
 	pending := block.successors()
 	for len(pending) > 0 {
 		next := pending[len(pending) - 1]
@@ -66,15 +66,15 @@ fn in_cycle_avoiding(block *llvm.Block, stop *llvm.Block) bool {
 }
 
 // Reports whether block can run more than once in a call of its function.
-fn in_cycle(block *llvm.Block) bool {
+fn in_cycle(block *ir.Block) bool {
 	return in_cycle_avoiding(block, nil)
 }
 
 // Follows the uses of references through a function and those it calls.
 type ReferenceUses struct {
 	g              *Generator
-	borrowing      map[*llvm.Value]bool // functions that keep no argument
-	flows          map[*llvm.Value]*Flow
+	borrowing      map[*ir.Value]bool // functions that keep no argument
+	flows          map[*ir.Value]*Flow
 	memcpy         u32
 	memmove        u32
 	memset         u32
@@ -82,17 +82,17 @@ type ReferenceUses struct {
 	lifetime_end   u32
 }
 
-fn (g *Generator) new_reference_uses(borrowing map[*llvm.Value]bool) *ReferenceUses {
+fn (g *Generator) new_reference_uses(borrowing map[*ir.Value]bool) *ReferenceUses {
 	return &ReferenceUses{
-		g: g, borrowing: borrowing, flows: map[*llvm.Value]*Flow{},
-		memcpy: llvm.intrinsic_id("llvm.memcpy"), memmove: llvm.intrinsic_id("llvm.memmove"),
-		memset: llvm.intrinsic_id("llvm.memset"),
-		lifetime_start: llvm.intrinsic_id("llvm.lifetime.start"),
-		lifetime_end: llvm.intrinsic_id("llvm.lifetime.end"),
+		g: g, borrowing: borrowing, flows: map[*ir.Value]*Flow{},
+		memcpy: ir.intrinsic_id("llvm.memcpy"), memmove: ir.intrinsic_id("llvm.memmove"),
+		memset: ir.intrinsic_id("llvm.memset"),
+		lifetime_start: ir.intrinsic_id("llvm.lifetime.start"),
+		lifetime_end: ir.intrinsic_id("llvm.lifetime.end"),
 	}
 }
 
-fn (r *ReferenceUses) is_lifetime(inst *llvm.Value) bool {
+fn (r *ReferenceUses) is_lifetime(inst *ir.Value) bool {
 	if !inst.is_op(.call) {
 		return false
 	}
@@ -104,7 +104,7 @@ fn (r *ReferenceUses) is_lifetime(inst *llvm.Value) bool {
 	return kind != 0 && (kind == r.lifetime_start || kind == r.lifetime_end)
 }
 
-fn (r *ReferenceUses) flow(func *llvm.Value) *Flow {
+fn (r *ReferenceUses) flow(func *ir.Value) *Flow {
 	flow := r.flows[func]
 	if flow == nil {
 		flow = new_flow(func)
@@ -113,12 +113,12 @@ fn (r *ReferenceUses) flow(func *llvm.Value) *Flow {
 	return flow
 }
 
-fn (r *ReferenceUses) dominates(x *llvm.Value, y *llvm.Value) bool {
+fn (r *ReferenceUses) dominates(x *ir.Value, y *ir.Value) bool {
 	return r.flow(x.inst_func()).dominates(x, y)
 }
 
 // Reports whether ptr is a variable that nothing reads.
-fn (r *ReferenceUses) is_write_only(ptr *llvm.Value) bool {
+fn (r *ReferenceUses) is_write_only(ptr *ir.Value) bool {
 	if !ptr.is_op(.alloca) {
 		return false
 	}
@@ -134,9 +134,9 @@ fn (r *ReferenceUses) is_write_only(ptr *llvm.Value) bool {
 // Returns the loads from where definition stores a reference, if that is a
 // spill: compiler-owned memory whose address is never exposed, and which holds
 // nothing else but nil.
-fn (r *ReferenceUses) spill_loads(definition *llvm.Value) ([]*llvm.Value, bool) {
+fn (r *ReferenceUses) spill_loads(definition *ir.Value) ([]*ir.Value, bool) {
 	ptr := definition.operand(1)
-	var loads []*llvm.Value
+	var loads []*ir.Value
 	if !ptr.is_op(.alloca) {
 		return nil, false
 	}
@@ -156,12 +156,12 @@ fn (r *ReferenceUses) spill_loads(definition *llvm.Value) ([]*llvm.Value, bool) 
 
 // If env is a stack-allocated single-execution defer environment, returns the
 // defer thunk that consumes it.
-fn (r *ReferenceUses) defer_thunk(env *llvm.Value) *llvm.Value {
+fn (r *ReferenceUses) defer_thunk(env *ir.Value) *ir.Value {
 	if !env.is_op(.alloca) {
 		return nil
 	}
-	var node *llvm.Value = nil
-	pending := []*llvm.Value{env}
+	var node *ir.Value = nil
+	pending := []*ir.Value{env}
 	for len(pending) > 0 {
 		field := pending[len(pending) - 1]
 		pending = pending[:len(pending) - 1]
@@ -190,8 +190,8 @@ fn (r *ReferenceUses) defer_thunk(env *llvm.Value) *llvm.Value {
 	if node == nil {
 		return nil
 	}
-	var thunk *llvm.Value = nil
-	node_pending := []*llvm.Value{node}
+	var thunk *ir.Value = nil
+	node_pending := []*ir.Value{node}
 	for len(node_pending) > 0 {
 		field := node_pending[len(node_pending) - 1]
 		node_pending = node_pending[:len(node_pending) - 1]
@@ -228,15 +228,15 @@ fn (r *ReferenceUses) defer_thunk(env *llvm.Value) *llvm.Value {
 
 // Returns the loads in a single-execution defer thunk that can read the bytes
 // written by store, if store writes into a stack defer environment.
-fn (r *ReferenceUses) defer_loads(store *llvm.Value) ([]*llvm.Value, bool) {
+fn (r *ReferenceUses) defer_loads(store *ir.Value) ([]*ir.Value, bool) {
 	env, store_off := r.g.constant_offset(store.operand(1))
 	thunk := r.defer_thunk(env)
 	if thunk == nil {
 		return nil, false
 	}
 	store_size := i64(r.g.data.store_size(store.operand(0).ty()))
-	var loads []*llvm.Value
-	pending := []*llvm.Value{thunk.param(0)}
+	var loads []*ir.Value
+	pending := []*ir.Value{thunk.param(0)}
 	for len(pending) > 0 {
 		field := pending[len(pending) - 1]
 		pending = pending[:len(pending) - 1]
@@ -262,7 +262,7 @@ fn (r *ReferenceUses) defer_loads(store *llvm.Value) ([]*llvm.Value, bool) {
 
 // Reports whether call is a slice append/grow runtime call that only takes
 // field as its input/output RawSlice carrier (not as an element or source slice).
-fn (r *ReferenceUses) is_slice_inout_call(call *llvm.Value, field *llvm.Value) bool {
+fn (r *ReferenceUses) is_slice_inout_call(call *ir.Value, field *ir.Value) bool {
 	if !call.is_op(.call) {
 		return false
 	}
@@ -290,12 +290,12 @@ fn (r *ReferenceUses) is_slice_inout_call(call *llvm.Value, field *llvm.Value) b
 // slice, whose address is never exposed but which any store may write. Its
 // loads, including loads of fields, may return the stored reference or
 // something else.
-fn (r *ReferenceUses) carrier_loads(ptr *llvm.Value, allow_slice_ops bool) ([]*llvm.Value, bool) {
-	var loads []*llvm.Value
+fn (r *ReferenceUses) carrier_loads(ptr *ir.Value, allow_slice_ops bool) ([]*ir.Value, bool) {
+	var loads []*ir.Value
 	if !ptr.is_op(.alloca) {
 		return nil, false
 	}
-	pending := []*llvm.Value{ptr}
+	pending := []*ir.Value{ptr}
 	for len(pending) > 0 {
 		field := pending[len(pending) - 1]
 		pending = pending[:len(pending) - 1]
@@ -321,7 +321,7 @@ fn (r *ReferenceUses) carrier_loads(ptr *llvm.Value, allow_slice_ops bool) ([]*l
 }
 
 // Reports whether the object that a call allocates can be on the stack.
-fn (r *ReferenceUses) can_be_on_stack(allocation *llvm.Value) bool {
+fn (r *ReferenceUses) can_be_on_stack(allocation *ir.Value) bool {
 	block := allocation.inst_block()
 	w := &UseWalk{r: r, root: allocation, block: block, is_acyclic: !in_cycle(block), self_off: -1}
 	w.add_at(allocation, true, 0)
@@ -333,8 +333,8 @@ fn (r *ReferenceUses) can_be_on_stack(allocation *llvm.Value) bool {
 // offset when store_off < 0). Also reports whether origin_store is the only
 // store that can write to those bytes, and returns the container's borrowed aliases.
 fn (r *ReferenceUses) container_loads(
-	container *llvm.Value, origin_store *llvm.Value, store_off i64, store_size i64, depth i64,
-) ([]Followed, bool, map[*llvm.Value]SeenState, bool) {
+	container *ir.Value, origin_store *ir.Value, store_off i64, store_size i64, depth i64,
+) ([]Followed, bool, map[*ir.Value]SeenState, bool) {
 	block := container.inst_block()
 	w := &UseWalk{
 		r: r, root: container, block: block, is_acyclic: !in_cycle(block),
@@ -350,21 +350,21 @@ fn (r *ReferenceUses) container_loads(
 }
 
 type Followed struct {
-	value    *llvm.Value
+	value    *ir.Value
 	is_local bool // and not in a function that borrows the reference
 	offset   i64 // constant byte offset from tracked container, or -1 if unknown
-	closure  *llvm.Value // known closure code function if value carries a {code, env} pair or its env
+	closure  *ir.Value // known closure code function if value carries a {code, env} pair or its env
 }
 
 type SeenState struct {
 	offset  i64
-	closure *llvm.Value
+	closure *ir.Value
 }
 
 // Extracts the constant function pointer (closure) or constant itab global
 // (interface) from field 0 of a {ptr, ptr} pair before field 1 is inserted.
-fn known_pair_tag(agg *llvm.Value) *llvm.Value {
-	var tag *llvm.Value = nil
+fn known_pair_tag(agg *ir.Value) *ir.Value {
+	var tag *ir.Value = nil
 	if agg.is_constant() {
 		tag = agg.const_elem(0)
 	} else if agg.is_op(.insert_value) {
@@ -388,7 +388,7 @@ fn known_pair_tag(agg *llvm.Value) *llvm.Value {
 
 // Reports whether callee is field 0 extracted from the same {ptr, ptr} value
 // whose field 1 is value.
-fn is_matching_closure_call(callee *llvm.Value, value *llvm.Value) bool {
+fn is_matching_closure_call(callee *ir.Value, value *ir.Value) bool {
 	if !value.is_op(.extract_value) || !callee.is_op(.extract_value) {
 		return false
 	}
@@ -401,7 +401,7 @@ fn is_matching_closure_call(callee *llvm.Value, value *llvm.Value) bool {
 
 // If v extracts field 0 of an insertvalue that only replaced field 1 of a
 // constant-tagged {code/itab, data} pair, returns that constant tag.
-fn extracted_pair_tag(v *llvm.Value) *llvm.Value {
+fn extracted_pair_tag(v *ir.Value) *ir.Value {
 	if !v.is_op(.extract_value) {
 		return nil
 	}
@@ -423,7 +423,7 @@ fn extracted_pair_tag(v *llvm.Value) *llvm.Value {
 // If callee loads a function pointer from a constant global array (such as an
 // interface method table) or from the constant itab paired with value, returns
 // that function.
-fn matching_iface_thunk(g *Generator, itab *llvm.Value, callee *llvm.Value, value *llvm.Value) *llvm.Value {
+fn matching_iface_thunk(g *Generator, itab *ir.Value, callee *ir.Value, value *ir.Value) *ir.Value {
 	if !callee.is_op(.load) || !callee.is_simple() {
 		return nil
 	}
@@ -466,50 +466,50 @@ fn matching_iface_thunk(g *Generator, itab *llvm.Value, callee *llvm.Value, valu
 // which end before the caller's allocation can run again.
 type UseWalk struct {
 	r               *ReferenceUses
-	root            *llvm.Value
-	block           *llvm.Block // of the allocation
+	root            *ir.Value
+	block           *ir.Block // of the allocation
 	is_acyclic      bool
 	collect_loads   bool // collecting reference-carrying loads from root
-	origin_store    *llvm.Value
+	origin_store    *ir.Value
 	has_other_store bool
 	store_off       i64
 	store_size      i64
 	self_off        i64 // constant field offset of tracked self-reference in root, or -1
 	self_size       i64
-	self_borrowed   map[*llvm.Value]SeenState
+	self_borrowed   map[*ir.Value]SeenState
 	depth           i64
 	loaded          []Followed
 	pending         []Followed
-	local_seen      map[*llvm.Value]SeenState
-	borrowed_seen   map[*llvm.Value]SeenState
+	local_seen      map[*ir.Value]SeenState
+	borrowed_seen   map[*ir.Value]SeenState
 }
 
-fn (w *UseWalk) add_closure(value *llvm.Value, is_local bool, offset i64, closure *llvm.Value) void {
+fn (w *UseWalk) add_closure(value *ir.Value, is_local bool, offset i64, closure *ir.Value) void {
 	w.pending = append(w.pending, Followed{value: value, is_local: is_local, offset: offset, closure: closure})
 }
 
-fn (w *UseWalk) add_at(value *llvm.Value, is_local bool, offset i64) void {
+fn (w *UseWalk) add_at(value *ir.Value, is_local bool, offset i64) void {
 	w.add_closure(value, is_local, offset, nil)
 }
 
-fn (w *UseWalk) add(value *llvm.Value, is_local bool) void {
+fn (w *UseWalk) add(value *ir.Value, is_local bool) void {
 	w.add_at(value, is_local, -1)
 }
 
-fn (w *UseWalk) add_all_closure(values []*llvm.Value, is_local bool, offset i64, closure *llvm.Value) bool {
+fn (w *UseWalk) add_all_closure(values []*ir.Value, is_local bool, offset i64, closure *ir.Value) bool {
 	for _, value := range values {
 		w.add_closure(value, is_local, offset, closure)
 	}
 	return true
 }
 
-fn (w *UseWalk) add_all(values []*llvm.Value, is_local bool) bool {
+fn (w *UseWalk) add_all(values []*ir.Value, is_local bool) bool {
 	return w.add_all_closure(values, is_local, -1, nil)
 }
 
 fn (w *UseWalk) run() bool {
-	w.local_seen = map[*llvm.Value]SeenState{}
-	w.borrowed_seen = map[*llvm.Value]SeenState{}
+	w.local_seen = map[*ir.Value]SeenState{}
+	w.borrowed_seen = map[*ir.Value]SeenState{}
 	for len(w.pending) > 0 {
 		next := w.pending[len(w.pending) - 1]
 		w.pending = w.pending[:len(w.pending) - 1]
@@ -545,16 +545,16 @@ fn (w *UseWalk) run() bool {
 	return true
 }
 
-fn carries_reference(ty *llvm.Type) bool {
+fn carries_reference(ty *ir.Type) bool {
 	return ty.is_pointer() || ty.is_aggregate()
 }
 
-fn (g *Generator) is_pair_type(ty *llvm.Type) bool {
+fn (g *Generator) is_pair_type(ty *ir.Type) bool {
 	return ty == g.closure_ty || ty == g.iface_ty
 }
 
 // Goes on with what inst makes of value. Reports whether that is known.
-fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool, offset i64, closure *llvm.Value) bool {
+fn (w *UseWalk) follow(inst *ir.Value, value *ir.Value, is_local bool, offset i64, closure *ir.Value) bool {
 	if is_integer_atomic(inst) || inst.is_op(.icmp) {
 		return true
 	}
@@ -626,7 +626,7 @@ fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool, offse
 	if inst.is_op(.insert_value) {
 		idx := inst.indices()
 		next_off := i64(-1)
-		var next_closure *llvm.Value = nil
+		var next_closure *ir.Value = nil
 		if w.r.g.is_pair_type(inst.ty()) && len(idx) == 1 && idx[0] == 1 && inst.operand(1) == value {
 			next_off = offset
 			next_closure = known_pair_tag(inst.operand(0))
@@ -649,14 +649,14 @@ fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool, offse
 
 // Resolves ptr through constant GEPs and loads of single-store allocas
 // (such as parameter and local variable slots before mem2reg).
-fn (r *ReferenceUses) resolve_field_base(ptr *llvm.Value) (*llvm.Value, i64) {
+fn (r *ReferenceUses) resolve_field_base(ptr *ir.Value) (*ir.Value, i64) {
 	base, off := r.g.constant_offset(ptr)
 	for steps := 0; steps < 8; steps++ {
 		if base.is_op(.gep) || !base.is_op(.load) || !base.is_simple() || !base.operand(0).is_op(.alloca) {
 			return base, off
 		}
 		slot := base.operand(0)
-		var sole_store *llvm.Value = nil
+		var sole_store *ir.Value = nil
 		ok := true
 		for use := slot.first_use(); use != nil; use = use.next() {
 			user := use.user()
@@ -682,7 +682,7 @@ fn (r *ReferenceUses) resolve_field_base(ptr *llvm.Value) (*llvm.Value, i64) {
 
 // Reports whether ptr points to a constant offset within w.root itself
 // (either directly or through the sole root-pointing parameter of a callee).
-fn (w *UseWalk) self_field_offset(ptr *llvm.Value, store *llvm.Value, is_local bool) (i64, bool) {
+fn (w *UseWalk) self_field_offset(ptr *ir.Value, store *ir.Value, is_local bool) (i64, bool) {
 	base, dst_off := w.r.resolve_field_base(ptr)
 	if base.is_op(.gep) {
 		return -1, false
@@ -720,7 +720,7 @@ fn (w *UseWalk) self_field_offset(ptr *llvm.Value, store *llvm.Value, is_local b
 }
 
 // Goes on after a reference was stored to memory.
-fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool, offset i64, closure *llvm.Value) bool {
+fn (w *UseWalk) follow_store(store *ir.Value, is_local bool, offset i64, closure *ir.Value) bool {
 	r := w.r
 	ptr := store.operand(1)
 	loads, is_spill := r.spill_loads(store)
@@ -783,7 +783,7 @@ fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool, offset i64, closu
 					stored_ty := store.operand(0).ty()
 					for _, read := range container_reads {
 						next_off := i64(-1)
-						var next_clos *llvm.Value = nil
+						var next_clos *ir.Value = nil
 						if is_unique && read.offset == store_off && read.value.ty() == stored_ty {
 							next_off = offset
 							next_clos = closure
@@ -802,7 +802,7 @@ fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool, offset i64, closu
 	return is_carrier && w.add_all(carried, is_local)
 }
 
-fn (w *UseWalk) follow_call(call *llvm.Value, value *llvm.Value, offset i64, closure *llvm.Value) bool {
+fn (w *UseWalk) follow_call(call *ir.Value, value *ir.Value, offset i64, closure *ir.Value) bool {
 	r := w.r
 	if r.is_lifetime(call) {
 		return true

@@ -1,0 +1,555 @@
+import "strconv"
+
+pub type Linkage enum u8 {
+	external
+	available_externally // a copy to inline of what another object file has
+	weak_any // that another definition can replace
+	internal
+	private_linkage // without a symbol
+}
+
+// What functions, variables and inline assembly have beyond other values.
+pub type Global struct {
+	mod         *Module
+	linkage     Linkage
+	section     str
+	group       str // that the linker keeps or drops as a whole
+	is_unnamed  bool // Its address does not matter, only what is there.
+	is_constant bool
+	value_ty    *Type
+	params      []*Value
+	attrs       []*Attribute
+	param_attrs [][]*Attribute // those of the result, then those of each parameter
+	subprogram  *Metadata
+	operation   u32 // the ID of an intrinsic, or 0
+	first_block *Block
+	last_block  *Block
+	is_alive    bool
+	// Of inline assembly.
+	text        str
+	constraints str
+	has_effects bool
+}
+
+pub type Module struct {
+	label       str
+	ctx         *Context
+	triple      str
+	funcs       []*Value
+	vars        []*Value
+	by_name     map[str]*Value
+	name_counts map[str]i64
+	assembly    str
+	units       []*Metadata
+}
+
+pub fn (c *Context) new_module(name str) *Module {
+	return &Module{label: name, ctx: c, by_name: map[str]*Value{}, name_counts: map[str]i64{}}
+}
+
+pub fn (m *Module) context() *Context {
+	return m.ctx
+}
+
+pub fn (m *Module) identifier() str {
+	return m.label
+}
+
+pub fn (m *Module) set_target(triple str) void {
+	m.triple = triple
+}
+
+pub fn (m *Module) target() str {
+	return m.triple
+}
+
+pub fn (m *Module) append_asm(text str) void {
+	if len(m.assembly) > 0 && m.assembly[len(m.assembly) - 1] != '\n' {
+		m.assembly += "\n"
+	}
+	m.assembly += text
+}
+
+// Returns the assembly outside of functions.
+pub fn (m *Module) asm_text() str {
+	return m.assembly
+}
+
+pub fn (m *Module) remove_asm() void {
+	m.assembly = ""
+}
+
+// Names. Two functions or variables of a module cannot have the same one.
+
+fn (m *Module) unique_name(name str) str {
+	if name == "" || m.by_name[name] == nil {
+		return name
+	}
+	for {
+		m.name_counts[name] = m.name_counts[name] + 1
+		candidate := name + "." + strconv.itoa(m.name_counts[name])
+		if m.by_name[candidate] == nil {
+			return candidate
+		}
+	}
+	return name
+}
+
+fn (g *Global) rename(v *Value, name str) void {
+	if v.label != "" && g.mod.by_name[v.label] == v {
+		delete(g.mod.by_name, v.label)
+	}
+	v.label = g.mod.unique_name(name)
+	if v.label != "" {
+		g.mod.by_name[v.label] = v
+	}
+}
+
+pub fn (m *Module) add_function(name str, t *Type, linkage Linkage) *Value {
+	v := &Value{tag: .function, t: m.ctx.pointer_type()}
+	params := make([]*Value, len(t.parts))
+	for i, part := range t.parts {
+		params[i] = &Value{tag: .argument, t: part, number: u64(i)}
+	}
+	v.info = &Global{
+		mod: m, linkage: linkage, value_ty: t, params: params, is_alive: true,
+		param_attrs: make([][]*Attribute, len(t.parts) + 1),
+	}
+	v.info.rename(v, name)
+	for _, param := range params {
+		param.info = nil
+		param.home = nil
+		param.aux = nil
+	}
+	m.funcs = append(m.funcs, v)
+	return v
+}
+
+pub fn (m *Module) function(name str) *Value {
+	v := m.by_name[name]
+	if v == nil || v.tag != .function {
+		return nil
+	}
+	return v
+}
+
+pub fn (m *Module) global(name str) *Value {
+	v := m.by_name[name]
+	if v == nil || v.tag != .global_variable {
+		return nil
+	}
+	return v
+}
+
+// Adds a global variable with an initial value, which is nil if another module defines it.
+pub fn (m *Module) add_global(name str, t *Type, linkage Linkage, init *Value, is_constant bool) *Value {
+	v := &Value{tag: .global_variable, t: m.ctx.pointer_type()}
+	v.info = &Global{mod: m, linkage: linkage, value_ty: t, is_constant: is_constant, is_alive: true}
+	v.info.rename(v, name)
+	if init != nil {
+		v.set_args([]*Value{init})
+	}
+	m.vars = append(m.vars, v)
+	return v
+}
+
+fn alive(values []*Value) []*Value {
+	kept := make([]*Value, 0, len(values))
+	for _, v := range values {
+		if v.info.is_alive {
+			kept = append(kept, v)
+		}
+	}
+	return kept
+}
+
+pub fn (m *Module) functions() []*Value {
+	m.funcs = alive(m.funcs)
+	return append([]*Value{}, ...m.funcs)
+}
+
+// Returns the functions that have a body.
+pub fn (m *Module) defined_functions() []*Value {
+	var out []*Value
+	for _, v := range m.funcs {
+		if v.info.is_alive && v.info.first_block != nil {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+pub fn (m *Module) globals() []*Value {
+	m.vars = alive(m.vars)
+	return append([]*Value{}, ...m.vars)
+}
+
+// Returns the type of a function, or of what is in a global variable.
+pub fn (v *Value) value_type() *Type {
+	return v.info.value_ty
+}
+
+pub fn (v *Value) is_declaration() bool {
+	if v.tag == .function {
+		return v.info.first_block == nil
+	}
+	return len(v.args) == 0
+}
+
+pub fn (v *Value) linkage() Linkage {
+	return v.info.linkage
+}
+
+pub fn (v *Value) has_local_linkage() bool {
+	return v.info.linkage == .internal || v.info.linkage == .private_linkage
+}
+
+pub fn (v *Value) set_linkage(linkage Linkage) void {
+	v.info.linkage = linkage
+}
+
+pub fn (v *Value) set_section(name str) void {
+	v.info.section = name
+}
+
+pub fn (v *Value) section() str {
+	return v.info.section
+}
+
+// Puts a function or variable into a section group of its own, which the linker
+// keeps or drops as a whole.
+pub fn (v *Value) set_group(name str) void {
+	v.info.group = name
+}
+
+pub fn (v *Value) group() str {
+	return v.info.group
+}
+
+pub fn (v *Value) set_unnamed_addr() void {
+	v.info.is_unnamed = true
+}
+
+// Reports whether two variables with the same value can be merged.
+pub fn (v *Value) has_unnamed_addr() bool {
+	return v.info.is_unnamed
+}
+
+// Sets the alignment of a global variable or of a load, store or alloca.
+pub fn (v *Value) set_align(bytes i64) void {
+	v.bytes = bytes
+}
+
+// Returns the alignment of a global variable or of a load, store or alloca, or 0.
+pub fn (v *Value) align() i64 {
+	return v.bytes
+}
+
+pub fn (v *Value) initializer() *Value {
+	if len(v.args) == 0 {
+		return nil
+	}
+	return v.args[0].value
+}
+
+pub fn (v *Value) set_initializer(init *Value) void {
+	if init == nil {
+		v.drop_args()
+	} else {
+		v.set_args([]*Value{init})
+	}
+}
+
+pub fn (v *Value) is_global_constant() bool {
+	return v.info.is_constant
+}
+
+pub fn (v *Value) set_global_constant() void {
+	v.info.is_constant = true
+}
+
+fn (v *Value) forget() void {
+	v.info.rename(v, "")
+	v.info.is_alive = false
+}
+
+pub fn (v *Value) delete_global() void {
+	v.drop_args()
+	v.forget()
+}
+
+pub fn (v *Value) delete_function() void {
+	v.drop_body()
+	v.forget()
+}
+
+fn (v *Value) drop_body() void {
+	for block := v.info.first_block; block != nil; block = block.after {
+		for inst := block.head; inst != nil; inst = inst.after {
+			inst.drop_args()
+			inst.drop_targets()
+		}
+	}
+	v.info.first_block = nil
+	v.info.last_block = nil
+}
+
+// Removes the body of a function, which becomes a declaration.
+pub fn (v *Value) delete_body() void {
+	v.drop_body()
+	v.info.linkage = .external
+}
+
+pub fn (v *Value) param_count() i64 {
+	return len(v.info.params)
+}
+
+pub fn (v *Value) param(index i64) *Value {
+	return v.info.params[index]
+}
+
+pub fn (v *Value) params() []*Value {
+	return append([]*Value{}, ...v.info.params)
+}
+
+// Returns the position of a parameter.
+pub fn (v *Value) param_index() i64 {
+	return i64(v.number)
+}
+
+pub const conv_c u32 = 0
+pub const conv_fast u32 = 8
+pub const conv_preserve_most u32 = 14
+pub const conv_preserve_all u32 = 15
+
+pub fn (v *Value) calling_conv() u32 {
+	return u32(v.conv)
+}
+
+pub fn (v *Value) set_calling_conv(conv u32) void {
+	v.conv = u8(conv)
+}
+
+pub fn (v *Value) set_call_conv(conv u32) void {
+	v.conv = u8(conv)
+}
+
+pub fn (v *Value) call_conv() u32 {
+	return u32(v.conv)
+}
+
+// Attributes.
+
+pub type Attribute struct {
+	kind  u32 // or 0 for one with a name of its own
+	value u64
+	name  str
+	text  str
+}
+
+// The attributes that have a number, in the order in which they are printed.
+const attribute_names [15]str = [15]str{
+	"", "alwaysinline", "cold", "inlinehint", "naked", "noinline", "memory", "nomerge", "noreturn", "nounwind",
+	"optsize", "signext", "willreturn", "zeroext", "readonly",
+}
+
+pub fn attr_kind(name str) u32 {
+	for i, known := range attribute_names {
+		if known == name && i > 0 {
+			return u32(i)
+		}
+	}
+	panic("unknown attribute " + name)
+}
+
+pub fn (c *Context) attribute(kind u32, value u64) *Attribute {
+	key := u64(kind) << 32 | value
+	known := c.attributes[key]
+	if known == nil {
+		known = &Attribute{kind: kind, value: value}
+		c.attributes[key] = known
+	}
+	return known
+}
+
+pub fn (c *Context) string_attr(name str, value str) *Attribute {
+	return &Attribute{name: name, text: value}
+}
+
+fn with_attr(list []*Attribute, a *Attribute) []*Attribute {
+	for i, known := range list {
+		if known.kind == a.kind && known.name == a.name {
+			out := append([]*Attribute{}, ...list)
+			out[i] = a
+			return out
+		}
+	}
+	return append(append(make([]*Attribute, 0, len(list) + 1), ...list), a)
+}
+
+fn without_attr(list []*Attribute, kind u32) []*Attribute {
+	var out []*Attribute
+	for _, known := range list {
+		if known.kind != kind {
+			out = append(out, known)
+		}
+	}
+	return out
+}
+
+fn find_attr(list []*Attribute, kind u32) *Attribute {
+	for _, known := range list {
+		if known.kind == kind {
+			return known
+		}
+	}
+	return nil
+}
+
+// Adds an attribute to a function.
+pub fn (v *Value) add_attr(a *Attribute) void {
+	v.info.attrs = with_attr(v.info.attrs, a)
+}
+
+pub fn (v *Value) add_result_attr(a *Attribute) void {
+	v.info.param_attrs[0] = with_attr(v.info.param_attrs[0], a)
+}
+
+pub fn (v *Value) add_param_attr(index i64, a *Attribute) void {
+	v.info.param_attrs[index + 1] = with_attr(v.info.param_attrs[index + 1], a)
+}
+
+// Reports whether a parameter has an attribute, or the result if index is -1.
+pub fn (v *Value) param_has_attr(index i64, kind u32) bool {
+	return find_attr(v.info.param_attrs[index + 1], kind) != nil
+}
+
+pub fn (v *Value) has_attr(kind u32) bool {
+	return find_attr(v.info.attrs, kind) != nil
+}
+
+pub fn (v *Value) attr_value(kind u32) (u64, bool) {
+	a := find_attr(v.info.attrs, kind)
+	if a == nil {
+		return 0, false
+	}
+	return a.value, true
+}
+
+pub fn (v *Value) has_string_attr(name str) bool {
+	for _, a := range v.info.attrs {
+		if a.kind == 0 && a.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+pub fn (v *Value) string_attr(name str) str {
+	for _, a := range v.info.attrs {
+		if a.kind == 0 && a.name == name {
+			return a.text
+		}
+	}
+	return ""
+}
+
+pub fn (v *Value) remove_attr(kind u32) void {
+	v.info.attrs = without_attr(v.info.attrs, kind)
+}
+
+// Adds an attribute to a call.
+pub fn (v *Value) add_call_attr(a *Attribute) void {
+	v.attrs = with_attr(v.attrs, a)
+}
+
+pub fn (v *Value) remove_call_attr(kind u32) void {
+	v.attrs = without_attr(v.attrs, kind)
+}
+
+pub fn (v *Value) call_has_attr(kind u32) bool {
+	return find_attr(v.attrs, kind) != nil
+}
+
+// Copies a call's attributes, but for those of arguments and the result.
+pub fn (v *Value) copy_call_attrs_to(target *Value) void {
+	for _, a := range v.attrs {
+		target.add_call_attr(a)
+	}
+}
+
+// Gives a function all attributes of another with the same type.
+pub fn (v *Value) copy_attrs_to(target *Value) void {
+	target.info.attrs = append([]*Attribute{}, ...v.info.attrs)
+	for i, list := range v.info.param_attrs {
+		target.info.param_attrs[i] = append([]*Attribute{}, ...list)
+	}
+}
+
+// Gives a call all attributes of a function.
+pub fn (v *Value) copy_attrs_to_call(call *Value) void {
+	for _, a := range v.info.attrs {
+		if a.kind != 0 {
+			call.add_call_attr(a)
+		}
+	}
+}
+
+// Gives a function the linkage, calling convention and other properties of
+// another, and its attributes but for those of parameters and the result.
+pub fn (v *Value) copy_function_from(other *Value) void {
+	v.info.linkage = other.info.linkage
+	v.info.is_unnamed = other.info.is_unnamed
+	v.info.section = other.info.section
+	v.info.group = other.info.group
+	v.info.attrs = append([]*Attribute{}, ...other.info.attrs)
+	v.conv = other.conv
+	v.bytes = other.bytes
+}
+
+// Replaces a function with one of type ty, which gets its name, body and debug
+// info. The old one stays, for its parameters and uses.
+pub fn (m *Module) replace_function(old *Value, ty *Type) *Value {
+	func := m.add_function("", ty, .external)
+	func.copy_function_from(old)
+	func.take_name(old)
+	func.take_body(old)
+	func.info.subprogram = old.info.subprogram
+	old.info.subprogram = nil
+	return func
+}
+
+// Moves the body of another function to the end of v.
+pub fn (v *Value) take_body(other *Value) void {
+	first := other.info.first_block
+	if first == nil {
+		return
+	}
+	for block := first; block != nil; block = block.after {
+		block.func = v
+	}
+	if v.info.last_block == nil {
+		v.info.first_block = first
+	} else {
+		v.info.last_block.after = first
+		first.before = v.info.last_block
+	}
+	v.info.last_block = other.info.last_block
+	other.info.first_block = nil
+	other.info.last_block = nil
+}
+
+pub fn (v *Value) subprogram() *Metadata {
+	return v.info.subprogram
+}
+
+pub fn (v *Value) set_subprogram(sp *Metadata) void {
+	v.info.subprogram = sp
+}
+
+// Forgets what is left of the module, so that the collector can free it.
+pub fn (m *Module) dispose() void {
+	m.funcs = nil
+	m.vars = nil
+	m.by_name = map[str]*Value{}
+}

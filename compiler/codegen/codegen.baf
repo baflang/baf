@@ -1,7 +1,9 @@
-//! Turns a checked program into machine code with LLVM.
+//! Turns a checked program into the IR, and that into machine code.
 
 import (
-	"baf/compiler/llvm"
+	"baf/compiler/backend"
+	"baf/compiler/ir"
+	"baf/compiler/opt"
 	"baf/compiler/sema"
 	"baf/compiler/syntax"
 	"baf/compiler/target"
@@ -21,11 +23,11 @@ pub type RuntimeCode enum {
 pub type Options struct {
 	pub module          str
 	pub is_optimized    bool
-	pub cpu             str // "generic", "native" or a name that LLVM knows; empty for "generic"
+	pub cpu             str // "generic", "native" or the name of a level such as "x86-64-v3"; empty for "generic"
 	pub report_escapes  bool // print why objects are on the heap
 	pub runtime_code    RuntimeCode
 	// The prebuilt runtime's small functions, for an optimized program to inline.
-	pub runtime_bitcode []u8
+	pub runtime_ir      []u8
 	pub test_results_fd i64 // or -1
 	pub gc_goal         i64
 	pub gc_memory_limit i64
@@ -34,21 +36,21 @@ pub type Options struct {
 // Where a variable is.
 type Storage struct {
 	ty         *sema.Type
-	ptr        *llvm.Value
+	ptr        *ir.Value
 	name       str
 	is_box     bool // on the heap, with its address at ptr
 	is_capture bool // on the heap, with its address in a closure's environment at ptr
 }
 
 type LoopTarget struct {
-	break_block    *llvm.Block
-	continue_block *llvm.Block // nil for a switch
+	break_block    *ir.Block
+	continue_block *ir.Block // nil for a switch
 }
 
 // An allocation that could move to the stack.
 type StackCandidate struct {
-	allocation  *llvm.Value
-	ty          *llvm.Type
+	allocation  *ir.Value
+	ty          *ir.Type
 	span        syntax.Span
 	file        str
 	description str
@@ -57,40 +59,40 @@ type StackCandidate struct {
 // The state of the function that is being generated.
 type Func struct {
 	pkg             i64
-	value           *llvm.Value
+	value           *ir.Value
 	decl            *syntax.FuncDecl // nil for closures
 	result          *sema.Type // nil for generated code
 	has_defers      bool
-	defer_frame     *llvm.Value
-	defer_top       *llvm.Value // where the address of the newest defer frame is
-	defer_head      *llvm.Value
-	defer_exit      *llvm.Block
+	defer_frame     *ir.Value
+	defer_top       *ir.Value // where the address of the newest defer frame is
+	defer_head      *ir.Value
+	defer_exit      *ir.Block
 	result_storage  *Storage
 	storage         map[*sema.Variable]*Storage
 	loops           []LoopTarget
 	// For a case of a `switch type` that binds an interface it found by lookup, the method table found.
-	switch_itabs    map[*syntax.Stmt]*llvm.Value
+	switch_itabs    map[*syntax.Stmt]*ir.Value
 	// The innermost expression or statement being generated, which the inserted checks report.
 	span            syntax.Span
 	shown_name      str // the function name that locations in this code show
-	caller_loc      *llvm.Value // the hidden location argument of a tracked function
+	caller_loc      *ir.Value // the hidden location argument of a tracked function
 	// The innermost scope and the file in the debug info, or nil without any.
-	di_scope        *llvm.Metadata
-	di_file         *llvm.Metadata
-	di_builder      *llvm.DIBuilder
-	env_slot        *llvm.Value // holds a closure's environment, for the debug info
+	di_scope        *ir.Metadata
+	di_file         *ir.Metadata
+	di_builder      *ir.DIBuilder
+	env_slot        *ir.Value // holds a closure's environment, for the debug info
 	end             syntax.Loc // the end of the function, where deferred calls run
 	closure_count   i64 // names closures "outer.func1", "outer.func2", ...
 	// The state of a loop over an iterator function, inside the closure made of its body.
-	iter_state      *llvm.Value
-	iter_ret_flag   *llvm.Value
-	iter_ret_box    *llvm.Value
-	iter_defer_head *llvm.Value
+	iter_state      *ir.Value
+	iter_ret_flag   *ir.Value
+	iter_ret_box    *ir.Value
+	iter_defer_head *ir.Value
 }
 
-fn new_func(value *llvm.Value) *Func {
+fn new_func(value *ir.Value) *Func {
 	return &Func{
-		value: value, storage: map[*sema.Variable]*Storage{}, switch_itabs: map[*syntax.Stmt]*llvm.Value{},
+		value: value, storage: map[*sema.Variable]*Storage{}, switch_itabs: map[*syntax.Stmt]*ir.Value{},
 	}
 }
 
@@ -120,13 +122,13 @@ type PendingFunc struct {
 type IfaceTarget struct {
 	iface *sema.Type
 	pkg   i64
-	key   *llvm.Value
+	key   *ir.Value
 }
 
 // A key of a type's itab list with the table for it.
 type ItabEntry struct {
-	key  *llvm.Value
-	itab *llvm.Value
+	key  *ir.Value
+	itab *ir.Value
 }
 
 pub type Generator struct {
@@ -136,34 +138,33 @@ pub type Generator struct {
 	diag           *syntax.Diagnostics
 	file           str // of the code being generated
 	arch           target.Arch
-	ctx            *llvm.Context
-	mod            *llvm.Module
-	b              *llvm.Builder
-	alloca_builder *llvm.Builder // adds variables to the entry of a function
-	machine        *llvm.TargetMachine
-	data           *llvm.TargetData
-	features       str // of the target machine
+	ctx            *ir.Context
+	mod            *ir.Module
+	b              *ir.Builder
+	alloca_builder *ir.Builder // adds variables to the entry of a function
+	machine        *backend.Machine
+	data           *ir.TargetData
 
-	ptr_ty         *llvm.Type
-	i8_ty          *llvm.Type
-	i16_ty         *llvm.Type
-	i32_ty         *llvm.Type
-	i64_ty         *llvm.Type
-	f32_ty         *llvm.Type
-	f64_ty         *llvm.Type
-	bool_ty        *llvm.Type
-	void_ty        *llvm.Type
-	str_ty         *llvm.Type
-	slice_ty       *llvm.Type
-	type_desc_ty   *llvm.Type
-	iface_ty       *llvm.Type
-	fmt_arg_ty     *llvm.Type
-	gc_fast_ty     *llvm.Type
-	closure_ty     *llvm.Type
-	location_ty    *llvm.Type
-	defer_node_ty  *llvm.Type
-	defer_frame_ty *llvm.Type
-	nil_ptr        *llvm.Value
+	ptr_ty         *ir.Type
+	i8_ty          *ir.Type
+	i16_ty         *ir.Type
+	i32_ty         *ir.Type
+	i64_ty         *ir.Type
+	f32_ty         *ir.Type
+	f64_ty         *ir.Type
+	bool_ty        *ir.Type
+	void_ty        *ir.Type
+	str_ty         *ir.Type
+	slice_ty       *ir.Type
+	type_desc_ty   *ir.Type
+	iface_ty       *ir.Type
+	fmt_arg_ty     *ir.Type
+	gc_fast_ty     *ir.Type
+	closure_ty     *ir.Type
+	location_ty    *ir.Type
+	defer_node_ty  *ir.Type
+	defer_frame_ty *ir.Type
+	nil_ptr        *ir.Value
 	rt             Runtime
 	attrs          Attrs
 
@@ -172,51 +173,51 @@ pub type Generator struct {
 	delayed_counter i64
 	itable_counter  i64
 	eq_counter      i64
-	defer_node_desc *llvm.Value
-	fmt_any_table   *llvm.Value
-	null_itab       *llvm.Value
+	defer_node_desc *ir.Value
+	fmt_any_table   *ir.Value
+	null_itab       *ir.Value
 
-	struct_types        map[*sema.Type]*llvm.Type
-	type_descs          map[*sema.Type]*llvm.Value
-	eq_funcs            map[*sema.Type]*llvm.Value
-	itables             map[*sema.Type]map[*sema.Type]*llvm.Value
-	ithunks             map[*sema.Type]map[str]*llvm.Value
+	struct_types        map[*sema.Type]*ir.Type
+	type_descs          map[*sema.Type]*ir.Value
+	eq_funcs            map[*sema.Type]*ir.Value
+	itables             map[*sema.Type]map[*sema.Type]*ir.Value
+	ithunks             map[*sema.Type]map[str]*ir.Value
 	// Concrete types stored in an interface or any, and interfaces converted
 	// to at run time, in the order first seen.
 	boxed_types         []*sema.Type
 	is_boxed            map[*sema.Type]bool
 	iface_targets       []IfaceTarget
-	iface_keys          map[*sema.Type]map[i64]*llvm.Value
+	iface_keys          map[*sema.Type]map[i64]*ir.Value
 	// How many boxed types and targets add_runtime_itabs has paired so far.
 	paired_types        i64
 	paired_targets      i64
 	runtime_itabs       map[*sema.Type][]ItabEntry
-	funcs               map[*syntax.FuncDecl]*llvm.Value
+	funcs               map[*syntax.FuncDecl]*ir.Value
 	pending             []PendingFunc
-	preserving          []*llvm.Value // functions with a calling convention of their own
-	wrappers            map[*syntax.FuncDecl]map[*llvm.Value]*llvm.Value
-	bound_thunks        map[*syntax.FuncDecl]map[*llvm.Value]*llvm.Value
-	runner_bridges      map[*syntax.FuncDecl]*llvm.Value
-	locations           map[str]*llvm.Value
-	location_strings    map[str]*llvm.Value
-	long_texts          map[str]*llvm.Value // by their text; see constant_text
+	preserving          []*ir.Value // functions with a calling convention of their own
+	wrappers            map[*syntax.FuncDecl]map[*ir.Value]*ir.Value
+	bound_thunks        map[*syntax.FuncDecl]map[*ir.Value]*ir.Value
+	runner_bridges      map[*syntax.FuncDecl]*ir.Value
+	locations           map[str]*ir.Value
+	location_strings    map[str]*ir.Value
+	long_texts          map[str]*ir.Value // by their text; see constant_text
 	stack_candidates    []*StackCandidate
 	globals             []map[str]*Storage // of each package
 	global_vars         []*Storage // without the constants
-	static_objects      map[*sema.StaticObject]*llvm.Value
+	static_objects      map[*sema.StaticObject]*ir.Value
 	static_maps         []*sema.StaticObject
 	emitted_static_maps i64
-	static_init         *llvm.Block // the body of __baf_static_init, complete once every function is emitted
+	static_init         *ir.Block // the body of __baf_static_init, complete once every function is emitted
 	escapes             map[str]Escape
 
 	debug_units     map[str]DebugUnit // by package directory
 	debug_unit_list []DebugUnit
-	debug_files     map[str]*llvm.Metadata
-	debug_functions map[*llvm.Metadata]*llvm.Metadata // that lexical blocks are in
-	debug_types     map[*sema.Type]*llvm.Metadata
+	debug_files     map[str]*ir.Metadata
+	debug_functions map[*ir.Metadata]*ir.Metadata // that lexical blocks are in
+	debug_types     map[*sema.Type]*ir.Metadata
 }
 
-// Numbers of LLVM attributes and metadata kinds.
+// Numbers of attributes and metadata kinds.
 type Attrs struct {
 	always_inline  u32
 	cold           u32
@@ -238,22 +239,22 @@ type Attrs struct {
 }
 
 pub fn new_generator(prog *sema.Program, res *sema.Result, opts Options, diag *syntax.Diagnostics) *Generator {
-	ctx := llvm.new_context()
+	ctx := ir.new_context()
 	return &Generator{
 		prog: prog, res: res, opts: opts, diag: diag, ctx: ctx, mod: ctx.new_module(opts.module),
-		b: ctx.new_builder(), alloca_builder: ctx.new_builder(), struct_types: map[*sema.Type]*llvm.Type{},
-		type_descs: map[*sema.Type]*llvm.Value{}, eq_funcs: map[*sema.Type]*llvm.Value{},
-		itables: map[*sema.Type]map[*sema.Type]*llvm.Value{}, ithunks: map[*sema.Type]map[str]*llvm.Value{},
-		is_boxed: map[*sema.Type]bool{}, iface_keys: map[*sema.Type]map[i64]*llvm.Value{},
-		runtime_itabs: map[*sema.Type][]ItabEntry{}, funcs: map[*syntax.FuncDecl]*llvm.Value{},
-		wrappers: map[*syntax.FuncDecl]map[*llvm.Value]*llvm.Value{},
-		bound_thunks: map[*syntax.FuncDecl]map[*llvm.Value]*llvm.Value{},
-		runner_bridges: map[*syntax.FuncDecl]*llvm.Value{}, locations: map[str]*llvm.Value{},
-		location_strings: map[str]*llvm.Value{},
-		long_texts: map[str]*llvm.Value{},
-		static_objects: map[*sema.StaticObject]*llvm.Value{},
-		escapes: map[str]Escape{}, debug_units: map[str]DebugUnit{}, debug_files: map[str]*llvm.Metadata{},
-		debug_functions: map[*llvm.Metadata]*llvm.Metadata{}, debug_types: map[*sema.Type]*llvm.Metadata{},
+		b: ctx.new_builder(), alloca_builder: ctx.new_builder(), struct_types: map[*sema.Type]*ir.Type{},
+		type_descs: map[*sema.Type]*ir.Value{}, eq_funcs: map[*sema.Type]*ir.Value{},
+		itables: map[*sema.Type]map[*sema.Type]*ir.Value{}, ithunks: map[*sema.Type]map[str]*ir.Value{},
+		is_boxed: map[*sema.Type]bool{}, iface_keys: map[*sema.Type]map[i64]*ir.Value{},
+		runtime_itabs: map[*sema.Type][]ItabEntry{}, funcs: map[*syntax.FuncDecl]*ir.Value{},
+		wrappers: map[*syntax.FuncDecl]map[*ir.Value]*ir.Value{},
+		bound_thunks: map[*syntax.FuncDecl]map[*ir.Value]*ir.Value{},
+		runner_bridges: map[*syntax.FuncDecl]*ir.Value{}, locations: map[str]*ir.Value{},
+		location_strings: map[str]*ir.Value{},
+		long_texts: map[str]*ir.Value{},
+		static_objects: map[*sema.StaticObject]*ir.Value{},
+		escapes: map[str]Escape{}, debug_units: map[str]DebugUnit{}, debug_files: map[str]*ir.Metadata{},
+		debug_functions: map[*ir.Metadata]*ir.Metadata{}, debug_types: map[*sema.Type]*ir.Metadata{},
 	}
 }
 
@@ -313,19 +314,19 @@ fn (g *Generator) is_unit() bool {
 
 fn (g *Generator) init_attrs() void {
 	g.attrs = Attrs{
-		always_inline: llvm.attr_kind("alwaysinline"),
-		cold: llvm.attr_kind("cold"),
-		inline_hint: llvm.attr_kind("inlinehint"),
-		naked: llvm.attr_kind("naked"),
-		no_inline: llvm.attr_kind("noinline"),
-		memory: llvm.attr_kind("memory"),
-		no_merge: llvm.attr_kind("nomerge"),
-		no_return: llvm.attr_kind("noreturn"),
-		no_unwind: llvm.attr_kind("nounwind"),
-		opt_size: llvm.attr_kind("optsize"),
-		sign_ext: llvm.attr_kind("signext"),
-		will_return: llvm.attr_kind("willreturn"),
-		zero_ext: llvm.attr_kind("zeroext"),
+		always_inline: ir.attr_kind("alwaysinline"),
+		cold: ir.attr_kind("cold"),
+		inline_hint: ir.attr_kind("inlinehint"),
+		naked: ir.attr_kind("naked"),
+		no_inline: ir.attr_kind("noinline"),
+		memory: ir.attr_kind("memory"),
+		no_merge: ir.attr_kind("nomerge"),
+		no_return: ir.attr_kind("noreturn"),
+		no_unwind: ir.attr_kind("nounwind"),
+		opt_size: ir.attr_kind("optsize"),
+		sign_ext: ir.attr_kind("signext"),
+		will_return: ir.attr_kind("willreturn"),
+		zero_ext: ir.attr_kind("zeroext"),
 		invariant_load: g.ctx.metadata_kind("invariant.load"),
 		refs: g.ctx.metadata_kind("baf.refs"),
 		alloc: g.ctx.metadata_kind("baf.alloc"),
@@ -333,54 +334,23 @@ fn (g *Generator) init_attrs() void {
 	}
 }
 
-fn (g *Generator) set_attr(func *llvm.Value, kind u32) void {
+fn (g *Generator) set_attr(func *ir.Value, kind u32) void {
 	func.add_attr(g.ctx.attribute(kind, 0))
 }
 
-fn (g *Generator) set_string_attr(func *llvm.Value, name str, value str) void {
+fn (g *Generator) set_string_attr(func *ir.Value, name str, value str) void {
 	func.add_attr(g.ctx.string_attr(name, value))
 }
 
-// Sets up LLVM for the target. Reports whether it supports it.
+// Sets up the backend for the target. Reports whether it supports it.
 fn (g *Generator) init_target() bool {
 	where := target.current()
 	g.arch = where.arch
-	llvm.initialize_host_target()
-	name := "X86"
-	if where.arch == .aarch64 {
-		name = "AArch64"
+	g.machine = backend.new_machine(where.arch, g.opts.cpu, g.opts.is_optimized) catch err {
+		return g.fail(err.error())
 	}
-	if where.arch != target.host().arch && !llvm.initialize_target(name) {
-		return g.fail(fmt.sprintf("unsupported target '%s'", where.triple))
-	}
-	machine_target := llvm.find_target(where.triple) catch err {
-		return g.fail(fmt.sprintf("LLVM target lookup failed: %s", err.error()))
-	}
-	cpu := "generic"
-	var features []str
-	if g.opts.cpu == "native" {
-		cpu = llvm.host_cpu_name()
-		features = append(features, llvm.host_cpu_features())
-	} else if len(g.opts.cpu) > 0 && g.opts.cpu != "generic" {
-		cpu = g.opts.cpu
-		if !machine_target.knows_cpu(where.triple, cpu) {
-			return g.fail(fmt.sprintf("unknown target CPU '%s'", cpu))
-		}
-	}
-	if where.arch == .aarch64 {
-		features = append(features, "-outline-atomics")
-	}
-	level := i32(0)
-	if g.opts.is_optimized {
-		level = 3
-	}
-	g.features = strings.join(features, ",")
-	g.machine = machine_target.new_machine(where.triple, cpu, g.features, level)
-	if g.machine == nil {
-		return g.fail("failed to create LLVM TargetMachine")
-	}
-	g.data = g.machine.data()
-	g.mod.set_target(where.triple, g.data)
+	g.data = ir.new_target_data()
+	g.mod.set_target(where.triple)
 	return true
 }
 
@@ -444,18 +414,15 @@ pub fn (g *Generator) generate(only_escapes bool, prune bool) bool {
 	g.match_calling_conventions()
 	g.lower_large_values()
 	g.align_packed_accesses()
-	g.finalize_debug_info()
 	g.fix_debug_locations()
 	if g.opts.is_optimized {
 		if g.is_unit() {
 			// Stack traces leave out the functions without debug info.
 			g.mod.strip_debug_info()
 		}
-		stack_bytes := map[*llvm.Value]i64{}
+		stack_bytes := map[*ir.Value]i64{}
 		if g.promote_allocations(stack_bytes, false) {
-			if !g.run_early_inlining() {
-				return false
-			}
+			g.run_early_inlining()
 			g.promote_allocations(stack_bytes, true)
 		}
 	}
@@ -473,20 +440,16 @@ pub fn (g *Generator) generate(only_escapes bool, prune bool) bool {
 		g.mod.strip_debug_info()
 	}
 	if err := g.mod.verify(); err != nil {
-		return g.fail(fmt.sprintf("LLVM IR verification failed:\n%s", err.error()))
+		return g.fail(fmt.sprintf("IR verification failed:\n%s", err.error()))
 	}
 	if prune {
-		if !g.run_passes("globaldce") {
-			return false
-		}
-		if g.opts.is_optimized && len(g.opts.runtime_bitcode) > 0 && !g.link_runtime_bitcode() {
+		opt.remove_unused(g.mod)
+		if g.opts.is_optimized && len(g.opts.runtime_ir) > 0 && !g.link_runtime_ir() {
 			return false
 		}
 	}
 	if g.opts.is_optimized {
-		if !g.run_passes("default<O3>") {
-			return false
-		}
+		opt.optimize(g.mod, g.machine.level())
 		g.forward_results()
 		g.guard_base_pointers()
 	}
@@ -497,10 +460,10 @@ pub fn (g *Generator) generate(only_escapes bool, prune bool) bool {
 }
 
 // Maximum IR size for a factory or wrapper to be inlined before the second
-// stack promotion pass. Large functions are left for default<O3>.
+// stack promotion pass. Large functions are left for the optimizer.
 const max_early_inline_instructions i64 = 120
 
-fn (g *Generator) should_inline_early(func *llvm.Value) bool {
+fn (g *Generator) should_inline_early(func *ir.Value) bool {
 	has_alloc := false
 	count := 0
 	for _, block := range func.blocks() {
@@ -519,44 +482,33 @@ fn (g *Generator) should_inline_early(func *llvm.Value) bool {
 
 // Runs targeted inlining before stack promotion so constructors, iterator
 // factories, and closure/interface wrappers expose local allocations, while
-// leaving alloca layouts intact for default<O3>'s SROA and leaving ordinary
-// allocation-free helpers for default<O3> to simplify before inlining.
-fn (g *Generator) run_early_inlining() bool {
+// leaving alloca layouts intact for the optimizer's SROA and leaving ordinary
+// allocation-free helpers for the optimizer to simplify before inlining.
+fn (g *Generator) run_early_inlining() void {
 	if g.is_unit() || len(g.stack_candidates) == 0 {
-		return true
+		return
 	}
-	var deferred []*llvm.Value
+	var deferred []*ir.Value
 	for _, func := range g.mod.defined_functions() {
 		if !func.has_attr(g.attrs.no_inline) && !g.should_inline_early(func) {
 			g.set_attr(func, g.attrs.no_inline)
 			deferred = append(deferred, func)
 		}
 	}
-	ok := g.run_passes("inliner-wrapper,function(instsimplify)")
-	if ok {
-		// Unmark any wrapper that now contains an inlined allocation candidate.
-		var still_deferred []*llvm.Value
-		for _, func := range deferred {
-			if g.should_inline_early(func) {
-				func.remove_attr(g.attrs.no_inline)
-			} else {
-				still_deferred = append(still_deferred, func)
-			}
-		}
-		deferred = still_deferred
-		ok = g.run_passes("inliner-wrapper,function(instsimplify)")
-	}
+	opt.inline_functions(g.mod)
+	// Unmark any wrapper that now contains an inlined allocation candidate.
+	var still_deferred []*ir.Value
 	for _, func := range deferred {
+		if g.should_inline_early(func) {
+			func.remove_attr(g.attrs.no_inline)
+		} else {
+			still_deferred = append(still_deferred, func)
+		}
+	}
+	opt.inline_functions(g.mod)
+	for _, func := range still_deferred {
 		func.remove_attr(g.attrs.no_inline)
 	}
-	return ok
-}
-
-fn (g *Generator) run_passes(passes str) bool {
-	if err := g.mod.run_passes(passes, g.machine); err != nil {
-		return g.fail(fmt.sprintf("LLVM failed: %s", err.error()))
-	}
-	return true
 }
 
 fn (g *Generator) each_func(use fn(*syntax.FuncDecl) void) void {
@@ -586,7 +538,7 @@ fn (g *Generator) share_runtime_symbols() void {
 	}
 }
 
-fn share(value *llvm.Value) void {
+fn share(value *ir.Value) void {
 	if value.has_local_linkage() {
 		value.set_name(value.name() + ".rt")
 		value.set_linkage(.external)
@@ -597,9 +549,9 @@ fn share(value *llvm.Value) void {
 // worth inlining into programs.
 const max_inline_instructions i64 = 60
 
-fn (g *Generator) is_worth_inlining(func *llvm.Value) bool {
-	if func.has_attr(g.attrs.no_inline) || func.linkage() == i32(llvm.Linkage.available_externally) ||
-		func.linkage() == i32(llvm.Linkage.weak_any) || func.calling_conv() != llvm.conv_c {
+fn (g *Generator) is_worth_inlining(func *ir.Value) bool {
+	if func.has_attr(g.attrs.no_inline) || func.linkage() == ir.Linkage.available_externally ||
+		func.linkage() == ir.Linkage.weak_any || func.calling_conv() != ir.conv_c {
 		return false
 	}
 	if func.has_attr(g.attrs.inline_hint) {
@@ -615,9 +567,11 @@ fn (g *Generator) is_worth_inlining(func *llvm.Value) bool {
 }
 
 // Writes the functions of the prebuilt runtime that are worth inlining as
-// bitcode, without debug info, so that their code gets the location of the call.
-pub fn (g *Generator) write_runtime_bitcode(path str) bool {
-	mod := g.mod.clone()
+// IR, without debug info, so that their code gets the location of the call.
+pub fn (g *Generator) write_runtime_ir(path str) bool {
+	mod := g.mod.clone() catch err {
+		return g.fail(fmt.sprintf("cannot copy the runtime: %s", err.error()))
+	}
 	defer mod.dispose()
 	mod.remove_asm()
 	for _, func := range mod.defined_functions() {
@@ -631,28 +585,25 @@ pub fn (g *Generator) write_runtime_bitcode(path str) bool {
 			global.set_linkage(.external)
 		}
 	}
-	if err := mod.run_passes("globaldce,strip-dead-prototypes", g.machine); err != nil {
-		return g.fail(fmt.sprintf("LLVM failed: %s", err.error()))
-	}
-	if !mod.write_bitcode(path) {
+	opt.remove_unused(mod)
+	opt.remove_declarations(mod)
+	os.write_file(path, mod.encode(), 0x180) catch {
 		return g.fail(fmt.sprintf("cannot write '%s'", path))
 	}
 	return true
 }
 
-// Lets LLVM inline the prebuilt runtime's small functions. The linker resolves
+// Lets the optimizer inline the prebuilt runtime's small functions. The linker resolves
 // the calls that remain.
-fn (g *Generator) link_runtime_bitcode() bool {
-	parsed := g.ctx.parse_bitcode(g.opts.runtime_bitcode) catch err {
-		return g.fail(fmt.sprintf("failed to parse the runtime's bitcode: %s", err.error()))
+fn (g *Generator) link_runtime_ir() bool {
+	parsed := g.ctx.decode_module(g.opts.runtime_ir) catch err {
+		return g.fail(fmt.sprintf("failed to parse the runtime's IR: %s", err.error()))
 	}
 	var functions []str
 	for _, func := range parsed.defined_functions() {
 		functions = append(functions, func.name())
 	}
-	if !g.mod.link(parsed) {
-		return g.fail("failed to link the runtime's bitcode")
-	}
+	g.mod.link(parsed)
 	for _, name := range functions {
 		func := g.mod.function(name)
 		if func != nil && !func.is_declaration() {
@@ -668,7 +619,7 @@ fn (g *Generator) link_runtime_bitcode() bool {
 		}
 	}
 	if err := g.mod.verify(); err != nil {
-		return g.fail(fmt.sprintf("LLVM IR verification failed after linking the runtime:\n%s", err.error()))
+		return g.fail(fmt.sprintf("IR verification failed after linking the runtime:\n%s", err.error()))
 	}
 	return true
 }
@@ -713,7 +664,7 @@ fn (g *Generator) align_packed_accesses() void {
 	}
 }
 
-fn (g *Generator) access_align(ptr *llvm.Value, natural i64) i64 {
+fn (g *Generator) access_align(ptr *ir.Value, natural i64) i64 {
 	// Constant addresses may have been folded to byte offsets, which hide
 	// the struct type but leave an exact offset from a global.
 	base, offset := g.constant_offset(ptr)
@@ -755,7 +706,7 @@ pub fn (g *Generator) ir() str {
 fn (g *Generator) split_preserving_functions() void {
 	for _, shim := range g.mod.defined_functions() {
 		conv := shim.calling_conv()
-		if conv != llvm.conv_preserve_most && conv != llvm.conv_preserve_all ||
+		if conv != ir.conv_preserve_most && conv != ir.conv_preserve_all ||
 			shim.has_string_attr("baf-no-split-stack") {
 			continue
 		}
@@ -789,55 +740,39 @@ fn (g *Generator) split_preserving_functions() void {
 // gives it one, also for the jump tables of a function.
 fn (g *Generator) separate_sections() void {
 	for _, func := range g.mod.defined_functions() {
-		func.set_group(g.mod, func.name())
+		func.set_group(func.name())
 	}
 	for _, global := range g.mod.globals() {
 		if global.is_declaration() {
 			continue
 		}
-		if global.linkage() == i32(llvm.Linkage.private_linkage) {
+		if global.linkage() == ir.Linkage.private_linkage {
 			if global.initializer().ty().is_array() && global.initializer().ty().elem() == g.i8_ty {
 				continue // the linker merges strings, and drops those that nothing uses
 			}
 			global.set_linkage(.internal)
 		}
-		global.set_group(g.mod, global.name())
+		global.set_group(global.name())
 	}
 }
 
 pub fn (g *Generator) write_object(path str) bool {
-	// Stack traces walk the chain of frame pointers. Task stacks are segmented:
-	// each function checks for room and continues on a new segment when its
-	// frame does not fit (see the runtime's __morestack). LLVM adds the check
-	// on x86-64, and write_checked_object on AArch64.
-	split_stack := g.arch == .x86_64
-	if split_stack {
-		g.split_preserving_functions()
-	}
-	for _, func := range g.mod.defined_functions() {
-		g.set_string_attr(func, "frame-pointer", "all")
-		if split_stack && !func.has_attr(g.attrs.naked) && !func.has_string_attr("baf-no-split-stack") {
-			g.set_string_attr(func, "split-stack", "")
-		}
-	}
+	// Task stacks are segmented: each function checks for room and continues on
+	// a new segment when its frame does not fit (see the runtime's __morestack).
+	g.split_preserving_functions()
 	if g.is_unit() {
 		g.separate_sections()
 	}
-	// Programs that call libraries have no tasks, and their thread pointer
-	// belongs to the C library.
-	if g.arch == .aarch64 && len(g.res.libraries) == 0 {
-		if err := g.write_checked_object(path); err != nil {
-			return g.fail(fmt.sprintf("cannot write object file '%s': %s", path, err.error()))
-		}
-		return true
+	object := g.machine.object(g.mod) catch err {
+		return g.fail(fmt.sprintf("cannot generate code: %s", err.error()))
 	}
-	if err := g.machine.write_object(g.mod, path); err != nil {
+	os.write_file(path, object, 0x180) catch err {
 		return g.fail(fmt.sprintf("cannot write object file '%s': %s", path, err.error()))
 	}
 	return true
 }
 
-// Frees what LLVM allocated for the program.
+// Frees what was made for the program.
 pub fn (g *Generator) dispose() void {
 	g.b.dispose()
 	g.alloca_builder.dispose()

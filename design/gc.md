@@ -37,7 +37,7 @@ Set `BAF_GC_VERIFY=1` in the environment of a program to collect constantly and 
 
 ## Roots on stacks
 
-The collector looks at every word of the stacks that are in use and at the registers that calls preserve, and marks whatever object a word points into. Compiled functions do nothing for this: references live in registers and ordinary stack slots, and LLVM optimizes them like any other value. [Stack roots](../std/runtime/roots.baf)
+The collector looks at every word of the stacks that are in use and at the registers that calls preserve, and marks whatever object a word points into. Compiled functions do nothing for this: references live in registers and ordinary stack slots, and the optimizer treats them like any other value. [Stack roots](../std/runtime/roots.baf)
 
 Until December 2026, functions kept their references in frames that were linked into a list, which the collector walked. That was exact, but the stores cost 9% to 41% of the time of pointer-heavy programs, and kept values out of registers. Removing the frames also removed the analysis that decided which functions needed one.
 

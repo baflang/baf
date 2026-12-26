@@ -1,0 +1,310 @@
+import "baf/compiler/ir"
+
+// Splits the loads, stores, phis and selects of structs and arrays into those
+// of the numbers and pointers in them, which the other passes work on.
+
+// Larger ones stay whole.
+const max_leaves i64 = 32
+
+type Leaf struct {
+	t      *ir.Type
+	path   []i64
+	offset i64
+}
+
+fn add_leaves(t *ir.Type, path []i64, offset i64, out []Leaf) []Leaf {
+	if !t.is_aggregate() {
+		return append(out, Leaf{t: t, path: path, offset: offset})
+	}
+	for i := range t.part_count() {
+		if len(out) > max_leaves {
+			return out
+		}
+		inner := append(append(make([]i64, 0, len(path) + 1), ...path), i)
+		out = add_leaves(t.part(i), inner, offset + i64(t.part_offset(i)), out)
+	}
+	return out
+}
+
+type Splitter struct {
+	b     *ir.Builder
+	known map[*ir.Type][]Leaf
+}
+
+fn (s *Splitter) leaves(t *ir.Type) []Leaf {
+	if known, ok := s.known[t]; ok {
+		return known
+	}
+	out := add_leaves(t, nil, 0, nil)
+	s.known[t] = out
+	return out
+}
+
+fn (s *Splitter) extract(v *ir.Value, path []i64) *ir.Value {
+	for _, index := range path {
+		v = s.b.extract(v, index, "")
+	}
+	return find_part(v)
+}
+
+// Puts together an aggregate from its parts.
+fn (s *Splitter) build(t *ir.Type, leaves []Leaf, parts []*ir.Value) *ir.Value {
+	v := t.undef()
+	for i, leaf := range leaves {
+		v = s.insert(v, parts[i], leaf.path)
+	}
+	return v
+}
+
+fn (s *Splitter) insert(agg *ir.Value, part *ir.Value, path []i64) *ir.Value {
+	if len(path) == 1 {
+		return s.b.with(agg, part, path[0], "")
+	}
+	inner := s.b.extract(agg, path[0], "")
+	return s.b.with(agg, s.insert(find_part(inner), part, path[1:]), path[0], "")
+}
+
+// Looks for the value that an extractvalue takes out of insertvalues.
+fn find_part(v *ir.Value) *ir.Value {
+	for v.is_op(.extract_value) {
+		path := v.indices()
+		agg := v.operand(0)
+		is_found := false
+		for {
+			if agg.is_op(.insert_value) {
+				to := agg.indices()
+				if len(to) == len(path) && same_path(to, path) {
+					v = agg.operand(1)
+					is_found = true
+					break
+				}
+				if !same_path(to[:min(len(to), len(path))], path[:min(len(to), len(path))]) {
+					agg = agg.operand(0)
+					continue
+				}
+				return v
+			}
+			break
+		}
+		if is_found {
+			continue
+		}
+		if agg.is_constant() && len(path) == 1 {
+			if part := agg.const_elem(path[0]); part != nil {
+				return part
+			}
+		}
+		if agg != v.operand(0) {
+			v.set_operand(0, agg)
+		}
+		return v
+	}
+	return v
+}
+
+fn same_path(a []i64, b []i64) bool {
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn min(a i64, b i64) i64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+fn max(a i64, b i64) i64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+// Splits what the function does with whole aggregates.
+fn split_aggregates(func *ir.Value, c *ir.Context) bool {
+	s := &Splitter{b: c.new_builder(), known: map[*ir.Type][]Leaf{}}
+	var phis []*ir.Value
+	for _, block := range func.blocks() {
+		var next *ir.Value = nil
+		for inst := block.first(); inst != nil; inst = next {
+			next = inst.next_inst()
+			switch inst.opcode() {
+			case .load:
+				if !inst.ty().is_aggregate() || !inst.is_simple() {
+					continue
+				}
+				leaves := s.leaves(inst.ty())
+				if len(leaves) > max_leaves {
+					continue
+				}
+				s.b.before(inst)
+				parts := make([]*ir.Value, len(leaves))
+				for i, leaf := range leaves {
+					parts[i] = s.b.load(leaf.t, s.b.offset(inst.operand(0), leaf.offset, ""), "")
+					parts[i].set_align(aligned_at(inst.align(), leaf.offset))
+					inst.copy_metadata_to(parts[i])
+				}
+				replace(inst, s.build(inst.ty(), leaves, parts))
+			case .store:
+				value := inst.operand(0)
+				if !value.ty().is_aggregate() || !inst.is_simple() {
+					continue
+				}
+				leaves := s.leaves(value.ty())
+				if len(leaves) > max_leaves || value.is_zero() && len(leaves) > 8 {
+					continue
+				}
+				s.b.before(inst)
+				for _, leaf := range leaves {
+					part := s.extract(value, leaf.path)
+					if part.is_undef() {
+						continue
+					}
+					store := s.b.store(part, s.b.offset(inst.operand(1), leaf.offset, ""))
+					store.set_align(aligned_at(inst.align(), leaf.offset))
+					inst.copy_metadata_to(store)
+				}
+				inst.erase()
+			case .select:
+				if !inst.ty().is_aggregate() || len(s.leaves(inst.ty())) > max_leaves {
+					continue
+				}
+				leaves := s.leaves(inst.ty())
+				s.b.before(inst)
+				parts := make([]*ir.Value, len(leaves))
+				for i, leaf := range leaves {
+					yes := s.extract(inst.operand(1), leaf.path)
+					no := s.extract(inst.operand(2), leaf.path)
+					parts[i] = s.b.select(inst.operand(0), yes, no, "")
+				}
+				replace(inst, s.build(inst.ty(), leaves, parts))
+			case .phi:
+				if inst.ty().is_aggregate() && len(s.leaves(inst.ty())) <= max_leaves && !passes_on_result(inst) {
+					phis = append(phis, inst)
+				}
+			case .extract_value:
+				if v := find_part(inst); v != inst {
+					replace(inst, v)
+				}
+			default:
+			}
+		}
+	}
+	for _, phi := range phis {
+		s.split_phi(phi)
+	}
+	// Values that came through phis are known now.
+	for _, block := range func.blocks() {
+		var next *ir.Value = nil
+		for inst := block.first(); inst != nil; inst = next {
+			next = inst.next_inst()
+			if inst.is_op(.extract_value) {
+				if v := find_part(inst); v != inst {
+					replace(inst, v)
+				}
+			}
+		}
+	}
+	return remove_dead(func)
+}
+
+// Reports whether a phi only chooses the result of the function, and some of it
+// is the whole result of a call. Such a call may store it in the right place at once.
+fn passes_on_result(phi *ir.Value) bool {
+	if !phi.has_one_use() || !phi.first_use().user().is_op(.ret) {
+		return false
+	}
+	for i := range phi.incoming_count() {
+		if v := phi.incoming_value(i); v.is_op(.call) && v.has_one_use() {
+			return true
+		}
+	}
+	return false
+}
+
+fn (s *Splitter) split_phi(phi *ir.Value) void {
+	leaves := s.leaves(phi.ty())
+	parts := make([]*ir.Value, len(leaves))
+	block := phi.inst_block()
+	s.b.at_start(block)
+	s.b.set_location(phi.debug_loc())
+	for i, leaf := range leaves {
+		parts[i] = s.b.phi(leaf.t, "")
+	}
+	for k := range phi.incoming_count() {
+		from := phi.incoming_block(k)
+		s.b.before(from.terminator())
+		for i, leaf := range leaves {
+			parts[i].add_incoming(s.extract(phi.incoming_value(k), leaf.path), from)
+		}
+	}
+	s.b.before(block.first_non_phi())
+	replace(phi, s.build(phi.ty(), leaves, parts))
+}
+
+fn aligned_at(align i64, offset i64) i64 {
+	for offset % align != 0 {
+		align /= 2
+	}
+	return align
+}
+
+fn replace(inst *ir.Value, by *ir.Value) void {
+	inst.replace_uses(by)
+	inst.erase()
+}
+
+// Reports whether nothing but its result matters about an instruction.
+fn has_no_effect(inst *ir.Value) bool {
+	switch inst.opcode() {
+	case .store, .fence, .cmp_xchg, .atomic_rmw, .ret, .br, .cond_br, .switch_op, .unreachable:
+		return false
+	case .load:
+		return inst.is_simple()
+	case .call:
+		id := inst.called_intrinsic()
+		if id != 0 {
+			return ir.is_pure_intrinsic(id)
+		}
+		return inst.called().is_kind(.inline_asm) && !inst.called().asm_has_effects()
+	default:
+		return true
+	}
+}
+
+// Removes the instructions whose results nothing uses.
+fn remove_dead(func *ir.Value) bool {
+	is_changed := false
+	var again []*ir.Value
+	drop := (inst *ir.Value) void => {
+		for i := range inst.operand_count() {
+			if arg := inst.operand(i); arg.is_instruction() {
+				again = append(again, arg)
+			}
+		}
+		inst.erase()
+		is_changed = true
+	}
+	for block := func.entry(); block != nil; block = block.next() {
+		var before *ir.Value = nil
+		for inst := block.last(); inst != nil; inst = before {
+			before = inst.prev_inst()
+			if inst.is_unused() && has_no_effect(inst) {
+				drop(inst)
+			}
+		}
+	}
+	for len(again) > 0 {
+		inst := again[len(again) - 1]
+		again = again[:len(again) - 1]
+		if inst.inst_block() != nil && inst.is_unused() && has_no_effect(inst) {
+			drop(inst)
+		}
+	}
+	return is_changed
+}

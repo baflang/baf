@@ -1,0 +1,405 @@
+//! The intermediate representation of programs: typed values in blocks of
+//! functions, in static single assignment form.
+//!
+//! The code generator builds it, the optimizer rewrites it, and the backends
+//! turn it into machine code. Its text form is a subset of LLVM's, which has
+//! good documentation and tools.
+
+import (
+	"strconv"
+	"strings"
+)
+
+pub type TypeKind enum u8 {
+	void_kind
+	float_kind
+	double_kind
+	integer_kind
+	function_kind
+	struct_kind
+	array_kind
+	pointer_kind
+	vector_kind
+}
+
+// A type. Two types are the same if their addresses are, but for named
+// structs, which are only the same as themselves.
+pub type Type struct {
+	tag          TypeKind
+	id           i64
+	bits         i64 // of an integer, or the address space of a pointer
+	parts        []*Type // the fields of a struct, or the parameters of a function
+	inner        *Type // the element of an array or vector, or the result of a function
+	count        u64 // of the elements of an array or vector
+	label        str // of a named struct
+	is_dense     bool // a struct without padding
+	owner        *Context
+	// The layout, once it is known.
+	has_layout   bool
+	byte_size    u64
+	alignment    i64
+	offsets      []u64
+	// Constants of the type that exist once.
+	ints         map[u64]*Value
+	zero_value   *Value
+	undef_value  *Value
+	poison_value *Value
+	ones_value   *Value
+}
+
+// What all modules of a compilation share.
+pub type Context struct {
+	void_ty    *Type
+	f32_ty     *Type
+	f64_ty     *Type
+	int_types  map[i64]*Type
+	pointers   map[i64]*Type
+	composites map[str]*Type // by a key that says how they are made
+	names      map[str][]*Type // structs by the name that they were made with
+	type_count i64
+	attributes map[u64]*Attribute
+	kinds      map[str]u32 // of metadata
+}
+
+pub fn new_context() *Context {
+	c := &Context{
+		int_types: map[i64]*Type{}, pointers: map[i64]*Type{}, composites: map[str]*Type{}, names: map[str][]*Type{},
+		attributes: map[u64]*Attribute{}, kinds: map[str]u32{},
+	}
+	c.void_ty = c.new_type(.void_kind)
+	c.f32_ty = c.new_type(.float_kind)
+	c.f64_ty = c.new_type(.double_kind)
+	return c
+}
+
+fn (c *Context) new_type(tag TypeKind) *Type {
+	c.type_count++
+	return &Type{tag: tag, id: c.type_count, owner: c}
+}
+
+pub fn (c *Context) int_type(bits i64) *Type {
+	t := c.int_types[bits]
+	if t == nil {
+		t = c.new_type(.integer_kind)
+		t.bits = bits
+		t.ints = map[u64]*Value{}
+		c.int_types[bits] = t
+	}
+	return t
+}
+
+pub fn (c *Context) float_type() *Type {
+	return c.f32_ty
+}
+
+pub fn (c *Context) double_type() *Type {
+	return c.f64_ty
+}
+
+pub fn (c *Context) void_type() *Type {
+	return c.void_ty
+}
+
+// Returns the type of pointers to an address space other than the usual one.
+pub fn (c *Context) pointer_type_in(space i64) *Type {
+	t := c.pointers[space]
+	if t == nil {
+		t = c.new_type(.pointer_kind)
+		t.bits = space
+		c.pointers[space] = t
+	}
+	return t
+}
+
+pub fn (c *Context) pointer_type() *Type {
+	return c.pointer_type_in(0)
+}
+
+fn type_key(prefix str, types []*Type) str {
+	parts := make([]str, 0, len(types) + 1)
+	parts = append(parts, prefix)
+	for _, t := range types {
+		parts = append(parts, strconv.itoa(t.id))
+	}
+	return strings.join(parts, ",")
+}
+
+pub fn (c *Context) struct_type(fields []*Type) *Type {
+	key := type_key("s", fields)
+	t := c.composites[key]
+	if t == nil {
+		t = c.new_type(.struct_kind)
+		t.parts = append([]*Type{}, ...fields)
+		c.composites[key] = t
+	}
+	return t
+}
+
+pub fn (c *Context) named_struct(name str) *Type {
+	t := c.new_type(.struct_kind)
+	count := len(c.names[name])
+	c.names[name] = append(c.names[name], t)
+	t.label = name
+	if count > 0 {
+		t.label += "." + strconv.itoa(count - 1)
+	}
+	return t
+}
+
+pub fn (t *Type) set_body(fields []*Type, is_packed bool) void {
+	t.parts = append([]*Type{}, ...fields)
+	t.is_dense = is_packed
+	t.has_layout = false
+}
+
+pub fn function_type(result *Type, params []*Type) *Type {
+	c := result.owner
+	key := type_key("f" + strconv.itoa(result.id), params)
+	t := c.composites[key]
+	if t == nil {
+		t = c.new_type(.function_kind)
+		t.inner = result
+		t.parts = append([]*Type{}, ...params)
+		c.composites[key] = t
+	}
+	return t
+}
+
+fn sequence_type(tag TypeKind, prefix str, elem *Type, count u64) *Type {
+	c := elem.owner
+	key := prefix + strconv.itoa(elem.id) + "x" + strconv.itoa(i64(count))
+	t := c.composites[key]
+	if t == nil {
+		t = c.new_type(tag)
+		t.inner = elem
+		t.count = count
+		c.composites[key] = t
+	}
+	return t
+}
+
+pub fn array_type(elem *Type, len u64) *Type {
+	return sequence_type(.array_kind, "a", elem, len)
+}
+
+pub fn vector_type(elem *Type, len i64) *Type {
+	return sequence_type(.vector_kind, "v", elem, u64(len))
+}
+
+pub fn (t *Type) kind() TypeKind {
+	return t.tag
+}
+
+pub fn (t *Type) context() *Context {
+	return t.owner
+}
+
+// Returns a number that no other type of the context has.
+pub fn (t *Type) number() i64 {
+	return t.id
+}
+
+pub fn (t *Type) is_void() bool {
+	return t.tag == .void_kind
+}
+
+pub fn (t *Type) is_pointer() bool {
+	return t.tag == .pointer_kind
+}
+
+pub fn (t *Type) is_integer() bool {
+	return t.tag == .integer_kind
+}
+
+pub fn (t *Type) is_float() bool {
+	return t.tag == .float_kind || t.tag == .double_kind
+}
+
+pub fn (t *Type) is_double() bool {
+	return t.tag == .double_kind
+}
+
+pub fn (t *Type) is_struct() bool {
+	return t.tag == .struct_kind
+}
+
+pub fn (t *Type) is_array() bool {
+	return t.tag == .array_kind
+}
+
+pub fn (t *Type) is_vector() bool {
+	return t.tag == .vector_kind
+}
+
+pub fn (t *Type) is_aggregate() bool {
+	return t.tag == .struct_kind || t.tag == .array_kind
+}
+
+pub fn (t *Type) is_packed() bool {
+	return t.is_dense
+}
+
+// Returns the width of an integer type in bits.
+pub fn (t *Type) int_width() i64 {
+	return t.bits
+}
+
+pub fn (t *Type) address_space() i64 {
+	return t.bits
+}
+
+pub fn (t *Type) field_count() i64 {
+	return len(t.parts)
+}
+
+pub fn (t *Type) field(index i64) *Type {
+	return t.parts[index]
+}
+
+// Returns the type of the elements of an array or a vector.
+pub fn (t *Type) elem() *Type {
+	return t.inner
+}
+
+pub fn (t *Type) array_len() u64 {
+	return t.count
+}
+
+// Returns how many parts an aggregate has.
+pub fn (t *Type) part_count() i64 {
+	if t.tag == .struct_kind {
+		return len(t.parts)
+	}
+	return i64(t.count)
+}
+
+// Returns the type of a part of an aggregate or vector.
+pub fn (t *Type) part(index i64) *Type {
+	if t.tag == .struct_kind {
+		return t.parts[index]
+	}
+	return t.inner
+}
+
+// Returns the offset in bytes of a part of an aggregate or vector.
+pub fn (t *Type) part_offset(index i64) u64 {
+	if t.tag == .struct_kind {
+		t.find_layout()
+		return t.offsets[index]
+	}
+	return u64(index) * t.inner.size()
+}
+
+// Returns the types of a function type's parameters.
+pub fn (t *Type) params() []*Type {
+	return append([]*Type{}, ...t.parts)
+}
+
+pub fn (t *Type) result() *Type {
+	return t.inner
+}
+
+// Layout. All targets have pointers of 64 bits and the same alignments.
+
+fn round_up(n u64, align i64) u64 {
+	mask := u64(align) - 1
+	return (n + mask) & (0 - u64(align))
+}
+
+fn (t *Type) set_layout(size u64, align i64) void {
+	t.byte_size = size
+	t.alignment = align
+}
+
+fn (t *Type) find_layout() void {
+	if t.has_layout {
+		return
+	}
+	switch t.tag {
+	case .void_kind, .function_kind:
+		t.set_layout(0, 1)
+	case .float_kind:
+		t.set_layout(4, 4)
+	case .double_kind, .pointer_kind:
+		t.set_layout(8, 8)
+	case .integer_kind:
+		size := u64(1)
+		for size * 8 < u64(t.bits) {
+			size *= 2
+		}
+		t.set_layout(size, i64(size))
+	case .array_kind:
+		t.set_layout(t.inner.size() * t.count, t.inner.align())
+	case .vector_kind:
+		size := (t.inner.bit_size() * t.count + 7) / 8
+		align := i64(1)
+		for u64(align) < size {
+			align *= 2
+		}
+		t.set_layout(size, align)
+	case .struct_kind:
+		at := u64(0)
+		align := i64(1)
+		offsets := make([]u64, len(t.parts))
+		for i, part := range t.parts {
+			if !t.is_dense {
+				at = round_up(at, part.align())
+				if part.align() > align {
+					align = part.align()
+				}
+			}
+			offsets[i] = at
+			at += part.size()
+		}
+		t.offsets = offsets
+		t.set_layout(round_up(at, align), align)
+	}
+	t.has_layout = true
+}
+
+// Returns the size of a value in an array, including padding.
+pub fn (t *Type) size() u64 {
+	t.find_layout()
+	return t.byte_size
+}
+
+pub fn (t *Type) align() i64 {
+	t.find_layout()
+	return t.alignment
+}
+
+fn (t *Type) bit_size() u64 {
+	if t.tag == .integer_kind {
+		return u64(t.bits)
+	}
+	return t.size() * 8
+}
+
+// Answers questions about how values are in memory.
+pub type TargetData struct {}
+
+pub fn new_target_data() *TargetData {
+	return &TargetData{}
+}
+
+// Returns the size of a value in an array, including padding.
+pub fn (d *TargetData) size(t *Type) u64 {
+	return t.size()
+}
+
+// Returns the size of a value without padding after it.
+pub fn (d *TargetData) store_size(t *Type) u64 {
+	return (t.bit_size() + 7) / 8
+}
+
+pub fn (d *TargetData) bits(t *Type) u64 {
+	return t.bit_size()
+}
+
+pub fn (d *TargetData) align(t *Type) i64 {
+	return t.align()
+}
+
+pub fn (d *TargetData) offset(t *Type, field i64) u64 {
+	return t.part_offset(field)
+}

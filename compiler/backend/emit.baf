@@ -1,0 +1,351 @@
+// The code of a function while it is encoded.
+
+import (
+	"baf/compiler/ir"
+	"slices"
+)
+
+// What the linker has to fill in.
+type RelocKind enum u8 {
+	absolute64
+	absolute32
+	absolute32_signed
+	relative32
+	call32
+	arm_call26
+	arm_page21
+	arm_low12_add
+	arm_low12_load8
+	arm_low12_load16
+	arm_low12_load32
+	arm_low12_load64
+	arm_low12_load128
+	relative64
+	arm_branch19
+}
+
+type Reloc struct {
+	at       i64
+	kind     RelocKind
+	sym      *ir.Value
+	name     str // of a symbol without a value
+	addend   i64
+	table    i64 // the number of a jump table of the function
+	is_table bool // It refers to that table.
+	section  i64 // whose start plus the addend it refers to, plus 1, or 0
+}
+
+type LineEntry struct {
+	at      i64
+	loc     *ir.Metadata
+	stretch i64 // how many stretches come before it
+}
+
+// A place whose size depends on the distance to somewhere else: a jump, or the
+// space before the start of a loop.
+type Stretch struct {
+	at      i64 // in the code without stretches
+	target  *MBlock
+	cond    i64 // or -1 if it always jumps
+	is_near bool // It needs the longer form.
+	align   i64
+	// The register that the condition looks at, on AArch64.
+	reg     i64
+	bit     i64
+	is_wide bool
+	size    i64
+}
+
+type Emitter struct {
+	code      []u8
+	relocs    []Reloc
+	lines     []LineEntry
+	stretches []Stretch
+	tables    [][]*MBlock
+	f         *MFunc
+	next      *MBlock // the block that follows the current one
+	has_loc   bool
+	loc       *ir.Metadata
+	rules     []FrameRule
+	body      i64 // the offset of the code after the prologue
+	has_avx   bool
+	below     i64 // how far the stack pointer is below the frame pointer
+}
+
+fn (e *Emitter) byte(b i64) void {
+	e.code = append(e.code, u8(b & 255))
+}
+
+fn (e *Emitter) word32(n i64) void {
+	e.code = append(e.code, u8(n & 255), u8(n >> 8 & 255), u8(n >> 16 & 255), u8(n >> 24 & 255))
+}
+
+fn (e *Emitter) word64(n i64) void {
+	e.word32(n & 0xffffffff)
+	e.word32(n >> 32 & 0xffffffff)
+}
+
+fn (e *Emitter) set_loc(loc *ir.Metadata) void {
+	if e.has_loc && e.loc == loc {
+		return
+	}
+	e.has_loc = true
+	e.loc = loc
+	if n := len(e.lines); n > 0 && e.lines[n - 1].at == len(e.code) && e.lines[n - 1].stretch == len(e.stretches) {
+		e.lines[n - 1].loc = loc
+		return
+	}
+	e.lines = append(e.lines, LineEntry{at: len(e.code), loc: loc, stretch: len(e.stretches)})
+}
+
+// Places the stack slots that something uses. Returns the size of the frame
+// below the registers that are saved, whose size is given.
+fn (f *MFunc) lay_out_frame(saved i64) i64 {
+	used := make([]bool, len(f.slots))
+	for _, block := range f.blocks {
+		for _, inst := range block.insts {
+			if inst.is_mem && inst.slot > 0 {
+				used[inst.slot - 1] = true
+			}
+		}
+	}
+	offset := saved
+	for i := range f.slots {
+		if !used[i] {
+			continue
+		}
+		slot := &f.slots[i]
+		slot.is_used = true
+		align := min(max(slot.align, 1), 16)
+		offset += slot.size
+		offset = (offset + align - 1) / align * align
+		slot.offset = 0 - offset
+	}
+	return offset - saved
+}
+
+const page_size i64 = 4096
+const most_pages_in_line i64 = 8
+
+// A way from one block to another.
+type Edge struct {
+	from   *MBlock
+	to     *MBlock
+	weight f64
+	order  i64
+}
+
+// Orders the blocks so that the ways that are taken most often need no jumps,
+// with those that seldom run at the end (Pettis and Hansen, Profile Guided Code
+// Positioning).
+fn (f *MFunc) lay_out_blocks() void {
+	f.connect()
+	var edges []Edge
+	for _, block := range f.blocks {
+		if len(block.insts) == 0 {
+			continue
+		}
+		last := block.insts[len(block.insts) - 1]
+		add := (to *MBlock, weight f64) void => {
+			if to.is_cold == block.is_cold {
+				edges = append(edges, Edge{from: block, to: to, weight: weight, order: len(edges)})
+			}
+		}
+		if last.op == op_jump {
+			add(last.target, block.weight)
+		} else if last.op == op_branch {
+			other := edge_weight(block, last.other)
+			target := edge_weight(block, last.target)
+			// What one way does not take is left for the other one.
+			if last.target.is_cold && !block.is_cold {
+				other = block.weight
+			} else if last.other.is_cold && !block.is_cold {
+				target = block.weight
+			}
+			add(last.other, other)
+			add(last.target, target)
+		}
+	}
+	slices.sort_func(edges, (x Edge, y Edge) i64 => {
+		if x.weight > y.weight {
+			return -1
+		}
+		if x.weight < y.weight {
+			return 1
+		}
+		return x.order - y.order
+	})
+	next := make([]*MBlock, len(f.blocks))
+	head := make([]*MBlock, len(f.blocks)) // of the chain that a block is in
+	for i, block := range f.blocks {
+		head[i] = block
+	}
+	for _, edge := range edges {
+		from := head[edge.from.number]
+		if next[edge.from.number] != nil || head[edge.to.number] != edge.to || from == edge.to || edge.to.number == 0 {
+			continue
+		}
+		next[edge.from.number] = edge.to
+		for at := edge.to; at != nil; at = next[at.number] {
+			head[at.number] = from
+		}
+	}
+	var order []*MBlock
+	for _, is_cold := range []bool{false, true} {
+		for i, block := range f.blocks {
+			if head[i] != block || block.is_cold != is_cold {
+				continue
+			}
+			for at := block; at != nil; at = next[at.number] {
+				order = append(order, at)
+			}
+		}
+	}
+	f.blocks = order
+	for i, block := range f.blocks {
+		block.number = i
+		block.is_aligned = f.mach.is_optimized && !block.is_cold && block.loop != nil && i > 0 && !block.loop.contains(order[i - 1].loop)
+	}
+}
+
+// Drops blocks that only jump on, and blocks that nothing jumps to.
+fn (f *MFunc) skip_empty_blocks() void {
+	final := (block *MBlock) *MBlock => {
+		for _ := range 16 {
+			if len(block.insts) != 1 || block.insts[0].op != op_jump || block.insts[0].target == block {
+				break
+			}
+			block = block.insts[0].target
+		}
+		return block
+	}
+	for _, block := range f.blocks {
+		if len(block.insts) == 0 {
+			continue
+		}
+		last := block.insts[len(block.insts) - 1]
+		if last.target != nil {
+			last.target = final(last.target)
+		}
+		if last.other != nil {
+			last.other = final(last.other)
+		}
+		for i, to := range last.table {
+			last.table[i] = final(to)
+		}
+		if last.op == op_branch && last.target == last.other {
+			last.op = op_jump
+			last.other = nil
+		}
+	}
+	f.connect()
+	reached := make([]bool, len(f.blocks))
+	for _, block := range f.postorder() {
+		reached[block.number] = true
+	}
+	kept := make([]*MBlock, 0, len(f.blocks))
+	for i, block := range f.blocks {
+		if reached[i] {
+			kept = append(kept, block)
+		}
+	}
+	f.blocks = kept
+}
+
+fn (e *Emitter) jump(target *MBlock, cond i64) void {
+	e.stretches = append(e.stretches, Stretch{at: len(e.code), target: target, cond: cond})
+}
+
+fn (e *Emitter) align(bytes i64) void {
+	e.stretches = append(e.stretches, Stretch{at: len(e.code), align: bytes})
+}
+
+// Emits what a branch needs, given that the next block follows.
+fn (e *Emitter) branch(inst *Inst) void {
+	yes := inst.target
+	no := inst.other
+	switch inst.cond {
+	case cc_equal_ordered:
+		e.jump(no, cc_not_equal)
+		e.jump(no, cc_parity)
+		if yes != e.next {
+			e.jump(yes, -1)
+		}
+	case cc_not_equal_unordered:
+		e.jump(yes, cc_not_equal)
+		e.jump(yes, cc_parity)
+		if no != e.next {
+			e.jump(no, -1)
+		}
+	default:
+		if yes == e.next {
+			e.jump(no, inverse_condition(inst.cond))
+			return
+		}
+		e.jump(yes, inst.cond)
+		if no != e.next {
+			e.jump(no, -1)
+		}
+	}
+}
+
+// Decides on the size of each stretch and puts them into the code.
+fn (e *Emitter) resolve_jumps(size_of fn(*Stretch, i64) i64, write fn(*Emitter, *Stretch, i64) void) void {
+	count := len(e.stretches)
+	// How many bytes the stretches before each one take.
+	added := make([]i64, count + 1)
+	for is_changed := true; is_changed; {
+		is_changed = false
+		for i := range count {
+			s := &e.stretches[i]
+			if s.align > 0 {
+				at := s.at + added[i]
+				s.size = (s.align - at % s.align) % s.align
+			}
+			added[i + 1] = added[i] + s.size
+		}
+		for _, block := range e.f.blocks {
+			block.place = block.offset + added[block.first_stretch]
+		}
+		for i := range count {
+			s := &e.stretches[i]
+			if s.target != nil {
+				size := size_of(s, s.target.place - (s.at + added[i]))
+				if size > s.size {
+					s.size = size
+					is_changed = true
+				}
+			}
+		}
+	}
+	if count == 0 {
+		return
+	}
+	old := e.code
+	e.code = make([]u8, 0, len(old) + added[count])
+	from := 0
+	for i := range count {
+		s := &e.stretches[i]
+		e.code = append(e.code, ...old[from:s.at])
+		from = s.at
+		start := len(e.code)
+		write(e, s, start)
+		if len(e.code) - start != s.size {
+			panic("a jump has another size than planned")
+		}
+	}
+	e.code = append(e.code, ...old[from:])
+	k := 0
+	for i := range e.relocs {
+		for k < count && e.stretches[k].at <= e.relocs[i].at {
+			k++
+		}
+		e.relocs[i].at += added[k]
+	}
+	for i := range e.lines {
+		e.lines[i].at += added[e.lines[i].stretch]
+	}
+	for i := range e.rules {
+		e.rules[i].at += added[e.rules[i].stretch]
+	}
+}

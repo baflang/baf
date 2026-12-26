@@ -18,7 +18,7 @@
 | **Metaprogramming** | User-defined `attr` structs, `@Attr` annotations, `attr fn`, `comptime if`, `comptime for` |
 | **Concurrency** | Structured task scopes on an M:N scheduler with integrated netpoller & timer heap |
 | **Memory management** | Concurrent mark-and-sweep GC with escape analysis |
-| **Linking & runtime** | Freestanding runtime (`no libc`, `no libstdc++`), `_start` entry point, static `ld.lld` |
+| **Linking & runtime** | Freestanding runtime (`no libc`, `no libstdc++`), `_start` entry point, built-in static linker |
 | **Testing & benchmarks** | `xxx.test.baf` (`test_` functions), `xxx.bench.baf` (`bench_` functions) |
 
 ---
@@ -157,7 +157,7 @@ join(", ", ...names)   // parts is names
 ```
 - Bound method values (`u.rename`, `rect.area`) produce first-class `fn(...)` values that capture the receiver.
 - `extern fn` declares an external C-ABI symbol provided by the runtime or a linked object. `intrinsic fn` declares a function implemented by the compiler and is reserved for the standard library.
-- `extern "name" fn` declares a function of the library `name`, such as `"c"` for the C library or `"LLVM"`. It takes and returns only numbers, `bool`, pointers, and structs that wrap one of these. The collector ignores pointers to memory it did not allocate, so a pointer to an empty struct type (`type LLVMContext struct {}`) makes a type-safe handle. A program that can reach a call of such a function is linked with the library and the C library, dynamically unless `[link]` says otherwise (§12). It cannot start tasks, whose threads the C library does not know; the compiler rejects the combination. All other programs stay free of the C library.
+- `extern "name" fn` declares a function of the library `name`, such as `"c"` for the C library or `"sqlite3"`. It takes and returns only numbers, `bool`, pointers, and structs that wrap one of these. The collector ignores pointers to memory it did not allocate, so a pointer to an empty struct type (`type Database struct {}`) makes a type-safe handle. A program that can reach a call of such a function is linked with the library and the C library, dynamically unless `[link]` says otherwise (§12). It cannot start tasks, whose threads the C library does not know; the compiler rejects the combination. All other programs stay free of the C library.
 - `asm fn name(params) R { "line" ... }` defines a function with the C calling convention whose body is assembly, one string literal per line. It counts as a `runtime` function. `asm` is reserved for the standard library and is a keyword only directly before `fn`.
 - `runtime fn` declares a function that is safe to call inside the allocator, collector, and scheduler. It never allocates, emits a write barrier, or pauses for garbage collection, and it can only call other `runtime` functions. The compiler rejects operations that break these rules, including implicit allocations such as captured variables, closures, and interface conversions. A local whose address is taken stays in the stack frame, so its address must not outlive the call; the compiler rejects returning it. Panics are allowed. On `extern runtime fn`, the modifier is a promise about the external implementation. `runtime` is reserved for the standard library, and it is a keyword only directly before `fn`.
 - The standard library's `runtime` package is part of every program without an import. There, an `extern fn` with a body defines the C-ABI symbol that it names.
@@ -496,7 +496,7 @@ pub type Account struct {
 ## 10. Memory Management & Garbage Collection
 
 - Baf uses a **concurrent, non-moving mark-and-sweep garbage collector** that marks on several threads.
-- Heap allocations (`new(T)`, slices, maps, boxed interfaces/closures/`any`, and escaped locals) carry exact `BafTypeDesc` pointer-offset metadata computed from LLVM's target `DataLayout`, with interior-pointer range tracking for sub-slices and field pointers.
+- Heap allocations (`new(T)`, slices, maps, boxed interfaces/closures/`any`, and escaped locals) carry exact `BafTypeDesc` pointer-offset metadata computed from the target's data layout, with interior-pointer range tracking for sub-slices and field pointers.
 - Stacks and registers have no such metadata. Any word in them that is an address in a heap object keeps that object alive, whatever the type of the word is. A reference that a function no longer uses may or may not keep its object alive, so a program must not rely on when an object is freed.
 
 ### 10.1 Raw Memory (`unsafe`)
@@ -576,7 +576,7 @@ strip = true # leave debug info out of the binary (default false)
   search = ["third_party/lib"]    # directories searched first, relative to baf.toml
 
   [link.libraries]
-  LLVM = ["LLVM-23", "/opt/x/libfoo.a"]   # linker inputs for "LLVM": names or paths
+  sqlite3 = ["sqlite3", "/opt/x/libfoo.a"]   # linker inputs for "sqlite3": names or paths
   ```
 
 - Optional `[gc]` settings are compiled into the program as the collector's starting values. As with `[build]`, only the root project's table counts.
@@ -664,4 +664,4 @@ Pass `--no-recursive` to run the suite in a single package directory without sea
 
 ## 14. Future / Planned Features
 - Arrays: `[...]T{}` literals, `==`, map keys, and generics over the length
-- DWARF debug info emission in LLVM codegen
+- DWARF debug info emission

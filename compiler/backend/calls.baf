@@ -1,0 +1,483 @@
+// Calls and their arguments, which are much the same on all machines.
+
+import (
+	"baf/compiler/ir"
+	"strings"
+)
+
+// The registers for arguments and results.
+type Abi struct {
+	arguments      []i64
+	results        []i64
+	vector_results i64 // how many registers there are for those that are vectors
+	vector         i64 // the first of those for vectors and floating-point numbers
+	address        i64 // the register with the address for a result in memory
+	frame          i64
+	stack          i64
+}
+
+// Where a part of an argument or result goes.
+type Place struct {
+	reg   i64 // or 0 for the stack
+	stack i64 // the offset
+}
+
+type Places struct {
+	list  []Place
+	bytes i64 // on the stack
+}
+
+fn (s *Selector) argument_places(types []*ir.Type, has_pointer bool) Places {
+	var out Places
+	general := 0
+	vectors := 0
+	if has_pointer && s.abi.arguments[0] == s.abi.address {
+		general = 1
+	}
+	for _, t := range types {
+		for _, part := range s.parts_of(t) {
+			if part.is_vector {
+				if vectors < 8 {
+					out.list = append(out.list, Place{reg: s.abi.vector + vectors})
+					vectors++
+					continue
+				}
+				if part.size == 16 {
+					out.bytes = (out.bytes + 15) / 16 * 16
+				}
+				out.list = append(out.list, Place{stack: out.bytes})
+				out.bytes += max(part.size, 8)
+				continue
+			}
+			if general < len(s.abi.arguments) {
+				out.list = append(out.list, Place{reg: s.abi.arguments[general]})
+				general++
+				continue
+			}
+			out.list = append(out.list, Place{stack: out.bytes})
+			out.bytes += 8
+		}
+	}
+	return out
+}
+
+// Returns the registers of a result, or nil if it goes to memory.
+fn (s *Selector) result_places(t *ir.Type) []i64 {
+	parts := s.parts_of(t)
+	out := make([]i64, len(parts))
+	general := 0
+	vectors := 0
+	for i, part := range parts {
+		if part.is_vector {
+			if vectors == s.abi.vector_results {
+				return nil
+			}
+			out[i] = s.abi.vector + vectors
+			vectors++
+		} else {
+			if general == len(s.abi.results) {
+				return nil
+			}
+			out[i] = s.abi.results[general]
+			general++
+		}
+	}
+	return out
+}
+
+fn (s *Selector) arguments() void {
+	t := s.func.value_type()
+	in_memory := s.result_places(t.result()) == nil && !t.result().is_void()
+	places := s.argument_places(t.params(), in_memory)
+	s.f.arg_bytes = places.bytes
+	if in_memory && s.result_address != 0 {
+		s.copy(s.result_address, s.abi.address)
+	}
+	i := 0
+	for n := range s.func.param_count() {
+		param := s.func.param(n)
+		for k := range s.parts_of(param.ty()) {
+			place := places.list[i]
+			i++
+			to, is_used := s.result(param, k)
+			if !is_used || place.reg == 0 {
+				continue
+			}
+			s.copy(to, place.reg)
+		}
+	}
+	i = 0
+	for n := range s.func.param_count() {
+		param := s.func.param(n)
+		for k, part := range s.parts_of(param.ty()) {
+			place := places.list[i]
+			i++
+			to, is_used := s.result(param, k)
+			if !is_used || place.reg != 0 {
+				continue
+			}
+			op := op_load
+			if part.is_vector {
+				op = op_load_vector
+			}
+			// The return address and the frame record come first.
+			s.add(&Inst{op: op, size: part.size, dst: to, base: s.abi.frame, disp: 16 + place.stack, is_mem: true})
+		}
+	}
+}
+
+fn (s *Selector) ret(v *ir.Value) void {
+	inst := &Inst{op: op_ret}
+	if v.operand_count() > 0 && !v.operand(0).ty().is_void() {
+		value := v.operand(0)
+		parts := s.parts_of(value.ty())
+		places := s.result_places(value.ty())
+		if places == nil {
+			if s.result_address == 0 {
+				s.result_address = s.mark(s.new_reg(false))
+			}
+			for i, part := range parts {
+				op := op_store
+				if part.is_vector {
+					op = op_store_vector
+				}
+				from := s.use_part(value, i)
+				s.add(&Inst{op: op, size: part.size, a: from, base: s.result_address, disp: part.offset, is_mem: true})
+			}
+		} else {
+			regs := make([]i64, len(parts))
+			for i := range parts {
+				if !s.resolve(value, i).v.is_undef() {
+					regs[i] = s.use_part(value, i)
+				}
+			}
+			for i := range parts {
+				if regs[i] != 0 {
+					s.copy(places[i], regs[i])
+					inst.uses |= reg_bit(places[i])
+				}
+			}
+		}
+	}
+	s.add(inst)
+}
+
+fn (s *Selector) call(v *ir.Value) void {
+	if id := v.called_intrinsic(); id != 0 {
+		s.mach.isa.intrinsic_call(s, v, id)
+		return
+	}
+	callee := v.called()
+	if callee.is_kind(.inline_asm) {
+		s.assembly(v, callee)
+		return
+	}
+	t := v.call_type()
+	results := s.result_places(t.result())
+	in_memory := results == nil && !t.result().is_void()
+	places := s.argument_places(t.params(), in_memory)
+	s.f.out_bytes = max(s.f.out_bytes, places.bytes)
+	s.f.has_calls = true
+	inst := &Inst{op: op_call, kills: s.mach.isa.clobbers(v.call_conv())}
+	from := s.resolve(callee, 0)
+	target := from.v
+	if from.part != 0 {
+		inst.a = s.use(callee)
+	} else if target.is_function() {
+		inst.sym = target
+	} else if s.mach.arch == .x86_64 && s.can_fold_load(target) {
+		inst.at(s.address(target.operand(0), 8))
+	} else {
+		inst.a = s.use(target)
+	}
+	// A call can pass the address of its result itself, before the parameters.
+	extra := 0
+	if target.is_function() {
+		extra = v.arg_count() - target.param_count()
+	}
+	regs := make([]i64, len(places.list))
+	i := 0
+	for n := range v.arg_count() {
+		arg := v.operand(n)
+		for k := range s.parts_of(arg.ty()) {
+			place := places.list[i]
+			value := s.resolve(arg, k)
+			if value.v.is_undef() {
+				i++
+				continue
+			}
+			if place.reg == 0 {
+				s.store_argument(arg, k, place.stack)
+			} else if is_vector_register(place.reg) || !is_plain_constant(value.v) {
+				regs[i] = s.argument(target, n - extra, arg, k)
+			}
+			i++
+		}
+	}
+	slot := 0
+	if in_memory {
+		slot = s.f.new_slot(i64(t.result().size()), 16) + 1
+	}
+	i = 0
+	for n := range v.arg_count() {
+		arg := v.operand(n)
+		for k := range s.parts_of(arg.ty()) {
+			place := places.list[i]
+			if place.reg != 0 {
+				if regs[i] != 0 {
+					s.copy(place.reg, regs[i])
+					inst.uses |= reg_bit(place.reg)
+				} else if from := s.resolve(arg, k); !from.v.is_undef() {
+					s.constant_argument(place.reg, from)
+					inst.uses |= reg_bit(place.reg)
+				}
+			}
+			i++
+		}
+	}
+	if in_memory {
+		s.add(&Inst{op: op_address, size: 8, dst: s.abi.address, slot: slot, is_mem: true})
+		inst.uses |= reg_bit(s.abi.address)
+	}
+	s.add(inst)
+	if t.result().is_void() {
+		return
+	}
+	for k, part := range s.parts_of(t.result()) {
+		if in_memory {
+			if to, is_used := s.result(v, k); is_used {
+				op := op_load
+				if part.is_vector {
+					op = op_load_vector
+				}
+				s.add(&Inst{op: op, size: part.size, dst: to, slot: slot, disp: part.offset, is_mem: true})
+			}
+			continue
+		}
+		if to, is_used := s.result(v, k); is_used {
+			inst.defs |= reg_bit(results[k])
+			s.copy(to, results[k])
+		}
+	}
+}
+
+// Reports whether v is a constant that an instruction can put into a register.
+fn is_plain_constant(v *ir.Value) bool {
+	return v.is_constant() && !is_vector_type(v.ty())
+}
+
+fn (s *Selector) constant_argument(reg i64, from PartRef) void {
+	if value, ok := s.constant_bits(from.v, from.part); ok {
+		s.add(&Inst{op: op_constant, size: 8, dst: reg, has_imm: true, imm: value})
+		return
+	}
+	sym, offset := split_address(from.v)
+	s.add(&Inst{op: op_address, size: 8, dst: reg, sym: sym, disp: offset, is_mem: true})
+}
+
+// Returns a register with a part of an argument, extended if the function wants that.
+fn (s *Selector) argument(target *ir.Value, n i64, arg *ir.Value, part i64) i64 {
+	if target.is_function() && n >= 0 && arg.ty().is_integer() && arg.ty().int_width() < 32 {
+		if target.param_has_attr(n, s.mach.zero_ext) {
+			return s.mach.isa.extended(s, arg, false)
+		}
+		if target.param_has_attr(n, s.mach.sign_ext) {
+			return s.mach.isa.extended(s, arg, true)
+		}
+	}
+	return s.use_part(arg, part)
+}
+
+fn (s *Selector) store_argument(arg *ir.Value, part i64, offset i64) void {
+	inst := &Inst{op: op_store, size: 8, base: s.abi.stack, disp: offset, is_mem: true}
+	if value, ok := s.constant_bits(arg, part); ok && s.mach.isa.can_store(value) {
+		inst.has_imm = true
+		inst.imm = value
+	} else {
+		inst.a = s.use_part(arg, part)
+		if s.f.is_vector(inst.a) {
+			inst.op = op_store_vector
+			inst.size = max(8, s.parts_of(arg.ty())[part].size)
+		}
+	}
+	s.add(inst)
+}
+
+type Piece struct {
+	offset i64
+	size   i64
+	reg    i64
+}
+
+// Splits a number of bytes into pieces that a register can hold. The last one can
+// overlap the one before it.
+fn pieces_of(size i64) []Piece {
+	var out []Piece
+	at := 0
+	for ; at + 16 <= size; at += 16 {
+		out = append(out, Piece{offset: at, size: 16})
+	}
+	left := size - at
+	if left == 0 {
+		return out
+	}
+	step := 1
+	if at > 0 {
+		for step < left {
+			step *= 2
+		}
+		return append(out, Piece{offset: size - step, size: step})
+	}
+	for step * 2 <= left {
+		step *= 2
+	}
+	out = append(out, Piece{offset: 0, size: step})
+	if left > step {
+		out = append(out, Piece{offset: size - step, size: step})
+	}
+	return out
+}
+
+fn (s *Selector) memory_call(v *ir.Value, id u32) void {
+	size := v.operand(2)
+	if size.is_const_int() && size.int_value() <= max_inline_copy {
+		count := size.int_value()
+		if count == 0 {
+			return
+		}
+		if id != ir.id_memset {
+			s.copy_inline(v, count)
+			return
+		}
+		if v.operand(1).is_const_int() {
+			s.mach.isa.fill_inline(s, v, count)
+			return
+		}
+	}
+	name := "memcpy"
+	if id == ir.id_memmove {
+		name = "memmove"
+	} else if id == ir.id_memset {
+		name = "memset"
+	}
+	to := s.use(v.operand(0))
+	from := s.use(v.operand(1))
+	length := s.use(size)
+	regs := s.abi.arguments
+	s.copy(regs[0], to)
+	s.copy(regs[1], from)
+	s.copy(regs[2], length)
+	s.f.has_calls = true
+	s.add(&Inst{
+		op: op_call, name: name, kills: s.mach.isa.clobbers(0), uses: reg_bit(regs[0]) | reg_bit(regs[1]) | reg_bit(regs[2]),
+	})
+}
+
+fn (s *Selector) copy_inline(v *ir.Value, count i64) void {
+	from := s.block_address(v.operand(1))
+	to := s.block_address(v.operand(0))
+	pieces := pieces_of(count)
+	// All of it is read first, as the places may overlap.
+	for i, piece := range pieces {
+		op := op_load
+		if piece.size == 16 {
+			op = op_load_vector
+		}
+		pieces[i].reg = s.mark(s.new_reg(piece.size == 16))
+		inst := (&Inst{op: op, size: piece.size, dst: pieces[i].reg}).at(from)
+		inst.disp += piece.offset
+		s.add(inst)
+		if v.called_intrinsic() == ir.id_memcpy {
+			s.store_piece(pieces[i], to)
+		}
+	}
+	if v.called_intrinsic() == ir.id_memmove {
+		for _, piece := range pieces {
+			s.store_piece(piece, to)
+		}
+	}
+}
+
+fn (s *Selector) store_piece(piece Piece, to Mem) void {
+	op := op_store
+	if piece.size == 16 {
+		op = op_store_vector
+	}
+	inst := (&Inst{op: op, size: piece.size, a: piece.reg}).at(to)
+	inst.disp += piece.offset
+	s.add(inst)
+}
+
+// Generates inline assembly. Its operands are in registers that the
+// constraints name, but for a value that only passes through.
+fn (s *Selector) assembly(v *ir.Value, asm_ *ir.Value) void {
+	if asm_.asm_code() == "" {
+		if s.is_needed(v) {
+			s.add(&Inst{op: op_opaque, size: 8, dst: s.first[v.slot()], a: s.use(v.operand(0))})
+		}
+		return
+	}
+	if asm_.asm_code() == "mrs $0, tpidr_el0" {
+		if s.is_needed(v) {
+			s.add(&Inst{op: a_thread, size: 8, dst: s.first[v.slot()]})
+		}
+		return
+	}
+	inst := &Inst{op: op_asm, text: asm_.asm_code()}
+	result := 0
+	var places []i64
+	for _, item := range strings.split(asm_.asm_constraints(), ",") {
+		reg := s.mach.isa.register_named(strings.trim(item, "=~{}"))
+		if strings.has_prefix(item, "=") {
+			result = reg
+		} else if strings.has_prefix(item, "~") {
+			if reg != 0 {
+				inst.kills |= reg_bit(reg)
+			}
+		} else if item == "0" { // where the result goes
+			places = append(places, result)
+		} else {
+			places = append(places, reg)
+		}
+	}
+	regs := make([]i64, len(places))
+	for i := range places {
+		if !is_plain_constant(s.resolve(v.operand(i), 0).v) {
+			regs[i] = s.use(v.operand(i))
+		}
+	}
+	for i, place := range places {
+		if regs[i] != 0 {
+			s.copy(place, regs[i])
+		} else {
+			s.constant_argument(place, s.resolve(v.operand(i), 0))
+		}
+		inst.uses |= reg_bit(place)
+	}
+	if result != 0 {
+		inst.defs = reg_bit(result)
+	}
+	s.add(inst)
+	if result != 0 && s.is_needed(v) {
+		s.copy(s.first[v.slot()], result)
+	}
+}
+
+const max_inline_copy i64 = 128
+
+// Returns the address of a place that is read or written in pieces.
+fn (s *Selector) block_address(ptr *ir.Value) Mem {
+	return s.mach.isa.fit_address(s, s.address(ptr, 0), -1)
+}
+
+// Keeps the arguments of a call alive until here.
+fn (s *Selector) keep_alive(v *ir.Value) void {
+	for i := range v.arg_count() {
+		for k := range s.parts_of(v.operand(i).ty()) {
+			from := s.resolve(v.operand(i), k).v
+			if from.is_instruction() && !from.is_op(.alloca) || from.is_argument() {
+				s.add(&Inst{op: op_use, a: s.use_part(v.operand(i), k)})
+			}
+		}
+	}
+}

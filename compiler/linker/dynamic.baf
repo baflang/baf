@@ -1,0 +1,331 @@
+// What the dynamic loader reads: the libraries, and the names that the program
+// takes from them and gives to them.
+
+import "slices"
+
+// Makes a name of a library one of the program's dynamic symbols.
+fn (l *Linker) import_symbol(sym *Symbol) void {
+	if sym.number == 0 {
+		l.dynamic_symbols = append(l.dynamic_symbols, sym)
+		sym.number = len(l.dynamic_symbols)
+	}
+}
+
+// Gives a variable of a library a place in the program, where the loader
+// copies its value. The library uses it there, too.
+fn (l *Linker) copy_variable(sym *Symbol) void {
+	if sym.copied || sym.state != .shared {
+		return
+	}
+	library := sym.file
+	value := sym.value
+	place := l.synthetic(".bss", kind_nobits, flag_alloc | flag_write, max(sym.align, 1))
+	place.size = sym.size
+	l.copies = append(l.copies, sym)
+	// Other names of the same variable have to stay the same variable.
+	for _, other := range library.exports {
+		if other.file == library && other.state == .shared && other.value == value && other.kind != sym_func {
+			l.import_symbol(other)
+			other.copied = true
+			other.state = .defined
+			other.section = place
+			other.value = 0
+		}
+	}
+}
+
+fn hash_name(name str) i64 {
+	h := u64(0)
+	for i := range len(name) {
+		h = (h << 4) + u64(name[i])
+		high := h & 0xf0000000
+		h = (h ^ high >> 24) & 0x0fffffff
+	}
+	return i64(h)
+}
+
+type DynamicSections struct {
+	interp   *Section
+	symbols  *Section
+	names    *Section
+	hashes   *Section
+	versions *Section
+	needs    *Section
+	rela     *Section
+	rela_plt *Section
+	table    *Section
+	entries  []DynamicEntry
+}
+
+// Returns a name without the version that follows it.
+fn plain_name(sym *Symbol) str {
+	name := sym.name
+	if sym.version > 0 {
+		if at := slices.index([]u8(name), u8('@')); at > 0 {
+			return name[:at]
+		}
+	}
+	return name
+}
+
+// Makes the sections for the loader. Only the sizes matter until the program is laid out.
+fn (l *Linker) make_dynamic() void {
+	for _, sym := range l.exported {
+		l.import_symbol(sym)
+	}
+	names := new_names()
+	d := &DynamicSections{}
+	l.dynamic = d
+	d.interp = l.synthetic(".interp", kind_progbits, flag_alloc, 1)
+	d.interp.data = append([]u8(l.job.loader), 0)
+	d.symbols = l.synthetic(".dynsym", kind_dynsym, flag_alloc, 8)
+	d.symbols.entry = 24
+	d.versions = l.synthetic(".gnu.version", kind_versym, flag_alloc, 2)
+	d.versions.entry = 2
+	d.needs = l.synthetic(".gnu.version_r", kind_verneed, flag_alloc, 8)
+	d.hashes = l.synthetic(".hash", kind_hash, flag_alloc, 8)
+	d.hashes.entry = 4
+	d.names = l.synthetic(".dynstr", kind_strtab, flag_alloc, 1)
+	d.rela = l.synthetic(".rela.dyn", kind_rela, flag_alloc, 8)
+	d.rela.entry = 24
+	d.table = l.synthetic(".dynamic", kind_dynamic, flag_alloc | flag_write, 8)
+	d.table.entry = 16
+
+	for _, library := range l.libraries {
+		if library.is_needed || library.is_used {
+			d.add(1, nil, names.add(library.soname))
+		}
+	}
+	count := len(l.dynamic_symbols) + 1
+	symbols := make([]u8, 24, count * 24)
+	versions := make([]u8, 2, count * 2)
+	buckets := count / 2 + 1
+	hashes := make([]u8, (2 + buckets + count) * 4)
+	put32(hashes, 0, buckets)
+	put32(hashes, 4, count)
+	next_version := 2
+	for i, sym := range l.dynamic_symbols {
+		name := plain_name(sym)
+		symbols = add32(symbols, names.add(name))
+		symbols = append(symbols, ...make([]u8, 20))
+		number := 1
+		if sym.version > 1 && sym.version < len(sym.file.version_numbers) {
+			numbers := sym.file.version_numbers
+			if numbers[sym.version] == 0 {
+				numbers[sym.version] = next_version
+				next_version++
+			}
+			number = numbers[sym.version]
+		}
+		versions = add16(versions, number)
+		bucket := 8 + hash_name(name) % buckets * 4
+		put32(hashes, (2 + buckets + i + 1) * 4, get32(hashes, bucket))
+		put32(hashes, bucket, i + 1)
+	}
+	need_count := 0
+	last := -1
+	for _, library := range l.libraries {
+		used := []i64{}
+		for i, number := range library.version_numbers {
+			if number > 0 {
+				used = append(used, i)
+			}
+		}
+		if len(used) == 0 {
+			continue
+		}
+		if last >= 0 {
+			put32(d.needs.data, last + 12, len(d.needs.data) - last)
+		}
+		last = len(d.needs.data)
+		need_count++
+		d.needs.data = add16(add16(d.needs.data, 1), len(used))
+		d.needs.data = add32(add32(add32(d.needs.data, names.add(library.soname)), 16), 0)
+		for k, i := range used {
+			version := library.versions[i]
+			d.needs.data = add32(d.needs.data, hash_name(version))
+			d.needs.data = add16(add16(d.needs.data, 0), library.version_numbers[i])
+			next := 16
+			if k == len(used) - 1 {
+				next = 0
+			}
+			d.needs.data = add32(add32(d.needs.data, names.add(version)), next)
+		}
+	}
+	d.symbols.data = symbols
+	d.versions.data = versions
+	d.hashes.data = hashes
+	d.names.data = names.data
+	d.needs.info = need_count
+	d.symbols.info = 1
+	d.rela.data = make([]u8, 24 * (l.count_loaded_entries() + len(l.copies)))
+	d.rela_plt = l.plt_relocations
+	if need_count == 0 {
+		d.versions.is_live = false
+		d.needs.is_live = false
+	}
+
+	d.add(21, nil, 0) // for debuggers
+	if len(d.rela.data) > 0 {
+		d.add(7, d.rela, 0)
+		d.add(8, nil, len(d.rela.data))
+		d.add(9, nil, 24)
+	} else {
+		d.rela.is_live = false
+	}
+	if d.rela_plt != nil {
+		d.add(23, d.rela_plt, 0)
+		d.add(2, nil, len(d.rela_plt.data))
+		d.add(3, l.got_plt, 0)
+		d.add(20, nil, 7)
+	}
+	d.add(6, d.symbols, 0)
+	d.add(11, nil, 24)
+	d.add(5, d.names, 0)
+	d.add(10, nil, len(d.names.data))
+	d.add(4, d.hashes, 0)
+	for _, s := range l.sections {
+		if !s.is_live || s.size == 0 {
+			continue
+		}
+		if s.kind == kind_init_array {
+			l.has_init = true
+		} else if s.kind == kind_fini_array {
+			l.has_fini = true
+		} else if s.kind == kind_preinit_array {
+			l.has_preinit = true
+		}
+	}
+	if sym := l.table["_init"]; sym != nil && sym.is_here() {
+		d.entries = append(d.entries, DynamicEntry{tag: 12, sym: sym})
+	}
+	if sym := l.table["_fini"]; sym != nil && sym.is_here() {
+		d.entries = append(d.entries, DynamicEntry{tag: 13, sym: sym})
+	}
+	d.add_array(l.has_init, 25, 27, ".init_array")
+	d.add_array(l.has_fini, 26, 28, ".fini_array")
+	d.add_array(l.has_preinit, 32, 33, ".preinit_array")
+	if need_count > 0 {
+		d.add(0x6ffffff0, d.versions, 0)
+		d.add(0x6ffffffe, d.needs, 0)
+		d.add(0x6fffffff, nil, need_count)
+	}
+	// Everything is bound at the start, after which the tables are protected.
+	d.add(24, nil, 0)
+	d.add(30, nil, 8)
+	d.add(0x6ffffffb, nil, 1)
+	d.add(0, nil, 0)
+	d.table.data = make([]u8, len(d.entries) * 16)
+	for _, s := range []*Section{
+		d.interp, d.symbols, d.names, d.hashes, d.versions, d.needs, d.rela, d.table,
+	} {
+		s.size = len(s.data)
+	}
+}
+
+// An entry of .dynamic: a number, or the address or size of something.
+type DynamicEntry struct {
+	tag     i64
+	section *Section
+	value   i64
+	sym     *Symbol
+	output  str
+	is_size bool
+}
+
+fn (d *DynamicSections) add(tag i64, section *Section, value i64) void {
+	d.entries = append(d.entries, DynamicEntry{tag: tag, section: section, value: value})
+}
+
+fn (d *DynamicSections) add_array(exists bool, tag i64, size_tag i64, output str) void {
+	if exists {
+		d.entries = append(
+			d.entries, DynamicEntry{tag: tag, output: output}, DynamicEntry{tag: size_tag, output: output, is_size: true},
+		)
+	}
+}
+
+// Fills in the addresses in the sections for the loader.
+fn (l *Linker) write_dynamic(data []u8) void {
+	d := l.dynamic
+	at := d.table.out.offset + d.table.at
+	for _, e := range d.entries {
+		value := e.value
+		if e.section != nil {
+			value = e.section.addr()
+		} else if e.sym != nil {
+			value = l.address(e.sym)
+		} else if e.output != "" {
+			out := l.output(e.output)
+			value = out.addr
+			if e.is_size {
+				value = out.size
+			}
+		}
+		put64(data, at, e.tag)
+		put64(data, at + 8, value)
+		at += 16
+	}
+	at = d.symbols.out.offset + d.symbols.at
+	for i, sym := range l.dynamic_symbols {
+		entry := at + (i + 1) * 24
+		binding := 1
+		if !sym.is_wanted {
+			binding = 2
+		}
+		data[entry + 4] = u8(binding << 4) | sym.kind
+		if sym.is_here() {
+			section := index_absolute
+			if sym.section != nil && sym.section.out != nil {
+				section = sym.section.out.number
+			}
+			put16(data, entry + 6, section)
+			put64(data, entry + 8, l.address(sym))
+			put64(data, entry + 16, sym.size)
+		} else if sym.has_address {
+			put64(data, entry + 8, l.plt_address(sym))
+		}
+	}
+	if !d.rela.is_live {
+		return
+	}
+	at = d.rela.out.offset + d.rela.at
+	add := (place i64, kind i64, number i64, addend i64) void => {
+		put64(data, at, place)
+		put64(data, at + 8, number << 32 | kind)
+		put64(data, at + 16, addend)
+		at += 24
+	}
+	glob_dat := x86_glob_dat
+	thread := x86_tpoff64
+	copied := x86_copy
+	if l.machine == machine_aarch64 {
+		glob_dat = arm_glob_dat
+		thread = arm_tprel64
+		copied = arm_copy
+	}
+	for i, e := range l.got_symbols {
+		if e.sym.state != .shared || !e.is_thread && e.sym.has_address {
+			continue
+		}
+		kind := glob_dat
+		if e.is_thread {
+			kind = thread
+		}
+		add(l.got_address(i + 1), kind, e.sym.number, 0)
+	}
+	for _, sym := range l.copies {
+		add(l.address(sym), copied, sym.number, 0)
+	}
+}
+
+// Counts the entries of the GOT that the loader fills in.
+fn (l *Linker) count_loaded_entries() i64 {
+	count := 0
+	for _, e := range l.got_symbols {
+		if e.sym.state == .shared && (e.is_thread || !e.sym.has_address) {
+			count++
+		}
+	}
+	return count
+}

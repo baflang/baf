@@ -12,7 +12,7 @@ baf run
 
 ## Build from source
 
-Baf is written in Baf and builds on Linux x86-64 and ARM64. Install the development packages of LLVM 23 and LLD 23, and the C library's. The first build also downloads a released Baf compiler, which then compiles this one; set `BAF_SEED` to use an installed one instead.
+Baf is written in Baf and builds on Linux x86-64 and ARM64. It needs no other software than Bash, Git, tar and curl or wget. The first build downloads a released Baf compiler, which then compiles this one; set `BAF_SEED` to use an installed one instead.
 
 ```sh
 git clone https://github.com/baflang/baf.git
@@ -21,7 +21,7 @@ cd baf
 ./build/baf version
 ```
 
-If `llvm-config` is not in `PATH`, set `LLVM_CONFIG` to its path. `./compiler/build.sh --debug` builds a debug compiler. See [compiler/build.sh](compiler/build.sh) for more settings and [design/self-hosting.md](design/self-hosting.md) for how the bootstrap works.
+`./compiler/build.sh --debug` builds a debug compiler. See [compiler/build.sh](compiler/build.sh) for more settings and [design/self-hosting.md](design/self-hosting.md) for how the bootstrap works.
 
 From the repository root, use the built compiler to typecheck an example, run the JSON package tests, run every test, and benchmark slice sorting.
 
@@ -83,4 +83,4 @@ baffin serve docs
 
 ## License
 
-Baf is available under the [MIT License](LICENSE). Releases also contain LLVM, LLD, musl and other software, under the licenses in [THIRD-PARTY-NOTICES.txt](compiler/THIRD-PARTY-NOTICES.txt).
+Baf is available under the [MIT License](LICENSE).

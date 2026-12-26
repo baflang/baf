@@ -1,24 +1,23 @@
 import (
-	"baf/compiler/llvm"
+	"baf/compiler/backend"
+	"baf/compiler/ir"
 	"slices"
 )
 
-// On x86-64, a function returns up to three words in registers. LLVM returns a
-// larger result through a pointer that the caller passes before the arguments.
-// It gives each call a slot for the result, even that of `return f()`, which
-// then copies the slot to where its own result goes. The copy is slow beyond
-// its size: it loads two words at once that f has just stored one by one, and
-// the CPU has to wait for these stores to finish.
+// On x86-64, a function returns a few words in registers. It returns a larger
+// result through a pointer that the caller passes before the arguments. Each
+// call gets a slot for the result, even that of `return f()`, which then
+// copies the slot to where its own result goes. The copy is slow beyond its
+// size: it loads two words at once that f has just stored one by one, and the
+// CPU has to wait for these stores to finish.
 //
 // This pass runs after the optimizer. It gives a function that returns the
 // result of a call an explicit pointer to its own result, and passes that on.
 // Other functions stay as they are, and so do the callers, as the pointer is
-// the one that LLVM passes in any case.
-
-const max_register_results i64 = 3
+// the one that they pass in any case.
 
 // Counts the registers that a value needs, without those for floats and vectors.
-fn count_words(ty *llvm.Type) i64 {
+fn count_words(ty *ir.Type) i64 {
 	if ty.is_integer() || ty.is_pointer() {
 		return 1
 	}
@@ -35,23 +34,23 @@ fn count_words(ty *llvm.Type) i64 {
 }
 
 fn uses_common_convention(conv u32) bool {
-	return conv == llvm.conv_c || conv == llvm.conv_fast
+	return conv == ir.conv_c || conv == ir.conv_fast
 }
 
 // A value that becomes the result of a function on the way to a return or to a
 // phi that only chooses the result.
 type ResultEdge struct {
-	value *llvm.Value
-	from  *llvm.Block
-	to    *llvm.Block // the block of the phi, or nil for a return in from
+	value *ir.Value
+	from  *ir.Block
+	to    *ir.Block // the block of the phi, or nil for a return in from
 }
 
 type Forwarding struct {
 	g       *Generator
-	func    *llvm.Value
-	returns []*llvm.Value
-	phis    []*llvm.Value
-	calls   []*llvm.Value // those that can store the function's result themselves
+	func    *ir.Value
+	returns []*ir.Value
+	phis    []*ir.Value
+	calls   []*ir.Value // those that can store the function's result themselves
 	stores  []ResultEdge
 	can_do  bool
 }
@@ -80,9 +79,9 @@ fn (f *Forwarding) add_edge(edge ResultEdge) void {
 	f.stores = append(f.stores, edge)
 }
 
-fn (f *Forwarding) add_phi(phi *llvm.Value) void {
+fn (f *Forwarding) add_phi(phi *ir.Value) void {
 	f.phis = append(f.phis, phi)
-	seen := map[*llvm.Block]bool{}
+	seen := map[*ir.Block]bool{}
 	for i := range phi.incoming_count() {
 		if seen[phi.incoming_block(i)] {
 			continue
@@ -94,7 +93,7 @@ fn (f *Forwarding) add_phi(phi *llvm.Value) void {
 
 // Puts a block on the way from one block to another. If several cases of a
 // switch go there, they share the block.
-fn (f *Forwarding) split(from *llvm.Block, to *llvm.Block) *llvm.Block {
+fn (f *Forwarding) split(from *ir.Block, to *ir.Block) *ir.Block {
 	b := f.g.b
 	block := f.g.ctx.add_block(from.parent(), "")
 	block.move_after(from)
@@ -115,7 +114,7 @@ fn (f *Forwarding) split(from *llvm.Block, to *llvm.Block) *llvm.Block {
 }
 
 // Makes a phi take what it took from a block, once or more, from another one.
-fn (f *Forwarding) merge_incoming(phi *llvm.Value, from *llvm.Block, by *llvm.Block) void {
+fn (f *Forwarding) merge_incoming(phi *ir.Value, from *ir.Block, by *ir.Block) void {
 	b := f.g.b
 	b.before(phi)
 	merged := b.phi(phi.ty(), "")
@@ -138,7 +137,7 @@ fn (f *Forwarding) merge_incoming(phi *llvm.Value, from *llvm.Block, by *llvm.Bl
 	phi.erase()
 }
 
-fn (f *Forwarding) store(edge ResultEdge, result *llvm.Value) void {
+fn (f *Forwarding) store(edge ResultEdge, result *ir.Value) void {
 	if edge.value.is_undef() {
 		return
 	}
@@ -152,17 +151,17 @@ fn (f *Forwarding) store(edge ResultEdge, result *llvm.Value) void {
 }
 
 // Makes a call store its result at an address.
-fn (f *Forwarding) redirect(call *llvm.Value, result *llvm.Value) void {
+fn (f *Forwarding) redirect(call *ir.Value, result *ir.Value) void {
 	g := f.g
 	ty := call.call_type()
-	args := []*llvm.Value{result}
+	args := []*ir.Value{result}
 	for i := range call.arg_count() {
 		args = append(args, call.operand(i))
 	}
 	g.b.before(call)
-	params := append([]*llvm.Type{g.ptr_ty}, ...ty.params())
+	params := append([]*ir.Type{g.ptr_ty}, ...ty.params())
 	callee := call.called()
-	out := g.b.call_ptr(llvm.function_type(g.void_ty, params), callee, args, "")
+	out := g.b.call_ptr(ir.function_type(g.void_ty, params), callee, args, "")
 	out.set_call_conv(call.call_conv())
 	call.copy_call_attrs_to(out)
 	call.copy_metadata_to(out)
@@ -178,8 +177,8 @@ fn (f *Forwarding) redirect(call *llvm.Value, result *llvm.Value) void {
 fn (f *Forwarding) rewrite() void {
 	g := f.g
 	old := f.func
-	params := append([]*llvm.Type{g.ptr_ty}, ...old.value_type().params())
-	func := g.mod.replace_function(old, llvm.function_type(g.void_ty, params))
+	params := append([]*ir.Type{g.ptr_ty}, ...old.value_type().params())
+	func := g.mod.replace_function(old, ir.function_type(g.void_ty, params))
 	func.remove_attr(g.attrs.memory)
 	result := func.param(0)
 	result.set_name("result")
@@ -187,6 +186,11 @@ fn (f *Forwarding) rewrite() void {
 		param := func.param(i + 1)
 		param.set_name(old.param(i).name())
 		old.param(i).replace_uses(param)
+		for k, edge := range f.stores {
+			if edge.value == old.param(i) {
+				f.stores[k].value = param
+			}
+		}
 	}
 	for i := range f.stores {
 		f.store(f.stores[i], result)
@@ -212,9 +216,9 @@ fn (g *Generator) forward_results() void {
 		return
 	}
 	for _, func := range g.mod.defined_functions() {
-		if count_words(func.value_type().result()) <= max_register_results ||
+		if count_words(func.value_type().result()) <= backend.max_register_results ||
 			!uses_common_convention(func.calling_conv()) || func.has_attr(g.attrs.naked) ||
-			func.linkage() == i32(llvm.Linkage.available_externally) {
+			func.linkage() == ir.Linkage.available_externally {
 			continue
 		}
 		f := &Forwarding{g: g, func: func, can_do: true}

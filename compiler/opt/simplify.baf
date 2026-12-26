@@ -1,0 +1,987 @@
+import (
+	"baf/compiler/ir"
+	"math"
+)
+
+// Rules that make single instructions simpler.
+
+type Simplifier struct {
+	b     *ir.Builder
+	c     *ir.Context
+	facts *Facts
+}
+
+fn is_power_of_two(n u64) bool {
+	return n != 0 && n & (n - 1) == 0
+}
+
+fn log2(n u64) i64 {
+	return i64(math.trailing_zeros(n))
+}
+
+fn is_not(v *ir.Value) bool {
+	return v.is_op(.xor) && v.operand(1).is_const_int() && v.ty().int_width() == 1 && !v.operand(1).is_zero()
+}
+
+// Returns a simpler value for an instruction, or nil. It may change the
+// instruction itself, and reports whether it did.
+fn (s *Simplifier) simplify(v *ir.Value) (*ir.Value, bool) {
+	switch v.opcode() {
+	case .add, .sub, .mul, .and_op, .or_op, .xor, .shl, .lshr, .ashr, .udiv, .sdiv, .urem, .srem, .fadd, .fsub,
+		.fmul, .fdiv:
+		return s.arithmetic(v)
+	case .icmp:
+		return s.compare(v)
+	case .fcmp:
+		return ir.fold_fcmp(v.float_predicate(), v.operand(0), v.operand(1)), false
+	case .select:
+		return s.select(v), false
+	case .zext, .sext, .trunc, .ptr_to_int, .int_to_ptr, .bitcast, .fpext, .fptrunc, .si_to_fp, .ui_to_fp,
+		.fp_to_si, .fp_to_ui:
+		return s.convert(v), false
+	case .gep:
+		return s.gep(v)
+	case .extract_value:
+		out := find_part(v)
+		if out == v {
+			return nil, false
+		}
+		return out, false
+	case .insert_value:
+		// The parts of one value put together again.
+		if whole := rebuilt(v); whole != nil {
+			return whole, false
+		}
+	case .phi:
+		if v.incoming_count() > 0 {
+			return only_value(v), false
+		}
+	case .freeze:
+		if v.operand(0).is_constant() && !v.operand(0).is_undef() {
+			return v.operand(0), false
+		}
+	case .call:
+		return s.call(v), false
+	default:
+	}
+	return nil, false
+}
+
+fn rebuilt(v *ir.Value) *ir.Value {
+	count := v.ty().part_count()
+	if len(v.indices()) != 1 || v.indices()[0] != count - 1 || count > 8 {
+		return nil
+	}
+	var whole *ir.Value = nil
+	at := v
+	for i := count - 1; i >= 0; i-- {
+		if !at.is_op(.insert_value) || len(at.indices()) != 1 || at.indices()[0] != i {
+			return nil
+		}
+		part := at.operand(1)
+		if !part.is_op(.extract_value) || len(part.indices()) != 1 || part.indices()[0] != i {
+			return nil
+		}
+		if whole == nil {
+			whole = part.operand(0)
+		} else if whole != part.operand(0) {
+			return nil
+		}
+		at = at.operand(0)
+	}
+	if whole.ty() != v.ty() {
+		return nil
+	}
+	return whole
+}
+
+fn (s *Simplifier) arithmetic(v *ir.Value) (*ir.Value, bool) {
+	op := v.arithmetic_op()
+	x := v.operand(0)
+	y := v.operand(1)
+	if folded := ir.fold_binary(op, x, y); folded != nil {
+		return folded, false
+	}
+	if v.ty().is_float() || v.ty().is_double() || v.ty().is_vector() {
+		return nil, false
+	}
+	is_changed := false
+	t := v.ty()
+	bits := t.int_width()
+	if bits > 64 {
+		return nil, false
+	}
+	switch op {
+	case .add, .mul, .and_op, .or_op, .xor:
+		if x.is_constant() && !y.is_constant() {
+			v.set_operand(0, y)
+			v.set_operand(1, x)
+			x, y = y, x
+			is_changed = true
+		}
+	default:
+	}
+	s.b.before(v)
+	c := u64(0)
+	has_number := y.is_const_int()
+	if has_number {
+		c = y.uint_value()
+	}
+	all := mask_of(bits)
+	switch op {
+	case .add:
+		if has_number {
+			if x.is_op(.add) && x.operand(1).is_const_int() {
+				sum := s.b.add(x.operand(0), t.uint(x.operand(1).uint_value() + c), "")
+				if v.has_no_signed_wrap() && x.has_no_signed_wrap() && sum.is_op(.add) &&
+					x.operand(1).int_value() >= 0 == (y.int_value() >= 0) {
+					sum.set_no_signed_wrap()
+				}
+				return sum, false
+			}
+			if x.is_op(.sub) && x.operand(0).is_const_int() {
+				return s.b.sub(t.uint(x.operand(0).uint_value() + c), x.operand(1), ""), false
+			}
+			if bits == 1 {
+				return s.b.xor(x, y, ""), false
+			}
+			if !v.has_no_signed_wrap() && s.cannot_wrap(x, y.int_value()) {
+				v.set_no_signed_wrap()
+				is_changed = true
+			}
+		} else {
+			// (a - b) + b
+			if x.is_op(.sub) && x.operand(1) == y {
+				return x.operand(0), false
+			}
+			if y.is_op(.sub) && y.operand(1) == x {
+				return y.operand(0), false
+			}
+			if y.is_op(.sub) && y.operand(0).is_zero() {
+				return s.b.sub(x, y.operand(1), ""), false
+			}
+			if x == y {
+				return s.b.shl(x, t.uint(1), ""), false
+			}
+			// Constants go last, where they can join others.
+			if x.is_op(.add) && x.operand(1).is_const_int() && x.has_one_use() {
+				return s.b.add(s.b.add(x.operand(0), y, ""), x.operand(1), ""), false
+			}
+			if y.is_op(.add) && y.operand(1).is_const_int() && y.has_one_use() {
+				return s.b.add(s.b.add(x, y.operand(0), ""), y.operand(1), ""), false
+			}
+		}
+	case .sub:
+		if x.same(y) {
+			return t.uint(0), false
+		}
+		if has_number {
+			sum := s.b.add(x, t.uint(0 - c), "")
+			if v.has_no_signed_wrap() && sum.is_op(.add) && c != u64(1) << u64(bits - 1) {
+				sum.set_no_signed_wrap()
+			}
+			return sum, false
+		}
+		if x.is_op(.add) {
+			if x.operand(0) == y {
+				return x.operand(1), false
+			}
+			if x.operand(1) == y {
+				return x.operand(0), false
+			}
+			if x.operand(1).is_const_int() && y.is_op(.add) && y.operand(1).is_const_int() {
+				if x.operand(0) == y.operand(0) {
+					return t.uint(x.operand(1).uint_value() - y.operand(1).uint_value()), false
+				}
+			}
+		}
+		if y.is_op(.add) && y.operand(0) == x {
+			return s.b.sub(t.uint(0), y.operand(1), ""), false
+		}
+		if y.is_op(.sub) && y.operand(0) == x {
+			return y.operand(1), false
+		}
+	case .mul:
+		if has_number {
+			if c == 1 {
+				return x, false
+			}
+			if c == all {
+				return s.b.sub(t.uint(0), x, ""), false
+			}
+			if is_power_of_two(c) {
+				shifted := s.b.shl(x, t.uint(u64(log2(c))), "")
+				if v.has_no_signed_wrap() && shifted.is_op(.shl) && c < u64(1) << u64(bits - 1) {
+					shifted.set_no_signed_wrap()
+				}
+				return shifted, false
+			}
+			if x.is_op(.mul) && x.operand(1).is_const_int() {
+				return s.b.mul(x.operand(0), t.uint(x.operand(1).uint_value() * c), ""), false
+			}
+			if x.is_op(.shl) && x.operand(1).is_const_int() {
+				return s.b.mul(x.operand(0), t.uint(c << (x.operand(1).uint_value() & 63)), ""), false
+			}
+		}
+	case .and_op:
+		if x == y {
+			return x, false
+		}
+		if bits == 1 {
+			if joined := s.join_comparisons(x, y, true); joined != nil {
+				return joined, false
+			}
+		}
+		if has_number {
+			if c == all || s.facts.top(x, 0) & (c ^ all_bits) == 0 && is_low_mask(c) {
+				return x, false
+			}
+			if x.is_op(.and_op) && x.operand(1).is_const_int() {
+				return s.b.and_of(x.operand(0), t.uint(x.operand(1).uint_value() & c), ""), false
+			}
+			// The bits that an or or xor sets above the mask do not matter.
+			if (x.is_op(.or_op) || x.is_op(.xor)) && x.operand(1).is_const_int() && x.has_one_use() &&
+				x.operand(1).uint_value() & c == 0 {
+				return s.b.and_of(x.operand(0), y, ""), false
+			}
+			if x.is_op(.zext) && x.has_one_use() && bits > 32 && x.operand(0).ty().int_width() <= 32 {
+				inner := x.operand(0)
+				return s.b.zext(s.b.and_of(inner, inner.ty().uint(c), ""), t, ""), false
+			}
+		}
+	case .or_op:
+		if x == y {
+			return x, false
+		}
+		if bits == 1 {
+			if joined := s.join_comparisons(x, y, false); joined != nil {
+				return joined, false
+			}
+		}
+		if has_number {
+			if c == all {
+				return y, false
+			}
+			if x.is_op(.or_op) && x.operand(1).is_const_int() {
+				return s.b.or_of(x.operand(0), t.uint(x.operand(1).uint_value() | c), ""), false
+			}
+		}
+	case .xor:
+		if x.same(y) {
+			return t.uint(0), false
+		}
+		if has_number {
+			if x.is_op(.xor) && x.operand(1).is_const_int() {
+				return s.b.xor(x.operand(0), t.uint(x.operand(1).uint_value() ^ c), ""), false
+			}
+			if bits == 1 && c == 1 {
+				if x.is_op(.icmp) {
+					out := s.b.icmp(inverse(x.predicate()), x.operand(0), x.operand(1), "")
+					return out, false
+				}
+				if x.is_op(.select) && (x.operand(1).is_const_int() || x.operand(2).is_const_int()) && x.has_one_use() {
+					return s.b.select(
+						x.operand(0), s.b.not_of(x.operand(1), ""), s.b.not_of(x.operand(2), ""), "",
+					), false
+				}
+			}
+		}
+	case .shl, .lshr, .ashr:
+		return s.shift(v, op, x, y), is_changed
+	case .udiv:
+		if has_number {
+			if c == 1 {
+				return x, false
+			}
+			if is_power_of_two(c) {
+				return s.b.lshr(x, t.uint(u64(log2(c))), ""), false
+			}
+			if s.facts.top(x, 0) < c && c != 0 {
+				return t.uint(0), false
+			}
+		}
+	case .urem:
+		if has_number {
+			if is_power_of_two(c) {
+				return s.b.and_of(x, t.uint(c - 1), ""), false
+			}
+			if s.facts.top(x, 0) < c {
+				return x, false
+			}
+		}
+	case .sdiv, .srem:
+		if has_number && c == 1 {
+			if op == .sdiv {
+				return x, false
+			}
+			return t.uint(0), false
+		}
+		if s.facts.is_not_negative(x, 0) && s.facts.is_not_negative(y, 0) {
+			if op == .sdiv {
+				return s.b.binary(.udiv, x, y, ""), false
+			}
+			return s.b.binary(.urem, x, y, ""), false
+		}
+	default:
+	}
+	return nil, is_changed
+}
+
+fn is_low_mask(c u64) bool {
+	return c & (c + 1) == 0
+}
+
+// Reports whether x + c surely stays in the range of signed numbers.
+fn (s *Simplifier) cannot_wrap(x *ir.Value, c i64) bool {
+	bits := x.ty().int_width()
+	highest := i64(mask_of(bits - 1))
+	if c > 0 {
+		for _, fact := range s.facts.of[x] {
+			if fact.pred == .slt && (c == 1 || fact.other.is_const_int() && fact.other.int_value() <= highest - c) {
+				return true
+			}
+			if fact.pred == .sle && fact.other.is_const_int() && fact.other.int_value() <= highest - c {
+				return true
+			}
+			if fact.pred == .ult && c == 1 && s.facts.is_not_negative(fact.other, 1) {
+				return true
+			}
+		}
+		top := s.facts.top(x, 0)
+		return top <= u64(highest) && i64(top) <= highest - c
+	}
+	if c == -1 {
+		for _, fact := range s.facts.of[x] {
+			if fact.pred == .sgt {
+				return true
+			}
+		}
+	}
+	return s.facts.is_not_negative(x, 0)
+}
+
+fn (s *Simplifier) shift(v *ir.Value, op ir.Op, x *ir.Value, y *ir.Value) *ir.Value {
+	t := v.ty()
+	bits := u64(t.int_width())
+	if !y.is_const_int() {
+		// The machine takes the amount modulo the width, which a mask repeats.
+		return nil
+	}
+	c := y.uint_value()
+	if c >= bits {
+		return t.poison()
+	}
+	if op == .ashr && s.facts.is_not_negative(x, 0) {
+		return s.b.lshr(x, y, "")
+	}
+	if x.is_instruction() && x.operand_count() == 2 && x.operand(1).is_const_int() {
+		d := x.operand(1).uint_value()
+		inner := x.operand(0)
+		if x.opcode() == v.opcode() && d < bits {
+			if c + d >= bits {
+				if op == .ashr {
+					return s.b.ashr(inner, t.uint(bits - 1), "")
+				}
+				return t.uint(0)
+			}
+			return s.b.binary(op, inner, t.uint(c + d), "")
+		}
+		if op == .lshr && x.is_op(.shl) && d < bits {
+			if c == d {
+				return s.b.and_of(inner, t.uint(mask_of(i64(bits)) >> c), "")
+			}
+			if x.has_one_use() {
+				mask := t.uint(mask_of(i64(bits)) >> c)
+				if c > d {
+					return s.b.and_of(s.b.lshr(inner, t.uint(c - d), ""), mask, "")
+				}
+				return s.b.and_of(s.b.shl(inner, t.uint(d - c), ""), mask, "")
+			}
+		}
+		if op == .shl && x.is_op(.lshr) && d < bits {
+			mask := mask_of(i64(bits)) << c & mask_of(i64(bits))
+			if c == d {
+				return s.b.and_of(inner, t.uint(mask), "")
+			}
+			if x.has_one_use() && c > d {
+				return s.b.and_of(s.b.shl(inner, t.uint(c - d), ""), t.uint(mask), "")
+			}
+		}
+		if op == .lshr && x.is_op(.and_op) && x.has_one_use() {
+			return s.b.and_of(s.b.lshr(inner, y, ""), t.uint(d >> c), "")
+		}
+		if op == .shl && x.is_op(.and_op) && x.has_one_use() {
+			return s.b.and_of(s.b.shl(inner, y, ""), t.uint(d << c), "")
+		}
+	}
+	if op != .shl && c > 0 {
+		if op == .lshr && s.facts.top(x, 0) >> c == 0 {
+			return t.uint(0)
+		}
+	}
+	return nil
+}
+
+fn (s *Simplifier) compare(v *ir.Value) (*ir.Value, bool) {
+	x := v.operand(0)
+	y := v.operand(1)
+	pred := v.predicate()
+	if folded := ir.fold_icmp(pred, x, y); folded != nil {
+		return folded, false
+	}
+	flag := v.ty()
+	if x.ty().is_vector() {
+		return nil, false
+	}
+	is_changed := false
+	if x.is_constant() && !y.is_constant() {
+		x, y = y, x
+		pred = swapped(pred)
+		v.set_operand(0, x)
+		v.set_operand(1, y)
+		v.set_predicate(pred)
+		is_changed = true
+	}
+	if x.is_undef() || y.is_undef() {
+		return nil, is_changed
+	}
+	if out := s.facts.decide(pred, x, y, 0); out >= 0 {
+		return flag.uint(u64(out)), false
+	}
+	s.b.before(v)
+	if x.ty().is_pointer() {
+		if y.is_zero() && x.is_op(.int_to_ptr) {
+			from := x.operand(0)
+			return s.b.icmp(pred, from, from.ty().zero(), ""), false
+		}
+		if y.is_zero() && (pred == .eq || pred == .ne) && (x.is_op(.alloca) || x.is_gep() && x.is_in_bounds() &&
+			place_of(x, 0).base.is_op(.alloca)) {
+			return flag.uint(u64(i64_of(pred == .ne))), false
+		}
+		return nil, is_changed
+	}
+	if !y.is_const_int() || y.ty().int_width() > 64 {
+		if x.is_op(.add) && y.is_op(.add) && x.operand(1).same(y.operand(1)) && (pred == .eq || pred == .ne) {
+			return s.b.icmp(pred, x.operand(0), y.operand(0), ""), false
+		}
+		if x.is_op(.zext) && y.is_op(.zext) && x.operand(0).ty() == y.operand(0).ty() {
+			return s.b.icmp(unsigned(pred), x.operand(0), y.operand(0), ""), false
+		}
+		if (pred == .eq || pred == .ne) && x.is_op(.sext) && y.is_op(.sext) && x.operand(0).ty() == y.operand(0).ty() {
+			return s.b.icmp(pred, x.operand(0), y.operand(0), ""), false
+		}
+		return nil, is_changed
+	}
+	t := x.ty()
+	bits := t.int_width()
+	c := y.uint_value()
+	if bits == 1 {
+		if pred == .ne && c == 0 || pred == .eq && c == 1 {
+			return x, false
+		}
+		if pred == .eq && c == 0 || pred == .ne && c == 1 {
+			return s.b.not_of(x, ""), false
+		}
+		return nil, is_changed
+	}
+	// One form of each comparison with a constant.
+	switch pred {
+	case .ule:
+		return s.b.icmp(.ult, x, t.uint(c + 1), ""), false
+	case .uge:
+		return s.b.icmp(.ugt, x, t.uint(c - 1), ""), false
+	case .sle:
+		return s.b.icmp(.slt, x, t.uint(c + 1), ""), false
+	case .sge:
+		return s.b.icmp(.sgt, x, t.uint(c - 1), ""), false
+	case .ult:
+		if c == 1 {
+			return s.b.icmp(.eq, x, t.uint(0), ""), false
+		}
+	case .ugt:
+		if c == 0 {
+			return s.b.icmp(.ne, x, t.uint(0), ""), false
+		}
+	default:
+	}
+	is_equality := pred == .eq || pred == .ne
+	switch x.opcode_or_none() {
+	case .add:
+		if is_equality && x.operand(1).is_const_int() && x.has_one_use() {
+			return s.b.icmp(pred, x.operand(0), t.uint(c - x.operand(1).uint_value()), ""), false
+		}
+		// The sum stays if something else needs it, as in a loop that counts.
+		if (pred == .slt || pred == .sgt) && x.operand(1).is_const_int() && x.has_no_signed_wrap() &&
+			x.has_one_use() {
+			d := x.operand(1).int_value()
+			e := y.int_value() - d
+			if (d > 0) == (e < y.int_value()) && ir.sign_extend_bits(u64(e), bits) == e {
+				return s.b.icmp(pred, x.operand(0), t.int(e), ""), false
+			}
+		}
+	case .xor:
+		if is_equality && x.operand(1).is_const_int() {
+			return s.b.icmp(pred, x.operand(0), t.uint(c ^ x.operand(1).uint_value()), ""), false
+		}
+		if is_equality && c == 0 {
+			return s.b.icmp(pred, x.operand(0), x.operand(1), ""), false
+		}
+	case .sub:
+		if is_equality && c == 0 {
+			return s.b.icmp(pred, x.operand(0), x.operand(1), ""), false
+		}
+	case .zext:
+		inner := x.operand(0)
+		width := inner.ty().int_width()
+		if c <= mask_of(width) && (is_equality || pred == .ult || pred == .ugt || i64(c) >= 0) {
+			return s.b.icmp(unsigned(pred), inner, inner.ty().uint(c), ""), false
+		}
+	case .sext:
+		inner := x.operand(0)
+		width := inner.ty().int_width()
+		if (is_equality || pred == .slt || pred == .sgt) && ir.sign_extend_bits(c, width) == y.int_value() {
+			return s.b.icmp(pred, inner, inner.ty().uint(c), ""), false
+		}
+	case .and_op:
+		// (x & bit) == bit
+		if is_equality && x.operand(1).is_const_int() && c != 0 && x.operand(1).uint_value() == c && is_power_of_two(c) {
+			return s.b.icmp(inverse(pred), x, t.uint(0), ""), false
+		}
+		if is_equality && x.operand(1).is_const_int() && c & (x.operand(1).uint_value() ^ all_bits) != 0 {
+			return flag.uint(u64(i64_of(pred == .ne))), false
+		}
+	case .select:
+		yes := x.operand(1)
+		no := x.operand(2)
+		if yes.is_const_int() && no.is_const_int() {
+			a := ir.fold_icmp(pred, yes, y)
+			b := ir.fold_icmp(pred, no, y)
+			if a != nil && b != nil {
+				return s.b.select(x.operand(0), a, b, ""), false
+			}
+		} else if x.has_one_use() && (yes.is_const_int() && is_choice(no) || no.is_const_int() && is_choice(yes)) {
+			// The comparison is simple for each of the values.
+			a := s.b.icmp(pred, yes, y, "")
+			b := s.b.icmp(pred, no, y, "")
+			return s.b.select(x.operand(0), a, b, ""), false
+		}
+	case .shl:
+		if is_equality && c == 0 && x.has_no_signed_wrap() {
+			return s.b.icmp(pred, x.operand(0), y, ""), false
+		}
+	default:
+	}
+	return nil, is_changed
+}
+
+// Reports whether a value is one of two numbers.
+fn is_choice(v *ir.Value) bool {
+	return v.is_op(.zext) && v.operand(0).ty().int_width() == 1 || v.is_op(.select) && v.has_one_use()
+}
+
+// The ways in which two numbers can compare, as a set: less, equal and greater.
+fn outcomes(pred ir.IntPredicate) i64 {
+	switch pred {
+	case .eq:
+		return 2
+	case .ne:
+		return 5
+	case .ult, .slt:
+		return 1
+	case .ule, .sle:
+		return 3
+	case .ugt, .sgt:
+		return 4
+	default:
+		return 6
+	}
+}
+
+fn is_signed(pred ir.IntPredicate) bool {
+	return pred == .slt || pred == .sle || pred == .sgt || pred == .sge
+}
+
+fn is_unsigned(pred ir.IntPredicate) bool {
+	return pred == .ult || pred == .ule || pred == .ugt || pred == .uge
+}
+
+// Joins two comparisons of the same values into one.
+fn (s *Simplifier) join_comparisons(x *ir.Value, y *ir.Value, is_and bool) *ir.Value {
+	if !x.is_op(.icmp) || !y.is_op(.icmp) {
+		return nil
+	}
+	p := x.predicate()
+	q := y.predicate()
+	if !x.operand(0).same(y.operand(0)) || !x.operand(1).same(y.operand(1)) {
+		if !x.operand(0).same(y.operand(1)) || !x.operand(1).same(y.operand(0)) {
+			return nil
+		}
+		q = swapped(q)
+	}
+	if is_signed(p) && is_unsigned(q) || is_unsigned(p) && is_signed(q) {
+		return nil
+	}
+	set := outcomes(p) | outcomes(q)
+	if is_and {
+		set = outcomes(p) & outcomes(q)
+	}
+	signed := is_signed(p) || is_signed(q)
+	pick := (a ir.IntPredicate, b ir.IntPredicate) ir.IntPredicate => {
+		if signed {
+			return a
+		}
+		return b
+	}
+	pred := ir.IntPredicate.eq
+	switch set {
+	case 0:
+		return x.ty().uint(0)
+	case 7:
+		return x.ty().uint(1)
+	case 1:
+		pred = pick(.slt, .ult)
+	case 3:
+		pred = pick(.sle, .ule)
+	case 4:
+		pred = pick(.sgt, .ugt)
+	case 5:
+		pred = .ne
+	case 6:
+		pred = pick(.sge, .uge)
+	default:
+	}
+	return s.b.icmp(pred, x.operand(0), x.operand(1), "")
+}
+
+fn unsigned(pred ir.IntPredicate) ir.IntPredicate {
+	switch pred {
+	case .slt:
+		return .ult
+	case .sle:
+		return .ule
+	case .sgt:
+		return .ugt
+	case .sge:
+		return .uge
+	default:
+		return pred
+	}
+}
+
+fn (s *Simplifier) select(v *ir.Value) *ir.Value {
+	cond := v.operand(0)
+	yes := v.operand(1)
+	no := v.operand(2)
+	if yes.same(no) {
+		return yes
+	}
+	if cond.is_const_int() {
+		if cond.is_zero() {
+			return no
+		}
+		return yes
+	}
+	if yes.is_undef() {
+		return no
+	}
+	if no.is_undef() {
+		return yes
+	}
+	s.b.before(v)
+	if is_not(cond) {
+		return s.b.select(cond.operand(0), no, yes, "")
+	}
+	t := v.ty()
+	if t.is_integer() && t.int_width() == 1 {
+		if yes.is_const_int() {
+			if yes.is_zero() {
+				if no.is_const_int() {
+					return s.b.not_of(cond, "")
+				}
+				return s.b.and_of(s.b.not_of(cond, ""), no, "")
+			}
+			if no.is_zero() {
+				return cond
+			}
+			return s.b.or_of(cond, no, "")
+		}
+		if no.is_const_int() {
+			if no.is_zero() {
+				return s.b.and_of(cond, yes, "")
+			}
+			return s.b.or_of(s.b.not_of(cond, ""), yes, "")
+		}
+		if yes == cond {
+			return s.b.or_of(cond, no, "")
+		}
+		if no == cond {
+			return s.b.and_of(cond, yes, "")
+		}
+	}
+	if t.is_integer() && t.int_width() <= 64 && yes.is_const_int() && no.is_const_int() {
+		if yes.uint_value() == 1 && no.is_zero() {
+			return s.b.zext(cond, t, "")
+		}
+		if yes.is_zero() && no.uint_value() == 1 {
+			return s.b.zext(s.b.not_of(cond, ""), t, "")
+		}
+	}
+	if cond.is_op(.icmp) && (cond.predicate() == .eq || cond.predicate() == .ne) {
+		// x == y ? x : y
+		a := cond.operand(0)
+		b := cond.operand(1)
+		if a.same(yes) && b.same(no) || a.same(no) && b.same(yes) {
+			if cond.predicate() == .eq {
+				return no
+			}
+			return yes
+		}
+	}
+	return nil
+}
+
+fn (s *Simplifier) convert(v *ir.Value) *ir.Value {
+	x := v.operand(0)
+	t := v.ty()
+	op := v.opcode()
+	if folded := ir.fold_convert(op, x, t); folded != nil {
+		return folded
+	}
+	if op == .bitcast && x.ty() == t {
+		return x
+	}
+	if !x.is_instruction() {
+		return nil
+	}
+	s.b.before(v)
+	switch op {
+	case .zext:
+		if x.is_op(.zext) {
+			return s.b.zext(x.operand(0), t, "")
+		}
+		if x.is_op(.trunc) && x.operand(0).ty() == t && t.int_width() <= 64 {
+			width := x.ty().int_width()
+			return s.b.and_of(x.operand(0), t.uint(mask_of(width)), "")
+		}
+	case .sext:
+		if x.is_op(.sext) {
+			return s.b.sext(x.operand(0), t, "")
+		}
+		if x.is_op(.zext) || t.int_width() <= 64 && x.ty().int_width() > 1 && s.facts.is_not_negative(x, 0) {
+			return s.b.zext(x, t, "")
+		}
+	case .trunc:
+		if x.is_op(.zext) || x.is_op(.sext) {
+			inner := x.operand(0)
+			if inner.ty() == t {
+				return inner
+			}
+			if inner.ty().int_width() > t.int_width() {
+				return s.b.trunc(inner, t, "")
+			}
+			return s.b.cast(x.opcode(), inner, t, "")
+		}
+		if x.is_op(.trunc) {
+			return s.b.trunc(x.operand(0), t, "")
+		}
+		if t.int_width() < 8 || x.ty().int_width() > 64 {
+			return nil
+		}
+		switch x.opcode() {
+		case .and_op, .or_op, .xor, .add, .sub, .mul:
+			// The mask may be about bits that go.
+			if x.is_op(.and_op) && x.operand(1).is_const_int() &&
+				x.operand(1).uint_value() & mask_of(t.int_width()) == mask_of(t.int_width()) {
+				return s.b.trunc(x.operand(0), t, "")
+			}
+			if x.has_one_use() && t.int_width() >= 32 &&
+				(x.operand(1).is_const_int() || is_extended(x.operand(1), t)) && is_extended(x.operand(0), t) {
+				return s.b.binary(
+					x.arithmetic_op(), s.b.trunc(x.operand(0), t, ""), s.b.trunc(x.operand(1), t, ""), "",
+				)
+			}
+		default:
+		}
+	case .ptr_to_int:
+		if x.is_op(.int_to_ptr) && x.operand(0).ty() == t {
+			return x.operand(0)
+		}
+	case .int_to_ptr:
+		if x.is_op(.ptr_to_int) && x.operand(0).ty() == t {
+			return x.operand(0)
+		}
+		// An offset from a pointer.
+		if x.is_op(.add) && x.operand(0).is_op(.ptr_to_int) && x.operand(0).operand(0).ty() == t {
+			return s.b.plain_gep(s.c.int_type(8), x.operand(0).operand(0), []*ir.Value{x.operand(1)}, "")
+		}
+	case .bitcast:
+		if x.is_op(.bitcast) {
+			if x.operand(0).ty() == t {
+				return x.operand(0)
+			}
+			return s.b.bitcast(x.operand(0), t, "")
+		}
+	case .fptrunc:
+		if x.is_op(.fpext) && x.operand(0).ty() == t {
+			return x.operand(0)
+		}
+	default:
+	}
+	return nil
+}
+
+fn is_extended(v *ir.Value, t *ir.Type) bool {
+	return (v.is_op(.zext) || v.is_op(.sext)) && v.operand(0).ty() == t
+}
+
+// Brings addresses into one of two forms: base + constant in bytes, and
+// base + index * the size of an element.
+fn (s *Simplifier) gep(v *ir.Value) (*ir.Value, bool) {
+	base := v.operand(0)
+	bytes := s.c.int_type(8)
+	number := s.c.int_type(64)
+	s.b.before(v)
+	if offset, ok := gep_offset(v); ok {
+		if offset == 0 {
+			return base, false
+		}
+		if base.is_constant() {
+			if base.is_kind(.global_variable) || base.is_kind(.constant_expr) {
+				return ir.const_offset(base, offset), false
+			}
+			return nil, false
+		}
+		if base.is_op(.gep) {
+			if inner, is_constant := gep_offset(base); is_constant {
+				return s.make_gep(v, bytes, base.operand(0), number.int(inner + offset), base.is_in_bounds()), false
+			}
+		}
+		if v.operand_count() != 2 || v.gep_type() != bytes {
+			return s.make_gep(v, bytes, base, number.int(offset), true), false
+		}
+		return nil, false
+	}
+	if v.operand_count() > 2 {
+		// One step after the other.
+		t := v.gep_type()
+		at := base
+		if !v.operand(1).is_zero() {
+			at = s.make_gep(v, t, at, v.operand(1), true)
+		}
+		for i := 2; i < v.operand_count(); i++ {
+			step := v.operand(i)
+			if step.is_const_int() {
+				offset := i64(t.part_offset(step.int_value()))
+				t = t.part(step.int_value())
+				if offset != 0 {
+					at = s.make_gep(v, bytes, at, number.int(offset), true)
+				}
+			} else {
+				t = t.elem()
+				at = s.make_gep(v, t, at, step, true)
+			}
+		}
+		return at, false
+	}
+	index := v.operand(1)
+	if index.ty() != number {
+		if index.ty().int_width() < 64 {
+			index = s.b.sext(index, number, "")
+			v.set_operand(1, index)
+			return nil, true
+		}
+		return nil, false
+	}
+	t := v.gep_type()
+	size := i64(t.size())
+	// A constant in the index becomes an offset in bytes, after the variable part.
+	if index.is_op(.add) && index.operand(1).is_const_int() {
+		offset := index.operand(1).int_value() * size
+		if offset > -0x40000000 && offset < 0x40000000 {
+			inner := s.make_gep(v, t, base, index.operand(0), false)
+			return s.make_gep(v, bytes, inner, number.int(offset), false), false
+		}
+	}
+	// The variable part comes first, where loops can move it.
+	if base.is_op(.gep) && base.has_one_use() {
+		if offset, ok := gep_offset(base); ok && !base.operand(0).is_op(.alloca) && !base.operand(0).is_constant() {
+			inner := s.make_gep(v, t, base.operand(0), index, false)
+			return s.make_gep(v, bytes, inner, number.int(offset), false), false
+		}
+	}
+	if index.is_op(.shl) && index.operand(1).is_const_int() && t == bytes {
+		by := index.operand(1).int_value()
+		if by <= 3 && by > 0 {
+			return s.make_gep(v, s.c.int_type(8 << by), base, index.operand(0), false), false
+		}
+	}
+	if !is_plain_unit(t) && size > 0 {
+		// Types of one size are the same to an address.
+		if size <= 8 && is_power_of_two(u64(size)) {
+			return s.make_gep(v, s.c.int_type(size * 8), base, index, v.is_in_bounds()), false
+		}
+		for unit := 8; unit > 1; unit /= 2 {
+			// Machines multiply by 3, 5 and 9 with an addition, and by units in the address.
+			if n := size / unit; size % unit == 0 && (n == 3 || n == 5 || n == 9) {
+				return s.make_gep(v, s.c.int_type(unit * 8), base, s.b.mul(index, number.int(n), ""), v.is_in_bounds()), false
+			}
+		}
+		return s.make_gep(v, bytes, base, s.b.mul(index, number.int(size), ""), v.is_in_bounds()), false
+	}
+	return nil, false
+}
+
+fn is_plain_unit(t *ir.Type) bool {
+	return t.is_integer() && (t.int_width() == 8 || t.int_width() == 16 || t.int_width() == 32 || t.int_width() == 64)
+}
+
+fn (s *Simplifier) make_gep(from *ir.Value, t *ir.Type, base *ir.Value, index *ir.Value, in_bounds bool) *ir.Value {
+	if in_bounds && from.is_in_bounds() {
+		return s.b.gep(t, base, []*ir.Value{index}, "")
+	}
+	return s.b.plain_gep(t, base, []*ir.Value{index}, "")
+}
+
+fn (s *Simplifier) call(v *ir.Value) *ir.Value {
+	id := v.called_intrinsic()
+	if id == 0 {
+		return nil
+	}
+	x := v.ty()
+	switch id {
+	case ir.id_expect:
+		if v.operand(0).is_constant() {
+			return v.operand(0)
+		}
+	case ir.id_bswap:
+		from := v.operand(0)
+		if from.is_op(.call) && from.called_intrinsic() == id {
+			return from.operand(0)
+		}
+		if from.is_const_int() {
+			n := u64(0)
+			for i := range i64(x.size()) {
+				n = n << 8 | from.uint_value() >> u64(8 * i) & 255
+			}
+			return x.uint(n)
+		}
+	case ir.id_ctlz, ir.id_cttz, ir.id_ctpop:
+		if !v.operand(0).is_const_int() || x.int_width() > 64 {
+			return nil
+		}
+		n := v.operand(0).uint_value()
+		bits := x.int_width()
+		if id == ir.id_ctpop {
+			return x.uint(u64(math.count_ones(n)))
+		}
+		if n == 0 {
+			return x.uint(u64(bits))
+		}
+		if id == ir.id_cttz {
+			return x.uint(u64(math.trailing_zeros(n)))
+		}
+		return x.uint(u64(math.leading_zeros(n) - u64(64 - bits)))
+	default:
+	}
+	return nil
+}

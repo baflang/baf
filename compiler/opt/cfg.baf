@@ -1,0 +1,567 @@
+import "baf/compiler/ir"
+
+// Simplifies how the blocks of a function are connected.
+
+type Shaper struct {
+	func *ir.Value
+	c    *ir.Context
+	b    *ir.Builder
+	ssa  *Ssa
+}
+
+fn number_blocks(func *ir.Value) i64 {
+	return len(ir.reverse_postorder(func))
+}
+
+// Removes the blocks that nothing leads to, and numbers the others.
+fn remove_unreachable(func *ir.Value) bool {
+	number_blocks(func)
+	is_changed := false
+	var next *ir.Block = nil
+	for block := func.entry(); block != nil; block = next {
+		next = block.next()
+		if block.index < 0 {
+			block.delete()
+			is_changed = true
+		}
+	}
+	return is_changed
+}
+
+fn simplify_cfg(func *ir.Value, c *ir.Context, converts bool) bool {
+	s := &Shaper{func: func, c: c, b: c.new_builder()}
+	any_change := remove_unreachable(func)
+	for _ := range 20 {
+		is_changed := false
+		var next *ir.Block = nil
+		for block := func.entry(); block != nil; block = next {
+			next = block.next()
+			if block != func.entry() && block.predecessor_count() == 0 {
+				block.delete()
+				is_changed = true
+				continue
+			}
+			is_changed = s.simplify_phis(block) || is_changed
+			is_changed = s.simplify_end(block) || is_changed
+			if s.merge_next(block) {
+				is_changed = true
+				next = block // again
+				continue
+			}
+			if block != func.entry() && s.skip_empty(block) {
+				is_changed = true
+				continue
+			}
+			if converts && s.convert_branch(block) {
+				is_changed = true
+			}
+		}
+		if s.thread_jumps() {
+			is_changed = true
+		}
+		if !is_changed {
+			break
+		}
+		any_change = true
+		remove_unreachable(func)
+	}
+	return any_change
+}
+
+fn (s *Shaper) simplify_phis(block *ir.Block) bool {
+	is_changed := false
+	var next *ir.Value = nil
+	for phi := block.first(); phi != nil && phi.is_op(.phi); phi = next {
+		next = phi.next_inst()
+		if phi.is_unused() {
+			phi.erase()
+			is_changed = true
+			continue
+		}
+		if phi.incoming_count() == 1 {
+			v := phi.incoming_value(0)
+			if v == phi {
+				v = phi.ty().undef()
+			}
+			replace(phi, v)
+			is_changed = true
+			continue
+		}
+		v := only_value(phi)
+		if v != nil {
+			replace(phi, v)
+			is_changed = true
+			continue
+		}
+		for other := next; other != nil && other.is_op(.phi); other = other.next_inst() {
+			if same_phi(phi, other) {
+				replace(phi, other)
+				is_changed = true
+				break
+			}
+		}
+	}
+	return is_changed
+}
+
+fn same_phi(x *ir.Value, y *ir.Value) bool {
+	if x.ty() != y.ty() || x.incoming_count() != y.incoming_count() {
+		return false
+	}
+	for i := range x.incoming_count() {
+		if x.incoming_block(i) != y.incoming_block(i) || !x.incoming_value(i).same(y.incoming_value(i)) {
+			return false
+		}
+	}
+	return true
+}
+
+// Makes a block go only to one of the blocks it went to.
+fn (s *Shaper) go_only(last *ir.Value, to *ir.Block) void {
+	block := last.inst_block()
+	is_kept := false
+	for i := range last.successor_count() {
+		other := last.successor(i)
+		if other == to && !is_kept {
+			is_kept = true
+			continue
+		}
+		other.remove_incoming(block)
+	}
+	loc := last.debug_loc()
+	last.erase()
+	s.b.at_end(block)
+	s.b.set_location(loc)
+	s.b.br(to)
+}
+
+fn is_only_unreachable(block *ir.Block) bool {
+	return block.first() != nil && block.first().is_op(.unreachable)
+}
+
+fn (s *Shaper) simplify_end(block *ir.Block) bool {
+	last := block.last()
+	if last.is_op(.cond_br) {
+		cond := last.condition()
+		yes := last.successor(0)
+		no := last.successor(1)
+		if cond.is_const_int() {
+			if cond.is_zero() {
+				s.go_only(last, no)
+			} else {
+				s.go_only(last, yes)
+			}
+			return true
+		}
+		if cond.is_undef() || yes == no && !differs(yes, block) {
+			s.go_only(last, yes)
+			return true
+		}
+		if is_only_unreachable(yes) {
+			s.go_only(last, no)
+			return true
+		}
+		if is_only_unreachable(no) {
+			s.go_only(last, yes)
+			return true
+		}
+		if cond.is_op(.xor) && cond.operand(1).is_const_int() && !cond.operand(1).is_zero() {
+			last.set_operand(0, cond.operand(0))
+			last.set_successor(0, no)
+			last.set_successor(1, yes)
+			return true
+		}
+		return false
+	}
+	if last.is_op(.switch_op) {
+		value := last.operand(0)
+		if value.is_const_int() {
+			to := last.successor(0)
+			for i := 1; i < last.successor_count(); i++ {
+				if last.operand(i).same(value) {
+					to = last.successor(i)
+					break
+				}
+			}
+			s.go_only(last, to)
+			return true
+		}
+		if last.successor_count() == 1 {
+			s.go_only(last, last.successor(0))
+			return true
+		}
+	}
+	return false
+}
+
+// Reports whether the phis of a block take different values from the two ways
+// that another block leads to it.
+fn differs(to *ir.Block, from *ir.Block) bool {
+	for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		var first *ir.Value = nil
+		for i := range phi.incoming_count() {
+			if phi.incoming_block(i) != from {
+				continue
+			}
+			if first != nil && !first.same(phi.incoming_value(i)) {
+				return true
+			}
+			first = phi.incoming_value(i)
+		}
+	}
+	return false
+}
+
+// Joins a block with the next one if nothing else goes between.
+fn (s *Shaper) merge_next(block *ir.Block) bool {
+	last := block.last()
+	if !last.is_op(.br) {
+		return false
+	}
+	to := last.successor(0)
+	if to == block || to == s.func.entry() || to.predecessor_count() != 1 {
+		return false
+	}
+	s.simplify_phis(to)
+	block.absorb(to)
+	return true
+}
+
+// Leads the blocks before a block that only jumps on to where it goes.
+fn (s *Shaper) skip_empty(block *ir.Block) bool {
+	last := block.last()
+	if !last.is_op(.br) || block.first_non_phi() != last {
+		return false
+	}
+	to := last.successor(0)
+	if to == block {
+		return false
+	}
+	has_phis := to.first().is_op(.phi)
+	for phi := block.first(); phi != last; phi = phi.next_inst() {
+		for use := phi.first_use(); use != nil; use = use.next() {
+			user := use.user()
+			if !user.is_op(.phi) || user.inst_block() != to || user.incoming_block(use.index()) != block {
+				return false
+			}
+		}
+	}
+	preds := block.predecessors()
+	if has_phis {
+		for _, from := range preds {
+			if leads_to(from, to) {
+				return false // The phis would take two values from it.
+			}
+			count := 0
+			for _, other := range preds {
+				if other == from {
+					count++
+				}
+			}
+			if count > 1 {
+				return false
+			}
+		}
+	}
+	for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		value := phi.incoming_from(block)
+		for _, from := range preds {
+			taken := value
+			if value.is_op(.phi) && value.inst_block() == block {
+				taken = value.incoming_from(from)
+			}
+			phi.add_incoming(taken, from)
+		}
+	}
+	for _, from := range preds {
+		from.replace_successor(block, to)
+	}
+	for block.predecessor_count() > 0 {
+		panic("a block still has a way to it")
+	}
+	block.delete()
+	return true
+}
+
+fn leads_to(from *ir.Block, to *ir.Block) bool {
+	for _, next := range from.targets() {
+		if next == to {
+			return true
+		}
+	}
+	return false
+}
+
+// Reports whether running an instruction early costs little and cannot fail.
+fn is_cheap(inst *ir.Value) bool {
+	switch inst.opcode() {
+	case .add, .sub, .and_op, .or_op, .xor, .shl, .lshr, .ashr, .trunc, .zext, .sext, .icmp, .gep, .bitcast,
+		.ptr_to_int, .int_to_ptr, .extract_value, .insert_value, .select, .freeze:
+		return !inst.ty().is_vector()
+	default:
+		return false
+	}
+}
+
+// Counts what a block would add if it ran always, or returns -1 if it cannot.
+fn cost_to_speculate(block *ir.Block) i64 {
+	cost := 0
+	for inst := block.first(); inst != nil && !inst.is_terminator(); inst = inst.next_inst() {
+		if !is_cheap(inst) {
+			return -1
+		}
+		is_free := inst.is_op(.extract_value) || inst.is_op(.insert_value) || inst.is_op(.bitcast) ||
+			inst.is_op(.ptr_to_int) || inst.is_op(.int_to_ptr) || inst.is_op(.trunc)
+		if !is_free {
+			cost++
+		}
+	}
+	return cost
+}
+
+// Turns a branch around a few cheap instructions into selects.
+fn (s *Shaper) convert_branch(block *ir.Block) bool {
+	last := block.last()
+	if !last.is_op(.cond_br) {
+		return false
+	}
+	yes := last.successor(0)
+	no := last.successor(1)
+	if yes == no || last.condition().called_intrinsic() == ir.id_expect {
+		return false
+	}
+	is_side := (side *ir.Block) bool => {
+		return side.predecessor_count() == 1 && side.last().is_op(.br) && side != block
+	}
+	var to *ir.Block = nil
+	yes_from := block
+	no_from := block
+	if is_side(yes) && yes.last().successor(0) == no {
+		to = no
+		yes_from = yes
+	} else if is_side(no) && no.last().successor(0) == yes {
+		to = yes
+		no_from = no
+	} else if is_side(yes) && is_side(no) && yes.last().successor(0) == no.last().successor(0) {
+		to = yes.last().successor(0)
+		yes_from = yes
+		no_from = no
+	}
+	if to == nil || to == block || !to.first().is_op(.phi) {
+		return false
+	}
+	cost := 0
+	for _, side := range []*ir.Block{yes_from, no_from} {
+		if side == block {
+			continue
+		}
+		added := cost_to_speculate(side)
+		if added < 0 {
+			return false
+		}
+		cost += added
+	}
+	selects := 0
+	for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		if !phi.incoming_from(yes_from).same(phi.incoming_from(no_from)) {
+			selects++
+		}
+		if phi.ty().is_aggregate() || phi.ty().is_float() && cost > 0 {
+			return false
+		}
+	}
+	if selects > 2 || cost + selects > 3 {
+		return false
+	}
+	for _, side := range []*ir.Block{yes_from, no_from} {
+		if side != block {
+			for side.first() != side.last() {
+				side.first().move_before(last)
+			}
+		}
+	}
+	s.b.before(last)
+	for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		x := phi.incoming_from(yes_from)
+		y := phi.incoming_from(no_from)
+		v := x
+		if !x.same(y) {
+			v = s.b.select(last.condition(), x, y, "")
+		}
+		at := index_of(phi, yes_from)
+		gone := index_of(phi, no_from)
+		phi.set_operand(at, v)
+		phi.set_incoming_block(at, block)
+		phi.remove_incoming(gone)
+	}
+	loc := last.debug_loc()
+	last.erase()
+	if yes_from != block {
+		yes_from.last().erase()
+		s.b.at_end(yes_from)
+		s.b.unreachable()
+	}
+	if no_from != block {
+		no_from.last().erase()
+		s.b.at_end(no_from)
+		s.b.unreachable()
+	}
+	s.b.at_end(block)
+	s.b.set_location(loc)
+	s.b.br(to)
+	return true
+}
+
+fn index_of(phi *ir.Value, from *ir.Block) i64 {
+	for i := range phi.incoming_count() {
+		if phi.incoming_block(i) == from {
+			return i
+		}
+	}
+	panic("a phi without a value for a block")
+}
+
+// Evaluates a condition of a block for the values that its phis have after one
+// of the blocks before it. Returns nil if it is not a constant then.
+fn condition_after(v *ir.Value, block *ir.Block, from *ir.Block, depth i64) *ir.Value {
+	if v.is_constant() {
+		return v
+	}
+	if !v.is_instruction() || v.inst_block() != block || depth > 3 {
+		return nil
+	}
+	switch v.opcode() {
+	case .phi:
+		x := v.incoming_from(from)
+		if x.is_constant() {
+			return x
+		}
+		return nil
+	case .xor, .and_op, .or_op:
+		x := condition_after(v.operand(0), block, from, depth + 1)
+		y := condition_after(v.operand(1), block, from, depth + 1)
+		if x == nil || y == nil {
+			return nil
+		}
+		return ir.fold_binary(v.arithmetic_op(), x, y)
+	case .icmp:
+		x := condition_after(v.operand(0), block, from, depth + 1)
+		y := condition_after(v.operand(1), block, from, depth + 1)
+		if x == nil || y == nil {
+			return nil
+		}
+		return ir.fold_icmp(v.predicate(), x, y)
+	default:
+		return nil
+	}
+}
+
+// Where the condition of a branch is known after one of the blocks before it,
+// that block goes to the right place at once.
+fn (s *Shaper) thread_jumps() bool {
+	is_changed := false
+	remove_unreachable(s.func)
+	count := number_blocks(s.func)
+	if s.ssa == nil || len(s.ssa.starts) < count {
+		s.ssa = new_ssa(s.c, count)
+	}
+	for _, block := range s.func.blocks() {
+		last := block.last()
+		if !last.is_op(.cond_br) || !block.first().is_op(.phi) || block.predecessor_count() < 2 {
+			continue
+		}
+		is_fit := true
+		for inst := block.first_non_phi(); inst != last; inst = inst.next_inst() {
+			if !has_no_effect(inst) || inst.is_op(.load) {
+				is_fit = false
+				break
+			}
+			for use := inst.first_use(); use != nil; use = use.next() {
+				if use.user().inst_block() != block {
+					is_fit = false
+				}
+			}
+			if !is_fit {
+				break
+			}
+		}
+		if !is_fit {
+			continue
+		}
+		preds := block.predecessors()
+		is_header := false
+		for _, from := range preds {
+			is_header = is_header || from.index >= block.index
+		}
+		if is_header {
+			continue
+		}
+		for _, from := range preds {
+			if count_ways(from, block) != 1 {
+				continue
+			}
+			known := condition_after(last.condition(), block, from, 0)
+			if known == nil || !known.is_const_int() {
+				continue
+			}
+			to := last.successor(1)
+			if !known.is_zero() {
+				to = last.successor(0)
+			}
+			if to == block || count_ways(block, to) != 1 || leads_to(from, to) && to.first().is_op(.phi) {
+				continue
+			}
+			// Phis of the target that use what this block computes itself cannot follow.
+			is_fine := true
+			for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+				v := phi.incoming_from(block)
+				if v.is_instruction() && v.inst_block() == block && !v.is_op(.phi) {
+					is_fine = false
+				}
+			}
+			if !is_fine {
+				continue
+			}
+			s.thread(block, from, to)
+			is_changed = true
+			if block.predecessor_count() < 2 {
+				break
+			}
+		}
+	}
+	return is_changed
+}
+
+fn count_ways(from *ir.Block, to *ir.Block) i64 {
+	count := 0
+	for _, next := range from.targets() {
+		if next == to {
+			count++
+		}
+	}
+	return count
+}
+
+fn (s *Shaper) thread(block *ir.Block, from *ir.Block, to *ir.Block) void {
+	value_after := (v *ir.Value) *ir.Value => {
+		if v.is_op(.phi) && v.inst_block() == block {
+			return v.incoming_from(from)
+		}
+		return v
+	}
+	for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		phi.add_incoming(value_after(phi.incoming_from(block)), from)
+	}
+	from.replace_successor(block, to)
+	blocks := []*ir.Block{block, from}
+	for phi := block.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		v := phi.incoming_from(from)
+		for i := range phi.incoming_count() {
+			if phi.incoming_block(i) == from {
+				phi.remove_incoming(i)
+				break
+			}
+		}
+		s.ssa.repair(phi, blocks, []*ir.Value{phi, v})
+	}
+}

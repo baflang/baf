@@ -1,0 +1,642 @@
+// The files that go into an executable.
+
+import (
+	"compress/zlib"
+	"compress/zstd"
+	"errors"
+	"fmt"
+	"io"
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+type Section struct {
+	file       *File // nil for those that the linker makes
+	name       str
+	kind       i64
+	flags      u64
+	data       []u8
+	size       i64
+	align      i64
+	entry      i64 // the size of its entries, if it is a table
+	rela       []u8 // its relocations, of 24 bytes each
+	is_live    bool
+	is_dropped bool // Another file had the same.
+	out        *Output
+	at         i64 // in the output section
+	pool       *StringPool // that has its strings instead
+	pieces     []Piece
+	frames     []*Frame // what .eh_frame says about its functions
+	order      i64 // among those of the output section
+	link       i64 // the number of the section that its header refers to
+	info       i64
+}
+
+fn (s *Section) addr() i64 {
+	return s.out.addr + s.at
+}
+
+type Rel struct {
+	at     i64
+	kind   i64
+	sym    *Symbol
+	addend i64
+}
+
+fn (s *Section) rel_count() i64 {
+	return len(s.rela) / 24
+}
+
+fn (s *Section) rel(i i64) Rel {
+	at := i * 24
+	return Rel{
+		at: get64(s.rela, at), kind: get32(s.rela, at + 8), sym: s.file.symbols[get32(s.rela, at + 12)],
+		addend: get64(s.rela, at + 16),
+	}
+}
+
+// An object file or a shared library.
+type File struct {
+	name            str
+	data            []u8
+	sections        []*Section // by number, with nil for those that are of no use here
+	symbols         []*Symbol // by number
+	first_global    i64
+	is_shared       bool
+	soname          str
+	is_needed       bool // The program needs the library, even if it uses nothing of it.
+	is_used         bool
+	versions        []str // of a library, by number
+	version_numbers []i64 // those of the program for them, or 0
+	exports         []*Symbol
+	wants           []str // the names that a library does not define itself
+}
+
+type Archive struct {
+	name    str
+	data    []u8
+	is_done map[i64]bool // the members that were loaded, by their offsets
+}
+
+fn (l *Linker) fail(text str) void {
+	if len(l.problems) < 20 {
+		l.problems = append(l.problems, text)
+	}
+}
+
+fn (l *Linker) load(path str, only_if_used bool) error {
+	if l.loaded[path] {
+		return nil
+	}
+	l.loaded[path] = true
+	data := os.read_file(path) catch err {
+		return errors.new(fmt.sprintf("cannot read '%s': %s", path, err.error()))
+	}
+	return l.load_data(path, data, only_if_used)
+}
+
+fn (l *Linker) load_data(path str, data []u8, only_if_used bool) error {
+	if bytes.has_prefix(data, []u8("!<arch>\n")) {
+		return l.load_archive(path, data)
+	}
+	if bytes.has_prefix(data, []u8("!<thin>\n")) {
+		return errors.new(fmt.sprintf("'%s' is a thin archive, which is not supported", path))
+	}
+	if bytes.has_prefix(data, []u8("\x7fELF")) {
+		if len(data) < 64 || data[4] != 2 || data[5] != 1 {
+			return errors.new(fmt.sprintf("'%s' is not for a 64-bit little-endian machine", path))
+		}
+		if get16(data, 18) != l.machine {
+			return errors.new(fmt.sprintf("'%s' is for another architecture", path))
+		}
+		if get16(data, 16) == 3 {
+			if l.job.is_static {
+				return errors.new(fmt.sprintf("cannot link the shared library '%s' into a static program", path))
+			}
+			return l.load_shared(path, data, only_if_used)
+		}
+		if get16(data, 16) != 1 {
+			return errors.new(fmt.sprintf("'%s' is neither an object file nor a library", path))
+		}
+		if err := l.load_object(path, data); err != nil {
+			return err
+		}
+		return l.load_wanted()
+	}
+	return l.load_script(path, str(data))
+}
+
+// Loads the members of archives that define what is missing, and what those need in turn.
+fn (l *Linker) load_wanted() error {
+	for len(l.wanted) > 0 {
+		sym := l.wanted[len(l.wanted) - 1]
+		l.wanted = l.wanted[:len(l.wanted) - 1]
+		if sym.state != .in_archive {
+			continue
+		}
+		archive := sym.archive
+		at := sym.value
+		sym.state = .undefined
+		sym.archive = nil
+		if archive.is_done[at] {
+			continue
+		}
+		archive.is_done[at] = true
+		size, ok := member_size(archive.data, at)
+		if !ok {
+			return errors.new(fmt.sprintf("'%s' is damaged", archive.name))
+		}
+		name := fmt.sprintf("%s(%s)", archive.name, member_name(archive.data, at))
+		data := archive.data[at + 60:at + 60 + size]
+		if !bytes.has_prefix(data, []u8("\x7fELF")) || len(data) < 64 {
+			return errors.new(fmt.sprintf("'%s' is not an object file", name))
+		}
+		if get16(data, 18) != l.machine {
+			return errors.new(fmt.sprintf("'%s' is for another architecture", name))
+		}
+		if err := l.load_object(name, data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+fn member_size(data []u8, at i64) (i64, bool) {
+	if at < 0 || at + 60 > len(data) {
+		return 0, false
+	}
+	size := 0
+	for i := at + 48; i < at + 58 && data[i] >= '0' && data[i] <= '9'; i++ {
+		size = size * 10 + i64(data[i] - '0')
+	}
+	return size, at + 60 + size <= len(data)
+}
+
+fn member_name(data []u8, at i64) str {
+	name := strings.trim_right(str(data[at:at + 16]), " ")
+	if len(name) > 1 && name[0] == '/' && name[1] >= '0' && name[1] <= '9' {
+		// Long names are in a member named "//".
+		offset := 0
+		for i := 1; i < len(name); i++ {
+			offset = offset * 10 + i64(name[i] - '0')
+		}
+		for from := 8; from + 60 <= len(data); {
+			size, ok := member_size(data, from)
+			if !ok {
+				break
+			}
+			if data[from] == '/' && data[from + 1] == '/' && offset < size {
+				rest := str(data[from + 60 + offset:from + 60 + size])
+				long, _, _ := strings.cut(rest, "\n")
+				return strings.trim_suffix(long, "/")
+			}
+			from += 60 + size + size % 2
+		}
+	}
+	return strings.trim_suffix(name, "/")
+}
+
+fn get_big32(data []u8, at i64) i64 {
+	return i64(data[at]) << 24 | i64(data[at + 1]) << 16 | i64(data[at + 2]) << 8 | i64(data[at + 3])
+}
+
+fn (l *Linker) load_archive(path str, data []u8) error {
+	archive := &Archive{name: path, data: data, is_done: map[i64]bool{}}
+	if len(data) == 8 {
+		return nil
+	}
+	size, ok := member_size(data, 8)
+	if !ok {
+		return errors.new(fmt.sprintf("'%s' is damaged", path))
+	}
+	table := data[68:68 + size]
+	name := member_name(data, 8)
+	if name == "/SYM64" || name == "" && data[8] == '/' {
+		word := 4
+		if name != "" {
+			word = 8
+		}
+		count := get_big32(table, word - 4)
+		at := word + word * count
+		for i := range count {
+			symbol := text_at(table, at)
+			at += len(symbol) + 1
+			l.add_from_archive(symbol, archive, get_big32(table, word + word * i + word - 4))
+		}
+		return l.load_wanted()
+	}
+	return errors.new(fmt.sprintf("'%s' has no index; run ranlib on it", path))
+}
+
+type HeaderInfo struct {
+	name  i64
+	kind  i64
+	flags u64
+	at    i64
+	size  i64
+	link  i64
+	info  i64
+	align i64
+	entry i64
+}
+
+// Reads the headers of the sections. The second result is where their names are.
+fn read_headers(path str, data []u8) ([]HeaderInfo, i64, error) {
+	bad := errors.new(fmt.sprintf("'%s' is damaged", path))
+	start := get64(data, 40)
+	count := get16(data, 60)
+	names := get16(data, 62)
+	if start <= 0 || start + 64 > len(data) {
+		return nil, 0, bad
+	}
+	if count == 0 {
+		count = get64(data, start + 32)
+	}
+	if names == index_extended {
+		names = get32(data, start + 40)
+	}
+	if count < 0 || count > len(data) / 64 || start + count * 64 > len(data) || names >= count {
+		return nil, 0, bad
+	}
+	headers := make([]HeaderInfo, count)
+	for i := range count {
+		at := start + i * 64
+		headers[i] = HeaderInfo{
+			name: get32(data, at), kind: get32(data, at + 4), flags: u64(get64(data, at + 8)), at: get64(data, at + 24),
+			size: get64(data, at + 32), link: get32(data, at + 40), info: get32(data, at + 44),
+			align: get64(data, at + 48), entry: get64(data, at + 56),
+		}
+		h := &headers[i]
+		if i > 0 && h.kind != kind_nobits && h.kind != 0 &&
+			(h.at < 0 || h.size < 0 || h.at > len(data) || h.size > len(data) - h.at) {
+			return nil, 0, bad
+		}
+	}
+	return headers, headers[names].at, nil
+}
+
+// Reports whether a section says nothing that the program needs.
+fn is_ignored(name str, kind i64, flags u64) bool {
+	return kind == kind_sframe || kind == kind_symtab || kind == kind_strtab || kind == kind_rela ||
+		kind == kind_group || kind == kind_symtab_shndx || flags & flag_exclude != 0 && flags & flag_alloc == 0 ||
+		name == ".note.GNU-stack" || name == ".note.GNU-split-stack" || name == ".note.GNU-no-split-stack" ||
+		name == ".note.gnu.property" || name == ".llvm_addrsig" || strings.has_prefix(name, ".gnu.warning")
+}
+
+fn (l *Linker) load_object(path str, data []u8) error {
+	headers, names, err := read_headers(path, data)
+	if err != nil {
+		return err
+	}
+	file := &File{name: path, data: data, sections: make([]*Section, len(headers))}
+	l.files = append(l.files, file)
+	symtab := 0
+	extended := 0
+	for i, h := range headers {
+		if h.kind == kind_symtab {
+			symtab = i
+		} else if h.kind == kind_symtab_shndx {
+			extended = i
+		}
+		if i == 0 || h.kind == 0 {
+			continue
+		}
+		name := text_at(data, names + h.name)
+		if strings.has_prefix(name, ".gnu.lto_") {
+			return errors.new(fmt.sprintf("'%s' was compiled for link-time optimization, which is not supported", path))
+		}
+		if is_ignored(name, h.kind, h.flags) {
+			continue
+		}
+		s := &Section{
+			file: file, name: name, kind: h.kind, flags: h.flags, size: h.size, align: max(h.align, 1), entry: h.entry,
+			order: len(l.sections), link: h.link, info: h.info,
+		}
+		if l.job.strip_debug && h.flags & flag_alloc == 0 && is_debug_name(name) {
+			s.is_dropped = true
+		}
+		if h.kind != kind_nobits {
+			s.data = data[h.at:h.at + h.size]
+		}
+		if h.flags & flag_compressed != 0 && !s.is_dropped {
+			if err := s.decompress(); err != nil {
+				return errors.new(fmt.sprintf("cannot decompress %s of '%s': %s", name, path, err.error()))
+			}
+		}
+		file.sections[i] = s
+		l.sections = append(l.sections, s)
+	}
+	for _, h := range headers {
+		if h.kind == kind_rela && h.info > 0 && h.info < len(headers) && file.sections[h.info] != nil {
+			file.sections[h.info].rela = data[h.at:h.at + h.size]
+		}
+	}
+	if symtab == 0 {
+		return nil
+	}
+	h := &headers[symtab]
+	if h.link >= len(headers) {
+		return errors.new(fmt.sprintf("'%s' is damaged", path))
+	}
+	texts := headers[h.link].at
+	count := h.size / 24
+	symbol_name := (i i64) str => text_at(data, texts + get32(data, h.at + i * 24))
+	section_of := (i i64) i64 => {
+		index := get16(data, h.at + i * 24 + 6)
+		if index == index_extended && extended > 0 {
+			return get32(data, headers[extended].at + i * 4)
+		}
+		return index
+	}
+	// Of several groups with the same name only the first one counts.
+	for _, group := range headers {
+		if group.kind != kind_group || get32(data, group.at) & 1 == 0 {
+			continue
+		}
+		name := symbol_name(group.info)
+		if data[h.at + group.info * 24 + 4] & 15 == sym_section {
+			name = text_at(data, names + headers[section_of(group.info)].name)
+		}
+		if !l.groups[name] {
+			l.groups[name] = true
+			continue
+		}
+		for at := group.at + 4; at < group.at + group.size; at += 4 {
+			if s := file.sections[get32(data, at)]; s != nil {
+				s.is_dropped = true
+			}
+		}
+	}
+	file.symbols = make([]*Symbol, count)
+	file.first_global = h.info
+	for i := range count {
+		at := h.at + i * 24
+		name := ""
+		info := data[at + 4]
+		if i == 0 || i >= h.info || info & 15 != sym_section {
+			name = symbol_name(i)
+		}
+		sym := Symbol{
+			name: name, file: file, kind: info & 15, value: get64(data, at + 8), size: get64(data, at + 16),
+			is_hidden: data[at + 5] & 3 == 1 || data[at + 5] & 3 == 2,
+		}
+		index := section_of(i)
+		raw := get16(data, at + 6)
+		if raw == 0 {
+			sym.state = .undefined
+		} else if raw == index_absolute {
+			sym.state = .absolute
+		} else if raw == index_common {
+			sym.state = .common
+		} else {
+			sym.state = .defined
+			if index < len(file.sections) {
+				sym.section = file.sections[index]
+			}
+		}
+		if i < h.info {
+			sym.is_local = true
+			local := &Symbol{}
+			*local = sym
+			file.symbols[i] = local
+			continue
+		}
+		sym.is_weak = info >> 4 == 2
+		if sym.state == .defined && (sym.section == nil || sym.section.is_dropped) {
+			// The other copy defines it.
+			sym.state = .undefined
+			sym.section = nil
+			sym.is_weak = false
+		}
+		file.symbols[i] = l.add(&sym)
+	}
+	return nil
+}
+
+fn is_debug_name(name str) bool {
+	return strings.has_prefix(name, ".debug") || strings.has_prefix(name, ".zdebug") || name == ".gdb_index"
+}
+
+fn (s *Section) decompress() error {
+	if len(s.data) < 24 {
+		return errors.new("the header is missing")
+	}
+	kind := get32(s.data, 0)
+	size := get64(s.data, 8)
+	s.align = max(get64(s.data, 16), 1)
+	packed := bytes.new_buffer(s.data[24:])
+	if kind == 1 {
+		reader := try zlib.new_reader(packed)
+		s.data = try io.read_all(reader)
+	} else if kind == 2 {
+		s.data = try io.read_all(zstd.new_reader(packed))
+	} else {
+		return errors.new("the format is unknown")
+	}
+	if len(s.data) != size {
+		return errors.new("the size is wrong")
+	}
+	s.size = size
+	return nil
+}
+
+fn (l *Linker) load_shared(path str, data []u8, only_if_used bool) error {
+	headers, names, err := read_headers(path, data)
+	if err != nil {
+		return err
+	}
+	_ = names
+	file := &File{name: path, is_shared: true, soname: filepath.base(path), is_needed: !only_if_used}
+	symtab := -1
+	versym := -1
+	verdef := -1
+	for i, h := range headers {
+		switch h.kind {
+		case kind_dynsym:
+			symtab = i
+		case kind_versym:
+			versym = i
+		case kind_verdef:
+			verdef = i
+		case kind_dynamic:
+			for at := h.at; at + 16 <= h.at + h.size; at += 16 {
+				if get64(data, at) == 14 && h.link < len(headers) {
+					file.soname = text_at(data, headers[h.link].at + get64(data, at + 8))
+				}
+			}
+		default:
+		}
+	}
+	for _, other := range l.libraries {
+		if other.soname == file.soname {
+			other.is_needed = other.is_needed || file.is_needed
+			return nil
+		}
+	}
+	l.libraries = append(l.libraries, file)
+	if symtab < 0 {
+		return nil
+	}
+	h := &headers[symtab]
+	texts := headers[h.link].at
+	if verdef >= 0 {
+		v := &headers[verdef]
+		strings_at := headers[v.link].at
+		at := v.at
+		for _ := range v.info {
+			number := get16(data, at + 4)
+			for len(file.versions) <= number {
+				file.versions = append(file.versions, "")
+			}
+			if get16(data, at + 2) & 1 == 0 { // The base version is the library itself.
+				file.versions[number] = text_at(data, strings_at + get32(data, at + get32(data, at + 12)))
+			}
+			at += get32(data, at + 16)
+		}
+	}
+	file.version_numbers = make([]i64, len(file.versions))
+	for i := 1; i < h.size / 24; i++ {
+		at := h.at + i * 24
+		info := data[at + 4]
+		if info >> 4 == 0 {
+			continue
+		}
+		name := text_at(data, texts + get32(data, at))
+		if get16(data, at + 6) == 0 {
+			file.wants = append(file.wants, name)
+			continue
+		}
+		version := 0
+		if versym >= 0 {
+			version = get16(data, headers[versym].at + i * 2)
+			if version & 0x7fff == 0 {
+				continue // It is local to the library.
+			}
+			if version & 0x8000 != 0 {
+				version &= 0x7fff
+				if version < len(file.versions) {
+					name += "@" + file.versions[version]
+				}
+			}
+		}
+		sym := &Symbol{
+			name: name, file: file, kind: info & 15, value: get64(data, at + 8), size: get64(data, at + 16),
+			state: .shared, version: version,
+		}
+		if section := get16(data, at + 6); section < len(headers) {
+			// A copy of the variable needs the same alignment.
+			sym.align = max(headers[section].align, 1)
+			for sym.align > 1 && sym.value % sym.align != 0 {
+				sym.align /= 2
+			}
+		}
+		file.exports = append(file.exports, l.add(sym))
+	}
+	return nil
+}
+
+// Finds the file for -l<name>.
+fn (l *Linker) find_library(name str) (str, bool) {
+	for _, dir := range l.job.search {
+		if !l.job.is_static {
+			if path := filepath.join(dir, "lib" + name + ".so"); os.exists(path) {
+				return path, true
+			}
+		}
+		if path := filepath.join(dir, "lib" + name + ".a"); os.exists(path) {
+			return path, true
+		}
+	}
+	return "", false
+}
+
+fn (l *Linker) load_library(name str, only_if_used bool) error {
+	path, ok := l.find_library(name)
+	if !ok {
+		return errors.new(fmt.sprintf("cannot find the library '%s'", name))
+	}
+	return l.load(path, only_if_used)
+}
+
+// Loads what a linker script names. Development files of shared libraries can be such scripts.
+fn (l *Linker) load_script(path str, text str) error {
+	unknown := errors.new(fmt.sprintf("'%s' is neither an object file nor a library", path))
+	var words []str
+	for i := 0; i < len(text); {
+		c := text[i]
+		if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == ',' || c == ';' {
+			i++
+		} else if c == '/' && i + 1 < len(text) && text[i + 1] == '*' {
+			end := strings.index(text[i + 2:], "*/")
+			if end < 0 {
+				return unknown
+			}
+			i += end + 4
+		} else if c == '(' || c == ')' {
+			words = append(words, text[i:i + 1])
+			i++
+		} else if c < 32 || c > 126 {
+			return unknown
+		} else {
+			start := i
+			for i < len(text) && !strings.contains(" \n\t\r,;()", text[i:i + 1]) {
+				i++
+			}
+			words = append(words, strings.trim(text[start:i], "\""))
+		}
+	}
+	depth := 0
+	needed_depth := 0 // of AS_NEEDED
+	is_input := false
+	for i := 0; i < len(words); i++ {
+		word := words[i]
+		if word == ")" {
+			depth--
+			if depth < needed_depth {
+				needed_depth = 0
+			}
+			continue
+		}
+		if i + 1 < len(words) && words[i + 1] == "(" {
+			i++
+			depth++
+			switch word {
+			case "INPUT", "GROUP":
+				is_input = true
+			case "AS_NEEDED":
+				needed_depth = depth
+			case "OUTPUT_FORMAT", "OUTPUT_ARCH":
+				is_input = false
+			default:
+				return unknown
+			}
+			continue
+		}
+		if depth == 0 {
+			return unknown
+		}
+		if !is_input {
+			continue
+		}
+		var err error = nil
+		if strings.has_prefix(word, "-l") {
+			err = l.load_library(word[2:], needed_depth > 0)
+		} else if strings.contains(word, "/") && os.exists(word) {
+			err = l.load(word, needed_depth > 0)
+		} else {
+			// Next to the script, or where libraries are.
+			name := filepath.base(word)
+			found := filepath.join(filepath.dir(path), name)
+			for i := 0; i < len(l.job.search) && !os.exists(found); i++ {
+				found = filepath.join(l.job.search[i], name)
+			}
+			err = l.load(found, needed_depth > 0)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}

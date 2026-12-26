@@ -1,0 +1,91 @@
+import "baf/compiler/ir"
+
+// What the machine that the code is for can do.
+pub type Level struct {
+	pub vector_bytes   i64 // the size of its vector registers
+	pub has_vector_mul bool // of 32-bit numbers
+}
+
+type Pipeline struct {
+	c       *ir.Context
+	mod     *ir.Module
+	inliner *Inliner
+	a       *Aliases
+}
+
+// Makes a function simpler, without looking at loops or memory.
+fn (p *Pipeline) clean(func *ir.Value) void {
+	remove_unreachable(func)
+	read_tables(func)
+	split_aggregates(func, p.c)
+	simplify_cfg(func, p.c, false)
+	promote_variables(func, p.c, number_blocks(func))
+	number_values(func, p.c)
+	simplify_cfg(func, p.c, true)
+	// Addresses that were constants all along make more variables simple.
+	if promote_variables(func, p.c, number_blocks(func)) {
+		split_aggregates(func, p.c)
+	}
+	number_values(func, p.c)
+	simplify_cfg(func, p.c, true)
+	remove_dead(func)
+}
+
+fn (p *Pipeline) optimize_function(func *ir.Value) void {
+	p.clean(func)
+	for _ := range 3 {
+		if !p.inliner.run(func) {
+			break
+		}
+		p.clean(func)
+	}
+	remove_loads(func, p.c, p.a)
+	rotate_loops(func, p.c, p.a)
+	simplify_cfg(func, p.c, true)
+	number_values(func, p.c)
+	hoist_from_loops(func, p.c, p.a)
+	remove_loads(func, p.c, p.a)
+	hoist_from_loops(func, p.c, p.a)
+	p.clean(func)
+	if unroll_loops(func, p.c, p.a) {
+		p.clean(func)
+		remove_loads(func, p.c, p.a)
+		p.clean(func)
+	}
+	if merge_bytes(func, p.c, p.mod, p.a) {
+		p.clean(func)
+	}
+	p.a.learn(func)
+}
+
+pub fn optimize(mod *ir.Module, level Level) void {
+	p := &Pipeline{c: mod.context(), mod: mod, inliner: new_inliner(mod.context())}
+	p.a = &Aliases{
+		effects: map[*ir.Value]u8{}, alloc: p.c.metadata_kind("baf.alloc"),
+		invariant: p.c.metadata_kind("invariant.load"),
+	}
+	for _, func := range mod.defined_functions() {
+		p.clean(func)
+	}
+	// Calls that become direct lead to the next constants.
+	for _ := range 3 {
+		changed := propagate_arguments(mod)
+		if len(changed) == 0 {
+			break
+		}
+		for _, func := range changed {
+			p.clean(func)
+		}
+	}
+	for _, func := range bottom_up(mod) {
+		p.optimize_function(func)
+		p.inliner.is_done[func] = true
+	}
+	remove_unused(mod)
+	// Calls are not replaced by code with vectors, whose loops would become even larger.
+	for _, func := range mod.defined_functions() {
+		if vectorize(func, p.c, p.a, level) {
+			p.clean(func)
+		}
+	}
+}
