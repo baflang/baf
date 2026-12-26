@@ -1,0 +1,109 @@
+import "baf/compiler/ir"
+
+// Removes stores of zeros to memory that was just allocated, which is cleared.
+
+const most_clear_steps i64 = 400 // instructions to look at after an allocation
+const most_written i64 = 64 // places of an object to remember
+
+type ClearPass struct {
+	a          *Aliases
+	object     *ir.Value
+	steps      i64
+	is_changed bool
+}
+
+// Reports whether v is the address of an object whose memory is cleared.
+fn (p *ClearPass) is_cleared(v *ir.Value) bool {
+	if v.is_op(.phi) {
+		return v.has_metadata(p.a.fresh)
+	}
+	if !v.is_op(.call) || !v.called().is_function() {
+		return false
+	}
+	name := v.called().name()
+	return name == "baf_gc_alloc" || name == "baf_gc_alloc_slow"
+}
+
+fn (p *ClearPass) find(func *ir.Value) void {
+	for block := func.entry(); block != nil; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if (inst.is_op(.call) || inst.is_op(.phi)) && p.is_cleared(inst) {
+				p.object = inst
+				p.steps = 0
+				p.follow(inst.next_inst(), nil)
+			}
+		}
+	}
+}
+
+// Looks at what comes after the allocation. written has the places in the object
+// that may not be zero anymore.
+fn (p *ClearPass) follow(at *ir.Value, written []Place) void {
+	block := at.inst_block()
+	var next *ir.Value = nil
+	for inst := at; inst != nil; inst = next {
+		next = inst.next_inst()
+		p.steps++
+		if p.steps > most_clear_steps {
+			return
+		}
+		is_store := inst.is_op(.store) && inst.is_simple()
+		if !is_store && !(inst.is_op(.call) && inst.called_intrinsic() == ir.id_memset) {
+			whole := Place{base: p.object, size: -1}
+			if p.a.may_write(inst, whole) {
+				return
+			}
+			continue
+		}
+		size := -1
+		to := inst.operand(0)
+		is_zero := false
+		if is_store {
+			to = inst.operand(1)
+			size = i64(inst.operand(0).ty().size())
+			is_zero = inst.operand(0).is_zero()
+		} else if inst.operand(2).is_const_int() {
+			size = inst.operand(2).int_value()
+			is_zero = inst.operand(1).is_zero() && inst.operand(3).is_zero()
+		}
+		place := place_of(to, size)
+		if place.base != p.object {
+			if p.a.may_alias(place, Place{base: p.object, size: -1}) {
+				return
+			}
+			continue
+		}
+		if place.is_any || place.index != nil || size < 0 {
+			return
+		}
+		is_clear := true
+		for _, other := range written {
+			if place.offset < other.offset + other.size && other.offset < place.offset + size {
+				is_clear = false
+				break
+			}
+		}
+		if is_zero && is_clear {
+			inst.erase()
+			p.is_changed = true
+		} else if !is_zero {
+			if len(written) == most_written {
+				return
+			}
+			written = append(written, place)
+		}
+	}
+	targets := block.targets()
+	for _, to := range targets {
+		if to.predecessor_count() == 1 {
+			p.follow(to.first(), written)
+		}
+	}
+}
+
+fn remove_clears(func *ir.Value, a *Aliases) bool {
+	a.captured = map[*ir.Value]i64{}
+	p := &ClearPass{a: a}
+	p.find(func)
+	return p.is_changed
+}
