@@ -7,15 +7,19 @@
 // prologue of GCC and LLVM, and AArch64 has one of its own (see
 // compiler/backend/x86_encode.baf and arm_encode.baf).
 //
-// A task starts on one small segment. Each new one is at least twice the size
-// of the one before. It stays with the task after the call that needed it
+// A task starts on one small segment, whose size depends on the function that it
+// runs (see first_class). Each new one is at least twice the size of the one
+// before. It stays with the task after the call that needed it
 // returns, so that a call that crosses the same boundary again only switches
 // the stack pointer. Spare segments go back to the worker's cache when the task
 // parks. Segments need no guard pages and no memory mappings of their own.
 //
 // Stacks never move, since frames and values on them are referred to by address.
 
-import "unsafe"
+import (
+	"atomic"
+	"unsafe"
+)
 
 // The lowest bytes of a segment, below its limit. They hold the header, and
 // leave room for the frames that a small function may place below the limit, for
@@ -27,9 +31,13 @@ const segment_reserve u64 = 512
 const segment_min_shift i64 = 10
 const segment_class_count i64 = 17
 const first_segment_class i64 = 1
+const small_first_class i64 = 0
 // Smaller classes are carved from blocks and never unmapped.
 const mapped_segment_class i64 = 6
 const segment_block u64 = 262144
+// Programs with this many blocks have thousands of tasks, and soon use all of
+// the next block too.
+const lazy_segment_blocks i64 = 4
 const max_shared_segments i64 = 4
 
 // The offsets of the fields are fixed, see __morestack.
@@ -65,6 +73,17 @@ var shared_segments StackCache
 // The rest of the newest block.
 var segment_block_at u64
 var segment_block_end u64
+var segment_block_count i64
+
+// How often tasks were started with each function, by a hash of its address, up
+// to small_stack_spawns, or outgrew_small_stack.
+var spawn_counts [256]u32
+// A function that starts a few tasks gains nothing from smaller stacks, and those
+// tasks may run for long, crossing from one segment to the next again and again.
+const small_stack_trial u32 = 256
+const small_stack_spawns u32 = 512
+const small_stack_sample u32 = 32
+const outgrew_small_stack u32 = 0xffffffff
 
 // The thread pointer from the start of the process until baf_task_init, so
 // that the check in every function reads a limit of 0. _start sets it.
@@ -78,6 +97,31 @@ runtime fn segment_class(n u64) i64 {
 		class++
 	}
 	return class
+}
+
+runtime fn spawn_count(code u64) *u32 {
+	return &spawn_counts[i64((code >> 4) * 11400714819323198485 >> 56)]
+}
+
+// Returns the class of the first segment for a task that runs the function at
+// code. Once many tasks have, some of the next ones try the small class. If none
+// of them needs more, all later ones get it, which halves the memory of parked
+// tasks. The counts are only a heuristic, so losing an update does not matter.
+runtime fn first_class(code u64) i64 {
+	count := spawn_count(code)
+	n := atomic.load(count, atomic.relaxed)
+	if n == small_stack_spawns {
+		return small_first_class
+	}
+	if n == outgrew_small_stack {
+		return first_segment_class
+	}
+	// Not after another worker has found that the small class does not do.
+	_ = atomic.compare_and_swap(count, n, n + 1, atomic.relaxed, atomic.relaxed)
+	if n >= small_stack_trial && n % small_stack_sample == 0 {
+		return small_first_class
+	}
+	return first_segment_class
 }
 
 runtime fn (cache *StackCache) take(class i64) unsafe.Ptr<Segment> {
@@ -115,7 +159,12 @@ runtime fn take_shared_segment(class i64) unsafe.Ptr<Segment> {
 	addr := u64(0)
 	if s.is_null() && class < mapped_segment_class {
 		if segment_block_end - segment_block_at < size {
-			segment_block_at = map_pages(segment_block)
+			if segment_block_count < lazy_segment_blocks {
+				segment_block_at = map_pages(segment_block)
+			} else {
+				segment_block_at = map_present_pages(segment_block)
+			}
+			segment_block_count++
 			segment_block_end = segment_block_at
 			if segment_block_at != 0 {
 				segment_block_end += segment_block
@@ -160,14 +209,23 @@ runtime fn (w *Worker) free_segment(s *Segment) void {
 	}
 }
 
-runtime fn (t *Task) make_stack(w *Worker) bool {
-	first := w.alloc_segment(first_segment_class)
+runtime fn (t *Task) make_stack(w *Worker, class i64) bool {
+	first := w.alloc_segment(class)
 	if first.is_null() {
 		return false
 	}
 	t.stack.first = first
 	t.stack.size = first.ref().size
 	return true
+}
+
+// Gives a finished task, which has only its first segment, one of at least the
+// given class. If there is no memory for it, the task keeps what it has.
+runtime fn (t *Task) widen_stack(w *Worker, class i64) void {
+	old := t.stack.first
+	if old.ref().class < class && t.make_stack(w, class) {
+		w.free_segment(old.ref())
+	}
 }
 
 runtime fn (t *Task) reset_stack() void {
@@ -230,6 +288,9 @@ extern runtime fn baf_morestack_slow(task u64, n u64, fp u64, pc u64) u64 {
 	// The one that it has is too small.
 	t.trim_stack(w)
 	s := t.segment.ref()
+	if s.class == small_first_class {
+		atomic.store(spawn_count(t.code), outgrew_small_stack, atomic.relaxed)
+	}
 	class := segment_class(larger(n + segment_reserve, s.size * 2))
 	if class == segment_class_count || t.stack.size + (u64(1) << u64(class + segment_min_shift)) > max_task_stack {
 		report_overflow("stack overflow (task stack limit is 64 MiB)", pc, fp)
