@@ -375,26 +375,50 @@ fn (g *Generator) bound_method(
 		loc = g.site_location(f, e.span)
 	}
 	thunk := g.bound_thunk(method.func, loc)
-	desc := g.type_desc(sig.receiver)
-	g.report_escape(e.span, "bound method receiver", "stored in method value")
-	env := g.gc_alloc_size(f, g.size_of(sig.receiver), desc, "bm.env")
+	description := ""
+	if g.opts.report_escapes {
+		description = "bound method receiver"
+	}
+	env := g.local_alloc(f, sig.receiver, "bm.env", e.span, description)
 	g.b.store(receiver, env)
 	return g.closure_value(thunk, env)
 }
 
-// Allocates an environment with the addresses of captured variables, which are all on the heap.
+// Allocates an environment with captured variables: boxes for mutable/escaped
+// ones, and values directly for read-only ones.
 fn (g *Generator) capture_env(
-	f *Func, captures []*sema.Variable, label str, name str,
+	f *Func, captures []*sema.Variable, label str, name str, span syntax.Span,
 ) *llvm.Value {
-	env_type := g.env_type(len(captures))
-	offsets := make([]i64, len(captures))
-	for i := range offsets {
-		offsets[i] = i * 8
-	}
-	env := g.gc_alloc_size(f, len(captures) * 8, g.layout_desc(label, len(captures) * 8, offsets), name)
+	env_type := g.env_type(captures)
+	var offsets []i64
 	for i, v := range captures {
-		box := g.b.load(g.ptr_ty, f.storage[v].ptr, "cap.box")
-		g.b.store(box, g.b.field_ptr(env_type, env, i, ""))
+		off := i64(g.data.offset(env_type, i))
+		if v.escapes {
+			offsets = append(offsets, off)
+		} else if ref_count(v.ty) > 0 {
+			offsets = g.add_ref_offsets(v.ty, off, offsets)
+		}
+	}
+	alloc_ty := env_type
+	size := i64(g.data.size(env_type))
+	if size == 0 {
+		size = 8
+		alloc_ty = g.i64_ty
+	}
+	description := ""
+	if g.opts.report_escapes {
+		description = "closure environment"
+	}
+	env := g.local_alloc_layout(f, alloc_ty, g.layout_desc(label, size, offsets), name, span, description)
+	for i, v := range captures {
+		slot := g.b.field_ptr(env_type, env, i, "")
+		if v.escapes {
+			box := g.b.load(g.ptr_ty, f.storage[v].ptr, "cap.box")
+			g.b.store(box, slot)
+		} else {
+			val := g.b.load(g.llvm_type(v.ty), f.storage[v].ptr, "cap.val")
+			g.b.store(val, slot)
+		}
 	}
 	return env
 }
@@ -410,10 +434,14 @@ fn (g *Generator) env_param(f *Func) *llvm.Value {
 	return env
 }
 
-fn (g *Generator) env_type(count i64) *llvm.Type {
-	fields := make([]*llvm.Type, count)
-	for i := range fields {
-		fields[i] = g.ptr_ty
+fn (g *Generator) env_type(captures []*sema.Variable) *llvm.Type {
+	fields := make([]*llvm.Type, len(captures))
+	for i, v := range captures {
+		if v.escapes {
+			fields[i] = g.ptr_ty
+		} else {
+			fields[i] = g.llvm_type(v.ty)
+		}
 	}
 	return g.ctx.struct_type(fields)
 }
@@ -423,11 +451,11 @@ fn (g *Generator) declare_captures(f *Func, captures []*sema.Variable, env *llvm
 	if len(captures) == 0 {
 		return
 	}
-	env_type := g.env_type(len(captures))
+	env_type := g.env_type(captures)
 	for i, v := range captures {
 		slot := g.b.field_ptr(env_type, env, i, "cap." + v.name)
-		g.declare_debug_capture(f, v.name, v.ty, i, span)
-		f.declare(v, &Storage{ty: v.ty, ptr: slot, name: v.name, is_capture: true})
+		g.declare_debug_capture(f, v.name, v.ty, i64(g.data.offset(env_type, i)), v.escapes, span)
+		f.declare(v, &Storage{ty: v.ty, ptr: slot, name: v.name, is_capture: v.escapes})
 	}
 }
 
@@ -444,8 +472,7 @@ fn (g *Generator) func_lit(e *syntax.Expr, n *syntax.FuncLit, f *Func) *llvm.Val
 	if !has_env {
 		return g.const_closure(code)
 	}
-	g.report_escape(e.span, "closure environment", "captures local variables")
-	env := g.capture_env(f, captures, fmt.sprintf("ClosEnv_%d", id), "clos.env")
+	env := g.capture_env(f, captures, fmt.sprintf("ClosEnv_%d", id), "clos.env", e.span)
 	return g.closure_value(code, env)
 }
 

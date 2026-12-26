@@ -1,4 +1,7 @@
-import "baf/compiler/llvm"
+import (
+	"baf/compiler/llvm"
+	"strings"
+)
 
 fn is_nil_ptr(value *llvm.Value) bool {
 	return value.is_constant() && value.ty().is_pointer() && value.is_zero()
@@ -40,8 +43,11 @@ fn is_integer_atomic(inst *llvm.Value) bool {
 	return inst.is_op(.atomic_rmw) && inst.ty().is_integer()
 }
 
-// Reports whether block can run more than once in a call of its function.
-fn in_cycle(block *llvm.Block) bool {
+// Reports whether block can reach itself again without passing through stop.
+fn in_cycle_avoiding(block *llvm.Block, stop *llvm.Block) bool {
+	if block == stop {
+		return false
+	}
 	seen := map[*llvm.Block]bool{}
 	pending := block.successors()
 	for len(pending) > 0 {
@@ -50,22 +56,30 @@ fn in_cycle(block *llvm.Block) bool {
 		if next == block {
 			return true
 		}
-		if !seen[next] {
-			seen[next] = true
-			pending = append(pending, ...next.successors())
+		if next == stop || seen[next] {
+			continue
 		}
+		seen[next] = true
+		pending = append(pending, ...next.successors())
 	}
 	return false
 }
 
+// Reports whether block can run more than once in a call of its function.
+fn in_cycle(block *llvm.Block) bool {
+	return in_cycle_avoiding(block, nil)
+}
+
 // Follows the uses of references through a function and those it calls.
 type ReferenceUses struct {
-	g         *Generator
-	borrowing map[*llvm.Value]bool // functions that keep no argument
-	flows     map[*llvm.Value]*Flow
-	memcpy    u32
-	memmove   u32
-	memset    u32
+	g              *Generator
+	borrowing      map[*llvm.Value]bool // functions that keep no argument
+	flows          map[*llvm.Value]*Flow
+	memcpy         u32
+	memmove        u32
+	memset         u32
+	lifetime_start u32
+	lifetime_end   u32
 }
 
 fn (g *Generator) new_reference_uses(borrowing map[*llvm.Value]bool) *ReferenceUses {
@@ -73,7 +87,21 @@ fn (g *Generator) new_reference_uses(borrowing map[*llvm.Value]bool) *ReferenceU
 		g: g, borrowing: borrowing, flows: map[*llvm.Value]*Flow{},
 		memcpy: llvm.intrinsic_id("llvm.memcpy"), memmove: llvm.intrinsic_id("llvm.memmove"),
 		memset: llvm.intrinsic_id("llvm.memset"),
+		lifetime_start: llvm.intrinsic_id("llvm.lifetime.start"),
+		lifetime_end: llvm.intrinsic_id("llvm.lifetime.end"),
 	}
+}
+
+fn (r *ReferenceUses) is_lifetime(inst *llvm.Value) bool {
+	if !inst.is_op(.call) {
+		return false
+	}
+	callee := inst.called()
+	if !callee.is_function() {
+		return false
+	}
+	kind := callee.intrinsic_kind()
+	return kind != 0 && (kind == r.lifetime_start || kind == r.lifetime_end)
 }
 
 fn (r *ReferenceUses) flow(func *llvm.Value) *Flow {
@@ -90,12 +118,13 @@ fn (r *ReferenceUses) dominates(x *llvm.Value, y *llvm.Value) bool {
 }
 
 // Reports whether ptr is a variable that nothing reads.
-fn is_write_only(ptr *llvm.Value) bool {
+fn (r *ReferenceUses) is_write_only(ptr *llvm.Value) bool {
 	if !ptr.is_op(.alloca) {
 		return false
 	}
 	for use := ptr.first_use(); use != nil; use = use.next() {
-		if !is_simple_store_to(use.user(), ptr) {
+		user := use.user()
+		if !is_simple_store_to(user, ptr) && !r.is_lifetime(user) {
 			return false
 		}
 	}
@@ -113,9 +142,118 @@ fn (r *ReferenceUses) spill_loads(definition *llvm.Value) ([]*llvm.Value, bool) 
 	}
 	for use := ptr.first_use(); use != nil; use = use.next() {
 		user := use.user()
+		if r.is_lifetime(user) {
+			continue
+		}
 		if user.is_op(.load) && user.is_simple() {
 			loads = append(loads, user)
 		} else if !is_simple_store_to(user, ptr) || user != definition && !is_nil_ptr(user.operand(0)) {
+			return nil, false
+		}
+	}
+	return loads, true
+}
+
+// If env is a stack-allocated single-execution defer environment, returns the
+// defer thunk that consumes it.
+fn (r *ReferenceUses) defer_thunk(env *llvm.Value) *llvm.Value {
+	if !env.is_op(.alloca) {
+		return nil
+	}
+	var node *llvm.Value = nil
+	pending := []*llvm.Value{env}
+	for len(pending) > 0 {
+		field := pending[len(pending) - 1]
+		pending = pending[:len(pending) - 1]
+		for use := field.first_use(); use != nil; use = use.next() {
+			user := use.user()
+			if r.is_lifetime(user) {
+				continue
+			}
+			if is_simple_store_to(user, field) && user.operand(0) != field {
+				continue
+			}
+			if user.is_op(.gep) && user.operand(0) == field && has_constant_indices(user) {
+				pending = append(pending, user)
+				continue
+			}
+			if field == env && user.is_op(.store) && user.is_simple() && user.operand(0) == env {
+				base, off := r.g.constant_offset(user.operand(1))
+				if off == 16 && base.is_op(.alloca) && (node == nil || node == base) {
+					node = base
+					continue
+				}
+			}
+			return nil
+		}
+	}
+	if node == nil {
+		return nil
+	}
+	var thunk *llvm.Value = nil
+	node_pending := []*llvm.Value{node}
+	for len(node_pending) > 0 {
+		field := node_pending[len(node_pending) - 1]
+		node_pending = node_pending[:len(node_pending) - 1]
+		for use := field.first_use(); use != nil; use = use.next() {
+			user := use.user()
+			if r.is_lifetime(user) {
+				continue
+			}
+			if user.is_op(.gep) && user.operand(0) == field && has_constant_indices(user) {
+				node_pending = append(node_pending, user)
+				continue
+			}
+			if is_simple_store_to(user, field) && user.operand(0) != field {
+				_, off := r.g.constant_offset(field)
+				if off == 8 {
+					val := user.operand(0)
+					if !val.is_function() || val.is_declaration() || val.param_count() != 1 ||
+						!strings.has_prefix(val.name(), "__baf_defer_thunk_") ||
+						thunk != nil && thunk != val {
+						return nil
+					}
+					thunk = val
+				}
+				continue
+			}
+			if field == node && user.is_op(.store) && user.is_simple() && user.operand(0) == node {
+				continue
+			}
+			return nil
+		}
+	}
+	return thunk
+}
+
+// Returns the loads in a single-execution defer thunk that can read the bytes
+// written by store, if store writes into a stack defer environment.
+fn (r *ReferenceUses) defer_loads(store *llvm.Value) ([]*llvm.Value, bool) {
+	env, store_off := r.g.constant_offset(store.operand(1))
+	thunk := r.defer_thunk(env)
+	if thunk == nil {
+		return nil, false
+	}
+	store_size := i64(r.g.data.store_size(store.operand(0).ty()))
+	var loads []*llvm.Value
+	pending := []*llvm.Value{thunk.param(0)}
+	for len(pending) > 0 {
+		field := pending[len(pending) - 1]
+		pending = pending[:len(pending) - 1]
+		for use := field.first_use(); use != nil; use = use.next() {
+			user := use.user()
+			if user.is_op(.gep) && user.operand(0) == field && has_constant_indices(user) {
+				pending = append(pending, user)
+				continue
+			}
+			if user.is_op(.load) && user.is_simple() {
+				_, load_off := r.g.constant_offset(field)
+				load_size := i64(r.g.data.store_size(user.ty()))
+				if load_off < store_off + store_size && store_off < load_off + load_size {
+					loads = append(loads, user)
+				}
+				continue
+			}
 			return nil, false
 		}
 	}
@@ -137,6 +275,9 @@ fn (r *ReferenceUses) carrier_loads(ptr *llvm.Value) ([]*llvm.Value, bool) {
 		pending = pending[:len(pending) - 1]
 		for use := field.first_use(); use != nil; use = use.next() {
 			user := use.user()
+			if r.is_lifetime(user) {
+				continue
+			}
 			if user.is_op(.load) && user.is_simple() {
 				loads = append(loads, user)
 			} else if is_simple_store_to(user, field) && user.operand(0) != field {
@@ -154,14 +295,131 @@ fn (r *ReferenceUses) carrier_loads(ptr *llvm.Value) ([]*llvm.Value, bool) {
 // Reports whether the object that a call allocates can be on the stack.
 fn (r *ReferenceUses) can_be_on_stack(allocation *llvm.Value) bool {
 	block := allocation.inst_block()
-	w := &UseWalk{r: r, block: block, is_acyclic: !in_cycle(block)}
+	w := &UseWalk{r: r, root: allocation, block: block, is_acyclic: !in_cycle(block)}
 	w.add(allocation, true)
 	return w.run()
+}
+
+// Finds all reference-carrying loads from a non-escaping candidate container
+// that may read bytes written at [store_off, store_off + store_size) (or any
+// offset when store_off < 0).
+fn (r *ReferenceUses) container_loads(
+	container *llvm.Value, store_off i64, store_size i64, depth i64,
+) ([]Followed, bool) {
+	block := container.inst_block()
+	w := &UseWalk{
+		r: r, root: container, block: block, is_acyclic: !in_cycle(block),
+		collect_loads: true, store_off: store_off, store_size: store_size, depth: depth,
+	}
+	w.add_at(container, true, 0)
+	if !w.run() {
+		return nil, false
+	}
+	return w.loaded, true
 }
 
 type Followed struct {
 	value    *llvm.Value
 	is_local bool // and not in a function that borrows the reference
+	offset   i64 // constant byte offset from tracked container, or -1 if unknown
+	closure  *llvm.Value // known closure code function if value carries a {code, env} pair or its env
+}
+
+type SeenState struct {
+	offset  i64
+	closure *llvm.Value
+}
+
+// Extracts the constant function pointer (closure) or constant itab global
+// (interface) from field 0 of a {ptr, ptr} pair before field 1 is inserted.
+fn known_pair_tag(agg *llvm.Value) *llvm.Value {
+	var tag *llvm.Value = nil
+	if agg.is_constant() {
+		tag = agg.const_elem(0)
+	} else if agg.is_op(.insert_value) {
+		idx := agg.indices()
+		if len(idx) == 1 && idx[0] == 0 {
+			tag = agg.operand(1)
+		}
+	}
+	if tag == nil {
+		return nil
+	}
+	if tag.is_function() && !tag.is_declaration() {
+		return tag
+	}
+	if tag.is_global_variable() && tag.is_global_constant() && tag.initializer() != nil &&
+		tag.initializer().ty().is_array() {
+		return tag
+	}
+	return nil
+}
+
+// Reports whether callee is field 0 extracted from the same {ptr, ptr} value
+// whose field 1 is value.
+fn is_matching_closure_call(callee *llvm.Value, value *llvm.Value) bool {
+	if !value.is_op(.extract_value) || !callee.is_op(.extract_value) {
+		return false
+	}
+	val_idx := value.indices()
+	fn_idx := callee.indices()
+	return len(val_idx) == 1 && val_idx[0] == 1 &&
+		len(fn_idx) == 1 && fn_idx[0] == 0 &&
+		value.operand(0) == callee.operand(0)
+}
+
+// If v extracts field 0 of an insertvalue that only replaced field 1 of a
+// constant-tagged {code/itab, data} pair, returns that constant tag.
+fn extracted_pair_tag(v *llvm.Value) *llvm.Value {
+	if !v.is_op(.extract_value) {
+		return nil
+	}
+	idx := v.indices()
+	if len(idx) != 1 || idx[0] != 0 {
+		return nil
+	}
+	agg := v.operand(0)
+	if !agg.is_op(.insert_value) {
+		return nil
+	}
+	ins_idx := agg.indices()
+	if len(ins_idx) != 1 || ins_idx[0] != 1 {
+		return nil
+	}
+	return known_pair_tag(agg.operand(0))
+}
+
+// If callee loads a function pointer from a constant global array (such as an
+// interface method table) or from the constant itab paired with value, returns
+// that function.
+fn matching_iface_thunk(g *Generator, itab *llvm.Value, callee *llvm.Value, value *llvm.Value) *llvm.Value {
+	if !callee.is_op(.load) || !callee.is_simple() {
+		return nil
+	}
+	base, off := g.constant_offset(callee.operand(0))
+	if off <= 0 || off % 8 != 0 {
+		return nil
+	}
+	if tag := extracted_pair_tag(base); tag != nil && tag.is_global_variable() {
+		base = tag
+	}
+	table := itab
+	if base.is_global_variable() && base.is_global_constant() && base.initializer() != nil &&
+		base.initializer().ty().is_array() {
+		table = base
+	} else if table == nil || !table.is_global_variable() || !is_matching_closure_call(base, value) {
+		return nil
+	}
+	init := table.initializer()
+	slot := off / 8
+	if slot >= i64(init.ty().array_len()) {
+		return nil
+	}
+	thunk := init.const_elem(slot)
+	if thunk != nil && thunk.is_function() && !thunk.is_declaration() {
+		return thunk
+	}
+	return nil
 }
 
 // A walk through everything that a reference flows to.
@@ -177,27 +435,45 @@ type Followed struct {
 // which end before the caller's allocation can run again.
 type UseWalk struct {
 	r             *ReferenceUses
+	root          *llvm.Value
 	block         *llvm.Block // of the allocation
 	is_acyclic    bool
+	collect_loads bool // collecting reference-carrying loads from root
+	store_off     i64
+	store_size    i64
+	depth         i64
+	loaded        []Followed
 	pending       []Followed
-	local_seen    map[*llvm.Value]bool
-	borrowed_seen map[*llvm.Value]bool
+	local_seen    map[*llvm.Value]SeenState
+	borrowed_seen map[*llvm.Value]SeenState
+}
+
+fn (w *UseWalk) add_closure(value *llvm.Value, is_local bool, offset i64, closure *llvm.Value) void {
+	w.pending = append(w.pending, Followed{value: value, is_local: is_local, offset: offset, closure: closure})
+}
+
+fn (w *UseWalk) add_at(value *llvm.Value, is_local bool, offset i64) void {
+	w.add_closure(value, is_local, offset, nil)
 }
 
 fn (w *UseWalk) add(value *llvm.Value, is_local bool) void {
-	w.pending = append(w.pending, Followed{value: value, is_local: is_local})
+	w.add_at(value, is_local, -1)
 }
 
-fn (w *UseWalk) add_all(values []*llvm.Value, is_local bool) bool {
+fn (w *UseWalk) add_all_closure(values []*llvm.Value, is_local bool, offset i64, closure *llvm.Value) bool {
 	for _, value := range values {
-		w.add(value, is_local)
+		w.add_closure(value, is_local, offset, closure)
 	}
 	return true
 }
 
+fn (w *UseWalk) add_all(values []*llvm.Value, is_local bool) bool {
+	return w.add_all_closure(values, is_local, -1, nil)
+}
+
 fn (w *UseWalk) run() bool {
-	w.local_seen = map[*llvm.Value]bool{}
-	w.borrowed_seen = map[*llvm.Value]bool{}
+	w.local_seen = map[*llvm.Value]SeenState{}
+	w.borrowed_seen = map[*llvm.Value]SeenState{}
 	for len(w.pending) > 0 {
 		next := w.pending[len(w.pending) - 1]
 		w.pending = w.pending[:len(w.pending) - 1]
@@ -205,16 +481,27 @@ fn (w *UseWalk) run() bool {
 		if next.is_local {
 			seen = w.local_seen
 		}
-		if seen[next.value] {
-			continue
+		// Widen offset (-1 subsumes all) and closure (nil subsumes all) if revisited differently.
+		if prev, found := seen[next.value]; found {
+			same_off := prev.offset == next.offset || prev.offset == -1
+			same_clos := prev.closure == next.closure || prev.closure == nil
+			if same_off && same_clos {
+				continue
+			}
+			if !same_off {
+				next.offset = -1
+			}
+			if !same_clos {
+				next.closure = nil
+			}
 		}
-		seen[next.value] = true
+		seen[next.value] = SeenState{offset: next.offset, closure: next.closure}
 		for use := next.value.first_use(); use != nil; use = use.next() {
 			user := use.user()
 			if !user.is_instruction() {
 				return false
 			}
-			if !w.follow(user, next.value, next.is_local) {
+			if !w.follow(user, next.value, next.is_local, next.offset, next.closure) {
 				return false
 			}
 		}
@@ -226,36 +513,88 @@ fn carries_reference(ty *llvm.Type) bool {
 	return ty.is_pointer() || ty.is_aggregate()
 }
 
+fn (g *Generator) is_pair_type(ty *llvm.Type) bool {
+	return ty == g.closure_ty || ty == g.iface_ty
+}
+
 // Goes on with what inst makes of value. Reports whether that is known.
-fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool) bool {
+fn (w *UseWalk) follow(inst *llvm.Value, value *llvm.Value, is_local bool, offset i64, closure *llvm.Value) bool {
 	if is_integer_atomic(inst) || inst.is_op(.icmp) {
 		return true
 	}
 	if inst.is_op(.load) {
-		return inst.is_simple()
-	}
-	if inst.is_op(.store) {
-		return inst.is_simple() && (inst.operand(0) != value || w.follow_store(inst, is_local))
-	}
-	if inst.is_op(.gep) || inst.is_op(.bitcast) {
-		w.add(inst, is_local)
+		if !inst.is_simple() {
+			return false
+		}
+		if w.collect_loads && carries_reference(inst.ty()) {
+			if w.store_off >= 0 && offset >= 0 {
+				load_size := i64(w.r.g.data.store_size(inst.ty()))
+				if offset >= w.store_off + w.store_size || w.store_off >= offset + load_size {
+					return true
+				}
+			}
+			w.loaded = append(w.loaded, Followed{value: inst, is_local: is_local, offset: -1})
+		}
 		return true
 	}
-	if inst.is_op(.select) || inst.is_op(.extract_value) || inst.is_op(.insert_value) ||
-		inst.is_op(.phi) && (!is_local || w.is_acyclic) {
-		// Slices and strings carry the reference inside an aggregate.
+	if inst.is_op(.store) {
+		return inst.is_simple() && (inst.operand(0) != value || w.follow_store(inst, is_local, offset, closure))
+	}
+	if inst.is_op(.gep) {
+		next_off := i64(-1)
+		if w.collect_loads && offset >= 0 {
+			if delta, ok := w.r.g.gep_offset(inst); ok {
+				next_off = offset + delta
+			}
+		}
+		w.add_at(inst, is_local, next_off)
+		return true
+	}
+	if inst.is_op(.bitcast) {
+		w.add_at(inst, is_local, offset)
+		return true
+	}
+	if inst.is_op(.extract_value) {
+		idx := inst.indices()
+		if closure != nil && w.r.g.is_pair_type(value.ty()) && len(idx) == 1 {
+			if idx[0] == 0 {
+				// Field 0 of a closure or interface pair is the code/itab, not the data.
+				return true
+			}
+			if idx[0] == 1 {
+				w.add_closure(inst, is_local, offset, closure)
+				return true
+			}
+		}
 		if carries_reference(inst.ty()) {
-			w.add(inst, is_local)
+			w.add_at(inst, is_local, offset)
+		}
+		return true
+	}
+	if inst.is_op(.insert_value) {
+		idx := inst.indices()
+		var next_closure *llvm.Value = nil
+		if w.r.g.is_pair_type(inst.ty()) && len(idx) == 1 && idx[0] == 1 && inst.operand(1) == value {
+			next_closure = known_pair_tag(inst.operand(0))
+		}
+		if carries_reference(inst.ty()) {
+			w.add_closure(inst, is_local, offset, next_closure)
+		}
+		return true
+	}
+	if inst.is_op(.select) || inst.is_op(.phi) && (!is_local || w.is_acyclic) {
+		if carries_reference(inst.ty()) {
+			w.add_at(inst, is_local, -1)
 		}
 		return true
 	}
 	// Returning an alias, storing it somewhere opaque, or
 	// exposing its address as an integer can extend its life.
-	return inst.is_op(.call) && w.follow_call(inst, value)
+	return inst.is_op(.call) && w.follow_call(inst, value, offset, closure)
 }
 
 // Goes on after a reference was stored to memory.
-fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool) bool {
+fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool, offset i64, closure *llvm.Value) bool {
 	r := w.r
 	ptr := store.operand(1)
 	loads, is_spill := r.spill_loads(store)
@@ -266,11 +605,34 @@ fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool) bool {
 			is_defined = is_defined && r.dominates(store, load)
 		}
 		if is_defined {
-			return w.add_all(loads, is_local)
+			return w.add_all_closure(loads, is_local, offset, closure)
 		}
 	}
-	if is_write_only(ptr) {
+	if r.is_write_only(ptr) {
 		return true
+	}
+	if deferred, ok := r.defer_loads(store); ok {
+		return w.add_all(deferred, false)
+	}
+	if !w.collect_loads && w.depth < 2 {
+		base, store_off := r.g.constant_offset(ptr)
+		if base.is_op(.gep) {
+			store_off = -1
+			for base.is_op(.gep) {
+				base = base.operand(0)
+			}
+		}
+		if base != w.root && base.is_op(.call) && base.has_metadata(r.g.attrs.alloc) {
+			if !is_local || w.is_acyclic || !in_cycle_avoiding(w.block, base.inst_block()) {
+				store_size := i64(r.g.data.store_size(store.operand(0).ty()))
+				if container_reads, ok := r.container_loads(base, store_off, store_size, w.depth + 1); ok {
+					for _, read := range container_reads {
+						w.add(read.value, is_local && read.is_local)
+					}
+					return true
+				}
+			}
+		}
 	}
 	if is_local && !w.is_acyclic {
 		return false
@@ -279,25 +641,52 @@ fn (w *UseWalk) follow_store(store *llvm.Value, is_local bool) bool {
 	return is_carrier && w.add_all(carried, is_local)
 }
 
-fn (w *UseWalk) follow_call(call *llvm.Value, value *llvm.Value) bool {
+fn (w *UseWalk) follow_call(call *llvm.Value, value *llvm.Value, offset i64, closure *llvm.Value) bool {
 	r := w.r
+	if r.is_lifetime(call) {
+		return true
+	}
 	callee := call.called()
-	if !callee.is_function() || callee == value {
+	if !callee.is_function() {
+		if tag := extracted_pair_tag(callee); tag != nil && tag.is_function() {
+			callee = tag
+		} else if closure != nil && closure.is_function() && is_matching_closure_call(callee, value) {
+			callee = closure
+			closure = nil
+		} else if thunk := matching_iface_thunk(r.g, closure, callee, value); thunk != nil {
+			callee = thunk
+			closure = nil
+		} else {
+			return false
+		}
+	} else if callee == value {
 		return false
 	}
 	if r.borrowing[callee] {
-		return true
+		if !w.collect_loads || callee == r.g.rt.memcmp || callee == r.g.rt.str_switch_short ||
+			callee == r.g.rt.str_switch_long {
+			return true
+		}
 	}
 	// memset, memcpy and memmove read or write the bytes
 	// behind the reference but keep no copy of it. A volatile memset used to erase a secret still only
 	// writes to the object and cannot make it escape.
 	kind := callee.intrinsic_kind()
-	if kind != 0 &&
-		(kind == r.memset || (kind == r.memcpy || kind == r.memmove) && call.operand(3).is_zero()) {
-		return true
+	if kind != 0 {
+		if kind == r.memset {
+			return true
+		}
+		if (kind == r.memcpy || kind == r.memmove) && call.operand(3).is_zero() {
+			// When collecting loads from a container, copying bytes out of it can move stored refs.
+			return !w.collect_loads || call.operand(1) != value
+		}
 	}
 	if callee.is_declaration() {
 		return false
+	}
+	arg_closure := closure
+	if !r.g.is_pair_type(value.ty()) {
+		arg_closure = nil
 	}
 	for i := range call.arg_count() {
 		if call.operand(i) != value {
@@ -306,7 +695,7 @@ fn (w *UseWalk) follow_call(call *llvm.Value, value *llvm.Value) bool {
 		if i >= callee.param_count() {
 			return false
 		}
-		w.add(callee.param(i), false)
+		w.add_closure(callee.param(i), false, offset, arg_closure)
 	}
 	return true
 }

@@ -759,15 +759,40 @@ fn (g *Generator) struct_lit(e *syntax.Expr, n *syntax.StructLit, ty *sema.Type,
 }
 
 fn (g *Generator) slice_lit(e *syntax.Expr, n *syntax.SliceLit, ty *sema.Type, f *Func) *llvm.Value {
-	desc := g.type_desc(ty.elem)
-	count := g.const_i64(len(n.elems))
-	tmp := g.entry_alloca(f, g.slice_ty, "slit.tmp")
-	g.b.call(g.rt.slice_make, []*llvm.Value{desc, count, count, tmp}, "")
-	out := g.b.load(g.slice_ty, tmp, "")
-	data := g.b.extract(out, 0, "")
+	count := len(n.elems)
+	if count == 0 {
+		sentinel := g.extern_global("baf_empty_slice_sentinel", g.i8_ty)
+		return g.slice_value(sentinel, g.const_i64(0), g.const_i64(0))
+	}
 	elem_ty := g.llvm_type(ty.elem)
+	elem_size := i64(g.data.size(elem_ty))
+	count_val := g.const_i64(count)
+	values := make([]*llvm.Value, count)
 	for i, elem := range n.elems {
-		value := g.expr(elem, f)
+		values[i] = g.expr(elem, f)
+	}
+	if elem_size == 0 {
+		sentinel := g.extern_global("baf_empty_slice_sentinel", g.i8_ty)
+		return g.slice_value(sentinel, count_val, count_val)
+	}
+	var data *llvm.Value = nil
+	var out *llvm.Value = nil
+	if g.opts.is_optimized && count <= max_small_bytes / elem_size {
+		arr_ty := g.res.types.array_of(ty.elem, u64(count))
+		description := ""
+		if g.opts.report_escapes {
+			description = "slice literal of type '" + ty.name + "'"
+		}
+		data = g.local_alloc(f, arr_ty, "slit.data", e.span, description)
+		out = g.slice_value(data, count_val, count_val)
+	} else {
+		desc := g.type_desc(ty.elem)
+		tmp := g.entry_alloca(f, g.slice_ty, "slit.tmp")
+		g.b.call(g.rt.slice_make, []*llvm.Value{desc, count_val, count_val, tmp}, "")
+		out = g.b.load(g.slice_ty, tmp, "")
+		data = g.b.extract(out, 0, "")
+	}
+	for i, value := range values {
 		g.b.store(value, g.b.gep(elem_ty, data, []*llvm.Value{g.const_i64(i)}, ""))
 	}
 	return out
@@ -775,12 +800,32 @@ fn (g *Generator) slice_lit(e *syntax.Expr, n *syntax.SliceLit, ty *sema.Type, f
 
 fn (g *Generator) make_expr(e *syntax.Expr, n *syntax.Make, ty *sema.Type, f *Func) *llvm.Value {
 	if ty.is_slice() {
-		desc := g.type_desc(ty.elem)
 		len_value := g.index_value(n.args[0], f)
 		cap_value := len_value
 		if len(n.args) >= 2 {
 			cap_value = g.index_value(n.args[1], f)
 		}
+		if len_value.is_const_int() && cap_value.is_const_int() {
+			length := len_value.int_value()
+			capacity := cap_value.int_value()
+			if length >= 0 && capacity >= length {
+				elem_size := i64(g.data.size(g.llvm_type(ty.elem)))
+				if capacity == 0 || elem_size == 0 {
+					sentinel := g.extern_global("baf_empty_slice_sentinel", g.i8_ty)
+					return g.slice_value(sentinel, len_value, cap_value)
+				}
+				if g.opts.is_optimized && capacity <= max_small_bytes / elem_size {
+					arr_ty := g.res.types.array_of(ty.elem, u64(capacity))
+					description := ""
+					if g.opts.report_escapes {
+						description = "make(" + ty.name + ")"
+					}
+					data := g.local_alloc(f, arr_ty, "make.data", e.span, description)
+					return g.slice_value(data, len_value, cap_value)
+				}
+			}
+		}
+		desc := g.type_desc(ty.elem)
 		tmp := g.entry_alloca(f, g.slice_ty, "make.slice")
 		g.b.call(g.rt.slice_make, []*llvm.Value{desc, len_value, cap_value, tmp}, "")
 		return g.b.load(g.slice_ty, tmp, "")
