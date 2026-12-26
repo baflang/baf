@@ -233,6 +233,8 @@ runtime fn enter_heap(n u64) *ThreadCache {
 		// The worker may have changed while this task waited for the lock.
 		cache = current_cache()
 		count_pending(cache)
+	} else {
+		count_pending(&main_cache)
 	}
 	disarm_fast_allocation()
 	sweep_locked(sweep_batch)
@@ -299,6 +301,11 @@ runtime fn (s *Span) take_array(desc unsafe.Ptr<TypeDesc>, count u64, n u64, cle
 		unsafe.from_addr<ArrayHeader>(addr).store(ArrayHeader{desc: desc, count: count})
 		return addr + array_header_size
 	}
+	return s.take_plain_array(n, clear)
+}
+
+// The same for an array of n bytes without references.
+runtime fn (s *Span) take_plain_array(n u64, clear bool) u64 {
 	reused := s.free_list != 0
 	addr := s.take_slot(0)
 	if clear {
@@ -417,7 +424,45 @@ runtime fn alloc_large(desc unsafe.Ptr<TypeDesc>, count u64, n u64, clear bool) 
 	return o.payload
 }
 
+// The cache of a program without tasks. Only arrays use it: compiled code takes
+// slots for objects from baf_gc_fast.
+var main_cache ThreadCache
+
+runtime fn array_cache() *ThreadCache {
+	if baf_rt_threaded {
+		return current_cache()
+	}
+	return &main_cache
+}
+
+// Returns an array of count elements. Small ones without references, such as
+// strings, come from the cache right here, which is most of all arrays.
 runtime fn alloc_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64 {
+	// The size of so few elements cannot overflow. A negative count is not one of those.
+	if hint.likely(u64(count) <= max_small_bytes && !desc.is_null()) {
+		n := u64(count) * desc.ref().size
+		// An array of no bytes takes the other path, since n - 1 wraps around.
+		if !type_has_refs(desc) && n - 1 < max_array_slot {
+			cache := array_cache()
+			if cache.has_budget(0) {
+				span := &cache.plain_array_spans[class_of(n)]
+				if !span.is_null() && span.ref().has_free() {
+					s := span.ref()
+					addr := s.take_plain_array(n, clear)
+					cache.add_pending(u64(s.slot_size))
+					if !s.has_free() {
+						*span = null<Span>()
+					}
+					return addr
+				}
+			}
+		}
+	}
+	return alloc_any_array(desc, count, clear)
+}
+
+@hint.no_inline()
+runtime fn alloc_any_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64 {
 	if count < 0 {
 		write_str(2, "panic: negative array allocation count ")
 		write_int(2, count)
@@ -438,51 +483,45 @@ runtime fn alloc_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64 {
 		return alloc_large(desc, u64(count), n, clear)
 	}
 	class := class_of(need)
-	if baf_rt_threaded {
-		cache := current_cache()
-		if cache.has_budget(0) {
-			span := cache.array_span(class, has_refs)
-			if !span.is_null() {
-				s := span.ref()
-				if s.has_free() {
-					addr := s.take_array(desc, u64(count), n, clear)
-					cache.add_pending(u64(s.slot_size))
-					if !s.has_free() {
-						*span = null<Span>()
-					}
-					return addr
+	cache := array_cache()
+	if cache.has_budget(0) {
+		span := cache.array_span(class, has_refs)
+		if !span.is_null() {
+			s := span.ref()
+			if s.has_free() {
+				addr := s.take_array(desc, u64(count), n, clear)
+				cache.add_pending(u64(s.slot_size))
+				if !s.has_free() {
+					*span = null<Span>()
 				}
-				*span = null<Span>()
+				return addr
 			}
+			*span = null<Span>()
 		}
 	}
 
 	_ = unmap_retired(unmap_batch)
 	assist_marking()
-	cache := enter_heap(need)
+	_ = enter_heap(need)
+	// The worker may have changed.
+	cache = array_cache()
 	var s *Span = nil
-	if cache != nil {
-		span := cache.array_span(class, has_refs)
-		if !span.is_null() && span.ref().has_free() {
-			s = span.ref()
-		}
-		*span = null<Span>()
+	span := cache.array_span(class, has_refs)
+	if !span.is_null() && span.ref().has_free() {
+		s = span.ref()
 	}
+	*span = null<Span>()
 	if s == nil {
 		s = array_bucket(class, has_refs).take_span()
 	}
 	addr := s.take_array(desc, u64(count), n, clear)
 	live_objects++
 	allocated_bytes += u64(s.slot_size)
-	if cache != nil {
-		s.unlink_partial()
-		if s.has_free() {
-			*cache.array_span(class, has_refs) = unsafe.ptr_of(s)
-		}
-		cache.budget = refill_budget()
-	} else if !s.has_free() {
-		s.unlink_partial()
+	s.unlink_partial()
+	if s.has_free() {
+		*span = unsafe.ptr_of(s)
 	}
+	cache.budget = refill_budget()
 	uncleared := take_uncleared_span()
 	unlock_heap()
 	if uncleared != 0 {
