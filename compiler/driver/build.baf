@@ -1,4 +1,5 @@
 import (
+	"hint"
 	"baf/compiler/codegen"
 	"baf/compiler/sema"
 	"baf/compiler/syntax"
@@ -28,30 +29,51 @@ fn (loaded *LoadedProgram) generator(
 	return codegen.new_generator(loaded.program, res, codegen.Options{
 		module: opts.input, is_optimized: opts.profile == .optimized, cpu: opts.cpu,
 		report_escapes: opts.report_escapes, runtime_code: runtime_code, runtime_ir: runtime_ir,
-		test_results_fd: opts.results_fd, gc_goal: settings.goal, gc_memory_limit: settings.memory_limit,
+		drops_names: !opts.emit_ir, test_results_fd: opts.results_fd, gc_goal: settings.goal, gc_memory_limit: settings.memory_limit,
 	}, diag)
+}
+
+// Checks a program and makes its IR, unless that is not needed. Returns the
+// libraries that it calls too.
+@hint.no_inline()
+fn start_program(
+	loaded *LoadedProgram, opts *Options, runtime_ir []u8, diag *syntax.Diagnostics,
+) (*codegen.Generator, []str, error) {
+	res := sema.check(loaded.program, diag, "")
+	if diag.has_errors {
+		return nil, nil, errors.new(diag.format(opts.input, false, false))
+	}
+	if !opts.check_only && !opts.emit_ir && opts.mode == .main && res.entry_main == nil {
+		return nil, nil, errors.new(fmt.sprintf(
+			"%s:1:1: error: executable requires an entry point 'fn main()' or 'fn main() error'", opts.input,
+		))
+	}
+	var g *codegen.Generator = nil
+	if !opts.check_only || opts.report_escapes {
+		g = loaded.generator(res, opts, runtime_ir, diag)
+		if !g.make_ir(opts.check_only, !opts.check_only && !opts.emit_ir) {
+			g.dispose()
+			return nil, nil, errors.new(diag.format(opts.input, false, false))
+		}
+	}
+	loaded.program = nil
+	return g, res.libraries, nil
 }
 
 // Checks a program and generates its object file, unless opts ask for something
 // else. Returns the libraries that it calls.
+//
+// The program is most of what is in memory until its IR is made. It is only
+// reachable from start_program, so that code generation can use its memory.
 fn compile_program(
 	loaded *LoadedProgram, opts *Options, object str, runtime_ir []u8,
 ) ([]str, error) {
 	diag := &syntax.Diagnostics{}
-	res := sema.check(loaded.program, diag, "")
 	failed := () error => errors.new(diag.format(opts.input, false, false))
-	if diag.has_errors {
-		return nil, failed()
-	}
-	if !opts.check_only && !opts.emit_ir && opts.mode == .main && res.entry_main == nil {
-		return nil, errors.new(fmt.sprintf(
-			"%s:1:1: error: executable requires an entry point 'fn main()' or 'fn main() error'", opts.input,
-		))
-	}
-	if !opts.check_only || opts.report_escapes {
-		g := loaded.generator(res, opts, runtime_ir, diag)
+	g, libraries := try start_program(loaded, opts, runtime_ir, diag)
+	if g != nil {
 		defer g.dispose()
-		if !g.generate(opts.check_only, !opts.check_only && !opts.emit_ir) {
+		if !opts.check_only && !g.finish_ir() {
 			return nil, failed()
 		}
 		if opts.emit_ir && !opts.check_only {
@@ -67,7 +89,7 @@ fn compile_program(
 		}
 	}
 	_, _ = os.stderr().write_string(diag.format(opts.input, true, stderr_wants_color()))
-	return res.libraries, nil
+	return libraries, nil
 }
 
 // Returns the path of a new file for the time of a build. The caller removes it.

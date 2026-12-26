@@ -3,7 +3,7 @@ pub type Builder struct {
 	ctx *Context
 	at_ *Block
 	pos *Value // new instructions go before this one, or to the end if it is nil
-	loc *Metadata
+	loc *Location
 }
 
 pub fn (c *Context) new_builder() *Builder {
@@ -47,11 +47,11 @@ pub fn (b *Builder) insert(inst *Value) void {
 	b.at_.insert_before(inst, b.pos)
 }
 
-pub fn (b *Builder) set_location(loc *Metadata) void {
+pub fn (b *Builder) set_location(loc *Location) void {
 	b.loc = loc
 }
 
-pub fn (b *Builder) location() *Metadata {
+pub fn (b *Builder) location() *Location {
 	return b.loc
 }
 
@@ -67,7 +67,9 @@ pub fn new_inst(code Opcode, t *Type, args []*Value) *Value {
 
 fn (b *Builder) add_inst(code Opcode, t *Type, args []*Value, name str) *Value {
 	v := new_inst(code, t, args)
-	v.label = name
+	if name != "" && t.owner.keeps_names {
+		v.more().label = name
+	}
 	v.loc = b.loc
 	b.at_.insert_before(v, b.pos)
 	return v
@@ -78,7 +80,7 @@ fn (b *Builder) add_inst(code Opcode, t *Type, args []*Value, name str) *Value {
 pub fn (b *Builder) alloca(t *Type, name str) *Value {
 	v := b.add_inst(.alloca, b.ctx.pointer_type(), nil, name)
 	v.aux = t
-	v.bytes = t.align()
+	v.bytes = u32(t.align())
 	return v
 }
 
@@ -88,13 +90,13 @@ pub fn (v *Value) alloca_type() *Type {
 
 pub fn (b *Builder) load(t *Type, from *Value, name str) *Value {
 	v := b.add_inst(.load, t, []*Value{from}, name)
-	v.bytes = t.align()
+	v.bytes = u32(t.align())
 	return v
 }
 
 pub fn (b *Builder) store(value *Value, to *Value) *Value {
 	v := b.add_inst(.store, b.ctx.void_ty, []*Value{value, to}, "")
-	v.bytes = value.t.align()
+	v.bytes = u32(value.t.align())
 	return v
 }
 
@@ -150,14 +152,14 @@ pub fn (b *Builder) offset(base *Value, bytes i64, name str) *Value {
 pub fn (b *Builder) memmove(dst *Value, src *Value, size *Value, align i64) *Value {
 	func := b.at_.func.info.mod.intrinsic_func("llvm.memmove", []*Type{dst.t, src.t, size.t})
 	v := b.call(func, []*Value{dst, src, size, b.ctx.int_type(1).int(0)}, "")
-	v.bytes = align
+	v.bytes = u32(align)
 	return v
 }
 
 pub fn (b *Builder) memset(dst *Value, byte *Value, size *Value, align i64) *Value {
 	func := b.at_.func.info.mod.intrinsic_func("llvm.memset", []*Type{dst.t, size.t})
 	v := b.call(func, []*Value{dst, byte, size, b.ctx.int_type(1).int(0)}, "")
-	v.bytes = align
+	v.bytes = u32(align)
 	return v
 }
 
@@ -467,7 +469,7 @@ pub fn (b *Builder) call_ptr(t *Type, func *Value, args []*Value, name str) *Val
 	operands := append(append(make([]*Value, 0, len(args) + 1), ...args), func)
 	v := b.add_inst(.call, t.inner, operands, name)
 	if t.inner.is_void() {
-		v.label = ""
+		v.set_label("")
 	}
 	v.aux = t
 	return v
@@ -481,8 +483,8 @@ pub fn (b *Builder) extract(aggregate *Value, index i64, name str) *Value {
 	}
 	// Looks through the insertions of other parts.
 	at := aggregate
-	for at.is_op(.insert_value) && len(at.path) == 1 {
-		if at.path[0] == index {
+	for at.is_op(.insert_value) && len(at.rare().path) == 1 {
+		if at.rare().path[0] == index {
 			return at.operand(1)
 		}
 		at = at.operand(0)
@@ -491,7 +493,7 @@ pub fn (b *Builder) extract(aggregate *Value, index i64, name str) *Value {
 		return known
 	}
 	v := b.add_inst(.extract_value, at.t.part(index), []*Value{at}, name)
-	v.path = []i64{index}
+	v.more().path = []i64{index}
 	return v
 }
 
@@ -505,7 +507,7 @@ pub fn (b *Builder) with(aggregate *Value, value *Value, index i64, name str) *V
 		return aggregate_constant(aggregate.t, parts)
 	}
 	v := b.add_inst(.insert_value, aggregate.t, []*Value{aggregate, value}, name)
-	v.path = []i64{index}
+	v.more().path = []i64{index}
 	return v
 }
 
@@ -571,7 +573,7 @@ pub fn (b *Builder) atomic_rmw(op AtomicOp, ptr *Value, value *Value, order Orde
 	v := b.add_inst(.atomic_rmw, value.t, []*Value{ptr, value}, "")
 	v.pred = u8(op)
 	v.order = order
-	v.bytes = value.t.align()
+	v.bytes = u32(value.t.align())
 	return v
 }
 
@@ -590,8 +592,8 @@ pub fn (b *Builder) compare_exchange(
 	t := b.ctx.struct_type([]*Type{old.t, b.ctx.int_type(1)})
 	v := b.add_inst(.cmp_xchg, t, []*Value{ptr, old, new_value}, "")
 	v.order = success
-	v.fail = failure
-	v.bytes = old.t.align()
+	v.more().fail = failure
+	v.bytes = u32(old.t.align())
 	return v
 }
 
@@ -718,7 +720,7 @@ pub fn (v *Value) is_in_bounds() bool {
 
 // Returns the indices of an extractvalue or insertvalue instruction.
 pub fn (v *Value) indices() []i64 {
-	return v.path
+	return v.rare().path
 }
 
 pub fn (v *Value) predicate() IntPredicate {
@@ -772,17 +774,16 @@ pub fn (v *Value) copy_inst() *Value {
 	c := new_inst(v.code, v.t, args)
 	c.flags = v.flags
 	c.order = v.order
-	c.fail = v.fail
 	c.tail = v.tail
 	c.pred = v.pred
 	c.conv = v.conv
 	c.bytes = v.bytes
-	c.label = v.label
+	if v.extra != nil {
+		extra := *v.extra
+		c.extra = &extra
+	}
 	c.aux = v.aux
-	c.path = v.path
-	c.metadata = v.metadata
 	c.loc = v.loc
-	c.attrs = v.attrs
 	if len(v.blocks_) > 0 {
 		targets := append([]*Block{}, ...v.blocks_)
 		if v.code == .phi {

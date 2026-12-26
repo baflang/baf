@@ -125,6 +125,62 @@ fn max(a i64, b i64) i64 {
 	return b
 }
 
+// Aggregates of more parts than this, which are small, are copied as memory.
+const most_small_parts i64 = 8
+const most_between i64 = 64 // instructions from the load of a copy to its store
+
+fn (s *Splitter) is_block_of_memory(t *ir.Type) bool {
+	if !t.is_aggregate() {
+		return false
+	}
+	count := len(s.leaves(t))
+	return count > max_leaves || count > most_small_parts && i64(t.size()) < count * 8
+}
+
+// Turns loads of large aggregates that are only stored elsewhere into copies of
+// memory, which takes many bytes at once.
+fn copy_as_memory(func *ir.Value, c *ir.Context, a *Aliases) bool {
+	s := &Splitter{b: c.new_builder(), known: map[*ir.Type][]Leaf{}}
+	is_changed := false
+	for block := func.entry(); block != nil; block = block.next() {
+		var next *ir.Value = nil
+		for inst := block.first(); inst != nil; inst = next {
+			next = inst.next_inst()
+			if !inst.is_op(.load) || !inst.has_one_use() || !s.is_block_of_memory(inst.ty()) || !inst.is_simple() {
+				continue
+			}
+			store := inst.first_use().user()
+			if !store.is_op(.store) || !store.is_simple() || store.inst_block() != block || inst.first_use().index() != 0 {
+				continue
+			}
+			if !is_changed {
+				a.captured = map[*ir.Value]i64{}
+			}
+			size := i64(inst.ty().size())
+			from := place_of(inst.operand(0), size)
+			steps := 0
+			at := inst.next_inst()
+			for ; at != store && steps < most_between && !a.may_write(at, from); at = at.next_inst() {
+				steps++
+			}
+			if at != store {
+				continue
+			}
+			s.b.before(store)
+			s.b.set_location(store.debug_loc())
+			align := min(inst.align(), store.align())
+			s.b.memmove(store.operand(1), inst.operand(0), c.int_type(64).int(size), align)
+			if next == store {
+				next = store.next_inst()
+			}
+			store.erase()
+			inst.erase()
+			is_changed = true
+		}
+	}
+	return is_changed
+}
+
 // Splits what the function does with whole aggregates.
 fn split_aggregates(func *ir.Value, c *ir.Context) bool {
 	s := &Splitter{b: c.new_builder(), known: map[*ir.Type][]Leaf{}}

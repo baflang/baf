@@ -21,18 +21,20 @@ type Segment struct {
 }
 
 type Allocator struct {
-	f         *MFunc
-	b         *IntervalBuilder
-	queue     []*Interval // a heap with the longest first
-	bucket    i64 // the positions that share a bucket
-	taken     [][][]Segment // by register and bucket
-	order     []i64 // the general registers
-	vectors   []i64
-	preserved u64
-	kept      u64 // the registers that this function has to preserve
-	used      u64 // the registers that were assigned
-	homes     []*Home
-	reps      []i64 // of registers that were joined, by number
+	f          *MFunc
+	b          *IntervalBuilder
+	queue      []*Interval // a heap with the longest first
+	bucket     i64 // the positions that share a bucket
+	taken      [][][]Segment // by register and bucket
+	order      []i64 // the general registers
+	vectors    []i64
+	preserved  u64
+	kept       u64 // the registers that this function has to preserve
+	used       u64 // the registers that were assigned
+	homes      []*Home
+	reps       []i64 // of registers that were joined, by number
+	live       []LiveBlock
+	live_index []i64
 }
 
 fn (v *Interval) density() f64 {
@@ -712,16 +714,18 @@ fn (a *Allocator) split_all(v *Interval, refs []Ref) void {
 
 // A block where a value is needed.
 type LiveBlock struct {
-	block      *MBlock
-	ranges     []Range // of the value in it
-	refs       []Ref
-	reads      f64 // how often it reads the value
-	writes     f64
-	killed     u64 // the registers that calls overwrite meanwhile
-	is_entered bool // The value comes from before the block.
-	is_left    bool // The value is needed after it.
-	preds      []i64 // the blocks before and after it among those with the value
-	succs      []i64
+	block       *MBlock
+	first_range i64 // of the value in it, among those of all blocks
+	range_count i64
+	ranges      []Range
+	refs        []Ref
+	reads       f64 // how often it reads the value
+	writes      f64
+	killed      u64 // the registers that calls overwrite meanwhile
+	is_entered  bool // The value comes from before the block.
+	is_left     bool // The value is needed after it.
+	preds       []i64 // the blocks before and after it among those with the value
+	succs       []i64
 }
 
 // Blocks that keep a value in one register.
@@ -732,10 +736,15 @@ type Region struct {
 	writes_late bool // The value is written to memory when it leaves the blocks.
 }
 
-// Lists the blocks where the value is needed that v is or is a part of.
+// Lists the blocks where the value is needed that v is or is a part of. Returns
+// nil if there are too many.
 fn (a *Allocator) live_blocks(v *Interval, whole []Range) []LiveBlock {
-	var out []LiveBlock
-	index := map[*MBlock]i64{}
+	out := a.live[:0]
+	clips := make([]Range, 0, len(whole) + 4)
+	if a.live_index == nil {
+		a.live_index = make([]i64, len(a.f.blocks))
+	}
+	index := a.live_index // the places in the list plus 1, by number of the block
 	blocks := a.f.blocks
 	low := 0
 	next_ref := 0
@@ -754,15 +763,22 @@ fn (a *Allocator) live_blocks(v *Interval, whole []Range) []LiveBlock {
 		for i := low; i < len(blocks) && blocks[i].from < part.to; i++ {
 			clip := Range{from: max(part.from, blocks[i].from), to: min(part.to, blocks[i].to)}
 			if n := len(out); n > 0 && out[n - 1].block == blocks[i] {
-				out[n - 1].ranges = append(out[n - 1].ranges, clip)
+				clips = append(clips, clip)
+				out[n - 1].range_count++
 				continue
 			}
-			index[blocks[i]] = len(out)
-			out = append(out, LiveBlock{block: blocks[i], ranges: []Range{clip}})
+			if len(out) == max_region_blocks {
+				a.forget_live(out)
+				return nil
+			}
+			out = append(out, LiveBlock{block: blocks[i], first_range: len(clips), range_count: 1})
+			clips = append(clips, clip)
+			index[blocks[i].number] = len(out)
 		}
 	}
 	for i := range out {
 		b := &out[i]
+		b.ranges = clips[b.first_range:b.first_range + b.range_count]
 		b.is_entered = b.ranges[0].from == b.block.from
 		b.is_left = b.ranges[len(b.ranges) - 1].to == b.block.to
 		start := next_ref
@@ -792,13 +808,22 @@ fn (a *Allocator) live_blocks(v *Interval, whole []Range) []LiveBlock {
 			}
 		}
 		for _, to := range b.block.succs {
-			if k, ok := index[to]; ok && b.is_left && out[k].ranges[0].from == to.from {
+			k := index[to.number] - 1
+			if k >= 0 && b.is_left && clips[out[k].first_range].from == to.from {
 				b.succs = append(b.succs, k)
 				out[k].preds = append(out[k].preds, i)
 			}
 		}
 	}
+	a.forget_live(out)
 	return out
+}
+
+fn (a *Allocator) forget_live(live []LiveBlock) void {
+	for i := range live {
+		a.live_index[live[i].block.number] = 0
+	}
+	a.live = live // Its memory is used again.
 }
 
 fn edge_weight(from *MBlock, to *MBlock) f64 {
@@ -978,7 +1003,7 @@ fn (a *Allocator) split_by_regions(v *Interval) bool {
 		whole = v.whole
 	}
 	live := a.live_blocks(v, whole)
-	if len(live) > max_region_blocks {
+	if live == nil {
 		return false
 	}
 	is_done := make([]bool, len(live))

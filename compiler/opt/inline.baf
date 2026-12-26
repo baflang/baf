@@ -2,24 +2,28 @@ import "baf/compiler/ir"
 
 // Puts the bodies of functions in the place of their calls.
 
-const small_function i64 = 45 // instructions that are worth it at any call
+const small_function i64 = 36 // instructions that are worth it at any call
 const hinted_function i64 = 120
 const only_call i64 = 400 // of a function that nothing else calls
 const careful_function i64 = 16 // in one that saves all registers
 const cold_function i64 = 6
 // How much all calls of one function in another may add because of known arguments.
 const known_growth i64 = 600
+// What all calls of one function in another may add, unless it is smaller than many_calls.
+const most_growth i64 = 400
+const many_calls i64 = 20
 const largest_function i64 = 12000 // that still grows
 const largest_frame i64 = 256 // bytes of variables that a function may add to those that call it
 
 type Inliner struct {
-	c       *ir.Context
-	b       *ir.Builder
-	size_of map[*ir.Value]i64 // what functions cost, once they are optimized
-	is_done map[*ir.Value]bool
-	limit   i64 // for all functions, or 0 to weigh each call
-	attrs   InlineAttrs
-	inlined map[*ir.Value]bool // the functions whose calls were replaced
+	c         *ir.Context
+	b         *ir.Builder
+	size_of   map[*ir.Value]i64 // what functions cost, once they are optimized
+	is_done   map[*ir.Value]bool
+	limit     i64 // for all functions, or 0 to weigh each call
+	attrs     InlineAttrs
+	is_seldom map[*ir.Block]bool // the blocks of the caller that seldom run
+	inlined   map[*ir.Value]bool // the functions whose calls were replaced
 }
 
 type InlineAttrs struct {
@@ -33,7 +37,7 @@ type InlineAttrs struct {
 fn new_inliner(c *ir.Context) *Inliner {
 	return &Inliner{
 		c: c, b: c.new_builder(), size_of: map[*ir.Value]i64{}, is_done: map[*ir.Value]bool{},
-		inlined: map[*ir.Value]bool{},
+		inlined: map[*ir.Value]bool{}, is_seldom: map[*ir.Block]bool{},
 		attrs: InlineAttrs{
 			always: ir.attr_kind("alwaysinline"), cold: ir.attr_kind("cold"), hint: ir.attr_kind("inlinehint"),
 			naked: ir.attr_kind("naked"), never: ir.attr_kind("noinline"),
@@ -79,6 +83,8 @@ fn (n *Inliner) measure(func *ir.Value) i64 {
 	}
 	total := 0
 	frame := 0
+	rare := 0 // on ways that end the program
+	returns := false
 	for block := func.entry(); block != nil; block = block.next() {
 		is_rare := block.last().is_op(.unreachable)
 		for inst := block.first(); inst != nil; inst = inst.next_inst() {
@@ -92,13 +98,18 @@ fn (n *Inliner) measure(func *ir.Value) i64 {
 				frame += i64(inst.alloca_type().size())
 			}
 			if is_rare {
+				rare += cost_of(inst)
 				continue
 			}
+			returns = returns || inst.is_op(.ret)
 			total += cost_of(inst)
 		}
 		if is_rare {
 			total += 2
 		}
+	}
+	if !returns {
+		total += rare // This is all that the function is for.
 	}
 	if frame > largest_frame && total < cannot_inline && !func.has_attr(n.attrs.always) {
 		// The memory would be taken on every way through the caller.
@@ -156,8 +167,8 @@ fn (n *Inliner) is_worth(call *ir.Value, caller *ir.Value, count i64) bool {
 	if !n.is_done[func] {
 		return false // It calls the caller in turn.
 	}
-	if func.has_attr(n.attrs.cold) || call.inst_block().last().is_op(.unreachable) ||
-		call.call_has_attr(n.attrs.cold) {
+	if func.has_attr(n.attrs.cold) || caller.has_attr(n.attrs.cold) || call.call_has_attr(n.attrs.cold) ||
+		n.is_seldom[call.inst_block()] {
 		return size <= cold_function
 	}
 	if caller.calling_conv() == ir.conv_preserve_most {
@@ -171,6 +182,9 @@ fn (n *Inliner) is_worth(call *ir.Value, caller *ir.Value, count i64) bool {
 	if func.has_attr(n.attrs.hint) {
 		limit = hinted_function
 	}
+	if size * count > most_growth {
+		return size <= many_calls
+	}
 	if size * count > known_growth {
 		return size <= limit
 	}
@@ -183,7 +197,7 @@ fn (n *Inliner) is_worth(call *ir.Value, caller *ir.Value, count i64) bool {
 		if arg.is_function() {
 			limit += 40
 		} else if arg.is_constant() || arg.is_op(.alloca) {
-			limit += 8
+			limit += 4
 		}
 	}
 	return size <= limit
@@ -204,6 +218,9 @@ fn (n *Inliner) run(caller *ir.Value) bool {
 			}
 		}
 	}
+	if len(calls) > 0 && n.limit == 0 {
+		n.is_seldom = seldom_blocks(caller, n.attrs.cold)
+	}
 	for _, call := range calls {
 		if total > largest_function || !n.is_worth(call, caller, counts[call.called()]) {
 			continue
@@ -219,12 +236,63 @@ fn (n *Inliner) run(caller *ir.Value) bool {
 	return is_changed
 }
 
+// Finds the blocks that seldom run: those that end the program or call a function
+// that is marked as cold, those behind unlikely branches, and what only leads to
+// or comes from such blocks.
+fn seldom_blocks(func *ir.Value, cold u32) map[*ir.Block]bool {
+	out := map[*ir.Block]bool{}
+	order := ir.reverse_postorder(func)
+	for _, block := range order {
+		last := block.last()
+		if last.is_op(.unreachable) {
+			out[block] = true
+			continue
+		}
+		if last.is_op(.cond_br) && last.condition().called_intrinsic() == ir.id_expect {
+			index := 1
+			if last.condition().operand(1).is_zero() {
+				index = 0
+			}
+			if to := last.successor(index); to.predecessor_count() == 1 {
+				out[to] = true
+			}
+		}
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if inst.is_op(.call) && (inst.call_has_attr(cold) || inst.called().is_function() && inst.called().has_attr(cold)) {
+				out[block] = true
+				break
+			}
+		}
+	}
+	for i := len(order) - 1; i > 0; i-- {
+		targets := order[i].targets()
+		all := len(targets) > 0
+		for _, to := range targets {
+			all = all && out[to]
+		}
+		if all {
+			out[order[i]] = true
+		}
+	}
+	for i := 1; i < len(order); i++ {
+		all := true
+		for _, from := range order[i].predecessors() {
+			all = all && out[from]
+		}
+		if all {
+			out[order[i]] = true
+		}
+	}
+	delete(out, func.entry())
+	return out
+}
+
 type Copier struct {
 	c             *ir.Context
 	values        map[*ir.Value]*ir.Value
 	blocks        map[*ir.Block]*ir.Block
-	calls         map[*ir.Metadata]*ir.Metadata // locations where the function's own code was inlined
-	at            *ir.Metadata // of the call
+	calls         map[*ir.Location]*ir.Location // locations where the function's own code was inlined
+	at            *ir.Location // of the call
 	has_locations bool
 }
 
@@ -237,7 +305,7 @@ fn (p *Copier) value(v *ir.Value) *ir.Value {
 	return v
 }
 
-fn (p *Copier) location(loc *ir.Metadata) *ir.Metadata {
+fn (p *Copier) location(loc *ir.Location) *ir.Location {
 	if p.at == nil {
 		return nil
 	}
@@ -260,9 +328,12 @@ fn (n *Inliner) expand(call *ir.Value, caller *ir.Value) void {
 	func := call.called()
 	head := call.inst_block()
 	rest := n.c.split_block(call, head.name() + ".after")
+	if n.is_seldom[head] {
+		n.is_seldom[rest] = true
+	}
 	p := &Copier{
 		c: n.c, values: map[*ir.Value]*ir.Value{}, blocks: map[*ir.Block]*ir.Block{},
-		calls: map[*ir.Metadata]*ir.Metadata{}, has_locations: func.subprogram() != nil,
+		calls: map[*ir.Location]*ir.Location{}, has_locations: func.subprogram() != nil,
 	}
 	if loc := call.debug_loc(); loc != nil {
 		p.at = loc

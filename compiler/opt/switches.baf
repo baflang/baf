@@ -1,0 +1,190 @@
+import (
+	"baf/compiler/ir"
+	"slices"
+)
+
+// Turns switches that only choose between constants into arithmetic, or into
+// loads from a table.
+
+const fewest_table_cases i64 = 4
+const most_table_entries i64 = 1024
+
+type SwitchPass struct {
+	c   *ir.Context
+	mod *ir.Module
+	b   *ir.Builder
+}
+
+// Returns the block where the ways through a target of a switch come together,
+// if the target does nothing.
+fn join_of(target *ir.Block, from *ir.Block) *ir.Block {
+	if target.first().is_op(.br) && target.single_predecessor() == from {
+		return target.first().successor(0)
+	}
+	return target
+}
+
+fn (p *SwitchPass) replace(v *ir.Value) bool {
+	block := v.inst_block()
+	index := v.operand(0)
+	count := v.successor_count() - 1
+	if count < fewest_table_cases || index.ty().int_width() > 64 {
+		return false
+	}
+	join := join_of(v.successor(1), block)
+	if !join.first().is_op(.phi) {
+		return false
+	}
+	numbers := make([]i64, count)
+	for i := range count {
+		target := v.successor(i + 1)
+		if join_of(target, block) != join {
+			return false
+		}
+		numbers[i] = v.operand(i + 1).int_value()
+	}
+	low, _ := slices.min(numbers)
+	high, _ := slices.max(numbers)
+	span := u64(high) - u64(low)
+	if span >= u64(most_table_entries) || span >= u64(count) * 2 + 4 {
+		return false
+	}
+	size := i64(span) + 1
+	// The values of all others, if they come to the same place.
+	otherwise := v.successor(0)
+	is_joined := join_of(otherwise, block) == join
+	if size > count && !is_joined {
+		return false
+	}
+	from_of := (target *ir.Block) *ir.Block => {
+		if target == join {
+			return block
+		}
+		return target
+	}
+	var phis []*ir.Value
+	var columns [][]*ir.Value
+	bytes := 0
+	for phi := join.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		if !phi.ty().is_integer() && !phi.ty().is_pointer() && !phi.ty().is_float() || phi.ty().size() > 8 {
+			return false
+		}
+		values := make([]*ir.Value, size)
+		if size > count {
+			other := phi.incoming_from(from_of(otherwise))
+			for i := range values {
+				values[i] = other
+			}
+		}
+		for i := range count {
+			values[numbers[i] - low] = phi.incoming_from(from_of(v.successor(i + 1)))
+		}
+		for _, value := range values {
+			if !value.is_constant() || value.ty() != phi.ty() {
+				return false
+			}
+		}
+		phis = append(phis, phi)
+		columns = append(columns, values)
+		bytes += size * i64(phi.ty().size())
+	}
+	if bytes > 16 * count + 64 {
+		return false // The code that chooses is shorter.
+	}
+
+	inside := p.c.add_block(block.parent(), block.name() + ".table")
+	inside.move_after(block)
+	p.b.before(v)
+	p.b.set_location(v.debug_loc())
+	at := index
+	if low != 0 {
+		at = p.b.sub(index, index.ty().int(low), "")
+	}
+	width := index.ty().int_width()
+	is_whole := width < 64 && span == (u64(1) << u64(width)) - 1
+	if is_whole || otherwise.first().is_op(.unreachable) {
+		p.b.br(inside)
+	} else {
+		p.b.cond_br(p.b.icmp(.ule, at, index.ty().int(i64(span)), ""), inside, otherwise)
+	}
+	is_left := !is_whole && !otherwise.first().is_op(.unreachable) && otherwise == join
+	p.b.at_end(inside)
+	p.b.set_location(v.debug_loc())
+	i64_t := p.c.int_type(64)
+	wide := at
+	if width < 64 {
+		wide = p.b.zext(at, i64_t, "")
+	}
+	for i, phi := range phis {
+		value := p.value_at(columns[i], wide)
+		// It took a value for each way from the switch. One of all other values can stay.
+		kept := phi.incoming_from(block)
+		for k := phi.incoming_count() - 1; k >= 0; k-- {
+			if phi.incoming_block(k) == block {
+				phi.remove_incoming(k)
+			}
+		}
+		if is_left {
+			phi.add_incoming(kept, block)
+		}
+		phi.add_incoming(value, inside)
+	}
+	p.b.at_end(inside)
+	p.b.br(join)
+	v.erase()
+	return true
+}
+
+// Returns the value at a place in a list of constants.
+fn (p *SwitchPass) value_at(values []*ir.Value, at *ir.Value) *ir.Value {
+	first := values[0]
+	is_same := true
+	for _, value := range values {
+		is_same = is_same && value.same(first)
+	}
+	if is_same {
+		return first
+	}
+	ty := first.ty()
+	i64_t := at.ty()
+	if ty.is_integer() && ty.int_width() > 1 {
+		is_line := true
+		for _, value := range values {
+			is_line = is_line && value.is_const_int()
+		}
+		if is_line {
+			step := values[1].int_value() - first.int_value()
+			for i, value := range values {
+				is_line = is_line && value.int_value() == first.int_value() + step * i
+			}
+			if is_line {
+				product := at
+				if step != 1 {
+					product = p.b.mul(at, i64_t.int(step), "")
+				}
+				if first.int_value() != 0 {
+					product = p.b.add(product, i64_t.int(first.int_value()), "")
+				}
+				if ty.int_width() < 64 {
+					return p.b.trunc(product, ty, "")
+				}
+				return product
+			}
+		}
+	}
+	init := ty.const_array(values)
+	table := p.mod.add_global("switch.table", init.ty(), .private_linkage, init, true)
+	table.set_unnamed_addr()
+	return p.b.load(ty, p.b.gep(ty, table, []*ir.Value{at}, ""), "")
+}
+
+fn replace_switches(func *ir.Value, c *ir.Context, mod *ir.Module) bool {
+	p := &SwitchPass{c: c, mod: mod, b: c.new_builder()}
+	is_changed := false
+	for block := func.entry(); block != nil; block = block.next() {
+		if last := block.last(); last.is_op(.switch_op) {
+			is_changed = p.replace(last) || is_changed
+		}
+	}
+	return is_changed
+}

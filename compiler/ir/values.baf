@@ -32,32 +32,61 @@ type MetadataEntry struct {
 
 // A value, including functions, global variables and instructions.
 pub type Value struct {
-	tag      ValueKind
-	code     Opcode
-	flags    u16
-	order    Ordering
-	fail     Ordering // of a compare_exchange that fails
-	tail     TailCall
-	pred     u8 // of a comparison
-	conv     u8 // of a call or function
-	space    i32 // free for the pass that runs
-	bytes    i64 // the alignment, or 0
-	t        *Type
-	label    str
-	args     []Use
-	uses     *Use
-	number   u64 // the bits of a constant number, or free for the pass that runs
+	tag     ValueKind
+	code    Opcode
+	flags   u16
+	order   Ordering
+	tail    TailCall
+	pred    u8 // of a comparison
+	conv    u8 // of a call or function
+	space   i32 // free for the pass that runs
+	bytes   u32 // the alignment, or 0
+	t       *Type
+	args    []Use
+	uses    *Use
+	number  u64 // the bits of a constant number, or free for the pass that runs
+	aux     *Type // that a gep steps over, of a call's function, or that an alloca holds
+	home    *Block
+	after   *Value
+	before  *Value
+	blocks_ []*Block // that a terminator goes to, or that a phi's values come from
+	loc     *Location
+	info    *Global // of a function, a variable or inline assembly
+	extra   *Extra // or nil if nothing in it is set
+}
+
+// What few values have. There are so many instructions that their size matters.
+type Extra struct {
+	label    str // the name, or the bytes of a constant
 	high     u64 // the upper bits of an integer wider than 64 bits
-	aux      *Type // that a gep steps over, of a call's function, or that an alloca holds
-	home     *Block
-	after    *Value
-	before   *Value
-	blocks_  []*Block // that a terminator goes to, or that a phi's values come from
 	path     []i64 // of an extractvalue or insertvalue
 	metadata []MetadataEntry
-	loc      *Metadata
 	attrs    []*Attribute // of a call
-	info     *Global // of a function, a variable or inline assembly
+	fail     Ordering // of a compare_exchange that fails
+}
+
+var nothing_extra Extra
+
+// Returns what few values have, to be read.
+fn (v *Value) rare() *Extra {
+	if v.extra == nil {
+		return &nothing_extra
+	}
+	return v.extra
+}
+
+// Returns what few values have, to be changed.
+fn (v *Value) more() *Extra {
+	if v.extra == nil {
+		v.extra = &Extra{}
+	}
+	return v.extra
+}
+
+fn (v *Value) set_label(name str) void {
+	if name != "" || v.extra != nil {
+		v.more().label = name
+	}
 }
 
 const flag_volatile u16 = 1
@@ -236,11 +265,11 @@ pub fn (v *Value) set_name(name str) void {
 		v.info.rename(v, name)
 		return
 	}
-	v.label = name
+	v.set_label(name)
 }
 
 pub fn (v *Value) name() str {
-	return v.label
+	return v.rare().label
 }
 
 // Gives v the name of other, which loses it.
@@ -293,7 +322,7 @@ pub fn (v *Value) is_constant() bool {
 
 // Reports whether v is the zero value of its type.
 pub fn (v *Value) is_zero() bool {
-	return v.tag == .constant_zero || (v.tag == .constant_int || v.tag == .constant_fp) && v.number == 0 && v.high == 0
+	return v.tag == .constant_zero || (v.tag == .constant_int || v.tag == .constant_fp) && v.number == 0 && v.high_bits() == 0
 }
 
 // Reports whether v is an integer constant with this value.
@@ -380,7 +409,7 @@ pub fn (t *Type) wide_int(low u64, high u64) *Value {
 	if high != 0 {
 		v := new_constant(.constant_int, t)
 		v.number = low
-		v.high = high
+		v.more().high = high
 		return v
 	}
 	known := t.ints[low]
@@ -441,13 +470,13 @@ pub fn (c *Context) string(text str, terminated bool) *Value {
 		text += "\0"
 	}
 	v := new_constant(.constant_bytes, array_type(c.int_type(8), u64(len(text))))
-	v.label = text
+	v.more().label = text
 	return v
 }
 
 // Returns the bytes of a string constant.
 pub fn (v *Value) byte_text() str {
-	return v.label
+	return v.rare().label
 }
 
 fn aggregate_constant(t *Type, values []*Value) *Value {
@@ -493,7 +522,7 @@ fn bytes_constant(t *Type, values []*Value) *Value {
 		data[i] = u8(value.number)
 	}
 	v := new_constant(.constant_bytes, t)
-	v.label = str(data)
+	v.more().label = str(data)
 	return v
 }
 
@@ -571,7 +600,7 @@ pub fn (v *Value) uint_value() u64 {
 
 // Returns the bits of an integer constant above the lowest 64.
 pub fn (v *Value) high_bits() u64 {
-	return v.high
+	return v.rare().high
 }
 
 // Returns an element of a constant struct, array or vector, or nil.
@@ -583,7 +612,7 @@ pub fn (v *Value) const_elem(index i64) *Value {
 	case .constant_aggregate:
 		return v.args[index].value
 	case .constant_bytes:
-		return v.t.inner.uint(u64(v.label[index]))
+		return v.t.inner.uint(u64(v.rare().label[index]))
 	case .constant_zero:
 		return v.t.part(index).zero()
 	case .undef:
@@ -621,7 +650,7 @@ pub fn (a *Value) same(b *Value) bool {
 	}
 	switch a.tag {
 	case .constant_int, .constant_fp:
-		return a.number == b.number && a.high == b.high
+		return a.number == b.number && a.high_bits() == b.high_bits()
 	case .constant_expr:
 		return a.code == b.code && len(a.args) == len(b.args) && a.args[0].value == b.args[0].value &&
 			(len(a.args) == 1 || a.args[1].value.same(b.args[1].value))
@@ -631,6 +660,10 @@ pub fn (a *Value) same(b *Value) bool {
 				return false
 			}
 		}
+		return true
+	case .constant_bytes:
+		return a.name() == b.name()
+	case .constant_zero:
 		return true
 	default:
 		return false

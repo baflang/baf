@@ -85,21 +85,26 @@ type CodeRange struct {
 // Code of a block of variables, or of a call that was inlined.
 type ScopeNode struct {
 	scope     *ir.Metadata // the block, or the function that was inlined
-	call      *ir.Metadata // where it was inlined, or nil for a block
+	call      *ir.Location // where it was inlined, or nil for a block
 	ranges    []CodeRange
 	inner     []*ScopeNode
-	variables []*ir.Metadata
+	variables []PlacedVariable
+}
+
+// A variable that is in memory.
+type PlacedVariable struct {
+	meta   *ir.Metadata
+	offset i64 // from the frame register
 }
 
 type DebugFunction struct {
-	func    *ir.Value
 	root    *ScopeNode
 	lines   []LineEntry
 	section i64
 	start   i64
 	size    i64
 	body    i64
-	frame   *MFunc
+	frame   i64 // the frame register
 }
 
 type DwarfUnit struct {
@@ -174,7 +179,8 @@ fn (d *Dwarf) add(func *ir.Value, e *Emitter, section i64, start i64) void {
 	}
 	size := len(e.code)
 	f := &DebugFunction{
-		func: func, root: &ScopeNode{scope: meta}, section: section, start: start, size: size, body: e.body, frame: e.f,
+		root: &ScopeNode{scope: meta}, section: section, start: start, size: size, body: e.body,
+		frame: e.f.mach.isa.frame_register(),
 	}
 	// An instruction without a location belongs to the one before it.
 	for _, entry := range e.lines {
@@ -198,11 +204,16 @@ fn (d *Dwarf) add(func *ir.Value, e *Emitter, section i64, start i64) void {
 		}
 	}
 	for _, v := range meta.variables {
+		offset, ok := offset_of(e.f, v)
+		v.value = nil // It would keep the whole function.
+		if !ok {
+			continue
+		}
 		node := find_scope(f.root, v.scope)
 		if node == nil {
 			node = f.root
 		}
-		node.variables = append(node.variables, v)
+		node.variables = append(node.variables, PlacedVariable{meta: v, offset: offset})
 	}
 	unit := d.unit_of(meta.scope)
 	unit.functions = append(unit.functions, f)
@@ -220,7 +231,7 @@ fn find_scope(node *ScopeNode, scope *ir.Metadata) *ScopeNode {
 	return nil
 }
 
-fn is_same_place(x *ir.Metadata, y *ir.Metadata) bool {
+fn is_same_place(x *ir.Location, y *ir.Location) bool {
 	if x == y {
 		return true
 	}
@@ -236,9 +247,9 @@ fn add_code(list []CodeRange, r CodeRange) []CodeRange {
 }
 
 // Adds code to the scopes that its location is in.
-fn (d *Dwarf) place(f *DebugFunction, loc *ir.Metadata, code CodeRange) void {
+fn (d *Dwarf) place(f *DebugFunction, loc *ir.Location, code CodeRange) void {
 	var scopes []*ir.Metadata // from the inside, each with the call if it was inlined
-	var calls []*ir.Metadata
+	var calls []*ir.Location
 	for at := loc; at != nil; at = at.inlined {
 		scope := at.scope
 		for scope != nil && scope.tag == .lexical_block {
@@ -433,7 +444,7 @@ fn (u *DwarfUnit) file_number(file *ir.Metadata) i64 {
 fn (d *Dwarf) function(f *DebugFunction) void {
 	meta := f.root.scope
 	d.code_ranges([]CodeRange{CodeRange{section: f.section, from: f.start, to: f.start + f.size}})
-	d.expression(at_frame_base, []u8{u8(0x50 + f.frame.mach.isa.frame_register())})
+	d.expression(at_frame_base, []u8{u8(0x50 + f.frame)})
 	d.text(at_name, meta.name)
 	d.declared_at(meta.file, meta.line)
 	if meta.base != nil && len(meta.base.parts) > 0 {
@@ -451,9 +462,9 @@ fn (d *Dwarf) function(f *DebugFunction) void {
 	}
 }
 
-fn compare_parameters(x *ir.Metadata, y *ir.Metadata) i64 {
-	a := x.number
-	b := y.number
+fn compare_parameters(x PlacedVariable, y PlacedVariable) i64 {
+	a := x.meta.number
+	b := y.meta.number
 	if a == 0 {
 		a = 1 << 32
 	}
@@ -466,7 +477,7 @@ fn compare_parameters(x *ir.Metadata, y *ir.Metadata) i64 {
 fn (d *Dwarf) contents(f *DebugFunction, node *ScopeNode) void {
 	slices.sort_stable_func(node.variables, compare_parameters)
 	for _, v := range node.variables {
-		d.variable(f, v)
+		d.variable(v.meta, v.offset)
 	}
 	for _, inner := range node.inner {
 		if inner.call == nil {
@@ -506,7 +517,8 @@ fn file_of(scope *ir.Metadata) *ir.Metadata {
 	return scope.file
 }
 
-fn (d *Dwarf) variable(f *DebugFunction, v *ir.Metadata) void {
+// Returns where a variable is in the frame of a function, if it is in memory.
+fn offset_of(f *MFunc, v *ir.Metadata) (i64, bool) {
 	place := v.value
 	offset := 0
 	for place != nil && place.is_op(.gep) {
@@ -517,11 +529,15 @@ fn (d *Dwarf) variable(f *DebugFunction, v *ir.Metadata) void {
 		offset += step
 		place = place.operand(0)
 	}
-	slot, ok := f.frame.places[place]
-	if !ok || !f.frame.slots[slot].is_used {
-		return // It is not in memory.
+	slot, ok := f.places[place]
+	if !ok || !f.slots[slot].is_used {
+		return 0, false
 	}
-	where := append_sleb([]u8{u8(op_fbreg)}, f.frame.slots[slot].offset + offset)
+	return f.slots[slot].offset + offset, true
+}
+
+fn (d *Dwarf) variable(v *ir.Metadata, offset i64) void {
+	where := append_sleb([]u8{u8(op_fbreg)}, offset)
 	for i := 0; i < len(v.ops); i++ {
 		where = append(where, u8(v.ops[i]))
 		if v.ops[i] == ir.op_plus_uconst {

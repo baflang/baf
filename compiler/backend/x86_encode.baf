@@ -34,6 +34,12 @@ fn (e *Emitter) operand_of(rm i64, mem *Inst) Operand {
 		slot := &e.f.slots[mem.slot - 1]
 		o.base = rbp
 		o.disp += slot.offset
+		if e.is_cold && o.disp < -128 && o.disp + e.below <= 127 {
+			// The offset takes a byte. The processor has to catch up with what pushes,
+			// pops and calls did to rsp first, so this is slower.
+			o.base = rsp
+			o.disp += e.below
+		}
 		if mem.base != 0 {
 			panic("a place in the frame with a base")
 		}
@@ -251,7 +257,7 @@ fn (e *Emitter) alu(op i64, size i64, reg i64, inst *Inst) void {
 fn (e *Emitter) alu_immediate(op i64, size i64, rm i64, mem *Inst, value i64) void {
 	value = ir.sign_extend_bits(u64(value), min(size * 8, 32))
 	if size == 1 {
-		e.modrm(0, false, 0, 0x80, op, rm, mem, 0 + rm_bytes(mem), 1)
+		e.modrm(0, false, 0, 0x80, op, rm, mem, rm_bytes(mem), 1)
 		e.byte(value)
 	} else if value >= -128 && value <= 127 {
 		e.sized(size, 0x83, op, rm, mem, 1)
@@ -266,7 +272,7 @@ fn (e *Emitter) alu_immediate(op i64, size i64, rm i64, mem *Inst, value i64) vo
 // place of the other register does not.
 fn rm_bytes(mem *Inst) i64 {
 	if mem == nil {
-		return 1
+		return -1
 	}
 	return 0
 }
@@ -408,17 +414,22 @@ fn (x *X86) encode(e *Emitter, inst *Inst) void {
 			e.modrm(0, false, 0, 0xff, 2, number_of(inst.a), nil, 8, 0)
 		}
 	case op_jump_table:
-		// jmp *table(,index,8)
+		// mov table(,index,4), index and jmp *index, which nothing needs afterwards.
 		index := number_of(inst.a)
 		if index >= 8 {
-			e.byte(0x42)
+			e.byte(0x46)
 		}
-		e.byte(0xff)
-		e.byte(0x24)
-		e.byte(0xc5 | (index & 7) << 3)
+		e.byte(0x8b)
+		e.byte(0x04 | (index & 7) << 3)
+		e.byte(0x85 | (index & 7) << 3)
 		e.relocs = append(e.relocs, Reloc{at: len(e.code), kind: .absolute32, is_table: true, table: len(e.tables)})
 		e.tables = append(e.tables, inst.table)
 		e.word32(0)
+		if index >= 8 {
+			e.byte(0x41)
+		}
+		e.byte(0xff)
+		e.byte(0xe0 | index & 7)
 	case op_load, op_zext:
 		rm, mem := e.reg_or_memory(inst)
 		if size == 1 {
@@ -829,6 +840,7 @@ pub fn (x *X86) emit(e *Emitter, f *MFunc) void {
 		size += (16 - (saved_bytes + size) % 16) % 16
 	}
 	f.frame_size = 8 + saved_bytes + size
+	e.below = saved_bytes + size
 	is_checked := f.is_checked && (f.has_calls || f.frame_size > max_unchecked_frame)
 	grow := &MBlock{}
 	start := &MBlock{}
@@ -864,10 +876,15 @@ pub fn (x *X86) emit(e *Emitter, f *MFunc) void {
 			e.align(16)
 		}
 		e.place(block)
+		e.is_cold = block.is_cold && f.mach.is_optimized
 		for _, inst := range block.insts {
 			e.set_loc(inst.loc)
 			switch inst.op {
 			case op_none, op_use:
+			case op_trap:
+				if e.needs_trap(block, i == len(f.blocks) - 1 && !is_checked) {
+					x.encode(e, inst)
+				}
 			case op_jump:
 				if inst.target != e.next {
 					e.jump(inst.target, -1)
@@ -878,7 +895,11 @@ pub fn (x *X86) emit(e *Emitter, f *MFunc) void {
 				if f.vector_bytes > 16 {
 					e.clear_upper_halves()
 				}
-				if size > 0 {
+				if len(saved) == 0 && size > 0 {
+					e.byte(0xc9) // leave
+				} else if size > 127 {
+					e.modrm(0, true, 0, 0x8d, number_of(rsp), 0, &Inst{is_mem: true, base: rbp, disp: 0 - saved_bytes}, 8, 0)
+				} else if size > 0 {
 					e.alu_immediate(0, 8, number_of(rsp), nil, size)
 				}
 				for k := len(saved) - 1; k >= 0; k-- {
@@ -887,7 +908,9 @@ pub fn (x *X86) emit(e *Emitter, f *MFunc) void {
 					}
 					e.byte(0x58 | number_of(saved[k]) & 7)
 				}
-				e.byte(0x5d)
+				if len(saved) > 0 || size == 0 {
+					e.byte(0x5d)
+				}
 				e.frame_rule([]u8{0x0a, 0x0c, 7, 8})
 				e.byte(0xc3)
 				e.frame_rule([]u8{0x0b})

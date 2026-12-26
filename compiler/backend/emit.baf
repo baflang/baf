@@ -37,7 +37,7 @@ type Reloc struct {
 
 type LineEntry struct {
 	at      i64
-	loc     *ir.Metadata
+	loc     *ir.Location
 	stretch i64 // how many stretches come before it
 }
 
@@ -66,11 +66,12 @@ type Emitter struct {
 	next      *MBlock // the block that follows the current one
 	labels    []*MBlock // places outside of the function's blocks
 	has_loc   bool
-	loc       *ir.Metadata
+	loc       *ir.Location
 	rules     []FrameRule
 	body      i64 // the offset of the code after the prologue
 	has_avx   bool
 	below     i64 // how far the stack pointer is below the frame pointer
+	is_cold   bool // whether the current block seldom runs
 }
 
 fn (e *Emitter) byte(b i64) void {
@@ -86,7 +87,7 @@ fn (e *Emitter) word64(n i64) void {
 	e.word32(n >> 32 & 0xffffffff)
 }
 
-fn (e *Emitter) set_loc(loc *ir.Metadata) void {
+fn (e *Emitter) set_loc(loc *ir.Location) void {
 	if e.has_loc && e.loc == loc {
 		return
 	}
@@ -102,7 +103,9 @@ fn (e *Emitter) set_loc(loc *ir.Metadata) void {
 // Places the stack slots that something uses. Returns the size of the frame
 // below the registers that are saved, whose size is given.
 fn (f *MFunc) lay_out_frame(saved i64) i64 {
+	// How much shorter the code becomes, with more for what runs often.
 	weights := make([]f64, len(f.slots))
+	cold := make([]f64, len(f.slots)) // the same for what seldom runs
 	var order []i64
 	for _, block := range f.blocks {
 		for _, inst := range block.insts {
@@ -111,22 +114,16 @@ fn (f *MFunc) lay_out_frame(saved i64) i64 {
 				if weights[i] == 0.0 {
 					order = append(order, i)
 				}
-				weights[i] += (block.weight + 0.001) / f64(f.slots[i].size + 1)
+				if block.is_cold {
+					cold[i] += 1.0 / f64(f.slots[i].size + 1)
+				}
+				weights[i] += (1.0 + smaller(block.weight, 8.0)) / f64(f.slots[i].size + 1)
 			}
 		}
 	}
 	slices.sort(order)
 	if f.mach.is_optimized {
-		// Those that are used most are near, where their offsets take fewer bytes.
-		slices.sort_stable_func(order, (x i64, y i64) i64 => {
-			if weights[x] > weights[y] {
-				return -1
-			}
-			if weights[x] < weights[y] {
-				return 1
-			}
-			return 0
-		})
+		order = f.put_near_ends(order, weights, cold, saved)
 	}
 	offset := saved
 	for _, i := range order {
@@ -138,6 +135,49 @@ fn (f *MFunc) lay_out_frame(saved i64) i64 {
 		slot.offset = 0 - offset
 	}
 	return offset - saved
+}
+
+const near_bytes i64 = 128 // that a byte reaches on each side of an address
+
+// Orders the slots so that those that are used most are near the frame pointer,
+// where their offsets take fewer bytes. The next ones that cold code uses are at
+// the end, near the stack pointer.
+fn (f *MFunc) put_near_ends(order []i64, weights []f64, cold []f64, saved i64) []i64 {
+	by := weights
+	compare := (x i64, y i64) i64 => {
+		if by[x] > by[y] {
+			return -1
+		}
+		if by[x] < by[y] {
+			return 1
+		}
+		return 0
+	}
+	slices.sort_stable_func(order, compare)
+	at := saved
+	count := 0
+	for count < len(order) && at + f.slots[order[count]].size <= near_bytes {
+		at += f.slots[order[count]].size
+		count++
+	}
+	rest := slices.clone(order[count:])
+	by = cold
+	slices.sort_stable_func(rest, compare)
+	at = f.out_bytes + 8 // The frame is rounded up at its end.
+	low := 0
+	for low < len(rest) && cold[rest[low]] > 0.0 && at + f.slots[rest[low]].size <= near_bytes {
+		at += f.slots[rest[low]].size
+		low++
+	}
+	out := append(make([]i64, 0, len(order)), ...order[:count])
+	// The others keep their order.
+	by = weights
+	slices.sort_stable_func(rest[low:], compare)
+	out = append(out, ...rest[low:])
+	for i := low - 1; i >= 0; i-- {
+		out = append(out, rest[i])
+	}
+	return out
 }
 
 const page_size i64 = 4096
@@ -222,6 +262,47 @@ fn (f *MFunc) lay_out_blocks() void {
 		block.number = i
 		block.is_aligned = f.mach.is_optimized && !block.is_cold && block.loop != nil && i > 0 && !block.loop.contains(order[i - 1].loop)
 	}
+}
+
+// Lets all returns of a function that restores registers go through one, since the
+// instructions for that take much space.
+fn (f *MFunc) share_returns() void {
+	saved := 0
+	for set := f.saved_set; set != 0; set &= set - 1 {
+		saved++
+	}
+	if saved < 2 {
+		return
+	}
+	var from []*MBlock
+	is_cold := true
+	weight := 0.0
+	for _, block := range f.blocks {
+		if n := len(block.insts); n > 0 && block.insts[n - 1].op == op_ret {
+			from = append(from, block)
+			is_cold = is_cold && block.is_cold
+			weight += block.weight
+		}
+	}
+	if len(from) < 2 {
+		return
+	}
+	shared := &MBlock{number: len(f.blocks), weight: weight, is_cold: is_cold}
+	last := from[0].insts[len(from[0].insts) - 1]
+	shared.insts = []*Inst{last}
+	for _, block := range from {
+		ret := block.insts[len(block.insts) - 1]
+		last.uses |= ret.uses
+		block.insts[len(block.insts) - 1] = &Inst{op: op_jump, target: shared, loc: ret.loc}
+	}
+	f.blocks = append(f.blocks, shared)
+}
+
+// Reports whether the trap at the end of a block is needed. After a call that
+// does not return it is only there to keep the return address in the function.
+fn (e *Emitter) needs_trap(block *MBlock, is_last bool) bool {
+	n := len(block.insts)
+	return is_last || n < 2 || block.insts[n - 2].op != op_call
 }
 
 // Drops blocks that only jump on, and blocks that nothing jumps to.

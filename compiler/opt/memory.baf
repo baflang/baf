@@ -1,7 +1,4 @@
-import (
-	"baf/compiler/ir"
-	"slices"
-)
+import "baf/compiler/ir"
 
 // Removes loads of what is known already, and stores that nothing sees.
 
@@ -9,7 +6,12 @@ type MemoryEvent struct {
 	inst  *ir.Value
 	order i64
 	kind  u8
-	p     Place // that a simple store changes
+}
+
+// Something that can change memory.
+type Writer struct {
+	e MemoryEvent
+	p Place // that a simple store changes
 }
 
 const event_load u8 = 0
@@ -34,7 +36,8 @@ type MemoryPass struct {
 	places     []*Accesses
 	lookup     map[u64][]i64
 	ids        map[*ir.Value]i64
-	writers    []MemoryEvent
+	writers    []Writer
+	events     []MemoryEvent // of the place that has its turn
 	// By block, for the place that has its turn.
 	gen        []*ir.Value // the value at the end, if there is one
 	kills      []bool
@@ -113,12 +116,13 @@ fn remove_loads(func *ir.Value, c *ir.Context, a *Aliases) bool {
 						inst.has_metadata(a.invariant),
 					)
 				} else if !inst.is_simple() {
-					m.writers = append(m.writers, MemoryEvent{inst: inst, order: order, kind: event_clobber})
+					m.writers = append(m.writers, Writer{e: MemoryEvent{inst: inst, order: order, kind: event_clobber}})
 				}
 			case .store:
 				t := inst.operand(0).ty()
-				m.writers = append(m.writers, MemoryEvent{
-					inst: inst, order: order, kind: event_clobber, p: place_of(inst.operand(1), i64(t.size())),
+				m.writers = append(m.writers, Writer{
+					e: MemoryEvent{inst: inst, order: order, kind: event_clobber},
+					p: place_of(inst.operand(1), i64(t.size())),
 				})
 				if inst.is_simple() && can_know(t) && inst.operand(1).ty().address_space() == 0 {
 					m.add_access(
@@ -131,7 +135,7 @@ fn remove_loads(func *ir.Value, c *ir.Context, a *Aliases) bool {
 					a.call_effects(inst) & writes_memory == 0 {
 					continue
 				}
-				m.writers = append(m.writers, MemoryEvent{inst: inst, order: order, kind: event_clobber})
+				m.writers = append(m.writers, Writer{e: MemoryEvent{inst: inst, order: order, kind: event_clobber}})
 			default:
 			}
 		}
@@ -190,22 +194,31 @@ fn (m *MemoryPass) eliminate(k *Accesses) void {
 	}
 	events := k.list
 	if !k.is_invariant {
-		for _, w := range m.writers {
-			if w.inst.is_op(.store) && w.inst.is_simple() {
+		// Both lists are in order.
+		events = m.events[:0]
+		next := 0
+		for i := range m.writers {
+			w := &m.writers[i]
+			inst := w.e.inst
+			if inst.is_op(.store) && inst.is_simple() {
 				q := m.follow(w.p)
-				if can_know(w.inst.operand(0).ty()) && q.base == k.p.base && q.index == k.p.index &&
+				if can_know(inst.operand(0).ty()) && q.base == k.p.base && q.index == k.p.index &&
 					q.scale == k.p.scale && q.offset == k.p.offset && q.size == k.p.size && !q.is_any {
 					continue // It is one of the events.
 				}
 				if !m.a.may_alias(q, k.p) {
 					continue
 				}
-			} else if !m.a.may_write(w.inst, k.p) {
+			} else if !m.a.may_write(inst, k.p) {
 				continue
 			}
-			events = append(events, w)
+			for ; next < len(k.list) && compare_events(k.list[next], w.e) <= 0; next++ {
+				events = append(events, k.list[next])
+			}
+			events = append(events, w.e)
 		}
-		slices.sort_func(events, compare_events)
+		events = append(events, ...k.list[next:])
+		m.events = events
 	}
 	for i := range m.gen {
 		m.gen[i] = nil
@@ -299,7 +312,8 @@ fn (m *MemoryPass) solve() void {
 			if i == 0 || !m.into[i] {
 				continue
 			}
-			for _, from := range block.predecessors() {
+			for k := range block.predecessor_count() {
+				from := block.predecessor(k)
 				if !m.is_known_after(from) {
 					m.into[i] = false
 					is_changed = true
