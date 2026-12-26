@@ -1,0 +1,96 @@
+// Lets blocks that end in the same way share those instructions, which makes
+// the code smaller.
+
+// Whether an instruction can move to another block: it does not depend on the
+// flags, and stack traces never show its location.
+fn is_plain(inst *Inst) bool {
+	switch inst.op {
+	case op_copy, op_reload, op_spill, op_constant, op_address, op_load, op_store:
+		return !inst.is_locked && inst.kills == 0
+	default:
+		return false
+	}
+}
+
+fn is_same_inst(x *Inst, y *Inst) bool {
+	return x.op == y.op && x.size == y.size && x.cond == y.cond && x.dst == y.dst && x.a == y.a && x.b == y.b &&
+		x.base == y.base && x.index == y.index && x.scale == y.scale && x.disp == y.disp && x.sym == y.sym &&
+		x.name == y.name && x.slot == y.slot && x.is_mem == y.is_mem && x.is_tls == y.is_tls &&
+		x.has_imm == y.has_imm && x.imm == y.imm && x.home == y.home && x.uses == y.uses && x.defs == y.defs
+}
+
+// Counts the last instructions before the jump at the end that are the same.
+fn same_ends(x *MBlock, y *MBlock) i64 {
+	n := 0
+	for n + 1 < len(x.insts) && n + 1 < len(y.insts) {
+		p := x.insts[len(x.insts) - 2 - n]
+		q := y.insts[len(y.insts) - 2 - n]
+		if !is_plain(p) || !is_same_inst(p, q) {
+			break
+		}
+		n++
+	}
+	return n
+}
+
+const least_shared i64 = 2 // instructions that are worth a jump
+
+fn (f *MFunc) share_ends() void {
+	f.connect()
+	count := len(f.blocks)
+	for t := range count {
+		to := f.blocks[t]
+		if len(to.preds) < 2 {
+			continue
+		}
+		var from []*MBlock
+		for _, block := range to.preds {
+			n := len(block.insts)
+			// What runs often keeps its own instructions.
+			if n > 1 && block.insts[n - 1].op == op_jump && is_plain(block.insts[n - 2]) &&
+				(block.is_cold || block.weight <= 1.0) {
+				from = append(from, block)
+			}
+		}
+		for len(from) > 1 {
+			first := from[len(from) - 1]
+			from = from[:len(from) - 1]
+			// Shares with those that have the most in common.
+			best := 0
+			for _, other := range from {
+				if other.is_cold == first.is_cold {
+					best = max(best, same_ends(first, other))
+				}
+			}
+			if best < least_shared {
+				continue
+			}
+			end := len(first.insts) - 1
+			shared := &MBlock{
+				number: len(f.blocks), is_cold: first.is_cold, weight: 0.0, insts: first.insts[end - best:], depth: first.depth,
+				loop: first.loop,
+			}
+			group := []*MBlock{first}
+			var rest []*MBlock
+			for _, other := range from {
+				if other.is_cold == first.is_cold && same_ends(first, other) >= best {
+					group = append(group, other)
+				} else {
+					rest = append(rest, other)
+				}
+			}
+			for _, other := range group {
+				shared.weight += other.weight
+				n := len(other.insts) - 1
+				last := other.insts[n]
+				insts := append(make([]*Inst, 0, n - best + 1), ...other.insts[:n - best])
+				other.insts = append(insts, &Inst{op: op_jump, target: shared, loc: last.loc})
+			}
+			f.blocks = append(f.blocks, shared)
+			from = rest
+		}
+	}
+	if len(f.blocks) > count {
+		f.skip_empty_blocks()
+	}
+}
