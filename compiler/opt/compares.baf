@@ -1,0 +1,103 @@
+import "baf/compiler/ir"
+
+// Compares a few bytes in place when only their equality matters, as in tests
+// for a short string.
+
+const most_compared i64 = 16
+
+// Reports whether v is only tested for being zero.
+fn is_only_zero_test(v *ir.Value) bool {
+	for use := v.first_use(); use != nil; use = use.next() {
+		user := use.user()
+		if !user.is_op(.icmp) || use.index() != 0 || !user.operand(1).is_const_int() || !user.operand(1).is_zero() ||
+			user.predicate() != .eq && user.predicate() != .ne {
+			return false
+		}
+	}
+	return true
+}
+
+// The addresses come as numbers in structs of the type unsafe.Ptr.
+fn address_in(b *ir.Builder, v *ir.Value) *ir.Value {
+	if v.ty().is_pointer() {
+		return v
+	}
+	return b.int_to_ptr(b.extract(v, 0, ""), b.context().pointer_type(), "")
+}
+
+// Returns a number that is zero if n bytes at two places are the same.
+fn difference(b *ir.Builder, x *ir.Value, y *ir.Value, n i64) *ir.Value {
+	wide := b.context().int_type(64)
+	var all *ir.Value = nil
+	for at := 0; at < n; {
+		// The last part may overlap bytes that were already compared.
+		size := 1
+		for size < 8 && size < n - at {
+			size *= 2
+		}
+		if size > n {
+			size /= 2
+		}
+		from := at
+		if from + size > n {
+			from = n - size
+		}
+		t := b.context().int_type(size * 8)
+		p := b.load(t, b.offset(x, from, ""), "")
+		p.set_align(1)
+		q := b.load(t, b.offset(y, from, ""), "")
+		q.set_align(1)
+		part := b.xor(p, q, "")
+		if all == nil && from + size == n {
+			return part
+		}
+		if size < 8 {
+			part = b.zext(part, wide, "")
+		}
+		if all == nil {
+			all = part
+		} else {
+			all = b.or_of(all, part, "")
+		}
+		at = from + size
+	}
+	return all
+}
+
+fn compare_in_place(func *ir.Value, c *ir.Context, mod *ir.Module) bool {
+	compare := mod.function("baf_rt.compare_bytes")
+	if compare == nil {
+		return false
+	}
+	var calls []*ir.Value
+	for block := func.entry(); block != nil; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if inst.is_op(.call) && inst.called() == compare && inst.operand(2).is_const_int() &&
+				inst.operand(2).int_value() >= 0 && inst.operand(2).int_value() <= most_compared &&
+				is_only_zero_test(inst) {
+				calls = append(calls, inst)
+			}
+		}
+	}
+	if len(calls) == 0 {
+		return false
+	}
+	b := c.new_builder()
+	for _, call := range calls {
+		b.before(call)
+		b.set_location(call.debug_loc())
+		n := call.operand(2).int_value()
+		if n > 0 {
+			diff := difference(b, address_in(b, call.operand(0)), address_in(b, call.operand(1)), n)
+			for _, test := range call.users() {
+				b.before(test)
+				test.replace_uses(b.icmp(test.predicate(), diff, diff.ty().int(0), ""))
+				test.erase()
+			}
+		} else {
+			call.replace_uses(call.ty().int(0))
+		}
+		call.erase()
+	}
+	return true
+}
