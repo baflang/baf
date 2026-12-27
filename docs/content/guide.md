@@ -546,6 +546,8 @@ pub type User struct {
 
 Tasks run on Baf's M:N scheduler inside lexical scopes. A scope never exits until all child tasks spawned
 with `s.spawn` have settled, and cancellation propagates down the scope tree to sleeping tasks and netpoll I/O.
+`with_timeout` returns `task.err_deadline_exceeded()` if the deadline cut something short. Work that is done in spite of it
+returns `nil`, so an error means that something may be missing.
 
 ```baf title="tasks.baf"
 import (

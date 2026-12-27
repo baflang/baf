@@ -28,6 +28,8 @@ type CancelNode struct {
 	mutex            Mutex
 	// One of the constants above.
 	state            i32
+	// 1 once a task inside was told, so that some work may have stopped early.
+	was_told         i32
 	parent           unsafe.Ptr<CancelNode>
 	first_child      unsafe.Ptr<CancelNode>
 	previous_sibling unsafe.Ptr<CancelNode>
@@ -204,8 +206,29 @@ runtime fn (node *CancelNode) cancel(reason i32) void {
 	make_all_ready(&list)
 }
 
-// Returns why the scope at addr is cancelled, or cancel_none. The address may be 0.
+// Like peek_cancel_reason, for telling the program. Its scopes then report the
+// cancellation, so this is not for a wait that may still have succeeded.
 runtime fn cancel_reason(addr u64) i32 {
+	reason := peek_cancel_reason(addr)
+	if hint.unlikely(reason != cancel_none) {
+		note_told(addr)
+	}
+	return reason
+}
+
+// Marks the scope at addr and those around it that are cancelled too. If only an
+// inner timeout has passed, the outer scopes have nothing to report.
+@hint.no_inline()
+runtime fn note_told(addr u64) void {
+	for addr != 0 && peek_cancel_reason(addr) != cancel_none {
+		node := cancel_node_at(addr)
+		atomic.store(&node.was_told, 1, atomic.release)
+		addr = node.parent.addr()
+	}
+}
+
+// Returns why the scope at addr is cancelled, or cancel_none. The address may be 0.
+runtime fn peek_cancel_reason(addr u64) i32 {
 	if addr == 0 {
 		return cancel_none
 	}
@@ -417,8 +440,13 @@ extern runtime fn baf_task_cancel(scope u64, reason i32) void {
 	}
 }
 
+// Returns why the scope was cancelled if a task inside was told, or else
+// cancel_none: then nothing in it stopped early.
 extern runtime fn baf_task_cancel_reason(scope u64) i32 {
-	return cancel_reason(scope)
+	if scope == 0 || atomic.load(&cancel_node_at(scope).was_told, atomic.acquire) == 0 {
+		return cancel_none
+	}
+	return peek_cancel_reason(scope)
 }
 
 extern runtime fn baf_task_current_cancel_reason() i32 {
@@ -460,10 +488,11 @@ const waits_forever i32 = -1
 // Waits while the word has the expected value, until baf_task_signal_wake, the
 // deadline on the monotonic clock unless it is 0, or a cancellation. It can also
 // return early. Returns why the current scope was cancelled, or cancel_none.
+// The caller has to use baf_task_current_cancel_reason if it stops for that.
 // Only one task at a time may wait for a word.
 extern runtime fn baf_task_signal_wait(word *i32, expected i32, deadline i64) i32 {
 	node := current_cancel_node()
-	reason := cancel_reason(node)
+	reason := peek_cancel_reason(node)
 	if reason != cancel_none || atomic.load(word, atomic.acquire) != expected {
 		return reason
 	}
@@ -482,13 +511,13 @@ extern runtime fn baf_task_signal_wait(word *i32, expected i32, deadline i64) i3
 		if left > 0 {
 			baf_time_sleep_ns(left)
 		}
-		return cancel_reason(node)
+		return peek_cancel_reason(node)
 	}
 	t := current_task()
 	w := Wait{deadline: deadline, cancel_node: node, word: unsafe.ptr_of(word).addr(), expected: expected}
 	t.wait(&w)
 	t.end_wait(&w)
-	return cancel_reason(node)
+	return peek_cancel_reason(node)
 }
 
 // The state of a program without tasks.

@@ -208,9 +208,9 @@ Channels replaced the 1 ms sleep loops in `lock_for_io` in [conn.baf](../std/net
   producers stay blocked and the scope never ends.
 - **A bare `ch.send(v)`** compiles and ignores the error. A warning for ignored errors would help
   here, and is a separate decision.
-- **`task.with_timeout` around a single `recv` or `send`** can lose or misreport a value: if the
-  deadline passes just after the operation completes, the scope still returns the deadline error.
-  Use `recv_timeout`, `send_timeout`, or `after`.
+- **`task.with_timeout` around a single `recv` or `send`** returns the deadline error only if the
+  operation did not happen: a scope reports a cancellation only if a task in it was told. But
+  `recv_timeout`, `send_timeout` and `after` cost less.
 
 ## Tests
 
