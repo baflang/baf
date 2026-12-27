@@ -145,6 +145,7 @@ document.title = app.greet("Ada");
 ```
 
 These functions take and return numbers, `bool`, `str`, `[]u8` and `*js.Value`.
+Baf can also pass functions to JavaScript, as shown below.
 
 A `*js.Value` is any JavaScript value, such as an element of the page. With `=`, the code of a
 JavaScript function is part of the program. It is an expression that can use the parameters and
@@ -179,6 +180,35 @@ js.global("document").get("body").set("className", js.string("dark"))
 ```
 
 JavaScript can free a value once the program does not refer to it any more.
+
+A JavaScript function can take a Baf function, for example to listen to events:
+
+```baf title="app.baf"
+import (
+	"fmt"
+	"js"
+)
+
+extern "js" fn find(id str) *js.Value = "document.getElementById(id)"
+extern "js" fn set_text(element *js.Value, text str) void = "element.textContent = text"
+extern "js" fn on(element *js.Value, event str, handler fn(*js.Value) void) void = "element.addEventListener(event, handler)"
+
+fn main() void {
+	button := find("button")
+	clicks := 0
+	on(button, "click", event => {
+		clicks++
+		set_text(button, fmt.sprintf("%d clicks", clicks))
+	})
+}
+```
+
+A handler that waits, for example for `http.get`, needs `async` before its type: `handler async fn(*js.Value) void`.
+
+A listener that refers to its own element, like this one, keeps both in memory until you remove the
+listener, even if the element is not on the page any more. That does not matter for a few elements that
+stay. If a page keeps replacing elements, get the element from the event (`event.currentTarget`), or
+listen on a parent that stays.
 
 With `async`, a function can wait. `http.get` uses `fetch` there, and JavaScript goes on
 until the promise that it gets has a value:

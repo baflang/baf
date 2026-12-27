@@ -3,6 +3,7 @@
 import (
 	"baf/compiler/syntax"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -353,7 +354,7 @@ fn is_c_scalar(t *Type) bool {
 }
 
 // Returns how JavaScript sees a value: as "void", a kind of number such as "u32",
-// "bool", a "str", a "Uint8Array" for "bytes", or any "value" for a *js.Value.
+// "bool", a "str", a "Uint8Array" for "bytes", any "value" for a *js.Value, or a "fn".
 // The runtime also passes addresses, as "ptr". The result is empty if it cannot have the value.
 pub fn js_kind(t *Type) str {
 	if t == nil || t.is_void() {
@@ -371,7 +372,28 @@ pub fn js_kind(t *Type) str {
 		}
 		return "ptr"
 	}
+	if t.is_func() {
+		return "fn"
+	}
 	return ""
+}
+
+// Reports whether JavaScript can pass a value of type t to the program.
+fn can_come_from_js(t *Type) bool {
+	switch js_kind(t) {
+	case "", "ptr", "fn":
+		return false
+	default:
+		return true
+	}
+}
+
+// Reports whether the program can pass a value of type t to JavaScript.
+fn can_go_to_js(t *Type) bool {
+	if t != nil && t.is_func() {
+		return !slices.contains_func(t.func_params, param => !can_come_from_js(param)) && can_go_to_js(t.func_result)
+	}
+	return can_come_from_js(t)
 }
 
 // Reports whether strict JavaScript code cannot use a name for a parameter.
@@ -391,22 +413,32 @@ fn is_js_reserved(name str) bool {
 fn (c *Checker) check_js_sig(sig *FuncSig) void {
 	func := sig.decl
 	is_runtime := c.res.packages[sig.pkg].std_path == "runtime"
-	is_known := (t *Type) bool => {
-		kind := js_kind(t)
-		return kind != "" && (kind != "ptr" || is_runtime)
+	is_known := (t *Type, goes_to_js bool) bool => {
+		return is_runtime && js_kind(t) == "ptr" || goes_to_js && can_go_to_js(t) || can_come_from_js(t)
 	}
+	// JavaScript calls a function that has a body.
+	calls_js := !func.is_js_export()
 	for i, param := range sig.params {
-		if !is_known(param) {
-			c.error(func.params[i].span, fmt.sprintf(
-				"JavaScript function '%s' cannot take a '%s'; pass numbers, bools, strings, byte slices and *js.Value",
-				func.name, param.name,
-			))
+		if is_known(param, calls_js) {
+			continue
 		}
+		hint := "pass numbers, bools, strings, byte slices and *js.Value"
+		if param.is_func() && calls_js {
+			hint = "JavaScript can call functions that take and return numbers, bools, strings, byte slices and *js.Value"
+		} else if param.is_func() {
+			hint = "take a function of JavaScript as a *js.Value"
+		}
+		c.error(func.params[i].span, fmt.sprintf(
+			"JavaScript function '%s' cannot take a '%s'; %s", func.name, param.name, hint,
+		))
 	}
-	if !is_known(sig.result) {
+	if !is_known(sig.result, !calls_js) {
+		hint := "return a number, bool, string, byte slice or *js.Value"
+		if sig.result.is_func() && calls_js {
+			hint = "return a function of JavaScript as a *js.Value"
+		}
 		c.error(func.span, fmt.sprintf(
-			"JavaScript function '%s' cannot return a '%s'; return a number, bool, string, byte slice or *js.Value",
-			func.name, sig.result.name,
+			"JavaScript function '%s' cannot return a '%s'; %s", func.name, sig.result.name, hint,
 		))
 	}
 	if func.js_code != "" {

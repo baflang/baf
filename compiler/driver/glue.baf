@@ -63,6 +63,7 @@ const glue_output str = `
 		decoder: new TextDecoder(),
 		text: "",
 	}));
+	let has_text = false; // whether an output may have text left
 	let report = ""; // the last output to stderr, for the message of an error
 
 	function write(fd, address, count) {
@@ -86,11 +87,16 @@ const glue_output str = `
 		}
 		const lines = (output.text + output.decoder.decode(data, { stream: true })).split("\n");
 		output.text = lines.pop();
+		has_text = true;
 		lines.forEach((line) => output.print(line));
 	}
 
 	// Prints what does not end with a new line.
 	function flush() {
+		if (!has_text) {
+			return;
+		}
+		has_text = false;
 		for (const output of outputs) {
 			if (output.text) {
 				const text = output.text;
@@ -136,10 +142,11 @@ const glue_sleep str = `
 `
 
 const glue_call str = `
-	// Calls the program, which is over if an error gets out of it.
+	// Calls the program, which is over if an error gets out of it. The stack pointer
+	// is not saved here: each function restores it, also after calls that ended early,
+	// and reading it takes longer than a call.
 	function call(use) {
 		check_running();
-		const top = wasm.stack.value;
 		nested++;
 		try {
 			return use();
@@ -151,7 +158,6 @@ const glue_call str = `
 			throw error;
 		} finally {
 			nested--;
-			wasm.stack.value = top;
 			flush();
 		}
 	}
@@ -331,11 +337,17 @@ const glue_give str = `
 `
 
 const glue_keep str = `
-	// Makes room on the stack for the addresses of arguments. The collector looks
-	// for them there while others are allocated.
-	function room(count) {
-		wasm.stack.value -= (count * 4 + 15) & ~15;
-		return wasm.stack.value;
+	// Passes use the address of room on the stack for the addresses of arguments.
+	// The collector looks for them there while others are allocated.
+	function with_room(count, use) {
+		const top = wasm.stack.value;
+		const places = top - ((count * 4 + 15) & ~15);
+		wasm.stack.value = places;
+		try {
+			return use(places);
+		} finally {
+			wasm.stack.value = top;
+		}
 	}
 
 	function keep(place, data) {
@@ -412,6 +424,44 @@ const glue_objects str = `
 	function forget(at) {
 		values[at] = null;
 		unused.push(at);
+	}
+`
+
+const glue_callbacks str = `
+	// Functions of the program that JavaScript has. The program keeps what one
+	// refers to at a place, until JavaScript has freed the function.
+	const unused_places = [];
+	let places = 0;
+
+	const dropped = new FinalizationRegistry(({ known, key, made, place }) => {
+		if (known.get(key) === made) {
+			known.delete(key);
+		}
+		wasm.baf_keep(place, 0);
+		unused_places.push(place);
+	});
+
+	// Returns a function that turns the code and environment of the program's
+	// functions of one type into JavaScript functions. While JavaScript has that of
+	// a function, it gets the same one again, so that it can remove a listener.
+	function callbacks(make) {
+		const known = new Map();
+		return (code, env) => {
+			if (code === 0) {
+				return null;
+			}
+			const key = code * 2 ** 32 + (env >>> 0);
+			let callback = known.get(key)?.deref();
+			if (!callback) {
+				callback = make(code, env);
+				const made = new WeakRef(callback);
+				const place = unused_places.pop() ?? places++;
+				wasm.baf_keep(place, env);
+				known.set(key, made);
+				dropped.register(callback, { known, key, made, place });
+			}
+			return callback;
+		};
 	}
 `
 
@@ -511,13 +561,23 @@ fn is_data(kind str) bool {
 	return kind == "str" || kind == "bytes"
 }
 
+// Reports whether a value is a function of the program, with the number of its type.
+fn is_callback(kind str) bool {
+	return strings.has_prefix(kind, "fn")
+}
+
 fn returns_data(func codegen.JsFunc) bool {
 	return is_data(func.result)
 }
 
+// Reports whether WebAssembly returns two values for the result.
+fn returns_pair(func codegen.JsFunc) bool {
+	return is_data(func.result) || is_callback(func.result)
+}
+
 // Returns the names of the parameters that stand for a value in WebAssembly.
 fn raw_names(kind str, i i64) []str {
-	if is_data(kind) {
+	if is_data(kind) || is_callback(kind) {
 		return []str{fmt.sprintf("p%d", i), fmt.sprintf("n%d", i)}
 	}
 	return []str{fmt.sprintf("p%d", i)}
@@ -526,6 +586,9 @@ fn raw_names(kind str, i i64) []str {
 // Returns the JavaScript value for what the program passes.
 fn js_value(kind str, raw []str) str {
 	at := raw[0]
+	if is_callback(kind) {
+		return fmt.sprintf("callback_%s(%s, %s)", kind[2:], at, raw[1])
+	}
 	switch kind {
 	case "str":
 		return fmt.sprintf("text(%s, %s)", at, raw[1])
@@ -641,11 +704,22 @@ fn code_glue(func codegen.JsFunc) str {
 	return fmt.sprintf("const js_%s = %s(%s) => (\n\t%s\n);\n", func.name, mark, strings.join(names, ", "), func.code)
 }
 
-// Returns the function that JavaScript calls for one of the program. It checks
-// the arguments first, so that a wrong one does not end the program.
 fn export_glue(func codegen.JsFunc) str {
+	return fmt.sprintf("\t\t%s: %s,\n", func.name, entry_glue(func, nil))
+}
+
+// Returns what makes the JavaScript functions for one type of the program's.
+fn callback_glue(func codegen.JsFunc, number i64) str {
+	made := strings.replace(entry_glue(func, []str{"code", "env"}), "\n\t", "\n")
+	return fmt.sprintf("\tconst callback_%d = callbacks((code, env) => %s);\n", number, made)
+}
+
+// Returns the function that JavaScript calls for one of the program, which gets
+// first in front of the arguments. It checks those before the call, so that a
+// wrong one does not end the program.
+fn entry_glue(func codegen.JsFunc, first []str) str {
 	var names []str
-	var args []str
+	args := slices.clone(first)
 	checks := ""
 	places := 0
 	for i, kind := range func.params {
@@ -669,27 +743,27 @@ fn export_glue(func codegen.JsFunc) str {
 	}
 	call := fmt.sprintf("%s(%s)", target, strings.join(args, ", "))
 	if places > 0 {
-		call = fmt.sprintf("{\n\t\t\t\tconst places = room(%d);\n\t\t\t\treturn %s;\n\t\t\t}", places, call)
+		call = fmt.sprintf("with_room(%d, (places) => %s)", places, call)
 	}
 	if func.is_async {
 		read := "() => {}"
-		if is_data(func.result) {
+		if returns_pair(func) {
 			read = "([p, n]) => " + js_value(func.result, []str{"p", "n"})
 		} else if func.result != "void" {
 			read = "(p) => " + js_value(func.result, []str{"p"})
 		}
 		return fmt.sprintf(
-			"\t\t%s: async (%s) => {\n%s\t\t\treturn run(() => %s, %s);\n\t\t},\n",
-			func.name, strings.join(names, ", "), checks, call, read,
+			"async (%s) => {\n%s\t\t\treturn run(() => %s, %s);\n\t\t}",
+			strings.join(names, ", "), checks, call, read,
 		)
 	}
 	call = fmt.sprintf("call(() => %s)", call)
-	if is_data(func.result) {
+	if returns_pair(func) {
 		call = fmt.sprintf("const [p, n] = %s;\n\t\t\treturn %s", call, js_value(func.result, []str{"p", "n"}))
 	} else if func.result != "void" {
 		call = fmt.sprintf("const p = %s;\n\t\t\treturn %s", call, js_value(func.result, []str{"p"}))
 	}
-	return fmt.sprintf("\t\t%s: (%s) => {\n%s\t\t\t%s;\n\t\t},\n", func.name, strings.join(names, ", "), checks, call)
+	return fmt.sprintf("(%s) => {\n%s\t\t\t%s;\n\t\t}", strings.join(names, ", "), checks, call)
 }
 
 fn web_glue(module str, js codegen.JsInterface) str {
@@ -732,7 +806,8 @@ fn web_glue(module str, js codegen.JsInterface) str {
 		add(glue_fetch)
 	}
 	calls_js := len(js.imports) + len(js.std) > 0
-	all := slices.concat(js.imports, js.std, js.exports)
+	entries := slices.concat(js.exports, js.callbacks)
+	all := slices.concat(js.imports, js.std, entries)
 	if slices.contains_func(all, func => func.result == "str" || slices.contains(func.params, "str")) {
 		range_start := fmt.sprintf("%d", js.constants_start)
 		range_end := fmt.sprintf("%d", js.constants_end)
@@ -742,7 +817,7 @@ fn web_glue(module str, js codegen.JsInterface) str {
 		add(glue_objects)
 	}
 	kept := false
-	for _, func := range js.exports {
+	for _, func := range entries {
 		kept = kept || slices.contains_func(func.params, is_data)
 	}
 	if kept || calls_js {
@@ -756,6 +831,12 @@ fn web_glue(module str, js codegen.JsInterface) str {
 		if slices.contains_func(js.imports, returns_data) || slices.contains_func(js.std, returns_data) {
 			add("\tconst give_all = (data) => [give(data), data.length];\n")
 		}
+	}
+	if len(js.callbacks) > 0 {
+		add(glue_callbacks)
+	}
+	for i, func := range js.callbacks {
+		add(callback_glue(func, i))
 	}
 	given := slices.filter(js.imports, func => func.code == "")
 	if len(given) > 0 {
@@ -793,7 +874,7 @@ fn web_glue(module str, js codegen.JsInterface) str {
 		add(export_glue(func))
 	}
 	add("\t};\n}\n")
-	if calls_js || len(js.exports) > 0 {
+	if calls_js || len(entries) > 0 {
 		add(glue_values)
 	}
 	own := slices.filter(js.imports, func => func.code != "")

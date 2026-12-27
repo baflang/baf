@@ -15,7 +15,9 @@ import (
 // A function that JavaScript has, or that it can call.
 pub type JsFunc struct {
 	pub name     str
-	pub params   []str // how JavaScript sees them, see sema.js_kind
+	// How JavaScript sees them, see sema.js_kind. "fn2" is a function like the
+	// callback with that number.
+	pub params   []str
 	pub names    []str // of the parameters
 	pub result   str
 	// Whether the program waits for a promise of the function, or JavaScript for one of the program.
@@ -30,6 +32,7 @@ pub type JsInterface struct {
 	pub runtime         []str // those that only std/runtime calls
 	pub std             []JsFunc // those of the rest of the standard library, which the glue code has too
 	pub exports         []JsFunc
+	pub callbacks       []JsFunc // one for each type of functions that JavaScript gets
 	pub waits           bool // whether calls can wait for promises
 	// The range of addresses whose strings never change.
 	pub constants_start i64
@@ -40,22 +43,66 @@ fn (g *Generator) is_web() bool {
 	return g.arch == .wasm32
 }
 
-fn js_signature(func *syntax.FuncDecl, sig *sema.FuncSig) JsFunc {
+fn (g *Generator) js_signature(func *syntax.FuncDecl, sig *sema.FuncSig) JsFunc {
+	params := []str{}
+	for i, ty := range sig.params {
+		params = append(params, g.js_shape(ty, i < len(func.params) && func.params[i].is_async))
+	}
 	return JsFunc{
-		name: func.name, params: slices.map(sig.params, t => sema.js_kind(t)), result: sema.js_kind(sig.result),
+		name: func.name, params: params, result: g.js_shape(sig.result, false),
 		is_async: func.is_async, code: func.js_code, names: slices.map(func.params, param => param.name),
 	}
 }
 
+// Returns the kind of a value, with a number for the type of a function.
+fn (g *Generator) js_shape(ty *sema.Type, is_async bool) str {
+	kind := sema.js_kind(ty)
+	if kind == "fn" {
+		return fmt.sprintf("fn%d", g.js_callback(ty, is_async))
+	}
+	return kind
+}
+
+// Returns the number of a type of functions that JavaScript gets. Such a
+// function goes there as its code and environment, and JavaScript calls it with
+// both in front of the arguments. An async one can wait.
+fn (g *Generator) js_callback(ty *sema.Type, is_async bool) i64 {
+	params := slices.map(ty.func_params, param => g.js_shape(param, false))
+	result := g.js_shape(ty.func_result, false)
+	for i, known := range g.js.callbacks {
+		if slices.equal(known.params, params) && known.result == result && known.is_async == is_async {
+			return i
+		}
+	}
+	number := len(g.js.callbacks)
+	name := fmt.sprintf("baf_callback_%d", number)
+	g.js.callbacks = append(g.js.callbacks, JsFunc{name: name, params: params, result: result, is_async: is_async})
+	pair := []*ir.Type{g.ptr_ty, g.ptr_ty}
+	types := g.js_type(ty.func_params, ty.func_result)
+	entry := g.mod.add_function(
+		"js.callback." + name, ir.function_type(types.result(), slices.concat(pair, types.params())), .external,
+	)
+	g.set_string_attr(entry, wasm.export_attribute, name)
+	g.apart(() => {
+		g.js_entry(entry, 2, ty.func_params, ty.func_result, is_async, args => {
+			args = slices.concat([]*ir.Value{entry.param(1)}, args)
+			return g.b.call_ptr(g.closure_code_type(ty.func_params, ty.func_result), entry.param(0), args, "")
+		})
+	})
+	return number
+}
+
 // Returns the types that JavaScript passes for a value: a string and a slice of
-// bytes are their address and length, a 64-bit integer is a float, and a
-// js.Value is its number.
+// bytes are their address and length, a 64-bit integer is a float, a js.Value is
+// its number, and a function is its code and environment.
 fn (g *Generator) js_types(ty *sema.Type) []*ir.Type {
 	switch sema.js_kind(ty) {
 	case "void":
 		return nil
 	case "str", "bytes":
 		return []*ir.Type{g.ptr_ty, g.i32_ty}
+	case "fn":
+		return []*ir.Type{g.ptr_ty, g.ptr_ty}
 	case "ptr":
 		return []*ir.Type{g.ptr_ty}
 	case "i64", "u64", "f64":
@@ -88,6 +135,8 @@ fn (g *Generator) to_js(value *ir.Value, ty *sema.Type) []*ir.Value {
 	switch sema.js_kind(ty) {
 	case "str", "bytes":
 		return []*ir.Value{b.extract(value, 0, ""), b.trunc(b.extract(value, 1, ""), g.i32_ty, "")}
+	case "fn":
+		return []*ir.Value{b.extract(value, 0, ""), b.extract(value, 1, "")}
 	case "i64":
 		return []*ir.Value{b.signed_to_float(value, g.f64_ty, "")}
 	case "u64":
@@ -151,7 +200,7 @@ fn (g *Generator) js_import(func *syntax.FuncDecl, sig *sema.FuncSig) *ir.Value 
 	if is_std {
 		owner = "baf"
 	}
-	named := js_signature(func, sig)
+	named := g.js_signature(func, sig)
 	if func.js_code != "" {
 		// Other packages can have functions with the same name.
 		named.name = fmt.sprintf("%s_%d", func.name, sig.pkg)
@@ -222,11 +271,22 @@ fn (g *Generator) js_export(func *syntax.FuncDecl) void {
 	}
 	entry := g.mod.add_function(name, g.js_type(sig.params, sig.result), .external)
 	g.set_string_attr(entry, wasm.export_attribute, func.name)
-	g.js.exports = append(g.js.exports, js_signature(func, sig))
+	g.js.exports = append(g.js.exports, g.js_signature(func, sig))
+	g.js_entry(entry, 0, sig.params, sig.result, func.is_async, args => {
+		return g.b.call(g.func(func), g.add_location(func, args, nil), "")
+	})
+}
+
+// Generates a function that JavaScript calls: it converts the parameters from the
+// one at first on, passes them to call, and returns what that does.
+fn (g *Generator) js_entry(
+	entry *ir.Value, first i64, params []*sema.Type, returned *sema.Type, is_async bool,
+	call fn([]*ir.Value) *ir.Value,
+) void {
 	g.b.at_end(g.ctx.add_block(entry, "entry"))
 	var args []*ir.Value
-	at := 0
-	for _, ty := range sig.params {
+	at := first
+	for _, ty := range params {
 		count := len(g.js_types(ty))
 		parts := make([]*ir.Value, count)
 		for i := range parts {
@@ -235,17 +295,21 @@ fn (g *Generator) js_export(func *syntax.FuncDecl) void {
 		at += count
 		args = append(args, g.from_js(parts, ty))
 	}
-	result := g.b.call(g.func(func), g.add_location(func, args, nil), "")
+	result := call(args)
 	var parts []*ir.Value
-	if !sig.result.is_void() {
-		parts = g.to_js(result, sig.result)
+	if !returned.is_void() {
+		parts = g.to_js(result, returned)
 	}
-	if func.is_async {
+	if is_async {
 		data := g.nil_ptr
-		if len(parts) == 2 {
+		switch sema.js_kind(returned) {
+		case "str", "bytes":
 			data = parts[0]
-		} else if sema.js_kind(sig.result) == "value" {
+		case "fn":
+			data = parts[1]
+		case "value":
 			data = result
+		default:
 		}
 		g.end_js_call(entry, data)
 	}
@@ -362,6 +426,9 @@ fn (g *Generator) seal() void {
 	if len(g.js.imports) + len(g.js.std) > 0 {
 		export("baf_web_fail", "baf_fail")
 	}
+	if len(g.js.callbacks) > 0 {
+		export("baf_web_keep_callback", "baf_keep")
+	}
 	if g.js.waits {
 		export("baf_web_begin", "baf_begin")
 		export("baf_web_release", "baf_release")
@@ -390,7 +457,7 @@ fn (g *Generator) passes_data() bool {
 		return true // for the text of an error
 	}
 	is_data := (kind str) bool => kind == "str" || kind == "bytes"
-	for _, func := range g.js.exports {
+	for _, func := range slices.concat(g.js.exports, g.js.callbacks) {
 		for _, kind := range func.params {
 			if is_data(kind) {
 				return true
