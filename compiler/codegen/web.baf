@@ -16,18 +16,24 @@ import (
 pub type JsFunc struct {
 	pub name     str
 	pub params   []str // how JavaScript sees them, see sema.js_kind
+	pub names    []str // of the parameters
 	pub result   str
 	// Whether the program waits for a promise of the function, or JavaScript for one of the program.
 	pub is_async bool
+	// The expression that the function is, if the program has it.
+	pub code     str
 }
 
 // The functions that the glue code has to connect.
 pub type JsInterface struct {
-	pub imports []JsFunc // of the program
-	pub runtime []str // those that only std/runtime calls
-	pub std     []JsFunc // those of the rest of the standard library, which the glue code has too
-	pub exports []JsFunc
-	pub waits   bool // whether calls can wait for promises
+	pub imports         []JsFunc // of the program
+	pub runtime         []str // those that only std/runtime calls
+	pub std             []JsFunc // those of the rest of the standard library, which the glue code has too
+	pub exports         []JsFunc
+	pub waits           bool // whether calls can wait for promises
+	// The range of addresses whose strings never change.
+	pub constants_start i64
+	pub constants_end   i64
 }
 
 fn (g *Generator) is_web() bool {
@@ -37,12 +43,13 @@ fn (g *Generator) is_web() bool {
 fn js_signature(func *syntax.FuncDecl, sig *sema.FuncSig) JsFunc {
 	return JsFunc{
 		name: func.name, params: slices.map(sig.params, t => sema.js_kind(t)), result: sema.js_kind(sig.result),
-		is_async: func.is_async,
+		is_async: func.is_async, code: func.js_code, names: slices.map(func.params, param => param.name),
 	}
 }
 
 // Returns the types that JavaScript passes for a value: a string and a slice of
-// bytes are their address and length, and a 64-bit integer is a float.
+// bytes are their address and length, a 64-bit integer is a float, and a
+// js.Value is its number.
 fn (g *Generator) js_types(ty *sema.Type) []*ir.Type {
 	switch sema.js_kind(ty) {
 	case "void":
@@ -89,6 +96,9 @@ fn (g *Generator) to_js(value *ir.Value, ty *sema.Type) []*ir.Value {
 		return []*ir.Value{b.sext(value, g.i32_ty, "")}
 	case "bool", "u8", "u16":
 		return []*ir.Value{b.zext(value, g.i32_ty, "")}
+	case "value":
+		number := g.extern_func("baf_web_value_number", g.i32_ty, []*ir.Type{g.ptr_ty})
+		return []*ir.Value{b.call(number, []*ir.Value{value}, "")}
 	default:
 		return []*ir.Value{value}
 	}
@@ -113,6 +123,9 @@ fn (g *Generator) from_js(parts []*ir.Value, ty *sema.Type) *ir.Value {
 		return b.float_to_unsigned(parts[0], t, "")
 	case "bool", "i8", "i16", "u8", "u16":
 		return b.trunc(parts[0], t, "")
+	case "value":
+		make_value := g.extern_func("baf_web_value", g.ptr_ty, []*ir.Type{g.ptr_ty, g.i32_ty})
+		return b.call(make_value, []*ir.Value{g.type_desc(ty.elem), parts[0]}, "")
 	default:
 		return parts[0]
 	}
@@ -132,12 +145,18 @@ fn (g *Generator) add_js_import(name str, ty *ir.Type) *ir.Value {
 // program waits.
 fn (g *Generator) js_import(func *syntax.FuncDecl, sig *sema.FuncSig) *ir.Value {
 	is_runtime := g.is_std_runtime(sig.pkg)
-	is_std := g.res.packages[sig.pkg].std_path != ""
+	// The glue code has other functions of the standard library itself.
+	is_std := g.res.packages[sig.pkg].std_path != "" && func.js_code == ""
 	owner := "js"
 	if is_std {
 		owner = "baf"
 	}
-	name := owner + "." + func.name
+	named := js_signature(func, sig)
+	if func.js_code != "" {
+		// Other packages can have functions with the same name.
+		named.name = fmt.sprintf("%s_%d", func.name, sig.pkg)
+	}
+	name := owner + "." + named.name
 	params := slices.map(sig.params, t => g.ir_type(t))
 	ty := g.js_type(sig.params, sig.result)
 	first := ty
@@ -158,9 +177,9 @@ fn (g *Generator) js_import(func *syntax.FuncDecl, sig *sema.FuncSig) *ir.Value 
 		second = g.add_js_import(name + ".result", ir.function_type(ty.result(), []*ir.Type{g.i32_ty}))
 	}
 	if !is_std {
-		g.js.imports = append(g.js.imports, js_signature(func, sig))
+		g.js.imports = append(g.js.imports, named)
 	} else if !is_runtime {
-		g.js.std = append(g.js.std, js_signature(func, sig))
+		g.js.std = append(g.js.std, named)
 	}
 	g.apart(() => {
 		g.b.at_end(g.ctx.add_block(thunk, "entry"))
@@ -225,6 +244,8 @@ fn (g *Generator) js_export(func *syntax.FuncDecl) void {
 		data := g.nil_ptr
 		if len(parts) == 2 {
 			data = parts[0]
+		} else if sema.js_kind(sig.result) == "value" {
+			data = result
 		}
 		g.end_js_call(entry, data)
 	}
@@ -381,7 +402,9 @@ fn (g *Generator) passes_data() bool {
 
 // Writes a WebAssembly module.
 pub fn (g *Generator) write_wasm(path str, strip bool) bool {
-	data, used := wasm.write(g.mod, !strip)
+	data, used, constants_start, constants_end := wasm.write(g.mod, !strip)
+	g.js.constants_start = constants_start
+	g.js.constants_end = constants_end
 	os.write_file(path, data, 0x1b6) catch err {
 		return g.fail(fmt.sprintf("cannot write '%s': %s", path, err.error()))
 	}

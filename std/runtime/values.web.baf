@@ -1,0 +1,100 @@
+// Values that only JavaScript has, such as objects and functions. The glue code
+// keeps them in a list, and the program refers to them by their number there. A
+// js.Value holds one. When the collector finds that it is not in use any more, it
+// takes the value off the list, so that JavaScript can free it.
+
+import "unsafe"
+
+// Takes the value with this number off the list.
+extern "js" runtime fn forget(number i32) void
+
+const min_js_value_limit u64 = 16384
+// About how many objects to trace for each new value past the limit.
+const js_value_work u64 = 256
+
+// The addresses of the js.Value for each number, or 0. The collector does not
+// look for references here.
+var js_values u64
+var js_value_room u64
+var js_value_count u64
+// With this many, it is time to collect: the heap may hardly grow, but JavaScript
+// cannot free them otherwise.
+var js_value_limit u64 = min_js_value_limit
+// The address of forget_js_values once there are any. Other programs do not need its code.
+var js_value_forgetter u64
+
+runtime fn js_value_entry(number u64) *u64 {
+	return unsafe.ref_from<u64>(js_values + number * 8)
+}
+
+// Returns a new js.Value, whose type this is, for a number. 0 is null and undefined.
+extern runtime fn baf_web_value(desc *TypeDesc, number i32) *u8 {
+	if number == 0 {
+		return nil
+	}
+	at := u64(number)
+	if js_value_count >= js_value_limit {
+		target := u64(0)
+		if !advance_to(&target) {
+			_ = drain_mark_queue(true, 0, js_value_work)
+		}
+	}
+	value := baf_gc_alloc(desc)
+	*unsafe.ref_from<i32>(address_of(value)) = number
+	if at >= js_value_room {
+		grow_js_values(at)
+	}
+	*js_value_entry(at) = address_of(value)
+	js_value_count++
+	return value
+}
+
+extern runtime fn baf_web_value_number(value *u8) i32 {
+	if value == nil {
+		return 0
+	}
+	return *unsafe.ref_from<i32>(address_of(value))
+}
+
+runtime fn grow_js_values(number u64) void {
+	room := larger(js_value_room * 2, 512)
+	for room <= number {
+		room *= 2
+	}
+	mapped := baf_web_syscall_9(0, room * 8, 0, 0)
+	if mapped < 0 {
+		fail_fatally("out of memory for the numbers of JavaScript values")
+	}
+	for i := u64(0); i < js_value_room; i++ {
+		*unsafe.ref_from<u64>(u64(mapped) + i * 8) = *js_value_entry(i)
+	}
+	if js_values != 0 {
+		_ = baf_web_syscall_11(js_values, js_value_room * 8)
+	}
+	js_values = u64(mapped)
+	js_value_room = room
+	js_value_forgetter = unsafe.func_addr(forget_js_values)
+}
+
+// Runs once everything in use is marked, and before the rest is swept.
+runtime fn release_js_values() void {
+	if js_value_forgetter != 0 {
+		unsafe.func_from<fn() void>(js_value_forgetter, 0)()
+	}
+}
+
+runtime fn forget_js_values() void {
+	for i := u64(1); i < js_value_room; i++ {
+		entry := js_value_entry(i)
+		if *entry == 0 {
+			continue
+		}
+		s := unsafe.from_addr<Span>(find_page(*entry)).ref()
+		if !s.is_kept(s.slot_of(*entry)) {
+			*entry = 0
+			js_value_count--
+			forget(i32(i))
+		}
+	}
+	js_value_limit = larger(js_value_count * 2, min_js_value_limit)
+}

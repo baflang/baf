@@ -28,7 +28,7 @@ async function compile() {
 
 const node = globalThis.process?.getBuiltinModule?.("node:fs");
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 // Loads the program and runs its main function. The result has the functions
 // that it exports.
@@ -345,20 +345,73 @@ const glue_keep str = `
 	}
 `
 
-const glue_attempt str = `
-	// Calls a JavaScript function. An error that it throws becomes a panic once
-	// this has returned.
-	function attempt(use, nothing) {
-		try {
-			return use();
-		} catch (error) {
-			if (ended || error instanceof WebAssembly.Exception) {
-				throw error;
-			}
-			const text = encoder.encode(String(error) || "an error without a text");
-			wasm.baf_fail(give(text), text.length);
-			return nothing;
+const glue_failed str = `
+	// Keeps an error that a JavaScript function threw. It becomes a panic once the
+	// function has returned nothing.
+	function failed(error, nothing) {
+		if (ended || error instanceof WebAssembly.Exception) {
+			throw error;
 		}
+		const text = encoder.encode(String(error) || "an error without a text");
+		wasm.baf_fail(give(text), text.length);
+		return nothing;
+	}
+`
+
+// Decoding a string takes far longer than calling a function, so that most calls
+// should not have to. Up to 16 characters, a loop is faster than the decoder.
+const glue_text str = `
+	const constant_texts = new Map();
+
+	// Reads a string of the program. Those in its code are only decoded once.
+	function text(address, count) {
+		address >>>= 0;
+		const is_constant = address >= CONSTANTS_START && address < CONSTANTS_END && count <= 256;
+		if (is_constant) {
+			const known = constant_texts.get(address);
+			if (known !== undefined && known.count === count) {
+				return known.text;
+			}
+		}
+		const data = bytes();
+		let out = "";
+		let at = 0;
+		if (count <= 16) {
+			while (at < count && data[address + at] < 128) {
+				out += String.fromCharCode(data[address + at++]);
+			}
+		}
+		if (at < count) {
+			out = decoder.decode(data.subarray(address, address + count));
+		}
+		if (is_constant) {
+			if (constant_texts.size >= 4096) {
+				constant_texts.clear();
+			}
+			constant_texts.set(address, { count, text: out });
+		}
+		return out;
+	}
+`
+
+const glue_objects str = `
+	// Values that the program refers to by their place here. The first stands for
+	// null and undefined.
+	const values = [null];
+	const unused = [];
+
+	function refer(value) {
+		if (value === null || value === undefined) {
+			return 0;
+		}
+		const at = unused.length ? unused.pop() : values.length;
+		values[at] = value;
+		return at;
+	}
+
+	function forget(at) {
+		values[at] = null;
+		unused.push(at);
 	}
 `
 
@@ -475,7 +528,7 @@ fn js_value(kind str, raw []str) str {
 	at := raw[0]
 	switch kind {
 	case "str":
-		return fmt.sprintf("decoder.decode(bytes().subarray(%s >>> 0, (%s >>> 0) + %s))", at, at, raw[1])
+		return fmt.sprintf("text(%s, %s)", at, raw[1])
 	case "bytes":
 		return fmt.sprintf("bytes().slice(%s >>> 0, (%s >>> 0) + %s)", at, at, raw[1])
 	case "bool":
@@ -484,6 +537,8 @@ fn js_value(kind str, raw []str) str {
 		return at + " >>> 0"
 	case "i64", "u64":
 		return fmt.sprintf("exact(%s)", at)
+	case "value":
+		return fmt.sprintf("values[%s]", at)
 	default:
 		return at
 	}
@@ -514,6 +569,8 @@ fn checked_value(kind str, value str) str {
 		return fmt.sprintf("integer(%s, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER)", value)
 	case "str":
 		return fmt.sprintf("string(%s)", value)
+	case "value":
+		return fmt.sprintf("refer(%s)", value)
 	default:
 		return fmt.sprintf("binary(%s)", value)
 	}
@@ -529,7 +586,9 @@ fn import_glue(func codegen.JsFunc, is_std bool) str {
 		args = append(args, js_value(kind, raw))
 	}
 	call := fmt.sprintf("%s(%s)", func.name, strings.join(args, ", "))
-	if !is_std {
+	if func.code != "" {
+		call = "js_" + call
+	} else if !is_std {
 		call = "found." + call
 	}
 	out := ""
@@ -538,23 +597,48 @@ fn import_glue(func codegen.JsFunc, is_std bool) str {
 		nothing = "[0, 0]"
 	}
 	if func.is_async {
-		out = fmt.sprintf("\t\t%s: (%s) => attempt(() => hold(%s), 0),\n", func.name, strings.join(params, ", "), call)
+		out = import_function(func.name, params, fmt.sprintf("return hold(%s)", call), "0")
 		call = "take(handle)"
 		params = []str{"handle"}
-	}
-	body := ""
-	if func.result == "void" {
-		body = fmt.sprintf("void %s", call)
-	} else if is_data(func.result) {
-		body = fmt.sprintf("give_all(%s)", checked_value(func.result, call))
-	} else {
-		body = checked_value(func.result, call)
 	}
 	name := func.name
 	if func.is_async {
 		name = "\"" + name + ".result\""
 	}
-	return out + fmt.sprintf("\t\t%s: (%s) => attempt(() => %s, %s),\n", name, strings.join(params, ", "), body, nothing)
+	if func.result == "void" {
+		return out + import_function(name, params, call, "")
+	}
+	call = checked_value(func.result, call)
+	if is_data(func.result) {
+		call = fmt.sprintf("give_all(%s)", call)
+	}
+	return out + import_function(name, params, "return " + call, nothing)
+}
+
+fn import_function(name str, params []str, body str, nothing str) str {
+	if nothing != "" {
+		nothing = ", " + nothing
+	}
+	return fmt.sprintf(
+		"\t\t%s: (%s) => {\n\t\t\ttry {\n\t\t\t\t%s;\n\t\t\t} catch (error) {\n\t\t\t\treturn failed(error%s);\n\t\t\t}\n\t\t},\n",
+		name, strings.join(params, ", "), body, nothing,
+	)
+}
+
+// Returns a function with JavaScript of the program.
+fn code_glue(func codegen.JsFunc) str {
+	names := slices.clone(func.names)
+	for i, name := range names {
+		if name == "_" {
+			names[i] = fmt.sprintf("_%d", i)
+		}
+	}
+	mark := ""
+	if func.is_async {
+		mark = "async "
+	}
+	// The code can end with a comment.
+	return fmt.sprintf("const js_%s = %s(%s) => (\n\t%s\n);\n", func.name, mark, strings.join(names, ", "), func.code)
 }
 
 // Returns the function that JavaScript calls for one of the program. It checks
@@ -567,6 +651,10 @@ fn export_glue(func codegen.JsFunc) str {
 	for i, kind := range func.params {
 		name := fmt.sprintf("p%d", i)
 		names = append(names, name)
+		if kind == "value" {
+			args = append(args, checked_value(kind, name))
+			continue
+		}
 		checks += fmt.sprintf("\t\t\t%s = %s;\n", name, checked_value(kind, name))
 		if is_data(kind) {
 			args = append(args, fmt.sprintf("keep(places + %d, %s)", places * 4, name), name + ".length")
@@ -644,6 +732,15 @@ fn web_glue(module str, js codegen.JsInterface) str {
 		add(glue_fetch)
 	}
 	calls_js := len(js.imports) + len(js.std) > 0
+	all := slices.concat(js.imports, js.std, js.exports)
+	if slices.contains_func(all, func => func.result == "str" || slices.contains(func.params, "str")) {
+		range_start := fmt.sprintf("%d", js.constants_start)
+		range_end := fmt.sprintf("%d", js.constants_end)
+		add(strings.replace(strings.replace(glue_text, "CONSTANTS_START", range_start), "CONSTANTS_END", range_end))
+	}
+	if slices.contains_func(all, func => func.result == "value" || slices.contains(func.params, "value")) {
+		add(glue_objects)
+	}
 	kept := false
 	for _, func := range js.exports {
 		kept = kept || slices.contains_func(func.params, is_data)
@@ -655,18 +752,21 @@ fn web_glue(module str, js codegen.JsInterface) str {
 		add(glue_keep)
 	}
 	if calls_js {
-		add(glue_attempt)
+		add(glue_failed)
 		if slices.contains_func(js.imports, returns_data) || slices.contains_func(js.std, returns_data) {
 			add("\tconst give_all = (data) => [give(data), data.length];\n")
 		}
 	}
-	if len(js.imports) > 0 {
+	given := slices.filter(js.imports, func => func.code == "")
+	if len(given) > 0 {
 		add(glue_find)
 		add("\tconst found = {\n")
-		for _, func := range js.imports {
+		for _, func := range given {
 			add(fmt.sprintf("\t\t%s: find(\"%s\"),\n", func.name, func.name))
 		}
 		add("\t};\n\tif (missing.length) {\n\t\tthrow new Error(\"the program needs the JavaScript functions \" + missing.join(\", \"));\n\t}\n")
+	}
+	if len(js.imports) > 0 {
 		add("\tconst js = {\n")
 		for _, func := range js.imports {
 			add(import_glue(func, false))
@@ -695,6 +795,13 @@ fn web_glue(module str, js codegen.JsInterface) str {
 	add("\t};\n}\n")
 	if calls_js || len(js.exports) > 0 {
 		add(glue_values)
+	}
+	own := slices.filter(js.imports, func => func.code != "")
+	if len(own) > 0 {
+		add("\n// The JavaScript expressions in the program.\n")
+	}
+	for _, func := range own {
+		out.write_string(code_glue(func))
 	}
 	return out.string()
 }

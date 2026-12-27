@@ -144,7 +144,41 @@ const app = await start({ notify: (text) => console.log(text) });
 document.title = app.greet("Ada");
 ```
 
-These functions take and return numbers, `bool`, `str` and `[]u8`.
+These functions take and return numbers, `bool`, `str`, `[]u8` and `*js.Value`.
+
+A `*js.Value` is any JavaScript value, such as an element of the page. With `=`, the code of a
+JavaScript function is part of the program. It is an expression that can use the parameters and
+everything global:
+
+```baf title="app.baf"
+import "js"
+
+extern "js" fn create(tag str) *js.Value = "document.createElement(tag)"
+extern "js" fn set_text(element *js.Value, text str) void = "element.textContent = text"
+extern "js" fn append_to(parent *js.Value, child *js.Value) void = "parent.append(child)"
+extern "js" fn find(id str) *js.Value = "document.getElementById(id)"
+
+fn main() void {
+	list := find("list")
+	if list == nil {
+		return
+	}
+	for _, name := range []str{"Ada", "Grace"} {
+		item := create("li")
+		set_text(item, name)
+		append_to(list, item)
+	}
+}
+```
+
+This is the fastest way to use JavaScript. For code that runs rarely, the package `js` can also find
+things by name, without declarations:
+
+```baf
+js.global("document").get("body").set("className", js.string("dark"))
+```
+
+JavaScript can free a value once the program does not refer to it any more.
 
 With `async`, a function can wait. `http.get` uses `fetch` there, and JavaScript goes on
 until the promise that it gets has a value:
