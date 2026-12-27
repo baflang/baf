@@ -1,0 +1,213 @@
+// The client for the web, where programs have no connections of their own. The
+// fetch function of JavaScript sends the requests. It follows redirects, keeps
+// connections and decodes compressed bodies itself.
+
+import (
+	"errors"
+	"io"
+	"math"
+	"net/url"
+	"strconv"
+	"strings"
+	"task"
+	"time"
+	"unsafe"
+)
+
+// Whether the client sends requests with the fetch function of JavaScript
+// instead of its own connections.
+const uses_fetch bool = true
+
+// These are in the program's glue code, see glue.baf in the compiler.
+//
+// Sends a request. header has lines that end with "\r\n". Returns lines with the
+// number of the request, the address of the response and its head, or "error" and
+// why there is none.
+extern "js" async fn fetch_start(
+	method str, address str, header str, body []u8, has_body bool, follows bool, milliseconds f64,
+) str
+// Returns the next part of a response's body, or nothing at the end or after an error.
+extern "js" async fn fetch_read(id i32, milliseconds f64) []u8
+// Returns the error of a body, or an empty string.
+extern "js" fn fetch_error(id i32) str
+// Forgets a request. If its response has not ended, this stops it.
+extern "js" fn fetch_close(id i32) void
+
+extern runtime fn baf_task_unthreaded_deadline() i64
+
+// The error for a step that took too long.
+const fetch_timeout str = "timeout"
+
+// Returns the time until the deadline of the innermost scope, or 0 without one.
+fn milliseconds_left() f64 {
+	deadline := baf_task_unthreaded_deadline()
+	if deadline == 0 {
+		return 0
+	}
+	return math.max(f64(deadline - time.monotonic_now()) / 1000000, 1.0)
+}
+
+fn fetch_failure(text str) error {
+	if text != fetch_timeout {
+		return errors.new("http: " + text)
+	}
+	if err := task.check_canceled(); err != nil {
+		return err
+	}
+	return task.err_deadline_exceeded()
+}
+
+fn (c *Client) fetch(req *Request, deadline time.Time) (*Response, error) {
+	if c.dial != nil || c.tls_config != nil {
+		return nil, errors.new("http: dial and tls_config of a Client have no effect on the web")
+	}
+	var resp *Response
+	try within(deadline, () error => {
+		resp = try c.fetch_response(c.with_jar_cookies(req))
+		return nil
+	})
+	if c.jar != nil {
+		if cookies := resp.cookies(); len(cookies) > 0 {
+			c.jar.set_cookies(resp.request.url, cookies)
+		}
+	}
+	resp.body = with_deadline_body(resp.body, deadline)
+	return resp, nil
+}
+
+fn (c *Client) fetch_response(req *Request) (*Response, error) {
+	try task.check_canceled()
+	method := req.method
+	if method == "" {
+		method = method_get
+	}
+	header := &strings.Builder{}
+	for i := range req.header.len() {
+		e := req.header.entry(i)
+		if !valid_token(e.name) {
+			return nil, errors.new("http: invalid header field name " + quote(e.name))
+		}
+		if !valid_field_value(e.value) {
+			return nil, errors.new("http: invalid value for header field " + e.name)
+		}
+		_, _ = header.write_string(e.name + ":" + e.value + "\r\n")
+	}
+	var body []u8
+	if req.body != nil {
+		body = try io.read_all(req.body)
+		if req.content_length >= 0 && i64(len(body)) != req.content_length {
+			return nil, errors.new("http: request body does not have content_length bytes")
+		}
+	}
+	limit := start_limit(timeout_ns(c.response_header_timeout, default_response_header_timeout_seconds))
+	defer limit.end()
+	answer := fetch_start(
+		method, req.url.string(), header.string(), body, req.body != nil, c.max_redirects >= 0, milliseconds_left(),
+	)
+	id, rest, _ := strings.cut(answer, "\r\n")
+	if id == "error" {
+		return nil, name_timeout(fetch_failure(rest), "waiting for the response header")
+	}
+	address, head, _ := strings.cut(rest, "\r\n")
+	reader := &FetchBody{
+		id: i32(try strconv.atoi(id)), limit: size_limit(c.max_response_body_bytes, no_limit),
+		stall_ns: timeout_ns(c.stall_timeout, default_client_stall_timeout_seconds),
+	}
+	resp := &Response{body: reader, request: req, content_length: -1}
+	closes := false
+	parse_response_head(head, resp, &closes) catch err {
+		_ = reader.close()
+		return nil, err
+	}
+	resp.proto = ""
+	if final, err := url.parse(address); err == nil && address != req.url.string() {
+		resp.request = &Request{}
+		*resp.request = *req
+		resp.request.url = final
+	}
+	if method != method_head && (resp.status_code == status_no_content || resp.status_code == status_not_modified) {
+		resp.content_length = 0
+	} else if resp.header.get("content-encoding") == "" {
+		// Otherwise the length is that of the compressed body.
+		if values := resp.header.values("content-length"); len(values) > 0 {
+			if n, err := parse_content_length(values); err == nil {
+				resp.content_length = n
+			}
+		}
+	}
+	if method != method_head && resp.content_length > reader.limit {
+		_ = reader.close()
+		return nil, body_too_large(reader.limit)
+	}
+	return resp, nil
+}
+
+// The body of a response.
+type FetchBody struct {
+	id       i32
+	// What was received and not read yet.
+	rest     []u8
+	// How many more bytes the body can have.
+	limit    i64
+	stall_ns i64
+	is_done  bool
+	err      error
+}
+
+// Reads from the body, and waits for the network if nothing is there.
+pub fn (b *FetchBody) read(dst []u8) (i64, error) {
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	if len(b.rest) == 0 && b.err == nil {
+		b.receive()
+	}
+	if len(b.rest) == 0 {
+		return 0, b.err
+	}
+	n := copy(dst, b.rest)
+	b.rest = b.rest[n:]
+	return n, nil
+}
+
+fn (b *FetchBody) receive() void {
+	if err := task.check_canceled(); err != nil {
+		b.fail(err)
+		return
+	}
+	limit := start_limit(b.stall_ns)
+	defer limit.end()
+	b.rest = fetch_read(b.id, milliseconds_left())
+	if len(b.rest) == 0 {
+		b.err = io.eof()
+		if text := fetch_error(b.id); text != "" {
+			b.err = name_timeout(fetch_failure(text), "reading the response body")
+		}
+		b.fail(b.err)
+	} else if len(b.rest) > b.limit {
+		b.fail(body_too_large(b.limit))
+	} else {
+		b.limit -= len(b.rest)
+	}
+}
+
+fn (b *FetchBody) fail(err error) void {
+	b.rest = nil
+	b.err = err
+	b.finish()
+}
+
+fn (b *FetchBody) finish() void {
+	if !b.is_done {
+		b.is_done = true
+		fetch_close(b.id)
+	}
+}
+
+// Closes the body. This stops the response if it has not ended.
+pub fn (b *FetchBody) close() error {
+	if b.err == nil {
+		b.fail(errors.new("http: read on closed response body"))
+	}
+	return nil
+}

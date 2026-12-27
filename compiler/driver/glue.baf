@@ -43,6 +43,7 @@ export async function start(functions = {}, options = {}) {
 	const module = await (compiled ??= compile());
 	let wasm; // the exports of the module
 	let ended; // why the program cannot be called any more
+	let nested = 0; // how many calls the program is in that do not let it wait
 	let view = new Uint8Array(0);
 
 	// The memory, which moves when it grows.
@@ -137,19 +138,186 @@ const glue_sleep str = `
 const glue_call str = `
 	// Calls the program, which is over if an error gets out of it.
 	function call(use) {
+		check_running();
+		const top = wasm.stack.value;
+		nested++;
+		try {
+			return use();
+		} catch (error) {
+			// A panic can go on to Baf code that contains it.
+			if (!(error instanceof WebAssembly.Exception)) {
+				ended ??= error;
+			}
+			throw error;
+		} finally {
+			nested--;
+			wasm.stack.value = top;
+			flush();
+		}
+	}
+
+	function check_running() {
 		if (ended) {
 			throw new Error("the program has ended", { cause: ended });
 		}
-		const top = wasm.stack.value;
+	}
+`
+
+const glue_wait str = `
+	// Values that the program waits for, by handle. They can be promises.
+	const held = new Map();
+	let last_handle = 0;
+
+	function hold(value) {
+		last_handle = (last_handle + 1) | 0;
+		held.set(last_handle, { value });
+		return last_handle;
+	}
+
+	// Returns the value of a handle that settle has waited for.
+	function take(handle) {
+		const { value, failed } = held.get(handle);
+		held.delete(handle);
+		if (failed) {
+			throw value;
+		}
+		return value;
+	}
+
+	const settle = new WebAssembly.Suspending(async (handle) => {
+		const entry = held.get(handle);
 		try {
-			return use();
+			entry.value = await entry.value;
+		} catch (error) {
+			entry.value = error;
+			entry.failed = true;
+		}
+		if (ended) {
+			throw ended;
+		}
+	});
+
+	// Only JavaScript that waits for the program lets the program wait.
+	const can_wait = () => (nested === 0 ? 1 : 0);
+
+	// Calls a function of the program that can wait, on a stack of its own, and
+	// passes what it returns to read.
+	async function run(use, read) {
+		check_running();
+		const top = wasm.stack.value;
+		const outer = nested;
+		let place;
+		let result;
+		try {
+			place = wasm.baf_begin(top) >>> 0;
+			wasm.stack.value = place;
+			nested = 0;
+			result = use();
 		} catch (error) {
 			ended ??= error;
 			throw error;
 		} finally {
 			wasm.stack.value = top;
+			nested = outer;
+		}
+		try {
+			result = await result;
+		} catch (error) {
+			ended ??= error;
+			throw error;
+		} finally {
 			flush();
 		}
+		try {
+			return read(result);
+		} finally {
+			wasm.baf_release(place);
+		}
+	}
+`
+
+const glue_check_wait str = `
+	if (!WebAssembly.Suspending || !WebAssembly.promising) {
+		throw new Error("the program waits for promises, but this JavaScript engine lacks WebAssembly.Suspending");
+	}
+`
+
+const glue_timer str = `
+	const timer = (milliseconds) => hold(new Promise((resolve) => setTimeout(resolve, Math.ceil(milliseconds))));
+`
+
+const glue_fetch str = `
+	// HTTP requests of std/net/http, by number. An error is text, for the program
+	// to return.
+	const requests = new Map();
+	let last_request = 0;
+	const timed_out = "timeout";
+
+	// Waits for a step of a request, which fails if it takes too long. 0 is no limit.
+	async function step(request, milliseconds, use) {
+		const id = milliseconds && setTimeout(() => request.controller.abort(timed_out), Math.min(milliseconds, 2 ** 31 - 1));
+		try {
+			return await use();
+		} catch (error) {
+			if (error === timed_out || request.controller.signal.reason === timed_out) {
+				throw timed_out;
+			}
+			const cause = error?.cause?.message || error?.cause?.code;
+			throw String(error?.message ?? error) + (cause ? ": " + cause : "");
+		} finally {
+			clearTimeout(id);
+		}
+	}
+
+	// Returns lines with the number of the request, the address that it ended at,
+	// and the head of the response, or with "error" and why it failed.
+	async function fetch_start(method, address, header, body, has_body, follows, milliseconds) {
+		const request = { controller: new AbortController(), error: "" };
+		const lines = header.split("\r\n").filter(Boolean);
+		const headers = lines.map((line) => [line.slice(0, line.indexOf(":")), line.slice(line.indexOf(":") + 1)]);
+		let response;
+		try {
+			response = await step(request, milliseconds, () => fetch(address, {
+				method, headers, body: has_body ? body : undefined, redirect: follows ? "follow" : "manual",
+				signal: request.controller.signal,
+			}));
+			if (response.type === "opaqueredirect") {
+				throw "browsers do not show redirects to programs";
+			}
+		} catch (error) {
+			return "error\r\n" + (typeof error === "string" ? error : error.message);
+		}
+		request.reader = response.body?.getReader();
+		requests.set(++last_request, request);
+		const head = ["HTTP/1.1 " + response.status + " " + response.statusText];
+		response.headers.forEach((value, name) => head.push(name + ": " + value));
+		return [last_request, response.url || address, ...head, ""].join("\r\n");
+	}
+
+	// Returns the next bytes of a response, or none at its end or after an error.
+	async function fetch_read(id, milliseconds) {
+		const request = requests.get(id);
+		try {
+			while (request?.reader) {
+				const { done, value } = await step(request, milliseconds, () => request.reader.read());
+				if (done) {
+					break;
+				}
+				if (value.length) {
+					return value;
+				}
+			}
+		} catch (error) {
+			request.error = error;
+		}
+		return new Uint8Array(0);
+	}
+
+	const fetch_error = (id) => requests.get(id)?.error ?? "";
+
+	function fetch_close(id) {
+		requests.get(id)?.controller.abort();
+		requests.delete(id);
 	}
 `
 
@@ -178,19 +346,23 @@ const glue_keep str = `
 `
 
 const glue_attempt str = `
-	// Calls a JavaScript function. An error that it throws becomes a panic.
-	function attempt(use) {
+	// Calls a JavaScript function. An error that it throws becomes a panic once
+	// this has returned.
+	function attempt(use, nothing) {
 		try {
 			return use();
 		} catch (error) {
-			if (ended) {
+			if (ended || error instanceof WebAssembly.Exception) {
 				throw error;
 			}
-			const text = encoder.encode(String(error));
-			wasm.baf_throw(give(text), text.length);
+			const text = encoder.encode(String(error) || "an error without a text");
+			wasm.baf_fail(give(text), text.length);
+			return nothing;
 		}
 	}
+`
 
+const glue_find str = `
 	function find(name) {
 		const found = functions[name] ?? globalThis[name];
 		if (typeof found !== "function") {
@@ -274,7 +446,7 @@ const glue_run str = `
 	new BigUint64Array(wasm.memory.buffer, stack, words.length).set(words.map(BigInt));
 	wasm.stack.value = stack;
 	try {
-		call(() => wasm.baf_start(stack));
+		START;
 	} catch (error) {
 		if (error?.name !== "BafError" || error.code !== 0) {
 			throw error;
@@ -284,6 +456,10 @@ const glue_run str = `
 
 fn is_data(kind str) bool {
 	return kind == "str" || kind == "bytes"
+}
+
+fn returns_data(func codegen.JsFunc) bool {
+	return is_data(func.result)
 }
 
 // Returns the names of the parameters that stand for a value in WebAssembly.
@@ -344,7 +520,7 @@ fn checked_value(kind str, value str) str {
 }
 
 // Returns the function that WebAssembly calls for one that JavaScript has.
-fn import_glue(func codegen.JsFunc) str {
+fn import_glue(func codegen.JsFunc, is_std bool) str {
 	var params []str
 	var args []str
 	for i, kind := range func.params {
@@ -352,7 +528,20 @@ fn import_glue(func codegen.JsFunc) str {
 		params = append(params, ...raw)
 		args = append(args, js_value(kind, raw))
 	}
-	call := fmt.sprintf("found.%s(%s)", func.name, strings.join(args, ", "))
+	call := fmt.sprintf("%s(%s)", func.name, strings.join(args, ", "))
+	if !is_std {
+		call = "found." + call
+	}
+	out := ""
+	nothing := "0"
+	if is_data(func.result) {
+		nothing = "[0, 0]"
+	}
+	if func.is_async {
+		out = fmt.sprintf("\t\t%s: (%s) => attempt(() => hold(%s), 0),\n", func.name, strings.join(params, ", "), call)
+		call = "take(handle)"
+		params = []str{"handle"}
+	}
 	body := ""
 	if func.result == "void" {
 		body = fmt.sprintf("void %s", call)
@@ -361,7 +550,11 @@ fn import_glue(func codegen.JsFunc) str {
 	} else {
 		body = checked_value(func.result, call)
 	}
-	return fmt.sprintf("\t\t%s: (%s) => attempt(() => %s),\n", func.name, strings.join(params, ", "), body)
+	name := func.name
+	if func.is_async {
+		name = "\"" + name + ".result\""
+	}
+	return out + fmt.sprintf("\t\t%s: (%s) => attempt(() => %s, %s),\n", name, strings.join(params, ", "), body, nothing)
 }
 
 // Returns the function that JavaScript calls for one of the program. It checks
@@ -382,9 +575,25 @@ fn export_glue(func codegen.JsFunc) str {
 			args = append(args, name)
 		}
 	}
-	call := fmt.sprintf("wasm.%s(%s)", func.name, strings.join(args, ", "))
+	target := "wasm." + func.name
+	if func.is_async {
+		target = fmt.sprintf("WebAssembly.promising(wasm.%s)", func.name)
+	}
+	call := fmt.sprintf("%s(%s)", target, strings.join(args, ", "))
 	if places > 0 {
 		call = fmt.sprintf("{\n\t\t\t\tconst places = room(%d);\n\t\t\t\treturn %s;\n\t\t\t}", places, call)
+	}
+	if func.is_async {
+		read := "() => {}"
+		if is_data(func.result) {
+			read = "([p, n]) => " + js_value(func.result, []str{"p", "n"})
+		} else if func.result != "void" {
+			read = "(p) => " + js_value(func.result, []str{"p"})
+		}
+		return fmt.sprintf(
+			"\t\t%s: async (%s) => {\n%s\t\t\treturn run(() => %s, %s);\n\t\t},\n",
+			func.name, strings.join(names, ", "), checks, call, read,
+		)
 	}
 	call = fmt.sprintf("call(() => %s)", call)
 	if is_data(func.result) {
@@ -404,6 +613,9 @@ fn web_glue(module str, js codegen.JsInterface) str {
 	add("// Made by baf build. This loads a program that is compiled to WebAssembly:\n//\n")
 	add("//\timport { start } from \"./" + strings.trim_suffix(module, ".wasm") + ".js\";\n//\tconst program = await start();\n")
 	add(glue_start)
+	if js.waits {
+		add(glue_check_wait)
+	}
 	if uses("write") {
 		add(glue_output)
 	} else {
@@ -422,47 +634,66 @@ fn web_glue(module str, js codegen.JsInterface) str {
 		add(glue_sleep)
 	}
 	add(glue_call)
+	if js.waits {
+		add(glue_wait)
+	}
+	if uses("timer") {
+		add(glue_timer)
+	}
+	if slices.contains_func(js.std, func => func.name == "fetch_start") {
+		add(glue_fetch)
+	}
+	calls_js := len(js.imports) + len(js.std) > 0
 	kept := false
 	for _, func := range js.exports {
 		kept = kept || slices.contains_func(func.params, is_data)
 	}
-	if kept || len(js.imports) > 0 {
+	if kept || calls_js {
 		add(glue_give)
 	}
 	if kept {
 		add(glue_keep)
 	}
-	if len(js.imports) > 0 {
+	if calls_js {
 		add(glue_attempt)
+		if slices.contains_func(js.imports, returns_data) || slices.contains_func(js.std, returns_data) {
+			add("\tconst give_all = (data) => [give(data), data.length];\n")
+		}
+	}
+	if len(js.imports) > 0 {
+		add(glue_find)
 		add("\tconst found = {\n")
 		for _, func := range js.imports {
 			add(fmt.sprintf("\t\t%s: find(\"%s\"),\n", func.name, func.name))
 		}
 		add("\t};\n\tif (missing.length) {\n\t\tthrow new Error(\"the program needs the JavaScript functions \" + missing.join(\", \"));\n\t}\n")
-		for _, func := range js.imports {
-			if is_data(func.result) {
-				add("\tconst give_all = (data) => [give(data), data.length];\n")
-				break
-			}
-		}
 		add("\tconst js = {\n")
 		for _, func := range js.imports {
-			add(import_glue(func))
+			add(import_glue(func, false))
 		}
 		add("\t};\n")
 	}
-	imports := "{ baf: { " + strings.join(js.runtime, ", ") + " }"
+	add("\tconst baf = {\n\t\t" + strings.join(js.runtime, ", ") + ",\n")
+	for _, func := range js.std {
+		add(import_glue(func, true))
+	}
+	add("\t};\n")
+	imports := "{ baf"
 	if len(js.imports) > 0 {
 		imports += ", js"
 	}
 	add("\twasm = (await WebAssembly.instantiate(module, " + imports + " })).exports;\n")
-	add(glue_run)
+	start := "call(() => wasm.baf_start(stack))"
+	if js.waits {
+		start = "await run(() => WebAssembly.promising(wasm.baf_start)(stack), () => {})"
+	}
+	add(strings.replace(glue_run, "START", start))
 	add("\n\treturn {\n")
 	for _, func := range js.exports {
 		add(export_glue(func))
 	}
 	add("\t};\n}\n")
-	if len(js.imports) + len(js.exports) > 0 {
+	if calls_js || len(js.exports) > 0 {
 		add(glue_values)
 	}
 	return out.string()

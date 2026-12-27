@@ -14,16 +14,20 @@ import (
 
 // A function that JavaScript has, or that it can call.
 pub type JsFunc struct {
-	pub name   str
-	pub params []str // how JavaScript sees them, see sema.js_kind
-	pub result str
+	pub name     str
+	pub params   []str // how JavaScript sees them, see sema.js_kind
+	pub result   str
+	// Whether the program waits for a promise of the function, or JavaScript for one of the program.
+	pub is_async bool
 }
 
 // The functions that the glue code has to connect.
 pub type JsInterface struct {
 	pub imports []JsFunc // of the program
 	pub runtime []str // those that only std/runtime calls
+	pub std     []JsFunc // those of the rest of the standard library, which the glue code has too
 	pub exports []JsFunc
+	pub waits   bool // whether calls can wait for promises
 }
 
 fn (g *Generator) is_web() bool {
@@ -33,6 +37,7 @@ fn (g *Generator) is_web() bool {
 fn js_signature(func *syntax.FuncDecl, sig *sema.FuncSig) JsFunc {
 	return JsFunc{
 		name: func.name, params: slices.map(sig.params, t => sema.js_kind(t)), result: sema.js_kind(sig.result),
+		is_async: func.is_async,
 	}
 }
 
@@ -113,28 +118,49 @@ fn (g *Generator) from_js(parts []*ir.Value, ty *sema.Type) *ir.Value {
 	}
 }
 
+fn (g *Generator) add_js_import(name str, ty *ir.Type) *ir.Value {
+	out := g.mod.add_function(name, ty, .external)
+	g.set_string_attr(out, wasm.import_attribute, name)
+	return out
+}
+
 // Declares a function that JavaScript has. Returns one that converts the
-// arguments and the result.
+// arguments and the result, and panics if the function throws an error.
+//
+// An async one has two parts: the first calls the function and returns a handle
+// of the promise, and the second returns the value of a handle. In between, the
+// program waits.
 fn (g *Generator) js_import(func *syntax.FuncDecl, sig *sema.FuncSig) *ir.Value {
 	is_runtime := g.is_std_runtime(sig.pkg)
+	is_std := g.res.packages[sig.pkg].std_path != ""
 	owner := "js"
-	if is_runtime {
+	if is_std {
 		owner = "baf"
 	}
 	name := owner + "." + func.name
 	params := slices.map(sig.params, t => g.ir_type(t))
+	ty := g.js_type(sig.params, sig.result)
+	first := ty
+	if func.is_async {
+		first = ir.function_type(g.i32_ty, ty.params())
+	}
 	thunk := g.mod.function(name + ".call")
 	if thunk != nil {
-		if g.mod.function(name).value_type() != g.js_type(sig.params, sig.result) {
+		if g.mod.function(name).value_type() != first {
 			g.diag.error(func.span, fmt.sprintf("function '%s' does not match its other declarations", func.name))
 		}
 		return thunk
 	}
 	thunk = g.mod.add_function(name + ".call", ir.function_type(g.ir_type(sig.result), params), .internal)
-	callee := g.mod.add_function(name, g.js_type(sig.params, sig.result), .external)
-	g.set_string_attr(callee, wasm.import_attribute, name)
-	if !is_runtime {
+	callee := g.add_js_import(name, first)
+	var second *ir.Value = nil
+	if func.is_async {
+		second = g.add_js_import(name + ".result", ir.function_type(ty.result(), []*ir.Type{g.i32_ty}))
+	}
+	if !is_std {
 		g.js.imports = append(g.js.imports, js_signature(func, sig))
+	} else if !is_runtime {
+		g.js.std = append(g.js.std, js_signature(func, sig))
 	}
 	g.apart(() => {
 		g.b.at_end(g.ctx.add_block(thunk, "entry"))
@@ -142,7 +168,18 @@ fn (g *Generator) js_import(func *syntax.FuncDecl, sig *sema.FuncSig) *ir.Value 
 		for i, ty := range sig.params {
 			args = append(args, ...g.to_js(thunk.param(i), ty))
 		}
+		check := () void => {
+			if !is_runtime {
+				g.b.call(g.extern_func("baf_web_check", g.void_ty, nil), nil, "")
+			}
+		}
 		result := g.b.call(callee, args, "")
+		check()
+		if second != nil {
+			g.b.call(g.extern_func("baf_web_wait", g.void_ty, []*ir.Type{g.i32_ty}), []*ir.Value{result}, "")
+			result = g.b.call(second, []*ir.Value{result}, "")
+			check()
+		}
 		if sig.result.is_void() {
 			g.b.ret_void()
 			return
@@ -180,11 +217,21 @@ fn (g *Generator) js_export(func *syntax.FuncDecl) void {
 		args = append(args, g.from_js(parts, ty))
 	}
 	result := g.b.call(g.func(func), g.add_location(func, args, nil), "")
-	if sig.result.is_void() {
+	var parts []*ir.Value
+	if !sig.result.is_void() {
+		parts = g.to_js(result, sig.result)
+	}
+	if func.is_async {
+		data := g.nil_ptr
+		if len(parts) == 2 {
+			data = parts[0]
+		}
+		g.end_js_call(entry, data)
+	}
+	if len(parts) == 0 {
 		g.b.ret_void()
 		return
 	}
-	parts := g.to_js(result, sig.result)
 	if len(parts) == 1 {
 		g.b.ret(parts[0])
 		return
@@ -194,6 +241,15 @@ fn (g *Generator) js_export(func *syntax.FuncDecl) void {
 		out = g.b.with(out, part, i, "")
 	}
 	g.b.ret(out)
+}
+
+// Ends a call that JavaScript waits for, before entry returns: this leaves the
+// stack that it had. data is what the result refers to, or null.
+fn (g *Generator) end_js_call(entry *ir.Value, data *ir.Value) void {
+	end := g.extern_func("baf_web_end", g.ptr_ty, []*ir.Type{g.ptr_ty})
+	sp := g.b.call(end, []*ir.Value{data}, "")
+	g.b.call(g.extern_func("set_stack_pointer", g.void_ty, []*ir.Type{g.ptr_ty}), []*ir.Value{sp}, "")
+	g.set_string_attr(entry, wasm.leaves_stack_attribute, "")
 }
 
 // Calls the function of std/runtime that does what the system call with a
@@ -282,13 +338,17 @@ fn (g *Generator) seal() void {
 	}
 	export("__baf_entry", "baf_start")
 	export("js.alloc", "baf_alloc")
-	if len(g.js.imports) > 0 {
-		export("baf_web_throw", "baf_throw")
+	if len(g.js.imports) + len(g.js.std) > 0 {
+		export("baf_web_fail", "baf_fail")
+	}
+	if g.js.waits {
+		export("baf_web_begin", "baf_begin")
+		export("baf_web_release", "baf_release")
 	}
 	for _, func := range g.mod.defined_functions() {
 		switch func.name() {
-		case "memcpy", "memmove", "memset":
-			// The optimizer can add calls of these.
+		case "memcpy", "memmove", "memset", "baf_web_stack_overflow":
+			// The optimizer or wasm.write can add calls of these.
 			func.set_linkage(.external)
 		default:
 			if !func.has_string_attr(wasm.export_attribute) {
@@ -305,7 +365,7 @@ fn (g *Generator) seal() void {
 
 // Reports whether JavaScript passes strings or bytes to the program.
 fn (g *Generator) passes_data() bool {
-	if len(g.js.imports) > 0 {
+	if len(g.js.imports) + len(g.js.std) > 0 {
 		return true // for the text of an error
 	}
 	is_data := (kind str) bool => kind == "str" || kind == "bytes"
@@ -327,9 +387,14 @@ pub fn (g *Generator) write_wasm(path str, strip bool) bool {
 	}
 	// The glue code only has what the optimized program still calls.
 	g.js.imports = slices.filter(g.js.imports, func => slices.contains(used, "js." + func.name))
+	g.js.std = slices.filter(g.js.std, func => slices.contains(used, "baf." + func.name))
 	for _, name := range used {
-		if strings.has_prefix(name, "baf.") {
-			g.js.runtime = append(g.js.runtime, name[4:])
+		if !strings.has_prefix(name, "baf.") {
+			continue
+		}
+		name, _, _ = strings.cut(name[4:], ".")
+		if !slices.contains_func(g.js.std, func => func.name == name) {
+			g.js.runtime = append(g.js.runtime, name)
 		}
 	}
 	return true

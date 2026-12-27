@@ -1,0 +1,220 @@
+// Calls from JavaScript that can wait for promises. JavaScript engines can
+// suspend such a call, with the part of the stack that they manage, and go on
+// with others meanwhile. So each has a stack of its own in memory, and its own
+// copy of what the runtime otherwise has once in a program without tasks.
+//
+// A call runs on top of the one that was running when it started or went on:
+// JavaScript that Baf called can start another. When it waits or ends, that one
+// goes on. The base is what all other calls use, which cannot wait.
+
+import "unsafe"
+
+// Every stack begins at a multiple of its size, so that compiled functions can
+// tell that they leave it. The base has the same size. See wasm/module.baf in the compiler.
+const call_stack_size u64 = 1048576
+
+// A call that can wait, at the top of its stack.
+type WebCall struct {
+	next         u64
+	previous     u64
+	// The call that this one runs on top of.
+	outer        u64
+	// The part of the stack that is in use while another call runs.
+	sp           u64
+	top          u64
+	// What belongs to the running call, while it is another one.
+	defer_frames u64
+	boundary     u64
+	cancel_node  u64
+	locals       u64
+	// What the call returned, until JavaScript has copied it.
+	result       u64
+}
+
+var base_call WebCall
+// The address of the call that runs, or 0 for the base.
+var running_call u64
+// All calls but the base.
+var web_calls u64
+var free_call_stacks u64
+
+// Suspends the call that runs until the value with this handle, which can be a
+// promise, is there.
+extern "js" runtime fn settle(handle i32) void
+// Whether settle can do that. It cannot if JavaScript called a function that it
+// does not wait for.
+extern "js" runtime fn can_wait() bool
+// Returns the handle of a promise for a point in time.
+extern "js" runtime fn timer(milliseconds f64) i32
+
+// Stores the stack pointer in sp, sets it to another one and calls code(arg).
+// Then it restores the stack pointer and returns what it was after the call.
+extern runtime fn call_on_stack(sp *u64, to u64, code u64, arg u64) u64
+// For the end of a compiled function that returns to JavaScript.
+extern runtime fn set_stack_pointer(sp *u8) void
+
+runtime fn web_call(addr u64) *WebCall {
+	if addr == 0 {
+		return &base_call
+	}
+	return unsafe.ref_from<WebCall>(addr)
+}
+
+runtime fn (c *WebCall) save() void {
+	c.top = main_stack_top
+	c.defer_frames = baf_defer_top
+	c.boundary = unthreaded_boundary
+	c.cancel_node = unthreaded_cancel_node
+	c.locals = unthreaded_locals
+}
+
+runtime fn (c *WebCall) load() void {
+	main_stack_top = c.top
+	baf_defer_top = c.defer_frames
+	unthreaded_boundary = c.boundary
+	unthreaded_cancel_node = c.cancel_node
+	unthreaded_locals = c.locals
+}
+
+// Starts a call that can wait, on top of the one whose stack pointer this is.
+// Returns the new stack pointer, which is also what baf_web_release takes.
+extern runtime fn baf_web_begin(sp *u8) *u8 {
+	at := free_call_stacks
+	if at != 0 {
+		free_call_stacks = unsafe.ref_from<WebCall>(at).next
+	} else {
+		mapped := map_call_stack()
+		if mapped == 0 {
+			fail_fatally("out of memory allocating the stack of a call")
+		}
+		at = mapped + call_stack_size - u64(unsafe.size_of<WebCall>())
+		at -= at % 16
+	}
+	outer := web_call(running_call)
+	outer.save()
+	outer.sp = address_of(sp)
+	c := unsafe.ref_from<WebCall>(at)
+	*c = WebCall{next: web_calls, outer: running_call, sp: at, top: at}
+	if web_calls != 0 {
+		web_call(web_calls).previous = at
+	}
+	web_calls = at
+	running_call = at
+	c.load()
+	return unsafe.ref_from<u8>(at)
+}
+
+runtime fn map_call_stack() u64 {
+	// The memory around the part with the right address is free for other uses.
+	mapped := baf_web_syscall_9(0, 2 * call_stack_size, 0, 0)
+	if mapped < 0 {
+		return 0
+	}
+	start := u64(mapped)
+	at := round_up(start, call_stack_size)
+	if at > start {
+		_ = baf_web_syscall_11(start, at - start)
+	}
+	if at < start + call_stack_size {
+		_ = baf_web_syscall_11(at + call_stack_size, start + call_stack_size - at)
+	}
+	return at
+}
+
+// Ends the running call and keeps what it returned for JavaScript. Returns the
+// stack pointer of the call that goes on.
+extern runtime fn baf_web_end(result *u8) *u8 {
+	c := web_call(running_call)
+	c.save()
+	c.sp = c.top
+	c.locals = 0
+	c.result = address_of(result)
+	outer := web_call(c.outer)
+	outer.load()
+	running_call = c.outer
+	return unsafe.ref_from<u8>(outer.sp)
+}
+
+// Forgets a call that has ended. JavaScript does not need its result any more.
+extern runtime fn baf_web_release(call *u8) void {
+	at := address_of(call)
+	c := web_call(at)
+	if c.next != 0 {
+		web_call(c.next).previous = c.previous
+	}
+	if c.previous != 0 {
+		web_call(c.previous).next = c.next
+	} else {
+		web_calls = c.next
+	}
+	c.next = free_call_stacks
+	free_call_stacks = at
+}
+
+// Suspends the call that runs until a value is there. Other calls can run meanwhile.
+extern runtime fn baf_web_wait(handle i32) void {
+	if !can_wait() {
+		fail("cannot wait for a promise in a function that JavaScript calls without waiting for it; declare that function with 'extern \"js\" async fn'", nil)
+	}
+	at := running_call
+	c := web_call(at)
+	c.save()
+	outer := web_call(c.outer)
+	outer.load()
+	running_call = c.outer
+	sp := call_on_stack(&c.sp, outer.sp, unsafe.func_addr(settle), u64(handle))
+	outer = web_call(running_call)
+	outer.save()
+	outer.sp = sp
+	c.outer = running_call
+	running_call = at
+	c.load()
+}
+
+// Visits the references of all calls but the one that runs.
+runtime fn visit_waiting_calls(visit u64, context u64) void {
+	if running_call != 0 {
+		base_call.visit(visit, context)
+	}
+	for at := web_calls; at != 0; at = web_call(at).next {
+		if at != running_call {
+			web_call(at).visit(visit, context)
+		}
+	}
+}
+
+runtime fn (c *WebCall) visit(visit u64, context u64) void {
+	visit_range(c.sp, c.top, visit, context)
+	visit_root_at(visit, c.locals, context)
+	visit_root_at(visit, c.result, context)
+}
+
+// The address of wait_for_time in programs that can wait, or 0. Others need
+// nothing of the engine for that.
+var time_waiter u64
+
+// Prepares a program that can wait. main is already running, in such a call.
+extern runtime fn baf_web_start_waiting() void {
+	base_call.top = main_stack_top
+	main_stack_top = web_call(running_call).top
+	time_waiter = unsafe.func_addr(wait_for_time)
+}
+
+// Waits without keeping JavaScript from running, if that is possible.
+runtime fn wait_for_time(time u64) bool {
+	if !can_wait() {
+		return false
+	}
+	t := *unsafe.ref_from<Timespec>(time)
+	baf_web_wait(timer(t.milliseconds()))
+	return true
+}
+
+runtime fn (t *Timespec) milliseconds() f64 {
+	return f64(t.seconds) * 1000 + f64(t.nanoseconds) / 1000000
+}
+
+// Compiled functions call this when they leave their stack, on that of the base.
+extern runtime fn baf_web_stack_overflow() void {
+	fail_fatally("stack overflow")
+}

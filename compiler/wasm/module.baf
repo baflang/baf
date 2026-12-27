@@ -12,27 +12,32 @@ import (
 pub const import_attribute str = "wasm-import"
 // The attribute of a function that JavaScript can call, with its name there.
 pub const export_attribute str = "wasm-export"
+// The attribute of a function that sets the stack pointer to another stack
+// before it returns, so it must not restore it.
+pub const leaves_stack_attribute str = "wasm-leaves-stack"
 
 // The stack for what needs an address, such as variables that a pointer refers
 // to. It comes first and grows down, so that an overflow leaves the memory.
 const stack_bytes i64 = 1048576
 
 type Module struct {
-	mod       *ir.Module
-	parts     map[*ir.Type][]Part
-	cold      u32
-	roots     *Roots
-	imports   []*ir.Value
-	funcs     []*ir.Value
-	indexes   map[*ir.Value]i64 // of functions
-	types     map[str]i64
-	type_list []str
-	table     []*ir.Value // the functions whose addresses are in use, from 1 on
-	places    map[*ir.Value]i64 // the addresses of functions and variables
-	variables []*ir.Value // those with other values than zeros first
-	data_size i64
-	end       i64 // of the variables
-	uses_tag  bool
+	mod            *ir.Module
+	parts          map[*ir.Type][]Part
+	cold           u32
+	roots          *Roots
+	imports        []*ir.Value
+	funcs          []*ir.Value
+	indexes        map[*ir.Value]i64 // of functions
+	types          map[str]i64
+	type_list      []str
+	table          []*ir.Value // the functions whose addresses are in use, from 1 on
+	places         map[*ir.Value]i64 // the addresses of functions and variables
+	variables      []*ir.Value // those with other values than zeros first
+	data_size      i64
+	end            i64 // of the variables
+	uses_tag       bool
+	// What functions call that leave their stack. nil if the program has one stack.
+	stack_overflow *ir.Value
 }
 
 // Returns a WebAssembly module with the code and data that the exported
@@ -90,6 +95,10 @@ fn (m *Module) collect() []*ir.Value {
 	}
 	for at := 0; at < len(list); at++ {
 		v := list[at]
+		if v.is_kind(.function) && v.name() == "call_on_stack" {
+			m.stack_overflow = m.mod.function("baf_web_stack_overflow")
+			add(m.stack_overflow)
+		}
 		if v.is_global_variable() {
 			if init := v.initializer(); init != nil {
 				each_symbol(init, add)
@@ -330,6 +339,9 @@ fn (m *Module) function(func *ir.Value) *Code {
 		e.i32(e.frame)
 		e.op(op_i32_sub)
 		e.set(e.frame_local)
+		if m.stack_overflow != nil && func != m.stack_overflow {
+			e.check_stack()
+		}
 		if e.calls_any {
 			e.get(e.frame_local)
 			e.add(op_global_set, 0, 0)
@@ -346,6 +358,24 @@ fn (m *Module) function(func *ir.Value) *Code {
 		e.dispatch()
 	}
 	return e.finish()
+}
+
+// Ends the program if the frame is not on the same stack as the one before it.
+// Stacks begin at multiples of their size, so only the address of the last byte
+// above the frame may differ from that of the frame, and only in its lower bits.
+fn (e *Emitter) check_stack() void {
+	e.add(op_global_get, 0, 0)
+	e.i32(1)
+	e.op(op_i32_sub)
+	e.get(e.frame_local)
+	e.op(op_i32_xor)
+	e.i32(stack_bytes)
+	e.op(op_i32_ge_u)
+	e.add(op_if, 0x40, 0)
+	e.i32(stack_bytes)
+	e.add(op_global_set, 0, 0)
+	e.add(op_call, e.m.function_index(e.m.stack_overflow), 0)
+	e.op(op_end)
 }
 
 // Drops locals that nothing reads, numbers the others and returns the body.
@@ -431,6 +461,11 @@ fn (e *Emitter) finish() *Code {
 	return body
 }
 
+// Returns the type of code that takes only its environment.
+fn (m *Module) closure_type() *ir.Type {
+	return ir.function_type(m.mod.context().void_type(), []*ir.Type{m.mod.context().pointer_type()})
+}
+
 // Returns the body of a function that std/runtime declares and that only this
 // can write.
 fn (m *Module) builtin(func *ir.Value) *Code {
@@ -454,6 +489,21 @@ fn (m *Module) builtin(func *ir.Value) *Code {
 	case "baf_web_memory_grow":
 		c.byte(0)
 		add(op_local_get, 0, 0, op_i32_wrap, 0, 0, op_memory_grow, 0, 0, op_i64_extend_s, 0, 0)
+	case "set_stack_pointer":
+		// (sp *u8)
+		c.byte(0)
+		add(op_local_get, 0, 0, op_global_set, 0, 0)
+	case "call_on_stack":
+		// (sp *u64, to u64, code u64, arg u64) u64
+		c.number(1)
+		c.number(1)
+		c.byte(t_i32)
+		add(
+			op_local_get, 0, 0, op_global_get, 0, 0, op_local_tee, 4, 0, op_i64_extend_u, 0, 0, op_i64_store, 3, 0,
+			op_local_get, 1, 0, op_i32_wrap, 0, 0, op_global_set, 0, 0, op_local_get, 3, 0, op_i32_wrap, 0, 0,
+			op_local_get, 2, 0, op_i32_wrap, 0, 0, op_call_indirect, m.type_index(m.closure_type()), 0,
+			op_global_get, 0, 0, op_i64_extend_u, 0, 0, op_local_get, 4, 0, op_global_set, 0, 0,
+		)
 	case "resume_boundary":
 		// (sp u64, limit u64)
 		m.uses_tag = true
@@ -477,10 +527,9 @@ fn (m *Module) builtin(func *ir.Value) *Code {
 		c.byte(0)
 		c.number(0)
 		c.number(0)
-		thunk := ir.function_type(m.mod.context().void_type(), []*ir.Type{m.mod.context().pointer_type()})
 		add(
 			op_local_get, 2, 0, op_i32_wrap, 0, 0, op_local_get, 1, 0, op_i32_wrap, 0, 0, op_call_indirect,
-			m.type_index(thunk), 0, op_end, 0, 0, op_i64_const, 0, 0, op_return, 0, 0, op_end, 0, 0,
+			m.type_index(m.closure_type()), 0, op_end, 0, 0, op_i64_const, 0, 0, op_return, 0, 0, op_end, 0, 0,
 			// Only the innermost call is ever ended.
 			op_i32_wrap, 0, 0, op_global_set, 0, 0, op_i64_const, 1, 0,
 		)

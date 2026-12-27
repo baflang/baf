@@ -144,8 +144,36 @@ const app = await start({ notify: (text) => console.log(text) });
 document.title = app.greet("Ada");
 ```
 
-These functions take and return numbers, `bool`, `str` and `[]u8`. Programs for the web cannot start
-tasks yet, and opening files and sockets returns an error.
+These functions take and return numbers, `bool`, `str` and `[]u8`.
+
+With `async`, a function can wait. `http.get` uses `fetch` there, and JavaScript goes on
+until the promise that it gets has a value:
+
+```baf title="app.baf"
+import "net/http"
+
+extern "js" async fn load(url str) str {
+	response := http.get(url) catch err {
+		return err.error()
+	}
+	data := response.read_all(1 << 20) catch err {
+		return err.error()
+	}
+	return str(data)
+}
+```
+
+```js title="page.js"
+const text = await app.load("/data.json");
+```
+
+Without a body, `extern "js" async fn` declares a JavaScript function that returns a promise, and
+Baf waits for its value. This needs a recent version of Chrome, Firefox or Node.
+
+`main` runs once, in `start`, and the functions keep working after it returns. A library that has
+nothing to do at the start can leave `main` out.
+
+Programs for the web cannot start tasks yet, and opening files and sockets returns an error.
 
 ## Packages, Visibility & `baf.toml` {#packages}
 

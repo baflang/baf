@@ -37,5 +37,5 @@ Remaining work for Baf across language features, networking, tooling, and librar
 ## 4. Later
 
 - [ ] **Stdlib:** `container/deque`, `container/heap`, `database/sql`, `encoding/xml`, `math/big`, `mime`.
-- [ ] **Web:** `baf build --target web` works for programs without tasks. Open: tasks (JavaScript Promise Integration), JavaScript objects and callbacks as values, functions that return promises, TypeScript declarations, and `baf run` and `baf test`.
+- [ ] **Web:** `baf build --target web` works for programs without tasks. Open: tasks, which can build on the calls that wait for promises, JavaScript objects and callbacks as values, TypeScript declarations, and `baf run` and `baf test`.
 - [ ] **Platforms:** macOS and Windows after Linux CLI and server support is solid.
