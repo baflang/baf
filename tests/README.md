@@ -291,7 +291,8 @@ test, and `harness.checkout` is the repository itself.
 [tools/fuzz_compiler.py](../tools/fuzz_compiler.py) looks for programs that Baf
 compiles wrongly. Each seed makes one random program in Baf and in C with the
 same meaning, and the debug and optimized builds have to print the same as C.
-It needs Python and a C compiler, Clang or GCC. CI checks the first 300 seeds.
+It needs Python and Clang or GCC with C++, whose lambdas and templates stand in for
+closures and maps. CI checks the first 300 seeds.
 After a change to the optimizer or a backend, search further:
 
 ```sh
@@ -313,8 +314,14 @@ a floating-point number that is out of range to an integer, the programs avoid. 
 all count as the same.
 
 The programs have integers and floating-point numbers of every size, strings, structs
-with arrays and other structs in them, pointers to structs, slices, conversions,
-branches, loops and calls. They have no closures, maps, enums, interfaces or tasks.
+with arrays and other structs in them, enums with and without payloads, pointers to
+structs, slices, maps, closures, package variables, conversions, branches, switches,
+loops and calls. They have no interfaces, generics, errors, `defer` or tasks.
+
+SPEC.md leaves some things open, and the programs do not depend on them: the order of
+a map's entries, in which order an expression calls functions, what a range loop does
+with keys that are added to its map, and whether the rounds of a loop with three
+clauses share their variable.
 
 ## Installation
 
