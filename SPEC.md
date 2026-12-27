@@ -118,6 +118,7 @@ pub fn greet(u *User) void { ... }
   - names of functions
   - constants declared earlier in the package or exported by an imported package
   - struct literals whose fields are compile-time values, except values stored in non-`nil` interface or `any` fields
+  - enum variants, and those with a payload that is a compile-time value, such as `Value.number(1.5)`, with the same exception for interface and `any` payloads
   - numeric conversions, `unsafe.size_of<T>()`, and `unsafe.align_of<T>()`
   - unary `+`, `-`, and `!`, and binary operators applied to compile-time values. Integer operations wrap as they do at runtime. Division by zero and negative shifts are errors.
 - Local `var` and `const` declarations follow the same syntax.

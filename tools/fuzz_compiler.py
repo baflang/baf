@@ -1254,9 +1254,7 @@ class Generator:
     def global_variable(self, name):
         t = self.any_type()
         baf, c = self.constant(t)
-        # Infinities, NaNs and enums with payloads are not allowed here.
-        while re.search(r" / |\bV\d+\.\w+\(", baf):
-            t = self.any_type()
+        while " / " in baf:  # an infinity or NaN
             baf, c = self.constant(t)
         self.emit(0, f"var {name} {t} = {baf}", f"static {t} *{name} = cell<{t}>({c});")
         self.globals.append(((name, f"(*{name})"), t))
