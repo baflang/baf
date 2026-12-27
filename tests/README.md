@@ -286,6 +286,28 @@ The programs that a package compiles are in its `testdata` directory, a project
 named `baf_e2e`. `harness.project` copies it to a temporary directory for a
 test, and `harness.checkout` is the repository itself.
 
+## Random programs
+
+[tools/fuzz_compiler.py](../tools/fuzz_compiler.py) looks for programs that Baf
+compiles wrongly. Each seed makes one random program in Baf and in C with the
+same meaning, and the debug and optimized builds have to print the same as C.
+It needs Python and a C compiler, Clang or GCC. CI checks the first 300 seeds.
+After a change to the optimizer or a backend, search further:
+
+```sh
+python3 tools/fuzz_compiler.py --seed 1000000 --count 100000 --seconds 600 --cpu generic --cpu x86-64-v3
+BAF_TARGET=aarch64-unknown-linux-gnu python3 tools/fuzz_compiler.py --seed 2000000 --count 2000
+```
+
+Programs that fail are kept in `build/fuzz/<seed>/`. `--reduce <seed>` makes one
+smaller, as long as its debug and optimized builds differ; use the same `--cpu` and
+`BAF_TARGET`, and `--seconds` for more time than 50 seconds. Add what is left to
+`tests/e2e/` along with the fix.
+
+The programs have integers of every size, conversions, shifts, division,
+branches, loops, calls and slices. They have no floating-point numbers, strings,
+structs, closures or maps, and allocate too little for the garbage collector to run.
+
 ## Installation
 
 `tools/quick_start.py` reads the Quick Start from [baflang.dev](https://baflang.dev)
