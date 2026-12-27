@@ -23,6 +23,10 @@ tests/cli`. Tests that run the compiler use the one that built them, whose path
 is in the environment variable `BAF`; `BAF_PROFILE` is `debug` or `optimized`.
 `tests/harness` has their common functions.
 
+`tests/cli/web` builds the programs of `tests/programs` again with `--target web`
+and runs them in Node. It needs Node 25 or later and is skipped without it.
+`tools/fuzz_compiler.py --web` compares random programs in Node with C.
+
 ## Standard library tests
 
 A `*.test.baf` file next to a package's source holds its tests, and

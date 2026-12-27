@@ -1,0 +1,157 @@
+//! Builds programs with --target web and runs them in Node.
+
+import (
+	"baf/tests/harness"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// Reports whether there is a Node with the exceptions that programs use, which came
+// together with JSTag. Without it, the tests that need it say so and pass.
+fn has_node(dir *harness.Dir) bool {
+	if dir.run("sh", "-c", "node -e 'process.exit(WebAssembly.JSTag ? 0 : 1)'").status == 0 {
+		return true
+	}
+	_, _ = os.stderr().write_string("web tests are skipped: there is no node, or it is too old\n")
+	return false
+}
+
+fn runner() str {
+	return filepath.join(harness.root(), "tests/harness/web.mjs")
+}
+
+// Runs the programs of tests/programs, but for those that a browser cannot run.
+fn test_programs(t *testing.T) void {
+	out := harness.empty_dir()
+	defer out.remove()
+	if !has_node(out) {
+		return
+	}
+	dir := harness.checkout()
+	programs := []str{}
+	entries := os.read_dir(dir.join("tests/e2e")) catch err {
+		panic(err.error())
+	}
+	for _, entry := range entries {
+		name := strings.trim_suffix(entry.name, ".out")
+		if name != entry.name && harness.is_selected(name) && !strings.contains(name, ".") {
+			programs = append(programs, name)
+		}
+	}
+	profiles := harness.profiles()
+	ran := make([]bool, len(programs) * len(profiles))
+	harness.each(t, len(ran), i => {
+		name := programs[i / len(profiles)]
+		profile := profiles[i % len(profiles)]
+		path := "tests/e2e/" + name
+		if dir.exists(path + ".baf") {
+			path += ".baf"
+		}
+		to := out.join(fmt.sprintf("%s%d", name, i))
+		built := dir.cli("build", path, "--target", "web", profile, "-o", to)
+		if built.failed_with("the program starts tasks") || built.failed_with("the program calls the library") ||
+			name == "spawn" {
+			return nil
+		}
+		if built.status != 0 {
+			return []str{fmt.sprintf("%s (%s) does not build: %s", name, profile, built.string())}
+		}
+		ran[i] = true
+		// The most frequent collections find the most mistakes.
+		result := dir.with("BAF_GC_GOAL=1", "BAF_GC_VERIFY=1").run("node", runner(), to + ".js")
+		if result.printed(harness.trim_newlines(dir.read("tests/e2e/" + name + ".out"))) {
+			return nil
+		}
+		return []str{fmt.sprintf("%s (%s): %s", name, profile, result.string())}
+	})
+	count := 0
+	for _, did := range ran {
+		if did {
+			count++
+		}
+	}
+	t.assert(len(programs) < 60 || count > 100, fmt.sprintf("only %d programs ran", count))
+}
+
+fn test_javascript(t *testing.T) void {
+	dir := harness.project("web")
+	defer dir.remove()
+	if !has_node(dir) {
+		return
+	}
+	for _, profile := range harness.profiles() {
+		dir.build(t, "interop", "interop", "--target", "web", profile)
+		result := dir.run("node", "interop.mjs")
+		harness.check(t, result.printed("ok"), "calls between Baf and JavaScript " + profile, result)
+	}
+}
+
+const empty_program str = "fn main() void {}\n"
+
+// Returns a new project without files.
+fn empty_project() *harness.Dir {
+	dir := harness.empty_dir()
+	dir.write("baf.toml", "name = \"app\"\n")
+	return dir
+}
+
+fn test_output_files(t *testing.T) void {
+	dir := empty_project()
+	defer dir.remove()
+	dir.write("app.baf", empty_program)
+	dir.mkdir("a")
+	for _, output := range []str{"a/one", "a/two.js", "a/three.wasm"} {
+		result := dir.cli("build", "app.baf", "--target", "web", "-o", output)
+		harness.check(t, result.printed(""), "build to " + output, result)
+	}
+	for _, name := range []str{"one", "two", "three"} {
+		t.assert(dir.exists("a/" + name + ".wasm") && dir.exists("a/" + name + ".js"), name)
+		t.assert(strings.contains(dir.read("a/" + name + ".js"), "\"" + name + ".wasm\""), "glue of " + name)
+	}
+	t.assert(strings.has_prefix(dir.read("a/one.wasm"), "\0asm"), "a module")
+	// Unlike other builds, this keeps names unless it is told not to.
+	stripped := dir.cli("build", "app.baf", "--target", "web", "--strip", "-o", "small")
+	harness.check(t, stripped.printed(""), "strip", stripped)
+	t.assert(len(dir.read("small.wasm")) < len(dir.read("a/one.wasm")), "stripped size")
+}
+
+fn test_exit_status(t *testing.T) void {
+	dir := empty_project()
+	defer dir.remove()
+	if !has_node(dir) {
+		return
+	}
+	dir.write(
+		"app.baf", "import (\n\t\"errors\"\n\t\"os\"\n\t\"strconv\"\n)\n\nfn main() error {\n" +
+		"\tcode := try strconv.atoi(os.args()[1])\n\tif code < 0 {\n\t\treturn errors.new(\"negative\")\n\t}\n" +
+		"\tos.exit(code)\n\treturn nil\n}\n",
+	)
+	built := dir.cli("build", "app.baf", "--target", "web", "-o", "app")
+	harness.check(t, built.status == 0, "build", built)
+	zero := dir.run("node", runner(), "app.js", "0")
+	harness.check(t, zero.status == 0 && zero.text() == "", "exit with 0", zero)
+	three := dir.run("node", runner(), "app.js", "3")
+	harness.check(t, three.status == 3 && three.text() == "", "exit with 3", three)
+	failed := dir.run("node", runner(), "app.js", "-1")
+	harness.check(t, failed.status == 1 && failed.failed_with("negative"), "an error from main", failed)
+}
+
+fn test_errors(t *testing.T) void {
+	dir := empty_project()
+	defer dir.remove()
+	dir.write("tasks.baf", "import \"task\"\n\nfn main() void {\n\t_ = task.scope(s => {\n\t\ts.spawn(() => {\n\t\t\treturn nil\n\t\t})\n\t\treturn nil\n\t})\n}\n")
+	dir.write("library.baf", "extern \"c\" fn getpid() i32\n\nfn main() void {\n\t_ = getpid()\n}\n")
+	dir.write("app.baf", empty_program)
+	tasks := dir.cli("build", "tasks.baf", "--target", "web", "-o", "out")
+	harness.check(t, tasks.failed_with("does not support yet"), "tasks", tasks)
+	library := dir.cli("check", "library.baf", "--target", "web")
+	harness.check(t, library.failed_with("the program calls the library 'c'"), "library", library)
+	unknown := dir.cli("build", "app.baf", "--target", "wasm", "-o", "out")
+	harness.check(t, unknown.failed_with("unknown target 'wasm'"), "unknown target", unknown)
+	running := dir.cli("run", "app.baf", "--target", "web")
+	harness.check(t, running.failed_with("unknown flag '--target'"), "run", running)
+	t.assert(!dir.exists("out.wasm") && !dir.exists("out.js"), "no output after errors")
+}

@@ -1,0 +1,469 @@
+// The JavaScript that loads a WebAssembly module: an ES module without
+// dependencies, for browsers, Node and bundlers.
+
+import (
+	"baf/compiler/codegen"
+	"fmt"
+	"slices"
+	"strings"
+)
+
+const glue_start str = `
+let compiled;
+
+async function compile() {
+	const url = new URL(MODULE, import.meta.url);
+	if (url.protocol === "file:" && node) {
+		return WebAssembly.compile(node.readFileSync(url));
+	}
+	const response = await fetch(url);
+	if (!response.ok) {
+		throw new Error("cannot load " + url + ": status " + response.status);
+	}
+	if (response.headers.get("Content-Type") === "application/wasm") {
+		return WebAssembly.compileStreaming(response);
+	}
+	return WebAssembly.compile(await response.arrayBuffer());
+}
+
+const node = globalThis.process?.getBuiltinModule?.("node:fs");
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+// Loads the program and runs its main function. The result has the functions
+// that it exports.
+//
+// functions has the JavaScript functions that the program calls; those that are
+// not in it are looked up in globalThis. options can have
+//   args    a list of command-line arguments
+//   env     an object with environment variables
+//   stdout  a function that gets each line that the program prints
+//   stderr  the same for errors, such as the message of a panic
+export async function start(functions = {}, options = {}) {
+	const module = await (compiled ??= compile());
+	let wasm; // the exports of the module
+	let ended; // why the program cannot be called any more
+	let view = new Uint8Array(0);
+
+	// The memory, which moves when it grows.
+	function bytes() {
+		if (view.buffer !== wasm.memory.buffer) {
+			view = new Uint8Array(wasm.memory.buffer);
+		}
+		return view;
+	}
+`
+
+const glue_output str = `
+	// Output is passed on in lines, or as it is to the files of Node.
+	const outputs = [null, options.stdout, options.stderr].map((given, fd) => ({
+		file: given || !node ? 0 : fd,
+		print: given ?? (fd === 2 ? console.error : console.log),
+		decoder: new TextDecoder(),
+		text: "",
+	}));
+	let report = ""; // the last output to stderr, for the message of an error
+
+	function write(fd, address, count) {
+		const output = outputs[fd];
+		address >>>= 0;
+		const data = bytes().subarray(address, address + count);
+		if (fd === 2) {
+			report = (report + decoder.decode(data)).slice(-4096);
+		}
+		if (output.file) {
+			for (let at = 0; at < count; ) {
+				try {
+					at += node.writeSync(output.file, data, at);
+				} catch (error) {
+					if (error.code !== "EAGAIN") {
+						throw error;
+					}
+				}
+			}
+			return;
+		}
+		const lines = (output.text + output.decoder.decode(data, { stream: true })).split("\n");
+		output.text = lines.pop();
+		lines.forEach((line) => output.print(line));
+	}
+
+	// Prints what does not end with a new line.
+	function flush() {
+		for (const output of outputs) {
+			if (output.text) {
+				const text = output.text;
+				output.text = "";
+				output.print(text);
+			}
+		}
+	}
+`
+
+const glue_exit str = `
+	function exit(code) {
+		const panic = report.lastIndexOf("panic: ");
+		const message = panic < 0 ? "the program exited with status " + code : report.slice(panic).split("\n")[0];
+		ended = Object.assign(new Error(message), { name: "BafError", code });
+		throw ended;
+	}
+`
+
+const glue_random str = `
+	function random(address, count) {
+		address >>>= 0;
+		for (let at = 0; at < count; at += 65536) {
+			crypto.getRandomValues(bytes().subarray(address + at, address + Math.min(count, at + 65536)));
+		}
+	}
+`
+
+const glue_clock str = `
+	const clock = (isMonotonic) => (isMonotonic ? performance.now() : performance.timeOrigin + performance.now());
+`
+
+const glue_sleep str = `
+	function sleep(milliseconds) {
+		const end = performance.now() + milliseconds;
+		try {
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, milliseconds);
+		} catch {
+			// The main thread of a browser cannot wait.
+		}
+		while (performance.now() < end);
+	}
+`
+
+const glue_call str = `
+	// Calls the program, which is over if an error gets out of it.
+	function call(use) {
+		if (ended) {
+			throw new Error("the program has ended", { cause: ended });
+		}
+		const top = wasm.stack.value;
+		try {
+			return use();
+		} catch (error) {
+			ended ??= error;
+			throw error;
+		} finally {
+			wasm.stack.value = top;
+			flush();
+		}
+	}
+`
+
+const glue_give str = `
+	// Copies bytes into the program's memory.
+	function give(data) {
+		const address = wasm.baf_alloc(Math.max(data.length, 1)) >>> 0;
+		bytes().set(data, address);
+		return address;
+	}
+`
+
+const glue_keep str = `
+	// Makes room on the stack for the addresses of arguments. The collector looks
+	// for them there while others are allocated.
+	function room(count) {
+		wasm.stack.value -= (count * 4 + 15) & ~15;
+		return wasm.stack.value;
+	}
+
+	function keep(place, data) {
+		const address = give(data);
+		new DataView(wasm.memory.buffer).setUint32(place, address, true);
+		return address;
+	}
+`
+
+const glue_attempt str = `
+	// Calls a JavaScript function. An error that it throws becomes a panic.
+	function attempt(use) {
+		try {
+			return use();
+		} catch (error) {
+			if (ended) {
+				throw error;
+			}
+			const text = encoder.encode(String(error));
+			wasm.baf_throw(give(text), text.length);
+		}
+	}
+
+	function find(name) {
+		const found = functions[name] ?? globalThis[name];
+		if (typeof found !== "function") {
+			missing.push(name);
+		}
+		return found;
+	}
+
+	const missing = [];
+`
+
+const glue_values str = `
+function wrong(value, expected) {
+	const shown = typeof value === "object" ? (value?.constructor?.name ?? value) : typeof value;
+	return new TypeError("expected " + expected + ", not " + (typeof value === "number" ? value : shown));
+}
+
+function integer(value, low, high) {
+	if (!Number.isInteger(value) || value < low || value > high) {
+		throw wrong(value, "an integer from " + low + " to " + high);
+	}
+	return value;
+}
+
+function number(value) {
+	if (typeof value !== "number") {
+		throw wrong(value, "a number");
+	}
+	return value;
+}
+
+function boolean(value) {
+	if (typeof value !== "boolean") {
+		throw wrong(value, "a boolean");
+	}
+	return value ? 1 : 0;
+}
+
+function string(value) {
+	if (typeof value !== "string") {
+		throw wrong(value, "a string");
+	}
+	return encoder.encode(value);
+}
+
+function binary(value) {
+	if (!(value instanceof Uint8Array)) {
+		throw wrong(value, "a Uint8Array");
+	}
+	return value;
+}
+
+// Numbers beyond this are not exact in JavaScript.
+function exact(value) {
+	if (!Number.isSafeInteger(value)) {
+		throw new RangeError("the integer " + value + " is too large for a JavaScript number");
+	}
+	return value;
+}
+`
+
+const glue_run str = `
+	// The arguments and the environment are where Linux puts them: a list of words
+	// at the top of the stack.
+	const texts = [MODULE, ...(options.args ?? [])];
+	const words = [texts.length];
+	const strings = [...texts, null, ...Object.entries(options.env ?? {}).map(([name, value]) => name + "=" + value), null];
+	const encoded = strings.map((text) => (text === null ? null : encoder.encode(text + "\0")));
+	const size = encoded.reduce((sum, data) => sum + (data?.length ?? 0), 0);
+	const texts_at = wasm.stack.value - size;
+	let at = texts_at;
+	for (const data of encoded) {
+		words.push(data ? at : 0);
+		if (data) {
+			bytes().set(data, at);
+			at += data.length;
+		}
+	}
+	words.push(6, 4096, 0, 0); // the size of a page
+	const stack = (texts_at - words.length * 8) & ~15;
+	new BigUint64Array(wasm.memory.buffer, stack, words.length).set(words.map(BigInt));
+	wasm.stack.value = stack;
+	try {
+		call(() => wasm.baf_start(stack));
+	} catch (error) {
+		if (error?.name !== "BafError" || error.code !== 0) {
+			throw error;
+		}
+	}
+`
+
+fn is_data(kind str) bool {
+	return kind == "str" || kind == "bytes"
+}
+
+// Returns the names of the parameters that stand for a value in WebAssembly.
+fn raw_names(kind str, i i64) []str {
+	if is_data(kind) {
+		return []str{fmt.sprintf("p%d", i), fmt.sprintf("n%d", i)}
+	}
+	return []str{fmt.sprintf("p%d", i)}
+}
+
+// Returns the JavaScript value for what the program passes.
+fn js_value(kind str, raw []str) str {
+	at := raw[0]
+	switch kind {
+	case "str":
+		return fmt.sprintf("decoder.decode(bytes().subarray(%s >>> 0, (%s >>> 0) + %s))", at, at, raw[1])
+	case "bytes":
+		return fmt.sprintf("bytes().slice(%s >>> 0, (%s >>> 0) + %s)", at, at, raw[1])
+	case "bool":
+		return at + " !== 0"
+	case "u32":
+		return at + " >>> 0"
+	case "i64", "u64":
+		return fmt.sprintf("exact(%s)", at)
+	default:
+		return at
+	}
+}
+
+// Returns the check of a number or bool that JavaScript passes.
+fn checked_value(kind str, value str) str {
+	switch kind {
+	case "bool":
+		return fmt.sprintf("boolean(%s)", value)
+	case "f32", "f64":
+		return fmt.sprintf("number(%s)", value)
+	case "i8":
+		return fmt.sprintf("integer(%s, -128, 127)", value)
+	case "i16":
+		return fmt.sprintf("integer(%s, -32768, 32767)", value)
+	case "i32":
+		return fmt.sprintf("integer(%s, -2147483648, 2147483647)", value)
+	case "u8":
+		return fmt.sprintf("integer(%s, 0, 255)", value)
+	case "u16":
+		return fmt.sprintf("integer(%s, 0, 65535)", value)
+	case "u32":
+		return fmt.sprintf("integer(%s, 0, 4294967295)", value)
+	case "u64":
+		return fmt.sprintf("integer(%s, 0, Number.MAX_SAFE_INTEGER)", value)
+	case "i64":
+		return fmt.sprintf("integer(%s, Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER)", value)
+	case "str":
+		return fmt.sprintf("string(%s)", value)
+	default:
+		return fmt.sprintf("binary(%s)", value)
+	}
+}
+
+// Returns the function that WebAssembly calls for one that JavaScript has.
+fn import_glue(func codegen.JsFunc) str {
+	var params []str
+	var args []str
+	for i, kind := range func.params {
+		raw := raw_names(kind, i)
+		params = append(params, ...raw)
+		args = append(args, js_value(kind, raw))
+	}
+	call := fmt.sprintf("found.%s(%s)", func.name, strings.join(args, ", "))
+	body := ""
+	if func.result == "void" {
+		body = fmt.sprintf("void %s", call)
+	} else if is_data(func.result) {
+		body = fmt.sprintf("give_all(%s)", checked_value(func.result, call))
+	} else {
+		body = checked_value(func.result, call)
+	}
+	return fmt.sprintf("\t\t%s: (%s) => attempt(() => %s),\n", func.name, strings.join(params, ", "), body)
+}
+
+// Returns the function that JavaScript calls for one of the program. It checks
+// the arguments first, so that a wrong one does not end the program.
+fn export_glue(func codegen.JsFunc) str {
+	var names []str
+	var args []str
+	checks := ""
+	places := 0
+	for i, kind := range func.params {
+		name := fmt.sprintf("p%d", i)
+		names = append(names, name)
+		checks += fmt.sprintf("\t\t\t%s = %s;\n", name, checked_value(kind, name))
+		if is_data(kind) {
+			args = append(args, fmt.sprintf("keep(places + %d, %s)", places * 4, name), name + ".length")
+			places++
+		} else {
+			args = append(args, name)
+		}
+	}
+	call := fmt.sprintf("wasm.%s(%s)", func.name, strings.join(args, ", "))
+	if places > 0 {
+		call = fmt.sprintf("{\n\t\t\t\tconst places = room(%d);\n\t\t\t\treturn %s;\n\t\t\t}", places, call)
+	}
+	call = fmt.sprintf("call(() => %s)", call)
+	if is_data(func.result) {
+		call = fmt.sprintf("const [p, n] = %s;\n\t\t\treturn %s", call, js_value(func.result, []str{"p", "n"}))
+	} else if func.result != "void" {
+		call = fmt.sprintf("const p = %s;\n\t\t\treturn %s", call, js_value(func.result, []str{"p"}))
+	}
+	return fmt.sprintf("\t\t%s: (%s) => {\n%s\t\t\t%s;\n\t\t},\n", func.name, strings.join(names, ", "), checks, call)
+}
+
+fn web_glue(module str, js codegen.JsInterface) str {
+	out := &strings.Builder{}
+	add := (text str) void => {
+		out.write_string(strings.replace(text, "MODULE", fmt.sprintf("\"%s\"", module)))
+	}
+	uses := (name str) bool => slices.contains(js.runtime, name)
+	add("// Made by baf build. This loads a program that is compiled to WebAssembly:\n//\n")
+	add("//\timport { start } from \"./" + strings.trim_suffix(module, ".wasm") + ".js\";\n//\tconst program = await start();\n")
+	add(glue_start)
+	if uses("write") {
+		add(glue_output)
+	} else {
+		add("\tconst report = \"\";\n\tconst flush = () => {};\n")
+	}
+	if uses("exit") {
+		add(glue_exit)
+	}
+	if uses("random") {
+		add(glue_random)
+	}
+	if uses("clock") {
+		add(glue_clock)
+	}
+	if uses("sleep") {
+		add(glue_sleep)
+	}
+	add(glue_call)
+	kept := false
+	for _, func := range js.exports {
+		kept = kept || slices.contains_func(func.params, is_data)
+	}
+	if kept || len(js.imports) > 0 {
+		add(glue_give)
+	}
+	if kept {
+		add(glue_keep)
+	}
+	if len(js.imports) > 0 {
+		add(glue_attempt)
+		add("\tconst found = {\n")
+		for _, func := range js.imports {
+			add(fmt.sprintf("\t\t%s: find(\"%s\"),\n", func.name, func.name))
+		}
+		add("\t};\n\tif (missing.length) {\n\t\tthrow new Error(\"the program needs the JavaScript functions \" + missing.join(\", \"));\n\t}\n")
+		for _, func := range js.imports {
+			if is_data(func.result) {
+				add("\tconst give_all = (data) => [give(data), data.length];\n")
+				break
+			}
+		}
+		add("\tconst js = {\n")
+		for _, func := range js.imports {
+			add(import_glue(func))
+		}
+		add("\t};\n")
+	}
+	imports := "{ baf: { " + strings.join(js.runtime, ", ") + " }"
+	if len(js.imports) > 0 {
+		imports += ", js"
+	}
+	add("\twasm = (await WebAssembly.instantiate(module, " + imports + " })).exports;\n")
+	add(glue_run)
+	add("\n\treturn {\n")
+	for _, func := range js.exports {
+		add(export_glue(func))
+	}
+	add("\t};\n}\n")
+	if len(js.imports) + len(js.exports) > 0 {
+		add(glue_values)
+	}
+	return out.string()
+}

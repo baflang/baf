@@ -1,0 +1,341 @@
+// What is different for WebAssembly. There is no kernel: JavaScript calls the
+// program, and the program calls JavaScript.
+
+import (
+	"baf/compiler/ir"
+	"baf/compiler/sema"
+	"baf/compiler/syntax"
+	"baf/compiler/wasm"
+	"fmt"
+	"os"
+	"slices"
+	"strings"
+)
+
+// A function that JavaScript has, or that it can call.
+pub type JsFunc struct {
+	pub name   str
+	pub params []str // how JavaScript sees them, see sema.js_kind
+	pub result str
+}
+
+// The functions that the glue code has to connect.
+pub type JsInterface struct {
+	pub imports []JsFunc // of the program
+	pub runtime []str // those that only std/runtime calls
+	pub exports []JsFunc
+}
+
+fn (g *Generator) is_web() bool {
+	return g.arch == .wasm32
+}
+
+fn js_signature(func *syntax.FuncDecl, sig *sema.FuncSig) JsFunc {
+	return JsFunc{
+		name: func.name, params: slices.map(sig.params, t => sema.js_kind(t)), result: sema.js_kind(sig.result),
+	}
+}
+
+// Returns the types that JavaScript passes for a value: a string and a slice of
+// bytes are their address and length, and a 64-bit integer is a float.
+fn (g *Generator) js_types(ty *sema.Type) []*ir.Type {
+	switch sema.js_kind(ty) {
+	case "void":
+		return nil
+	case "str", "bytes":
+		return []*ir.Type{g.ptr_ty, g.i32_ty}
+	case "ptr":
+		return []*ir.Type{g.ptr_ty}
+	case "i64", "u64", "f64":
+		return []*ir.Type{g.f64_ty}
+	case "f32":
+		return []*ir.Type{g.f32_ty}
+	default:
+		return []*ir.Type{g.i32_ty}
+	}
+}
+
+fn (g *Generator) js_type(params []*sema.Type, result *sema.Type) *ir.Type {
+	var types []*ir.Type
+	for _, param := range params {
+		types = append(types, ...g.js_types(param))
+	}
+	results := g.js_types(result)
+	if len(results) == 0 {
+		return ir.function_type(g.void_ty, types)
+	}
+	if len(results) == 1 {
+		return ir.function_type(results[0], types)
+	}
+	return ir.function_type(g.ctx.struct_type(results), types)
+}
+
+// Converts a value for JavaScript.
+fn (g *Generator) to_js(value *ir.Value, ty *sema.Type) []*ir.Value {
+	b := g.b
+	switch sema.js_kind(ty) {
+	case "str", "bytes":
+		return []*ir.Value{b.extract(value, 0, ""), b.trunc(b.extract(value, 1, ""), g.i32_ty, "")}
+	case "i64":
+		return []*ir.Value{b.signed_to_float(value, g.f64_ty, "")}
+	case "u64":
+		return []*ir.Value{b.unsigned_to_float(value, g.f64_ty, "")}
+	case "i8", "i16":
+		return []*ir.Value{b.sext(value, g.i32_ty, "")}
+	case "bool", "u8", "u16":
+		return []*ir.Value{b.zext(value, g.i32_ty, "")}
+	default:
+		return []*ir.Value{value}
+	}
+}
+
+// Converts what JavaScript passes to a value.
+fn (g *Generator) from_js(parts []*ir.Value, ty *sema.Type) *ir.Value {
+	b := g.b
+	t := g.ir_type(ty)
+	switch sema.js_kind(ty) {
+	case "str", "bytes":
+		count := b.zext(parts[1], g.i64_ty, "")
+		out := b.with(t.poison(), parts[0], 0, "")
+		out = b.with(out, count, 1, "")
+		if ty.is_slice() {
+			out = b.with(out, count, 2, "")
+		}
+		return out
+	case "i64":
+		return b.float_to_signed(parts[0], t, "")
+	case "u64":
+		return b.float_to_unsigned(parts[0], t, "")
+	case "bool", "i8", "i16", "u8", "u16":
+		return b.trunc(parts[0], t, "")
+	default:
+		return parts[0]
+	}
+}
+
+// Declares a function that JavaScript has. Returns one that converts the
+// arguments and the result.
+fn (g *Generator) js_import(func *syntax.FuncDecl, sig *sema.FuncSig) *ir.Value {
+	is_runtime := g.is_std_runtime(sig.pkg)
+	owner := "js"
+	if is_runtime {
+		owner = "baf"
+	}
+	name := owner + "." + func.name
+	params := slices.map(sig.params, t => g.ir_type(t))
+	thunk := g.mod.function(name + ".call")
+	if thunk != nil {
+		if g.mod.function(name).value_type() != g.js_type(sig.params, sig.result) {
+			g.diag.error(func.span, fmt.sprintf("function '%s' does not match its other declarations", func.name))
+		}
+		return thunk
+	}
+	thunk = g.mod.add_function(name + ".call", ir.function_type(g.ir_type(sig.result), params), .internal)
+	callee := g.mod.add_function(name, g.js_type(sig.params, sig.result), .external)
+	g.set_string_attr(callee, wasm.import_attribute, name)
+	if !is_runtime {
+		g.js.imports = append(g.js.imports, js_signature(func, sig))
+	}
+	g.apart(() => {
+		g.b.at_end(g.ctx.add_block(thunk, "entry"))
+		var args []*ir.Value
+		for i, ty := range sig.params {
+			args = append(args, ...g.to_js(thunk.param(i), ty))
+		}
+		result := g.b.call(callee, args, "")
+		if sig.result.is_void() {
+			g.b.ret_void()
+			return
+		}
+		parts := []*ir.Value{result}
+		if result.ty().is_aggregate() {
+			parts = []*ir.Value{g.b.extract(result, 0, ""), g.b.extract(result, 1, "")}
+		}
+		g.b.ret(g.from_js(parts, sig.result))
+	})
+	return thunk
+}
+
+// Lets JavaScript call a function.
+fn (g *Generator) js_export(func *syntax.FuncDecl) void {
+	sig := g.res.sigs[func]
+	name := "js.export." + func.name
+	if g.mod.function(name) != nil {
+		g.diag.error(func.span, fmt.sprintf("another package exports a function '%s' to JavaScript too", func.name))
+		return
+	}
+	entry := g.mod.add_function(name, g.js_type(sig.params, sig.result), .external)
+	g.set_string_attr(entry, wasm.export_attribute, func.name)
+	g.js.exports = append(g.js.exports, js_signature(func, sig))
+	g.b.at_end(g.ctx.add_block(entry, "entry"))
+	var args []*ir.Value
+	at := 0
+	for _, ty := range sig.params {
+		count := len(g.js_types(ty))
+		parts := make([]*ir.Value, count)
+		for i := range parts {
+			parts[i] = entry.param(at + i)
+		}
+		at += count
+		args = append(args, g.from_js(parts, ty))
+	}
+	result := g.b.call(g.func(func), g.add_location(func, args, nil), "")
+	if sig.result.is_void() {
+		g.b.ret_void()
+		return
+	}
+	parts := g.to_js(result, sig.result)
+	if len(parts) == 1 {
+		g.b.ret(parts[0])
+		return
+	}
+	out := entry.value_type().result().poison()
+	for i, part := range parts {
+		out = g.b.with(out, part, i, "")
+	}
+	g.b.ret(out)
+}
+
+// Calls the function of std/runtime that does what the system call with a
+// constant number does in Linux. Others fail as in a kernel that lacks them.
+fn (g *Generator) web_syscall(args []*ir.Value) *ir.Value {
+	missing := g.const_i64(-38) // ENOSYS
+	number := args[0]
+	if number.is_op(.load) && number.operand(0).is_global_variable() && number.operand(0).is_global_constant() {
+		number = number.operand(0).initializer() // a constant of std/sys
+	}
+	if !number.is_const_int() {
+		return missing
+	}
+	func := g.mod.function(fmt.sprintf("baf_web_syscall_%d", number.int_value()))
+	if func == nil {
+		return missing
+	}
+	given := make([]*ir.Value, func.param_count())
+	for i := range given {
+		given[i] = g.const_i64(0)
+		if i + 1 < len(args) {
+			given[i] = args[i + 1]
+		}
+	}
+	return g.b.call(func, given, "")
+}
+
+// Lets JavaScript allocate room for the strings and bytes that it passes.
+fn (g *Generator) js_alloc() void {
+	if !g.passes_data() {
+		return
+	}
+	func := g.mod.add_function("js.alloc", ir.function_type(g.ptr_ty, []*ir.Type{g.i32_ty}), .external)
+	g.b.at_end(g.ctx.add_block(func, "entry"))
+	alloc := g.extern_func("baf_gc_alloc_array_uninit", g.ptr_ty, []*ir.Type{g.ptr_ty, g.i64_ty})
+	count := g.b.zext(func.param(0), g.i64_ty, "")
+	g.b.ret(g.b.call(alloc, []*ir.Value{g.type_desc(g.res.types.builtin("u8")), count}, ""))
+}
+
+// Returns a function for unsafe.func_addr. unsafe.func_from makes a function
+// value of the address, whose calls pass a word as a pointer in front of the
+// arguments. On other machines, one that takes a number or nothing there gets
+// along with that, but WebAssembly checks the types of indirect calls.
+fn (g *Generator) callable(func *ir.Value) *ir.Value {
+	params := func.value_type().params()
+	if len(params) > 0 && params[0].is_pointer() {
+		return func
+	}
+	name := func.name() + ".callable"
+	if known := g.mod.function(name); known != nil {
+		return known
+	}
+	types := []*ir.Type{g.ptr_ty}
+	if len(params) > 0 {
+		types = append(types, ...params[1:])
+	}
+	thunk := g.mod.add_function(name, ir.function_type(func.value_type().result(), types), .internal)
+	g.apart(() => {
+		g.b.at_end(g.ctx.add_block(thunk, "entry"))
+		args := thunk.params()
+		if len(params) == 0 {
+			args = nil
+		} else if params[0].is_struct() {
+			word := g.b.ptr_to_int(args[0], g.i64_ty, "")
+			args[0] = g.b.with(params[0].poison(), word, 0, "")
+		} else {
+			args[0] = g.b.ptr_to_int(args[0], params[0], "")
+		}
+		result := g.b.call(func, args, "")
+		if result.ty().is_void() {
+			g.b.ret_void()
+		} else {
+			g.b.ret(result)
+		}
+	})
+	return thunk
+}
+
+// Exports what the glue code calls, and lets the optimizer remove what only
+// other files could refer to.
+fn (g *Generator) seal() void {
+	export := (name str, public str) void => {
+		if func := g.mod.function(name); func != nil && !func.is_declaration() {
+			g.set_string_attr(func, wasm.export_attribute, public)
+		}
+	}
+	export("__baf_entry", "baf_start")
+	export("js.alloc", "baf_alloc")
+	if len(g.js.imports) > 0 {
+		export("baf_web_throw", "baf_throw")
+	}
+	for _, func := range g.mod.defined_functions() {
+		switch func.name() {
+		case "memcpy", "memmove", "memset":
+			// The optimizer can add calls of these.
+			func.set_linkage(.external)
+		default:
+			if !func.has_string_attr(wasm.export_attribute) {
+				func.set_linkage(.internal)
+			}
+		}
+	}
+	for _, global := range g.mod.globals() {
+		if !global.is_declaration() {
+			global.set_linkage(.internal)
+		}
+	}
+}
+
+// Reports whether JavaScript passes strings or bytes to the program.
+fn (g *Generator) passes_data() bool {
+	if len(g.js.imports) > 0 {
+		return true // for the text of an error
+	}
+	is_data := (kind str) bool => kind == "str" || kind == "bytes"
+	for _, func := range g.js.exports {
+		for _, kind := range func.params {
+			if is_data(kind) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Writes a WebAssembly module.
+pub fn (g *Generator) write_wasm(path str, strip bool) bool {
+	data, used := wasm.write(g.mod, !strip)
+	os.write_file(path, data, 0x1b6) catch err {
+		return g.fail(fmt.sprintf("cannot write '%s': %s", path, err.error()))
+	}
+	// The glue code only has what the optimized program still calls.
+	g.js.imports = slices.filter(g.js.imports, func => slices.contains(used, "js." + func.name))
+	for _, name := range used {
+		if strings.has_prefix(name, "baf.") {
+			g.js.runtime = append(g.js.runtime, name[4:])
+		}
+	}
+	return true
+}
+
+// Returns what the glue code has to connect, once write_wasm has run.
+pub fn (g *Generator) js_interface() JsInterface {
+	return g.js
+}

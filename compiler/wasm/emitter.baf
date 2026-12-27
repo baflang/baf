@@ -1,0 +1,1006 @@
+import (
+	"baf/compiler/ir"
+	"math"
+	"slices"
+)
+
+// What a local holds. Structs, arrays and wide integers have several parts.
+type Part struct {
+	t      *ir.Type
+	offset i64
+	kind   u8
+}
+
+// A part of a value. It can be a constant, which no local holds.
+type PartRef struct {
+	v    *ir.Value
+	part i64
+}
+
+// Generates the code of a function.
+//
+// The parts of arguments and of the results of instructions have numbers. A
+// part that one instruction uses can become a part of the expression for that
+// one, and then needs no local.
+type Emitter struct {
+	m      *Module
+	func   *ir.Value
+	order  []*ir.Block
+	code   []Inst
+	tables [][]i64
+	locals []u8 // the types of all locals, those of the parameters first
+	first  []i64 // the number of the first part of each value, by its slot
+	epochs []i64 // by the slot of an instruction: how often memory may have changed before it
+
+	// By the numbers of the parts:
+	local       []i64 // or -1
+	kinds       []u8
+	owners      []*ir.Value
+	uses        []i64
+	use_block   []*ir.Block // where the only use is computed, and when
+	use_epoch   []i64
+	depth       []i64
+	is_inline   []bool
+	root        []i64 // the place in the frame for the collector to find it, or -1
+	stores_root []bool // when it is computed, and not before calls
+
+	allocas     map[*ir.Value]i64
+	frame       i64 // the bytes of memory that the function needs
+	frame_local i64 // the local with the address of the frame
+	calls_any   bool
+	// The parts to put into the frame before a call, by the slot of the call.
+	saved       map[i64][]i64
+
+	set_at     i64 // the place of the local.set that is the last instruction, or -1
+	// Blocks that a branch can go to, the innermost one last.
+	labels     []Label
+	entries    []i64 // how many blocks lead to each block from before it
+	is_loop    []bool // by block: whether it is the start of a loop
+	doms       *ir.Dominators
+	from       *ir.Block // the block that is being generated
+	next_state i64 // the local with the number of the next block in an irreducible function
+}
+
+fn kind_of(t *ir.Type) u8 {
+	switch t.kind() {
+	case .integer_kind:
+		if t.int_width() > 32 {
+			return t_i64
+		}
+		return t_i32
+	case .float_kind:
+		return t_f32
+	case .double_kind:
+		return t_f64
+	case .vector_kind:
+		return t_v128
+	default:
+		return t_i32
+	}
+}
+
+fn add_parts(t *ir.Type, offset i64, out []Part) []Part {
+	switch t.kind() {
+	case .void_kind:
+		return out
+	case .struct_kind, .array_kind:
+		for i := range t.part_count() {
+			out = add_parts(t.part(i), offset + i64(t.part_offset(i)), out)
+		}
+		return out
+	case .integer_kind:
+		if t.int_width() > 64 {
+			word := t.context().int_type(64)
+			out = append(out, Part{t: word, offset: offset, kind: t_i64})
+			return append(out, Part{t: word, offset: offset + 8, kind: t_i64})
+		}
+	default:
+	}
+	return append(out, Part{t: t, offset: offset, kind: kind_of(t)})
+}
+
+fn (m *Module) parts_of(t *ir.Type) []Part {
+	known := m.parts[t]
+	if known == nil && !t.is_void() {
+		known = add_parts(t, 0, nil)
+		m.parts[t] = known
+	}
+	return known
+}
+
+fn (m *Module) part_count(t *ir.Type) i64 {
+	if !t.is_aggregate() && !t.is_integer() {
+		return 1
+	}
+	return len(m.parts_of(t))
+}
+
+fn (m *Module) path_offset(t *ir.Type, path []i64) i64 {
+	total := 0
+	for _, index := range path {
+		if t.is_array() {
+			total += index * m.part_count(t.elem())
+		} else {
+			for i := range index {
+				total += m.part_count(t.part(i))
+			}
+		}
+		t = t.part(index)
+	}
+	return total
+}
+
+// Reports whether t is a vector of truth values, as a comparison of vectors
+// gives. Each is a lane with all bits set or none.
+fn is_mask(t *ir.Type) bool {
+	return t.is_vector() && t.elem().is_integer() && t.elem().int_width() == 1
+}
+
+// Reports whether a shuffle repeats the first lane of a vector that already has
+// it in all lanes.
+fn is_splat(v *ir.Value) bool {
+	from := v.operand(0)
+	return v.operand(2).is_zero() && from.is_op(.insert_lane) && from.operand(0).is_undef()
+}
+
+// Finds where a part of a value comes from: what instructions that do nothing
+// in WebAssembly take it from.
+fn (m *Module) resolve(v *ir.Value, part i64) PartRef {
+	for v.is_instruction() {
+		here := PartRef{v: v, part: part}
+		switch v.opcode() {
+		case .extract_value:
+			agg := v.operand(0)
+			part += m.path_offset(agg.ty(), v.indices())
+			v = agg
+		case .insert_value:
+			from := m.path_offset(v.ty(), v.indices())
+			value := v.operand(1)
+			if part >= from && part < from + m.part_count(value.ty()) {
+				part -= from
+				v = value
+			} else {
+				v = v.operand(0)
+			}
+		case .freeze:
+			v = v.operand(0)
+		case .bitcast:
+			from := v.operand(0).ty()
+			if kind_of(from) != kind_of(v.ty()) || is_mask(from) {
+				return here
+			}
+			v = v.operand(0)
+		case .shuffle:
+			if !is_splat(v) {
+				return here
+			}
+			v = v.operand(0)
+		case .trunc:
+			to := v.ty().int_width()
+			from := v.operand(0).ty().int_width()
+			if to < 8 || (to > 32) != (from > 32) {
+				return here
+			}
+			v = v.operand(0)
+		case .call:
+			if v.called_intrinsic() != ir.id_expect {
+				return here
+			}
+			v = v.operand(0)
+		case .zext:
+			if v.ty().int_width() <= 64 || v.operand(0).ty().int_width() != 64 {
+				return here
+			}
+			if part > 0 {
+				return PartRef{v: v.operand(0).ty().zero(), part: 0}
+			}
+			v = v.operand(0)
+		case .lshr:
+			// The upper half of a number of 128 bits.
+			if !v.ty().is_integer() || v.ty().int_width() <= 64 {
+				return here
+			}
+			if !v.operand(1).is_int(64) {
+				panic("a shift of a 128-bit number")
+			}
+			if part > 0 {
+				return PartRef{v: v.ty().context().int_type(64).zero(), part: 0}
+			}
+			part = 1
+			v = v.operand(0)
+		case .sext:
+			// The lanes of a comparison have all bits set.
+			if !v.ty().is_vector() {
+				return here
+			}
+			v = v.operand(0)
+		default:
+			return here
+		}
+	}
+	if v.is_argument() {
+		return PartRef{v: v, part: part}
+	}
+	// Parts of constants are constants.
+	for v.ty().is_aggregate() {
+		t := v.ty()
+		for i := range t.part_count() {
+			count := m.part_count(t.part(i))
+			if part < count {
+				v = v.const_elem(i)
+				break
+			}
+			part -= count
+		}
+	}
+	return PartRef{v: v, part: part}
+}
+
+// Reports whether a part is in a local or an expression, and not a constant or
+// the address of a variable in the frame.
+fn (r PartRef) is_computed() bool {
+	return r.v.is_argument() || r.v.is_instruction() && !r.v.is_op(.alloca)
+}
+
+fn (e *Emitter) id(r PartRef) i64 {
+	return e.first[r.v.slot()] + r.part
+}
+
+fn (e *Emitter) number(v *ir.Value) void {
+	v.set_slot(len(e.first))
+	e.first = append(e.first, len(e.local))
+	if v.ty().is_void() {
+		return
+	}
+	for _, part := range e.m.parts_of(v.ty()) {
+		e.local = append(e.local, -1)
+		e.kinds = append(e.kinds, part.kind)
+		e.owners = append(e.owners, v)
+	}
+}
+
+fn new_emitter(m *Module, func *ir.Value) *Emitter {
+	e := &Emitter{
+		m: m, func: func, allocas: map[*ir.Value]i64{}, saved: map[i64][]i64{}, frame_local: -1, set_at: -1, next_state: -1,
+		first: []i64{0}, epochs: []i64{0},
+	}
+	e.doms = ir.new_dominators(func)
+	e.order = e.doms.order
+	for i := range func.param_count() {
+		param := func.param(i)
+		e.number(param)
+		e.epochs = append(e.epochs, 0)
+	}
+	e.locals = append(e.locals, ...e.kinds)
+	for i := range e.local {
+		e.local[i] = i
+	}
+	for _, block := range e.order {
+		epoch := 0
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			e.number(inst)
+			e.epochs = append(e.epochs, epoch)
+			if changes_memory(inst) {
+				epoch++
+			}
+			if inst.is_op(.alloca) {
+				e.allocas[inst] = e.frame_room(i64(inst.alloca_type().size()), math.max(inst.align(), 1))
+			}
+			if inst.is_op(.call) && !is_quiet(inst) {
+				e.calls_any = true
+			}
+		}
+	}
+	count := len(e.local)
+	e.uses = make([]i64, count)
+	e.use_block = make([]*ir.Block, count)
+	e.use_epoch = make([]i64, count)
+	e.depth = make([]i64, count)
+	e.is_inline = make([]bool, count)
+	e.stores_root = make([]bool, count)
+	e.root = make([]i64, count)
+	for i := range count {
+		e.root[i] = -1
+	}
+	return e
+}
+
+// Makes room in the frame and returns its offset.
+fn (e *Emitter) frame_room(size i64, align i64) i64 {
+	at := (e.frame + align - 1) / align * align
+	e.frame = at + size
+	return at
+}
+
+fn changes_memory(v *ir.Value) bool {
+	switch v.opcode() {
+	case .store, .fence, .cmp_xchg, .atomic_rmw:
+		return true
+	case .load:
+		return v.is_volatile()
+	case .call:
+		return !is_quiet(v)
+	default:
+		return false
+	}
+}
+
+// Reports whether a call neither changes memory nor becomes a call.
+fn is_quiet(v *ir.Value) bool {
+	id := v.called_intrinsic()
+	if id == 0 {
+		return v.called().is_kind(.inline_asm)
+	}
+	return ir.is_pure_intrinsic(id) || id == ir.id_fake_use || id == ir.id_lifetime_start ||
+		id == ir.id_lifetime_end || id == ir.id_frameaddress
+}
+
+// Reports whether an instruction can be left out if nothing uses its result, and
+// computed later if one does.
+fn is_expression(v *ir.Value) bool {
+	switch v.opcode() {
+	case .load:
+		return !v.is_volatile()
+	case .call:
+		id := v.called_intrinsic()
+		return id != 0 && ir.is_pure_intrinsic(id)
+	case .store, .fence, .cmp_xchg, .atomic_rmw, .phi, .alloca:
+		return false
+	default:
+		return !v.is_terminator()
+	}
+}
+
+// Which parts an instruction uses.
+
+// An expression that would nest deeper than this gets a local.
+const max_depth i64 = 100
+
+// Counts uses while it walks from the end of the function to its start.
+type UseCount struct {
+	e     *Emitter
+	block *ir.Block
+	epoch i64
+	depth i64
+}
+
+fn (u *UseCount) add(v *ir.Value, part i64, times i64) void {
+	r := u.e.m.resolve(v, part)
+	if !r.is_computed() {
+		return
+	}
+	id := u.e.id(r)
+	u.e.uses[id] += times
+	u.e.use_block[id] = u.block
+	u.e.use_epoch[id] = u.epoch
+	u.e.depth[id] = u.depth + 1
+}
+
+fn (u *UseCount) all_parts(v *ir.Value, times i64) void {
+	for i := range u.e.m.part_count(v.ty()) {
+		u.add(v, i, times)
+	}
+}
+
+// An address split into one that has to be computed and a constant offset that
+// an instruction can add.
+type Address struct {
+	base PartRef
+	disp i64
+}
+
+// The lowest addresses are not in use, so an offset below this cannot make up
+// for a base that wrapped around.
+const unused_bytes i64 = 1024
+
+// Splits the constant offset from an address.
+fn (m *Module) split_address(ptr *ir.Value) Address {
+	at := m.resolve(ptr, 0)
+	out := Address{base: at}
+	disp := 0
+	for at.part == 0 && at.v.is_op(.gep) {
+		step, ok := gep_constant(at.v)
+		if !ok {
+			break
+		}
+		disp += step
+		at = m.resolve(at.v.operand(0), 0)
+		is_variable := !at.is_computed()
+		if disp >= 0 && (disp < unused_bytes || is_variable) {
+			out = Address{base: at, disp: disp}
+		}
+	}
+	return out
+}
+
+// Returns what a gep adds to its base if that is constant.
+fn gep_constant(v *ir.Value) (i64, bool) {
+	indices := make([]*ir.Value, v.operand_count() - 1)
+	for i := range indices {
+		indices[i] = v.operand(i + 1)
+	}
+	return ir.constant_gep_offset(v.gep_type(), indices)
+}
+
+fn (u *UseCount) address(ptr *ir.Value, times i64) void {
+	at := u.e.m.split_address(ptr)
+	u.add(at.base.v, at.base.part, times)
+}
+
+// Returns the vector whose signs a conversion of a mask to a number reads.
+fn sign_source(mask *ir.Value) *ir.Value {
+	if mask.is_op(.icmp) && mask.predicate() == .slt && mask.operand(1).is_zero() {
+		return mask.operand(0)
+	}
+	return mask
+}
+
+// Counts what the code for an instruction reads. This has to match what the
+// functions that generate it do: a value that is read more than once, or that
+// a part computed later needs, must not be counted once.
+fn (u *UseCount) operands(v *ir.Value) void {
+	m := u.e.m
+	many := 1
+	if !v.ty().is_void() && m.part_count(v.ty()) > 1 {
+		many = 2
+	}
+	switch v.opcode() {
+	case .load:
+		u.address(v.operand(0), many)
+	case .store:
+		count := m.part_count(v.operand(0).ty())
+		for i := range count {
+			u.add(v.operand(0), i, 1)
+			// What the other parts load has to be loaded before the first is stored.
+			u.epoch = -1
+		}
+		u.address(v.operand(1), math.min(count, 2))
+	case .cmp_xchg:
+		u.address(v.operand(0), 2)
+		u.add(v.operand(1), 0, 1)
+		u.add(v.operand(2), 0, 1)
+	case .atomic_rmw:
+		u.address(v.operand(0), 2)
+		u.add(v.operand(1), 0, 1)
+	case .call:
+		u.call(v)
+	case .gep:
+		u.address(v.operand(0), 1)
+		for i := 1; i < v.operand_count(); i++ {
+			u.add(v.operand(i), 0, 1)
+		}
+	case .phi, .alloca, .fence, .br, .unreachable:
+	case .switch_op:
+		u.add(v.operand(0), 0, 2)
+	case .select:
+		u.add(v.operand(0), 0, many)
+		u.all_parts(v.operand(1), many)
+		u.all_parts(v.operand(2), many)
+	case .bitcast:
+		from := v.operand(0)
+		if is_mask(from.ty()) {
+			from = sign_source(from)
+		}
+		u.add(from, 0, 1)
+	case .shuffle:
+		u.add(v.operand(0), 0, 1)
+		u.add(v.operand(1), 0, 1)
+	default:
+		for i := range v.operand_count() {
+			u.all_parts(v.operand(i), many)
+		}
+	}
+}
+
+fn (u *UseCount) call(v *ir.Value) void {
+	id := v.called_intrinsic()
+	switch id {
+	case 0:
+		for i := range v.arg_count() {
+			u.all_parts(v.operand(i), 1)
+		}
+		if !v.called().is_function() && !v.called().is_kind(.inline_asm) {
+			u.add(v.called(), 0, 1)
+		}
+	case ir.id_memcpy, ir.id_memmove, ir.id_memset:
+		times := 1
+		if pieces, ok := inline_pieces(v); ok {
+			if len(pieces) != 1 {
+				times = 2
+			}
+			u.address(v.operand(0), times)
+			if id != ir.id_memset {
+				u.address(v.operand(1), times)
+			}
+			return
+		}
+		for i := range 3 {
+			u.add(v.operand(i), 0, 1)
+		}
+	case ir.id_lifetime_start, ir.id_lifetime_end, ir.id_trap, ir.id_frameaddress:
+	case ir.id_fake_use:
+		for i := range v.arg_count() {
+			u.all_parts(v.operand(i), 2)
+		}
+	case ir.id_reduce_add:
+		u.add(byte_source(v), 0, 1)
+	default:
+		// The second operand of some says what zero gives, which does not matter here.
+		u.add(v.operand(0), 0, 1)
+		if id == ir.id_arm_tbl1 {
+			u.add(v.operand(1), 0, 1)
+		}
+	}
+}
+
+// Returns the vector whose lanes a sum adds. A sum of bytes is one of their
+// extended values, which are more than a vector.
+fn byte_source(v *ir.Value) *ir.Value {
+	if v.operand(0).is_op(.zext) {
+		return v.operand(0).operand(0)
+	}
+	return v.operand(0)
+}
+
+// Finds out how often each part is used, and which expressions need no local.
+fn (e *Emitter) count_uses() void {
+	u := &UseCount{e: e}
+	for i := len(e.order) - 1; i >= 0; i-- {
+		block := e.order[i]
+		last := block.last()
+		u.block = block
+		u.epoch = e.epochs[last.slot()]
+		u.depth = 0
+		for _, to := range block.targets() {
+			for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+				if value := phi.incoming_from(block); value != nil && !phi.is_unused() {
+					u.all_parts(value, 1)
+				}
+			}
+		}
+		if last.is_op(.ret) {
+			if last.operand_count() > 0 {
+				u.all_parts(last.operand(0), 1)
+			}
+		} else if last.is_op(.cond_br) {
+			u.add(last.operand(0), 0, 1)
+		} else {
+			u.operands(last)
+		}
+		for inst := last.prev_inst(); inst != nil && !inst.is_op(.phi); inst = inst.prev_inst() {
+			e.decide(u, inst)
+		}
+	}
+}
+
+fn (e *Emitter) decide(u *UseCount, inst *ir.Value) void {
+	if e.m.resolve(inst, 0).v != inst {
+		return // What uses it looks through it.
+	}
+	first := e.first[inst.slot()]
+	count := e.m.part_count(inst.ty())
+	u.epoch = e.epochs[inst.slot()]
+	u.depth = 0
+	if is_expression(inst) {
+		if inst.ty().is_vector() && inst.ty().size() != 16 && !is_mask(inst.ty()) {
+			return // It is a part of a sum.
+		}
+		is_used := false
+		for i := range count {
+			is_used = is_used || e.uses[first + i] > 0
+		}
+		if !is_used {
+			return
+		}
+		is_load := inst.is_op(.load)
+		if count == 1 || is_load {
+			for i := range count {
+				id := first + i
+				if e.uses[id] == 1 && e.use_block[id] == u.block && e.depth[id] < max_depth &&
+					(!is_load || e.use_epoch[id] == u.epoch) {
+					e.is_inline[id] = true
+				}
+			}
+			if count == 1 && e.is_inline[first] {
+				u.epoch = e.use_epoch[first]
+				u.depth = e.depth[first]
+			}
+		}
+	}
+	u.operands(inst)
+}
+
+// Generating instructions.
+
+fn (e *Emitter) add(op i64, a i64, b i64) void {
+	e.code = append(e.code, Inst{op: op, a: a, b: b})
+}
+
+fn (e *Emitter) op(op i64) void {
+	e.code = append(e.code, Inst{op: op})
+}
+
+fn (e *Emitter) i32(value i64) void {
+	e.add(op_i32_const, value, 0)
+}
+
+fn (e *Emitter) new_local(kind u8) i64 {
+	e.locals = append(e.locals, kind)
+	return len(e.locals) - 1
+}
+
+fn (e *Emitter) get(local i64) void {
+	last := len(e.code) - 1
+	if last >= 0 && e.set_at == last && e.code[last].op == op_local_set && e.code[last].a == local {
+		e.code[last].op = op_local_tee
+		return
+	}
+	e.add(op_local_get, local, 0)
+}
+
+fn (e *Emitter) set(local i64) void {
+	e.set_at = len(e.code)
+	e.add(op_local_set, local, 0)
+}
+
+fn (e *Emitter) get_frame() void {
+	if e.frame_local < 0 {
+		e.frame_local = e.new_local(t_i32)
+	}
+	e.add(op_local_get, e.frame_local, 0)
+}
+
+// Returns the local of a part, which it gets when something first needs it.
+fn (e *Emitter) local_of(id i64) i64 {
+	if e.local[id] < 0 {
+		e.local[id] = e.new_local(e.kinds[id])
+	}
+	return e.local[id]
+}
+
+// Stores what is on the operand stack as a part of a value.
+fn (e *Emitter) keep(id i64) void {
+	if e.uses[id] == 0 {
+		e.op(op_drop)
+		return
+	}
+	e.set(e.local_of(id))
+	if e.root[id] >= 0 && e.stores_root[id] {
+		e.save_root(id)
+	}
+}
+
+// Puts a part into the frame, where the collector finds it.
+fn (e *Emitter) save_root(id i64) void {
+	e.get_frame()
+	e.add(op_local_get, e.local_of(id), 0)
+	switch e.kinds[id] {
+	case t_i64:
+		e.add(op_i64_store32, 2, e.root[id])
+	case t_v128:
+		e.add(op_v128_store, 4, e.root[id])
+	default:
+		e.add(op_i32_store, 2, e.root[id])
+	}
+}
+
+// Computes a part of a value.
+fn (e *Emitter) use(v *ir.Value, part i64) void {
+	e.use_ref(e.m.resolve(v, part))
+}
+
+fn (e *Emitter) use_ref(r PartRef) void {
+	if r.v.is_op(.alloca) {
+		e.get_frame()
+		if at := e.allocas[r.v]; at != 0 {
+			e.i32(at)
+			e.op(op_i32_add)
+		}
+	} else if r.is_computed() {
+		id := e.id(r)
+		if e.is_inline[id] {
+			e.expression(r.v, r.part)
+		} else {
+			e.get(e.local_of(id))
+		}
+	} else {
+		e.constant(r.v, r.part)
+	}
+}
+
+fn (e *Emitter) constant(v *ir.Value, part i64) void {
+	switch v.kind() {
+	case .constant_int:
+		if part == 1 {
+			e.add(op_i64_const, i64(v.high_bits()), 0)
+		} else if kind_of(v.ty()) == t_i64 {
+			e.add(op_i64_const, i64(v.uint_value()), 0)
+		} else if v.ty().int_width() == 1 {
+			e.i32(i64(v.uint_value()))
+		} else {
+			e.i32(v.int_value())
+		}
+	case .constant_fp:
+		e.number_constant(v.ty(), v.real_value_bits())
+	case .constant_zero, .undef, .poison:
+		e.number_constant(v.ty(), 0)
+	case .constant_aggregate, .constant_bytes:
+		low, high := vector_bits(v)
+		e.add(op_v128_const, i64(low), i64(high))
+	default:
+		value := e.m.address_of(v)
+		if kind_of(v.ty()) == t_i64 {
+			e.add(op_i64_const, value, 0)
+		} else {
+			e.i32(value)
+		}
+	}
+}
+
+fn (e *Emitter) number_constant(t *ir.Type, bits u64) void {
+	switch kind_of(t) {
+	case t_i64:
+		e.add(op_i64_const, i64(bits), 0)
+	case t_f32:
+		e.add(op_f32_const, i64(bits), 0)
+	case t_f64:
+		e.add(op_f64_const, i64(bits), 0)
+	case t_v128:
+		e.add(op_v128_const, 0, 0)
+	default:
+		e.i32(i64(bits))
+	}
+}
+
+// Returns the bits of a constant vector of 16 bytes.
+fn vector_bits(v *ir.Value) (u64, u64) {
+	low := u64(0)
+	high := u64(0)
+	size := i64(v.ty().elem().size())
+	for i := range v.ty().part_count() {
+		elem := v.const_elem(i)
+		bits := u64(0)
+		if elem.is_const_int() {
+			bits = elem.uint_value()
+		} else if elem.is_const_real() {
+			bits = elem.real_value_bits()
+		} else if !elem.is_zero() && !elem.is_undef() {
+			panic("an address in a constant vector")
+		}
+		at := i * size
+		if at < 8 {
+			low |= bits << u64(at * 8)
+		} else {
+			high |= bits << u64(at * 8 - 64)
+		}
+	}
+	return low, high
+}
+
+// Returns the constant that a part is if that is a number.
+fn (e *Emitter) constant_bits(v *ir.Value, part i64) (i64, bool) {
+	r := e.m.resolve(v, part)
+	if r.v.is_const_int() {
+		if r.part == 1 {
+			return i64(r.v.high_bits()), true
+		}
+		return r.v.int_value(), true
+	}
+	return 0, (r.v.is_kind(.constant_zero) || r.v.is_undef()) && kind_of(r.v.ty()) != t_v128 && !r.v.ty().is_float()
+}
+
+// Computes the base of an address, and returns what is to be added to it.
+fn (e *Emitter) base(at Address) i64 {
+	v := at.base.v
+	if v.is_op(.alloca) {
+		e.get_frame()
+		return e.allocas[v] + at.disp
+	}
+	if at.base.is_computed() {
+		e.use_ref(at.base)
+		return at.disp
+	}
+	// The address of a variable, or nil.
+	if v.is_zero() || v.is_undef() {
+		e.i32(at.disp)
+	} else {
+		e.i32(e.m.address_of(v) + at.disp)
+	}
+	return 0
+}
+
+// Computes an address for an instruction that adds a constant, which this returns.
+fn (e *Emitter) address(ptr *ir.Value, offset i64) i64 {
+	at := e.m.split_address(ptr)
+	base := at.base
+	disp := at.disp + offset
+	if base.is_computed() && base.part == 0 && base.v.is_op(.gep) && e.is_inline[e.id(base)] && disp < unused_bytes {
+		// The constant part of its offset can join the rest.
+		return disp + e.gep(base.v, unused_bytes - disp)
+	}
+	disp = e.base(at) + offset
+	if base.is_computed() && disp >= unused_bytes {
+		e.i32(disp)
+		e.op(op_i32_add)
+		return 0
+	}
+	return disp
+}
+
+// Computes a number modulo 2^32.
+fn (e *Emitter) low_bits(v *ir.Value) void {
+	if kind_of(v.ty()) != t_i64 {
+		e.signed(v)
+		return
+	}
+	if value, ok := e.constant_bits(v, 0); ok {
+		e.i32(value)
+		return
+	}
+	r := e.m.resolve(v, 0)
+	if r.v.is_instruction() && r.v.ty() == v.ty() && r.v.ty().int_width() == 64 && !r.v.is_op(.alloca) &&
+		e.is_inline[e.id(r)] {
+		op := 0
+		switch r.v.opcode() {
+		case .add:
+			op = op_i32_add
+		case .sub:
+			op = op_i32_sub
+		case .mul:
+			op = op_i32_mul
+		case .and_op:
+			op = op_i32_and
+		case .or_op:
+			op = op_i32_or
+		case .shl:
+			if count, ok := e.constant_bits(r.v.operand(1), 0); ok && count < 32 {
+				op = op_i32_shl
+			}
+		case .zext:
+			e.clean(r.v.operand(0))
+			return
+		case .sext:
+			e.signed(r.v.operand(0))
+			return
+		case .ptr_to_int:
+			e.use(r.v.operand(0), 0)
+			return
+		default:
+		}
+		if op != 0 {
+			e.low_bits(r.v.operand(0))
+			e.low_bits(r.v.operand(1))
+			e.op(op)
+			return
+		}
+	}
+	e.use_ref(r)
+	e.op(op_i32_wrap)
+}
+
+// Computes the address that a gep gives, but for a constant from 0 to below
+// most, which this returns.
+fn (e *Emitter) gep(v *ir.Value, most i64) i64 {
+	t := v.gep_type()
+	disp := e.base(e.m.split_address(v.operand(0)))
+	for i := 1; i < v.operand_count(); i++ {
+		step := v.operand(i)
+		unit := 0
+		if i == 1 {
+			unit = i64(t.size())
+		} else if step.is_const_int() {
+			disp += i64(t.part_offset(step.int_value()))
+			t = t.part(step.int_value())
+			continue
+		} else {
+			t = t.elem()
+			unit = i64(t.size())
+		}
+		if step.is_const_int() {
+			disp += step.int_value() * unit
+			continue
+		}
+		e.low_bits(step)
+		if unit != 1 {
+			e.scale(unit)
+		}
+		e.op(op_i32_add)
+	}
+	if disp >= 0 && disp < most {
+		return disp
+	}
+	e.i32(disp)
+	e.op(op_i32_add)
+	return 0
+}
+
+fn (e *Emitter) scale(unit i64) void {
+	if unit > 0 && unit & (unit - 1) == 0 {
+		count := 0
+		for unit > 1 {
+			unit >>= 1
+			count++
+		}
+		e.i32(count)
+		e.op(op_i32_shl)
+	} else {
+		e.i32(unit)
+		e.op(op_i32_mul)
+	}
+}
+
+// Reports whether an integer of less than 32 bits has only zeros above them.
+fn (e *Emitter) is_clean(v *ir.Value, depth i64) bool {
+	r := e.m.resolve(v, 0)
+	if r.v.is_const_int() {
+		return r.v.ty().int_width() == 1 || r.v.int_value() >= 0
+	}
+	if !r.v.is_instruction() || r.part != 0 || r.v.ty() != v.ty() {
+		return r.v.ty().is_integer() && r.v.ty().int_width() == 1
+	}
+	if v.ty().int_width() == 1 {
+		return true
+	}
+	switch r.v.opcode() {
+	case .load, .zext, .lshr, .udiv, .urem, .atomic_rmw, .extract_lane:
+		return true
+	case .and_op:
+		return depth < 3 && (e.is_clean(r.v.operand(0), depth + 1) || e.is_clean(r.v.operand(1), depth + 1))
+	case .or_op, .xor, .select:
+		n := r.v.operand_count()
+		return depth < 3 && e.is_clean(r.v.operand(n - 1), depth + 1) && e.is_clean(r.v.operand(n - 2), depth + 1)
+	case .call:
+		id := r.v.called_intrinsic()
+		return id == ir.id_ctlz || id == ir.id_cttz || id == ir.id_ctpop
+	default:
+		return false
+	}
+}
+
+// Computes an integer of up to 32 bits with zeros above its bits.
+fn (e *Emitter) clean(v *ir.Value) void {
+	bits := v.ty().int_width()
+	if value, ok := e.constant_bits(v, 0); ok {
+		e.i32(i64(ir.truncate_bits(u64(value), bits)))
+		return
+	}
+	e.use(v, 0)
+	if bits < 32 && !e.is_clean(v, 0) {
+		e.i32((1 << bits) - 1)
+		e.op(op_i32_and)
+	}
+}
+
+// Computes an integer of up to 32 bits with its sign above its bits.
+fn (e *Emitter) signed(v *ir.Value) void {
+	bits := v.ty().int_width()
+	if value, ok := e.constant_bits(v, 0); ok {
+		e.i32(value)
+		return
+	}
+	if bits == 1 {
+		e.i32(0)
+		e.use(v, 0)
+		e.op(op_i32_sub)
+		return
+	}
+	r := e.m.resolve(v, 0)
+	e.use_ref(r)
+	if bits == 32 {
+		return
+	}
+	last := &e.code[len(e.code) - 1]
+	if bits == 8 && last.op == op_i32_load8_u {
+		last.op = op_i32_load8_s
+	} else if bits == 16 && last.op == op_i32_load16_u {
+		last.op = op_i32_load16_s
+	} else if bits == 8 {
+		e.op(op_i32_extend8_s)
+	} else {
+		e.op(op_i32_extend16_s)
+	}
+}
+
+fn sort_blocks(blocks []*ir.Block) void {
+	slices.sort_func(blocks, (a, b) => a.index - b.index)
+}

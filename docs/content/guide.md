@@ -93,7 +93,7 @@ non-`nil` error prints `err.error()` to stderr and exits with status `1`.
 | `baf get [<repository>[@<revision>]...]` | — | Fetch the dependencies, or add or upgrade the ones named; `-u` upgrades all in `baf.toml` |
 | `baf tidy` | — | Remove the dependencies that nothing needs |
 | `baf run [path] [-- <args>...]` | `--debug` | Compile to a temporary static binary and run it, forwarding arguments after `--` |
-| `baf build [path] [-o <out>]` | `--optimized` | Compile static ELF executable (generic CPU by default; supports `--cpu`, `--emit-ir`, and `--report-escapes`) |
+| `baf build [path] [-o <out>]` | `--optimized` | Compile static ELF executable (generic CPU by default; supports `--cpu`, `--emit-ir`, and `--report-escapes`), or WebAssembly with [`--target web`](#web) |
 | `baf test [path]` | `--debug` | Run `test_` functions in `*.test.baf` files |
 | `baf bench [path]` | `--optimized` | Run `bench_` functions (host CPU by default) and report ns/op and allocs |
 | `baf check [path]` | — | Typecheck source (supports `--overlay` for editors) |
@@ -109,6 +109,43 @@ current directory. Without `-o`, `baf build` names the executable after the last
 and after the file for a single `.baf` file.
 
 `baf build --report-escapes` prints heap escapes with source locations and reasons to stderr, including imported packages. Reports reflect the selected build profile's stack promotion decisions.
+
+### WebAssembly {#web}
+
+`baf build --target web` compiles a program for browsers and Node. `extern "js" fn` declares a JavaScript
+function that the program calls or, with a body, defines one that JavaScript calls.
+
+```baf title="app.baf"
+import "fmt"
+
+extern "js" fn notify(text str) void
+
+extern "js" fn greet(name str) str {
+	notify("greeting " + name)
+	return "Hello, " + name + "!"
+}
+
+fn main() void {
+	fmt.println("ready")
+}
+```
+
+``` title="Build"
+mkdir -p dist
+baf build --target web app.baf -o dist/app
+```
+
+This writes `dist/app.wasm` and `dist/app.js`, which loads it:
+
+```js title="page.js"
+import { start } from "./app.js";
+
+const app = await start({ notify: (text) => console.log(text) });
+document.title = app.greet("Ada");
+```
+
+These functions take and return numbers, `bool`, `str` and `[]u8`. Programs for the web cannot start
+tasks yet, and opening files and sockets returns an error.
 
 ## Packages, Visibility & `baf.toml` {#packages}
 

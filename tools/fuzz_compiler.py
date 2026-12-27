@@ -1461,7 +1461,8 @@ def build(options, folder, *flags):
     status, _, errors = run([options.baf, "build", *flags, "p.baf", "-o", "p"], folder)
     if status != 0:
         return f"does not build ({status}): {errors.strip()[:400]}", ""
-    status, output, errors = run([str(folder / "p")], folder)
+    program = ["node", str(ROOT / "tests/harness/web.mjs"), "p.js"] if "web" in flags else [str(folder / "p")]
+    status, output, errors = run(program, folder)
     if status != 0:
         return f"ends with {status}: {errors.strip()[:400]}", ""
     return None, output
@@ -1478,6 +1479,8 @@ def build_c(options, folder):
 
 
 def profiles(options):
+    if options.web:
+        return [["--debug", "--target", "web"], ["-O", "--target", "web"]]
     return [["--debug"]] + [["-O", "--cpu", cpu] for cpu in options.cpu]
 
 
@@ -1705,6 +1708,7 @@ def main():
     parser.add_argument("--seconds", type=float, help="start no more programs after this time")
     parser.add_argument("--jobs", type=int, default=os.cpu_count(), help="programs at a time (default: the CPUs)")
     parser.add_argument("--cpu", action="append", help="a CPU for optimized builds; can be repeated (default generic)")
+    parser.add_argument("--web", action="store_true", help="check builds for the web, which run in Node")
     parser.add_argument("--reduce", type=int, metavar="SEED", help="make the program of a seed that fails smaller")
     parser.add_argument("--baf", default=str(ROOT / "build/baf"), help="the compiler to check")
     parser.add_argument("--cc", default="cc", help="the C compiler, Clang or GCC")

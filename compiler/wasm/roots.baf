@@ -1,0 +1,616 @@
+import (
+	"baf/compiler/ir"
+	"math"
+	"strings"
+)
+
+// How the collector finds the references of running functions.
+//
+// It cannot look at locals and operand stacks. So a function that calls one
+// that can collect first puts the addresses that it still needs after the call
+// into its frame, which is in memory. The collector looks at all words of the
+// frames, as it does at the stacks of other machines. Objects never move, so
+// nothing has to be read back.
+
+type Param struct {
+	func  *ir.Value
+	index i64
+}
+
+// What the whole program says about where addresses are and what can collect.
+type Roots struct {
+	// Integers of 64 bits that may be addresses: std/runtime and std/unsafe
+	// compute with those.
+	addresses map[*ir.Value]bool
+	// Functions that return such integers.
+	results   map[*ir.Value]bool
+	callers   map[*ir.Value][]*ir.Value // the calls of each function
+	params    map[*ir.Value]Param
+	pending   []*ir.Value
+	collects  map[*ir.Value]bool
+	// The types of the functions that can collect and whose address is taken.
+	indirect  map[i64]bool
+}
+
+fn (m *Module) find_roots(funcs []*ir.Value) void {
+	r := &Roots{
+		addresses: map[*ir.Value]bool{}, results: map[*ir.Value]bool{}, callers: map[*ir.Value][]*ir.Value{},
+		params: map[*ir.Value]Param{}, collects: map[*ir.Value]bool{}, indirect: map[i64]bool{},
+	}
+	m.roots = r
+	for _, func := range funcs {
+		for i := range func.param_count() {
+			r.params[func.param(i)] = Param{func: func, index: i}
+		}
+		for block := func.entry(); block != nil; block = block.next() {
+			for inst := block.first(); inst != nil; inst = inst.next_inst() {
+				if inst.is_op(.call) && inst.called().is_function() {
+					r.callers[inst.called()] = append(r.callers[inst.called()], inst)
+				}
+			}
+		}
+	}
+	for _, func := range funcs {
+		for block := func.entry(); block != nil; block = block.next() {
+			for inst := block.first(); inst != nil; inst = inst.next_inst() {
+				if inst.is_op(.ptr_to_int) {
+					r.flag(inst)
+				} else if inst.is_op(.int_to_ptr) {
+					r.flag(inst.operand(0))
+				} else if inst.is_op(.call) && !inst.called().is_function() {
+					for i := range inst.arg_count() {
+						r.flag(inst.operand(i))
+					}
+				}
+			}
+		}
+	}
+	for len(r.pending) > 0 {
+		v := r.pending[len(r.pending) - 1]
+		r.pending = r.pending[:len(r.pending) - 1]
+		r.spread(v)
+	}
+	m.find_collecting(funcs)
+}
+
+// Marks a value as an address, or a struct as one with addresses.
+fn (r *Roots) flag(v *ir.Value) void {
+	if !v.is_instruction() && !v.is_argument() || r.addresses[v] {
+		return
+	}
+	t := v.ty()
+	if !t.is_aggregate() && !(t.is_integer() && t.int_width() == 64) {
+		return
+	}
+	r.addresses[v] = true
+	r.pending = append(r.pending, v)
+}
+
+fn (r *Roots) flag_result(func *ir.Value) void {
+	if r.results[func] {
+		return
+	}
+	r.results[func] = true
+	for _, call := range r.callers[func] {
+		r.flag(call)
+	}
+	for block := func.entry(); block != nil; block = block.next() {
+		if last := block.last(); last.is_op(.ret) && last.operand_count() > 0 {
+			r.flag(last.operand(0))
+		}
+	}
+}
+
+// Marks what an address comes from and what is made of it.
+fn (r *Roots) spread(v *ir.Value) void {
+	if v.is_argument() {
+		param := r.params[v]
+		for _, call := range r.callers[param.func] {
+			r.flag(call.operand(param.index))
+		}
+	} else {
+		switch v.opcode() {
+		case .add, .sub, .and_op, .or_op, .phi, .freeze, .extract_value:
+			for i := range v.operand_count() {
+				r.flag(v.operand(i))
+			}
+		case .select:
+			r.flag(v.operand(1))
+			r.flag(v.operand(2))
+		case .call:
+			if v.called().is_function() && v.called_intrinsic() == 0 {
+				r.flag_result(v.called())
+			}
+		default:
+		}
+	}
+	for use := v.first_use(); use != nil; use = use.next() {
+		user := use.user()
+		if !user.is_instruction() {
+			continue
+		}
+		switch user.opcode() {
+		case .add, .sub, .and_op, .or_op, .phi, .select, .freeze, .insert_value:
+			r.flag(user)
+		case .extract_value:
+			r.flag(user)
+		case .ret:
+			r.flag_result(user.inst_func())
+		case .call:
+			callee := user.called()
+			if callee.is_function() && callee != v && use.index() < callee.param_count() {
+				r.flag(callee.param(use.index()))
+			}
+		default:
+		}
+	}
+}
+
+// Finds the functions that can collect. That starts where the runtime looks
+// for the stack, and where JavaScript can call the program again.
+fn (m *Module) find_collecting(funcs []*ir.Value) void {
+	r := m.roots
+	for func := range r.callers {
+		if func.is_declaration() && (strings.has_prefix(func.string_attr(import_attribute), "js.") || func.name() == "save_stack" || func.name() == "call_in_boundary") {
+			r.collects[func] = true
+		}
+	}
+	for is_changed := true; is_changed; {
+		is_changed = false
+		for i := len(funcs) - 1; i >= 0; i-- {
+			func := funcs[i]
+			if r.collects[func] || !m.can_collect(func) {
+				continue
+			}
+			r.collects[func] = true
+			is_changed = true
+			if m.has_address_taken(func) {
+				r.indirect[m.type_index(func.value_type())] = true
+			}
+		}
+	}
+}
+
+fn (m *Module) can_collect(func *ir.Value) bool {
+	for block := func.entry(); block != nil; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if inst.is_op(.call) && m.is_collecting(inst) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn (m *Module) is_collecting(call *ir.Value) bool {
+	callee := call.called()
+	if callee.is_function() {
+		return m.roots.collects[callee]
+	}
+	return !callee.is_kind(.inline_asm) && m.roots.indirect[m.type_index(call.call_type())]
+}
+
+fn (m *Module) has_address_taken(func *ir.Value) bool {
+	for use := func.first_use(); use != nil; use = use.next() {
+		user := use.user()
+		if !user.is_instruction() || !user.is_op(.call) || use.index() != user.operand_count() - 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// Sets of the parts that can be addresses, by numbers of their own.
+type Live struct {
+	e       *Emitter
+	numbers map[i64]i64 // of each part
+	ids     []i64
+	words   i64
+	before  [][]u64 // what is needed at the start of each block
+	weights []i64
+	// For each number, the calls that it has to be saved for, and how often those run.
+	cost    []i64
+	calls   [][]i64
+	found   []bool // whether some call needs it
+	apart   [][]u64 // the parts that need a place at the same time as another
+}
+
+fn (e *Emitter) is_address(id i64) bool {
+	v := e.owners[id]
+	if v.is_op(.alloca) {
+		return false
+	}
+	part := e.m.parts_of(v.ty())[id - e.first[v.slot()]]
+	if part.t.is_pointer() {
+		return true
+	}
+	if part.kind == t_v128 {
+		return part.t.elem().size() == 8 && !part.t.elem().is_double()
+	}
+	return part.kind == t_i64 && e.m.roots.addresses[v]
+}
+
+// Calls visit with each part that a value is made of and that is in a local.
+fn (e *Emitter) each_local(v *ir.Value, part i64, visit fn(i64) void) void {
+	r := e.m.resolve(v, part)
+	if !r.is_computed() {
+		return
+	}
+	id := e.id(r)
+	// What nothing uses as a whole is an address whose parts others compute.
+	if !e.is_inline[id] && e.uses[id] > 0 {
+		visit(id)
+		return
+	}
+	e.each_operand(r.v, visit)
+}
+
+fn (e *Emitter) each_part(v *ir.Value, visit fn(i64) void) void {
+	if v.is_function() || v.is_kind(.inline_asm) || v.ty().is_void() {
+		return
+	}
+	for i := range e.m.part_count(v.ty()) {
+		e.each_local(v, i, visit)
+	}
+}
+
+// Calls visit with each part that the code of an instruction reads from a local.
+fn (e *Emitter) each_operand(v *ir.Value, visit fn(i64) void) void {
+	if v.is_op(.phi) {
+		return
+	}
+	for i := range v.operand_count() {
+		e.each_part(v.operand(i), visit)
+	}
+}
+
+const all_bits u64 = 0xffffffffffffffff
+
+fn has_bit(set []u64, n i64) bool {
+	return set[n >> 6] >> u64(n & 63) & 1 != 0
+}
+
+fn set_bit(set []u64, n i64) void {
+	set[n >> 6] |= u64(1) << u64(n & 63)
+}
+
+// Finds the parts to save in the frame, and where.
+fn (e *Emitter) place_roots() void {
+	has_call := false
+	for _, block := range e.order {
+		for inst := block.first(); inst != nil && !has_call; inst = inst.next_inst() {
+			has_call = inst.is_op(.call) && e.m.is_collecting(inst)
+		}
+	}
+	if !has_call {
+		return
+	}
+	l := &Live{e: e, numbers: map[i64]i64{}}
+	for id := range e.owners {
+		if e.uses[id] > 0 && !e.is_inline[id] && e.is_address(id) {
+			l.numbers[id] = len(l.ids)
+			l.ids = append(l.ids, id)
+		}
+	}
+	if len(l.ids) == 0 {
+		return
+	}
+	l.words = (len(l.ids) + 63) / 64
+	l.before = make([][]u64, len(e.order))
+	for i := range l.before {
+		l.before[i] = make([]u64, l.words)
+	}
+	l.cost = make([]i64, len(l.ids))
+	l.calls = make([][]i64, len(l.ids))
+	l.found = make([]bool, len(l.ids))
+	for is_changed := true; is_changed; {
+		is_changed = false
+		for i := len(e.order) - 1; i >= 0; i-- {
+			live := l.walk(e.order[i], false)
+			old := l.before[i]
+			for k := range live {
+				if live[k] != old[k] {
+					is_changed = true
+				}
+			}
+			l.before[i] = live
+		}
+	}
+	e.weigh_blocks(l)
+	for _, block := range e.order {
+		_ = l.walk(block, true)
+	}
+	l.assign()
+}
+
+// Walks a block from its end, and returns what is needed at its start. With
+// notes, it also looks at what calls need.
+fn (l *Live) walk(block *ir.Block, notes bool) []u64 {
+	e := l.e
+	live := make([]u64, l.words)
+	add := (id i64) void => {
+		if n, ok := l.numbers[id]; ok {
+			set_bit(live, n)
+		}
+	}
+	for _, to := range block.targets() {
+		for i, word := range l.before[to.index] {
+			live[i] |= word
+		}
+	}
+	for _, to := range block.targets() {
+		for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+			l.remove(phi, live)
+		}
+	}
+	for _, to := range block.targets() {
+		for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+			if value := phi.incoming_from(block); value != nil && !phi.is_unused() {
+				e.each_part(value, add)
+			}
+		}
+	}
+	e.each_operand(block.last(), add)
+	for inst := block.last().prev_inst(); inst != nil && !inst.is_op(.phi); inst = inst.prev_inst() {
+		if e.m.resolve(inst, 0).v != inst {
+			continue
+		}
+		l.remove(inst, live)
+		if notes && inst.is_op(.call) && e.m.is_collecting(inst) {
+			l.note(inst, live, l.weights[block.index])
+		}
+		if !e.is_absent(inst) {
+			e.each_operand(inst, add)
+		}
+	}
+	return live
+}
+
+// Reports whether an instruction has no code where it is.
+fn (e *Emitter) is_absent(inst *ir.Value) bool {
+	if !is_expression(inst) {
+		return false
+	}
+	first := e.first[inst.slot()]
+	for i := range e.m.part_count(inst.ty()) {
+		if e.uses[first + i] > 0 && !e.is_inline[first + i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn (l *Live) remove(v *ir.Value, live []u64) void {
+	if v.ty().is_void() {
+		return
+	}
+	first := l.e.first[v.slot()]
+	for i := range l.e.m.part_count(v.ty()) {
+		if n, ok := l.numbers[first + i]; ok {
+			live[n >> 6] &= (u64(1) << u64(n & 63)) ^ all_bits
+		}
+	}
+}
+
+fn (l *Live) note(call *ir.Value, live []u64, weight i64) void {
+	for n := range l.ids {
+		if has_bit(live, n) {
+			l.found[n] = true
+			l.cost[n] += weight
+			l.calls[n] = append(l.calls[n], call.slot())
+		}
+	}
+}
+
+// Estimates how often each block runs.
+fn (e *Emitter) weigh_blocks(l *Live) void {
+	depth := make([]i64, len(e.order))
+	for _, block := range e.order {
+		if e.next_state < 0 && !e.is_loop[block.index] {
+			continue
+		}
+		// The blocks of a loop lead back to its start.
+		seen := make([]bool, len(e.order))
+		seen[block.index] = true
+		var list []*ir.Block
+		for _, from := range block.predecessors() {
+			if from.index >= block.index && !seen[from.index] {
+				seen[from.index] = true
+				list = append(list, from)
+			}
+		}
+		for len(list) > 0 {
+			at := list[len(list) - 1]
+			list = list[:len(list) - 1]
+			for _, from := range at.predecessors() {
+				if from.index > block.index && !seen[from.index] {
+					seen[from.index] = true
+					list = append(list, from)
+				}
+			}
+		}
+		for i, is_in := range seen {
+			if is_in {
+				depth[i]++
+			}
+		}
+	}
+	cold := e.cold_blocks()
+	l.weights = make([]i64, len(e.order))
+	for i := range e.order {
+		weight := 64
+		for _ := range math.min(depth[i], 8) {
+			weight *= 8
+		}
+		if cold[i] {
+			weight = math.max(weight / 512, 1)
+		}
+		l.weights[i] = weight
+	}
+}
+
+// Finds the blocks that seldom run: those that call a function that is marked
+// as cold, those behind unlikely branches, and what only leads to or comes from
+// such blocks.
+fn (e *Emitter) cold_blocks() []bool {
+	cold := make([]bool, len(e.order))
+	for i, block := range e.order {
+		last := block.last()
+		if last.is_op(.unreachable) {
+			cold[i] = true
+		} else if last.is_op(.cond_br) && last.condition().called_intrinsic() == ir.id_expect {
+			to := last.successor(1)
+			if last.condition().operand(1).is_zero() {
+				to = last.successor(0)
+			}
+			if to.predecessor_count() == 1 {
+				cold[to.index] = true
+			}
+		}
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if inst.is_op(.call) && inst.called().is_function() && inst.called().has_attr(e.m.cold) {
+				cold[i] = true
+			}
+		}
+	}
+	for i := len(e.order) - 1; i > 0; i-- {
+		targets := e.order[i].targets()
+		all_cold := len(targets) > 0
+		for _, to := range targets {
+			all_cold = all_cold && cold[to.index]
+		}
+		cold[i] = cold[i] || all_cold
+	}
+	for i := 1; i < len(e.order); i++ {
+		all_cold := true
+		for _, from := range e.order[i].predecessors() {
+			all_cold = all_cold && (from.index < 0 || cold[from.index])
+		}
+		cold[i] = cold[i] || all_cold
+	}
+	cold[0] = false
+	return cold
+}
+
+// Gives the parts that a call needs places in the frame.
+fn (l *Live) assign() void {
+	e := l.e
+	for n, id := range l.ids {
+		if !l.found[n] {
+			continue
+		}
+		v := e.owners[id]
+		home := 0
+		if v.is_instruction() {
+			home = v.inst_block().index
+		}
+		// It never changes, so storing it once is enough. But not if that happens
+		// more often than the calls.
+		e.stores_root[id] = l.weights[home] <= l.cost[n]
+		if !e.stores_root[id] {
+			for _, call := range l.calls[n] {
+				e.saved[call] = append(e.saved[call], id)
+			}
+		}
+	}
+	l.share_places()
+}
+
+// Parts that are not needed at the same time can have the same place.
+fn (l *Live) share_places() void {
+	e := l.e
+	l.apart = make([][]u64, len(l.ids))
+	for n := range l.ids {
+		if l.found[n] {
+			l.apart[n] = make([]u64, l.words)
+		}
+	}
+	for _, block := range e.order {
+		l.find_conflicts(block)
+	}
+	var places []i64 // the offsets
+	var owners [][]i64 // the numbers of the parts at each
+	for n, id := range l.ids {
+		if !l.found[n] {
+			continue
+		}
+		if e.kinds[id] == t_v128 {
+			e.root[id] = e.frame_room(16, 16)
+			continue
+		}
+		for i, at := range places {
+			is_free := true
+			for _, other := range owners[i] {
+				if has_bit(l.apart[n], other) || has_bit(l.apart[other], n) {
+					is_free = false
+					break
+				}
+			}
+			if is_free {
+				e.root[id] = at
+				owners[i] = append(owners[i], n)
+				break
+			}
+		}
+		if e.root[id] < 0 {
+			e.root[id] = e.frame_room(4, 4)
+			places = append(places, e.root[id])
+			owners = append(owners, []i64{n})
+		}
+	}
+}
+
+// Two parts conflict if one is needed where the other is computed.
+fn (l *Live) find_conflicts(block *ir.Block) void {
+	e := l.e
+	live := make([]u64, l.words)
+	add := (id i64) void => {
+		if n, ok := l.numbers[id]; ok {
+			set_bit(live, n)
+		}
+	}
+	define := (v *ir.Value) void => {
+		if v.ty().is_void() {
+			return
+		}
+		first := e.first[v.slot()]
+		for i := range e.m.part_count(v.ty()) {
+			if n, ok := l.numbers[first + i]; ok && l.found[n] {
+				for k, word := range live {
+					l.apart[n][k] |= word
+				}
+			}
+		}
+	}
+	for _, to := range block.targets() {
+		for i, word := range l.before[to.index] {
+			live[i] |= word
+		}
+		for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+			if value := phi.incoming_from(block); value != nil && !phi.is_unused() {
+				e.each_part(value, add)
+			}
+		}
+	}
+	e.each_operand(block.last(), add)
+	inst := block.last().prev_inst()
+	for ; inst != nil && !inst.is_op(.phi); inst = inst.prev_inst() {
+		if e.m.resolve(inst, 0).v != inst {
+			continue
+		}
+		define(inst)
+		l.remove(inst, live)
+		if !e.is_absent(inst) {
+			e.each_operand(inst, add)
+		}
+	}
+	for ; inst != nil; inst = inst.prev_inst() {
+		// All phis are set at once, at the start.
+		define(inst)
+	}
+	if block.index == 0 {
+		for i := range e.func.param_count() {
+			define(e.func.param(i))
+		}
+	}
+}

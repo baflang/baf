@@ -170,6 +170,7 @@ join(", ", ...names)   // parts is names
 - Bound method values (`u.rename`, `rect.area`) produce first-class `fn(...)` values that capture the receiver.
 - `extern fn` declares an external C-ABI symbol provided by the runtime or a linked object. `intrinsic fn` declares a function implemented by the compiler and is reserved for the standard library.
 - `extern "name" fn` declares a function of the library `name`, such as `"c"` for the C library or `"sqlite3"`. It takes and returns only numbers, `bool`, pointers, and structs that wrap one of these. The collector ignores pointers to memory it did not allocate, so a pointer to an empty struct type (`type Database struct {}`) makes a type-safe handle. A program that can reach a call of such a function is linked with the library and the C library, dynamically unless `[link]` says otherwise (§12). It cannot start tasks, whose threads the C library does not know; the compiler rejects the combination. All other programs stay free of the C library.
+- `extern "js" fn` connects a program for the web (§13.1) with JavaScript. Without a body, it declares a JavaScript function that the program calls; with a body, it defines a function that JavaScript calls. Both take and return numbers, `bool`, `str` and `[]u8`, or return nothing. JavaScript sees numbers, booleans, strings and `Uint8Array`s; text and bytes are copied. A number that the type cannot hold is a `TypeError`, and an `i64` or `u64` that a JavaScript number cannot hold exactly is a `RangeError`. An exception from a JavaScript function is a panic in Baf, which `task.contain` can contain, and a panic that nothing contains is an exception in JavaScript and ends the program. Other targets reject programs with such functions.
 - `asm fn name(params) R { "line" ... }` defines a function with the C calling convention whose body is assembly, one string literal per line. It counts as a `runtime` function. `asm` is reserved for the standard library and is a keyword only directly before `fn`.
 - `runtime fn` declares a function that is safe to call inside the allocator, collector, and scheduler. It never allocates, emits a write barrier, or pauses for garbage collection, and it can only call other `runtime` functions. The compiler rejects operations that break these rules, including implicit allocations such as captured variables, closures, and interface conversions. A local whose address is taken stays in the stack frame, so its address must not outlive the call; the compiler rejects returning it. Panics are allowed. On `extern runtime fn`, the modifier is a promise about the external implementation. `runtime` is reserved for the standard library, and it is a keyword only directly before `fn`.
 - The standard library's `runtime` package is part of every program without an import. There, an `extern fn` with a body defines the C-ABI symbol that it names.
@@ -622,11 +623,11 @@ A goal of 100 lets the heap reach about twice its live size before a collection 
   - `baf get -u`
   - `baf get <repository>[@<revision>]...`
   - `baf tidy`
-  - `baf build [path] [-o <out>] [--debug | --optimized | -O] [--strip | --no-strip] [--emit-ir] [--report-escapes]`
+  - `baf build [path] [-o <out>] [--debug | --optimized | -O] [--strip | --no-strip] [--emit-ir] [--report-escapes] [--target web]`
   - `baf run [path] [--debug | --optimized | -O] [-- <args>...]`
   - `baf test [path] [--debug | --optimized | -O] [--no-recursive] [--jobs <n>]`
   - `baf bench [path] [--debug | --optimized | -O] [--no-recursive]`
-  - `baf check [path] [--overlay [--hover-info]] [--report-escapes]`
+  - `baf check [path] [--overlay [--hover-info]] [--report-escapes] [--target web]`
   - `baf lsp`
   - `baf resolve-import <import-path>`
   - `baf version`
@@ -656,6 +657,20 @@ For `baf build`, `baf run`, and `baf check`, pass a directory to compile the pac
 
 `baf build --strip` leaves debug info out of the executable, and `--no-strip` keeps it. Without either flag, `baf build` follows `strip` in the `[build]` table of `baf.toml` (§12).
 
+`baf build --target web -o dist/app` writes `dist/app.wasm`, a WebAssembly module, and `dist/app.js`, an ES module that loads it from the same directory. Both work in browsers and in Node without other packages:
+
+```js
+import { start } from "./app.js";
+
+const app = await start(
+	{ notify: (text) => alert(text) }, // the functions of extern "js" fn, if they are not in globalThis
+	{ args: [], env: {}, stdout: console.log, stderr: console.error },
+);
+app.render("hello"); // an extern "js" fn with a body
+```
+
+`start` runs `main` and returns the functions that JavaScript can call, which keep working after `main` returns. Each call of `start` is a separate program with its own memory. If the program exits with another status than 0 or panics, `start` or the called function throws a `BafError`, whose `code` is the status. The module needs WebAssembly exceptions with references, SIMD and bulk memory, as in Chrome 137, Firefox 131 and Safari 18.4. The collector is the one of other targets and is part of the module; it runs on the only thread, so programs that start tasks do not compile. Files, sockets and processes compile, but return an error when used. `baf check --target web` checks a program for this target; `baf run`, `test` and `bench` do not support it.
+
 `baf build --report-escapes` prints source locations and reasons for heap escapes to stderr, including those in imported packages. It reports boxed locals, `new(T)` and `&T{...}` allocations that remain on the heap, closure environments, method receivers, interface boxes, and captured defer arguments. Reports reflect the selected build profile's stack promotion decisions.
 
 `baf check --report-escapes` reports heap escapes as hints without producing an executable. It defaults to the optimized profile and supports unsaved source overlays.
@@ -666,7 +681,7 @@ For `baf build`, `baf run`, and `baf check`, pass a directory to compile the pac
 
 The package loader includes ordinary files alongside files that match the build target. For example, `clock.baf` is shared, `clock.linux.baf` is shared by Linux targets, and `clock.linux_x86_64.baf` is specific to Linux x86-64. Target-specific tests and benchmarks put the target before `.test.baf` or `.bench.baf`, as in `clock.linux_aarch64.test.baf`. An explicitly named file for a different target produces an error.
 
-Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally followed by `_x86_64` or `_aarch64`. Baf builds native executables on Linux x86-64 and AArch64. The runtime assumes 4 KiB memory pages.
+Recognized OS suffixes are `linux`, `darwin`, and `windows`, each optionally followed by `_x86_64` or `_aarch64`, and `web`, as in `clock.web.baf`. Baf builds native executables on Linux x86-64 and AArch64. The runtime assumes 4 KiB memory pages.
 
 ### 13.2 Tests & Benchmarks
 

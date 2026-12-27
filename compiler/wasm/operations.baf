@@ -1,0 +1,1144 @@
+import "baf/compiler/ir"
+
+// Computes a part of the result of an instruction that is an expression.
+fn (e *Emitter) expression(v *ir.Value, part i64) void {
+	switch v.opcode() {
+	case .load:
+		p := e.m.parts_of(v.ty())[part]
+		disp := e.address(v.operand(0), p.offset)
+		e.load(p.t, disp)
+	case .add, .sub, .mul, .udiv, .sdiv, .urem, .srem, .shl, .lshr, .ashr, .and_op, .or_op, .xor, .fadd,
+		.fsub, .fmul, .fdiv:
+		if v.ty().is_vector() {
+			e.vector_binary(v)
+		} else if v.ty().is_float() {
+			e.float_binary(v)
+		} else if v.ty().int_width() > 64 {
+			panic("a part of a 128-bit number")
+		} else {
+			e.int_binary(v)
+		}
+	case .gep:
+		_ = e.gep(v, 1)
+	case .icmp:
+		e.compare(v)
+	case .fcmp:
+		e.compare_floats(v)
+	case .select:
+		e.use(v.operand(1), part)
+		e.use(v.operand(2), part)
+		e.condition(v.operand(0))
+		e.op(op_select)
+	case .fneg:
+		e.use(v.operand(0), 0)
+		if v.ty().is_vector() {
+			if v.ty().elem().is_double() {
+				e.op(0xfd00ed)
+			} else {
+				e.op(0xfd00e1)
+			}
+		} else if v.ty().is_double() {
+			e.op(op_f64_neg)
+		} else {
+			e.op(op_f32_neg)
+		}
+	case .trunc, .zext, .sext, .bitcast, .fpext, .fptrunc, .si_to_fp, .ui_to_fp, .fp_to_si, .fp_to_ui, .ptr_to_int,
+		.int_to_ptr:
+		e.convert(v)
+	case .shuffle:
+		e.shuffle(v)
+	case .insert_lane:
+		e.insert_lane(v)
+	case .extract_lane:
+		e.extract_lane(v)
+	case .call:
+		e.pure_intrinsic(v, v.called_intrinsic())
+	default:
+		panic(describe("an instruction without code for WebAssembly:", i64(v.opcode())))
+	}
+}
+
+fn (e *Emitter) load(t *ir.Type, disp i64) void {
+	switch kind_of(t) {
+	case t_i64:
+		e.add(op_i64_load, 3, disp)
+	case t_f32:
+		e.add(op_f32_load, 2, disp)
+	case t_f64:
+		e.add(op_f64_load, 3, disp)
+	case t_v128:
+		if t.size() != 16 {
+			panic(describe("a vector with a size of", i64(t.size())))
+		}
+		e.add(op_v128_load, 4, disp)
+	default:
+		size := i64(4) // of a pointer, whose upper half is always 0
+		if t.is_integer() {
+			size = i64(t.size())
+		}
+		if size == 1 {
+			e.add(op_i32_load8_u, 0, disp)
+		} else if size == 2 {
+			e.add(op_i32_load16_u, 1, disp)
+		} else {
+			e.add(op_i32_load, 2, disp)
+		}
+	}
+}
+
+// Stores a part of a value. The address is on the operand stack.
+fn (e *Emitter) store(t *ir.Type, v *ir.Value, part i64, disp i64) void {
+	if t.is_pointer() {
+		r := e.m.resolve(v, part)
+		if r.is_computed() || r.v.is_op(.alloca) {
+			e.use_ref(r)
+			e.op(op_i64_extend_u)
+		} else if r.v.is_zero() || r.v.is_undef() {
+			e.add(op_i64_const, 0, 0)
+		} else {
+			e.add(op_i64_const, e.m.address_of(r.v), 0)
+		}
+		e.add(op_i64_store, 3, disp)
+		return
+	}
+	e.use(v, part)
+	e.store_op(t, disp)
+}
+
+fn (e *Emitter) store_op(t *ir.Type, disp i64) void {
+	switch kind_of(t) {
+	case t_i64:
+		e.add(op_i64_store, 3, disp)
+	case t_f32:
+		e.add(op_f32_store, 2, disp)
+	case t_f64:
+		e.add(op_f64_store, 3, disp)
+	case t_v128:
+		e.add(op_v128_store, 4, disp)
+	default:
+		size := i64(t.size())
+		if t.is_pointer() {
+			e.op(op_i64_extend_u)
+			e.add(op_i64_store, 3, disp)
+		} else if size == 1 {
+			e.add(op_i32_store8, 0, disp)
+		} else if size == 2 {
+			e.add(op_i32_store16, 1, disp)
+		} else {
+			e.add(op_i32_store, 2, disp)
+		}
+	}
+}
+
+// Numbers.
+
+fn (e *Emitter) int_binary(v *ir.Value) void {
+	a := v.operand(0)
+	b := v.operand(1)
+	bits := v.ty().int_width()
+	// The operations are in the same order for both sizes.
+	op := op_i32_add
+	if bits > 32 {
+		op = op_i64_add
+	}
+	order := 0
+	reads_signs := false
+	reads_zeros := false
+	switch v.opcode() {
+	case .sub:
+		order = 1
+	case .mul:
+		order = 2
+	case .sdiv:
+		order = 3
+		reads_signs = true
+	case .udiv:
+		order = 4
+		reads_zeros = true
+	case .srem:
+		order = 5
+		reads_signs = true
+	case .urem:
+		order = 6
+		reads_zeros = true
+	case .and_op:
+		order = 7
+	case .or_op:
+		order = 8
+	case .xor:
+		order = 9
+	case .shl:
+		order = 10
+	case .ashr:
+		order = 11
+		reads_signs = true
+	case .lshr:
+		order = 12
+		reads_zeros = true
+	default:
+	}
+	operand := (x *ir.Value) void => {
+		if bits <= 32 && reads_signs {
+			e.signed(x)
+		} else if bits <= 32 && reads_zeros {
+			e.clean(x)
+		} else {
+			e.use(x, 0)
+		}
+	}
+	operand(a)
+	operand(b)
+	e.op(op + order)
+}
+
+fn (e *Emitter) float_binary(v *ir.Value) void {
+	e.use(v.operand(0), 0)
+	e.use(v.operand(1), 0)
+	op := op_f32_add
+	if v.ty().is_double() {
+		op = op_f64_add
+	}
+	switch v.opcode() {
+	case .fsub:
+		op += 1
+	case .fmul:
+		op += 2
+	case .fdiv:
+		op += 3
+	default:
+	}
+	e.op(op)
+}
+
+// Returns the place of a comparison in the order that WebAssembly has them.
+fn predicate_order(p ir.IntPredicate) i64 {
+	switch p {
+	case .eq:
+		return 0
+	case .ne:
+		return 1
+	case .slt:
+		return 2
+	case .ult:
+		return 3
+	case .sgt:
+		return 4
+	case .ugt:
+		return 5
+	case .sle:
+		return 6
+	case .ule:
+		return 7
+	case .sge:
+		return 8
+	default:
+		return 9
+	}
+}
+
+fn (e *Emitter) compare(v *ir.Value) void {
+	a := v.operand(0)
+	b := v.operand(1)
+	t := a.ty()
+	order := predicate_order(v.predicate())
+	if t.is_vector() {
+		e.use(a, 0)
+		e.use(b, 0)
+		switch t.elem().size() {
+		case 1:
+			e.op(0xfd0023 + order)
+		case 2:
+			e.op(0xfd002d + order)
+		case 4:
+			e.op(0xfd0037 + order)
+		default:
+			// Without the unsigned comparisons.
+			switch v.predicate() {
+			case .eq:
+				e.op(0xfd00d6)
+			case .ne:
+				e.op(0xfd00d7)
+			case .slt:
+				e.op(0xfd00d8)
+			case .sgt:
+				e.op(0xfd00d9)
+			case .sle:
+				e.op(0xfd00da)
+			case .sge:
+				e.op(0xfd00db)
+			default:
+				panic("a comparison of vectors")
+			}
+		}
+		return
+	}
+	if t.is_integer() && t.int_width() > 64 {
+		panic("a comparison of 128-bit numbers")
+	}
+	is_wide := kind_of(t) == t_i64
+	is_signed := order == 2 || order == 4 || order == 6 || order == 8
+	operand := (x *ir.Value) void => {
+		if is_wide || t.is_pointer() {
+			e.use(x, 0)
+		} else if is_signed {
+			e.signed(x)
+		} else {
+			e.clean(x)
+		}
+	}
+	operand(a)
+	if value, ok := e.constant_bits(b, 0); ok && value == 0 && order < 2 {
+		if is_wide {
+			e.op(op_i64_eqz)
+		} else {
+			e.op(op_i32_eqz)
+		}
+		if order == 1 {
+			e.op(op_i32_eqz)
+		}
+		return
+	}
+	operand(b)
+	if is_wide {
+		e.op(op_i64_eq + order)
+	} else {
+		e.op(op_i32_eq + order)
+	}
+}
+
+fn (e *Emitter) compare_floats(v *ir.Value) void {
+	e.use(v.operand(0), 0)
+	e.use(v.operand(1), 0)
+	op := op_f32_eq
+	if v.operand(0).ty().is_double() {
+		op = op_f64_eq
+	}
+	switch v.float_predicate() {
+	case .oeq:
+	case .une:
+		op += 1
+	case .olt:
+		op += 2
+	case .ogt:
+		op += 3
+	case .ole:
+		op += 4
+	case .oge:
+		op += 5
+	default:
+		panic("a comparison of floating-point numbers")
+	}
+	e.op(op)
+}
+
+fn (e *Emitter) convert(v *ir.Value) void {
+	from := v.operand(0)
+	t := v.ty()
+	is_wide := kind_of(t) == t_i64
+	switch v.opcode() {
+	case .trunc:
+		if from.ty().int_width() > 32 {
+			e.low_bits(from)
+		} else {
+			e.use(from, 0)
+		}
+		if t.int_width() < 8 {
+			e.i32((1 << t.int_width()) - 1)
+			e.op(op_i32_and)
+		}
+	case .zext:
+		e.clean(from)
+		if is_wide {
+			e.op(op_i64_extend_u)
+		}
+	case .sext:
+		e.signed(from)
+		if is_wide {
+			e.op(op_i64_extend_s)
+		}
+	case .ptr_to_int:
+		e.use(from, 0)
+		if is_wide {
+			e.op(op_i64_extend_u)
+		}
+	case .int_to_ptr:
+		e.low_bits(from)
+	case .fpext:
+		e.use(from, 0)
+		e.op(op_f64_promote)
+	case .fptrunc:
+		e.use(from, 0)
+		e.op(op_f32_demote)
+	case .si_to_fp, .ui_to_fp:
+		op := op_f32_convert_i32_s
+		if t.is_double() {
+			op = op_f64_convert_i32_s
+		}
+		if from.ty().int_width() > 32 {
+			e.use(from, 0)
+			op += 2
+		} else if v.opcode() == .ui_to_fp {
+			e.clean(from)
+		} else {
+			e.signed(from)
+		}
+		if v.opcode() == .ui_to_fp {
+			op++
+		}
+		e.op(op)
+	case .fp_to_si, .fp_to_ui:
+		// Smaller numbers are the lowest bits of one with 64, as on other machines.
+		e.use(from, 0)
+		op := op_trunc_sat + 4
+		if from.ty().is_double() {
+			op += 2
+		}
+		if v.opcode() == .fp_to_ui {
+			op++
+		}
+		e.op(op)
+		if !is_wide {
+			e.op(op_i32_wrap)
+		}
+	case .bitcast:
+		e.bitcast(v)
+	default:
+	}
+}
+
+fn (e *Emitter) bitcast(v *ir.Value) void {
+	from := v.operand(0)
+	t := v.ty()
+	if is_mask(from.ty()) {
+		lanes := from.ty().part_count()
+		e.use(sign_source(from), 0)
+		switch lanes {
+		case 16:
+			e.op(0xfd0064)
+		case 8:
+			e.op(0xfd0084)
+		case 4:
+			e.op(0xfd00a4)
+		default:
+			e.op(0xfd00c4)
+		}
+		return
+	}
+	e.use(from, 0)
+	switch kind_of(t) {
+	case t_i32:
+		e.op(op_i32_reinterpret)
+	case t_i64:
+		e.op(op_i64_reinterpret)
+	case t_f32:
+		e.op(op_f32_reinterpret)
+	case t_f64:
+		e.op(op_f64_reinterpret)
+	default:
+		panic("a conversion to a vector")
+	}
+}
+
+// Vectors.
+
+fn (e *Emitter) vector_binary(v *ir.Value) void {
+	e.use(v.operand(0), 0)
+	elem := v.ty().elem()
+	size := i64(elem.size())
+	// The same operations on wider lanes are 0x20 apart.
+	step := 0
+	for n := size; n > 1; n >>= 1 {
+		step += 0x20
+	}
+	op := 0
+	switch v.opcode() {
+	case .shl, .lshr, .ashr:
+		op = 0xfd006b
+		if v.opcode() == .ashr {
+			op++
+		} else if v.opcode() == .lshr {
+			op += 2
+		}
+		e.i32(v.operand(1).const_elem(0).int_value())
+		e.op(op + step)
+		return
+	case .and_op:
+		op = op_v128_and
+	case .or_op:
+		op = op_v128_or
+	case .xor:
+		op = op_v128_xor
+	case .add:
+		op = 0xfd006e + step
+	case .sub:
+		op = 0xfd0071 + step
+	case .mul:
+		if size == 1 {
+			panic("a product of bytes in vectors")
+		}
+		op = 0xfd0075 + step
+	case .fadd, .fsub, .fmul, .fdiv:
+		op = 0xfd00e4
+		if elem.is_double() {
+			op = 0xfd00f0
+		}
+		if v.opcode() == .fsub {
+			op += 1
+		} else if v.opcode() == .fmul {
+			op += 2
+		} else if v.opcode() == .fdiv {
+			op += 3
+		}
+	default:
+		panic("an operation on vectors")
+	}
+	e.use(v.operand(1), 0)
+	e.op(op)
+}
+
+fn (e *Emitter) shuffle(v *ir.Value) void {
+	e.use(v.operand(0), 0)
+	e.use(v.operand(1), 0)
+	mask := v.operand(2)
+	count := mask.ty().part_count()
+	size := 16 / count
+	low := u64(0)
+	high := u64(0)
+	for i := range count {
+		lane := mask.const_elem(i)
+		from := 0
+		if !lane.is_undef() {
+			from = lane.int_value()
+		}
+		for k := range size {
+			at := i * size + k
+			value := u64(from * size + k)
+			if at < 8 {
+				low |= value << u64(at * 8)
+			} else {
+				high |= value << u64(at * 8 - 64)
+			}
+		}
+	}
+	e.add(op_shuffle, i64(low), i64(high))
+}
+
+// Returns the place of a type of lanes in the order that WebAssembly has them.
+fn lane_order(t *ir.Type) i64 {
+	switch kind_of(t) {
+	case t_i64:
+		return 3
+	case t_f32:
+		return 4
+	case t_f64:
+		return 5
+	default:
+		if t.is_pointer() {
+			return 3
+		}
+		if t.size() == 1 {
+			return 0
+		}
+		return i64(t.size()) / 2
+	}
+}
+
+fn (e *Emitter) insert_lane(v *ir.Value) void {
+	vector := v.operand(0)
+	value := v.operand(1)
+	order := lane_order(value.ty())
+	is_whole := vector.is_undef()
+	if !is_whole {
+		e.use(vector, 0)
+	}
+	e.use(value, 0)
+	if value.ty().is_pointer() {
+		e.op(op_i64_extend_u)
+	}
+	if is_whole {
+		e.op(op_splat + order)
+		return
+	}
+	replace := []i64{op_i8x16_extract + 1, op_i16x8_extract + 1, op_i32x4_extract + 1, op_i64x2_extract + 1, op_f32x4_extract + 1, op_f64x2_extract + 1}
+	e.add(replace[order], v.operand(2).int_value(), 0)
+}
+
+fn (e *Emitter) extract_lane(v *ir.Value) void {
+	e.use(v.operand(0), 0)
+	extract := []i64{op_i8x16_extract, op_i16x8_extract, op_i32x4_extract, op_i64x2_extract, op_f32x4_extract, op_f64x2_extract}
+	e.add(extract[lane_order(v.ty())], v.operand(1).int_value(), 0)
+	if v.ty().is_pointer() {
+		e.op(op_i32_wrap)
+	}
+}
+
+// Calls of intrinsics.
+
+fn (e *Emitter) pure_intrinsic(v *ir.Value, id u32) void {
+	t := v.ty()
+	is_wide := kind_of(t) == t_i64
+	switch id {
+	case ir.id_ctlz:
+		if is_wide {
+			e.use(v.operand(0), 0)
+			e.op(op_i64_clz)
+			return
+		}
+		e.clean(v.operand(0))
+		e.op(op_i32_clz)
+		if t.int_width() < 32 {
+			e.i32(32 - t.int_width())
+			e.op(op_i32_sub)
+		}
+	case ir.id_cttz:
+		e.use(v.operand(0), 0)
+		if is_wide {
+			e.op(op_i64_clz + 1)
+			return
+		}
+		if t.int_width() < 32 {
+			// This ends the search.
+			e.i32(1 << t.int_width())
+			e.op(op_i32_or)
+		}
+		e.op(op_i32_ctz)
+	case ir.id_ctpop:
+		if is_wide {
+			e.use(v.operand(0), 0)
+			e.op(op_i64_clz + 2)
+			return
+		}
+		e.clean(v.operand(0))
+		e.op(op_i32_popcnt)
+	case ir.id_sqrt:
+		e.use(v.operand(0), 0)
+		if t.is_double() {
+			e.op(op_f64_sqrt)
+		} else {
+			e.op(op_f32_sqrt)
+		}
+	case ir.id_bswap:
+		// There is no instruction for this, but one that puts bytes in any order.
+		e.use(v.operand(0), 0)
+		if is_wide {
+			e.op(op_splat + 3)
+			e.add(op_v128_const, 0x0001020304050607, 0x0001020304050607)
+			e.op(op_swizzle)
+			e.op(op_i64x2_extract)
+		} else if t.int_width() == 32 {
+			e.op(op_splat + 2)
+			e.add(op_v128_const, 0x0001020300010203, 0x0001020300010203)
+			e.op(op_swizzle)
+			e.op(op_i32x4_extract)
+		} else {
+			e.op(op_splat + 1)
+			e.add(op_v128_const, 0x0001000100010001, 0x0001000100010001)
+			e.op(op_swizzle)
+			e.op(op_i16x8_extract)
+		}
+	case ir.id_arm_tbl1:
+		e.use(v.operand(0), 0)
+		e.use(v.operand(1), 0)
+		e.op(op_swizzle)
+	case ir.id_reduce_add:
+		e.reduce_add(v)
+	default:
+		panic(describe("an intrinsic without code for WebAssembly:", i64(id)))
+	}
+}
+
+// Adds the lanes of a vector.
+fn (e *Emitter) reduce_add(v *ir.Value) void {
+	from := byte_source(v)
+	e.use(from, 0)
+	lanes := from.ty().part_count()
+	if lanes == 16 {
+		e.op(op_i16x8_pairwise_u)
+		e.op(op_i32x4_pairwise_u)
+		lanes = 4
+	} else if lanes == 8 {
+		panic("a sum of 16-bit lanes")
+	}
+	sum := e.new_local(t_v128)
+	e.set(sum)
+	extract := op_i32x4_extract
+	plus := op_i32_add
+	if lanes == 2 {
+		extract = op_i64x2_extract
+		plus = op_i64_add
+	}
+	for i := range lanes {
+		e.get(sum)
+		e.add(extract, i, 0)
+		if i > 0 {
+			e.op(plus)
+		}
+	}
+	if lanes == 4 && kind_of(v.ty()) == t_i64 {
+		e.op(op_i64_extend_u)
+	}
+}
+
+// Instructions that are not a part of an expression.
+
+fn (e *Emitter) statement(v *ir.Value) void {
+	if e.m.resolve(v, 0).v != v {
+		return
+	}
+	first := e.first[v.slot()]
+	switch v.opcode() {
+	case .store:
+		value := v.operand(0)
+		parts := e.m.parts_of(value.ty())
+		for i, part := range parts {
+			if e.m.resolve(value, i).v.is_undef() {
+				continue
+			}
+			disp := e.address(v.operand(1), part.offset)
+			e.store(part.t, value, i, disp)
+		}
+		return
+	case .call:
+		if !is_expression(v) {
+			e.call(v)
+			return
+		}
+	case .cmp_xchg:
+		e.compare_exchange(v, first)
+		return
+	case .atomic_rmw:
+		e.atomic_update(v, first)
+		return
+	case .fence, .alloca, .phi:
+		return
+	default:
+	}
+	is_wide := v.ty().is_integer() && v.ty().int_width() > 64
+	if is_wide {
+		e.wide_operation(v, first)
+		return
+	}
+	if v.ty().is_vector() && v.ty().size() != 16 && !is_mask(v.ty()) {
+		return // It is a part of a sum.
+	}
+	for i := range e.m.part_count(v.ty()) {
+		id := first + i
+		if e.is_inline[id] || e.uses[id] == 0 && is_expression(v) {
+			continue
+		}
+		e.expression(v, i)
+		e.keep(id)
+	}
+}
+
+// Computes an address into a local, and returns the local and an offset.
+fn (e *Emitter) fixed_address(ptr *ir.Value) (i64, i64) {
+	disp := e.address(ptr, 0)
+	at := e.new_local(t_i32)
+	e.set(at)
+	return at, disp
+}
+
+// There is only one thread, so nothing can come between a load and a store.
+fn (e *Emitter) compare_exchange(v *ir.Value, first i64) void {
+	t := v.operand(1).ty()
+	at, disp := e.fixed_address(v.operand(0))
+	old := e.new_local(kind_of(t))
+	e.get(at)
+	e.load(t, disp)
+	e.set(old)
+	e.get(old)
+	is_wide := kind_of(t) == t_i64
+	if is_wide || t.is_pointer() {
+		e.use(v.operand(1), 0)
+	} else {
+		e.clean(v.operand(1))
+	}
+	if is_wide {
+		e.op(op_i64_eq)
+	} else {
+		e.op(op_i32_eq)
+	}
+	same := e.new_local(t_i32)
+	e.set(same)
+	// Computed here, so that the code does not depend on the condition.
+	value := e.new_local(kind_of(t))
+	e.use(v.operand(2), 0)
+	e.set(value)
+	e.get(same)
+	e.op(op_if)
+	e.get(at)
+	e.get(value)
+	e.store_op(t, disp)
+	e.op(op_end)
+	if e.uses[first] > 0 {
+		e.get(old)
+		e.keep(first)
+	}
+	if e.uses[first + 1] > 0 {
+		e.get(same)
+		e.keep(first + 1)
+	}
+}
+
+fn (e *Emitter) atomic_update(v *ir.Value, first i64) void {
+	t := v.ty()
+	at, disp := e.fixed_address(v.operand(0))
+	value := e.new_local(kind_of(t))
+	e.use(v.operand(1), 0)
+	e.set(value)
+	old := e.new_local(kind_of(t))
+	e.get(at)
+	e.load(t, disp)
+	e.set(old)
+	e.get(at)
+	if v.atomic_op() == .add {
+		e.get(old)
+		e.get(value)
+		if kind_of(t) == t_i64 {
+			e.op(op_i64_add)
+		} else {
+			e.op(op_i32_add)
+		}
+	} else {
+		e.get(value)
+	}
+	e.store_op(t, disp)
+	if e.uses[first] > 0 {
+		e.get(old)
+		e.keep(first)
+	}
+}
+
+// Numbers of 128 bits. The code generator only uses them for the upper half of
+// a product or sum of 64-bit numbers.
+fn (e *Emitter) wide_operation(v *ir.Value, first i64) void {
+	if e.uses[first] == 0 && e.uses[first + 1] == 0 {
+		return
+	}
+	switch v.opcode() {
+	case .mul:
+		e.wide_product(v, first)
+	case .add, .sub:
+		low := e.new_local(t_i64)
+		x := e.word(v.operand(0), 0)
+		y := e.word(v.operand(1), 0)
+		op := op_i64_add
+		if v.opcode() == .sub {
+			op = op_i64_sub
+		}
+		e.get(x)
+		e.get(y)
+		e.op(op)
+		e.set(low)
+		e.use(v.operand(0), 1)
+		e.use(v.operand(1), 1)
+		e.op(op)
+		// The carry.
+		if v.opcode() == .add {
+			e.get(low)
+			e.get(x)
+		} else {
+			e.get(x)
+			e.get(y)
+		}
+		e.op(op_i64_eq + 3)
+		e.op(op_i64_extend_u)
+		e.op(op)
+		e.keep(first + 1)
+		e.get(low)
+		e.keep(first)
+	case .and_op, .or_op, .xor:
+		op := op_i64_and
+		if v.opcode() == .or_op {
+			op++
+		} else if v.opcode() == .xor {
+			op += 2
+		}
+		for i := range 2 {
+			e.use(v.operand(0), i)
+			e.use(v.operand(1), i)
+			e.op(op)
+			e.keep(first + i)
+		}
+	case .zext, .sext:
+		from := v.operand(0)
+		if from.ty().int_width() > 32 {
+			e.use(from, 0)
+		} else if v.opcode() == .zext {
+			e.clean(from)
+			e.op(op_i64_extend_u)
+		} else {
+			e.signed(from)
+			e.op(op_i64_extend_s)
+		}
+		low := e.new_local(t_i64)
+		e.set(low)
+		if v.opcode() == .zext {
+			e.add(op_i64_const, 0, 0)
+		} else {
+			e.get(low)
+			e.add(op_i64_const, 63, 0)
+			e.op(op_i64_shr_s)
+		}
+		e.keep(first + 1)
+		e.get(low)
+		e.keep(first)
+	case .select:
+		for i := range 2 {
+			e.use(v.operand(1), i)
+			e.use(v.operand(2), i)
+			e.condition(v.operand(0))
+			e.op(op_select)
+			e.keep(first + i)
+		}
+	case .load:
+		for i := range 2 {
+			if e.uses[first + i] > 0 && !e.is_inline[first + i] {
+				e.expression(v, i)
+				e.keep(first + i)
+			}
+		}
+	default:
+		panic("an operation on 128-bit numbers")
+	}
+}
+
+// Puts a part of a wide number into a local.
+fn (e *Emitter) word(v *ir.Value, part i64) i64 {
+	out := e.new_local(t_i64)
+	e.use(v, part)
+	e.set(out)
+	return out
+}
+
+// Multiplies two numbers of 64 bits. Without an instruction for the upper half,
+// this adds the products of the halves of both.
+fn (e *Emitter) wide_product(v *ir.Value, first i64) void {
+	x := e.word(v.operand(0), 0)
+	y := e.word(v.operand(1), 0)
+	if e.uses[first] > 0 {
+		e.get(x)
+		e.get(y)
+		e.op(op_i64_mul)
+		e.keep(first)
+	}
+	if e.uses[first + 1] == 0 {
+		return
+	}
+	mask := 0xffffffff
+	half := (from i64, is_high bool) i64 => {
+		e.get(from)
+		if is_high {
+			e.add(op_i64_const, 32, 0)
+			e.op(op_i64_shr_u)
+		} else {
+			e.add(op_i64_const, mask, 0)
+			e.op(op_i64_and)
+		}
+		out := e.new_local(t_i64)
+		e.set(out)
+		return out
+	}
+	x0 := half(x, false)
+	x1 := half(x, true)
+	y0 := half(y, false)
+	y1 := half(y, true)
+	// middle = x1 * y0 + (x0 * y0 >> 32)
+	e.get(x1)
+	e.get(y0)
+	e.op(op_i64_mul)
+	e.get(x0)
+	e.get(y0)
+	e.op(op_i64_mul)
+	e.add(op_i64_const, 32, 0)
+	e.op(op_i64_shr_u)
+	e.op(op_i64_add)
+	middle := e.new_local(t_i64)
+	e.set(middle)
+	// high = x1 * y1 + (middle >> 32) + (x0 * y1 + (middle & mask) >> 32)
+	e.get(x1)
+	e.get(y1)
+	e.op(op_i64_mul)
+	e.get(middle)
+	e.add(op_i64_const, 32, 0)
+	e.op(op_i64_shr_u)
+	e.op(op_i64_add)
+	e.get(x0)
+	e.get(y1)
+	e.op(op_i64_mul)
+	e.get(middle)
+	e.add(op_i64_const, mask, 0)
+	e.op(op_i64_and)
+	e.op(op_i64_add)
+	e.add(op_i64_const, 32, 0)
+	e.op(op_i64_shr_u)
+	e.op(op_i64_add)
+	e.keep(first + 1)
+}
+
+// Calls.
+
+fn (e *Emitter) call(v *ir.Value) void {
+	first := e.first[v.slot()]
+	switch v.called_intrinsic() {
+	case 0:
+	case ir.id_memcpy, ir.id_memmove, ir.id_memset:
+		e.memory_call(v)
+		return
+	case ir.id_frameaddress:
+		e.add(op_global_get, 0, 0)
+		e.keep(first)
+		return
+	case ir.id_trap:
+		e.op(op_unreachable)
+		return
+	case ir.id_lifetime_start, ir.id_lifetime_end, ir.id_fake_use:
+		return
+	default:
+		panic("an intrinsic with effects")
+	}
+	callee := v.called()
+	for i := range v.arg_count() {
+		arg := v.operand(i)
+		for k := range e.m.part_count(arg.ty()) {
+			e.use(arg, k)
+		}
+	}
+	if callee.is_kind(.inline_asm) {
+		if callee.asm_code() != "" {
+			panic("inline assembly for another machine")
+		}
+		e.keep(first)
+		return
+	}
+	for _, id := range e.saved[v.slot()] {
+		e.save_root(id)
+	}
+	if callee.is_function() {
+		e.add(op_call, e.m.function_index(callee), 0)
+	} else {
+		e.use(callee, 0)
+		e.add(op_call_indirect, e.m.type_index(v.call_type()), 0)
+	}
+	for k := e.m.part_count(v.ty()) - 1; k >= 0; k-- {
+		if !v.ty().is_void() {
+			e.keep(first + k)
+		}
+	}
+}
+
+type Piece struct {
+	offset i64
+	size   i64
+}
+
+const max_inline_bytes i64 = 64
+
+// Splits a number of bytes into pieces that a local can hold. The last one can
+// overlap the one before it.
+fn pieces_of(size i64) []Piece {
+	var out []Piece
+	at := 0
+	for ; at + 16 <= size; at += 16 {
+		out = append(out, Piece{offset: at, size: 16})
+	}
+	left := size - at
+	if left == 0 {
+		return out
+	}
+	step := 1
+	if at > 0 {
+		for step < left {
+			step *= 2
+		}
+		return append(out, Piece{offset: size - step, size: step})
+	}
+	for step * 2 <= left {
+		step *= 2
+	}
+	out = append(out, Piece{offset: 0, size: step})
+	if left > step {
+		out = append(out, Piece{offset: size - step, size: step})
+	}
+	return out
+}
+
+// Returns the pieces of a copy or fill that is done in place, and whether it is.
+fn inline_pieces(v *ir.Value) ([]Piece, bool) {
+	size := v.operand(2)
+	if !size.is_const_int() || size.int_value() > max_inline_bytes || size.int_value() < 0 {
+		return nil, false
+	}
+	if v.called_intrinsic() == ir.id_memset && !v.operand(1).is_const_int() {
+		return nil, false
+	}
+	return pieces_of(size.int_value()), true
+}
+
+fn piece_kind(size i64) u8 {
+	if size == 16 {
+		return t_v128
+	}
+	if size == 8 {
+		return t_i64
+	}
+	return t_i32
+}
+
+fn (e *Emitter) memory_call(v *ir.Value) void {
+	id := v.called_intrinsic()
+	pieces, ok := inline_pieces(v)
+	c := v.inst_func().ty().context()
+	type_of := (size i64) *ir.Type => {
+		if size == 16 {
+			return ir.vector_type(c.int_type(64), 2)
+		}
+		return c.int_type(size * 8)
+	}
+	if !ok {
+		e.use(v.operand(0), 0)
+		e.use(v.operand(1), 0)
+		e.use(v.operand(2), 0)
+		e.add(op_call, e.m.function_index(e.m.memory_function(id)), 0)
+		e.op(op_drop)
+		return
+	}
+	if id == ir.id_memset {
+		value := v.operand(1).uint_value() * 0x0101010101010101
+		for _, piece := range pieces {
+			disp := e.address(v.operand(0), piece.offset)
+			if piece.size == 16 {
+				e.add(op_v128_const, i64(value), i64(value))
+			} else if piece.size == 8 {
+				e.add(op_i64_const, i64(value), 0)
+			} else {
+				e.i32(ir.sign_extend_bits(value, piece.size * 8))
+			}
+			e.store_op(type_of(piece.size), disp)
+		}
+		return
+	}
+	if len(pieces) == 1 || id == ir.id_memcpy {
+		for _, piece := range pieces {
+			disp := e.address(v.operand(0), piece.offset)
+			from := e.address(v.operand(1), piece.offset)
+			e.load(type_of(piece.size), from)
+			e.store_op(type_of(piece.size), disp)
+		}
+		return
+	}
+	// All of it is read first, as the places may overlap.
+	kept := make([]i64, len(pieces))
+	for i, piece := range pieces {
+		from := e.address(v.operand(1), piece.offset)
+		e.load(type_of(piece.size), from)
+		kept[i] = e.new_local(piece_kind(piece.size))
+		e.set(kept[i])
+	}
+	for i, piece := range pieces {
+		disp := e.address(v.operand(0), piece.offset)
+		e.get(kept[i])
+		e.store_op(type_of(piece.size), disp)
+	}
+}

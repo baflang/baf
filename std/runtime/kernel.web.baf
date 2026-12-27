@@ -1,0 +1,155 @@
+// What a kernel does for programs on other machines. The compiler replaces a
+// system call with a call of the function here that has its number. JavaScript
+// does some of it: the functions without a body are in the program's glue code.
+
+import "unsafe"
+
+extern "js" runtime fn write(fd i32, data *u8, n i32) void
+extern "js" runtime fn exit(code i32) void
+// Returns milliseconds since 1970, or since any point in time that does not change.
+extern "js" runtime fn clock(is_monotonic bool) f64
+extern "js" runtime fn random(data *u8, n i32) void
+extern "js" runtime fn sleep(milliseconds f64) void
+
+// The size of the memory in units of 64 KiB.
+extern runtime fn baf_web_memory_size() u64
+// Adds units to the memory and returns its size before, or -1 if that fails.
+extern runtime fn baf_web_memory_grow(units u64) i64
+
+const web_page u64 = 4096
+const memory_unit u64 = 65536
+// The memory grows by at least this much. JavaScript engines reserve addresses
+// for all of it at the start, so that growing does not copy it.
+const min_growth u64 = 1048576
+
+// A range of memory that was mapped before and is not in use.
+type FreeRange struct {
+	next u64
+	size u64
+}
+
+// The address of the first one. They are in the order of their addresses, and no
+// two are next to each other.
+var free_ranges u64
+// Memory that was never in use.
+var unused_memory u64
+var unused_memory_end u64
+
+runtime fn free_range(addr u64) *FreeRange {
+	return unsafe.ref_from<FreeRange>(addr)
+}
+
+// Maps memory.
+extern runtime fn baf_web_syscall_9(addr u64, n u64, protection u64, flags u64) i64 {
+	n = round_up(n, web_page)
+	link := &free_ranges
+	for *link != 0 {
+		at := *link
+		r := free_range(at)
+		if r.size >= n {
+			rest := r.size - n
+			next := r.next
+			if rest > 0 {
+				*free_range(at + n) = FreeRange{next: next, size: rest}
+				next = at + n
+			}
+			*link = next
+			clear_memory(at, n)
+			return i64(at)
+		}
+		link = &r.next
+	}
+	if unused_memory_end - unused_memory < n {
+		missing := n - (unused_memory_end - unused_memory)
+		grown := baf_web_memory_grow(round_up(larger(missing, min_growth), memory_unit) / memory_unit)
+		if grown < 0 {
+			grown = baf_web_memory_grow(round_up(missing, memory_unit) / memory_unit)
+		}
+		if grown < 0 {
+			return -errno_no_memory
+		}
+		if unused_memory == 0 {
+			unused_memory = u64(grown) * memory_unit
+		}
+		unused_memory_end = baf_web_memory_size() * memory_unit
+	}
+	at := unused_memory
+	unused_memory += n
+	return i64(at)
+}
+
+// Unmaps memory. It cannot get smaller, so this keeps it for later.
+extern runtime fn baf_web_syscall_11(addr u64, n u64) i64 {
+	n = round_up(n, web_page)
+	if n == 0 {
+		return 0
+	}
+	before := u64(0)
+	next := free_ranges
+	for next != 0 && next < addr {
+		before = next
+		next = free_range(next).next
+	}
+	if next != 0 && addr + n == next {
+		after := *free_range(next)
+		n += after.size
+		next = after.next
+	}
+	if before != 0 && before + free_range(before).size == addr {
+		*free_range(before) = FreeRange{next: next, size: free_range(before).size + n}
+		return 0
+	}
+	*free_range(addr) = FreeRange{next: next, size: n}
+	if before != 0 {
+		free_range(before).next = addr
+	} else {
+		free_ranges = addr
+	}
+	return 0
+}
+
+// Writes to stdout or stderr.
+extern runtime fn baf_web_syscall_1(fd u64, data u64, n u64) i64 {
+	if fd != 1 && fd != 2 {
+		return -errno_bad_fd
+	}
+	write(i32(fd), unsafe.ref_from<u8>(data), i32(n))
+	return i64(n)
+}
+
+// Ends the program.
+extern runtime fn baf_web_syscall_231(code u64) i64 {
+	exit(i32(code))
+	return 0
+}
+
+// Reads a clock.
+extern runtime fn baf_web_syscall_228(id u64, to u64) i64 {
+	milliseconds := clock(id != clock_realtime)
+	seconds := i64(milliseconds / 1000)
+	*unsafe.ref_from<Timespec>(to) = Timespec{
+		seconds: seconds, nanoseconds: i64((milliseconds - f64(seconds) * 1000) * 1000000),
+	}
+	return 0
+}
+
+// Sleeps.
+extern runtime fn baf_web_syscall_35(time u64) i64 {
+	t := *unsafe.ref_from<Timespec>(time)
+	sleep(f64(t.seconds) * 1000 + f64(t.nanoseconds) / 1000000)
+	return 0
+}
+
+// Fills memory with random bytes.
+extern runtime fn baf_web_syscall_318(to u64, n u64) i64 {
+	random(unsafe.ref_from<u8>(to), i32(n))
+	return i64(n)
+}
+
+// Panics because a JavaScript function that the program called threw an error.
+extern runtime fn baf_web_throw(data *u8, n i32) void {
+	begin_panic()
+	write_str(panic_fd, "JavaScript function failed: ")
+	_ = write_all(panic_fd, unsafe.ptr_of(data), i64(n))
+	finish(nil)
+}

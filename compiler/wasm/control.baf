@@ -1,0 +1,408 @@
+import (
+	"baf/compiler/ir"
+	"math"
+)
+
+// Control flow. WebAssembly has blocks and loops, and a branch goes to the end
+// of a block or the start of a loop that it is in. This finds them for the
+// blocks of the IR as Norman Ramsey describes in "Beyond Relooper" (2022): the
+// code of a block contains that of the blocks it dominates, and those that more
+// than one block leads to follow the end of a WebAssembly block.
+
+// What a branch can go to: the start of a loop with block, the end of the code
+// before block, or nothing if block is nil.
+type Label struct {
+	block *ir.Block
+}
+
+// Reports whether each loop has one start, which this needs.
+fn (e *Emitter) find_loops() bool {
+	e.entries = make([]i64, len(e.order))
+	e.is_loop = make([]bool, len(e.order))
+	for _, block := range e.order {
+		for _, to := range block.targets() {
+			if to.index > block.index {
+				e.entries[to.index]++
+			} else if e.doms.dominates(to, block) {
+				e.is_loop[to.index] = true
+			} else {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+fn (e *Emitter) push(block *ir.Block) void {
+	e.labels = append(e.labels, Label{block: block})
+}
+
+fn (e *Emitter) pop() void {
+	e.labels = e.labels[:len(e.labels) - 1]
+	// The code goes on after the end anyway.
+	if last := e.code[len(e.code) - 1]; last.op == op_br && last.a == 0 {
+		e.code = e.code[:len(e.code) - 1]
+	}
+	e.op(op_end)
+}
+
+// Generates a block and those that it dominates.
+fn (e *Emitter) tree(block *ir.Block) void {
+	is_loop := e.is_loop[block.index]
+	if is_loop {
+		e.op(op_loop)
+		e.push(block)
+	}
+	var joins []*ir.Block
+	for _, child := range e.doms.children_of(block) {
+		if e.entries[child.index] > 1 {
+			joins = append(joins, child)
+		}
+	}
+	sort_blocks(joins)
+	for i := len(joins) - 1; i >= 0; i-- {
+		e.op(op_block)
+		e.push(joins[i])
+	}
+	e.block(block)
+	for _, join := range joins {
+		e.pop()
+		e.tree(join)
+	}
+	if is_loop {
+		e.labels = e.labels[:len(e.labels) - 1]
+		e.op(op_end)
+		e.op(op_unreachable)
+	}
+}
+
+fn (e *Emitter) block(block *ir.Block) void {
+	e.from = block
+	for phi := block.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		for i := range e.m.part_count(phi.ty()) {
+			id := e.first[phi.slot()] + i
+			if e.uses[id] > 0 && e.root[id] >= 0 && e.stores_root[id] {
+				e.save_root(id)
+			}
+		}
+	}
+	last := block.last()
+	for inst := block.first(); inst != last; inst = inst.next_inst() {
+		e.statement(inst)
+	}
+	e.terminator(last)
+}
+
+// Returns how many labels are inside of the one for a block, or -1 if it has none.
+fn (e *Emitter) label_of(block *ir.Block) i64 {
+	if e.next_state >= 0 {
+		return -1
+	}
+	if block.index > e.from.index && e.entries[block.index] <= 1 {
+		return -1
+	}
+	for i := len(e.labels) - 1; i >= 0; i-- {
+		if e.labels[i].block == block {
+			return len(e.labels) - 1 - i
+		}
+	}
+	panic("a branch to a block without a label")
+}
+
+// Reports whether a branch to a block has to set its phis.
+fn (e *Emitter) has_moves(to *ir.Block) bool {
+	for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		if !phi.is_unused() {
+			value := phi.incoming_from(e.from)
+			for i := range e.m.part_count(phi.ty()) {
+				if e.is_move(phi, value, i) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+fn (e *Emitter) is_move(phi *ir.Value, value *ir.Value, part i64) bool {
+	r := e.m.resolve(value, part)
+	return e.uses[e.first[phi.slot()] + part] > 0 && !r.v.is_undef() && !(r.v == phi && r.part == part)
+}
+
+// Sets the phis of a block for the way there from the current one. All of them
+// change at once.
+fn (e *Emitter) moves(to *ir.Block) void {
+	var ids []i64
+	for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+		if phi.is_unused() {
+			continue
+		}
+		value := phi.incoming_from(e.from)
+		for i := range e.m.part_count(phi.ty()) {
+			if e.is_move(phi, value, i) {
+				e.use(value, i)
+				ids = append(ids, e.first[phi.slot()] + i)
+			}
+		}
+	}
+	for i := len(ids) - 1; i >= 0; i-- {
+		e.set(e.local_of(ids[i]))
+	}
+}
+
+fn (e *Emitter) go(to *ir.Block) void {
+	from := e.from
+	e.moves(to)
+	if e.next_state >= 0 {
+		// The loop around all blocks chooses the next one.
+		e.i32(to.index)
+		e.set(e.next_state)
+		e.add(op_br, len(e.labels) - 1, 0)
+	} else if at := e.label_of(to); at >= 0 {
+		e.add(op_br, at, 0)
+	} else {
+		e.tree(to)
+	}
+	e.from = from
+}
+
+fn (e *Emitter) terminator(v *ir.Value) void {
+	switch v.opcode() {
+	case .br:
+		e.go(v.successor(0))
+	case .cond_br:
+		e.branch(v)
+	case .switch_op:
+		e.choose(v)
+	case .ret:
+		if v.operand_count() > 0 && !v.operand(0).ty().is_void() {
+			for i := range e.m.part_count(v.operand(0).ty()) {
+				e.use(v.operand(0), i)
+			}
+		}
+		if e.frame > 0 && e.calls_any {
+			e.get_frame()
+			e.i32(e.frame)
+			e.op(op_i32_add)
+			e.add(op_global_set, 0, 0)
+		}
+		e.op(op_return)
+	default:
+		e.op(op_unreachable)
+	}
+}
+
+// Computes a number that is not 0 if a condition holds.
+fn (e *Emitter) condition(v *ir.Value) void {
+	e.use(v, 0)
+	last := len(e.code) - 1
+	if e.code[last].op == op_i32_eqz && e.code[last - 1].op == op_i32_eqz {
+		e.code = e.code[:last - 1]
+	}
+}
+
+// Inverts the condition on the operand stack.
+fn (e *Emitter) invert() void {
+	last := &e.code[len(e.code) - 1]
+	if last.op == op_i32_eqz {
+		e.code = e.code[:len(e.code) - 1]
+		return
+	}
+	if last.op >= op_i32_eq && last.op <= op_i32_eq + 9 || last.op >= op_i64_eq && last.op <= op_i64_eq + 9 {
+		base := op_i32_eq
+		if last.op >= op_i64_eq {
+			base = op_i64_eq
+		}
+		opposite := []i64{1, 0, 8, 9, 6, 7, 4, 5, 2, 3}
+		last.op = base + opposite[last.op - base]
+		return
+	}
+	e.op(op_i32_eqz)
+}
+
+fn (e *Emitter) branch(v *ir.Value) void {
+	yes := v.successor(0)
+	no := v.successor(1)
+	if value, ok := e.constant_bits(v.operand(0), 0); ok || yes == no {
+		if ok && value & 1 == 0 {
+			yes = no
+		}
+		if !ok {
+			e.condition(v.operand(0))
+			e.op(op_drop)
+		}
+		e.go(yes)
+		return
+	}
+	e.condition(v.operand(0))
+	yes_at := -1
+	if !e.has_moves(yes) {
+		yes_at = e.label_of(yes)
+	}
+	no_at := -1
+	if !e.has_moves(no) {
+		no_at = e.label_of(no)
+	}
+	if yes_at >= 0 {
+		e.add(op_br_if, yes_at, 0)
+		e.go(no)
+		return
+	}
+	if no_at >= 0 {
+		e.invert()
+		e.add(op_br_if, no_at, 0)
+		e.go(yes)
+		return
+	}
+	// The side that seldom runs goes into the block.
+	if no.last().is_op(.unreachable) && !yes.last().is_op(.unreachable) {
+		e.invert()
+		yes, no = no, yes
+	}
+	e.op(op_if)
+	e.push(nil)
+	e.go(yes)
+	e.pop()
+	e.go(no)
+}
+
+type Case struct {
+	value i64
+	to    *ir.Block
+}
+
+fn (e *Emitter) choose(v *ir.Value) void {
+	otherwise := v.successor(0)
+	var cases []Case
+	var targets []*ir.Block
+	add_target := (to *ir.Block) void => {
+		for _, known := range targets {
+			if known == to {
+				return
+			}
+		}
+		targets = append(targets, to)
+	}
+	add_target(otherwise)
+	for i := 1; i < v.successor_count(); i++ {
+		cases = append(cases, Case{value: v.operand(i).int_value(), to: v.successor(i)})
+		add_target(v.successor(i))
+	}
+	kind := t_i32
+	if v.operand(0).ty().int_width() > 32 {
+		kind = t_i64
+		e.use(v.operand(0), 0)
+	} else {
+		e.signed(v.operand(0))
+	}
+	value := e.new_local(kind)
+	e.set(value)
+	// Blocks for the targets that take more than a branch.
+	var apart []*ir.Block
+	for _, to := range targets {
+		if e.has_moves(to) || e.label_of(to) < 0 {
+			apart = append(apart, to)
+		}
+	}
+	for i := len(apart) - 1; i >= 0; i-- {
+		e.op(op_block)
+		e.push(nil)
+	}
+	depth_of := (to *ir.Block) i64 => {
+		for i, one := range apart {
+			if one == to {
+				return i
+			}
+		}
+		return e.label_of(to)
+	}
+	e.pick(value, kind, cases, depth_of, depth_of(otherwise))
+	for _, to := range apart {
+		e.pop()
+		e.go(to)
+	}
+}
+
+// Branches to the case that a value has.
+fn (e *Emitter) pick(value i64, kind u8, cases []Case, depth_of fn(*ir.Block) i64, otherwise i64) void {
+	if len(cases) > 0 {
+		lowest := cases[0].value
+		highest := cases[0].value
+		for _, c := range cases {
+			lowest = math.min(lowest, c.value)
+			highest = math.max(highest, c.value)
+		}
+		span := u64(highest) - u64(lowest)
+		if len(cases) >= 3 && span < u64(len(cases)) * 5 {
+			if lowest > 0 && lowest < 8 {
+				span += u64(lowest)
+				lowest = 0
+			}
+			e.get(value)
+			if kind == t_i64 {
+				if lowest != 0 {
+					e.add(op_i64_const, lowest, 0)
+					e.op(op_i64_sub)
+				}
+				index := e.new_local(t_i64)
+				e.set(index)
+				e.get(index)
+				e.add(op_i64_const, i64(span), 0)
+				e.op(op_i64_eq + 5)
+				e.add(op_br_if, otherwise, 0)
+				e.get(index)
+				e.op(op_i32_wrap)
+			} else if lowest != 0 {
+				e.i32(lowest)
+				e.op(op_i32_sub)
+			}
+			table := make([]i64, i64(span) + 2)
+			for i := range table {
+				table[i] = otherwise
+			}
+			for _, c := range cases {
+				table[c.value - lowest] = depth_of(c.to)
+			}
+			e.add(op_br_table, len(e.tables), 0)
+			e.tables = append(e.tables, table)
+			return
+		}
+	}
+	for _, c := range cases {
+		e.get(value)
+		if kind == t_i64 {
+			e.add(op_i64_const, c.value, 0)
+			e.op(op_i64_eq)
+		} else {
+			e.i32(c.value)
+			e.op(op_i32_eq)
+		}
+		e.add(op_br_if, depth_of(c.to), 0)
+	}
+	e.add(op_br, otherwise, 0)
+}
+
+// Generates a function that has a loop with several starts: a loop around all
+// blocks goes to the one with the number in a local.
+fn (e *Emitter) dispatch() void {
+	e.next_state = e.new_local(t_i32)
+	e.is_loop = make([]bool, len(e.order))
+	e.op(op_loop)
+	e.push(nil)
+	table := make([]i64, len(e.order))
+	for i := range table {
+		e.op(op_block)
+		e.push(nil)
+		table[i] = i
+	}
+	e.get(e.next_state)
+	e.add(op_br_table, len(e.tables), 0)
+	e.tables = append(e.tables, table)
+	for _, block := range e.order {
+		e.pop()
+		e.block(block)
+	}
+	e.labels = e.labels[:0]
+	e.op(op_end)
+	e.op(op_unreachable)
+}
