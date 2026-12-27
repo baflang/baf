@@ -318,10 +318,11 @@ with arrays and other structs in them, enums with and without payloads, pointers
 structs, slices, maps, closures, package variables, conversions, branches, switches,
 loops and calls. They have no interfaces, generics, errors, `defer` or tasks.
 
-SPEC.md leaves some things open, and the programs do not depend on them: the order of
-a map's entries, in which order an expression calls functions, what a range loop does
-with keys that are added to its map, and whether the rounds of a loop with three
-clauses share their variable.
+The programs do not depend on the order of a map's entries, and do not add keys to a
+map in a range loop over it, as SPEC.md does not define what happens. They also have at
+most one call with side effects in an expression, since C leaves the order of calls
+open. `tests/e2e/evaluation_order.baf` and `tests/e2e/loop_rules.baf` check those rules
+of Baf instead.
 
 ## Installation
 

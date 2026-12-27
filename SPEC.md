@@ -59,7 +59,18 @@ Unary prefix operators: `+`, `-`, `!`, `*` (dereference), `&` (address-of), `try
 `<`, `<=`, `>` and `>=` apply to two operands of the same numeric type or to two `str` values. Strings order lexicographically by unsigned byte value, and a string orders before any longer string it is a prefix of, matching `strings.compare`.
 
 `&` takes the address of an addressable operand (a variable, field, slice element or element of an addressable array). `&Name{...}` is also allowed: it allocates a new `Name` initialized from the literal and yields `*Name`, the same as `new(Name)` followed by assigning each field. Escape analysis keeps it on the stack when the pointer does not outlive the function.
-Postfix statement forms: `++`, `--`, and compound assignments `=`, `:=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`. `x op= y` behaves like `x = x op y` with `x` evaluated once; the bitwise and shift forms require an integer operand.
+Postfix statement forms: `++`, `--`, and compound assignments `=`, `:=`, `+=`, `-=`, `*=`, `/=`, `%=`, `&=`, `|=`, `^=`, `<<=`, `>>=`. `x op= y` stores `x op y` in `x` and evaluates `x` once (see [Evaluation Order](#25-evaluation-order)); the bitwise and shift forms require an integer operand.
+
+### 2.5 Evaluation Order
+Expressions are evaluated from left to right, in every build profile:
+
+- The operands of an operator, the function or receiver of a call and then its arguments, a base and then its indexes, the elements and fields of a literal, and the values of a `return` are evaluated in the order in which they are written. Precedence decides what belongs together, not what comes first: `f() + g() * h()` calls `f`, then `g`, then `h`.
+- `&&`, `||`, `or` and `catch` evaluate their right side only if they need it.
+- A variable, field or element is read when evaluation reaches it, and a call further to the right does not change what was read. If `x` is 1 and `inc()` adds 1 to `x` and returns it, `x + inc() + x` is `1 + 2 + 2`.
+- An operation that panics does so when it is reached, before anything to the right of it is evaluated.
+- `target = value` first evaluates the parts of the target, such as a pointer, a base and an index, and checks them. Then it evaluates the value, and then it stores. A key is added to a map only when its value is stored: `m[k] = len(m)` stores the length without a new `k`, and an assignment to an entry of a `nil` map panics after the value was evaluated.
+- `x op= y` evaluates the parts of `x`, then `y`, and only then reads `x`. So `x += f()` keeps what `f` itself assigns to `x`, while `x = x + f()` reads `x` before the call and overwrites it.
+- `a, b = x, y` evaluates all of the values first. Then it goes through the targets in order, and evaluates and stores to each before the next one. So `a, b = b, a` swaps, and `i, s[i] = 1, v` stores `v` in `s[1]`.
 
 ---
 
@@ -190,6 +201,12 @@ An executable starts in the root package's `fn main() void` or `fn main() error`
   - Three-clause loop: `for i := 0; i < n; i++ { ... }`
   - Range loop over slices, arrays, maps, strings, plain integers (`for range n`, `for i := range n`, producing `0..n-1` of the type of `n` and running 0 times when `n <= 0`), or push iterator functions (`fn(fn() bool) void`, `fn(fn(V) bool) void`, `fn(fn(K, V) bool) void`, such as `iter.Seq<V>` and `iter.Seq2<K, V>`): `for range items { ... }`, `for k := range items { ... }`, or `for k, v := range items { ... }` (use `_` to ignore key or value). For push iterators, at most as many iteration variables as the `yield` callback's parameters are allowed; `break` stops iteration (`yield` returns `false`), `continue` requests the next item (`yield` returns `true`), `return` and `try` exit the enclosing function after the iterator returns, and `defer` runs when the enclosing function returns. Ranging over a `nil` iterator, calling `yield` after it returned `false`, after the loop exited, or re-entrantly while the loop body is running panics at run time. Push iterators are not allowed in `runtime fn`.
   - Fallible range loop over a push iterator that returns `error`, such as `iter.TrySeq<V>` or `iter.TrySeq2<K, V>`: `try for v := range seq { ... }`, with the same variable forms and body semantics as above. If the iterator returns a non-`nil` error, the enclosing function returns it as `try` does (see [§7](#7-error-handling-try-catch-or)), with zero values for any leading results. This includes an error returned after `break`, and it replaces the result of a `return` in the body whose error is `nil`. A non-`nil` error returned from the body by `return` or `try` takes precedence, and the iterator's error is dropped. Deferred calls run after the result is decided. The iterator must return `error`; a plain `for` over such an iterator is a compile error. `try for` does not handle errors from calls in the body. See [Design: fallible push iterators](design/fallible-iterators.md).
+  - Loop variables: each round of a range loop has its own variables, so a closure or pointer made in one round keeps the values of that round. Assigning to them does not change which rounds follow. The rounds of a three-clause loop share the variables of its first clause: closures made in different rounds all see the latest value. Copy such a variable in the body, or use a range loop, to keep the value of a round.
+  - The operand of `range` is evaluated once, before the loop. A range loop over a slice runs as often as the slice was long then, and reads each element when its round begins.
+  - Range loops over maps visit the entries in no particular order, which can differ from one loop or run to the next. The key and value are copies, made when a round begins. The body can change the map:
+    - Assigning to a key that is in the map is safe. Each entry is still visited once, and a round that comes later sees the new value.
+    - Deleting any key is safe. An entry that is deleted before its round is not visited.
+    - Adding a key, `grow` and `shrink` can make the loop skip entries or visit them again, including those that were there before. Collect what to add, and add it after the loop.
 - **`switch`:**
   - Value switch with optional init: `switch tag { case 1, 2: ... default: ... }`
   - Tagless switch: `switch y := x * 2; { case y < 0: ... default: ... }`
