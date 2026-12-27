@@ -57,9 +57,67 @@ runtime fn disarm_fast_allocation() void {
 	allocated_bytes += n * fast_payload_bytes
 	if !s.has_free() {
 		s.unlink_partial()
+	} else if caches_types {
+		s.link_partial() // The span can be one from the cache.
 	}
 	fast_span = null<Span>()
 	baf_gc_fast = FastAllocation{}
+}
+
+// Like disarm_fast_allocation, but keeps the span in the cache.
+runtime fn park_fast_allocation() void {
+	span := fast_span
+	disarm_fast_allocation()
+	if !span.is_null() && span.ref().has_free() {
+		span.ref().unlink_partial()
+		main_cache.keep_type(span.ref().desc.addr(), span.ref())
+	}
+}
+
+// The type that alloc_cached was last called for, and how often in a row.
+var repeated_desc u64
+var repeats i64
+
+// After this many in a row, compiled code goes on with a type by itself. It can do
+// that for one type at a time, and to change it takes as long as a few allocations.
+const max_repeats i64 = 4
+
+// Takes a slot for an object of the type at desc from the cache of a program
+// without tasks. Returns 0 if the heap has to provide it.
+runtime fn alloc_cached(desc *TypeDesc) u64 {
+	cache := &main_cache
+	if !cache.has_budget(0) {
+		return 0
+	}
+	key := unsafe.ptr_of(desc).addr()
+	i := cache.find_type(key)
+	if i < 0 {
+		return 0
+	}
+	s := unsafe.ptr_of(&cache.spans[0]).add(i).load().ref()
+	addr := s.take_slot(desc.size)
+	cache.add_pending(u64(s.payload_bytes))
+	if repeated_desc != key {
+		repeated_desc = key
+		repeats = 0
+	}
+	repeats++
+	if !s.has_free() {
+		cache.forget_type(i)
+	} else if repeats >= max_repeats && s.free_list == 0 {
+		limit := all_bits
+		if !is_marking() {
+			// The cache can also use up its budget before anything is counted.
+			limit = less(gc_threshold, allocated_bytes + cache.budget) / larger(desc.size, 1)
+		}
+		if limit > 0 {
+			cache.forget_type(i)
+			park_fast_allocation()
+			arm_fast_allocation(s, limit)
+			repeats = 0
+		}
+	}
+	return addr
 }
 
 runtime fn return_span(span unsafe.Ptr<Span>) void {
@@ -236,7 +294,11 @@ runtime fn enter_heap(n u64) *ThreadCache {
 	} else {
 		count_pending(&main_cache)
 	}
-	disarm_fast_allocation()
+	if caches_types {
+		park_fast_allocation()
+	} else {
+		disarm_fast_allocation()
+	}
 	sweep_locked(sweep_batch)
 	advance_cycle(n)
 	return cache
@@ -424,8 +486,8 @@ runtime fn alloc_large(desc unsafe.Ptr<TypeDesc>, count u64, n u64, clear bool) 
 	return o.payload
 }
 
-// The cache of a program without tasks. Only arrays use it: compiled code takes
-// slots for objects from baf_gc_fast.
+// The cache of a program without tasks. Unless caches_types is set, only arrays
+// use it: compiled code takes slots for objects from baf_gc_fast.
 var main_cache ThreadCache
 
 runtime fn array_cache() *ThreadCache {
@@ -570,10 +632,19 @@ extern runtime fn baf_gc_alloc_slow(desc *TypeDesc) *u8 {
 	if n > max_small_bytes {
 		return unsafe.ref_from<u8>(alloc_large(type_desc, 1, n, true))
 	}
+	if caches_types && key != 0 {
+		addr := alloc_cached(desc)
+		if addr != 0 {
+			return unsafe.ref_from<u8>(addr)
+		}
+	}
 
 	_ = unmap_retired(unmap_batch)
 	assist_marking()
 	cache := enter_heap(larger(n, 1))
+	if caches_types {
+		cache = &main_cache
+	}
 	var s *Span = nil
 	if cache != nil && key != 0 {
 		i := cache.find_type(key)
