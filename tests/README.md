@@ -300,13 +300,21 @@ BAF_TARGET=aarch64-unknown-linux-gnu python3 tools/fuzz_compiler.py --seed 20000
 ```
 
 Programs that fail are kept in `build/fuzz/<seed>/`. `--reduce <seed>` makes one
-smaller, as long as its debug and optimized builds differ; use the same `--cpu` and
-`BAF_TARGET`, and `--seconds` for more time than 50 seconds. Add what is left to
-`tests/e2e/` along with the fix.
+smaller; use the same `--cpu`, `--cc` and `BAF_TARGET`, and `--seconds` for more time
+than 50 seconds. Add what is left to `tests/e2e/` along with the fix.
 
-The programs have integers of every size, conversions, shifts, division,
-branches, loops, calls and slices. They have no floating-point numbers, strings,
-structs, closures or maps, and allocate too little for the garbage collector to run.
+C is only a second opinion. [SPEC.md](../SPEC.md) decides what a program means, and
+IEEE 754 for floating-point numbers. Never change Baf to be like C. A difference can
+also be a mistake of the generator, which has to spell out in C what Baf does wherever
+C leaves it undefined or does otherwise, such as for overflow and long shifts. Or it
+is a bug of the C compiler: GCC and Clang both have some with signed zeros and NaNs, so
+compare with the other one through `--cc`. What Baf does not define, such as converting
+a floating-point number that is out of range to an integer, the programs avoid. NaNs
+all count as the same.
+
+The programs have integers and floating-point numbers of every size, strings, structs
+with arrays and other structs in them, pointers to structs, slices, conversions,
+branches, loops and calls. They have no closures, maps, enums, interfaces or tasks.
 
 ## Installation
 
