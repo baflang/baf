@@ -56,7 +56,10 @@ fn (ev *Evaluator) exec(s *syntax.Stmt) Flow {
 	case .assign(n):
 		return ev.exec_assign(s, n)
 	case .inc_dec(n):
-		target := ev.assigned_place(n.target, s.span)
+		place := ev.assigned_place(n.target) or {
+			return ev.unwind()
+		}
+		target := ev.slot_of(place, s.span)
 		if target == nil {
 			return ev.unwind()
 		}
@@ -163,24 +166,41 @@ fn (ev *Evaluator) exec_declaration(s *syntax.Stmt, init *syntax.Expr) Flow {
 	return .next
 }
 
-// Returns where the variable or map element that target names is, or nil on failure.
-fn (ev *Evaluator) assigned_place(target *syntax.Expr, span syntax.Span) *Value {
+// Where an assignment stores a value. The key of an entry goes into its map only when the value is
+// stored, because the value can change the map.
+type AssignedPlace struct {
+	at       *Value // unless it is an entry of a map
+	is_entry bool
+	m        Value
+	key      Value
+}
+
+// Evaluates the parts of a target. Reports whether that succeeded.
+fn (ev *Evaluator) assigned_place(target *syntax.Expr) (AssignedPlace, bool) {
 	element := target.as_index()
 	if element != nil && ev.res.expr_types[element.base].is_map() {
 		m := ev.eval(element.base) or {
-			return nil
+			return AssignedPlace{}, false
 		}
 		key := ev.eval(element.index) or {
-			return nil
+			return AssignedPlace{}, false
 		}
-		return ev.map_slot(m, key, span)
+		return AssignedPlace{is_entry: true, m: m, key: key}, true
 	}
 	at, is_variable := ev.place(target)
 	if at != nil && !is_variable {
 		ev.fail(target.span, "")
-		return nil
+		return AssignedPlace{}, false
 	}
-	return at
+	return AssignedPlace{at: at}, at != nil
+}
+
+// Returns where to store the value of a target, after adding its key to a map if it needs one.
+fn (ev *Evaluator) slot_of(place AssignedPlace, span syntax.Span) *Value {
+	if place.is_entry {
+		return ev.map_slot(place.m, place.key, span)
+	}
+	return place.at
 }
 
 // Assigns value, combined with the old value unless op is assign.
@@ -224,32 +244,17 @@ fn (ev *Evaluator) exec_assign(s *syntax.Stmt, n *syntax.Assign) Flow {
 	if n.target.as_ident() == "_" {
 		return ev.exec_expr(n.value)
 	}
-	element := n.target.as_index()
-	if element != nil && ev.res.expr_types[element.base].is_map() {
-		m := ev.eval(element.base) or {
-			return ev.unwind()
-		}
-		key := ev.eval(element.index) or {
-			return ev.unwind()
-		}
-		value := ev.eval(n.value) or {
-			return ev.unwind()
-		}
-		// The value comes first, because it can change the map.
-		slot := ev.map_slot(m, key, s.span)
-		if slot == nil {
-			return ev.unwind()
-		}
-		return ev.assign_to(slot, n.op, value, s.span)
-	}
-	target := ev.assigned_place(n.target, s.span)
-	if target == nil {
+	place := ev.assigned_place(n.target) or {
 		return ev.unwind()
 	}
 	value := ev.eval(n.value) or {
 		return ev.unwind()
 	}
-	return ev.assign_to(target, n.op, value, s.span)
+	to := ev.slot_of(place, s.span)
+	if to == nil {
+		return ev.unwind()
+	}
+	return ev.assign_to(to, n.op, value, s.span)
 }
 
 fn (ev *Evaluator) exec_comma_ok(s *syntax.Stmt, n *syntax.CommaOk) Flow {
@@ -285,6 +290,16 @@ fn (ev *Evaluator) assign_ok_target(s *syntax.Stmt, name str, v *Variable, value
 
 fn (ev *Evaluator) exec_multi_assign(s *syntax.Stmt, n *syntax.MultiAssign) Flow {
 	res := ev.res
+	places := make([]AssignedPlace, len(n.targets))
+	for i, target := range n.targets {
+		if target.as_ident() == "_" || n.is_short_decl && !res.multi_redecl_targets[target] {
+			continue
+		}
+		place := ev.assigned_place(target) or {
+			return ev.unwind()
+		}
+		places[i] = place
+	}
 	var values []Value
 	if len(n.values) == 1 && res.expr_types[n.values[0]].is_tuple() {
 		tuple := ev.eval(n.values[0]) or {
@@ -306,7 +321,7 @@ fn (ev *Evaluator) exec_multi_assign(s *syntax.Stmt, n *syntax.MultiAssign) Flow
 			ev.declare(res.expr_vars[target], ev.adapt(values[i], types[i]))
 			continue
 		}
-		to := ev.assigned_place(target, s.span)
+		to := ev.slot_of(places[i], s.span)
 		if to == nil {
 			return ev.unwind()
 		}
@@ -342,6 +357,7 @@ fn (ev *Evaluator) exec_for(s *syntax.Stmt, n *syntax.For) Flow {
 			return flow
 		}
 	}
+	vars := ev.res.round_vars(n)
 	for {
 		if !ev.step(s.span, 1) {
 			return .fail
@@ -357,6 +373,9 @@ fn (ev *Evaluator) exec_for(s *syntax.Stmt, n *syntax.For) Flow {
 		goes_on, flow := ev.exec_loop_body(n.body)
 		if !goes_on {
 			return flow
+		}
+		for _, v := range vars {
+			ev.declare(v, ev.frame.locals[v].copy())
 		}
 		if n.post != nil {
 			flow = ev.exec(n.post)

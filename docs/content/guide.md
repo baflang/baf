@@ -211,6 +211,7 @@ Use `defer call(...)` to schedule cleanup in LIFO order when the enclosing funct
 
 Every function declares an explicit return type (including `void` or multiple-return tuples `(T1, T2)`).
 Arrow closures infer parameter and return types from context when available, and capture mutated variables by reference.
+Each round of a loop has its own loop variables, so a closure or task started in one round keeps that round's values.
 
 ```baf title="functions_closures.baf"
 type Counter struct {

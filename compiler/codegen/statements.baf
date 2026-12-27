@@ -366,10 +366,76 @@ fn (f *Func) pop_loop() void {
 	f.loops = f.loops[:len(f.loops) - 1]
 }
 
-fn (g *Generator) for_stmt(n *syntax.For, f *Func) void {
-	if n.init != nil {
-		g.stmt(n.init, f)
+// A variable from the first clause of a loop of which each round has a copy, since closures or
+// pointers may refer to it.
+//
+// The condition and the post statement usually need no reference. They then use a plain variable,
+// and the body has a box that no other round sees, which an optimized build can put on the stack.
+// Else each round has a box, with the next one made before the post statement.
+type RoundVar struct {
+	v     *sema.Variable
+	box   *Storage
+	plain *Storage // or nil
+}
+
+// Generates the first clause of a loop, and returns the variables that each round copies.
+fn (g *Generator) for_init(n *syntax.For, f *Func) []*RoundVar {
+	if n.init == nil {
+		return nil
 	}
+	var vars []*RoundVar
+	unboxed := f.unboxed
+	for _, v := range g.res.round_vars(n) {
+		vars = append(vars, &RoundVar{v: v})
+		if !v.is_box_kept {
+			f.unboxed = append(f.unboxed, v)
+		}
+	}
+	g.stmt(n.init, f)
+	f.unboxed = unboxed
+	for _, rv := range vars {
+		rv.box = f.storage[rv.v]
+		if !rv.v.is_box_kept {
+			rv.plain = rv.box
+			rv.box = g.alloc_storage(f, rv.v, rv.v.name, rv.v.ty)
+		}
+	}
+	return vars
+}
+
+fn (g *Generator) load_var(vs *Storage) *ir.Value {
+	return g.b.load(g.ir_type(vs.ty), g.address(vs), "")
+}
+
+// Gives the body of a loop its own copies of the variables.
+fn (g *Generator) enter_round(f *Func, vars []*RoundVar, span syntax.Span) void {
+	for _, rv := range vars {
+		if rv.plain == nil {
+			continue
+		}
+		g.new_box(f, rv.box, span)
+		g.declare_debug_variable(f, rv.v.name, rv.box, span, 0)
+		g.store_var(rv.box, g.load_var(rv.plain))
+		f.declare(rv.v, rv.box)
+	}
+}
+
+// Takes the values of the variables from one round to the next.
+fn (g *Generator) leave_round(f *Func, vars []*RoundVar, span syntax.Span) void {
+	for _, rv := range vars {
+		value := g.load_var(rv.box)
+		if rv.plain == nil {
+			g.new_box(f, rv.box, span)
+			g.store_var(rv.box, value)
+		} else {
+			g.store_var(rv.plain, value)
+			f.declare(rv.v, rv.plain)
+		}
+	}
+}
+
+fn (g *Generator) for_stmt(n *syntax.For, f *Func) void {
+	vars := g.for_init(n, f)
 	cond_block := g.ctx.add_block(f.value, "for.cond")
 	body := g.ctx.add_block(f.value, "for.body")
 	post := g.ctx.add_block(f.value, "for.post")
@@ -386,11 +452,18 @@ fn (g *Generator) for_stmt(n *syntax.For, f *Func) void {
 
 	f.push_loop(end, post)
 	g.b.at_end(body)
+	scope := f.di_scope
+	if len(vars) > 0 {
+		g.begin_debug_block(f, n.body.span)
+		g.enter_round(f, vars, n.body.span)
+	}
 	g.block(n.body, f)
 	g.br_if_open(post)
+	f.di_scope = scope
 	f.pop_loop()
 
 	g.b.at_end(post)
+	g.leave_round(f, vars, n.body.span)
 	if n.post != nil {
 		g.stmt(n.post, f)
 	}
@@ -439,8 +512,34 @@ fn (g *Generator) return_stmt(n *syntax.Return, f *Func) void {
 	}
 }
 
+// Where an assignment stores a value: at ptr, or in a map.
+type AssignTarget struct {
+	ptr     *ir.Value
+	map_ptr *ir.Value
+	key     *ir.Value
+	map_set *syntax.FuncDecl
+}
+
+// Generates the parts of a target, such as a base and an index.
+fn (g *Generator) assign_target(target *syntax.Expr, f *Func) AssignTarget {
+	if index, ok := g.map_element(target); ok {
+		map_ptr := g.expr(index.base, f)
+		set := g.res.map_funcs[g.res.expr_types[index.base]].set
+		return AssignTarget{map_ptr: map_ptr, key: g.expr(index.index, f), map_set: set}
+	}
+	return AssignTarget{ptr: g.lvalue(target, f)}
+}
+
 fn (g *Generator) multi_assign(s *syntax.Stmt, n *syntax.MultiAssign, f *Func) void {
 	types := g.res.multi_stmt_types[s]
+	places := make([]AssignTarget, len(n.targets))
+	if !n.is_short_decl {
+		for i, target := range n.targets {
+			if !is_blank(target) {
+				places[i] = g.assign_target(target, f)
+			}
+		}
+	}
 	var values []*ir.Value
 	source := g.res.expr_types[n.values[0]]
 	if len(n.values) == 1 && source.is_tuple() {
@@ -479,15 +578,12 @@ fn (g *Generator) multi_assign(s *syntax.Stmt, n *syntax.MultiAssign, f *Func) v
 			}
 			continue
 		}
-		if index, ok := g.map_element(target); ok {
-			map_ptr := g.expr(index.base, f)
-			key := g.expr(index.index, f)
-			set := g.res.map_funcs[g.res.expr_types[index.base]].set
-			g.map_call(set, []*ir.Value{map_ptr, key, values[i]}, "")
-			continue
+		place := places[i]
+		if place.map_set != nil {
+			g.map_call(place.map_set, []*ir.Value{place.map_ptr, place.key, values[i]}, "")
+		} else {
+			g.b.store(values[i], place.ptr)
 		}
-		ptr := g.lvalue(target, f)
-		g.b.store(values[i], ptr)
 	}
 }
 

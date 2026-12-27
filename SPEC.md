@@ -70,7 +70,7 @@ Expressions are evaluated from left to right, in every build profile:
 - An operation that panics does so when it is reached, before anything to the right of it is evaluated.
 - `target = value` first evaluates the parts of the target, such as a pointer, a base and an index, and checks them. Then it evaluates the value, and then it stores. A key is added to a map only when its value is stored: `m[k] = len(m)` stores the length without a new `k`, and an assignment to an entry of a `nil` map panics after the value was evaluated.
 - `x op= y` evaluates the parts of `x`, then `y`, and only then reads `x`. So `x += f()` keeps what `f` itself assigns to `x`, while `x = x + f()` reads `x` before the call and overwrites it.
-- `a, b = x, y` evaluates all of the values first. Then it goes through the targets in order, and evaluates and stores to each before the next one. So `a, b = b, a` swaps, and `i, s[i] = 1, v` stores `v` in `s[1]`.
+- `a, b = x, y` first evaluates and checks the parts of all targets, as for a single one, and then all of the values. Only then does it store the values, from left to right. So `a, b = b, a` swaps, `i, s[i] = 1, v` stores `v` at the old `i`, and if an index is out of range, nothing is stored.
 
 ---
 
@@ -185,7 +185,7 @@ worker := () error => {
 }
 ```
 
-Captured variables are shared by reference using GC-managed capture cells when mutated or when they outlive the enclosing frame.
+Captured variables are shared by reference using GC-managed capture cells when mutated or when they outlive the enclosing frame. Each round of a loop has its own loop variables (see [Control Flow](#5-control-flow)).
 
 ### 4.3 Program Entry Point
 An executable starts in the root package's `fn main() void` or `fn main() error`. Returning from `fn main() void` or returning `nil` from `fn main() error` exits with status `0`. A non-`nil` error is printed to standard error using its `error()` method followed by a newline, and the process exits with status `1`. An error-returning `main` can use `try` to propagate errors.
@@ -201,7 +201,9 @@ An executable starts in the root package's `fn main() void` or `fn main() error`
   - Three-clause loop: `for i := 0; i < n; i++ { ... }`
   - Range loop over slices, arrays, maps, strings, plain integers (`for range n`, `for i := range n`, producing `0..n-1` of the type of `n` and running 0 times when `n <= 0`), or push iterator functions (`fn(fn() bool) void`, `fn(fn(V) bool) void`, `fn(fn(K, V) bool) void`, such as `iter.Seq<V>` and `iter.Seq2<K, V>`): `for range items { ... }`, `for k := range items { ... }`, or `for k, v := range items { ... }` (use `_` to ignore key or value). For push iterators, at most as many iteration variables as the `yield` callback's parameters are allowed; `break` stops iteration (`yield` returns `false`), `continue` requests the next item (`yield` returns `true`), `return` and `try` exit the enclosing function after the iterator returns, and `defer` runs when the enclosing function returns. Ranging over a `nil` iterator, calling `yield` after it returned `false`, after the loop exited, or re-entrantly while the loop body is running panics at run time. Push iterators are not allowed in `runtime fn`.
   - Fallible range loop over a push iterator that returns `error`, such as `iter.TrySeq<V>` or `iter.TrySeq2<K, V>`: `try for v := range seq { ... }`, with the same variable forms and body semantics as above. If the iterator returns a non-`nil` error, the enclosing function returns it as `try` does (see [§7](#7-error-handling-try-catch-or)), with zero values for any leading results. This includes an error returned after `break`, and it replaces the result of a `return` in the body whose error is `nil`. A non-`nil` error returned from the body by `return` or `try` takes precedence, and the iterator's error is dropped. Deferred calls run after the result is decided. The iterator must return `error`; a plain `for` over such an iterator is a compile error. `try for` does not handle errors from calls in the body. See [Design: fallible push iterators](design/fallible-iterators.md).
-  - Loop variables: each round of a range loop has its own variables, so a closure or pointer made in one round keeps the values of that round. Assigning to them does not change which rounds follow. The rounds of a three-clause loop share the variables of its first clause: closures made in different rounds all see the latest value. Copy such a variable in the body, or use a range loop, to keep the value of a round.
+  - Loop variables: each round of a loop has its own variables, so a closure or pointer made in one round keeps to the variables of that round. This holds for the variables of a range loop and for those that the first clause of a three-clause loop declares.
+    - Assigning to the variable of a range loop does not change which rounds follow.
+    - A round of a three-clause loop starts with copies of the variables as the previous round left them, made before the post statement runs. So the body can change the variables for the rounds that follow, but what a closure does to them after its round does not affect the loop.
   - The operand of `range` is evaluated once, before the loop. A range loop over a slice runs as often as the slice was long then, and reads each element when its round begins.
   - Range loops over maps visit the entries in no particular order, which can differ from one loop or run to the next. The key and value are copies, made when a round begins. The body can change the map:
     - Assigning to a key that is in the map is safe. Each entry is still visited once, and a round that comes later sees the new value.
