@@ -3,13 +3,15 @@
 import (
 	"errors"
 	"fmt"
+	"os"
 	"strings"
+	"sync"
+	"task"
 )
 
 type Verifier struct {
 	func     *Value
 	problems []str
-	order    map[*Value]i64
 }
 
 fn (v *Verifier) fail(inst *Value, what str) void {
@@ -26,17 +28,71 @@ fn (v *Verifier) fail(inst *Value, what str) void {
 	}
 }
 
+// Fewer functions are not worth a task.
+const verified_per_task i64 = 256
+const most_verifiers i64 = 8
+
 pub fn (m *Module) verify() error {
-	v := &Verifier{}
+	var funcs []*Value
 	for _, func := range m.funcs {
 		if func.info.is_alive && func.info.first_block != nil {
-			v.function(func)
+			funcs = append(funcs, func)
 		}
+	}
+	if tasks := min(min(os.cpu_count(), most_verifiers), len(funcs) / verified_per_task); tasks > 1 {
+		if are_valid(funcs, tasks) {
+			return nil
+		}
+		// One task finds the problems again, to report them in the same order each time.
+	}
+	v := &Verifier{}
+	for _, func := range funcs {
+		v.function(func)
 	}
 	if len(v.problems) > 0 {
 		return errors.new(strings.join(v.problems, "\n"))
 	}
 	return nil
+}
+
+fn min(a i64, b i64) i64 {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+// Checks functions with several tasks. Nothing that one task writes belongs to
+// more than one function.
+fn are_valid(funcs []*Value, tasks i64) bool {
+	var mutex sync.Mutex
+	next := 0
+	all_valid := true
+	task.scope(s => {
+		for _ := range tasks {
+			s.spawn(() => {
+				v := &Verifier{}
+				for {
+					mutex.lock()
+					from := next
+					next += verified_per_task / 8
+					all_valid = all_valid && len(v.problems) == 0
+					mutex.unlock()
+					if from >= len(funcs) {
+						return nil
+					}
+					for _, func := range funcs[from:min(from + verified_per_task / 8, len(funcs))] {
+						v.function(func)
+					}
+				}
+				return nil
+			})
+		}
+		return nil
+	}) catch err {
+		panic(err.error())
+	}
+	return all_valid
 }
 
 fn (v *Verifier) function(func *Value) void {
@@ -147,11 +203,10 @@ fn (v *Verifier) types(inst *Value) void {
 // Each value has to be there before it is used.
 fn (v *Verifier) dominance(func *Value) void {
 	tree := new_dominators(func)
-	position := 0
-	order := map[*Value]i64{}
+	position := i32(0)
 	for _, block := range tree.order {
 		for inst := block.head; inst != nil; inst = inst.after {
-			order[inst] = position
+			inst.space = position
 			position++
 		}
 	}
@@ -168,7 +223,7 @@ fn (v *Verifier) dominance(func *Value) void {
 						v.fail(inst, "phi of a value that is not there yet")
 					}
 				} else if arg.home == block {
-					if order[arg] >= order[inst] {
+					if arg.space >= inst.space {
 						v.fail(inst, "use before the value")
 					}
 				} else if !tree.dominates(arg.home, block) {

@@ -7,6 +7,8 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"task"
 )
 
 // A machine to generate code for.
@@ -18,13 +20,20 @@ pub type Machine struct {
 	vectors      []i64
 	parts        map[*ir.Type][]Part
 	mod          *ir.Module
-	pool         map[str]*ir.Value // the constants in memory that instructions use
-	pool_list    []*ir.Value
+	shared       *Shared
 	zero_ext     u32
 	sign_ext     u32
 	prof         u32
 	cold         u32
 	naked        u32
+}
+
+// What the tasks that generate code share.
+type Shared struct {
+	// Guards the rest, and what the constants of the module know of their uses.
+	mutex sync.Mutex
+	pool  map[str]*ir.Value // the constants in memory that instructions use
+	next  i64 // the function that no task has started
 }
 
 pub fn new_machine(arch target.Arch, cpu str, is_optimized bool) (*Machine, error) {
@@ -53,18 +62,26 @@ pub fn (m *Machine) level() opt.Level {
 }
 
 // Returns a variable with the value of a constant that instructions read from memory.
-fn (m *Machine) pool_constant(v *ir.Value) *ir.Value {
+fn (f *MFunc) pool_constant(v *ir.Value) *ir.Value {
+	m := f.mach
 	key := constant_key(v)
-	known := m.pool[key]
+	m.shared.mutex.lock()
+	known := m.shared.pool[key]
 	if known == nil {
-		known = m.mod.add_global(
-			".const." + strconv.itoa(len(m.pool_list)), v.ty(), .private_linkage, v, true,
-		)
+		known = m.mod.new_global(v.ty(), .private_linkage, v, true)
 		known.set_align(i64(v.ty().size()))
-		m.pool[key] = known
-		m.pool_list = append(m.pool_list, known)
+		m.shared.pool[key] = known
 	}
+	m.shared.mutex.unlock()
+	f.pool = append(f.pool, known)
 	return known
+}
+
+// Returns a vector of numbers of 8 bits.
+fn (m *Machine) byte_vector(lanes []*ir.Value) *ir.Value {
+	m.shared.mutex.lock()
+	defer m.shared.mutex.unlock()
+	return ir.const_vector(lanes)
 }
 
 fn constant_key(v *ir.Value) str {
@@ -115,20 +132,80 @@ fn (m *Machine) function(func *ir.Value) *Emitter {
 	return e
 }
 
+// More tasks than this hardly help, since the collector needs CPUs too.
+const most_tasks i64 = 8
+// Fewer functions are not worth a task.
+const functions_per_task i64 = 64
+
+// Generates the code of functions, and calls add for each in their order.
+fn (m *Machine) each_function(funcs []*ir.Value, add fn(*ir.Value, *Emitter) void) void {
+	tasks := min(min(os.cpu_count(), most_tasks), len(funcs) / functions_per_task)
+	if tasks < 2 {
+		for _, func := range funcs {
+			add(func, m.function(func))
+		}
+		return
+	}
+	m.mod.context().complete_types()
+	shared := m.shared
+	done := make([]*Emitter, len(funcs))
+	shared.next = 0
+	added := 0
+	task.scope(s => {
+		for _ := range tasks {
+			s.spawn(() => {
+				worker := &Machine{}
+				*worker = *m
+				worker.parts = map[*ir.Type][]Part{}
+				shared.mutex.lock()
+				for shared.next < len(funcs) {
+					i := shared.next
+					shared.next++
+					shared.mutex.unlock()
+					e := worker.function(funcs[i])
+					shared.mutex.lock()
+					done[i] = e
+					// Adding them in order makes the same file as one task does. The task
+					// that finishes the next one adds all that waited for it, so that they
+					// don't pile up.
+					for added < len(funcs) && done[added] != nil {
+						add(funcs[added], done[added])
+						done[added] = nil
+						added++
+					}
+				}
+				shared.mutex.unlock()
+				return nil
+			})
+		}
+		return nil
+	}) catch err {
+		panic(err.error())
+	}
+}
+
 // Returns an object file with the code and data of a module.
 pub fn (m *Machine) object(mod *ir.Module) ([]u8, error) {
 	m.mod = mod
 	m.prof = mod.context().metadata_kind("prof")
 	m.parts = map[*ir.Type][]Part{}
-	m.pool = map[str]*ir.Value{}
-	m.pool_list = nil
+	m.shared = &Shared{pool: map[str]*ir.Value{}}
 	o := new_object(m.arch)
 	dwarf := new_dwarf(o)
+	in_module := map[*ir.Value]bool{}
+	var funcs []*ir.Value
 	for _, func := range mod.defined_functions() {
-		if func.linkage() == ir.Linkage.available_externally {
-			continue
+		if func.linkage() != ir.Linkage.available_externally {
+			funcs = append(funcs, func)
 		}
-		e := m.function(func)
+	}
+	m.each_function(funcs, (func, e) => {
+		for _, v := range e.f.pool {
+			if !in_module[v] {
+				mod.insert_global(v, ".const." + strconv.itoa(len(in_module)))
+				in_module[v] = true
+			}
+		}
 		name := ".text"
 		if func.group() != "" {
 			name += "." + func.name()
@@ -150,7 +227,7 @@ pub fn (m *Machine) object(mod *ir.Module) ([]u8, error) {
 		o.frame(e, m.isa, number, sym.at)
 		dwarf.add(func, e, number, sym.at)
 		func.free_body()
-	}
+	})
 	// Strings and the like come last, since what is aligned would leave gaps between them.
 	for _, is_small := range []bool{false, true} {
 		for _, v := range mod.globals() {
