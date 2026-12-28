@@ -100,6 +100,7 @@ type PlacedVariable struct {
 type DebugFunction struct {
 	root    *ScopeNode
 	lines   []LineEntry
+	inlined []*ir.Metadata
 	section i64
 	start   i64
 	size    i64
@@ -171,15 +172,16 @@ fn (d *Dwarf) unit_of(meta *ir.Metadata) *DwarfUnit {
 	return known
 }
 
-// Takes note of a function whose code starts at an offset in a section.
-fn (d *Dwarf) add(func *ir.Value, e *Emitter, section i64, start i64) void {
+// Builds the per-function DWARF structure with function-relative ranges so
+// worker tasks can run this outside the shared mutex.
+fn prepare_dwarf(func *ir.Value, e *Emitter) *DebugFunction {
 	meta := func.subprogram()
 	if meta == nil || meta.scope == nil {
-		return
+		return nil
 	}
 	size := len(e.code)
 	f := &DebugFunction{
-		root: &ScopeNode{scope: meta}, section: section, start: start, size: size, body: e.body,
+		root: &ScopeNode{scope: meta}, size: size, body: e.body,
 		frame: e.f.mach.isa.frame_register(),
 	}
 	// An instruction without a location belongs to the one before it.
@@ -200,7 +202,7 @@ fn (d *Dwarf) add(func *ir.Value, e *Emitter, section i64, start i64) void {
 			to = f.lines[i + 1].at
 		}
 		if to > entry.at {
-			d.place(f, entry.loc, CodeRange{section: section, from: start + entry.at, to: start + to})
+			place(f, entry.loc, CodeRange{from: entry.at, to: to})
 		}
 	}
 	for _, v := range meta.variables {
@@ -215,7 +217,25 @@ fn (d *Dwarf) add(func *ir.Value, e *Emitter, section i64, start i64) void {
 		}
 		node.variables = append(node.variables, PlacedVariable{meta: v, offset: offset})
 	}
-	unit := d.unit_of(meta.scope)
+	return f
+}
+
+// Takes note of a function whose code starts at an offset in a section.
+fn (d *Dwarf) add(f *DebugFunction, section i64, start i64) void {
+	if f == nil {
+		return
+	}
+	f.section = section
+	f.start = start
+	for _, scope := range f.inlined {
+		if !d.known_inlined[scope] {
+			d.known_inlined[scope] = true
+			unit := d.unit_of(scope.scope)
+			unit.inlined = append(unit.inlined, scope)
+		}
+	}
+	f.inlined = nil
+	unit := d.unit_of(f.root.scope.scope)
 	unit.functions = append(unit.functions, f)
 }
 
@@ -247,7 +267,7 @@ fn add_code(list []CodeRange, r CodeRange) []CodeRange {
 }
 
 // Adds code to the scopes that its location is in.
-fn (d *Dwarf) place(f *DebugFunction, loc *ir.Location, code CodeRange) void {
+fn place(f *DebugFunction, loc *ir.Location, code CodeRange) void {
 	var scopes []*ir.Metadata // from the inside, each with the call if it was inlined
 	var calls []*ir.Location
 	for at := loc; at != nil; at = at.inlined {
@@ -282,10 +302,8 @@ fn (d *Dwarf) place(f *DebugFunction, loc *ir.Location, code CodeRange) void {
 		if next == nil {
 			next = &ScopeNode{scope: scopes[i], call: calls[i]}
 			node.inner = append(node.inner, next)
-			if calls[i] != nil && !d.known_inlined[scopes[i]] {
-				d.known_inlined[scopes[i]] = true
-				unit := d.unit_of(scopes[i].scope)
-				unit.inlined = append(unit.inlined, scopes[i])
+			if calls[i] != nil {
+				f.inlined = append(f.inlined, scopes[i])
 			}
 		}
 		next.ranges = add_code(next.ranges, code)
@@ -391,26 +409,34 @@ fn (d *Dwarf) end_children() void {
 	d.info.data = append(d.info.data, 0)
 }
 
-fn (d *Dwarf) code_ranges(list []CodeRange) void {
+fn (d *Dwarf) code_ranges(list []CodeRange, section i64, start i64) void {
 	if len(list) == 1 {
+		sec := section
+		if sec < 0 {
+			sec = list[0].section
+		}
 		d.form(at_low_pc, form_addr)
 		d.body_relocs = append(d.body_relocs, Reloc{
-			at: len(d.body), kind: .absolute64, section: list[0].section + 1, addend: list[0].from,
+			at: len(d.body), kind: .absolute64, section: sec + 1, addend: start + list[0].from,
 		})
 		d.body = append64(d.body, 0)
 		d.form(at_high_pc, form_data4)
 		d.body = append32(d.body, list[0].to - list[0].from)
 		return
 	}
-	d.range_list(list)
+	d.range_list(list, section, start)
 }
 
-fn (d *Dwarf) range_list(list []CodeRange) void {
+fn (d *Dwarf) range_list(list []CodeRange, section i64, start i64) void {
 	d.in_section(at_ranges, form_sec_offset, d.ranges_number, len(d.ranges.data))
 	for _, r := range list {
+		sec := section
+		if sec < 0 {
+			sec = r.section
+		}
 		for _, at := range []i64{r.from, r.to} {
 			d.ranges.relocs = append(d.ranges.relocs, Reloc{
-				at: len(d.ranges.data), kind: .absolute64, section: r.section + 1, addend: at,
+				at: len(d.ranges.data), kind: .absolute64, section: sec + 1, addend: start + at,
 			})
 			d.ranges.zeros(8)
 		}
@@ -443,7 +469,7 @@ fn (u *DwarfUnit) file_number(file *ir.Metadata) i64 {
 
 fn (d *Dwarf) function(f *DebugFunction) void {
 	meta := f.root.scope
-	d.code_ranges([]CodeRange{CodeRange{section: f.section, from: f.start, to: f.start + f.size}})
+	d.code_ranges([]CodeRange{CodeRange{from: 0, to: f.size}}, f.section, f.start)
 	d.expression(at_frame_base, []u8{u8(0x50 + f.frame)})
 	d.text(at_name, meta.name)
 	d.declared_at(meta.file, meta.line)
@@ -485,14 +511,14 @@ fn (d *Dwarf) contents(f *DebugFunction, node *ScopeNode) void {
 				d.contents(f, inner) // The block itself says nothing.
 				continue
 			}
-			d.code_ranges(inner.ranges)
+			d.code_ranges(inner.ranges, f.section, f.start)
 			d.entry(tag_lexical_block, true, nil)
 			d.contents(f, inner)
 			d.end_children()
 			continue
 		}
 		d.refer(at_abstract_origin, inner.scope, d.unit_of(inner.scope.scope))
-		d.code_ranges(inner.ranges)
+		d.code_ranges(inner.ranges, f.section, f.start)
 		if file := file_of(inner.call.scope); file != nil {
 			d.number(at_call_file, d.unit.file_number(file))
 		}
@@ -675,7 +701,7 @@ fn (d *Dwarf) compile_unit(unit *DwarfUnit, abbrev_number i64) void {
 		// Lists of ranges are relative to this address.
 		d.form(at_low_pc, form_addr)
 		d.body = append64(d.body, 0)
-		d.range_list(code)
+		d.range_list(code, -1, 0)
 	}
 	d.entry(tag_compile_unit, true, nil)
 	for _, func := range unit.inlined {

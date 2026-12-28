@@ -65,9 +65,8 @@ pub fn new_inst(code Opcode, t *Type, args []*Value) *Value {
 	return v
 }
 
-fn (b *Builder) add_inst(code Opcode, t *Type, args []*Value, name str) *Value {
-	v := new_inst(code, t, args)
-	if name != "" && t.owner.keeps_names {
+fn (b *Builder) finish_inst(v *Value, name str) *Value {
+	if name != "" && v.t.owner.keeps_names {
 		v.more().label = name
 	}
 	v.loc = b.loc
@@ -75,10 +74,39 @@ fn (b *Builder) add_inst(code Opcode, t *Type, args []*Value, name str) *Value {
 	return v
 }
 
+fn (b *Builder) add_inst0(code Opcode, t *Type, name str) *Value {
+	return b.finish_inst(&Value{tag: .instruction, code: code, t: t}, name)
+}
+
+fn (b *Builder) add_inst1(code Opcode, t *Type, a *Value, name str) *Value {
+	v := &Value{tag: .instruction, code: code, t: t, args: make([]Use, 1)}
+	v.args[0].link(a, v)
+	return b.finish_inst(v, name)
+}
+
+fn (b *Builder) add_inst2(code Opcode, t *Type, a *Value, c *Value, name str) *Value {
+	v := &Value{tag: .instruction, code: code, t: t, args: make([]Use, 2)}
+	v.args[0].link(a, v)
+	v.args[1].link(c, v)
+	return b.finish_inst(v, name)
+}
+
+fn (b *Builder) add_inst3(code Opcode, t *Type, a *Value, c *Value, d *Value, name str) *Value {
+	v := &Value{tag: .instruction, code: code, t: t, args: make([]Use, 3)}
+	v.args[0].link(a, v)
+	v.args[1].link(c, v)
+	v.args[2].link(d, v)
+	return b.finish_inst(v, name)
+}
+
+fn (b *Builder) add_inst(code Opcode, t *Type, args []*Value, name str) *Value {
+	return b.finish_inst(new_inst(code, t, args), name)
+}
+
 // Memory.
 
 pub fn (b *Builder) alloca(t *Type, name str) *Value {
-	v := b.add_inst(.alloca, b.ctx.pointer_type(), nil, name)
+	v := b.add_inst0(.alloca, b.ctx.pointer_type(), name)
 	v.aux = t
 	v.bytes = u32(t.align())
 	return v
@@ -89,20 +117,26 @@ pub fn (v *Value) alloca_type() *Type {
 }
 
 pub fn (b *Builder) load(t *Type, from *Value, name str) *Value {
-	v := b.add_inst(.load, t, []*Value{from}, name)
+	v := b.add_inst1(.load, t, from, name)
 	v.bytes = u32(t.align())
 	return v
 }
 
 pub fn (b *Builder) store(value *Value, to *Value) *Value {
-	v := b.add_inst(.store, b.ctx.void_ty, []*Value{value, to}, "")
+	v := b.add_inst2(.store, b.ctx.void_ty, value, to, "")
 	v.bytes = u32(value.t.align())
 	return v
 }
 
 pub fn (b *Builder) field_ptr(t *Type, base *Value, index i64, name str) *Value {
+	if base.is_constant() && !base.is_undef() {
+		return const_offset(base, i64(t.part_offset(index)))
+	}
 	number := b.ctx.int_type(32)
-	return b.gep(t, base, []*Value{number.int(0), number.int(index)}, name)
+	v := b.add_inst3(.gep, base.t, base, number.int(0), number.int(index), name)
+	v.aux = t
+	v.flags |= flag_in_bounds
+	return v
 }
 
 pub fn (b *Builder) gep(t *Type, base *Value, indices []*Value, name str) *Value {
@@ -146,7 +180,14 @@ pub fn (b *Builder) offset(base *Value, bytes i64, name str) *Value {
 	if bytes == 0 {
 		return base
 	}
-	return b.gep(b.ctx.int_type(8), base, []*Value{b.ctx.int_type(64).int(bytes)}, name)
+	if base.is_constant() && !base.is_undef() {
+		return const_offset(base, bytes)
+	}
+	i8_ty := b.ctx.int_type(8)
+	v := b.add_inst2(.gep, base.t, base, b.ctx.int_type(64).int(bytes), name)
+	v.aux = i8_ty
+	v.flags |= flag_in_bounds
+	return v
 }
 
 pub fn (b *Builder) memmove(dst *Value, src *Value, size *Value, align i64) *Value {
@@ -191,7 +232,7 @@ pub fn (b *Builder) binary(op Op, x *Value, y *Value, name str) *Value {
 	if known := fold_binary(op, x, y); known != nil {
 		return known
 	}
-	return b.add_inst(op_code(op), x.t, []*Value{x, y}, name)
+	return b.add_inst2(op_code(op), x.t, x, y, name)
 }
 
 pub fn (b *Builder) add(x *Value, y *Value, name str) *Value {
@@ -317,7 +358,7 @@ pub fn (b *Builder) icmp(op IntPredicate, x *Value, y *Value, name str) *Value {
 	if x.t.is_vector() {
 		t = vector_type(t, i64(x.t.count))
 	}
-	v := b.add_inst(.icmp, t, []*Value{x, y}, name)
+	v := b.add_inst2(.icmp, t, x, y, name)
 	v.pred = u8(op)
 	return v
 }
@@ -326,7 +367,7 @@ pub fn (b *Builder) fcmp(op FloatPredicate, x *Value, y *Value, name str) *Value
 	if known := fold_fcmp(op, x, y); known != nil {
 		return known
 	}
-	v := b.add_inst(.fcmp, b.ctx.int_type(1), []*Value{x, y}, name)
+	v := b.add_inst2(.fcmp, b.ctx.int_type(1), x, y, name)
 	v.pred = u8(op)
 	return v
 }
@@ -348,7 +389,7 @@ fn (b *Builder) convert(code Opcode, x *Value, t *Type, name str) *Value {
 	if known := fold_convert(code, x, t); known != nil {
 		return known
 	}
-	return b.add_inst(code, t, []*Value{x}, name)
+	return b.add_inst1(code, t, x, name)
 }
 
 pub fn (b *Builder) cast(code Opcode, x *Value, t *Type, name str) *Value {
@@ -414,17 +455,23 @@ fn (b *Builder) terminate(code Opcode, args []*Value, targets []*Block) *Value {
 }
 
 pub fn (b *Builder) br(to *Block) *Value {
-	return b.terminate(.br, nil, []*Block{to})
+	v := b.add_inst0(.br, b.ctx.void_ty, "")
+	v.set_targets([]*Block{to})
+	return v
 }
 
 pub fn (b *Builder) cond_br(cond *Value, yes *Block, no *Block) *Value {
-	return b.terminate(.cond_br, []*Value{cond}, []*Block{yes, no})
+	v := b.add_inst1(.cond_br, b.ctx.void_ty, cond, "")
+	v.set_targets([]*Block{yes, no})
+	return v
 }
 
 // The first target of a switch is that of all other values. Its operands are
 // the value and then those of the cases.
 pub fn (b *Builder) switch_on(value *Value, otherwise *Block, cases i64) *Value {
-	return b.terminate(.switch_op, []*Value{value}, []*Block{otherwise})
+	v := b.add_inst1(.switch_op, b.ctx.void_ty, value, "")
+	v.set_targets([]*Block{otherwise})
+	return v
 }
 
 pub fn (v *Value) add_case(value *Value, block *Block) void {
@@ -434,15 +481,15 @@ pub fn (v *Value) add_case(value *Value, block *Block) void {
 }
 
 pub fn (b *Builder) ret(value *Value) *Value {
-	return b.terminate(.ret, []*Value{value}, nil)
+	return b.add_inst1(.ret, b.ctx.void_ty, value, "")
 }
 
 pub fn (b *Builder) ret_void() *Value {
-	return b.terminate(.ret, nil, nil)
+	return b.add_inst0(.ret, b.ctx.void_ty, "")
 }
 
 pub fn (b *Builder) unreachable() *Value {
-	return b.terminate(.unreachable, nil, nil)
+	return b.add_inst0(.unreachable, b.ctx.void_ty, "")
 }
 
 pub fn (b *Builder) select(cond *Value, yes *Value, no *Value, name str) *Value {
@@ -452,11 +499,11 @@ pub fn (b *Builder) select(cond *Value, yes *Value, no *Value, name str) *Value 
 		}
 		return yes
 	}
-	return b.add_inst(.select, yes.t, []*Value{cond, yes, no}, name)
+	return b.add_inst3(.select, yes.t, cond, yes, no, name)
 }
 
 pub fn (b *Builder) phi(t *Type, name str) *Value {
-	return b.add_inst(.phi, t, nil, name)
+	return b.add_inst0(.phi, t, name)
 }
 
 // Calls a function.
@@ -466,12 +513,18 @@ pub fn (b *Builder) call(func *Value, args []*Value, name str) *Value {
 
 // Calls the function at an address. The address is the last operand.
 pub fn (b *Builder) call_ptr(t *Type, func *Value, args []*Value, name str) *Value {
-	operands := append(append(make([]*Value, 0, len(args) + 1), ...args), func)
-	v := b.add_inst(.call, t.inner, operands, name)
-	if t.inner.is_void() {
-		v.set_label("")
+	n := len(args)
+	v := &Value{tag: .instruction, code: .call, t: t.inner, args: make([]Use, n + 1)}
+	for i, arg := range args {
+		v.args[i].link(arg, v)
+	}
+	v.args[n].link(func, v)
+	if !t.inner.is_void() && name != "" && t.inner.owner.keeps_names {
+		v.more().label = name
 	}
 	v.aux = t
+	v.loc = b.loc
+	b.at_.insert_before(v, b.pos)
 	return v
 }
 
@@ -492,7 +545,7 @@ pub fn (b *Builder) extract(aggregate *Value, index i64, name str) *Value {
 	if known := at.const_elem(index); known != nil {
 		return known
 	}
-	v := b.add_inst(.extract_value, at.t.part(index), []*Value{at}, name)
+	v := b.add_inst1(.extract_value, at.t.part(index), at, name)
 	v.more().path = []i64{index}
 	return v
 }
@@ -506,7 +559,7 @@ pub fn (b *Builder) with(aggregate *Value, value *Value, index i64, name str) *V
 		parts[index] = value
 		return aggregate_constant(aggregate.t, parts)
 	}
-	v := b.add_inst(.insert_value, aggregate.t, []*Value{aggregate, value}, name)
+	v := b.add_inst2(.insert_value, aggregate.t, aggregate, value, name)
 	v.more().path = []i64{index}
 	return v
 }
@@ -517,15 +570,15 @@ pub fn (b *Builder) extract_lane(vector *Value, index *Value, name str) *Value {
 			return known
 		}
 	}
-	return b.add_inst(.extract_lane, vector.t.inner, []*Value{vector, index}, name)
+	return b.add_inst2(.extract_lane, vector.t.inner, vector, index, name)
 }
 
 pub fn (b *Builder) with_lane(vector *Value, value *Value, index *Value, name str) *Value {
-	return b.add_inst(.insert_lane, vector.t, []*Value{vector, value, index}, name)
+	return b.add_inst3(.insert_lane, vector.t, vector, value, index, name)
 }
 
 pub fn (b *Builder) shuffle(x *Value, y *Value, mask *Value, name str) *Value {
-	return b.add_inst(.shuffle, vector_type(x.t.inner, i64(mask.t.count)), []*Value{x, y, mask}, name)
+	return b.add_inst3(.shuffle, vector_type(x.t.inner, i64(mask.t.count)), x, y, mask, name)
 }
 
 // Atomic operations.
@@ -590,7 +643,7 @@ pub fn (v *Value) is_simple() bool {
 }
 
 pub fn (b *Builder) atomic_rmw(op AtomicOp, ptr *Value, value *Value, order Ordering) *Value {
-	v := b.add_inst(.atomic_rmw, value.t, []*Value{ptr, value}, "")
+	v := b.add_inst2(.atomic_rmw, value.t, ptr, value, "")
 	v.pred = u8(op)
 	v.order = order
 	v.bytes = u32(value.t.align())
@@ -610,7 +663,7 @@ pub fn (b *Builder) compare_exchange(
 	ptr *Value, old *Value, new_value *Value, success Ordering, failure Ordering,
 ) *Value {
 	t := b.ctx.struct_type([]*Type{old.t, b.ctx.int_type(1)})
-	v := b.add_inst(.cmp_xchg, t, []*Value{ptr, old, new_value}, "")
+	v := b.add_inst3(.cmp_xchg, t, ptr, old, new_value, "")
 	v.order = success
 	v.more().fail = failure
 	v.bytes = u32(old.t.align())
@@ -618,7 +671,7 @@ pub fn (b *Builder) compare_exchange(
 }
 
 pub fn (b *Builder) fence(order Ordering) *Value {
-	v := b.add_inst(.fence, b.ctx.void_ty, nil, "")
+	v := b.add_inst0(.fence, b.ctx.void_ty, "")
 	v.order = order
 	return v
 }

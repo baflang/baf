@@ -78,28 +78,19 @@ fn is_real_call(inst *ir.Value) bool {
 
 // If ptr was loaded from a local alloca whose most recent store in the same
 // block (with no intervening call) wrote a fresh allocation, returns that allocation.
-fn (g *Generator) forwarded_allocation(ptr *ir.Value) *ir.Value {
+fn forwarded_allocation(ptr *ir.Value, latest map[*ir.Value]*ir.Value) *ir.Value {
 	if !ptr.is_op(.load) || !ptr.is_simple() || !ptr.operand(0).is_op(.alloca) {
 		return ptr
 	}
-	slot := ptr.operand(0)
-	var latest *ir.Value = nil
-	for inst := ptr.inst_block().first(); inst != nil && inst != ptr; inst = inst.next_inst() {
-		if inst.is_op(.store) && inst.is_simple() && inst.operand(1) == slot {
-			latest = underlying_object(inst.operand(0))
-		} else if is_real_call(inst) {
-			latest = nil
-		}
-	}
-	if latest != nil {
-		return latest
+	if alloc := latest[ptr.operand(0)]; alloc != nil {
+		return alloc
 	}
 	return ptr
 }
 
 // A new object holds only nulls until the first call that could open a cycle.
-fn (g *Generator) is_still_new(object *ir.Value, write *ir.Value) bool {
-	object = g.forwarded_allocation(object)
+fn (g *Generator) is_still_new(object *ir.Value, write *ir.Value, latest map[*ir.Value]*ir.Value) bool {
+	object = forwarded_allocation(object, latest)
 	if !object.is_instruction() || object.inst_block() != write.inst_block() || !g.is_allocation(object) {
 		return false
 	}
@@ -111,7 +102,7 @@ fn (g *Generator) is_still_new(object *ir.Value, write *ir.Value) bool {
 	return true
 }
 
-fn (g *Generator) heap_write(inst *ir.Value) (HeapWrite, bool) {
+fn (g *Generator) heap_write(inst *ir.Value, latest map[*ir.Value]*ir.Value) (HeapWrite, bool) {
 	write := HeapWrite{inst: inst}
 	if inst.is_op(.store) {
 		ty := inst.operand(0).ty()
@@ -133,7 +124,7 @@ fn (g *Generator) heap_write(inst *ir.Value) (HeapWrite, bool) {
 		return write, false
 	}
 	object := underlying_object(write.dst)
-	if object.is_op(.alloca) || object.is_global_variable() || g.is_still_new(object, inst) {
+	if object.is_op(.alloca) || object.is_global_variable() || g.is_still_new(object, inst, latest) {
 		return write, false
 	}
 	if object.is_argument() && inst.inst_block().parent().param_has_attr(object.param_index(), ir.attr_kind("sret")) {
@@ -150,11 +141,20 @@ fn (g *Generator) heap_write(inst *ir.Value) (HeapWrite, bool) {
 // tolerates any word in a reference slot, so the stores stay ordinary.
 fn (g *Generator) insert_write_barriers() void {
 	var writes []HeapWrite
+	latest := map[*ir.Value]*ir.Value{}
 	for _, func := range g.mod.defined_functions() {
 		for _, block := range func.blocks() {
+			if len(latest) > 0 {
+				latest = map[*ir.Value]*ir.Value{}
+			}
 			for inst := block.first(); inst != nil; inst = inst.next_inst() {
-				if write, ok := g.heap_write(inst); ok {
+				if write, ok := g.heap_write(inst, latest); ok {
 					writes = append(writes, write)
+				}
+				if inst.is_op(.store) && inst.is_simple() && inst.operand(1).is_op(.alloca) {
+					latest[inst.operand(1)] = underlying_object(inst.operand(0))
+				} else if is_real_call(inst) && len(latest) > 0 {
+					latest = map[*ir.Value]*ir.Value{}
 				}
 			}
 		}
