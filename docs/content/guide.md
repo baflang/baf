@@ -313,6 +313,28 @@ fn demo() void {
 }
 ```
 
+A package-level `var` can start with the result of a function call. The call runs during the build, so nothing runs
+before `main`, and a panic in it is a compile-time error:
+
+```baf title="initializers.baf"
+import (
+    "fmt"
+    "math/rand"
+    "regexp"
+)
+
+var random = rand.seeded(42)
+var limits = map[str]i64{"free": 10, "pro": 1000}
+var word = regexp.compile("^[a-z]+$") catch err { panic(err.error()) }
+
+fn main() void {
+    fmt.printf("%d %d %v\n", random.int_range(1, 7), limits["pro"], word.matches("hello"))
+}
+```
+
+Such code cannot do I/O, read the clock, start tasks or use other package-level variables. The initializer of a `const`
+must be a constant expression.
+
 ## Control Flow & `switch` {#control-flow}
 
 Conditions in `if`, `for`, and `switch` do not use parentheses.

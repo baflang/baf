@@ -472,9 +472,11 @@ fn (c *Checker) check_struct_cycles(source *SourcePackage) void {
 	}
 }
 
-// Checks that a package-level initializer is a compile-time value and records
-// the value for codegen. Nothing runs before main to evaluate any other kind.
-fn (c *Checker) check_global_init(name str, init *syntax.Expr, t *Type) void {
+// Records the value of a package-level initializer for codegen if it is a
+// constant. That of a variable can also be code, which run_initializers runs
+// later: nothing runs before main to do it.
+fn (c *Checker) check_global_init(decl *syntax.GlobalDecl, t *Type, is_const bool) void {
+	init := decl.init
 	value_type := t
 	if t.is_any() {
 		call := init.as_call()
@@ -495,11 +497,43 @@ fn (c *Checker) check_global_init(name str, init *syntax.Expr, t *Type) void {
 	value := c.eval_const(init, value_type, false)
 	if value != nil && value.ty == value_type {
 		c.res.comptime_values[init] = value
+	} else if !is_const {
+		c.initializers = append(c.initializers, Initializer{
+			name: decl.name, init: decl.init, ty: t, file: c.diag.file, imports: c.imports,
+		})
 	} else {
+		hint := ""
+		if init.as_call() != nil {
+			hint = "; only a 'var' can call functions"
+		}
 		c.error(init.span, fmt.sprintf(
-			"initializer of package-level '%s' must be a compile-time value or nil", name,
+			"initializer of package-level constant '%s' must be a compile-time value or nil%s", decl.name, hint,
 		))
 	}
+}
+
+// Runs the initializers of the current package's variables that are not
+// constants, and records their results for codegen. The functions they call can
+// use any declaration of the package, so all of those must be known by now.
+fn (c *Checker) run_initializers() void {
+	for _, item := range c.initializers {
+		saved := c.enter(item.file, c.pkg, item.imports)
+		result := c.evaluate(item.init, item.ty)
+		if result.value != nil && result.value.ty == item.ty {
+			c.res.comptime_values[item.init] = result.value
+			c.collect_objects(result.value, map[*StaticObject]bool{})
+		} else if result.message != "" {
+			c.error(item.init.span, fmt.sprintf(
+				"cannot evaluate the initializer of '%s': %s", item.name, c.res.describe_failure(result),
+			))
+		} else if !c.diag.has_errors {
+			c.error(item.init.span, fmt.sprintf(
+				"cannot evaluate the initializer of '%s' at compile time", item.name,
+			))
+		}
+		c.leave(saved)
+	}
+	c.initializers = nil
 }
 
 // Returns the type of a package-level variable or constant, or nil if it has none.
@@ -522,6 +556,10 @@ fn (c *Checker) check_global(decl *syntax.GlobalDecl, is_const bool) *Type {
 	if init != nil && init.is_tuple() {
 		c.error(decl.span, fmt.sprintf("cannot initialize %s with multiple values", what))
 	}
+	if init != nil && init.is_void() {
+		c.error(decl.init.span, fmt.sprintf("%s cannot have type 'void'", what))
+		return nil
+	}
 	if declared != nil && init != nil && !c.is_assignable(declared, decl.init) {
 		c.error(decl.span, fmt.sprintf(
 			"cannot initialize %s '%s' of type '%s' with '%s'", short, decl.name, declared.name, init.name,
@@ -536,7 +574,7 @@ fn (c *Checker) check_global(decl *syntax.GlobalDecl, is_const bool) *Type {
 		return nil
 	}
 	if init != nil && len(c.diag.all) == prior {
-		c.check_global_init(decl.name, decl.init, t)
+		c.check_global_init(decl, t, is_const)
 	}
 	c.res.packages[c.pkg].globals[decl.name].ty = t
 	v := &Variable{name: decl.name, ty: t, pkg: c.pkg, is_const: is_const, is_global: true}
@@ -605,6 +643,7 @@ fn (c *Checker) check_package(source *SourcePackage, prog *Program) void {
 		c.check_declared_attrs(file.ast)
 	}
 	c.attrs_incomplete = -1
+	c.run_initializers()
 	for _, file := range source.files {
 		c.enter_file(file)
 		for _, d := range file.ast.decls {

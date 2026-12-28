@@ -63,6 +63,7 @@ Canonical specification matching <code>SPEC.md</code> in the repository root.
 - **Struct literals:** `Name{field: v}` names each field it sets; omitted fields are zeroed and `Name{}` is the zero value. Positional `Name{v1, v2}` is an error (slice, array and map literals stay positional). Where the expected type is one struct type (element, key or value of a composite literal, field, call argument, return value, typed declaration or assignment), `{field: v}` without the name means the same literal of that type. An expected slice type works the same way: `{a, b}` means `[]T{a, b}`, and `{}` is an empty slice. So does an expected array type: `[][2]str{{"a", "b"}}`. Map literals always write their type. With no expected type, or one that is `any`, an interface, a pointer or a type parameter still being inferred, it is an error. `&{...}` is never inferred.
 - **Conversions:** Call syntax `i64(x)`, `f64(n)`, `any(v)`, `str(bytes)`, and `[]u8(s)`.
 - **Visibility:** Top-level declarations (`fn`, `type`, `var`, `const`) and struct fields are package-private unless prefixed with `pub`.
+- **Package-level initializers:** That of a `const` is a constant expression. That of a `var` can also call functions, as in `var random = rand.seeded(42)`. It runs during the build with the limits of an [`attr fn`](#comptime), so it cannot do I/O, start tasks or use package-level variables, and a panic in it is a compile-time error.
 
 ## 4. Functions, Methods & Closures {#functions}
 

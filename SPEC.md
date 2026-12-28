@@ -124,7 +124,7 @@ pub fn greet(u *User) void { ... }
 
 ### 3.5 Variable & Constant Declarations
 - Top-level `var name T`, `var name T = expr`, `var name = expr`, and `const name [T] = expr`.
-- A package-level initializer must be a compile-time value, for both `var` and `const`. Any other initializer is an error, because no code runs before `main` to evaluate it. Assign such values inside a function instead. Compile-time values are:
+- No code runs before `main`, so the compiler evaluates package-level initializers. That of a `const` must be a compile-time value. These are:
   - literals, and `nil` for a declared type or struct field that accepts it
   - names of functions
   - constants declared earlier in the package or exported by an imported package
@@ -132,6 +132,21 @@ pub fn greet(u *User) void { ... }
   - enum variants, and those with a payload that is a compile-time value, such as `Value.number(1.5)`, with the same exception for interface and `any` payloads
   - numeric conversions, `unsafe.size_of<T>()`, and `unsafe.align_of<T>()`
   - unary `+`, `-`, and `!`, and binary operators applied to compile-time values. Integer operations wrap as they do at runtime. Division by zero and negative shifts are errors.
+- The initializer of a package-level `var` can also be any other expression, such as a function call, which then runs during the build. The program starts with the result, and can change the variable and what it refers to like any other:
+
+  ```baf
+  var random = rand.seeded(42)
+  var ages = map[str]i64{"ann": 31}
+  var word = regexp.compile("^[a-z]+$") catch err { panic(err.error()) }
+  pub var err_missing = errors.new("missing")
+  ```
+
+  - It can call the functions that an [`attr` function](#8-compile-time-metaprogramming--attributes) can call, with the same limits: no I/O, clock, random numbers from the system, tasks, or `extern` functions. `time.now()` is an error, for example.
+  - It cannot read package-level variables or take their address, also not in a function that it calls. It can use constants, those that it names itself only if they are declared earlier. So initializers do not depend on their order.
+  - The functions that it calls can be declared later. They can read the attributes of any type, which the initializer cannot do itself for a type of the same package or a generic one.
+  - A panic, an out-of-range index and the like, and code that runs for too long or uses too much memory are errors at the initializer.
+  - The result cannot hold a closure or bound method, or an object that points to itself.
+  - The `catch` or `or` block of an initializer must end in `panic`, since there is no function to return from.
 - Local `var` and `const` declarations follow the same syntax.
 - Short local declaration `x := expr` (and multi-target `a, b := pair()`).
 - Integer literals default to `i64` (`u8` for character literals) and floating-point literals default to `f64` when no numeric type context is present. A type annotation (`var n u64 = 4`), typed operand (`m := n + 1`), parameter type, or return type provides numeric literal context.
@@ -278,7 +293,7 @@ code, ok := unbox<i64>(payload["code"])
 - `unbox<T>(v)` returns `(T, bool)`. `v` may have any interface type or `any`. For a non-interface `T`, it succeeds when the dynamic type of `v` is exactly `T`. For an interface `T`, it succeeds when the dynamic type implements `T`, and the result holds the same dynamic type and value. A `nil` `v` never succeeds. On failure it returns the zero value of `T` and `false`.
 - It is a compile-time error when `unbox<T>` can never succeed: when `v` has an interface type that a non-interface `T` does not implement. Instances of generic code are exempt.
 - The zero value of `any` is `nil`. A typed `nil` (such as `any(var p *Item = nil)`) retains its type and can be unboxed to `*Item`, while `v == nil` is `false` for a typed `nil` and `true` for an untyped `nil`.
-- Package-level `any` initializers accept [compile-time values](#35-variable--constant-declarations) and `nil`. Boxing a non-pointer value at runtime can allocate.
+- A package-level `any` constant accepts [compile-time values](#35-variable--constant-declarations) and `nil`. Boxing a non-pointer value at runtime can allocate.
 
 ### 6.4 Type Switches
 `switch type` runs the first case that lists the dynamic type of a value:
