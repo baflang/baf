@@ -25,6 +25,7 @@ is in the environment variable `BAF`; `BAF_PROFILE` is `debug` or `optimized`.
 
 `tests/cli/web` builds the programs of `tests/programs` again with `--target web`
 and runs them in Node. It needs Node 25 or later and is skipped without it.
+Stripped programs are only for browsers, so `tests/harness/browser.mjs` stands in for one there.
 `tools/fuzz_compiler.py --web` compares random programs in Node with C.
 
 ## Standard library tests

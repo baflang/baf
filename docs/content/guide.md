@@ -144,6 +144,9 @@ const app = await start({ notify: (text) => console.log(text) });
 document.title = app.greet("Ada");
 ```
 
+`app.js` only has the code that the program needs. For a page in production, add `--strip`, which leaves
+names for debugging out of `app.wasm`, and comments, indentation and support for Node out of `app.js`.
+
 These functions take and return numbers, `bool`, `str`, `[]u8` and `*js.Value`.
 Baf can also pass functions to JavaScript, as shown below.
 

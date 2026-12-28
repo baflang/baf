@@ -8,15 +8,45 @@ import (
 	"strings"
 )
 
+// What only Node needs, by its place in the rest. Stripped programs are for browsers.
+fn node_glue() [][2]str {
+	return {
+		[2]str{"NODE_LOAD", node_load}, [2]str{"NODE_FILES", node_files}, [2]str{"NODE_OUTPUT", node_output},
+		[2]str{"NODE_WRITE", node_write},
+	}
+}
+
+const node_load str = `	if (url.protocol === "file:" && node) {
+		return WebAssembly.compile(node.readFileSync(url));
+	}
+`
+
+const node_files str = `const node = globalThis.process?.getBuiltinModule?.("node:fs");
+`
+
+const node_output str = `		file: given || !node ? 0 : fd,
+`
+
+const node_write str = `		if (output.file) {
+			for (let at = 0; at < count; ) {
+				try {
+					at += node.writeSync(output.file, data, at);
+				} catch (error) {
+					if (error.code !== "EAGAIN") {
+						throw error;
+					}
+				}
+			}
+			return;
+		}
+`
+
 const glue_start str = `
 let compiled;
 
 async function compile() {
 	const url = new URL(MODULE, import.meta.url);
-	if (url.protocol === "file:" && node) {
-		return WebAssembly.compile(node.readFileSync(url));
-	}
-	const response = await fetch(url);
+NODE_LOAD	const response = await fetch(url);
 	if (!response.ok) {
 		throw new Error("cannot load " + url + ": status " + response.status);
 	}
@@ -26,8 +56,7 @@ async function compile() {
 	return WebAssembly.compile(await response.arrayBuffer());
 }
 
-const node = globalThis.process?.getBuiltinModule?.("node:fs");
-const encoder = new TextEncoder();
+NODE_FILESconst encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { ignoreBOM: true });
 
 // Loads the program and runs its main function. The result has the functions
@@ -58,8 +87,7 @@ export async function start(functions = {}, options = {}) {
 const glue_output str = `
 	// Output is passed on in lines, or as it is to the files of Node.
 	const outputs = [null, options.stdout, options.stderr].map((given, fd) => ({
-		file: given || !node ? 0 : fd,
-		print: given ?? (fd === 2 ? console.error : console.log),
+NODE_OUTPUT		print: given ?? (fd === 2 ? console.error : console.log),
 		decoder: new TextDecoder(),
 		text: "",
 	}));
@@ -73,19 +101,7 @@ const glue_output str = `
 		if (fd === 2) {
 			report = (report + decoder.decode(data)).slice(-4096);
 		}
-		if (output.file) {
-			for (let at = 0; at < count; ) {
-				try {
-					at += node.writeSync(output.file, data, at);
-				} catch (error) {
-					if (error.code !== "EAGAIN") {
-						throw error;
-					}
-				}
-			}
-			return;
-		}
-		const lines = (output.text + output.decoder.decode(data, { stream: true })).split("\n");
+NODE_WRITE		const lines = (output.text + output.decoder.decode(data, { stream: true })).split("\n");
 		output.text = lines.pop();
 		has_text = true;
 		lines.forEach((line) => output.print(line));
@@ -477,47 +493,60 @@ const glue_find str = `
 	const missing = [];
 `
 
-const glue_values str = `
+// Checks of what JavaScript passes, and wrong for their errors.
+const glue_wrong str = `
 function wrong(value, expected) {
 	const shown = typeof value === "object" ? (value?.constructor?.name ?? value) : typeof value;
 	return new TypeError("expected " + expected + ", not " + (typeof value === "number" ? value : shown));
 }
+`
 
+const glue_integer str = `
 function integer(value, low, high) {
 	if (!Number.isInteger(value) || value < low || value > high) {
 		throw wrong(value, "an integer from " + low + " to " + high);
 	}
 	return value;
 }
+`
 
+const glue_number str = `
 function number(value) {
 	if (typeof value !== "number") {
 		throw wrong(value, "a number");
 	}
 	return value;
 }
+`
 
+const glue_boolean str = `
 function boolean(value) {
 	if (typeof value !== "boolean") {
 		throw wrong(value, "a boolean");
 	}
 	return value ? 1 : 0;
 }
+`
 
+const glue_string str = `
 function string(value) {
 	if (typeof value !== "string") {
 		throw wrong(value, "a string");
 	}
 	return encoder.encode(value);
 }
+`
 
+const glue_binary str = `
 function binary(value) {
 	if (!(value instanceof Uint8Array)) {
 		throw wrong(value, "a Uint8Array");
 	}
 	return value;
 }
+`
 
+const glue_exact str = `
 // Numbers beyond this are not exact in JavaScript.
 function exact(value) {
 	if (!Number.isSafeInteger(value)) {
@@ -766,9 +795,34 @@ fn entry_glue(func codegen.JsFunc, first []str) str {
 	return fmt.sprintf("(%s) => {\n%s\t\t\t%s;\n\t\t}", strings.join(names, ", "), checks, call)
 }
 
-fn web_glue(module str, js codegen.JsInterface) str {
+// Returns lines of glue code without comments, indentation and empty lines. None
+// of them has a string that spans lines or that has " // " in it.
+fn compact(text str) str {
+	out := &strings.Builder{}
+	for _, line := range strings.split(text, "\n") {
+		line, _, _ = strings.cut(strings.trim_left(line, "\t"), " // ")
+		if line != "" && !strings.has_prefix(line, "//") {
+			out.write_string(line + "\n")
+		}
+	}
+	return out.string()
+}
+
+// Returns the glue code for a module. It has only the functions that the program
+// needs, and with strip no comments, indentation or support for Node either.
+fn web_glue(module str, js codegen.JsInterface, strip bool) str {
 	out := &strings.Builder{}
 	add := (text str) void => {
+		for _, part := range node_glue() {
+			code := part[1]
+			if strip {
+				code = ""
+			}
+			text = strings.replace(text, part[0], code)
+		}
+		if strip {
+			text = compact(text)
+		}
 		out.write_string(strings.replace(text, "MODULE", fmt.sprintf("\"%s\"", module)))
 	}
 	uses := (name str) bool => slices.contains(js.runtime, name)
@@ -808,7 +862,9 @@ fn web_glue(module str, js codegen.JsInterface) str {
 	calls_js := len(js.imports) + len(js.std) > 0
 	entries := slices.concat(js.exports, js.callbacks)
 	all := slices.concat(js.imports, js.std, entries)
-	if slices.contains_func(all, func => func.result == "str" || slices.contains(func.params, "str")) {
+	// Strings from JavaScript do not need it.
+	if slices.contains_func(slices.concat(js.imports, js.std), func => slices.contains(func.params, "str")) ||
+		slices.contains_func(entries, func => func.result == "str") {
 		range_start := fmt.sprintf("%d", js.constants_start)
 		range_end := fmt.sprintf("%d", js.constants_end)
 		add(strings.replace(strings.replace(glue_text, "CONSTANTS_START", range_start), "CONSTANTS_END", range_end))
@@ -874,8 +930,20 @@ fn web_glue(module str, js codegen.JsInterface) str {
 		add(export_glue(func))
 	}
 	add("\t};\n}\n")
-	if calls_js || len(entries) > 0 {
-		add(glue_values)
+	written := out.string()
+	checks := []str{}
+	for _, check := range []str{glue_integer, glue_number, glue_boolean, glue_string, glue_binary, glue_exact} {
+		_, rest, _ := strings.cut(check, "function ")
+		name, _, _ := strings.cut(rest, "(")
+		if strings.contains(written, name + "(") {
+			checks = append(checks, check)
+		}
+	}
+	if slices.contains_func(checks, check => strings.contains(check, "wrong(")) {
+		add(glue_wrong)
+	}
+	for _, check := range checks {
+		add(check)
 	}
 	own := slices.filter(js.imports, func => func.code != "")
 	if len(own) > 0 {

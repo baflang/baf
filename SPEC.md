@@ -659,7 +659,7 @@ For `baf build`, `baf run`, and `baf check`, pass a directory to compile the pac
 
 `.`, `..`, and trailing slashes resolve to the directory they name. If no name results, the executable is `a.out`. `baf.toml` has no setting for the output path; use `-o`.
 
-`baf build --strip` leaves debug info out of the executable, and `--no-strip` keeps it. Without either flag, `baf build` follows `strip` in the `[build]` table of `baf.toml` (§12).
+`baf build --strip` leaves debug info out of the executable, and `--no-strip` keeps it. Without either flag, `baf build` follows `strip` in the `[build]` table of `baf.toml` (§12). With `--target web`, stripping leaves names out of the module, and comments, indentation and support for Node out of the JavaScript that loads it.
 
 `baf build --target web -o dist/app` writes `dist/app.wasm`, a WebAssembly module, and `dist/app.js`, an ES module that loads it from the same directory. Both work in browsers and in Node without other packages:
 
