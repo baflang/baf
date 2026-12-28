@@ -12,6 +12,9 @@ const known_growth i64 = 600
 // What all calls of one function in another may add, unless it is smaller than many_calls.
 const most_growth i64 = 400
 const many_calls i64 = 20
+// A function that calls itself.
+const small_recursive i64 = 60
+const recursive_growth i64 = 150
 const largest_function i64 = 12000 // that still grows
 const largest_frame i64 = 256 // bytes of variables that a function may add to those that call it
 
@@ -212,7 +215,7 @@ fn (n *Inliner) run(caller *ir.Value) bool {
 		}
 		total += n.measure(call.called())
 		n.inlined[call.called()] = true
-		n.expand(call, caller)
+		n.expand(call, caller, call.called())
 		is_changed = true
 	}
 	if is_changed {
@@ -279,6 +282,7 @@ type Copier struct {
 	calls         map[*ir.Location]*ir.Location // locations where the function's own code was inlined
 	at            *ir.Location // of the call
 	has_locations bool
+	is_whole      bool // The copy is the same function.
 }
 
 fn (p *Copier) value(v *ir.Value) *ir.Value {
@@ -291,6 +295,9 @@ fn (p *Copier) value(v *ir.Value) *ir.Value {
 }
 
 fn (p *Copier) location(loc *ir.Location) *ir.Location {
+	if p.is_whole {
+		return loc
+	}
 	if p.at == nil {
 		return nil
 	}
@@ -309,8 +316,61 @@ fn (p *Copier) location(loc *ir.Location) *ir.Location {
 	return by
 }
 
-fn (n *Inliner) expand(call *ir.Value, caller *ir.Value) void {
-	func := call.called()
+// Puts the body of a small function that calls itself in the place of these
+// calls, once. That leaves about half of the calls, or fewer.
+fn (n *Inliner) unfold(func *ir.Value, mod *ir.Module) bool {
+	if func.has_attr(n.attrs.never) || func.has_attr(n.attrs.cold) || func.has_attr(n.attrs.naked) ||
+		func.linkage() == .weak_any || func.calling_conv() == ir.conv_preserve_most {
+		return false
+	}
+	size := 0
+	var calls []*ir.Value
+	for block := func.entry(); block != nil; block = block.next() {
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			size += cost_of(inst)
+			if size > small_recursive || inst.is_op(.alloca) || inst.is_op(.call) &&
+				(inst.tail_call() == .must_tail || inst.called_intrinsic() == ir.id_frameaddress) {
+				return false
+			}
+			if inst.is_op(.call) && inst.called() == func {
+				if inst.call_has_attr(n.attrs.never) || !fits(inst, func) {
+					return false
+				}
+				calls = append(calls, inst)
+			}
+		}
+	}
+	if len(calls) == 0 || size * len(calls) > recursive_growth {
+		return false
+	}
+	// The calls change the function, so the body comes from a copy.
+	body := mod.add_function(func.name() + ".once", func.value_type(), .private_linkage)
+	body.set_subprogram(func.subprogram())
+	n.b.at_end(n.c.add_block(body, "entry"))
+	n.b.set_location(nil) // or the copy looks as if it was inlined there
+	whole := n.b.call(func, body.params(), "")
+	if whole.ty().is_void() {
+		n.b.ret_void()
+	} else {
+		n.b.ret(whole)
+	}
+	n.expand(whole, body, func)
+	n.is_seldom = seldom_blocks(func, n.attrs.cold)
+	is_changed := false
+	for _, call := range calls {
+		if !n.is_seldom[call.inst_block()] {
+			n.expand(call, func, body)
+			is_changed = true
+		}
+	}
+	body.set_subprogram(nil)
+	body.delete_function()
+	delete(n.size_of, func)
+	return is_changed
+}
+
+// Puts the body of func in the place of a call.
+fn (n *Inliner) expand(call *ir.Value, caller *ir.Value, func *ir.Value) void {
 	head := call.inst_block()
 	rest := n.c.split_block(call, head.name() + ".after")
 	if n.is_seldom[head] {
@@ -319,6 +379,7 @@ fn (n *Inliner) expand(call *ir.Value, caller *ir.Value) void {
 	p := &Copier{
 		c: n.c, values: map[*ir.Value]*ir.Value{}, blocks: map[*ir.Block]*ir.Block{},
 		calls: map[*ir.Location]*ir.Location{}, has_locations: func.subprogram() != nil,
+		is_whole: caller.subprogram() == func.subprogram() && call.debug_loc() == nil,
 	}
 	if loc := call.debug_loc(); loc != nil {
 		p.at = loc

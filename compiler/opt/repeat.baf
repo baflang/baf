@@ -1,0 +1,297 @@
+import "baf/compiler/ir"
+
+// Does several iterations of a loop that counts, one after the other, without
+// the checks of the counter in between: the condition of the loop, and those of
+// the bounds of slices. The number of iterations before any of them ends the loop
+// is known at its start. The old loop does the rest. It always runs at least once
+// more, so that all these exits are its own.
+
+// Instructions of all copies of the body. More made programs larger, but not faster.
+const most_repeated i64 = 40
+const most_copies i64 = 4
+const most_repeated_blocks i64 = 12
+
+type Repeater struct {
+	v       *Vectorizer
+	u       *Unroller
+	stays   map[*ir.Block]*ir.Block // for a block with a check of the counter, where the loop goes on
+	times   i64
+	maps    []map[*ir.Value]*ir.Value // for each copy, what became of a value of the loop
+	copies  []map[*ir.Block]*ir.Block
+	outside *ir.Block // the block before the loop
+}
+
+fn repeat_body(func *ir.Value, c *ir.Context, a *Aliases, loop *Loop) bool {
+	if len(loop.latches) != 1 || len(loop.blocks) > most_repeated_blocks {
+		return false
+	}
+	v := &Vectorizer{
+		func: func, c: c, b: c.new_builder(), a: a, loop: loop, latch: loop.latches[0], steps: map[*ir.Value]*ir.Value{},
+	}
+	if v.before() == nil {
+		return false
+	}
+	r := &Repeater{v: v, stays: map[*ir.Block]*ir.Block{}}
+	r.u = &Unroller{l: &LoopPass{func: func, c: c, b: v.b, a: a}, loop: loop, latch: v.latch}
+	if !r.find_checks() || !r.is_worth_it() {
+		return false
+	}
+	r.build()
+	return true
+}
+
+// Finds the checks that only the number of the iteration decides. The one at the
+// end of the loop has to be one of them.
+fn (r *Repeater) find_checks() bool {
+	v := r.v
+	for phi := v.loop.header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		next := phi.incoming_from(v.latch)
+		if phi.ty().is_integer() && phi.ty().int_width() == 64 && next.is_op(.add) && next.operand(0) == phi &&
+			next.operand(1).is_int(1) {
+			v.steps[phi] = next.operand(1)
+		}
+	}
+	if len(v.steps) == 0 {
+		return false
+	}
+	for _, block := range v.loop.blocks {
+		last := block.last()
+		if !last.is_op(.cond_br) || v.loop.has[last.successor(0)] == v.loop.has[last.successor(1)] {
+			continue
+		}
+		exit, ok := v.exit_of(block)
+		if !ok {
+			continue
+		}
+		if count := exit.known_count(); count >= 0 && count <= 2 * most_copies {
+			return false
+		}
+		if len(v.exits) == max_exits {
+			return false
+		}
+		v.exits = append(v.exits, exit)
+		stays := last.successor(0)
+		if !v.loop.has[stays] {
+			stays = last.successor(1)
+		}
+		r.stays[block] = stays
+	}
+	// Without the checks of bounds, a loop gains little.
+	return len(v.exits) > 1 && r.stays[v.latch] == v.loop.header
+}
+
+fn (r *Repeater) is_worth_it() bool {
+	total := 0
+	for _, block := range r.v.loop.blocks {
+		for inst := block.first_non_phi(); inst != nil; inst = inst.next_inst() {
+			switch inst.opcode() {
+			case .alloca, .fence, .cmp_xchg, .atomic_rmw:
+				return false
+			case .call:
+				if !ir.is_pure_intrinsic(inst.called_intrinsic()) {
+					return false
+				}
+			case .load, .store:
+				if !inst.is_simple() {
+					return false
+				}
+			default:
+			}
+			if inst.ty().is_vector() {
+				return false
+			}
+			total += cost_of(inst)
+		}
+	}
+	r.times = most_copies
+	for r.times > 1 && total * r.times > most_repeated {
+		r.times /= 2
+	}
+	return r.times > 1
+}
+
+fn (r *Repeater) value(k i64, v *ir.Value) *ir.Value {
+	if by := r.maps[k][v]; by != nil {
+		return by
+	}
+	return v
+}
+
+fn (r *Repeater) build() void {
+	v := r.v
+	b := v.b
+	header := v.loop.header
+	before, _ := r.u.l.preheader(v.loop)
+	r.outside = before
+	i64_type := v.c.int_type(64)
+	loc := v.latch.last().debug_loc()
+	b.before(before.last())
+	b.set_location(loc)
+	count := v.count_iterations()
+	total := b.and_of(count, i64_type.int(0 - r.times), "")
+	enough := b.icmp(.uge, count, i64_type.int(r.times), "")
+	setup := v.c.add_block(v.func, header.name() + ".repeated")
+	setup.move_after(before)
+	old := before.last()
+	b.cond_br(enough, setup, header)
+	old.erase()
+
+	var blocks []*ir.Block
+	for _, block := range v.func.blocks() {
+		if v.loop.has[block] && block != header {
+			blocks = append(blocks, block)
+		}
+	}
+	blocks = append([]*ir.Block{header}, ...blocks)
+	var kept []*ir.Value // that something after the loop uses
+	for _, block := range blocks {
+		for _, inst := range block.instructions() {
+			if len(r.u.uses_outside(inst)) > 0 {
+				kept = append(kept, inst)
+			}
+		}
+	}
+	after := setup
+	for k := range r.times {
+		r.maps = append(r.maps, map[*ir.Value]*ir.Value{})
+		r.copies = append(r.copies, map[*ir.Block]*ir.Block{})
+		for _, block := range blocks {
+			copied := v.c.add_block(v.func, block.name())
+			copied.move_after(after)
+			after = copied
+			r.copies[k][block] = copied
+		}
+		r.copy_body(k, blocks, setup)
+	}
+	rest := v.c.add_block(v.func, header.name() + ".rest")
+	rest.move_after(after)
+	r.join(blocks, setup, rest, total, loc)
+	r.leave(blocks)
+	ssa := new_ssa(v.c, number_blocks(v.func))
+	for _, one := range kept {
+		at := []*ir.Block{one.inst_block()}
+		values := []*ir.Value{one}
+		for k := range r.times {
+			at = append(at, r.copies[k][one.inst_block()])
+			values = append(values, r.value(k, one))
+		}
+		ssa.repair_uses(one, r.u.uses_outside(one), at, values)
+	}
+}
+
+fn (r *Repeater) copy_body(k i64, blocks []*ir.Block, setup *ir.Block) void {
+	v := r.v
+	b := v.b
+	by_value := r.maps[k]
+	by_block := r.copies[k]
+	header := v.loop.header
+	for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		if k > 0 {
+			by_value[phi] = r.value(k - 1, phi.incoming_from(v.latch))
+			continue
+		}
+		b.at_end(by_block[header])
+		copied := b.phi(phi.ty(), "")
+		copied.add_incoming(phi.incoming_from(r.outside), setup)
+		by_value[phi] = copied
+	}
+	var added []*ir.Value
+	for _, block := range blocks {
+		b.at_end(by_block[block])
+		for inst := block.first(); inst != nil; inst = inst.next_inst() {
+			if block == header && inst.is_op(.phi) || block == v.latch && inst == block.last() {
+				continue
+			}
+			if inst == block.last() && r.stays[block] != nil {
+				b.set_location(inst.debug_loc())
+				b.br(by_block[r.stays[block]])
+				continue
+			}
+			copied := inst.copy_inst()
+			b.insert(copied)
+			by_value[inst] = copied
+			added = append(added, copied)
+		}
+	}
+	for _, copied := range added {
+		for i := range copied.operand_count() {
+			if by := r.value(k, copied.operand(i)); by != copied.operand(i) {
+				copied.set_operand(i, by)
+			}
+		}
+		if copied.is_op(.phi) {
+			for i := range copied.incoming_count() {
+				copied.set_incoming_block(i, by_block[copied.incoming_block(i)])
+			}
+		} else if copied.is_terminator() {
+			for i := range copied.successor_count() {
+				if to := by_block[copied.successor(i)]; to != nil {
+					copied.set_successor(i, to)
+				}
+			}
+		}
+	}
+}
+
+// Connects the copies to each other, and the last one to the old loop.
+fn (r *Repeater) join(blocks []*ir.Block, setup *ir.Block, rest *ir.Block, total *ir.Value, loc *ir.Location) void {
+	v := r.v
+	b := v.b
+	header := v.loop.header
+	b.at_end(setup)
+	b.set_location(loc)
+	end := r.times - 1
+	first := r.copies[0][header]
+	last := r.copies[end][v.latch]
+	var counter *ir.Value = nil
+	for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		next := r.value(end, phi.incoming_from(v.latch))
+		r.maps[0][phi].add_incoming(next, last)
+		if counter == nil && v.steps[phi] != nil {
+			counter = phi
+		}
+	}
+	limit := b.add(r.maps[0][counter].incoming_from(setup), total, "")
+	b.br(first)
+	for k := range end {
+		b.at_end(r.copies[k][v.latch])
+		b.br(r.copies[k + 1][header])
+	}
+	b.at_end(last)
+	b.cond_br(b.icmp(.ne, r.value(end, counter.incoming_from(v.latch)), limit, ""), first, rest)
+	b.at_end(rest)
+	b.br(header)
+	for phi := header.first(); phi.is_op(.phi); phi = phi.next_inst() {
+		phi.add_incoming(r.maps[0][phi].incoming_from(last), rest)
+	}
+}
+
+// Gives the blocks after the loop the values of the copies that go there.
+fn (r *Repeater) leave(blocks []*ir.Block) void {
+	for _, block := range blocks {
+		if r.stays[block] != nil {
+			continue
+		}
+		var known []*ir.Block
+		for _, to := range block.targets() {
+			is_known := r.v.loop.has[to]
+			for _, one := range known {
+				is_known = is_known || one == to
+			}
+			if is_known {
+				continue
+			}
+			known = append(known, to)
+			for phi := to.first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+				for i := range phi.incoming_count() {
+					if phi.incoming_block(i) == block {
+						v := phi.incoming_value(i)
+						for k := range r.times {
+							phi.add_incoming(r.value(k, v), r.copies[k][block])
+						}
+					}
+				}
+			}
+		}
+	}
+}

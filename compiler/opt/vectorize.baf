@@ -94,6 +94,8 @@ fn vectorize(func *ir.Value, c *ir.Context, a *Aliases, level Level) bool {
 		if v.find_chain() && v.find_variables() && v.check_body() && v.find_exits() {
 			v.build()
 			is_changed = true
+		} else if repeat_body(func, c, a, loop) {
+			is_changed = true
 		}
 	}
 	return is_changed
@@ -414,56 +416,90 @@ fn (v *Vectorizer) are_apart(x *Series, y *Series) bool {
 
 fn (v *Vectorizer) find_exits() bool {
 	for _, block := range v.chain {
-		last := block.last()
-		if !last.is_op(.cond_br) {
+		if !block.last().is_op(.cond_br) {
 			continue
 		}
-		cond := last.condition()
-		if !cond.is_op(.icmp) || cond.operand(0).ty().is_pointer() || cond.operand(0).ty().is_vector() ||
-			cond.operand(0).ty().int_width() != 64 || !v.is_only_used_by(cond, last) {
-			return false
-		}
-		x := cond.operand(0)
-		limit := cond.operand(1)
-		pred := cond.predicate()
-		if !v.loop.has[last.successor(0)] {
-			pred = inverse(pred)
-		}
-		if !v.is_outside(limit) {
-			x, limit = limit, x
-			pred = swapped(pred)
-		}
-		index, ok := v.affine(x, 0)
-		if !ok || !index.changes || !v.is_outside(limit) {
-			return false
-		}
-		switch pred {
-		case .ult, .slt, .ne:
-		case .ule:
-			if !limit.is_const_int() || limit.int_value() == -1 {
-				return false
-			}
-			limit = limit.ty().int(limit.int_value() + 1)
-			pred = .ult
-		case .sle:
-			if !limit.is_const_int() || limit.int_value() == 0x7fffffffffffffff {
-				return false
-			}
-			limit = limit.ty().int(limit.int_value() + 1)
-			pred = .slt
-		default:
+		exit, ok := v.exit_of(block)
+		if !ok {
 			return false
 		}
 		// A loop that is known to be short gains nothing.
-		if limit.is_const_int() && len(index.terms) == 0 {
-			count := limit.int_value() - index.offset
-			if count >= 0 && count <= v.lanes * v.times {
-				return false
-			}
+		if count := exit.known_count(); count >= 0 && count <= v.lanes * v.times {
+			return false
 		}
-		v.exits = append(v.exits, Exit{x: index, limit: limit, pred: pred})
+		v.exits = append(v.exits, exit)
 	}
 	return len(v.exits) > 0 && len(v.exits) <= max_exits
+}
+
+// Returns how many iterations there are before an exit, or a negative number if it is not known.
+fn (e Exit) known_count() i64 {
+	if !e.limit.is_const_int() || len(e.x.terms) > 0 {
+		return -1
+	}
+	return e.limit.int_value() - e.x.offset
+}
+
+// Finds the exit at the end of a block that has one, if only the number of the iteration decides.
+fn (v *Vectorizer) exit_of(block *ir.Block) (Exit, bool) {
+	last := block.last()
+	cond := last.condition()
+	if !cond.is_op(.icmp) || cond.operand(0).ty().is_pointer() || cond.operand(0).ty().is_vector() ||
+		cond.operand(0).ty().int_width() != 64 || !v.is_only_used_by(cond, last) {
+		return Exit{}, false
+	}
+	x := cond.operand(0)
+	limit := cond.operand(1)
+	pred := cond.predicate()
+	if !v.loop.has[last.successor(0)] {
+		pred = inverse(pred)
+	}
+	if !v.is_outside(limit) {
+		x, limit = limit, x
+		pred = swapped(pred)
+	}
+	index, ok := v.affine(x, 0)
+	if !ok || !index.changes || !v.is_outside(limit) {
+		return Exit{}, false
+	}
+	switch pred {
+	case .ult, .slt, .ne:
+	case .ule:
+		if !limit.is_const_int() || limit.int_value() == -1 {
+			return Exit{}, false
+		}
+		limit = limit.ty().int(limit.int_value() + 1)
+		pred = .ult
+	case .sle:
+		if !limit.is_const_int() || limit.int_value() == 0x7fffffffffffffff {
+			return Exit{}, false
+		}
+		limit = limit.ty().int(limit.int_value() + 1)
+		pred = .slt
+	default:
+		return Exit{}, false
+	}
+	return Exit{x: index, limit: limit, pred: pred}, true
+}
+
+// Computes the number of iterations before the first exit.
+fn (v *Vectorizer) count_iterations() *ir.Value {
+	b := v.b
+	i64_type := v.c.int_type(64)
+	var count *ir.Value = nil
+	for _, exit := range v.exits {
+		x := v.sum(exit.x)
+		n := b.sub(exit.limit, x, "")
+		if exit.pred != .ne {
+			n = b.select(b.icmp(exit.pred, x, exit.limit, ""), n, i64_type.int(0), "")
+		}
+		if count == nil {
+			count = n
+		} else if count != n {
+			count = b.select(b.icmp(.ult, n, count, ""), n, count, "")
+		}
+	}
+	return count
 }
 
 fn (v *Vectorizer) sum(x Affine) *ir.Value {
@@ -526,20 +562,7 @@ fn (v *Vectorizer) build() void {
 	b.before(before.last())
 	b.set_location(loc)
 
-	// The number of iterations before the first exit.
-	var count *ir.Value = nil
-	for _, exit := range v.exits {
-		x := v.sum(exit.x)
-		n := b.sub(exit.limit, x, "")
-		if exit.pred != .ne {
-			n = b.select(b.icmp(exit.pred, x, exit.limit, ""), n, i64_type.int(0), "")
-		}
-		if count == nil {
-			count = n
-		} else if count != n {
-			count = b.select(b.icmp(.ult, n, count, ""), n, count, "")
-		}
-	}
+	count := v.count_iterations()
 	step := v.lanes * v.times
 	total := b.and_of(count, i64_type.int(0 - step), "")
 	setup := v.c.add_block(v.func, header.name() + ".vectors")
