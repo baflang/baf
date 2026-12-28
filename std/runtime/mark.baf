@@ -19,38 +19,33 @@ runtime fn load_slot(addr u64) u64 {
 
 // Finds the object that holds the address word and marks it. Accepts any word:
 // addresses outside of the heap and stale values are ignored. Returns the
-// object if it was not marked before and has references to trace. last_span
-// saves a lookup when neighbors follow each other.
-runtime fn mark_word(word u64, last_span *u64) MarkItem {
+// object if it was not marked before and has references to trace.
+runtime fn mark_word(word u64) MarkItem {
 	if word == 0 {
 		return MarkItem{}
 	}
-	span_addr := *last_span
-	if word & (0 - span_size) != span_addr {
-		entry := find_page(word)
-		if entry == 0 {
-			return MarkItem{}
-		}
-		if entry & large_tag != 0 {
-			return mark_large(entry - large_tag, word)
-		}
-		if unsafe.from_addr<Span>(entry).ref().birth_epoch == alloc_epoch {
-			return MarkItem{}
-		}
-		span_addr = entry
-		*last_span = entry
-	}
-	s := unsafe.from_addr<Span>(span_addr).ref()
-	if word < span_addr + span_data_offset {
+	entry := find_page(word)
+	if entry == 0 {
 		return MarkItem{}
 	}
-	// The same as slot_of, without loading data_start from another cache line.
-	slot := ((word - span_addr - span_data_offset) * u64(s.slot_reciprocal)) >> 32
+	return mark_in(entry, word)
+}
+
+// The same for a word whose page has this entry in the page directory.
+@hint.no_inline()
+runtime fn mark_in(entry u64, word u64) MarkItem {
+	if entry & large_tag != 0 {
+		return mark_large(entry - large_tag, word)
+	}
+	s := span_of(entry)
+	slot := entry_slot(entry, word)
 	// Most references are to objects that are marked already, so look at that first.
-	if slot >= u64(s.cursor) || has_bit(&s.mark_bits, slot) || !has_bit(&s.alloc_bits, slot) {
+	bits := s.bits_of(slot)
+	bit := u64(1) << (slot & 63)
+	if bits.marked & bit != 0 || bits.allocated & bit == 0 || s.birth_epoch == alloc_epoch {
 		return MarkItem{}
 	}
-	item := MarkItem{owner: span_addr, slot: u32(slot)}
+	item := MarkItem{word: s.address() | slot << address_bits}
 	if !s.is_array {
 		size := u64(s.payload_bytes)
 		if size == 0 {
@@ -84,6 +79,7 @@ runtime fn mark_word(word u64, last_span *u64) MarkItem {
 	return item
 }
 
+@hint.no_inline()
 runtime fn mark_large(object u64, word u64) MarkItem {
 	o := unsafe.from_addr<LargeObject>(object).ref()
 	if o.birth_epoch == alloc_epoch || word < o.payload || word - o.payload >= larger(o.payload_bytes, 1) ||
@@ -92,13 +88,13 @@ runtime fn mark_large(object u64, word u64) MarkItem {
 		!type_has_refs(o.desc) {
 		return MarkItem{}
 	}
-	return MarkItem{owner: object, is_large: true}
+	return MarkItem{word: object | large_tag}
 }
 
 // Marks a slot. Returns false if it was marked already.
 runtime fn (s *Span) claim(slot u64) bool {
 	bit := u64(1) << (slot & 63)
-	return set_bits(bit_word(&s.mark_bits, slot), bit) & bit == 0
+	return set_bits(&s.bits_of(slot).marked, bit) & bit == 0
 }
 
 // Work that threads share, in chunks: either items, or the elements from begin
@@ -205,31 +201,42 @@ const tracer_items i64 = 256
 // Bounds how long one step can hold off a pause.
 const range_slots u64 = 1024
 const items_per_poll i64 = 64
-// How many objects a tracer asks for ahead of tracing them.
-const near_items i64 = 12
-const near_places i64 = 16
-// In a smaller heap, most objects are in the cache already, and looking ahead
-// costs more than it saves.
-const look_ahead_bytes u64 = 32 << 20
+// How many objects a tracer asks the CPU for ahead of tracing them, and how many
+// words ahead of marking what they refer to.
+const near_places i64 = 8
+const seen_places i64 = 16
+// In a smaller heap, most objects are in the caches already, and looking ahead
+// costs more than it saves. Each marker brings the caches of another CPU, up to
+// some number of them that share the largest one.
+const look_ahead_bytes u64 = 8 << 20
+const look_ahead_markers u64 = 4
 // Parked tasks that a tracer claims at once when its queue runs dry.
 
 type Tracer struct {
 	// Whether a task runs this, which has to stop when a pause is requested.
-	in_task    bool
+	in_task     bool
 	// Whether this thread counts as a queue holder.
-	holding    bool
-	count      i64
-	work       u64
-	last_span  u64
-	items      [tracer_items]MarkItem
-	// Objects whose memory was asked for, and which are traced next: near_count
-	// of them, from near_first on, in a ring.
-	near_first i64
-	near_count i64
-	near       [near_places]MarkItem
-	// Changes with every word that was loaded only to have it in the cache. The
-	// optimizer would remove such a load if nothing used it.
-	touched    u64
+	holding     bool
+	count       i64
+	work        u64
+	items       [tracer_items]MarkItem
+	looks_ahead bool
+	// Rings of objects and words whose memory was asked for. What was there the
+	// longest is at the index, and the next one takes its place. Zeros are none.
+	near_at     i64
+	near        [near_places]MarkItem
+	seen_at     i64
+	seen        [seen_places]SeenWord
+	// Where the span starts that the last word referred to, and its entry in the
+	// page directory. The next word often refers to the same one.
+	last_span   u64
+	last_entry  u64
+}
+
+// A word, and the entry of its page in the page directory.
+type SeenWord struct {
+	word  u64
+	entry u64
 }
 
 runtime fn (t *Tracer) should_stop(deadline i64) bool {
@@ -248,6 +255,7 @@ runtime fn (t *Tracer) push(item MarkItem) void {
 }
 
 // Gives away the oldest half, which tends to root the largest subgraphs.
+@hint.no_inline()
 runtime fn (t *Tracer) donate() void {
 	n := t.count / 2
 	items := unsafe.ptr_of(&t.items[0])
@@ -282,15 +290,13 @@ runtime fn (t *Tracer) take_chunk() bool {
 	if !t.holding {
 		queue_holders++
 		t.holding = true
-		// A new phase may have opened since the last chunk. No span has this address.
-		t.last_span = 1
 	}
 	head := unsafe.from_addr<MarkChunk>(queue_head)
 	chunk := head.ref()
 	step := chunk.step
 	begin := chunk.begin
 	end := chunk.end
-	object := chunk.items[0].owner
+	object := chunk.items[0]
 	exhausted := true
 	if step == 0 {
 		t.count = chunk.count
@@ -308,16 +314,68 @@ runtime fn (t *Tracer) take_chunk() bool {
 	}
 	queue_mutex.unlock()
 	if step != 0 {
-		o := unsafe.from_addr<LargeObject>(object).ref()
+		o := object.large()
 		t.trace_elements(o.desc.ref(), o.payload, begin, end)
 	}
 	return true
 }
 
 runtime fn (t *Tracer) mark(word u64) void {
-	item := mark_word(word, &t.last_span)
-	if item.owner != 0 {
+	if t.looks_ahead {
+		t.see(word)
+		return
+	}
+	if word == 0 {
+		return
+	}
+	start := word & ((span_size - 1) ^ all_bits)
+	entry := t.last_entry
+	if start != t.last_span {
+		entry = find_page(word)
+		if entry == 0 {
+			return
+		}
+		if entry & large_tag == 0 {
+			t.last_span = start
+			t.last_entry = entry
+		}
+	}
+	item := mark_in(entry, word)
+	if !item.is_none() {
 		t.push(item)
+	}
+}
+
+// Asks for the mark bit of what a word refers to, and marks what was seen a
+// while ago.
+@hint.no_inline()
+runtime fn (t *Tracer) see(word u64) void {
+	if word == 0 {
+		return
+	}
+	entry := find_page(word)
+	if entry == 0 {
+		return
+	}
+	if entry & large_tag != 0 {
+		prefetch(entry - large_tag)
+	} else {
+		prefetch(unsafe.ptr_of(span_of(entry).bits_of(entry_slot(entry, word))).addr())
+	}
+	t.replace_seen(SeenWord{word: word, entry: entry})
+}
+
+// Puts a word in the ring, and marks what the one before it refers to.
+runtime fn (t *Tracer) replace_seen(by SeenWord) void {
+	place := unsafe.ptr_of(&t.seen[0]).add(t.seen_at)
+	old := place.load()
+	place.store(by)
+	t.seen_at = (t.seen_at + 1) & (seen_places - 1)
+	if old.entry != 0 {
+		item := mark_in(old.entry, old.word)
+		if !item.is_none() {
+			t.push(item)
+		}
 	}
 }
 
@@ -334,7 +392,7 @@ runtime fn (t *Tracer) trace_elements(desc *TypeDesc, payload u64, begin u64, en
 }
 
 runtime fn (t *Tracer) trace_large(item MarkItem) void {
-	o := unsafe.from_addr<LargeObject>(item.owner).ref()
+	o := item.large()
 	desc := o.desc.ref()
 	step := larger(range_slots / desc.ptr_count, 1)
 	if o.count <= step {
@@ -354,12 +412,12 @@ runtime fn (t *Tracer) trace_large(item MarkItem) void {
 
 runtime fn (t *Tracer) trace(item MarkItem) void {
 	t.work++
-	if item.is_large {
+	if item.is_large() {
 		t.trace_large(item)
 		return
 	}
-	s := unsafe.from_addr<Span>(item.owner).ref()
-	addr := s.slot_address(u64(item.slot))
+	s := item.span()
+	addr := s.slot_address(item.slot())
 	if s.single_ref >= 0 {
 		t.mark(load_slot(addr + u64(s.single_ref)))
 	} else if s.is_pair {
@@ -373,20 +431,31 @@ runtime fn (t *Tracer) trace(item MarkItem) void {
 	}
 }
 
-// Asks for the memory of an object, so that it is on its way to the cache while
-// others are traced.
-runtime fn (t *Tracer) ask_for(item MarkItem) void {
-	s := unsafe.from_addr<Span>(item.owner).ref()
-	t.touched ^= load_word(s.slot_address(u64(item.slot)))
-	unsafe.ptr_of(&t.near[0]).add((t.near_first + t.near_count) & (near_places - 1)).store(item)
-	t.near_count++
+// Asks for the memory of an object, and returns the one that was asked for the
+// longest ago.
+runtime fn (t *Tracer) replace_near(by MarkItem) MarkItem {
+	place := unsafe.ptr_of(&t.near[0]).add(t.near_at)
+	old := place.load()
+	place.store(by)
+	t.near_at = (t.near_at + 1) & (near_places - 1)
+	return old
 }
 
-runtime fn (t *Tracer) take_near() MarkItem {
-	item := unsafe.ptr_of(&t.near[0]).add(t.near_first).load()
-	t.near_first = (t.near_first + 1) & (near_places - 1)
-	t.near_count--
-	return item
+// Traces and marks what is in the rings. Returns whether they were empty.
+runtime fn (t *Tracer) empty_rings() bool {
+	is_empty := true
+	for i := 0; i < near_places; i++ {
+		item := t.replace_near(MarkItem{})
+		if !item.is_none() {
+			t.trace(item)
+			is_empty = false
+		}
+	}
+	for i := 0; i < seen_places; i++ {
+		is_empty = is_empty && unsafe.ptr_of(&t.seen[0]).add(t.seen_at).ref().entry == 0
+		t.replace_seen(SeenWord{})
+	}
+	return is_empty
 }
 
 // Traces until the deadline, unless it is 0, until max_work is done, or until
@@ -396,13 +465,14 @@ runtime fn drain_mark_queue(in_task bool, deadline i64, max_work u64) u64 {
 	t := &tracer
 	t.in_task = in_task
 	total := u64(0)
-	looks_ahead := atomic.load(&allocated_bytes, atomic.relaxed) > look_ahead_bytes
+	is_large := look_ahead_bytes * smaller(u64(known_cpus()), look_ahead_markers)
+	t.looks_ahead = atomic.load(&allocated_bytes, atomic.relaxed) > is_large
 	for {
-		if t.count == 0 && t.near_count > 0 {
-			t.trace(t.take_near())
+		if t.count == 0 && t.looks_ahead && !t.empty_rings() {
 			continue
 		}
 		if t.count == 0 && !t.take_chunk() {
+			t.last_span = 0 // The cycle may close now, and a sweep may free the span.
 			words := scan_parked_tasks()
 			if words == 0 {
 				break
@@ -417,12 +487,12 @@ runtime fn drain_mark_queue(in_task bool, deadline i64, max_work u64) u64 {
 		for i := 0; i < items_per_poll && t.count > 0; i++ {
 			t.count--
 			item := unsafe.ptr_of(&t.items[0]).add(t.count).load()
-			if looks_ahead && !item.is_large {
-				t.ask_for(item)
-				if t.near_count <= near_items {
+			if t.looks_ahead && !item.is_large() {
+				prefetch(item.span().slot_address(item.slot()))
+				item = t.replace_near(item)
+				if item.is_none() {
 					continue
 				}
-				item = t.take_near()
 			}
 			t.trace(item)
 		}
@@ -438,8 +508,14 @@ runtime fn drain_mark_queue(in_task bool, deadline i64, max_work u64) u64 {
 		}
 	}
 	total += t.publish_work()
-	for t.near_count > 0 {
-		t.push(t.take_near())
+	for i := 0; i < seen_places; i++ {
+		t.replace_seen(SeenWord{})
+	}
+	for i := 0; i < near_places; i++ {
+		item := t.replace_near(MarkItem{})
+		if !item.is_none() {
+			t.push(item)
+		}
 	}
 	push_items(unsafe.ptr_of(&t.items[0]), t.count)
 	if t.holding {
@@ -474,16 +550,15 @@ runtime fn close_mark_phase() void {
 }
 
 type RootScan struct {
-	last_span u64
-	words     u64
-	found     ShadeBuffer
+	words u64
+	found ShadeBuffer
 }
 
 // Marks what a root refers to. Functions that walk roots call it through its address.
 runtime fn visit_root(word u64, scan *RootScan) void {
 	scan.words++
-	item := mark_word(word, &scan.last_span)
-	if item.owner != 0 {
+	item := mark_word(word)
+	if !item.is_none() {
 		scan.found.push(item)
 		// Small batches spread the roots across markers.
 		if scan.found.count == 16 {
@@ -498,7 +573,7 @@ var last_root_words u64
 // running come later: whoever comes first scans them, a marker or the worker
 // that resumes the task.
 runtime fn scan_roots() void {
-	scan := RootScan{last_span: 1}
+	scan := RootScan{}
 	context := unsafe.ptr_of(&scan).addr()
 	visit := unsafe.func_addr(visit_root)
 	if !baf_rt_threaded {
@@ -512,7 +587,7 @@ runtime fn scan_roots() void {
 // Calls walk with visit_root, its context, and arg, and queues what that
 // finds. Returns the number of roots.
 extern runtime fn baf_gc_shade_roots(walk u64, arg u64) u64 {
-	scan := RootScan{last_span: 1}
+	scan := RootScan{}
 	unsafe.func_from<fn(u64, u64) void>(walk, unsafe.func_addr(visit_root))(unsafe.ptr_of(&scan).addr(), arg)
 	scan.found.flush()
 	return scan.words
@@ -529,11 +604,10 @@ extern runtime fn baf_gc_shade_words(src *u8, n i64) void {
 	if baf_rt_threaded {
 		buffer = &current_cache().shaded
 	}
-	last_span := u64(1)
 	at := unsafe.ptr_of(src).addr()
 	for end := at + u64(n); at + 8 <= end; at += 8 {
-		item := mark_word(load_slot(at), &last_span)
-		if item.owner != 0 {
+		item := mark_word(load_slot(at))
+		if !item.is_none() {
 			if buffer.count == mark_chunk_items {
 				buffer.flush()
 			}
@@ -559,7 +633,7 @@ extern runtime fn baf_gc_write_barrier(dst *u8, n i64) void {
 			return
 		}
 	} else {
-		s := unsafe.from_addr<Span>(entry).ref()
+		s := span_of(entry)
 		if s.birth_epoch == alloc_epoch || !s.has_refs {
 			return
 		}

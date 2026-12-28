@@ -4,6 +4,11 @@
 // of its class, and either hold objects of one type or arrays. Larger objects
 // have a mapping of their own. A page directory maps every page of the heap to
 // its span or large object, so any word can be tested for being a reference.
+//
+// What the collector knows of a span lies outside of it, next to that of other
+// spans. At the start of each span, at a multiple of 16 KiB, it would compete
+// with that of all others for a few places in the CPU's caches: marking a heap
+// of 256 MiB then waited 8 times as long for it.
 
 import (
 	"atomic"
@@ -11,16 +16,14 @@ import (
 )
 
 const span_size u64 = 16384
-// The size of Span, which precedes the first slot.
-const span_data_offset u64 = 624
+// The size of Span: 10 lines of the cache.
+const span_header_size u64 = 640
+const span_header_chunk u64 = 65536
 // 32 words hold a bit for each 8-byte slot of a span.
 const bitmap_words i64 = 32
 
-const class_count i64 = 30
+const class_count i64 = 29
 const max_small_bytes u64 = 4096
-// The largest slot for arrays. Only 3 slots of 4096 bytes fit in a span, so a
-// larger array gets a page of its own, unless the kernel's pages are larger.
-const max_array_slot u64 = 3936
 
 // Sizes of slots: 16 bytes apart up to 128, then about a quarter apart. Past
 // 1024, each is the largest multiple of 16 that fits a whole number of slots in
@@ -31,11 +34,13 @@ const max_array_slot u64 = 3936
 var class_sizes [class_count]u32 = [class_count]u32{
 	8, 16, 24, 32, 48, 64, 80, 96, 112, 128,
 	160, 192, 224, 256, 320, 384, 448, 512, 640, 768,
-	896, 1024, 1312, 1568, 1968, 2240, 2624, 3152, 3936, 4096,
+	896, 1024, 1360, 1632, 2048, 2336, 2720, 3264, 4096,
 }
 
 // The class of each size, in units of 8 bytes, rounded up.
 var class_by_words [513]u8
+// 2^32 divided by each size, rounded up, to find slots without a division.
+var class_reciprocals [32]u32
 
 runtime fn init_size_classes() void {
 	class := 0
@@ -45,6 +50,10 @@ runtime fn init_size_classes() void {
 		}
 		class_by_words[words] = u8(class)
 	}
+	for i := 0; i < class_count; i++ {
+		size := u64(class_sizes[i])
+		class_reciprocals[i] = u32(((u64(1) << 32) + size - 1) / size)
+	}
 }
 
 // Returns the class of slots for size bytes, at most max_small_bytes.
@@ -52,41 +61,52 @@ runtime fn class_of(size u64) i64 {
 	return i64(unsafe.ptr_of(&class_by_words[0]).add(i64((size + 7) >> 3)).load())
 }
 
-// The start of a span. The slots follow.
+// Describes a span. It starts at a line of the cache.
 type Span struct {
+	// The first line has what markers read, which only new_span writes.
+	//
+	// The address of the first slot.
+	start           u64
+	birth_epoch     u64
+	desc            unsafe.Ptr<TypeDesc>
+	// 2^32 / slot_size, rounded up.
+	slot_reciprocal u32
+	slot_size       u32
+	payload_bytes   u32
+	// The offset of the only reference in each slot, or -1.
+	single_ref      i32
+	is_array        bool
+	has_refs        bool
+	// The first two words of each slot are its only references.
+	is_pair         bool
+	class           u8
+	reserved        [20]u8
+	// The second line has what allocation and sweeping change.
+	//
+	// The address of the first free slot below the cursor. Each holds the next.
+	free_list       u64
+	bucket          unsafe.Ptr<Bucket>
 	all_prev        unsafe.Ptr<Span>
 	all_next        unsafe.Ptr<Span>
 	partial_prev    unsafe.Ptr<Span>
 	partial_next    unsafe.Ptr<Span>
-	bucket          unsafe.Ptr<Bucket>
-	desc            unsafe.Ptr<TypeDesc>
-	// The address of the first free slot below the cursor. Each holds the next.
-	free_list       u64
-	data_start      u64
-	payload_bytes   u32
-	slot_size       u32
-	// 2^32 / slot_size, rounded up.
-	slot_reciprocal u32
+	sweep_epoch     u64
 	capacity        u16
 	live_count      u16
 	// Slots from here on have never been used.
 	cursor          u16
-	class           u8
-	is_array        bool
-	has_refs        bool
 	in_partial      bool
 	// Taken for allocation while marking, before this cycle swept it: objects
 	// allocated here are marked as they are allocated. Sweeping clears it.
 	alloc_marked    bool
-	// The first two words of each slot are its only references.
-	is_pair         bool
-	// The offset of the only reference in each slot, or -1.
-	single_ref      i32
-	reserved        u32
-	sweep_epoch     u64
-	birth_epoch     u64
-	alloc_bits      [bitmap_words]u64
-	mark_bits       [bitmap_words]u64
+	bits            [bitmap_words]SlotBits
+}
+
+// Bits for 64 slots, next to each other since markers need both.
+type SlotBits struct {
+	marked    u64
+	// Never set from the cursor on.
+	allocated u64
 }
 
 // Spans for objects of one type, or for arrays of one size class.
@@ -95,7 +115,6 @@ type Bucket struct {
 	// Spans that may have free slots.
 	partial_head unsafe.Ptr<Span>
 	slot_size    u32
-	class        u8
 	has_refs     bool
 	is_array     bool
 }
@@ -128,12 +147,32 @@ type LargeObject struct {
 const large_header_size u64 = 64
 const large_header_chunk u64 = 65536
 
-// A marked object with references that the collector has yet to trace.
+// A marked object with references that the collector has yet to trace, or 0 for
+// none. In one word, since the collector does little else than move these: the
+// address of the span with its slot in the bits above, or that of the large
+// object with large_tag.
 type MarkItem struct {
-	// The address of the span or large object, or 0 for no item.
-	owner    u64
-	slot     u32
-	is_large bool
+	word u64
+}
+
+runtime fn (item MarkItem) is_none() bool {
+	return item.word == 0
+}
+
+runtime fn (item MarkItem) is_large() bool {
+	return item.word & large_tag != 0
+}
+
+runtime fn (item MarkItem) large() *LargeObject {
+	return unsafe.ref_from<LargeObject>(item.word - large_tag)
+}
+
+runtime fn (item MarkItem) span() *Span {
+	return unsafe.ref_from<Span>(item.word & ((u64(1) << address_bits) - 1))
+}
+
+runtime fn (item MarkItem) slot() u64 {
+	return item.word >> address_bits
 }
 
 const mark_chunk_items i64 = 128
@@ -214,11 +253,11 @@ runtime fn type_has_refs(desc unsafe.Ptr<TypeDesc>) bool {
 
 // Returns the slot that holds addr, which is not before the span's first slot.
 runtime fn (s *Span) slot_of(addr u64) u64 {
-	return ((addr - s.data_start) * u64(s.slot_reciprocal)) >> 32
+	return ((addr - s.start) * u64(s.slot_reciprocal)) >> 32
 }
 
 runtime fn (s *Span) slot_address(slot u64) u64 {
-	return s.data_start + slot * u64(s.slot_size)
+	return s.start + slot * u64(s.slot_size)
 }
 
 runtime fn (s *Span) has_free() bool {
@@ -229,12 +268,17 @@ runtime fn (s *Span) address() u64 {
 	return unsafe.ptr_of(s).addr()
 }
 
-runtime fn bit_word(bits *[bitmap_words]u64, slot u64) *u64 {
-	return unsafe.ptr_of(bits).cast<u64>().add(i64(slot >> 6)).ref()
+// Returns the bits of a slot and those around it.
+runtime fn (s *Span) bits_of(slot u64) *SlotBits {
+	return unsafe.ptr_of(&s.bits).cast<SlotBits>().add(i64(slot >> 6)).ref()
 }
 
-runtime fn has_bit(bits *[bitmap_words]u64, slot u64) bool {
-	return (*bit_word(bits, slot) >> (slot & 63)) & 1 != 0
+runtime fn (s *Span) is_marked(slot u64) bool {
+	return (s.bits_of(slot).marked >> (slot & 63)) & 1 != 0
+}
+
+runtime fn (s *Span) is_allocated(slot u64) bool {
+	return (s.bits_of(slot).allocated >> (slot & 63)) & 1 != 0
 }
 
 // Records an object in a free slot and counts it. In an alloc_marked span the
@@ -243,11 +287,11 @@ runtime fn has_bit(bits *[bitmap_words]u64, slot u64) bool {
 // is new. Markers set bits in the same words.
 runtime fn (s *Span) note_allocated(slot u64) void {
 	bit := u64(1) << (slot & 63)
+	bits := s.bits_of(slot)
 	if s.alloc_marked {
-		_ = set_bits(bit_word(&s.mark_bits, slot), bit)
+		_ = set_bits(&bits.marked, bit)
 	}
-	word := bit_word(&s.alloc_bits, slot)
-	*word = *word | bit
+	bits.allocated |= bit
 	s.live_count++
 }
 
@@ -257,12 +301,12 @@ runtime fn (s *Span) note_range(slot u64, n u64) void {
 	for n > 0 {
 		first := slot & 63
 		taken := smaller(64 - first, n)
-		bits := (all_bits >> (64 - taken)) << first
+		added := (all_bits >> (64 - taken)) << first
+		bits := s.bits_of(slot)
 		if s.alloc_marked {
-			_ = set_bits(bit_word(&s.mark_bits, slot), bits)
+			_ = set_bits(&bits.marked, added)
 		}
-		word := bit_word(&s.alloc_bits, slot)
-		*word = *word | bits
+		bits.allocated |= added
 		slot += taken
 		n -= taken
 	}
@@ -302,6 +346,19 @@ const root_entries i64 = 1 << i64(address_bits - page_shift - leaf_bits)
 
 // Marks the entry of a large object.
 const large_tag u64 = 1
+// In the entry of a span, the class of its slots is above that bit. With it,
+// markers find the bits of a slot without reading anything else of the span.
+// Both kinds of descriptions start at multiples of 64.
+const entry_tags u64 = 63
+
+runtime fn span_of(entry u64) *Span {
+	return unsafe.ref_from<Span>(entry & (entry_tags ^ all_bits))
+}
+
+// Returns the slot that holds addr in the span of an entry.
+runtime fn entry_slot(entry u64, addr u64) u64 {
+	return ((addr & (span_size - 1)) * u64(class_reciprocals[i64((entry & entry_tags) >> 1)])) >> 32
+}
 
 var page_root [root_entries]u64
 
@@ -309,8 +366,8 @@ runtime fn root_entry(page u64) *u64 {
 	return unsafe.ptr_of(&page_root[0]).add(i64(page >> leaf_bits)).ref()
 }
 
-// Returns the address of the span or large object at addr, the latter with
-// large_tag, or 0 if addr is outside of the heap.
+// Returns the entry of the span or large object at addr, or 0 if addr is
+// outside of the heap.
 runtime fn find_page(addr u64) u64 {
 	if addr >> address_bits != 0 {
 		return 0

@@ -5,30 +5,79 @@ import "unsafe"
 // Spans are carved from aligned chunks, so that one mapping serves many. The
 // kernel backs pages on first touch, so unused spans cost no memory, and each
 // span can still be unmapped on its own, unless the kernel's pages are larger.
-const spans_per_chunk u64 = 64
+const span_chunk u64 = 1 << 20
+// Once the heap has this many spans, chunks are huge pages if the kernel has
+// them, so that the CPU finds the addresses of more of the heap in its cache
+// for them. A program with a smaller heap would notice what is left of the last.
+const huge_page_spans u64 = 4096
+const huge_page u64 = 2 << 20
 var chunk_next u64
 var chunk_end u64
 
-// Empty spans, linked by all_next.
-var empty_spans unsafe.Ptr<Span>
-var empty_span_count u64
-
 runtime fn new_span_memory() u64 {
 	if chunk_next == chunk_end {
-		chunk := span_size * spans_per_chunk
-		base := map_pages(chunk + span_size)
+		chunk := span_chunk
+		align := span_size
+		is_huge := span_count >= huge_page_spans
+		if is_huge {
+			chunk = huge_page
+			align = huge_page
+		}
+		base := map_pages(chunk + align)
 		if base == 0 {
 			heap_panic("out of memory allocating GC span")
 		}
-		aligned := round_up(base, span_size)
+		aligned := round_up(base, align)
 		unmap_pages(base, aligned - base)
-		unmap_pages(aligned + chunk, base + span_size - aligned)
+		unmap_pages(aligned + chunk, base + align - aligned)
+		if is_huge {
+			prefer_huge_pages(aligned, chunk)
+		}
 		chunk_next = aligned
 		chunk_end = aligned + chunk
 	}
 	span := chunk_next
 	chunk_next += span_size
 	return span
+}
+
+// Empty spans, linked by all_next.
+var empty_spans unsafe.Ptr<Span>
+var empty_span_count u64
+
+// Descriptions for spans to come: used ones without memory, linked by all_next,
+// and the rest of the last chunk. None are unmapped.
+var free_span_headers unsafe.Ptr<Span>
+var span_header_next u64
+var span_header_end u64
+var span_header_bytes u64
+
+// Returns a cleared description for a span.
+runtime fn take_span_header() *Span {
+	if !free_span_headers.is_null() {
+		s := free_span_headers.ref()
+		free_span_headers = s.all_next
+		clear_memory(s.address(), span_header_size)
+		return s
+	}
+	if span_header_next + span_header_size > span_header_end {
+		span_header_next = map_pages(span_header_chunk)
+		if span_header_next == 0 {
+			heap_panic("out of memory allocating GC span")
+		}
+		span_header_end = span_header_next + span_header_chunk
+		span_header_bytes += span_header_chunk
+	}
+	s := unsafe.ref_from<Span>(span_header_next)
+	span_header_next += span_header_size
+	return s
+}
+
+// Hands back the memory of a span that is not in use, and its description.
+runtime fn (s *Span) retire() void {
+	retire_mapping(s.start, span_size)
+	s.all_next = free_span_headers
+	free_span_headers = unsafe.ptr_of(s)
 }
 
 // The span that new_span made last if it still has to be cleared, or 0.
@@ -40,24 +89,27 @@ runtime fn take_uncleared_span() u64 {
 	return span
 }
 
-// Returns the address of a span with a cleared header, and cleared slots if
-// clear is set. With other workers, uncleared_span says so instead: clearing
-// takes longer than all else that a worker does to get a span under the lock.
-runtime fn take_empty_span(clear bool) u64 {
+// Returns a span of which only the start is set, with cleared slots if clear is
+// set. With other workers, uncleared_span says so instead: clearing takes longer
+// than all else that a worker does to get a span under the lock.
+runtime fn take_empty_span(clear bool) *Span {
 	if empty_spans.is_null() {
-		return new_span_memory()
+		s := take_span_header()
+		s.start = new_span_memory()
+		return s
 	}
-	span := empty_spans.addr()
-	empty_spans = empty_spans.ref().all_next
+	s := empty_spans.ref()
+	empty_spans = s.all_next
 	empty_span_count--
-	n := span_data_offset
+	start := s.start
+	clear_memory(s.address(), span_header_size)
+	s.start = start
 	if clear && baf_rt_threaded {
-		uncleared_span = span
+		uncleared_span = s.address()
 	} else if clear {
-		n = span_size
+		clear_memory(start, span_size)
 	}
-	clear_memory(span, n)
-	return span
+	return s
 }
 
 // Whether a span can be unmapped without the ones next to it. If not, all empty
@@ -76,9 +128,9 @@ runtime fn trim_empty_spans(keep u64) void {
 		return
 	}
 	for !empty_spans.is_null() && empty_span_bytes() > keep {
-		next := empty_spans.ref().all_next
-		retire_mapping(empty_spans.addr(), span_size)
-		empty_spans = next
+		s := empty_spans.ref()
+		empty_spans = s.all_next
+		s.retire()
 		empty_span_count--
 	}
 }
@@ -156,7 +208,6 @@ runtime fn type_bucket(desc unsafe.Ptr<TypeDesc>) *Bucket {
 		block.store(Bucket{
 			desc: desc,
 			slot_size: class_sizes[class],
-			class: u8(class),
 			has_refs: type_has_refs(desc),
 		})
 		entry.store(BucketEntry{desc: desc.addr(), bucket: block})
@@ -170,8 +221,8 @@ runtime fn type_bucket(desc unsafe.Ptr<TypeDesc>) *Bucket {
 runtime fn array_bucket(class i64, has_refs bool) *Bucket {
 	if !array_buckets_ready {
 		for i := 0; i < class_count; i++ {
-			plain_array_buckets[i] = Bucket{slot_size: class_sizes[i], class: u8(i), is_array: true}
-			ref_array_buckets[i] = Bucket{slot_size: class_sizes[i], class: u8(i), is_array: true, has_refs: true}
+			plain_array_buckets[i] = Bucket{slot_size: class_sizes[i], is_array: true}
+			ref_array_buckets[i] = Bucket{slot_size: class_sizes[i], is_array: true, has_refs: true}
 		}
 		array_buckets_ready = true
 	}
@@ -215,16 +266,14 @@ runtime fn (s *Span) unlink_partial() void {
 
 runtime fn new_span(b *Bucket) *Span {
 	// Plain arrays are cleared as they are allocated, if at all.
-	self := unsafe.from_addr<Span>(take_empty_span(!b.is_array || b.has_refs))
-	s := self.ref()
+	s := take_empty_span(!b.is_array || b.has_refs)
+	self := unsafe.ptr_of(s)
 	s.bucket = unsafe.ptr_of(b)
 	s.desc = b.desc
-	s.data_start = self.addr() + span_data_offset
 	s.slot_size = b.slot_size
-	size := u64(b.slot_size)
-	s.slot_reciprocal = u32(((u64(1) << 32) + size - 1) / size)
-	s.class = b.class
-	s.capacity = u16((span_size - span_data_offset) / size)
+	s.class = u8(class_of(u64(b.slot_size)))
+	s.slot_reciprocal = class_reciprocals[s.class]
+	s.capacity = u16(span_size / u64(b.slot_size))
 	s.is_array = b.is_array
 	s.has_refs = b.has_refs
 	s.sweep_epoch = sweep_epoch
@@ -248,7 +297,7 @@ runtime fn new_span(b *Bucket) *Span {
 		all_spans.ref().all_prev = self
 	}
 	all_spans = self
-	publish_pages(self.addr(), span_size, self.addr())
+	publish_pages(s.start, span_size, self.addr() | u64(s.class) << 1)
 	span_count++
 	s.link_partial()
 	return s
@@ -264,19 +313,19 @@ runtime fn (s *Span) release() void {
 	if !s.all_next.is_null() {
 		s.all_next.ref().all_prev = s.all_prev
 	}
-	publish_pages(s.address(), span_size, 0)
+	publish_pages(s.start, span_size, 0)
 	span_count--
 	if empty_span_bytes() < span_cache_cap || !can_unmap_spans() {
 		s.all_next = empty_spans
 		empty_spans = unsafe.ptr_of(s)
 		empty_span_count++
 	} else {
-		retire_mapping(s.address(), span_size)
+		s.retire()
 	}
 }
 
 runtime fn span_table_bytes() u64 {
-	n := type_bucket_count * u64(unsafe.size_of<Bucket>())
+	n := type_bucket_count * u64(unsafe.size_of<Bucket>()) + span_header_bytes
 	if type_bucket_capacity > 0 {
 		n += round_up(type_bucket_capacity * bucket_entry_size, page_size)
 	}
