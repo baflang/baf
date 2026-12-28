@@ -35,12 +35,106 @@ type Route struct {
 	handler Handler
 }
 
+// The routes whose patterns start with the same segments, as a tree, so that a
+// request looks only at those that its path can match. Routes are numbers of
+// ServeMux.routes.
+type RouteNode struct {
+	literals map[str]*RouteNode
+	wild     *RouteNode
+	// Routes that end here.
+	ends     []i64
+	// Routes that end here with a multi-segment wildcard.
+	rests    []i64
+}
+
+// Returns the node for the paths that have the segment next.
+fn (n *RouteNode) child(segment PatternSegment) *RouteNode {
+	if segment.kind == .wild {
+		if n.wild == nil {
+			n.wild = new(RouteNode)
+		}
+		return n.wild
+	}
+	found := n.literals[segment.text]
+	if found == nil {
+		found = new(RouteNode)
+		if n.literals == nil {
+			n.literals = map[str]*RouteNode{}
+		}
+		n.literals[segment.text] = found
+	}
+	return found
+}
+
+fn (n *RouteNode) add(pattern *Pattern, route i64) void {
+	node := n
+	for _, segment := range pattern.segments {
+		if segment.kind == .multi {
+			node.rests = append(node.rests, route)
+			return
+		}
+		node = node.child(segment)
+	}
+	node.ends = append(node.ends, route)
+}
+
+// The search for the route of a request.
+type RouteSearch struct {
+	mux     *ServeMux
+	method  str
+	path    str
+	// The most specific route so far, or -1.
+	best    i64
+	// Methods of the routes that match except for their method.
+	allowed []str
+}
+
+// Looks at the routes below n for the path from pos on, which is the start of a
+// segment, or past the end if there are no more.
+fn (s *RouteSearch) visit(n *RouteNode, pos i64) void {
+	if pos > len(s.path) {
+		s.consider(n.ends)
+		return
+	}
+	s.consider(n.rests)
+	if n.wild == nil && n.literals == nil {
+		return
+	}
+	end := index_byte_from(s.path, '/', pos)
+	if end < 0 {
+		end = len(s.path)
+	}
+	if n.wild != nil && end > pos {
+		s.visit(n.wild, end + 1)
+	}
+	if next := n.literals[s.path[pos:end]]; next != nil {
+		s.visit(next, end + 1)
+	}
+}
+
+fn (s *RouteSearch) consider(routes []i64) void {
+	for _, i := range routes {
+		pattern := &s.mux.routes[i].pattern
+		if method_matches(pattern.method, s.method) {
+			if s.best < 0 || compare_patterns(pattern, &s.mux.routes[s.best].pattern) == .more_specific {
+				s.best = i
+			}
+		} else {
+			s.allowed = append_unique_str(s.allowed, pattern.method)
+			if pattern.method == method_get {
+				s.allowed = append_unique_str(s.allowed, method_head)
+			}
+		}
+	}
+}
+
 // A ServeMux matches HTTP methods, exact segments, single-segment wildcards
 // (`{name}`), multi-segment catch-all wildcards (`{name...}`), and trailing-slash
 // subtrees (including exact-end `{$}`). A matching `GET` route also handles
 // `HEAD`. Configure middleware and register handlers before serving requests.
 pub type ServeMux struct {
 	routes          []Route
+	tree            RouteNode
 	middleware      Handler
 	middleware_tail *MiddlewareNext
 }
@@ -337,6 +431,7 @@ fn (mux *ServeMux) register(pattern str, prefix str, handler Handler, middleware
 	if handler == nil {
 		return errors.new("http: middleware returned nil handler")
 	}
+	mux.tree.add(&parsed, len(mux.routes))
 	mux.routes = append(mux.routes, Route{pattern: parsed, handler: handler})
 	return nil
 }
@@ -402,45 +497,6 @@ fn index_byte_from(s str, c u8, start i64) i64 {
 	return -1
 }
 
-fn match_path(pat *Pattern, path str) bool {
-	if len(path) == 0 || path[0] != '/' {
-		return false
-	}
-	pos := i64(1)
-	n := len(pat.segments)
-	for i := 0; i < n; i++ {
-		seg := pat.segments[i]
-		if seg.kind == .multi {
-			return true
-		}
-		slash := index_byte_from(path, '/', pos)
-		if i < n - 1 {
-			if slash < 0 {
-				return false
-			}
-			part := path[pos:slash]
-			if seg.kind == .wild {
-				if len(part) == 0 {
-					return false
-				}
-			} else if part != seg.text {
-				return false
-			}
-			pos = slash + 1
-		} else {
-			if slash >= 0 {
-				return false
-			}
-			part := path[pos:]
-			if seg.kind == .wild {
-				return len(part) > 0
-			}
-			return part == seg.text
-		}
-	}
-	return false
-}
-
 fn extract_path_values(pat *Pattern, path str) *PathValues {
 	if pat.wild_count == 0 {
 		return nil
@@ -497,34 +553,19 @@ pub fn (mux *ServeMux) serve_http(w ResponseWriter, r *ServerRequest) void {
 }
 
 fn (mux *ServeMux) dispatch(w ResponseWriter, r *ServerRequest) void {
-	path := r.url.path
-	best_idx := i64(-1)
-	var allowed []str
-
-	for i := 0; i < len(mux.routes); i++ {
-		if !match_path(&mux.routes[i].pattern, path) {
-			continue
-		}
-		if method_matches(mux.routes[i].pattern.method, r.method) {
-			if best_idx < 0 || compare_patterns(&mux.routes[i].pattern, &mux.routes[best_idx].pattern) == .more_specific {
-				best_idx = i
-			}
-		} else {
-			pm := mux.routes[i].pattern.method
-			allowed = append_unique_str(allowed, pm)
-			if pm == method_get {
-				allowed = append_unique_str(allowed, method_head)
-			}
-		}
+	search := RouteSearch{mux: mux, method: r.method, path: r.url.path, best: -1}
+	if strings.has_prefix(search.path, "/") {
+		search.visit(&mux.tree, 1)
 	}
 
-	if best_idx >= 0 {
-		r.path_values = extract_path_values(&mux.routes[best_idx].pattern, path)
-		mux.routes[best_idx].handler.serve_http(w, r)
+	if search.best >= 0 {
+		route := &mux.routes[search.best]
+		r.path_values = extract_path_values(&route.pattern, search.path)
+		route.handler.serve_http(w, r)
 		return
 	}
 
-	if len(allowed) > 0 {
+	if allowed := search.allowed; len(allowed) > 0 {
 		slices.sort(allowed)
 		w.header().set("Allow", strings.join(allowed, ", "))
 		error(w, status_text(status_method_not_allowed), status_method_not_allowed)
