@@ -155,6 +155,17 @@ runtime fn (cache *ThreadCache) has_budget(n u64) bool {
 	return hint.likely(!stop_requested() && cache.pending_bytes + n < cache.budget)
 }
 
+runtime fn return_chain(head *unsafe.Ptr<Span>) void {
+	cur := *head
+	*head = null<Span>()
+	for !cur.is_null() {
+		next := cur.ref().partial_next
+		cur.ref().partial_next = null<Span>()
+		return_span(cur)
+		cur = next
+	}
+}
+
 // Returns a worker's spans to the heap. Runs in a pause.
 runtime fn empty_cache(cache *ThreadCache) void {
 	count_pending(cache)
@@ -169,10 +180,8 @@ runtime fn empty_cache(cache *ThreadCache) void {
 	}
 	cache.next_evicted = 0
 	for i := 0; i < class_count; i++ {
-		return_span(cache.plain_array_spans[i])
-		cache.plain_array_spans[i] = null<Span>()
-		return_span(cache.ref_array_spans[i])
-		cache.ref_array_spans[i] = null<Span>()
+		return_chain(&cache.plain_array_spans[i])
+		return_chain(&cache.ref_array_spans[i])
 	}
 }
 
@@ -185,6 +194,21 @@ runtime fn evict_if_marked(span *unsafe.Ptr<Span>) bool {
 	return true
 }
 
+runtime fn evict_marked_chain(head *unsafe.Ptr<Span>) void {
+	link := head
+	for !(*link).is_null() {
+		s := (*link).ref()
+		next := s.partial_next
+		if s.alloc_marked {
+			s.partial_next = null<Span>()
+			return_span(*link)
+			*link = next
+		} else {
+			link = &s.partial_next
+		}
+	}
+}
+
 // Returns the alloc_marked spans in a cache to the heap. The closing pause does
 // this, so that tasks reach those spans again only through the slow path,
 // which sweeps a span before handing it out.
@@ -195,8 +219,8 @@ runtime fn evict_marked_spans(cache *ThreadCache) void {
 		}
 	}
 	for i := 0; i < class_count; i++ {
-		_ = evict_if_marked(&cache.plain_array_spans[i])
-		_ = evict_if_marked(&cache.ref_array_spans[i])
+		evict_marked_chain(&cache.plain_array_spans[i])
+		evict_marked_chain(&cache.ref_array_spans[i])
 	}
 }
 
@@ -497,6 +521,46 @@ runtime fn array_cache() *ThreadCache {
 	return &main_cache
 }
 
+// Chains extra spans for large-slot array classes using partial_next, which is
+// unused while a span belongs to a worker cache. Plain arrays need no clearing,
+// so they can pull from empty_spans without delaying until after unlock_heap.
+const max_extra_array_spans u64 = 7
+
+runtime fn refill_array_chain(b *Bucket, rest unsafe.Ptr<Span>, has_refs bool, budget u64) unsafe.Ptr<Span> {
+	limit := smaller(max_extra_array_spans, budget / span_size)
+	for limit > 0 {
+		var extra *Span = nil
+		if !b.partial_head.is_null() {
+			if is_marking() || !has_pending_sweep() {
+				extra = b.take_span()
+			} else {
+				objects := live_objects
+				bytes := allocated_bytes
+				extra = b.sweep_for_span(i64(sweep_batch))
+				count_reclaimed(objects, bytes)
+			}
+		} else if !has_refs && !empty_spans.is_null() {
+			extra = new_span(b)
+		}
+		if extra == nil {
+			break
+		}
+		extra.unlink_partial()
+		if extra.has_free() {
+			extra.partial_next = rest
+			rest = unsafe.ptr_of(extra)
+			limit--
+		}
+	}
+	return rest
+}
+
+runtime fn pop_array_span(span *unsafe.Ptr<Span>, s *Span) void {
+	next := s.partial_next
+	s.partial_next = null<Span>()
+	*span = next
+}
+
 // Returns an array of count elements. Small ones without references, such as
 // strings, come from the cache right here, which is most of all arrays.
 runtime fn alloc_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64 {
@@ -513,7 +577,7 @@ runtime fn alloc_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64 {
 					addr := s.take_plain_array(n, clear)
 					cache.add_pending(u64(s.slot_size))
 					if !s.has_free() {
-						*span = null<Span>()
+						pop_array_span(span, s)
 					}
 					return addr
 				}
@@ -554,11 +618,11 @@ runtime fn alloc_any_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64
 				addr := s.take_array(desc, u64(count), n, clear)
 				cache.add_pending(u64(s.slot_size))
 				if !s.has_free() {
-					*span = null<Span>()
+					pop_array_span(span, s)
 				}
 				return addr
 			}
-			*span = null<Span>()
+			pop_array_span(span, s)
 		}
 	}
 
@@ -568,22 +632,36 @@ runtime fn alloc_any_array(desc unsafe.Ptr<TypeDesc>, count i64, clear bool) u64
 	// The worker may have changed.
 	cache = array_cache()
 	var s *Span = nil
+	rest := null<Span>()
 	span := cache.array_span(class, has_refs)
-	if !span.is_null() && span.ref().has_free() {
-		s = span.ref()
+	if !span.is_null() {
+		cur := span.ref()
+		rest = cur.partial_next
+		cur.partial_next = null<Span>()
+		if cur.has_free() {
+			s = cur
+		}
 	}
 	*span = null<Span>()
+	b := array_bucket(class, has_refs)
 	if s == nil {
-		s = array_bucket(class, has_refs).take_span()
+		s = b.take_span()
 	}
 	addr := s.take_array(desc, u64(count), n, clear)
 	live_objects++
 	allocated_bytes += u64(s.slot_size)
 	s.unlink_partial()
-	if s.has_free() {
-		*span = unsafe.ptr_of(s)
+	budget := refill_budget()
+	if baf_rt_threaded && u64(s.slot_size) >= 1024 && rest.is_null() {
+		rest = refill_array_chain(b, rest, has_refs, budget)
 	}
-	cache.budget = refill_budget()
+	if s.has_free() {
+		s.partial_next = rest
+		*span = unsafe.ptr_of(s)
+	} else {
+		*span = rest
+	}
+	cache.budget = budget
 	uncleared := take_uncleared_span()
 	unlock_heap()
 	if uncleared != 0 {
