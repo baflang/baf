@@ -184,7 +184,9 @@ runtime fn push_items(items unsafe.Ptr<MarkItem>, count i64) void {
 		count -= n
 	}
 	queue_mutex.unlock()
-	wake_waiting_marker()
+	if !atomic.load(&in_pause, atomic.relaxed) {
+		wake_waiting_marker()
+	}
 }
 
 runtime fn (b *ShadeBuffer) flush() void {
@@ -206,10 +208,11 @@ const items_per_poll i64 = 64
 const near_places i64 = 8
 const seen_places i64 = 16
 // In a smaller heap, most objects are in the caches already, and looking ahead
-// costs more than it saves. Each marker brings the caches of another CPU, up to
-// some number of them that share the largest one.
+// costs more than it saves. Compare against pointer-bearing spans and traced
+// objects rather than total allocated bytes, so large pointer-free buffers do
+// not turn prefetching on for a small graph.
 const look_ahead_bytes u64 = 8 << 20
-const look_ahead_markers u64 = 4
+const look_ahead_objects u64 = 262144
 // Parked tasks that a tracer claims at once when its queue runs dry.
 
 type Tracer struct {
@@ -379,15 +382,97 @@ runtime fn (t *Tracer) replace_seen(by SeenWord) void {
 	}
 }
 
+runtime fn (t *Tracer) mark_fast(word u64) MarkItem {
+	if word == 0 {
+		return MarkItem{}
+	}
+	start := word & ((span_size - 1) ^ all_bits)
+	entry := t.last_entry
+	if start != t.last_span {
+		entry = find_page(word)
+		if entry == 0 {
+			return MarkItem{}
+		}
+		if entry & large_tag == 0 {
+			t.last_span = start
+			t.last_entry = entry
+		} else {
+			return mark_large(entry - large_tag, word)
+		}
+	}
+	s := span_of(entry)
+	slot := entry_slot(entry, word)
+	bits := s.bits_of(slot)
+	bit := u64(1) << (slot & 63)
+	if bits.marked & bit != 0 || bits.allocated & bit == 0 || s.birth_epoch == alloc_epoch {
+		return MarkItem{}
+	}
+	if !s.is_array {
+		size := u64(s.payload_bytes)
+		if size == 0 {
+			size = 1
+		}
+		if word - s.slot_address(slot) >= size {
+			return MarkItem{}
+		}
+		if set_bits(&bits.marked, bit) & bit != 0 || !s.has_refs {
+			return MarkItem{}
+		}
+		return MarkItem{word: s.address() | slot << address_bits}
+	}
+	return mark_in(entry, word)
+}
+
+runtime fn (t *Tracer) follow_chain(item MarkItem, budget i64) i64 {
+	if item.is_large() {
+		t.trace_large(item)
+		return budget - 1
+	}
+	for budget > 0 {
+		s := item.span()
+		ref_off := s.single_ref
+		if ref_off < 0 {
+			t.trace(item)
+			return budget - 1
+		}
+		t.work++
+		budget--
+		addr := s.slot_address(item.slot())
+		next := t.mark_fast(load_slot(addr + u64(ref_off)))
+		if next.is_none() {
+			return budget
+		}
+		if next.is_large() {
+			t.push(next)
+			return budget
+		}
+		item = next
+	}
+	t.push(item)
+	return budget
+}
+
 runtime fn (t *Tracer) trace_elements(desc *TypeDesc, payload u64, begin u64, end u64) void {
 	t.work += (end - begin) * desc.ptr_count / 8
 	offsets := desc.ptr_offsets
 	refs := i64(desc.ptr_count)
-	for element := payload + begin * desc.size; begin < end; begin++ {
+	stride := desc.size
+	if refs == 1 && !t.looks_ahead {
+		off := offsets.load()
+		for element := payload + begin * stride + off; begin < end; begin++ {
+			item := t.mark_fast(load_slot(element))
+			if !item.is_none() {
+				_ = t.follow_chain(item, 16)
+			}
+			element += stride
+		}
+		return
+	}
+	for element := payload + begin * stride; begin < end; begin++ {
 		for i := 0; i < refs; i++ {
 			t.mark(load_slot(element + offsets.add(i).load()))
 		}
-		element += desc.size
+		element += stride
 	}
 }
 
@@ -407,7 +492,9 @@ runtime fn (t *Tracer) trace_large(item MarkItem) void {
 	chunk.step = step
 	chunk.push()
 	queue_mutex.unlock()
-	wake_waiting_marker()
+	if !atomic.load(&in_pause, atomic.relaxed) {
+		wake_waiting_marker()
+	}
 }
 
 runtime fn (t *Tracer) trace(item MarkItem) void {
@@ -465,8 +552,8 @@ runtime fn drain_mark_queue(in_task bool, deadline i64, max_work u64) u64 {
 	t := &tracer
 	t.in_task = in_task
 	total := u64(0)
-	is_large := look_ahead_bytes * smaller(u64(known_cpus()), look_ahead_markers)
-	t.looks_ahead = has_prefetch && atomic.load(&allocated_bytes, atomic.relaxed) > is_large
+	t.looks_ahead = has_prefetch && (atomic.load(&span_count, atomic.relaxed) * span_size > look_ahead_bytes ||
+		atomic.load(&last_work, atomic.relaxed) > look_ahead_objects)
 	for {
 		if t.count == 0 && t.looks_ahead && !t.empty_rings() {
 			continue
@@ -484,17 +571,22 @@ runtime fn drain_mark_queue(in_task bool, deadline i64, max_work u64) u64 {
 			}
 			continue
 		}
-		for i := 0; i < items_per_poll && t.count > 0; i++ {
+		for i := 0; i < items_per_poll && t.count > 0; {
 			t.count--
 			item := unsafe.ptr_of(&t.items[0]).add(t.count).load()
-			if t.looks_ahead && !item.is_large() {
-				prefetch(item.span().slot_address(item.slot()))
-				item = t.replace_near(item)
-				if item.is_none() {
-					continue
+			if t.looks_ahead {
+				i++
+				if !item.is_large() {
+					prefetch(item.span().slot_address(item.slot()))
+					item = t.replace_near(item)
+					if item.is_none() {
+						continue
+					}
 				}
+				t.trace(item)
+				continue
 			}
-			t.trace(item)
+			i = items_per_poll - t.follow_chain(item, items_per_poll - i)
 		}
 		if t.work < u64(items_per_poll) {
 			continue

@@ -19,9 +19,8 @@ const small_heap u64 = 128
 const opening_mark_ns i64 = 20000
 const closing_mark_ns i64 = 50000
 const assist_ns i64 = 500000
-// How far past the goal a task may allocate on a single CPU before it waits for
-// the markers.
-const max_overshoot u64 = 4194304
+// How far past the goal a task may allocate before it waits for the markers.
+const max_overshoot u64 = 1572864
 const forced_slice_ns i64 = 1000000
 const forced_yield_ns i64 = 10000
 
@@ -44,6 +43,7 @@ type CycleStats struct {
 var cycle CycleStats
 var last_cycle CycleStats
 var open_pause_ns u64
+var in_pause bool
 var mark_started i64
 var collections u64
 
@@ -191,11 +191,13 @@ runtime fn assist_sweep() bool {
 runtime fn begin_pause() i64 {
 	started := baf_time_monotonic_ns()
 	stop_world()
+	atomic.store(&in_pause, true, atomic.relaxed)
 	cycle.stop_ns += u64(baf_time_monotonic_ns() - started)
 	return started
 }
 
 runtime fn end_pause(started i64) void {
+	atomic.store(&in_pause, false, atomic.relaxed)
 	resume_world()
 	cycle.pause_ns += u64(baf_time_monotonic_ns() - started)
 }
@@ -242,7 +244,9 @@ runtime fn close_cycle() void {
 	reclaimed_bytes += n - allocated_bytes
 	swept_bytes = allocated_bytes
 	newborn_bytes = allocated
-	set_heap_goal(allocated_bytes)
+	if !has_pending_sweep() {
+		set_heap_goal(allocated_bytes)
+	}
 	collections++
 	cycle.collection = collections
 	cycle.retired_bytes = retired_bytes()
@@ -356,16 +360,15 @@ runtime fn assist_marking() void {
 	if work > 0 {
 		deadline := baf_time_monotonic_ns() + assist_ns
 		_ = drain_mark_queue(true, deadline, work)
-		if grown > assist_runway + max_overshoot && known_cpus() == 1 {
+		if grown > assist_runway + max_overshoot {
 			wait_for_markers(deadline)
 		}
 	}
 }
 
 // Waits until the queue is idle or has work again, for a task past the goal
-// that found none to do. Markers have all that is left then. On a single CPU they
-// wait for this thread, which would otherwise allocate without paying for the
-// rest of its time slice, long enough to triple a small heap.
+// that found none to do. Markers have all that is left then, and without
+// waiting the task could allocate far past the goal before they finish.
 runtime fn wait_for_markers(deadline i64) void {
 	for is_marking() && !stop_requested() && atomic.load(&queue_head, atomic.relaxed) == 0 &&
 		!mark_queue_idle() && baf_time_monotonic_ns() < deadline {
