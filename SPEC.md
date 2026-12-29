@@ -365,8 +365,8 @@ pub type Account struct {
 ```
 
 - The fields of an attribute struct can have the types `bool`, `str`, function types, numeric types, pointers to structs, and structs of these. The struct can be generic: `@Check<str>{...}`.
-- `@Attr{...}` or `@pkg.Attr{...}` annotations attach compile-time struct values to `struct`, `enum` and type alias declarations (generic ones included) and to `struct` fields, but not to individual enum variants. Duplicate attributes of the same type on the same target are rejected.
-- Attributes on a type alias are added to each struct field declared directly with that alias, since the alias itself names the same type as its target:
+- `@Attr{...}` or `@pkg.Attr{...}` annotations attach compile-time struct values to `struct`, `enum` and type alias declarations (generic ones included), to `struct` fields, and to non-generic methods (including non-generic methods on generic structs and enums) and their parameters, but not to individual enum variants. Duplicate attributes of the same type on the same target are rejected. Parameter attributes are declaration metadata only: they do not change the function's type, cannot be shared across grouped parameter names (`a, b T`), and are not allowed on free functions, generic methods, interface methods, `extern`, `intrinsic`, `asm`, or `attr` functions.
+- Attributes on a type alias are added to each struct field or non-variadic method parameter declared directly with that alias, since the alias itself names the same type as its target:
 
   ```baf
   @valid.Email{}
@@ -408,7 +408,7 @@ pub type Account struct {
   ```
 
   - Arguments follow the rules of an ordinary call, so variants, `{...}` literals, variadic and spread arguments work. They can use constants but not package-level variables.
-  - The function may take one type parameter. `@name(...)` sets it to the annotated type: the type of the field, the declared struct or enum, or the target of the alias. Its constraint is checked too. An ordinary call gives it explicitly, `text<str>(.req)`.
+  - The function may take one type parameter. `@name(...)` sets it to the annotated type: the type of the field or parameter, the declared struct or enum, or the target of the alias. Its constraint is checked too. An ordinary call gives it explicitly, `text<str>(.req)`.
   - `panic(message)` with a `str` rejects the use: the message is reported as a compile-time error at the annotation.
   - The function runs during the build and can call any ordinary function, including those of other packages, with pointers, maps, closures, `append` and `defer` working as at run time. A library can so check an argument with the code that uses it later:
 
@@ -467,7 +467,7 @@ pub type Account struct {
 
 - **Slices, maps, enum payloads and interface values in attributes:** `@OneOf{values: {"red", "green"}}`, `@Codes{by_name: map[str]i64{"red": 1}}` and `@Rule{limit: .max(3)}` hold constants like any other field. The array of a slice and a map are such objects too: they exist once per annotation, and can be changed at run time.
 
-- Functions take only the attributes of `std/hint`, `@source.track_caller()`, `@simd.target(...)`, which lets a function use the vector operations of `std/simd` that need processor features beyond the baseline, and `@unsafe.no_escape()`, a promise that the function keeps no copy of its reference arguments. The `std/hint` attributes guide code generation without changing behavior: `@hint.cold()` (rarely called; never inlined and placed apart from hot code), `@hint.no_inline()`, and `@hint.preserve_most()` (the function saves almost all registers, so callers keep values in registers across the call; not allowed on methods, generic or `extern` functions). `@hint.cold()` and `@hint.no_inline()` cannot be combined. The `std/hint` attributes apply only to functions. The intrinsics `hint.likely(cond)` and `hint.unlikely(cond)` return `cond` and mark which way a branch usually goes.
+- Free functions and generic methods take only the attributes of `std/hint`, `@source.track_caller()`, `@simd.target(...)`, which lets a function use the vector operations of `std/simd` that need processor features beyond the baseline, and `@unsafe.no_escape()`, a promise that the function keeps no copy of its reference arguments. Non-generic methods accept these compiler attributes (where applicable) alongside user-defined attributes. The `std/hint` attributes guide code generation without changing behavior: `@hint.cold()` (rarely called; never inlined and placed apart from hot code), `@hint.no_inline()`, and `@hint.preserve_most()` (the function saves almost all registers, so callers keep values in registers across the call; not allowed on methods, generic or `extern` functions). `@hint.cold()` and `@hint.no_inline()` cannot be combined. The `std/hint` attributes apply only to functions. The intrinsics `hint.likely(cond)` and `hint.unlikely(cond)` return `cond` and mark which way a branch usually goes.
 - `@source.track_caller()` makes each call to a function pass the call's location as a hidden argument. Inside such a function, `source.caller()` returns that location as a `source.Location` (`file`, `function`, `line`, `column`), and `panic` reports it. Elsewhere, `source.caller()` is an error, including inside closures. `source.here()` returns the location of its own call in any function. A tracked function that calls another tracked function passes on the location it received. A tracked function used as a function value or a bound method value reports where the value was made, and a tracked method called through an interface reports its own declaration. Checks the compiler inserts, such as bounds checks, report their own position. Intrinsic and `extern` functions cannot be tracked.
 
 ### 8.2 `comptime` Constructs & Builtins
@@ -484,8 +484,20 @@ pub type Account struct {
   - `v.name` (`str`) — variant name
   - `v.has_payload` (`bool`) — whether the variant carries a payload
   - `v.value` (`T`) — compile-time constant value for a unit variant (error for a payload variant)
+- **`comptime for m := range methods_of<T>() { ... }`:** Unrolls the loop over the non-generic methods of struct or enum `T` at compile time, in deterministic declaration order (also supported inside `switch`). Generic methods are skipped. For each method binding `m`:
+  - `m.name` (`str`) — method name
+  - `m.is_pub` (`bool`) — whether the method is `pub`
+  - `m.is_ptr_receiver` (`bool`) — whether the method has a pointer receiver `*T`
+  - `m.is_variadic` (`bool`) — whether the method's last parameter is variadic
+  - `m.result_count` (`i64`) — number of return values (`0` for `void`, `1` for a single return, `N` for an `N`-tuple)
+  - `m.returns_error` (`bool`) — whether the method returns `error` or a tuple ending in `error`
+  - `m.has_attr<A>()` (`bool`) — whether method `m` carries attribute `A`
+  - `m.attr<A>()` (`A`) — attribute value (or zero value if absent)
+  - `m.attrs()` — the method's user-defined attributes (excluding compiler attributes such as `@hint.*` and `@source.track_caller()`), as the range of another `comptime for`
+  - `m.Args` — a compiler-synthesized struct type whose public fields have the same names, types, and attributes as `m`'s parameters in order (usable in type positions such as `var args m.Args`, `fields_of<m.Args>()`, and `m.Args{}`)
+  - `m.call(recv, args)` — unpacks `args` (of type `m.Args` or `*m.Args`) and invokes `m` on `recv` (of type `T` or `*T`, auto-taking the address or auto-dereferencing like a normal method call), returning `m`'s actual return type(s); respects `pub` visibility
 - **`embed.file("path")`** and **`embed.dir("path")`** (package `embed`): The contents of a file (`str`), and a directory as a read-only `fs.FS` (`embed.FS`), as compile-time constants that the executable contains. The path must be a string literal and is relative to the directory of the source file. It uses slashes, and may contain `..`, but neither it nor a symbolic link may lead out of the project. A directory leaves out entries whose names start with `.`; without any files left, or with a link to a directory in it, it is a compile error, as is a path that cannot be read.
-- **`comptime for a := range f.attrs() { ... }`** and **`comptime for a := range attrs_of<T>() { ... }`:** Unroll the loop over the attributes of field `f`, or of type `T`, in declaration order (also supported inside `switch`). `attrs_of<T>()` is empty for a type without attributes, including builtins. `a` is a compile-time constant of the attribute's own type, so its fields and methods can be used directly or it can be passed to a generic function. It cannot be assigned to or have its address taken. The loop visits every attribute, whichever package declares it, so a library that supports attributes it does not know marks them with one of its own:
+- **`comptime for a := range f.attrs() { ... }`**, **`comptime for a := range m.attrs() { ... }`** and **`comptime for a := range attrs_of<T>() { ... }`:** Unroll the loop over the attributes of field `f`, method `m`, or type `T`, in declaration order (also supported inside `switch`). `attrs_of<T>()` is empty for a type without attributes, including builtins. `a` is a compile-time constant of the attribute's own type, so its fields and methods can be used directly or it can be passed to a generic function. It cannot be assigned to or have its address taken. The loop visits every attribute, whichever package declares it, so a library that supports attributes it does not know marks them with one of its own:
 
   ```baf
   pub attr type Rule struct {}

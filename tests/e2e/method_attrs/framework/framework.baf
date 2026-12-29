@@ -1,0 +1,243 @@
+import (
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+pub attr type Rule struct {}
+
+pub attr type Route struct {
+	pub method str
+	pub path   str
+}
+
+pub attr fn get(path str) Route {
+	return Route{method: "GET", path: path}
+}
+
+pub attr fn post(path str) Route {
+	return Route{method: "POST", path: path}
+}
+
+pub attr type Role struct {
+	pub name str
+}
+
+pub attr fn role(name str) Role {
+	return Role{name: name}
+}
+
+pub attr type Path struct {
+	pub key str
+}
+
+pub attr fn path(key str) Path {
+	return Path{key: key}
+}
+
+pub attr type Query struct {
+	pub key str
+}
+
+pub attr fn query(key str) Query {
+	return Query{key: key}
+}
+
+@Rule{}
+pub attr type IntRange struct {
+	pub min i64
+	pub max i64
+}
+
+pub fn (r IntRange) check(v i64) error {
+	if v < r.min || v > r.max {
+		return errors.new(fmt.sprintf("must be in [%d, %d], got %d", r.min, r.max, v))
+	}
+	return nil
+}
+
+pub attr fn int_range<T>(min i64, max i64) IntRange {
+	comptime if !is_same<T, i64>() {
+		panic("int_range only works on i64")
+	}
+	if min > max {
+		panic("min cannot exceed max")
+	}
+	return IntRange{min: min, max: max}
+}
+
+@Rule{}
+pub attr type NonEmpty struct {
+	pub min_len i64
+}
+
+pub fn (r NonEmpty) check(v str) error {
+	if len(v) < r.min_len {
+		return errors.new(fmt.sprintf("length must be >= %d", r.min_len))
+	}
+	return nil
+}
+
+pub attr fn non_empty<T>(min_len i64) NonEmpty {
+	comptime if !is_string<T>() {
+		panic("non_empty only works on str")
+	}
+	return NonEmpty{min_len: min_len}
+}
+
+@non_empty(1)
+pub type NonEmptyStr = str
+
+fn check_rule<A, V>(a A, v V) error {
+	comptime if has_attr<A, Rule>() {
+		return a.check(v)
+	}
+	return nil
+}
+
+// Validates any struct (including synthesized m.Args structs!) via fields_of<T>().
+pub fn check_all<T>(v *T) error {
+	comptime for f := range fields_of<T>() {
+		comptime for a := range f.attrs() {
+			err := check_rule(a, f.get(v))
+			if err != nil {
+				return errors.new(f.name + ": " + err.error())
+			}
+		}
+	}
+	return nil
+}
+
+pub type Request struct {
+	pub path_params map[str]str
+	pub query       map[str]str
+	pub tags        []str
+}
+
+pub type Handler struct {
+	pub route Route
+	pub name  str
+	pub meta  []str
+	pub run   fn(*Request) str
+}
+
+pub type App struct {
+	pub handlers []Handler
+}
+
+pub fn (a *App) dispatch(method str, path str, req *Request) str {
+	for _, h := range a.handlers {
+		if h.route.method == method && h.route.path == path {
+			return h.run(req)
+		}
+	}
+	return "404"
+}
+
+fn decode_value<V>(raw str, dst *V) error {
+	comptime if is_string<V>() {
+		*dst = raw
+		return nil
+	} else comptime if is_same<V, i64>() {
+		if raw == "" {
+			return nil
+		}
+		n := try strconv.atoi(raw)
+		*dst = n
+		return nil
+	} else comptime if is_same<V, []str>() {
+		if raw != "" {
+			*dst = strings.split(raw, ",")
+		}
+		return nil
+	}
+	return errors.new("unsupported param type")
+}
+
+fn format_meta<A>(a A) str {
+	comptime if is_same<A, Route>() {
+		return ""
+	} else comptime if is_same<A, Role>() {
+		return "role=" + a.name
+	} else {
+		return "custom"
+	}
+}
+
+fn format_val<V>(v V) str {
+	comptime if is_string<V>() {
+		return v
+	} else comptime if is_same<V, i64>() {
+		return strconv.itoa(v)
+	} else {
+		return "?"
+	}
+}
+
+pub fn mount<T>(app *App, ctl *T) void {
+	comptime for m := range methods_of<T>() {
+		comptime if m.is_pub && m.has_attr<Route>() {
+			route := m.attr<Route>()
+			var meta []str
+			comptime for a := range m.attrs() {
+				tag := format_meta(a)
+				if tag != "" {
+					meta = append(meta, tag)
+				}
+			}
+			app.handlers = append(app.handlers, Handler{
+				route: route,
+				name: m.name,
+				meta: meta,
+				run: (req *Request) str => {
+					var args m.Args
+					comptime for f := range fields_of<m.Args>() {
+						comptime if f.has_attr<Path>() {
+							raw := req.path_params[f.attr<Path>().key] or ""
+							err := decode_value(raw, f.ptr(&args))
+							if err != nil {
+								return "400:" + err.error()
+							}
+						} else comptime if f.has_attr<Query>() {
+							raw := req.query[f.attr<Query>().key] or ""
+							err := decode_value(raw, f.ptr(&args))
+							if err != nil {
+								return "400:" + err.error()
+							}
+						}
+					}
+					if err := check_all(&args); err != nil {
+						return "422:" + err.error()
+					}
+					comptime if m.result_count == 0 {
+						m.call(ctl, args)
+						return "204"
+					} else comptime if m.result_count == 1 && m.returns_error {
+						err := m.call(ctl, args)
+						if err != nil {
+							return "500:" + err.error()
+						}
+						return "200:ok"
+					} else comptime if m.result_count == 1 {
+						resp := m.call(ctl, args)
+						return "200:" + format_val(resp)
+					} else comptime if m.result_count == 2 && m.returns_error {
+						resp, err := m.call(ctl, args)
+						if err != nil {
+							return "500:" + err.error()
+						}
+						return "200:" + format_val(resp)
+					} else comptime if m.result_count == 3 && m.returns_error {
+						code, body, err := m.call(ctl, args)
+						if err != nil {
+							return "500:" + err.error()
+						}
+						return fmt.sprintf("%d:%s", code, body)
+					}
+					return "501"
+				},
+			})
+		}
+	}
+}

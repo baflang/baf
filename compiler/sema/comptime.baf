@@ -75,38 +75,46 @@ fn (c *Checker) for_each_item(over *syntax.ComptimeRange, name str, body fn() vo
 	switch over.kind {
 	case .field_attrs:
 		item := c.lookup_comptime(over.field)
-		if item == nil || item.is_variant {
+		if item == nil || item.kind == .variant {
 			c.error(over.span, fmt.sprintf(
-				"'%s.attrs()' requires a field bound by 'comptime for ... := range fields_of<T>()'", over.field,
+				"'%s.attrs()' requires a field or method bound by 'comptime for'", over.field,
 			))
 			return
 		}
-		if !c.can_read_attrs(item.struct_type, over.span, "attrs") {
+		if !c.can_read_attrs(item.owner_type, over.span, "attrs") {
 			return
 		}
-		attrs = item.struct_type.struct_info.fields[item.index].attrs
+		if item.kind == .method {
+			attrs = c.res.sigs[item.method].attrs
+		} else {
+			attrs = item.owner_type.struct_info.fields[item.index].attrs
+		}
 	case .type_attrs:
 		target := c.resolve(over.target_type)
 		if target == nil || !c.can_read_attrs(target, over.span, "attrs_of") {
 			return
 		}
 		attrs = c.type_attrs(target)
-	case .fields, .variants:
+	case .fields, .variants, .methods:
 		target := c.resolve(over.target_type)
 		if target == nil {
 			return
 		}
-		is_variants := over.kind == .variants
-		count := 0
-		if is_variants {
+		switch over.kind {
+		case .variants:
 			if !target.is_enum() {
 				c.error(over.target_type.span, fmt.sprintf(
 					"variants_of<T>() requires an enum type, got '%s'", target.name,
 				))
 				return
 			}
-			count = len(target.enum_info.variants)
-		} else {
+			for i := range len(target.enum_info.variants) {
+				item := &ComptimeItem{kind: .variant, owner_type: target, index: i}
+				c.comptime_items = append(c.comptime_items, map[str]*ComptimeItem{name: item})
+				body()
+				c.comptime_items = c.comptime_items[:len(c.comptime_items) - 1]
+			}
+		case .fields:
 			if !target.is_user_struct() {
 				c.error(over.target_type.span, fmt.sprintf(
 					"fields_of<T>() requires a struct type, got '%s'", target.name,
@@ -116,13 +124,34 @@ fn (c *Checker) for_each_item(over *syntax.ComptimeRange, name str, body fn() vo
 			if c.attrs_incomplete < 0 {
 				c.check_pending_attrs()
 			}
-			count = len(target.struct_info.fields)
-		}
-		for i := range count {
-			item := &ComptimeItem{struct_type: target, index: i, is_variant: is_variants}
-			c.comptime_items = append(c.comptime_items, map[str]*ComptimeItem{name: item})
-			body()
-			c.comptime_items = c.comptime_items[:len(c.comptime_items) - 1]
+			for i := range len(target.struct_info.fields) {
+				item := &ComptimeItem{kind: .field, owner_type: target, index: i}
+				c.comptime_items = append(c.comptime_items, map[str]*ComptimeItem{name: item})
+				body()
+				c.comptime_items = c.comptime_items[:len(c.comptime_items) - 1]
+			}
+		case .methods:
+			if !target.can_have_methods() {
+				c.error(over.target_type.span, fmt.sprintf(
+					"methods_of<T>() requires a struct or enum type, got '%s'", target.name,
+				))
+				return
+			}
+			if c.attrs_incomplete < 0 {
+				c.check_pending_attrs()
+			}
+			methods := target.methods()
+			for i, mname := range target.method_order() {
+				decl := methods[mname]
+				if decl == nil || c.res.sigs[decl] == nil {
+					continue
+				}
+				item := &ComptimeItem{kind: .method, owner_type: target, index: i, method: decl}
+				c.comptime_items = append(c.comptime_items, map[str]*ComptimeItem{name: item})
+				body()
+				c.comptime_items = c.comptime_items[:len(c.comptime_items) - 1]
+			}
+		default:
 		}
 		return
 	}
@@ -157,9 +186,66 @@ fn (c *Checker) comptime_value(e *syntax.Expr, value *ConstVal) *Type {
 	return value.ty
 }
 
-// Checks a property of a field or variant bound by `comptime for`, such as
-// `f.name`. Returns its type, or nil after an error. The second result is false
-// if n is something else.
+fn (k ComptimeKind) label() str {
+	switch k {
+	case .field:
+		return "field"
+	case .variant:
+		return "variant"
+	case .method:
+		return "method"
+	}
+}
+
+// Synthesizes (and caches) the argument struct type `m.Args` for a compile-time method.
+fn (c *Checker) method_args_type(item *ComptimeItem) *Type {
+	sig := c.res.sigs[item.method]
+	if sig.args_type != nil {
+		return sig.args_type
+	}
+	if c.attrs_incomplete < 0 {
+		c.check_pending_attrs()
+	}
+	name := fmt.sprintf("%s.%s.Args", item.owner_type.name, sig.name)
+	t := c.types.make_struct(sig.pkg, name, true, false)
+	info := t.struct_info
+	info.generic_args = item.owner_type.generic_args()
+	for i, p := range item.method.params {
+		if i >= len(sig.params) || sig.params[i] == nil {
+			continue
+		}
+		var attrs []AttrInstance
+		if i < len(sig.param_attrs) {
+			attrs = sig.param_attrs[i]
+		}
+		if p.name != "_" {
+			info.field_map[p.name] = len(info.fields)
+		}
+		info.fields = append(info.fields, &FieldInfo{name: p.name, ty: sig.params[i], is_public: true, attrs: attrs})
+	}
+	sig.args_type = t
+	c.res.mono_structs = append(c.res.mono_structs, MonoType{pkg: sig.pkg, ty: t})
+	return t
+}
+
+// Resolves a type accessed on a `comptime for` item, such as `m.Args`.
+fn (c *Checker) resolve_comptime_type(
+	span syntax.Span, base str, name str, args []*Type, item *ComptimeItem,
+) *Type {
+	if item.kind != .method || name != "Args" {
+		c.error(span, fmt.sprintf("compile-time %s '%s' has no type '%s'", item.kind.label(), base, name))
+		return nil
+	}
+	if len(args) > 0 {
+		c.error(span, fmt.sprintf("type '%s.%s' is not generic", base, name))
+		return nil
+	}
+	return c.method_args_type(item)
+}
+
+// Checks a property of a field, variant or method bound by `comptime for`, such as
+// `f.name` or `m.result_count`. Returns its type, or nil after an error. The second
+// result is false if n is something else.
 fn (c *Checker) check_comptime_field(n *syntax.Field, e *syntax.Expr) (*Type, bool) {
 	name := n.base.as_ident()
 	if name == "" {
@@ -169,8 +255,9 @@ fn (c *Checker) check_comptime_field(n *syntax.Field, e *syntax.Expr) (*Type, bo
 	if item == nil {
 		return nil, false
 	}
-	if item.is_variant {
-		info := item.struct_type.enum_info
+	switch item.kind {
+	case .variant:
+		info := item.owner_type.enum_info
 		variant := info.variants[item.index]
 		switch n.name {
 		case "name":
@@ -184,21 +271,50 @@ fn (c *Checker) check_comptime_field(n *syntax.Field, e *syntax.Expr) (*Type, bo
 				))
 				return nil, true
 			}
-			return c.comptime_value(e, variant_const(item.struct_type, item.index)), true
+			return c.comptime_value(e, variant_const(item.owner_type, item.index)), true
 		default:
 			c.error(e.span, fmt.sprintf("compile-time variant '%s' has no property '%s'", name, n.name))
 			return nil, true
 		}
-	}
-	field := item.struct_type.struct_info.fields[item.index]
-	switch n.name {
-	case "name":
-		return c.comptime_value(e, c.str_const(field.name)), true
-	case "is_pub":
-		return c.comptime_value(e, c.bool_const(field.is_public)), true
-	default:
-		c.error(e.span, fmt.sprintf("compile-time field '%s' has no property '%s'", name, n.name))
-		return nil, true
+	case .field:
+		field := item.owner_type.struct_info.fields[item.index]
+		switch n.name {
+		case "name":
+			return c.comptime_value(e, c.str_const(field.name)), true
+		case "is_pub":
+			return c.comptime_value(e, c.bool_const(field.is_public)), true
+		default:
+			c.error(e.span, fmt.sprintf("compile-time field '%s' has no property '%s'", name, n.name))
+			return nil, true
+		}
+	case .method:
+		sig := c.res.sigs[item.method]
+		switch n.name {
+		case "name":
+			return c.comptime_value(e, c.str_const(sig.name)), true
+		case "is_pub":
+			return c.comptime_value(e, c.bool_const(sig.is_public)), true
+		case "is_ptr_receiver":
+			return c.comptime_value(e, c.bool_const(sig.receiver != nil && sig.receiver.is_pointer())), true
+		case "is_variadic":
+			return c.comptime_value(e, c.bool_const(sig.is_variadic)), true
+		case "result_count":
+			count := i64(0)
+			if sig.result != nil && !sig.result.is_void() {
+				if sig.result.is_tuple() {
+					count = len(sig.result.tuple_elems)
+				} else {
+					count = 1
+				}
+			}
+			return c.comptime_value(e, int_const(c.types.i64_t, u64(count))), true
+		case "returns_error":
+			has_err := sig.result == c.types.error_t || c.ends_in_error(sig.result)
+			return c.comptime_value(e, c.bool_const(has_err)), true
+		default:
+			c.error(e.span, fmt.sprintf("compile-time method '%s' has no property '%s'", name, n.name))
+			return nil, true
+		}
 	}
 }
 
@@ -228,6 +344,9 @@ fn (c *Checker) check_comptime_call(n *syntax.Call, e *syntax.Expr) (*Type, bool
 	item := c.lookup_comptime(field.base.as_ident())
 	if item == nil {
 		return nil, false
+	}
+	if item.kind == .method {
+		return c.check_comptime_method_call(n, e, field, item), true
 	}
 	return c.check_field_access(n, e, field, item), true
 }
@@ -308,18 +427,14 @@ fn (c *Checker) attr_answer(e *syntax.Expr, attrs []AttrInstance, t *Type, asks_
 	return t
 }
 
-// Checks `f.has_attr<A>()` and `f.attr<A>()`.
+// Checks `f.has_attr<A>()`, `f.attr<A>()`, `m.has_attr<A>()` and `m.attr<A>()`.
 fn (c *Checker) check_field_attr(
 	n *syntax.Call, e *syntax.Expr, inst *syntax.GenericInst, field *syntax.Field, item *ComptimeItem,
 ) *Type {
 	name := field.name
-	what := "field"
-	if item.is_variant {
-		what = "variant"
-	}
-	if item.is_variant || name != "has_attr" && name != "attr" {
+	if item.kind == .variant || name != "has_attr" && name != "attr" {
 		c.error(n.callee.span, fmt.sprintf(
-			"compile-time %s '%s' has no generic method '%s'", what, field.base.as_ident(), name,
+			"compile-time %s '%s' has no generic method '%s'", item.kind.label(), field.base.as_ident(), name,
 		))
 		return nil
 	}
@@ -339,11 +454,96 @@ fn (c *Checker) check_field_attr(
 		c.error(inst.type_args[0].span, fmt.sprintf("'%s' requires an 'attr' struct type, got '%s'", name, t.name))
 		return nil
 	}
-	if !c.can_read_attrs(item.struct_type, e.span, name) {
+	if !c.can_read_attrs(item.owner_type, e.span, name) {
 		return nil
 	}
-	attrs := item.struct_type.struct_info.fields[item.index].attrs
+	var attrs []AttrInstance
+	if item.kind == .method {
+		attrs = c.res.sigs[item.method].attrs
+	} else {
+		attrs = item.owner_type.struct_info.fields[item.index].attrs
+	}
 	return c.attr_answer(e, attrs, t, name == "has_attr")
+}
+
+// Checks `m.call(recv, args)` for a compile-time method bound by `methods_of<T>()`.
+fn (c *Checker) check_comptime_method_call(
+	n *syntax.Call, e *syntax.Expr, field *syntax.Field, item *ComptimeItem,
+) *Type {
+	base := field.base.as_ident()
+	if field.name != "call" {
+		c.error(n.callee.span, fmt.sprintf("compile-time method '%s' has no method '%s'", base, field.name))
+		return nil
+	}
+	if n.is_spread {
+		c.spread_checked[n] = true
+		c.error(n.args[len(n.args) - 1].span, fmt.sprintf("cannot use '...' in '%s.call'", base))
+		return nil
+	}
+	if len(n.args) != 2 {
+		c.error(e.span, fmt.sprintf("'%s.call' expects 2 arguments (receiver, args), got %d", base, len(n.args)))
+		return nil
+	}
+	sig := c.res.sigs[item.method]
+	if sig == nil || sig.receiver == nil {
+		return nil
+	}
+	for _, pt := range sig.params {
+		if pt == nil {
+			return nil
+		}
+	}
+	what := "struct"
+	if item.owner_type.is_enum() {
+		what = "enum"
+	}
+	if sig.pkg != c.pkg && !sig.is_public {
+		c.error(e.span, fmt.sprintf(
+			"cannot call private method '%s' on %s '%s'", sig.name, what, item.owner_type.name,
+		))
+		return nil
+	}
+	recv := c.check_expr(n.args[0], nil)
+	if recv == nil {
+		return nil
+	}
+	owner := item.owner_type
+	ptr_owner := c.types.pointer_to(owner)
+	call := ResolvedCall{kind: .comptime_method, func: item.method}
+	if recv != owner && recv != ptr_owner {
+		c.error(n.args[0].span, fmt.sprintf(
+			"'%s.call' expects receiver of type '%s' or '%s', got '%s'", base, owner.name, ptr_owner.name, recv.name,
+		))
+		return nil
+	}
+	if sig.receiver.is_pointer() && !recv.is_pointer() {
+		if !c.is_addressable(n.args[0]) {
+			c.error(n.args[0].span, fmt.sprintf(
+				"cannot call pointer method '%s' on non-addressable value", sig.name,
+			))
+			return nil
+		}
+		call.auto_addr = true
+		c.note_address_taken(n.args[0])
+	} else if !sig.receiver.is_pointer() && recv.is_pointer() {
+		call.auto_deref = true
+	}
+	args_ty := c.method_args_type(item)
+	ptr_args := c.types.pointer_to(args_ty)
+	arg := c.check_expr(n.args[1], args_ty)
+	if arg == nil {
+		return nil
+	}
+	if arg == ptr_args {
+		call.args_deref = true
+	} else if arg != args_ty {
+		c.error(n.args[1].span, fmt.sprintf(
+			"'%s.call' expects arguments of type '%s' or '%s', got '%s'", base, args_ty.name, ptr_args.name, arg.name,
+		))
+		return nil
+	}
+	call.ty = args_ty
+	return c.resolved(n, call, sig.result)
 }
 
 // Checks `f.get(x)` and `f.ptr(x)`.
@@ -351,12 +551,10 @@ fn (c *Checker) check_field_access(
 	n *syntax.Call, e *syntax.Expr, field *syntax.Field, item *ComptimeItem,
 ) *Type {
 	base := field.base.as_ident()
-	what := "field"
-	if item.is_variant {
-		what = "variant"
-	}
-	if item.is_variant || field.name != "get" && field.name != "ptr" {
-		c.error(n.callee.span, fmt.sprintf("compile-time %s '%s' has no method '%s'", what, base, field.name))
+	if item.kind != .field || field.name != "get" && field.name != "ptr" {
+		c.error(n.callee.span, fmt.sprintf(
+			"compile-time %s '%s' has no method '%s'", item.kind.label(), base, field.name,
+		))
 		return nil
 	}
 	if len(n.args) != 1 {
@@ -364,7 +562,7 @@ fn (c *Checker) check_field_access(
 		return nil
 	}
 	is_pointer := field.name == "ptr"
-	info := item.struct_type.struct_info
+	info := item.owner_type.struct_info
 	f := info.fields[item.index]
 	if info.pkg != c.pkg && !f.is_public {
 		c.error(e.span, fmt.sprintf("cannot access private field '%s' of struct '%s'", f.name, info.name))
@@ -374,8 +572,8 @@ fn (c *Checker) check_field_access(
 	if arg == nil {
 		return nil
 	}
-	pointer := c.types.pointer_to(item.struct_type)
-	if arg == item.struct_type {
+	pointer := c.types.pointer_to(item.owner_type)
+	if arg == item.owner_type {
 		if is_pointer {
 			if !c.is_addressable(n.args[0]) {
 				c.error(n.args[0].span, "cannot take address of non-addressable struct value in 'ptr'")
@@ -385,7 +583,7 @@ fn (c *Checker) check_field_access(
 		}
 	} else if arg != pointer {
 		c.error(n.args[0].span, fmt.sprintf(
-			"'%s.%s' expects '%s' or '%s', got '%s'", base, field.name, item.struct_type.name, pointer.name, arg.name,
+			"'%s.%s' expects '%s' or '%s', got '%s'", base, field.name, item.owner_type.name, pointer.name, arg.name,
 		))
 		return nil
 	}
@@ -396,7 +594,7 @@ fn (c *Checker) check_field_access(
 		return nil
 	}
 	c.res.comptime_fields[e] = &ComptimeFieldAccess{
-		struct_type: item.struct_type, index: item.index, is_pointer: is_pointer, auto_deref: arg == pointer,
+		struct_type: item.owner_type, index: item.index, is_pointer: is_pointer, auto_deref: arg == pointer,
 	}
 	if is_pointer {
 		return c.types.pointer_to(f.ty)
