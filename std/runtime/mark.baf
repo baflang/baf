@@ -42,7 +42,8 @@ runtime fn mark_in(entry u64, word u64) MarkItem {
 	// Most references are to objects that are marked already, so look at that first.
 	bits := s.bits_of(slot)
 	bit := u64(1) << (slot & 63)
-	if bits.marked & bit != 0 || bits.allocated & bit == 0 || s.birth_epoch == alloc_epoch {
+	marked := atomic.load(&bits.marked, atomic.relaxed)
+	if marked & bit != 0 || bits.allocated & bit == 0 || s.birth_epoch == alloc_epoch {
 		return MarkItem{}
 	}
 	item := MarkItem{word: s.address() | slot << address_bits}
@@ -51,7 +52,7 @@ runtime fn mark_in(entry u64, word u64) MarkItem {
 		if size == 0 {
 			size = 1
 		}
-		if word - s.slot_address(slot) >= size || !s.claim(slot) || !s.has_refs {
+		if word - s.slot_address(slot) >= size || !claim_bit(bits, marked, bit) || !s.has_refs {
 			return MarkItem{}
 		}
 		return item
@@ -60,7 +61,7 @@ runtime fn mark_in(entry u64, word u64) MarkItem {
 		// Without a header, any address in the slot counts as in the array. One
 		// just past the end of the slot before also lands here, and keeps this
 		// array alive for no reason. Nothing can read through it.
-		_ = s.claim(slot)
+		_ = claim_bit(bits, marked, bit)
 		return MarkItem{}
 	}
 	start := s.slot_address(slot)
@@ -73,10 +74,17 @@ runtime fn mark_in(entry u64, word u64) MarkItem {
 	if !header.desc.is_null() {
 		size = header.desc.ref().size * header.count
 	}
-	if offset >= array_header_size + larger(size, 1) || !s.claim(slot) || size == 0 {
+	if offset >= array_header_size + larger(size, 1) || !claim_bit(bits, marked, bit) || size == 0 {
 		return MarkItem{}
 	}
 	return item
+}
+
+// Marks bit using the already-loaded word first, falling back to set_bits only
+// on contention. Returns false if the bit was already set.
+runtime fn claim_bit(bits *SlotBits, marked u64, bit u64) bool {
+	return atomic.compare_and_swap(&bits.marked, marked, marked | bit, atomic.relaxed, atomic.relaxed) ||
+		set_bits(&bits.marked, bit) & bit == 0
 }
 
 @hint.no_inline()
@@ -382,6 +390,7 @@ runtime fn (t *Tracer) replace_seen(by SeenWord) void {
 	}
 }
 
+@InlineHint{}
 runtime fn (t *Tracer) mark_fast(word u64) MarkItem {
 	if word == 0 {
 		return MarkItem{}
@@ -404,7 +413,8 @@ runtime fn (t *Tracer) mark_fast(word u64) MarkItem {
 	slot := entry_slot(entry, word)
 	bits := s.bits_of(slot)
 	bit := u64(1) << (slot & 63)
-	if bits.marked & bit != 0 || bits.allocated & bit == 0 || s.birth_epoch == alloc_epoch {
+	marked := atomic.load(&bits.marked, atomic.relaxed)
+	if marked & bit != 0 || bits.allocated & bit == 0 || s.birth_epoch == alloc_epoch {
 		return MarkItem{}
 	}
 	if !s.is_array {
@@ -415,7 +425,7 @@ runtime fn (t *Tracer) mark_fast(word u64) MarkItem {
 		if word - s.slot_address(slot) >= size {
 			return MarkItem{}
 		}
-		if set_bits(&bits.marked, bit) & bit != 0 || !s.has_refs {
+		if !claim_bit(bits, marked, bit) || !s.has_refs {
 			return MarkItem{}
 		}
 		return MarkItem{word: s.address() | slot << address_bits}

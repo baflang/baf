@@ -553,8 +553,169 @@ fn merge_slots(func *ir.Value, c *ir.Context, a *Aliases, count i64) bool {
 	return is_changed
 }
 
-// Removes the write barriers for what turned out to be variables on the stack.
-fn remove_stack_barriers(func *ir.Value, barrier *ir.Value) bool {
+// Reports whether v is a fresh allocation whose bytes at offset >= 0 start as zero.
+fn is_fresh_zero_alloc(v *ir.Value, a *Aliases) bool {
+	if v.is_op(.phi) {
+		return v.has_metadata(a.fresh)
+	}
+	if !v.is_op(.call) || !v.called().is_function() {
+		return false
+	}
+	switch v.called().name() {
+	case "baf_gc_alloc", "baf_gc_alloc_slow", "baf_gc_alloc_array":
+		return true
+	default:
+		return false
+	}
+}
+
+// Collects instructions using ptr (or a GEP of it) that either escape the
+// address or may write non-zero/unknown bytes overlapping [from, to).
+fn collect_barrier_hazards(
+	obj *ir.Value, ptr *ir.Value, barrier *ir.Value, from i64, to i64, depth i64, bad map[*ir.Value]bool,
+) bool {
+	if depth > 6 {
+		return false
+	}
+	for use := ptr.first_use(); use != nil; use = use.next() {
+		inst := use.user()
+		if !inst.is_instruction() {
+			return false
+		}
+		switch inst.opcode() {
+		case .load, .icmp:
+		case .gep:
+			if use.index() != 0 {
+				bad[inst] = true
+				continue
+			}
+			if !collect_barrier_hazards(obj, inst, barrier, from, to, depth + 1, bad) {
+				return false
+			}
+		case .store:
+			if use.index() == 0 || !inst.is_simple() {
+				bad[inst] = true
+				continue
+			}
+			if inst.operand(0).is_zero() {
+				continue
+			}
+			p := place_of(inst.operand(1), i64(inst.operand(0).ty().size()))
+			if p.base != obj || p.is_any || p.index != nil || p.offset < to && from < p.offset + p.size {
+				bad[inst] = true
+			}
+		case .call:
+			if inst.called() == barrier {
+				continue
+			}
+			switch inst.called_intrinsic() {
+			case ir.id_lifetime_start, ir.id_lifetime_end, ir.id_fake_use:
+			case ir.id_memset:
+				if use.index() != 0 {
+					bad[inst] = true
+					continue
+				}
+				if inst.operand(1).is_zero() && inst.operand(3).is_zero() {
+					continue
+				}
+				size := -1
+				if inst.operand(2).is_const_int() {
+					size = inst.operand(2).int_value()
+				}
+				p := place_of(inst.operand(0), size)
+				if p.base != obj || p.is_any || p.index != nil || size < 0 || p.offset < to && from < p.offset + size {
+					bad[inst] = true
+				}
+			case ir.id_memcpy, ir.id_memmove:
+				if use.index() == 1 {
+					continue
+				}
+				bad[inst] = true
+			default:
+				bad[inst] = true
+			}
+		default:
+			bad[inst] = true
+		}
+	}
+	return true
+}
+
+// Reports whether bytes [from, to) of a freshly allocated zeroed object are
+// guaranteed to still hold zero when barrier_call executes.
+fn is_zero_before_barrier(obj *ir.Value, barrier_call *ir.Value, barrier *ir.Value, from i64, to i64) bool {
+	if from < 0 || to < from {
+		return false
+	}
+	if from == to {
+		return true
+	}
+	bad := map[*ir.Value]bool{}
+	if !collect_barrier_hazards(obj, obj, barrier, from, to, 0, bad) {
+		return false
+	}
+	if obj.is_op(.phi) {
+		for phi := obj.inst_block().first(); phi != nil && phi.is_op(.phi); phi = phi.next_inst() {
+			if bad[phi] {
+				return false
+			}
+		}
+	}
+	block := barrier_call.inst_block()
+	for at := barrier_call.prev_inst(); at != nil; at = at.prev_inst() {
+		if at == obj {
+			return true
+		}
+		if bad[at] {
+			return false
+		}
+	}
+	visited := map[*ir.Block]bool{}
+	var work []*ir.Block
+	for _, pred := range block.predecessors() {
+		if !visited[pred] {
+			visited[pred] = true
+			work = append(work, pred)
+		}
+	}
+	if len(work) == 0 {
+		return false
+	}
+	for i := 0; i < len(work); i++ {
+		if len(visited) > 64 {
+			return false
+		}
+		cur := work[i]
+		found_obj := false
+		for at := cur.last(); at != nil; at = at.prev_inst() {
+			if at == obj {
+				found_obj = true
+				break
+			}
+			if bad[at] {
+				return false
+			}
+		}
+		if found_obj {
+			continue
+		}
+		preds := cur.predecessors()
+		if len(preds) == 0 {
+			return false
+		}
+		for _, pred := range preds {
+			if !visited[pred] {
+				visited[pred] = true
+				work = append(work, pred)
+			}
+		}
+	}
+	return true
+}
+
+// Removes write barriers for stack slots, globals, return slots, and fields of
+// fresh zeroed allocations that are still provably zero.
+fn remove_stack_barriers(func *ir.Value, barrier *ir.Value, a *Aliases) bool {
 	if barrier == nil {
 		return false
 	}
@@ -563,7 +724,18 @@ fn remove_stack_barriers(func *ir.Value, barrier *ir.Value) bool {
 		var next *ir.Value = nil
 		for inst := block.first(); inst != nil; inst = next {
 			next = inst.next_inst()
-			if inst.is_op(.call) && inst.called() == barrier && place_of(inst.operand(0), 0).base.is_op(.alloca) {
+			if !inst.is_op(.call) || inst.called() != barrier {
+				continue
+			}
+			p := place_of(inst.operand(0), 0)
+			base := p.base
+			drop := base.is_op(.alloca) || base.is_global_variable() ||
+				base.is_argument() && func.param_has_attr(base.param_index(), a.sret)
+			if !drop && !p.is_any && p.index == nil && inst.operand(1).is_const_int() &&
+				is_fresh_zero_alloc(base, a) {
+				drop = is_zero_before_barrier(base, inst, barrier, p.offset, p.offset + inst.operand(1).int_value())
+			}
+			if drop {
 				inst.erase()
 				is_changed = true
 			}

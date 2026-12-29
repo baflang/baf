@@ -255,6 +255,22 @@ fn (x *X86) binary(s *Selector, v *ir.Value, to i64) void {
 				s.add(&Inst{op: x_neg, size: size, dst: to})
 				return
 			}
+			if !x.has_lzcnt && size >= 4 && v.ty().int_width() == size * 8 && s.is_inner(b) &&
+				b.is_op(.call) && b.called_intrinsic() == ir.id_ctlz &&
+				b.operand(1).is_const_int() && !b.operand(1).is_zero() {
+				if value, ok := s.constant_bits(a, 0); ok && value == size * 8 - 1 {
+					s.add(&Inst{op: x_bsr, size: size, dst: to, b: s.use(b.operand(0))})
+					return
+				}
+			}
+		}
+		if op == .xor && !x.has_lzcnt && size >= 4 && v.ty().int_width() == size * 8 && s.is_inner(a) &&
+			a.is_op(.call) && a.called_intrinsic() == ir.id_ctlz &&
+			a.operand(1).is_const_int() && !a.operand(1).is_zero() {
+			if value, ok := s.constant_bits(b, 0); ok && value == size * 8 - 1 {
+				s.add(&Inst{op: x_bsr, size: size, dst: to, b: s.use(a.operand(0))})
+				return
+			}
 		}
 		if op == .xor && v.ty().int_width() > 1 {
 			if value, ok := s.constant_bits(b, 0); ok && value == -1 {
@@ -985,6 +1001,130 @@ pub fn (x *X86) prepare(f *MFunc) void {
 		if out != nil {
 			block.insts = out
 		}
+		x.share_vector_zeros(block)
+		x.fold_setcc_branch(block)
+	}
+}
+
+// Reuses one zero vector register across nearby 16-byte zero stores.
+fn (x *X86) share_vector_zeros(block *MBlock) void {
+	zero := i64(0)
+	started := 0
+	dropped := false
+	for i, inst := range block.insts {
+		if inst.kills != 0 || i - started > most_zero_distance {
+			zero = 0
+		}
+		if inst.op != op_constant || inst.size != 16 || !inst.has_imm || inst.imm != 0 {
+			continue
+		}
+		if zero == 0 {
+			zero = inst.dst
+			started = i
+			continue
+		}
+		old := inst.dst
+		can_replace := false
+		for j := i + 1; j < len(block.insts); j++ {
+			other := block.insts[j]
+			if other.dst == old {
+				break
+			}
+			uses_old := other.a == old || other.b == old || other.base == old || other.index == old
+			if uses_old {
+				if other.op != op_store_vector || other.a != old || j - started > most_zero_distance {
+					can_replace = false
+					break
+				}
+				can_replace = true
+			}
+			if other.kills != 0 {
+				for k := j + 1; k < len(block.insts); k++ {
+					after := block.insts[k]
+					if after.a == old || after.b == old || after.base == old || after.index == old {
+						can_replace = false
+						break
+					}
+				}
+				break
+			}
+		}
+		if !can_replace {
+			continue
+		}
+		for j := i + 1; j < len(block.insts); j++ {
+			other := block.insts[j]
+			if other.op == op_store_vector && other.a == old {
+				other.a = zero
+			}
+		}
+		inst.op = op_none
+		dropped = true
+	}
+	if dropped {
+		kept := block.insts[:0]
+		for _, inst := range block.insts {
+			if inst.op != op_none {
+				kept = append(kept, inst)
+			}
+		}
+		block.insts = kept
+	}
+}
+
+fn preserves_x86_flags(inst *Inst) bool {
+	if inst.kills != 0 {
+		return false
+	}
+	switch inst.op {
+	case op_none, op_copy, op_use, op_reload, op_spill, op_constant, op_address,
+		op_load, op_load_signed, op_load_vector, op_store, op_store_vector, op_zext, op_sext:
+		return true
+	default:
+		return false
+	}
+}
+
+// Folds setcc -> [zext] -> test -> branch into a direct conditional branch on
+// the original flags; drop_unused then removes the dead setcc and zext.
+fn (x *X86) fold_setcc_branch(block *MBlock) void {
+	n := len(block.insts)
+	if n < 3 {
+		return
+	}
+	br := block.insts[n - 1]
+	if br.op != op_branch || br.cond != cc_equal && br.cond != cc_not_equal {
+		return
+	}
+	test := block.insts[n - 2]
+	if test.op != x_test || test.a != test.b || test.is_mem || test.has_imm || test.a == 0 {
+		return
+	}
+	reg := test.a
+	need_byte := test.size != 1
+	for j := n - 3; j >= 0; j-- {
+		inst := block.insts[j]
+		if inst.op == x_setcc && inst.dst == reg && !need_byte && inst.cond < 16 {
+			cc := inst.cond
+			if br.cond == cc_equal {
+				cc = inverse_condition(cc)
+			}
+			br.cond = cc
+			block.insts[n - 2] = br
+			block.insts = block.insts[:n - 1]
+			return
+		}
+		if !preserves_x86_flags(inst) {
+			return
+		}
+		if inst.op == op_copy && inst.dst == reg {
+			reg = inst.a
+		} else if inst.op == op_zext && inst.size == 1 && !inst.is_mem && inst.dst == reg {
+			reg = inst.b
+			need_byte = false
+		} else if inst.dst == reg {
+			return
+		}
 	}
 }
 
@@ -1208,6 +1348,14 @@ pub fn (x *X86) vector_constant(s *Selector, v *ir.Value) i64 {
 	return r
 }
 
+fn (x *X86) can_fold_vector(s *Selector, v *ir.Value, size i64, op i64) bool {
+	if (size < 16 || v.is_op(.load) && v.align() >= 16 || x.has_avx2 && !(op >= v_sha256rnds2 && op <= v_sha256msg2)) &&
+		s.can_fold_load(v) && !s.keeps_loads {
+		return true
+	}
+	return v.is_const_real() && !v.is_zero() || size == 16 && v.is_constant() && !v.is_zero() && !v.is_undef()
+}
+
 fn (x *X86) vector_binary(s *Selector, v *ir.Value, to i64) void {
 	t := v.ty()
 	bits := t.elem().size() * 8
@@ -1269,8 +1417,13 @@ fn (x *X86) vector_binary(s *Selector, v *ir.Value, to i64) void {
 	default:
 		panic("an operation on vectors")
 	}
-	first := s.use(v.operand(0))
-	inst := x.vector_operand(s, &Inst{op: op, size: size, dst: to}, v.operand(1))
+	a := v.operand(0)
+	b := v.operand(1)
+	if is_commutative(v.opcode()) && x.can_fold_vector(s, a, size, op) && !x.can_fold_vector(s, b, size, op) {
+		a, b = b, a
+	}
+	first := s.use(a)
+	inst := x.vector_operand(s, &Inst{op: op, size: size, dst: to}, b)
 	s.copy(to, first)
 	s.add(inst)
 }

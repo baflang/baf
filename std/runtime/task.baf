@@ -124,23 +124,26 @@ var workers_mutex Mutex
 // How many workers run tasks at once.
 var target_workers i64
 // Workers that are not in a blocking system call.
-var unblocked_workers i64
+var unblocked_workers SignedCounter
 
 var tasks_mutex Mutex
 // Every task, including finished ones that wait for reuse.
 var all_tasks unsafe.Ptr<Task>
 
-var shared_mutex Mutex
-// Ready tasks that any worker can take.
-var shared_tasks TaskList
+type TaskPool struct {
+	mutex Mutex
+	tasks TaskList
+	pad   [4]u64
+}
 
-var free_tasks_mutex Mutex
-var free_tasks TaskList
+// Ready tasks that any worker can take.
+var shared_pool TaskPool
+var free_task_pool TaskPool
 
 // The task that waits for all others to finish.
 var drain_mutex Mutex
 var drain_waiter unsafe.Ptr<Task>
-var is_draining i32
+var is_draining Flag
 
 runtime fn current_worker() *Worker {
 	return unsafe.ref_from<Worker>(thread_word(0))
@@ -212,13 +215,13 @@ runtime fn (list *TaskList) append(other *TaskList) void {
 }
 
 runtime fn share_tasks(list *TaskList) void {
-	shared_mutex.lock()
-	shared_tasks.append(list)
-	shared_mutex.unlock()
+	shared_pool.mutex.lock()
+	shared_pool.tasks.append(list)
+	shared_pool.mutex.unlock()
 }
 
 runtime fn has_shared_tasks() bool {
-	return atomic.load(&shared_tasks.count, atomic.seq_cst) > 0
+	return atomic.load(&shared_pool.tasks.count, atomic.seq_cst) > 0
 }
 
 runtime fn (w *Worker) slot(index u32) *u64 {
@@ -326,22 +329,22 @@ runtime fn (w *Worker) steal_from(victim *Worker) *Task {
 
 // Takes one of the shared tasks and queues this worker's part of the rest.
 runtime fn (w *Worker) take_shared() *Task {
-	if atomic.load(&shared_tasks.count, atomic.acquire) == 0 {
+	if atomic.load(&shared_pool.tasks.count, atomic.acquire) == 0 {
 		return nil
 	}
-	shared_mutex.lock()
-	first := shared_tasks.take()
+	shared_pool.mutex.lock()
+	first := shared_pool.tasks.take()
 	n := i64(31)
-	if target_workers > 1 && shared_tasks.count / target_workers < n {
-		n = shared_tasks.count / target_workers
+	if target_workers > 1 && shared_pool.tasks.count / target_workers < n {
+		n = shared_pool.tasks.count / target_workers
 	}
-	for ; n > 0 && !shared_tasks.head.is_null(); n-- {
+	for ; n > 0 && !shared_pool.tasks.head.is_null(); n-- {
 		if atomic.load(&w.queue_tail, atomic.relaxed) - atomic.load(&w.queue_head, atomic.acquire) >= queue_capacity {
 			break
 		}
-		_ = w.push(shared_tasks.take())
+		_ = w.push(shared_pool.tasks.take())
 	}
-	shared_mutex.unlock()
+	shared_pool.mutex.unlock()
 	return first
 }
 
@@ -365,19 +368,20 @@ runtime fn wake_for_ready_task() void {
 		return
 	}
 	can_start := atomic.load(&worker_count, atomic.relaxed) < target_workers
-	if !can_start && atomic.load(&idle_count, atomic.relaxed) == 0 && atomic.load(&is_polling, atomic.relaxed) == 0 {
+	if !can_start && atomic.load(&idle_pool.count, atomic.relaxed) == 0 &&
+		atomic.load(&is_polling.value, atomic.relaxed) == 0 {
 		return
 	}
 	atomic.fence(atomic.seq_cst)
-	if can_start || atomic.load(&spinning_workers, atomic.seq_cst) == 0 && has_sleeping_worker() {
+	if can_start || atomic.load(&spinning_workers.value, atomic.seq_cst) == 0 && has_sleeping_worker() {
 		wake_worker(false)
 	}
 }
 
 // Whether an idle worker is parked, or polls and was not woken yet.
 runtime fn has_sleeping_worker() bool {
-	return atomic.load(&idle_count, atomic.relaxed) > 0 ||
-		atomic.load(&is_polling, atomic.relaxed) != 0 && atomic.load(&poll_wake_pending, atomic.relaxed) == 0
+	return atomic.load(&idle_pool.count, atomic.relaxed) > 0 ||
+		atomic.load(&is_polling.value, atomic.relaxed) != 0 && atomic.load(&poll_wake_pending, atomic.relaxed) == 0
 }
 
 runtime fn make_all_ready(list *TaskList) void {
@@ -450,12 +454,12 @@ runtime fn (t *Task) reset() void {
 // Takes a finished task for reuse, or returns nil.
 runtime fn (w *Worker) take_free_task() *Task {
 	if w.free_tasks.is_null() {
-		if atomic.load(&free_tasks.count, atomic.relaxed) == 0 {
+		if atomic.load(&free_task_pool.tasks.count, atomic.relaxed) == 0 {
 			return nil
 		}
-		free_tasks_mutex.lock()
+		free_task_pool.mutex.lock()
 		for w.free_task_count < free_task_batch {
-			t := free_tasks.take()
+			t := free_task_pool.tasks.take()
 			if t == nil {
 				break
 			}
@@ -463,7 +467,7 @@ runtime fn (w *Worker) take_free_task() *Task {
 			w.free_tasks = unsafe.ptr_of(t)
 			w.free_task_count++
 		}
-		free_tasks_mutex.unlock()
+		free_task_pool.mutex.unlock()
 		if w.free_tasks.is_null() {
 			return nil
 		}
@@ -517,18 +521,18 @@ runtime fn (w *Worker) destroy_task(t *Task) void {
 runtime fn (w *Worker) recycle_task(t *Task) void {
 	if w.free_task_count >= worker_free_tasks {
 		var excess TaskList
-		free_tasks_mutex.lock()
+		free_task_pool.mutex.lock()
 		for i := 0; i < free_task_batch; i++ {
 			old := w.free_tasks.ref()
 			w.free_tasks = old.next
 			w.free_task_count--
-			if free_tasks.count < shared_free_tasks {
-				free_tasks.add(old)
+			if free_task_pool.tasks.count < shared_free_tasks {
+				free_task_pool.tasks.add(old)
 			} else {
 				excess.add(old)
 			}
 		}
-		free_tasks_mutex.unlock()
+		free_task_pool.mutex.unlock()
 		for old := excess.take(); old != nil; old = excess.take() {
 			w.destroy_task(old)
 		}
@@ -548,7 +552,7 @@ runtime fn count_live_tasks() i64 {
 
 // Wakes the task that drains if no other is left.
 runtime fn check_drained() void {
-	if hint.likely(atomic.load(&is_draining, atomic.seq_cst) == 0) {
+	if hint.likely(atomic.load(&is_draining.value, atomic.seq_cst) == 0) {
 		return
 	}
 	drain_mutex.lock()
@@ -658,11 +662,11 @@ extern runtime fn baf_task_spawn_child(runner *u8, scope *u8, code *u8, env *u8,
 
 // Waits until every other task has finished.
 extern runtime fn baf_task_drain() void {
-	atomic.store(&is_draining, 1, atomic.seq_cst)
+	atomic.store(&is_draining.value, 1, atomic.seq_cst)
 	for count_live_tasks() > 1 {
 		park(unsafe.func_addr(after_drain), 0)
 	}
-	atomic.store(&is_draining, 0, atomic.release)
+	atomic.store(&is_draining.value, 0, atomic.release)
 }
 
 // Returns the newest local binding of the running task.
@@ -713,7 +717,7 @@ extern runtime fn baf_task_init(roots *u8, count i64) void {
 	w.scheduler_sp = new_context(stack + worker_stack_size, unsafe.func_addr(run_main_scheduler))
 	workers[0] = w.self
 	worker_count = 1
-	unblocked_workers = 1
+	unblocked_workers.value = 1
 	target_workers = cpu_count()
 	if target_workers > max_task_threads {
 		target_workers = max_task_threads

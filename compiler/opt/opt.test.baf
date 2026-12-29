@@ -605,3 +605,110 @@ fn test_small_functions_go_into_themselves_once(t *testing.T) void {
 	t.assert(strings.contains(text, "-2"), text)
 	t.assert(!strings.contains(text, ".once"), text)
 }
+
+fn test_large_zero_aggregate_store_uses_memset(t *testing.T) void {
+	c := new_case(64)
+	arr_t := ir.array_type(c.i64_t, 16)
+	c.b.store(arr_t.zero(), c.func.param(0))
+	c.b.ret(c.i64_t.int(0))
+	text := c.optimized()
+	t.assert(strings.contains(text, "@llvm.memset"), text)
+	t.assert(!strings.contains(text, "store [16 x i64]"), text)
+}
+
+fn test_expect_does_not_block_jump_threading(t *testing.T) void {
+	c := new_case(64)
+	i1_t := c.c.int_type(1)
+	expect := c.mod.intrinsic_func("llvm.expect", []*ir.Type{i1_t})
+	left := c.c.add_block(c.func, "left")
+	right := c.c.add_block(c.func, "right")
+	mid := c.c.add_block(c.func, "mid")
+	yes := c.c.add_block(c.func, "yes")
+	no := c.c.add_block(c.func, "no")
+
+	c.b.cond_br(c.b.icmp(.eq, c.func.param(1), c.i64_t.int(0), ""), left, right)
+	c.b.at_end(left)
+	c.b.br(mid)
+	c.b.at_end(right)
+	c.b.br(mid)
+	c.b.at_end(mid)
+	flag := c.b.phi(i1_t, "")
+	flag.add_incoming(i1_t.uint(1), left)
+	flag.add_incoming(c.b.icmp(.ne, c.func.param(2), c.i64_t.int(0), ""), right)
+	hinted := c.b.call(expect, []*ir.Value{flag, i1_t.uint(1)}, "")
+	c.b.cond_br(hinted, yes, no)
+	c.b.at_end(yes)
+	c.b.ret(c.i64_t.int(1))
+	c.b.at_end(no)
+	c.b.ret(c.i64_t.int(2))
+
+	text := c.optimized()
+	t.assert(!strings.contains(text, "phi i1"), text)
+}
+
+fn test_ctlz_and_cttz_mark_nonzero_as_poison(t *testing.T) void {
+	c := new_case(64)
+	i1_t := c.c.int_type(1)
+	ctlz := c.mod.intrinsic_func("llvm.ctlz", []*ir.Type{c.i64_t})
+	cttz := c.mod.intrinsic_func("llvm.cttz", []*ir.Type{c.i64_t})
+	nz := c.b.or_of(c.func.param(1), c.i64_t.int(1), "")
+	a := c.b.call(ctlz, []*ir.Value{nz, i1_t.uint(0)}, "")
+	b := c.b.call(cttz, []*ir.Value{nz, i1_t.uint(0)}, "")
+	c.b.ret(c.b.add(a, b, ""))
+	text := c.optimized()
+	t.assert(strings.contains(text, "@llvm.ctlz.i64") && !strings.contains(text, "i1 false"), text)
+}
+
+fn test_pair_copies_handles_pointer_and_int_pairs(t *testing.T) void {
+	c := new_case(64)
+	ptr_t := c.c.pointer_type()
+	src := c.func.param(0)
+	dst := c.b.offset(src, 64, "")
+	p := c.b.load(ptr_t, src, "")
+	n := c.b.load(c.i64_t, c.b.offset(src, 8, ""), "")
+	c.b.store(p, dst)
+	c.b.store(n, c.b.offset(dst, 8, ""))
+	c.b.ret(c.i64_t.int(0))
+	optimize(c.mod, Level{vector_bytes: 16})
+	text := c.mod.text()
+	t.assert(strings.contains(text, "load <2 x i64>"), text)
+	t.assert(strings.contains(text, "store <2 x i64>"), text)
+}
+
+fn test_fresh_allocation_barriers_removed_only_when_still_zero(t *testing.T) void {
+	c := new_case(64)
+	ptr_t := c.c.pointer_type()
+	alloc := c.declared("baf_gc_alloc", ptr_t, []*ir.Type{ptr_t})
+	barrier := c.declared("baf_gc_write_barrier", c.c.void_type(), []*ir.Type{ptr_t, c.i64_t})
+	other := c.declared("other", ptr_t, []*ir.Type{})
+	obj := c.b.call(alloc, []*ir.Value{c.func.param(0)}, "")
+	// Intervening call does not write obj (not escaped yet): first barrier is redundant.
+	v1 := c.b.call(other, nil, "")
+	c.b.call(barrier, []*ir.Value{obj, c.i64_t.int(8)}, "")
+	c.b.store(v1, obj)
+	// Second write to the same offset overwrites v1: barrier MUST stay.
+	v2 := c.b.call(other, nil, "")
+	c.b.call(barrier, []*ir.Value{obj, c.i64_t.int(8)}, "")
+	c.b.store(v2, obj)
+	// Disjoint offset +8 is still zero: barrier is redundant.
+	p8 := c.b.offset(obj, 8, "")
+	c.b.call(barrier, []*ir.Value{p8, c.i64_t.int(8)}, "")
+	c.b.store(v2, p8)
+	c.b.ret(c.b.ptr_to_int(obj, c.i64_t, ""))
+	text := c.optimized()
+	t.equal(len(strings.split(text, "call void @baf_gc_write_barrier")) - 1, 1, text)
+}
+
+fn test_merge_constants_deletes_duplicate_globals(t *testing.T) void {
+	c := new_case(64)
+	bytes := c.c.string("duplicate-constant", false)
+	g1 := c.mod.add_global("c1", bytes.ty(), .internal, bytes, true)
+	g1.set_unnamed_addr()
+	g2 := c.mod.add_global("c2", bytes.ty(), .internal, bytes, true)
+	g2.set_unnamed_addr()
+	a := c.b.ptr_to_int(g1, c.i64_t, "")
+	b := c.b.ptr_to_int(g2, c.i64_t, "")
+	c.b.ret(c.b.add(a, b, ""))
+	optimize(c.mod, Level{})
+	t.equal(len(c.mod.globals()), 1, c.mod.text())
+}
